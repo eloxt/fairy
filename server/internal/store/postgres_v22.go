@@ -52,7 +52,7 @@ func (s *PostgresStore) CreateOAuthConnectorApp(ctx context.Context, app OAuthCo
 		app.ID = uuid.NewString()
 	}
 	if strings.TrimSpace(app.Icon) == "" {
-		app.Icon = protocol.DefaultBotAvatarIcon
+		app.Icon = protocol.DefaultSceneIcon
 	}
 	if strings.TrimSpace(app.Color) == "" {
 		app.Color = protocol.DefaultBotAvatarColor
@@ -123,7 +123,7 @@ func (s *PostgresStore) UpdateOAuthConnectorApp(ctx context.Context, app OAuthCo
 		return OAuthConnectorApp{}, ErrNotFound
 	}
 	if strings.TrimSpace(app.Icon) == "" {
-		app.Icon = protocol.DefaultBotAvatarIcon
+		app.Icon = protocol.DefaultSceneIcon
 	}
 	if strings.TrimSpace(app.Color) == "" {
 		app.Color = protocol.DefaultBotAvatarColor

@@ -894,7 +894,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 					s.Justify(s.Center),
 					s.NoShrink(true),
 				).Children(func() {
-					ui.Icon(botAvatarSVG("terminal")).Style(s.Size(13), s.TextColor(iconFg))
+					ui.Icon(sceneSymbolSVG("terminal")).Style(s.Size(13), s.TextColor(iconFg))
 				})
 
 				titleCol := s.Palette.Text

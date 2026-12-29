@@ -1717,18 +1717,21 @@ func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing
 		t.Fatalf("Light right Inspector must be #F7F7F7, got RGBA=%v", inspectorPx)
 	}
 
-	// 3. All 16 embedded Style B scene-symbol Bot SVGs parse with zero unsupported features
-	if len(botAvatarIconPresets) != 16 {
-		t.Fatalf("expected 16 V4.4 Bot avatar presets, got %d", len(botAvatarIconPresets))
+	// 3. All 16 embedded flat scene-symbol SVGs parse with zero unsupported features & all 14 3D Bot shapes exist
+	if len(sceneSymbolPresets) != 16 {
+		t.Fatalf("expected 16 flat scene-symbol presets, got %d", len(sceneSymbolPresets))
 	}
-	for _, preset := range botAvatarIconPresets {
-		svg := botAvatarSVG(preset.ID)
+	for _, preset := range sceneSymbolPresets {
+		svg := sceneSymbolSVG(preset.ID)
 		if svg == nil {
-			t.Fatalf("botAvatarSVG(%q) returned nil", preset.ID)
+			t.Fatalf("sceneSymbolSVG(%q) returned nil", preset.ID)
 		}
 		if u := svg.Unsupported(); len(u) > 0 {
-			t.Fatalf("botAvatarSVG(%q) has unsupported SVG features: %v", preset.ID, u)
+			t.Fatalf("sceneSymbolSVG(%q) has unsupported SVG features: %v", preset.ID, u)
 		}
+	}
+	if len(bot3DShapePresets) != 14 {
+		t.Fatalf("expected 14 V2.17 3D Bot shape presets, got %d", len(bot3DShapePresets))
 	}
 	if tt.HasExactText("s") {
 		t.Fatalf("bot with AvatarIcon='spark' must render scene-symbol SVG, not lowercase 's', texts=%v", tt.Texts())
@@ -4005,24 +4008,32 @@ func TestHeadlessSidebarDragNoBlackPill(t *testing.T) {
 }
 
 func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing.T) {
-	// 1. Verify all 16 embedded SVG files & protocol parity
-	if len(botAvatarIconPresets) != 16 || len(protocol.ValidBotAvatarIcons) != 16 {
-		t.Fatalf("expected 16 bot avatar icons, got presets=%d protocol=%d", len(botAvatarIconPresets), len(protocol.ValidBotAvatarIcons))
+	// 1. Verify all 14 V2.17 3D Bot shape presets & 16 flat scene-symbol SVGs & protocol parity
+	if len(bot3DShapePresets) != 14 || len(protocol.ValidBotAvatarIcons) != 14 {
+		t.Fatalf("expected 14 3D bot avatar shapes, got presets=%d protocol=%d", len(bot3DShapePresets), len(protocol.ValidBotAvatarIcons))
 	}
 	for i, wantID := range protocol.ValidBotAvatarIcons {
-		if botAvatarIconPresets[i].ID != wantID {
-			t.Fatalf("avatar preset[%d] mismatch: got %q want %q", i, botAvatarIconPresets[i].ID, wantID)
-		}
-		svg := botAvatarSVG(wantID)
-		if svg == nil {
-			t.Fatalf("botAvatarSVG(%q) returned nil", wantID)
-		}
-		if u := svg.Unsupported(); len(u) > 0 {
-			t.Fatalf("botAvatarSVG(%q) has unsupported SVG features: %v", wantID, u)
+		if bot3DShapePresets[i].ID != wantID {
+			t.Fatalf("3D shape preset[%d] mismatch: got %q want %q", i, bot3DShapePresets[i].ID, wantID)
 		}
 	}
-	if botAvatarSVG("nonexistent-legacy-emoji") != botAvatarSVG(protocol.DefaultBotAvatarIcon) {
-		t.Fatalf("invalid icon ID must fall back to default spark SVG")
+	if len(sceneSymbolPresets) != 16 || len(protocol.ValidSceneIcons) != 16 {
+		t.Fatalf("expected 16 flat scene icons, got presets=%d protocol=%d", len(sceneSymbolPresets), len(protocol.ValidSceneIcons))
+	}
+	for i, wantID := range protocol.ValidSceneIcons {
+		if sceneSymbolPresets[i].ID != wantID {
+			t.Fatalf("scene preset[%d] mismatch: got %q want %q", i, sceneSymbolPresets[i].ID, wantID)
+		}
+		svg := sceneSymbolSVG(wantID)
+		if svg == nil {
+			t.Fatalf("sceneSymbolSVG(%q) returned nil", wantID)
+		}
+		if u := svg.Unsupported(); len(u) > 0 {
+			t.Fatalf("sceneSymbolSVG(%q) has unsupported SVG features: %v", wantID, u)
+		}
+	}
+	if sceneSymbolSVG("nonexistent-legacy-emoji") != sceneSymbolSVG(protocol.DefaultSceneIcon) {
+		t.Fatalf("invalid scene icon ID must fall back to default spark SVG")
 	}
 
 	// 2. Verify all 11 calibrated Light/Dark colors & protocol parity
@@ -4219,7 +4230,7 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 		t.Fatalf("empty bot name must keep 创建 disabled (expected 0 HTTP calls, got %d)", createCalls.Load())
 	}
 
-	// Select color 晴空蓝 (sky) and icon 编程 (terminal), type name 代码助手, and create
+	// Select color 晴空蓝 (sky) and 3D shape 方块 (square), type name 代码助手, and create
 	if err := tt.Click("名称"); err != nil {
 		t.Fatalf("focus New Bot 名称: %v", err)
 	}
@@ -4227,8 +4238,8 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 	if err := tt.Click("颜色 晴空蓝"); err != nil {
 		t.Fatalf("click 颜色 晴空蓝: %v", err)
 	}
-	if err := tt.Click("图标 编程"); err != nil {
-		t.Fatalf("click 图标 编程: %v", err)
+	if err := tt.Click("头像 方块"); err != nil {
+		t.Fatalf("click 头像 方块: %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("创建"); err != nil {
@@ -4250,7 +4261,7 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 	mu.Lock()
 	cPayload := createPayloads[0]
 	mu.Unlock()
-	if cPayload["name"] != "代码助手" || cPayload["avatar_icon"] != "terminal" || cPayload["avatar_color"] != "sky" {
+	if cPayload["name"] != "代码助手" || cPayload["avatar_icon"] != "square" || cPayload["avatar_color"] != "sky" {
 		t.Fatalf("unexpected POST /v1/bots payload: %+v", cPayload)
 	}
 	for _, legacyKey := range []string{"avatar", "bio", "system_prompt", "model_id", "auto_memory_enabled"} {
@@ -4268,8 +4279,8 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 	if err := tt.Click("颜色 珊瑚红"); err != nil {
 		t.Fatalf("click Inspector 颜色 珊瑚红: %v", err)
 	}
-	if err := tt.Click("图标 探索"); err != nil {
-		t.Fatalf("click Inspector 图标 探索: %v", err)
+	if err := tt.Click("头像 闪星"); err != nil {
+		t.Fatalf("click Inspector 头像 闪星: %v", err)
 	}
 	if err := tt.Click("侧栏置顶"); err != nil {
 		t.Fatalf("click Inspector 侧栏置顶: %v", err)
@@ -4294,8 +4305,8 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 			updatedBot = b
 		}
 	}
-	if updatedBot.AvatarColor != "coral" || updatedBot.AvatarIcon != "compass" || !updatedBot.IsPinned {
-		t.Fatalf("expected live-synced coral/compass/pinned custom bot, got %+v", updatedBot)
+	if updatedBot.AvatarColor != "coral" || updatedBot.AvatarIcon != "sparkle" || !updatedBot.IsPinned {
+		t.Fatalf("expected live-synced coral/sparkle/pinned custom bot, got %+v", updatedBot)
 	}
 
 	// 7. Command Palette (Cmd+K) displays bot items with V4.4 custom rows and switches cleanly
@@ -4687,7 +4698,7 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	}
 	tt.Type("未保存草稿")
 	_ = tt.Click("颜色 珊瑚红")
-	_ = tt.Click("图标 编程")
+	_ = tt.Click("头像 方块")
 	tt.Frame()
 	if !tt.HasText("未保存草稿") {
 		t.Fatalf("expected typed draft in New Bot dialog")
@@ -4730,8 +4741,8 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 		t.Fatalf("click color sky: %v", err)
 	}
 	<-firstPatchHit
-	if err := tt.Click("图标 探索"); err != nil {
-		t.Fatalf("click icon compass: %v", err)
+	if err := tt.Click("头像 闪星"); err != nil {
+		t.Fatalf("click icon sparkle: %v", err)
 	}
 	tt.Frame()
 	// Give queue a moment while PATCH #1 is blocked: PATCH #2 MUST remain queued (count still 1).
@@ -4746,7 +4757,7 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 		tt.Frame()
 		if patchCount.Load() >= 2 {
 			list, _ := st.ListBots("u-p2")
-			if len(list) == 1 && list[0].AvatarColor == "sky" && list[0].AvatarIcon == "compass" {
+			if len(list) == 1 && list[0].AvatarColor == "sky" && list[0].AvatarIcon == "sparkle" {
 				break
 			}
 		}
@@ -4760,8 +4771,8 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 	mu.Lock()
 	gotOrder := append([]string(nil), patchOrder...)
 	mu.Unlock()
-	if len(gotOrder) != 2 || gotOrder[0] != "sky/spark" || gotOrder[1] != "sky/compass" {
-		t.Fatalf("R2-P1-1: expected strict FIFO server arrival [sky/spark sky/compass], got %v", gotOrder)
+	if len(gotOrder) != 2 || gotOrder[0] != "sky/clover" || gotOrder[1] != "sky/sparkle" {
+		t.Fatalf("R2-P1-1: expected strict FIFO server arrival [sky/clover sky/sparkle], got %v", gotOrder)
 	}
 
 	var botAfterOutOfOrder protocol.BotDTO
@@ -4770,11 +4781,11 @@ func TestHeadlessV44Round2_P2ModalResetOutOfOrderComposerRenameAndExternalSync(t
 			botAfterOutOfOrder = b
 		}
 	}
-	if botAfterOutOfOrder.AvatarColor != "sky" || botAfterOutOfOrder.AvatarIcon != "compass" {
+	if botAfterOutOfOrder.AvatarColor != "sky" || botAfterOutOfOrder.AvatarIcon != "sparkle" {
 		t.Fatalf("P2-2: serialized PATCH did not converge UI state: %+v", botAfterOutOfOrder)
 	}
 	dbList, _ := st.ListBots("u-p2")
-	if len(dbList) != 1 || dbList[0].AvatarColor != "sky" || dbList[0].AvatarIcon != "compass" {
+	if len(dbList) != 1 || dbList[0].AvatarColor != "sky" || dbList[0].AvatarIcon != "sparkle" {
 		t.Fatalf("P2-2: serialized PATCH did not converge SQLite state: %+v", dbList)
 	}
 
@@ -4997,8 +5008,8 @@ func TestHeadlessV44Round3_FIFOSerializationErrorRecoveryAndNameBackspaceRestore
 		t.Fatalf("click color coral: %v", err)
 	}
 	<-firstPatchHit
-	if err := tt.Click("图标 探索"); err != nil {
-		t.Fatalf("click icon compass: %v", err)
+	if err := tt.Click("头像 闪星"); err != nil {
+		t.Fatalf("click icon sparkle: %v", err)
 	}
 	tt.Frame()
 	close(releaseFirstPatch)
@@ -5007,7 +5018,7 @@ func TestHeadlessV44Round3_FIFOSerializationErrorRecoveryAndNameBackspaceRestore
 	for time.Now().Before(deadline) {
 		tt.Frame()
 		dbList, _ := st.ListBots("u-r3")
-		if patchCount.Load() >= 2 && len(dbList) == 1 && dbList[0].AvatarColor == "coral" && dbList[0].AvatarIcon == "compass" {
+		if patchCount.Load() >= 2 && len(dbList) == 1 && dbList[0].AvatarColor == "coral" && dbList[0].AvatarIcon == "sparkle" {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -5017,15 +5028,15 @@ func TestHeadlessV44Round3_FIFOSerializationErrorRecoveryAndNameBackspaceRestore
 	if maxInFlight.Load() != 1 {
 		t.Fatalf("R2-P1-1: expected max concurrent in-flight PATCHes = 1, got %d", maxInFlight.Load())
 	}
-	if b := getBot(); b.AvatarColor != "coral" || b.AvatarIcon != "compass" {
+	if b := getBot(); b.AvatarColor != "coral" || b.AvatarIcon != "sparkle" {
 		t.Fatalf("R2-P1-1: earlier 500 must NOT roll back newer queued click, got %+v", b)
 	}
 	if strings.Contains(strings.Join(tt.Texts(), " "), "保存失败") {
 		t.Fatalf("R2-P1-1: earlier 500 must NOT leave stale 保存失败 notice after newer PATCH succeeded, texts=%v", tt.Texts())
 	}
 	dbList, _ := st.ListBots("u-r3")
-	if len(dbList) != 1 || dbList[0].AvatarColor != "coral" || dbList[0].AvatarIcon != "compass" {
-		t.Fatalf("R2-P1-1: expected SQLite {coral, compass}, got %+v", dbList)
+	if len(dbList) != 1 || dbList[0].AvatarColor != "coral" || dbList[0].AvatarIcon != "sparkle" {
+		t.Fatalf("R2-P1-1: expected SQLite {coral, sparkle}, got %+v", dbList)
 	}
 
 	if ow := tt.OwnedWrites(); len(ow) > 0 {

@@ -1567,42 +1567,18 @@ func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount 
 	})
 }
 
-// --- V4.4 Scene-Symbol Bot Avatar & Picker Helpers ---
+// --- V2.17 3D Volumetric Bot Avatar & Flat Scene-Symbol Picker Helpers ---
 
-// renderBotAvatar renders a pure-path Style B scene-symbol SVG avatar tinted with the bot's dual-mode preset color.
-func renderBotAvatar(iconID, colorID string, boxSize, iconSize float32) ui.Element {
-	return ui.Box().Style(
-		s.Size(boxSize),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.NoShrink(true),
-	).Children(func() {
-		ui.Icon(botAvatarSVG(iconID)).Style(
-			s.Size(iconSize),
-			s.TextColor(botIconColorForID(colorID)),
-			s.NoShrink(true),
-		)
-	})
+// renderBotAvatar renders a rim-free volumetric 3D Bot avatar (Tier 3 static LRU bitmap cache).
+// Preserves the legacy (iconID, colorID, boxSize, iconSize) signature for all compact callers.
+func renderBotAvatar(iconID, colorID string, boxSize, _ float32) ui.Element {
+	return renderBot3DStaticFixed(iconID, colorID, boxSize)
 }
 
-// renderBotAvatarDynamic reactively updates a Bot's scene-symbol SVG and dual-mode tint in place with zero rebuilds.
-func renderBotAvatarDynamic(getIcon func() string, getColor func() string, boxSize, iconSize float32) ui.Element {
-	return ui.Box().Style(
-		s.Size(boxSize),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.NoShrink(true),
-	).Children(func() {
-		ui.Icon(func() *ui.SVG {
-			return botAvatarSVG(getIcon())
-		}).Style(
-			s.Size(iconSize),
-			s.NoShrink(true),
-			s.Dynamic(func() s.Attr {
-				return s.TextColor(botIconColorForID(getColor()))
-			}),
-		)
-	})
+// renderBotAvatarDynamic reactively updates a rim-free volumetric 3D Bot avatar in place with zero rebuilds.
+// Uses Tier 3 static LRU bitmap cache; interactive >24px slots use renderBotAvatarLive directly.
+func renderBotAvatarDynamic(getIcon func() string, getColor func() string, boxSize, _ float32) ui.Element {
+	return renderBot3DStaticCanvas(getIcon, getColor, boxSize)
 }
 
 // renderBotColorSwatches renders the 11-color dual-mode preset swatch row(s) with crisp selected ring feedback.
@@ -1672,8 +1648,9 @@ func renderBotColorSwatches(
 	})
 }
 
-// renderBotAvatarGrid renders the 16-icon Style B scene-symbol picker grid (8x2 in New Bot modal, 4x4 in Inspector).
-func renderBotAvatarGrid(
+// renderSceneSymbolGrid renders the 16-icon flat scene-symbol picker grid strictly for non-Bot entities
+// (such as Admin OAuth connector apps). Decoupled from the 14 V2.17 3D Bot avatar shapes.
+func renderSceneSymbolGrid(
 	selectedIconID *ui.Signal[string],
 	selectedColorID *ui.Signal[string],
 	cols int,
@@ -1684,12 +1661,12 @@ func renderBotAvatarGrid(
 		cols = 4
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(gap)).Children(func() {
-		for start := 0; start < len(botAvatarIconPresets); start += cols {
+		for start := 0; start < len(sceneSymbolPresets); start += cols {
 			end := start + cols
-			if end > len(botAvatarIconPresets) {
-				end = len(botAvatarIconPresets)
+			if end > len(sceneSymbolPresets) {
+				end = len(sceneSymbolPresets)
 			}
-			rowItems := botAvatarIconPresets[start:end]
+			rowItems := sceneSymbolPresets[start:end]
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(gap)).Children(func() {
 				for _, item := range rowItems {
 					ic := item
@@ -1705,7 +1682,7 @@ func renderBotAvatarGrid(
 							s.Pressed(s.Scale(0.94)),
 							ui.Animate(&ui.Transition{Colors: true, Pose: true, Shadow: true, Animation: animPress120}),
 							s.Dynamic(func() s.Attr {
-								selected := protocol.NormalizeBotAvatarIcon(selectedIconID.Get()) == ic.ID
+								selected := protocol.NormalizeSceneIcon(selectedIconID.Get()) == ic.ID
 								tint := botIconColorForID(selectedColorID.Get())
 								if selected {
 									return s.Of(

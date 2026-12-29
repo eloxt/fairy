@@ -113,8 +113,8 @@ func TestBotService_LegacyFallbackAndDefaultProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetBot legacy: %v", err)
 	}
-	if dto.AvatarIcon != "spark" || dto.AvatarColor != protocol.DefaultBotAvatarColor {
-		t.Fatalf("expected legacy bot fallback spark/%s, got %+v", protocol.DefaultBotAvatarColor, dto)
+	if dto.AvatarIcon != protocol.DefaultBotAvatarIcon || dto.AvatarColor != protocol.DefaultBotAvatarColor {
+		t.Fatalf("expected legacy bot fallback %s/%s, got %+v", protocol.DefaultBotAvatarIcon, protocol.DefaultBotAvatarColor, dto)
 	}
 
 	// Legacy hex color maps to matching preset on read and cleans deprecated fields on update.
@@ -131,8 +131,8 @@ func TestBotService_LegacyFallbackAndDefaultProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetBot legacy hex: %v", err)
 	}
-	if hexDTO.AvatarIcon != "spark" || hexDTO.AvatarColor != "caramel" {
-		t.Fatalf("expected legacy hex fallback spark/caramel, got %+v", hexDTO)
+	if hexDTO.AvatarIcon != protocol.DefaultBotAvatarIcon || hexDTO.AvatarColor != "caramel" {
+		t.Fatalf("expected legacy hex fallback %s/caramel, got %+v", protocol.DefaultBotAvatarIcon, hexDTO)
 	}
 
 	newName := "Migrated Bot"
@@ -143,7 +143,7 @@ func TestBotService_LegacyFallbackAndDefaultProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetBotByID after update: %v", err)
 	}
-	if rawAfter.Avatar != "spark" || rawAfter.AvatarColor != protocol.DefaultBotAvatarColor || rawAfter.Bio != "" || rawAfter.SystemPrompt != "" || rawAfter.ModelID != nil || !rawAfter.AutoMemoryEnabled {
+	if rawAfter.Avatar != protocol.DefaultBotAvatarIcon || rawAfter.AvatarColor != protocol.DefaultBotAvatarColor || rawAfter.Bio != "" || rawAfter.SystemPrompt != "" || rawAfter.ModelID != nil || !rawAfter.AutoMemoryEnabled {
 		t.Fatalf("expected deprecated columns cleaned after UpdateBot, got %+v", rawAfter)
 	}
 }

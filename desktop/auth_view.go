@@ -112,7 +112,7 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 }
 
 func renderFairySparkMark(size float32) {
-	ui.Icon(botAvatarSVG(protocol.DefaultBotAvatarIcon)).Style(
+	ui.Icon(sceneSymbolSVG(protocol.DefaultSceneIcon)).Style(
 		s.Size(size),
 		s.NoShrink(true),
 		s.TextColor(s.Palette.Text),

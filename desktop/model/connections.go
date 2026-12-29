@@ -1788,7 +1788,16 @@ func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protoco
 			}
 		}
 	}
+	var botMsgsSnap []protocol.MessageDTO
+	if list, ok := s.cachedBotMessages[botID]; ok {
+		botMsgsSnap = list
+	}
 	s.mu.Unlock()
+	if len(botMsgsSnap) > 0 {
+		s.SyncBotWaitingUserFromMessages(botID, botMsgsSnap)
+	} else {
+		s.SetBotWaitingUser(botID, approval.Status == protocol.ToolApprovalPending)
+	}
 
 	if uid != "" && s.Store != nil {
 		if updatedForStore != nil {

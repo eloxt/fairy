@@ -207,6 +207,9 @@ func (s *AppState) UpsertQuestionLocal(botID, messageID string, q protocol.ToolQ
 		}
 		return true
 	})
+	if q.Status == protocol.ToolQuestionPending {
+		s.SetBotWaitingUser(botID, true)
+	}
 }
 
 // UpsertUIBlockLocal merges a server-validated UIBlockDTO into the target message's UIBlocks.
@@ -265,7 +268,14 @@ func (s *AppState) patchMessageInBot(botID, messageID string, mutate func(*proto
 			s.cachedMessages = next
 		}
 	}
+	var botMsgsSnap []protocol.MessageDTO
+	if list, ok := s.cachedBotMessages[botID]; ok {
+		botMsgsSnap = list
+	}
 	s.mu.Unlock()
+	if len(botMsgsSnap) > 0 {
+		s.SyncBotWaitingUserFromMessages(botID, botMsgsSnap)
+	}
 
 	if updated != nil {
 		if uid := s.currentUserID(); uid != "" && s.Store != nil {

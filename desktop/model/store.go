@@ -245,7 +245,7 @@ func (s *LocalStore) migrate() error {
 			is_pinned INTEGER NOT NULL DEFAULT 0,
 			is_default INTEGER NOT NULL DEFAULT 0,
 			last_message_at INTEGER NOT NULL DEFAULT 0,
-			avatar_icon TEXT NOT NULL DEFAULT 'spark',
+			avatar_icon TEXT NOT NULL DEFAULT 'clover',
 			avatar_color TEXT NOT NULL DEFAULT 'graphite',
 			section_id TEXT,
 			sort_order INTEGER NOT NULL DEFAULT 0,
@@ -548,7 +548,7 @@ func (s *LocalStore) ensureCachedBotsAvatarColumns() error {
 	_ = rows.Close()
 
 	if !cols["avatar_icon"] {
-		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN avatar_icon TEXT NOT NULL DEFAULT 'spark'`); err != nil {
+		if _, err := s.db.Exec(`ALTER TABLE cached_bots ADD COLUMN avatar_icon TEXT NOT NULL DEFAULT 'clover'`); err != nil {
 			return fmt.Errorf("sqlite add cached_bots.avatar_icon: %w", err)
 		}
 	}

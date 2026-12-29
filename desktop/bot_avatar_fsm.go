@@ -1,0 +1,808 @@
+package main
+
+import (
+	"hash/fnv"
+	"math"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/protocol"
+)
+
+// botAvatarGazeHandle bridges outer-container pointer hover/move events to an inner 3D Bot avatar
+// WITHOUT registering OnPointerMove on the inner avatar canvas (respecting MyGo ui/input.go:807).
+type botAvatarGazeHandle struct {
+	mu       sync.Mutex
+	radius   float32
+	hovered  bool
+	targetX  float32
+	targetY  float32
+	outerEl  ui.Element
+	avatarEl ui.Element
+	repaint  func()
+}
+
+func newBotAvatarGazeHandle(radius float32) *botAvatarGazeHandle {
+	if radius <= 0 {
+		radius = 140
+	}
+	return &botAvatarGazeHandle{radius: radius}
+}
+
+// AttachHotzone binds OnHover and OnPointerMove to the outermost hotzone container (e.g. sidebar row,
+// pinned tile, compact rail item, dialog panel, or hero wrapper).
+func (g *botAvatarGazeHandle) AttachHotzone(outerEl ui.Element) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.outerEl = outerEl
+	g.mu.Unlock()
+
+	outerEl.OnHover(func(in bool) {
+		g.mu.Lock()
+		g.hovered = in
+		if !in {
+			g.targetX = 0
+			g.targetY = 0
+		}
+		rep := g.repaint
+		g.mu.Unlock()
+		if rep != nil {
+			rep()
+		}
+	})
+
+	outerEl.OnPointerMove(func(x, y float32) {
+		g.mu.Lock()
+		g.hovered = true
+		var cx, cy float32
+		hasBounds := false
+		if g.outerEl.Valid() && g.avatarEl.Valid() {
+			or := g.outerEl.Bounds()
+			ar := g.avatarEl.Bounds()
+			if ar.W > 0 && ar.H > 0 && or.W > 0 && or.H > 0 {
+				cx = (ar.X + ar.W*0.5) - or.X
+				cy = (ar.Y + ar.H*0.5) - or.Y
+				hasBounds = true
+			}
+		}
+		if !hasBounds && g.outerEl.Valid() {
+			or := g.outerEl.Bounds()
+			if or.W > 0 && or.H > 0 {
+				cx = or.W * 0.5
+				cy = or.H * 0.5
+				hasBounds = true
+			}
+		}
+		if hasBounds {
+			dx := float64(x - cx)
+			dy := float64(y - cy)
+			r := float64(g.radius)
+			g.targetX = float32(math.Tanh(dx / r))
+			g.targetY = float32(math.Tanh(dy / r))
+		}
+		rep := g.repaint
+		g.mu.Unlock()
+		if rep != nil {
+			rep()
+		}
+	})
+}
+
+func (g *botAvatarGazeHandle) setAvatarTarget(avatarEl ui.Element, repaint func()) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.avatarEl = avatarEl
+	g.repaint = repaint
+	g.mu.Unlock()
+}
+
+func (g *botAvatarGazeHandle) snapshot() (hovered bool, tx, ty float32) {
+	if g == nil {
+		return false, 0, 0
+	}
+	g.mu.Lock()
+	hovered, tx, ty = g.hovered, g.targetX, g.targetY
+	g.mu.Unlock()
+	return
+}
+
+// setDirectTarget is a test/helper hook to drive gaze coordinates deterministically.
+func (g *botAvatarGazeHandle) setDirectTarget(hovered bool, tx, ty float32) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.hovered = hovered
+	g.targetX = tx
+	g.targetY = ty
+	rep := g.repaint
+	g.mu.Unlock()
+	if rep != nil {
+		rep()
+	}
+}
+
+// stepCritSpring advances an exact analytical critically damped spring (zeta = 1.0) over dt seconds.
+// Zero overshoot, unconditionally stable at any frame rate.
+func stepCritSpring(pos, vel, target, tau, dt float32) (float32, float32) {
+	if dt <= 0 {
+		return pos, vel
+	}
+	if dt > 0.05 {
+		dt = 0.05
+	}
+	if tau <= 0.001 {
+		return target, 0
+	}
+	w := 1.0 / tau
+	x := pos - target
+	e := float32(math.Exp(float64(-w * dt)))
+	c1 := x
+	c2 := vel + w*x
+	newPos := target + (c1+c2*dt)*e
+	newVel := (c2 - w*(c1+c2*dt)) * e
+	if float32(math.Abs(float64(newPos-target))) < 0.002 && float32(math.Abs(float64(newVel*tau))) < 0.002 {
+		return target, 0
+	}
+	return newPos, newVel
+}
+
+func springSettled(pos, vel, target float32) bool {
+	return float32(math.Abs(float64(pos-target))) < 0.002 && float32(math.Abs(float64(vel))) < 0.02
+}
+
+// ResolveBotAvatarMood resolves the 5-state FSM priority for botID:
+// WaitingUser > Working > Thinking > Feedback (Completed/Error) > Idle.
+// When reactive is true, subscribes to signals unconditionally (for ui.Effect);
+// when false, uses Peek() safely inside Draw().
+func ResolveBotAvatarMood(sh *ShellUI, botID string, now time.Time, reactive bool) (mood BotAvatarMood, pulse model.BotFeedbackPulse) {
+	if sh == nil || sh.App == nil || botID == "" {
+		return BotMoodIdle, model.BotFeedbackPulse{}
+	}
+	app := sh.App
+
+	// Read all reactive dependencies unconditionally when reactive == true so MyGo's effect
+	// graph stays 100% deterministic with zero StaticEffects().
+	var waitingMap map[string]bool
+	var streamingMap map[string]bool
+	var feedbackMap map[string]model.BotFeedbackPulse
+	var bots []protocol.BotDTO
+	if reactive {
+		if app.BotWaitingUserIDs != nil {
+			waitingMap = app.BotWaitingUserIDs.Get()
+		}
+		if app.StreamingBotIDs != nil {
+			streamingMap = app.StreamingBotIDs.Get()
+		}
+		if app.BotFeedback != nil {
+			feedbackMap = app.BotFeedback.Get()
+		}
+		if app.Bots != nil {
+			bots = app.Bots.Get()
+		}
+	} else {
+		if app.BotWaitingUserIDs != nil {
+			waitingMap = app.BotWaitingUserIDs.Peek()
+		}
+		if app.StreamingBotIDs != nil {
+			streamingMap = app.StreamingBotIDs.Peek()
+		}
+		if app.BotFeedback != nil {
+			feedbackMap = app.BotFeedback.Peek()
+		}
+		if app.Bots != nil {
+			bots = app.Bots.Peek()
+		}
+	}
+
+	run := app.ActiveRunForBot(botID)
+	toolCalls := 0
+	approvalProg := ""
+	if run != nil {
+		if reactive {
+			if run.ActiveToolCalls != nil {
+				toolCalls = run.ActiveToolCalls.Get()
+			}
+			if run.ToolStatus != nil {
+				approvalProg = run.ToolStatus.Get()
+			}
+		} else {
+			if run.ActiveToolCalls != nil {
+				toolCalls = run.ActiveToolCalls.Peek()
+			}
+			if run.ToolStatus != nil {
+				approvalProg = run.ToolStatus.Peek()
+			}
+		}
+	}
+
+	// 1. WaitingUser (highest priority)
+	if waitingMap[botID] {
+		return BotMoodWaitingUser, model.BotFeedbackPulse{}
+	}
+
+	// 2. Working (active tool execution or approval execution progress)
+	if run != nil && (toolCalls > 0 || approvalProg != "") {
+		return BotMoodWorking, model.BotFeedbackPulse{}
+	}
+
+	// 3. Thinking (streaming run or remote multi-device ActiveRunID)
+	isStreaming := run != nil || streamingMap[botID]
+	if !isStreaming {
+		for _, b := range bots {
+			if b.ID == botID && b.ActiveRunID != nil && *b.ActiveRunID != "" {
+				isStreaming = true
+				break
+			}
+		}
+	}
+	if isStreaming {
+		return BotMoodThinking, model.BotFeedbackPulse{}
+	}
+
+	// 4. Transient Feedback pulse (Completed 850ms / Error 1000ms)
+	if fb, ok := feedbackMap[botID]; ok && fb.Kind != model.BotFeedbackNone && now.Before(fb.Until) {
+		if fb.Kind == model.BotFeedbackCompleted {
+			return BotMoodCompleted, fb
+		}
+		if fb.Kind == model.BotFeedbackError {
+			return BotMoodError, fb
+		}
+	}
+
+	// 5. Idle
+	return BotMoodIdle, model.BotFeedbackPulse{}
+}
+
+// bot3DAnimEngine holds per-mounted-avatar spring, blink/glance, mood transition, and Q-bounce state.
+type bot3DAnimEngine struct {
+	rngState uint64
+
+	lastFrame time.Time
+	hasFrame  bool
+
+	// Critically damped spring for gaze X/Y and waiting-user tilt roll
+	gazeX, gazeVelX float32
+	gazeY, gazeVelY float32
+	tiltDeg, tiltVel float32
+
+	// Mood clock
+	lastMood    BotAvatarMood
+	moodStart   time.Time
+	hasMoodTime bool
+
+	// Pop Q-bounce on shape/color change or entrance (260ms, scale 0.88->1.08->1.0)
+	lastShape     string
+	lastColor     string
+	popStart      time.Time
+	popActive     bool
+	popFromScale  float32
+	popPeakScale  float32
+
+	// Idle/WaitingUser organic blink & subtle glance scheduler
+	nextEventAt   time.Time
+	blinkStart    time.Time
+	blinkActive   bool
+	blinkDouble   bool
+	glanceStart   time.Time
+	glanceActive  bool
+	glanceDir     float32
+}
+
+var bot3DInstanceSeed atomic.Uint64
+
+func newBot3DAnimEngine(seedKey string, entrancePop bool) *bot3DAnimEngine {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(seedKey))
+	seq := bot3DInstanceSeed.Add(1)
+	seed := h.Sum64() ^ (seq * 0x9e3779b97f4a7c15)
+	if seed == 0 {
+		seed = 0x517cc1b727220a95
+	}
+	eng := &bot3DAnimEngine{
+		rngState:     seed,
+		popFromScale: 0.88,
+		popPeakScale: 1.08,
+	}
+	if entrancePop {
+		eng.popActive = true
+		eng.popFromScale = 0.72
+		eng.popPeakScale = 1.04
+	}
+	return eng
+}
+
+func (e *bot3DAnimEngine) nextRand01() float64 {
+	// xorshift64*
+	x := e.rngState
+	x ^= x >> 12
+	x ^= x << 25
+	x ^= x >> 27
+	e.rngState = x
+	return float64((x*0x2545F4914F6CDD1D)>>11) / float64(uint64(1)<<53)
+}
+
+func (e *bot3DAnimEngine) scheduleNextIdleEvent(now time.Time, waitingUser bool) {
+	if waitingUser {
+		// V5.10 §五.2: gentle 4.5s blink in WaitingUser
+		dur := time.Duration((4.0 + e.nextRand01()*1.0) * float64(time.Second))
+		e.nextEventAt = now.Add(dur)
+		return
+	}
+	// V5.10 §五.2: 3.2s - 5.8s interval in Idle
+	dur := time.Duration((3.2 + e.nextRand01()*2.6) * float64(time.Second))
+	e.nextEventAt = now.Add(dur)
+}
+
+// evalBlinkOpen evaluates eyelid openness for a single (110ms) or double (310ms) blink.
+func evalBlinkOpen(elapsedSec float32, doubleBlink bool) (open float32, done bool) {
+	evalOne := func(t float32) float32 {
+		if t < 0 {
+			return 1
+		}
+		if t < 0.035 {
+			// Close 35ms: 1.0 -> 0.08
+			u := t / 0.035
+			return 1.0 - 0.92*u*u
+		}
+		if t < 0.110 {
+			// Open 75ms: 0.08 -> 1.0
+			u := (t - 0.035) / 0.075
+			inv := 1.0 - u
+			return 0.08 + 0.92*(1.0-inv*inv)
+		}
+		return 1
+	}
+	if !doubleBlink {
+		if elapsedSec >= 0.110 {
+			return 1, true
+		}
+		return evalOne(elapsedSec), false
+	}
+	// Double blink: 110ms + 90ms gap + 110ms = 310ms
+	if elapsedSec >= 0.310 {
+		return 1, true
+	}
+	if elapsedSec < 0.110 {
+		return evalOne(elapsedSec), false
+	}
+	if elapsedSec < 0.200 {
+		return 1, false
+	}
+	return evalOne(elapsedSec - 0.200), false
+}
+
+// evalPopScale evaluates the 260ms elastic Q-bounce curve (from -> peak -> 1.0).
+func evalPopScale(elapsedSec, fromScale, peakScale float32) (scale float32, done bool) {
+	const total = 0.260
+	if elapsedSec >= total {
+		return 1, true
+	}
+	if elapsedSec <= 0 {
+		return fromScale, false
+	}
+	u := elapsedSec / total
+	if u < 0.48 {
+		t := u / 0.48
+		// ease-out cubic from fromScale to peakScale
+		inv := 1 - t
+		return fromScale + (peakScale-fromScale)*(1-inv*inv*inv), false
+	}
+	t := (u - 0.48) / 0.52
+	inv := 1 - t
+	return peakScale + (1.0-peakScale)*(1-inv*inv), false
+}
+
+// botAvatarLiveOpts configures renderBotAvatarLive.
+type botAvatarLiveOpts struct {
+	Shell         *ShellUI
+	BotID         string // optional; empty for New Bot dialog preview
+	GetIcon       func() string
+	GetColor      func() string
+	DipSize       float32 // logical avatar visual size (e.g. 28, 32, 40, 64, 96)
+	CanvasSize    float32 // optional overflow draw size (e.g. 116 for 96px New Bot preview); defaults to DipSize
+	Gaze          *botAvatarGazeHandle
+	MaxFPS        float32 // 60 for Hero/Shimmer, 30 for Sidebar
+	EntrancePop   bool    // 260ms elastic entrance (Shimmer row)
+	ForceMood     *BotAvatarMood
+	WindowFocused *ui.Signal[bool]
+	StaticOnly    bool // force Tier 3 static cache (used for <=24px or previews)
+}
+
+// renderBotAvatarLive renders a rim-free volumetric 3D Bot avatar with:
+// - Tier 3 (<=24px or StaticOnly): strictly static ui.Canvas LRU cache (0 live shader, 0 CPU)
+// - Tier 1/2 (>24px): automatic zero-CPU static cache when resting, waking smoothly on hover gaze,
+//   organic blink/glance, shape/color Q-bounce, or active FSM mood (Thinking/Working/WaitingUser/Feedback)
+// - Window focus gating (0 frames when unfocused/hidden) and ReduceMotion static 5-state compliance
+func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
+	dipSize := opts.DipSize
+	if dipSize <= 0 {
+		dipSize = 32
+	}
+	canvasSize := opts.CanvasSize
+	if canvasSize <= 0 {
+		canvasSize = dipSize
+	}
+	getIcon := opts.GetIcon
+	if getIcon == nil {
+		getIcon = func() string { return protocol.DefaultBotAvatarIcon }
+	}
+	getColor := opts.GetColor
+	if getColor == nil {
+		getColor = func() string { return protocol.DefaultBotAvatarColor }
+	}
+
+	// Tier 3 (<=24px or explicitly static): pure LRU cached bitmap, zero shader loops, zero timers.
+	if opts.StaticOnly || dipSize <= 24.5 {
+		return renderBot3DStaticCanvas(getIcon, getColor, dipSize)
+	}
+
+	maxFPS := opts.MaxFPS
+	if maxFPS <= 0 {
+		maxFPS = 30
+	}
+	focusSig := opts.WindowFocused
+	if focusSig == nil && opts.Shell != nil {
+		focusSig = opts.Shell.WindowFocused
+	}
+
+	eng := newBot3DAnimEngine(opts.BotID, opts.EntrancePop)
+	vals := botAvatar3DShader.NewValues()
+	curIcon := protocol.DefaultBotAvatarIcon
+	curColor := protocol.DefaultBotAvatarColor
+
+	box := ui.Box().Style(
+		s.Size(canvasSize),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+	)
+
+	if opts.Gaze != nil {
+		opts.Gaze.setAvatarTarget(box, box.Repaint)
+	}
+
+	// Reactive bridge: subscribe unconditionally to icon, color, focus, and FSM mood signals.
+	ui.Effect(func() {
+		curIcon = protocol.NormalizeBotAvatarIcon(getIcon())
+		curColor = protocol.NormalizeBotAvatarColor(getColor())
+		if focusSig != nil {
+			_ = focusSig.Get()
+		}
+		if opts.Shell != nil && opts.BotID != "" && opts.ForceMood == nil {
+			_, _ = ResolveBotAvatarMood(opts.Shell, opts.BotID, time.Now(), true)
+		}
+		box.Repaint()
+	})
+
+	box.Draw(func(p *ui.Painter, r ui.Rect) {
+		if r.W <= 0 || r.H <= 0 {
+			return
+		}
+		iconID := curIcon
+		colorID := curColor
+		dark := p.Theme() != nil && p.Theme().Dark
+		now := p.Now()
+
+		// Resolve current mood (non-reactive Peek inside Draw)
+		var mood BotAvatarMood
+		var fbPulse model.BotFeedbackPulse
+		if opts.ForceMood != nil {
+			mood = *opts.ForceMood
+		} else if opts.Shell != nil && opts.BotID != "" {
+			mood, fbPulse = ResolveBotAvatarMood(opts.Shell, opts.BotID, now, false)
+		}
+
+		// Window focus & ReduceMotion gates -> pure static cache, ZERO timers, ZERO frames!
+		focused := focusSig == nil || focusSig.Peek()
+		if !focused || p.ReduceMotion() {
+			eng.hasFrame = false
+			eng.blinkActive = false
+			eng.glanceActive = false
+			eng.popActive = false
+			eng.lastShape = iconID
+			eng.lastColor = colorID
+			drawBot3DStatic(p, r, iconID, colorID, dipSize, mood, 0)
+			return
+		}
+
+		// Detect shape/color change for 260ms elastic Q-bounce (V5.10 §四.3)
+		if eng.lastShape == "" {
+			eng.lastShape = iconID
+			eng.lastColor = colorID
+			if eng.popActive && eng.popStart.IsZero() {
+				eng.popStart = now
+			}
+		} else if eng.lastShape != iconID || eng.lastColor != colorID {
+			eng.lastShape = iconID
+			eng.lastColor = colorID
+			eng.popActive = true
+			eng.popStart = now
+			eng.popFromScale = 0.88
+			eng.popPeakScale = 1.08
+		}
+
+		// Track mood transition start time
+		if !eng.hasMoodTime || eng.lastMood != mood {
+			eng.lastMood = mood
+			eng.moodStart = now
+			eng.hasMoodTime = true
+			eng.blinkActive = false
+			eng.glanceActive = false
+			if mood == BotMoodIdle || mood == BotMoodWaitingUser {
+				eng.scheduleNextIdleEvent(now, mood == BotMoodWaitingUser)
+			}
+		}
+
+		// Compute dt for critically damped springs
+		var dt float32
+		if eng.hasFrame {
+			dt = float32(now.Sub(eng.lastFrame).Seconds())
+			if dt < 0 {
+				dt = 0
+			}
+		}
+		eng.lastFrame = now
+		eng.hasFrame = true
+
+		hovered, hoverTX, hoverTY := opts.Gaze.snapshot()
+
+		// Determine mood base animation parameters
+		moodElapsed := float32(now.Sub(eng.moodStart).Seconds())
+		if moodElapsed < 0 {
+			moodElapsed = 0
+		}
+		if (mood == BotMoodCompleted || mood == BotMoodError) && !fbPulse.StartedAt.IsZero() {
+			if pe := float32(now.Sub(fbPulse.StartedAt).Seconds()); pe >= 0 {
+				moodElapsed = pe
+			}
+		}
+
+		pose := defaultBot3DPose(iconID, colorID, dark, dipSize, canvasSize)
+		var moodGazeX, moodGazeY float32
+		var moodYaw, moodPitch, moodRoll float32
+		var moodSX, moodSY float32 = 1, 1
+		var moodFloatY float32
+		var targetTilt float32
+		needsLiveLoop := false
+		var repaintAfter time.Duration
+
+		// Motion damping when hovered: keep mood eyes + 50% motion amplitude while orientation tracks cursor (V5.10 §五.3)
+		motionAmp := float32(1.0)
+		if hovered {
+			motionAmp = 0.5
+		}
+
+		switch mood {
+		case BotMoodThinking:
+			needsLiveLoop = true
+			pose.EyeOpen = 0.68
+			phase := float64(moodElapsed) * (2.0 * math.Pi / 1.1)
+			sinP := float32(math.Sin(phase))
+			moodSX = 1.0 + 0.028*sinP*motionAmp
+			moodSY = 1.0 - 0.032*sinP*motionAmp
+			moodPitch = 3.0 * sinP * motionAmp
+			moodFloatY = -1.0 * float32(math.Cos(phase)) * motionAmp
+			// Up-sideways contemplative gaze
+			moodGazeX = 0.28 * float32(math.Sin(float64(moodElapsed)*0.9))
+			moodGazeY = -0.32
+
+		case BotMoodWorking:
+			needsLiveLoop = true
+			pose.EyeScaleH = 1.05
+			scanPhase := float64(moodElapsed) * (2.0 * math.Pi / 1.4)
+			nodPhase := float64(moodElapsed) * (2.0 * math.Pi / 0.75)
+			sinScan := float32(math.Sin(scanPhase))
+			sinNod := float32(math.Sin(nodPhase))
+			moodGazeX = 0.45 * sinScan
+			moodGazeY = 0.05 * sinNod
+			moodYaw = 7.0 * sinScan * motionAmp
+			moodPitch = (1.0 + 3.0*sinNod) * motionAmp
+			moodFloatY = 0.6 * (1.0 + sinNod) * motionAmp
+
+		case BotMoodWaitingUser:
+			pose.EyeScaleW = 1.12
+			pose.EyeScaleH = 1.02
+			targetTilt = 9.0 // V5.10 §五.2: +9° curious Z-axis head tilt
+			moodPitch = 4.0 * motionAmp
+			// Gentle 4.5s blink in WaitingUser
+			if !eng.blinkActive {
+				if eng.nextEventAt.IsZero() {
+					eng.scheduleNextIdleEvent(now, true)
+				}
+				if !now.Before(eng.nextEventAt) {
+					eng.blinkActive = true
+					eng.blinkStart = now
+					eng.blinkDouble = false
+				} else {
+					repaintAfter = eng.nextEventAt.Sub(now)
+				}
+			}
+			if eng.blinkActive {
+				open, done := evalBlinkOpen(float32(now.Sub(eng.blinkStart).Seconds()), false)
+				if done {
+					eng.blinkActive = false
+					eng.scheduleNextIdleEvent(now, true)
+					repaintAfter = eng.nextEventAt.Sub(now)
+				} else {
+					pose.EyeOpen = open
+					needsLiveLoop = true
+				}
+			}
+
+		case BotMoodCompleted:
+			pose.EyeMode = 1 // ^ ^ happy smile arcs
+			if moodElapsed < 0.850 {
+				needsLiveLoop = true
+				t := moodElapsed / 0.850
+				// Soft 3-stage joy bounce: scale 1.0 -> 1.06 -> 0.98 -> 1.0, pitch +8 -> -4 -> 0
+				env := float32(math.Exp(float64(-3.2 * t)))
+				osc := float32(math.Sin(float64(t * 2.0 * math.Pi)))
+				b := 1.0 + 0.075*env*osc*motionAmp
+				moodSX = b
+				moodSY = b
+				moodPitch = 10.0 * env * osc * motionAmp
+			}
+
+		case BotMoodError:
+			pose.EyeMode = 2 // ~50% half-lid gentle empathy
+			if moodElapsed < 1.000 {
+				needsLiveLoop = true
+				t := moodElapsed / 1.000
+				// 2-beat decaying gentle head shake: yaw ±6°
+				env := float32(math.Exp(float64(-2.8 * t)))
+				moodYaw = 7.2 * env * float32(math.Sin(float64(t*4.0*math.Pi))) * motionAmp
+			}
+
+		default: // BotMoodIdle
+			if !hovered && !eng.blinkActive && !eng.glanceActive {
+				if eng.nextEventAt.IsZero() {
+					eng.scheduleNextIdleEvent(now, false)
+				}
+				if !now.Before(eng.nextEventAt) {
+					// ~25% chance subtle glance, ~75% blink (14% of blinks double-blink)
+					rVal := eng.nextRand01()
+					if rVal < 0.25 {
+						eng.glanceActive = true
+						eng.glanceStart = now
+						if eng.nextRand01() < 0.5 {
+							eng.glanceDir = -1
+						} else {
+							eng.glanceDir = 1
+						}
+					} else {
+						eng.blinkActive = true
+						eng.blinkStart = now
+						eng.blinkDouble = eng.nextRand01() < 0.14
+					}
+				} else {
+					repaintAfter = eng.nextEventAt.Sub(now)
+				}
+			}
+			if eng.blinkActive {
+				open, done := evalBlinkOpen(float32(now.Sub(eng.blinkStart).Seconds()), eng.blinkDouble)
+				if done {
+					eng.blinkActive = false
+					eng.scheduleNextIdleEvent(now, false)
+					repaintAfter = eng.nextEventAt.Sub(now)
+				} else {
+					pose.EyeOpen = open
+					needsLiveLoop = true
+				}
+			}
+			if eng.glanceActive {
+				gt := float32(now.Sub(eng.glanceStart).Seconds())
+				// 0..0.15 ease out, 0.15..0.55 hold, 0.55..0.75 ease back
+				if gt >= 0.75 || hovered {
+					eng.glanceActive = false
+					eng.scheduleNextIdleEvent(now, false)
+					repaintAfter = eng.nextEventAt.Sub(now)
+				} else {
+					var amt float32
+					if gt < 0.15 {
+						amt = gt / 0.15
+					} else if gt < 0.55 {
+						amt = 1
+					} else {
+						amt = 1 - (gt-0.55)/0.20
+					}
+					moodGazeX = eng.glanceDir * 0.22 * amt
+					moodYaw = eng.glanceDir * 4.5 * amt
+					needsLiveLoop = true
+				}
+			}
+		}
+
+		// Step critically damped tilt spring (WaitingUser +9° smooth 260ms entry/exit)
+		eng.tiltDeg, eng.tiltVel = stepCritSpring(eng.tiltDeg, eng.tiltVel, targetTilt, 0.085, dt)
+		if !springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
+			needsLiveLoop = true
+		}
+
+		// Step critically damped hover gaze spring (hover tau=85ms, leave tau=110ms)
+		tau := float32(0.110)
+		if hovered {
+			tau = 0.085
+		}
+		eng.gazeX, eng.gazeVelX = stepCritSpring(eng.gazeX, eng.gazeVelX, hoverTX, tau, dt)
+		eng.gazeY, eng.gazeVelY = stepCritSpring(eng.gazeY, eng.gazeVelY, hoverTY, tau, dt)
+		if !springSettled(eng.gazeX, eng.gazeVelX, hoverTX) || !springSettled(eng.gazeY, eng.gazeVelY, hoverTY) {
+			needsLiveLoop = true
+		}
+
+		// Step Q-bounce pop animation (260ms)
+		popScale := float32(1.0)
+		if eng.popActive {
+			ps, done := evalPopScale(float32(now.Sub(eng.popStart).Seconds()), eng.popFromScale, eng.popPeakScale)
+			if done {
+				eng.popActive = false
+			} else {
+				popScale = ps
+				needsLiveLoop = true
+			}
+		}
+
+		// Zero-CPU static cache fast path: when resting (Idle or settled WaitingUser), not hovered,
+		// all springs settled, no pop, no active blink/glance -> blit cached ui.Canvas Bitmap!
+		if !needsLiveLoop && !hovered && (mood == BotMoodIdle || mood == BotMoodWaitingUser) &&
+			springSettled(eng.gazeX, eng.gazeVelX, 0) && springSettled(eng.gazeY, eng.gazeVelY, 0) &&
+			springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
+			eng.hasFrame = false
+			drawBot3DStatic(p, r, iconID, colorID, dipSize, mood, 0)
+			if repaintAfter > 0 {
+				p.RepaintAfter(repaintAfter)
+			}
+			return
+		}
+
+		// Blend hover orientation with mood expression (V5.10 §四.2 & §五.3)
+		hoverWeight := float32(0)
+		if hovered || !springSettled(eng.gazeX, eng.gazeVelX, 0) || !springSettled(eng.gazeY, eng.gazeVelY, 0) {
+			hoverWeight = 1
+		}
+		if hoverWeight > 0 {
+			pose.GazeX = clampF32(eng.gazeX+moodGazeX*0.35, -1, 1)
+			pose.GazeY = clampF32(eng.gazeY+moodGazeY*0.35, -1, 1)
+			pose.YawDeg = eng.gazeX*20.0 + moodYaw*0.5
+			pose.PitchDeg = -eng.gazeY*20.0 + moodPitch*0.5
+			pose.DynRollDeg = eng.tiltDeg + eng.gazeX*4.0 + moodRoll
+		} else {
+			pose.GazeX = clampF32(moodGazeX, -1, 1)
+			pose.GazeY = clampF32(moodGazeY, -1, 1)
+			pose.YawDeg = moodYaw
+			pose.PitchDeg = moodPitch
+			pose.DynRollDeg = eng.tiltDeg + moodRoll
+		}
+		pose.ScaleX = moodSX * popScale
+		pose.ScaleY = moodSY * popScale
+		pose.FloatYDip = moodFloatY
+
+		drawBot3DLive(p, r, vals, pose)
+		if needsLiveLoop {
+			p.AnimationFrameRate(maxFPS)
+		} else if repaintAfter > 0 {
+			p.RepaintAfter(repaintAfter)
+		}
+	})
+
+	return box
+}
+
+func clampF32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

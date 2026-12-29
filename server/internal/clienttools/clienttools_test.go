@@ -542,7 +542,7 @@ func TestUIChartAndUIWidgetStrictValidation(t *testing.T) {
 	}
 
 	// Valid summary_card with allowed icon & https open_url.
-	validIcon := protocol.ValidBotAvatarIcons[0]
+	validIcon := protocol.ValidSceneIcons[0]
 	validSummary := mustUnmarshalWidget(`{
 		"widget_type": "summary_card",
 		"summary_card": {
@@ -557,6 +557,18 @@ func TestUIChartAndUIWidgetStrictValidation(t *testing.T) {
 	}`)
 	if _, _, err := ValidateUIWidgetSpec(validSummary); err != nil {
 		t.Fatalf("valid summary_card rejected: %v", err)
+	}
+
+	// Reject Bot-only 3D shape ID (strict decoupling: summary_card only accepts 16 flat scene icons).
+	if _, _, err := ValidateUIWidgetSpec(mustUnmarshalWidget(`{
+		"widget_type": "summary_card",
+		"summary_card": {
+			"icon_id": "clover",
+			"title": "Decoupled",
+			"bullets": ["1", "2", "3"]
+		}
+	}`)); err == nil {
+		t.Fatalf("expected bot-only 3D shape icon_id 'clover' to be rejected by summary_card")
 	}
 
 	// Reject unknown icon_id (anti-injection / strict 16-icon allowlist).

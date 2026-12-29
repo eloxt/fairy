@@ -411,7 +411,7 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 
 func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MCPToolMeta, sourceKey string) []resolvedTool {
 	out := make([]resolvedTool, 0, len(tools))
-	icon := protocol.NormalizeBotAvatarIcon(app.Icon)
+	icon := protocol.NormalizeSceneIcon(app.Icon)
 	color := protocol.NormalizeBotAvatarColor(app.Color)
 	for _, tool := range tools {
 		safeName := mcpclient.SafeOAuthToolName(app.ID, tool.Name)

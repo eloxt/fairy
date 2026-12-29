@@ -108,9 +108,9 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 		Label("助手实时状态").
 		Style(
 			s.Width(s.Fill),
-			s.Height(28),
+			s.Height(30),
 			s.Align(s.Center),
-			s.Gap(9),
+			s.Gap(10),
 			s.Background(s.Transparent),
 			s.BorderWidth(0),
 			ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
@@ -118,26 +118,17 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 			s.Exit(s.Opacity(0)),
 		).
 		Children(func() {
-			// Left: 22x22 rounded-square (radius 6px) softly tinted Bot avatar badge (V5.5)
-			ui.Box().Style(
-				s.Size(22),
-				s.Radius(6),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.NoShrink(true),
-				s.Dynamic(func() s.Attr {
-					return s.Background(connectorSoftBgForColorID(botSyncedColorID(sh, botID)))
-				}),
-			).Children(func() {
-				ui.Icon(func() *ui.SVG {
-					return botAvatarSVG(botSyncedAvatarIcon(sh, botID, fallbackIcon))
-				}).Style(
-					s.Size(13),
-					s.NoShrink(true),
-					s.Dynamic(func() s.Attr {
-						return s.TextColor(botIconColorForID(botSyncedColorID(sh, botID)))
-					}),
-				)
+			// Left: V2.17 / V5.10 rim-free 28x28 Live 3D Bot avatar (60 FPS, 260ms elastic entrance,
+			// live 5-state FSM Thinking/Working/WaitingUser, zero outer chassis, in-place updates).
+			renderBotAvatarLive(botAvatarLiveOpts{
+				Shell:         sh,
+				BotID:         botID,
+				GetIcon:       func() string { return botSyncedAvatarIcon(sh, botID, fallbackIcon) },
+				GetColor:      func() string { return botSyncedColorID(sh, botID) },
+				DipSize:       28,
+				MaxFPS:        60,
+				EntrancePop:   true,
+				WindowFocused: focusSig,
 			})
 
 			// Right: 13.5px native Kage shader Shimmer text (reactive Label exposes text for a11y & Headless Tester.HasText)

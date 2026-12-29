@@ -724,20 +724,34 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 	).Children(func() {
 		ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
 			emptyMeta := newChatHeaderMetaMemo(sh, bot)
-			ui.Column().Style(
+			emptyGaze := newBotAvatarGazeHandle(140)
+			emptyCol := ui.Column().Style(
 				s.Width(s.Fill),
 				s.Height(s.Fill),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Gap(10),
 				s.Padding(topPad, 24, botPad, 24),
-			).Children(func() {
-				renderBotAvatarDynamic(
-					func() string { return emptyMeta.Get().AvatarIcon },
-					func() string { return emptyMeta.Get().AvatarColor },
-					56,
-					52,
-				)
+			)
+			emptyGaze.AttachHotzone(emptyCol)
+			emptyCol.Children(func() {
+				ui.Box().Style(
+					s.Size(64),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Overflow(s.Visible),
+				).Children(func() {
+					renderBotAvatarLive(botAvatarLiveOpts{
+						Shell:      sh,
+						BotID:      bot.ID,
+						GetIcon:    func() string { return emptyMeta.Get().AvatarIcon },
+						GetColor:   func() string { return emptyMeta.Get().AvatarColor },
+						DipSize:    64,
+						CanvasSize: 76,
+						Gaze:       emptyGaze,
+						MaxFPS:     60,
+					})
+				})
 				ui.Text(func() string {
 					return emptyMeta.Get().Name
 				}).Style(s.FontSize(17), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))

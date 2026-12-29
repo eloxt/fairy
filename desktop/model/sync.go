@@ -546,6 +546,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 	case protocol.UserEventRunStarted:
 		var data protocol.RunStartedEventData
 		if json.Unmarshal(rawData, &data) == nil && data.BotID != "" {
+			s.ClearBotFeedback(data.BotID)
 			if b := s.findBot(data.BotID); b != nil {
 				rid := data.RunID
 				b.ActiveRunID = &rid
@@ -626,16 +627,20 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 							s.handleEmptyCanceled(data.BotID, "", data.AssistantMessageID)
 						}
 					}
+					s.TriggerBotFeedback(data.BotID, BotFeedbackError)
 				}
 				// V2.11: OS notification fires strictly once per turn on UserEventRunFinished
 				// (suppressed when SuppressedNoOutput is true), preferring NotificationSummary.
-				if data.Status == protocol.MessageStatusCompleted && !data.SuppressedNoOutput && s.OnRunFinishedNotify != nil {
-					rawSummary := strings.TrimSpace(data.NotificationSummary)
-					if rawSummary == "" {
-						rawSummary = strings.TrimSpace(v25.NotificationSummary)
+				if data.Status == protocol.MessageStatusCompleted && !data.SuppressedNoOutput {
+					s.TriggerBotFeedback(data.BotID, BotFeedbackCompleted)
+					if s.OnRunFinishedNotify != nil {
+						rawSummary := strings.TrimSpace(data.NotificationSummary)
+						if rawSummary == "" {
+							rawSummary = strings.TrimSpace(v25.NotificationSummary)
+						}
+						summary := SanitizeNotificationSummary(rawSummary, data.Preview)
+						s.OnRunFinishedNotify(data.BotID, botName, summary)
 					}
-					summary := SanitizeNotificationSummary(rawSummary, data.Preview)
-					s.OnRunFinishedNotify(data.BotID, botName, summary)
 				}
 			}
 		}

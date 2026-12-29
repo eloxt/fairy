@@ -1105,8 +1105,8 @@ func renderSidebarDragGhost(dnd *sidebarDragTracker) {
 				renderBotAvatarDynamic(
 					func() string { return dnd.State.Get().BotIcon },
 					func() string { return dnd.State.Get().BotColor },
-					22,
-					20,
+					24,
+					24,
 				)
 				ui.Text(func() string { return dnd.State.Get().BotName }).Style(
 					s.FontSize(12.5),

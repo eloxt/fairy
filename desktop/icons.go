@@ -96,7 +96,7 @@ func mustLoadEmbeddedSVG(path string) *ui.SVG {
 	return ui.MustParseSVG(raw)
 }
 
-type botAvatarIconPreset struct {
+type sceneSymbolPreset struct {
 	ID   string
 	Name string
 	SVG  *ui.SVG
@@ -139,8 +139,9 @@ var (
 	svgFolder    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`))
 	svgLink      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`))
 
-	// V4.4 Style B: 16 pure-path scene-symbol Bot avatars embedded from desktop/assets/avatars/*.svg.
-	botAvatarIconPresets = []botAvatarIconPreset{
+	// 16 pure-path flat scene-symbol SVGs for non-Bot UI (OAuth connectors, summary_card, approval badges, login brand mark).
+	// Strictly decoupled from the 14 V2.17 3D Bot avatar shapes (bot3DShapePresets).
+	sceneSymbolPresets = []sceneSymbolPreset{
 		{ID: "spark", Name: "综合", SVG: mustLoadEmbeddedSVG("assets/avatars/spark.svg")},
 		{ID: "terminal", Name: "编程", SVG: mustLoadEmbeddedSVG("assets/avatars/terminal.svg")},
 		{ID: "feather", Name: "写作", SVG: mustLoadEmbeddedSVG("assets/avatars/feather.svg")},
@@ -159,22 +160,22 @@ var (
 		{ID: "briefcase", Name: "工作", SVG: mustLoadEmbeddedSVG("assets/avatars/briefcase.svg")},
 	}
 
-	botAvatarIconMap = func() map[string]*ui.SVG {
-		m := make(map[string]*ui.SVG, len(botAvatarIconPresets))
-		for _, item := range botAvatarIconPresets {
+	sceneSymbolMap = func() map[string]*ui.SVG {
+		m := make(map[string]*ui.SVG, len(sceneSymbolPresets))
+		for _, item := range sceneSymbolPresets {
 			m[item.ID] = item.SVG
 		}
 		return m
 	}()
 )
 
-// botAvatarSVG resolves a Bot's scene-symbol SVG with smooth fallback to "spark" for empty or legacy/unknown IDs.
-func botAvatarSVG(iconID string) *ui.SVG {
-	norm := protocol.NormalizeBotAvatarIcon(iconID)
-	if svg, ok := botAvatarIconMap[norm]; ok && svg != nil {
+// sceneSymbolSVG resolves a non-Bot flat scene-symbol SVG with smooth fallback to "spark".
+func sceneSymbolSVG(iconID string) *ui.SVG {
+	norm := protocol.NormalizeSceneIcon(iconID)
+	if svg, ok := sceneSymbolMap[norm]; ok && svg != nil {
 		return svg
 	}
-	return botAvatarIconMap[protocol.DefaultBotAvatarIcon]
+	return sceneSymbolMap[protocol.DefaultSceneIcon]
 }
 
 // renderIcon renders Apple SF Symbols on macOS with automatic embedded Lucide SVG fallback,
@@ -338,7 +339,7 @@ func renderConnectorServiceIcon(icon, colorID string, boxSize float32) ui.Elemen
 	bg := connectorSoftBgForColorID(protocol.DefaultBotAvatarColor)
 
 	if strings.TrimSpace(icon) != "" {
-		svg = botAvatarSVG(icon)
+		svg = sceneSymbolSVG(icon)
 		normColor := protocol.NormalizeBotAvatarColor(colorID)
 		fg = botIconColorForID(normColor)
 		bg = connectorSoftBgForColorID(normColor)

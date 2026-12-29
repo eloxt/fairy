@@ -264,7 +264,7 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 				s.Justify(s.Center),
 				s.NoShrink(true),
 			).Children(func() {
-				ui.Icon(botAvatarSVG(sc.IconID)).Style(
+				ui.Icon(sceneSymbolSVG(sc.IconID)).Style(
 					s.Size(18),
 					s.TextColor(activeNeutralBadgeTextColor()),
 				)

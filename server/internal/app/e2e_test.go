@@ -422,17 +422,17 @@ func TestE2E_BotCRUD_AndDeleteIsolationPreservesGlobalMemory(t *testing.T) {
 		t.Fatalf("expected 403 deleting default bot, got %d (%s)", resp.StatusCode, string(raw))
 	}
 
-	// Owner creates a custom coding bot with V4.4 minimal contract (name + avatar_icon + avatar_color).
+	// Owner creates a custom coding bot with V4.4/V2.17 minimal contract (name + avatar_icon + avatar_color).
 	resp, raw = env.doJSON(t, http.MethodPost, "/v1/bots", ownerAuth.AccessToken, protocol.CreateBotRequest{
 		Name:        "Go Architect",
-		AvatarIcon:  "terminal",
+		AvatarIcon:  "square",
 		AvatarColor: "sky",
 	})
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create bot status=%d body=%s", resp.StatusCode, string(raw))
 	}
 	codingBot := decodeEnvelope[protocol.BotDTO](t, raw).Data
-	if codingBot.AvatarIcon != "terminal" || codingBot.AvatarColor != "sky" {
+	if codingBot.AvatarIcon != "square" || codingBot.AvatarColor != "sky" {
 		t.Fatalf("unexpected created bot avatar: %+v", codingBot)
 	}
 
@@ -448,7 +448,7 @@ func TestE2E_BotCRUD_AndDeleteIsolationPreservesGlobalMemory(t *testing.T) {
 
 	// Update bot (name, avatar_icon, avatar_color, is_pinned).
 	newName := "Go Architect Pro"
-	newIcon := "briefcase"
+	newIcon := "gem"
 	newColor := "violet"
 	pin := true
 	resp, raw = env.doJSON(t, http.MethodPatch, "/v1/bots/"+codingBot.ID, ownerAuth.AccessToken, protocol.UpdateBotRequest{

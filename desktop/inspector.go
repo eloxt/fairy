@@ -336,26 +336,33 @@ func renderInspectorForBot(
 					}
 				})
 
-				// Centered Hero: 56px Style B scene-symbol avatar (micro-pop on bot switch) + bold 17px Bot Name.
-				ui.Column().Style(
+				// Centered Hero: V2.17 / V5.10 64x64 Live 3D Bot avatar (76x76 overflow draw box, R=140 hover gaze,
+				// 5-state FSM, 260ms Q-bounce on shape/color change) + bold 17px Bot Name.
+				heroGaze := newBotAvatarGazeHandle(140)
+				heroCol := ui.Column().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
 					s.Padding(4, 16, 14, 16),
 					s.Gap(8),
-				).Children(func() {
+				)
+				heroGaze.AttachHotzone(heroCol)
+				heroCol.Children(func() {
 					ui.Box().Style(
-						s.Size(56),
+						s.Size(64),
 						s.Align(s.Center),
 						s.Justify(s.Center),
-						ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
-						s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
+						s.Overflow(s.Visible),
 					).Children(func() {
-						renderBotAvatarDynamic(
-							func() string { return heroMeta.Get().AvatarIcon },
-							func() string { return heroMeta.Get().AvatarColor },
-							56,
-							52,
-						)
+						renderBotAvatarLive(botAvatarLiveOpts{
+							Shell:      sh,
+							BotID:      botID,
+							GetIcon:    func() string { return heroMeta.Get().AvatarIcon },
+							GetColor:   func() string { return heroMeta.Get().AvatarColor },
+							DipSize:    64,
+							CanvasSize: 76,
+							Gaze:       heroGaze,
+							MaxFPS:     60,
+						})
 					})
 					ui.Text(func() string {
 						return heroMeta.Get().Name
@@ -730,45 +737,16 @@ func renderInspectorConfigTab(
 				})
 		})
 
-		// 2. 11-Color Dual-Mode Swatches (6+5 rows < 320px; single 11-color row >= 320px)
+		// 2. Unified V2.17 / V5.10 3D Appearance Picker (2x7 14 shapes + 1px divider + 11 dual-mode colors)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			ui.Text("颜色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			onSelectColor := func(_ string) {
-				commitInstantFields()
-			}
-			ui.Show(wideSwatchMemo, func() {
-				renderBotColorSwatches(
-					form.colorSig,
-					20,
-					6,
-					[][]botColorPreset{botColorPresets},
-					inspectorSurfaceColor(),
-					onSelectColor,
-				)
-			}, func() {
-				renderBotColorSwatches(
-					form.colorSig,
-					20,
-					8,
-					[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
-					inspectorSurfaceColor(),
-					onSelectColor,
-				)
-			})
-		})
-
-		// 3. 4x4 Grid of 16 Style B Scene-Symbol Icons (live tinted with selected color; equal-width cells, max height 46)
-		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-			ui.Text("头像").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			renderBotAvatarGrid(
+			ui.Text("外观").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			renderBot3DAppearancePicker(
 				form.iconSig,
 				form.colorSig,
-				4,
-				0,
-				42,
-				26,
-				6,
-				func(_ string) {
+				true,
+				wideSwatchMemo,
+				inspectorSurfaceColor(),
+				func(_, _ string) {
 					commitInstantFields()
 				},
 			)

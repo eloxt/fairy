@@ -79,14 +79,26 @@ func TestSSEAndSyncSerialization(t *testing.T) {
 }
 
 func TestNormalizeBotAvatarIconAndColor(t *testing.T) {
-	if len(ValidBotAvatarIcons) != 16 {
-		t.Fatalf("expected 16 valid bot avatar icons, got %d", len(ValidBotAvatarIcons))
+	if DefaultBotAvatarIcon != "clover" {
+		t.Fatalf("DefaultBotAvatarIcon = %q, want %q", DefaultBotAvatarIcon, "clover")
+	}
+	if DefaultSceneIcon != "spark" {
+		t.Fatalf("DefaultSceneIcon = %q, want %q", DefaultSceneIcon, "spark")
+	}
+	if len(ValidBotAvatarIcons) != 14 {
+		t.Fatalf("expected 14 valid 3D bot avatar shapes, got %d", len(ValidBotAvatarIcons))
+	}
+	if len(ValidSceneIcons) != 16 {
+		t.Fatalf("expected 16 valid non-bot scene icons, got %d", len(ValidSceneIcons))
 	}
 	if len(ValidBotAvatarColors) != 11 {
 		t.Fatalf("expected 11 valid bot avatar colors, got %d", len(ValidBotAvatarColors))
 	}
 
 	for _, icon := range ValidBotAvatarIcons {
+		if !IsValidBotAvatarIcon(icon) {
+			t.Fatalf("IsValidBotAvatarIcon(%q) = false, want true", icon)
+		}
 		if got := NormalizeBotAvatarIcon(icon); got != icon {
 			t.Fatalf("NormalizeBotAvatarIcon(%q) = %q, want %q", icon, got, icon)
 		}
@@ -95,22 +107,73 @@ func TestNormalizeBotAvatarIconAndColor(t *testing.T) {
 		}
 	}
 
-	iconCases := []struct {
+	// Deterministic, surjective 16-legacy -> 14-new mapping (PRD §3.3)
+	legacyCases := []struct {
 		in   string
 		want string
 	}{
 		{"", DefaultBotAvatarIcon},
-		{"sparkles", "spark"},
-		{"SPARKLES", "spark"},
-		{"TERMINAL", "terminal"},
+		{"spark", "clover"},
+		{"sparkles", "clover"},
+		{"SPARKLES", "clover"},
+		{"terminal", "square"},
+		{"TERMINAL", "square"},
+		{"feather", "flower"},
+		{"book", "teardrop"},
+		{"compass", "sparkle"},
+		{"bolt", "star"},
+		{"coffee", "blob"},
+		{"bulb", "cloud"},
+		{"globe", "tablet"},
+		{"calendar", "house"},
+		{"chart", "hex"},
+		{"wallet", "wedge"},
+		{"plane", "cloud"},
+		{"heart", "heart"},
+		{"music", "star"},
+		{"briefcase", "gem"},
 		{"🤖", DefaultBotAvatarIcon},
 		{"F", DefaultBotAvatarIcon},
 		{"unknown-icon", DefaultBotAvatarIcon},
 	}
-	for _, tc := range iconCases {
-		if got := NormalizeBotAvatarIcon(tc.in); got != tc.want {
+	covered := make(map[string]bool, len(ValidBotAvatarIcons))
+	for _, tc := range legacyCases {
+		got := NormalizeBotAvatarIcon(tc.in)
+		if got != tc.want {
 			t.Fatalf("NormalizeBotAvatarIcon(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+		// Idempotency: normalizing again must keep the exact same 3D shape.
+		if again := NormalizeBotAvatarIcon(got); again != got {
+			t.Fatalf("NormalizeBotAvatarIcon idempotency(%q) = %q, want %q", got, again, got)
+		}
+		covered[got] = true
+	}
+	for _, shape := range ValidBotAvatarIcons {
+		if !covered[shape] {
+			t.Fatalf("legacy mapping is not surjective: 3D shape %q not covered", shape)
+		}
+	}
+
+	// Non-Bot 16 flat scene icons stay strictly decoupled.
+	for _, icon := range ValidSceneIcons {
+		if !IsValidSceneIcon(icon) {
+			t.Fatalf("IsValidSceneIcon(%q) = false, want true", icon)
+		}
+		if got := NormalizeSceneIcon(icon); got != icon {
+			t.Fatalf("NormalizeSceneIcon(%q) = %q, want %q", icon, got, icon)
+		}
+	}
+	if IsValidSceneIcon("clover") || IsValidSceneIcon("teardrop") || IsValidSceneIcon("gem") {
+		t.Fatalf("Bot-only 3D shape IDs must not pass IsValidSceneIcon")
+	}
+	if IsValidBotAvatarIcon("spark") || IsValidBotAvatarIcon("terminal") || IsValidBotAvatarIcon("briefcase") {
+		t.Fatalf("Non-Bot scene icon IDs (except shared heart) must not pass IsValidBotAvatarIcon")
+	}
+	if got := NormalizeSceneIcon("sparkles"); got != DefaultSceneIcon {
+		t.Fatalf("NormalizeSceneIcon(sparkles) = %q, want %q", got, DefaultSceneIcon)
+	}
+	if got := NormalizeSceneIcon("clover"); got != DefaultSceneIcon {
+		t.Fatalf("NormalizeSceneIcon(clover) = %q, want %q", got, DefaultSceneIcon)
 	}
 
 	for _, color := range ValidBotAvatarColors {
@@ -173,7 +236,7 @@ func TestBotDTOSerialization_MinimalV15Contract(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatalf("unmarshal BotDTO: %v", err)
 	}
-	if m["avatar_icon"] != "spark" || m["avatar_color"] != "graphite" {
+	if m["avatar_icon"] != DefaultBotAvatarIcon || m["avatar_color"] != DefaultBotAvatarColor {
 		t.Fatalf("unexpected avatar fields: %+v", m)
 	}
 	for _, removed := range []string{"avatar", "bio", "system_prompt", "model_id", "auto_memory_enabled"} {
