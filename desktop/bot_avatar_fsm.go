@@ -161,6 +161,44 @@ func (g *botAvatarGazeHandle) setDirectTarget(hovered bool, tx, ty float32) {
 	}
 }
 
+// stepExpFollow advances a snappy 1st-order exponential follower (alpha = 1 - exp(-dt/tau))
+// used during active pointer hover tracking (tau = 20ms, zero overshoot, steady-state lag < 35ms).
+func stepExpFollow(pos, target, tau, dt float32) float32 {
+	if dt <= 0 {
+		return pos
+	}
+	if dt > 0.05 {
+		dt = 0.05
+	}
+	if tau <= 0.001 {
+		return target
+	}
+	alpha := float32(1.0 - math.Exp(float64(-dt/tau)))
+	next := pos + (target-pos)*alpha
+	if float32(math.Abs(float64(next-target))) < 0.002 {
+		return target
+	}
+	return next
+}
+
+// allowBotAvatarIdleBlink reports whether a scene is permitted to schedule restrained natural
+// Idle blink timers (3.2-5.8s). Per V2.17.1 PRD §5.1 & V5.10 §四.1, ONLY non-sidebar large
+// companion previews (New Bot 96px dialog preview & Chat Empty 64px Hero) may blink in Idle;
+// all left-sidebar scenes and the Inspector Hero stay 100% still with ZERO RepaintAfter timers.
+func allowBotAvatarIdleBlink(scene BotAvatarScene) bool {
+	switch scene {
+	case AvatarSceneModal, AvatarSceneChatEmpty:
+		return true
+	default:
+		return false
+	}
+}
+
+var (
+	bot3DIdleTimersScheduled atomic.Int64
+	bot3DLastAnimFPS         atomic.Int32
+)
+
 // stepCritSpring advances an exact analytical critically damped spring (zeta = 1.0) over dt seconds.
 // Zero overshoot, unconditionally stable at any frame rate.
 func stepCritSpring(pos, vel, target, tau, dt float32) (float32, float32) {
@@ -457,13 +495,14 @@ func evalPopScale(elapsedSec, fromScale, peakScale float32) (scale float32, done
 type botAvatarLiveOpts struct {
 	Shell         *ShellUI
 	BotID         string // optional; empty for New Bot dialog preview
+	Scene         BotAvatarScene
 	GetIcon       func() string
 	GetColor      func() string
 	DipSize       float32        // logical avatar visual size (e.g. 28, 32, 40, 64, 96)
 	GetDipSize    func() float32 // optional reactive logical size (e.g. pinned grid 40/44/46px)
-	CanvasSize    float32        // optional overflow draw size (e.g. 116 for 96px New Bot preview); defaults to DipSize
+	CanvasSize    float32        // optional overflow draw size; defaults to DipSize
 	Gaze          *botAvatarGazeHandle
-	MaxFPS        float32 // 60 for Hero/Shimmer, 30 for Sidebar
+	MaxFPS        float32 // 60 for Hero/Shimmer/Hover; 30 for background non-hover Sidebar Thinking/Working
 	EntrancePop   bool    // 260ms elastic entrance (Shimmer row)
 	ForceMood     *BotAvatarMood
 	WindowFocused *ui.Signal[bool]
@@ -659,6 +698,8 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			eng.popPeakScale = 1.08
 		}
 
+		idleBlinkAllowed := allowBotAvatarIdleBlink(opts.Scene)
+
 		// Track mood transition start time
 		if !eng.hasMoodTime || eng.lastMood != mood {
 			eng.lastMood = mood
@@ -666,18 +707,26 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			eng.hasMoodTime = true
 			eng.blinkActive = false
 			eng.glanceActive = false
-			if mood == BotMoodIdle || mood == BotMoodWaitingUser {
-				eng.scheduleNextIdleEvent(now, mood == BotMoodWaitingUser)
+			eng.nextEventAt = time.Time{}
+			if mood == BotMoodWaitingUser {
+				eng.scheduleNextIdleEvent(now, true)
+			} else if mood == BotMoodIdle && idleBlinkAllowed {
+				eng.scheduleNextIdleEvent(now, false)
 			}
 		}
 
-		// Compute dt for critically damped springs
+		// Compute dt for gaze & springs: on wake from static cache (!eng.hasFrame),
+		// inject a real 1/60s step so hover tracking reacts immediately on frame 1 (zero dt=0 lag).
 		var dt float32
 		if eng.hasFrame {
 			dt = float32(now.Sub(eng.lastFrame).Seconds())
 			if dt < 0 {
 				dt = 0
+			} else if dt > 0.05 {
+				dt = 0.05
 			}
+		} else {
+			dt = 1.0 / 60.0
 		}
 		eng.lastFrame = now
 		eng.hasFrame = true
@@ -796,79 +845,66 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			}
 
 		default: // BotMoodIdle
-			if !hovered && !eng.blinkActive && !eng.glanceActive {
-				if eng.nextEventAt.IsZero() {
-					eng.scheduleNextIdleEvent(now, false)
-				}
-				if !now.Before(eng.nextEventAt) {
-					// ~25% chance subtle glance, ~75% blink (14% of blinks double-blink)
-					rVal := eng.nextRand01()
-					if rVal < 0.25 {
-						eng.glanceActive = true
-						eng.glanceStart = now
-						if eng.nextRand01() < 0.5 {
-							eng.glanceDir = -1
-						} else {
-							eng.glanceDir = 1
-						}
-					} else {
+			if idleBlinkAllowed {
+				if !hovered && !eng.blinkActive {
+					if eng.nextEventAt.IsZero() {
+						eng.scheduleNextIdleEvent(now, false)
+					}
+					if !now.Before(eng.nextEventAt) {
+						// V5.10 §四.2: Restrained natural blink ONLY (3.2-5.8s, 14% double-blink; zero random glance)
 						eng.blinkActive = true
 						eng.blinkStart = now
 						eng.blinkDouble = eng.nextRand01() < 0.14
-					}
-				} else {
-					repaintAfter = eng.nextEventAt.Sub(now)
-				}
-			}
-			if eng.blinkActive {
-				open, done := evalBlinkOpen(float32(now.Sub(eng.blinkStart).Seconds()), eng.blinkDouble)
-				if done {
-					eng.blinkActive = false
-					eng.scheduleNextIdleEvent(now, false)
-					repaintAfter = eng.nextEventAt.Sub(now)
-				} else {
-					pose.EyeOpen = open
-					needsLiveLoop = true
-				}
-			}
-			if eng.glanceActive {
-				gt := float32(now.Sub(eng.glanceStart).Seconds())
-				// 0..0.15 ease out, 0.15..0.55 hold, 0.55..0.75 ease back
-				if gt >= 0.75 || hovered {
-					eng.glanceActive = false
-					eng.scheduleNextIdleEvent(now, false)
-					repaintAfter = eng.nextEventAt.Sub(now)
-				} else {
-					var amt float32
-					if gt < 0.15 {
-						amt = gt / 0.15
-					} else if gt < 0.55 {
-						amt = 1
 					} else {
-						amt = 1 - (gt-0.55)/0.20
+						repaintAfter = eng.nextEventAt.Sub(now)
 					}
-					moodGazeX = eng.glanceDir * 0.22 * amt
-					moodYaw = eng.glanceDir * 4.5 * amt
-					needsLiveLoop = true
 				}
+				if eng.blinkActive {
+					open, done := evalBlinkOpen(float32(now.Sub(eng.blinkStart).Seconds()), eng.blinkDouble)
+					if done {
+						eng.blinkActive = false
+						eng.scheduleNextIdleEvent(now, false)
+						repaintAfter = eng.nextEventAt.Sub(now)
+					} else {
+						pose.EyeOpen = open
+						needsLiveLoop = true
+					}
+				}
+			} else {
+				// Left sidebar & Inspector Hero Idle: 100% still, ZERO blink, ZERO glance, ZERO RepaintAfter timers!
+				eng.blinkActive = false
+				eng.glanceActive = false
+				eng.nextEventAt = time.Time{}
 			}
 		}
 
-		// Step critically damped tilt spring (WaitingUser +9° smooth 260ms entry/exit)
-		eng.tiltDeg, eng.tiltVel = stepCritSpring(eng.tiltDeg, eng.tiltVel, targetTilt, 0.085, dt)
+		// Step critically damped tilt spring (WaitingUser +9° smooth ~260ms entry/exit)
+		eng.tiltDeg, eng.tiltVel = stepCritSpring(eng.tiltDeg, eng.tiltVel, targetTilt, 0.045, dt)
 		if !springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
 			needsLiveLoop = true
 		}
 
-		// Step critically damped hover gaze spring (hover tau=85ms, leave tau=110ms)
-		tau := float32(0.110)
+		// Step hover gaze (V5.10 §三.2):
+		// - hovered == true: ultra-snappy 1st-order exponential follower (tau = 20ms, zero overshoot)
+		// - hovered == false: gentle critically damped return (tau = 32ms, ~160-200ms settle to 0)
+		const (
+			gazeHoverTau  float32 = 0.020
+			gazeReturnTau float32 = 0.032
+		)
 		if hovered {
-			tau = 0.085
-		}
-		eng.gazeX, eng.gazeVelX = stepCritSpring(eng.gazeX, eng.gazeVelX, hoverTX, tau, dt)
-		eng.gazeY, eng.gazeVelY = stepCritSpring(eng.gazeY, eng.gazeVelY, hoverTY, tau, dt)
-		if !springSettled(eng.gazeX, eng.gazeVelX, hoverTX) || !springSettled(eng.gazeY, eng.gazeVelY, hoverTY) {
-			needsLiveLoop = true
+			eng.gazeX = stepExpFollow(eng.gazeX, hoverTX, gazeHoverTau, dt)
+			eng.gazeY = stepExpFollow(eng.gazeY, hoverTY, gazeHoverTau, dt)
+			eng.gazeVelX = 0
+			eng.gazeVelY = 0
+			if float32(math.Abs(float64(eng.gazeX-hoverTX))) >= 0.002 || float32(math.Abs(float64(eng.gazeY-hoverTY))) >= 0.002 {
+				needsLiveLoop = true
+			}
+		} else {
+			eng.gazeX, eng.gazeVelX = stepCritSpring(eng.gazeX, eng.gazeVelX, 0, gazeReturnTau, dt)
+			eng.gazeY, eng.gazeVelY = stepCritSpring(eng.gazeY, eng.gazeVelY, 0, gazeReturnTau, dt)
+			if !springSettled(eng.gazeX, eng.gazeVelX, 0) || !springSettled(eng.gazeY, eng.gazeVelY, 0) {
+				needsLiveLoop = true
+			}
 		}
 
 		// Step Q-bounce pop animation (260ms)
@@ -883,25 +919,25 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			}
 		}
 
+		gazeAtRest := springSettled(eng.gazeX, eng.gazeVelX, 0) && springSettled(eng.gazeY, eng.gazeVelY, 0)
+
 		// Zero-CPU static cache fast path: when resting (Idle or settled WaitingUser), not hovered,
 		// all springs settled, no pop, no active blink/glance -> blit cached ui.Canvas Bitmap!
 		if !needsLiveLoop && !hovered && (mood == BotMoodIdle || mood == BotMoodWaitingUser) &&
-			springSettled(eng.gazeX, eng.gazeVelX, 0) && springSettled(eng.gazeY, eng.gazeVelY, 0) &&
-			springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
+			gazeAtRest && springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
 			eng.hasFrame = false
 			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
 			if repaintAfter > 0 {
+				if mood == BotMoodIdle {
+					bot3DIdleTimersScheduled.Add(1)
+				}
 				p.RepaintAfter(repaintAfter)
 			}
 			return
 		}
 
-		// Blend hover orientation with mood expression (V5.10 §四.2 & §五.3)
-		hoverWeight := float32(0)
-		if hovered || !springSettled(eng.gazeX, eng.gazeVelX, 0) || !springSettled(eng.gazeY, eng.gazeVelY, 0) {
-			hoverWeight = 1
-		}
-		if hoverWeight > 0 {
+		// Blend hover orientation with mood expression (V5.10 §四.3)
+		if hovered || !gazeAtRest {
 			pose.GazeX = clampF32(eng.gazeX+moodGazeX*0.35, -1, 1)
 			pose.GazeY = clampF32(eng.gazeY+moodGazeY*0.35, -1, 1)
 			pose.YawDeg = eng.gazeX*20.0 + moodYaw*0.5
@@ -920,9 +956,22 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 
 		drawBot3DLive(p, r, vals, pose)
 		if needsLiveLoop {
-			p.AnimationFrameRate(maxFPS)
-		} else if repaintAfter > 0 {
-			p.RepaintAfter(repaintAfter)
+			// V5.10 §三.2: Hover tracking & return-to-center MUST run at full 60fps across all scenes;
+			// 30fps throttling applies ONLY to non-hover background sidebar Thinking/Working loops.
+			effFPS := maxFPS
+			if (hovered || !gazeAtRest) && effFPS < 60 {
+				effFPS = 60
+			}
+			bot3DLastAnimFPS.Store(int32(effFPS))
+			p.AnimationFrameRate(effFPS)
+		} else {
+			eng.hasFrame = false
+			if repaintAfter > 0 {
+				if mood == BotMoodIdle {
+					bot3DIdleTimersScheduled.Add(1)
+				}
+				p.RepaintAfter(repaintAfter)
+			}
 		}
 	})
 

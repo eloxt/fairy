@@ -763,7 +763,7 @@ func renderPinnedBotTile(
 
 	dnd.registerPinnedEl(botID, tile)
 	ui.OnCleanup(func() { dnd.unregisterPinnedEl(botID) })
-	gaze := newBotAvatarGazeHandle(72)
+	gaze := newBotAvatarGazeHandle(48)
 	attachSidebarDragPointer(tile, sh, dnd, botID, metaMemo.Peek, compactMemo, gaze)
 	gaze.AttachHotzone(tile)
 
@@ -1014,7 +1014,7 @@ func renderSidebarBotRow(
 
 	dnd.registerRowEl(botID, row)
 	ui.OnCleanup(func() { dnd.unregisterRowEl(botID) })
-	rowGaze := newBotAvatarGazeHandle(140)
+	rowGaze := newBotAvatarGazeHandle(84)
 	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo, rowGaze)
 	rowGaze.AttachHotzone(row)
 
@@ -1163,7 +1163,7 @@ func renderCompactRailBotItem(
 
 	dnd.registerRowEl(botID, row)
 	ui.OnCleanup(func() { dnd.unregisterRowEl(botID) })
-	railGaze := newBotAvatarGazeHandle(72)
+	railGaze := newBotAvatarGazeHandle(48)
 	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo, railGaze)
 	railGaze.AttachHotzone(row)
 
@@ -1791,7 +1791,7 @@ func renderNewBotDialog(sh *ShellUI) {
 
 	ui.Dialog(sh.NewBotDialogOpen, func(panel ui.Element) {
 		panel.Label("新建助手弹窗").Style(modalPanelStyle(440, 680))
-		dialogGaze := newBotAvatarGazeHandle(200)
+		dialogGaze := newBotAvatarGazeHandle(124)
 		dialogGaze.AttachHotzone(panel)
 
 		ui.Text("新建助手").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
@@ -1801,16 +1801,16 @@ func renderNewBotDialog(sh *ShellUI) {
 		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			// 1. Centered 96x96 Live 3D Hero Preview (116x116 overflow draw rect, dialog-wide gaze, Q-bounce on switch)
+			// 1. Centered 96x96 Live 3D Hero Preview (zero Flex overflow, dialog-wide 60fps gaze, restrained Idle blink, Q-bounce on switch)
 			ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Align(s.Center), s.Height(104), s.Overflow(s.Visible)).Children(func() {
 				renderBotAvatarLive(botAvatarLiveOpts{
-					Shell:      sh,
-					GetIcon:    avatarIcon.Get,
-					GetColor:   avatarColor.Get,
-					DipSize:    96,
-					CanvasSize: 116,
-					Gaze:       dialogGaze,
-					MaxFPS:     60,
+					Shell:    sh,
+					Scene:    AvatarSceneModal,
+					GetIcon:  avatarIcon.Get,
+					GetColor: avatarColor.Get,
+					DipSize:  96,
+					Gaze:     dialogGaze,
+					MaxFPS:   60,
 				})
 			})
 

@@ -146,28 +146,59 @@ func TestBotAvatar3D_11ColorsDualModeAndGraphiteFlip(t *testing.T) {
 	if len(bot3DPalette) != 11 {
 		t.Fatalf("expected 11 3D colors, got %d", len(bot3DPalette))
 	}
+	wantPalette := map[string]struct {
+		lightFront, lightEye string
+		darkFront, darkEye   string
+	}{
+		"graphite": {"#000000", "#FFFFFF", "#FFFFFF", "#181818"},
+		"caramel":  {"#A06B39", "#FFFFFF", "#A16B39", "#FFFFFF"},
+		"coral":    {"#FB2B3E", "#FFFFFF", "#FC2C3E", "#FFFFFF"},
+		"orange":   {"#FD690F", "#FFFFFF", "#F9670E", "#FFFFFF"},
+		"amber":    {"#F59312", "#FFFFFF", "#F69412", "#FFFFFF"},
+		"emerald":  {"#14C16F", "#FFFFFF", "#14C370", "#FFFFFF"},
+		"teal":     {"#13B7A2", "#FFFFFF", "#13B8A3", "#FFFFFF"},
+		"sky":      {"#1E86FC", "#FFFFFF", "#1884FC", "#FFFFFF"},
+		"violet":   {"#8F59F9", "#FFFFFF", "#905AFB", "#FFFFFF"},
+		"rose":     {"#F93498", "#FFFFFF", "#FB3499", "#FFFFFF"},
+		"slate":    {"#959595", "#FFFFFF", "#959595", "#FFFFFF"},
+	}
+
 	for _, cID := range protocol.ValidBotAvatarColors {
+		want, ok := wantPalette[cID]
+		if !ok {
+			t.Fatalf("missing expected palette entry for %q", cID)
+		}
 		lightMat := lookupBot3DMaterial(cID, false)
 		darkMat := lookupBot3DMaterial(cID, true)
-		// Front vs Eye contrast must be crisp in both themes
-		crL := contrastRatioColor(lightMat.Front, lightMat.Eye)
-		crD := contrastRatioColor(darkMat.Front, darkMat.Eye)
-		if crL < 2.2 {
-			t.Fatalf("color %q Light Front/Eye contrast too low: %.2f", cID, crL)
+		if lightMat.FrontHex != want.lightFront || lightMat.EyeHex != want.lightEye {
+			t.Fatalf("color %q Light mismatch: got (%s, %s) want (%s, %s)",
+				cID, lightMat.FrontHex, lightMat.EyeHex, want.lightFront, want.lightEye)
+		}
+		if darkMat.FrontHex != want.darkFront || darkMat.EyeHex != want.darkEye {
+			t.Fatalf("color %q Dark mismatch: got (%s, %s) want (%s, %s)",
+				cID, darkMat.FrontHex, darkMat.EyeHex, want.darkFront, want.darkEye)
+		}
+		// Single source of truth: swatch hex & bot3DBodyColorForID MUST match avatar Front 1:1
+		if got := bot3DSwatchColorHex(cID, false); got != want.lightFront {
+			t.Fatalf("bot3DSwatchColorHex(%q, Light) = %s, want %s", cID, got, want.lightFront)
+		}
+		if got := bot3DSwatchColorHex(cID, true); got != want.darkFront {
+			t.Fatalf("bot3DSwatchColorHex(%q, Dark) = %s, want %s", cID, got, want.darkFront)
+		}
+		gotBodyCol := bot3DBodyColorForID(cID)
+		if lCol, dCol, isPair := gotBodyCol.Pair(); isPair {
+			if lCol != lightMat.Front || dCol != darkMat.Front {
+				t.Fatalf("bot3DBodyColorForID(%q) drifted from bot3DPalette: light=%+v dark=%+v", cID, lCol, dCol)
+			}
+		} else if gotBodyCol != lightMat.Front || gotBodyCol != darkMat.Front {
+			t.Fatalf("bot3DBodyColorForID(%q) static color drifted from bot3DPalette: got=%+v light=%+v dark=%+v", cID, gotBodyCol, lightMat.Front, darkMat.Front)
 		}
 		if cID == "graphite" {
-			if crD < 10.0 {
-				t.Fatalf("graphite Dark mode MUST flip to silver body (#E6E6E6) + dark eyes (#181818), got CR=%.2f", crD)
+			crL := contrastRatioColor(lightMat.Front, lightMat.Eye)
+			crD := contrastRatioColor(darkMat.Front, darkMat.Eye)
+			if crL < 20.0 || crD < 17.0 {
+				t.Fatalf("graphite pure black/white flip contrast out of range: Light=%.2f Dark=%.2f", crL, crD)
 			}
-			if darkMat.Front.R < 215 || darkMat.Eye.R > 40 {
-				t.Fatalf("graphite Dark flip colors mismatch: front=%+v eye=%+v", darkMat.Front, darkMat.Eye)
-			}
-		} else if cID == "amber" {
-			if crD < 4.5 {
-				t.Fatalf("P2-5: amber Dark mode Front/Eye contrast must be >= 4.5 (WCAG AA), got %.2f", crD)
-			}
-		} else if crD < 1.95 {
-			t.Fatalf("color %q Dark Front/Eye contrast too low: %.2f", cID, crD)
 		}
 	}
 
@@ -223,7 +254,13 @@ func TestBotAvatar3D_Tier3SmallSizesZeroLiveShaderAndLRUHit(t *testing.T) {
 func TestBotAvatar3D_20SidebarBotsZeroIdleCPU_HoverSpring_FocusAndReduceMotion(t *testing.T) {
 	ResetBotAvatar3DCache()
 	focusSig := ui.NewSignal(true)
-	gaze0 := newBotAvatarGazeHandle(140)
+	gaze0 := newBotAvatarGazeHandle(84)
+
+	scenes := []BotAvatarScene{
+		AvatarSceneSidebarRow,
+		AvatarSceneSidebarPinned,
+		AvatarSceneSidebarCompact,
+	}
 
 	tt := ui.NewTester(func() {
 		ui.Column().Style(s.Width(240), s.Gap(2)).Children(func() {
@@ -231,6 +268,7 @@ func TestBotAvatar3D_20SidebarBotsZeroIdleCPU_HoverSpring_FocusAndReduceMotion(t
 				shape := bot3DShapePresets[i%len(bot3DShapePresets)].ID
 				col := botColorPresets[i%len(botColorPresets)].ID
 				botID := "bot-" + shape + "-" + col
+				scene := scenes[i%len(scenes)]
 				row := ui.Row().Style(s.Width(240), s.Height(48), s.Align(s.Center), s.Padding(4, 8))
 				var gz *botAvatarGazeHandle
 				if i == 0 {
@@ -240,11 +278,12 @@ func TestBotAvatar3D_20SidebarBotsZeroIdleCPU_HoverSpring_FocusAndReduceMotion(t
 				row.Children(func() {
 					renderBotAvatarLive(botAvatarLiveOpts{
 						BotID:         botID,
+						Scene:         scene,
 						GetIcon:       func() string { return shape },
 						GetColor:      func() string { return col },
 						DipSize:       40,
 						Gaze:          gz,
-						MaxFPS:        30,
+						MaxFPS:        30, // background sidebar cap; hover MUST upgrade to 60fps
 						WindowFocused: focusSig,
 					})
 				})
@@ -252,10 +291,16 @@ func TestBotAvatar3D_20SidebarBotsZeroIdleCPU_HoverSpring_FocusAndReduceMotion(t
 		})
 	}, 260, 1000)
 
-	// 1. Initial paint: all 20 idle bots render from static LRU cache with 0 live shader draws & 0 animation loop!
+	// 1. Initial paint + 10s idle advance: all 20 idle sidebar bots MUST stay 100% still
+	//    with 0 live shader draws, 0 RepaintAfter idle timers, and 0 continuous animation frames!
+	tt.Frame()
+	tt.Advance(10 * time.Second)
 	tt.Frame()
 	if live := bot3DLiveShaderDraws.Load(); live != 0 {
-		t.Fatalf("20 idle sidebar bots MUST use static cache (0 live shader draws), got %d", live)
+		t.Fatalf("20 idle sidebar bots MUST use static cache over 10s (0 live shader draws), got %d", live)
+	}
+	if timers := bot3DIdleTimersScheduled.Load(); timers != 0 {
+		t.Fatalf("20 idle sidebar bots MUST schedule 0 RepaintAfter idle timers, got %d", timers)
 	}
 	if tt.Animating() {
 		t.Fatalf("20 idle sidebar bots MUST NOT run continuous animation frames (0%% idle CPU)")
@@ -267,23 +312,30 @@ func TestBotAvatar3D_20SidebarBotsZeroIdleCPU_HoverSpring_FocusAndReduceMotion(t
 		t.Fatalf("unexpected StaticEffects: %v", se)
 	}
 
-	// 2. Hover row 0 -> gaze spring engages live shader smoothly
+	// 2. Hover row 0 -> gaze engages live shader IMMEDIATELY on frame 1 at full 60fps (NOT capped to 30fps!)
 	gaze0.setDirectTarget(true, 0.85, -0.45)
 	tt.Frame()
-	tt.Advance(80 * time.Millisecond)
-	liveAfterHover := bot3DLiveShaderDraws.Load()
-	if liveAfterHover == 0 {
-		t.Fatalf("expected hover gaze on row 0 to trigger live 3D shader rendering")
+	if bot3DLiveShaderDraws.Load() == 0 {
+		t.Fatalf("expected hover gaze on row 0 to trigger live 3D shader immediately on frame 1")
 	}
+	if fps := bot3DLastAnimFPS.Load(); fps != 60 {
+		t.Fatalf("sidebar hover gaze MUST upgrade to 60fps (not locked to 30fps), got %d", fps)
+	}
+	tt.Advance(80 * time.Millisecond)
 
-	// 3. Leave row 0 -> critically damped spring returns smoothly to 0 and stops animation loop!
+	// 3. Leave row 0 -> critically damped spring returns smoothly within ~160-200ms and stops animation loop,
+	//    scheduling ZERO idle blink/glance timers afterwards even over 10s!
 	gaze0.setDirectTarget(false, 0, 0)
-	tt.Advance(900 * time.Millisecond)
+	tt.Advance(350 * time.Millisecond)
 	tt.Frame()
 	liveAfterSettle := bot3DLiveShaderDraws.Load()
+	tt.Advance(10 * time.Second)
 	tt.Frame()
 	if bot3DLiveShaderDraws.Load() != liveAfterSettle {
-		t.Fatalf("after hover leave settle, avatar must switch back to static cache (0 new live shader draws)")
+		t.Fatalf("after hover leave settle, sidebar avatar must stay in static cache over 10s (delta=%d)", bot3DLiveShaderDraws.Load()-liveAfterSettle)
+	}
+	if timers := bot3DIdleTimersScheduled.Load(); timers != 0 {
+		t.Fatalf("after hover leave settle, sidebar avatar must schedule 0 idle timers, got %d", timers)
 	}
 	if tt.Animating() {
 		t.Fatalf("after hover leave settle, animation loop must stop completely")
@@ -788,5 +840,644 @@ func TestBotAvatar3D_P1_6_And_P2_8_Default260pxSidebar3PinnedBotsFitAndUnreadVis
 	// P2-8: Streaming bots with UnreadCount > 0 MUST still display their unread dot ("未读")!
 	if _, ok := tt.Find("未读"); !ok {
 		t.Fatalf("P2-8 regression: expected visible unread dot ('未读') for streaming bot with UnreadCount > 0")
+	}
+}
+
+// --- V2.17.1 Regression Suites (5 Real-World Fixes) ---
+
+func TestBotAvatar3D_V2171_SnappyGazeFirstFrameExpFollowAndReturn(t *testing.T) {
+	// 1. 1st-order exponential follower (tau = 20ms): snappy, monotonic, zero overshoot
+	pos := float32(0)
+	pos1 := stepExpFollow(pos, 1.0, 0.020, 1.0/60.0)
+	if pos1 < 0.50 || pos1 > 0.65 {
+		t.Fatalf("expected 1st-frame (16.7ms) tau=20ms exp follow in [0.50, 0.65], got %.4f", pos1)
+	}
+	pos = pos1
+	for i := 0; i < 2; i++ {
+		pos = stepExpFollow(pos, 1.0, 0.020, 1.0/60.0)
+		if pos > 1.0 {
+			t.Fatalf("1st-order exp follow overshot 1.0: %.4f", pos)
+		}
+	}
+	if pos < 0.90 {
+		t.Fatalf("expected tau=20ms exp follow to exceed 90%% within 50ms (3 frames), got %.4f", pos)
+	}
+
+	// 2. Critically damped leave return (tau = 32ms): smooth 160-200ms return, zero undershoot
+	rPos, rVel := float32(1.0), float32(0)
+	var posAt160, posAt200 float32
+	for frame := 1; frame <= 20; frame++ {
+		rPos, rVel = stepCritSpring(rPos, rVel, 0.0, 0.032, 1.0/60.0)
+		if rPos < -0.001 {
+			t.Fatalf("leave return spring undershot 0 at frame %d: %.5f", frame, rPos)
+		}
+		if frame == 10 { // ~167ms
+			posAt160 = rPos
+		}
+		if frame == 12 { // 200ms
+			posAt200 = rPos
+		}
+	}
+	if posAt160 > 0.05 {
+		t.Fatalf("expected >=95%% leave return by ~167ms, residual=%.4f", posAt160)
+	}
+	if posAt200 > 0.02 {
+		t.Fatalf("expected >=98%% leave return by 200ms, residual=%.4f", posAt200)
+	}
+	if !springSettled(rPos, rVel, 0.0) {
+		t.Fatalf("expected leave return to settle completely within 333ms, got pos=%.5f vel=%.5f", rPos, rVel)
+	}
+
+	// 3. Headless wake first-frame pixel check: waking from static cache MUST move immediately on frame 1 (no dt=0 waste)
+	ResetBotAvatar3DCache()
+	gz := newBotAvatarGazeHandle(84)
+	tt := ui.NewTester(func() {
+		ui.Box().Style(s.Size(64), s.Background(s.Hex("#FFFFFF"))).Children(func() {
+			renderBotAvatarLive(botAvatarLiveOpts{
+				BotID:    "bot-wake-f1",
+				Scene:    AvatarSceneSidebarRow,
+				GetIcon:  func() string { return "square" },
+				GetColor: func() string { return "sky" },
+				DipSize:  64,
+				Gaze:     gz,
+				MaxFPS:   30, // sidebar cap; hover MUST upgrade to 60fps
+			})
+		})
+	}, 64, 64)
+	tt.Frame()
+	restImg := tt.Image()
+
+	// Trigger hover gaze and render ONLY ONE frame (zero Advance!)
+	gz.setDirectTarget(true, 0.95, 0.0)
+	tt.Frame()
+	frame1Img := tt.Image()
+	if diff := diffPixelCount(restImg, frame1Img); diff < 80 {
+		t.Fatalf("wake first-frame dt=0 regression: expected immediate gaze movement on frame 1 (>=80 diff pixels), got %d", diff)
+	}
+	if fps := bot3DLastAnimFPS.Load(); fps != 60 {
+		t.Fatalf("expected sidebar hover frame rate to upgrade to 60fps, got %d", fps)
+	}
+}
+
+func TestBotAvatar3D_V2171_SidebarIdleZeroTimersAfterMoodReturnAndPreviewBlinkPolicy(t *testing.T) {
+	// Scene policy check
+	for _, stillScene := range []BotAvatarScene{
+		AvatarSceneSidebarRow,
+		AvatarSceneSidebarPinned,
+		AvatarSceneSidebarCompact,
+		AvatarSceneInspectorHero,
+		AvatarSceneGeneric,
+	} {
+		if allowBotAvatarIdleBlink(stillScene) {
+			t.Fatalf("scene %v MUST disable Idle blink timers", stillScene)
+		}
+	}
+	for _, blinkScene := range []BotAvatarScene{AvatarSceneModal, AvatarSceneChatEmpty} {
+		if !allowBotAvatarIdleBlink(blinkScene) {
+			t.Fatalf("companion preview scene %v MUST allow restrained Idle blink", blinkScene)
+		}
+	}
+
+	// Sidebar bot transitioning WaitingUser -> Idle MUST clear timers and emit 0 RepaintAfter over 10s
+	ResetBotAvatar3DCache()
+	app := model.NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	sh := NewShellUI(app)
+	botID := "bot-sidebar-still"
+
+	tt := ui.NewTester(func() {
+		renderBotAvatarLive(botAvatarLiveOpts{
+			Shell:    sh,
+			BotID:    botID,
+			Scene:    AvatarSceneSidebarRow,
+			GetIcon:  func() string { return "clover" },
+			GetColor: func() string { return "emerald" },
+			DipSize:  40,
+			MaxFPS:   30,
+		})
+	}, 48, 48)
+
+	// Start in WaitingUser (which schedules its gentle 4.5s active blink)
+	app.SetBotWaitingUser(botID, true)
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+
+	// Return to Idle -> tilt settles back to 0, then MUST stay 100% still with 0 Idle timers over 10s!
+	app.SetBotWaitingUser(botID, false)
+	tt.Frame()
+	tt.Advance(800 * time.Millisecond)
+	tt.Frame()
+	bot3DIdleTimersScheduled.Store(0)
+	liveAfterIdle := bot3DLiveShaderDraws.Load()
+
+	tt.Advance(10 * time.Second)
+	tt.Frame()
+	if timers := bot3DIdleTimersScheduled.Load(); timers != 0 {
+		t.Fatalf("sidebar bot returning from WaitingUser to Idle scheduled %d idle timers (want 0)", timers)
+	}
+	if delta := bot3DLiveShaderDraws.Load() - liveAfterIdle; delta != 0 {
+		t.Fatalf("sidebar bot in Idle after WaitingUser emitted %d live shader draws over 10s (want 0)", delta)
+	}
+	if tt.Animating() {
+		t.Fatalf("sidebar bot in Idle must not animate")
+	}
+
+	// Contrast: Modal 96px preview DOES schedule restrained Idle blink timers
+	ResetBotAvatar3DCache()
+	ttModal := ui.NewTester(func() {
+		renderBotAvatarLive(botAvatarLiveOpts{
+			Scene:    AvatarSceneModal,
+			GetIcon:  func() string { return "clover" },
+			GetColor: func() string { return "sky" },
+			DipSize:  96,
+			MaxFPS:   60,
+		})
+	}, 96, 96)
+	ttModal.Frame()
+	if timers := bot3DIdleTimersScheduled.Load(); timers == 0 {
+		t.Fatalf("expected New Bot 96px modal preview to schedule restrained Idle blink timer")
+	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func colorClose(px, target s.Color, tol int) bool {
+	return absInt(int(px.R)-int(target.R)) <= tol &&
+		absInt(int(px.G)-int(target.G)) <= tol &&
+		absInt(int(px.B)-int(target.B)) <= tol
+}
+
+func TestBotAvatar3D_V2171_FlatSolidFillAndTrue3DPerspectiveMorphing(t *testing.T) {
+	// 1. Flat solid fill check: interior non-eye, non-AA body pixels MUST be 100% uniform FrontCol (tol <= 1),
+	//    with ZERO Half-Lambert gradient, ZERO highlight, and ZERO dark RimCol side wall — both at rest and rotated!
+	testCases := []struct {
+		name  string
+		shape string
+		color string
+		dark  bool
+		gx    float32
+		gy    float32
+	}{
+		{"rest_clover_sky_light", "clover", "sky", false, 0, 0},
+		{"rest_square_coral_light", "square", "coral", false, 0, 0},
+		{"rest_blob_emerald_dark", "blob", "emerald", true, 0, 0},
+		{"rest_clover_graphite_dark", "clover", "graphite", true, 0, 0},
+		{"rot_right_square_sky_light", "square", "sky", false, 1.0, 0},
+		{"rot_diag_clover_violet_light", "clover", "violet", false, 0.85, 0.75},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetBotAvatar3DCache()
+			mat := lookupBot3DMaterial(tc.color, tc.dark)
+			bg := s.Hex("#FFFFFF")
+			if tc.dark {
+				bg = s.Hex("#141414")
+			}
+			tt := ui.NewTester(func() {
+				box := ui.Box().Style(s.Size(64), s.Background(bg))
+				box.Draw(func(p *ui.Painter, r ui.Rect) {
+					pose := defaultBot3DPose(tc.shape, tc.color, tc.dark, 64, 64)
+					pose.GazeX = tc.gx
+					pose.GazeY = tc.gy
+					pose.YawDeg = tc.gx * 20.0
+					pose.PitchDeg = -tc.gy * 20.0
+					pose.DynRollDeg = tc.gx * 4.0
+					vals := botAvatar3DShader.NewValues()
+					drawBot3DLive(p, r, vals, pose)
+				})
+			}, 64, 64)
+			tt.SetScale(2)
+			tt.SetDark(tc.dark)
+			tt.Frame()
+			img := tt.Image()
+			b := img.Bounds()
+
+			isBg := func(x, y int) bool {
+				px := img.RGBAAt(x, y)
+				return colorClose(s.RGBA(px.R, px.G, px.B, 1), bg, 4)
+			}
+			isEye := func(x, y int) bool {
+				px := img.RGBAAt(x, y)
+				return colorClose(s.RGBA(px.R, px.G, px.B, 1), mat.Eye, 18)
+			}
+
+			// Erode by 3px from background and eye edges to isolate pure interior body pixels.
+			interiorCount := 0
+			maxDelta := 0
+			for y := b.Min.Y + 3; y < b.Max.Y-3; y++ {
+				for x := b.Min.X + 3; x < b.Max.X-3; x++ {
+					// Check 7x7 neighborhood has zero bg and zero eye pixels -> strictly interior body
+					pureInterior := true
+					for dy := -3; dy <= 3 && pureInterior; dy++ {
+						for dx := -3; dx <= 3; dx++ {
+							if isBg(x+dx, y+dy) || isEye(x+dx, y+dy) {
+								pureInterior = false
+								break
+							}
+						}
+					}
+					if !pureInterior {
+						continue
+					}
+					interiorCount++
+					px := img.RGBAAt(x, y)
+					dr := absInt(int(px.R) - int(mat.Front.R))
+					dg := absInt(int(px.G) - int(mat.Front.G))
+					db := absInt(int(px.B) - int(mat.Front.B))
+					d := dr
+					if dg > d {
+						d = dg
+					}
+					if db > d {
+						d = db
+					}
+					if d > maxDelta {
+						maxDelta = d
+					}
+				}
+			}
+			if interiorCount < 2000 {
+				t.Fatalf("expected >=2000 pure interior body pixels at @2x, got %d", interiorCount)
+			}
+			if maxDelta > 1 {
+				t.Fatalf("body interior is NOT 100%% flat solid fill: max channel delta from %s = %d (want <=1, zero shading/rim)", mat.FrontHex, maxDelta)
+			}
+		})
+	}
+
+	// 2. True 3D perspective trapezoidal morphing + eye X/Y shift & near/far foreshortening check:
+	//    Render symmetric 'hex' on dark backdrop so white eye pixels are 100% unambiguous from background.
+	perspBg := s.Hex("#141414")
+	renderPose := func(gx, gy float32) *image.RGBA {
+		tt := ui.NewTester(func() {
+			box := ui.Box().Style(s.Size(96), s.Background(perspBg))
+			box.Draw(func(p *ui.Painter, r ui.Rect) {
+				pose := defaultBot3DPose("hex", "sky", false, 96, 96)
+				pose.GazeX = gx
+				pose.GazeY = gy
+				pose.YawDeg = gx * 20.0
+				pose.PitchDeg = -gy * 20.0
+				pose.DynRollDeg = 0 // isolate pure perspective warp & eye projection
+				vals := botAvatar3DShader.NewValues()
+				drawBot3DLive(p, r, vals, pose)
+			})
+		}, 96, 96)
+		tt.SetScale(2)
+		tt.Frame()
+		return tt.Image()
+	}
+
+	imgRest := renderPose(0, 0)
+	imgRight := renderPose(1.0, 0)
+	imgDown := renderPose(0, 1.0)
+
+	// Measure vertical silhouette span on near (left) column vs far (right) column when looking right (yaw=+20°).
+	measureColSpan := func(img *image.RGBA, colX int) int {
+		b := img.Bounds()
+		minY, maxY := b.Max.Y, b.Min.Y-1
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			px := img.RGBAAt(colX, y)
+			if !colorClose(s.RGBA(px.R, px.G, px.B, 1), perspBg, 10) {
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+			}
+		}
+		if maxY < minY {
+			return 0
+		}
+		return maxY - minY + 1
+	}
+	cx := imgRight.Bounds().Dx() / 2
+	nearSpan := measureColSpan(imgRight, cx-44)
+	farSpan := measureColSpan(imgRight, cx+44)
+	if nearSpan <= farSpan+4 {
+		t.Fatalf("expected true 3D perspective trapezoidal foreshortening (near left span > far right span + 4px), got near=%d far=%d", nearSpan, farSpan)
+	}
+
+	// Measure eye centroid & widths unambiguously (only eye pixels are pure white on #141414 backdrop).
+	measureEyes := func(img *image.RGBA) (eyeCX, eyeCY float64, leftEyeW, rightEyeW int) {
+		b := img.Bounds()
+		var sumX, sumY float64
+		count := 0
+		eyeCols := make(map[int]bool)
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				px := img.RGBAAt(x, y)
+				if px.R > 235 && px.G > 235 && px.B > 235 {
+					sumX += float64(x) + 0.5
+					sumY += float64(y) + 0.5
+					count++
+					eyeCols[x] = true
+				}
+			}
+		}
+		if count == 0 {
+			return 0, 0, 0, 0
+		}
+		eyeCX = sumX / float64(count)
+		eyeCY = sumY / float64(count)
+		lMin, lMax := b.Max.X, b.Min.X
+		rMin, rMax := b.Max.X, b.Min.X
+		for x := range eyeCols {
+			if float64(x) < eyeCX {
+				if x < lMin {
+					lMin = x
+				}
+				if x > lMax {
+					lMax = x
+				}
+			} else {
+				if x < rMin {
+					rMin = x
+				}
+				if x > rMax {
+					rMax = x
+				}
+			}
+		}
+		return eyeCX, eyeCY, lMax - lMin + 1, rMax - rMin + 1
+	}
+
+	restEX, restEY, _, _ := measureEyes(imgRest)
+	rightEX, _, nearEW, farEW := measureEyes(imgRight)
+	_, downEY, _, _ := measureEyes(imgDown)
+
+	if rightEX-restEX < 6.5 {
+		t.Fatalf("expected rightward gaze eye shift >= 6.5px at @2x, got rest=%.1f right=%.1f", restEX, rightEX)
+	}
+	if downEY-restEY < 8.0 {
+		t.Fatalf("expected downward gaze eye shift >= 8.0px at @2x, got rest=%.1f down=%.1f", restEY, downEY)
+	}
+	if nearEW <= farEW {
+		t.Fatalf("expected near (left) eye wider than far (right) eye when looking right, got near=%dpx far=%dpx", nearEW, farEW)
+	}
+}
+
+// measureSilhouetteCenter computes both bounding-box center and pixel-mass centroid (in pixel coords)
+// of all pixels inside cropRect whose color differs from bgColor.
+func measureSilhouetteCenter(img *image.RGBA, crop image.Rectangle, bg s.Color) (bboxCX, bboxCY, massCX, massCY float64, clipped bool, count int) {
+	b := crop.Intersect(img.Bounds())
+	minX, maxX := b.Max.X, b.Min.X-1
+	minY, maxY := b.Max.Y, b.Min.Y-1
+	var sumX, sumY float64
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			px := img.RGBAAt(x, y)
+			if !colorClose(s.RGBA(px.R, px.G, px.B, 1), bg, 12) {
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+				sumX += float64(x) + 0.5
+				sumY += float64(y) + 0.5
+				count++
+			}
+		}
+	}
+	if count == 0 {
+		return 0, 0, 0, 0, false, 0
+	}
+	bboxCX = (float64(minX) + float64(maxX) + 1.0) * 0.5
+	bboxCY = (float64(minY) + float64(maxY) + 1.0) * 0.5
+	massCX = sumX / float64(count)
+	massCY = sumY / float64(count)
+	clipped = minX <= b.Min.X || maxX >= b.Max.X-1 || minY <= b.Min.Y || maxY >= b.Max.Y-1
+	return
+}
+
+func TestBotAvatar3D_V2171_All14ShapesAndRealHeroContainersStrictCentering(t *testing.T) {
+	bg := s.Hex("#FFFFFF")
+
+	// 1. All 14 shapes standalone at 64x64 @1x and @2x: bounding-box center MUST be within <= 0.5px DIP!
+	//    Symmetric shapes MUST also have pixel-mass centroid within <= 0.5px DIP!
+	symmetricShapes := map[string]bool{
+		"blob": true, "square": true, "sparkle": true, "clover": true,
+		"flower": true, "tablet": true, "star": true, "hex": true, "gem": true,
+	}
+	for _, scale := range []float32{1, 2} {
+		for _, sh := range bot3DShapePresets {
+			ResetBotAvatar3DCache()
+			shapeID := sh.ID
+			tt := ui.NewTester(func() {
+				ui.Box().Style(s.Size(64), s.Background(bg)).Children(func() {
+					renderBot3DStaticFixed(shapeID, "sky", 64)
+				})
+			}, 64, 64)
+			tt.SetScale(scale)
+			tt.Frame()
+			img := tt.Image()
+			crop := img.Bounds()
+			boxCX := float64(crop.Min.X+crop.Max.X) * 0.5
+			boxCY := float64(crop.Min.Y+crop.Max.Y) * 0.5
+			bboxCX, bboxCY, massCX, massCY, clipped, count := measureSilhouetteCenter(img, crop, bg)
+			if count == 0 {
+				t.Fatalf("shape %q @%.0fx rendered 0 pixels", shapeID, scale)
+			}
+			if clipped {
+				t.Fatalf("shape %q @%.0fx clipped against 64x64 container edge", shapeID, scale)
+			}
+			dxDip := (bboxCX - boxCX) / float64(scale)
+			dyDip := (bboxCY - boxCY) / float64(scale)
+			mdxDip := (massCX - boxCX) / float64(scale)
+			mdyDip := (massCY - boxCY) / float64(scale)
+			t.Logf("shape %-8s @%.0fx: bbox Δ=(%+.2f, %+.2f)dip mass Δ=(%+.2f, %+.2f)dip", shapeID, scale, dxDip, dyDip, mdxDip, mdyDip)
+			if math.Abs(dxDip) > 0.5 || math.Abs(dyDip) > 0.5 {
+				t.Errorf("shape %q @%.0fx bbox center off by (%+.2fdip, %+.2fdip) > 0.5px", shapeID, scale, dxDip, dyDip)
+			}
+			if symmetricShapes[shapeID] {
+				if math.Abs(mdxDip) > 0.5 || math.Abs(mdyDip) > 0.5 {
+					t.Errorf("symmetric shape %q @%.0fx pixel centroid off by (%+.2fdip, %+.2fdip) > 0.5px", shapeID, scale, mdxDip, mdyDip)
+				}
+			}
+		}
+	}
+
+	// 2. Real production Inspector 64x64 clickable Hero button (@1x and @2x) across symmetric shapes:
+	//    Verify the rendered avatar silhouette inside "更换头像与颜色" has |Δx| <= 0.5px & |Δy| <= 0.5px!
+	for _, scale := range []float32{1, 2} {
+		for _, shapeID := range []string{"clover", "blob", "square", "hex"} {
+			ResetBotAvatar3DCache()
+			app := model.NewAppState(nil, nil, nil)
+			app.SetDispatch(func(fn func()) { fn() })
+			bot := protocol.BotDTO{ID: "bot-center", Name: "Center Bot", AvatarIcon: shapeID, AvatarColor: "sky"}
+			app.Bots.Set([]protocol.BotDTO{bot})
+			sh := NewShellUI(app)
+			bindings := mainWindowChatBindings(sh)
+			bindings.InspectorOpen.Set(true)
+			bindings.InspectorTab.Set(InspectorTabMemory)
+			botIDMemo := ui.NewMemo(func() string { return bot.ID })
+			inspW := ui.NewMemo(func() float32 { return 340 })
+
+			tt := ui.NewTester(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(bg)).Children(func() {
+					renderInspectorForBot(sh, botIDMemo, bindings, inspW, false, false, ui.NewSignal(false))
+				})
+			}, 360, 420)
+			tt.SetScale(scale)
+			tt.SetReduceMotion(true) // skip enter scale/rotate animation to measure true resting pose
+			tt.Frame()
+
+			btnRect, ok := tt.Find("更换头像与颜色")
+			if !ok {
+				t.Fatalf("Inspector Hero button '更换头像与颜色' not found")
+			}
+			img := tt.Image()
+			// Convert button rect to physical pixels and sample inner background color from corner inside border
+			sc := float64(scale)
+			crop := image.Rect(
+				int(math.Round(float64(btnRect.X)*sc)),
+				int(math.Round(float64(btnRect.Y)*sc)),
+				int(math.Round(float64(btnRect.X+btnRect.W)*sc)),
+				int(math.Round(float64(btnRect.Y+btnRect.H)*sc)),
+			)
+			cornerPx := img.RGBAAt(crop.Min.X+int(2*sc), crop.Min.Y+int(2*sc))
+			inspBg := s.RGBA(cornerPx.R, cornerPx.G, cornerPx.B, 1)
+			boxCX := (float64(btnRect.X) + float64(btnRect.W)*0.5) * sc
+			boxCY := (float64(btnRect.Y) + float64(btnRect.H)*0.5) * sc
+			bboxCX, bboxCY, massCX, massCY, clipped, count := measureSilhouetteCenter(img, crop, inspBg)
+			if count < 200 {
+				t.Fatalf("Inspector Hero %q @%.0fx rendered too few pixels (%d)", shapeID, scale, count)
+			}
+			if clipped {
+				t.Fatalf("Inspector Hero %q @%.0fx clipped against clickable button bounds %+v", shapeID, scale, btnRect)
+			}
+			dx := math.Abs(massCX-boxCX) / sc
+			dy := math.Abs(massCY-boxCY) / sc
+			bdx := math.Abs(bboxCX-boxCX) / sc
+			bdy := math.Abs(bboxCY-boxCY) / sc
+			t.Logf("Inspector Hero %-6s @%.0fx btn=%.0fx%.0f: centroid Δ=(%.2f, %.2f)px bbox Δ=(%.2f, %.2f)px",
+				shapeID, scale, btnRect.W, btnRect.H, dx, dy, bdx, bdy)
+			if dx > 0.5 || dy > 0.5 || bdx > 0.5 || bdy > 0.5 {
+				t.Fatalf("Inspector Hero %q @%.0fx centering violation: centroid Δ=(%.2f, %.2f)px bbox Δ=(%.2f, %.2f)px > 0.5px",
+					shapeID, scale, dx, dy, bdx, bdy)
+			}
+		}
+	}
+
+	// 3. Real production Chat Empty 64x64 Hero (@2x): verify centered within chat empty canvas (<=0.5px)
+	for _, shapeID := range []string{"clover", "blob"} {
+		ResetBotAvatar3DCache()
+		app := model.NewAppState(nil, nil, nil)
+		app.SetDispatch(func(fn func()) { fn() })
+		bot := protocol.BotDTO{ID: "bot-empty-c", Name: "Empty Hero", AvatarIcon: shapeID, AvatarColor: "sky"}
+		app.Bots.Set([]protocol.BotDTO{bot})
+		sh := NewShellUI(app)
+		bindings := mainWindowChatBindings(sh)
+
+		tt := ui.NewTester(func() {
+			ui.Box().Style(s.Width(400), s.Height(400), s.Background(bg)).Children(func() {
+				renderChatTimeline(sh, bot, bindings)
+			})
+		}, 400, 400)
+		tt.SetScale(2)
+		tt.SetReduceMotion(true)
+		tt.Frame()
+		img := tt.Image()
+
+		// Find exact sky-blue avatar pixels in the empty chat area and verify horizontal centering at X=200dip (400px @2x).
+		matSky := lookupBot3DMaterial("sky", false)
+		b := img.Bounds()
+		minX, maxX := b.Max.X, b.Min.X-1
+		var sumX float64
+		count := 0
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				px := img.RGBAAt(x, y)
+				if colorClose(s.RGBA(px.R, px.G, px.B, 1), matSky.Front, 30) {
+					if x < minX {
+						minX = x
+					}
+					if x > maxX {
+						maxX = x
+					}
+					sumX += float64(x) + 0.5
+					count++
+				}
+			}
+		}
+		if count < 500 {
+			t.Fatalf("Chat Empty Hero %q rendered too few body pixels (%d)", shapeID, count)
+		}
+		massCX := sumX / float64(count)
+		bboxCX := (float64(minX) + float64(maxX) + 1.0) * 0.5
+		targetCX := float64(b.Dx()) * 0.5
+		dxMass := math.Abs(massCX-targetCX) / 2.0
+		dxBBox := math.Abs(bboxCX-targetCX) / 2.0
+		t.Logf("Chat Empty Hero %-6s @2x: horizontal centroid Δ=%.2fpx bbox Δ=%.2fpx", shapeID, dxMass, dxBBox)
+		if dxMass > 0.5 || dxBBox > 0.5 {
+			t.Fatalf("Chat Empty Hero %q centering violation: mass Δx=%.2fpx bbox Δx=%.2fpx > 0.5px", shapeID, dxMass, dxBBox)
+		}
+	}
+
+	// 4. Real production New Bot 96x96 dialog preview (@2x): verify centered horizontally inside 440px dialog (<=0.5px)
+	ResetBotAvatar3DCache()
+	app := model.NewAppState(nil, nil, nil)
+	app.SetDispatch(func(fn func()) { fn() })
+	sh := NewShellUI(app)
+	sh.NewBotDialogOpen.Set(true)
+	ttDlg := ui.NewTester(func() {
+		ui.Box().Style(s.Width(600), s.Height(720), s.Background(bg)).Children(func() {
+			renderNewBotDialog(sh)
+		})
+	}, 600, 720)
+	ttDlg.SetScale(2)
+	ttDlg.SetReduceMotion(true)
+	ttDlg.Frame()
+	if dlgRect, ok := ttDlg.Find("新建助手弹窗"); !ok || dlgRect.W <= 0 {
+		t.Fatalf("New Bot dialog not found")
+	} else {
+		// Select symmetric clover + sky so we can locate the exact 96px top preview
+		_ = ttDlg.Click("头像 四叶草")
+		_ = ttDlg.Click("颜色 晴空蓝")
+		ttDlg.Frame()
+		img := ttDlg.Image()
+		matSky := lookupBot3DMaterial("sky", false)
+		sc := 2.0
+		// Scan only top preview band (y in [dlg.Y + 40, dlg.Y + 180])
+		crop := image.Rect(
+			int(math.Round(float64(dlgRect.X)*sc)),
+			int(math.Round(float64(dlgRect.Y+36)*sc)),
+			int(math.Round(float64(dlgRect.X+dlgRect.W)*sc)),
+			int(math.Round(float64(dlgRect.Y+180)*sc)),
+		)
+		var sumX float64
+		count := 0
+		for y := crop.Min.Y; y < crop.Max.Y; y++ {
+			for x := crop.Min.X; x < crop.Max.X; x++ {
+				px := img.RGBAAt(x, y)
+				if colorClose(s.RGBA(px.R, px.G, px.B, 1), matSky.Front, 20) {
+					sumX += float64(x) + 0.5
+					count++
+				}
+			}
+		}
+		if count < 1000 {
+			t.Fatalf("New Bot 96px preview rendered too few sky pixels (%d)", count)
+		}
+		massCX := sumX / float64(count)
+		dlgCX := (float64(dlgRect.X) + float64(dlgRect.W)*0.5) * sc
+		dx := math.Abs(massCX-dlgCX) / sc
+		t.Logf("New Bot 96px preview @2x: horizontal centroid Δ=%.2fpx", dx)
+		if dx > 0.5 {
+			t.Fatalf("New Bot 96px preview centering violation: Δx=%.2fpx > 0.5px", dx)
+		}
 	}
 }

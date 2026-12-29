@@ -520,11 +520,12 @@ func renderInspectorForBot(
 					}
 				})
 
-				// V5.9 + V5.10 Persistent Centered Hero (across Memory | Schedules | Settings, including default Fairy):
-				// - Clickable 64x64 Live 3D Hero (76x76 overflow draw box, R=140 hover gaze, 5-state FSM, 260ms Q-bounce)
+				// V5.9 + V5.10 (V2.17.1) Persistent Centered Hero (across Memory | Schedules | Settings, including default Fairy):
+				// - Clickable 64x64 Live 3D Hero inside 66x66 outer border button (exact 64x64 content box, <=0.5px centering,
+				//   R=100 60fps snappy hover gaze, 5-state FSM, 260ms Q-bounce, zero Idle blink)
 				//   -> 332px Popover carrying unified renderBot3DAppearancePicker (2x7 14 3D shapes + 1px divider + 11 colors)
 				// - Clickable centered 17px Semibold name -> inline 208x32 TextInput (Enter/blur submit, Esc/empty revert)
-				heroGaze := newBotAvatarGazeHandle(140)
+				heroGaze := newBotAvatarGazeHandle(100)
 				heroCol := ui.Column().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
@@ -537,7 +538,7 @@ func renderInspectorForBot(
 						Label("更换头像与颜色").
 						Tooltip("点击更换头像与颜色").
 						Style(
-							s.Size(64),
+							s.Size(66),
 							s.Radius(16),
 							s.Align(s.Center),
 							s.Justify(s.Center),
@@ -571,7 +572,6 @@ func renderInspectorForBot(
 								BoxSize:       64,
 								IconSize:      64,
 								Shell:         sh,
-								CanvasSize:    76,
 								Gaze:          heroGaze,
 								MaxFPS:        60,
 								WindowFocused: bindings.WindowFocused,

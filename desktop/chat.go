@@ -735,7 +735,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 	).Children(func() {
 		ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
 			emptyMeta := newChatHeaderMetaMemo(sh, bot)
-			emptyGaze := newBotAvatarGazeHandle(140)
+			emptyGaze := newBotAvatarGazeHandle(100)
 			emptyCol := ui.Column().Style(
 				s.Width(s.Fill),
 				s.Height(s.Fill),
@@ -760,7 +760,6 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 						BoxSize:       64,
 						IconSize:      64,
 						Shell:         sh,
-						CanvasSize:    76,
 						Gaze:          emptyGaze,
 						MaxFPS:        60,
 						WindowFocused: bindings.WindowFocused,
