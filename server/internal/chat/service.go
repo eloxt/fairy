@@ -1978,7 +1978,6 @@ func (s *Service) finishTurnResult(
 				anchorMsg.RecallMeta = recallMeta
 				anchorMsg.MemoryEvents = allMemEvents
 				anchorMsg.ToolTraces = mergeToolTraces(anchorMsg.ToolTraces, result.ToolTraces)
-				anchorMsg.Citations = mergeCitations(anchorMsg.Citations, result.Citations)
 				if len(anchorMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 					anchorMsg.UIBlocks = result.UIBlocks
 				}
@@ -2036,7 +2035,6 @@ func (s *Service) finishTurnResult(
 				lastBubble.RecallMeta = recallMeta
 				lastBubble.MemoryEvents = allMemEvents
 				lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
-				lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
 				if tracker.carrierMsg == nil {
 					if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 						lastBubble.UIBlocks = result.UIBlocks
@@ -2125,7 +2123,6 @@ func (s *Service) finishTurnResult(
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.ToolTraces = result.ToolTraces
-		assistantMsg.Citations = result.Citations
 		assistantMsg.UIBlocks = result.UIBlocks
 		assistantMsg.TodoItems = result.TodoItems
 		finNow := s.now()
@@ -2221,7 +2218,6 @@ func (s *Service) finishTurnResult(
 			lastBubble.RecallMeta = recallMeta
 			lastBubble.MemoryEvents = allMemEvents
 			lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
-			lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
 			if tracker.carrierMsg == nil {
 				if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 					lastBubble.UIBlocks = result.UIBlocks
@@ -2308,7 +2304,6 @@ func (s *Service) finishTurnResult(
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.ToolTraces = result.ToolTraces
-		assistantMsg.Citations = result.Citations
 		assistantMsg.UIBlocks = result.UIBlocks
 		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
@@ -2487,7 +2482,6 @@ func (s *Service) finalizeFailed(
 				lastBubble.RecallMeta = recallMeta
 				lastBubble.MemoryEvents = memEvents
 				lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
-				lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
 				lastBubble.Status = protocol.MessageStatusCompleted
 				lastBubble.TurnOutcome = string(protocol.MessageStatusFailed)
 				lastBubble.UpdatedAt = s.now()

@@ -121,8 +121,7 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 		}
 		return agent.ToolExecutionResult{
 			Content:      out.Formatted,
-			Summary:      fmt.Sprintf("已联网搜索「%s」，返回 %d 条结果", strings.TrimSpace(args.Query), len(out.Citations)),
-			Citations:    out.Citations,
+			Summary:      fmt.Sprintf("已联网搜索「%s」，返回 %d 条结果", strings.TrimSpace(args.Query), len(out.Results)),
 			CapsuleMode:  agent.CapsuleModeHidden,
 			RunningLabel: fmt.Sprintf("正在搜索「%s」…", strings.TrimSpace(args.Query)),
 			ActionLabel:  fmt.Sprintf("联网搜索「%s」", strings.TrimSpace(args.Query)),
@@ -184,7 +183,7 @@ func sanitizeWebToolError(err error) string {
 func webSearchDef() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Name:        "web_search",
-		Description: "Search the public web for up-to-date facts, documentation, news, or answers. Returns numbered results with titles, URLs, and snippets. Cite sources inline as [1], [2].",
+		Description: "Search the public web for up-to-date facts, documentation, news, or answers. Returns relevant results with titles, URLs, and snippets. Synthesize the findings naturally in your reply; do NOT output [1]/[2] inline citation markers or append a reference websites list unless the user explicitly asks for links or sources.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

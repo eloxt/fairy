@@ -1865,8 +1865,8 @@ func TestCrossTier_V24A_StatusCitationsRememberVerbalEditAndAdminWebSearch(t *te
 	if strings.Contains(searchReply.Content, "<fairy_status>") || strings.Contains(searchReply.Content, "</fairy_status>") {
 		t.Fatalf("desktop persisted content leaked <fairy_status>: %q", searchReply.Content)
 	}
-	if len(searchReply.Citations) != 1 || searchReply.Citations[0].URL != "https://docs.fairy.example/v24" {
-		t.Fatalf("expected web_search Citations persisted in desktop SQLite, got %+v", searchReply.Citations)
+	if len(searchReply.Citations) != 0 {
+		t.Fatalf("expected chat web_search reply to persist zero citations, got %+v", searchReply.Citations)
 	}
 	for _, tr := range searchReply.ToolTraces {
 		if tr.ToolName == "web_search" {

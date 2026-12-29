@@ -95,7 +95,6 @@ func (s *Service) finalizeAwaitingQuestion(
 		RecallMeta:              recallMeta,
 		MemoryEvents:            allMemEvents,
 		ToolTraces:              result.ToolTraces,
-		Citations:               result.Citations,
 		UIBlocks:                result.UIBlocks,
 		TodoItems:               result.TodoItems,
 		UserMessageID:           userMsgID,
@@ -107,7 +106,6 @@ func (s *Service) finalizeAwaitingQuestion(
 		SendMessageMode:         sendMessageMode,
 		AnchorIsCarrier:         assistantMsg.IsCarrier,
 		PersistedToolTraceCount: len(result.ToolTraces),
-		PersistedCitationCount:  len(result.Citations),
 		PersistedUIBlockCount:   len(result.UIBlocks),
 		PersistedTodoItemCount:  len(result.TodoItems),
 	})
@@ -161,7 +159,6 @@ func (s *Service) finalizeAwaitingQuestion(
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.ToolTraces = mergeToolTraces(assistantMsg.ToolTraces, result.ToolTraces)
-		assistantMsg.Citations = mergeCitations(assistantMsg.Citations, result.Citations)
 		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 			assistantMsg.UIBlocks = result.UIBlocks
 		}
@@ -935,9 +932,6 @@ func (s *Service) executeQuestionResumeRun(
 	} else {
 		if len(cont.ToolTraces) > 0 {
 			result.ToolTraces = append(append([]protocol.ToolTraceDTO(nil), cont.ToolTraces...), result.ToolTraces...)
-		}
-		if len(cont.Citations) > 0 {
-			result.Citations = mergeCitations(cont.Citations, result.Citations)
 		}
 	}
 	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)

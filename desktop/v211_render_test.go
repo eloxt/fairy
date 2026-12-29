@@ -553,7 +553,7 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 			if !tt.HasText("✓ 已复制") {
 				t.Fatalf("theme=%s expected ✓ 已复制 after copying preview", themeMode)
 			}
-			if got, _ := copiedPreview.Load().(string); strings.Contains(got, "Interaction & Workflow Preferences") {
+			if got, _ := copiedPreview.Load().(string); strings.Contains(got, "## Interaction & Workflow Preferences") {
 				t.Fatalf("theme=%s expected empty procedural heading folded in preview, got %q", themeMode, got)
 			}
 			if err := tt.Click("关闭"); err != nil {

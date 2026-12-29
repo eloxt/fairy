@@ -660,10 +660,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		toolTraces               []protocol.ToolTraceDTO
 		toolSteps                = append([]store.MessageToolStep(nil), req.InitialToolSteps...)
 		toolClearMarks           = append([]store.ToolClearMark(nil), req.InitialToolClearMarks...)
-		citations                []protocol.CitationDTO
 		uiBlocks                 = append([]protocol.UIBlockDTO(nil), req.InitialUIBlocks...)
 		todoItems                = append([]protocol.TodoItemDTO(nil), req.InitialTodoItems...)
-		citationURLSeen          = make(map[string]bool)
 		totalUsage               llm.TokenUsage
 		totalCost                int64
 		lastPromptInputTokens    int64
@@ -712,7 +710,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	}
 
 	stoppedResult := func(steps int) TurnResult {
-		res := buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, citations, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, steps)
+		res := buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, steps)
 		res.SentBubbleCount = sentBubbleCount
 		res.LastBubbleMessageID = lastBubbleMessageID
 		res.LastNotificationSummary = lastSendNotificationSummary
@@ -812,7 +810,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
-				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
@@ -884,24 +881,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			OutputTokens:     stepUsage.OutputTokens,
 			CostUSDMicros:    cost,
 		})
-	}
-
-	mergeCitations := func(incoming []protocol.CitationDTO) []protocol.CitationDTO {
-		if len(incoming) == 0 {
-			return nil
-		}
-		added := make([]protocol.CitationDTO, 0, len(incoming))
-		for _, c := range incoming {
-			key := strings.TrimSpace(c.URL)
-			if key == "" || citationURLSeen[key] {
-				continue
-			}
-			citationURLSeen[key] = true
-			c.Index = len(citations) + 1
-			citations = append(citations, c)
-			added = append(added, c)
-		}
-		return added
 	}
 
 	// executeToolBatch runs a sequence of tool calls; if any call requires approval or user question,
@@ -1476,8 +1455,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				emit(protocol.SSEEventMemoryEvent, me)
 			}
 
-			addedCitations := mergeCitations(res.Citations)
-
 			// Allow provider result to override capsule metadata (e.g., L2 receipt).
 			if res.CapsuleMode != "" && !l2Remembered {
 				capsuleMode = res.CapsuleMode
@@ -1510,11 +1487,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					OutputPreview:   res.OutputPreview,
 					OutputTruncated: res.OutputTruncated,
 					RevealPath:      res.RevealPath,
-					Citations:       addedCitations,
 				})
 			}
 			// V2.4.1: Only persist transparent write/modify/exec receipts (capsule_mode="receipt") in messages.tool_traces.
-			// Read-only tools leave zero persisted capsule/trace rows (web_search citations are persisted in messages.citations).
+			// Read-only tools leave zero persisted capsule/trace rows.
 			if capsuleMode == CapsuleModeReceipt {
 				toolTraces = append(toolTraces, protocol.ToolTraceDTO{
 					CallID:          tc.ID,
@@ -1575,7 +1551,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
-				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
@@ -1602,7 +1577,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
-				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
@@ -1766,7 +1740,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:            memoryEvents,
 				ToolTraces:              toolTraces,
 				ToolSteps:               toolSteps,
-				Citations:               citations,
 				UIBlocks:                uiBlocks,
 				TodoItems:               todoItems,
 				LoadedTools:             loadedTools,
@@ -1936,7 +1909,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
-				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
@@ -2056,7 +2028,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
-				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
@@ -2138,7 +2109,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					MemoryEvents:              memoryEvents,
 					ToolTraces:                toolTraces,
 					ToolSteps:                 toolSteps,
-					Citations:                 citations,
 					UIBlocks:                  uiBlocks,
 					TodoItems:                 todoItems,
 					LoadedTools:               loadedTools,
@@ -2165,7 +2135,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					MemoryEvents:              memoryEvents,
 					ToolTraces:                toolTraces,
 					ToolSteps:                 toolSteps,
-					Citations:                 citations,
 					UIBlocks:                  uiBlocks,
 					TodoItems:                 todoItems,
 					LoadedTools:               loadedTools,
@@ -2214,7 +2183,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
-				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
@@ -2241,7 +2209,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				MemoryEvents:              memoryEvents,
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
-				Citations:                 citations,
 				UIBlocks:                  uiBlocks,
 				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
@@ -2300,7 +2267,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			MemoryEvents:              memoryEvents,
 			ToolTraces:                toolTraces,
 			ToolSteps:                 toolSteps,
-			Citations:                 citations,
 			UIBlocks:                  uiBlocks,
 			TodoItems:                 todoItems,
 			LoadedTools:               loadedTools,
@@ -2327,7 +2293,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		MemoryEvents:              memoryEvents,
 		ToolTraces:                toolTraces,
 		ToolSteps:                 toolSteps,
-		Citations:                 citations,
 		UIBlocks:                  uiBlocks,
 		TodoItems:                 todoItems,
 		LoadedTools:               loadedTools,
@@ -2567,7 +2532,6 @@ func buildStoppedResult(
 	memEvts []protocol.MemoryEventDTO,
 	traces []protocol.ToolTraceDTO,
 	toolSteps []store.MessageToolStep,
-	citations []protocol.CitationDTO,
 	uiBlocks []protocol.UIBlockDTO,
 	todoItems []protocol.TodoItemDTO,
 	loadedTools []string,
@@ -2585,7 +2549,6 @@ func buildStoppedResult(
 		MemoryEvents:          memEvts,
 		ToolTraces:            traces,
 		ToolSteps:             toolSteps,
-		Citations:             citations,
 		UIBlocks:              uiBlocks,
 		TodoItems:             todoItems,
 		LoadedTools:           loadedTools,

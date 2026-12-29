@@ -186,8 +186,11 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 	if env0.Data.Template != prompttmpl.DefaultSystemPromptTemplate || env0.Data.DefaultTemplate != prompttmpl.DefaultSystemPromptTemplate {
 		t.Fatalf("initial template must equal PRD Appendix A default")
 	}
-	if len(env0.Data.Placeholders) != 6 || !env0.Data.Validation.Valid {
-		t.Fatalf("expected 6 placeholders and valid default, got len=%d valid=%v", len(env0.Data.Placeholders), env0.Data.Validation.Valid)
+	if len(env0.Data.Placeholders) != 6 || !env0.Data.Validation.Valid || len(env0.Data.Validation.Blockers) != 0 || len(env0.Data.Validation.Warnings) != 0 {
+		t.Fatalf("expected 6 placeholders and clean valid default (0 blockers, 0 warnings), got len=%d validation=%+v", len(env0.Data.Placeholders), env0.Data.Validation)
+	}
+	if !strings.Contains(env0.Data.Template, "## 2. Visible Output") || !strings.Contains(env0.Data.Template, "Lossless Summary Pointer Recall") {
+		t.Fatalf("initial default template must be PRD Appendix A unified English baseline")
 	}
 
 	// Warm both replica caches at v0.
@@ -218,6 +221,18 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 	}
 	if env1.Data.UpdatedBy != env.adminID || env1.Data.UpdatedByName != "ZaneOwner" || env1.Data.UpdatedAt == nil {
 		t.Fatalf("expected actor metadata populated, got by=%q name=%q at=%v", env1.Data.UpdatedBy, env1.Data.UpdatedByName, env1.Data.UpdatedAt)
+	}
+	// Subsequent GET must keep saved custom template untouched while exposing unified English DefaultTemplate.
+	rrGetCustom := env.doJSON(t, http.MethodGet, "/v1/admin/system-prompt", env.adminToken, nil)
+	if rrGetCustom.Code != http.StatusOK {
+		t.Fatalf("GET custom status=%d body=%s", rrGetCustom.Code, rrGetCustom.Body.String())
+	}
+	envCustom, _ := decodeAPIEnvelope[protocol.AdminSystemPromptDTO](t, rrGetCustom)
+	if envCustom.Data.IsDefault || envCustom.Data.Template != env1.Data.Template {
+		t.Fatalf("expected persisted custom template preserved without overwrite, got %+v", envCustom.Data)
+	}
+	if envCustom.Data.DefaultTemplate != prompttmpl.DefaultSystemPromptTemplate {
+		t.Fatalf("expected DefaultTemplate to remain unified English PRD Appendix A baseline")
 	}
 
 	// Verify both replicas immediately invalidate and observe v1 (despite 30s TTL).
@@ -474,7 +489,7 @@ func TestSystemPromptAuditLogContainsNoPlaintext(t *testing.T) {
 	if strings.Contains(logged, secretBody) {
 		t.Fatalf("PM-083 violation: admin audit logs leaked custom template plaintext!\n%s", logged)
 	}
-	if strings.Contains(logged, "You are {{bot_name}}") || strings.Contains(logged, "[消息输出规范（send_message）]") {
+	if strings.Contains(logged, "You are {{bot_name}}") || strings.Contains(logged, "## 2. Visible Output") {
 		t.Fatalf("PM-083 violation: admin audit logs leaked default template plaintext!\n%s", logged)
 	}
 	for _, wantField := range []string{

@@ -359,7 +359,6 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 			lastBubble.Status = protocol.MessageStatusCompleted
 			lastBubble.MemoryEvents = result.MemoryEvents
 			lastBubble.ToolTraces = mergeToolTraces(lastBubble.ToolTraces, result.ToolTraces)
-			lastBubble.Citations = mergeCitations(lastBubble.Citations, result.Citations)
 			if tracker.carrierMsg == nil {
 				if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 					lastBubble.UIBlocks = result.UIBlocks
@@ -402,7 +401,6 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		assistantMsg.Status = protocol.MessageStatusCompleted
 		assistantMsg.MemoryEvents = result.MemoryEvents
 		assistantMsg.ToolTraces = result.ToolTraces
-		assistantMsg.Citations = result.Citations
 		assistantMsg.UIBlocks = result.UIBlocks
 		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
@@ -528,7 +526,6 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		Pending:                 *pending,
 		MemoryEvents:            result.MemoryEvents,
 		ToolTraces:              result.ToolTraces,
-		Citations:               result.Citations,
 		UIBlocks:                result.UIBlocks,
 		TodoItems:               result.TodoItems,
 		SentBubbleCount:         sentBubbleCount,
@@ -537,7 +534,6 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		SendMessageMode:         sendMessageMode,
 		AnchorIsCarrier:         assistantMsg.IsCarrier,
 		PersistedToolTraceCount: len(result.ToolTraces),
-		PersistedCitationCount:  len(result.Citations),
 		PersistedUIBlockCount:   len(result.UIBlocks),
 		PersistedTodoItemCount:  len(result.TodoItems),
 	})
@@ -601,7 +597,6 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		assistantMsg.Status = protocol.MessageStatusAwaitingApproval
 		assistantMsg.MemoryEvents = result.MemoryEvents
 		assistantMsg.ToolTraces = mergeToolTraces(assistantMsg.ToolTraces, result.ToolTraces)
-		assistantMsg.Citations = mergeCitations(assistantMsg.Citations, result.Citations)
 		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 			assistantMsg.UIBlocks = result.UIBlocks
 		}

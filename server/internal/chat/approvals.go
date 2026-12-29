@@ -211,7 +211,6 @@ func (s *Service) finalizeAwaitingApproval(
 		RecallMeta:              recallMeta,
 		MemoryEvents:            allMemEvents,
 		ToolTraces:              result.ToolTraces,
-		Citations:               result.Citations,
 		UIBlocks:                result.UIBlocks,
 		TodoItems:               result.TodoItems,
 		UserMessageID:           userMsgID,
@@ -223,7 +222,6 @@ func (s *Service) finalizeAwaitingApproval(
 		SendMessageMode:         sendMessageMode,
 		AnchorIsCarrier:         assistantMsg.IsCarrier,
 		PersistedToolTraceCount: len(result.ToolTraces),
-		PersistedCitationCount:  len(result.Citations),
 		PersistedUIBlockCount:   len(result.UIBlocks),
 		PersistedTodoItemCount:  len(result.TodoItems),
 	})
@@ -294,7 +292,6 @@ func (s *Service) finalizeAwaitingApproval(
 		assistantMsg.RecallMeta = recallMeta
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.ToolTraces = mergeToolTraces(assistantMsg.ToolTraces, result.ToolTraces)
-		assistantMsg.Citations = mergeCitations(assistantMsg.Citations, result.Citations)
 		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 			assistantMsg.UIBlocks = result.UIBlocks
 		}
@@ -1516,42 +1513,9 @@ func (s *Service) executeApprovalResumeRun(
 		if len(cont.ToolTraces) > 0 {
 			result.ToolTraces = mergeToolTraces(cont.ToolTraces, result.ToolTraces)
 		}
-		if len(cont.Citations) > 0 {
-			result.Citations = mergeCitations(cont.Citations, result.Citations)
-		}
 	}
 	allMemEvents := append(append([]protocol.MemoryEventDTO(nil), cont.MemoryEvents...), result.MemoryEvents...)
 	s.finishTurnResult(bgCtx, rs, bot, cont.UserMessageID, tracker, result, runErr, cont.RecallMeta, allMemEvents, cont.TopicSwitched, source, resolvedInstanceID, deferredErrPayload, releaseLock, publishEvent)
-}
-
-func mergeCitations(prev, next []protocol.CitationDTO) []protocol.CitationDTO {
-	if len(prev) == 0 {
-		return next
-	}
-	if len(next) == 0 {
-		return prev
-	}
-	seen := make(map[string]struct{}, len(prev)+len(next))
-	out := make([]protocol.CitationDTO, 0, len(prev)+len(next))
-	for _, c := range prev {
-		key := strings.TrimSpace(c.URL)
-		if key != "" {
-			seen[key] = struct{}{}
-		}
-		out = append(out, c)
-	}
-	for _, c := range next {
-		key := strings.TrimSpace(c.URL)
-		if key != "" {
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-		}
-		c.Index = len(out) + 1
-		out = append(out, c)
-	}
-	return out
 }
 
 func (s *Service) broadcastApprovalUpdated(ctx context.Context, row store.ToolApproval) {

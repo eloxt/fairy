@@ -1295,7 +1295,7 @@ func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		bubbles, _ = st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
-		if len(bubbles) == 2 && bubbles[1].Status == protocol.MessageStatusCompleted && len(bubbles[1].Citations) > 0 {
+		if len(bubbles) == 2 && bubbles[1].Status == protocol.MessageStatusCompleted && len(bubbles[1].UIBlocks) > 0 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -1305,9 +1305,9 @@ func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T)
 	}
 	b1, b2 := bubbles[0], bubbles[1]
 
-	// Bubble #1 retains ONLY pre-pause artifacts.
-	if len(b1.Citations) != 1 || b1.Citations[0].URL != "https://example.com/pre" {
-		t.Fatalf("expected Bubble #1 to retain pre-pause citation only, got %+v", b1.Citations)
+	// Bubble #1 retains ONLY pre-pause artifacts; citations are no longer persisted.
+	if len(b1.Citations) != 0 {
+		t.Fatalf("expected Bubble #1 to persist no citations, got %+v", b1.Citations)
 	}
 	if len(b1.UIBlocks) != 1 {
 		t.Fatalf("expected Bubble #1 to retain 1 pre-pause UIBlock, got %d (%+v)", len(b1.UIBlocks), b1.UIBlocks)
@@ -1317,8 +1317,8 @@ func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T)
 	}
 
 	// Bubble #2 MUST contain ONLY post-resume incremental artifacts (zero duplication of Bubble #1)!
-	if len(b2.Citations) != 1 || b2.Citations[0].URL != "https://example.com/post" {
-		t.Fatalf("P2-5 regression: Bubble #2 duplicated pre-pause citations: %+v", b2.Citations)
+	if len(b2.Citations) != 0 {
+		t.Fatalf("expected Bubble #2 to persist no citations, got %+v", b2.Citations)
 	}
 	for _, tr := range b2.ToolTraces {
 		if tr.CallID == "tc-cite-pre" {

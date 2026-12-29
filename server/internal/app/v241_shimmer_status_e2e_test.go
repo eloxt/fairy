@@ -101,7 +101,7 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 		if req.DisableThinking && len(req.Tools) == 0 && strings.Contains(req.SystemPrefix, "fast tool router") {
 			return llm.FakeStreamStep{Chunks: []string{`{"tool_ids":["schedule_create","` + oauthApps.MailSendTool + `"]}`}}
 		}
-		if strings.Contains(req.SystemPrefix, "[实时状态提示协议") && strings.Contains(req.SystemPrefix, "<fairy_status>") {
+		if strings.Contains(req.SystemPrefix, "Live Status") && strings.Contains(req.SystemPrefix, "<fairy_status>") {
 			sawStatusPrompt.Store(true)
 		}
 
@@ -307,8 +307,8 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	if len(t1DoneMsg.ToolTraces) != 0 {
 		t.Fatalf("V2.4.1: read-only web_search must NOT persist in messages.tool_traces, got %+v", t1DoneMsg.ToolTraces)
 	}
-	if len(t1DoneMsg.Citations) != 1 || t1DoneMsg.Citations[0].URL != "https://weather.example.test/shanghai" {
-		t.Fatalf("expected web_search citations preserved on done message, got %+v", t1DoneMsg.Citations)
+	if len(t1DoneMsg.Citations) != 0 {
+		t.Fatalf("expected zero web_search citations on done message, got %+v", t1DoneMsg.Citations)
 	}
 
 	// Reconnecting AFTER completion MUST NOT replay stale status events!
@@ -375,8 +375,8 @@ func TestV241_E2E_ShimmerStatus_NoEmptyBubble_Fallback_Silence_AndReadOnlyZeroTr
 	if len(msg2.ToolTraces) != 1 || msg2.ToolTraces[0].ToolName != "schedule_create" || msg2.ToolTraces[0].CapsuleMode != "receipt" {
 		t.Fatalf("expected ONLY receipt trace for schedule_create in messages.tool_traces, got %+v", msg2.ToolTraces)
 	}
-	if len(msg2.Citations) != 1 {
-		t.Fatalf("expected web_search citation preserved in turn 2, got %+v", msg2.Citations)
+	if len(msg2.Citations) != 0 {
+		t.Fatalf("expected zero web_search citations in turn 2, got %+v", msg2.Citations)
 	}
 
 	// --- Turn 3: Approval handoff clears Shimmer (Text:"") before approval_required; approve resumes with "正在执行…" ---

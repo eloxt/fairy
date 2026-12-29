@@ -301,7 +301,8 @@ func TestV214_ChatService_AC8_RealSearchConversationsExpandIDAndAttachmentReadE2
 		mu.Lock()
 		defer mu.Unlock()
 
-		if strings.Contains(req.SystemPrefix, "[压缩摘要指针回溯]") {
+		if strings.Contains(req.SystemPrefix, "Lossless Summary Pointer Recall") &&
+			strings.Contains(req.SystemPrefix, "search_conversations(expand_id=") {
 			promptHasPointerGuide = true
 		}
 		for _, tool := range req.Tools {
@@ -494,7 +495,7 @@ func TestV214_ChatService_AC8_RealSearchConversationsExpandIDAndAttachmentReadE2
 	mu.Unlock()
 
 	if !gotPromptGuide {
-		t.Fatalf("AC-8 failed: SystemPrefix missing V2.14 [压缩摘要指针回溯] guidance")
+		t.Fatalf("AC-8 failed: SystemPrefix missing V2.14 Lossless Summary Pointer Recall guidance")
 	}
 	if !gotSearchExposed {
 		t.Fatalf("AC-8 failed: real V2.13 search_conversations tool was NOT exposed")
