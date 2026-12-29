@@ -48,6 +48,10 @@ func assertLightDarkHex(t *testing.T, name string, c s.Color, wantLight, wantDar
 	t.Helper()
 	l, d, ok := c.Pair()
 	if !ok {
+		if wantLight == wantDark {
+			assertExactHex(t, name, c, wantLight)
+			return
+		}
 		t.Fatalf("color %s is not a LightDark pair", name)
 	}
 	assertExactHex(t, name+".Light", l, wantLight)
@@ -817,11 +821,95 @@ func TestV55MonochromeSwitch_LightDarkContrastAndPixels(t *testing.T) {
 	}
 }
 
-// TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor verifies:
-// 1. Even when chatting with a coral/emerald custom Bot, user bubbles and send buttons stay pure monochrome
-//    (Light #171717/#FFFFFF, Dark #303030/#F2F2F2 user bubble & #F2F2F2/#141414 send button).
-// 2. When FAIRY_V55_SHOTS_DIR is set, exports all 4 high-resolution V5.5 verification screenshots:
-//    01-chat-light.png, 02-chat-dark.png, 03-chat-hover-no-time.png, 04-controls-dark.png.
+func hexToRGBA(hex string) color.RGBA {
+	c := s.Hex(hex)
+	return color.RGBA{c.R, c.G, c.B, c.A}
+}
+
+// TestV55BotBubblePresets_All11WCAGAAAndDualChannel locks all 11 dual-channel Bot presets:
+// 1. Exact LightHex/DarkIconHex (avatar icons) & LightBubbleHex/DarkBubbleHex/DarkBubbleFg (user bubbles).
+// 2. Mathematical WCAG AA lock: every preset satisfies >= 4.5:1 in both Light and Dark themes
+//    (graphite >= 17.9:1 / >= 11.7:1).
+// 3. Search-highlight border/halo rules: Light graphite=#8E8E8E, Light colored=#171717, Dark all=#FFFFFF.
+func TestV55BotBubblePresets_All11WCAGAAAndDualChannel(t *testing.T) {
+	wantTable := []botColorPreset{
+		{ID: "graphite", Name: "石墨黑", LightHex: "#171717", DarkIconHex: "#E5E5E5", LightBubbleHex: "#171717", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
+		{ID: "caramel", Name: "焦糖棕", LightHex: "#9A6537", DarkIconHex: "#C88B57", LightBubbleHex: "#9A6537", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
+		{ID: "coral", Name: "珊瑚红", LightHex: "#E53945", DarkIconHex: "#FF5C66", LightBubbleHex: "#D9303C", DarkBubbleHex: "#C62834", DarkBubbleFg: "#FFFFFF"},
+		{ID: "orange", Name: "暖橙", LightHex: "#E86412", DarkIconHex: "#FF8438", LightBubbleHex: "#C94F08", DarkBubbleHex: "#B84706", DarkBubbleFg: "#FFFFFF"},
+		{ID: "amber", Name: "琥珀黄", LightHex: "#D9840B", DarkIconHex: "#F5AD31", LightBubbleHex: "#A96300", DarkBubbleHex: "#9C5B00", DarkBubbleFg: "#FFFFFF"},
+		{ID: "emerald", Name: "翠绿", LightHex: "#169A56", DarkIconHex: "#2AC774", LightBubbleHex: "#12854A", DarkBubbleHex: "#0F7641", DarkBubbleFg: "#FFFFFF"},
+		{ID: "teal", Name: "青碧", LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", LightBubbleHex: "#0B8277", DarkBubbleHex: "#097268", DarkBubbleFg: "#FFFFFF"},
+		{ID: "sky", Name: "晴空蓝", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", LightBubbleHex: "#1472E6", DarkBubbleHex: "#1266D0", DarkBubbleFg: "#FFFFFF"},
+		{ID: "violet", Name: "星云紫", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", LightBubbleHex: "#7B5CE8", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
+		{ID: "rose", Name: "玫粉", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", LightBubbleHex: "#D4267E", DarkBubbleHex: "#BE1F6E", DarkBubbleFg: "#FFFFFF"},
+		{ID: "slate", Name: "中性灰", LightHex: "#737373", DarkIconHex: "#A3A3A3", LightBubbleHex: "#737373", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
+	}
+
+	if len(botColorPresets) != len(wantTable) {
+		t.Fatalf("expected %d botColorPresets, got %d", len(wantTable), len(botColorPresets))
+	}
+
+	for i, want := range wantTable {
+		got := botColorPresets[i]
+		if got != want {
+			t.Errorf("preset[%d] (%s) = %+v, want %+v", i, want.ID, got, want)
+		}
+
+		// Helper pair locks
+		assertLightDarkHex(t, "botBubbleColorForID."+want.ID, botBubbleColorForID(want.ID), want.LightBubbleHex, want.DarkBubbleHex)
+		assertLightDarkHex(t, "botBubbleTextColorForID."+want.ID, botBubbleTextColorForID(want.ID), "#FFFFFF", want.DarkBubbleFg)
+
+		// WCAG AA contrast mathematical lock (>= 4.5:1 in both Light and Dark)
+		lightCR := contrastRatio(s.Hex(got.LightBubbleHex), s.Hex("#FFFFFF"))
+		darkCR := contrastRatio(s.Hex(got.DarkBubbleHex), s.Hex(got.DarkBubbleFg))
+		if lightCR < 4.5 {
+			t.Errorf("preset %s Light bubble contrast %.2f:1 < 4.5:1 (%s on #FFFFFF)", got.ID, lightCR, got.LightBubbleHex)
+		}
+		if darkCR < 4.5 {
+			t.Errorf("preset %s Dark bubble contrast %.2f:1 < 4.5:1 (%s on %s)", got.ID, darkCR, got.DarkBubbleHex, got.DarkBubbleFg)
+		}
+		if got.ID == "graphite" {
+			if lightCR < 17.9 || darkCR < 11.7 {
+				t.Errorf("graphite contrast out of expected bounds: Light=%.2f:1 (want ~17.93), Dark=%.2f:1 (want ~11.79)", lightCR, darkCR)
+			}
+		}
+
+		// Search highlight border & halo rules
+		hlBorder, hlHalo := botUserBubbleSearchHighlightForID(want.ID)
+		if want.ID == "graphite" {
+			assertLightDarkHex(t, "searchHighlight.border.graphite", hlBorder, "#8E8E8E", "#FFFFFF")
+			lHalo, dHalo, ok := hlHalo.Pair()
+			if !ok {
+				t.Fatalf("searchHighlight.halo.graphite is not LightDark")
+			}
+			assertExactRGBA(t, "searchHighlight.halo.graphite.Light", lHalo, s.RGBA(0, 0, 0, 0.28))
+			assertExactRGBA(t, "searchHighlight.halo.graphite.Dark", dHalo, s.RGBA(255, 255, 255, 0.28))
+		} else {
+			assertLightDarkHex(t, "searchHighlight.border."+want.ID, hlBorder, "#171717", "#FFFFFF")
+			lHalo, dHalo, ok := hlHalo.Pair()
+			if !ok {
+				t.Fatalf("searchHighlight.halo.%s is not LightDark", want.ID)
+			}
+			assertExactRGBA(t, "searchHighlight.halo."+want.ID+".Light", lHalo, s.RGBA(0, 0, 0, 0.22))
+			assertExactRGBA(t, "searchHighlight.halo."+want.ID+".Dark", dHalo, s.RGBA(255, 255, 255, 0.28))
+		}
+	}
+
+	// Fallback for unknown/empty color IDs must resolve to graphite
+	assertLightDarkHex(t, "botBubbleColorForID.fallback", botBubbleColorForID("nonexistent"), "#171717", "#303030")
+	assertLightDarkHex(t, "botBubbleTextColorForID.fallback", botBubbleTextColorForID(""), "#FFFFFF", "#F2F2F2")
+}
+
+// TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor verifies V5.5 Item 141 behavior:
+// 1. Default protected Fairy (graphite) renders pure monochrome user bubbles (#171717/#FFFFFF Light, #303030/#F2F2F2 Dark).
+// 2. Custom colored Bots (coral, amber, sky, emerald) dynamically color ONLY user bubbles using calibrated
+//    LightBubbleHex / DarkBubbleHex (including live in-place updates when AvatarColor changes), while
+//    assistant bubbles (#F4F4F4/#222222), send buttons (#171717/#F2F2F2), and sidebar unread dots stay pure monochrome.
+// 3. Search highlight borders distinguish Light graphite (#8E8E8E) vs Light colored (#171717) and Dark (#FFFFFF).
+// 4. Hovering messages renders zero hover timestamps / exact-time tooltips (Item 129).
+// 5. When FAIRY_V55_BUBBLE_SHOTS_DIR is set, exports all 4 verification screenshots:
+//    01-fairy-graphite-light.png, 02-colored-bot-light.png, 03-colored-bot-dark.png, 04-11-presets-bubble-grid.png.
 func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 	sh := newTestShell(t)
 	sh.PlatformOS = "darwin"
@@ -837,58 +925,92 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 		Status:   protocol.UserStatusActive,
 	})
 	sh.App.SetGate(model.GateReady)
-	sh.App.SetBots([]protocol.BotDTO{
+
+	makeBots := func(customColor string) []protocol.BotDTO {
+		return []protocol.BotDTO{
+			{
+				ID:                 "bot-fairy",
+				UserID:             "u-v55",
+				Name:               "Fairy",
+				AvatarIcon:         protocol.DefaultBotAvatarIcon,
+				AvatarColor:        protocol.DefaultBotAvatarColor, // graphite
+				IsDefault:          true,
+				IsPinned:           true,
+				LastMessagePreview: "默认 Fairy 呈纯黑白灰对话体验",
+				LastMessageAt:      &tPlus12m,
+			},
+			{
+				ID:                 "bot-custom",
+				UserID:             "u-v55",
+				Name:               "设计评审助手",
+				AvatarIcon:         "feather",
+				AvatarColor:        customColor,
+				UnreadCount:        2,
+				LastMessagePreview: "自建彩色助手用户气泡随 Bot 颜色动态变化",
+				LastMessageAt:      &tPlus12m,
+			},
+			{
+				ID:                 "bot-emerald",
+				UserID:             "u-v55",
+				Name:               "运维巡检助手",
+				AvatarIcon:         "terminal",
+				AvatarColor:        "emerald",
+				LastMessagePreview: "服务健康状态正常",
+				LastMessageAt:      &tBase,
+			},
+		}
+	}
+	sh.App.SetBots(makeBots("sky"))
+
+	fairyMsgs := []protocol.MessageDTO{
 		{
-			ID:                 "bot-fairy",
-			UserID:             "u-v55",
-			Name:               "Fairy",
-			AvatarIcon:         protocol.DefaultBotAvatarIcon,
-			AvatarColor:        protocol.DefaultBotAvatarColor, // graphite
-			IsDefault:          true,
-			IsPinned:           true,
-			LastMessagePreview: "已完成 V5.5 黑白灰视觉升级检查",
-			LastMessageAt:      &tPlus12m,
-		},
-		{
-			ID:                 "bot-coral",
-			UserID:             "u-v55",
-			Name:               "设计评审助手",
-			AvatarIcon:         "feather",
-			AvatarColor:        "coral",
-			LastMessagePreview: "用户气泡与发送钮应保持黑白灰",
-			LastMessageAt:      &tPlus12m,
-		},
-		{
-			ID:                 "bot-emerald",
-			UserID:             "u-v55",
-			Name:               "运维巡检助手",
-			AvatarIcon:         "terminal",
-			AvatarColor:        "emerald",
-			LastMessagePreview: "服务健康状态正常",
-			LastMessageAt:      &tBase,
-		},
-	})
-	sh.App.SetSelectedBotID("bot-coral")
-	sh.App.Messages.Set([]protocol.MessageDTO{
-		{
-			ID:        "v55-u1",
-			BotID:     "bot-coral",
+			ID:        "v55-f-u1",
+			BotID:     "bot-fairy",
 			Seq:       1,
 			Role:      protocol.MessageRoleUser,
-			Content:   "切换到珊瑚红头像的自建助手后，用户消息气泡和发送按钮是否仍为纯黑白灰？",
+			Content:   "默认受保护的 Fairy 助手在浅色模式下应该呈现纯净黑白灰用户气泡吗？",
 			Status:    protocol.MessageStatusCompleted,
 			CreatedAt: tBase,
 		},
 		{
-			ID:        "v55-a1",
-			BotID:     "bot-coral",
+			ID:        "v55-f-a1",
+			BotID:     "bot-fairy",
 			Seq:       2,
 			Role:      protocol.MessageRoleAssistant,
-			Content:   "是的，**V5.5 黑白灰规范** 已将用户气泡与发送钮彻底解耦 Bot `color_id`，仅保留头像可选色；点击 [查看设计规范](https://example.com) 验证带下划线的黑白灰链接。",
+			Content:   "是的，默认 `Fairy` 绑定 `graphite` 预设，用户气泡为 `#171717` / `#303030`，助手气泡保持 `#F4F4F4` / `#222222`，发送钮与全局控件保持纯黑白灰。",
 			Status:    protocol.MessageStatusCompleted,
 			CreatedAt: tPlus12m,
 		},
-	})
+	}
+	customMsgs := []protocol.MessageDTO{
+		{
+			ID:        "v55-c-u1",
+			BotID:     "bot-custom",
+			Seq:       1,
+			Role:      protocol.MessageRoleUser,
+			Content:   "切换到自建彩色助手后，用户消息气泡应跟随 Bot 颜色动态变化，同时发送按钮和助手气泡保持纯黑白灰。",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: tBase,
+			ReplyToPreview: &protocol.QuoteReplyPreviewDTO{
+				MessageID: "v55-c-a0",
+				Seq:       1,
+				Role:      protocol.MessageRoleAssistant,
+				Snippet:   "全 11 色系均通过 WCAG AA 4.56:1+ 对比度校验",
+			},
+		},
+		{
+			ID:        "v55-c-a1",
+			BotID:     "bot-custom",
+			Seq:       2,
+			Role:      protocol.MessageRoleAssistant,
+			Content:   "已确认：**用户消息气泡** 动态消费校准色板，**助手气泡** 锁定 `#F4F4F4` / `#222222`，**发送按钮与侧栏未读点** 维持纯中性黑白灰；点击 [查看设计规范](https://example.com) 核验链接。",
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: tPlus12m,
+		},
+	}
+
+	sh.App.SetSelectedBotID("bot-fairy")
+	sh.App.Messages.Set(fairyMsgs)
 	sh.App.ComposerText.Set("继续验证黑白灰发送按钮")
 	sh.InspectorOpen.Set(false)
 	sh.ActiveRoute.Set(RouteChat)
@@ -903,49 +1025,174 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 	}, 1280, 820)
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 
-	shotsDir := os.Getenv("FAIRY_V55_SHOTS_DIR")
+	shotsDir := os.Getenv("FAIRY_V55_BUBBLE_SHOTS_DIR")
+	if shotsDir == "" {
+		shotsDir = os.Getenv("FAIRY_V55_SHOTS_DIR")
+	}
 
-	// 1. Light mode with coral custom bot: user bubble MUST be #171717 (ZERO coral #E53945 bleed!)
+	// Helper asserting active send button is pure monochrome (no bot-color bleed)
+	assertMonochromeSendBtn := func(img *image.RGBA, dark bool, forbidColor color.RGBA) {
+		t.Helper()
+		sendRect, ok := tt.Find("发送")
+		if !ok {
+			t.Fatalf("expected active 发送 button")
+		}
+		wantSend := color.RGBA{0x17, 0x17, 0x17, 0xFF}
+		if dark {
+			wantSend = color.RGBA{0xF2, 0xF2, 0xF2, 0xFF}
+		}
+		x0, y0, x1, y1 := int(sendRect.X), int(sendRect.Y), int(sendRect.X+sendRect.W), int(sendRect.Y+sendRect.H)
+		sendPx, _, _, _, _ := countExactColorInRect(img, x0, y0, x1, y1, wantSend)
+		if sendPx < 200 {
+			t.Fatalf("active send button (dark=%v) must be monochrome #%02X%02X%02X, got %d px", dark, wantSend.R, wantSend.G, wantSend.B, sendPx)
+		}
+		if forbidColor.A != 0 && forbidColor != wantSend {
+			bleedPx, _, _, _, _ := countExactColorInRect(img, x0, y0, x1, y1, forbidColor)
+			if bleedPx > 0 {
+				t.Fatalf("active send button leaked bot bubble color #%02X%02X%02X (%d px)", forbidColor.R, forbidColor.G, forbidColor.B, bleedPx)
+			}
+		}
+	}
+
+	// --- 1. Default Fairy (graphite) Light & Dark ---
 	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
 	tt.SetDark(false)
 	tt.Advance(350 * time.Millisecond)
 
-	lightImg := tt.Image()
-	saveVisualShotIfRequested(t, shotsDir, "01-chat-light.png", lightImg)
+	fairyLightImg := tt.Image()
+	saveVisualShotIfRequested(t, shotsDir, "01-fairy-graphite-light.png", fairyLightImg)
 
-	lightUserBubblePx, _, _, _, _ := countExactColorInRect(lightImg, 450, 70, 1240, 680, color.RGBA{0x17, 0x17, 0x17, 0xFF})
-	if lightUserBubblePx < 3000 {
-		t.Fatalf("Light user bubble (#171717) pixel count too low on coral bot: got %d (want >=3000)", lightUserBubblePx)
+	fairyLightBubblePx, _, _, _, _ := countExactColorInRect(fairyLightImg, 450, 70, 1240, 680, color.RGBA{0x17, 0x17, 0x17, 0xFF})
+	if fairyLightBubblePx < 3000 {
+		t.Fatalf("Fairy (graphite) Light user bubble (#171717) pixel count too low: got %d (want >=3000)", fairyLightBubblePx)
 	}
-	coralBleedPx, _, _, _, _ := countExactColorInRect(lightImg, 450, 70, 1240, 790, color.RGBA{0xE5, 0x39, 0x45, 0xFF})
-	if coralBleedPx > 0 {
-		t.Fatalf("Light chat canvas/user-bubble/send-button leaked coral (#E53945) pixels: got %d", coralBleedPx)
+	fairyLightAsstPx, _, _, _, _ := countExactColorInRect(fairyLightImg, 270, 140, 1100, 680, color.RGBA{0xF4, 0xF4, 0xF4, 0xFF})
+	if fairyLightAsstPx < 3000 {
+		t.Fatalf("Fairy Light assistant bubble (#F4F4F4) pixel count too low: got %d (want >=3000)", fairyLightAsstPx)
 	}
-	emeraldBleedPx, _, _, _, _ := countExactColorInRect(lightImg, 450, 70, 1240, 790, color.RGBA{0x16, 0x9A, 0x56, 0xFF})
-	if emeraldBleedPx > 0 {
-		t.Fatalf("Light chat canvas leaked legacy brand emerald (#169A56) pixels: got %d", emeraldBleedPx)
-	}
+	assertMonochromeSendBtn(fairyLightImg, false, color.RGBA{})
 
-	// Verify active monochrome send button pixel (#171717) in composer area
-	if sendRect, ok := tt.Find("发送"); ok {
-		sendPx, _, _, _, _ := countExactColorInRect(lightImg, int(sendRect.X), int(sendRect.Y), int(sendRect.X+sendRect.W), int(sendRect.Y+sendRect.H), color.RGBA{0x17, 0x17, 0x17, 0xFF})
-		if sendPx < 200 {
-			t.Fatalf("Light active send button must be monochrome #171717, got %d px", sendPx)
+	// Verify Light graphite search highlight border (#8E8E8E)
+	sh.App.HighlightedSeq.Set(1)
+	tt.Advance(250 * time.Millisecond)
+	fairyLightHLImg := tt.Image()
+	graphiteHLPx, _, _, _, _ := countExactColorInRect(fairyLightHLImg, 450, 70, 1240, 420, color.RGBA{0x8E, 0x8E, 0x8E, 0xFF})
+	if graphiteHLPx < 120 {
+		t.Fatalf("Fairy (graphite) Light search highlight border (#8E8E8E) pixel count too low: got %d (want >=120)", graphiteHLPx)
+	}
+	sh.App.HighlightedSeq.Set(0)
+
+	// Fairy Dark mode (#303030 user bubble + #222222 assistant bubble + #FFFFFF search highlight)
+	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+	tt.SetDark(true)
+	tt.Advance(350 * time.Millisecond)
+	fairyDarkImg := tt.Image()
+	fairyDarkBubblePx, _, _, _, _ := countExactColorInRect(fairyDarkImg, 450, 70, 1240, 680, color.RGBA{0x30, 0x30, 0x30, 0xFF})
+	if fairyDarkBubblePx < 3000 {
+		t.Fatalf("Fairy (graphite) Dark user bubble (#303030) pixel count too low: got %d (want >=3000)", fairyDarkBubblePx)
+	}
+	fairyDarkAsstPx, _, _, _, _ := countExactColorInRect(fairyDarkImg, 270, 140, 1100, 680, color.RGBA{0x22, 0x22, 0x22, 0xFF})
+	if fairyDarkAsstPx < 3000 {
+		t.Fatalf("Fairy Dark assistant bubble (#222222) pixel count too low: got %d (want >=3000)", fairyDarkAsstPx)
+	}
+	assertMonochromeSendBtn(fairyDarkImg, true, color.RGBA{})
+
+	// --- 2. Switch to custom colored Bot + verify live color switching across sky, coral, amber, emerald ---
+	sh.App.SetSelectedBotID("bot-custom")
+	sh.App.Messages.Set(customMsgs)
+
+	for _, colorID := range []string{"sky", "coral", "amber", "emerald"} {
+		preset := lookupBotColorPreset(colorID)
+		sh.App.SetBots(makeBots(colorID))
+
+		// Light mode check
+		uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+		tt.SetDark(false)
+		tt.Advance(350 * time.Millisecond)
+		lightImg := tt.Image()
+		if colorID == "sky" {
+			saveVisualShotIfRequested(t, shotsDir, "02-colored-bot-light.png", lightImg)
 		}
-	} else {
-		t.Fatalf("expected active 发送 button in Light chat")
+
+		wantLightBubble := hexToRGBA(preset.LightBubbleHex)
+		lightBubblePx, _, _, _, _ := countExactColorInRect(lightImg, 450, 70, 1240, 680, wantLightBubble)
+		if lightBubblePx < 3000 {
+			t.Fatalf("%s Light user bubble (%s) pixel count too low: got %d (want >=3000)", colorID, preset.LightBubbleHex, lightBubblePx)
+		}
+		lightAsstPx, _, _, _, _ := countExactColorInRect(lightImg, 270, 140, 1100, 680, color.RGBA{0xF4, 0xF4, 0xF4, 0xFF})
+		if lightAsstPx < 3000 {
+			t.Fatalf("%s Light assistant bubble (#F4F4F4) pixel count too low: got %d (want >=3000)", colorID, lightAsstPx)
+		}
+		assertMonochromeSendBtn(lightImg, false, wantLightBubble)
+
+		// Sidebar unread dot must remain pure monochrome #171717 (zero bubble-color bleed on sidebar right gutter x in [205, 245])
+		sidebarDotPx, _, _, _, _ := countExactColorInRect(lightImg, 200, 100, 250, 280, color.RGBA{0x17, 0x17, 0x17, 0xFF})
+		if sidebarDotPx < 10 {
+			t.Fatalf("%s Light sidebar unread dot must render monochrome #171717, got %d px", colorID, sidebarDotPx)
+		}
+		sidebarBleedPx, _, _, _, _ := countExactColorInRect(lightImg, 200, 100, 250, 280, wantLightBubble)
+		if sidebarBleedPx > 0 {
+			t.Fatalf("%s Light sidebar unread dot leaked bot color %s (%d px)", colorID, preset.LightBubbleHex, sidebarBleedPx)
+		}
+
+		// Light colored search highlight border (#171717)
+		if colorID == "coral" {
+			sh.App.HighlightedSeq.Set(1)
+			tt.Advance(250 * time.Millisecond)
+			coralLightHLImg := tt.Image()
+			hlPx, _, _, _, _ := countExactColorInRect(coralLightHLImg, 450, 70, 1240, 420, color.RGBA{0x17, 0x17, 0x17, 0xFF})
+			if hlPx < 120 {
+				t.Fatalf("coral Light search highlight border (#171717) pixel count too low: got %d (want >=120)", hlPx)
+			}
+			sh.App.HighlightedSeq.Set(0)
+			tt.Advance(200 * time.Millisecond)
+		}
+
+		// Dark mode check
+		uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+		tt.SetDark(true)
+		tt.Advance(350 * time.Millisecond)
+		darkImg := tt.Image()
+		if colorID == "sky" {
+			saveVisualShotIfRequested(t, shotsDir, "03-colored-bot-dark.png", darkImg)
+		}
+
+		wantDarkBubble := hexToRGBA(preset.DarkBubbleHex)
+		darkBubblePx, _, _, _, _ := countExactColorInRect(darkImg, 450, 70, 1240, 680, wantDarkBubble)
+		if darkBubblePx < 3000 {
+			t.Fatalf("%s Dark user bubble (%s) pixel count too low: got %d (want >=3000)", colorID, preset.DarkBubbleHex, darkBubblePx)
+		}
+		darkAsstPx, _, _, _, _ := countExactColorInRect(darkImg, 270, 140, 1100, 680, color.RGBA{0x22, 0x22, 0x22, 0xFF})
+		if darkAsstPx < 3000 {
+			t.Fatalf("%s Dark assistant bubble (#222222) pixel count too low: got %d (want >=3000)", colorID, darkAsstPx)
+		}
+		assertMonochromeSendBtn(darkImg, true, wantDarkBubble)
+
+		// Dark search highlight border (#FFFFFF)
+		if colorID == "coral" {
+			sh.App.HighlightedSeq.Set(1)
+			tt.Advance(250 * time.Millisecond)
+			coralDarkHLImg := tt.Image()
+			hlPx, _, _, _, _ := countExactColorInRect(coralDarkHLImg, 450, 70, 1240, 420, color.RGBA{0xFF, 0xFF, 0xFF, 0xFF})
+			if hlPx < 120 {
+				t.Fatalf("coral Dark search highlight border (#FFFFFF) pixel count too low: got %d (want >=120)", hlPx)
+			}
+			sh.App.HighlightedSeq.Set(0)
+			tt.Advance(200 * time.Millisecond)
+		}
 	}
 
-	// 2. Hover state screenshot + assertion (Part B: zero hover timestamp / zero exact tooltip)
-	userMsgText := "切换到珊瑚红头像的自建助手后，用户消息气泡和发送按钮是否仍为纯黑白灰？"
+	// --- 3. Hover check (Item 129: zero hover timestamp / zero exact tooltip) ---
+	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+	tt.SetDark(false)
+	tt.Advance(250 * time.Millisecond)
+	userMsgText := "切换到自建彩色助手后，用户消息气泡应跟随 Bot 颜色动态变化，同时发送按钮和助手气泡保持纯黑白灰。"
 	msgRect, ok := tt.Find(userMsgText)
 	if !ok {
-		t.Fatalf("expected user message bubble %q to be findable in Light chat, texts=%v", userMsgText, tt.Texts())
+		t.Fatalf("expected user message bubble %q to be findable, texts=%v", userMsgText, tt.Texts())
 	}
 	tt.MoveTo(ui.Point{X: msgRect.X + msgRect.W/2, Y: msgRect.Y + msgRect.H/2})
 	tt.Advance(900 * time.Millisecond)
-	hoverImg := tt.Image()
-	saveVisualShotIfRequested(t, shotsDir, "03-chat-hover-no-time.png", hoverImg)
 	exactYear := fmt.Sprintf("%d年", nowLocal.Year())
 	for _, txt := range tt.Texts() {
 		if strings.Contains(txt, exactYear) {
@@ -955,98 +1202,105 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 			t.Fatalf("hovered message unexpectedly rendered side hover timestamp: %q", txt)
 		}
 	}
-	// Move cursor away before Dark mode screenshot
-	tt.MoveTo(ui.Point{X: 10, Y: 10})
-	tt.Advance(100 * time.Millisecond)
 
-	// 3. Dark mode with coral custom bot: user bubble MUST be #303030, assistant #222222, send btn #F2F2F2
-	uiCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
-	tt.SetDark(true)
-	tt.Advance(350 * time.Millisecond)
-
-	darkImg := tt.Image()
-	saveVisualShotIfRequested(t, shotsDir, "02-chat-dark.png", darkImg)
-
-	darkUserBubblePx, _, _, _, _ := countExactColorInRect(darkImg, 450, 70, 1240, 680, color.RGBA{0x30, 0x30, 0x30, 0xFF})
-	if darkUserBubblePx < 3000 {
-		t.Fatalf("Dark user bubble (#303030) pixel count too low on coral bot: got %d (want >=3000)", darkUserBubblePx)
+	// Reactive hygiene lock
+	if ow := tt.OwnedWrites(); len(ow) > 0 {
+		t.Fatalf("unexpected OwnedWrites (%d): %s", len(ow), fmt.Sprint(ow))
 	}
-	darkCoralBleedPx, _, _, _, _ := countExactColorInRect(darkImg, 450, 70, 1240, 790, color.RGBA{0xD1, 0x32, 0x3E, 0xFF})
-	if darkCoralBleedPx > 0 {
-		t.Fatalf("Dark chat canvas/user-bubble/send-button leaked coral (#D1323E) pixels: got %d", darkCoralBleedPx)
+	if ut := tt.Untracked(); len(ut) > 0 {
+		t.Fatalf("unexpected Untracked (%d): %s", len(ut), fmt.Sprint(ut))
 	}
-	if sendRect, ok := tt.Find("发送"); ok {
-		sendPx, _, _, _, _ := countExactColorInRect(darkImg, int(sendRect.X), int(sendRect.Y), int(sendRect.X+sendRect.W), int(sendRect.Y+sendRect.H), color.RGBA{0xF2, 0xF2, 0xF2, 0xFF})
-		if sendPx < 200 {
-			t.Fatalf("Dark active send button must be monochrome #F2F2F2, got %d px", sendPx)
-		}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected StaticEffects (%d): %s", len(se), fmt.Sprint(se))
 	}
 
-	// 4. Optional Dark Controls Overview screenshot (fairySwitch ON/OFF, radio/checkbox, primary 允许执行 btn,
-	//    activeNeutralBadge, restrained semantic green online dot & copy-success checkmark)
+	// --- 4. Export 11-Preset Light & Dark User Bubble Overview Grid when requested ---
 	if shotsDir != "" {
-		swOn := ui.NewSignal(true)
-		swOff := ui.NewSignal(false)
-		chkOn := ui.NewSignal(true)
-		var ctrlCtx *ui.Context
-		ctrlTT := ui.NewTester(func() {
-			if ctrlCtx == nil {
-				ctrlCtx = ui.Current()
-				ctrlCtx.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+		renderGridColumn := func(dark bool) {
+			canvasBg := s.Hex("#FFFFFF")
+			titleCol := s.Hex("#171717")
+			metaCol := s.Hex("#6B6B6B")
+			heading := "Light 浅色画布（#FFFFFF）· 11 色用户气泡"
+			if dark {
+				canvasBg = s.Hex("#141414")
+				titleCol = s.Hex("#F2F2F2")
+				metaCol = s.Hex("#9E9E9E")
+				heading = "Dark 深色画布（#141414）· 11 色用户气泡"
 			}
 			ui.Column().Style(
-				s.Width(s.Fill),
+				s.Grow(1),
+				s.MinWidth(0),
 				s.Height(s.Fill),
-				s.Background(canvasSurfaceColor()),
-				s.Padding(28),
-				s.Gap(18),
+				s.Background(canvasBg),
+				s.Padding(22, 24),
+				s.Gap(10),
 			).Children(func() {
-				ui.Text("Fairy V5.5 深色模式黑白灰控件总览").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				insetGroup(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Padding(14, 16), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text("开关开启态（#F2F2F2 亮轨 + #141414 深炭圆钮）").Style(s.FontSize(13), s.TextColor(s.Palette.Text))
-						fairySwitch(swOn, "").Label("开启开关")
-					})
-					insetGroupDivider()
-					ui.Row().Style(s.Width(s.Fill), s.Padding(14, 16), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text("开关关闭态（#3A3A3A 暗轨 + #D4D4D4 浅灰圆钮）").Style(s.FontSize(13), s.TextColor(s.Palette.Text))
-						fairySwitch(swOff, "").Label("关闭开关")
-					})
-					insetGroupDivider()
-					ui.Row().Style(s.Width(s.Fill), s.Padding(14, 16), s.Align(s.Center), s.Gap(16)).Children(func() {
-						ui.Checkbox(chkOn, "本轮同类不再询问（#F2F2F2 底 + #141414 勾）")
-						ui.Box().Style(
-							s.Size(16), s.Radius(999), s.Background(s.Palette.Accent),
-							s.Align(s.Center), s.Justify(s.Center),
-						).Children(func() {
-							ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Palette.AccentText))
+				ui.Text(heading).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(titleCol))
+				for _, p := range botColorPresets {
+					preset := p
+					bgHex := preset.LightBubbleHex
+					fgHex := "#FFFFFF"
+					iconHex := preset.LightHex
+					if dark {
+						bgHex = preset.DarkBubbleHex
+						fgHex = preset.DarkBubbleFg
+						iconHex = preset.DarkIconHex
+					}
+					cr := contrastRatio(s.Hex(bgHex), s.Hex(fgHex))
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(10),
+					).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+							ui.Box().Style(s.Size(12), s.Radius(999), s.Background(s.Hex(iconHex)), s.NoShrink(true))
+							ui.Text(fmt.Sprintf("%s (%s)", preset.Name, preset.ID)).Style(
+								s.Width(135),
+								s.FontSize(12),
+								s.FontWeight(s.Medium),
+								s.TextColor(titleCol),
+							)
+							ui.Text(fmt.Sprintf("%s · %.2f:1", bgHex, cr)).Style(
+								s.Width(122),
+								s.FontSize(11.5),
+								s.TextColor(metaCol),
+								tnumAttr(),
+							)
 						})
-						ui.Text("单选选中态").Style(s.FontSize(13), s.TextColor(s.Palette.Text))
+						ui.Box().Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.Radius(18),
+							s.Background(s.Hex(bgHex)),
+							s.Padding(8, 14),
+						).Children(func() {
+							ui.Text(fmt.Sprintf("%s · 用户消息气泡白字对比度达标", preset.Name)).Style(
+								s.FontSize(12.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Hex(fgHex)),
+								s.SingleLine(true),
+							)
+						})
 					})
-				})
-				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-					primaryActionBtn(sh, "允许执行", false, func() {})
-					ghostActionBtn(sh, "拒绝", func() {})
-					dangerSolidBtn(sh, "删除助手", false, func() {})
-					statusPill("使用中", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
-					statusPill("已启用", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
-					statusPill("仅只读", mutedBadgeTextColor(), mutedBadgeBgColor())
-				})
-				ui.Row().Style(s.Align(s.Center), s.Gap(14)).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						statusDot(s.Palette.Success)
-						ui.Text("在线状态绿点（语义白名单）").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-					})
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Icon(svgCheck).Style(s.Size(14), s.TextColor(s.Palette.Success))
-						ui.Text("复制成功绿勾（绑定 Success）").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-					})
-				})
+				}
 			})
-		}, 760, 380)
-		ctrlTT.SetDark(true)
-		ctrlTT.Advance(250 * time.Millisecond)
-		saveVisualShotIfRequested(t, shotsDir, "04-controls-dark.png", ctrlTT.Image())
+		}
+
+		var gridCtx *ui.Context
+		gridTT := ui.NewTester(func() {
+			if gridCtx == nil {
+				gridCtx = ui.Current()
+				gridCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+			}
+			ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				renderGridColumn(false)
+				ui.Box().Style(s.Width(1), s.Height(s.Fill), s.Background(s.Hex("#303030")))
+				renderGridColumn(true)
+			})
+		}, 1280, 620)
+		gridTT.Advance(250 * time.Millisecond)
+		saveVisualShotIfRequested(t, shotsDir, "04-11-presets-bubble-grid.png", gridTT.Image())
 	}
 }
 
@@ -1072,9 +1326,21 @@ func TestV55StaticGuards_ZeroUiSwitchZeroEmeraldSolidBtnAndCopySuccess(t *testin
 		if strings.Contains(src, "emeraldSolidBtn") {
 			t.Errorf("%s contains forbidden emeraldSolidBtn (must use monochrome primaryActionBtn)", e.Name())
 		}
-		for _, legacyFn := range []string{"botBubbleColor(", "botBubbleTextColor(", "botAccentColor("} {
-			if strings.Contains(src, legacyFn) {
-				t.Errorf("%s contains forbidden %s (bot color_id must only apply to avatars)", e.Name(), legacyFn)
+		if strings.Contains(src, "botAccentColor(") {
+			t.Errorf("%s contains forbidden botAccentColor( (must never tint chrome controls)", e.Name())
+		}
+		if e.Name() != "theme.go" && e.Name() != "chat.go" {
+			for _, bubbleFn := range []string{
+				"botBubbleColor(",
+				"botBubbleTextColor(",
+				"botBubbleColorForID(",
+				"botBubbleTextColorForID(",
+				"botUserBubbleSearchHighlight(",
+				"botUserBubbleSearchHighlightForID(",
+			} {
+				if strings.Contains(src, bubbleFn) {
+					t.Errorf("%s contains forbidden %s (user bubble color helpers may only be consumed by user message bubbles in chat.go)", e.Name(), bubbleFn)
+				}
 			}
 		}
 		if e.Name() == "chat.go" {

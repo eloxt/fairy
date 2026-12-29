@@ -924,7 +924,7 @@ func renderMessageRow(
 			})
 		}).Children(func() {
 			if isUser {
-				// User message row: outer left-bottom side actions + unified V5.5 monochrome user bubble
+				// User message row: outer left-bottom side actions + Bot-colored WCAG AA user bubble
 				ui.Row().Style(
 					s.Width(s.Fill),
 					s.Align(s.End),
@@ -933,7 +933,7 @@ func renderMessageRow(
 				).Children(func() {
 					renderSideMessageActions(sh, bot, msgID, msgMemo, peekLiveRun, true, bindings)
 
-					// V5.5 Unified Monochrome User Bubble (decoupled from BotDTO.AvatarColor), 18px radius
+					// V5.5 Bot-Colored User Bubble (reactively follows BotDTO.AvatarColor; default Fairy is graphite monochrome), 18px radius
 					// Reserves 76px side safety zone via Shrink(1)+MinWidth(0) alongside NoShrink side actions.
 					ui.Column().
 						Style(
@@ -944,17 +944,18 @@ func renderMessageRow(
 							s.Padding(10, 16),
 							s.Gap(6),
 							s.Dynamic(func() s.Attr {
-								bubbleBg := userBubbleBgColor()
+								bubbleBg := botBubbleColor(sh, bot.ID)
 								seq := seqMemo.Get()
 								if bindings.HighlightedSeq.Get() == seq && seq > 0 {
+									hlBorder, hlHalo := botUserBubbleSearchHighlight(sh, bot.ID)
 									return s.Of(
 										s.Background(bubbleBg),
 										s.BorderWidth(2),
-										s.BorderColor(s.LightDark(s.Hex("#8E8E8E"), s.Hex("#FFFFFF"))),
+										s.BorderColor(hlBorder),
 										s.Shadow(s.BoxShadow{
 											Blur:   6,
 											Spread: 1,
-											Color:  s.LightDark(s.RGBA(0, 0, 0, 0.22), s.RGBA(255, 255, 255, 0.22)),
+											Color:  hlHalo,
 										}),
 									)
 								}
@@ -979,7 +980,9 @@ func renderMessageRow(
 								ui.Text(displayText).Selectable().Style(
 									s.FontSize(13.5),
 									s.LineHeight(1.55),
-									s.TextColor(userBubbleTextColor()),
+									s.Dynamic(func() s.Attr {
+										return s.TextColor(botBubbleTextColor(sh, bot.ID))
+									}),
 								)
 								if isHuge {
 									renderHugeMessageTruncatedBarWithModal(sh, bindings.HugeMsgModal, rawText, omitted, true)
@@ -987,10 +990,10 @@ func renderMessageRow(
 							})
 						})
 						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-							ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.88)))
+							ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.90)))
 						})
 						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-							ui.Text("已停止").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+							ui.Text("已停止").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.80)))
 						})
 					})
 				})
@@ -1529,8 +1532,8 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 	textCol := s.Palette.TextMuted
 	hoverBg := hoverSurfaceColor()
 	if onDarkAccent {
-		textCol = s.RGBA(255, 255, 255, 0.88)
-		hoverBg = s.RGBA(255, 255, 255, 0.12)
+		textCol = s.RGBA(255, 255, 255, 0.90)
+		hoverBg = s.RGBA(255, 255, 255, 0.14)
 	}
 	row := ui.Row().Style(
 		s.BorderWidth(0, 0, 0, 2),
@@ -1539,7 +1542,7 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 		s.Radius(4),
 	)
 	if onDarkAccent {
-		row.Style(s.BorderColor(s.RGBA(255, 255, 255, 0.72)))
+		row.Style(s.BorderColor(s.RGBA(255, 255, 255, 0.75)))
 	} else {
 		row.Style(s.BorderColor(s.LightDark(s.Hex("#737373"), s.Hex("#8E8E8E"))))
 	}

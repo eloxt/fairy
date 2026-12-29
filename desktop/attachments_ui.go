@@ -1076,10 +1076,10 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 	actionCol := s.Palette.Accent
 	badgeBg := hoverSurfaceColor()
 	if onAccentBubble {
-		cardBg = s.RGBA(255, 255, 255, 0.15)
-		cardBorder = s.RGBA(255, 255, 255, 0.22)
+		cardBg = s.RGBA(255, 255, 255, 0.16)
+		cardBorder = s.RGBA(255, 255, 255, 0.24)
 		titleCol = s.Hex("#FFFFFF")
-		metaCol = s.RGBA(255, 255, 255, 0.80)
+		metaCol = s.RGBA(255, 255, 255, 0.82)
 		actionCol = s.Hex("#FFFFFF")
 		badgeBg = s.RGBA(255, 255, 255, 0.92)
 	}
