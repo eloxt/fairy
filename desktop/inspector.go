@@ -520,15 +520,19 @@ func renderInspectorForBot(
 					}
 				})
 
-				// V5.9 §4.1 Persistent Centered Hero (across Memory | Schedules | Settings, including default Fairy):
-				// - Clickable 64x64 avatar slot -> 268px Popover (11 colors 6+5 + 4x4 16 icons)
+				// V5.9 + V5.10 Persistent Centered Hero (across Memory | Schedules | Settings, including default Fairy):
+				// - Clickable 64x64 Live 3D Hero (76x76 overflow draw box, R=140 hover gaze, 5-state FSM, 260ms Q-bounce)
+				//   -> 332px Popover carrying unified renderBot3DAppearancePicker (2x7 14 3D shapes + 1px divider + 11 colors)
 				// - Clickable centered 17px Semibold name -> inline 208x32 TextInput (Enter/blur submit, Esc/empty revert)
-				ui.Column().Style(
+				heroGaze := newBotAvatarGazeHandle(140)
+				heroCol := ui.Column().Style(
 					s.Width(s.Fill),
 					s.Align(s.Center),
 					s.Padding(4, 16, 14, 16),
 					s.Gap(8),
-				).Children(func() {
+				)
+				heroGaze.AttachHotzone(heroCol)
+				heroCol.Children(func() {
 					avatarBtn := ui.ButtonBase().
 						Label("更换头像与颜色").
 						Tooltip("点击更换头像与颜色").
@@ -537,6 +541,7 @@ func renderInspectorForBot(
 							s.Radius(16),
 							s.Align(s.Center),
 							s.Justify(s.Center),
+							s.Overflow(s.Visible),
 							s.Background(s.Transparent),
 							s.BorderWidth(1),
 							s.BorderColor(s.Transparent),
@@ -563,14 +568,19 @@ func renderInspectorForBot(
 								Scene:         AvatarSceneInspectorHero,
 								ReactiveIcon:  func() string { return heroMeta.Get().AvatarIcon },
 								ReactiveColor: func() string { return heroMeta.Get().AvatarColor },
-								BoxSize:       56,
-								IconSize:      52,
+								BoxSize:       64,
+								IconSize:      64,
+								Shell:         sh,
+								CanvasSize:    76,
+								Gaze:          heroGaze,
+								MaxFPS:        60,
+								WindowFocused: bindings.WindowFocused,
 							})
 						})
 
 					ui.Popover(avatarBtn, hero.pickerOpen, func(panel ui.Element) {
 						panel.Label("选择头像与颜色").Style(
-							s.Width(268),
+							s.Width(332),
 							s.Padding(14),
 							s.Gap(12),
 							s.Radius(16),
@@ -583,40 +593,14 @@ func renderInspectorForBot(
 								Color: s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(0, 0, 0, 0.48)),
 							}),
 						)
-						ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-								ui.Text("颜色").Style(
-									s.FontSize(11.5),
-									s.FontWeight(s.Medium),
-									s.TextColor(s.Palette.TextMuted),
-								)
-								renderBotColorSwatches(
-									hero.colorSig,
-									20,
-									8,
-									[][]botColorPreset{botColorPresets[:6], botColorPresets[6:]},
-									elevatedSurfaceColor(),
-									func(_ string) { commitAvatarFields() },
-								)
-							})
-							ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-								ui.Text("头像").Style(
-									s.FontSize(11.5),
-									s.FontWeight(s.Medium),
-									s.TextColor(s.Palette.TextMuted),
-								)
-								renderBotAvatarGrid(
-									hero.iconSig,
-									hero.colorSig,
-									4,
-									0,
-									42,
-									24,
-									6,
-									func(_ string) { commitAvatarFields() },
-								)
-							})
-						})
+						renderBot3DAppearancePicker(
+							hero.iconSig,
+							hero.colorSig,
+							true,
+							nil,
+							elevatedSurfaceColor(),
+							func(_, _ string) { commitAvatarFields() },
+						)
 					}, ui.Placement{
 						Side:       ui.SideBottom,
 						Align:      s.Center,

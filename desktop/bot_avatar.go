@@ -27,10 +27,9 @@ const (
 	AvatarSceneDragGhost
 )
 
-// BotAvatarProps describes a decoupled Bot avatar slot (V2.17-ready).
+// BotAvatarProps describes a decoupled Bot avatar slot (V2.16 contract + V2.17 Live 3D engine).
 // The outer slot is strictly a pure square Size(BoxSize) container with NO Overflow(Clip)
-// and NO forced rounded background so both SVG scene-symbols and future non-circular/transparent
-// custom illustrations render identically without clipping.
+// and NO forced rounded background so volumetric 3D avatars and custom renderers draw without clipping.
 type BotAvatarProps struct {
 	BotID         string
 	IconID        string
@@ -42,12 +41,80 @@ type BotAvatarProps struct {
 	ReactiveColor func() string
 	IsWorking     func() bool
 	IsHovered     func() bool
+
+	// V2.17 Live 3D rendering options consumed by the default volumetric 3D renderer.
+	Shell         *ShellUI
+	GetDipSize    func() float32
+	CanvasSize    float32
+	Gaze          *botAvatarGazeHandle
+	MaxFPS        float32
+	EntrancePop   bool
+	ForceMood     *BotAvatarMood
+	WindowFocused *ui.Signal[bool]
+	StaticOnly    bool
 }
 
 // BotAvatarRenderer renders a Bot avatar into the current MyGo UI tree.
-// Pluggable for V2.17 custom illustration / animated / image renderers.
+// Pluggable for V2.17 volumetric 3D / custom / test renderers.
 type BotAvatarRenderer interface {
 	Render(props BotAvatarProps) ui.Element
+}
+
+type volumetric3DBotAvatarRenderer struct{}
+
+func (volumetric3DBotAvatarRenderer) Render(props BotAvatarProps) ui.Element {
+	boxSize := props.BoxSize
+	if boxSize <= 0 {
+		boxSize = props.IconSize
+	}
+	if boxSize <= 0 {
+		boxSize = 24
+	}
+
+	isLive := !props.StaticOnly && (props.Shell != nil || props.Gaze != nil || props.GetDipSize != nil || props.MaxFPS > 0 || props.EntrancePop || props.ForceMood != nil || props.CanvasSize > 0)
+	if isLive {
+		getIcon := props.ReactiveIcon
+		if getIcon == nil {
+			staticIcon := props.IconID
+			getIcon = func() string { return staticIcon }
+		}
+		getColor := props.ReactiveColor
+		if getColor == nil {
+			staticColor := props.ColorID
+			getColor = func() string { return staticColor }
+		}
+		return renderBotAvatarLive(botAvatarLiveOpts{
+			Shell:         props.Shell,
+			BotID:         props.BotID,
+			GetIcon:       getIcon,
+			GetColor:      getColor,
+			DipSize:       boxSize,
+			GetDipSize:    props.GetDipSize,
+			CanvasSize:    props.CanvasSize,
+			Gaze:          props.Gaze,
+			MaxFPS:        props.MaxFPS,
+			EntrancePop:   props.EntrancePop,
+			ForceMood:     props.ForceMood,
+			WindowFocused: props.WindowFocused,
+			StaticOnly:    props.StaticOnly,
+		})
+	}
+
+	if props.ReactiveIcon != nil || props.ReactiveColor != nil {
+		getIcon := props.ReactiveIcon
+		if getIcon == nil {
+			staticIcon := props.IconID
+			getIcon = func() string { return staticIcon }
+		}
+		getColor := props.ReactiveColor
+		if getColor == nil {
+			staticColor := props.ColorID
+			getColor = func() string { return staticColor }
+		}
+		return renderBot3DStaticCanvas(getIcon, getColor, boxSize)
+	}
+
+	return renderBot3DStaticFixed(props.IconID, props.ColorID, boxSize)
 }
 
 type svgSceneSymbolAvatarRenderer struct{}
@@ -80,7 +147,7 @@ func (svgSceneSymbolAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 			s.NoShrink(true),
 		).Children(func() {
 			ui.Icon(func() *ui.SVG {
-				return botAvatarSVG(getIcon())
+				return sceneSymbolSVG(getIcon())
 			}).Style(
 				s.Size(iconSize),
 				s.NoShrink(true),
@@ -97,7 +164,7 @@ func (svgSceneSymbolAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 		s.Justify(s.Center),
 		s.NoShrink(true),
 	).Children(func() {
-		ui.Icon(botAvatarSVG(props.IconID)).Style(
+		ui.Icon(sceneSymbolSVG(props.IconID)).Style(
 			s.Size(iconSize),
 			s.TextColor(botIconColorForID(props.ColorID)),
 			s.NoShrink(true),
@@ -107,7 +174,7 @@ func (svgSceneSymbolAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 
 var (
 	botAvatarRendererMu      sync.RWMutex
-	defaultBotAvatarRenderer BotAvatarRenderer = svgSceneSymbolAvatarRenderer{}
+	defaultBotAvatarRenderer BotAvatarRenderer = volumetric3DBotAvatarRenderer{}
 )
 
 // setBotAvatarRenderer installs a custom BotAvatarRenderer (V2.17 / test injection hook)
@@ -116,7 +183,7 @@ func setBotAvatarRenderer(r BotAvatarRenderer) (restore func()) {
 	botAvatarRendererMu.Lock()
 	prev := defaultBotAvatarRenderer
 	if r == nil {
-		defaultBotAvatarRenderer = svgSceneSymbolAvatarRenderer{}
+		defaultBotAvatarRenderer = volumetric3DBotAvatarRenderer{}
 	} else {
 		defaultBotAvatarRenderer = r
 	}
@@ -134,7 +201,7 @@ func renderBotAvatarView(props BotAvatarProps) ui.Element {
 	renderer := defaultBotAvatarRenderer
 	botAvatarRendererMu.RUnlock()
 	if renderer == nil {
-		renderer = svgSceneSymbolAvatarRenderer{}
+		renderer = volumetric3DBotAvatarRenderer{}
 	}
 	return renderer.Render(props)
 }

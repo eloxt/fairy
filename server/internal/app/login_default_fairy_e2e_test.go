@@ -77,7 +77,7 @@ func TestE2E_ColdStartFirstLoginLoadsBotsAndSelectsDefaultFairyWithoutRestart(t 
 	if len(bots) != 1 {
 		t.Fatalf("expected 1 default Fairy bot immediately after first login (no restart), got %d: %+v", len(bots), bots)
 	}
-	if !bots[0].IsDefault || bots[0].Name != "Fairy" || bots[0].AvatarIcon != "spark" || bots[0].AvatarColor != protocol.DefaultBotAvatarColor {
+	if !bots[0].IsDefault || bots[0].Name != "Fairy" || bots[0].AvatarIcon != protocol.DefaultBotAvatarIcon || bots[0].AvatarColor != protocol.DefaultBotAvatarColor {
 		t.Fatalf("unexpected default Fairy bot after first login: %+v", bots[0])
 	}
 	if desktop.SelectedBotID.Peek() != bots[0].ID {
@@ -153,8 +153,8 @@ func TestE2E_DefaultFairyBotProtection_ErrorCodePromoteLegacyAndDesktopGuard(t *
 	if len(bots) != 1 {
 		t.Fatalf("expected strictly 1 Fairy bot (promoted, no duplicate), got %d: %+v", len(bots), bots)
 	}
-	if bots[0].ID != customFairy.ID || !bots[0].IsDefault || bots[0].AvatarIcon != "compass" || bots[0].AvatarColor != "amber" {
-		t.Fatalf("expected existing Fairy promoted preserving custom icon/color, got %+v", bots[0])
+	if bots[0].ID != customFairy.ID || !bots[0].IsDefault || bots[0].AvatarIcon != "sparkle" || bots[0].AvatarColor != "amber" {
+		t.Fatalf("expected existing Fairy promoted with normalized custom icon/color, got %+v", bots[0])
 	}
 
 	// 2. Direct DELETE /v1/bots/{id} must return 403 ERR_DEFAULT_BOT_PROTECTED + Chinese message.

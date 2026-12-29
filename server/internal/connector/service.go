@@ -251,8 +251,8 @@ func normalizeMCPTransport(t protocol.MCPTransport) (protocol.MCPTransport, erro
 func validateConnectorIconColor(icon, color string) (string, string, error) {
 	icon = strings.TrimSpace(icon)
 	if icon == "" {
-		icon = protocol.DefaultBotAvatarIcon
-	} else if !containsStringExact(protocol.ValidBotAvatarIcons, icon) {
+		icon = protocol.DefaultSceneIcon
+	} else if !containsStringExact(protocol.ValidSceneIcons, icon) {
 		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的连接器图标")
 	}
 	color = strings.TrimSpace(color)
@@ -734,7 +734,7 @@ func (s *Service) toAdminOAuthAppDTO(app store.OAuthConnectorApp, connectedCount
 		ID:                    app.ID,
 		Name:                  app.Name,
 		Description:           app.Description,
-		Icon:                  protocol.NormalizeBotAvatarIcon(app.Icon),
+		Icon:                  protocol.NormalizeSceneIcon(app.Icon),
 		Color:                 protocol.NormalizeBotAvatarColor(app.Color),
 		MCPEndpointURL:        app.MCPEndpointURL,
 		AllowPrivateIP:        app.AllowPrivateIP,
@@ -880,7 +880,7 @@ func toUserOAuthConnectorItemDTO(app store.OAuthConnectorApp, conn *store.UserOA
 		SourceKey:      protocol.OAuthAppSourceKey(app.ID),
 		Name:           app.Name,
 		Description:    app.Description,
-		Icon:           protocol.NormalizeBotAvatarIcon(app.Icon),
+		Icon:           protocol.NormalizeSceneIcon(app.Icon),
 		Color:          protocol.NormalizeBotAvatarColor(app.Color),
 		AllowPrivateIP: app.AllowPrivateIP,
 		ForceReadOnly:  app.ForceReadOnly,
@@ -2844,7 +2844,7 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 				Kind:           protocol.BotConnectorKindOAuth,
 				DisplayName:    app.Name,
 				Description:    app.Description,
-				Icon:           protocol.NormalizeBotAvatarIcon(app.Icon),
+				Icon:           protocol.NormalizeSceneIcon(app.Icon),
 				Color:          protocol.NormalizeBotAvatarColor(app.Color),
 				AccountLabel:   c.AccountLabel,
 				AllowPrivateIP: app.AllowPrivateIP,

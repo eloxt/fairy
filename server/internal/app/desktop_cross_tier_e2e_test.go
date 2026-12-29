@@ -270,21 +270,21 @@ func TestCrossTier_DesktopModelAgainstRealServer(t *testing.T) {
 		t.Fatalf("expected default Fairy bot avatar_icon=%q avatar_color=%q, got %+v", protocol.DefaultBotAvatarIcon, protocol.DefaultBotAvatarColor, carolBots[0])
 	}
 
-	// --- Contract 5: V4.4 ultra-minimal Bot lifecycle (Create / Update / Delete protection / Platform default model) ---
+	// --- Contract 5: V4.4/V2.17 ultra-minimal Bot lifecycle (Create / Update / Delete protection / Platform default model) ---
 	createdBot, err := ownerDesktop.CreateBot(ctx, protocol.CreateBotRequest{
 		Name:        "代码搭档",
-		AvatarIcon:  "terminal",
+		AvatarIcon:  "square",
 		AvatarColor: "sky",
 	})
 	if err != nil {
 		t.Fatalf("ownerDesktop.CreateBot: %v", err)
 	}
-	if createdBot.Name != "代码搭档" || createdBot.AvatarIcon != "terminal" || createdBot.AvatarColor != "sky" || createdBot.IsDefault {
+	if createdBot.Name != "代码搭档" || createdBot.AvatarIcon != "square" || createdBot.AvatarColor != "sky" || createdBot.IsDefault {
 		t.Fatalf("unexpected created V4.4 bot: %+v", createdBot)
 	}
 
 	newName := "架构搭档"
-	newIcon := "compass"
+	newIcon := "star"
 	newColor := "violet"
 	pinned := true
 	updatedBot, err := ownerDesktop.UpdateBot(ctx, createdBot.ID, protocol.UpdateBotRequest{
@@ -2026,7 +2026,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 		turn3ToolNames   []string
 		step             atomic.Int32
 	)
-	validIcon := protocol.ValidBotAvatarIcons[0]
+	validIcon := protocol.ValidSceneIcons[0]
 
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if req.DisableThinking && len(req.Tools) == 0 {

@@ -82,7 +82,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	oauthEditID := ui.NewSignal("")
 	oauthNameSig := ui.NewSignal("")
 	oauthDescSig := ui.NewSignal("")
-	oauthIconSig := ui.NewSignal(protocol.DefaultBotAvatarIcon)
+	oauthIconSig := ui.NewSignal(protocol.DefaultSceneIcon)
 	oauthColorSig := ui.NewSignal(protocol.DefaultBotAvatarColor)
 	oauthEndpointSig := ui.NewSignal("")
 	oauthAllowPrivSig := ui.NewSignal(false)
@@ -305,7 +305,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthEditID.Set("")
 		oauthNameSig.Set("")
 		oauthDescSig.Set("")
-		oauthIconSig.Set(protocol.DefaultBotAvatarIcon)
+		oauthIconSig.Set(protocol.DefaultSceneIcon)
 		oauthColorSig.Set(protocol.DefaultBotAvatarColor)
 		oauthEndpointSig.Set("")
 		oauthAllowPrivSig.Set(false)
@@ -338,7 +338,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthEditID.Set(app.ID)
 		oauthNameSig.Set(app.Name)
 		oauthDescSig.Set(app.Description)
-		oauthIconSig.Set(protocol.NormalizeBotAvatarIcon(app.Icon))
+		oauthIconSig.Set(protocol.NormalizeSceneIcon(app.Icon))
 		oauthColorSig.Set(protocol.NormalizeBotAvatarColor(app.Color))
 		oauthEndpointSig.Set(app.MCPEndpointURL)
 		oauthAllowPrivSig.Set(app.AllowPrivateIP)
@@ -371,7 +371,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		desc := strings.TrimSpace(oauthDescSig.Peek())
 		endpoint := strings.TrimSpace(oauthEndpointSig.Peek())
 		allowPriv := oauthAllowPrivSig.Peek()
-		icon := protocol.NormalizeBotAvatarIcon(oauthIconSig.Peek())
+		icon := protocol.NormalizeSceneIcon(oauthIconSig.Peek())
 		color := protocol.NormalizeBotAvatarColor(oauthColorSig.Peek())
 		isManual := oauthModeIdxSig.Peek() == 1
 		configMode := protocol.OAuthConfigModeAuto
@@ -1306,7 +1306,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				})
 				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 					ui.Text("图标").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-					renderBotAvatarGrid(
+					renderSceneSymbolGrid(
 						oauthIconSig,
 						oauthColorSig,
 						8,

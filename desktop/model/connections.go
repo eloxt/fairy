@@ -2089,11 +2089,13 @@ func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protoco
 			return true
 		})
 	}
+	patchedCached := false
 	if list, ok := s.cachedBotMessages[botID]; ok {
 		if next, patched := patchMessageApproval(list, messageID, approval); patched != nil {
 			s.cachedBotMessages[botID] = next
 			cp := *patched
 			updatedForStore = &cp
+			patchedCached = true
 		}
 	}
 	if s.cachedMessagesBotID == botID {
@@ -2105,16 +2107,35 @@ func (s *AppState) UpsertApprovalLocal(botID, messageID string, approval protoco
 			}
 		}
 	}
+	var botMsgsSnap []protocol.MessageDTO
+	if list, ok := s.cachedBotMessages[botID]; ok {
+		botMsgsSnap = list
+	}
 	s.mu.Unlock()
 
+	var storeMsgsSnap []protocol.MessageDTO
 	if uid != "" && s.Store != nil {
 		if updatedForStore != nil {
 			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updatedForStore})
 		} else if cached, err := s.Store.ListMessages(uid, botID, 100); err == nil {
-			if _, patched := patchMessageApproval(cached, messageID, approval); patched != nil {
+			if next, patched := patchMessageApproval(cached, messageID, approval); patched != nil {
 				_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*patched})
+				storeMsgsSnap = next
+			} else {
+				storeMsgsSnap = cached
 			}
 		}
+	}
+
+	// Preserve Pending waiting-user even when the target message hasn't landed in cachedBotMessages yet.
+	if approval.Status == protocol.ToolApprovalPending {
+		s.SetBotWaitingUser(botID, true)
+	} else if patchedCached || len(botMsgsSnap) > 0 {
+		s.SyncBotWaitingUserFromMessages(botID, botMsgsSnap)
+	} else if len(storeMsgsSnap) > 0 {
+		s.SyncBotWaitingUserFromMessages(botID, storeMsgsSnap)
+	} else {
+		s.SetBotWaitingUser(botID, false)
 	}
 
 	s.dispatch(func() {

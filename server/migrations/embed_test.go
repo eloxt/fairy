@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 23 {
-		t.Fatalf("expected exactly 23 continuous embedded SQL migrations (0001..0023), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 24 {
+		t.Fatalf("expected exactly 24 continuous embedded SQL migrations (0001..0024), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -945,6 +945,54 @@ func TestEmbeddedMigration0023V216SidebarInspectorRefinement(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0023_v216_sidebar_inspector_refinement.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0024V2173DBotAvatars(t *testing.T) {
+	raw, err := Files.ReadFile("0024_v217_3d_bot_avatars.sql")
+	if err != nil {
+		t.Fatalf("read 0024_v217_3d_bot_avatars.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY", "TABLE_SCHEMA = 'PUBLIC'", "NSPNAME = 'PUBLIC'", "UPDATE OAUTH_CONNECTOR_APPS", "ALTER TABLE OAUTH_CONNECTOR_APPS"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0024_v217_3d_bot_avatars.sql must not contain %q", forbidden)
+		}
+	}
+	required := []string{
+		"table_schema = current_schema()",
+		"ALTER TABLE bots ALTER COLUMN avatar SET DEFAULT 'clover'",
+		"WHEN 'blob'      THEN 'blob'",
+		"WHEN 'clover'    THEN 'clover'",
+		"WHEN 'gem'       THEN 'gem'",
+		"WHEN 'spark'     THEN 'clover'",
+		"WHEN 'sparkles'  THEN 'clover'",
+		"WHEN 'terminal'  THEN 'square'",
+		"WHEN 'feather'   THEN 'flower'",
+		"WHEN 'book'      THEN 'teardrop'",
+		"WHEN 'compass'   THEN 'sparkle'",
+		"WHEN 'bolt'      THEN 'star'",
+		"WHEN 'coffee'    THEN 'blob'",
+		"WHEN 'bulb'      THEN 'cloud'",
+		"WHEN 'globe'     THEN 'tablet'",
+		"WHEN 'calendar'  THEN 'house'",
+		"WHEN 'chart'     THEN 'hex'",
+		"WHEN 'wallet'    THEN 'wedge'",
+		"WHEN 'plane'     THEN 'cloud'",
+		"WHEN 'heart'     THEN 'heart'",
+		"WHEN 'music'     THEN 'star'",
+		"WHEN 'briefcase' THEN 'gem'",
+		"ELSE 'clover'",
+		"WHERE avatar IS NULL",
+		"OR avatar NOT IN (",
+		"'blob', 'cloud', 'square', 'sparkle', 'clover', 'heart', 'flower'",
+		"'teardrop', 'tablet', 'wedge', 'house', 'star', 'hex', 'gem'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0024_v217_3d_bot_avatars.sql missing expected fragment: %s", needle)
 		}
 	}
 }

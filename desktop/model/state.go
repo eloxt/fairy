@@ -129,11 +129,14 @@ type ActiveRunStream struct {
 	shimmerGen         uint64
 	terminal           bool
 	deliveredBubbles   map[string]bool
+	activeToolCallIDs  map[string]bool
+	anonToolSeq        uint64
 	postBubbleDebounce time.Duration
 	minStatusDwell     time.Duration
 	Text               *ui.Signal[string]
 	ToolStatus         *ui.Signal[string]
 	StatusText         *ui.Signal[string]
+	ActiveToolCalls    *ui.Signal[int]
 	HasVisibleText     *ui.Signal[bool]
 	Done               *ui.Signal[bool]
 	Cancel             context.CancelFunc
@@ -344,6 +347,9 @@ func (r *ActiveRunStream) ClearShimmerTerminal(dispatch func(func())) {
 	r.statusShownAt = time.Time{}
 	r.statusText = ""
 	r.toolStatus = ""
+	if len(r.activeToolCallIDs) > 0 {
+		clear(r.activeToolCallIDs)
+	}
 	r.mu.Unlock()
 	if dispatch != nil {
 		dispatch(func() {
@@ -352,6 +358,9 @@ func (r *ActiveRunStream) ClearShimmerTerminal(dispatch func(func())) {
 			}
 			if r.ToolStatus != nil {
 				r.ToolStatus.Set(r.GetToolStatus())
+			}
+			if r.ActiveToolCalls != nil && r.ActiveToolCalls.Peek() != 0 {
+				r.ActiveToolCalls.Set(0)
 			}
 		})
 	}
@@ -633,6 +642,9 @@ type AppState struct {
 	approvalTerminal          map[string]bool
 	approvalProgress          map[string]protocol.ApprovalProgressEventData
 	questionInFlight          map[string]bool
+	waitingUserBots           map[string]bool
+	botFeedbackPulses         map[string]BotFeedbackPulse
+	botFeedbackSeq            uint64
 	connCacheGen              uint64
 	cachedSchedules           protocol.ListSchedulesResponse
 	cachedScheduleMeta        map[string]ScheduleV25Meta
@@ -705,6 +717,8 @@ type AppState struct {
 	RateLimitFailures     *ui.Signal[map[string]RateLimitFailureInfo] // userMsgID -> rate-limit metadata for auto-resume pill
 	TurnFailures          *ui.Signal[map[string]TurnFailureInfo]      // userMsgID -> V2.11 group-level error/stopped bar metadata (>=1 bubbles preserved)
 	StreamingBotIDs       *ui.Signal[map[string]bool]                 // botIDs currently generating (drives sidebar Spinner & composer Stop)
+	BotWaitingUserIDs     *ui.Signal[map[string]bool]                 // V2.17: botIDs with pending approval/question cards (drives 3D WaitingUser mood)
+	BotFeedback           *ui.Signal[map[string]BotFeedbackPulse]     // V2.17: transient 850ms/1000ms post-turn feedback pulses per botID
 	ActiveRunVersion      *ui.Signal[int]             // bumped when activeRuns map changes so chat re-reads current bot's stream
 
 	GlobalMemory   *MemoryPanelState
@@ -820,6 +834,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		approvalTerminal:          make(map[string]bool),
 		approvalProgress:          make(map[string]protocol.ApprovalProgressEventData),
 		questionInFlight:          make(map[string]bool),
+		waitingUserBots:           make(map[string]bool),
+		botFeedbackPulses:         make(map[string]BotFeedbackPulse),
 		cachedScheduleMeta:        make(map[string]ScheduleV25Meta),
 		cachedScheduledSends:      make(map[string]ScheduledSendDTO),
 		cachedRateLimitFails:      make(map[string]RateLimitFailureInfo),
@@ -871,6 +887,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		RateLimitFailures:     ui.NewSignalFunc(map[string]RateLimitFailureInfo{}, nil),
 		TurnFailures:          ui.NewSignalFunc(map[string]TurnFailureInfo{}, nil),
 		StreamingBotIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
+		BotWaitingUserIDs:     ui.NewSignalFunc(map[string]bool{}, nil),
+		BotFeedback:           ui.NewSignalFunc(map[string]BotFeedbackPulse{}, nil),
 		ActiveRunVersion:      ui.NewSignal(0),
 		GlobalMemory:          newMemoryPanelState(),
 		BotMemory:             newMemoryPanelState(),
@@ -1236,6 +1254,9 @@ func (s *AppState) setCachedMessages(botID string, msgs []protocol.MessageDTO) {
 	}
 	s.cachedBotMessages[botID] = append([]protocol.MessageDTO(nil), cp...)
 	s.mu.Unlock()
+	if botID != "" {
+		s.SyncBotWaitingUserFromMessages(botID, cp)
+	}
 }
 
 func (s *AppState) setCachedBotMessages(botID string, msgs []protocol.MessageDTO) {
@@ -1252,6 +1273,7 @@ func (s *AppState) setCachedBotMessages(botID string, msgs []protocol.MessageDTO
 	}
 	s.cachedBotMessages[botID] = cp
 	s.mu.Unlock()
+	s.SyncBotWaitingUserFromMessages(botID, cp)
 }
 
 func (s *AppState) mergeCachedBotMessages(botID string, incoming []protocol.MessageDTO) {
@@ -1271,7 +1293,9 @@ func (s *AppState) mergeCachedBotMessages(botID string, incoming []protocol.Mess
 	} else {
 		s.cachedBotMessages[botID] = mergeMessagesBySeq(s.cachedBotMessages[botID], incoming)
 	}
+	merged := s.cachedBotMessages[botID]
 	s.mu.Unlock()
+	s.SyncBotWaitingUserFromMessages(botID, merged)
 }
 
 func (s *AppState) setCachedMessagesIfSelected(botID string, msgs []protocol.MessageDTO) {
@@ -1489,6 +1513,7 @@ func (s *AppState) deleteBotState(botID string) {
 	s.mu.Lock()
 	delete(s.botStates, botID)
 	s.mu.Unlock()
+	s.ClearBotAvatarState(botID)
 }
 
 func (s *AppState) isBotViewed(botID string) bool {
@@ -2390,6 +2415,8 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 		s.memoryRestoreInFlight = make(map[string]bool)
 		s.memoryRevertInFlight = make(map[string]bool)
 		s.questionInFlight = make(map[string]bool)
+		s.waitingUserBots = make(map[string]bool)
+		s.botFeedbackPulses = make(map[string]BotFeedbackPulse)
 		if s.ledger != nil {
 			s.ledger.ResetAll()
 		}
@@ -2404,6 +2431,8 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.ApprovalBusyIDs.Set(map[string]bool{})
 			s.ApprovalProgress.Set(map[string]protocol.ApprovalProgressEventData{})
 			s.QuestionBusyIDs.Set(map[string]bool{})
+			s.BotWaitingUserIDs.Set(map[string]bool{})
+			s.BotFeedback.Set(map[string]BotFeedbackPulse{})
 			s.ScheduledSendBusyIDs.Set(map[string]bool{})
 			s.MemoryRestoreBusyIDs.Set(map[string]bool{})
 			s.MemoryRevertBusyIDs.Set(map[string]bool{})
@@ -2641,6 +2670,8 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	s.memoryRestoreInFlight = make(map[string]bool)
 	s.memoryRevertInFlight = make(map[string]bool)
 	s.questionInFlight = make(map[string]bool)
+	s.waitingUserBots = make(map[string]bool)
+	s.botFeedbackPulses = make(map[string]BotFeedbackPulse)
 	s.cachedLocalTools = DefaultLocalToolsConfig()
 	avatarResetSeq := s.clearAvatarCacheLocked()
 	var droppedTasks []*botMutationTask
@@ -2686,6 +2717,8 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.QuoteTarget.Set(nil)
 		s.ComposerText.Set("")
 		s.StreamingBotIDs.Set(map[string]bool{})
+		s.BotWaitingUserIDs.Set(map[string]bool{})
+		s.BotFeedback.Set(map[string]BotFeedbackPulse{})
 		s.RetryableMsgIDs.Set(map[string]bool{})
 		s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 		s.TurnFailures.Set(map[string]TurnFailureInfo{})
@@ -4185,6 +4218,10 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	delete(s.cachedBotMCPServers, botID)
 	delete(s.botMCPLoadInFlight, botID)
 	delete(s.botMCPLoadSeq, botID)
+	delete(s.waitingUserBots, botID)
+	delete(s.botFeedbackPulses, botID)
+	nextWaiting := copyBoolMap(s.waitingUserBots)
+	nextFeedback := cloneBotFeedbackMap(s.botFeedbackPulses)
 	nextScheds := s.removeBotSchedulesLocked(botID)
 	nextSchedMeta := CloneScheduleMetaMap(s.cachedScheduleMeta)
 	nextSchedSends := CloneScheduledSendMap(s.cachedScheduledSends)
@@ -4211,6 +4248,12 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 			}
 		}
 		s.Bots.Set(filtered)
+		if s.BotWaitingUserIDs != nil {
+			s.BotWaitingUserIDs.Set(nextWaiting)
+		}
+		if s.BotFeedback != nil {
+			s.BotFeedback.Set(nextFeedback)
+		}
 		s.Schedules.Set(nextScheds)
 		s.ScheduleMeta.Set(nextSchedMeta)
 		s.BotScheduledSends.Set(nextSchedSends)
@@ -4975,11 +5018,13 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 		statusText:         initialStatus,
 		hasVisibleText:     hasVis,
 		deliveredBubbles:   make(map[string]bool),
+		activeToolCallIDs:  make(map[string]bool),
 		postBubbleDebounce: debounce,
 		minStatusDwell:     minDwell,
 		Text:               ui.NewSignal(cleanInitial),
 		ToolStatus:         ui.NewSignal(""),
 		StatusText:         ui.NewSignal(initialStatus),
+		ActiveToolCalls:    ui.NewSignal(0),
 		HasVisibleText:     ui.NewSignal(hasVis),
 		Done:               ui.NewSignal(false),
 		Cancel:             cancel,
@@ -4992,6 +5037,7 @@ func (s *AppState) AttachRunStream(botID, runID, userMsgID, assistantMsgID strin
 	}
 	s.activeRuns[botID] = run
 	s.mu.Unlock()
+	s.ClearBotFeedback(botID)
 
 	if prevRun != nil {
 		prevRun.StopTimers()
@@ -5153,6 +5199,12 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				}
 			case protocol.SSEEventToolStart:
 				// V2.11 AC #13 + P2-9: SSEEventToolStart NEVER writes to run.StatusText or run.ToolStatus.
+				// V2.17: Track active tool call IDs strictly in run.ActiveToolCalls for 3D Bot Working mood.
+				var p struct {
+					CallID string `json:"call_id"`
+				}
+				_ = json.Unmarshal(ev.RawData, &p)
+				run.RecordToolStart(p.CallID, s.dispatch)
 			case protocol.SSEEventToolProgress:
 				var p protocol.SSEToolProgressPayload
 				if json.Unmarshal(ev.RawData, &p) == nil && strings.TrimSpace(p.ApprovalID) != "" {
@@ -5170,6 +5222,12 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 				}
 			case protocol.SSEEventToolEnd:
 				// V2.11 AC #13 + P2-9: SSEEventToolEnd NEVER writes to run.StatusText or run.ToolStatus.
+				// V2.17: Decrement active tool calls strictly in run.ActiveToolCalls for 3D Bot Working mood.
+				var p struct {
+					CallID string `json:"call_id"`
+				}
+				_ = json.Unmarshal(ev.RawData, &p)
+				run.RecordToolEnd(p.CallID, s.dispatch)
 			case protocol.SSEEventMessageBubble:
 				var p protocol.SSEMessageBubblePayload
 				if json.Unmarshal(ev.RawData, &p) == nil && p.Message.ID != "" {
@@ -5337,10 +5395,12 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					if len(finalMsgs) > 0 {
 						s.finalizeAssistantMessages(run.BotID, finalMsgs)
 					}
+					s.TriggerBotFeedback(run.BotID, BotFeedbackCompleted)
 				}
 			case protocol.SSEEventStopped:
 				terminal = true
 				run.ClearShimmerTerminal(s.dispatch)
+				s.ClearBotFeedback(run.BotID)
 				var p protocol.SSEStoppedPayload
 				if json.Unmarshal(ev.RawData, &p) == nil {
 					uID, aID := run.GetMessageIDs()
@@ -5431,6 +5491,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 						})
 					}
 					s.toast("生成失败", p.Message, "error")
+					s.TriggerBotFeedback(run.BotID, BotFeedbackError)
 				}
 			}
 		})

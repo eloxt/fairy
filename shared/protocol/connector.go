@@ -128,7 +128,7 @@ type AdminOAuthAppsResponse struct {
 type UpsertAdminOAuthConnectorAppRequest struct {
 	Name                string   `json:"name"`                          // required, 1-40 runes
 	Description         string   `json:"description,omitempty"`         // optional, <= 80 runes
-	Icon                string   `json:"icon,omitempty"`                // ValidBotAvatarIcons, default "spark"
+	Icon                string   `json:"icon,omitempty"`                // ValidSceneIcons, default "spark"
 	Color               string   `json:"color,omitempty"`               // ValidBotAvatarColors, default "graphite"
 	MCPEndpointURL      string   `json:"mcp_endpoint_url"`              // required Streamable HTTP MCP URL
 	AllowPrivateIP      bool     `json:"allow_private_ip"`              // default false

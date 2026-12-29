@@ -120,7 +120,7 @@ func (m *MemoryStore) CreateOAuthConnectorApp(_ context.Context, app OAuthConnec
 		app.ID = uuid.NewString()
 	}
 	if strings.TrimSpace(app.Icon) == "" {
-		app.Icon = protocol.DefaultBotAvatarIcon
+		app.Icon = protocol.DefaultSceneIcon
 	}
 	if strings.TrimSpace(app.Color) == "" {
 		app.Color = protocol.DefaultBotAvatarColor
@@ -181,7 +181,7 @@ func (m *MemoryStore) UpdateOAuthConnectorApp(_ context.Context, app OAuthConnec
 		app.CreatedBy = cloneStrPtr(existing.CreatedBy)
 	}
 	if strings.TrimSpace(app.Icon) == "" {
-		app.Icon = protocol.DefaultBotAvatarIcon
+		app.Icon = protocol.DefaultSceneIcon
 	}
 	if strings.TrimSpace(app.Color) == "" {
 		app.Color = protocol.DefaultBotAvatarColor

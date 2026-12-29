@@ -200,13 +200,26 @@ func (s *AppState) UpsertQuestionLocal(botID, messageID string, q protocol.ToolQ
 	if botID == "" || messageID == "" {
 		return
 	}
-	s.patchMessageInBot(botID, messageID, func(m *protocol.MessageDTO) bool {
+	patchedCached, patchedStore, botMsgsSnap, storeMsgsSnap := s.patchMessageInBot(botID, messageID, func(m *protocol.MessageDTO) bool {
 		m.Questions = upsertQuestionSlice(m.Questions, q)
 		if q.Status == protocol.ToolQuestionPending && m.Status == protocol.MessageStatusStreaming {
 			m.Status = protocol.MessageStatusAwaitingQuestion
 		}
 		return true
 	})
+	if q.Status == protocol.ToolQuestionPending {
+		s.SetBotWaitingUser(botID, true)
+		return
+	}
+	if patchedCached || (len(botMsgsSnap) > 0 && !patchedStore) {
+		s.SyncBotWaitingUserFromMessages(botID, botMsgsSnap)
+		return
+	}
+	if len(storeMsgsSnap) > 0 {
+		s.SyncBotWaitingUserFromMessages(botID, storeMsgsSnap)
+		return
+	}
+	s.SetBotWaitingUser(botID, false)
 }
 
 // UpsertUIBlockLocal merges a server-validated UIBlockDTO into the target message's UIBlocks.
@@ -232,7 +245,7 @@ func (s *AppState) UpdateTodoItemsLocal(botID, messageID string, items []protoco
 	})
 }
 
-func (s *AppState) patchMessageInBot(botID, messageID string, mutate func(*protocol.MessageDTO) bool) {
+func (s *AppState) patchMessageInBot(botID, messageID string, mutate func(*protocol.MessageDTO) bool) (patchedCached bool, patchedStore bool, botMsgsSnap []protocol.MessageDTO, storeMsgsSnap []protocol.MessageDTO) {
 	var updated *protocol.MessageDTO
 	bs := s.peekBotState(botID)
 
@@ -258,6 +271,7 @@ func (s *AppState) patchMessageInBot(botID, messageID string, mutate func(*proto
 	if list, ok := s.cachedBotMessages[botID]; ok {
 		if next, changed := patchList(list); changed {
 			s.cachedBotMessages[botID] = next
+			patchedCached = true
 		}
 	}
 	if s.cachedMessagesBotID == botID {
@@ -265,11 +279,25 @@ func (s *AppState) patchMessageInBot(botID, messageID string, mutate func(*proto
 			s.cachedMessages = next
 		}
 	}
+	if list, ok := s.cachedBotMessages[botID]; ok {
+		botMsgsSnap = list
+	}
 	s.mu.Unlock()
 
-	if updated != nil {
-		if uid := s.currentUserID(); uid != "" && s.Store != nil {
+	if uid := s.currentUserID(); uid != "" && s.Store != nil {
+		if updated != nil {
 			_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{*updated})
+		} else if cached, err := s.Store.ListMessages(uid, botID, 100); err == nil {
+			for i := range cached {
+				if cached[i].ID == messageID {
+					if mutate(&cached[i]) {
+						_ = s.Store.UpsertMessages(uid, []protocol.MessageDTO{cached[i]})
+						patchedStore = true
+					}
+					break
+				}
+			}
+			storeMsgsSnap = cached
 		}
 	}
 
@@ -296,6 +324,7 @@ func (s *AppState) patchMessageInBot(botID, messageID string, mutate func(*proto
 			patchSig(s.Messages)
 		}
 	})
+	return patchedCached, patchedStore, botMsgsSnap, storeMsgsSnap
 }
 
 func upsertQuestionSlice(list []protocol.ToolQuestionDTO, item protocol.ToolQuestionDTO) []protocol.ToolQuestionDTO {

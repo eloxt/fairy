@@ -722,9 +722,6 @@ func renderPinnedBotTile(
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
 	})
-	streamingMemo := ui.NewMemo(func() bool {
-		return sh.App.StreamingBotIDs.Get()[botID]
-	})
 
 	tile := ui.Column().Group().
 		Label(func() string { return "置顶助手 " + metaMemo.Get().Name }).
@@ -766,7 +763,9 @@ func renderPinnedBotTile(
 
 	dnd.registerPinnedEl(botID, tile)
 	ui.OnCleanup(func() { dnd.unregisterPinnedEl(botID) })
-	attachSidebarDragPointer(tile, sh, dnd, botID, metaMemo.Peek, compactMemo)
+	gaze := newBotAvatarGazeHandle(72)
+	attachSidebarDragPointer(tile, sh, dnd, botID, metaMemo.Peek, compactMemo, gaze)
+	gaze.AttachHotzone(tile)
 
 	tile.OnClick(func() {
 		if dnd.consumeSuppressedClick(botID) {
@@ -787,7 +786,8 @@ func renderPinnedBotTile(
 			})
 		})
 
-		// Large scene-symbol avatar (52px in 2-col [SVG 44], 48px in 3-col [SVG 40]) via unified renderBotAvatarView
+		// V5.9 relaxed size (52px in 2-col, 48px in 3-col >=248px) + V2.17 rim-free Live 3D Bot avatar
+		// via unified renderBotAvatarView (redundant static streaming dot removed; unread dot independent).
 		isThreeColMemo := ui.NewMemo(func() bool {
 			cols, _ := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
 			return cols >= 3
@@ -796,8 +796,6 @@ func renderPinnedBotTile(
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
-			s.GroupHover(s.Scale(1.05)),
-			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
 				if isThreeColMemo.Get() {
 					return s.Size(48)
@@ -805,50 +803,24 @@ func renderPinnedBotTile(
 				return s.Size(52)
 			}),
 		).Children(func() {
-			ui.Show(isThreeColMemo, func() {
-				renderBotAvatarView(BotAvatarProps{
-					BotID:         botID,
-					Scene:         AvatarSceneSidebarPinned,
-					ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
-					ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
-					IsWorking:     streamingMemo.Get,
-					BoxSize:       48,
-					IconSize:      40,
-				})
-			}, func() {
-				renderBotAvatarView(BotAvatarProps{
-					BotID:         botID,
-					Scene:         AvatarSceneSidebarPinned,
-					ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
-					ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
-					IsWorking:     streamingMemo.Get,
-					BoxSize:       52,
-					IconSize:      44,
-				})
-			})
-			// Top-right badge: streaming takes priority over unread; cutout border dynamically tracks card fill
-			ui.Show(streamingMemo, func() {
-				ui.Box().Label("生成中").Tooltip("生成中").Style(
-					s.Position(s.Absolute),
-					s.Top(-1),
-					s.Right(-1),
-					s.Size(10),
-					s.Radius(999),
-					s.BorderWidth(2),
-					s.Dynamic(func() s.Attr {
-						border := sidebarSurfaceColor()
-						if selectedMemo.Get() {
-							border = sidebarSelectedBg()
-						}
-						return s.Of(
-							s.BorderColor(border),
-							s.Background(s.Palette.Accent),
-						)
-					}),
-				).PassThrough(true)
+			renderBotAvatarView(BotAvatarProps{
+				BotID:         botID,
+				Scene:         AvatarSceneSidebarPinned,
+				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
+				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+				IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
+				BoxSize:       52,
+				IconSize:      52,
+				Shell:         sh,
+				GetDipSize: func() float32 {
+					_, sz := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
+					return sz
+				},
+				Gaze:   gaze,
+				MaxFPS: 30,
 			})
 			ui.Show(func() bool {
-				return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
+				return metaMemo.Get().UnreadCount > 0
 			}, func() {
 				ui.Box().Label("未读").Style(
 					s.Position(s.Absolute),
@@ -1005,9 +977,6 @@ func renderSidebarBotRow(
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
 	})
-	streamingMemo := ui.NewMemo(func() bool {
-		return sh.App.StreamingBotIDs.Get()[botID]
-	})
 
 	row := ui.Row().Group().
 		Style(
@@ -1045,7 +1014,9 @@ func renderSidebarBotRow(
 
 	dnd.registerRowEl(botID, row)
 	ui.OnCleanup(func() { dnd.unregisterRowEl(botID) })
-	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo)
+	rowGaze := newBotAvatarGazeHandle(140)
+	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo, rowGaze)
+	rowGaze.AttachHotzone(row)
 
 	row.OnClick(func() {
 		if dnd.consumeSuppressedClick(botID) {
@@ -1084,24 +1055,18 @@ func renderSidebarBotRow(
 			).PassThrough(true)
 		}
 
-		// 40x40 avatar container (28x28 scene-symbol icon) via unified renderBotAvatarView
-		ui.Box().Style(
-			s.Size(40),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.NoShrink(true),
-			s.GroupHover(s.Scale(1.05)),
-			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
-		).Children(func() {
-			renderBotAvatarView(BotAvatarProps{
-				BotID:         botID,
-				Scene:         AvatarSceneSidebarRow,
-				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
-				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
-				IsWorking:     streamingMemo.Get,
-				BoxSize:       40,
-				IconSize:      28,
-			})
+		// V5.9 40x40 + V2.17 rim-free Live 3D Bot avatar via unified renderBotAvatarView (30 FPS active, outer row gaze)
+		renderBotAvatarView(BotAvatarProps{
+			BotID:         botID,
+			Scene:         AvatarSceneSidebarRow,
+			ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
+			ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
+			IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
+			BoxSize:       40,
+			IconSize:      40,
+			Shell:         sh,
+			Gaze:          rowGaze,
+			MaxFPS:        30,
 		})
 
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
@@ -1115,16 +1080,8 @@ func renderSidebarBotRow(
 					s.SingleLine(true),
 					s.Grow(1),
 				)
-				ui.Show(streamingMemo, func() {
-					ui.Box().Style(
-						s.Size(6.5),
-						s.Radius(999),
-						s.NoShrink(true),
-						s.Background(s.Palette.Accent),
-					).Tooltip("生成中")
-				})
 				ui.Show(func() bool {
-					return !streamingMemo.Get() && metaMemo.Get().UnreadCount > 0
+					return metaMemo.Get().UnreadCount > 0
 				}, func() {
 					ui.Box().Style(
 						s.Size(6.5),
@@ -1160,9 +1117,6 @@ func renderCompactRailBotItem(
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
-	})
-	streamingMemo := ui.NewMemo(func() bool {
-		return sh.App.StreamingBotIDs.Get()[botID]
 	})
 
 	row := ui.Row().Group().
@@ -1209,7 +1163,9 @@ func renderCompactRailBotItem(
 
 	dnd.registerRowEl(botID, row)
 	ui.OnCleanup(func() { dnd.unregisterRowEl(botID) })
-	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo)
+	railGaze := newBotAvatarGazeHandle(72)
+	attachSidebarDragPointer(row, sh, dnd, botID, metaMemo.Peek, compactMemo, railGaze)
+	railGaze.AttachHotzone(row)
 
 	row.OnClick(func() {
 		if dnd.consumeSuppressedClick(botID) {
@@ -1251,22 +1207,23 @@ func renderCompactRailBotItem(
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
-			s.GroupHover(s.Scale(1.05)),
-			ui.Animate(&ui.Transition{Pose: true, Animation: animBotSwitch180}),
 		).Children(func() {
 			renderBotAvatarView(BotAvatarProps{
 				BotID:         botID,
 				Scene:         AvatarSceneSidebarCompact,
 				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
-				IsWorking:     streamingMemo.Get,
+				IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
 				BoxSize:       42,
-				IconSize:      34,
+				IconSize:      42,
+				Shell:         sh,
+				Gaze:          railGaze,
+				MaxFPS:        30,
 			})
 			ui.Show(func() bool {
-				return streamingMemo.Get() || metaMemo.Get().UnreadCount > 0
+				return metaMemo.Get().UnreadCount > 0
 			}, func() {
-				ui.Box().Style(
+				ui.Box().Label("未读").Style(
 					s.Position(s.Absolute),
 					s.Top(0),
 					s.Right(0),
@@ -1746,21 +1703,26 @@ func renderSidebarDeleteBotDialog(sh *ShellUI) {
 	)
 }
 
-// renderNewBotDialog implements the V4.4 ultra-minimal 408px zero-scroll Create Bot dialog:
-// Strictly ONLY Name, 11-Color single-row swatches, 8x2 16-Icon scene-symbol grid, and Cancel/Create buttons.
+// renderNewBotDialog implements the V2.17 / V5.10 §六.2 440px zero-scroll Create Bot dialog:
+// Centered 96px Live 3D preview (116px overflow draw rect, dialog-wide hover gaze, random 14x10 vivid default),
+// Name input, unified 2x7 14-shape + 11-color appearance picker card, and Cancel/Create buttons.
 func renderNewBotDialog(sh *ShellUI) {
 	ctx := ui.Current()
 	name := ui.NewSignal("")
-	avatarColor := ui.NewSignal(protocol.DefaultBotAvatarColor)
-	avatarIcon := ui.NewSignal(protocol.DefaultBotAvatarIcon)
+	initShape, initColor := pickRandomBot3DAppearance()
+	avatarColor := ui.NewSignal(initColor)
+	avatarIcon := ui.NewSignal(initShape)
 	errMsg := ui.NewSignal("")
 	saving := ui.NewSignal(false)
 	var nameInputEl ui.Element
 
-	resetForm := func() {
+	resetForm := func(randomize bool) {
 		name.Set("")
-		avatarColor.Set(protocol.DefaultBotAvatarColor)
-		avatarIcon.Set(protocol.DefaultBotAvatarIcon)
+		if randomize {
+			shID, colID := pickRandomBot3DAppearance()
+			avatarIcon.Set(shID)
+			avatarColor.Set(colID)
+		}
 		errMsg.Set("")
 	}
 
@@ -1770,10 +1732,8 @@ func renderNewBotDialog(sh *ShellUI) {
 			openInit = true
 			return
 		}
-		if open != prev {
-			resetForm()
-		}
 		if open && !prev {
+			resetForm(true)
 			if ctx != nil {
 				ctx.Post(func() {
 					if nameInputEl.Valid() {
@@ -1781,6 +1741,8 @@ func renderNewBotDialog(sh *ShellUI) {
 					}
 				})
 			}
+		} else if !open && prev {
+			resetForm(false)
 		}
 	})
 
@@ -1820,7 +1782,7 @@ func renderNewBotDialog(sh *ShellUI) {
 					errMsg.Set(err.Error())
 					return
 				}
-				resetForm()
+				resetForm(false)
 				sh.NewBotDialogOpen.Set(false)
 				sh.ActiveRoute.Set(RouteChat)
 			})
@@ -1828,15 +1790,31 @@ func renderNewBotDialog(sh *ShellUI) {
 	}
 
 	ui.Dialog(sh.NewBotDialogOpen, func(panel ui.Element) {
-		panel.Label("新建助手弹窗").Style(modalPanelStyle(408, 600))
+		panel.Label("新建助手弹窗").Style(modalPanelStyle(440, 680))
+		dialogGaze := newBotAvatarGazeHandle(200)
+		dialogGaze.AttachHotzone(panel)
+
 		ui.Text("新建助手").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
 		})
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
-			// 1. Name (max 50 chars, auto-focus)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+			// 1. Centered 96x96 Live 3D Hero Preview (116x116 overflow draw rect, dialog-wide gaze, Q-bounce on switch)
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Align(s.Center), s.Height(104), s.Overflow(s.Visible)).Children(func() {
+				renderBotAvatarLive(botAvatarLiveOpts{
+					Shell:      sh,
+					GetIcon:    avatarIcon.Get,
+					GetColor:   avatarColor.Get,
+					DipSize:    96,
+					CanvasSize: 116,
+					Gaze:       dialogGaze,
+					MaxFPS:     60,
+				})
+			})
+
+			// 2. Name (max 50 chars, auto-focus)
 			ui.Field("名称", func() {
 				inp := ui.TextInput(name).
 					Placeholder("例如：代码助手").
@@ -1845,39 +1823,21 @@ func renderNewBotDialog(sh *ShellUI) {
 				nameInputEl = inp.Element
 			})
 
-			// 2. 11-Color Single-Row Swatches (22px circles, gap 8px)
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				ui.Text("颜色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-				renderBotColorSwatches(
-					avatarColor,
-					22,
-					8,
-					[][]botColorPreset{botColorPresets},
-					elevatedSurfaceColor(),
-					nil,
-				)
-			})
-
-			// 3. 8x2 Grid of 16 Style B Scene-Symbol Icons (40x40 cells, 26x26 icons, zero scroll)
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				ui.Text("头像").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-				renderBotAvatarGrid(
-					avatarIcon,
-					avatarColor,
-					8,
-					40,
-					40,
-					26,
-					6,
-					nil,
-				)
-			})
+			// 3. Unified V5.10 3D Appearance Picker (2x7 14 shapes + 1px divider + 11 colors single row)
+			renderBot3DAppearancePicker(
+				avatarIcon,
+				avatarColor,
+				false,
+				nil,
+				bot3DPickerSurfaceBg(),
+				nil,
+			)
 		})
 
 		dialogFooter(sh,
 			func() {
 				ghostActionBtn(sh, "取消", func() {
-					resetForm()
+					resetForm(false)
 					sh.NewBotDialogOpen.Set(false)
 				})
 			},

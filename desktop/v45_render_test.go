@@ -647,7 +647,7 @@ func TestHeadlessV45_InspectorDragResizeCenterClampAndAdaptiveSwatches(t *testin
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Default Inspector width is 282px; V5.9 moved color/avatar picker into the 268px Hero Popover (6 + 5 rows).
+	// 1. Default Inspector width is 282px; V5.10 upgraded Hero Popover to 332px with single-row 11 color swatches.
 	inspRect, ok := tt.Find("右侧详情栏")
 	if !ok || absF(inspRect.W-282) > 2 {
 		t.Fatalf("expected default Inspector width 282px, got ok=%v rect=%+v", ok, inspRect)
@@ -658,8 +658,8 @@ func TestHeadlessV45_InspectorDragResizeCenterClampAndAdaptiveSwatches(t *testin
 	tt.Frame()
 	c1, ok1 := tt.Find("颜色 石墨黑")
 	c7, ok7 := tt.Find("颜色 青碧")
-	if !ok1 || !ok7 || c7.Y <= c1.Y+10 {
-		t.Fatalf("expected 6+5 two-row swatches in 268px Hero Popover, got c1=%+v c7=%+v", c1, c7)
+	if !ok1 || !ok7 || absF(c7.Y-c1.Y) > 4 {
+		t.Fatalf("expected single-row 11 swatches in 332px V5.10 Hero Popover, got c1=%+v c7=%+v", c1, c7)
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()

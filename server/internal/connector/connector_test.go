@@ -172,13 +172,23 @@ func TestV26_AdminOAuthApp_CRUD_Validation_SecretPreserve_AndCascade(t *testing.
 		t.Fatalf("unexpected initial ListAdminOAuthApps: resp=%+v err=%v", listResp, err)
 	}
 
-	// Validation: bad icon/color, manual mode missing required fields, SSRF private URL with allow_private_ip=false.
+	// Validation: bad icon/color, Bot-only 3D avatar shapes rejected on OAuth connector apps (V2.17 decoupling),
+	// manual mode missing required fields, SSRF private URL with allow_private_ip=false.
 	if _, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
 		Name:           "BadIcon",
 		Icon:           "invalid_icon",
 		MCPEndpointURL: "https://mcp.example.com/mcp",
 	}); err == nil {
 		t.Fatal("expected error for invalid icon")
+	}
+	for _, botOnlyShape := range []string{"clover", "blob", "gem", "teardrop", "square"} {
+		if _, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+			Name:           "BotOnlyShape_" + botOnlyShape,
+			Icon:           botOnlyShape,
+			MCPEndpointURL: "https://mcp.example.com/mcp",
+		}); err == nil {
+			t.Fatalf("V2.17 decoupling violation: OAuth connector app accepted Bot-exclusive 3D shape %q", botOnlyShape)
+		}
 	}
 	if _, err := svc.CreateAdminOAuthApp(ctx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
 		Name:           "ManualIncomplete",

@@ -735,21 +735,36 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 	).Children(func() {
 		ui.Show(func() bool { return len(rowsMemo.Get()) == 0 }, func() {
 			emptyMeta := newChatHeaderMetaMemo(sh, bot)
-			ui.Column().Style(
+			emptyGaze := newBotAvatarGazeHandle(140)
+			emptyCol := ui.Column().Style(
 				s.Width(s.Fill),
 				s.Height(s.Fill),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Gap(10),
 				s.Padding(topPad, 24, botPad, 24),
-			).Children(func() {
-				renderBotAvatarView(BotAvatarProps{
-					BotID:         bot.ID,
-					Scene:         AvatarSceneChatEmpty,
-					ReactiveIcon:  func() string { return emptyMeta.Get().AvatarIcon },
-					ReactiveColor: func() string { return emptyMeta.Get().AvatarColor },
-					BoxSize:       56,
-					IconSize:      52,
+			)
+			emptyGaze.AttachHotzone(emptyCol)
+			emptyCol.Children(func() {
+				ui.Box().Style(
+					s.Size(64),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Overflow(s.Visible),
+				).Children(func() {
+					renderBotAvatarView(BotAvatarProps{
+						BotID:         bot.ID,
+						Scene:         AvatarSceneChatEmpty,
+						ReactiveIcon:  func() string { return emptyMeta.Get().AvatarIcon },
+						ReactiveColor: func() string { return emptyMeta.Get().AvatarColor },
+						BoxSize:       64,
+						IconSize:      64,
+						Shell:         sh,
+						CanvasSize:    76,
+						Gaze:          emptyGaze,
+						MaxFPS:        60,
+						WindowFocused: bindings.WindowFocused,
+					})
 				})
 				ui.Text(func() string {
 					return emptyMeta.Get().Name

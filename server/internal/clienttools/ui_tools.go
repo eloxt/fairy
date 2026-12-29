@@ -742,7 +742,7 @@ func ValidateUIWidgetSpec(in protocol.UIWidgetSpec) (protocol.UIWidgetSpec, stri
 		}
 		sc := in.SummaryCard
 		iconID := strings.ToLower(strings.TrimSpace(sc.IconID))
-		if !protocol.IsValidBotAvatarIcon(iconID) {
+		if !protocol.IsValidSceneIcon(iconID) {
 			return protocol.UIWidgetSpec{}, "", fmt.Errorf("summary_card.icon_id %q is not in the 16 preset safe icon allowlist", sc.IconID)
 		}
 		cardTitle := strings.TrimSpace(sc.Title)

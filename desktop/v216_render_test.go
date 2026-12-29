@@ -391,8 +391,8 @@ func TestHeadlessV216_InspectorPersistentHeroMemoryPruningSchedulesAndBotMCP(t *
 		t.Fatalf("open Hero Popover on Memory tab: %v", err)
 	}
 	tt.Frame()
-	if popRect, ok := tt.Find("选择头像与颜色"); !ok || popRect.W < 264 || popRect.W > 272 {
-		t.Fatalf("expected 268px Hero Avatar Popover, got ok=%v rect=%+v", ok, popRect)
+	if popRect, ok := tt.Find("选择头像与颜色"); !ok || popRect.W < 328 || popRect.W > 336 {
+		t.Fatalf("expected 332px V5.10 Hero Avatar Popover, got ok=%v rect=%+v", ok, popRect)
 	}
 	if err := tt.Click("颜色 珊瑚红"); err != nil {
 		t.Fatalf("click color coral in Hero Popover: %v", err)
@@ -748,7 +748,7 @@ func (r *recordingBotAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 	r.mu.Lock()
 	r.calls = append(r.calls, props)
 	r.mu.Unlock()
-	return svgSceneSymbolAvatarRenderer{}.Render(props)
+	return volumetric3DBotAvatarRenderer{}.Render(props)
 }
 
 func (r *recordingBotAvatarRenderer) snapshot() []BotAvatarProps {

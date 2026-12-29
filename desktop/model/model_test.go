@@ -2272,8 +2272,8 @@ func TestLocalStoreV43ToV44CachedBotsUpgradeAndFallback(t *testing.T) {
 	for _, b := range bots2 {
 		if b.ID == "bot-v44" {
 			foundV44 = true
-			if b.AvatarIcon != "terminal" || b.AvatarColor != "graphite" {
-				t.Fatalf("expected bot-v44 terminal/graphite, got %s/%s", b.AvatarIcon, b.AvatarColor)
+			if b.AvatarIcon != "square" || b.AvatarColor != "graphite" {
+				t.Fatalf("expected bot-v44 legacy terminal normalized to square/graphite, got %s/%s", b.AvatarIcon, b.AvatarColor)
 			}
 		}
 	}
@@ -2832,12 +2832,12 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 	mu.Lock()
 	gotArrival := append([]string(nil), patchArrival...)
 	mu.Unlock()
-	if len(gotArrival) != 2 || gotArrival[0] != "coral/spark" || gotArrival[1] != "violet/compass" {
-		t.Fatalf("expected strict FIFO server arrival [coral/spark violet/compass], got %v", gotArrival)
+	if len(gotArrival) != 2 || gotArrival[0] != "coral/spark" || gotArrival[1] != "violet/sparkle" {
+		t.Fatalf("expected strict FIFO server arrival [coral/spark violet/sparkle], got %v", gotArrival)
 	}
 
 	gotBot := app.findBot("bot-default")
-	if gotBot == nil || gotBot.AvatarColor != "violet" || gotBot.AvatarIcon != "compass" {
+	if gotBot == nil || gotBot.AvatarColor != "violet" || gotBot.AvatarIcon != "sparkle" {
 		t.Fatalf("serialized UpdateBot did not converge memory state: %+v", gotBot)
 	}
 	dbBots, err := st.ListBots("u-race")
@@ -2850,7 +2850,7 @@ func TestV44Round2_ConcurrentRaceSafetyAndAsyncDispatchDeleteSelectBot(t *testin
 			dbDefault = &dbBots[i]
 		}
 	}
-	if dbDefault == nil || dbDefault.AvatarColor != "violet" || dbDefault.AvatarIcon != "compass" {
+	if dbDefault == nil || dbDefault.AvatarColor != "violet" || dbDefault.AvatarIcon != "sparkle" {
 		t.Fatalf("serialized UpdateBot did not converge SQLite state: %+v", dbDefault)
 	}
 

@@ -7,14 +7,34 @@ import (
 )
 
 const (
-	DefaultBotAvatarIcon   = "spark"
+	DefaultBotAvatarIcon   = "clover"
 	DefaultBotAvatarColor  = "graphite"
+	DefaultSceneIcon       = "spark"
 	MaxBotNameRunes        = 50
 	MaxBotSectionNameRunes = 30
 )
 
-// ValidBotAvatarIcons is the single source of truth for the 16 Style B scene-symbol avatar icon IDs (PRD v1.5 / V4.4).
+// ValidBotAvatarIcons is the single source of truth for the 14 V2.17 3D volumetric dual-eye Bot shapes (2x7 grid).
 var ValidBotAvatarIcons = []string{
+	"blob",
+	"cloud",
+	"square",
+	"sparkle",
+	"clover",
+	"heart",
+	"flower",
+	"teardrop",
+	"tablet",
+	"wedge",
+	"house",
+	"star",
+	"hex",
+	"gem",
+}
+
+// ValidSceneIcons preserves the 16 flat Style B scene-symbol icon IDs exclusively for non-Bot surfaces
+// (OAuth connector apps, summary_card widgets, local command approval cards, auth page logo).
+var ValidSceneIcons = []string{
 	"spark",
 	"terminal",
 	"feather",
@@ -33,7 +53,29 @@ var ValidBotAvatarIcons = []string{
 	"briefcase",
 }
 
-// ValidBotAvatarColors is the single source of truth for the 11 dual-mode preset color IDs (PRD v1.5 / V4.4).
+// legacyBotAvatarIconMap provides deterministic, surjective mapping from legacy 16 flat icons
+// (plus historical "sparkles") onto the 14 V2.17 3D Bot shapes (PRD §3.3).
+var legacyBotAvatarIconMap = map[string]string{
+	"spark":     "clover",
+	"sparkles":  "clover",
+	"terminal":  "square",
+	"feather":   "flower",
+	"book":      "teardrop",
+	"compass":   "sparkle",
+	"bolt":      "star",
+	"coffee":    "blob",
+	"bulb":      "cloud",
+	"globe":     "tablet",
+	"calendar":  "house",
+	"chart":     "hex",
+	"wallet":    "wedge",
+	"plane":     "cloud",
+	"heart":     "heart",
+	"music":     "star",
+	"briefcase": "gem",
+}
+
+// ValidBotAvatarColors is the single source of truth for the 11 dual-mode preset color IDs (PRD v1.5 / V4.4 / V5.5).
 var ValidBotAvatarColors = []string{
 	"graphite",
 	"caramel",
@@ -51,6 +93,14 @@ var ValidBotAvatarColors = []string{
 var validBotAvatarIconSet = func() map[string]struct{} {
 	m := make(map[string]struct{}, len(ValidBotAvatarIcons))
 	for _, id := range ValidBotAvatarIcons {
+		m[id] = struct{}{}
+	}
+	return m
+}()
+
+var validSceneIconSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(ValidSceneIcons))
+	for _, id := range ValidSceneIcons {
 		m[id] = struct{}{}
 	}
 	return m
@@ -144,23 +194,46 @@ var botAvatarColorReferenceRGB = []rgbPreset{
 	{id: "slate", r: 0x73, g: 0x73, b: 0x73},
 }
 
-// IsValidBotAvatarIcon reports whether v strictly matches one of the 16 preset icon IDs.
+// IsValidBotAvatarIcon reports whether v strictly matches one of the 14 V2.17 3D Bot shape IDs.
 func IsValidBotAvatarIcon(v string) bool {
 	_, ok := validBotAvatarIconSet[strings.ToLower(strings.TrimSpace(v))]
 	return ok
 }
 
-// NormalizeBotAvatarIcon validates and normalizes a bot avatar icon ID against the 16-icon allowlist.
-// Legacy "sparkles" maps to "spark"; empty, free-form text, emoji, or unknown values fall back to DefaultBotAvatarIcon.
+// NormalizeBotAvatarIcon validates and normalizes a bot avatar icon ID against the 14-shape V2.17 allowlist.
+// Legacy 16 flat icon IDs (and "sparkles") deterministically map to their corresponding 3D shape;
+// empty, free-form text, emoji, or unknown values fall back to DefaultBotAvatarIcon ("clover").
 func NormalizeBotAvatarIcon(v string) string {
 	s := strings.ToLower(strings.TrimSpace(v))
-	if s == "" || s == "sparkles" {
+	if s == "" {
 		return DefaultBotAvatarIcon
 	}
 	if _, ok := validBotAvatarIconSet[s]; ok {
 		return s
 	}
+	if mapped, ok := legacyBotAvatarIconMap[s]; ok {
+		return mapped
+	}
 	return DefaultBotAvatarIcon
+}
+
+// IsValidSceneIcon reports whether v strictly matches one of the 16 flat non-Bot scene-symbol icon IDs.
+func IsValidSceneIcon(v string) bool {
+	_, ok := validSceneIconSet[strings.ToLower(strings.TrimSpace(v))]
+	return ok
+}
+
+// NormalizeSceneIcon validates and normalizes a non-Bot scene-symbol icon ID against the 16-icon allowlist.
+// Legacy "sparkles" maps to "spark"; empty or unknown values fall back to DefaultSceneIcon ("spark").
+func NormalizeSceneIcon(v string) string {
+	s := strings.ToLower(strings.TrimSpace(v))
+	if s == "" || s == "sparkles" {
+		return DefaultSceneIcon
+	}
+	if _, ok := validSceneIconSet[s]; ok {
+		return s
+	}
+	return DefaultSceneIcon
 }
 
 // NormalizeBotAvatarColor validates and normalizes a bot avatar color ID against the 11-color allowlist.

@@ -399,7 +399,7 @@ func TestV24B_E2E_AlwaysLoadedCore8_AskUserQuestion_CAS_AndFreeTextConvergence(t
 func TestV24B_E2E_TodoWrite_UIChart_UIWidget_Persistence_AndSSE(t *testing.T) {
 	fp := llm.NewFakeProvider()
 	var step atomic.Int32
-	validIcon := protocol.ValidBotAvatarIcons[0]
+	validIcon := protocol.ValidSceneIcons[0]
 
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if len(req.Tools) == 0 || req.DisableThinking {
