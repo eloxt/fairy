@@ -96,6 +96,7 @@ func renderAdminViewBody(sh *ShellUI) {
 						if sh.App != nil && sh.App.Client != nil {
 							go func() {
 								ctx := sh.App.SessionContext()
+								_, _ = sh.App.LoadAdminSystemPrompt(ctx)
 								_, _, _ = sh.App.LoadAdminSystemSettings(ctx)
 								_, _ = sh.App.LoadAdminWebSearchConfig(ctx)
 								_, _ = sh.App.LoadAdminAttachmentStorage(ctx)
@@ -2763,6 +2764,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		ui.Text("系统").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+			// --- V2.11 Global System Prompt Editor (V5.6 Native Monochrome, Top of System Tab) ---
+			renderAdminSystemPromptSection(sh)
+
 			// --- Web Search Configuration (V2.4-A: Tavily / Brave / Serper / SearXNG + Test Search) ---
 			ui.Column().Style(s.Width(s.Fill)).Children(func() {
 				sectionHeader("联网搜索", func() {

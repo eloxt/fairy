@@ -626,17 +626,18 @@ func TestP1_2_ToolStartDoesNotOverwriteExplicitServerStatus(t *testing.T) {
 		t.Fatalf("P1-2: expected visible delta to clear StatusText and reset hasServerStatus, status=%q hasSrv=%v", run1.GetStatusText(), run1.HasServerStatus())
 	}
 
-	// Scenario 2: Without SSEEventStatus, SSEEventToolStart still falls back to StatusText.
+	// Scenario 2 (V2.11 AC #13): Without SSEEventStatus, SSEEventToolStart MUST NOT fall back to StatusText;
+	// Shimmer stays on neutral DefaultThinkingStatus ("思考中…") while ToolStatus updates internally.
 	run2 := app.AttachRunStream("bot-1", "run-p12-2", "u-2", "a-2")
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if run2.GetStatusText() == "正在查看网页…" {
+		if run2.GetToolStatus() == "正在查看网页…" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := run2.GetStatusText(); got != "正在查看网页…" {
-		t.Fatalf("P1-2: expected fallback StatusText from tool_start when no SSEEventStatus sent, got %q", got)
+	if got := run2.GetStatusText(); got != DefaultThinkingStatus {
+		t.Fatalf("V2.11 AC #13: tool_start must NOT populate fallback StatusText; want %q, got %q", DefaultThinkingStatus, got)
 	}
 	close(gate2)
 	<-run2.finishedCh

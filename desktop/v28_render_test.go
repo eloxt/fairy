@@ -214,7 +214,7 @@ func TestHeadlessV28_AdminMemoryExtractHealthRow_LightDark(t *testing.T) {
 					}
 				}
 				renderRootView(sh)
-			}, 1360, 1100)
+			}, 1360, 3200)
 
 			sh.ActiveRoute.Set(RouteAdmin)
 			sh.AdminTab.Set(AdminTabSystem)

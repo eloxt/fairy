@@ -104,7 +104,7 @@ func TestHeadlessV261_AdminOutboundSSRFModes_LightAndDark(t *testing.T) {
 					sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
 				}
 				renderRootView(sh)
-			}, 1280, 2200)
+			}, 1280, 3200)
 			tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 			tt.Frame()
 
