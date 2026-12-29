@@ -441,12 +441,12 @@ func TestV213_DefaultPromptIncludesGuidanceWithoutOverwritingCustom(t *testing.T
 	}, time.Now().UTC(), "Asia/Shanghai", "")
 
 	for _, expected := range []string{
-		"[历史会话主动检索（search_conversations）]",
+		"Proactive Conversation Search (`search_conversations`)",
 		`scope="current_bot"`,
 		"`bot_name`",
 		`expand_id`,
-		"不可信参考资料",
-		"严禁泄露工具名或内部 ID",
+		"untrusted reference data",
+		"NEVER expose internal implementation details",
 	} {
 		if !strings.Contains(prefix, expected) {
 			t.Fatalf("default SystemPrefix missing PRD Appendix A guidance %q", expected)

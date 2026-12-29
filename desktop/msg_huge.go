@@ -487,6 +487,10 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 		chunkOpts := &markdown.Options{
 			Theme:              assistantMarkdownTheme,
 			PreserveLineBreaks: true,
+			OnLink: func(dest string) bool {
+				openExternalMarkdownLink(sh, dest)
+				return true
+			},
 		}
 		listEl := ui.List(chunksMemo, func(ch hugeMessageChunk) string { return ch.Key }, func(ch hugeMessageChunk, _ ui.ListRow) {
 			ui.Box().Style(s.Width(s.Fill), s.Padding(4, 2)).Children(func() {

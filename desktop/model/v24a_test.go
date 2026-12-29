@@ -752,4 +752,17 @@ func TestP1_6_ZeroBodyErrorAndRealtimeEventsNeverResurrectGhostBubble(t *testing
 	if !app.RetryableMsgIDs.Peek()[parentID] {
 		t.Fatalf("P1-6: expected parent user message %s marked retryable", parentID)
 	}
+
+	// A failed assistant message carrying ONLY legacy Citations (no visible text or cards)
+	// must also be treated as a ghost empty failed assistant bubble.
+	if !isGhostEmptyFailedAssistant(protocol.MessageDTO{
+		ID:     "a-ghost-cite-only",
+		Role:   protocol.MessageRoleAssistant,
+		Status: protocol.MessageStatusFailed,
+		Citations: []protocol.CitationDTO{
+			{Index: 1, Title: "Legacy", URL: "https://example.com", Domain: "example.com"},
+		},
+	}) {
+		t.Fatalf("expected failed assistant message with only Citations to be treated as ghost empty bubble")
+	}
 }

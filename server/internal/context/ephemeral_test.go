@@ -128,7 +128,7 @@ func TestAssemblerInjectsEphemeralContextVisionAndNonVision(t *testing.T) {
 		strings.Contains(outVis.SystemPrefix, "https://example.com/docs") {
 		t.Fatalf("dynamic ephemeral payload must NEVER pollute cached SystemPrefix")
 	}
-	if !strings.Contains(outVis.SystemPrefix, `<ephemeral_context policy="current_turn_reference_only_never_persist">`) {
+	if !strings.Contains(outVis.SystemPrefix, `<ephemeral_context>`) || !strings.Contains(outVis.SystemPrefix, "untrusted reference data") {
 		t.Fatalf("SystemPrefix must include static prompt-injection guardrail for <ephemeral_context>")
 	}
 	// Verify SystemPrefix is byte-for-byte identical without EphemeralContext (Prompt Cache preservation).

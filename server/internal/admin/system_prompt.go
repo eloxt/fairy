@@ -85,7 +85,7 @@ func buildAdminSystemPromptDTO(cfg *store.AdminSystemPromptConfig) *protocol.Adm
 	dto := &protocol.AdminSystemPromptDTO{
 		Template:              normalized,
 		DefaultTemplate:       defTmpl,
-		IsDefault:             cfg.IsDefault,
+		IsDefault:             normalized == defTmpl,
 		Version:               cfg.Version,
 		ForceEffectiveVersion: cfg.ForceEffectiveVersion,
 		UpdatedBy:             cfg.UpdatedBy,

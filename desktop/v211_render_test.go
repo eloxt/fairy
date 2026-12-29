@@ -553,7 +553,7 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 			if !tt.HasText("✓ 已复制") {
 				t.Fatalf("theme=%s expected ✓ 已复制 after copying preview", themeMode)
 			}
-			if got, _ := copiedPreview.Load().(string); strings.Contains(got, "Interaction & Workflow Preferences") {
+			if got, _ := copiedPreview.Load().(string); strings.Contains(got, "## Interaction & Workflow Preferences") {
 				t.Fatalf("theme=%s expected empty procedural heading folded in preview, got %q", themeMode, got)
 			}
 			if err := tt.Click("关闭"); err != nil {
@@ -1183,5 +1183,37 @@ func TestHeadlessV211_ExportVisualScreenshots(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(shotDir, name)); err != nil {
 			t.Fatalf("missing exported screenshot %s: %v", name, err)
 		}
+	}
+}
+
+func TestHeadlessV211_AdminSystemPromptUpgrade_ResetButtonEnabledWhenTemplateDiffers(t *testing.T) {
+	sh := newTestShell(t)
+	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "owner-1", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	sh.App.SetGate(model.GateReady)
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+
+	legacyTmpl := "你是 {{bot_name}}，旧版默认系统提示词。send_message <fairy_status> <retrieved_context> {{procedural_preferences}}"
+	updatedAt := time.Now().UTC().Add(-time.Hour)
+	sh.App.AdminSystemPrompt.Set(&protocol.AdminSystemPromptDTO{
+		Template:        legacyTmpl,
+		DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+		IsDefault:       false, // P1-1: server computes normalized == defTmpl -> false after default upgrade
+		Version:         1,
+		UpdatedByName:   "Owner",
+		UpdatedAt:       &updatedAt,
+		Placeholders:    prompttmpl.SupportedPlaceholders(),
+		Validation:      prompttmpl.ValidateTemplate(legacyTmpl),
+	})
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 960)
+	tt.Frame()
+
+	if err := tt.Click("恢复默认"); err != nil {
+		t.Fatalf("click 恢复默认: %v", err)
+	}
+	tt.Frame()
+	if !sh.HasBlockingModalOpen() || !tt.HasText("恢复默认系统提示词") {
+		t.Fatalf("P1-1: expected 恢复默认 button enabled when IsDefault=false and Template!=DefaultTemplate, modalOpen=%v texts=%v", sh.HasBlockingModalOpen(), tt.Texts())
 	}
 }

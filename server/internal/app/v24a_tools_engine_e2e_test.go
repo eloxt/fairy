@@ -448,22 +448,25 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 	if len(step0Tools) != 11 || !step0Tools["web_search"] || !step0Tools["send_message"] || !step0Tools["search_conversations"] {
 		t.Fatalf("V2.11+V2.13: expected exactly 11 core tools including send_message, web_search and search_conversations, got %d: %v", len(step0Tools), step0Tools)
 	}
-	sawCitationsSSE := false
+	sawWebSearchToolEnd := false
 	for _, ev := range evts {
 		if ev.Event == protocol.SSEEventToolEnd {
 			b, _ := json.Marshal(ev.Data)
 			var p protocol.SSEToolEndPayload
 			_ = json.Unmarshal(b, &p)
-			if p.ToolName == "web_search" && len(p.Citations) == 1 && p.Citations[0].URL == "https://docs.fairy.test/v24" {
-				sawCitationsSSE = true
+			if p.ToolName == "web_search" {
+				sawWebSearchToolEnd = true
+				if len(p.Citations) != 0 {
+					t.Fatalf("expected web_search SSE tool_end event to emit zero citations, got %+v", p.Citations)
+				}
 			}
 		}
 	}
-	if !sawCitationsSSE {
-		t.Fatalf("expected web_search SSE tool_end event to include structured citations")
+	if !sawWebSearchToolEnd {
+		t.Fatalf("expected web_search SSE tool_end event")
 	}
 
-	// Verify persisted message has citations.
+	// Verify persisted message has zero citations.
 	resp, raw = env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=10", token, nil)
 	msgs := decodeEnvelope[protocol.ListMessagesResponse](t, raw).Data.Messages
 	var foundCitations int
@@ -472,8 +475,8 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SearXNGInternal_Citations_A
 			foundCitations += len(m.Citations)
 		}
 	}
-	if foundCitations != 1 {
-		t.Fatalf("expected 1 persisted citation on assistant message, got %d", foundCitations)
+	if foundCitations != 0 {
+		t.Fatalf("expected 0 persisted citations on assistant message, got %d", foundCitations)
 	}
 
 	// 5. PM-3: SearXNG configured against loopback/internal container address succeeds WITHOUT custom search client override!

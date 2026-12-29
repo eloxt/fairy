@@ -16,6 +16,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
+	"github.com/eloxt/fairy/shared/prompttmpl"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -550,7 +551,7 @@ func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
 	})
 	botDefault, _ := st.CreateBot(ctx, store.Bot{ID: "bot-ac7-def", UserID: "u-ac7", Name: "FairyDefault", ModelID: &mod.ID})
 
-	// 1. Default template (no custom admin prompt saved) includes V2.14 [压缩摘要指针回溯].
+	// 1. Default template (no custom admin prompt saved) includes PRD Appendix A English baseline & V2.14 Lossless Summary Pointer Recall.
 	outDefault, err := asm.Assemble(ctx, AssembleInput{
 		UserID:      "u-ac7",
 		Bot:         botDefault,
@@ -561,13 +562,13 @@ func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Assemble default: %v", err)
 	}
-	for _, needle := range []string{"[压缩摘要指针回溯]", "search_conversations(expand_id=", "attachment_read(attachment_id="} {
+	for _, needle := range []string{"Lossless Summary Pointer Recall", "search_conversations(expand_id=", "attachment_read(attachment_id=", "synthesize the answer naturally"} {
 		if !strings.Contains(outDefault.SystemPrefix, needle) {
-			t.Fatalf("default SystemPrefix missing V2.14 pointer guidance %q", needle)
+			t.Fatalf("default SystemPrefix missing PRD Appendix A guidance %q", needle)
 		}
 	}
 
-	// 2. When admin has saved a custom system prompt template, V2.14 built-in update MUST NOT overwrite it.
+	// 2. When admin has saved a custom system prompt template, built-in default update MUST NOT overwrite it.
 	customTmpl := "Custom Enterprise Persona for {{bot_name}} on {{local_date}} ({{timezone}}) {{procedural_preferences}}"
 	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
 		Template:         customTmpl,
@@ -597,8 +598,37 @@ func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
 	if !strings.Contains(outCustom.SystemPrefix, "Custom Enterprise Persona for FairyCustom") {
 		t.Fatalf("expected custom admin template preserved, got:\n%s", outCustom.SystemPrefix)
 	}
-	if strings.Contains(outCustom.SystemPrefix, "[压缩摘要指针回溯]") {
-		t.Fatalf("V2.14 default template MUST NOT overwrite admin custom template:\n%s", outCustom.SystemPrefix)
+	if strings.Contains(outCustom.SystemPrefix, "Lossless Summary Pointer Recall") {
+		t.Fatalf("default template MUST NOT overwrite admin custom template:\n%s", outCustom.SystemPrefix)
+	}
+
+	// 3. Resetting back to default restores the unified English default template.
+	if _, err := st.SaveAdminSystemPromptConfig(ctx, store.AdminSystemPromptUpdate{
+		Template:         prompttmpl.DefaultSystemPromptTemplate,
+		IsDefault:        true,
+		ApplyImmediately: true,
+		UpdatedBy:        "admin-1",
+		UpdatedByName:    "Admin",
+		Now:              t0.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("reset SaveAdminSystemPromptConfig: %v", err)
+	}
+	if cp, ok := asm.AdminSystemPromptProvider().(*CachedAdminSystemPromptProvider); ok {
+		cp.Invalidate()
+	}
+	botReset, _ := st.CreateBot(ctx, store.Bot{ID: "bot-ac7-reset", UserID: "u-ac7", Name: "FairyReset", ModelID: &mod.ID})
+	outReset, err := asm.Assemble(ctx, AssembleInput{
+		UserID:      "u-ac7",
+		Bot:         botReset,
+		Model:       mod,
+		UserMessage: store.Message{ID: "u-ac7-3", BotID: botReset.ID, UserID: "u-ac7", Role: protocol.MessageRoleUser, Content: "你好"},
+		Now:         t0.Add(2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble reset: %v", err)
+	}
+	if !strings.Contains(outReset.SystemPrefix, "You are FairyReset,") || !strings.Contains(outReset.SystemPrefix, "Lossless Summary Pointer Recall") {
+		t.Fatalf("expected reset to restore unified English default template, got:\n%s", outReset.SystemPrefix)
 	}
 }
 

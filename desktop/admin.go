@@ -3404,7 +3404,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				insetGroup(func() {
 					insetRow(
 						"启用联网搜索",
-						"启用后助手可主动检索最新网络资讯并在气泡底部附带来源链接；未配置或停用时对用户静默隐藏",
+						"启用后助手可按需实时检索互联网最新信息",
 						false,
 						func() {
 							fairySwitch(wsEnabledSig, "").Label("启用联网搜索")

@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/model"
+	"github.com/eloxt/fairy/shared/prompttmpl"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -35,6 +36,11 @@ func assertNoTechnicalJargon(t *testing.T, texts []string, contextName string) {
 	t.Helper()
 	banned := []string{"NO_OUTPUT", "<fairy_no_output", "<fairy_notification", "sleep_archive", "sleep_merge", "cron"}
 	for _, txt := range texts {
+		// Admin -> System includes the admin-only system prompt template editor whose PRD Appendix A
+		// default intentionally documents the hidden <fairy_no_output/> monitoring protocol.
+		if strings.HasPrefix(contextName, "AdminMemorySleep-") && txt == prompttmpl.DefaultSystemPromptTemplate {
+			continue
+		}
 		low := strings.ToLower(txt)
 		for _, bad := range banned {
 			if strings.Contains(low, strings.ToLower(bad)) {
