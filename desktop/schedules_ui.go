@@ -724,7 +724,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 							s.Dynamic(func() s.Attr {
 								if kindIdx.Get() == i {
 									return s.Of(
-										s.Background(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
+										s.Background(s.Palette.Accent),
 										s.BorderColor(s.Transparent),
 									)
 								}
@@ -746,7 +746,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 									return s.Of(
 										s.FontSize(12),
 										s.FontWeight(s.Medium),
-										s.TextColor(s.LightDark(s.Hex("#FFFFFF"), s.Hex("#141414"))),
+										s.TextColor(s.Palette.AccentText),
 									)
 								}
 								return s.Of(
@@ -849,7 +849,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, bindings chat
 								Children(func() {
 									ui.Text(short).Style(s.Dynamic(func() s.Attr {
 										if weekdaysSig.Get()[iso] {
-											return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
+											return s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.AccentText))
 										}
 										return s.Of(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 									}))
@@ -1150,7 +1150,7 @@ func renderScheduleCard(
 			})
 
 			ui.Box().Style(s.NoShrink(true), s.PaddingTop(1)).Children(func() {
-				sw := ui.Switch(swSig, "").Label("启停提醒 " + truncateText(scheduleCardDisplayText(sc), 12))
+				sw := fairySwitch(swSig, "").Label("启停提醒 " + truncateText(scheduleCardDisplayText(sc), 12))
 				sw.Disabled(func() bool {
 					return sh.App.OfflineMode.Get() || togglingIDs.Get()[sc.ID]
 				})

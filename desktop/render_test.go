@@ -4019,15 +4019,15 @@ func TestHeadlessV44_MinimalBotCreation16Icons11ColorsAndSettingsSync(t *testing
 		}
 	}
 	graphite := lookupBotColorPreset("graphite")
-	if graphite.LightHex != "#1C1C1E" || graphite.DarkIconHex != "#E5E5EA" || graphite.DarkBubbleHex != "#3A3A42" || graphite.DarkBubbleFg != "#F5F5F7" {
+	if graphite.LightHex != "#171717" || graphite.DarkIconHex != "#E5E5E5" || graphite.DarkBubbleHex != "#303030" || graphite.DarkBubbleFg != "#F2F2F2" {
 		t.Fatalf("unexpected graphite calibration: %+v", graphite)
 	}
 	slate := lookupBotColorPreset("slate")
-	if slate.LightHex != "#6B7280" || slate.DarkIconHex != "#A1A6B3" || slate.DarkBubbleHex != "#4B515C" || slate.DarkBubbleFg != "#FFFFFF" {
+	if slate.LightHex != "#737373" || slate.DarkIconHex != "#A3A3A3" || slate.DarkBubbleHex != "#525252" || slate.DarkBubbleFg != "#FFFFFF" {
 		t.Fatalf("unexpected slate calibration: %+v", slate)
 	}
-	if fallback := lookupBotColorPreset("unknown-hex"); fallback.ID != "emerald" {
-		t.Fatalf("invalid color ID must fall back to emerald, got %+v", fallback)
+	if fallback := lookupBotColorPreset("unknown-hex"); fallback.ID != "graphite" {
+		t.Fatalf("invalid color ID must fall back to graphite, got %+v", fallback)
 	}
 
 	// 3. Mock backend capturing POST /v1/bots and PATCH /v1/bots/{id}

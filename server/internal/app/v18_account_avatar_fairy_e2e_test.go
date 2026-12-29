@@ -536,7 +536,7 @@ func TestE2E_V18_DefaultFairyBot_Owner_ApprovedUser_AndConcurrentLegacyBootstrap
 		t.Fatalf("expected owner to have 1 default Fairy bot, got %d", len(ownerBoot.Bots))
 	}
 	ownerFairy := ownerBoot.Bots[0]
-	if ownerFairy.Name != "Fairy" || !ownerFairy.IsDefault || ownerFairy.AvatarIcon != "spark" || ownerFairy.AvatarColor != "emerald" {
+	if ownerFairy.Name != "Fairy" || !ownerFairy.IsDefault || ownerFairy.AvatarIcon != "spark" || ownerFairy.AvatarColor != protocol.DefaultBotAvatarColor {
 		t.Fatalf("unexpected owner default bot: %+v", ownerFairy)
 	}
 	resp, _ = env.doJSON(t, http.MethodDelete, "/v1/bots/"+ownerFairy.ID, ownerAuth.AccessToken, nil)
@@ -623,7 +623,7 @@ func TestE2E_V18_DefaultFairyBot_Owner_ApprovedUser_AndConcurrentLegacyBootstrap
 					return
 				}
 				boot := decodeEnvelope[protocol.SyncBootstrapResponse](t, b).Data
-				if len(boot.Bots) != 1 || boot.Bots[0].Name != "Fairy" || !boot.Bots[0].IsDefault || boot.Bots[0].AvatarIcon != "spark" || boot.Bots[0].AvatarColor != "emerald" {
+				if len(boot.Bots) != 1 || boot.Bots[0].Name != "Fairy" || !boot.Bots[0].IsDefault || boot.Bots[0].AvatarIcon != "spark" || boot.Bots[0].AvatarColor != protocol.DefaultBotAvatarColor {
 					errs[idx] = io.ErrShortWrite
 					return
 				}
@@ -635,7 +635,7 @@ func TestE2E_V18_DefaultFairyBot_Owner_ApprovedUser_AndConcurrentLegacyBootstrap
 					return
 				}
 				list := decodeEnvelope[protocol.ListBotsResponse](t, b).Data
-				if len(list.Bots) != 1 || list.Bots[0].Name != "Fairy" || !list.Bots[0].IsDefault || list.Bots[0].AvatarIcon != "spark" || list.Bots[0].AvatarColor != "emerald" {
+				if len(list.Bots) != 1 || list.Bots[0].Name != "Fairy" || !list.Bots[0].IsDefault || list.Bots[0].AvatarIcon != "spark" || list.Bots[0].AvatarColor != protocol.DefaultBotAvatarColor {
 					errs[idx] = io.ErrShortWrite
 					return
 				}

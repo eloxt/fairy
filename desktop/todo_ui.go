@@ -54,7 +54,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 		}
 	})
 
-	inProgressRowTint := s.LightDark(s.RGBA(22, 154, 86, 0.05), s.RGBA(52, 211, 153, 0.08))
+	inProgressRowTint := s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))
 
 	ui.Dynamic(func() {
 		items := todoItemsMemo.Get()
@@ -101,7 +101,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 						if allDone {
 							ui.Icon(svgCheck).Style(
 								s.Size(13),
-								s.TextColor(emeraldBadgeTextColor()),
+								s.TextColor(s.Palette.Success),
 								s.NoShrink(true),
 							)
 						} else {
@@ -154,7 +154,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 					})
 				})
 
-				// 3px rounded emerald progress bar
+				// 3px rounded monochrome progress bar
 				ui.Box().Style(
 					s.Width(s.Fill),
 					s.Height(3),
@@ -191,7 +191,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 									ui.Icon(svgCheck).Style(
 										s.Size(12.5),
 										s.MarginTop(2.5),
-										s.TextColor(emeraldBadgeTextColor()),
+										s.TextColor(s.Palette.Success),
 										s.NoShrink(true),
 									)
 									ui.Text(it.Title).Style(

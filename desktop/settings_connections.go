@@ -854,7 +854,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 												statusDot(dotCol)
 												ui.Text(srv.Name).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 												if srv.ForceReadOnly {
-													statusPill("仅只读", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+													statusPill("仅只读", mutedBadgeTextColor(), mutedBadgeBgColor())
 												}
 												if srv.AllowPrivateIP {
 													statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
@@ -863,7 +863,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 											ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 										})
 									})
-									ui.Switch(rowToggle, "").Label("启用 " + srv.Name)
+									fairySwitch(rowToggle, "").Label("启用 " + srv.Name)
 								})
 							}
 						})
@@ -986,7 +986,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 										})
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-										ui.Switch(rowToggle, "").Label("启用 " + srv.Name)
+										fairySwitch(rowToggle, "").Label("启用 " + srv.Name)
 										ui.ButtonBase().
 											Label("测试 " + srv.Name).
 											Style(
