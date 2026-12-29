@@ -85,9 +85,9 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 			s.Radius(10),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Background(botIconColorForID(protocol.DefaultBotAvatarColor)),
-			s.Hover(s.Opacity(0.90)),
-			s.Pressed(s.Scale(0.985)),
+			s.Background(s.Palette.Accent),
+			s.Hover(s.Background(s.Palette.AccentHover)),
+			s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.985)),
 			s.Disabled(s.Opacity(0.42)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
@@ -107,7 +107,7 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 		}
 	}
 	return btn.Children(func() {
-		ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
+		ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.AccentText))
 	})
 }
 
@@ -115,7 +115,7 @@ func renderFairySparkMark(size float32) {
 	ui.Icon(botAvatarSVG(protocol.DefaultBotAvatarIcon)).Style(
 		s.Size(size),
 		s.NoShrink(true),
-		s.TextColor(botIconColorForID(protocol.DefaultBotAvatarColor)),
+		s.TextColor(s.Palette.Text),
 	)
 }
 

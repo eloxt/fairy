@@ -291,7 +291,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									s.TextColor(s.Palette.TextMuted),
 								)
 							})
-							ui.Switch(confirmHighRiskSig, "").Label("高危删除或系统级命令仍需确认")
+							fairySwitch(confirmHighRiskSig, "").Label("高危删除或系统级命令仍需确认")
 						})
 					})
 				})
@@ -344,7 +344,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							}
 						})
-						ui.Switch(quickChatAutoCtxSig, "").Label("呼出瞬时悬浮问时自动感知当前上下文")
+						fairySwitch(quickChatAutoCtxSig, "").Label("呼出瞬时悬浮问时自动感知当前上下文")
 					})
 				})
 			})
@@ -379,7 +379,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									ui.Column().Style(s.Gap(4)).Children(func() {
 										ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
 											if st.Granted {
-												statusPill("已授权", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+												statusPill("已授权", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 											} else {
 												statusPill("未开启屏幕录制权限", reauthBadgeTextColor(), reauthBadgeBgColor())
 												ghostActionBtn(sh, "前往系统设置", func() {
@@ -404,13 +404,13 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							}
 						})
-						ui.Switch(allowScreenSig, "").Label("允许截屏查看当前画面")
+						fairySwitch(allowScreenSig, "").Label("允许截屏查看当前画面")
 					})
 
 					insetGroupDivider()
 
 					insetRow("允许读写剪贴板", "允许助手读取剪贴板内容或将结果复制到剪贴板", false, func() {
-						ui.Switch(allowClipboardSig, "").Label("允许读写剪贴板")
+						fairySwitch(allowClipboardSig, "").Label("允许读写剪贴板")
 					})
 				})
 			})
@@ -484,7 +484,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						"始终自动拦截 .ssh、.env、私钥等敏感凭证文件",
 						false,
 						func() {
-							ui.Switch(allowFileWriteSig, "").Label("允许新建和修改授权目录内的文件")
+							fairySwitch(allowFileWriteSig, "").Label("允许新建和修改授权目录内的文件")
 						},
 					)
 				})
@@ -496,7 +496,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 			sectionHeader("快捷操作", nil)
 			insetGroup(func() {
 				insetRow("允许打开网页、本地文件和应用", "允许助手在你的电脑上打开网页链接、定位文件或启动应用", false, func() {
-					ui.Switch(allowOpenResSig, "").Label("允许打开网页、本地文件和应用")
+					fairySwitch(allowOpenResSig, "").Label("允许打开网页、本地文件和应用")
 				})
 			})
 		})
@@ -506,7 +506,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 			sectionHeader("进阶能力", nil)
 			insetGroup(func() {
 				insetRow("允许执行本机命令", "允许助手在授权目录内运行终端命令或脚本，请谨慎开启", false, func() {
-					ui.Switch(allowShellExecSig, "").Label("允许执行本机命令")
+					fairySwitch(allowShellExecSig, "").Label("允许执行本机命令")
 				})
 			})
 		})
@@ -621,7 +621,7 @@ func renderPermissionModeOption(title, desc string, selected func() bool, onSele
 				}),
 			).Children(func() {
 				ui.Show(selected, func() {
-					ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+					ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Palette.AccentText))
 				})
 			})
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {

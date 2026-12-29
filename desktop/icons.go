@@ -304,13 +304,13 @@ func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.
 func hexToRGBAWithAlpha(hex string, alpha float32) s.Color {
 	h := strings.TrimPrefix(strings.TrimSpace(hex), "#")
 	if len(h) != 6 {
-		return s.RGBA(22, 154, 86, alpha)
+		return s.RGBA(115, 115, 115, alpha)
 	}
 	r, err1 := strconv.ParseUint(h[0:2], 16, 8)
 	g, err2 := strconv.ParseUint(h[2:4], 16, 8)
 	b, err3 := strconv.ParseUint(h[4:6], 16, 8)
 	if err1 != nil || err2 != nil || err3 != nil {
-		return s.RGBA(22, 154, 86, alpha)
+		return s.RGBA(115, 115, 115, alpha)
 	}
 	return s.RGBA(uint8(r), uint8(g), uint8(b), alpha)
 }

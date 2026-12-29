@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -326,11 +327,8 @@ func TestHeadlessV24A_TimeDividersAndOuterSideActions(t *testing.T) {
 	if got := formatTimeSeparatorAt(time.Date(2025, 12, 23, 18, 52, 0, 0, loc), ref); got != "2025年12月23日 18:52" {
 		t.Fatalf("cross-year separator = %q, want 2025年12月23日 18:52", got)
 	}
-	if got := formatHoverMinuteTimeAt(time.Date(2026, 12, 25, 11, 42, 0, 0, loc), ref); got != "11:42" {
-		t.Fatalf("today hover time = %q, want 11:42", got)
-	}
 
-	// Render timeline with 3 messages: yesterday, today T0, today T0+2m (no divider), today T0+10m (divider)
+	// Render timeline with 4 messages: yesterday, today T0, today T0+2m (no divider), today T0+10m (divider)
 	sh := newTestShell(t)
 	sh.App.SetCurrentUser(&protocol.UserDTO{ID: "u1", Nickname: "Zane", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
 	sh.App.SetGate(model.GateReady)
@@ -380,6 +378,49 @@ func TestHeadlessV24A_TimeDividersAndOuterSideActions(t *testing.T) {
 	if len(quoteBtns) < 4 || len(copyBtns) < 4 {
 		t.Fatalf("expected 引用 & 复制 side buttons on all 4 messages, got quote=%d copy=%d", len(quoteBtns), len(copyBtns))
 	}
+
+	// V5.5 Item 129: Hovering user & assistant messages must NOT display side hover timestamps
+	// or exact-time tooltips; only centered timeline dividers show timestamps while 引用/复制 stay bottom-aligned.
+	exactDateFragment := fmt.Sprintf("%d年%d月%d日", nowLocal.Year(), int(nowLocal.Month()), nowLocal.Day())
+	for _, msgText := range []string{"两分钟后追问", "今天九点回复"} {
+		rect, ok := tt.Find(msgText)
+		if !ok {
+			t.Fatalf("expected message text %q in timeline", msgText)
+		}
+		tt.MoveTo(ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2})
+		tt.Advance(900 * time.Millisecond)
+		for _, txt := range tt.Texts() {
+			if strings.Contains(txt, exactDateFragment) {
+				t.Fatalf("hovering %q must NOT show exact-time tooltip (%q), got text %q", msgText, exactDateFragment, txt)
+			}
+			if txt == "09:02" || txt == "09:00" || txt == "18:05" || txt == "09:10" {
+				t.Fatalf("hovering %q must NOT show side hover timestamp %q", msgText, txt)
+			}
+		}
+	}
+
+	// Verify bottom-edge alignment of Quote + Copy side buttons against their message rows (m2 assistant & m3 user)
+	if m2Rect, ok := tt.Find("今天九点回复"); ok {
+		qBottom := quoteBtns[1].Bounds.Y + quoteBtns[1].Bounds.H
+		cBottom := copyBtns[1].Bounds.Y + copyBtns[1].Bounds.H
+		if math.Abs(float64(qBottom-cBottom)) > 1.5 {
+			t.Fatalf("expected 引用 and 复制 bottom-aligned on assistant row, got qBottom=%.1f cBottom=%.1f", qBottom, cBottom)
+		}
+		if qBottom < m2Rect.Y {
+			t.Fatalf("side action buttons shifted above assistant bubble: qBottom=%.1f m2Top=%.1f", qBottom, m2Rect.Y)
+		}
+	}
+	if m3Rect, ok := tt.Find("两分钟后追问"); ok {
+		qBottom := quoteBtns[2].Bounds.Y + quoteBtns[2].Bounds.H
+		cBottom := copyBtns[2].Bounds.Y + copyBtns[2].Bounds.H
+		if math.Abs(float64(qBottom-cBottom)) > 1.5 {
+			t.Fatalf("expected 引用 and 复制 bottom-aligned on user row, got qBottom=%.1f cBottom=%.1f", qBottom, cBottom)
+		}
+		if qBottom < m3Rect.Y {
+			t.Fatalf("side action buttons shifted above user bubble: qBottom=%.1f m3Top=%.1f", qBottom, m3Rect.Y)
+		}
+	}
+
 	// Click 引用 on m2 (assistant) -> populates QuoteTarget
 	tt.ClickAt(ui.Point{X: quoteBtns[1].Bounds.X + quoteBtns[1].Bounds.W/2, Y: quoteBtns[1].Bounds.Y + quoteBtns[1].Bounds.H/2})
 	tt.Frame()

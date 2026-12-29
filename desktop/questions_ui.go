@@ -340,7 +340,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 								s.Dynamic(func() s.Attr {
 									if d.selectedIDs.Get()[o.ID] {
 										return s.Of(
-											s.Background(s.LightDark(s.RGBA(22, 154, 86, 0.05), s.RGBA(52, 211, 153, 0.09))),
+											s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))),
 											s.BorderWidth(1.5),
 											s.BorderColor(s.Palette.Accent),
 										)
@@ -368,7 +368,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 											s.TextColor(s.Palette.Text),
 										)
 										if o.Recommended {
-											statusPill("推荐", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+											statusPill("推荐", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 										}
 									})
 									if desc := strings.TrimSpace(o.Description); desc != "" {
@@ -394,7 +394,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 						s.Dynamic(func() s.Attr {
 							if d.otherSelected.Get() {
 								return s.Of(
-									s.Background(s.LightDark(s.RGBA(22, 154, 86, 0.05), s.RGBA(52, 211, 153, 0.09))),
+									s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))),
 									s.BorderWidth(1.5),
 									s.BorderColor(s.Palette.Accent),
 								)
@@ -672,9 +672,9 @@ func renderQuestionOptionIndicator(multi bool, isSelected func() bool) {
 	).Children(func() {
 		ui.Show(isSelected, func() {
 			if multi {
-				ui.Icon(svgCheck).Style(s.Size(10.5), s.TextColor(s.Hex("#FFFFFF")))
+				ui.Icon(svgCheck).Style(s.Size(10.5), s.TextColor(s.Palette.AccentText))
 			} else {
-				ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Hex("#FFFFFF")))
+				ui.Box().Style(s.Size(6), s.Radius(999), s.Background(s.Palette.AccentText))
 			}
 		})
 	})
@@ -682,8 +682,8 @@ func renderQuestionOptionIndicator(multi bool, isSelected func() bool) {
 
 func renderToolQuestionSummaryCard(q protocol.ToolQuestionDTO) {
 	pillLabel := "已回答"
-	pillFg := emeraldBadgeTextColor()
-	pillBg := emeraldBadgeBgColor()
+	pillFg := activeNeutralBadgeTextColor()
+	pillBg := activeNeutralBadgeBgColor()
 	desaturated := false
 	switch q.Status {
 	case protocol.ToolQuestionAnsweredByMessage:
