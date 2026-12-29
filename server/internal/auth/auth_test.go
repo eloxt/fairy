@@ -11,6 +11,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -381,5 +382,102 @@ func TestConcurrentRefreshAndChangePasswordConsistent(t *testing.T) {
 		if _, err := svc.Refresh(context.Background(), protocol.RefreshRequest{RefreshToken: dev1.RefreshToken}); err != nil {
 			t.Fatalf("iter %d: dev1 session should survive ChangePassword, got err=%v", iter, err)
 		}
+	}
+}
+
+func TestRefresh_RebindsPushTokensAndLogoutDeletesThem(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cache := realtime.NewMemoryStateCache()
+	bus := realtime.NewMemoryBus()
+	svc := NewService(st, cache, bus, ServiceConfig{
+		JWTSecret:       "test-jwt-secret-key-at-least-32-bytes",
+		AccessTokenTTL:  15 * time.Minute,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+
+	pwHash, err := HashPassword("Password123!")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	u, err := st.CreateUser(ctx, store.User{
+		Email:        "refresh-push@fairy.test",
+		PasswordHash: pwHash,
+		Nickname:     "MobileUser",
+		Role:         protocol.RoleUser,
+		Status:       protocol.UserStatusActive,
+		TokenVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	loginResp, err := svc.Login(ctx, protocol.LoginRequest{
+		Email:    u.Email,
+		Password: "Password123!",
+		DeviceID: "iphone-15",
+		Platform: protocol.PlatformIOS,
+	}, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	oldClaims, err := svc.Signer().VerifyAccessToken(loginResp.AccessToken)
+	if err != nil {
+		t.Fatalf("VerifyAccessToken old: %v", err)
+	}
+
+	pushTok := strings.Repeat("f", 64)
+	if _, err := st.UpsertPushToken(ctx, store.UserPushToken{
+		UserID:      u.ID,
+		SessionID:   oldClaims.SessionID,
+		DeviceID:    "iphone-15",
+		Platform:    "ios",
+		Environment: "production",
+		PushToken:   pushTok,
+		BundleID:    "com.fairy.app",
+		Timezone:    "UTC",
+	}); err != nil {
+		t.Fatalf("UpsertPushToken: %v", err)
+	}
+
+	refreshed, err := svc.Refresh(ctx, protocol.RefreshRequest{RefreshToken: loginResp.RefreshToken})
+	if err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	newClaims, err := svc.Signer().VerifyAccessToken(refreshed.AccessToken)
+	if err != nil {
+		t.Fatalf("VerifyAccessToken new: %v", err)
+	}
+	if newClaims.SessionID == "" || newClaims.SessionID == oldClaims.SessionID {
+		t.Fatalf("expected rotated session ID, old=%q new=%q", oldClaims.SessionID, newClaims.SessionID)
+	}
+
+	activeTokens, err := st.ListActivePushTokensByUserID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("ListActivePushTokensByUserID: %v", err)
+	}
+	if len(activeTokens) != 1 || activeTokens[0].SessionID != newClaims.SessionID || activeTokens[0].PushToken != pushTok {
+		t.Fatalf("expected push token rebound to new session %s, got %+v", newClaims.SessionID, activeTokens)
+	}
+
+	// Subsequent logout of the refreshed session MUST physically delete the rebound push token.
+	if err := svc.LogoutWithSession(ctx, u.ID, newClaims.SessionID, protocol.LogoutRequest{
+		RefreshToken: refreshed.RefreshToken,
+	}); err != nil {
+		t.Fatalf("LogoutWithSession: %v", err)
+	}
+	remaining, err := st.ListActivePushTokensByUserID(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("ListActivePushTokensByUserID after logout: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected 0 push tokens after logout, got %+v", remaining)
+	}
+	// Verify physical deletion (no orphan rows left bound to either old or new session).
+	if nOld, _ := st.DeletePushTokensBySessionID(ctx, oldClaims.SessionID); nOld != 0 {
+		t.Fatalf("expected 0 orphan push tokens on old session, got %d", nOld)
+	}
+	if nNew, _ := st.DeletePushTokensBySessionID(ctx, newClaims.SessionID); nNew != 0 {
+		t.Fatalf("expected 0 remaining push tokens on new session, got %d", nNew)
 	}
 }

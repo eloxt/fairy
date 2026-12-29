@@ -338,14 +338,14 @@ func (s *PostgresStore) ListUserIDsByOAuthApp(ctx context.Context, appID string)
 	return out, rows.Err()
 }
 
-const oauthStateCols = `state_hash, user_id::text, app_id::text, redirect_uri, resource_url, expected_issuer, token_endpoint, client_id, client_secret_enc, client_auth_method, code_verifier_enc, nonce, scopes, expires_at, consumed_at, created_at`
+const oauthStateCols = `state_hash, user_id::text, app_id::text, redirect_uri, resource_url, expected_issuer, token_endpoint, client_id, client_secret_enc, client_auth_method, code_verifier_enc, nonce, scopes, client_platform, mobile_redirect_uri, expires_at, consumed_at, created_at`
 
 func scanOAuthState(row pgx.Row) (OAuthState, error) {
 	var st OAuthState
 	err := row.Scan(
 		&st.StateHash, &st.UserID, &st.AppID, &st.RedirectURI, &st.ResourceURL, &st.ExpectedIssuer,
 		&st.TokenEndpoint, &st.ClientID, &st.ClientSecretEnc, &st.ClientAuthMethod,
-		&st.CodeVerifierEnc, &st.Nonce, &st.Scopes, &st.ExpiresAt, &st.ConsumedAt, &st.CreatedAt,
+		&st.CodeVerifierEnc, &st.Nonce, &st.Scopes, &st.ClientPlatform, &st.MobileRedirectURI, &st.ExpiresAt, &st.ConsumedAt, &st.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return OAuthState{}, ErrNotFound
@@ -361,17 +361,17 @@ func (s *PostgresStore) CreateOAuthState(ctx context.Context, st OAuthState) (OA
 		INSERT INTO oauth_states (
 			state_hash, user_id, app_id, redirect_uri, resource_url, expected_issuer,
 			token_endpoint, client_id, client_secret_enc, client_auth_method,
-			code_verifier_enc, nonce, scopes, expires_at
+			code_verifier_enc, nonce, scopes, client_platform, mobile_redirect_uri, expires_at
 		)
 		VALUES (
 			$1, $2::uuid, $3::uuid, $4, $5, $6,
 			$7, $8, $9, $10,
-			$11, $12, $13, $14
+			$11, $12, $13, $14, $15, $16
 		)
 		RETURNING `+oauthStateCols,
 		st.StateHash, st.UserID, st.AppID, st.RedirectURI, st.ResourceURL, st.ExpectedIssuer,
 		st.TokenEndpoint, st.ClientID, st.ClientSecretEnc, st.ClientAuthMethod,
-		st.CodeVerifierEnc, st.Nonce, nonNilStrings(st.Scopes), st.ExpiresAt.UTC(),
+		st.CodeVerifierEnc, st.Nonce, nonNilStrings(st.Scopes), st.ClientPlatform, st.MobileRedirectURI, st.ExpiresAt.UTC(),
 	)
 	return scanOAuthState(row)
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,11 @@ var (
 
 var validInstanceIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
+// ValidateInstanceID reports whether id conforms to the allowed client instance identifier syntax.
+func ValidateInstanceID(id string) bool {
+	return validInstanceIDRe.MatchString(strings.TrimSpace(id))
+}
+
 // PresenceRecord is stored in Redis/Memory StateCache under fairy:client:presence:<userID>:<instanceID>
 // with a strictly finite TTL (DefaultPresenceTTL = 90s).
 type PresenceRecord struct {
@@ -52,6 +58,28 @@ type PresenceRecord struct {
 	ConnectedAt  time.Time                      `json:"connected_at"`
 	LastSeenAt   time.Time                      `json:"last_seen_at"`
 	Capabilities protocol.ClientCapabilitiesDTO `json:"capabilities"`
+}
+
+// EffectiveDeviceName returns the sanitized human-readable device name or a platform fallback.
+func (r PresenceRecord) EffectiveDeviceName() string {
+	if name := sanitizeDeviceNameRaw(r.Capabilities.DeviceName); name != "" {
+		return name
+	}
+	return FallbackDeviceName(r.Capabilities.Platform)
+}
+
+// FallbackDeviceName returns a localized platform display name when a desktop client omits device_name.
+func FallbackDeviceName(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "macos", "darwin":
+		return "macOS 电脑"
+	case "windows", "win32":
+		return "Windows 电脑"
+	case "linux":
+		return "Linux 电脑"
+	default:
+		return "桌面电脑"
+	}
 }
 
 // HubOptions configures timing and lifecycle parameters for Hub (mostly for deterministic tests).
@@ -229,6 +257,11 @@ func PresenceCacheKey(userID, instanceID string) string {
 	return fmt.Sprintf("fairy:client:presence:%s:%s", userID, instanceID)
 }
 
+// UserPresenceIndexKey returns the finite-TTL set key indexing online desktop instance IDs for userID.
+func UserPresenceIndexKey(userID string) string {
+	return "fairy:client:presence_user:" + userID
+}
+
 // CallResultCacheKey returns the Redis/StateCache finite-TTL result key for callID.
 func CallResultCacheKey(callID string) string {
 	return fmt.Sprintf("fairy:client:call:%s:res", callID)
@@ -264,6 +297,23 @@ func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
 		h.authSvc.Authenticate(false, http.HandlerFunc(h.handleWS)).ServeHTTP(w, r)
 	})
 	mux.Handle("GET /v1/client-tools/ws", wsHandler)
+	mux.Handle("GET /v1/client-tools/devices", h.authSvc.Authenticate(false, http.HandlerFunc(h.handleListDevices)))
+}
+
+func (h *Hub) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok || strings.TrimSpace(p.UserID) == "" {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "unauthorized"))
+		return
+	}
+	devices, err := h.ListUserDevices(r.Context(), p.UserID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, protocol.ListClientDevicesResponse{
+		Devices: devices,
+	})
 }
 
 // SanitizeCapabilities enforces the zero-privacy contract:
@@ -273,6 +323,7 @@ func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
 func SanitizeCapabilities(in protocol.ClientCapabilitiesDTO, instanceID string) protocol.ClientCapabilitiesDTO {
 	out := in
 	out.InstanceID = instanceID
+	out.DeviceName = sanitizeDeviceNameRaw(in.DeviceName)
 	out.PermissionMode = in.PermissionMode.Normalize()
 	out.AppVersion = truncateRunes(strings.TrimSpace(in.AppVersion), 32)
 	switch strings.ToLower(strings.TrimSpace(in.Platform)) {
@@ -325,6 +376,24 @@ func sanitizeDirAlias(raw string) string {
 	var b strings.Builder
 	for _, r := range s {
 		if r < 32 || r == 127 {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), 64)
+}
+
+func sanitizeDeviceNameRaw(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.ContainsAny(s, `/\<>`) || strings.Contains(s, "..") || strings.HasPrefix(s, "~") {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if r < 32 || r == 127 || r == '\u2028' || r == '\u2029' {
 			continue
 		}
 		b.WriteRune(r)
@@ -589,9 +658,15 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 		cc.presenceMu.Unlock()
 		if len(expectedRaw) > 0 {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = h.cache.CompareAndDeleteKV(ctx, PresenceCacheKey(cc.userID, cc.instanceID), expectedRaw)
+			deleted, delErr := h.cache.CompareAndDeleteKV(ctx, PresenceCacheKey(cc.userID, cc.instanceID), expectedRaw)
+			if delErr == nil && deleted {
+				_ = h.cache.RemoveSetMember(ctx, UserPresenceIndexKey(cc.userID), cc.instanceID)
+			}
 			cancel()
 		}
+	}
+	if isCurrent {
+		h.publishDesktopDevicesChanged(cc.userID)
 	}
 
 	// Millisecond convergence: fail every in-flight call on this disconnected client immediately.
@@ -620,7 +695,27 @@ func (h *Hub) persistPresence(ctx context.Context, cc *clientConn) {
 	defer cancel()
 	if err := h.cache.SetKV(wCtx, PresenceCacheKey(cc.userID, cc.instanceID), raw, h.presenceTTL); err == nil {
 		cc.lastPresenceRaw = raw
+		_ = h.cache.AddSetMemberWithTTL(wCtx, UserPresenceIndexKey(cc.userID), cc.instanceID, 2*h.presenceTTL)
 	}
+}
+
+func (h *Hub) publishDesktopDevicesChanged(userID string) {
+	if h.bus == nil || strings.TrimSpace(userID) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	devices, err := h.ListUserDevices(ctx, userID)
+	if err != nil {
+		return
+	}
+	_ = realtime.PublishUserEvent(ctx, h.bus, protocol.UserEventEnvelope{
+		Event:  protocol.UserEventDesktopDevicesChanged,
+		UserID: userID,
+		Data: protocol.DesktopDevicesChangedEventData{
+			Devices: devices,
+		},
+	})
 }
 
 func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte) {
@@ -650,6 +745,7 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 			HeartbeatInterval: int(h.heartbeatInterval.Seconds()),
 			PresenceTTL:       int(h.presenceTTL.Seconds()),
 		})
+		h.publishDesktopDevicesChanged(cc.userID)
 
 	case protocol.WSMsgCapabilitiesUpdate:
 		if len(env.Payload) > 0 {
@@ -668,6 +764,7 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 				cc.capabilities = SanitizeCapabilities(caps, cc.instanceID)
 				cc.mu.Unlock()
 				h.persistPresence(ctx, cc)
+				h.publishDesktopDevicesChanged(cc.userID)
 			}
 		}
 
@@ -882,6 +979,84 @@ func (h *Hub) GetPresence(ctx context.Context, userID, clientInstanceID string) 
 		return nil, nil
 	}
 	return &rec, nil
+}
+
+// ListUserDevices discovers all currently online desktop devices belonging to userID across
+// local connections and cross-replica StateCache presence records, stripping all filesystem paths.
+func (h *Hub) ListUserDevices(ctx context.Context, userID string) ([]protocol.ClientDeviceDTO, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return []protocol.ClientDeviceDTO{}, nil
+	}
+
+	byInst := make(map[string]PresenceRecord)
+	h.mu.RLock()
+	for _, cc := range h.conns {
+		if cc.userID == userID {
+			byInst[cc.instanceID] = cc.snapshot(h.nodeID)
+		}
+	}
+	h.mu.RUnlock()
+
+	if h.cache != nil {
+		members, err := h.cache.ListSetMembers(ctx, UserPresenceIndexKey(userID))
+		if err != nil {
+			return nil, err
+		}
+		for _, instID := range members {
+			instID = strings.TrimSpace(instID)
+			if instID == "" {
+				continue
+			}
+			if _, ok := byInst[instID]; ok {
+				continue
+			}
+			rec, getErr := h.GetPresence(ctx, userID, instID)
+			if getErr != nil {
+				continue
+			}
+			if rec == nil {
+				// Lazy self-healing cleanup for expired presence entries.
+				_ = h.cache.RemoveSetMember(ctx, UserPresenceIndexKey(userID), instID)
+				continue
+			}
+			byInst[instID] = *rec
+		}
+	}
+
+	out := make([]protocol.ClientDeviceDTO, 0, len(byInst))
+	for _, rec := range byInst {
+		caps := rec.Capabilities
+		out = append(out, protocol.ClientDeviceDTO{
+			InstanceID:         rec.InstanceID,
+			DeviceName:         rec.EffectiveDeviceName(),
+			Platform:           caps.Platform,
+			AppVersion:         caps.AppVersion,
+			PermissionMode:     caps.PermissionMode.Normalize(),
+			ConnectedAt:        rec.ConnectedAt,
+			LastSeenAt:         rec.LastSeenAt,
+			AuthorizedDirCount: caps.AuthorizedDirCount,
+			Capabilities: protocol.ClientDeviceCapabilitiesDTO{
+				UIRich:          caps.UIRich,
+				AskUserQuestion: caps.AskUserQuestion,
+				TodoWrite:       caps.TodoWrite,
+				ScreenCapture:   caps.ScreenCapture,
+				ClipboardRead:   caps.ClipboardRead,
+				ClipboardWrite:  caps.ClipboardWrite,
+				OpenResource:    caps.OpenResource,
+				FileRead:        caps.FileRead,
+				FileWrite:       caps.FileWrite,
+				ShellExec:       caps.ShellExec,
+			},
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ConnectedAt.Equal(out[j].ConnectedAt) {
+			return out[i].ConnectedAt.After(out[j].ConnectedAt)
+		}
+		return out[i].InstanceID < out[j].InstanceID
+	})
+	return out, nil
 }
 
 // InvokeTool sends a tool_invoke RPC to the target (userID, clientInstanceID) — either locally

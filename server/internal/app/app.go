@@ -24,6 +24,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
 	"github.com/eloxt/fairy/server/internal/modelcatalog"
+	"github.com/eloxt/fairy/server/internal/push"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/scheduler"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
@@ -48,6 +49,8 @@ type Options struct {
 	WebFetchHTTPClient  *http.Client
 	DecisionClient      llm.DecisionClient
 	ClientToolsHubOpts  *clienttools.HubOptions
+	PushSender          push.PlatformSender
+	APNsHTTPClient      *http.Client
 	LegacyEagerTools    bool
 	Logger              *slog.Logger
 	ShutdownCtx         context.Context
@@ -78,6 +81,7 @@ type App struct {
 	ChatSvc           *chat.Service
 	SchedulerSvc      *scheduler.Service
 	SyncSvc           *syncsvc.Service
+	PushDispatcher    *push.Dispatcher
 	Worker            *worker.Worker
 	logger            *slog.Logger
 	mux               *http.ServeMux
@@ -288,14 +292,55 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		}
 	}
 	connectorSvc := connector.NewService(st, bus, cache, connector.ServiceConfig{
-		SecretKey:         cfg.JWTSecret,
-		PublicBaseURL:     cfg.PublicBaseURL,
-		OAuthHTTPClient:   opts.ConnectorOAuthHTTP,
-		MCPSafetyOverride: opts.ConnectorMCPSafety,
+		SecretKey:                   cfg.JWTSecret,
+		PublicBaseURL:               cfg.PublicBaseURL,
+		MobileUniversalLinkCallback: cfg.MobileUniversalLinkCallback,
+		OAuthHTTPClient:             opts.ConnectorOAuthHTTP,
+		MCPSafetyOverride:           opts.ConnectorMCPSafety,
 	})
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
 	chatSvc.SetSecretKey(cfg.JWTSecret)
 	chatSvc.SetLegacyEagerTools(opts.LegacyEagerTools)
+
+	var pushSenders []push.PlatformSender
+	if opts.PushSender != nil {
+		pushSenders = append(pushSenders, opts.PushSender)
+	} else {
+		apnsSender, apnsEnabled, apnsErr := push.NewAPNsSender(push.APNsConfig{
+			KeyID:          cfg.APNsKeyID,
+			TeamID:         cfg.APNsTeamID,
+			BundleID:       cfg.APNsBundleID,
+			PrivateKeyP8:   cfg.APNsPrivateKeyP8,
+			PrivateKeyPath: cfg.APNsPrivateKeyPath,
+			HTTPClient:     opts.APNsHTTPClient,
+		})
+		if apnsErr != nil {
+			logger.Error("failed to initialize APNs push sender", "error", apnsErr)
+			if !cfg.IsDevEnv() {
+				return nil, fmt.Errorf("initialize apns sender: %w", apnsErr)
+			}
+			pushSenders = append(pushSenders, push.NewNoopSender("ios"))
+		} else if !apnsEnabled {
+			logger.Info("apns push disabled: credentials not configured")
+			pushSenders = append(pushSenders, push.NewNoopSender("ios"))
+		} else {
+			logger.Info("apns push enabled", "bundle_id", cfg.APNsBundleID)
+			pushSenders = append(pushSenders, apnsSender)
+		}
+	}
+	pushSenders = append(pushSenders, push.NewFCMSender())
+	pushDispatcher := push.NewDispatcher(push.DispatcherOptions{
+		Store:   st,
+		Cache:   cache,
+		Senders: pushSenders,
+	})
+	if opts.ShutdownCtx != nil {
+		go func() {
+			<-opts.ShutdownCtx.Done()
+			_ = pushDispatcher.Close()
+		}()
+	}
+	chatSvc.SetPushDispatcher(pushDispatcher)
 
 	var hubOpts clienttools.HubOptions
 	if opts.ClientToolsHubOpts != nil {
@@ -310,6 +355,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 
 	schedulerSvc := scheduler.NewService(st, bus, chatSvc)
 	schedulerSvc.SetScheduledSendSender(chatSvc)
+	schedulerSvc.SetPushDispatcher(pushDispatcher)
 	// Register cloud built-in web tools, attachment tools, then schedule tools, then V2.4-B UI & client tools, then external connectors to preserve deterministic prefix order.
 	attToolProv := attachment.NewAttachmentToolProvider(
 		st,
@@ -397,8 +443,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	chatHandler.SetShutdownContext(opts.ShutdownCtx)
 	chatHandler.RegisterRoutes(mux)
 	clientToolsHub.RegisterRoutes(mux)
+	push.NewHandler(st, authSvc, cfg.APNsBundleID).RegisterRoutes(mux)
 
 	syncHandler := syncsvc.NewHandler(syncService, authSvc)
+	syncHandler.SetStateCache(cache)
 	syncHandler.SetShutdownContext(opts.ShutdownCtx)
 	syncHandler.RegisterRoutes(mux)
 
@@ -428,6 +476,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		ChatSvc:           chatSvc,
 		SchedulerSvc:      schedulerSvc,
 		SyncSvc:           syncService,
+		PushDispatcher:    pushDispatcher,
 		Worker:            bgWorker,
 		logger:            logger,
 		mux:               mux,

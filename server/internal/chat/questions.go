@@ -220,6 +220,7 @@ func (s *Service) finalizeAwaitingQuestion(
 		MessageID: assistantMsg.ID,
 		Text:      "",
 	})
+	s.pushDispatcher.NotifyQuestionRequired(bot.UserID, bot.ID, bot.Name, questionDTO)
 	publishEvent(protocol.SSEEventQuestionRequired, protocol.SSEQuestionRequiredPayload{
 		QuestionID: questionDTO.ID,
 		CallID:     questionDTO.ToolCallID,
@@ -740,7 +741,11 @@ func (s *Service) executeQuestionResumeRun(
 		segID = *assistantMsg.TopicSegmentID
 	}
 
-	resolvedInstanceID, clientOnline, clientPlatform, clientCaps := s.resolveClientPresence(runCtx, bot, clientInstanceID)
+	qRouting := s.resolveClientPresenceForTurn(runCtx, bot, clientInstanceID, "")
+	resolvedInstanceID := qRouting.InstanceID
+	clientOnline := qRouting.Online
+	clientPlatform := qRouting.Platform
+	clientCaps := qRouting.Capabilities
 
 	var (
 		resumedSeqs []int64

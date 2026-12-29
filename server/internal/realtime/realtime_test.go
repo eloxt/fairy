@@ -200,3 +200,45 @@ func TestAdminSystemPromptUpdatedChannel_PubSubAndNilBus(t *testing.T) {
 		t.Fatal("timed out waiting for admin system prompt invalidation event")
 	}
 }
+
+func TestStateCache_SetFiniteTTLEnforcedAndCRUD(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryStateCache()
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	mem.nowFn = func() time.Time { return now }
+
+	for _, badTTL := range []time.Duration{0, -1 * time.Second} {
+		if err := mem.AddSetMemberWithTTL(ctx, "fairy:set:u1", "inst-1", badTTL); err == nil {
+			t.Fatalf("MemoryStateCache.AddSetMemberWithTTL must reject ttl=%v", badTTL)
+		}
+	}
+	redisCache := &RedisStateCache{}
+	for _, badTTL := range []time.Duration{0, -1 * time.Second} {
+		if err := redisCache.AddSetMemberWithTTL(ctx, "fairy:set:u1", "inst-1", badTTL); err == nil {
+			t.Fatalf("RedisStateCache.AddSetMemberWithTTL must reject ttl=%v", badTTL)
+		}
+	}
+
+	if err := mem.AddSetMemberWithTTL(ctx, "fairy:set:u1", "inst-b", 3*time.Minute); err != nil {
+		t.Fatalf("add inst-b: %v", err)
+	}
+	if err := mem.AddSetMemberWithTTL(ctx, "fairy:set:u1", "inst-a", 3*time.Minute); err != nil {
+		t.Fatalf("add inst-a: %v", err)
+	}
+	members, err := mem.ListSetMembers(ctx, "fairy:set:u1")
+	if err != nil || len(members) != 2 || members[0] != "inst-a" || members[1] != "inst-b" {
+		t.Fatalf("ListSetMembers = (%v, %v), want [inst-a inst-b]", members, err)
+	}
+	if err := mem.RemoveSetMember(ctx, "fairy:set:u1", "inst-a"); err != nil {
+		t.Fatalf("remove inst-a: %v", err)
+	}
+	members, err = mem.ListSetMembers(ctx, "fairy:set:u1")
+	if err != nil || len(members) != 1 || members[0] != "inst-b" {
+		t.Fatalf("after remove ListSetMembers = (%v, %v), want [inst-b]", members, err)
+	}
+	now = now.Add(4 * time.Minute)
+	members, err = mem.ListSetMembers(ctx, "fairy:set:u1")
+	if err != nil || len(members) != 0 {
+		t.Fatalf("after expiry ListSetMembers = (%v, %v), want empty", members, err)
+	}
+}

@@ -51,24 +51,31 @@ type SyncChangesResponse struct {
 	ResetNeeded bool           `json:"reset_needed,omitempty"`
 }
 
+const (
+	// HeaderFairyClientPlatform identifies the client platform on realtime SSE streams
+	// ("ios" | "android" | "macos" | "windows" | "linux").
+	HeaderFairyClientPlatform = "X-Fairy-Client-Platform"
+)
+
 // UserEventType enumerates user-level realtime SSE events (/v1/sync/events).
 type UserEventType string
 
 const (
-	UserEventBotUpdated        UserEventType = "bot_updated"
-	UserEventBotSectionUpdated UserEventType = "bot_section_updated"
-	UserEventRunStarted        UserEventType = "run_started"
-	UserEventRunFinished       UserEventType = "run_finished"
-	UserEventMessageCreated    UserEventType = "message_created"
-	UserEventMemoryChanged     UserEventType = "memory_changed"
-	UserEventUserUpdated       UserEventType = "user_updated"
-	UserEventAccountRevoked    UserEventType = "account_revoked"
-	UserEventConnectionUpdated UserEventType = "connection_updated"
-	UserEventApprovalUpdated   UserEventType = "approval_updated"
-	UserEventApprovalProgress  UserEventType = "approval_progress"
-	UserEventQuestionUpdated   UserEventType = "question_updated"
-	UserEventScheduleUpdated   UserEventType = "schedule_updated"
-	UserEventScheduleTriggered UserEventType = "schedule_triggered"
+	UserEventBotUpdated            UserEventType = "bot_updated"
+	UserEventBotSectionUpdated     UserEventType = "bot_section_updated"
+	UserEventRunStarted            UserEventType = "run_started"
+	UserEventRunFinished           UserEventType = "run_finished"
+	UserEventMessageCreated        UserEventType = "message_created"
+	UserEventMemoryChanged         UserEventType = "memory_changed"
+	UserEventUserUpdated           UserEventType = "user_updated"
+	UserEventAccountRevoked        UserEventType = "account_revoked"
+	UserEventConnectionUpdated     UserEventType = "connection_updated"
+	UserEventApprovalUpdated       UserEventType = "approval_updated"
+	UserEventApprovalProgress      UserEventType = "approval_progress"
+	UserEventQuestionUpdated       UserEventType = "question_updated"
+	UserEventScheduleUpdated       UserEventType = "schedule_updated"
+	UserEventScheduleTriggered     UserEventType = "schedule_triggered"
+	UserEventDesktopDevicesChanged UserEventType = "desktop_devices_changed"
 )
 
 type UserEventEnvelope struct {
@@ -200,4 +207,8 @@ type ScheduleTriggeredEventData struct {
 	ApprovalID    *string `json:"approval_id,omitempty"`
 	Preview       string  `json:"preview"`
 	LateNoticed   bool    `json:"late_noticed,omitempty"`
+}
+
+type DesktopDevicesChangedEventData struct {
+	Devices []ClientDeviceDTO `json:"devices"`
 }

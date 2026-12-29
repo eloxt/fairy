@@ -276,10 +276,16 @@ func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (pro
 		if platform == "" {
 			platform = sess.Platform
 		}
-		var issueErr error
-		resp, issueErr = s.issueTokenPairWithStore(ctx, tx, u, deviceID, platform)
+		var (
+			newSessID string
+			issueErr  error
+		)
+		resp, newSessID, issueErr = s.issueTokenPairWithStore(ctx, tx, u, deviceID, platform)
 		if issueErr != nil {
 			return issueErr
+		}
+		if rebindErr := tx.RebindPushTokensSession(ctx, sess.ID, newSessID); rebindErr != nil {
+			return rebindErr
 		}
 		user = u
 		return nil
@@ -325,6 +331,9 @@ func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID strin
 				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
 					return err
 				}
+				if _, delErr := tx.DeletePushTokensBySessionID(ctx, sess.ID); delErr != nil {
+					return delErr
+				}
 				revokedSessionIDs[sess.ID] = struct{}{}
 			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return err
@@ -335,6 +344,9 @@ func (s *Service) LogoutWithSession(ctx context.Context, userID, sessionID strin
 			if err == nil && (userID == "" || sess.UserID == userID) {
 				if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
 					return err
+				}
+				if _, delErr := tx.DeletePushTokensBySessionID(ctx, sess.ID); delErr != nil {
+					return delErr
 				}
 				revokedSessionIDs[sess.ID] = struct{}{}
 			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -379,6 +391,9 @@ func (s *Service) LogoutAll(ctx context.Context, userID string) error {
 		}
 		if err := tx.RevokeAllUserSessions(ctx, userID); err != nil {
 			return err
+		}
+		if _, delErr := tx.DeletePushTokensByUserID(ctx, userID); delErr != nil {
+			return delErr
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"reason":        "logout_all_devices",
@@ -458,6 +473,9 @@ func (s *Service) ChangePassword(ctx context.Context, userID, currentSessionID s
 		revokedOther, revErr = tx.RevokeOtherUserSessions(ctx, userID, currentSessionID)
 		if revErr != nil {
 			return revErr
+		}
+		if _, delErr := tx.DeletePushTokensByUserExceptSession(ctx, userID, currentSessionID); delErr != nil {
+			return delErr
 		}
 		payload, _ := json.Marshal(map[string]any{
 			"reason":                 "password_changed",
@@ -616,6 +634,9 @@ func (s *Service) ResetPasswordWithRateKey(ctx context.Context, req protocol.Res
 		if err := tx.RevokeAllUserSessions(ctx, u.ID); err != nil {
 			return err
 		}
+		if _, delErr := tx.DeletePushTokensByUserID(ctx, u.ID); delErr != nil {
+			return delErr
+		}
 		payload, _ := json.Marshal(map[string]any{
 			"reason":        "password_reset",
 			"token_version": updated.TokenVersion,
@@ -686,7 +707,7 @@ func (s *Service) SyncAuthStateCache(ctx context.Context, u store.User) error {
 }
 
 func (s *Service) issueTokenPair(ctx context.Context, u store.User, deviceID string, platform protocol.DevicePlatform) (protocol.AuthTokenResponse, error) {
-	resp, err := s.issueTokenPairWithStore(ctx, s.store, u, deviceID, platform)
+	resp, _, err := s.issueTokenPairWithStore(ctx, s.store, u, deviceID, platform)
 	if err != nil {
 		return protocol.AuthTokenResponse{}, err
 	}
@@ -694,10 +715,10 @@ func (s *Service) issueTokenPair(ctx context.Context, u store.User, deviceID str
 	return resp, nil
 }
 
-func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u store.User, deviceID string, platform protocol.DevicePlatform) (protocol.AuthTokenResponse, error) {
+func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u store.User, deviceID string, platform protocol.DevicePlatform) (protocol.AuthTokenResponse, string, error) {
 	rawRefresh, err := GenerateOpaqueToken()
 	if err != nil {
-		return protocol.AuthTokenResponse{}, err
+		return protocol.AuthTokenResponse{}, "", err
 	}
 	refreshExp := s.now().Add(s.cfg.RefreshTokenTTL)
 	sess, err := st.CreateSession(ctx, store.UserSession{
@@ -708,11 +729,11 @@ func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u
 		ExpiresAt:        refreshExp,
 	})
 	if err != nil {
-		return protocol.AuthTokenResponse{}, err
+		return protocol.AuthTokenResponse{}, "", err
 	}
 	accessToken, accessExp, err := s.signer.SignAccessTokenWithSession(u.ID, u.Role, u.TokenVersion, sess.ID, s.cfg.AccessTokenTTL)
 	if err != nil {
-		return protocol.AuthTokenResponse{}, err
+		return protocol.AuthTokenResponse{}, "", err
 	}
 	return protocol.AuthTokenResponse{
 		AccessToken:      accessToken,
@@ -720,7 +741,7 @@ func (s *Service) issueTokenPairWithStore(ctx context.Context, st store.Store, u
 		RefreshToken:     rawRefresh,
 		RefreshExpiresAt: refreshExp,
 		User:             u.ToDTO(),
-	}, nil
+	}, sess.ID, nil
 }
 
 func checkLoginStatus(status protocol.UserStatus) error {

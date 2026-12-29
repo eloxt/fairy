@@ -172,19 +172,22 @@ type EphemeralContextDTO struct {
 }
 
 type SendMessageRequest struct {
-	ClientMsgID      string               `json:"client_msg_id"`
-	Content          string               `json:"content"`
-	ReplyToMessageID *string              `json:"reply_to_message_id,omitempty"`
-	AttachmentIDs    []string             `json:"attachment_ids,omitempty"`
-	ClientInstanceID string               `json:"client_instance_id,omitempty"`
-	EphemeralContext *EphemeralContextDTO `json:"ephemeral_context,omitempty"`
+	ClientMsgID            string               `json:"client_msg_id"`
+	Content                string               `json:"content"`
+	ReplyToMessageID       *string              `json:"reply_to_message_id,omitempty"`
+	AttachmentIDs          []string             `json:"attachment_ids,omitempty"`
+	ClientInstanceID       string               `json:"client_instance_id,omitempty"`
+	TargetClientInstanceID string               `json:"target_client_instance_id,omitempty"`
+	EphemeralContext       *EphemeralContextDTO `json:"ephemeral_context,omitempty"`
 }
 
 type SendMessageResponse struct {
-	UserMessage          MessageDTO `json:"user_message"`
-	AssistantMessage     MessageDTO `json:"assistant_message,omitzero"`
-	RunID                string     `json:"run_id"`
-	SupersededMessageIDs []string   `json:"superseded_message_ids,omitempty"`
+	UserMessage              MessageDTO `json:"user_message"`
+	AssistantMessage         MessageDTO `json:"assistant_message,omitzero"`
+	RunID                    string     `json:"run_id"`
+	SupersededMessageIDs     []string   `json:"superseded_message_ids,omitempty"`
+	DesktopSelectionRequired bool       `json:"desktop_selection_required,omitempty"`
+	OnlineDesktopCount       int        `json:"online_desktop_count,omitempty"`
 }
 
 // HasAssistantMessage reports whether AssistantMessage carries a real persisted message.

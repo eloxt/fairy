@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/push"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -89,6 +90,19 @@ func (s *Service) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// SetPushDispatcher attaches the asynchronous mobile push dispatcher for schedule_triggered events.
+func (s *Service) SetPushDispatcher(d *push.Dispatcher) {
+	s.cfgMu.Lock()
+	s.pushDispatcher = d
+	s.cfgMu.Unlock()
+}
+
+func (s *Service) getPushDispatcher() *push.Dispatcher {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.pushDispatcher
 }
 
 // Tick executes one full Phase A (due scan) + Phase B (queued run execution) + one-shot scheduled send pass deterministically.
@@ -711,6 +725,9 @@ func (s *Service) executeClaimedRun(ctx context.Context, runner TurnRunner, run 
 			ApprovalID:    res.ApprovalID,
 			Preview:       res.Preview,
 		}, changeSeq)
+		if res.ApprovalID == nil || strings.TrimSpace(*res.ApprovalID) == "" {
+			s.getPushDispatcher().NotifyScheduleTriggered(sc.UserID, bot.ID, bot.Name, run.ID, res.AssistantMessageID, res.Preview)
+		}
 		return
 	}
 

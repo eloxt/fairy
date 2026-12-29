@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 25 {
-		t.Fatalf("expected exactly 25 continuous embedded SQL migrations (0001..0025), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 26 {
+		t.Fatalf("expected exactly 26 continuous embedded SQL migrations (0001..0026), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -1008,8 +1008,8 @@ func TestEmbeddedMigration0025V218ExaWebSearch(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 25 {
-		t.Fatalf("expected exactly 25 continuous embedded SQL migrations (0001..0025), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 26 {
+		t.Fatalf("expected exactly 26 continuous embedded SQL migrations (0001..0026), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0025_v218_exa_web_search.sql")
@@ -1041,6 +1041,54 @@ func TestEmbeddedMigration0025V218ExaWebSearch(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0025_v218_exa_web_search.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0026V30MobileFoundation(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlFiles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlFiles = append(sqlFiles, e.Name())
+		}
+	}
+	if len(sqlFiles) != 26 {
+		t.Fatalf("expected exactly 26 continuous embedded SQL migrations (0001..0026), got %d: %v", len(sqlFiles), sqlFiles)
+	}
+
+	raw, err := Files.ReadFile("0026_v30_mobile_foundation.sql")
+	if err != nil {
+		t.Fatalf("read 0026_v30_mobile_foundation.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY", "TABLE_SCHEMA = 'PUBLIC'", "NSPNAME = 'PUBLIC'"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0026_v30_mobile_foundation.sql must not contain %q", forbidden)
+		}
+	}
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS user_push_tokens",
+		"REFERENCES users(id) ON DELETE CASCADE",
+		"REFERENCES user_sessions(id) ON DELETE CASCADE",
+		"CHECK (platform IN ('ios', 'android'))",
+		"CHECK (environment IN ('sandbox', 'production'))",
+		"CHECK (quiet_start_hour BETWEEN 0 AND 23)",
+		"CHECK (quiet_end_hour BETWEEN 0 AND 23)",
+		"CONSTRAINT uq_user_push_tokens_platform_token UNIQUE (platform, push_token)",
+		"CREATE INDEX IF NOT EXISTS idx_user_push_tokens_user_id",
+		"CREATE INDEX IF NOT EXISTS idx_user_push_tokens_session_id",
+		"ALTER TABLE oauth_states",
+		"ADD COLUMN IF NOT EXISTS client_platform TEXT NOT NULL DEFAULT ''",
+		"ADD COLUMN IF NOT EXISTS mobile_redirect_uri TEXT NOT NULL DEFAULT ''",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0026_v30_mobile_foundation.sql missing expected fragment: %s", needle)
 		}
 	}
 }

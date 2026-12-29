@@ -400,6 +400,9 @@ func (s *Service) RejectUser(ctx context.Context, adminID, targetUserID string) 
 		if err := tx.RevokeAllUserSessions(ctx, targetUserID); err != nil {
 			return err
 		}
+		if _, delErr := tx.DeletePushTokensByUserID(ctx, targetUserID); delErr != nil {
+			return delErr
+		}
 		payload, _ := json.Marshal(updated.ToDTO())
 		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
 			UserID:     targetUserID,
@@ -454,6 +457,9 @@ func (s *Service) DisableUser(ctx context.Context, adminID, targetUserID string)
 		}
 		if err := tx.RevokeAllUserSessions(ctx, targetUserID); err != nil {
 			return err
+		}
+		if _, delErr := tx.DeletePushTokensByUserID(ctx, targetUserID); delErr != nil {
+			return delErr
 		}
 		payload, _ := json.Marshal(updated.ToDTO())
 		changeSeq, err = tx.AppendSyncEvent(ctx, store.SyncEvent{
