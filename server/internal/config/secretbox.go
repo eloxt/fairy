@@ -12,7 +12,11 @@ import (
 	"strings"
 )
 
-const secretPrefix = "enc:v1:"
+const (
+	secretPrefix                    = "enc:v1:"
+	SettingKeyDecisionConfig        = "decision_config"
+	DefaultDecisionPriceInputMicros = int64(100_000) // $0.10 / 1M input tokens
+)
 
 // StoredEmbeddingConfig is persisted in system_settings["embedding_config"].
 type StoredEmbeddingConfig struct {
@@ -24,6 +28,18 @@ type StoredEmbeddingConfig struct {
 	Dimensions       int    `json:"dimensions"`
 	PriceInputMicros int64  `json:"price_input_micros"`
 	Enabled          bool   `json:"enabled"`
+}
+
+// StoredDecisionConfig is persisted in system_settings["decision_config"].
+type StoredDecisionConfig struct {
+	Enabled          bool   `json:"enabled"`
+	Protocol         string `json:"protocol"`
+	BaseURL          string `json:"base_url"`
+	APIKeyCiphertext string `json:"api_key_ciphertext,omitempty"`
+	ModelID          string `json:"model_id"`
+	DisplayName      string `json:"display_name"`
+	PriceInputMicros int64  `json:"price_input_micros"`
+	AllowPrivateIP   bool   `json:"allow_private_ip"`
 }
 
 func deriveAESKey(secretKey string) []byte {

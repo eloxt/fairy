@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -143,7 +144,7 @@ func TestV29_IdleTopicRoutingPolicyParsingAndClamping(t *testing.T) {
 
 	// Lower-bound clamping + cross-field enforcement:
 	// idle_minutes=1 -> 5; preheat_idle_minutes=99 -> 60 -> clamped < idle_minutes => 4;
-	// long_idle_hours=0 -> 1 (60m > 5m).
+	// long_idle_hours=0 -> 1 (60m > 5m); decision_related_threshold=0.01 -> 0.10.
 	low := ParseIdleTopicRoutingPolicy(json.RawMessage(`{
 		"idle_minutes": 1,
 		"long_idle_hours": 0,
@@ -153,12 +154,37 @@ func TestV29_IdleTopicRoutingPolicyParsingAndClamping(t *testing.T) {
 		"circuit_failures": 0,
 		"circuit_cooldown_minutes": 0,
 		"preheat_idle_minutes": 99,
-		"carryover_max_tokens": 10
+		"carryover_max_tokens": 10,
+		"decision_related_threshold": 0.01
 	}`))
 	if low.IdleMinutes != 5 || low.LongIdleHours != 1 || low.MinTurns != 1 || low.MinTokens != 200 ||
 		low.TimeoutMs != 300 || low.CircuitFailures != 1 || low.CircuitCooldownMinutes != 1 ||
-		low.PreheatIdleMinutes != 4 || low.CarryoverMaxTokens != 100 {
+		low.PreheatIdleMinutes != 4 || low.CarryoverMaxTokens != 100 || low.DecisionRelatedThreshold != 0.10 {
 		t.Fatalf("unexpected lower-clamped policy: %+v", low)
+	}
+
+	// V2.15 DecisionRelatedThreshold boundary clamping (>0.90, <=0, NaN, +Inf).
+	highThresh := ParseIdleTopicRoutingPolicy(json.RawMessage(`{"decision_related_threshold": 0.99}`))
+	if highThresh.DecisionRelatedThreshold != 0.90 {
+		t.Fatalf("expected decision_related_threshold > 0.90 clamped to 0.90, got %v", highThresh.DecisionRelatedThreshold)
+	}
+	zeroThresh := ParseIdleTopicRoutingPolicy(json.RawMessage(`{"decision_related_threshold": 0}`))
+	if zeroThresh.DecisionRelatedThreshold != 0.50 {
+		t.Fatalf("expected decision_related_threshold <= 0 defaulted to 0.50, got %v", zeroThresh.DecisionRelatedThreshold)
+	}
+	negThresh := ParseIdleTopicRoutingPolicy(json.RawMessage(`{"decision_related_threshold": -0.2}`))
+	if negThresh.DecisionRelatedThreshold != 0.50 {
+		t.Fatalf("expected negative decision_related_threshold defaulted to 0.50, got %v", negThresh.DecisionRelatedThreshold)
+	}
+	nanCfg := DefaultIdleTopicRoutingPolicy()
+	nanCfg.DecisionRelatedThreshold = math.NaN()
+	if got := NormalizeIdleTopicRoutingPolicy(nanCfg).DecisionRelatedThreshold; got != 0.50 {
+		t.Fatalf("expected NaN decision_related_threshold defaulted to 0.50, got %v", got)
+	}
+	infCfg := DefaultIdleTopicRoutingPolicy()
+	infCfg.DecisionRelatedThreshold = math.Inf(1)
+	if got := NormalizeIdleTopicRoutingPolicy(infCfg).DecisionRelatedThreshold; got != 0.50 {
+		t.Fatalf("expected +Inf decision_related_threshold defaulted to 0.50, got %v", got)
 	}
 
 	// Upper-bound clamping + cross-field long_idle_hours*60 > idle_minutes:

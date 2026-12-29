@@ -505,8 +505,69 @@ type TestAttachmentStorageResponse struct {
 	Message   string `json:"message"`
 }
 
+// V2.15: Dedicated Decision API protocol & admin configuration contracts.
+
+type DecisionProtocol string
+
+const (
+	DecisionProtocolOpenAI    DecisionProtocol = "openai_decisions"
+	DecisionProtocolSystemOne DecisionProtocol = "systemone"
+	DecisionProtocolGemini    DecisionProtocol = "gemini_decisions"
+)
+
+func (p DecisionProtocol) IsValid() bool {
+	switch p {
+	case DecisionProtocolOpenAI, DecisionProtocolSystemOne, DecisionProtocolGemini:
+		return true
+	default:
+		return false
+	}
+}
+
+type DecisionConfigDTO struct {
+	Enabled          bool             `json:"enabled"`
+	Protocol         DecisionProtocol `json:"protocol"`
+	BaseURL          string           `json:"base_url"`
+	HasAPIKey        bool             `json:"has_api_key"`
+	APIKeyMasked     string           `json:"api_key_masked"`
+	ModelID          string           `json:"model_id"`
+	DisplayName      string           `json:"display_name"`
+	PriceInputMicros int64            `json:"price_input_micros"`
+	AllowPrivateIP   bool             `json:"allow_private_ip"`
+	UpdatedAt        *time.Time       `json:"updated_at,omitempty"`
+}
+
+type UpdateDecisionConfigRequest struct {
+	Enabled          bool             `json:"enabled"`
+	Protocol         DecisionProtocol `json:"protocol"`
+	BaseURL          string           `json:"base_url"`
+	APIKey           string           `json:"api_key,omitempty"`
+	ModelID          string           `json:"model_id"`
+	DisplayName      string           `json:"display_name,omitempty"`
+	PriceInputMicros *int64           `json:"price_input_micros,omitempty"`
+	AllowPrivateIP   bool             `json:"allow_private_ip"`
+}
+
+type TestDecisionConfigRequest struct {
+	Protocol       DecisionProtocol `json:"protocol,omitempty"`
+	BaseURL        string           `json:"base_url,omitempty"`
+	APIKey         string           `json:"api_key,omitempty"`
+	ModelID        string           `json:"model_id,omitempty"`
+	AllowPrivateIP *bool            `json:"allow_private_ip,omitempty"`
+}
+
+type TestDecisionConfigResponse struct {
+	OK          bool    `json:"ok"`
+	Protocol    string  `json:"protocol"`
+	ModelID     string  `json:"model_id"`
+	LatencyMs   int64   `json:"latency_ms"`
+	Probability float64 `json:"probability,omitempty"`
+	Message     string  `json:"message"`
+}
+
 type SystemSettingsDTO struct {
-	DefaultChatModelID      *string                     `json:"default_chat_model_id,omitempty"`
+	DefaultChatModelID      *string `json:"default_chat_model_id,omitempty"`
+	// Deprecated (V2.15): decision_model_id is retired and replaced by dedicated decision_config.
 	DecisionModelID         *string                     `json:"decision_model_id,omitempty"`
 	ExtractModelID          *string                     `json:"extract_model_id,omitempty"`
 	ContextCompactModelID   *string                     `json:"context_compact_model_id,omitempty"`
@@ -523,6 +584,7 @@ type SystemSettingsDTO struct {
 }
 
 type UpdateSystemSettingsRequest struct {
+	// Deprecated (V2.15): kept for rolling-upgrade compatibility with httpx DisallowUnknownFields; silently ignored.
 	DecisionModelID         *string               `json:"decision_model_id,omitempty"`
 	ExtractModelID          *string               `json:"extract_model_id,omitempty"`
 	ContextCompactModelID   *string               `json:"context_compact_model_id,omitempty"`

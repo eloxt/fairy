@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 21 {
-		t.Fatalf("expected exactly 21 continuous embedded SQL migrations (0001..0021), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 22 {
+		t.Fatalf("expected exactly 22 continuous embedded SQL migrations (0001..0022), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -883,6 +883,32 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0021_v214_context_polishing.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0022V215DecisionAPI(t *testing.T) {
+	raw, err := Files.ReadFile("0022_v215_decision_api.sql")
+	if err != nil {
+		t.Fatalf("read 0022_v215_decision_api.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY", "CREATE TABLE", "ALTER TABLE"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0022_v215_decision_api.sql must not contain %q", forbidden)
+		}
+	}
+	required := []string{
+		"idle_topic_routing_policy",
+		`"decision_related_threshold": 0.5`,
+		"NOT (value_json ? 'decision_related_threshold')",
+		"DELETE FROM system_settings",
+		"key = 'decision_model_id'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0022_v215_decision_api.sql missing expected fragment: %s", needle)
 		}
 	}
 }

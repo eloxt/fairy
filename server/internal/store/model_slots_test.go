@@ -94,8 +94,8 @@ func TestModelSlots_CanonicalAuthorityPreventsLegacyResurrection(t *testing.T) {
 	if !mapPresent || mapID != "" {
 		t.Fatalf("ReadSlotModelIDFromMap must honor canonical empty key, got present=%v id=%q", mapPresent, mapID)
 	}
-	if _, found := ResolveDecisionModel(ctx, st); found {
-		t.Fatalf("ResolveDecisionModel must NOT resurrect legacy extract key when canonical extract_model_id is cleared")
+	if _, found := ResolveExplicitExtractModel(ctx, st); found {
+		t.Fatalf("ResolveExplicitExtractModel must NOT resurrect legacy extract key when canonical extract_model_id is cleared")
 	}
 }
 
@@ -110,12 +110,12 @@ func TestModelSlots_DecisionExtractCompactAndBackgroundMatrix(t *testing.T) {
 	}
 
 	// 1. All slots unset:
-	// - Decision: 0ms skip (NEVER main)
+	// - ExplicitExtract: 0ms skip (NEVER main)
 	// - Extract: falls back to main
 	// - Compact (sync): falls back to activeModel
 	// - BackgroundSummary: 0 LLM skip (NEVER main)
-	if _, ok := ResolveDecisionModel(ctx, st); ok {
-		t.Fatalf("expected ResolveDecisionModel=false when unset")
+	if _, ok := ResolveExplicitExtractModel(ctx, st); ok {
+		t.Fatalf("expected ResolveExplicitExtractModel=false when unset")
 	}
 	if mod, err := ResolveExtractModel(ctx, st); err != nil || mod.ID != mMain.ID {
 		t.Fatalf("expected ResolveExtractModel fallback to main, got mod=%s err=%v", mod.ID, err)
@@ -127,10 +127,10 @@ func TestModelSlots_DecisionExtractCompactAndBackgroundMatrix(t *testing.T) {
 		t.Fatalf("expected ResolveBackgroundSummaryModel=false when unset")
 	}
 
-	// 2. Only compact configured: Decision STILL skips (never borrows compact or main); BackgroundSummary uses compact.
+	// 2. Only compact configured: ExplicitExtract STILL skips (never borrows compact or main); BackgroundSummary uses compact.
 	setStr(SettingKeyCompactModelID, mCmp.ID)
-	if _, ok := ResolveDecisionModel(ctx, st); ok {
-		t.Fatalf("Decision must NEVER borrow context_compact_model_id or main")
+	if _, ok := ResolveExplicitExtractModel(ctx, st); ok {
+		t.Fatalf("ResolveExplicitExtractModel must NEVER borrow context_compact_model_id or main")
 	}
 	if mod, ok := ResolveBackgroundSummaryModel(ctx, st); !ok || mod.ID != mCmp.ID {
 		t.Fatalf("expected BackgroundSummary=%s, got ok=%v id=%s", mCmp.ID, ok, mod.ID)
@@ -139,14 +139,20 @@ func TestModelSlots_DecisionExtractCompactAndBackgroundMatrix(t *testing.T) {
 		t.Fatalf("expected ResolveCompactModel=%s, got %s", mCmp.ID, mod.ID)
 	}
 
-	// 3. Extract configured, decision unset, compact cleared:
-	// - Decision borrows inactive mExt
+	// 3. Legacy decision_model_id present without extract_model_id -> V2.15 ignores deprecated decision_model_id!
+	setStr(SettingKeyDecisionModelID, mDec.ID)
+	if _, ok := ResolveExplicitExtractModel(ctx, st); ok {
+		t.Fatalf("V2.15 ResolveExplicitExtractModel must ignore deprecated decision_model_id")
+	}
+
+	// 4. Extract configured, compact cleared:
+	// - ExplicitExtract uses inactive mExt (ignoring deprecated decision_model_id)
 	// - Extract uses inactive mExt
 	// - BackgroundSummary borrows inactive mExt
 	setStr(SettingKeyCompactModelID, "")
 	setStr(SettingKeyExtractModelID, mExt.ID)
-	if mod, ok := ResolveDecisionModel(ctx, st); !ok || mod.ID != mExt.ID {
-		t.Fatalf("expected Decision to borrow extract %s, got ok=%v id=%s", mExt.ID, ok, mod.ID)
+	if mod, ok := ResolveExplicitExtractModel(ctx, st); !ok || mod.ID != mExt.ID {
+		t.Fatalf("expected ExplicitExtract=%s, got ok=%v id=%s", mExt.ID, ok, mod.ID)
 	}
 	if mod, err := ResolveExtractModel(ctx, st); err != nil || mod.ID != mExt.ID {
 		t.Fatalf("expected Extract=%s, got id=%s err=%v", mExt.ID, mod.ID, err)
@@ -155,11 +161,10 @@ func TestModelSlots_DecisionExtractCompactAndBackgroundMatrix(t *testing.T) {
 		t.Fatalf("expected BackgroundSummary to borrow extract %s, got ok=%v id=%s", mExt.ID, ok, mod.ID)
 	}
 
-	// 4. All 3 configured (4 distinct models): exact isolation.
-	setStr(SettingKeyDecisionModelID, mDec.ID)
+	// 5. Compact configured alongside extract: exact isolation.
 	setStr(SettingKeyCompactModelID, mCmp.ID)
-	if mod, ok := ResolveDecisionModel(ctx, st); !ok || mod.ID != mDec.ID {
-		t.Fatalf("expected Decision=%s, got ok=%v id=%s", mDec.ID, ok, mod.ID)
+	if mod, ok := ResolveExplicitExtractModel(ctx, st); !ok || mod.ID != mExt.ID {
+		t.Fatalf("expected ExplicitExtract=%s, got ok=%v id=%s", mExt.ID, ok, mod.ID)
 	}
 	if mod, err := ResolveExtractModel(ctx, st); err != nil || mod.ID != mExt.ID {
 		t.Fatalf("expected Extract=%s, got id=%s err=%v", mExt.ID, mod.ID, err)
@@ -168,19 +173,18 @@ func TestModelSlots_DecisionExtractCompactAndBackgroundMatrix(t *testing.T) {
 		t.Fatalf("expected BackgroundSummary=%s (priority over extract), got ok=%v id=%s", mCmp.ID, ok, mod.ID)
 	}
 
-	// 5. Dirty references (deleted ID & non-chat embedding model ID): safe degradation without panic.
-	setStr(SettingKeyDecisionModelID, "deleted-uuid-404")
-	if mod, ok := ResolveDecisionModel(ctx, st); !ok || mod.ID != mExt.ID {
-		t.Fatalf("dirty decision ID must gracefully degrade to extract %s, got ok=%v id=%s", mExt.ID, ok, mod.ID)
-	}
-	setStr(SettingKeyDecisionModelID, mEmb.ID)
+	// 6. Dirty references (deleted ID & non-chat embedding model ID): safe degradation without panic.
 	setStr(SettingKeyExtractModelID, "deleted-ext-404")
-	if _, ok := ResolveDecisionModel(ctx, st); ok {
-		t.Fatalf("when both decision (embedding) and extract (missing) are invalid, Decision must 0ms skip and NEVER fall back to main")
+	if _, ok := ResolveExplicitExtractModel(ctx, st); ok {
+		t.Fatalf("dirty extract_model_id must 0ms skip and NEVER fall back to main")
+	}
+	setStr(SettingKeyExtractModelID, mEmb.ID)
+	if _, ok := ResolveExplicitExtractModel(ctx, st); ok {
+		t.Fatalf("embedding model in extract_model_id must 0ms skip and NEVER fall back to main")
 	}
 	setStr(SettingKeyCompactModelID, mEmb.ID)
 	if _, ok := ResolveBackgroundSummaryModel(ctx, st); ok {
-		t.Fatalf("when compact (embedding) and extract (missing) are invalid, BackgroundSummary must 0-LLM skip and NEVER fall back to main")
+		t.Fatalf("when compact (embedding) and extract (embedding) are invalid, BackgroundSummary must 0-LLM skip and NEVER fall back to main")
 	}
 	if mod := ResolveCompactModel(ctx, st, mMain); mod.ID != mMain.ID {
 		t.Fatalf("sync ResolveCompactModel with dirty compact ref must keep-alive fallback to activeModel, got %s", mod.ID)

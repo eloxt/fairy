@@ -74,12 +74,12 @@ type idleRouterBreakerState struct {
 	OpenUntil time.Time `json:"open_until,omitempty"`
 }
 
-// IdleTopicRouter implements the V2.9/V2.12 three-layer idle topic routing state machine:
+// IdleTopicRouter implements the V2.9/V2.15 three-layer idle topic routing state machine:
 //   - L0: 0ms time + volume gate (zero extra DB queries)
 //   - L1: 0ms deterministic rule short-circuit matrix (PM-720/PM-737 pure text)
-//   - L2: lightweight decision_model_id (compat: extract_model_id) boolean classifier with thinking:disabled,
-//     temperature=0, 1000ms hard timeout, 3-failure/30m circuit breaker, and
-//     strict never-fallback-to-main-model protection.
+//   - L2: dedicated decision_config protocol (OpenAI Decisions / System One / Gemini Decisions)
+//     when enabled, or explicit extract_model_id boolean classifier fallback when disabled;
+//     1000ms hard timeout, 3-failure/30m circuit breaker, and strict never-fallback-to-main-model protection.
 type IdleTopicRouter struct {
 	store    store.Store
 	router   *llm.Router
@@ -326,7 +326,7 @@ func (r *IdleTopicRouter) Evaluate(ctx stdctx.Context, in IdleRouteInput) (IdleR
 	}
 
 	// P5: >= long_idle_hours (default 24h) without P1-P4 signals -> 0ms deterministic soft switch
-	// (works even when decision_model_id and extract_model_id are both unconfigured).
+	// (works even when dedicated decision_config and extract_model_id are both unconfigured).
 	if isLongIdle {
 		base.Switch = true
 		base.Reason = "l1_long_idle_switch"
@@ -382,6 +382,13 @@ func (r *IdleTopicRouter) evaluateL2(
 		return base
 	}
 
+	// V2.15 Primary Path: dedicated decision_config (OpenAI Decisions / System One / Gemini Decisions).
+	if decCfg, enabled, cfgErr := r.router.LoadDecisionConfig(ctx); enabled {
+		return r.evaluateL2DedicatedDecision(ctx, in, policy, pureText, base, decCfg, cfgErr)
+	}
+
+	// V2.15 Fallback Path (ONLY when decision_config is disabled or incomplete):
+	// explicit extract_model_id chat JSON classifier; NEVER falls back to main chat model.
 	model, ok := r.resolveRoutingModel(ctx)
 	if !ok {
 		base.Switch = false
@@ -700,12 +707,206 @@ func formatAttachmentPlaceholders(atts []store.Attachment, hasEphemeralScreensho
 	return strings.Join(parts, " ")
 }
 
+func (r *IdleTopicRouter) evaluateL2DedicatedDecision(
+	ctx stdctx.Context,
+	in IdleRouteInput,
+	policy store.IdleTopicRoutingPolicyConfig,
+	pureText string,
+	base IdleRouteDecision,
+	decCfg llm.DecisionRuntimeConfig,
+	cfgErr error,
+) IdleRouteDecision {
+	modelKey := llm.DecisionCircuitModelKey(decCfg.Protocol, decCfg.BaseURL, decCfg.ModelID)
+	base.ModelKey = modelKey
+	now := r.now(in.Now)
+
+	// Strictly return 0ms conservative KEEP when circuit is open; NEVER fall back to extract_model_id or main model.
+	if r.isCircuitOpen(ctx, modelKey, now) {
+		base.Switch = false
+		base.Reason = "l2_circuit_open"
+		r.logDecision(in, base, "")
+		return base
+	}
+
+	timeout := time.Duration(policy.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = llm.DefaultDecisionTimeout
+	}
+	threshold := policy.CircuitFailures
+	if threshold <= 0 {
+		threshold = 3
+	}
+	cooldown := time.Duration(policy.CircuitCooldownMinutes) * time.Minute
+	if cooldown <= 0 {
+		cooldown = 30 * time.Minute
+	}
+
+	if cfgErr != nil {
+		r.recordOutcome(ctx, modelKey, true, now, threshold, cooldown)
+		base.Switch = false
+		base.Reason = "l2_error"
+		r.logDecision(in, base, "config_decrypt")
+		return base
+	}
+
+	if ctx.Err() != nil {
+		base.Switch = false
+		base.Reason = "l2_canceled"
+		return base
+	}
+
+	userPrompt := buildIdleRouterUserPrompt(in.OpenSegment, in.ActiveHistory, in.AttachmentsByMsgID, pureText, in.CurrentAttachments, in.HasEphemeralScreenshot)
+	structuredState := buildIdleRouterStructuredState(in.OpenSegment, in.ActiveHistory, in.AttachmentsByMsgID, pureText, in.CurrentAttachments, in.HasEphemeralScreenshot)
+
+	startAt := time.Now()
+	callCtx, cancel := stdctx.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	resp, err := r.router.Decide(callCtx, llm.DecisionRequest{
+		Config:         decCfg,
+		InputText:      userPrompt,
+		StructuredData: structuredState,
+		Questions: []llm.DecisionQuestion{
+			{
+				Name:             "related",
+				Type:             llm.DecisionQuestionBinary,
+				Instructions:     "Determine whether the new user message continues or relates to the active conversation context.",
+				TrueDescription:  "The new user message continues the same topic or task, refers to prior context/entities/attachments, asks a follow-up, or is ambiguous/uncertain.",
+				FalseDescription: "The new user message clearly starts a completely new and unrelated topic or task.",
+			},
+		},
+	})
+	base.LatencyMs = time.Since(startAt).Milliseconds()
+	if err != nil {
+		if ctx.Err() != nil {
+			base.Switch = false
+			base.Reason = "l2_canceled"
+			return base
+		}
+		// Intentionally count DecisionErrValidation alongside transport/upstream errors toward
+		// the circuit breaker so a broken configuration stops failing on every turn until fixed.
+		r.recordOutcome(ctx, modelKey, true, now, threshold, cooldown)
+		var decErr *llm.DecisionError
+		category := "error"
+		if errors.As(err, &decErr) {
+			category = string(decErr.Kind)
+			switch decErr.Kind {
+			case llm.DecisionErrTimeout:
+				base.Reason = "l2_timeout"
+			case llm.DecisionErrParse:
+				base.Reason = "l2_parse_fallback"
+			default:
+				base.Reason = "l2_error"
+			}
+		} else if errors.Is(err, stdctx.DeadlineExceeded) || callCtx.Err() == stdctx.DeadlineExceeded {
+			base.Reason = "l2_timeout"
+			category = "timeout"
+		} else {
+			base.Reason = "l2_error"
+		}
+		base.Switch = false
+		r.logDecision(in, base, category)
+		return base
+	}
+
+	if ctx.Err() != nil {
+		base.Switch = false
+		base.Reason = "l2_canceled"
+		return base
+	}
+
+	// Record input-only usage asynchronously (output_tokens = 0, cache_read deduplicated).
+	r.recordDecisionUsageAsync(ctx, in.UserID, in.BotID, in.UserMessage.ID, decCfg, resp.Usage)
+
+	ans, ok := resp.Answers["related"]
+	if !ok {
+		r.recordOutcome(ctx, modelKey, true, now, threshold, cooldown)
+		base.Switch = false
+		base.Reason = "l2_parse_fallback"
+		r.logDecision(in, base, "parse")
+		return base
+	}
+
+	// Guardrail G4: safety refusals / Gemini blocks MUST conservatively KEEP and MUST NEVER increment circuit breaker failures.
+	if ans.RefusedOrBlocked {
+		base.Switch = false
+		base.Reason = "l2_decision_refused"
+		r.logDecision(in, base, ans.RefusalReason)
+		return base
+	}
+
+	// Valid finite probability returned -> clear any prior failure streak immediately.
+	r.recordOutcome(ctx, modelKey, false, now, threshold, cooldown)
+
+	relThreshold := policy.DecisionRelatedThreshold
+	if relThreshold <= 0 {
+		relThreshold = 0.50
+	}
+	if ans.TrueProbability >= relThreshold {
+		base.Switch = false
+		base.Reason = "l2_decision_related"
+	} else {
+		base.Switch = true
+		base.Reason = "l2_decision_unrelated"
+	}
+	r.logDecision(in, base, "")
+	return base
+}
+
+func buildIdleRouterStructuredState(
+	openSeg *store.TopicSegment,
+	activeHistory []store.Message,
+	attByMsgID map[string][]store.Attachment,
+	pureNewMsg string,
+	currAtts []store.Attachment,
+	hasEphemeralScreenshot bool,
+) map[string]any {
+	state := make(map[string]any, 3)
+	if openSeg != nil {
+		segSum := strings.TrimSpace(openSeg.PreheatedSummary)
+		if segSum == "" {
+			segSum = strings.TrimSpace(openSeg.CompactionSummary)
+		}
+		if segSum != "" {
+			state["active_segment_summary"] = truncateToTokens(segSum, idleRouterSummaryMaxTokens)
+		}
+	}
+	recent := collectRecentRegularMessages(activeHistory, 2, 4)
+	if len(recent) > 0 {
+		turns := make([]map[string]string, 0, len(recent))
+		for _, m := range recent {
+			line := formatSanitizedMessageForRouter(m, attByMsgID[m.ID], idleRouterTurnMaxRunes)
+			if line == "" {
+				continue
+			}
+			turns = append(turns, map[string]string{
+				"role":    string(m.Role),
+				"content": line,
+			})
+		}
+		if len(turns) > 0 {
+			state["recent_turns"] = turns
+		}
+	}
+	newPart := truncateRunes(strings.TrimSpace(pureNewMsg), idleRouterNewMsgMaxRunes)
+	attPH := formatAttachmentPlaceholders(currAtts, hasEphemeralScreenshot)
+	newMsg := newPart
+	if newPart != "" && attPH != "" {
+		newMsg = newPart + "\n" + attPH
+	} else if newMsg == "" {
+		newMsg = attPH
+	}
+	state["new_user_message"] = newMsg
+	return state
+}
+
 func (r *IdleTopicRouter) resolveRoutingModel(ctx stdctx.Context) (store.Model, bool) {
 	if r == nil || r.store == nil {
 		return store.Model{}, false
 	}
-	// V2.12 strict red line: decision_model_id -> extract_model_id(compat) -> 0ms skip, NEVER main model.
-	return store.ResolveDecisionModel(ctx, r.store)
+	// V2.15 fallback when dedicated decision_config is disabled:
+	// explicit extract_model_id (compat: memory_extract_model) -> 0ms skip, NEVER main model.
+	return store.ResolveExplicitExtractModel(ctx, r.store)
 }
 
 func (r *IdleTopicRouter) isCircuitOpen(ctx stdctx.Context, modelKey string, now time.Time) bool {
@@ -855,6 +1056,75 @@ func (r *IdleTopicRouter) recordUsageAsync(ctx stdctx.Context, userID, botID, ms
 				CacheWriteMicros: model.PriceCacheWriteMicros,
 				CacheReadMicros:  model.PriceCacheReadMicros,
 				OutputMicros:     model.PriceOutputMicros,
+			},
+		})
+	}()
+}
+
+func (r *IdleTopicRouter) recordDecisionUsageAsync(
+	ctx stdctx.Context,
+	userID, botID, msgID string,
+	cfg llm.DecisionRuntimeConfig,
+	u llm.DecisionUsage,
+) {
+	r.mu.Lock()
+	usageSvc := r.usageSvc
+	r.mu.Unlock()
+	if usageSvc == nil || strings.TrimSpace(userID) == "" {
+		return
+	}
+	totalIn := u.InputTokens
+	if totalIn <= 0 {
+		return
+	}
+	cacheRead := u.CachedInputTokens
+	if cacheRead < 0 {
+		cacheRead = 0
+	}
+	if cacheRead > totalIn {
+		cacheRead = totalIn
+	}
+	nonCachedIn := totalIn - cacheRead
+
+	var botIDPtr *string
+	if strings.TrimSpace(botID) != "" {
+		b := strings.TrimSpace(botID)
+		botIDPtr = &b
+	}
+	var msgIDPtr *string
+	if strings.TrimSpace(msgID) != "" {
+		m := strings.TrimSpace(msgID)
+		msgIDPtr = &m
+	}
+	modelName := strings.TrimSpace(cfg.DisplayName)
+	if modelName == "" {
+		modelName = strings.TrimSpace(cfg.ModelID)
+	}
+	priceIn := cfg.PriceInputMicros
+	if priceIn < 0 {
+		priceIn = 0
+	}
+	bgCtx := stdctx.WithoutCancel(ctx)
+	go func() {
+		uCtx, cancel := stdctx.WithTimeout(bgCtx, idleRouterUsageRecordTimeout)
+		defer cancel()
+		_, _ = usageSvc.RecordUsage(uCtx, usage.RecordInput{
+			UserID:           userID,
+			BotID:            botIDPtr,
+			MessageID:        msgIDPtr,
+			CallType:         store.CallTypeTopicRouting,
+			ModelID:          nil,
+			Provider:         string(cfg.Protocol),
+			ModelName:        modelName,
+			InputTokens:      nonCachedIn,
+			CacheWriteTokens: 0,
+			CacheReadTokens:  cacheRead,
+			OutputTokens:     0,
+			PriceSnapshot: &usage.PriceSnapshot{
+				InputMicros:      priceIn,
+				CacheWriteMicros: 0,
+				CacheReadMicros:  priceIn,
+				OutputMicros:     0,
 			},
 		})
 	}()

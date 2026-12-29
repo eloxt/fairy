@@ -708,6 +708,7 @@ type AppState struct {
 	AdminUsers             *ui.Signal[[]protocol.UserDTO]
 	AdminModels            *ui.Signal[[]protocol.AdminModelDTO]
 	AdminEmbeddingConfig   *ui.Signal[*AdminEmbeddingConfigDTO]
+	AdminDecisionConfig    *ui.Signal[*protocol.DecisionConfigDTO]
 	AdminWebSearchConfig   *ui.Signal[*protocol.WebSearchConfigDTO]
 	AdminSettings          *ui.Signal[*protocol.SystemSettingsDTO]
 	AdminSystemPrompt      *ui.Signal[*protocol.AdminSystemPromptDTO]
@@ -865,6 +866,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		AdminUsers:             ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
 		AdminModels:            ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
 		AdminEmbeddingConfig:   ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
+		AdminDecisionConfig:    ui.NewSignal[*protocol.DecisionConfigDTO](nil),
 		AdminWebSearchConfig:   ui.NewSignal[*protocol.WebSearchConfigDTO](nil),
 		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
 		AdminSystemPrompt:      ui.NewSignal[*protocol.AdminSystemPromptDTO](nil),
@@ -2701,6 +2703,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 		s.AdminUsers.Set(nil)
 		s.AdminModels.Set(nil)
 		s.AdminEmbeddingConfig.Set(nil)
+		s.AdminDecisionConfig.Set(nil)
 		s.AdminWebSearchConfig.Set(nil)
 		s.AdminSettings.Set(nil)
 		s.AdminSystemPrompt.Set(nil)
@@ -6395,6 +6398,7 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		return err
 	}
 	embCfg, embErr := s.Client.AdminGetEmbeddingConfig(reqCtx)
+	decCfg, decErr := s.Client.AdminGetDecisionConfig(reqCtx)
 	wsCfg, wsErr := s.Client.AdminGetWebSearchConfig(reqCtx)
 	oauthApps, oauthErr := s.Client.AdminListOAuthApps(reqCtx)
 	mcpServers, mcpErr := s.Client.AdminListMCPServers(reqCtx)
@@ -6426,6 +6430,9 @@ func (s *AppState) LoadAdminAll(ctx context.Context) error {
 		if embErr == nil {
 			ec := embCfg
 			s.AdminEmbeddingConfig.Set(&ec)
+		}
+		if decErr == nil {
+			s.AdminDecisionConfig.Set(CloneDecisionConfigDTO(&decCfg))
 		}
 		if wsErr == nil {
 			wc := wsCfg

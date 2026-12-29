@@ -83,6 +83,9 @@ func renderAdminViewBody(sh *ShellUI) {
 					pending := pendingUserCount(sh.App.AdminUsers.Get())
 					renderNavSidebarItem(sh, "模型", active == AdminTabModels, 0, func() {
 						sh.AdminTab.Set(AdminTabModels)
+						if sh.App != nil && sh.App.Client != nil && sh.App.AdminDecisionConfig.Peek() == nil {
+							go func() { _, _ = sh.App.LoadAdminDecisionConfig(sh.App.SessionContext()) }()
+						}
 					})
 					renderNavSidebarItem(sh, "连接", active == AdminTabConnections, 0, func() {
 						sh.AdminTab.Set(AdminTabConnections)
@@ -629,14 +632,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}(m.ID, startUID, sessCtx)
 	}
 
-	// --- Group 2: Auxiliary Models (Decision / Memory Extract / Context Compact) ---
-	initDecision := ""
+	// --- Group 2: Auxiliary Models (2 clean slots: Memory Extract / Context Compact) ---
 	initExtract := ""
 	initCompact := ""
 	if cfg := sh.App.AdminSettings.Peek(); cfg != nil {
-		if cfg.DecisionModelID != nil {
-			initDecision = strings.TrimSpace(*cfg.DecisionModelID)
-		}
 		if cfg.ExtractModelID != nil {
 			initExtract = strings.TrimSpace(*cfg.ExtractModelID)
 		}
@@ -644,10 +643,8 @@ func renderAdminModelsTab(sh *ShellUI) {
 			initCompact = strings.TrimSpace(*cfg.ContextCompactModelID)
 		}
 	}
-	decisionModelID := ui.NewSignal(initDecision)
 	extractModelID := ui.NewSignal(initExtract)
 	compactModelID := ui.NewSignal(initCompact)
-	syncedDecisionID := strings.TrimSpace(decisionModelID.Peek())
 	syncedExtractID := strings.TrimSpace(extractModelID.Peek())
 	syncedCompactID := strings.TrimSpace(compactModelID.Peek())
 	bgSavedNote := ui.NewSignal("")
@@ -657,10 +654,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 	ui.Watch(func() *protocol.SystemSettingsDTO { return sh.App.AdminSettings.Get() }, func(cfg, _ *protocol.SystemSettingsDTO) {
 		if cfg == nil {
 			return
-		}
-		dec := ""
-		if cfg.DecisionModelID != nil {
-			dec = strings.TrimSpace(*cfg.DecisionModelID)
 		}
 		ext := ""
 		if cfg.ExtractModelID != nil {
@@ -672,16 +665,14 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}
 		// Record expected values before calling .Set(...) so deferred inner ui.Watch
 		// flushes recognize passive hydration and never emit redundant PATCH requests.
-		syncedDecisionID = dec
 		syncedExtractID = ext
 		syncedCompactID = cmp
-		decisionModelID.Set(dec)
 		extractModelID.Set(ext)
 		compactModelID.Set(cmp)
 	})
 
-	// Sparse PATCH: only send the changed slot pointer so updating decision_model_id
-	// never touches extract_model_id or resets memory_extract_health.
+	// Sparse PATCH: only send the changed slot pointer so updating one slot
+	// never touches sibling slots unnecessarily.
 	persistAuxModelSlot := func(req protocol.UpdateSystemSettingsRequest) {
 		bgSaveSeq++
 		mySeq := bgSaveSeq
@@ -715,19 +706,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}(req, mySeq, startUID, sessCtx)
 	}
 
-	decisionWatchInit := false
-	ui.Watch(decisionModelID.Get, func(val, _ string) {
-		if !decisionWatchInit {
-			decisionWatchInit = true
-			return
-		}
-		dm := strings.TrimSpace(val)
-		if dm == syncedDecisionID {
-			return
-		}
-		syncedDecisionID = dm
-		persistAuxModelSlot(protocol.UpdateSystemSettingsRequest{DecisionModelID: &dm})
-	})
 	extractWatchInit := false
 	ui.Watch(extractModelID.Get, func(val, _ string) {
 		if !extractWatchInit {
@@ -779,7 +757,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ptr   *string
 		}
 		refs := []slotRef{
-			{label: "决策模型", ptr: cfg.DecisionModelID},
 			{label: "记忆提取模型", ptr: cfg.ExtractModelID},
 			{label: "上下文压缩模型", ptr: cfg.ContextCompactModelID},
 		}
@@ -812,9 +789,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				return ""
 			}
 			var target string
-			if sig == decisionModelID && cfg.DecisionModelID != nil {
-				target = strings.TrimSpace(*cfg.DecisionModelID)
-			} else if sig == extractModelID && cfg.ExtractModelID != nil {
+			if sig == extractModelID && cfg.ExtractModelID != nil {
 				target = strings.TrimSpace(*cfg.ExtractModelID)
 			} else if sig == compactModelID && cfg.ContextCompactModelID != nil {
 				target = strings.TrimSpace(*cfg.ContextCompactModelID)
@@ -884,7 +859,220 @@ func renderAdminModelsTab(sh *ShellUI) {
 		})
 	}
 
-	// --- Group 3: Global Embedding Model Config Modal (480px) ---
+	// --- Group 3: Dedicated Decision Model Config (V2.15 inline Inset Grouped card) ---
+	type decisionServerFingerprint struct {
+		Present          bool
+		Enabled          bool
+		Protocol         string
+		BaseURL          string
+		HasAPIKey        bool
+		APIKeyMasked     string
+		ModelID          string
+		DisplayName      string
+		PriceInputMicros int64
+		AllowPrivateIP   bool
+		UpdatedAtUnix    int64
+	}
+	fingerprintDecisionConfig := func(cfg *protocol.DecisionConfigDTO) decisionServerFingerprint {
+		if cfg == nil {
+			return decisionServerFingerprint{}
+		}
+		var updatedUnix int64
+		if cfg.UpdatedAt != nil {
+			updatedUnix = cfg.UpdatedAt.UnixNano()
+		}
+		proto := strings.TrimSpace(string(cfg.Protocol))
+		if proto == "" {
+			proto = string(protocol.DecisionProtocolOpenAI)
+		}
+		return decisionServerFingerprint{
+			Present:          true,
+			Enabled:          cfg.Enabled,
+			Protocol:         proto,
+			BaseURL:          strings.TrimSpace(cfg.BaseURL),
+			HasAPIKey:        cfg.HasAPIKey,
+			APIKeyMasked:     strings.TrimSpace(cfg.APIKeyMasked),
+			ModelID:          strings.TrimSpace(cfg.ModelID),
+			DisplayName:      strings.TrimSpace(cfg.DisplayName),
+			PriceInputMicros: cfg.PriceInputMicros,
+			AllowPrivateIP:   cfg.AllowPrivateIP,
+			UpdatedAtUnix:    updatedUnix,
+		}
+	}
+	type decisionDraftSnapshot struct {
+		Enabled      bool
+		Protocol     string
+		BaseURL      string
+		APIKey       string
+		ModelID      string
+		PriceUSD     string
+		AllowPrivate bool
+	}
+
+	initDecCfg := sh.App.AdminDecisionConfig.Peek()
+	initDecEnabled := false
+	initDecProtocol := string(protocol.DecisionProtocolOpenAI)
+	initDecBaseURL := ""
+	initDecModelID := ""
+	initDecPriceUSD := "0.10"
+	initDecAllowPrivate := false
+	if initDecCfg != nil {
+		initDecEnabled = initDecCfg.Enabled
+		if initDecCfg.Protocol.IsValid() {
+			initDecProtocol = string(initDecCfg.Protocol)
+		}
+		initDecBaseURL = strings.TrimSpace(initDecCfg.BaseURL)
+		initDecModelID = strings.TrimSpace(initDecCfg.ModelID)
+		initDecPriceUSD = formatUSDPerMillionInput(initDecCfg.PriceInputMicros)
+		initDecAllowPrivate = initDecCfg.AllowPrivateIP
+	}
+
+	decEnabled := ui.NewSignal(initDecEnabled)
+	decProtocol := ui.NewSignal(initDecProtocol)
+	decBaseURL := ui.NewSignal(initDecBaseURL)
+	decAPIKey := ui.NewSignal("")
+	decModelID := ui.NewSignal(initDecModelID)
+	decPriceUSD := ui.NewSignal(initDecPriceUSD)
+	decAllowPrivate := ui.NewSignal(initDecAllowPrivate)
+	decSaving := ui.NewSignal(false)
+	decTesting := ui.NewSignal(false)
+	decSavedNote := ui.NewSignal("")
+	decSaveErrNote := ui.NewSignal("")
+	decTestOKNote := ui.NewSignal("")
+	decTestErrNote := ui.NewSignal("")
+	var decSaveGen, decTestGen uint64
+
+	lastDecServerFP := fingerprintDecisionConfig(initDecCfg)
+	syncedDecProtocol := initDecProtocol
+	lastDecDraftSnap := decisionDraftSnapshot{
+		Enabled:      initDecEnabled,
+		Protocol:     initDecProtocol,
+		BaseURL:      initDecBaseURL,
+		APIKey:       "",
+		ModelID:      initDecModelID,
+		PriceUSD:     initDecPriceUSD,
+		AllowPrivate: initDecAllowPrivate,
+	}
+
+	// Passive server hydration using value-comparison guards (zero boolean suppress flags).
+	ui.Watch(func() *protocol.DecisionConfigDTO { return sh.App.AdminDecisionConfig.Get() }, func(cfg, _ *protocol.DecisionConfigDTO) {
+		fp := fingerprintDecisionConfig(cfg)
+		if fp == lastDecServerFP {
+			return
+		}
+		wasPresent := lastDecServerFP.Present
+		lastDecServerFP = fp
+
+		if cfg == nil {
+			if wasPresent {
+				// Account switched or logged out: reset form and clear any stale feedback banners.
+				nextSnap := decisionDraftSnapshot{
+					Enabled:      false,
+					Protocol:     string(protocol.DecisionProtocolOpenAI),
+					BaseURL:      "",
+					APIKey:       "",
+					ModelID:      "",
+					PriceUSD:     "0.10",
+					AllowPrivate: false,
+				}
+				syncedDecProtocol = nextSnap.Protocol
+				lastDecDraftSnap = nextSnap
+				decEnabled.Set(nextSnap.Enabled)
+				decProtocol.Set(nextSnap.Protocol)
+				decBaseURL.Set(nextSnap.BaseURL)
+				decAPIKey.Set("")
+				decModelID.Set(nextSnap.ModelID)
+				decPriceUSD.Set(nextSnap.PriceUSD)
+				decAllowPrivate.Set(nextSnap.AllowPrivate)
+				decSavedNote.Set("")
+				decSaveErrNote.Set("")
+				decTestOKNote.Set("")
+				decTestErrNote.Set("")
+			}
+			return
+		}
+
+		nextProto := string(protocol.DecisionProtocolOpenAI)
+		if cfg.Protocol.IsValid() {
+			nextProto = string(cfg.Protocol)
+		}
+		nextBaseURL := strings.TrimSpace(cfg.BaseURL)
+		nextModelID := strings.TrimSpace(cfg.ModelID)
+		nextPrice := formatUSDPerMillionInput(cfg.PriceInputMicros)
+		nextSnap := decisionDraftSnapshot{
+			Enabled:      cfg.Enabled,
+			Protocol:     nextProto,
+			BaseURL:      nextBaseURL,
+			APIKey:       "",
+			ModelID:      nextModelID,
+			PriceUSD:     nextPrice,
+			AllowPrivate: cfg.AllowPrivateIP,
+		}
+		// Record expected values BEFORE calling .Set(...) so deferred ui.Watch flushes
+		// recognize passive hydration and never overwrite custom gateways or clear fresh save notes.
+		syncedDecProtocol = nextProto
+		lastDecDraftSnap = nextSnap
+		decEnabled.Set(nextSnap.Enabled)
+		decProtocol.Set(nextSnap.Protocol)
+		decBaseURL.Set(nextSnap.BaseURL)
+		decAPIKey.Set("")
+		decModelID.Set(nextSnap.ModelID)
+		decPriceUSD.Set(nextSnap.PriceUSD)
+		decAllowPrivate.Set(nextSnap.AllowPrivate)
+	})
+
+	// Non-destructive protocol linkage: only swap Base URL when blank or one of the 3 official defaults.
+	decProtoWatchInit := false
+	ui.Watch(decProtocol.Get, func(val, _ string) {
+		if !decProtoWatchInit {
+			decProtoWatchInit = true
+			return
+		}
+		p := strings.TrimSpace(val)
+		if p == syncedDecProtocol {
+			return
+		}
+		syncedDecProtocol = p
+		if isOfficialDefaultDecisionBaseURL(decBaseURL.Peek()) {
+			nextDefault := decisionProtocolDefaultBaseURL(protocol.DecisionProtocol(p))
+			lastDecDraftSnap.Protocol = p
+			lastDecDraftSnap.BaseURL = nextDefault
+			decBaseURL.Set(nextDefault)
+		}
+		decTestOKNote.Set("")
+		decTestErrNote.Set("")
+		decSavedNote.Set("")
+		decSaveErrNote.Set("")
+	})
+
+	// Clear stale test/save banners immediately whenever the admin edits any draft field.
+	decDraftWatchInit := false
+	ui.Watch(func() decisionDraftSnapshot {
+		return decisionDraftSnapshot{
+			Enabled:      decEnabled.Get(),
+			Protocol:     decProtocol.Get(),
+			BaseURL:      decBaseURL.Get(),
+			APIKey:       decAPIKey.Get(),
+			ModelID:      decModelID.Get(),
+			PriceUSD:     decPriceUSD.Get(),
+			AllowPrivate: decAllowPrivate.Get(),
+		}
+	}, func(snap, _ decisionDraftSnapshot) {
+		if !decDraftWatchInit {
+			decDraftWatchInit = true
+			return
+		}
+		if snap == lastDecDraftSnap {
+			return
+		}
+		lastDecDraftSnap = snap
+		decTestOKNote.Set("")
+		decTestErrNote.Set("")
+		decSavedNote.Set("")
+		decSaveErrNote.Set("")
+	})
+
+	// --- Group 4: Global Embedding Model Config Modal (480px) ---
 	embModalOpen := ui.NewSignal(false)
 	embProvider := ui.NewSignal(string(protocol.ProviderOpenAICompat))
 	embBaseURL := ui.NewSignal("")
@@ -909,6 +1097,8 @@ func renderAdminModelsTab(sh *ShellUI) {
 		discoverSeq++
 		lookupSeq++
 		bgSaveSeq++
+		decSaveGen++
+		decTestGen++
 		embModalGen++
 	})
 
@@ -1047,7 +1237,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}(req, myEmbGen, startUID, sessCtx)
 	}
 
-	// === Main Models Page Layout: 3 Independent Inset Groups (24px spacing, 0 full-width dividers) ===
+	// === Main Models Page Layout: 4 Independent Inset Groups (24px spacing, 0 full-width dividers) ===
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Text("模型").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
@@ -1213,7 +1403,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			})
 		})
 
-		// ===== Group 2: Auxiliary Models (3 slots, 0 internal dividers) =====
+		// ===== Group 2: Auxiliary Models (2 clean slots, 0 internal dividers) =====
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 			sectionHeader("辅助模型", func() {
 				ui.Show(func() bool { return bgSavedNote.Get() != "" }, func() {
@@ -1234,12 +1424,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			})
 
 			insetGroup(func() {
-				insetRow("决策模型", "用于话题切段判断、搜索改写等主链路快速决策（未单独指定时优先借用记忆提取模型，均未指定则跳过）", false, func() {
-					buildBgModelSelect(decisionModelID, "决策模型", func(string) string {
-						return "未单独指定（借用记忆提取模型 / 未配则跳过）"
-					})
-				})
-				insetRow("记忆提取模型", "用于后台自动提炼记忆与睡眠整理", false, func() {
+				insetRow("记忆提取模型", "用于后台自动提炼记忆、睡眠整理，以及跨段检索查询改写（未启用独立决策模型时兼任空闲话题路由；查询改写与话题路由仅在显式指定模型时生效）", false, func() {
 					buildBgModelSelect(extractModelID, "记忆提取模型", func(activeName string) string {
 						if activeName != "" {
 							return fmt.Sprintf("跟随当前主对话模型（%s）", activeName)
@@ -1255,7 +1440,330 @@ func renderAdminModelsTab(sh *ShellUI) {
 			})
 		})
 
-		// ===== Group 3: Global Embedding Model (isolated Inset Group + Modal) =====
+		// ===== Group 3: Dedicated Decision Model (V2.15 Inline Inset Grouped Card) =====
+		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			sectionHeader("决策模型", func() {
+				ui.Dynamic(func() {
+					cfg := sh.App.AdminDecisionConfig.Get()
+					if cfg != nil && cfg.Enabled && strings.TrimSpace(cfg.ModelID) != "" {
+						statusPill("已启用 · "+decisionProtocolShortLabel(cfg.Protocol), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+					} else if cfg != nil && strings.TrimSpace(cfg.ModelID) != "" {
+						statusPill("已停用", mutedBadgeTextColor(), mutedBadgeBgColor())
+					} else {
+						statusPill("未启用", s.Palette.TextMuted, subtleFillColor())
+					}
+				})
+			})
+
+			ui.Text("专用于空闲话题路由判别（单次前向输出概率，超低延迟）；未启用时由已指定的记忆提取模型兼任，均未指定则自动跳过。").
+				Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45), s.Padding(0, 6))
+
+			insetGroup(func() {
+				// Segment A: Enable dedicated decision model switch row
+				insetRow("启用独立决策模型", "开启后使用下方专用决策接口执行话题切段判断，不占用对话模型配额", false, func() {
+					fairySwitch(decEnabled, "").Label("启用独立决策模型")
+				})
+
+				insetGroupDivider()
+
+				// Segment B: Dedicated Decision API form
+				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16), s.Gap(12)).Children(func() {
+					// Row 1: Protocol format (full width)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+						ui.Text("协议格式").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+						ui.SelectNamed(decProtocol, []string{
+							string(protocol.DecisionProtocolOpenAI),
+							string(protocol.DecisionProtocolSystemOne),
+							string(protocol.DecisionProtocolGemini),
+						}, func(v string) string {
+							switch protocol.DecisionProtocol(v) {
+							case protocol.DecisionProtocolSystemOne:
+								return "System One (/v1/systemone · Jev / 阿里云百炼)"
+							case protocol.DecisionProtocolGemini:
+								return "Google Gemini Decisions (/v1beta/decisions)"
+							default:
+								return "OpenAI Decisions (/v1/decisions)"
+							}
+						}).Label("决策模型协议格式").Style(s.Width(s.Fill))
+					})
+
+					// Row 2: Base URL (full width, placeholder & System One hint driven by protocol only)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+						ui.Text("Base URL").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+						ui.Dynamic(func() {
+							proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
+							ui.TextInput(decBaseURL).
+								Placeholder(decisionProtocolDefaultBaseURL(proto)).
+								Label("决策模型 Base URL").
+								Style(s.Width(s.Fill))
+							if proto == protocol.DecisionProtocolSystemOne {
+								ui.Text("留空使用官方默认地址；阿里云百炼请填写 https://dashscope.aliyuncs.com/compatible-mode/v1").
+									Style(s.FontSize(11), s.TextColor(textTertiaryColor()), s.LineHeight(1.35))
+							}
+						})
+					})
+
+					// Row 3: API Key (full width, masked password input, no clear button)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+						ui.Text("API Key").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+						ui.Dynamic(func() {
+							cfg := sh.App.AdminDecisionConfig.Get()
+							ph := "输入 API Key"
+							masked := ""
+							if cfg != nil && cfg.HasAPIKey {
+								ph = "已保存（留空保持不变）"
+								masked = strings.TrimSpace(cfg.APIKeyMasked)
+							}
+							ui.TextInput(decAPIKey).
+								Password(true).
+								Placeholder(ph).
+								Label("决策模型 API Key").
+								Style(s.Width(s.Fill))
+							if masked != "" {
+								ui.Text(fmt.Sprintf("当前密钥：%s（留空保持不变；修改协议、Base URL 或内网开关后需重新填写）", masked)).
+									Style(s.FontSize(11), s.TextColor(textTertiaryColor()), s.LineHeight(1.35), tnumAttr())
+							}
+						})
+					})
+
+					// Row 4: Two equal columns (Model ID + Input Price $/1M)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start), s.Wrap(true)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
+							ui.Text("模型 ID").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+							ui.Dynamic(func() {
+								proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
+								ui.TextInput(decModelID).
+									Placeholder(decisionProtocolModelPlaceholder(proto)).
+									Label("决策模型 ID").
+									Style(s.Width(s.Fill))
+							})
+						})
+
+						ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
+							ui.Text("输入单价 ($/1M)").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+							ui.TextInput(decPriceUSD).
+								Placeholder("0.10").
+								Label("决策模型输入单价").
+								Style(s.Width(s.Fill), tnumAttr())
+							ui.Text("决策模型单次前向输出概率，无输出 Token 费用").
+								Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.35))
+						})
+					})
+				})
+
+				insetGroupDivider()
+
+				// Segment C: Allow private/local IP switch row
+				insetRow("允许访问本地或内网地址", "开启后允许连接局域网或自建推理服务（如 http://10.x.x.x:8000/v1），仍自动拦截云元数据地址与重定向", false, func() {
+					fairySwitch(decAllowPrivate, "").Label("允许决策模型访问本地或内网地址")
+				})
+			})
+
+			// Inline test result banner (between insetGroup and bottom action bar)
+			ui.Show(func() bool { return decTestOKNote.Get() != "" }, func() {
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.Background(emeraldBadgeBgColor()),
+					s.Radius(8),
+					s.Padding(8, 12),
+				).Children(func() {
+					ui.Text(decTestOKNote).Style(
+						s.FontSize(12),
+						s.TextColor(emeraldBadgeTextColor()),
+						s.LineHeight(1.45),
+						tnumAttr(),
+					)
+				})
+			})
+			ui.Show(func() bool { return decTestErrNote.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), decTestErrNote)
+			})
+
+			// Bottom action bar: left save status + right [测试连接] [保存]
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.PaddingTop(10),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(12),
+			).Children(func() {
+				ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Dynamic(func() {
+						if errText := decSaveErrNote.Get(); errText != "" {
+							ui.Text(errText).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.LineHeight(1.4))
+							return
+						}
+						if okText := decSavedNote.Get(); okText != "" {
+							ui.Text(okText).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Success))
+							return
+						}
+						ui.Box()
+					})
+				})
+
+				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+					ui.ButtonBase().
+						Label("测试连接").
+						Disabled(func() bool { return decTesting.Get() || decSaving.Get() }).
+						Style(
+							s.Padding(6, 13),
+							s.Radius(sh.PillRadius()),
+							s.Background(elevatedSurfaceColor()),
+							s.BorderWidth(1),
+							s.BorderColor(btnBorderColor()),
+							s.Hover(s.Background(hoverSurfaceColor())),
+							s.Pressed(s.Scale(0.96)),
+							s.Disabled(s.Opacity(0.55)),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(func() {
+							if decTesting.Peek() || decSaving.Peek() {
+								return
+							}
+							decTestOKNote.Set("")
+							decTestErrNote.Set("")
+							decSavedNote.Set("")
+							decSaveErrNote.Set("")
+
+							modelID := strings.TrimSpace(decModelID.Peek())
+							if modelID == "" {
+								decTestErrNote.Set("请填写模型 ID")
+								return
+							}
+							proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Peek()))
+							if !proto.IsValid() {
+								proto = protocol.DecisionProtocolOpenAI
+							}
+							allowPriv := decAllowPrivate.Peek()
+							req := protocol.TestDecisionConfigRequest{
+								Protocol:       proto,
+								BaseURL:        strings.TrimSpace(decBaseURL.Peek()),
+								APIKey:         strings.TrimSpace(decAPIKey.Peek()),
+								ModelID:        modelID,
+								AllowPrivateIP: &allowPriv,
+							}
+							decTestGen++
+							myGen := decTestGen
+							startUID := currentAccountID()
+							sessCtx := sh.App.SessionContext()
+							decTesting.Set(true)
+							go func(r protocol.TestDecisionConfigRequest, gen uint64, uid string, reqCtx context.Context) {
+								resp, err := sh.App.TestAdminDecisionConfig(reqCtx, r)
+								sh.App.RunOnUI(func() {
+									if !tabAlive.Load() || decTestGen != gen || currentAccountID() != uid {
+										return
+									}
+									decTesting.Set(false)
+									if err != nil {
+										decTestErrNote.Set(formatAdminAPIError(err))
+										return
+									}
+									if !resp.OK {
+										msg := strings.TrimSpace(resp.Message)
+										if msg == "" {
+											msg = "连接失败：上游决策接口返回错误"
+										}
+										decTestErrNote.Set(msg)
+										return
+									}
+									decTestOKNote.Set(fmt.Sprintf("✓ 连接正常（%d ms · 返回概率 %.2f）", resp.LatencyMs, resp.Probability))
+								})
+							}(req, myGen, startUID, sessCtx)
+						}).
+						Children(func() {
+							ui.Dynamic(func() {
+								lbl := "测试连接"
+								if decTesting.Get() {
+									lbl = "测试中…"
+								}
+								ui.Text(lbl).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+							})
+						})
+
+					ui.ButtonBase().
+						Label("保存").
+						Disabled(func() bool { return decSaving.Get() || decTesting.Get() }).
+						Style(
+							s.Padding(6.5, 15),
+							s.Radius(sh.PillRadius()),
+							s.Background(s.Palette.Accent),
+							s.Hover(s.Background(s.Palette.AccentHover)),
+							s.Pressed(s.Background(s.Palette.AccentPressed), s.Scale(0.96)),
+							s.Disabled(s.Opacity(0.35)),
+							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
+						).
+						OnClick(func() {
+							if decSaving.Peek() || decTesting.Peek() {
+								return
+							}
+							decSavedNote.Set("")
+							decSaveErrNote.Set("")
+
+							enabled := decEnabled.Peek()
+							modelID := strings.TrimSpace(decModelID.Peek())
+							if enabled && modelID == "" {
+								decSaveErrNote.Set("保存失败：请填写模型 ID")
+								return
+							}
+							var priceInPtr *int64
+							if rawPrice := strings.TrimSpace(decPriceUSD.Peek()); rawPrice != "" {
+								priceIn, pErr := parseUSDPerMillionToMicros(rawPrice)
+								if pErr != nil || priceIn < 0 {
+									decSaveErrNote.Set("保存失败：输入单价必须为非负美元数值（$/1M）")
+									return
+								}
+								priceInPtr = &priceIn
+							}
+							proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Peek()))
+							if !proto.IsValid() {
+								proto = protocol.DecisionProtocolOpenAI
+							}
+							req := protocol.UpdateDecisionConfigRequest{
+								Enabled:          enabled,
+								Protocol:         proto,
+								BaseURL:          strings.TrimSpace(decBaseURL.Peek()),
+								APIKey:           strings.TrimSpace(decAPIKey.Peek()),
+								ModelID:          modelID,
+								PriceInputMicros: priceInPtr,
+								AllowPrivateIP:   decAllowPrivate.Peek(),
+							}
+							decSaveGen++
+							myGen := decSaveGen
+							startUID := currentAccountID()
+							sessCtx := sh.App.SessionContext()
+							decSaving.Set(true)
+							go func(r protocol.UpdateDecisionConfigRequest, gen uint64, uid string, reqCtx context.Context) {
+								_, err := sh.App.SaveAdminDecisionConfig(reqCtx, r)
+								sh.App.RunOnUI(func() {
+									if !tabAlive.Load() || decSaveGen != gen || currentAccountID() != uid {
+										return
+									}
+									decSaving.Set(false)
+									if err != nil {
+										decSaveErrNote.Set("保存失败：" + formatAdminAPIError(err))
+										return
+									}
+									lastDecDraftSnap.APIKey = ""
+									decAPIKey.Set("")
+									decSaveErrNote.Set("")
+									decSavedNote.Set("已保存")
+								})
+							}(req, myGen, startUID, sessCtx)
+						}).
+						Children(func() {
+							ui.Dynamic(func() {
+								lbl := "保存"
+								if decSaving.Get() {
+									lbl = "保存中…"
+								}
+								ui.Text(lbl).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
+							})
+						})
+				})
+			})
+		})
+
+		// ===== Group 4: Global Embedding Model (isolated Inset Group + Modal) =====
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 			sectionHeader("全局向量检索模型（Embedding）", nil)
 
@@ -1325,9 +1833,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 		}
 		if cfg := sh.App.AdminSettings.Get(); cfg != nil {
 			var hits []string
-			if cfg.DecisionModelID != nil && strings.TrimSpace(*cfg.DecisionModelID) == m.ID {
-				hits = append(hits, "决策模型")
-			}
 			if cfg.ExtractModelID != nil && strings.TrimSpace(*cfg.ExtractModelID) == m.ID {
 				hits = append(hits, "记忆提取模型")
 			}
@@ -4538,4 +5043,45 @@ func renderAdminKPICell(label, value, sub string) {
 			ui.Text(sub).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
 		}
 	})
+}
+
+func decisionProtocolShortLabel(p protocol.DecisionProtocol) string {
+	switch p {
+	case protocol.DecisionProtocolSystemOne:
+		return "System One"
+	case protocol.DecisionProtocolGemini:
+		return "Gemini 决策"
+	default:
+		return "OpenAI 决策"
+	}
+}
+
+func decisionProtocolDefaultBaseURL(p protocol.DecisionProtocol) string {
+	switch p {
+	case protocol.DecisionProtocolSystemOne:
+		return "https://api.typesafe.ai/v1"
+	case protocol.DecisionProtocolGemini:
+		return "https://generativelanguage.googleapis.com/v1beta"
+	default:
+		return "https://api.openai.com/v1"
+	}
+}
+
+func isOfficialDefaultDecisionBaseURL(raw string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	return trimmed == "" ||
+		trimmed == "https://api.openai.com/v1" ||
+		trimmed == "https://api.typesafe.ai/v1" ||
+		trimmed == "https://generativelanguage.googleapis.com/v1beta"
+}
+
+func decisionProtocolModelPlaceholder(p protocol.DecisionProtocol) string {
+	switch p {
+	case protocol.DecisionProtocolSystemOne:
+		return "jev-latest"
+	case protocol.DecisionProtocolGemini:
+		return "gemini-decision-1"
+	default:
+		return "gpt-6-luna"
+	}
 }
