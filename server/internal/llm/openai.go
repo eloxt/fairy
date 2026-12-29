@@ -63,7 +63,7 @@ func (p *OpenAICompatProvider) Stream(ctx context.Context, req StreamRequest) (<
 	} else if req.Model.MaxOutputTokens > 0 {
 		payload["max_tokens"] = req.Model.MaxOutputTokens
 	}
-	if req.Temperature != nil {
+	if req.Temperature != nil && !isOpenAIReasoningModel(req.Model.ProviderModelID) {
 		payload["temperature"] = *req.Temperature
 	}
 	if req.DisableThinking && isOpenAIReasoningModel(req.Model.ProviderModelID) {

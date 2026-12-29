@@ -74,10 +74,10 @@ type idleRouterBreakerState struct {
 	OpenUntil time.Time `json:"open_until,omitempty"`
 }
 
-// IdleTopicRouter implements the V2.9 three-layer idle topic routing state machine:
+// IdleTopicRouter implements the V2.9/V2.12 three-layer idle topic routing state machine:
 //   - L0: 0ms time + volume gate (zero extra DB queries)
 //   - L1: 0ms deterministic rule short-circuit matrix (PM-720/PM-737 pure text)
-//   - L2: lightweight extract_model_id boolean classifier with thinking:disabled,
+//   - L2: lightweight decision_model_id (compat: extract_model_id) boolean classifier with thinking:disabled,
 //     temperature=0, 1000ms hard timeout, 3-failure/30m circuit breaker, and
 //     strict never-fallback-to-main-model protection.
 type IdleTopicRouter struct {
@@ -326,7 +326,7 @@ func (r *IdleTopicRouter) Evaluate(ctx stdctx.Context, in IdleRouteInput) (IdleR
 	}
 
 	// P5: >= long_idle_hours (default 24h) without P1-P4 signals -> 0ms deterministic soft switch
-	// (works even when extract_model_id is not configured).
+	// (works even when decision_model_id and extract_model_id are both unconfigured).
 	if isLongIdle {
 		base.Switch = true
 		base.Reason = "l1_long_idle_switch"

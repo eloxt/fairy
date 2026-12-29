@@ -53,11 +53,16 @@ func ReadSlotModelIDFromMap(all map[string]SettingRecord, canonicalKey, legacyKe
 
 // ReadSlotModelID queries canonicalKey first; if present (including explicit ""), its value is authoritative
 // and legacyKey is NOT consulted, preventing cleared slots from resurrecting stale legacy keys.
+// On transient store/context errors while reading canonicalKey, it returns immediately without falling back to legacyKey.
 func ReadSlotModelID(ctx context.Context, st Store, canonicalKey, legacyKey string) (string, bool) {
 	if st == nil {
 		return "", false
 	}
-	if rec, ok, err := st.GetSetting(ctx, canonicalKey); err == nil && ok {
+	rec, ok, err := st.GetSetting(ctx, canonicalKey)
+	if err != nil {
+		return "", false
+	}
+	if ok {
 		return ParseSettingModelID(rec.ValueJSON), true
 	}
 	if legacyKey != "" {

@@ -752,17 +752,13 @@ func renderAdminModelsTab(sh *ShellUI) {
 			return ""
 		}
 		adminModels := sh.App.AdminModels.Get()
-		userModels := sh.App.Models.Get()
-		if len(adminModels) == 0 && len(userModels) == 0 {
+		// Wait until the full admin model list (including inactive backup models) has loaded
+		// before flagging dirty references, avoiding false positives when only user Models loaded.
+		if len(adminModels) == 0 {
 			return ""
 		}
 		existsChatModel := func(id string) bool {
 			for _, m := range adminModels {
-				if m.Provider != protocol.ProviderEmbedding && m.ID == id {
-					return true
-				}
-			}
-			for _, m := range userModels {
 				if m.Provider != protocol.ProviderEmbedding && m.ID == id {
 					return true
 				}
@@ -802,6 +798,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 			if cfg == nil {
 				return ""
 			}
+			adminModels := sh.App.AdminModels.Get()
+			if len(adminModels) == 0 {
+				return ""
+			}
 			var target string
 			if sig == decisionModelID && cfg.DecisionModelID != nil {
 				target = strings.TrimSpace(*cfg.DecisionModelID)
@@ -813,12 +813,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			if target == "" {
 				return ""
 			}
-			for _, m := range sh.App.AdminModels.Get() {
-				if m.Provider != protocol.ProviderEmbedding && m.ID == target {
-					return ""
-				}
-			}
-			for _, m := range sh.App.Models.Get() {
+			for _, m := range adminModels {
 				if m.Provider != protocol.ProviderEmbedding && m.ID == target {
 					return ""
 				}
@@ -858,23 +853,25 @@ func renderAdminModelsTab(sh *ShellUI) {
 					}
 				}
 			}
-			appendUnknown := func(id string) {
-				if id == "" || seen[id] {
-					return
+			if len(adminModels) > 0 {
+				appendUnknown := func(id string) {
+					if id == "" || seen[id] {
+						return
+					}
+					ids = append(ids, id)
+					seen[id] = true
+					idToName[id] = "已移除模型"
 				}
-				ids = append(ids, id)
-				seen[id] = true
-				idToName[id] = "已移除模型"
+				appendUnknown(unknownIDMemo.Get())
+				appendUnknown(sig.Peek())
 			}
-			appendUnknown(unknownIDMemo.Get())
-			appendUnknown(sig.Peek())
 
 			ui.SelectNamed(sig, ids, func(v string) string {
 				if name, ok := idToName[v]; ok {
 					return name
 				}
 				return emptyLabel
-			}).Label(label).Style(s.Width(340))
+			}).Label(label).Style(s.Width(384))
 		})
 	}
 
@@ -4376,7 +4373,7 @@ func renderAdminUsageTab(sh *ShellUI) {
 									col := chartToneColor("cobalt", 1)
 									switch ct.CallType {
 									case protocol.CallTypeTopicRouting, protocol.CallTypeMemoryRewrite:
-										col = chartToneColor("cobalt", 2)
+										col = chartToneColor("cyan", 4)
 									case protocol.CallTypeMemoryExtract, protocol.CallTypeMemorySleep:
 										col = s.Palette.Warning
 									case protocol.CallTypeContextCompact:

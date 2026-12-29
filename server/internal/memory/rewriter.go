@@ -279,7 +279,7 @@ type RewriteInput struct {
 	RawUserText       string
 	RecentTurns       []RewriteTurn // Raw recent turns; always cleaned via ExtractPureUserText.
 	TimeClues         []store.TimeClueDTO
-	FallbackMainModel *store.Model // Used ONLY if memory_v3_policy.query_rewrite_fallback_to_main == true (D2 default: false).
+	FallbackMainModel *store.Model // Deprecated (V2.12): retained as a no-op field; QueryRewriter NEVER falls back to the main chat model.
 }
 
 // RewriteResult holds the sanitized primary query, 1-3 same-language subqueries, and 0-5 keywords.
@@ -298,7 +298,7 @@ type rewriteBreakerState struct {
 }
 
 // QueryRewriter performs on-demand same-language query rewriting with:
-//   - strict D2 routing (extract_model_id unset -> skip at 0ms unless fallback enabled),
+//   - strict V2.12 routing (decision_model_id -> extract_model_id compat -> 0ms skip; NEVER falls back to main chat model),
 //   - pure user text extraction (PM-720/PM-723),
 //   - same-language & proper-noun/code preservation guard (PM-694),
 //   - 1500ms hard timeout,
@@ -534,6 +534,10 @@ readLoop:
 		}
 	}
 
+	if ctx.Err() != nil {
+		base.SkippedReason = "canceled"
+		return base
+	}
 	if callCtx.Err() == context.DeadlineExceeded {
 		if ctx.Err() == nil {
 			r.recordOutcome(ctx, modelKey, true, r.now(), threshold, cooldown)

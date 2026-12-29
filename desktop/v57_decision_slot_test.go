@@ -263,16 +263,24 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 	if err := tt.Click("GPT-6 Luna Decision · OpenAI 兼容"); err != nil {
 		t.Fatalf("pick GPT-6 Luna Decision: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
+	synced := false
 	for time.Now().Before(deadline) {
 		tt.Frame()
 		mu.Lock()
 		n := len(patchReqs)
 		mu.Unlock()
-		if n >= 1 {
+		cfg := app.AdminSettings.Peek()
+		if n >= 1 &&
+			tt.HasText("已保存") &&
+			cfg != nil && cfg.DecisionModelID != nil && *cfg.DecisionModelID == "m-dec" {
+			synced = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	if !synced {
+		t.Fatalf("timed out waiting for RunOnUI to persist AdminSettings(m-dec) and 已保存")
 	}
 	mu.Lock()
 	if len(patchReqs) != 1 {
@@ -356,5 +364,100 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Fatalf("unexpected StaticEffects (%d): %v", len(se), se)
+	}
+}
+
+func TestHeadlessV57_PendingAdminModelsDoesNotFlashDirtyRef(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v57_pending_admin_models.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	secrets := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v57-pending", secrets, srv.Client())
+	app := model.NewAppState(st, client, secrets)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+
+	app.CurrentUser.Set(&protocol.UserDTO{
+		ID:       "admin-1",
+		Email:    "owner@fairy.test",
+		Nickname: "Owner",
+		Role:     protocol.RoleOwner,
+		Status:   protocol.UserStatusActive,
+	})
+	app.Gate.Set(model.GateReady)
+	// User-facing Models contains ONLY the single enabled main model; AdminModels has NOT loaded yet.
+	app.Models.Set([]protocol.ModelDTO{
+		{
+			ID:              "m-main",
+			Provider:        protocol.ProviderAnthropic,
+			ProviderModelID: "claude-sonnet-4",
+			DisplayName:     "Claude Sonnet 4",
+			IsEnabled:       true,
+			IsDefault:       true,
+		},
+	})
+	// AdminSettings references an inactive backup model (m-ext) not present in user-facing Models.
+	app.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		DefaultChatModelID: strPtr("m-main"),
+		ExtractModelID:     strPtr("m-ext"),
+		MemoryBudget:       protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 900)
+	uiCtx.SetTheme(buildMacLightTheme(ui.Preferences{}))
+
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabModels)
+	tt.Frame()
+
+	// Must NOT flash "已移除模型" or amber dirty-ref banner before AdminModels loads!
+	if tt.HasText("已移除模型") || tt.HasText("指向的模型已不存在或不可用") {
+		t.Fatalf("pending AdminModels must NOT flash dirty-ref warning for inactive backup model, texts=%v", tt.Texts())
+	}
+
+	// Once AdminModels loads containing the inactive backup model, it renders cleanly with zero warning.
+	app.AdminModels.Set([]protocol.AdminModelDTO{
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:              "m-main",
+				Provider:        protocol.ProviderAnthropic,
+				ProviderModelID: "claude-sonnet-4",
+				DisplayName:     "Claude Sonnet 4",
+				IsEnabled:       true,
+				IsDefault:       true,
+			},
+		},
+		{
+			ModelDTO: protocol.ModelDTO{
+				ID:              "m-ext",
+				Provider:        protocol.ProviderOpenAICompat,
+				ProviderModelID: "gpt-4o-mini",
+				DisplayName:     "GPT-4o mini",
+				IsEnabled:       false,
+			},
+		},
+	})
+	tt.Frame()
+
+	if !tt.HasText("GPT-4o mini · OpenAI 兼容") {
+		t.Fatalf("expected loaded inactive backup model name, texts=%v", tt.Texts())
+	}
+	if tt.HasText("已移除模型") || tt.HasText("指向的模型已不存在或不可用") {
+		t.Fatalf("valid inactive backup model must NOT trigger dirty-ref warning, texts=%v", tt.Texts())
 	}
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/eloxt/fairy/shared/protocol"
@@ -183,5 +184,52 @@ func TestModelSlots_DecisionExtractCompactAndBackgroundMatrix(t *testing.T) {
 	}
 	if mod := ResolveCompactModel(ctx, st, mMain); mod.ID != mMain.ID {
 		t.Fatalf("sync ResolveCompactModel with dirty compact ref must keep-alive fallback to activeModel, got %s", mod.ID)
+	}
+}
+
+type failingCanonicalSettingStore struct {
+	Store
+	failKey      string
+	failErr      error
+	legacyCalled int
+}
+
+func (f *failingCanonicalSettingStore) GetSetting(ctx context.Context, key string) (SettingRecord, bool, error) {
+	if key == f.failKey {
+		return SettingRecord{}, false, f.failErr
+	}
+	if key == SettingKeyLegacyExtractModel {
+		f.legacyCalled++
+	}
+	return f.Store.GetSetting(ctx, key)
+}
+
+func TestModelSlots_ReadSlotModelIDReturnsEarlyOnDBError(t *testing.T) {
+	ctx := context.Background()
+	base := NewMemoryStore()
+	_, _, mExt, _, _ := seedSlotTestModels(t, base)
+	_, _ = base.SetSetting(ctx, SettingKeyLegacyExtractModel, json.RawMessage(`"`+mExt.ID+`"`))
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "db_error", err: errors.New("connection reset by peer")},
+		{name: "ctx_canceled", err: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := &failingCanonicalSettingStore{
+				Store:   base,
+				failKey: SettingKeyExtractModelID,
+				failErr: tc.err,
+			}
+			id, ok := ReadSlotModelID(ctx, wrapped, SettingKeyExtractModelID, SettingKeyLegacyExtractModel)
+			if ok || id != "" {
+				t.Fatalf("expected early empty return on canonical %s, got ok=%v id=%q", tc.name, ok, id)
+			}
+			if wrapped.legacyCalled != 0 {
+				t.Fatalf("must NOT consult legacy key when canonical GetSetting errored, legacyCalled=%d", wrapped.legacyCalled)
+			}
+		})
 	}
 }

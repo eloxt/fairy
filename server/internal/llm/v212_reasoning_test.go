@@ -59,14 +59,18 @@ func TestV212_IsOpenAIReasoningModelAndDisableThinkingPayload(t *testing.T) {
 	defer srv.Close()
 
 	baseURL := srv.URL
+	zeroTemp := 0.0
 	chatP := NewOpenAICompatProvider(srv.Client())
 	for _, tc := range []struct {
 		modelID    string
 		wantEffort string
+		wantTemp   bool
 	}{
-		{modelID: "gpt-6-luna-decision", wantEffort: "minimal"},
-		{modelID: "jev", wantEffort: ""},
-		{modelID: "gpt-6-chat", wantEffort: ""},
+		{modelID: "gpt-6-luna-decision", wantEffort: "minimal", wantTemp: false},
+		{modelID: "o3-mini", wantEffort: "minimal", wantTemp: false},
+		{modelID: "gpt-5-mini", wantEffort: "minimal", wantTemp: false},
+		{modelID: "jev", wantEffort: "", wantTemp: true},
+		{modelID: "gpt-6-chat", wantEffort: "", wantTemp: true},
 	} {
 		ch, err := chatP.Stream(context.Background(), StreamRequest{
 			Model: store.Model{
@@ -75,6 +79,7 @@ func TestV212_IsOpenAIReasoningModelAndDisableThinkingPayload(t *testing.T) {
 				BaseURL:         &baseURL,
 			},
 			Messages:        []ChatMessage{{Role: RoleUser, Content: "ping"}},
+			Temperature:     &zeroTemp,
 			DisableThinking: true,
 		})
 		if err != nil {
@@ -88,6 +93,13 @@ func TestV212_IsOpenAIReasoningModelAndDisableThinkingPayload(t *testing.T) {
 		}
 		if tc.wantEffort != "" && got != tc.wantEffort {
 			t.Fatalf("chat %s: expected reasoning_effort=%q, got %v", tc.modelID, tc.wantEffort, got)
+		}
+		gotTemp, hasTemp := lastPayload["temperature"]
+		if tc.wantTemp && !hasTemp {
+			t.Fatalf("chat %s: expected temperature to be sent for non-reasoning model", tc.modelID)
+		}
+		if !tc.wantTemp && hasTemp {
+			t.Fatalf("chat %s: expected temperature to be omitted for reasoning model, got %v", tc.modelID, gotTemp)
 		}
 	}
 
