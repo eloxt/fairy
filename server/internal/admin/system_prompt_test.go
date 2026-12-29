@@ -234,7 +234,7 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// 3. ExpectedVersion conflict returns 409 ERR_CONFLICT.
+	// 3. ExpectedVersion conflict returns 409 ERR_CONFLICT with current_version details.
 	staleV0 := int64(0)
 	rrConflict := env.doJSON(t, http.MethodPut, "/v1/admin/system-prompt", env.adminToken, protocol.UpdateAdminSystemPromptRequest{
 		Template:        customV1,
@@ -246,6 +246,10 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 	conflictEnv, _ := decodeAPIEnvelope[any](t, rrConflict)
 	if conflictEnv.Error == nil || conflictEnv.Error.Code != protocol.ErrConflict {
 		t.Fatalf("expected ERR_CONFLICT error code, got %+v", conflictEnv.Error)
+	}
+	conflictDetails, ok := conflictEnv.Error.Details.(map[string]any)
+	if !ok || conflictDetails["current_version"] != float64(1) {
+		t.Fatalf("expected 409 details.current_version=1, got %#v", conflictEnv.Error.Details)
 	}
 
 	// 4. POST /reset restores PRD Appendix A default, bumps Version to 2, ApplyImmediately=true sets ForceEffectiveVersion=2.

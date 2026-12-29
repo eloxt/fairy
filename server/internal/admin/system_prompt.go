@@ -152,6 +152,20 @@ func (s *Service) UpdateSystemPrompt(
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) {
+			var details map[string]any
+			if cur, gErr := s.store.GetAdminSystemPromptConfig(ctx); gErr == nil && cur != nil {
+				details = map[string]any{
+					"current_version": cur.Version,
+				}
+			}
+			if len(details) > 0 {
+				return nil, httpx.NewErrorWithDetails(
+					http.StatusConflict,
+					protocol.ErrConflict,
+					"系统提示词已被其他管理员更新，请刷新后重试",
+					details,
+				)
+			}
 			return nil, httpx.NewError(
 				http.StatusConflict,
 				protocol.ErrConflict,
