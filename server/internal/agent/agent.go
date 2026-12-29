@@ -38,6 +38,7 @@ type ExecutionContext struct {
 	SegmentID           string
 	UserMessageID       string
 	AssistantMessageID  string
+	Timezone            string
 	Model               store.Model
 	IsScheduled         bool
 	Unattended          bool
@@ -149,6 +150,7 @@ type PendingApproval struct {
 	NextToolSeq               int64                           `json:"next_tool_seq,omitempty"`
 	FreezeToolExpansion       bool                            `json:"freeze_tool_expansion,omitempty"`
 	CompactionState           string                          `json:"compaction_state,omitempty"`
+	Timezone                  string                          `json:"timezone,omitempty"`
 }
 
 // PendingQuestion captures the stateless pause/resume snapshot when TurnExecutor
@@ -172,6 +174,7 @@ type PendingQuestion struct {
 	NextToolSeq               int64                          `json:"next_tool_seq,omitempty"`
 	FreezeToolExpansion       bool                           `json:"freeze_tool_expansion,omitempty"`
 	CompactionState           string                         `json:"compaction_state,omitempty"`
+	Timezone                  string                         `json:"timezone,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -1020,6 +1023,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						NextToolSeq:               nextToolSeq,
 						FreezeToolExpansion:       execCtx.FreezeToolExpansion,
 						CompactionState:           req.CompactionState,
+						Timezone:                  execCtx.Timezone,
 					}, nil, false
 				}
 			}
@@ -1065,7 +1069,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 			}
 
-			suppressToolSSE := tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "todo_write" || tc.Name == "ui_chart" || tc.Name == "ui_widget"
+			suppressToolSSE := tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "todo_write" || tc.Name == "ui_chart" || tc.Name == "ui_widget" || tc.Name == ToolNameSearchConversations
 			if !suppressToolSSE {
 				stepCounter++
 				var inputMap map[string]any
@@ -1130,6 +1134,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					NextToolSeq:               nextToolSeq,
 					FreezeToolExpansion:       execCtx.FreezeToolExpansion,
 					CompactionState:           req.CompactionState,
+					Timezone:                  execCtx.Timezone,
 				}, false
 			}
 

@@ -233,12 +233,12 @@ func TestV24B_E2E_AlwaysLoadedCore8_AskUserQuestion_CAS_AndFreeTextConvergence(t
 
 	events := <-openLiveSSE(t, env.server.URL, token, sendResp.RunID)
 
-	// Verify always-loaded core set <= 8 and contains ask_user_question + todo_write (while client tools are deferred).
+	// Verify always-loaded core set <= 9 (V2.13: 9 without web_search, 10 with web_search) and contains ask_user_question + todo_write (while client tools are deferred).
 	stepMu.Lock()
 	toolsCopy := append([]string(nil), firstTurnTools...)
 	stepMu.Unlock()
-	if len(toolsCopy) > 8 {
-		t.Fatalf("always-loaded core set must be <= 8, got %d: %v", len(toolsCopy), toolsCopy)
+	if len(toolsCopy) > 9 {
+		t.Fatalf("always-loaded core set must be <= 9, got %d: %v", len(toolsCopy), toolsCopy)
 	}
 	hasAsk, hasTodo := false, false
 	for _, name := range toolsCopy {

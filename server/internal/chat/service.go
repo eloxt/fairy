@@ -237,6 +237,7 @@ func NewService(
 		agent.NewToolSearchProvider(st, router, cache, usageSvc),
 		agent.NewOverflowToolProvider(overflowMgr),
 		memory.NewInternalToolProvider(memSvc),
+		agent.NewConversationSearchProvider(st, router),
 	)
 	svc := &Service{
 		store:           st,
@@ -1402,6 +1403,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	} else if asmOut.HasPendingApprovals {
 		meta["has_pending_approvals"] = true
 	}
+	resolvedTZ := resolveResumeTimezone(bgCtx, s.store, bot.UserID, asmOut.ActiveTimezone, clientTZ, userMsg.SentTimezone)
 	turnExecCtx := agent.ExecutionContext{
 		UserID:             bot.UserID,
 		BotID:              bot.ID,
@@ -1409,6 +1411,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		SegmentID:          asmOut.SegmentID,
 		UserMessageID:      userMsg.ID,
 		AssistantMessageID: assistantMsg.ID,
+		Timezone:           resolvedTZ,
 		Model:              model,
 		Unattended:         unattended,
 		ApprovalTTL:        approvalTTL,
@@ -2341,4 +2344,26 @@ func previewSnippet(content string) string {
 	}
 	runes := []rune(s)
 	return string(runes[:120]) + "..."
+}
+
+func resolveResumeTimezone(ctx context.Context, st store.Store, userID string, candidates ...string) string {
+	for _, c := range candidates {
+		tz := strings.TrimSpace(c)
+		if tz == "" {
+			continue
+		}
+		if _, err := time.LoadLocation(tz); err == nil {
+			return tz
+		}
+	}
+	if st != nil && strings.TrimSpace(userID) != "" {
+		if u, err := st.GetUserByID(ctx, userID); err == nil {
+			if tz := strings.TrimSpace(u.Timezone); tz != "" {
+				if _, lErr := time.LoadLocation(tz); lErr == nil {
+					return tz
+				}
+			}
+		}
+	}
+	return chatctx.DefaultTimeClueTimezone
 }

@@ -45,13 +45,17 @@ const (
 	CapsuleModeApproval  = "approval"
 
 	DefaultMaxActiveTools       = 32
-	MaxAlwaysLoadedCore         = 9
+	MaxAlwaysLoadedCore         = 10
 	MaxAutoExpandMCPServerTools = 12
 
 	// V2.10 Track B cloud read-only attachment tools.
 	ToolNameAttachmentRead     = "attachment_read"
 	ToolNameAttachmentSearch   = "attachment_search"
 	SourceKeyBuiltinAttachment = "builtin:attachment"
+
+	// V2.13 always-loaded hidden read-only conversation search tool.
+	ToolNameSearchConversations        = "search_conversations"
+	SourceKeyBuiltinConversationSearch = "builtin:conversation_search"
 )
 
 // BuiltinAttachmentToolIDs returns the fixed monotonic activation order for Track B attachment tools.
@@ -120,15 +124,16 @@ type ToolCatalogProvider interface {
 
 // canonicalCoreOrder defines the deterministic Prompt-Cache-friendly order of always-loaded core tools.
 var canonicalCoreOrder = map[string]int{
-	"tool_search":        1,
-	"read_tool_overflow": 2,
-	"web_search":         3,
-	"memory_search":      4,
-	"memory_upsert":      5,
-	"memory_forget":      6,
-	"ask_user_question":  7,
-	"todo_write":         8,
-	"approval_decide":    9,
+	"tool_search":               1,
+	"read_tool_overflow":        2,
+	"web_search":                3,
+	"memory_search":             4,
+	"memory_upsert":             5,
+	"memory_forget":             6,
+	"ask_user_question":         7,
+	"todo_write":                8,
+	"approval_decide":           9,
+	ToolNameSearchConversations: 10,
 }
 
 // builtInCompanions guarantees strong companion bindings even if a provider omits CompanionTools.
@@ -667,7 +672,7 @@ func inferToolSource(providerName, sourceKey string) ToolSource {
 
 func inferCapsuleMode(toolID string, risk ToolRiskLevel) string {
 	switch toolID {
-	case "tool_search", "memory_upsert", "memory_forget", "approval_decide":
+	case "tool_search", "memory_upsert", "memory_forget", "approval_decide", ToolNameSearchConversations:
 		return CapsuleModeHidden
 	}
 	switch risk {
@@ -729,6 +734,13 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.CapsuleMode = CapsuleModeHidden // PM-1: strictly silent!
 		d.DomainGroup = "记忆"
 		d.DisplayLabel = def.Name
+	case ToolNameSearchConversations:
+		d.AlwaysLoaded = true
+		d.SourceKey = SourceKeyBuiltinConversationSearch
+		d.RiskLevel = RiskL1Read
+		d.CapsuleMode = CapsuleModeHidden
+		d.DomainGroup = "历史会话"
+		d.DisplayLabel = "检索历史会话"
 	case ToolNameAttachmentRead:
 		d.AlwaysLoaded = false
 		d.SourceKey = SourceKeyBuiltinAttachment

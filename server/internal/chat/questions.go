@@ -694,6 +694,7 @@ func (s *Service) executeQuestionResumeRun(
 		SegmentID:           segID,
 		UserMessageID:       cont.UserMessageID,
 		AssistantMessageID:  assistantMsg.ID,
+		Timezone:            resolveResumeTimezone(bgCtx, s.store, bot.UserID, cont.Pending.Timezone),
 		Model:               model,
 		AllowClientTools:    bot.AllowClientTools,
 		ClientInstanceID:    resolvedInstanceID,
