@@ -1,6 +1,7 @@
 package context
 
 import (
+	stdctx "context"
 	"fmt"
 	"regexp"
 	"strings"
@@ -67,16 +68,17 @@ STRICT RULES:
 2. Output ONLY the 4 lines of plain text (no markdown fences, no <analysis>/<thinking> blocks, no preamble).`
 
 var (
-	reScratchpadBlocks = []*regexp.Regexp{
-		regexp.MustCompile(`(?is)<analysis\b[^>]*>.*?</analysis>`),
-		regexp.MustCompile(`(?is)<thinking\b[^>]*>.*?</thinking>`),
-		regexp.MustCompile(`(?is)<think\b[^>]*>.*?</think>`),
-		regexp.MustCompile(`(?is)<reasoning\b[^>]*>.*?</reasoning>`),
-		regexp.MustCompile(`(?is)<thought\b[^>]*>.*?</thought>`),
-		regexp.MustCompile(`(?is)<scratchpad\b[^>]*>.*?</scratchpad>`),
+	scratchpadTagNames = map[string]struct{}{
+		"analysis":   {},
+		"thinking":   {},
+		"think":      {},
+		"reasoning":  {},
+		"thought":    {},
+		"scratchpad": {},
 	}
-	reSummaryPointerTag = regexp.MustCompile(`\[(msg|att):([^\s\]\|]+)(?:\s*\|\s*([^\]]*))?\]`)
-	reMultiSpaces       = regexp.MustCompile(`[ \t]{2,}`)
+	reSummaryPointerTag     = regexp.MustCompile(`(?i)\[(msg|att):\s*([^\s\]\|]+)(?:\s*\|\s*([^\]]*))?\]`)
+	reTrailingBrokenPointer = regexp.MustCompile(`(?i)\[(?:msg|att):[^\]]*$`)
+	reMultiSpaces           = regexp.MustCompile(`[ \t]{2,}`)
 )
 
 // PointerSanitizeStats records telemetry counters for ValidateAndSanitizeSummaryPointers.
@@ -87,16 +89,17 @@ type PointerSanitizeStats struct {
 	StrippedDuplicate    int
 }
 
-// StripReasoningScratchpad removes leaked <analysis>/<thinking>/<think>/<reasoning>/<thought>
+// StripReasoningScratchpad removes leaked <analysis>/<thinking>/<think>/<reasoning>/<thought>/<scratchpad>
 // scratchpad blocks (Alma PM-249) and outer markdown code fences before persisting summaries.
+// Uses a linear-time case-insensitive depth-tracking tag parser that handles case-mixed nested
+// tags (<THINKING>...<thinking>...</thinking> tail</THINKING>), MaxTokens-truncated unclosed
+// opening tags, self-closing tags, and orphan closing tags (</think>).
 func StripReasoningScratchpad(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	for _, re := range reScratchpadBlocks {
-		s = re.ReplaceAllString(s, "")
-	}
+	s = stripScratchpadTags(s)
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "```") {
 		if idx := strings.IndexByte(s, '\n'); idx >= 0 {
@@ -108,6 +111,137 @@ func StripReasoningScratchpad(raw string) string {
 		}
 	}
 	return strings.TrimSpace(s)
+}
+
+func stripScratchpadTags(s string) string {
+	if !strings.Contains(s, "<") {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	stack := make([]string, 0, 4)
+
+	n := len(s)
+	i := 0
+	for i < n {
+		if s[i] == '<' {
+			if tagName, isClose, isSelfClose, endIdx, ok := parseScratchpadTag(s, i); ok {
+				if isClose {
+					// Pop matching open tag (and any unclosed inner scratchpad tags);
+					// orphan closing tags when stack is empty are simply dropped.
+					for k := len(stack) - 1; k >= 0; k-- {
+						if stack[k] == tagName {
+							stack = stack[:k]
+							break
+						}
+					}
+				} else if !isSelfClose {
+					stack = append(stack, tagName)
+				}
+				i = endIdx
+				continue
+			}
+		}
+		if len(stack) == 0 {
+			out.WriteByte(s[i])
+		}
+		i++
+	}
+	return out.String()
+}
+
+func parseScratchpadTag(s string, start int) (name string, isClose bool, isSelfClose bool, endIdx int, ok bool) {
+	n := len(s)
+	if start >= n || s[start] != '<' {
+		return "", false, false, start, false
+	}
+	j := start + 1
+	if j < n && s[j] == '/' {
+		isClose = true
+		j++
+	}
+	nameStart := j
+	for j < n {
+		c := s[j]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			j++
+			continue
+		}
+		break
+	}
+	if j == nameStart {
+		return "", false, false, start, false
+	}
+	lowerName := strings.ToLower(s[nameStart:j])
+	if _, valid := scratchpadTagNames[lowerName]; !valid {
+		return "", false, false, start, false
+	}
+	// Require a clean tag boundary after tag name ('>', '/', or ASCII whitespace).
+	if j >= n {
+		return "", false, false, start, false
+	}
+	boundary := s[j]
+	if boundary != '>' && boundary != '/' && boundary != ' ' && boundary != '\t' && boundary != '\n' && boundary != '\r' {
+		return "", false, false, start, false
+	}
+	closeBracket := strings.IndexByte(s[j:], '>')
+	if closeBracket < 0 {
+		return "", false, false, start, false
+	}
+	endPos := j + closeBracket
+	if !isClose {
+		beforeGT := strings.TrimSpace(s[j:endPos])
+		if strings.HasSuffix(beforeGT, "/") {
+			isSelfClose = true
+		}
+	}
+	return lowerName, isClose, isSelfClose, endPos + 1, true
+}
+
+// StripAllSummaryPointers removes every [msg:...] and [att:...] tag from raw untrusted text
+// (e.g. user/assistant/tool prose) while preserving surrounding natural language and newlines.
+func StripAllSummaryPointers(text string) string {
+	if !strings.Contains(text, "[") {
+		return text
+	}
+	cleaned := reSummaryPointerTag.ReplaceAllString(text, "")
+	if cleaned == text {
+		return text
+	}
+	lines := strings.Split(cleaned, "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(reMultiSpaces.ReplaceAllString(line, " "))
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+// clipPrefixBeforePartialPointer pulls cutByte back before the opening '[' whenever a
+// truncation boundary lands inside a [msg:...] or [att:...] pointer tag (preventing
+// half-UUID / broken-bracket pointer leakage). Also strips any trailing unclosed
+// [msg:... / [att:... fragment as defense-in-depth.
+func clipPrefixBeforePartialPointer(s string, cutByte int) string {
+	if cutByte <= 0 {
+		return ""
+	}
+	if cutByte > len(s) {
+		cutByte = len(s)
+	}
+	if strings.Contains(s, "[") {
+		for _, loc := range reSummaryPointerTag.FindAllStringIndex(s, -1) {
+			if loc[0] < cutByte && cutByte < loc[1] {
+				cutByte = loc[0]
+				break
+			}
+		}
+	}
+	prefix := strings.TrimSpace(s[:cutByte])
+	if prefix == "" {
+		return ""
+	}
+	if loc := reTrailingBrokenPointer.FindStringIndex(prefix); loc != nil {
+		prefix = strings.TrimSpace(prefix[:loc[0]])
+	}
+	return prefix
 }
 
 // ExtractValidatedPointerIDs extracts existing [msg:<id>...] and [att:<id>...] IDs from a
@@ -123,7 +257,7 @@ func ExtractValidatedPointerIDs(summary string) (msgIDs map[string]struct{}, att
 		if len(m) < 3 {
 			continue
 		}
-		kind := strings.TrimSpace(m[1])
+		kind := strings.ToLower(strings.TrimSpace(m[1]))
 		id := strings.TrimSpace(m[2])
 		if id == "" {
 			continue
@@ -137,28 +271,109 @@ func ExtractValidatedPointerIDs(summary string) (msgIDs map[string]struct{}, att
 	return msgIDs, attIDs
 }
 
-// ContainsAttachmentPointer returns true when text contains at least one [att:<id>...] pointer.
+// SanitizePrevSummaryWithStore verifies every [msg:...] and [att:...] pointer already embedded
+// in prevSummary against tenant-scoped store ownership tables for (userID, botID). Any forged,
+// deleted, superseded, empty-carrier, or cross-tenant/cross-bot pointer is stripped while
+// preserving surrounding natural-language takeaways. Fails closed if st is nil or a query errors.
+func SanitizePrevSummaryWithStore(
+	ctx stdctx.Context,
+	st store.Store,
+	userID, botID, prevSummary string,
+	maxPointers int,
+) (string, PointerSanitizeStats) {
+	trimmed := strings.TrimSpace(prevSummary)
+	if trimmed == "" || !ContainsAnySummaryPointer(trimmed) {
+		return trimmed, PointerSanitizeStats{}
+	}
+	candMsgMap, candAttMap := ExtractValidatedPointerIDs(trimmed)
+	var allowedMsg, allowedAtt map[string]struct{}
+	if st != nil {
+		if len(candMsgMap) > 0 {
+			candMsgs := make([]string, 0, len(candMsgMap))
+			for id := range candMsgMap {
+				candMsgs = append(candMsgs, id)
+			}
+			if owned, err := st.FilterOwnedMessageIDs(ctx, userID, botID, candMsgs); err == nil {
+				allowedMsg = owned
+			}
+		}
+		if len(candAttMap) > 0 {
+			candAtts := make([]string, 0, len(candAttMap))
+			for id := range candAttMap {
+				candAtts = append(candAtts, id)
+			}
+			if owned, err := st.FilterOwnedAttachmentIDs(ctx, userID, botID, candAtts); err == nil {
+				allowedAtt = owned
+			}
+		}
+	}
+	if maxPointers <= 0 {
+		maxPointers = MaxCheckpointSummaryPointers
+	}
+	return ValidateAndSanitizeSummaryPointers(trimmed, allowedMsg, allowedAtt, maxPointers)
+}
+
+// ContainsAttachmentPointer returns true when text contains at least one concrete [att:<id>...] pointer
+// (case-insensitive, tolerant of optional whitespace after the colon, ignoring instructional template
+// placeholders like [att:<id>] or [att:<attachment_id>]).
 // Used by Assembler to keep attachment_read/attachment_search tools activated after older
 // attachment-bearing turns have been compacted into compaction_summary or prev_topic_summary.
 func ContainsAttachmentPointer(text string) bool {
-	if !strings.Contains(text, "[att:") {
+	if !strings.Contains(text, "[") {
 		return false
 	}
 	matches := reSummaryPointerTag.FindAllStringSubmatch(text, -1)
 	for _, m := range matches {
-		if len(m) >= 3 && m[1] == "att" && strings.TrimSpace(m[2]) != "" {
+		if len(m) < 3 {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(m[1]), "att") {
+			continue
+		}
+		id := strings.TrimSpace(m[2])
+		if id == "" || isTemplatePointerPlaceholder(id) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// ContainsAnySummaryPointer reports whether text contains any concrete [msg:...] or [att:...] pointer tag.
+func ContainsAnySummaryPointer(text string) bool {
+	if !strings.Contains(text, "[") {
+		return false
+	}
+	matches := reSummaryPointerTag.FindAllStringSubmatch(text, -1)
+	for _, m := range matches {
+		if len(m) < 3 {
+			continue
+		}
+		id := strings.TrimSpace(m[2])
+		if id != "" && !isTemplatePointerPlaceholder(id) {
 			return true
 		}
 	}
 	return false
 }
 
-// ContainsAnySummaryPointer reports whether text contains any [msg:...] or [att:...] pointer tag.
-func ContainsAnySummaryPointer(text string) bool {
-	if !strings.Contains(text, "[msg:") && !strings.Contains(text, "[att:") {
+func isTemplatePointerPlaceholder(id string) bool {
+	return strings.HasPrefix(id, "<") && strings.HasSuffix(id, ">")
+}
+
+func isAllowedPointerID(allowed map[string]struct{}, id string) bool {
+	if len(allowed) == 0 || id == "" {
 		return false
 	}
-	return reSummaryPointerTag.MatchString(text)
+	if _, ok := allowed[id]; ok {
+		return true
+	}
+	if lower := strings.ToLower(id); lower != id {
+		if _, ok := allowed[lower]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateAndSanitizeSummaryPointers deterministically enforces server-side anti-hallucination
@@ -194,15 +409,16 @@ func ValidateAndSanitizeSummaryPointers(
 		}
 		out.WriteString(summary[lastIdx:loc[0]])
 		fullMatch := summary[loc[0]:loc[1]]
-		kind := summary[loc[2]:loc[3]]
+		rawKind := summary[loc[2]:loc[3]]
+		kind := strings.ToLower(strings.TrimSpace(rawKind))
 		id := strings.TrimSpace(summary[loc[4]:loc[5]])
 
 		allowed := false
 		switch kind {
 		case "msg":
-			_, allowed = allowedMsgIDs[id]
+			allowed = isAllowedPointerID(allowedMsgIDs, id)
 		case "att":
-			_, allowed = allowedAttIDs[id]
+			allowed = isAllowedPointerID(allowedAttIDs, id)
 		}
 
 		if !allowed {
@@ -211,7 +427,7 @@ func ValidateAndSanitizeSummaryPointers(
 			continue
 		}
 
-		dedupeKey := kind + ":" + id
+		dedupeKey := kind + ":" + strings.ToLower(id)
 		if _, dup := seen[dedupeKey]; dup {
 			stats.StrippedDuplicate++
 			lastIdx = loc[1]
@@ -225,7 +441,20 @@ func ValidateAndSanitizeSummaryPointers(
 
 		seen[dedupeKey] = struct{}{}
 		stats.Kept++
-		out.WriteString(fullMatch)
+		if rawKind != kind || strings.HasPrefix(summary[loc[3]+1:loc[4]], " ") || strings.HasPrefix(summary[loc[3]+1:loc[4]], "\t") {
+			if len(loc) >= 8 && loc[6] >= 0 && loc[7] >= 0 {
+				label := strings.TrimSpace(summary[loc[6]:loc[7]])
+				if label != "" {
+					out.WriteString(fmt.Sprintf("[%s:%s | %s]", kind, id, label))
+				} else {
+					out.WriteString(fmt.Sprintf("[%s:%s]", kind, id))
+				}
+			} else {
+				out.WriteString(fmt.Sprintf("[%s:%s]", kind, id))
+			}
+		} else {
+			out.WriteString(fullMatch)
+		}
 		lastIdx = loc[1]
 	}
 	out.WriteString(summary[lastIdx:])
@@ -343,7 +572,7 @@ func BuildStructuredCompactionTranscript(
 			}
 
 			msgPtr := FormatMessagePointer(m.ID, m.CreatedAt, loc)
-			pureText := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
+			pureText := strings.TrimSpace(StripAllSummaryPointers(memory.ExtractPureUserText(m.Content)))
 			if pureText != "" {
 				truncated := truncateRunes(pureText, 1200)
 				if msgPtr != "" {
@@ -360,7 +589,7 @@ func BuildStructuredCompactionTranscript(
 					allowedAttIDs[att.ID] = struct{}{}
 				}
 				attPtr := FormatAttachmentPointer(att.ID, att.Filename)
-				ph := strings.TrimSpace(att.SummaryPlaceholder)
+				ph := strings.TrimSpace(StripAllSummaryPointers(att.SummaryPlaceholder))
 				if ph == "" {
 					ph = fmt.Sprintf("[Attachment: %s]", strings.TrimSpace(att.Filename))
 				}
@@ -381,13 +610,13 @@ func BuildStructuredCompactionTranscript(
 			switch cm.Role {
 			case llm.RoleAssistant:
 				for _, tc := range cm.ToolCalls {
-					line := fmt.Sprintf("assistant_tool_call: %s(%s)", tc.Name, truncateRunes(string(tc.Arguments), 200))
+					line := fmt.Sprintf("assistant_tool_call: %s(%s)", tc.Name, truncateRunes(StripAllSummaryPointers(string(tc.Arguments)), 200))
 					sb.WriteString(line + "\n")
 					anchorCorpus.WriteString(line + "\n")
 				}
 			case llm.RoleTool:
 				if cm.ToolResult != nil {
-					line := fmt.Sprintf("tool_result(%s): %s", cm.ToolResult.Name, truncateRunes(cm.ToolResult.Content, 400))
+					line := fmt.Sprintf("tool_result(%s): %s", cm.ToolResult.Name, truncateRunes(StripAllSummaryPointers(cm.ToolResult.Content), 400))
 					sb.WriteString(line + "\n")
 					anchorCorpus.WriteString(line + "\n")
 				}
@@ -463,6 +692,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 		maxTokens = CompactionSummaryMaxToks
 	}
 	loc, _ := loadLocationOrDefault(activeTZ)
+	allowedMsgIDs, allowedAttIDs := ExtractValidatedPointerIDs(prevSummary)
 
 	// 1. Goal section: inherit from prevSummary or derive from earliest/latest dropped user turn.
 	goalLines := ExtractSectionLines(prevSummary, SectionHeaderGoal)
@@ -470,7 +700,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 		for _, trn := range dropped {
 			for _, m := range trn.Messages {
 				if m.Role == protocol.MessageRoleUser {
-					if txt := strings.TrimSpace(memory.ExtractPureUserText(m.Content)); txt != "" {
+					if txt := strings.TrimSpace(StripAllSummaryPointers(memory.ExtractPureUserText(m.Content))); txt != "" {
 						goalLines = append(goalLines, "- "+truncateRunes(strings.Join(strings.Fields(txt), " "), 180))
 						break
 					}
@@ -501,7 +731,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 				continue
 			}
-			txt := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
+			txt := strings.TrimSpace(StripAllSummaryPointers(memory.ExtractPureUserText(m.Content)))
 			if txt == "" {
 				continue
 			}
@@ -581,7 +811,10 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 				continue
 			}
-			pure := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
+			if m.ID != "" {
+				allowedMsgIDs[m.ID] = struct{}{}
+			}
+			pure := strings.TrimSpace(StripAllSummaryPointers(memory.ExtractPureUserText(m.Content)))
 			if pure != "" {
 				corpus.WriteString(pure)
 				corpus.WriteByte('\n')
@@ -590,12 +823,13 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 				if att.ID == "" {
 					continue
 				}
+				allowedAttIDs[att.ID] = struct{}{}
 				key := "att:" + att.ID
 				if _, dup := seenPtr[key]; dup {
 					continue
 				}
 				seenPtr[key] = struct{}{}
-				ph := strings.TrimSpace(att.SummaryPlaceholder)
+				ph := strings.TrimSpace(StripAllSummaryPointers(att.SummaryPlaceholder))
 				if ph == "" {
 					ph = strings.TrimSpace(att.Filename)
 				}
@@ -660,7 +894,13 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 	sb.WriteString(SectionHeaderEntities + "\n")
 	sb.WriteString(strings.Join(entityLines, "\n"))
 
-	return truncateToTokens(strings.TrimSpace(sb.String()), maxTokens)
+	sanitized, _ := ValidateAndSanitizeSummaryPointers(
+		strings.TrimSpace(sb.String()),
+		allowedMsgIDs,
+		allowedAttIDs,
+		MaxCheckpointSummaryPointers,
+	)
+	return truncateToTokens(sanitized, maxTokens)
 }
 
 // BuildDeterministicFourLineSummary produces the compact 4-line summary format (<= 300 tokens,
@@ -685,13 +925,18 @@ func BuildDeterministicFourLineSummary(
 		attPtrs        []string
 		msgPtrs        []string
 		seenPtr        = make(map[string]struct{})
+		allowedMsgIDs  = make(map[string]struct{})
+		allowedAttIDs  = make(map[string]struct{})
 	)
 
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || IsEmptyCarrierMessage(m) {
 			continue
 		}
-		pure := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
+		if m.ID != "" {
+			allowedMsgIDs[m.ID] = struct{}{}
+		}
+		pure := strings.TrimSpace(StripAllSummaryPointers(memory.ExtractPureUserText(m.Content)))
 		if pure != "" {
 			single := strings.Join(strings.Fields(pure), " ")
 			corpus.WriteString(single)
@@ -714,13 +959,14 @@ func BuildDeterministicFourLineSummary(
 			if att.ID == "" {
 				continue
 			}
+			allowedAttIDs[att.ID] = struct{}{}
 			key := "att:" + att.ID
 			if _, dup := seenPtr[key]; dup {
 				continue
 			}
 			seenPtr[key] = struct{}{}
 			entry := FormatAttachmentPointer(att.ID, att.Filename)
-			if ph := strings.TrimSpace(att.SummaryPlaceholder); ph != "" {
+			if ph := strings.TrimSpace(StripAllSummaryPointers(att.SummaryPlaceholder)); ph != "" {
 				entry += " " + truncateRunes(ph, 60)
 			}
 			attPtrs = append(attPtrs, entry)
@@ -789,14 +1035,14 @@ func BuildDeterministicFourLineSummary(
 		pointerPart = strings.Join(ptrParts, "；")
 	}
 
-	// Compose compact 4-line summary and strictly fit within maxTokens.
+	// Compose compact 4-line summary, enforce pointer allowlist, and strictly fit within maxTokens.
 	lines := []string{
 		"目标：" + goalPart,
 		"结论：" + conclusionPart,
 		"待办：" + todoPart,
 		"关键指针：" + pointerPart,
 	}
-	res := strings.Join(lines, "\n")
+	res, _ := ValidateAndSanitizeSummaryPointers(strings.Join(lines, "\n"), allowedMsgIDs, allowedAttIDs, MaxCompactSummaryPointers)
 	if store.EstimateTokens(res) <= maxTokens {
 		return res
 	}
@@ -805,7 +1051,7 @@ func BuildDeterministicFourLineSummary(
 	lines[1] = "结论：" + truncateRunes(conclusionPart, 56)
 	lines[2] = "待办：" + truncateRunes(todoPart, 64)
 	lines[3] = "关键指针：" + truncateRunes(pointerPart, 120)
-	res = strings.Join(lines, "\n")
+	res, _ = ValidateAndSanitizeSummaryPointers(strings.Join(lines, "\n"), allowedMsgIDs, allowedAttIDs, MaxCompactSummaryPointers)
 	return truncateToTokens(res, maxTokens)
 }
 

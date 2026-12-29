@@ -833,3 +833,191 @@ func TestPostgres_V213_ConversationSearchLexicalAndHybrid(t *testing.T) {
 		t.Fatalf("expected ErrNotFound for deleted bot segment expand, got %v", err)
 	}
 }
+
+func TestPostgres_V214_PendingCompactionAndOwnershipFilter(t *testing.T) {
+	dsn := os.Getenv("FAIRY_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("FAIRY_TEST_DATABASE_URL not set; skipping real PostgreSQL V2.14 integration test")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	// 1. Double-run migration idempotency (specifically exercising 0021_v214_context_polishing.sql).
+	if err := migrations.Run(ctx, pool); err != nil {
+		t.Fatalf("migrations.Run #1: %v", err)
+	}
+	if err := migrations.Run(ctx, pool); err != nil {
+		t.Fatalf("migrations.Run #2 (idempotency): %v", err)
+	}
+	st := store.NewPostgresStore(pool)
+
+	userA, err := st.CreateUser(ctx, store.User{
+		Email: "pgv214-a-" + uuid.NewString() + "@fairy.test", PasswordHash: "x", Nickname: "UserA",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive, TokenVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser A: %v", err)
+	}
+	userB, err := st.CreateUser(ctx, store.User{
+		Email: "pgv214-b-" + uuid.NewString() + "@fairy.test", PasswordHash: "x", Nickname: "UserB",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive, TokenVersion: 1,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser B: %v", err)
+	}
+	botA1, err := st.CreateBot(ctx, store.Bot{UserID: userA.ID, Name: "BotA1"})
+	if err != nil {
+		t.Fatalf("CreateBot A1: %v", err)
+	}
+	botA2, err := st.CreateBot(ctx, store.Bot{UserID: userA.ID, Name: "BotA2"})
+	if err != nil {
+		t.Fatalf("CreateBot A2: %v", err)
+	}
+	botB1, err := st.CreateBot(ctx, store.Bot{UserID: userB.ID, Name: "BotB1"})
+	if err != nil {
+		t.Fatalf("CreateBot B1: %v", err)
+	}
+
+	// 2. Pending compaction CAS + cross-tenant isolation + ClearPendingCompaction.
+	t0 := time.Now().UTC().Truncate(time.Second)
+	seg, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		UserID:   userA.ID,
+		BotID:    botA1.ID,
+		StartSeq: 1,
+		EndSeq:   20,
+		Status:   store.TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+
+	// Wrong tenant/bot rejected.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userB.ID, botA1.ID, seg.ID, 0, 10, "stolen", t0); err != nil || ok {
+		t.Fatalf("cross-user pending write must fail: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA.ID, botA2.ID, seg.ID, 0, 10, "wrong-bot", t0); err != nil || ok {
+		t.Fatalf("cross-bot pending write must fail: ok=%v err=%v", ok, err)
+	}
+	// Monotonic pending write & stale seq rejection.
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA.ID, botA1.ID, seg.ID, 0, 10, "pending-v1", t0); err != nil || !ok {
+		t.Fatalf("pending write v1: ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, userA.ID, botA1.ID, seg.ID, 0, 8, "stale", t0); err != nil || ok {
+		t.Fatalf("stale pending write must fail: ok=%v err=%v", ok, err)
+	}
+	// Partial ClearPendingCompaction with minAffectedSeq > 10 preserves pending.
+	if err := st.ClearPendingCompaction(ctx, userA.ID, botA1.ID, seg.ID, 11); err != nil {
+		t.Fatalf("ClearPendingCompaction(11): %v", err)
+	}
+	got, err := st.GetTopicSegmentByID(ctx, userA.ID, seg.ID)
+	if err != nil || got.PendingCompactedThroughSeq != 10 {
+		t.Fatalf("expected pending preserved after ClearPendingCompaction(11): %+v err=%v", got, err)
+	}
+	// Atomic CAS promotion.
+	promoted, ok, err := st.PromotePendingCompactionAtomic(ctx, userA.ID, botA1.ID, seg.ID, 10, store.CompactionStateVerify)
+	if err != nil || !ok {
+		t.Fatalf("PromotePendingCompactionAtomic: ok=%v err=%v", ok, err)
+	}
+	if promoted.CompactedThroughSeq != 10 || promoted.CompactionSummary != "pending-v1" || promoted.PendingCompactedThroughSeq != 0 || promoted.CompactionState != store.CompactionStateVerify {
+		t.Fatalf("unexpected promoted segment: %+v", promoted)
+	}
+	// Replay promotion must return ok=false.
+	if _, ok2, err2 := st.PromotePendingCompactionAtomic(ctx, userA.ID, botA1.ID, seg.ID, 10, store.CompactionStateVerify); err2 != nil || ok2 {
+		t.Fatalf("double promote must fail: ok=%v err=%v", ok2, err2)
+	}
+
+	// 3. FilterOwnedMessageIDs & FilterOwnedAttachmentIDs cross-tenant / cross-bot / carrier / forged-UUID isolation.
+	mOwnActive, err := st.CreateMessage(ctx, store.Message{
+		BotID: botA1.ID, UserID: userA.ID, Role: protocol.MessageRoleUser,
+		Content: "own active message", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mOwnActive: %v", err)
+	}
+	mOwnSuperseded, err := st.CreateMessage(ctx, store.Message{
+		BotID: botA1.ID, UserID: userA.ID, Role: protocol.MessageRoleAssistant,
+		Content: "superseded", Status: protocol.MessageStatusSuperseded,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mOwnSuperseded: %v", err)
+	}
+	mOwnEmptyCarrier, err := st.CreateMessage(ctx, store.Message{
+		BotID: botA1.ID, UserID: userA.ID, Role: protocol.MessageRoleAssistant,
+		Content: "   ", IsCarrier: true, Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mOwnEmptyCarrier: %v", err)
+	}
+	mOtherBot, err := st.CreateMessage(ctx, store.Message{
+		BotID: botA2.ID, UserID: userA.ID, Role: protocol.MessageRoleUser,
+		Content: "other bot", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mOtherBot: %v", err)
+	}
+	mOtherUser, err := st.CreateMessage(ctx, store.Message{
+		BotID: botB1.ID, UserID: userB.ID, Role: protocol.MessageRoleUser,
+		Content: "other tenant secret", Status: protocol.MessageStatusCompleted,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage mOtherUser: %v", err)
+	}
+
+	ownedMsgs, err := st.FilterOwnedMessageIDs(ctx, userA.ID, botA1.ID, []string{
+		mOwnActive.ID, mOwnSuperseded.ID, mOwnEmptyCarrier.ID, mOtherBot.ID, mOtherUser.ID, "not-a-uuid", "'; DROP TABLE messages;--",
+	})
+	if err != nil {
+		t.Fatalf("FilterOwnedMessageIDs: %v", err)
+	}
+	if len(ownedMsgs) != 1 {
+		t.Fatalf("expected exactly 1 owned active message, got %+v", ownedMsgs)
+	}
+	if _, ok := ownedMsgs[mOwnActive.ID]; !ok {
+		t.Fatalf("expected mOwnActive.ID=%q in ownedMsgs, got %+v", mOwnActive.ID, ownedMsgs)
+	}
+
+	attOwn, err := st.CreateAttachment(ctx, store.Attachment{
+		UserID: userA.ID, BotID: botA1.ID, MessageID: &mOwnActive.ID,
+		Filename: "own.pdf", MIMEType: "application/pdf", SizeBytes: 42,
+		Kind: protocol.AttachmentKindDocument, Status: protocol.AttachmentStatusAttached,
+	})
+	if err != nil {
+		t.Fatalf("CreateAttachment attOwn: %v", err)
+	}
+	attOtherBot, err := st.CreateAttachment(ctx, store.Attachment{
+		UserID: userA.ID, BotID: botA2.ID, MessageID: &mOtherBot.ID,
+		Filename: "bot2.pdf", MIMEType: "application/pdf", SizeBytes: 42,
+		Kind: protocol.AttachmentKindDocument, Status: protocol.AttachmentStatusAttached,
+	})
+	if err != nil {
+		t.Fatalf("CreateAttachment attOtherBot: %v", err)
+	}
+	attOtherUser, err := st.CreateAttachment(ctx, store.Attachment{
+		UserID: userB.ID, BotID: botB1.ID, MessageID: &mOtherUser.ID,
+		Filename: "secret.pdf", MIMEType: "application/pdf", SizeBytes: 42,
+		Kind: protocol.AttachmentKindDocument, Status: protocol.AttachmentStatusAttached,
+	})
+	if err != nil {
+		t.Fatalf("CreateAttachment attOtherUser: %v", err)
+	}
+
+	ownedAtts, err := st.FilterOwnedAttachmentIDs(ctx, userA.ID, botA1.ID, []string{
+		attOwn.ID, attOtherBot.ID, attOtherUser.ID, "forged-non-uuid",
+	})
+	if err != nil {
+		t.Fatalf("FilterOwnedAttachmentIDs: %v", err)
+	}
+	if len(ownedAtts) != 1 {
+		t.Fatalf("expected exactly 1 owned attachment, got %+v", ownedAtts)
+	}
+	if _, ok := ownedAtts[attOwn.ID]; !ok {
+		t.Fatalf("expected attOwn.ID=%q in ownedAtts, got %+v", attOwn.ID, ownedAtts)
+	}
+}

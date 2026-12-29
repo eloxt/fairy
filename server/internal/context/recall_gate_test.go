@@ -2,6 +2,8 @@ package context
 
 import (
 	"testing"
+
+	"github.com/eloxt/fairy/server/internal/memory"
 )
 
 func TestV214_EvaluateAutoRecallGate_TableDriven(t *testing.T) {
@@ -65,6 +67,75 @@ func TestV214_EvaluateAutoRecallGate_TableDriven(t *testing.T) {
 		{name: "cn_transform_personal_style", in: RecallGateInput{PureUserText: "按我平时风格润色下面这段：系统维护完成后将恢复所有定时任务调度。"}, wantSkip: false},
 		{name: "cn_transform_compare_previous", in: RecallGateInput{PureUserText: "结合之前那份文档总结下面这段：系统维护完成后将恢复所有定时任务调度。"}, wantSkip: false},
 		{name: "cn_transform_too_short_no_payload", in: RecallGateInput{PureUserText: "帮我翻译一下"}, wantSkip: false},
+
+		// R1 P1-2: Multi-line header, post-colon, and trailing payload cross-turn cues MUST NOT false-skip!
+		{
+			name:     "p1_2_multiline_header_cross_turn_gangcai",
+			in:       RecallGateInput{PureUserText: "把下面这段翻译成英文\n要求结合刚才讨论的背景：\nThis is a sufficiently long English or Chinese text payload to exceed twenty runes."},
+			wantSkip: false,
+		},
+		{
+			name:     "p1_2_post_colon_cross_turn_zhiqian",
+			in:       RecallGateInput{PureUserText: "润色：按我之前发过的风格改写下面这段很长的产品介绍文字，确保自然流畅。"},
+			wantSkip: false,
+		},
+		{
+			name:     "p1_2_trailing_payload_cross_turn_shangci",
+			in:       RecallGateInput{PureUserText: "翻译成英文：\n这段很长的待翻译文字内容超过二十个字符用于验证尾部指代词。\n注意和上次的术语保持一致"},
+			wantSkip: false,
+		},
+		{
+			name:     "p1_2_en_trailing_payload_cross_turn_earlier",
+			in:       RecallGateInput{PureUserText: "Translate the following:\nThis is a sufficiently long paragraph to exceed twenty runes.\nKeep it consistent with what we talked about earlier."},
+			wantSkip: false,
+		},
+
+		// R1 P2-8: CN polite prefixes on Class B headers ("帮我把下面...", "请帮我把以下...") match Class B,
+		// while cross-turn cues still force Skip: false.
+		{
+			name:       "p2_8_cn_polite_prefix_bangwo_ba_xiamian",
+			in:         RecallGateInput{PureUserText: "帮我把下面这段翻译成英文：\n我们本周完成了单活时间线无感预压缩架构的全面压测与验收。"},
+			wantSkip:   true,
+			wantReason: RecallGateReasonSelfContainedTransform,
+		},
+		{
+			name:       "p2_8_cn_polite_prefix_qingbangwo_ba_yixia",
+			in:         RecallGateInput{PureUserText: "请帮我把以下内容整理成表格：\n项目A进度百分之九十负责人张三，项目B进度百分之八十负责人李四。"},
+			wantSkip:   true,
+			wantReason: RecallGateReasonSelfContainedTransform,
+		},
+		{
+			name:     "p2_8_cn_polite_prefix_with_cross_turn_still_passes",
+			in:       RecallGateInput{PureUserText: "麻烦帮我把下面这段润色一下，注意和上次的风格保持一致：\n系统将于今晚十点进行短暂维护，期间所有后台异步任务会自动平滑重试。"},
+			wantSkip: false,
+		},
+
+		// R1 P2-9: Fenced code block Class B transforms via RawUserText (ExtractPureUserTextKeepCodeBlocks).
+		{
+			name: "p2_9_fenced_code_block_class_b_skip",
+			in: RecallGateInput{
+				PureUserText: memory.ExtractPureUserText("格式化下面的 JSON：\n```json\n{\"service\":\"fairy\",\"feature\":\"v214_context_polishing\",\"enabled\":true}\n```"),
+				RawUserText:  memory.ExtractPureUserTextKeepCodeBlocks("格式化下面的 JSON：\n```json\n{\"service\":\"fairy\",\"feature\":\"v214_context_polishing\",\"enabled\":true}\n```"),
+			},
+			wantSkip:   true,
+			wantReason: RecallGateReasonSelfContainedTransform,
+		},
+		{
+			name: "p2_9_fenced_code_block_with_cross_turn_passes",
+			in: RecallGateInput{
+				PureUserText: memory.ExtractPureUserText("格式化下面的 JSON，顺便参考我们刚才讨论的字段：\n```json\n{\"service\":\"fairy\",\"feature\":\"v214_context_polishing\",\"enabled\":true}\n```"),
+				RawUserText:  memory.ExtractPureUserTextKeepCodeBlocks("格式化下面的 JSON，顺便参考我们刚才讨论的字段：\n```json\n{\"service\":\"fairy\",\"feature\":\"v214_context_polishing\",\"enabled\":true}\n```"),
+			},
+			wantSkip: false,
+		},
+		{
+			name: "p2_9_ack_plus_code_fence_must_not_skip_as_short_ack",
+			in: RecallGateInput{
+				PureUserText: memory.ExtractPureUserText("好的\n```go\nfunc main() { println(\"hello world from code fence\") }\n```"),
+				RawUserText:  memory.ExtractPureUserTextKeepCodeBlocks("好的\n```go\nfunc main() { println(\"hello world from code fence\") }\n```"),
+			},
+			wantSkip: false,
+		},
 
 		// --- Class C: Empty & Pending Approval/Question Receipts ---
 		{name: "empty_text", in: RecallGateInput{PureUserText: "   \n\t  "}, wantSkip: true, wantReason: RecallGateReasonEmpty},

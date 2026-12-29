@@ -19,7 +19,9 @@ BEGIN
     IF NOT EXISTS (
         SELECT 1
         FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
         WHERE c.conname = 'chk_topic_segments_pending_compacted_seq_nonneg'
+          AND t.relname = 'topic_segments'
           AND c.connamespace = current_schema()::regnamespace
     ) THEN
         ALTER TABLE topic_segments

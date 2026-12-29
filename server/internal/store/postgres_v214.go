@@ -178,3 +178,125 @@ func (s *PostgresStore) ClearPendingCompaction(
 	)
 	return err
 }
+
+// FilterOwnedMessageIDs returns the subset of ids that exist in messages for (userID, botID)
+// and are active (excluding superseded, failed, and empty carrier shells).
+// Invalid or forged non-UUID inputs are silently ignored (fail-closed) without SQL cast errors.
+func (s *PostgresStore) FilterOwnedMessageIDs(
+	ctx context.Context,
+	userID, botID string,
+	ids []string,
+) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	userID = strings.TrimSpace(userID)
+	botID = strings.TrimSpace(botID)
+	if _, err := uuid.Parse(userID); err != nil {
+		return out, nil
+	}
+	if _, err := uuid.Parse(botID); err != nil {
+		return out, nil
+	}
+	validIDs := dedupeValidUUIDs(ids)
+	if len(validIDs) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT id::text
+		FROM messages
+		WHERE user_id = $1::uuid
+		  AND bot_id = $2::uuid
+		  AND id = ANY($3::uuid[])
+		  AND status NOT IN ('superseded', 'failed')
+		  AND NOT (is_carrier AND btrim(content) = '')`,
+		userID, botID, validIDs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			out[trimmed] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// FilterOwnedAttachmentIDs returns the subset of ids that exist in attachments for (userID, botID).
+// Invalid or forged non-UUID inputs are silently ignored (fail-closed) without SQL cast errors.
+func (s *PostgresStore) FilterOwnedAttachmentIDs(
+	ctx context.Context,
+	userID, botID string,
+	ids []string,
+) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	userID = strings.TrimSpace(userID)
+	botID = strings.TrimSpace(botID)
+	if _, err := uuid.Parse(userID); err != nil {
+		return out, nil
+	}
+	if _, err := uuid.Parse(botID); err != nil {
+		return out, nil
+	}
+	validIDs := dedupeValidUUIDs(ids)
+	if len(validIDs) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT id::text
+		FROM attachments
+		WHERE user_id = $1::uuid
+		  AND bot_id = $2::uuid
+		  AND id = ANY($3::uuid[])`,
+		userID, botID, validIDs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			out[trimmed] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func dedupeValidUUIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		u, err := uuid.Parse(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		canonical := u.String()
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		out = append(out, canonical)
+	}
+	return out
+}

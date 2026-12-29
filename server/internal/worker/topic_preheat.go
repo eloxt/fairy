@@ -255,13 +255,30 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		return nil
 	}
 
+	sanitizedCompactionSummary, prevStats := chatctx.SanitizePrevSummaryWithStore(
+		ctx, w.store, payload.UserID, payload.BotID, seg.CompactionSummary, chatctx.MaxCheckpointSummaryPointers,
+	)
+	if prevStats.StrippedHallucinated > 0 {
+		w.logger.Warn("summary_pointers_sanitized",
+			"user_id", payload.UserID,
+			"bot_id", payload.BotID,
+			"segment_id", payload.SegmentID,
+			"source", "topic_preheat_prev_summary",
+			"kept", prevStats.Kept,
+			"stripped_hallucinated", prevStats.StrippedHallucinated,
+		)
+	}
+	activeTZ := ""
+	if user, uErr := w.store.GetUserByID(ctx, payload.UserID); uErr == nil {
+		activeTZ = user.Timezone
+	}
 	var (
 		latestTodos                  []protocol.TodoItemDTO
 		lines                        = make([]string, 0, len(regularMsgs))
 		pureLines                    = make([]string, 0, len(regularMsgs))
-		allowedMsgIDs, allowedAttIDs = chatctx.ExtractValidatedPointerIDs(seg.CompactionSummary)
+		allowedMsgIDs, allowedAttIDs = chatctx.ExtractValidatedPointerIDs(sanitizedCompactionSummary)
 	)
-	loc, _ := chatctx.LoadLocationOrDefault("")
+	loc, _ := chatctx.LoadLocationOrDefault(activeTZ)
 	for _, m := range regularMsgs {
 		if len(m.TodoItems) > 0 {
 			latestTodos = m.TodoItems
@@ -272,7 +289,7 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		if m.ID != "" {
 			allowedMsgIDs[m.ID] = struct{}{}
 		}
-		lineContent := extractPureMessageLine(m, attMap[m.ID])
+		lineContent := strings.TrimSpace(chatctx.StripAllSummaryPointers(extractPureMessageLine(m, attMap[m.ID])))
 		if lineContent != "" {
 			pureLines = append(pureLines, lineContent)
 		}
@@ -302,7 +319,7 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		lines = append(lines, strings.TrimSpace(line.String()))
 	}
 	transcriptText := joinRecentLinesWithinTokens(lines, topicPreheatTranscriptMaxTokens)
-	earlierSummary := truncateToTokens(strings.TrimSpace(seg.CompactionSummary), topicPreheatEarlierSummaryMaxTokens)
+	earlierSummary := truncateToTokens(strings.TrimSpace(sanitizedCompactionSummary), topicPreheatEarlierSummaryMaxTokens)
 	if earlierSummary == "" && transcriptText == "" {
 		return nil
 	}
@@ -548,50 +565,10 @@ func joinRecentLinesWithinTokens(lines []string, maxTokens int) string {
 	return strings.Join(kept, "\n")
 }
 
-// truncateToTokens deterministically trims text on rune boundaries so store.EstimateTokens(out) <= maxTokens.
+// truncateToTokens delegates to chatctx.TruncateToTokens so pointer boundaries ([msg:...]/[att:...])
+// are never severed mid-UUID when trimming summaries or transcript snippets.
 func truncateToTokens(text string, maxTokens int) string {
-	text = strings.TrimSpace(text)
-	if text == "" || maxTokens <= 0 {
-		return ""
-	}
-	if store.EstimateTokens(text) <= maxTokens {
-		return text
-	}
-	budget := maxTokens - 1
-	appendEllipsis := true
-	if budget <= 0 {
-		budget = maxTokens
-		appendEllipsis = false
-	}
-	var cjk, nonCJK int
-	cutByte := 0
-	for i, r := range text {
-		if isCJKTokenRune(r) {
-			cjk++
-		} else {
-			nonCJK++
-		}
-		est := cjk + (nonCJK+3)/4
-		if est > budget {
-			break
-		}
-		cutByte = i + len(string(r))
-	}
-	trimmed := strings.TrimSpace(text[:cutByte])
-	if trimmed == "" {
-		return ""
-	}
-	if appendEllipsis {
-		return trimmed + "…"
-	}
-	return trimmed
-}
-
-func isCJKTokenRune(r rune) bool {
-	return (r >= 0x4E00 && r <= 0x9FFF) ||
-		(r >= 0x3400 && r <= 0x4DBF) ||
-		(r >= 0x3000 && r <= 0x303F) ||
-		(r >= 0xFF00 && r <= 0xFFEF)
+	return chatctx.TruncateToTokens(strings.TrimSpace(text), maxTokens)
 }
 
 func truncateRunes(text string, maxRunes int) string {
@@ -705,6 +682,7 @@ func buildDeterministicCompactSummary(
 	seg store.TopicSegment,
 	msgs []store.Message,
 	attMap map[string][]store.Attachment,
+	activeTZ string,
 	latestTodos []protocol.TodoItemDTO,
 	identifiers []string,
 	maxTokens int,
@@ -737,5 +715,5 @@ func buildDeterministicCompactSummary(
 	if len(candidates) > 6 {
 		candidates = candidates[len(candidates)-6:]
 	}
-	return chatctx.BuildDeterministicFourLineSummary(candidates, attMap, "", latestTodos, identifiers, maxTokens)
+	return chatctx.BuildDeterministicFourLineSummary(candidates, attMap, activeTZ, latestTodos, identifiers, maxTokens)
 }

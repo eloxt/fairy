@@ -21,6 +21,7 @@ const (
 // RecallGateInput carries strictly sanitized, in-memory turn metadata for 0ms Push-recall gating.
 type RecallGateInput struct {
 	PureUserText        string
+	RawUserText         string // Optional XML-stripped text preserving fenced code blocks (P2-9)
 	HasReplyTo          bool
 	HasPendingApprovals bool
 	HasConvergedQs      bool
@@ -94,9 +95,16 @@ var (
 		"what", "where", "when", "who", "which", "how", "why", "whose", "whom",
 	}
 
+	// Polite CN prefixes iteratively stripped before matching Class B transform headers (P2-8).
+	// Ordered longest-first so compound prefixes like "请帮我" strip cleanly before "请".
+	cnPoliteHeaderPrefixes = []string{
+		"请帮我", "请帮忙", "麻烦帮我", "麻烦帮忙",
+		"帮我", "帮忙", "麻烦你", "麻烦", "请",
+	}
+
 	// Class B: explicit self-contained local text transformation headers.
 	cnTransformHeaderPrefixes = []string{
-		"翻译成", "帮我翻译", "请翻译", "把下面", "把以下", "将下面", "将以下",
+		"翻译成", "翻译下面", "翻译以下", "帮我翻译", "请翻译", "把下面", "把以下", "将下面", "将以下",
 		"润色", "帮我润色", "请润色", "改写", "帮我改写", "请改写",
 		"改病句", "纠错", "校对", "精简", "缩写", "扩写",
 		"格式化", "转成json", "转成 json", "转成表格", "整理成",
@@ -111,8 +119,13 @@ var (
 	enTransformHeaderPrefixes = []string{
 		"translate ", "please translate", "rewrite ", "please rewrite",
 		"polish ", "please polish", "proofread ", "please proofread",
-		"fix grammar", "format the following", "convert the following",
+		"fix grammar", "format the following", "format this", "convert the following",
 		"summarize the following", "summarise the following",
+	}
+
+	enTransformHeaderExact = map[string]struct{}{
+		"translate": {}, "rewrite": {}, "polish": {}, "proofread": {},
+		"format": {}, "summarize": {}, "summarise": {},
 	}
 
 	// Negative exclusion for Class B: any cross-turn / personal dependency cancels Class B skip.
@@ -128,17 +141,25 @@ var (
 // Principle: conservative allowlist-first ("never false-skip a real recall need").
 func EvaluateAutoRecallGate(in RecallGateInput) RecallGateDecision {
 	trimmed := strings.TrimSpace(in.PureUserText)
+	rawTrimmed := strings.TrimSpace(in.RawUserText)
+	if rawTrimmed == "" {
+		rawTrimmed = trimmed
+	}
 	runeCount := utf8.RuneCountInString(trimmed)
+	if runeCount == 0 && rawTrimmed != "" {
+		runeCount = utf8.RuneCountInString(rawTrimmed)
+	}
 
 	// Step 0: Class C (empty pure text or minimal approval/question receipt).
-	if trimmed == "" {
+	if trimmed == "" && rawTrimmed == "" {
 		return RecallGateDecision{
 			Skip:          true,
 			Reason:        RecallGateReasonEmpty,
 			PureTextRunes: 0,
 		}
 	}
-	if !in.HasReplyTo && (in.HasPendingApprovals || in.HasConvergedQs) {
+	hasCodeFence := strings.Contains(rawTrimmed, "```")
+	if !in.HasReplyTo && !hasCodeFence && (in.HasPendingApprovals || in.HasConvergedQs) {
 		norm := normalizeAckText(trimmed)
 		if _, ok := pendingActionAckWhitelist[norm]; ok {
 			return RecallGateDecision{
@@ -153,18 +174,21 @@ func EvaluateAutoRecallGate(in RecallGateInput) RecallGateDecision {
 	if in.HasReplyTo {
 		return RecallGateDecision{Skip: false, PureTextRunes: runeCount}
 	}
-	if in.HistoryIntent || memory.DetectHistoryRecallIntent(trimmed) {
+	if in.HistoryIntent ||
+		memory.DetectHistoryRecallIntent(trimmed) ||
+		(rawTrimmed != trimmed && memory.DetectHistoryRecallIntent(rawTrimmed)) {
 		return RecallGateDecision{Skip: false, PureTextRunes: runeCount}
 	}
-	if containsPersonalMemoryCue(trimmed) {
+	if containsPersonalMemoryCue(trimmed) ||
+		(rawTrimmed != trimmed && containsPersonalMemoryCue(rawTrimmed)) {
 		return RecallGateDecision{Skip: false, PureTextRunes: runeCount}
 	}
 
 	// Step 2: Class A exact short ack / pleasantry / pure continuation check.
 	// Evaluated before generic question-mark rejection ONLY for exact whitelist entries
 	// (so pure continuation "继续？" / "然后呢？" can match, while "京都酒店呢？" fails Step 2
-	// and is unconditionally passed by Step 1 Rule 4 / Step 4).
-	if isClassAShortAck(trimmed) {
+	// and is unconditionally passed by Step 1 Rule 4 / Step 4). Never match if a code fence is attached.
+	if !hasCodeFence && isClassAShortAck(trimmed) {
 		return RecallGateDecision{
 			Skip:          true,
 			Reason:        RecallGateReasonShortAck,
@@ -173,13 +197,14 @@ func EvaluateAutoRecallGate(in RecallGateInput) RecallGateDecision {
 	}
 
 	// Step 1 Rule 4: Question / entity guard — any question mark or interrogative word
-	// not in the strict Class A exact whitelist MUST pass to auto-recall.
+	// in user prose not in the strict Class A exact whitelist MUST pass to auto-recall.
 	if containsQuestionSignal(trimmed) {
 		return RecallGateDecision{Skip: false, PureTextRunes: runeCount}
 	}
 
 	// Step 3: Class B self-contained local text transformation command.
-	if isClassBSelfContainedTransform(trimmed) {
+	// Evaluated on rawTrimmed (which preserves fenced code blocks stripped from PureUserText).
+	if isClassBSelfContainedTransform(rawTrimmed) {
 		return RecallGateDecision{
 			Skip:          true,
 			Reason:        RecallGateReasonSelfContainedTransform,
@@ -283,23 +308,23 @@ func isClassBSelfContainedTransform(text string) bool {
 		return false
 	}
 
-	// Negative exclusion: any cross-turn or personal style dependency anywhere in the header
-	// (or full text for strong cues) cancels Class B skip.
-	lowerHeader := strings.ToLower(header)
+	// Negative exclusion (P1-2): check cross-turn and personal style dependency cues across
+	// the ENTIRE message (not just the first-line header) so multi-line instructions, inline
+	// colon qualifiers, or trailing notes referencing prior context NEVER false-skip recall.
 	lowerAll := strings.ToLower(text)
 	for _, cue := range crossTurnDependencyCues {
 		if isASCIIString(cue) {
-			if containsWordPhrase(lowerHeader, cue) {
+			if containsWordPhrase(lowerAll, cue) {
 				return false
 			}
 		} else {
-			if strings.Contains(header, cue) {
+			if strings.Contains(text, cue) {
 				return false
 			}
 		}
 	}
 	// Also reject if the full message explicitly references prior personal style/conversation.
-	if containsPersonalMemoryCue(lowerAll) {
+	if containsPersonalMemoryCue(text) {
 		return false
 	}
 	return true
@@ -308,7 +333,7 @@ func isClassBSelfContainedTransform(text string) bool {
 func splitTransformHeaderAndPayload(text string) (header string, payload string, ok bool) {
 	// 1. Markdown fenced code block.
 	if idx := strings.Index(text, "```"); idx > 0 {
-		h := strings.TrimSpace(text[:idx])
+		h := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(text[:idx]), ":："))
 		rest := text[idx+3:]
 		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
 			rest = rest[nl+1:]
@@ -378,11 +403,49 @@ func matchesTransformHeader(header string) bool {
 		return false
 	}
 	lower := strings.ToLower(h)
+	if _, exact := enTransformHeaderExact[lower]; exact {
+		return true
+	}
 	for _, p := range enTransformHeaderPrefixes {
 		if strings.HasPrefix(lower, p) {
 			return true
 		}
 	}
+	if matchesCNTransformHeader(h) {
+		return true
+	}
+	// P2-8: Iteratively strip polite CN prefixes ("请帮我"/"帮我"/"麻烦你"/"请"...) so
+	// natural headers like "帮我把下面这段翻译成英文" match Class B consistently.
+	stripped := stripCNPolitePrefixes(h)
+	if stripped != "" && stripped != h {
+		return matchesCNTransformHeader(stripped)
+	}
+	return false
+}
+
+func stripCNPolitePrefixes(h string) string {
+	cur := strings.TrimSpace(h)
+	for {
+		changed := false
+		for _, p := range cnPoliteHeaderPrefixes {
+			if strings.HasPrefix(cur, p) {
+				next := strings.TrimSpace(strings.TrimPrefix(cur, p))
+				if next != "" {
+					cur = next
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return cur
+}
+
+func matchesCNTransformHeader(h string) bool {
+	lower := strings.ToLower(h)
 	for _, p := range cnTransformHeaderPrefixes {
 		if strings.HasPrefix(h, p) {
 			// For generic "把下面"/"将以下" headers, require a local transform verb in the header too.

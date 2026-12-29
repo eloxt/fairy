@@ -537,3 +537,129 @@ func TestV214_ChatService_AC8_RealSearchConversationsExpandIDAndAttachmentReadE2
 		}
 	}
 }
+
+func TestV214_R1_ScheduleContextPrecompact_DebounceCooldownAndHotTailBaseline(t *testing.T) {
+	ctx := context.Background()
+	fp := llm.NewFakeProvider()
+	svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+
+	// Model: ContextWindow=12000, MaxOutputTokens=2000 -> outReserve=3000, EffectiveWindow=9000,
+	// PrecompactTriggerTokens(70%)=6300, TargetTokens(55%)=4950, KeptBudgetTokens(80% of target)=3960.
+	smallMod, err := st.CreateModel(ctx, store.Model{
+		ID:              "model-12k-p1-3",
+		Provider:        protocol.ProviderAnthropic,
+		ProviderModelID: "claude-sonnet-4",
+		SupportsTools:   true,
+		ContextWindow:   12000,
+		MaxOutputTokens: 2000,
+		IsEnabled:       true,
+	})
+	if err != nil {
+		t.Fatalf("CreateModel: %v", err)
+	}
+	bot1.ModelID = &smallMod.ID
+	if _, err := st.UpdateBot(ctx, bot1); err != nil {
+		t.Fatalf("UpdateBot: %v", err)
+	}
+	auxMod, _ := st.CreateModel(ctx, store.Model{
+		ID: "model-aux-p1-3", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "qwen-turbo",
+	})
+	rawAuxID, _ := json.Marshal(auxMod.ID)
+	_, _ = st.SetSetting(ctx, "context_compact_model_id", rawAuxID)
+
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	now := t0
+	svc.SetNowFunc(func() time.Time { return now })
+
+	seg, err := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:       uuid.NewString(),
+		UserID:   "user-1",
+		BotID:    bot1.ID,
+		StartSeq: 1,
+		EndSeq:   12,
+		Status:   store.TopicSegmentOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateTopicSegment: %v", err)
+	}
+
+	// Seed 6 turns: turns 1..2 covered by pending snapshot, turns 3..6 are the 4 kept hot-tail turns.
+	var pendingSeq int64
+	for i := 1; i <= 6; i++ {
+		uMsg, _ := st.CreateMessage(ctx, store.Message{
+			BotID: bot1.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleUser,
+			Content: fmt.Sprintf("热尾轮次%d：简短确认", i), TokenCount: 20, Status: protocol.MessageStatusCompleted,
+			CreatedAt: t0.Add(time.Duration(i) * time.Minute),
+		})
+		parentID := uMsg.ID
+		aMsg, _ := st.CreateMessage(ctx, store.Message{
+			BotID: bot1.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleAssistant,
+			ParentUserMessageID: &parentID, Content: fmt.Sprintf("回复%d：收到", i), TokenCount: 20,
+			Status: protocol.MessageStatusCompleted, CreatedAt: t0.Add(time.Duration(i)*time.Minute + 5*time.Second),
+		})
+		if i == 2 {
+			pendingSeq = aMsg.Seq
+		}
+	}
+
+	// Segment is at 71% waterline (6500 >= 6300) with a valid pending snapshot created at t0.
+	if err := st.UpdateTopicSegmentPromptTelemetry(ctx, "user-1", seg.ID, 6500, 6500, false, store.CompactionStateNormal); err != nil {
+		t.Fatalf("UpdateTopicSegmentPromptTelemetry: %v", err)
+	}
+	ok, err := st.UpdateTopicSegmentPendingCompaction(ctx, "user-1", bot1.ID, seg.ID, 0, pendingSeq, "valid 71% pending snapshot", t0)
+	if err != nil || !ok {
+		t.Fatalf("UpdateTopicSegmentPendingCompaction: ok=%v err=%v", ok, err)
+	}
+
+	countPendingJobs := func() int {
+		jobs, _ := st.ListJobs(ctx, store.JobStatusPending)
+		n := 0
+		for _, j := range jobs {
+			if j.Kind == store.JobKindContextPrecompact {
+				n++
+			}
+		}
+		return n
+	}
+
+	addShortTurn := func(label string, ts time.Time) {
+		uMsg, _ := st.CreateMessage(ctx, store.Message{
+			BotID: bot1.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleUser,
+			Content: label, TokenCount: 15, Status: protocol.MessageStatusCompleted, CreatedAt: ts,
+		})
+		pid := uMsg.ID
+		_, _ = st.CreateMessage(ctx, store.Message{
+			BotID: bot1.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleAssistant,
+			ParentUserMessageID: &pid, Content: "好的", TokenCount: 15, Status: protocol.MessageStatusCompleted, CreatedAt: ts.Add(time.Second),
+		})
+	}
+
+	// 1. Within 60s cooldown (+20s): even with a huge scheduled broadcast + short turn, MUST NOT re-enqueue.
+	now = t0.Add(20 * time.Second)
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID: bot1.ID, UserID: "user-1", TopicSegmentID: &seg.ID, Role: protocol.MessageRoleAssistant,
+		ParentUserMessageID: nil, Content: "定时任务大段播报", TokenCount: 20000, Status: protocol.MessageStatusCompleted, CreatedAt: now,
+	})
+	addShortTurn("短消息1", now)
+	svc.scheduleContextPrecompact(ctx, bot1, seg.ID)
+	if n := countPendingJobs(); n != 0 {
+		t.Fatalf("within 60s cooldown must NOT re-enqueue context_precompact, got %d", n)
+	}
+
+	// 2. Past 60s cooldown (+90s), 2nd consecutive short turn (4 hot-tail + 2 new = 6 < 4+3=7)
+	// plus scheduled broadcast ignored: MUST STILL NOT re-enqueue!
+	now = t0.Add(90 * time.Second)
+	addShortTurn("短消息2", now)
+	svc.scheduleContextPrecompact(ctx, bot1, seg.ID)
+	if n := countPendingJobs(); n != 0 {
+		t.Fatalf("2 short turns after 71%% pending snapshot (total 6 < MinKeep(4)+Delta(3)=7) must NOT re-enqueue, got %d", n)
+	}
+
+	// 3. 3rd new turn past 60s cooldown (4 hot-tail + 3 new = 7 >= 4+3): NOW re-enqueues!
+	now = t0.Add(120 * time.Second)
+	addShortTurn("短消息3", now)
+	svc.scheduleContextPrecompact(ctx, bot1, seg.ID)
+	if n := countPendingJobs(); n != 1 {
+		t.Fatalf("3rd new turn past cooldown (total 7 >= 7) MUST re-enqueue context_precompact, got %d", n)
+	}
+}

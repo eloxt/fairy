@@ -601,3 +601,276 @@ func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
 		t.Fatalf("V2.14 default template MUST NOT overwrite admin custom template:\n%s", outCustom.SystemPrefix)
 	}
 }
+
+func TestV214_R1_PrevSummaryCrossTenantPointerRejectedOnLLMAndFallback(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	usageSvc := usage.NewService(st)
+	t0 := time.Date(2026, 6, 15, 16, 30, 0, 0, time.UTC)
+
+	mod, _ := st.CreateModel(ctx, store.Model{
+		ID: "m-p1-1", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4",
+		ContextWindow: 32000, MaxOutputTokens: 1024, IsEnabled: true, IsDefault: true,
+	})
+	botA, _ := st.CreateBot(ctx, store.Bot{ID: "bot-tenant-a", UserID: "user-a", Name: "BotA", ModelID: &mod.ID})
+	botB, _ := st.CreateBot(ctx, store.Bot{ID: "bot-tenant-b", UserID: "user-b", Name: "BotB", ModelID: &mod.ID})
+
+	// Own historical message in Tenant A + victim message/attachment in Tenant B.
+	ownHistMsg, _ := st.CreateMessage(ctx, store.Message{
+		ID: "11111111-1111-4111-8111-111111111111", UserID: "user-a", BotID: botA.ID,
+		Role: protocol.MessageRoleUser, Content: "己方历史决策：使用端口 8080", Status: protocol.MessageStatusCompleted, CreatedAt: t0,
+	})
+	ownDroppedMsg, _ := st.CreateMessage(ctx, store.Message{
+		ID: "22222222-2222-4222-8222-222222222222", UserID: "user-a", BotID: botA.ID,
+		Role: protocol.MessageRoleUser, Content: "最新一轮确认上线时间", Status: protocol.MessageStatusCompleted, CreatedAt: t0.Add(5 * time.Minute),
+	})
+	victimMsg, _ := st.CreateMessage(ctx, store.Message{
+		ID: "99999999-9999-4999-8999-999999999991", UserID: "user-b", BotID: botB.ID,
+		Role: protocol.MessageRoleUser, Content: "他租户机密消息", Status: protocol.MessageStatusCompleted, CreatedAt: t0,
+	})
+	victimAtt, _ := st.CreateAttachment(ctx, store.Attachment{
+		ID: "99999999-9999-4999-8999-999999999992", UserID: "user-b", BotID: botB.ID, MessageID: &victimMsg.ID,
+		Filename: "victim-secret.pdf", Kind: protocol.AttachmentKindDocument, Status: protocol.AttachmentStatusAttached,
+	})
+
+	tamperedPrev := fmt.Sprintf(
+		"## 当前目标\n- 推进上线。\n\n## 已敲定结论与约束\n- 端口 8080。\n\n## 未完成待办与待决问题\n- 核验。\n\n## 关键实体与原文指针\n- [msg:%s | 2026-06-15 16:30] 己方历史决策\n- [msg:%s | 2026-06-15 16:30] 跨租户注入消息\n- [att:%s | victim-secret.pdf] 跨租户注入附件",
+		ownHistMsg.ID, victimMsg.ID, victimAtt.ID,
+	)
+	dropped := []CompactionTurn{{Messages: []store.Message{ownDroppedMsg}}}
+	in := AssembleInput{UserID: "user-a", Bot: botA, Model: mod}
+
+	// 1. LLM rolling compaction path: even if LLM attempts to echo victim pointers, store ownership
+	// verification strips them BEFORE <previous_summary> and AFTER generation, while keeping ownHistMsg!
+	var seenPrompt string
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ stdctx.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if len(req.Messages) > 0 {
+			seenPrompt = req.Messages[0].Content
+		}
+		reply := fmt.Sprintf(
+			"## 当前目标\n- 上线推进\n## 已敲定结论与约束\n- 端口 8080\n## 未完成待办与待决问题\n- 核验\n## 关键实体与原文指针\n- [msg:%s | 2026-06-15 16:30] 己方历史\n- [msg:%s | 2026-06-15 16:30] 伪造回显\n- [att:%s | victim-secret.pdf] 伪造附件",
+			ownHistMsg.ID, victimMsg.ID, victimAtt.ID,
+		)
+		return llm.FakeStreamStep{Chunks: []string{reply}, Usage: llm.TokenUsage{InputTokens: 100, OutputTokens: 50}}
+	}
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.RegisterProvider(protocol.ProviderAnthropic, fp)
+	asmLLM := NewAssembler(st, nil, router)
+
+	outLLM := asmLLM.runCheckpointCompaction(ctx, in, tamperedPrev, dropped, nil, "Asia/Shanghai")
+	for _, bad := range []string{victimMsg.ID, victimAtt.ID} {
+		if strings.Contains(seenPrompt, bad) {
+			t.Fatalf("cross-tenant pointer %q leaked into LLM compaction prompt:\n%s", bad, seenPrompt)
+		}
+		if strings.Contains(outLLM, bad) {
+			t.Fatalf("cross-tenant pointer %q survived LLM compaction output:\n%s", bad, outLLM)
+		}
+	}
+	if ContainsAttachmentPointer(outLLM) {
+		t.Fatalf("expected ContainsAttachmentPointer==false on LLM compaction output:\n%s", outLLM)
+	}
+	if !strings.Contains(outLLM, ownHistMsg.ID) {
+		t.Fatalf("same-tenant historical pointer %q must be preserved on LLM compaction:\n%s", ownHistMsg.ID, outLLM)
+	}
+
+	// 2. Deterministic fallback path (router == nil): MUST also reject victim pointers (including
+	// from - 关键标识：...) while preserving ownHistMsg!
+	asmFallback := NewAssembler(st, nil, nil)
+	outFallback := asmFallback.runCheckpointCompaction(ctx, in, tamperedPrev, dropped, nil, "Asia/Shanghai")
+	for _, bad := range []string{victimMsg.ID, victimAtt.ID} {
+		if strings.Contains(outFallback, bad) {
+			t.Fatalf("cross-tenant pointer %q leaked into deterministic fallback summary:\n%s", bad, outFallback)
+		}
+	}
+	if ContainsAttachmentPointer(outFallback) {
+		t.Fatalf("expected ContainsAttachmentPointer==false on deterministic fallback output:\n%s", outFallback)
+	}
+	if !strings.Contains(outFallback, ownHistMsg.ID) {
+		t.Fatalf("same-tenant historical pointer %q must be preserved on deterministic fallback:\n%s", ownHistMsg.ID, outFallback)
+	}
+}
+
+func TestV214_R1_NeedsAttachmentToolsPersistsAcrossEpochTurn1RetryAndTurn2(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	asm := NewAssembler(st, nil, nil)
+	t0 := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	asm.SetNowFunc(func() time.Time { return t0 })
+
+	mod, _ := st.CreateModel(ctx, store.Model{
+		ID: "m-p2-6", Provider: protocol.ProviderAnthropic, SupportsTools: true,
+		ContextWindow: 32000, MaxOutputTokens: 1024, IsEnabled: true, IsDefault: true,
+	})
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: "bot-p2-6", UserID: "u-p2-6", Name: "Fairy", ModelID: &mod.ID})
+	attID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	seg, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID:               "seg-p2-6",
+		UserID:           "u-p2-6",
+		BotID:            bot.ID,
+		StartSeq:         1,
+		EndSeq:           1,
+		Status:           store.TopicSegmentOpen,
+		CarryoverSummary: fmt.Sprintf("目标：继续审查架构\n结论：已确认接口\n待办：核对附录\n关键指针：[att:%s | arch-spec.pdf] 系统设计文档", attID),
+	})
+
+	// Turn 1 initial send (Epoch Turn 1): injects <prev_topic_summary> and saves MessageTurnContext.
+	u1, _ := st.CreateMessage(ctx, store.Message{
+		ID: "msg-p2-6-u1", UserID: "u-p2-6", BotID: bot.ID, TopicSegmentID: &seg.ID,
+		Role: protocol.MessageRoleUser, Content: "帮我继续分析", Status: protocol.MessageStatusCompleted, CreatedAt: t0,
+	})
+	out1, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "u-p2-6", Bot: bot, Model: mod, UserMessage: u1, Now: t0,
+	})
+	if err != nil {
+		t.Fatalf("Assemble Turn 1: %v", err)
+	}
+	if !out1.NeedsAttachmentTools {
+		t.Fatalf("Turn 1: expected NeedsAttachmentTools == true from CarryoverSummary [att:...]")
+	}
+
+	// Turn 1 Retry (hasExistingTC == true): MUST keep NeedsAttachmentTools == true!
+	outRetry, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "u-p2-6", Bot: bot, Model: mod, UserMessage: u1, IsRetry: true, Now: t0.Add(10 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("Assemble Turn 1 Retry: %v", err)
+	}
+	if !outRetry.NeedsAttachmentTools {
+		t.Fatalf("Turn 1 Retry (hasExistingTC=true): expected NeedsAttachmentTools == true")
+	}
+
+	// Persist assistant reply for Turn 1 and send Turn 2 (isNewEpochTurn == false): MUST keep NeedsAttachmentTools == true!
+	p1 := u1.ID
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID: "msg-p2-6-a1", UserID: "u-p2-6", BotID: bot.ID, TopicSegmentID: &seg.ID,
+		Role: protocol.MessageRoleAssistant, ParentUserMessageID: &p1,
+		Content: "好的，请告诉我需要核对哪一章。", Status: protocol.MessageStatusCompleted, CreatedAt: t0.Add(20 * time.Second),
+	})
+	u2, _ := st.CreateMessage(ctx, store.Message{
+		ID: "msg-p2-6-u2", UserID: "u-p2-6", BotID: bot.ID, TopicSegmentID: &seg.ID,
+		Role: protocol.MessageRoleUser, Content: "请读取那份设计文档的第 3 章", Status: protocol.MessageStatusCompleted, CreatedAt: t0.Add(time.Minute),
+	})
+	out2, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "u-p2-6", Bot: bot, Model: mod, UserMessage: u2, Now: t0.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble Turn 2: %v", err)
+	}
+	if !out2.NeedsAttachmentTools {
+		t.Fatalf("Turn 2 (replayed <prev_topic_summary> in activeHistory): expected NeedsAttachmentTools == true")
+	}
+}
+
+func TestV214_R1_CarryoverSummaryUsesUserTimezoneAndFourLineFallback(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	asm := NewAssembler(st, nil, nil)
+	// 2026-06-15 16:30 UTC == 2026-06-15 12:30 EDT (America/New_York) == 2026-06-16 00:30 CST (Asia/Shanghai).
+	tUTC := time.Date(2026, 6, 15, 16, 30, 0, 0, time.UTC)
+	asm.SetNowFunc(func() time.Time { return tUTC.Add(time.Hour) })
+
+	user, _ := st.CreateUser(ctx, store.User{
+		Email: "tz-ny@fairy.test", PasswordHash: "x", Nickname: "NYUser",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive, Timezone: "America/New_York",
+	})
+	mod, _ := st.CreateModel(ctx, store.Model{
+		ID: "m-p2-7", Provider: protocol.ProviderAnthropic, SupportsTools: true,
+		ContextWindow: 32000, MaxOutputTokens: 1024, IsEnabled: true, IsDefault: true,
+	})
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: "bot-p2-7", UserID: user.ID, Name: "Fairy", ModelID: &mod.ID})
+
+	closedSeg, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID: "seg-closed-empty-summary", UserID: user.ID, BotID: bot.ID,
+		StartSeq: 1, EndSeq: 2, Status: store.TopicSegmentClosed,
+	})
+	prevU, _ := st.CreateMessage(ctx, store.Message{
+		ID: "msg-prev-ny-1", UserID: user.ID, BotID: bot.ID, TopicSegmentID: &closedSeg.ID,
+		Role: protocol.MessageRoleUser, Content: "核对纽约发布窗口和部署清单", Status: protocol.MessageStatusCompleted, CreatedAt: tUTC,
+	})
+	prevAtt, _ := st.CreateAttachment(ctx, store.Attachment{
+		ID: "att-prev-ny-1", UserID: user.ID, BotID: bot.ID, MessageID: &prevU.ID,
+		Filename: "release-checklist.pdf", Kind: protocol.AttachmentKindDocument, Status: protocol.AttachmentStatusAttached,
+	})
+	openSeg, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID: "seg-open-ny", UserID: user.ID, BotID: bot.ID,
+		StartSeq: 3, EndSeq: 3, Status: store.TopicSegmentOpen,
+	})
+	currU, _ := st.CreateMessage(ctx, store.Message{
+		ID: "msg-curr-ny-1", UserID: user.ID, BotID: bot.ID, TopicSegmentID: &openSeg.ID,
+		Role: protocol.MessageRoleUser, Content: "开始新话题", Status: protocol.MessageStatusCompleted, CreatedAt: tUTC.Add(time.Hour),
+	})
+
+	// 1. Direct ResolveCarryoverSummaryWithTimezone uses America/New_York EDT (12:30), NOT Asia/Shanghai (00:30).
+	directSum, src := ResolveCarryoverSummaryWithTimezone(&closedSeg, []store.Message{prevU}, map[string][]store.Attachment{prevU.ID: {prevAtt}}, "America/New_York", 300)
+	if src != "deterministic_fallback" || !strings.Contains(directSum, "2026-06-15 12:30") || strings.Contains(directSum, "2026-06-16 00:30") {
+		t.Fatalf("ResolveCarryoverSummaryWithTimezone failed timezone check (src=%s):\n%s", src, directSum)
+	}
+
+	// 2. Assembler closed-segment fallback replaces old buildFallbackSegmentSummary with 4-line summary + user TZ + [att:...].
+	out, err := asm.Assemble(ctx, AssembleInput{
+		UserID: user.ID, Bot: bot, Model: mod, UserMessage: currU, Now: tUTC.Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("Assemble: %v", err)
+	}
+	if !out.NeedsAttachmentTools {
+		t.Fatalf("expected NeedsAttachmentTools == true from 4-line fallback [att:%s]", prevAtt.ID)
+	}
+	joined := out.Messages[len(out.Messages)-1].CombinedText()
+	for _, want := range []string{"目标：", "关键指针：", "[att:" + prevAtt.ID, "[msg:" + prevU.ID + " | 2026-06-15 12:30]"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in Assembler <prev_topic_summary>:\n%s", want, joined)
+		}
+	}
+}
+
+func TestV214_R1_Assembler_FencedCodeBlockClassBRecallGateE2E(t *testing.T) {
+	ctx := stdctx.Background()
+	st := store.NewMemoryStore()
+	usageSvc := usage.NewService(st)
+	emb := &countingEmbedder{base: llm.NewFakeEmbedder(16)}
+	router := llm.NewRouter(st, usageSvc, nil)
+	router.SetEmbedder(emb)
+	memSvc := memory.NewService(st, nil, router)
+	asm := NewAssembler(st, memSvc, router)
+	t0 := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	asm.SetNowFunc(func() time.Time { return t0 })
+
+	mainMod, _ := st.CreateModel(ctx, store.Model{ID: "m-p2-9", Provider: protocol.ProviderAnthropic, ContextWindow: 32000, MaxOutputTokens: 1024, IsEnabled: true, IsDefault: true})
+	bot, _ := st.CreateBot(ctx, store.Bot{ID: "bot-p2-9", UserID: "u-p2-9", Name: "Fairy", ModelID: &mainMod.ID})
+
+	// 1. Self-contained fenced code block transform MUST skip auto-recall (0 embed calls).
+	embBefore := emb.calls.Load()
+	_, err := asm.Assemble(ctx, AssembleInput{
+		UserID: "u-p2-9", Bot: bot, Model: mainMod,
+		UserMessage: store.Message{
+			ID: "u-code-skip", BotID: bot.ID, UserID: "u-p2-9", Role: protocol.MessageRoleUser,
+			Content: "格式化下面的 JSON：\n```json\n{\"service\":\"fairy\",\"feature\":\"v214_context_polishing\",\"enabled\":true}\n```",
+		},
+		Now: t0,
+	})
+	if err != nil {
+		t.Fatalf("Assemble fenced skip: %v", err)
+	}
+	if emb.calls.Load() != embBefore {
+		t.Fatalf("expected self-contained fenced code block transform to SKIP recall, got %d embed calls", emb.calls.Load()-embBefore)
+	}
+
+	// 2. Fenced code block transform with cross-turn reference MUST pass auto-recall (embed called).
+	embBefore = emb.calls.Load()
+	_, err = asm.Assemble(ctx, AssembleInput{
+		UserID: "u-p2-9", Bot: bot, Model: mainMod,
+		UserMessage: store.Message{
+			ID: "u-code-pass", BotID: bot.ID, UserID: "u-p2-9", Role: protocol.MessageRoleUser,
+			Content: "格式化下面的 JSON，顺便结合刚才讨论的命名规范：\n```json\n{\"service\":\"fairy\",\"feature\":\"v214_context_polishing\",\"enabled\":true}\n```",
+		},
+		Now: t0.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Assemble fenced pass: %v", err)
+	}
+	if emb.calls.Load() == embBefore {
+		t.Fatalf("expected fenced code block transform with cross-turn cue to PASS recall and invoke Embed")
+	}
+}

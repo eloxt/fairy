@@ -26,6 +26,7 @@ const (
 	TokensPerImageCompaction        = 1600 // PM-212: fixed 1600 tokens/image, never len(base64)/4
 	CompactionLLMTimeout            = 25 * time.Second
 	CompactionSummaryMaxToks        = 1500
+	PrecompactRefreshCooldown       = 60 * time.Second
 	PrecompactRefreshMinDeltaTurns  = 3
 	PrecompactRefreshMinDeltaTokens = 8_000
 	PendingPromotionSafetyRatio     = 0.95
@@ -310,8 +311,23 @@ func (a *Assembler) runCheckpointCompaction(
 		in.OnStatus(CompactionProgressStatus)
 	}
 
-	built := BuildStructuredCompactionTranscript(prevSummary, dropped, attByMsgID, activeTZ)
-	fallback := BuildDeterministicCheckpointSummaryWithMeta(prevSummary, dropped, attByMsgID, activeTZ, built.ActiveTodos, CompactionSummaryMaxToks)
+	// P1-1: Verify any pointers embedded in prevSummary against tenant-scoped store ownership
+	// before feeding prevSummary into <previous_summary>, identifier extraction, or deterministic fallback.
+	sanitizedPrev, prevStats := SanitizePrevSummaryWithStore(
+		ctx, a.store, in.UserID, in.Bot.ID, prevSummary, MaxCheckpointSummaryPointers,
+	)
+	if prevStats.StrippedHallucinated > 0 {
+		slog.Warn("summary_pointers_sanitized",
+			"user_id", in.UserID,
+			"bot_id", in.Bot.ID,
+			"source", "sync_checkpoint_compaction_prev_summary",
+			"kept", prevStats.Kept,
+			"stripped_hallucinated", prevStats.StrippedHallucinated,
+		)
+	}
+
+	built := BuildStructuredCompactionTranscript(sanitizedPrev, dropped, attByMsgID, activeTZ)
+	fallback := BuildDeterministicCheckpointSummaryWithMeta(sanitizedPrev, dropped, attByMsgID, activeTZ, built.ActiveTodos, CompactionSummaryMaxToks)
 	if a.router == nil {
 		return fallback
 	}

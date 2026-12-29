@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
 // UpdateTopicSegmentPendingCompaction mirrors PostgresStore.UpdateTopicSegmentPendingCompaction
@@ -150,4 +152,81 @@ func (m *MemoryStore) ClearPendingCompaction(
 	seg.UpdatedAt = time.Now().UTC()
 	m.state.topicSegments[segmentID] = cloneTopicSegment(seg)
 	return nil
+}
+
+// FilterOwnedMessageIDs mirrors PostgresStore.FilterOwnedMessageIDs in-memory with
+// strict (userID, botID) isolation and active-message filtering (excluding superseded,
+// failed, and empty carrier shells).
+func (m *MemoryStore) FilterOwnedMessageIDs(
+	_ context.Context,
+	userID, botID string,
+	ids []string,
+) (map[string]struct{}, error) {
+	unlock := m.lock()
+	defer unlock()
+
+	out := make(map[string]struct{})
+	userID = strings.TrimSpace(userID)
+	botID = strings.TrimSpace(botID)
+	if userID == "" || botID == "" || len(ids) == 0 {
+		return out, nil
+	}
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		msg, ok := m.state.messages[id]
+		if !ok {
+			if lower := strings.ToLower(id); lower != id {
+				msg, ok = m.state.messages[lower]
+			}
+		}
+		if !ok || msg.UserID != userID || msg.BotID != botID {
+			continue
+		}
+		if msg.Status == protocol.MessageStatusSuperseded || msg.Status == protocol.MessageStatusFailed {
+			continue
+		}
+		if msg.IsCarrier && strings.TrimSpace(msg.Content) == "" {
+			continue
+		}
+		out[msg.ID] = struct{}{}
+	}
+	return out, nil
+}
+
+// FilterOwnedAttachmentIDs mirrors PostgresStore.FilterOwnedAttachmentIDs in-memory
+// with strict (userID, botID) isolation.
+func (m *MemoryStore) FilterOwnedAttachmentIDs(
+	_ context.Context,
+	userID, botID string,
+	ids []string,
+) (map[string]struct{}, error) {
+	unlock := m.lock()
+	defer unlock()
+
+	out := make(map[string]struct{})
+	userID = strings.TrimSpace(userID)
+	botID = strings.TrimSpace(botID)
+	if userID == "" || botID == "" || len(ids) == 0 {
+		return out, nil
+	}
+	for _, rawID := range ids {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		att, ok := m.state.attachments[id]
+		if !ok {
+			if lower := strings.ToLower(id); lower != id {
+				att, ok = m.state.attachments[lower]
+			}
+		}
+		if !ok || att.UserID != userID || att.BotID != botID {
+			continue
+		}
+		out[att.ID] = struct{}{}
+	}
+	return out, nil
 }

@@ -224,8 +224,12 @@ func (w *Worker) handleContextPrecompact(ctx context.Context, job store.BGJob, n
 	}
 
 	// Guardrail 4 (anti-token-burn refresh throttle): if a valid pending snapshot already exists,
-	// only refresh when the delta turns or delta tokens since pending_compacted_through_seq is significant.
+	// enforce the 60s refresh cooldown and only refresh when delta turns or delta tokens since
+	// pending_compacted_through_seq is significant.
 	if seg.PendingCompactedThroughSeq > seg.CompactedThroughSeq && strings.TrimSpace(seg.PendingCompactionSummary) != "" {
+		if seg.PendingCompactionCreatedAt != nil && now.Sub(*seg.PendingCompactionCreatedAt) < chatctx.PrecompactRefreshCooldown {
+			return nil
+		}
 		deltaTurns := 0
 		deltaTokens := 0
 		for _, trn := range dropped {
@@ -246,7 +250,23 @@ func (w *Worker) handleContextPrecompact(ctx context.Context, job store.BGJob, n
 		}
 	}
 
-	built := chatctx.BuildStructuredCompactionTranscript(seg.CompactionSummary, dropped, attByMsgID, activeTZ)
+	// P1-1: Verify any pointers embedded in seg.CompactionSummary against tenant-scoped store
+	// ownership before building <previous_summary> or inheriting them into the pointer allowlist.
+	sanitizedPrevSummary, prevStats := chatctx.SanitizePrevSummaryWithStore(
+		ctx, w.store, payload.UserID, payload.BotID, seg.CompactionSummary, chatctx.MaxCheckpointSummaryPointers,
+	)
+	if prevStats.StrippedHallucinated > 0 {
+		w.logger.Warn("summary_pointers_sanitized",
+			"user_id", payload.UserID,
+			"bot_id", payload.BotID,
+			"segment_id", payload.SegmentID,
+			"source", "context_precompact_prev_summary",
+			"kept", prevStats.Kept,
+			"stripped_hallucinated", prevStats.StrippedHallucinated,
+		)
+	}
+
+	built := chatctx.BuildStructuredCompactionTranscript(sanitizedPrevSummary, dropped, attByMsgID, activeTZ)
 	if strings.TrimSpace(built.Transcript) == "" {
 		return nil
 	}

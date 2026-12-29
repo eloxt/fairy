@@ -1112,6 +1112,19 @@ func ResolveCarryoverSummary(
 	attByMsgID map[string][]store.Attachment,
 	maxTokens int,
 ) (summary string, source string) {
+	return ResolveCarryoverSummaryWithTimezone(oldSeg, activeHistory, attByMsgID, "", maxTokens)
+}
+
+// ResolveCarryoverSummaryWithTimezone behaves identically to ResolveCarryoverSummary while
+// formatting deterministic fallback [msg:...] pointer timestamps in the user's configured IANA
+// timezone activeTZ (defaulting to Asia/Shanghai when empty or invalid).
+func ResolveCarryoverSummaryWithTimezone(
+	oldSeg *store.TopicSegment,
+	activeHistory []store.Message,
+	attByMsgID map[string][]store.Attachment,
+	activeTZ string,
+	maxTokens int,
+) (summary string, source string) {
 	if maxTokens <= 0 {
 		maxTokens = PrevSummaryMaxTokens
 	}
@@ -1150,12 +1163,13 @@ func ResolveCarryoverSummary(
 	}
 
 	// Priority 3: Pure-Go deterministic compact 4-line fallback with real [msg:...]/[att:...] pointers.
-	return buildDeterministicCarryoverSummary(activeHistory, attByMsgID, maxTokens), "deterministic_fallback"
+	return buildDeterministicCarryoverSummary(activeHistory, attByMsgID, activeTZ, maxTokens), "deterministic_fallback"
 }
 
 func buildDeterministicCarryoverSummary(
 	history []store.Message,
 	attByMsgID map[string][]store.Attachment,
+	activeTZ string,
 	maxTokens int,
 ) string {
 	if maxTokens <= 0 {
@@ -1180,10 +1194,10 @@ func buildDeterministicCarryoverSummary(
 	var rawCorpus strings.Builder
 	for _, m := range recent {
 		if line := formatSanitizedMessageForRouter(m, attByMsgID[m.ID], 160); line != "" {
-			rawCorpus.WriteString(line)
+			rawCorpus.WriteString(StripAllSummaryPointers(line))
 			rawCorpus.WriteByte('\n')
 		}
 	}
 	ids := summaryutil.ExtractIdentifiers(rawCorpus.String())
-	return BuildDeterministicFourLineSummary(recent, attByMsgID, "", latestTodos, ids, maxTokens)
+	return BuildDeterministicFourLineSummary(recent, attByMsgID, activeTZ, latestTodos, ids, maxTokens)
 }

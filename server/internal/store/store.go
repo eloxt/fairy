@@ -605,8 +605,11 @@ type Store interface {
 	ListTurnAssistantMessages(ctx context.Context, userID, botID, parentUserMsgID string) ([]Message, error)
 	UpdateTopicSegmentSystemPrompt(ctx context.Context, userID, segmentID string, version int64, snapshot, hash string) error
 
-	// V2.14: 70% asynchronous pre-compaction, 80% 0ms atomic promotion, and transactional pending invalidation.
+	// V2.14: 70% asynchronous pre-compaction, 80% 0ms atomic promotion, transactional pending invalidation,
+	// and tenant-scoped pointer ownership verification for rolling summary sanitization.
 	UpdateTopicSegmentPendingCompaction(ctx context.Context, userID, botID, segmentID string, expectedCompactedThroughSeq, pendingThroughSeq int64, pendingSummary string, createdAt time.Time) (updated bool, err error)
 	PromotePendingCompactionAtomic(ctx context.Context, userID, botID, segmentID string, expectedPendingThroughSeq int64, newState string) (seg TopicSegment, promoted bool, err error)
 	ClearPendingCompaction(ctx context.Context, userID, botID, segmentID string, minAffectedSeq int64) error
+	FilterOwnedMessageIDs(ctx context.Context, userID, botID string, ids []string) (map[string]struct{}, error)
+	FilterOwnedAttachmentIDs(ctx context.Context, userID, botID string, ids []string) (map[string]struct{}, error)
 }

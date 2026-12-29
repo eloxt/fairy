@@ -537,3 +537,150 @@ func TestV214_V211TopicSegmentSixColumnsCoexistence(t *testing.T) {
 		t.Fatalf("UpdateTopicSegment(closed) must preserve V2.11 system_prompt_*: %+v", closed)
 	}
 }
+
+func TestV214_R1_FilterOwnedIDs_SQLInvariantsAndMemoryIsolation(t *testing.T) {
+	// 1. SQL invariants on postgres_v214.go & migration 0021 Part 1 (P1-1, P2-3).
+	rawV214, err := os.ReadFile("postgres_v214.go")
+	if err != nil {
+		t.Fatalf("read postgres_v214.go: %v", err)
+	}
+	srcV214 := string(rawV214)
+	for _, needle := range []string{
+		"func (s *PostgresStore) FilterOwnedMessageIDs(",
+		"AND bot_id = $2::uuid",
+		"AND id = ANY($3::uuid[])",
+		"AND status NOT IN ('superseded', 'failed')",
+		"AND NOT (is_carrier AND btrim(content) = '')",
+		"func (s *PostgresStore) FilterOwnedAttachmentIDs(",
+		"FROM attachments",
+	} {
+		if !strings.Contains(srcV214, needle) {
+			t.Fatalf("postgres_v214.go missing required ownership filter invariant %q", needle)
+		}
+	}
+
+	rawMig, err := os.ReadFile("../../migrations/0021_v214_context_polishing.sql")
+	if err != nil {
+		t.Fatalf("read 0021 migration: %v", err)
+	}
+	migPart1 := string(rawMig)
+	if idx := strings.Index(migPart1, "-- Part 2:"); idx > 0 {
+		migPart1 = migPart1[:idx]
+	}
+	for _, needle := range []string{"JOIN pg_class t ON t.oid = c.conrelid", "AND t.relname = 'topic_segments'"} {
+		if !strings.Contains(migPart1, needle) {
+			t.Fatalf("0021 migration Part 1 missing %q:\n%s", needle, migPart1)
+		}
+	}
+
+	// 2. MemoryStore behavior parity for FilterOwnedMessageIDs & FilterOwnedAttachmentIDs.
+	ctx := context.Background()
+	st := NewMemoryStore()
+	userA, userB := uuid.NewString(), uuid.NewString()
+	botA1, _ := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userA, Name: "A1"})
+	botA2, _ := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userA, Name: "A2"})
+	botB1, _ := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userB, Name: "B1"})
+
+	mOwn, _ := st.CreateMessage(ctx, Message{ID: uuid.NewString(), UserID: userA, BotID: botA1.ID, Role: protocol.MessageRoleUser, Content: "hello", Status: protocol.MessageStatusCompleted})
+	mSup, _ := st.CreateMessage(ctx, Message{ID: uuid.NewString(), UserID: userA, BotID: botA1.ID, Role: protocol.MessageRoleAssistant, Content: "old", Status: protocol.MessageStatusSuperseded})
+	mFail, _ := st.CreateMessage(ctx, Message{ID: uuid.NewString(), UserID: userA, BotID: botA1.ID, Role: protocol.MessageRoleAssistant, Content: "err", Status: protocol.MessageStatusFailed})
+	mHollowCarrier, _ := st.CreateMessage(ctx, Message{ID: uuid.NewString(), UserID: userA, BotID: botA1.ID, Role: protocol.MessageRoleAssistant, Content: "  ", IsCarrier: true, Status: protocol.MessageStatusCompleted})
+	mOtherBot, _ := st.CreateMessage(ctx, Message{ID: uuid.NewString(), UserID: userA, BotID: botA2.ID, Role: protocol.MessageRoleUser, Content: "bot2", Status: protocol.MessageStatusCompleted})
+	mOtherUser, _ := st.CreateMessage(ctx, Message{ID: uuid.NewString(), UserID: userB, BotID: botB1.ID, Role: protocol.MessageRoleUser, Content: "userB", Status: protocol.MessageStatusCompleted})
+
+	gotMsgs, err := st.FilterOwnedMessageIDs(ctx, userA, botA1.ID, []string{
+		strings.ToUpper(mOwn.ID), mSup.ID, mFail.ID, mHollowCarrier.ID, mOtherBot.ID, mOtherUser.ID, "nonexistent",
+	})
+	if err != nil {
+		t.Fatalf("FilterOwnedMessageIDs: %v", err)
+	}
+	if len(gotMsgs) != 1 {
+		t.Fatalf("expected 1 owned active message, got %+v", gotMsgs)
+	}
+	if _, ok := gotMsgs[mOwn.ID]; !ok {
+		t.Fatalf("expected mOwn.ID=%q in gotMsgs, got %+v", mOwn.ID, gotMsgs)
+	}
+
+	attOwn, _ := st.CreateAttachment(ctx, Attachment{ID: uuid.NewString(), UserID: userA, BotID: botA1.ID, Filename: "a.pdf", Kind: protocol.AttachmentKindDocument})
+	attOtherBot, _ := st.CreateAttachment(ctx, Attachment{ID: uuid.NewString(), UserID: userA, BotID: botA2.ID, Filename: "b.pdf", Kind: protocol.AttachmentKindDocument})
+	attOtherUser, _ := st.CreateAttachment(ctx, Attachment{ID: uuid.NewString(), UserID: userB, BotID: botB1.ID, Filename: "c.pdf", Kind: protocol.AttachmentKindDocument})
+
+	gotAtts, err := st.FilterOwnedAttachmentIDs(ctx, userA, botA1.ID, []string{
+		strings.ToUpper(attOwn.ID), attOtherBot.ID, attOtherUser.ID, "nonexistent",
+	})
+	if err != nil {
+		t.Fatalf("FilterOwnedAttachmentIDs: %v", err)
+	}
+	if len(gotAtts) != 1 {
+		t.Fatalf("expected 1 owned attachment, got %+v", gotAtts)
+	}
+	if _, ok := gotAtts[attOwn.ID]; !ok {
+		t.Fatalf("expected attOwn.ID=%q in gotAtts, got %+v", attOwn.ID, gotAtts)
+	}
+}
+
+func TestV214_R1_ParseMemoryV3Policy_EdgeCases(t *testing.T) {
+	def := DefaultMemoryV3Policy()
+	tests := []struct {
+		name      string
+		raw       string
+		wantGate  bool
+		wantCount int
+		wantTok   int
+		wantBatch int
+	}{
+		{name: "empty_json_object", raw: `{}`, wantGate: true, wantCount: def.ProceduralMaxCount, wantTok: def.ProceduralMaxTokens, wantBatch: def.BackfillBatchSize},
+		{name: "malformed_json", raw: `{not-json`, wantGate: true, wantCount: def.ProceduralMaxCount, wantTok: def.ProceduralMaxTokens, wantBatch: def.BackfillBatchSize},
+		{name: "non_positive_numerics_fallback", raw: `{"procedural_max_count":0,"procedural_max_tokens":-10,"backfill_batch_size":-5,"query_rewrite_timeout_ms":0}`, wantGate: true, wantCount: 15, wantTok: 600, wantBatch: 200},
+		{name: "explicit_gate_false_preserved", raw: `{"recall_light_gate_enabled":false,"procedural_max_count":20,"backfill_batch_size":50}`, wantGate: false, wantCount: 20, wantTok: 600, wantBatch: 50},
+		{name: "legacy_payload_without_gate_defaults_true", raw: `{"procedural_max_count":12,"procedural_max_tokens":500}`, wantGate: true, wantCount: 12, wantTok: 500, wantBatch: 200},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseMemoryV3Policy([]byte(tc.raw))
+			if got.RecallLightGateEnabled != tc.wantGate ||
+				got.ProceduralMaxCount != tc.wantCount ||
+				got.ProceduralMaxTokens != tc.wantTok ||
+				got.BackfillBatchSize != tc.wantBatch ||
+				got.QueryRewriteTimeoutMs <= 0 ||
+				got.QueryRewriteCBThreshold <= 0 ||
+				got.QueryRewriteCBCooldownMins <= 0 {
+				t.Fatalf("ParseMemoryV3Policy(%s) = %+v, want gate=%v count=%d tok=%d batch=%d",
+					tc.raw, got, tc.wantGate, tc.wantCount, tc.wantTok, tc.wantBatch)
+			}
+		})
+	}
+}
+
+func TestV214_R1_UpdateTopicSegmentToolState_ClonesPendingFields(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+	userID := uuid.NewString()
+	bot, _ := st.CreateBot(ctx, Bot{ID: uuid.NewString(), UserID: userID, Name: "Fairy"})
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	seg, _ := st.CreateTopicSegment(ctx, TopicSegment{
+		UserID:                     userID,
+		BotID:                      bot.ID,
+		StartSeq:                   1,
+		EndSeq:                     10,
+		Status:                     TopicSegmentOpen,
+		PendingCompactionSummary:   "pending snapshot",
+		PendingCompactedThroughSeq: 6,
+		PendingCompactionCreatedAt: &t0,
+	})
+
+	updated, err := st.UpdateTopicSegmentToolState(ctx, userID, seg.ID, []string{"web_search"}, nil)
+	if err != nil {
+		t.Fatalf("UpdateTopicSegmentToolState: %v", err)
+	}
+	if updated.PendingCompactionCreatedAt == nil {
+		t.Fatalf("expected PendingCompactionCreatedAt preserved")
+	}
+	// Mutating the returned pointer MUST NOT mutate the stored TopicSegment.
+	mutated := t0.Add(24 * time.Hour)
+	*updated.PendingCompactionCreatedAt = mutated
+	got, _ := st.GetTopicSegmentByID(ctx, userID, seg.ID)
+	if got.PendingCompactionCreatedAt == nil || !got.PendingCompactionCreatedAt.Equal(t0) {
+		t.Fatalf("UpdateTopicSegmentToolState returned aliased PendingCompactionCreatedAt: got=%v want=%v", got.PendingCompactionCreatedAt, t0)
+	}
+}

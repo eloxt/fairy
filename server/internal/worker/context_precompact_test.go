@@ -434,3 +434,143 @@ func TestV214_ContextPrecompact_MultiBubbleAndEmptyCarrierFiltering(t *testing.T
 		}
 	}
 }
+
+func TestV214_R1_Worker_PrevSummaryOwnershipIsolationAndUserTimezone(t *testing.T) {
+	ctx := context.Background()
+	// 2026-06-15 16:30 UTC == 2026-06-15 12:30 EDT (America/New_York) != 2026-06-16 00:30 CST (Asia/Shanghai).
+	tUTC := time.Date(2026, 6, 15, 16, 30, 0, 0, time.UTC)
+
+	var (
+		preheatPrompt string
+		victimMsgID   = "99999999-9999-4999-8999-999999999911"
+		victimAttID   = "99999999-9999-4999-8999-999999999912"
+		ownMsgID      string
+	)
+	fp := llm.NewFakeProvider()
+	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+		if len(req.Messages) > 0 {
+			preheatPrompt = req.Messages[0].Content
+		}
+		// LLM attempts to echo both own and cross-tenant pointers.
+		out := fmt.Sprintf(
+			"目标：推进发布\n结论：已确认\n待办：核对\n关键指针：[msg:%s | 2026-06-15 12:30] 己方；[msg:%s | 2026-06-15 12:30] 伪造；[att:%s | evil.pdf] 伪造附件",
+			ownMsgID, victimMsgID, victimAttID,
+		)
+		return llm.FakeStreamStep{Chunks: []string{out}, Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 60}}
+	}
+
+	w, st, bot, _, _ := setupV29PreheatTest(t, fp)
+	// Configure user-1's IANA timezone to America/New_York.
+	if _, err := st.CreateUser(ctx, store.User{
+		ID: "user-1", Email: "ny-worker@fairy.test", PasswordHash: "x", Nickname: "NY",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive, Timezone: "America/New_York",
+	}); err != nil {
+		if uErr := st.UpdateUserTimezone(ctx, "user-1", "America/New_York"); uErr != nil {
+			t.Fatalf("UpdateUserTimezone: %v (create err: %v)", uErr, err)
+		}
+	}
+
+	// Seed victim tenant message & attachment.
+	otherBot, _ := st.CreateBot(ctx, store.Bot{ID: "bot-other-worker", UserID: "user-victim", Name: "Other"})
+	_, _ = st.CreateMessage(ctx, store.Message{
+		ID: victimMsgID, UserID: "user-victim", BotID: otherBot.ID, Role: protocol.MessageRoleUser,
+		Content: "victim secret", Status: protocol.MessageStatusCompleted, CreatedAt: tUTC,
+	})
+	_, _ = st.CreateAttachment(ctx, store.Attachment{
+		ID: victimAttID, UserID: "user-victim", BotID: otherBot.ID, MessageID: &victimMsgID,
+		Filename: "evil.pdf", Kind: protocol.AttachmentKindDocument, Status: protocol.AttachmentStatusAttached,
+	})
+
+	// 1. handleTopicPreheat: strips victim pointers from seg.CompactionSummary and formats timestamps in America/New_York.
+	segPreheat, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID: "seg-p1-1-preheat", UserID: "user-1", BotID: bot.ID, StartSeq: 1, EndSeq: 4, Status: store.TopicSegmentOpen,
+		CompactionSummary: fmt.Sprintf("## 关键实体与原文指针\n- [msg:%s | 2026-06-15 12:30] 偷渡\n- [att:%s | evil.pdf] 偷渡附件", victimMsgID, victimAttID),
+	})
+	m1, _ := st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: "user-1", TopicSegmentID: &segPreheat.ID, Role: protocol.MessageRoleUser,
+		Content: "核对纽约发布日程和灰度计划", TokenCount: 2000, Status: protocol.MessageStatusCompleted, CreatedAt: tUTC,
+	})
+	ownMsgID = m1.ID
+	pid := m1.ID
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: "user-1", TopicSegmentID: &segPreheat.ID, Role: protocol.MessageRoleAssistant,
+		ParentUserMessageID: &pid, Content: "已确认纽约中午 12:30 窗口", Status: protocol.MessageStatusCompleted, CreatedAt: tUTC.Add(time.Minute),
+	})
+	m2, _ := st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: "user-1", TopicSegmentID: &segPreheat.ID, Role: protocol.MessageRoleUser,
+		Content: "确认回滚开关与监控告警阈值", Status: protocol.MessageStatusCompleted, CreatedAt: tUTC.Add(2 * time.Minute),
+	})
+	pid2 := m2.ID
+	_, _ = st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: "user-1", TopicSegmentID: &segPreheat.ID, Role: protocol.MessageRoleAssistant,
+		ParentUserMessageID: &pid2, Content: "回滚开关已就绪", Status: protocol.MessageStatusCompleted, CreatedAt: tUTC.Add(3 * time.Minute),
+	})
+
+	prePayload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID, "segment_id": segPreheat.ID})
+	preJob, _ := st.EnqueueJob(ctx, store.BGJob{
+		Kind: store.JobKindTopicPreheat, DedupeKey: "preheat:" + segPreheat.ID, Payload: prePayload, RunAfter: tUTC.Add(45 * time.Minute),
+	})
+	if err := w.handleTopicPreheat(ctx, preJob, tUTC.Add(45*time.Minute)); err != nil {
+		t.Fatalf("handleTopicPreheat: %v", err)
+	}
+	if !strings.Contains(preheatPrompt, "[msg:"+ownMsgID+" | 2026-06-15 12:30]") {
+		t.Fatalf("expected America/New_York timestamp 2026-06-15 12:30 in topic_preheat prompt:\n%s", preheatPrompt)
+	}
+	for _, bad := range []string{victimMsgID, victimAttID} {
+		if strings.Contains(preheatPrompt, bad) {
+			t.Fatalf("cross-tenant pointer %q leaked into topic_preheat prompt:\n%s", bad, preheatPrompt)
+		}
+	}
+	gotPre, _ := st.GetTopicSegmentByID(ctx, "user-1", segPreheat.ID)
+	for _, bad := range []string{victimMsgID, victimAttID} {
+		if strings.Contains(gotPre.PreheatedSummary, bad) {
+			t.Fatalf("cross-tenant pointer %q persisted in PreheatedSummary:\n%s", bad, gotPre.PreheatedSummary)
+		}
+	}
+
+	// 2. handleTopicCompact zero-cost preheat reuse & deterministic fallback:
+	//    must strip cross-tenant pointers from seg.PreheatedSummary and format fallback in America/New_York.
+	segReuse, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID: "seg-p1-1-reuse", UserID: "user-1", BotID: bot.ID, StartSeq: 1, EndSeq: m1.Seq + 1, Status: store.TopicSegmentClosed,
+		PreheatedThroughSeq: m1.Seq + 1,
+		PreheatedSummary:    fmt.Sprintf("目标：复用\n结论：ok\n待办：无\n关键指针：[msg:%s | 2026-06-15 12:30] 合法；[att:%s | evil.pdf] 跨租户", ownMsgID, victimAttID),
+	})
+	compactPayload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID, "segment_id": segReuse.ID})
+	compactJob, _ := st.EnqueueJob(ctx, store.BGJob{
+		Kind: store.JobKindTopicCompact, DedupeKey: "compact:" + segReuse.ID, Payload: compactPayload, RunAfter: tUTC.Add(20 * time.Minute),
+	})
+	if err := w.handleTopicCompact(ctx, compactJob, tUTC.Add(20*time.Minute)); err != nil {
+		t.Fatalf("handleTopicCompact preheat reuse: %v", err)
+	}
+	gotReuse, _ := st.GetTopicSegmentByID(ctx, "user-1", segReuse.ID)
+	if strings.Contains(gotReuse.Summary, victimAttID) {
+		t.Fatalf("cross-tenant pointer %q survived handleTopicCompact preheat reuse:\n%s", victimAttID, gotReuse.Summary)
+	}
+	if !strings.Contains(gotReuse.Summary, ownMsgID) {
+		t.Fatalf("own pointer %q missing from handleTopicCompact preheat reuse:\n%s", ownMsgID, gotReuse.Summary)
+	}
+
+	// 3. handleTopicCompact deterministic fallback (no router): uses America/New_York timezone.
+	wNoRouter := New(st, nil, nil, nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	segFB, _ := st.CreateTopicSegment(ctx, store.TopicSegment{
+		ID: "seg-p2-7-fb", UserID: "user-1", BotID: bot.ID, StartSeq: 5, EndSeq: 5, Status: store.TopicSegmentClosed,
+	})
+	mFB, _ := st.CreateMessage(ctx, store.Message{
+		BotID: bot.ID, UserID: "user-1", TopicSegmentID: &segFB.ID, Role: protocol.MessageRoleUser,
+		Content: "纽约时区回退验证", Status: protocol.MessageStatusCompleted, CreatedAt: tUTC,
+	})
+	segFB.StartSeq = mFB.Seq
+	segFB.EndSeq = mFB.Seq
+	_, _ = st.UpdateTopicSegment(ctx, segFB)
+	fbPayload, _ := json.Marshal(map[string]string{"user_id": "user-1", "bot_id": bot.ID, "segment_id": segFB.ID})
+	fbJob, _ := st.EnqueueJob(ctx, store.BGJob{
+		Kind: store.JobKindTopicCompact, DedupeKey: "compact:" + segFB.ID, Payload: fbPayload, RunAfter: tUTC.Add(25 * time.Minute),
+	})
+	if err := wNoRouter.handleTopicCompact(ctx, fbJob, tUTC.Add(25*time.Minute)); err != nil {
+		t.Fatalf("handleTopicCompact fallback: %v", err)
+	}
+	gotFB, _ := st.GetTopicSegmentByID(ctx, "user-1", segFB.ID)
+	if !strings.Contains(gotFB.Summary, "[msg:"+mFB.ID+" | 2026-06-15 12:30]") {
+		t.Fatalf("expected America/New_York timestamp 2026-06-15 12:30 in topic_compact fallback:\n%s", gotFB.Summary)
+	}
+}

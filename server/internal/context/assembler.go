@@ -392,7 +392,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			carryoverMaxTokens = policy.CarryoverMaxTokens
 		}
 		if decision.Switch {
-			carryoverSummary, summarySource := ResolveCarryoverSummary(openSeg, activeHistory, attByMsgID, policy.CarryoverMaxTokens)
+			carryoverSummary, summarySource := ResolveCarryoverSummaryWithTimezone(openSeg, activeHistory, attByMsgID, activeTZ, policy.CarryoverMaxTokens)
 			closedEndSeq := int64(0)
 			for _, m := range activeHistory {
 				if in.UserMessage.Seq > 0 && m.Seq >= in.UserMessage.Seq {
@@ -981,16 +981,22 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 			}
 			if strings.TrimSpace(tc.DynamicBlock) != "" {
 				earlierDynamicBlocks = append(earlierDynamicBlocks, tc.DynamicBlock)
+				if ContainsAttachmentPointer(tc.DynamicBlock) {
+					needsAttachmentTools = true
+				}
 			}
 			if cms := renderedByMsgID[m.ID]; len(cms) > 0 {
 				earlierRenderedUsers = append(earlierRenderedUsers, cms[0].CombinedText())
 			}
 		}
 	}
+	if openSeg != nil && openSeg.CompactedThroughSeq == 0 && ContainsAttachmentPointer(openSeg.CarryoverSummary) {
+		needsAttachmentTools = true
+	}
 
 	// --- 5. Build Current User Message U_N (First-Send-Wins message_turn_contexts) ---
 	currMediaParts, currImgMetas, currFallbackPH, currFailedDirectPDFs, currHasTrackB := a.loadUserMessageMediaV210(ctx, currAtts, deliveryOpts, hasExistingTC, existingTC.AttachmentBlock)
-	if currHasTrackB || strings.Contains(existingTC.AttachmentBlock, "<attached_file ") {
+	if currHasTrackB || strings.Contains(existingTC.AttachmentBlock, "<attached_file ") || (hasExistingTC && ContainsAttachmentPointer(existingTC.DynamicBlock)) {
 		needsAttachmentTools = true
 	}
 
@@ -1114,10 +1120,22 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 						}
 						if carryoverText == "" {
 							carryoverText = strings.TrimSpace(prev.CompactionSummary)
+							if carryoverText != "" {
+								carryoverText = CompressCheckpointToCompactFourLines(carryoverText, carryoverMaxTokens)
+							}
 						}
 						if carryoverText == "" {
 							if prevMsgs, msgErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, prev.ID, 6); msgErr == nil && len(prevMsgs) > 0 {
-								carryoverText = buildFallbackSegmentSummary(prevMsgs, carryoverMaxTokens)
+								prevMsgIDs := make([]string, 0, len(prevMsgs))
+								var latestTodos []protocol.TodoItemDTO
+								for _, pm := range prevMsgs {
+									prevMsgIDs = append(prevMsgIDs, pm.ID)
+									if len(pm.TodoItems) > 0 {
+										latestTodos = pm.TodoItems
+									}
+								}
+								prevAttByMsgID, _ := a.store.ListAttachmentsByMessageIDs(ctx, in.UserID, prevMsgIDs)
+								carryoverText = BuildDeterministicFourLineSummary(prevMsgs, prevAttByMsgID, activeTZ, latestTodos, nil, carryoverMaxTokens)
 							}
 						}
 					}
@@ -1131,7 +1149,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 				}
 				pointerNote := ""
 				if ContainsAnySummaryPointer(summary) {
-					pointerNote = "\n[其中 [msg:<id>] / [att:<id>] 为内部回溯指针，可调用 search_conversations(expand_id) 或 attachment_read(attachment_id) 回查，严禁向用户输出任何 msg:/att: 标签或 UUID]"
+					pointerNote = "\n[其中 msg:<id> / att:<id> 为内部回溯指针，可调用 search_conversations(expand_id) 或 attachment_read(attachment_id) 回查，严禁向用户输出任何 msg:/att: 标签或 UUID]"
 				}
 				var prevBody string
 				if prevStartSeq > 0 || prevEndSeq > 0 {
@@ -1207,6 +1225,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 
 		// V2.8 Pure User Text Extraction + V2.14 0ms Lightweight Push-Recall Gate + Query Rewriting + History Intent Routing.
 		pureUserText := memory.ExtractPureUserText(in.UserMessage.Content)
+		rawUserTextKeepCode := memory.ExtractPureUserTextKeepCodeBlocks(in.UserMessage.Content)
 		historyIntent := memory.DetectHistoryRecallIntent(pureUserText)
 		hasReplyTo := in.UserMessage.ReplyToMessageID != nil && strings.TrimSpace(*in.UserMessage.ReplyToMessageID) != ""
 
@@ -1215,6 +1234,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		if recallPolicy.RecallLightGateEnabled {
 			gateDecision = EvaluateAutoRecallGate(RecallGateInput{
 				PureUserText:        pureUserText,
+				RawUserText:         rawUserTextKeepCode,
 				HasReplyTo:          hasReplyTo,
 				HasPendingApprovals: len(pendingApps) > 0,
 				HasConvergedQs:      len(in.ConvergedQuestions) > 0,
@@ -2460,30 +2480,6 @@ func (a *Assembler) buildQuoteAnchor(ctx stdctx.Context, userID, botID, replyToI
 	return strings.TrimSpace(sb.String()), quotedImgs, quotedMetas, quotedPDFs, quoteNeedsTools, items, len(neighbors) > 0, nil
 }
 
-func buildFallbackSegmentSummary(msgs []store.Message, maxTokens int) string {
-	if len(msgs) == 0 || maxTokens <= 0 {
-		return ""
-	}
-	tail := msgs
-	if len(tail) > 6 {
-		tail = tail[len(tail)-6:]
-	}
-	var sb strings.Builder
-	for _, m := range tail {
-		content := strings.TrimSpace(m.Content)
-		if content == "" {
-			continue
-		}
-		if sb.Len() > 0 {
-			sb.WriteByte('\n')
-		}
-		sb.WriteString(string(m.Role))
-		sb.WriteString(": ")
-		sb.WriteString(truncateRunes(content, 160))
-	}
-	return truncateToTokens(strings.TrimSpace(sb.String()), maxTokens)
-}
-
 var shortFollowUpSet = map[string]struct{}{
 	"继续":        {},
 	"展开":        {},
@@ -2558,7 +2554,11 @@ func truncateRunes(s string, maxRunes int) string {
 		return s
 	}
 	runes := []rune(s)
-	return string(runes[:maxRunes]) + "..."
+	prefix := clipPrefixBeforePartialPointer(s, len(string(runes[:maxRunes])))
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "..."
 }
 
 func truncateToTokens(s string, maxTokens int) string {
@@ -2580,7 +2580,7 @@ func truncateToTokens(s string, maxTokens int) string {
 	if lo <= 0 {
 		return ""
 	}
-	prefix := strings.TrimSpace(string(runes[:lo]))
+	prefix := clipPrefixBeforePartialPointer(s, len(string(runes[:lo])))
 	if prefix == "" {
 		return ""
 	}

@@ -792,12 +792,45 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		attMap, _ = w.store.ListAttachmentsByMessageIDs(ctx, payload.UserID, msgIDs)
 	}
 
+	// P1-1: Verify any pointers embedded in seg.CompactionSummary / seg.PreheatedSummary
+	// against tenant-scoped store ownership before reusing or inheriting them.
+	sanitizedCompaction, compStats := chatctx.SanitizePrevSummaryWithStore(
+		ctx, w.store, payload.UserID, payload.BotID, seg.CompactionSummary, chatctx.MaxCheckpointSummaryPointers,
+	)
+	if compStats.StrippedHallucinated > 0 {
+		w.logger.Warn("summary_pointers_sanitized",
+			"user_id", payload.UserID,
+			"bot_id", payload.BotID,
+			"segment_id", seg.ID,
+			"source", "topic_compact_prev_compaction",
+			"kept", compStats.Kept,
+			"stripped_hallucinated", compStats.StrippedHallucinated,
+		)
+	}
+	sanitizedPreheated, preStats := chatctx.SanitizePrevSummaryWithStore(
+		ctx, w.store, payload.UserID, payload.BotID, seg.PreheatedSummary, chatctx.MaxCompactSummaryPointers,
+	)
+	if preStats.StrippedHallucinated > 0 {
+		w.logger.Warn("summary_pointers_sanitized",
+			"user_id", payload.UserID,
+			"bot_id", payload.BotID,
+			"segment_id", seg.ID,
+			"source", "topic_compact_prev_preheated",
+			"kept", preStats.Kept,
+			"stripped_hallucinated", preStats.StrippedHallucinated,
+		)
+	}
+
+	activeTZ := ""
+	if user, uErr := w.store.GetUserByID(ctx, payload.UserID); uErr == nil {
+		activeTZ = user.Timezone
+	}
 	var transcript strings.Builder
 	var pureCorpus strings.Builder
 	var latestTodos []protocol.TodoItemDTO
 	var maxRegularSeq int64
-	allowedMsgIDs, allowedAttIDs := chatctx.ExtractValidatedPointerIDs(seg.CompactionSummary)
-	loc, _ := chatctx.LoadLocationOrDefault("")
+	allowedMsgIDs, allowedAttIDs := chatctx.ExtractValidatedPointerIDs(sanitizedCompaction)
+	loc, _ := chatctx.LoadLocationOrDefault(activeTZ)
 	for _, m := range msgs {
 		if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 			continue
@@ -816,7 +849,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		if m.ID != "" {
 			allowedMsgIDs[m.ID] = struct{}{}
 		}
-		pureContent := strings.TrimSpace(memory.ExtractPureUserText(m.Content))
+		pureContent := strings.TrimSpace(chatctx.StripAllSummaryPointers(memory.ExtractPureUserText(m.Content)))
 		lineContent := pureContent
 		if pureContent != "" {
 			pureCorpus.WriteString(pureContent)
@@ -829,7 +862,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 					allowedAttIDs[att.ID] = struct{}{}
 				}
 				attPtr := chatctx.FormatAttachmentPointer(att.ID, att.Filename)
-				ph := strings.TrimSpace(att.SummaryPlaceholder)
+				ph := strings.TrimSpace(chatctx.StripAllSummaryPointers(att.SummaryPlaceholder))
 				if ph != "" {
 					pureCorpus.WriteString(ph)
 					pureCorpus.WriteByte('\n')
@@ -875,7 +908,8 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	if maxRegularSeq > 0 {
 		effectiveEndSeq = maxRegularSeq
 	}
-	if pre := strings.TrimSpace(seg.PreheatedSummary); pre != "" && seg.EndSeq > 0 && seg.PreheatedThroughSeq >= effectiveEndSeq {
+	if pre := strings.TrimSpace(sanitizedPreheated); pre != "" && seg.EndSeq > 0 && seg.PreheatedThroughSeq >= effectiveEndSeq {
+		seg.PreheatedSummary = pre
 		seg.Summary = pre
 		seg.KeyEntities = mergeCompactEntities(seg.KeyEntities, ExtractIdentifiers(pre+"\n"+pureCorpus.String()))
 		seg.Status = store.TopicSegmentClosed
@@ -908,7 +942,10 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		if strings.TrimSpace(seg.Summary) != "" {
 			return nil
 		}
-		fallback := buildDeterministicCompactSummary(seg, msgs, attMap, latestTodos, identifiers, policy.CarryoverMaxTokens)
+		safeSeg := seg
+		safeSeg.CompactionSummary = sanitizedCompaction
+		safeSeg.PreheatedSummary = sanitizedPreheated
+		fallback := buildDeterministicCompactSummary(safeSeg, msgs, attMap, activeTZ, latestTodos, identifiers, policy.CarryoverMaxTokens)
 		if fallback == "" {
 			return nil
 		}

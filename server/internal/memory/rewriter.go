@@ -96,6 +96,18 @@ var (
 // and system note headers while preserving user-written text, dates, time ranges,
 // inline code identifiers, and bracketed user prefixes (e.g. "[紧急] 3月2日...").
 func ExtractPureUserText(raw string) string {
+	return extractPureUserText(raw, true)
+}
+
+// ExtractPureUserTextKeepCodeBlocks strips Fairy-injected XML context blocks and
+// system note headers like ExtractPureUserText, while preserving Markdown fenced code
+// blocks (```...```) so downstream classifiers (such as V2.14 Class B local transform
+// detection) can inspect fenced payloads without re-introducing injected XML context.
+func ExtractPureUserTextKeepCodeBlocks(raw string) string {
+	return extractPureUserText(raw, false)
+}
+
+func extractPureUserText(raw string, stripCodeBlocks bool) string {
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return ""
@@ -106,15 +118,24 @@ func ExtractPureUserText(raw string) string {
 		text = stripXMLTagBlocks(text, tag)
 	}
 
-	// 2. Strip fenced code blocks so pasted tool outputs/code dumps never pollute retrieval queries.
-	text = reFencedCodeBlock.ReplaceAllString(text, "\n")
+	// 2. Optionally strip fenced code blocks so pasted tool outputs/code dumps never pollute retrieval queries.
+	if stripCodeBlocks {
+		text = reFencedCodeBlock.ReplaceAllString(text, "\n")
+	}
 
 	// 3. Filter out known system note lines while keeping user-written brackets intact.
 	lines := strings.Split(text, "\n")
 	kept := make([]string, 0, len(lines))
 	prevBlank := false
+	inFence := false
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
+		if !stripCodeBlocks && strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			kept = append(kept, trimmed)
+			prevBlank = false
+			continue
+		}
 		if trimmed == "" {
 			if len(kept) > 0 && !prevBlank {
 				kept = append(kept, "")
@@ -122,9 +143,11 @@ func ExtractPureUserText(raw string) string {
 			}
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-		if isSystemNoteLine(lower) {
-			continue
+		if !inFence {
+			lower := strings.ToLower(trimmed)
+			if isSystemNoteLine(lower) {
+				continue
+			}
 		}
 		kept = append(kept, trimmed)
 		prevBlank = false

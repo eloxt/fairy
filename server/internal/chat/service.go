@@ -2794,9 +2794,14 @@ func (s *Service) scheduleContextPrecompact(ctx context.Context, bot store.Bot, 
 		return
 	}
 
-	// Anti-token-burn debounce: if a valid pending snapshot already exists, only re-enqueue when
-	// enough new turns or tokens accumulated since pending_compacted_through_seq.
+	// Anti-token-burn debounce (P1-3): if a valid pending snapshot already exists, enforce the
+	// 60s refresh cooldown and deduct the kept hot-tail baseline (MinKeepCompactionTurns /
+	// budgets.KeptBudgetTokens) so short turns immediately following a 70% snapshot do not
+	// re-enqueue redundant context_precompact jobs.
 	if seg.PendingCompactedThroughSeq > seg.CompactedThroughSeq && strings.TrimSpace(seg.PendingCompactionSummary) != "" {
+		if seg.PendingCompactionCreatedAt != nil && s.now().Sub(*seg.PendingCompactionCreatedAt) < chatctx.PrecompactRefreshCooldown {
+			return
+		}
 		newerMsgs, mErr := s.store.ListMessagesBySeqRange(ctx, userID, botID, seg.PendingCompactedThroughSeq+1, 0)
 		if mErr != nil {
 			return
@@ -2804,10 +2809,17 @@ func (s *Service) scheduleContextPrecompact(ctx context.Context, bot store.Bot, 
 		deltaTurns := 0
 		deltaTokens := 0
 		for _, m := range newerMsgs {
-			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
+			if m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed || m.Status == protocol.MessageStatusStreaming {
 				continue
 			}
 			if m.TopicSegmentID != nil && strings.TrimSpace(*m.TopicSegmentID) != "" && *m.TopicSegmentID != seg.ID {
+				continue
+			}
+			// Exclude unattended / scheduled assistant broadcasts and hollow carrier shells.
+			if m.Role == protocol.MessageRoleAssistant && (m.ParentUserMessageID == nil || strings.TrimSpace(*m.ParentUserMessageID) == "") {
+				continue
+			}
+			if chatctx.IsEmptyCarrierMessage(m) {
 				continue
 			}
 			if m.Role == protocol.MessageRoleUser {
@@ -2819,7 +2831,9 @@ func (s *Service) scheduleContextPrecompact(ctx context.Context, bot store.Bot, 
 			}
 			deltaTokens += tok
 		}
-		if deltaTurns < chatctx.PrecompactRefreshMinDeltaTurns && deltaTokens < chatctx.PrecompactRefreshMinDeltaTokens {
+		minTurnsWithHotTail := chatctx.MinKeepCompactionTurns + chatctx.PrecompactRefreshMinDeltaTurns
+		minTokensWithHotTail := budgets.KeptBudgetTokens + chatctx.PrecompactRefreshMinDeltaTokens
+		if deltaTurns < minTurnsWithHotTail && deltaTokens < minTokensWithHotTail {
 			return
 		}
 	}
