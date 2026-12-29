@@ -242,6 +242,7 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		RunID:              runID,
 		SegmentID:          asmOut.SegmentID,
 		AssistantMessageID: assistantMsg.ID,
+		Timezone:           resolveResumeTimezone(bgCtx, s.store, in.UserID, asmOut.ActiveTimezone, in.Schedule.Timezone),
 		Model:              model,
 		IsScheduled:        true,
 		Unattended:         true,

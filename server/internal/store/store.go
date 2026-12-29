@@ -587,4 +587,12 @@ type Store interface {
 	SwitchTopicSegmentAtomic(ctx context.Context, in SwitchTopicSegmentInput) (closedOld *TopicSegment, activeNew TopicSegment, switched bool, err error)
 	UpdateTopicSegmentLastUserInteraction(ctx context.Context, userID, botID, segmentID string, at time.Time) error
 	UpdateTopicSegmentPreheat(ctx context.Context, userID, botID, segmentID, summary string, throughSeq int64, at time.Time) (updated bool, err error)
+
+	// V2.13: Active conversation search tool (cross-bot, date-bounded, multi-tenant isolated)
+	SearchConversationMessages(ctx context.Context, filter ConversationMessageSearchFilter) ([]MessageSearchHit, error)
+	SearchConversationTopicSegments(ctx context.Context, filter ConversationSegmentSearchFilter) ([]ConversationTopicSegmentHit, error)
+	GetActiveMessageForConversationSearch(ctx context.Context, userID, msgID string, excl ConversationMessageExclusion) (Message, string, error)
+	GetClosedTopicSegmentForConversationSearch(ctx context.Context, userID, segmentID string) (TopicSegment, string, error)
+	ListAdjacentConversationMessages(ctx context.Context, req AdjacentConversationMessagesRequest) (before []Message, after []Message, err error)
+	ListConversationSegmentSampleMessages(ctx context.Context, userID, botID string, startSeq, endSeq int64, headLimit, tailLimit int, excl ConversationMessageExclusion) ([]Message, error)
 }

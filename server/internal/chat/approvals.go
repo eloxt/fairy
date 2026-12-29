@@ -1252,6 +1252,7 @@ func (s *Service) executeApprovalResumeRun(
 		SegmentID:             segID,
 		UserMessageID:         cont.UserMessageID,
 		AssistantMessageID:    assistantMsg.ID,
+		Timezone:              resolveResumeTimezone(bgCtx, s.store, bot.UserID, cont.Pending.Timezone),
 		Model:                 model,
 		IsScheduled:           source == protocol.ToolApprovalSourceScheduled,
 		Unattended:            source == protocol.ToolApprovalSourceScheduled,

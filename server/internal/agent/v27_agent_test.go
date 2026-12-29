@@ -15,8 +15,8 @@ import (
 )
 
 func TestV27_CoreSlot9_ApprovalDecideAndLargeMCPGuard(t *testing.T) {
-	if MaxAlwaysLoadedCore != 9 {
-		t.Fatalf("expected MaxAlwaysLoadedCore=9, got %d", MaxAlwaysLoadedCore)
+	if MaxAlwaysLoadedCore != 10 {
+		t.Fatalf("expected MaxAlwaysLoadedCore=10, got %d", MaxAlwaysLoadedCore)
 	}
 
 	// Build a large remote MCP server (> 12 tools) + core tools including approval_decide.
