@@ -8,6 +8,7 @@ import SwiftUI
 public struct GeneralSettingsView: View {
     public let session: AppSessionController
     public let shortcutCoordinator: ShortcutCoordinator
+    public let updateCoordinator: UpdateCoordinator?
     public let onCheckForUpdates: () -> Void
 
     @State private var launchAtLogin: Bool = false
@@ -16,10 +17,12 @@ public struct GeneralSettingsView: View {
     public init(
         session: AppSessionController,
         shortcutCoordinator: ShortcutCoordinator,
+        updateCoordinator: UpdateCoordinator? = nil,
         onCheckForUpdates: @escaping () -> Void
     ) {
         self.session = session
         self.shortcutCoordinator = shortcutCoordinator
+        self.updateCoordinator = updateCoordinator
         self.onCheckForUpdates = onCheckForUpdates
     }
 
@@ -114,6 +117,13 @@ public struct GeneralSettingsView: View {
                         )
                     }
 
+                    if let quickChatErrorKey = shortcutCoordinator.slotErrorKeys[.quickChat] {
+                        Text(l10n.localized(quickChatErrorKey))
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.semanticDanger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     Rectangle()
                         .fill(FairyTheme.hairlineSubtle)
                         .frame(height: FairyTheme.hairlineWidth)
@@ -133,6 +143,13 @@ public struct GeneralSettingsView: View {
                             coordinator: shortcutCoordinator,
                             l10n: l10n
                         )
+                    }
+
+                    if let toggleMainErrorKey = shortcutCoordinator.slotErrorKeys[.toggleMainWindow] {
+                        Text(l10n.localized(toggleMainErrorKey))
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.semanticDanger)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -183,34 +200,250 @@ public struct GeneralSettingsView: View {
                                 .fairyMonospacedDigits()
                         }
                         Spacer(minLength: 12)
-                        Button(action: onCheckForUpdates) {
-                            Text(l10n.localized("statusbar.check_updates"))
-                                .font(FairyTheme.Typography.caption12Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                                .padding(.horizontal, 12)
-                                .frame(height: 28)
-                                .background(
-                                    FairyTheme.surfaceCanvas,
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                                )
+                        Button {
+                            if let coordinator = updateCoordinator {
+                                Task { await coordinator.checkForUpdates() }
+                            } else {
+                                onCheckForUpdates()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if updateCoordinator?.state == .checking {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .frame(width: 12, height: 12)
+                                }
+                                Text(l10n.localized("statusbar.check_updates"))
+                                    .font(FairyTheme.Typography.caption12Medium)
+                                    .foregroundStyle(FairyTheme.inkPrimary)
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(height: 28)
+                            .background(
+                                FairyTheme.surfaceCanvas,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                            )
                         }
                         .buttonStyle(.plain)
+                        .disabled(updateCoordinator?.isBusy == true)
+                    }
+
+                    if let coordinator = updateCoordinator {
+                        updaterStatusSection(coordinator)
                     }
                 }
             }
         }
         .onAppear {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
+            updateCoordinator?.refreshEnvironmentStatus()
+        }
+    }
+
+    @ViewBuilder
+    private func updaterStatusSection(_ coordinator: UpdateCoordinator) -> some View {
+        switch coordinator.state {
+        case .idle:
+            EmptyView()
+
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(l10n.localized("updates.status.checking"))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkMuted)
+            }
+
+        case .upToDate(let current):
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(FairyTheme.semanticSuccess)
+                Text(l10n.localized("updates.check.up_to_date", args: ["version": current]))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkSecondary)
+            }
+
+        case .available(let release):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(FairyTheme.semanticDanger)
+                        .frame(width: 6, height: 6)
+                    Text(l10n.localized("updates.available.title", args: ["version": release.version]))
+                        .font(FairyTheme.Typography.body13Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    Spacer(minLength: 0)
+                }
+
+                if !release.releaseNotes.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(release.releaseNotes.prefix(6).enumerated()), id: \.offset) { _, note in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("•")
+                                    .font(FairyTheme.Typography.caption12)
+                                    .foregroundStyle(FairyTheme.inkMuted)
+                                Text(note)
+                                    .font(FairyTheme.Typography.caption12)
+                                    .foregroundStyle(FairyTheme.inkSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+
+                if let reason = coordinator.readOnlyReason {
+                    Text(coordinator.localizedReadOnlyMessage(for: reason, l10n: l10n))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.semanticWarning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await coordinator.downloadAvailableUpdate() }
+                    } label: {
+                        Text(
+                            l10n.localized(
+                                coordinator.isReadOnlyEnvironment
+                                    ? "updates.action.download_dmg"
+                                    : "updates.action.download_and_install"
+                            )
+                        )
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(
+                            FairyTheme.accentPrimary,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        case .downloading(let progress):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(l10n.localized("updates.status.downloading"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    Spacer(minLength: 8)
+                    Text("\(Int((min(max(progress, 0), 1) * 100).rounded()))%")
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fairyMonospacedDigits()
+                    Button(l10n.localized("common.cancel")) {
+                        coordinator.cancelCurrentOperation()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                ProgressView(value: min(max(progress, 0), 1))
+                    .progressViewStyle(.linear)
+            }
+            .padding(10)
+            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        case .verifying:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(l10n.localized("updates.status.verifying"))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkSecondary)
+            }
+
+        case .readyToInstall(let prepared):
+            VStack(alignment: .leading, spacing: 8) {
+                Text(l10n.localized("updates.status.ready_to_install", args: ["version": prepared.version]))
+                    .font(FairyTheme.Typography.caption12Medium)
+                    .foregroundStyle(FairyTheme.inkPrimary)
+                Button {
+                    _ = coordinator.installPreparedUpdateAndRestart()
+                } label: {
+                    Text(l10n.localized("updates.action.restart_to_install"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(
+                            FairyTheme.accentPrimary,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(FairyTheme.semanticSuccessSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        case .requiresManualInstaller(let dmgInfo):
+            VStack(alignment: .leading, spacing: 8) {
+                Text(coordinator.localizedReadOnlyMessage(for: dmgInfo.reason, l10n: l10n))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.semanticWarning)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    _ = coordinator.openManualDMG(dmgInfo)
+                } label: {
+                    Text(l10n.localized("updates.action.open_dmg"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(
+                            FairyTheme.accentPrimary,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(FairyTheme.semanticWarningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        case .installing:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(l10n.localized("updates.status.installing"))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkSecondary)
+            }
+
+        case .failed(let error):
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(FairyTheme.semanticDanger)
+                Text(coordinator.localizedErrorMessage(for: error, l10n: l10n))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.semanticDanger)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(10)
+            .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
     private var appVersionDescription: String {
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "4.0.0"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        let short = updateCoordinator?.currentVersion
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+            ?? "4.0.0"
+        let build = updateCoordinator?.currentBuild
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+            ?? "1"
         return l10n.localized("settings.general.version_format", args: ["version": short, "build": build])
     }
 

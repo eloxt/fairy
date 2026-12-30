@@ -487,9 +487,9 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
     }
 
     /// Copies the legacy SQLite database plus any sibling `-wal` and `-shm` files into a private
-    /// disposable temporary directory (`0o700`) using `O_RDONLY | O_NOFOLLOW` + `fstat(S_IFREG)`
+    /// disposable temporary directory (`0o700`) using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat(S_IFREG)`
     /// + 64 KiB streaming copy into `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), so
-    /// symlinks/FIFOs/devices are rejected and zero bytes are written to the legacy directory
+    /// symlinks/FIFOs/devices are rejected without blocking and zero bytes are written to the legacy directory
     /// (even when the legacy directory is `chmod 0555` read-only).
     private func createReadOnlySQLiteSnapshot(from sourceURL: URL) -> SQLiteSnapshot? {
         let fm = FileManager.default
@@ -525,7 +525,7 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
     }
 
     private func copyRegularFileStreamingNoFollow(from src: URL, to dst: URL) throws {
-        let srcFD = Darwin.open(src.path, O_RDONLY | O_NOFOLLOW)
+        let srcFD = Darwin.open(src.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard srcFD >= 0 else {
             throw SnapshotCopyError.openFailed(errno)
         }

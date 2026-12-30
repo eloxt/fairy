@@ -69,6 +69,8 @@ public final class AppSessionController {
     private static let cachedUserDefaultsKeyPrefix = "com.eloxt.fairy.cachedUser.v1."
     private static let cachedUserEmailKeyPrefix = "com.eloxt.fairy.cachedUserEmail."
 
+    public typealias StartupMigrationRunner = @MainActor () -> LegacyMigrationReport
+
     public private(set) var isAuthenticated: Bool = false
     public private(set) var isBootstrapping: Bool = false
     public private(set) var isOfflineSession: Bool = false
@@ -78,6 +80,8 @@ public final class AppSessionController {
     public private(set) var blockedAccountEmail: String?
     public private(set) var activeModelSupportsVision: Bool = false
     public private(set) var serverURLString: String
+    public private(set) var hasCompletedStartupMigration: Bool = false
+    public private(set) var lastMigrationReport: LegacyMigrationReport?
 
     public var appearancePreference: FairyAppearancePreference {
         didSet {
@@ -122,6 +126,7 @@ public final class AppSessionController {
     private let isDebugBuild: Bool
     private let enableNetworkMonitor: Bool
     private let networkMonitor: (any NetworkPathMonitoring)?
+    private let startupMigrationRunner: StartupMigrationRunner?
     private var lastKnownNetworkSatisfied: Bool?
     private var isMonitoringNetwork: Bool = false
     private var isRecoveringForeground: Bool = false
@@ -150,7 +155,8 @@ public final class AppSessionController {
         connectorIconsCacheDirectory: URL? = nil,
         isDebugBuild: Bool? = nil,
         enableNetworkMonitor: Bool = true,
-        networkMonitor: (any NetworkPathMonitoring)? = nil
+        networkMonitor: (any NetworkPathMonitoring)? = nil,
+        startupMigrationRunner: StartupMigrationRunner? = nil
     ) {
         let resolvedDebug: Bool
         if let isDebugBuild {
@@ -187,8 +193,10 @@ public final class AppSessionController {
         self.serverURLString = initialURL
 
         let resolvedStore: any SecureTokenStore
+        let initialDeviceID: String
         if let customStore = tokenStore {
             resolvedStore = customStore
+            initialDeviceID = ""
             self.usesCustomTokenStore = true
         } else {
             let resolvedDeviceID = KeychainTokenStore.loadOrCreateDeviceID(
@@ -196,6 +204,7 @@ public final class AppSessionController {
                 defaultsKey: Self.deviceIDDefaultsKey,
                 backend: SystemKeychainBackend()
             )
+            initialDeviceID = resolvedDeviceID
             self.cachedDeviceID = resolvedDeviceID
             resolvedStore = KeychainTokenStore(
                 service: KeychainTokenStore.primaryService,
@@ -211,6 +220,45 @@ public final class AppSessionController {
             ?? Self.defaultConnectorIconsCacheDirectory()
         self.connectorIconsCacheDirectory = resolvedIconsDir
         self.connectorIconCache = ConnectorIconDiskCache(directoryURL: resolvedIconsDir)
+
+        if let startupMigrationRunner {
+            self.startupMigrationRunner = startupMigrationRunner
+        } else if tokenStore == nil {
+            let capturedDefaults = defaults
+            let capturedURL = initialURL
+            let capturedDeviceID = initialDeviceID
+            self.startupMigrationRunner = {
+                let migrator = LegacyMyGoMigrator(
+                    defaults: capturedDefaults,
+                    keychainAccount: KeychainTokenStore.accountKey(forServerURL: capturedURL),
+                    fallbackDeviceID: capturedDeviceID
+                )
+                return migrator.migrateIfNeeded()
+            }
+        } else {
+            self.startupMigrationRunner = nil
+        }
+    }
+
+    /// Executes the one-shot legacy MyGo migrator strictly BEFORE `KeychainTokenStore.load()`,
+    /// then refreshes in-memory language and appearance preferences from migrated defaults.
+    @discardableResult
+    public func runStartupMigrationIfNeeded() -> LegacyMigrationReport? {
+        guard !hasCompletedStartupMigration else {
+            return lastMigrationReport
+        }
+        hasCompletedStartupMigration = true
+        guard let runner = startupMigrationRunner else {
+            return nil
+        }
+        let report = runner()
+        lastMigrationReport = report
+        languageCoordinator.reloadFromDefaults(defaults)
+        let savedAppearance = AppAppearanceController.loadSaved(defaults: defaults)
+        if appearancePreference != savedAppearance {
+            appearancePreference = savedAppearance
+        }
+        return report
     }
 
     public static func defaultConnectorIconsCacheDirectory() -> URL {
@@ -346,6 +394,9 @@ public final class AppSessionController {
     /// On transient offline launch, preserves the signed-in session using the cached user profile
     /// so the user enters `.main` immediately and refreshes automatically on foreground recovery.
     public func restoreSessionIfPossible() async {
+        // Strictly execute legacy MyGo migration BEFORE touching KeychainTokenStore.load().
+        _ = runStartupMigrationIfNeeded()
+
         let expectedGen = sessionGeneration
         isBootstrapping = true
         defer { isBootstrapping = false }
@@ -631,22 +682,16 @@ public final class AppSessionController {
         BotAvatarMacStaticCache.shared.clearAll()
         userAvatarStore.clear()
         URLCache.shared.removeAllCachedResponses()
-        purgeConnectorIconsCache()
+        await purgeConnectorIconsCache()
     }
 
-    private func purgeConnectorIconsCache() {
+    private func purgeConnectorIconsCache() async {
         connectorIconCache.clearAll()
+        await connectorIconCache.waitForPendingDiskOperations()
         if connectorIconsCacheDirectory == Self.defaultConnectorIconsCacheDirectory() {
             ConnectorIconDiskCache.shared.clearAll()
+            await ConnectorIconDiskCache.shared.waitForPendingDiskOperations()
         }
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: connectorIconsCacheDirectory.path) else { return }
-        if let items = try? fm.contentsOfDirectory(at: connectorIconsCacheDirectory, includingPropertiesForKeys: nil) {
-            for item in items {
-                try? fm.removeItem(at: item)
-            }
-        }
-        try? fm.removeItem(at: connectorIconsCacheDirectory)
     }
 
     private var cachedUserDefaultsKey: String {

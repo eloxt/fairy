@@ -66,6 +66,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public let session: AppSessionController
     public let shortcutCoordinator: ShortcutCoordinator
     public let permissionsStore: LocalPermissionsStore
+    public let updateCoordinator: UpdateCoordinator?
 
     public var onCheckForUpdates: (() -> Void)?
     public var onDidSignOut: (() -> Void)?
@@ -79,7 +80,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public init(
         session: AppSessionController,
         shortcutCoordinator: ShortcutCoordinator = .shared,
-        permissionsStore: LocalPermissionsStore? = nil
+        permissionsStore: LocalPermissionsStore? = nil,
+        updateCoordinator: UpdateCoordinator? = nil
     ) {
         self.session = session
         self.shortcutCoordinator = shortcutCoordinator
@@ -87,6 +89,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.permissionsStore = permissionsStore ?? LocalPermissionsStore(
             userID: session.effectiveUserID ?? "default"
         )
+        self.updateCoordinator = updateCoordinator
 
         let window = SettingsEscapeAwareWindow(
             contentRect: NSRect(origin: .zero, size: Self.windowSize),
@@ -106,6 +109,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             session: session,
             shortcutCoordinator: shortcutCoordinator,
             permissionsStore: self.permissionsStore,
+            updateCoordinator: updateCoordinator,
             selectedTab: .general,
             onSelectTab: { _ in },
             onCheckForUpdates: {},
@@ -194,6 +198,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             session: session,
             shortcutCoordinator: shortcutCoordinator,
             permissionsStore: permissionsStore,
+            updateCoordinator: updateCoordinator,
             selectedTab: selectedTab,
             onSelectTab: { [weak self] next in
                 self?.selectTab(next)
@@ -277,6 +282,7 @@ private struct SettingsRootView: View {
     let session: AppSessionController
     let shortcutCoordinator: ShortcutCoordinator
     let permissionsStore: LocalPermissionsStore
+    let updateCoordinator: UpdateCoordinator?
     let selectedTab: SettingsTab
     let onSelectTab: (SettingsTab) -> Void
     let onCheckForUpdates: () -> Void
@@ -355,6 +361,7 @@ private struct SettingsRootView: View {
                             GeneralSettingsView(
                                 session: session,
                                 shortcutCoordinator: shortcutCoordinator,
+                                updateCoordinator: updateCoordinator,
                                 onCheckForUpdates: onCheckForUpdates
                             )
                         case .account:

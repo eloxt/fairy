@@ -190,10 +190,19 @@ public actor KeychainTokenStore: SecureTokenStore {
     public func clear() async throws {
         try backend.deleteData(service: service, account: account)
         writeLegacyTombstone()
-        if let legacyService = legacyFallbackService, legacyService != service {
-            try? backend.deleteData(service: legacyService, account: account)
+        // Best-effort clear any legacy MyGo refresh credentials across both the primary
+        // service and all known legacy MyGo Keychain services so old tokens cannot linger.
+        var servicesToScrub = Set<String>(LegacyMyGoMigrator.defaultLegacyKeychainServices)
+        servicesToScrub.insert(service)
+        if let legacyService = legacyFallbackService, !legacyService.isEmpty {
+            servicesToScrub.insert(legacyService)
+        }
+        for targetService in servicesToScrub {
+            if targetService != service {
+                try? backend.deleteData(service: targetService, account: account)
+            }
             for legacyAccount in Self.legacyFallbackRefreshAccounts {
-                try? backend.deleteData(service: legacyService, account: legacyAccount)
+                try? backend.deleteData(service: targetService, account: legacyAccount)
             }
         }
     }

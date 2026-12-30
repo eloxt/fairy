@@ -61,6 +61,17 @@ public final class LanguageCoordinator {
         self.locale = languageStore.effectiveLocale
     }
 
+    /// Reloads the saved language preference from `defaults` (e.g. immediately after `LegacyMyGoMigrator` runs).
+    public func reloadFromDefaults(_ defaults: UserDefaults) {
+        guard let raw = defaults.string(forKey: FairyLanguageStore.storageKey),
+              let parsed = FairyLanguagePreference(rawValue: raw) else {
+            return
+        }
+        if parsed != preference {
+            setPreference(parsed)
+        }
+    }
+
     /// Switches UI language immediately with zero process restart, updating `locale`,
     /// `acceptLanguageHeader`, `revision`, and broadcasting to all registered surfaces.
     public func setPreference(_ newPreference: FairyLanguagePreference) {

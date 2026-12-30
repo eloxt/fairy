@@ -2,13 +2,26 @@ import AppKit
 import FairyCore
 import Observation
 
+/// No-op hotkey backend used exclusively when `AppDelegate` instantiates inside the XCTest host
+/// so unit tests never register live Carbon system hotkeys.
+@MainActor
+private final class NoOpTestHotKeyBackend: HotKeyBackend {
+    func installHandler(_ onTrigger: @escaping @MainActor (GlobalHotKeySlot) -> Void) throws {}
+    func register(slot: GlobalHotKeySlot, descriptor: GlobalHotKeyDescriptor) throws {}
+    func unregister(slot: GlobalHotKeySlot) {}
+    func unregisterAll() {}
+    func teardown() {}
+}
+
 /// AppKit `NSApplicationDelegate` orchestrating FairyMac's lifecycle, window graph (`WindowRegistry`),
 /// native bilingual `NSMenu` rebuilding (`AppDelegate+MainMenu.swift`), `fairy://oauth/callback` handling,
-/// and foreground session recovery.
+/// legacy migration sequencing, Carbon global hotkeys, Plan A+ updater startup cleanup, and foreground recovery.
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     public let session: AppSessionController
     public let shortcutCoordinator: ShortcutCoordinator
+    public let hotKeyManager: GlobalHotKeyManager
+    public let updateCoordinator: UpdateCoordinator
     public private(set) var authWindowController: AuthGateWindowController?
     public private(set) var windowRegistry: WindowRegistry?
     public private(set) var workspaceWindowController: (any MainWorkspaceWindowPresenting)?
@@ -37,6 +50,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self.init(
                 session: isolatedSession,
                 shortcutCoordinator: ShortcutCoordinator(defaults: isolatedDefaults),
+                hotKeyManager: GlobalHotKeyManager(backend: NoOpTestHotKeyBackend()),
+                updateCoordinator: UpdateCoordinator(),
                 defaults: isolatedDefaults,
                 installSystemStatusItem: false
             )
@@ -46,6 +61,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         self.init(
             session: AppSessionController(),
             shortcutCoordinator: .shared,
+            hotKeyManager: GlobalHotKeyManager(backend: CarbonHotKeyBackend()),
+            updateCoordinator: UpdateCoordinator(),
             defaults: .standard,
             installSystemStatusItem: true
         )
@@ -54,12 +71,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public init(
         session: AppSessionController,
         shortcutCoordinator: ShortcutCoordinator = .shared,
+        hotKeyManager: GlobalHotKeyManager? = nil,
+        updateCoordinator: UpdateCoordinator? = nil,
         defaults: UserDefaults = .standard,
         installSystemStatusItem: Bool = true,
         workspaceFactory: (@MainActor (AppSessionController) -> any MainWorkspaceWindowPresenting)? = nil
     ) {
         self.session = session
         self.shortcutCoordinator = shortcutCoordinator
+        if let hotKeyManager {
+            self.hotKeyManager = hotKeyManager
+        } else if Self.isRunningUnitTests {
+            self.hotKeyManager = GlobalHotKeyManager(backend: NoOpTestHotKeyBackend())
+        } else {
+            self.hotKeyManager = GlobalHotKeyManager(backend: CarbonHotKeyBackend())
+        }
+        self.updateCoordinator = updateCoordinator ?? UpdateCoordinator()
         self.defaults = defaults
         self.installSystemStatusItem = installSystemStatusItem
         self.workspaceFactory = workspaceFactory
@@ -69,6 +96,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         guard !Self.isRunningUnitTests else { return }
 
+        // 1. Run legacy MyGo migration strictly BEFORE any KeychainTokenStore.load() or UI sync.
+        _ = session.runStartupMigrationIfNeeded()
+        shortcutCoordinator.reloadFromDefaults()
+
+        // 2. Clean up stale >24h updater staging/backup directories off the main thread.
+        updateCoordinator.scheduleNonBlockingStartupCleanup()
+
         AppAppearanceController.apply(session.appearancePreference, persist: false)
         rebuildMainMenu()
 
@@ -76,9 +110,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.rebuildMainMenu()
         }
 
-        shortcutCoordinator.onRecordingStateChanged = { [weak self] _ in
-            self?.rebuildMainMenu()
-        }
+        // 3. Wire GlobalHotKeyManager <-> ShortcutCoordinator <-> MainMenu/StatusBar closed loop.
+        wireGlobalHotKeys()
 
         startObservingRootRoute()
         applyRootRoute(session.rootRoute)
@@ -86,6 +119,103 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         Task { @MainActor [weak self] in
             await self?.session.restoreSessionIfPossible()
+        }
+    }
+
+    /// Connects `GlobalHotKeyManager` to `ShortcutCoordinator`, registers both initial shortcut slots,
+    /// handles recording-mode `suspendAll()` / `resumeAll()`, and surfaces localized registration errors.
+    public func wireGlobalHotKeys() {
+        do {
+            try hotKeyManager.setHandler { [weak self] slot in
+                self?.handleGlobalHotKeyTriggered(slot)
+            }
+        } catch let error as GlobalHotKeyError {
+            let key = Self.localizationKey(for: error)
+            for slot in GlobalShortcutSlot.allCases where shortcutCoordinator.shortcut(for: slot) != nil {
+                shortcutCoordinator.setSlotErrorKey(key, for: slot)
+            }
+        } catch {
+            for slot in GlobalShortcutSlot.allCases where shortcutCoordinator.shortcut(for: slot) != nil {
+                shortcutCoordinator.setSlotErrorKey("settings.shortcuts.error.registration_failed", for: slot)
+            }
+        }
+
+        shortcutCoordinator.onRecordingStateChanged = { [weak self] isRecording in
+            guard let self else { return }
+            if isRecording {
+                self.hotKeyManager.suspendAll()
+            } else {
+                self.resumeHotKeysAndSurfaceErrors()
+            }
+            self.rebuildMainMenu()
+        }
+
+        shortcutCoordinator.onShortcutUpdated = { [weak self] slot, combo in
+            guard let self else { return }
+            self.applyShortcutUpdate(slot: slot, combo: combo)
+            self.windowRegistry?.statusBarController?.rebuildMenu()
+        }
+
+        // Register initial configured slots (empty/nil slots remain unregistered).
+        shortcutCoordinator.clearAllSlotErrors()
+        for slot in GlobalShortcutSlot.allCases {
+            applyShortcutUpdate(slot: slot, combo: shortcutCoordinator.shortcut(for: slot))
+        }
+    }
+
+    public func handleGlobalHotKeyTriggered(_ slot: GlobalHotKeySlot) {
+        switch slot {
+        case .quickChat:
+            windowRegistry?.toggleQuickChat()
+        case .toggleMainWindow:
+            windowRegistry?.toggleMainWindow()
+        }
+    }
+
+    private func applyShortcutUpdate(slot: GlobalShortcutSlot, combo: ShortcutCombo?) {
+        let rawString = combo?.hotKeyDescriptor.canonicalString
+        do {
+            try hotKeyManager.updateShortcut(rawString, for: slot.hotKeySlot)
+            shortcutCoordinator.setSlotErrorKey(nil, for: slot)
+        } catch let error as GlobalHotKeyError {
+            shortcutCoordinator.setSlotErrorKey(Self.localizationKey(for: error), for: slot)
+        } catch {
+            shortcutCoordinator.setSlotErrorKey("settings.shortcuts.error.registration_failed", for: slot)
+        }
+    }
+
+    private func resumeHotKeysAndSurfaceErrors() {
+        do {
+            try hotKeyManager.resumeAll()
+            shortcutCoordinator.clearAllSlotErrors()
+        } catch let GlobalHotKeyError.partialResumeFailed(failures) {
+            shortcutCoordinator.clearAllSlotErrors()
+            for (hkSlot, err) in failures {
+                shortcutCoordinator.setSlotErrorKey(
+                    Self.localizationKey(for: err),
+                    for: GlobalShortcutSlot.from(hkSlot)
+                )
+            }
+        } catch let error as GlobalHotKeyError {
+            let key = Self.localizationKey(for: error)
+            for slot in GlobalShortcutSlot.allCases where shortcutCoordinator.shortcut(for: slot) != nil {
+                shortcutCoordinator.setSlotErrorKey(key, for: slot)
+            }
+        } catch {
+            for slot in GlobalShortcutSlot.allCases where shortcutCoordinator.shortcut(for: slot) != nil {
+                shortcutCoordinator.setSlotErrorKey("settings.shortcuts.error.registration_failed", for: slot)
+            }
+        }
+    }
+
+    public static func localizationKey(for error: GlobalHotKeyError) -> String {
+        switch error {
+        case .conflictingShortcut:
+            return "settings.shortcuts.error.conflict"
+        case .invalidShortcut:
+            return "settings.shortcuts.error.invalid"
+        case .carbonRegistrationFailed, .eventHandlerInstallFailed, .partialResumeFailed:
+            return "settings.shortcuts.error.registration_failed"
         }
     }
 
@@ -120,7 +250,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         session.stopNetworkMonitoring()
+        hotKeyManager.teardown()
         shortcutCoordinator.onRecordingStateChanged = nil
+        shortcutCoordinator.onShortcutUpdated = nil
         if let observerID = menuLanguageObserverID {
             session.languageCoordinator.removeSurfaceObserver(id: observerID)
             menuLanguageObserverID = nil
@@ -175,6 +307,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let registry = WindowRegistry(
                         session: session,
                         shortcutCoordinator: shortcutCoordinator,
+                        updateCoordinator: updateCoordinator,
                         defaults: defaults,
                         installSystemStatusItem: installSystemStatusItem
                     )

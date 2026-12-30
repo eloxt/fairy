@@ -193,6 +193,11 @@ public final class LocalPermissionsStore {
         refreshSystemPermissionStatus()
     }
 
+    public func reloadForCurrentUser() {
+        config = Self.loadConfig(forUserID: activeUserID, defaults: defaults)
+        refreshSystemPermissionStatus()
+    }
+
     public func refreshSystemPermissionStatus() {
         isAccessibilityTrusted = probe.isAccessibilityTrusted()
         isScreenRecordingGranted = probe.isScreenRecordingGranted()
@@ -263,11 +268,29 @@ public final class LocalPermissionsStore {
     }
 
     private static func loadConfig(forUserID userID: String, defaults: UserDefaults) -> LocalToolsPermissionsConfig {
-        guard let data = defaults.data(forKey: storageKey(forUserID: userID)),
-              var decoded = try? JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: data) else {
-            return LocalToolsPermissionsConfig()
+        if let data = defaults.data(forKey: storageKey(forUserID: userID)),
+           var decoded = try? JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: data) {
+            decoded.normalizeLegacyWithoutEscalation()
+            return decoded
         }
-        decoded.normalizeLegacyWithoutEscalation()
-        return decoded
+        // Fallback to migrated legacy MyGo `local_tool_settings` without silent privilege escalation.
+        if let migrated = LegacyMyGoMigrator.loadMigratedLocalToolsConfig(forUserID: userID, defaults: defaults) {
+            let normalizedLegacy = migrated.normalizedForV4Migration()
+            var converted = LocalToolsPermissionsConfig(
+                permissionMode: normalizedLegacy.permissionMode,
+                confirmHighRiskShell: normalizedLegacy.confirmHighRiskShell,
+                allowScreenCapture: normalizedLegacy.allowScreenCapture,
+                allowClipboard: normalizedLegacy.allowClipboardRead || normalizedLegacy.allowClipboardWrite,
+                authorizedDirs: normalizedLegacy.authorizedDirs,
+                allowFileWrite: normalizedLegacy.allowFileWrite,
+                allowOpenResource: normalizedLegacy.allowOpenResource,
+                allowShellExec: normalizedLegacy.allowShellExec,
+                quickChatAutoContext: normalizedLegacy.quickChatContextEnabled,
+                actionsUnifiedV220: normalizedLegacy.actionsUnifiedV220
+            )
+            converted.normalizeLegacyWithoutEscalation()
+            return converted
+        }
+        return LocalToolsPermissionsConfig()
     }
 }

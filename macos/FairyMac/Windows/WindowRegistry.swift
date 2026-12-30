@@ -15,15 +15,20 @@ public final class WindowRegistry {
     public let mainWindowController: MainWindowController
     public let shortcutCoordinator: ShortcutCoordinator
     public let permissionsStore: LocalPermissionsStore
+    public let updateCoordinator: UpdateCoordinator
 
     public private(set) var popoutWindowsByBotID: [String: PopoutBotWindowController] = [:]
     public private(set) var settingsWindowController: SettingsWindowController?
     public private(set) var connectionsModalController: ConnectionsModalController?
     public private(set) var spotlightSearchPanel: SpotlightSearchPanel?
+    public private(set) var quickChatPanelController: QuickChatPanelController?
     public private(set) var statusBarController: StatusBarController?
 
     private var popoutCascadeCounter: Int = 0
+    private let defaults: UserDefaults
     private let installSystemStatusItem: Bool
+    private let contextProbeService: ContextProbeService
+    private let screenCaptureService: ScreenCaptureService
 
     public var workspaceStore: WorkspaceStore {
         mainWindowController.workspaceStore
@@ -34,6 +39,9 @@ public final class WindowRegistry {
         mainWindowController: MainWindowController? = nil,
         shortcutCoordinator: ShortcutCoordinator = .shared,
         permissionsStore: LocalPermissionsStore? = nil,
+        updateCoordinator: UpdateCoordinator? = nil,
+        contextProbeService: ContextProbeService = ContextProbeService(),
+        screenCaptureService: ScreenCaptureService = .shared,
         defaults: UserDefaults = .standard,
         installSystemStatusItem: Bool = true
     ) {
@@ -44,10 +52,23 @@ public final class WindowRegistry {
             userID: session.effectiveUserID ?? "default",
             defaults: defaults
         )
+        self.updateCoordinator = updateCoordinator ?? UpdateCoordinator()
+        self.contextProbeService = contextProbeService
+        self.screenCaptureService = screenCaptureService
+        self.defaults = defaults
         self.installSystemStatusItem = installSystemStatusItem
 
         wireMainWindowCallbacks()
+        wireUpdaterCallbacks()
         installStatusBar()
+    }
+
+    private func wireUpdaterCallbacks() {
+        workspaceStore.setHasAppUpdateAvailable(updateCoordinator.hasUpdateAvailable)
+        updateCoordinator.onUpdateAvailabilityChanged = { [weak self] available in
+            self?.workspaceStore.setHasAppUpdateAvailable(available)
+            self?.statusBarController?.rebuildMenu()
+        }
     }
 
     private func wireMainWindowCallbacks() {
@@ -76,7 +97,7 @@ public final class WindowRegistry {
             self?.presentMainWindow()
         }
         controller.onOpenQuickChat = { [weak self] in
-            self?.presentQuickChatFallback()
+            self?.toggleQuickChat()
         }
         controller.onCheckForUpdates = { [weak self] in
             self?.presentCheckForUpdatesAlert()
@@ -91,6 +112,46 @@ public final class WindowRegistry {
 
     public func presentMainWindow() {
         mainWindowController.presentWorkspace()
+    }
+
+    /// Global hotkey Slot 2 handler: hides the main window if it is currently visible & key,
+    /// otherwise activates and brings it to front.
+    public func toggleMainWindow() {
+        if let window = mainWindowController.window, window.isVisible && window.isKeyWindow {
+            window.orderOut(nil)
+        } else {
+            presentMainWindow()
+        }
+    }
+
+    // MARK: - QuickChat Native NSPanel
+
+    @discardableResult
+    public func ensureQuickChatPanelController() -> QuickChatPanelController {
+        if let existing = quickChatPanelController {
+            return existing
+        }
+        let controller = QuickChatPanelController(
+            session: session,
+            workspaceStore: workspaceStore,
+            permissionsStore: permissionsStore,
+            contextProbeService: contextProbeService,
+            screenCaptureService: screenCaptureService,
+            defaults: defaults
+        )
+        controller.onOpenInMainWindow = { [weak self] botID in
+            if let botID, !botID.isEmpty {
+                self?.focusBotConversation(botID: botID)
+            } else {
+                self?.presentMainWindow()
+            }
+        }
+        quickChatPanelController = controller
+        return controller
+    }
+
+    public func toggleQuickChat() {
+        ensureQuickChatPanelController().toggle()
     }
 
     // MARK: - Single-Bot Popout Windows (Focus Deduplication + Cascade)
@@ -149,10 +210,13 @@ public final class WindowRegistry {
             let controller = SettingsWindowController(
                 session: session,
                 shortcutCoordinator: shortcutCoordinator,
-                permissionsStore: permissionsStore
+                permissionsStore: permissionsStore,
+                updateCoordinator: updateCoordinator
             )
             controller.onCheckForUpdates = { [weak self] in
-                self?.presentCheckForUpdatesAlert()
+                Task { @MainActor [weak self] in
+                    await self?.updateCoordinator.checkForUpdates()
+                }
             }
             settingsWindowController = controller
         }
@@ -263,23 +327,10 @@ public final class WindowRegistry {
         }
     }
 
-    private func presentQuickChatFallback() {
-        // M1-W4 mounts the dedicated QuickChat floating panel; until then, focus main workspace cleanly.
-        presentMainWindow()
-    }
-
     public func presentCheckForUpdatesAlert() {
-        let l10n = session.languageCoordinator
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = l10n.localized("updates.check.title")
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "4.0.0"
-        alert.informativeText = l10n.localized("updates.check.up_to_date", args: ["version": version])
-        alert.addButton(withTitle: l10n.localized("common.ok"))
-        if let host = NSApp?.keyWindow ?? mainWindowController.window {
-            alert.beginSheetModal(for: host) { _ in }
-        } else {
-            alert.runModal()
+        _ = openSettings(initialTab: .general)
+        Task { @MainActor [weak self] in
+            await self?.updateCoordinator.checkForUpdates()
         }
     }
 
@@ -287,6 +338,9 @@ public final class WindowRegistry {
 
     public func tearDownForLogout() {
         shortcutCoordinator.endRecording()
+
+        quickChatPanelController?.dismiss(force: true)
+        quickChatPanelController = nil
 
         spotlightSearchPanel?.dismiss()
         spotlightSearchPanel = nil
