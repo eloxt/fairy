@@ -33,17 +33,51 @@ const (
 var windowsIconSizes = []int{16, 24, 32, 48, 64, 128, 256}
 
 func main() {
-	verify := flag.Bool("verify", false, "verify on-disk icon assets match deterministic generator output")
-	repoFlag := flag.String("repo", ".", "path to repository root")
-	flag.Parse()
+	if err := run(os.Args[1:]); err != nil {
+		fatalf("%v", err)
+	}
+}
+
+func run(args []string) error {
+	fs := flag.NewFlagSet("gen-icons", flag.ContinueOnError)
+	verify := fs.Bool("verify", false, "verify on-disk icon assets match deterministic generator output")
+	repoFlag := fs.String("repo", ".", "path to repository root (for -target desktop)")
+	targetFlag := fs.String("target", "desktop", "icon target: desktop (default) or macos (Assets.xcassets)")
+	outFlag := fs.String("out", "", "output directory for -target macos (e.g. path/to/Assets.xcassets)")
+	sourceFlag := fs.String("source", "", "optional source PNG path for -target macos (defaults to analytical SDF renderer)")
+	menubarFlag := fs.Bool("menubar", true, "include MenubarTemplateIcon.imageset for -target macos")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	target, err := validateTargetMode(*targetFlag)
+	if err != nil {
+		return err
+	}
+
+	if target == "macos" {
+		outDir := strings.TrimSpace(*outFlag)
+		if outDir == "" {
+			return fmt.Errorf("-out is required when -target macos is specified")
+		}
+		absOut, err := filepath.Abs(outDir)
+		if err != nil {
+			return fmt.Errorf("resolve -out dir: %w", err)
+		}
+		artifacts, err := generateMacOSAssets(*sourceFlag, *menubarFlag)
+		if err != nil {
+			return fmt.Errorf("generate macOS icons: %w", err)
+		}
+		return writeOrVerifyArtifacts(absOut, artifacts, *verify, "target=macos")
+	}
 
 	repoRoot, err := filepath.Abs(*repoFlag)
 	if err != nil {
-		fatalf("resolve repo root: %v", err)
+		return fmt.Errorf("resolve repo root: %w", err)
 	}
 	versionBytes, err := os.ReadFile(filepath.Join(repoRoot, "VERSION"))
 	if err != nil {
-		fatalf("read VERSION: %v", err)
+		return fmt.Errorf("read VERSION: %w", err)
 	}
 	version := strings.TrimSpace(string(versionBytes))
 	if version == "" {
@@ -52,41 +86,9 @@ func main() {
 
 	artifacts, err := generateAll(version)
 	if err != nil {
-		fatalf("generate icons: %v", err)
+		return fmt.Errorf("generate icons: %w", err)
 	}
-
-	var mismatches []string
-	for _, a := range artifacts {
-		abs := filepath.Join(repoRoot, a.relPath)
-		if *verify {
-			disk, err := os.ReadFile(abs)
-			if err != nil {
-				mismatches = append(mismatches, fmt.Sprintf("%s: read error: %v", a.relPath, err))
-				continue
-			}
-			if !bytes.Equal(disk, a.data) {
-				mismatches = append(mismatches, fmt.Sprintf("%s: content mismatch (disk=%d bytes, expected=%d bytes)", a.relPath, len(disk), len(a.data)))
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			fatalf("mkdir %s: %v", filepath.Dir(abs), err)
-		}
-		if err := os.WriteFile(abs, a.data, 0o644); err != nil {
-			fatalf("write %s: %v", a.relPath, err)
-		}
-		fmt.Printf("wrote %-36s (%d bytes)\n", a.relPath, len(a.data))
-	}
-
-	if *verify {
-		if len(mismatches) > 0 {
-			for _, m := range mismatches {
-				fmt.Fprintln(os.Stderr, "MISMATCH:", m)
-			}
-			os.Exit(1)
-		}
-		fmt.Printf("verified %d icon assets byte-for-byte (version=%s)\n", len(artifacts), version)
-	}
+	return writeOrVerifyArtifacts(repoRoot, artifacts, *verify, "version="+version)
 }
 
 func fatalf(format string, args ...any) {
