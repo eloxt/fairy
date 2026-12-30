@@ -31,14 +31,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             self.init(
                 session: isolatedSession,
-                workspaceFactory: { PlaceholderMainWindowController(session: $0) }
+                workspaceFactory: { MainWindowController(session: $0, defaults: isolatedDefaults) }
             )
             return
         }
 
         self.init(
             session: AppSessionController(),
-            workspaceFactory: { PlaceholderMainWindowController(session: $0) }
+            workspaceFactory: { MainWindowController(session: $0) }
         )
     }
 
@@ -115,7 +115,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         switch route {
         case .auth, .accountGate:
-            workspaceWindowController?.hideWorkspace()
+            workspaceWindowController?.tearDownWorkspace()
+            workspaceWindowController = nil
             if authWindowController == nil {
                 authWindowController = AuthGateWindowController(session: session)
             }
@@ -170,7 +171,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
-        // Edit Menu (essential for copy/paste/select-all in NSTextField / NSSecureTextField)
+        // File Menu (New Assistant Cmd+N)
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: l10n.localized("menu.file.title"))
+        let newBotItem = fileMenu.addItem(
+            withTitle: l10n.localized("menu.file.new_assistant"),
+            action: #selector(handleNewAssistantCommand(_:)),
+            keyEquivalent: "n"
+        )
+        newBotItem.target = self
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        // Edit Menu (essential for copy/paste/select-all and Cmd+F / Cmd+K)
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: l10n.localized("menu.edit.title"))
         editMenu.addItem(
@@ -193,8 +206,39 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             action: #selector(NSText.selectAll(_:)),
             keyEquivalent: "a"
         )
+        editMenu.addItem(.separator())
+        let findItem = editMenu.addItem(
+            withTitle: l10n.localized("menu.edit.find"),
+            action: #selector(handleFindInChatCommand(_:)),
+            keyEquivalent: "f"
+        )
+        findItem.target = self
+        let searchItem = editMenu.addItem(
+            withTitle: l10n.localized("menu.edit.search"),
+            action: #selector(handleSpotlightSearchCommand(_:)),
+            keyEquivalent: "k"
+        )
+        searchItem.target = self
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
+
+        // View Menu (Toggle Sidebar Cmd+\, Toggle Inspector Cmd+I)
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: l10n.localized("menu.view.title"))
+        let toggleSidebarItem = viewMenu.addItem(
+            withTitle: l10n.localized("menu.view.toggle_sidebar"),
+            action: #selector(handleToggleSidebarCommand(_:)),
+            keyEquivalent: "\\"
+        )
+        toggleSidebarItem.target = self
+        let toggleInspectorItem = viewMenu.addItem(
+            withTitle: l10n.localized("menu.view.toggle_inspector"),
+            action: #selector(handleToggleInspectorCommand(_:)),
+            keyEquivalent: "i"
+        )
+        toggleInspectorItem.target = self
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
 
         // Window Menu
         let windowMenuItem = NSMenuItem()
@@ -219,5 +263,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp?.mainMenu = mainMenu
         NSApp?.windowsMenu = windowMenu
+    }
+
+    // MARK: - Main Workspace Menu Commands
+
+    @objc private func handleNewAssistantCommand(_ sender: Any?) {
+        workspaceWindowController?.openNewAssistantSheet()
+    }
+
+    @objc private func handleFindInChatCommand(_ sender: Any?) {
+        workspaceWindowController?.openInChatFind()
+    }
+
+    @objc private func handleSpotlightSearchCommand(_ sender: Any?) {
+        workspaceWindowController?.openSpotlightSearch()
+    }
+
+    @objc private func handleToggleSidebarCommand(_ sender: Any?) {
+        workspaceWindowController?.toggleSidebar()
+    }
+
+    @objc private func handleToggleInspectorCommand(_ sender: Any?) {
+        workspaceWindowController?.toggleInspector()
     }
 }

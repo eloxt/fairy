@@ -281,6 +281,216 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "两次输入的密码不一致。" } }
       }
     },
+    "chat.action.copy" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Copy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "复制正文" } }
+      }
+    },
+    "chat.action.quote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Quote Reply" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "引用回复" } }
+      }
+    },
+    "chat.action.retry_turn" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Retry" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重试本轮" } }
+      }
+    },
+    "chat.approval.allow_similar_turn" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Allow similar this turn" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "本轮同类自动允许" } }
+      }
+    },
+    "chat.approval.executing" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Running..." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "执行中..." } }
+      }
+    },
+    "chat.approval.reject" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Decline" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "拒绝" } }
+      }
+    },
+    "chat.approval.status_canceled" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Declined" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已取消" } }
+      }
+    },
+    "chat.approval.status_failed" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Failed" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "执行失败" } }
+      }
+    },
+    "chat.approval.status_succeeded" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Completed" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已完成" } }
+      }
+    },
+    "chat.approval.stop" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Stop" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "停止" } }
+      }
+    },
+    "chat.attachment.placeholder" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "[Attachment]" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "[附件]" } }
+      }
+    },
+    "chat.code.copied" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Copied" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已复制" } }
+      }
+    },
+    "chat.code.copy" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Copy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "复制" } }
+      }
+    },
+    "chat.composer.attach" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Attach File" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "添加附件" } }
+      }
+    },
+    "chat.composer.clear_quote" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove Quote" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "取消引用" } }
+      }
+    },
+    "chat.composer.placeholder" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Message Fairy..." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "发消息给助手..." } }
+      }
+    },
+    "chat.composer.send" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Send" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "发送" } }
+      }
+    },
+    "chat.composer.stop" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Stop Generating" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "停止生成" } }
+      }
+    },
+    "chat.find.placeholder" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Find in conversation..." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在当前对话中查找..." } }
+      }
+    },
+    "chat.question.next_step" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Next ({{current}}/{{total}})" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "下一题 ({{current}}/{{total}})" } }
+      }
+    },
+    "chat.question.or_reply_in_chat" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Or reply in chat" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "或直接发消息回复" } }
+      }
+    },
+    "chat.question.other_placeholder" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Custom answer..." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "补充说明..." } }
+      }
+    },
+    "chat.question.skip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Skip" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跳过" } }
+      }
+    },
+    "chat.question.status_answered" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Answered" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已回答" } }
+      }
+    },
+    "chat.question.status_skipped" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Skipped" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已跳过" } }
+      }
+    },
+    "chat.question.submit" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Submit" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "提交" } }
+      }
+    },
+    "chat.status.thinking" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Thinking…" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "思考中…" } }
+      }
+    },
+    "chat.table.expand_full_width" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Expand Full Width" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "全宽展开" } }
+      }
+    },
+    "chat.table.sheet_title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Table Preview" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "表格预览" } }
+      }
+    },
+    "chat.todo.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Tasks" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "任务进度" } }
+      }
+    },
     "common.cancel" : {
       "extractionState" : "manual",
       "localizations" : {
@@ -288,11 +498,88 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "取消" } }
       }
     },
+    "common.close" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Close" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "关闭" } }
+      }
+    },
     "common.save" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Save" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "保存" } }
+      }
+    },
+    "inspector.close_tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Close Inspector" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "收起侧栏详情" } }
+      }
+    },
+    "inspector.memory.empty_body" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Memories saved by this assistant will appear here." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "助手记录的长期记忆将展示在此处。" } }
+      }
+    },
+    "inspector.memory.empty_title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Assistant Memory" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "助手记忆" } }
+      }
+    },
+    "inspector.reminders.empty_body" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Scheduled reminders for this assistant will appear here." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "当前助手的定时提醒将展示在此处。" } }
+      }
+    },
+    "inspector.reminders.empty_title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Reminders" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "定时提醒" } }
+      }
+    },
+    "inspector.settings.section_body" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Customize assistant appearance, behavior, and connected tools." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "管理助手的外观、行为与连接的工具。" } }
+      }
+    },
+    "inspector.settings.section_title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Assistant Settings" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "助手设置" } }
+      }
+    },
+    "inspector.tab.memory" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Memory" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "记忆" } }
+      }
+    },
+    "inspector.tab.reminders" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Reminders" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "提醒" } }
+      }
+    },
+    "inspector.tab.settings" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Settings" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "设置" } }
       }
     },
     "language.option.en" : {
@@ -456,11 +743,25 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "剪切" } }
       }
     },
+    "menu.edit.find" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Find in Conversation..." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在对话中查找..." } }
+      }
+    },
     "menu.edit.paste" : {
       "extractionState" : "manual",
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Paste" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "粘贴" } }
+      }
+    },
+    "menu.edit.search" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Search..." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "全局搜索..." } }
       }
     },
     "menu.edit.select_all" : {
@@ -475,6 +776,41 @@
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Edit" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "编辑" } }
+      }
+    },
+    "menu.file.new_assistant" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "New Assistant..." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建助手..." } }
+      }
+    },
+    "menu.file.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "File" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "文件" } }
+      }
+    },
+    "menu.view.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "View" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示" } }
+      }
+    },
+    "menu.view.toggle_inspector" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Toggle Inspector" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示/隐藏右侧详情栏" } }
+      }
+    },
+    "menu.view.toggle_sidebar" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Toggle Sidebar" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "展开/收起左侧边栏" } }
       }
     },
     "menu.window.close" : {
@@ -503,6 +839,139 @@
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Zoom" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "缩放" } }
+      }
+    },
+    "new_bot.create_action" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Create Assistant" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "创建助手" } }
+      }
+    },
+    "new_bot.name_label" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Assistant Name" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "助手名称" } }
+      }
+    },
+    "new_bot.name_placeholder" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "e.g. Research Partner" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "例如：研究伙伴" } }
+      }
+    },
+    "new_bot.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "New Assistant" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建助手" } }
+      }
+    },
+    "sidebar.admin_console_tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Admin Console" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "管理后台" } }
+      }
+    },
+    "sidebar.connections_tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Connections" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "连接" } }
+      }
+    },
+    "sidebar.empty_preview" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "No messages yet" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂无消息" } }
+      }
+    },
+    "sidebar.menu.delete" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Delete Assistant" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "删除助手" } }
+      }
+    },
+    "sidebar.menu.mark_read" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Mark as Read" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "标为已读" } }
+      }
+    },
+    "sidebar.menu.move_to_section" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Move to Group" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移动到分组" } }
+      }
+    },
+    "sidebar.menu.open_in_new_window" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Open in New Window" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在新窗口打开" } }
+      }
+    },
+    "sidebar.menu.pin" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Pin to Top" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "置顶" } }
+      }
+    },
+    "sidebar.menu.ungrouped" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Ungrouped" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "未分组" } }
+      }
+    },
+    "sidebar.menu.unpin" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Unpin" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "取消置顶" } }
+      }
+    },
+    "sidebar.new_assistant_tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "New Assistant (⌘N)" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新建助手 (⌘N)" } }
+      }
+    },
+    "sidebar.pin_drop_hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Drop here to pin" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "拖放到此处置顶" } }
+      }
+    },
+    "sidebar.search_tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Search (⌘K)" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "搜索 (⌘K)" } }
+      }
+    },
+    "sidebar.settings_tooltip" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Settings" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "偏好设置" } }
+      }
+    },
+    "window.main.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Fairy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "Fairy" } }
       }
     }
   },

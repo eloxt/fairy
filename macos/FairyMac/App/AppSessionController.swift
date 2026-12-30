@@ -15,9 +15,14 @@ public protocol NetworkPathMonitoring: AnyObject {
 @MainActor
 public final class SystemNetworkPathMonitor: NetworkPathMonitoring {
     private let queue = DispatchQueue(label: "com.eloxt.fairy.network.path-monitor", qos: .utility)
-    private var monitor: NWPathMonitor?
+    private nonisolated(unsafe) var monitor: NWPathMonitor?
 
     public init() {}
+
+    deinit {
+        monitor?.pathUpdateHandler = nil
+        monitor?.cancel()
+    }
 
     public func start(onPathUpdate: @escaping @MainActor (Bool) -> Void) {
         stop()
@@ -117,6 +122,7 @@ public final class AppSessionController {
     private let networkMonitor: (any NetworkPathMonitoring)?
     private var lastKnownNetworkSatisfied: Bool?
     private var isMonitoringNetwork: Bool = false
+    private var isRecoveringForeground: Bool = false
     private var sessionGeneration: UInt64 = 0
     private var cachedDeviceID: String?
 
@@ -289,6 +295,11 @@ public final class AppSessionController {
         FairyErrorLocalizer.localize(error, locale: languageCoordinator.resolvedBundleCode)
     }
 
+    /// Returns the active `FairyAPIClient`, constructing one lazily if not yet initialized.
+    public func activeAPIClient() throws -> FairyAPIClient {
+        try ensureAPIClient()
+    }
+
     // MARK: - Network Reachability Recovery (`NWPathMonitor`)
 
     public func startNetworkMonitoring() {
@@ -309,11 +320,14 @@ public final class AppSessionController {
         let previous = lastKnownNetworkSatisfied
         lastKnownNetworkSatisfied = isSatisfied
 
-        guard isSatisfied else { return }
+        guard isSatisfied, !isRecoveringForeground else { return }
         // Trigger automatic re-verification when recovering from offline (either path transition or offline session).
         if previous == false || isOfflineSession {
+            isRecoveringForeground = true
             Task { @MainActor [weak self] in
-                await self?.handleForegroundRecovery()
+                guard let self else { return }
+                defer { self.isRecoveringForeground = false }
+                await self.handleForegroundRecovery()
             }
         }
     }
@@ -389,13 +403,19 @@ public final class AppSessionController {
         }
         guard blockedAccountGateStatus == nil else { return }
 
+        let expectedGen = sessionGeneration
         do {
             _ = try await refreshAccountStatus()
         } catch FairyAPIError.unauthorized {
-            await performLocalCleanupOnAuthFailure()
+            // `refreshAccountStatus()` already invoked `performLocalCleanupOnAuthFailure()`
+            // and incremented `sessionGeneration` when matching `expectedGen`.
+            // Guard against redundant teardown or tearing down a freshly authenticated session.
+            if sessionGeneration == expectedGen {
+                await performLocalCleanupOnAuthFailure()
+            }
         } catch {
             // Keep existing session state on transient network failure.
-            if isAuthenticated {
+            if sessionGeneration == expectedGen, isAuthenticated {
                 isOfflineSession = true
             }
         }

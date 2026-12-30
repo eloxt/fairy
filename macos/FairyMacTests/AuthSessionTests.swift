@@ -715,4 +715,136 @@ final class AuthSessionTests: XCTestCase {
         session.stopNetworkMonitoring()
         XCTAssertFalse(mockMonitor.isStarted)
     }
+
+    @MainActor
+    func testSystemNetworkPathMonitorDeinitAndInFlightRecoveryDedupe() async throws {
+        // 1. Verify SystemNetworkPathMonitor deinit cancels cleanly without crash or hang.
+        do {
+            let sysMonitor = SystemNetworkPathMonitor()
+            sysMonitor.start { _ in }
+            // Intentionally drop without calling stop(); deinit must cancel NWPathMonitor cleanly.
+        }
+
+        // 2. Verify consecutive rapid .satisfied updates do NOT dispatch redundant /v1/auth/me calls.
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let activeUser = makeUser(id: "u-dedupe", status: .active)
+        let authBody = try makeEnvelopeData(makeAuthResponse(user: activeUser))
+        let meBody = try makeEnvelopeData(MeResponse(user: activeUser, activeModelSupportsVision: true))
+
+        actor Counter {
+            var meCalls = 0
+            func inc() -> Int {
+                meCalls += 1
+                return meCalls
+            }
+        }
+        let counter = Counter()
+
+        let transport = MockHTTPTransport { req in
+            switch req.url.path {
+            case "/v1/auth/login":
+                return HTTPResponse(statusCode: 200, body: authBody)
+            case "/v1/auth/me":
+                _ = await counter.inc()
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                return HTTPResponse(statusCode: 200, body: meBody)
+            default:
+                return HTTPResponse(statusCode: 404)
+            }
+        }
+
+        let tokenStore = InMemoryTokenStore()
+        let lang = LanguageCoordinator(defaults: defaults)
+        let loginSession = AppSessionController(
+            tokenStore: tokenStore,
+            defaults: defaults,
+            languageCoordinator: lang,
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await loginSession.login(email: "alice@fairy.test", password: "password123")
+
+        // Reset offline session using mock monitor.
+        await transport.setHandler { _ in throw FairyAPIError.transportError("offline") }
+        let mockMonitor = MockNetworkPathMonitor()
+        let session = AppSessionController(
+            tokenStore: tokenStore,
+            defaults: defaults,
+            languageCoordinator: lang,
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: true,
+            networkMonitor: mockMonitor
+        )
+        session.startNetworkMonitoring()
+        await session.restoreSessionIfPossible()
+        XCTAssertTrue(session.isOfflineSession)
+
+        // Restore slow /v1/auth/me endpoint and burst multiple .satisfied transitions (Wi-Fi/IPv6/VPN).
+        let burstCounter = Counter()
+        await transport.setHandler { req in
+            if req.url.path == "/v1/auth/me" {
+                _ = await burstCounter.inc()
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                return HTTPResponse(statusCode: 200, body: meBody)
+            }
+            return HTTPResponse(statusCode: 404)
+        }
+
+        mockMonitor.emit(satisfied: false)
+        mockMonitor.emit(satisfied: true)
+        mockMonitor.emit(satisfied: true)
+        mockMonitor.emit(satisfied: true)
+
+        for _ in 0..<30 where session.isOfflineSession {
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let totalBurstMeCalls = await burstCounter.meCalls
+        XCTAssertEqual(totalBurstMeCalls, 1, "Rapid consecutive .satisfied events must dedupe to a single in-flight /v1/auth/me recovery")
+        XCTAssertFalse(session.isOfflineSession)
+        session.stopNetworkMonitoring()
+    }
+
+    @MainActor
+    func testForegroundRecoveryUnauthorizedDoesNotDoubleCleanUp() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let activeUser = makeUser(id: "u-unauth-gen", status: .active)
+        let authBody = try makeEnvelopeData(makeAuthResponse(user: activeUser))
+        let meBody = try makeEnvelopeData(MeResponse(user: activeUser, activeModelSupportsVision: true))
+
+        let transport = MockHTTPTransport { req in
+            switch req.url.path {
+            case "/v1/auth/login": return HTTPResponse(statusCode: 200, body: authBody)
+            case "/v1/auth/me": return HTTPResponse(statusCode: 200, body: meBody)
+            default: return HTTPResponse(statusCode: 404)
+            }
+        }
+        let tokenStore = InMemoryTokenStore()
+        let session = AppSessionController(
+            tokenStore: tokenStore,
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults),
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await session.login(email: "alice@fairy.test", password: "password123")
+        XCTAssertEqual(session.rootRoute, .main)
+
+        // Revoke token on server -> GET /v1/auth/me and /v1/auth/refresh return 401.
+        await transport.setHandler { _ in
+            HTTPResponse(statusCode: 401)
+        }
+
+        await session.handleForegroundRecovery()
+        XCTAssertEqual(session.rootRoute, .auth)
+        XCTAssertFalse(session.isAuthenticated)
+        let creds = try await tokenStore.load()
+        XCTAssertNil(creds)
+    }
 }
