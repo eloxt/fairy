@@ -79,11 +79,18 @@ public final class SCKWatch: Sendable {
         Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
     }
 
+    public static func safeNanoseconds(fromSeconds seconds: TimeInterval) -> UInt64 {
+        guard seconds.isFinite, seconds > 0 else { return 1 }
+        let clamped = min(seconds, 3_600.0)
+        return max(1, UInt64(clamped * 1_000_000_000.0))
+    }
+
     public init(
         busyAfter: TimeInterval = SCKWatch.defaultBusyAfter,
         now: @escaping @Sendable () -> TimeInterval = SCKWatch.monotonicNow
     ) {
-        self.busyAfter = max(0.001, busyAfter)
+        let sanitized = busyAfter.isFinite ? busyAfter : SCKWatch.defaultBusyAfter
+        self.busyAfter = min(3_600.0, max(0.001, sanitized))
         self.now = now
     }
 
@@ -153,7 +160,8 @@ public final class SCKWatch: Sendable {
         operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
         let token = try track(label, refuseWhenBusy: refuseWhenBusy)
-        let effectiveTimeout = max(0.001, timeout ?? busyAfter)
+        let rawTimeout = timeout ?? busyAfter
+        let effectiveTimeout = min(3_600.0, max(0.001, rawTimeout.isFinite ? rawTimeout : busyAfter))
         let bridge = OperationBridge<T>()
 
         // Run the underlying SCK call outside the TaskGroup so a wedged XPC call cannot
@@ -175,9 +183,9 @@ public final class SCKWatch: Sendable {
                 await bridge.wait()
             }
             group.addTask {
-                let ns = UInt64(effectiveTimeout * 1_000_000_000.0)
+                let ns = Self.safeNanoseconds(fromSeconds: effectiveTimeout)
                 do {
-                    try await Task.sleep(nanoseconds: max(1, ns))
+                    try await Task.sleep(nanoseconds: ns)
                     return .failure(
                         ScreenCaptureError.captureBusy(
                             operation: label,

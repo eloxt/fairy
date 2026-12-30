@@ -1,12 +1,27 @@
+import ApplicationServices
 import Foundation
 import os
 import XCTest
 @testable import Fairy
 
 final class ContextProbeSanitizerTests: XCTestCase {
+    // MARK: - Helpers
+
+    private final class ManualClock: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock(initialState: TimeInterval(1000.0))
+
+        var current: TimeInterval {
+            lock.withLock { $0 }
+        }
+
+        func advance(by delta: TimeInterval) {
+            lock.withLock { $0 += delta }
+        }
+    }
+
     // MARK: - ForbiddenTargets
 
-    func testForbiddenTargetsCoversFairyPasswordManagersAndAlmaTCCDaemons() {
+    func testForbiddenTargetsCoversFairyPasswordManagersRealAuthTCCAndAlmaOSChrome() {
         let mustBlock: [String] = [
             // Fairy itself
             "com.eloxt.fairy",
@@ -18,17 +33,22 @@ final class ContextProbeSanitizerTests: XCTestCase {
             "com.1password.1password",
             "com.agilebits.onepassword7",
             "com.agilebits.onepassword-osx",
+            "com.agilebits.onepassword-osx-helper",
             "com.bitwarden.desktop",
             "com.lastpass.lastpass",
             "org.keepassxc.keepassxc",
             "com.dashlane.dashlane",
             "me.proton.pass.electron",
             "in.sinew.enpass-desktop",
-            // System auth & Alma TCC prompts/daemons
+            // Real macOS auth / TCC dialogs & daemons
             "com.apple.loginwindow",
             "com.apple.securityagent",
             "com.apple.SecurityAgent",
             "com.apple.localauthentication",
+            "com.apple.localauthentication.uiagent",
+            "com.apple.localauthentication.remoteuihost",
+            "com.apple.coreauthui",
+            "com.apple.coreservices.uiagent",
             "com.apple.systempreferences",
             "com.apple.tccd",
             "com.apple.tcc.authorizationpromptservice",
@@ -38,6 +58,13 @@ final class ContextProbeSanitizerTests: XCTestCase {
             "com.apple.passwordbreachagent",
             "com.apple.security.keychain-circle-notification",
             "com.apple.security-notification",
+            // Alma 6 OS Chrome targets
+            "com.apple.windowserver",
+            "com.apple.dock",
+            "com.apple.launchpad",
+            "com.apple.notificationcenterui",
+            "com.apple.controlcenter",
+            "com.apple.spotlight",
         ]
 
         for bundleID in mustBlock {
@@ -47,10 +74,18 @@ final class ContextProbeSanitizerTests: XCTestCase {
             )
         }
 
+        XCTAssertTrue(ForbiddenTargets.isForbiddenApp(bundleID: nil, appName: "1Password"))
+        XCTAssertTrue(ForbiddenTargets.isForbiddenApp(bundleID: nil, appName: "Bitwarden Desktop"))
+        XCTAssertTrue(ForbiddenTargets.isForbiddenApp(bundleID: nil, appName: "KeePassXC"))
+        XCTAssertTrue(ForbiddenTargets.isForbiddenApp(bundleID: nil, appName: "Proton Pass"))
+        XCTAssertTrue(ForbiddenTargets.isSensitiveVaultTitle("Bitwarden Web Vault - Google Chrome"))
+        XCTAssertTrue(ForbiddenTargets.isSensitiveVaultTitle("1Password - Safari"))
+
         XCTAssertFalse(ForbiddenTargets.isForbiddenBundleID("com.apple.Safari"))
         XCTAssertFalse(ForbiddenTargets.isForbiddenBundleID("com.microsoft.VSCode"))
         XCTAssertFalse(ForbiddenTargets.isForbiddenBundleID(nil))
         XCTAssertFalse(ForbiddenTargets.isForbiddenBundleID(""))
+        XCTAssertFalse(ForbiddenTargets.isSensitiveVaultTitle("Swift Documentation - Safari"))
     }
 
     func testForbiddenTargetsDetectsEnglishAndChinesePrivateBrowsingTitles() {
@@ -76,7 +111,7 @@ final class ContextProbeSanitizerTests: XCTestCase {
 
     // MARK: - ContextSanitizer
 
-    func testContextSanitizerRedactsHostPaths() {
+    func testContextSanitizerRedactsHostPathsSpacesInHomeAndPreservesRootWord() {
         let input = """
         Opened /Users/alice/Projects/fairy/secret.env and /Volumes/Archive/db.sqlite
         Temp /private/var/folders/xx/yy/tmp.log and C:\\Users\\alice\\notes.txt
@@ -90,9 +125,23 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertFalse(redacted.contains("C:\\Users\\alice"))
         XCTAssertFalse(redacted.contains("file://"))
         XCTAssertTrue(redacted.contains(ContextSanitizer.redactedPathToken))
+
+        // $HOME with spaces must be redacted completely before generic /Users/ regex splits on space.
+        let spaceInput = "Edited /Users/John Doe/Desktop/payroll.xlsx and file:///Users/John Doe/notes.md today"
+        let spaceRedacted = ContextSanitizer.redactHostPaths(spaceInput, homeDirectory: "/Users/John Doe/")
+        XCTAssertFalse(spaceRedacted.contains("John"))
+        XCTAssertFalse(spaceRedacted.contains("Doe"))
+        XCTAssertFalse(spaceRedacted.contains("payroll.xlsx"))
+        XCTAssertFalse(spaceRedacted.contains("notes.md"))
+        XCTAssertEqual(spaceRedacted, "Edited <redacted-path> and <redacted-path> today")
+
+        // Leading "/" in "/root" must be preserved so ordinary prose containing "root" is untouched.
+        let rootProse = "Investigating the root cause in /root/.ssh/id_ed25519"
+        let rootRedacted = ContextSanitizer.redactHostPaths(rootProse, homeDirectory: "/root")
+        XCTAssertEqual(rootRedacted, "Investigating the root cause in <redacted-path>")
     }
 
-    func testContextSanitizerRedactsSecretsAndPEMKeys() {
+    func testContextSanitizerRedactsSecretsPEMKeysAndUnderscorePrefixedEnvVars() {
         let pem = """
         -----BEGIN RSA PRIVATE KEY-----
         MIIEpAIBAAKCAQEAt0testkeybody1234567890
@@ -106,6 +155,10 @@ final class ContextProbeSanitizerTests: XCTestCase {
         github_fine=github_pat_11ABCDEFG_1234567890abcdefghij123456
         aws=AKIAIOSFODNN7EXAMPLE
         auth=Bearer eyJtokenvalue1234567890abcdef
+        DB_PASSWORD=supersecretdbpass
+        OPENAI_API_KEY=plain_api_key_value_99
+        MY_APP_SECRET="quoted_secret_val"
+        keyboard=12345678
         jwt=\(jwt)
         \(pem)
         """
@@ -118,9 +171,14 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertFalse(redacted.contains("github_pat_"))
         XCTAssertFalse(redacted.contains("AKIAIOSFODNN7EXAMPLE"))
         XCTAssertFalse(redacted.contains("eyJtokenvalue1234567890"))
+        XCTAssertFalse(redacted.contains("supersecretdbpass"))
+        XCTAssertFalse(redacted.contains("plain_api_key_value_99"))
+        XCTAssertFalse(redacted.contains("quoted_secret_val"))
         XCTAssertFalse(redacted.contains("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"))
         XCTAssertFalse(redacted.contains("BEGIN RSA PRIVATE KEY"))
-        XCTAssertTrue(redacted.contains(ContextSanitizer.redactedSecretToken))
+        XCTAssertTrue(redacted.contains("DB_PASSWORD=<redacted-secret>"))
+        XCTAssertTrue(redacted.contains("OPENAI_API_KEY=<redacted-secret>"))
+        XCTAssertTrue(redacted.contains("keyboard=12345678"), "Non-secret keys must not be falsely redacted")
     }
 
     func testContextSanitizerStripsSensitiveURLQueryParamsWhileKeepingSafeParams() {
@@ -134,7 +192,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
             XCTAssertFalse(cleaned.contains(forbidden), "URL should not contain \(forbidden): \(cleaned)")
         }
 
-        // Non-http(s) URLs are dropped.
         XCTAssertEqual(ContextSanitizer.sanitizeBrowserURL("file:///Users/alice/secret.txt"), "")
         XCTAssertEqual(ContextSanitizer.sanitizeBrowserURL("javascript:alert(1)"), "")
     }
@@ -157,7 +214,6 @@ final class ContextProbeSanitizerTests: XCTestCase {
         let expectedCount = 2000 + ContextSanitizer.truncatedMiddleMarker.unicodeScalars.count + 1800
         XCTAssertEqual(result.text.unicodeScalars.count, expectedCount)
 
-        // Exactly 4000 scalars must not be truncated.
         let exact = String(repeating: "X", count: 4000)
         let exactResult = ContextSanitizer.sanitizeSelectedText(exact)
         XCTAssertFalse(exactResult.truncated)
@@ -186,60 +242,123 @@ final class ContextProbeSanitizerTests: XCTestCase {
 
     // MARK: - ContextProbeService DI Tests
 
-    private final class MockAXReader: AXContextReading, Sendable {
+    private final class MockAXSession: AXProbeSession, @unchecked Sendable {
         struct Counters: Sendable {
             var titleCalls = 0
             var urlCalls = 0
+            var acquireFocusedCalls = 0
             var roleCalls = 0
+            var subroleCalls = 0
             var selectedTextCalls = 0
+            var observedHopTimeouts: [Float] = []
         }
 
         let windowTitle: String?
         let browserURL: String?
-        let roles: FocusedAXElementRoles?
+        let acquireFocusedSucceeds: Bool
+        let roleResult: AXStringReadResult
+        let subroleResult: AXStringReadResult
         let selectedText: String?
+        let onEachHop: (@Sendable () -> Void)?
         let counters = OSAllocatedUnfairLock(initialState: Counters())
 
         init(
             windowTitle: String? = nil,
             browserURL: String? = nil,
-            roles: FocusedAXElementRoles? = nil,
-            selectedText: String? = nil
+            acquireFocusedSucceeds: Bool = true,
+            roleResult: AXStringReadResult = .value("AXTextArea"),
+            subroleResult: AXStringReadResult = .unsupportedOrNoValue,
+            selectedText: String? = nil,
+            onEachHop: (@Sendable () -> Void)? = nil
         ) {
             self.windowTitle = windowTitle
             self.browserURL = browserURL
-            self.roles = roles
+            self.acquireFocusedSucceeds = acquireFocusedSucceeds
+            self.roleResult = roleResult
+            self.subroleResult = subroleResult
             self.selectedText = selectedText
+            self.onEachHop = onEachHop
         }
 
-        func readFocusedWindowTitle(pid: pid_t, messagingTimeout: Float) -> String? {
-            counters.withLock { $0.titleCalls += 1 }
+        func readFocusedWindowTitle(timeout: Float) -> String? {
+            counters.withLock {
+                $0.titleCalls += 1
+                $0.observedHopTimeouts.append(timeout)
+            }
+            onEachHop?()
             return windowTitle
         }
 
-        func readBrowserURL(pid: pid_t, messagingTimeout: Float, deadline: TimeInterval) -> String? {
-            counters.withLock { $0.urlCalls += 1 }
+        func readBrowserURL(
+            maxHopTimeout: Float,
+            deadline: TimeInterval,
+            now: @Sendable () -> TimeInterval
+        ) -> String? {
+            let remaining = deadline - now()
+            guard remaining > ContextProbeService.minimumHopRemaining else { return nil }
+            let hop = min(maxHopTimeout, Float(remaining))
+            counters.withLock {
+                $0.urlCalls += 1
+                $0.observedHopTimeouts.append(hop)
+            }
+            onEachHop?()
             return browserURL
         }
 
-        func readFocusedElementRoles(pid: pid_t, messagingTimeout: Float) -> FocusedAXElementRoles? {
-            counters.withLock { $0.roleCalls += 1 }
-            return roles
+        func acquireFocusedElement(timeout: Float) -> Bool {
+            counters.withLock {
+                $0.acquireFocusedCalls += 1
+                $0.observedHopTimeouts.append(timeout)
+            }
+            onEachHop?()
+            return acquireFocusedSucceeds
         }
 
-        func readFocusedSelectedText(pid: pid_t, messagingTimeout: Float) -> String? {
-            counters.withLock { $0.selectedTextCalls += 1 }
+        func readFocusedRole(timeout: Float) -> AXStringReadResult {
+            counters.withLock {
+                $0.roleCalls += 1
+                $0.observedHopTimeouts.append(timeout)
+            }
+            onEachHop?()
+            return roleResult
+        }
+
+        func readFocusedSubrole(timeout: Float) -> AXStringReadResult {
+            counters.withLock {
+                $0.subroleCalls += 1
+                $0.observedHopTimeouts.append(timeout)
+            }
+            onEachHop?()
+            return subroleResult
+        }
+
+        func readFocusedSelectedText(timeout: Float) -> String? {
+            counters.withLock {
+                $0.selectedTextCalls += 1
+                $0.observedHopTimeouts.append(timeout)
+            }
+            onEachHop?()
             return selectedText
         }
     }
 
-    func testProbeForbiddenAppReturnsEmptyAndSkipsAllAXCalls() {
-        let reader = MockAXReader(
+    private struct MockAXReader: AXContextReading {
+        let session: MockAXSession
+
+        func openSession(pid: pid_t) -> (any AXProbeSession)? {
+            session
+        }
+    }
+
+    func testProbeForbiddenAppSkipsCGWindowListAndAllAXCalls() {
+        let session = MockAXSession(
             windowTitle: "Vault",
             browserURL: "https://example.com",
-            roles: FocusedAXElementRoles(role: "AXTextField", subrole: nil),
+            roleResult: .value("AXTextField"),
+            subroleResult: .unsupportedOrNoValue,
             selectedText: "super-secret-password"
         )
+        let windowInfoCalled = OSAllocatedUnfairLock(initialState: false)
         let axTrustCalled = OSAllocatedUnfairLock(initialState: false)
 
         let service = ContextProbeService(
@@ -247,16 +366,18 @@ final class ContextProbeSanitizerTests: XCTestCase {
                 axTrustCalled.withLock { $0 = true }
                 return true
             },
-            frontmostProvider: {
-                FrontmostApplicationInfo(
+            identityProvider: {
+                FrontmostAppIdentity(
                     bundleID: "com.1password.1password",
                     appName: "1Password",
-                    pid: 4242,
-                    windowID: 99,
-                    fallbackWindowTitle: "All Items"
+                    pid: 4242
                 )
             },
-            axReader: reader
+            windowInfoProvider: { _ in
+                windowInfoCalled.withLock { $0 = true }
+                return TopWindowInfo(windowID: 99, fallbackWindowTitle: "All Items")
+            },
+            axReader: MockAXReader(session: session)
         )
 
         let snapshot = service.captureFrontmostContext()
@@ -264,34 +385,35 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertTrue(snapshot.skipSensitive)
         XCTAssertTrue(snapshot.isEmpty)
         XCTAssertFalse(snapshot.hasAppChip)
+        XCTAssertFalse(windowInfoCalled.withLock { $0 }, "CGWindowListCopyWindowInfo must never run for forbidden apps")
         XCTAssertFalse(axTrustCalled.withLock { $0 })
-        let counts = reader.counters.withLock { $0 }
+        let counts = session.counters.withLock { $0 }
         XCTAssertEqual(counts.titleCalls, 0)
         XCTAssertEqual(counts.urlCalls, 0)
-        XCTAssertEqual(counts.roleCalls, 0)
+        XCTAssertEqual(counts.acquireFocusedCalls, 0)
         XCTAssertEqual(counts.selectedTextCalls, 0)
     }
 
     func testProbeUntrustedAXSilentlyDegradesToL0AppChip() {
-        let reader = MockAXReader(
+        let session = MockAXSession(
             windowTitle: "Should Not Be Read",
             browserURL: "https://should-not-be-read.example",
-            roles: FocusedAXElementRoles(role: "AXTextArea", subrole: nil),
             selectedText: "should not be read"
         )
 
         let service = ContextProbeService(
             isAXTrusted: { false },
-            frontmostProvider: {
-                FrontmostApplicationInfo(
+            identityProvider: {
+                FrontmostAppIdentity(
                     bundleID: "com.apple.Safari",
                     appName: "Safari",
-                    pid: 1001,
-                    windowID: 77,
-                    fallbackWindowTitle: "L0 Title"
+                    pid: 1001
                 )
             },
-            axReader: reader
+            windowInfoProvider: { _ in
+                TopWindowInfo(windowID: 77, fallbackWindowTitle: "L0 Title")
+            },
+            axReader: MockAXReader(session: session)
         )
 
         let snapshot = service.captureFrontmostContext()
@@ -304,67 +426,89 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertEqual(snapshot.browserURL, "")
         XCTAssertEqual(snapshot.selectedText, "")
         XCTAssertEqual(snapshot.windowID, 77)
-        let counts = reader.counters.withLock { $0 }
+        let counts = session.counters.withLock { $0 }
         XCTAssertEqual(counts.titleCalls, 0)
         XCTAssertEqual(counts.urlCalls, 0)
-        XCTAssertEqual(counts.roleCalls, 0)
         XCTAssertEqual(counts.selectedTextCalls, 0)
     }
 
-    func testProbeSkipsSelectionForAXSecureTextField() {
-        let reader = MockAXReader(
+    func testProbeSkipsSelectionForSecureRoleSubroleAndFailsClosedOnAXTimeout() {
+        // Case 1: AXSecureTextField in subrole while role is generic AXTextField.
+        let subroleSecureSession = MockAXSession(
             windowTitle: "Sign In",
             browserURL: "https://accounts.example.com/login",
-            roles: FocusedAXElementRoles(role: "AXSecureTextField", subrole: nil),
+            roleResult: .value("AXTextField"),
+            subroleResult: .value("AXSecureTextField"),
             selectedText: "hunter2-password"
         )
-
-        let service = ContextProbeService(
+        let subroleService = ContextProbeService(
             isAXTrusted: { true },
-            frontmostProvider: {
-                FrontmostApplicationInfo(
-                    bundleID: "com.google.Chrome",
-                    appName: "Google Chrome",
-                    pid: 2002,
-                    windowID: 88
-                )
+            identityProvider: {
+                FrontmostAppIdentity(bundleID: "com.google.Chrome", appName: "Google Chrome", pid: 2002)
             },
-            axReader: reader
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 88) },
+            axReader: MockAXReader(session: subroleSecureSession)
         )
+        let subroleSnap = subroleService.captureFrontmostContext()
+        XCTAssertEqual(subroleSnap.selectedText, "")
+        XCTAssertEqual(subroleSecureSession.counters.withLock { $0.acquireFocusedCalls }, 1)
+        XCTAssertEqual(subroleSecureSession.counters.withLock { $0.selectedTextCalls }, 0)
 
-        let snapshot = service.captureFrontmostContext()
+        // Case 2: AXRole read times out (.failed(cannotComplete)) -> fail closed!
+        let roleTimeoutSession = MockAXSession(
+            windowTitle: "Sign In",
+            roleResult: .failed(AXError.cannotComplete.rawValue),
+            subroleResult: .unsupportedOrNoValue,
+            selectedText: "must-not-read-on-role-timeout"
+        )
+        let roleTimeoutService = ContextProbeService(
+            isAXTrusted: { true },
+            identityProvider: {
+                FrontmostAppIdentity(bundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 2003)
+            },
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 89) },
+            axReader: MockAXReader(session: roleTimeoutSession)
+        )
+        let roleTimeoutSnap = roleTimeoutService.captureFrontmostContext()
+        XCTAssertEqual(roleTimeoutSnap.selectedText, "")
+        XCTAssertEqual(roleTimeoutSession.counters.withLock { $0.selectedTextCalls }, 0)
 
-        XCTAssertFalse(snapshot.skipSensitive)
-        XCTAssertFalse(snapshot.axDegraded)
-        XCTAssertEqual(snapshot.appName, "Google Chrome")
-        XCTAssertEqual(snapshot.windowTitle, "Sign In")
-        XCTAssertEqual(snapshot.browserURL, "https://accounts.example.com/login")
-        XCTAssertEqual(snapshot.selectedText, "")
-        XCTAssertFalse(snapshot.hasSelectedTextChip)
-        let counts = reader.counters.withLock { $0 }
-        XCTAssertEqual(counts.roleCalls, 1)
-        XCTAssertEqual(counts.selectedTextCalls, 0, "AXSelectedText must never be read for AXSecureTextField")
+        // Case 3: AXSubrole read times out (.failed(cannotComplete)) -> fail closed!
+        let subroleTimeoutSession = MockAXSession(
+            windowTitle: "Sign In",
+            roleResult: .value("AXTextField"),
+            subroleResult: .failed(AXError.cannotComplete.rawValue),
+            selectedText: "must-not-read-on-subrole-timeout"
+        )
+        let subroleTimeoutService = ContextProbeService(
+            isAXTrusted: { true },
+            identityProvider: {
+                FrontmostAppIdentity(bundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 2004)
+            },
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 90) },
+            axReader: MockAXReader(session: subroleTimeoutSession)
+        )
+        let subroleTimeoutSnap = subroleTimeoutService.captureFrontmostContext()
+        XCTAssertEqual(subroleTimeoutSnap.selectedText, "")
+        XCTAssertEqual(subroleTimeoutSession.counters.withLock { $0.selectedTextCalls }, 0)
     }
 
     func testProbePrivateBrowsingRedactsTitleURLAndSelection() {
-        let reader = MockAXReader(
+        let session = MockAXSession(
             windowTitle: "Secret Page - \u{65E0}\u{75D5}\u{6D4F}\u{89C8}",
             browserURL: "https://private.example.com/secret",
-            roles: FocusedAXElementRoles(role: "AXTextArea", subrole: nil),
+            roleResult: .value("AXTextArea"),
+            subroleResult: .unsupportedOrNoValue,
             selectedText: "private text"
         )
 
         let service = ContextProbeService(
             isAXTrusted: { true },
-            frontmostProvider: {
-                FrontmostApplicationInfo(
-                    bundleID: "com.apple.Safari",
-                    appName: "Safari",
-                    pid: 3003,
-                    windowID: 91
-                )
+            identityProvider: {
+                FrontmostAppIdentity(bundleID: "com.apple.Safari", appName: "Safari", pid: 3003)
             },
-            axReader: reader
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 91) },
+            axReader: MockAXReader(session: session)
         )
 
         let snapshot = service.captureFrontmostContext()
@@ -375,9 +519,83 @@ final class ContextProbeSanitizerTests: XCTestCase {
         XCTAssertEqual(snapshot.windowTitle, "")
         XCTAssertEqual(snapshot.browserURL, "")
         XCTAssertEqual(snapshot.selectedText, "")
-        let counts = reader.counters.withLock { $0 }
+        let counts = session.counters.withLock { $0 }
         XCTAssertEqual(counts.urlCalls, 0)
         XCTAssertEqual(counts.selectedTextCalls, 0)
+    }
+
+    func testProbeClampsPerHopTimeoutsToRemaining80msBudgetAndStopsWhenExpired() {
+        let clock = ManualClock()
+        // Advance clock by 30ms on each AX hop:
+        // Hop 1 (title): remaining=80ms -> clamped to 40ms, then clock += 30ms (remaining=50ms)
+        // Hop 2 (url):   remaining=50ms -> clamped to 40ms, then clock += 30ms (remaining=20ms)
+        // Hop 3 (acquire): remaining=20ms -> clamped to 20ms, then clock += 30ms (remaining=-10ms -> abort!)
+        let session = MockAXSession(
+            windowTitle: "Article",
+            browserURL: "https://swift.org",
+            roleResult: .value("AXTextArea"),
+            subroleResult: .unsupportedOrNoValue,
+            selectedText: "should not reach selection after budget exhausted",
+            onEachHop: { clock.advance(by: 0.030) }
+        )
+
+        let service = ContextProbeService(
+            totalBudget: 0.08,
+            axMessagingTimeout: 0.04,
+            now: { clock.current },
+            isAXTrusted: { true },
+            identityProvider: {
+                FrontmostAppIdentity(bundleID: "com.apple.Safari", appName: "Safari", pid: 6006)
+            },
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 12) },
+            axReader: MockAXReader(session: session)
+        )
+
+        let snapshot = service.captureFrontmostContext()
+        let counts = session.counters.withLock { $0 }
+
+        XCTAssertEqual(snapshot.windowTitle, "Article")
+        XCTAssertEqual(snapshot.browserURL, "https://swift.org")
+        XCTAssertEqual(snapshot.selectedText, "")
+        XCTAssertEqual(counts.selectedTextCalls, 0, "Expired 80ms budget must abort before selection read")
+        XCTAssertEqual(counts.observedHopTimeouts.count, 3)
+        XCTAssertEqual(Double(counts.observedHopTimeouts[0]), 0.04, accuracy: 0.002)
+        XCTAssertEqual(Double(counts.observedHopTimeouts[1]), 0.04, accuracy: 0.002)
+        XCTAssertEqual(Double(counts.observedHopTimeouts[2]), 0.02, accuracy: 0.002)
+    }
+
+    func testCaptureFrontmostContextAsyncReturnsWithin80msWhenIPCBlocksFor500ms() async {
+        let blockingSession = MockAXSession(
+            windowTitle: "Slow Window",
+            onEachHop: {
+                // Simulate a wedged Mach IPC call blocking for 500ms on the probe thread.
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+        )
+
+        let service = ContextProbeService(
+            totalBudget: 0.08,
+            isAXTrusted: { true },
+            identityProvider: {
+                FrontmostAppIdentity(bundleID: "com.apple.Notes", appName: "Notes", pid: 7007)
+            },
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 44) },
+            axReader: MockAXReader(session: blockingSession)
+        )
+
+        let started = ContextProbeService.monotonicNow()
+        let snapshot = await service.captureFrontmostContextAsync(timeout: 0.08)
+        let elapsed = ContextProbeService.monotonicNow() - started
+
+        XCTAssertLessThan(
+            elapsed,
+            0.25,
+            "captureFrontmostContextAsync must return promptly at 80ms without waiting for a 500ms hung IPC"
+        )
+        XCTAssertEqual(snapshot.appName, "Notes")
+        XCTAssertTrue(snapshot.axDegraded, "Timed-out async probe must return degraded L0 app chip")
+        XCTAssertEqual(snapshot.windowTitle, "")
+        XCTAssertEqual(snapshot.selectedText, "")
     }
 
     func testProbeSanitizesPathsSecretsAndRecognizesAllMajorBrowsers() {
@@ -401,24 +619,21 @@ final class ContextProbeSanitizerTests: XCTestCase {
         }
         XCTAssertFalse(ContextProbeService.isBrowserBundleID("com.apple.Terminal"))
 
-        let reader = MockAXReader(
+        let session = MockAXSession(
             windowTitle: "Review /Users/alice/repo/config.yaml",
             browserURL: "https://github.com/org/repo/pull/1?tab=files&token=secret123&api_key=k999",
-            roles: FocusedAXElementRoles(role: "AXTextArea", subrole: nil),
+            roleResult: .value("AXTextArea"),
+            subroleResult: .unsupportedOrNoValue,
             selectedText: "export OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890 in /Volumes/Work/app"
         )
 
         let service = ContextProbeService(
             isAXTrusted: { true },
-            frontmostProvider: {
-                FrontmostApplicationInfo(
-                    bundleID: "company.thebrowser.Browser",
-                    appName: "Arc",
-                    pid: 5005,
-                    windowID: 123
-                )
+            identityProvider: {
+                FrontmostAppIdentity(bundleID: "company.thebrowser.Browser", appName: "Arc", pid: 5005)
             },
-            axReader: reader
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 123) },
+            axReader: MockAXReader(session: session)
         )
 
         let snapshot = service.captureFrontmostContext()

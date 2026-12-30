@@ -32,12 +32,13 @@ public enum GlobalHotKeySlot: String, CaseIterable, Sendable, Hashable {
     }
 }
 
-/// Errors raised when parsing or registering global hotkeys.
-public enum GlobalHotKeyError: Error, Equatable, Sendable, LocalizedError {
+/// Errors raised when parsing, registering, or resuming global hotkeys.
+public indirect enum GlobalHotKeyError: Error, Equatable, Sendable, LocalizedError {
     case invalidShortcut(String)
     case conflictingShortcut(existingSlot: GlobalHotKeySlot)
     case carbonRegistrationFailed(status: OSStatus)
     case eventHandlerInstallFailed(status: OSStatus)
+    case partialResumeFailed(failures: [GlobalHotKeySlot: GlobalHotKeyError])
 
     public var errorDescription: String? {
         switch self {
@@ -49,6 +50,9 @@ public enum GlobalHotKeyError: Error, Equatable, Sendable, LocalizedError {
             return "Carbon RegisterEventHotKey failed with OSStatus \(status)."
         case let .eventHandlerInstallFailed(status):
             return "Carbon InstallEventHandler failed with OSStatus \(status)."
+        case let .partialResumeFailed(failures):
+            let slotNames = failures.keys.map(\.rawValue).sorted().joined(separator: ", ")
+            return "Failed to resume global hotkey slots: \(slotNames)."
         }
     }
 }
@@ -77,7 +81,7 @@ public struct GlobalHotKeyDescriptor: Equatable, Hashable, Sendable {
         return parts.joined(separator: "+")
     }
 
-    /// Compact macOS menu symbol representation (e.g. `⌥Space`, `⌘⇧F`).
+    /// Compact macOS menu symbol representation (e.g. `⌥Space`, `⇧⌘F`).
     public var displaySymbols: String {
         var symbols = ""
         if (carbonModifiers & UInt32(controlKey)) != 0 { symbols.append("\u{2303}") }
@@ -111,7 +115,6 @@ public struct GlobalHotKeyDescriptor: Equatable, Hashable, Sendable {
 
             if let modFlag = modifierBit(for: lowered) {
                 if isLast && keyToken == nil {
-                    // Modifier-only chord is invalid for global hotkey registration.
                     throw GlobalHotKeyError.invalidShortcut(raw)
                 }
                 modifiers |= modFlag
@@ -130,7 +133,8 @@ public struct GlobalHotKeyDescriptor: Equatable, Hashable, Sendable {
             throw GlobalHotKeyError.invalidShortcut(raw)
         }
 
-        let isFunctionKey = keyMapping.canonicalName.hasPrefix("F") && keyMapping.canonicalName.count >= 2
+        let isFunctionKey = keyMapping.canonicalName.hasPrefix("F")
+            && keyMapping.canonicalName.count >= 2
             && Int(keyMapping.canonicalName.dropFirst()) != nil
         if modifiers == 0 && !isFunctionKey {
             throw GlobalHotKeyError.invalidShortcut(raw)
@@ -144,7 +148,6 @@ public struct GlobalHotKeyDescriptor: Equatable, Hashable, Sendable {
     }
 
     private static func tokenize(_ input: String) -> [String] {
-        // Support compact symbol syntax like "⌥Space" or "⌘⇧F" alongside "+" delimited syntax.
         var expanded = ""
         for scalar in input.unicodeScalars {
             switch scalar {
@@ -268,65 +271,145 @@ public struct GlobalHotKeyDescriptor: Equatable, Hashable, Sendable {
     ]
 }
 
-/// Injectable low-level hotkey registration backend so production uses Carbon HIToolbox
-/// while unit tests exercise the full manager state machine without registering OS hotkeys.
-public protocol HotKeyBackend: AnyObject, Sendable {
-    func installHandler(_ onTrigger: @escaping @Sendable (GlobalHotKeySlot) -> Void) throws
+/// Main-actor-isolated low-level hotkey registration backend so Carbon HIToolbox APIs
+/// always run strictly on the main thread while unit tests inject an in-memory mock.
+@MainActor
+public protocol HotKeyBackend: AnyObject {
+    func installHandler(_ onTrigger: @escaping @MainActor (GlobalHotKeySlot) -> Void) throws
     func register(slot: GlobalHotKeySlot, descriptor: GlobalHotKeyDescriptor) throws
     func unregister(slot: GlobalHotKeySlot)
     func unregisterAll()
+    func teardown()
+}
+
+/// Independent retained callback target passed to Carbon `InstallEventHandler`.
+/// Holding a weak reference to `CarbonHotKeyBackend` eliminates any use-after-free window
+/// while teardown removes the event handler before releasing the box.
+private final class CarbonCallbackBox {
+    weak var backend: CarbonHotKeyBackend?
+
+    init(backend: CarbonHotKeyBackend) {
+        self.backend = backend
+    }
+}
+
+/// Container storing raw Carbon handles so `deinit` can safely hop cleanup to the main
+/// thread if the owner is ever released without an explicit `@MainActor` `teardown()` call.
+private final class CarbonHandleStorage: @unchecked Sendable {
+    struct Handles: @unchecked Sendable {
+        var eventHandlerRef: EventHandlerRef?
+        var callbackBoxPtr: UnsafeMutableRawPointer?
+        var hotKeyRefs: [GlobalHotKeySlot: EventHotKeyRef] = [:]
+    }
+
+    private let lock = NSLock()
+    private var handles = Handles()
+
+    func storeHandler(ref: EventHandlerRef, boxPtr: UnsafeMutableRawPointer) {
+        lock.lock()
+        defer { lock.unlock() }
+        handles.eventHandlerRef = ref
+        handles.callbackBoxPtr = boxPtr
+    }
+
+    var hasHandler: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return handles.eventHandlerRef != nil
+    }
+
+    func setHotKeyRef(_ ref: EventHotKeyRef, for slot: GlobalHotKeySlot) -> EventHotKeyRef? {
+        lock.lock()
+        defer { lock.unlock() }
+        let old = handles.hotKeyRefs[slot]
+        handles.hotKeyRefs[slot] = ref
+        return old
+    }
+
+    func removeHotKeyRef(for slot: GlobalHotKeySlot) -> EventHotKeyRef? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handles.hotKeyRefs.removeValue(forKey: slot)
+    }
+
+    func removeAllHotKeyRefs() -> [EventHotKeyRef] {
+        lock.lock()
+        defer { lock.unlock() }
+        let refs = Array(handles.hotKeyRefs.values)
+        handles.hotKeyRefs.removeAll()
+        return refs
+    }
+
+    func drainAll() -> Handles {
+        lock.lock()
+        defer { lock.unlock() }
+        let drained = handles
+        handles = Handles()
+        return drained
+    }
+
+    static func releaseHandlesOnMainThread(_ handles: Handles) {
+        for ref in handles.hotKeyRefs.values {
+            UnregisterEventHotKey(ref)
+        }
+        if let handlerRef = handles.eventHandlerRef {
+            RemoveEventHandler(handlerRef)
+        }
+        if let boxPtr = handles.callbackBoxPtr {
+            Unmanaged<CarbonCallbackBox>.fromOpaque(boxPtr).release()
+        }
+    }
 }
 
 /// Production Carbon HIToolbox backend (`InstallEventHandler` + `RegisterEventHotKey` +
-/// `UnregisterEventHotKey`), requiring zero Accessibility permission.
-public final class CarbonHotKeyBackend: HotKeyBackend, Sendable {
+/// `UnregisterEventHotKey`), strictly isolated to `@MainActor` and requiring zero
+/// Accessibility permission.
+@MainActor
+public final class CarbonHotKeyBackend: HotKeyBackend {
     /// Four-character Carbon signature `'FRHK'` (0x4652484B).
-    public static let signature: OSType = 0x4652_484B
+    public nonisolated static let signature: OSType = 0x4652_484B
 
-    private struct PointerBox<T>: @unchecked Sendable {
-        let pointer: T
-    }
-
-    private struct State: Sendable {
-        var eventHandlerRef: PointerBox<EventHandlerRef>?
-        var hotKeyRefs: [GlobalHotKeySlot: PointerBox<EventHotKeyRef>] = [:]
-        var onTrigger: (@Sendable (GlobalHotKeySlot) -> Void)?
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let storage = CarbonHandleStorage()
+    private var onTrigger: (@MainActor (GlobalHotKeySlot) -> Void)?
 
     public init() {}
 
     deinit {
-        unregisterAll()
-        let handlerRef = state.withLock { s -> PointerBox<EventHandlerRef>? in
-            let ref = s.eventHandlerRef
-            s.eventHandlerRef = nil
-            s.onTrigger = nil
-            return ref
-        }
-        if let handlerRef {
-            RemoveEventHandler(handlerRef.pointer)
+        let handles = storage.drainAll()
+        let hasWork = !handles.hotKeyRefs.isEmpty
+            || handles.eventHandlerRef != nil
+            || handles.callbackBoxPtr != nil
+        guard hasWork else { return }
+
+        if Thread.isMainThread {
+            CarbonHandleStorage.releaseHandlesOnMainThread(handles)
+        } else {
+            let box = UncheckedHandlesBox(handles: handles)
+            DispatchQueue.main.async {
+                CarbonHandleStorage.releaseHandlesOnMainThread(box.handles)
+            }
         }
     }
 
-    public static func makeCarbonHotKeyID(for slot: GlobalHotKeySlot) -> EventHotKeyID {
+    private struct UncheckedHandlesBox: @unchecked Sendable {
+        let handles: CarbonHandleStorage.Handles
+    }
+
+    public nonisolated static func makeCarbonHotKeyID(for slot: GlobalHotKeySlot) -> EventHotKeyID {
         EventHotKeyID(signature: signature, id: slot.carbonHotKeyID)
     }
 
-    public func installHandler(_ onTrigger: @escaping @Sendable (GlobalHotKeySlot) -> Void) throws {
-        let needsInstall = state.withLock { s -> Bool in
-            s.onTrigger = onTrigger
-            return s.eventHandlerRef == nil
-        }
-        guard needsInstall else { return }
+    public func installHandler(_ onTrigger: @escaping @MainActor (GlobalHotKeySlot) -> Void) throws {
+        self.onTrigger = onTrigger
+        guard !storage.hasHandler else { return }
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
         var installedRef: EventHandlerRef?
-        let userData = Unmanaged.passUnretained(self).toOpaque()
+        let box = CarbonCallbackBox(backend: self)
+        let userData = Unmanaged.passRetained(box).toOpaque()
 
         let status = InstallEventHandler(
             GetApplicationEventTarget(),
@@ -350,8 +433,10 @@ public final class CarbonHotKeyBackend: HotKeyBackend, Sendable {
                 else {
                     return OSStatus(eventNotHandledErr)
                 }
-                let backend = Unmanaged<CarbonHotKeyBackend>.fromOpaque(userData).takeUnretainedValue()
-                backend.dispatch(slot: slot)
+                let callbackBox = Unmanaged<CarbonCallbackBox>.fromOpaque(userData).takeUnretainedValue()
+                MainActor.assumeIsolated {
+                    callbackBox.backend?.dispatch(slot: slot)
+                }
                 return noErr
             },
             1,
@@ -361,20 +446,11 @@ public final class CarbonHotKeyBackend: HotKeyBackend, Sendable {
         )
 
         guard status == noErr, let installedRef else {
+            Unmanaged<CarbonCallbackBox>.fromOpaque(userData).release()
             throw GlobalHotKeyError.eventHandlerInstallFailed(status: status)
         }
 
-        let handlerBox = PointerBox(pointer: installedRef)
-        let duplicateRef = state.withLock { s -> PointerBox<EventHandlerRef>? in
-            if s.eventHandlerRef == nil {
-                s.eventHandlerRef = handlerBox
-                return nil
-            }
-            return handlerBox
-        }
-        if let duplicateRef {
-            RemoveEventHandler(duplicateRef.pointer)
-        }
+        storage.storeHandler(ref: installedRef, boxPtr: userData)
     }
 
     public func register(slot: GlobalHotKeySlot, descriptor: GlobalHotKeyDescriptor) throws {
@@ -394,80 +470,59 @@ public final class CarbonHotKeyBackend: HotKeyBackend, Sendable {
             throw GlobalHotKeyError.carbonRegistrationFailed(status: status)
         }
 
-        let hotKeyBox = PointerBox(pointer: ref)
-        state.withLock { s in
-            s.hotKeyRefs[slot] = hotKeyBox
+        if let stale = storage.setHotKeyRef(ref, for: slot) {
+            UnregisterEventHotKey(stale)
         }
     }
 
     public func unregister(slot: GlobalHotKeySlot) {
-        let removed = state.withLock { s in
-            s.hotKeyRefs.removeValue(forKey: slot)
-        }
-        if let removed {
-            UnregisterEventHotKey(removed.pointer)
+        if let removed = storage.removeHotKeyRef(for: slot) {
+            UnregisterEventHotKey(removed)
         }
     }
 
     public func unregisterAll() {
-        let removed = state.withLock { s -> [PointerBox<EventHotKeyRef>] in
-            let values = Array(s.hotKeyRefs.values)
-            s.hotKeyRefs.removeAll()
-            return values
+        for ref in storage.removeAllHotKeyRefs() {
+            UnregisterEventHotKey(ref)
         }
-        for box in removed {
-            UnregisterEventHotKey(box.pointer)
-        }
+    }
+
+    /// Deterministically tears down all Carbon hotkey registrations, removes the event
+    /// handler, and releases the retained callback box on the main thread.
+    public func teardown() {
+        onTrigger = nil
+        let handles = storage.drainAll()
+        CarbonHandleStorage.releaseHandlesOnMainThread(handles)
     }
 
     private func dispatch(slot: GlobalHotKeySlot) {
-        let handler = state.withLock { $0.onTrigger }
-        handler?(slot)
+        onTrigger?(slot)
     }
 }
 
-/// Manages Fairy's two configurable macOS global hotkey slots (`quickChat` and
-/// `toggleMainWindow`) via Carbon HIToolbox without requiring Accessibility permission.
+/// Main-actor-isolated manager for Fairy's two configurable macOS global hotkey slots
+/// (`quickChat` and `toggleMainWindow`) via Carbon HIToolbox without Accessibility permission.
 ///
-/// Supports dynamic updates, clearing a slot to empty string to release system bindings,
-/// and `suspendAll()` / `resumeAll()` protection during shortcut recording.
-public final class GlobalHotKeyManager: Sendable {
+/// Guarantees serial state transitions, rollback to the previous shortcut when a new
+/// registration fails, and best-effort recovery of all slots during `resumeAll()`.
+@MainActor
+public final class GlobalHotKeyManager {
     public static let shared = GlobalHotKeyManager()
 
-    private struct State: Sendable {
-        var bindings: [GlobalHotKeySlot: GlobalHotKeyDescriptor] = [:]
-        var suspended = false
-        var handlerInstalled = false
-        var onTrigger: (@Sendable (GlobalHotKeySlot) -> Void)?
-    }
-
     private let backend: any HotKeyBackend
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private var bindings: [GlobalHotKeySlot: GlobalHotKeyDescriptor] = [:]
+    private var suspended = false
+    private var handlerInstalled = false
+    private var onTrigger: (@MainActor (GlobalHotKeySlot) -> Void)?
 
-    public init(backend: any HotKeyBackend = CarbonHotKeyBackend()) {
-        self.backend = backend
+    public init(backend: (any HotKeyBackend)? = nil) {
+        self.backend = backend ?? CarbonHotKeyBackend()
     }
 
-    /// Sets the callback invoked whenever a registered global hotkey fires.
-    public func setHandler(_ handler: @escaping @Sendable (GlobalHotKeySlot) -> Void) throws {
-        let shouldInstall = state.withLock { s -> Bool in
-            s.onTrigger = handler
-            if s.handlerInstalled {
-                return false
-            }
-            s.handlerInstalled = true
-            return true
-        }
-        if shouldInstall {
-            do {
-                try backend.installHandler { [weak self] slot in
-                    self?.handleTrigger(slot: slot)
-                }
-            } catch {
-                state.withLock { $0.handlerInstalled = false }
-                throw error
-            }
-        }
+    /// Sets the callback invoked on `@MainActor` whenever a registered global hotkey fires.
+    public func setHandler(_ handler: @escaping @MainActor (GlobalHotKeySlot) -> Void) throws {
+        onTrigger = handler
+        try ensureHandlerInstalled()
     }
 
     /// Registers the default shortcuts for both slots (`Option+Space` and `Command+Shift+F`).
@@ -479,105 +534,119 @@ public final class GlobalHotKeyManager: Sendable {
 
     /// Updates or clears the shortcut bound to `slot`.
     /// Passing `nil` or an empty/whitespace string immediately unregisters the slot.
+    /// If registering the new shortcut fails, restores the previous binding and re-registers
+    /// the prior shortcut so existing global hotkeys are never lost.
     public func updateShortcut(_ shortcut: String?, for slot: GlobalHotKeySlot) throws {
         guard let raw = shortcut, let descriptor = try GlobalHotKeyDescriptor.parse(raw) else {
-            state.withLock { s in
-                _ = s.bindings.removeValue(forKey: slot)
-            }
+            bindings.removeValue(forKey: slot)
             backend.unregister(slot: slot)
             return
         }
 
-        let action: (shouldRegisterNow: Bool, needsHandler: Bool) = try state.withLock { s in
-            for (existingSlot, existingDescriptor) in s.bindings
-            where existingSlot != slot && existingDescriptor == descriptor
-            {
-                throw GlobalHotKeyError.conflictingShortcut(existingSlot: existingSlot)
-            }
-            s.bindings[slot] = descriptor
-            let needsHandler = !s.handlerInstalled
-            if needsHandler {
-                s.handlerInstalled = true
-            }
-            return (!s.suspended, needsHandler)
+        for (existingSlot, existingDescriptor) in bindings
+        where existingSlot != slot && existingDescriptor == descriptor
+        {
+            throw GlobalHotKeyError.conflictingShortcut(existingSlot: existingSlot)
         }
 
-        if action.needsHandler {
-            do {
-                try backend.installHandler { [weak self] triggeredSlot in
-                    self?.handleTrigger(slot: triggeredSlot)
-                }
-            } catch {
-                state.withLock { $0.handlerInstalled = false }
-                throw error
-            }
+        let previousDescriptor = bindings[slot]
+
+        if suspended {
+            bindings[slot] = descriptor
+            return
         }
 
-        if action.shouldRegisterNow {
-            do {
-                try backend.register(slot: slot, descriptor: descriptor)
-            } catch {
-                state.withLock { s in
-                    _ = s.bindings.removeValue(forKey: slot)
-                }
-                throw error
+        try ensureHandlerInstalled()
+
+        bindings[slot] = descriptor
+        do {
+            try backend.register(slot: slot, descriptor: descriptor)
+        } catch {
+            if let previousDescriptor {
+                bindings[slot] = previousDescriptor
+                try? backend.register(slot: slot, descriptor: previousDescriptor)
+            } else {
+                bindings.removeValue(forKey: slot)
             }
+            throw error
         }
     }
 
     /// Returns the currently configured descriptor for `slot`, or `nil` if cleared.
     public func shortcut(for slot: GlobalHotKeySlot) -> GlobalHotKeyDescriptor? {
-        state.withLock { $0.bindings[slot] }
+        bindings[slot]
     }
 
     /// Returns whether global hotkeys are currently suspended (e.g. during shortcut recording).
     public func isSuspended() -> Bool {
-        state.withLock { $0.suspended }
+        suspended
     }
 
     /// Temporarily unregisters all active global hotkeys (e.g. while recording a new shortcut)
     /// while preserving configured bindings for `resumeAll()`.
     public func suspendAll() {
-        let transitioned = state.withLock { s -> Bool in
-            if s.suspended { return false }
-            s.suspended = true
-            return true
-        }
-        if transitioned {
-            backend.unregisterAll()
-        }
+        guard !suspended else { return }
+        suspended = true
+        backend.unregisterAll()
     }
 
     /// Restores all configured non-empty bindings after `suspendAll()`.
+    /// Attempts every bound slot even if one fails, then throws `.partialResumeFailed`
+    /// containing all slot errors if any failed.
     public func resumeAll() throws {
-        let toRegister = state.withLock { s -> [(GlobalHotKeySlot, GlobalHotKeyDescriptor)] in
-            guard s.suspended else { return [] }
-            s.suspended = false
-            return GlobalHotKeySlot.allCases.compactMap { slot in
-                guard let descriptor = s.bindings[slot] else { return nil }
-                return (slot, descriptor)
+        guard suspended else { return }
+        suspended = false
+
+        let boundSlots = GlobalHotKeySlot.allCases.compactMap { slot -> (GlobalHotKeySlot, GlobalHotKeyDescriptor)? in
+            guard let descriptor = bindings[slot] else { return nil }
+            return (slot, descriptor)
+        }
+        guard !boundSlots.isEmpty else { return }
+
+        try ensureHandlerInstalled()
+
+        var failures: [GlobalHotKeySlot: GlobalHotKeyError] = [:]
+        for (slot, descriptor) in boundSlots {
+            do {
+                try backend.register(slot: slot, descriptor: descriptor)
+            } catch let hkError as GlobalHotKeyError {
+                failures[slot] = hkError
+            } catch {
+                failures[slot] = .carbonRegistrationFailed(status: OSStatus(paramErr))
             }
         }
 
-        for (slot, descriptor) in toRegister {
-            try backend.register(slot: slot, descriptor: descriptor)
+        if !failures.isEmpty {
+            throw GlobalHotKeyError.partialResumeFailed(failures: failures)
         }
     }
 
     /// Clears all bindings and unregisters every hotkey from the backend.
     public func clearAll() {
-        state.withLock { s in
-            s.bindings.removeAll()
-            s.suspended = false
-        }
+        bindings.removeAll()
+        suspended = false
         backend.unregisterAll()
     }
 
-    private func handleTrigger(slot: GlobalHotKeySlot) {
-        let snapshot = state.withLock { s -> (@Sendable (GlobalHotKeySlot) -> Void)? in
-            guard !s.suspended, s.bindings[slot] != nil else { return nil }
-            return s.onTrigger
+    /// Releases all registered hotkeys and tears down the underlying event handler.
+    public func teardown() {
+        bindings.removeAll()
+        suspended = false
+        handlerInstalled = false
+        onTrigger = nil
+        backend.teardown()
+    }
+
+    private func ensureHandlerInstalled() throws {
+        guard !handlerInstalled else { return }
+        try backend.installHandler { [weak self] slot in
+            self?.handleTrigger(slot: slot)
         }
-        snapshot?(slot)
+        handlerInstalled = true
+    }
+
+    private func handleTrigger(slot: GlobalHotKeySlot) {
+        guard !suspended, bindings[slot] != nil else { return }
+        onTrigger?(slot)
     }
 }

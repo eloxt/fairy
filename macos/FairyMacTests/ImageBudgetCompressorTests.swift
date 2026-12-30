@@ -10,7 +10,8 @@ final class ImageBudgetCompressorTests: XCTestCase {
     private static func makeRandomNoiseImage(
         width: Int,
         height: Int,
-        includeAlpha: Bool = false
+        includeAlpha: Bool = false,
+        colorSpace: CGColorSpace? = nil
     ) throws -> CGImage {
         let bytesPerPixel = 4
         let byteCount = width * height * bytesPerPixel
@@ -30,29 +31,59 @@ final class ImageBudgetCompressorTests: XCTestCase {
             }
         }
 
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let resolvedSpace = colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let alphaInfo: CGImageAlphaInfo = includeAlpha ? .premultipliedLast : .noneSkipLast
         let bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
 
         let data = Data(pixels)
-        guard let provider = CGDataProvider(data: data as CFData),
-              let image = CGImage(
-                  width: width,
-                  height: height,
-                  bitsPerComponent: 8,
-                  bitsPerPixel: 32,
-                  bytesPerRow: width * bytesPerPixel,
-                  space: colorSpace,
-                  bitmapInfo: bitmapInfo,
-                  provider: provider,
-                  decode: nil,
-                  shouldInterpolate: true,
-                  intent: .defaultIntent
-              )
-        else {
-            throw XCTSkip("Failed to synthesize CGImage")
-        }
+        let provider = try XCTUnwrap(CGDataProvider(data: data as CFData))
+        let image = try XCTUnwrap(
+            CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * bytesPerPixel,
+                space: resolvedSpace,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        )
         return image
+    }
+
+    private static func makeCMYKImage(width: Int, height: Int) throws -> CGImage {
+        let bytesPerPixel = 4
+        var pixels = [UInt8](repeating: 0, count: width * height * bytesPerPixel)
+        for y in 0..<height {
+            for x in 0..<width {
+                let offset = (y * width + x) * bytesPerPixel
+                pixels[offset] = UInt8((x * 255) / max(width, 1))
+                pixels[offset + 1] = UInt8((y * 255) / max(height, 1))
+                pixels[offset + 2] = 40
+                pixels[offset + 3] = 20
+            }
+        }
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.genericCMYK))
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(pixels) as CFData))
+        return try XCTUnwrap(
+            CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * bytesPerPixel,
+                space: colorSpace,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: true,
+                intent: .defaultIntent
+            )
+        )
     }
 
     private static func encodePNG(_ image: CGImage) throws -> Data {
@@ -68,6 +99,27 @@ final class ImageBudgetCompressorTests: XCTestCase {
         CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else {
             throw ScreenCaptureError.compressionFailed(reason: "failed to finalize PNG")
+        }
+        return buffer as Data
+    }
+
+    private static func encodeJPEG(_ image: CGImage, orientation: Int) throws -> Data {
+        let buffer = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            buffer as CFMutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw ScreenCaptureError.compressionFailed(reason: "failed to create JPEG destination")
+        }
+        let properties: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.9,
+            kCGImagePropertyOrientation: orientation,
+        ]
+        CGImageDestinationAddImage(dest, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw ScreenCaptureError.compressionFailed(reason: "failed to finalize JPEG")
         }
         return buffer as Data
     }
@@ -141,6 +193,43 @@ final class ImageBudgetCompressorTests: XCTestCase {
         let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(decodedSource, 0, nil))
         XCTAssertEqual(decoded.width, compressed.width)
         XCTAssertEqual(decoded.height, compressed.height)
+    }
+
+    func testEXIFOrientationIsBakedIntoUprightPixels() throws {
+        // Create a landscape 400x200 raw pixel buffer tagged with EXIF Orientation 6 (90 deg CW).
+        let landscapeRaw = try Self.makeRandomNoiseImage(width: 400, height: 200)
+        let orientedJPEG = try Self.encodeJPEG(landscapeRaw, orientation: 6)
+
+        let compressed = try ImageBudgetCompressor.compressToBudget(imageData: orientedJPEG)
+
+        // Baking EXIF Orientation 6 swaps width and height to portrait 200x400.
+        XCTAssertEqual(compressed.width, 200)
+        XCTAssertEqual(compressed.height, 400)
+        let decodedSource = try XCTUnwrap(CGImageSourceCreateWithData(compressed.data as CFData, nil))
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(decodedSource, 0, nil))
+        XCTAssertEqual(decoded.width, 200)
+        XCTAssertEqual(decoded.height, 400)
+    }
+
+    func testDisplayP3AndCMYKSmallImagesAreNormalizedTo8BitSRGB() throws {
+        let displayP3Space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let smallP3 = try Self.makeRandomNoiseImage(width: 320, height: 240, colorSpace: displayP3Space)
+        let p3Result = try ImageBudgetCompressor.compressToBudget(cgImage: smallP3)
+
+        let p3Source = try XCTUnwrap(CGImageSourceCreateWithData(p3Result.data as CFData, nil))
+        let p3Decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(p3Source, 0, nil))
+        XCTAssertEqual(p3Decoded.bitsPerComponent, 8)
+        XCTAssertEqual(p3Decoded.colorSpace?.name, CGColorSpace.sRGB)
+
+        let smallCMYK = try Self.makeCMYKImage(width: 300, height: 200)
+        let cmykResult = try ImageBudgetCompressor.compressToBudget(cgImage: smallCMYK)
+
+        let cmykSource = try XCTUnwrap(CGImageSourceCreateWithData(cmykResult.data as CFData, nil))
+        let cmykDecoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(cmykSource, 0, nil))
+        XCTAssertEqual(cmykDecoded.bitsPerComponent, 8)
+        XCTAssertEqual(cmykDecoded.colorSpace?.name, CGColorSpace.sRGB)
+        XCTAssertEqual(cmykDecoded.width, 300)
+        XCTAssertEqual(cmykDecoded.height, 200)
     }
 
     func testInvalidInputsThrowCompressionFailed() throws {

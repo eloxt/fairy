@@ -162,39 +162,66 @@ public enum ContextSanitizer {
     private static let slackTokenRegex = CompiledRegex(#"\bxox[baprs]-[A-Za-z0-9-]{16,}\b"#)
     private static let jwtTokenRegex = CompiledRegex(#"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#)
     private static let inlineSecretKVRegex = CompiledRegex(
-        #"\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|client[_-]?secret|private[_-]?key|token|password|passwd|pwd)\s*[:=]\s*)(?:["'][^"'\r\n]{6,}["']|[^\s"'&;,]{6,})"#,
+        #"\b([A-Za-z0-9_]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|client[_-]?secret|private[_-]?key|token|password|passwd|pwd)\s*[:=]\s*)(?:["'][^"'\r\n]{6,}["']|[^\s"'&;,]{6,})"#,
         options: [.caseInsensitive]
     )
 
-    /// Replaces local filesystem paths (macOS/Unix `/Users`, `/Volumes`, `/private`,
-    /// `/tmp`, Windows drive paths, `file://`, and current user home) with `<redacted-path>`.
+    /// Replaces local filesystem paths (current user `$HOME` first so paths containing
+    /// spaces such as `/Users/John Doe/...` are redacted completely, followed by macOS/Unix
+    /// `/Users`, `/Volumes`, `/private`, `/tmp`, Windows drive paths, and `file://`) with
+    /// `<redacted-path>`.
     public static func redactHostPaths(
         _ raw: String,
         homeDirectory: String? = NSHomeDirectory()
     ) -> String {
         guard !raw.isEmpty else { return "" }
         var out = raw
+
+        if let normalizedHome = normalizeAbsoluteHomeDirectory(homeDirectory) {
+            let escapedHome = NSRegularExpression.escapedPattern(for: normalizedHome)
+            let homePatterns = [
+                #"file://"# + escapedHome + #"[^\s"'<>|]*"#,
+                escapedHome + #"[^\s"'<>|]*"#,
+            ]
+            for pattern in homePatterns {
+                if let homeRegex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                    let range = NSRange(out.startIndex..<out.endIndex, in: out)
+                    out = homeRegex.stringByReplacingMatches(
+                        in: out,
+                        options: [],
+                        range: range,
+                        withTemplate: redactedPathToken
+                    )
+                }
+            }
+        }
+
         out = fileURLRegex.replacingMatches(in: out, with: redactedPathToken)
         out = unixUsersVolumesRegex.replacingMatches(in: out, with: redactedPathToken)
         out = unixPrivateTmpRegex.replacingMatches(in: out, with: redactedPathToken)
         out = windowsDrivePathRegex.replacingMatches(in: out, with: redactedPathToken)
-
-        if let home = homeDirectory?.trimmingCharacters(in: CharacterSet(charactersIn: "/\\ \t\n\r")),
-           home.count > 1,
-           let homeRegex = try? NSRegularExpression(
-               pattern: NSRegularExpression.escapedPattern(for: home) + #"[^\s"'<>|]*"#,
-               options: [.caseInsensitive]
-           )
-        {
-            let range = NSRange(out.startIndex..<out.endIndex, in: out)
-            out = homeRegex.stringByReplacingMatches(
-                in: out,
-                options: [],
-                range: range,
-                withTemplate: redactedPathToken
-            )
-        }
         return out
+    }
+
+    /// Trims outer whitespace and trailing path separators while preserving any leading `/`
+    /// or Windows drive prefix so values like `/root` never collapse into the word `root`.
+    private static func normalizeAbsoluteHomeDirectory(_ homeDirectory: String?) -> String? {
+        guard let trimmed = homeDirectory?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        var normalized = trimmed
+        while normalized.count > 1 && (normalized.hasSuffix("/") || normalized.hasSuffix("\\")) {
+            normalized.removeLast()
+        }
+        guard normalized.count > 1 else { return nil }
+        let hasLeadingSlash = normalized.hasPrefix("/")
+        let hasWindowsDrive = normalized.count >= 3
+            && normalized[normalized.startIndex].isLetter
+            && normalized[normalized.index(after: normalized.startIndex)] == ":"
+        guard hasLeadingSlash || hasWindowsDrive else { return nil }
+        return normalized
     }
 
     /// Scrubs API keys, GitHub/AWS/Slack tokens, Bearer headers, JWTs, PEM private keys,
@@ -300,10 +327,11 @@ public enum ContextSanitizer {
         return (head + truncatedMiddleMarker + tail, true, total)
     }
 
-    /// Sanitizes a full snapshot, applying `ForbiddenTargets` and private-browsing rules.
+    /// Sanitizes a full snapshot, applying `ForbiddenTargets`, vault-title, and private-browsing rules.
     public static func sanitize(snapshot: EphemeralContextSnapshot) -> EphemeralContextSnapshot {
         if snapshot.skipSensitive
             || ForbiddenTargets.isForbiddenApp(bundleID: snapshot.bundleID, appName: snapshot.appName)
+            || ForbiddenTargets.isSensitiveVaultTitle(snapshot.windowTitle)
         {
             return EphemeralContextSnapshot(skipSensitive: true, axDegraded: snapshot.axDegraded)
         }

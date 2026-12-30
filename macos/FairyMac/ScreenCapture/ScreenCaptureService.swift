@@ -160,11 +160,13 @@ public final class ScreenCaptureService: Sendable {
                         fallbackNote: nil
                     )
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch let error as ScreenCaptureError {
                 switch error {
-                case .permissionRequired, .captureBusy:
+                case .permissionRequired, .captureBusy, .compressionFailed:
                     throw error
-                case .noShareableDisplay, .captureFailed, .compressionFailed:
+                case .noShareableDisplay, .captureFailed:
                     await cache.invalidate()
                 }
             } catch {
@@ -188,6 +190,8 @@ public final class ScreenCaptureService: Sendable {
         let resolved = try await cache.display(id: displayID)
         do {
             return try await displayCapturer(resolved.display, resolved.snapshot)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let error as ScreenCaptureError {
             if case .captureBusy = error {
                 throw error
@@ -203,10 +207,10 @@ public final class ScreenCaptureService: Sendable {
     /// Thread-safe display backing scale lookup via CoreGraphics (avoids `@MainActor` `NSScreen`).
     private static func backingScale(for displayID: CGDirectDisplayID) -> Double {
         guard let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0 else {
-            return 2.0
+            return 1.0
         }
         let scale = Double(mode.pixelWidth) / Double(mode.width)
-        return scale > 0 ? scale : 2.0
+        return scale > 0 ? scale : 1.0
     }
 
     private static func backingScale(forDisplayContaining frame: CGRect) -> Double {

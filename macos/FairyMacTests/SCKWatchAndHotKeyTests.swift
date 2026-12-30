@@ -57,17 +57,17 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
     private static func makeSolidImage(width: Int, height: Int) throws -> CGImage {
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        guard let ctx = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: width * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            throw XCTSkip("Failed to create CGContext")
-        }
+        let ctx = try XCTUnwrap(
+            CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            )
+        )
         ctx.setFillColor(red: 0.2, green: 0.4, blue: 0.7, alpha: 1.0)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         return try XCTUnwrap(ctx.makeImage())
@@ -133,7 +133,7 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         XCTAssertEqual(watch.inFlightCount, 0)
     }
 
-    func testSCKWatchManualClockTracking() throws {
+    func testSCKWatchManualClockTrackingAndSafeNanosecondClamping() throws {
         let clock = ManualClock()
         let watch = SCKWatch(busyAfter: 8.0, now: { clock.current })
 
@@ -155,6 +155,14 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         watch.finish(token)
         XCTAssertFalse(watch.isBusy())
         XCTAssertNil(watch.oldestInFlight())
+
+        // Verify infinity/NaN/negative/huge timeouts never overflow UInt64.
+        XCTAssertEqual(SCKWatch.safeNanoseconds(fromSeconds: .infinity), 1)
+        XCTAssertEqual(SCKWatch.safeNanoseconds(fromSeconds: .nan), 1)
+        XCTAssertEqual(SCKWatch.safeNanoseconds(fromSeconds: -5.0), 1)
+        XCTAssertEqual(SCKWatch.safeNanoseconds(fromSeconds: 999_999.0), 3_600_000_000_000)
+        XCTAssertEqual(ContextProbeService.safeNanoseconds(fromSeconds: .infinity), 1)
+        XCTAssertEqual(ContextProbeService.safeNanoseconds(fromSeconds: 999_999.0), 3_600_000_000_000)
     }
 
     // MARK: - ShareableContentCache
@@ -188,7 +196,6 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
             }
         )
 
-        // 10 concurrent callers coalesce onto exactly 1 underlying fetch (Single-Flight).
         let results: [Int] = try await withThrowingTaskGroup(of: Int.self) { group in
             for _ in 0..<10 {
                 group.addTask {
@@ -209,13 +216,11 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         XCTAssertEqual(results.count, 10)
         XCTAssertEqual(fetchCount.withLock { $0 }, 1, "10 concurrent callers must share 1 Single-Flight fetch")
 
-        // Within windowTTL (2s) and displayTTL (30s): cache hit.
         clock.advance(by: 1.5)
         let hitWindow = try await cache.window(id: 101)
         XCTAssertEqual(hitWindow?.window.windowID, 101)
         XCTAssertEqual(fetchCount.withLock { $0 }, 1)
 
-        // Past windowTTL (2s) but within displayTTL (30s): display hits cache, window refreshes.
         clock.advance(by: 1.0) // total 2.5s
         _ = try await cache.display(id: 1)
         XCTAssertEqual(fetchCount.withLock { $0 }, 1)
@@ -223,17 +228,17 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         _ = try await cache.window(id: 101)
         XCTAssertEqual(fetchCount.withLock { $0 }, 2)
 
-        // Past displayTTL (30s): display refreshes.
         clock.advance(by: 31.0)
         _ = try await cache.display(id: 1)
         XCTAssertEqual(fetchCount.withLock { $0 }, 3)
     }
 
-    func testShareableContentCacheInvalidatesOnErrorAndDisplayMoved() async throws {
+    func testShareableContentCacheInvalidatesOnErrorAndDisplayMovedIncludingReturnToOldFrame() async throws {
         let clock = ManualClock()
         let fetchCount = OSAllocatedUnfairLock(initialState: 0)
         let shouldFail = OSAllocatedUnfairLock(initialState: false)
         let liveBounds = OSAllocatedUnfairLock(initialState: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        let reportedFrame = OSAllocatedUnfairLock(initialState: CGRect(x: 0, y: 0, width: 1920, height: 1080))
 
         let cache = ShareableContentCache(
             displayTTL: 30.0,
@@ -248,7 +253,7 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
                 if shouldFail.withLock({ $0 }) {
                     throw ScreenCaptureError.captureFailed(reason: "injected failure \(count)")
                 }
-                let frame = liveBounds.withLock { $0 }
+                let frame = reportedFrame.withLock { $0 }
                 let display = ShareableDisplayInfo(
                     displayID: 7,
                     frame: frame,
@@ -259,18 +264,29 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
             }
         )
 
-        // Initial fetch caches frame (0, 0, 1920, 1080).
         let first = try await cache.display(id: 7)
         XCTAssertEqual(first.display.frame, CGRect(x: 0, y: 0, width: 1920, height: 1080))
         XCTAssertEqual(fetchCount.withLock { $0 }, 1)
 
-        // Simulate display rearrangement: CGDisplayBounds changes within displayTTL.
-        liveBounds.withLock { $0 = CGRect(x: 1920, y: 0, width: 2560, height: 1440) }
-        let moved = try await cache.display(id: 7)
-        XCTAssertEqual(moved.display.frame, CGRect(x: 1920, y: 0, width: 2560, height: 1440))
-        XCTAssertEqual(fetchCount.withLock { $0 }, 2, "Display frame movement must invalidate cache and re-enumerate")
+        // Display moves and liveBounds temporarily disagrees with SCDisplay frame -> settled to (1920, 0).
+        let altFrame = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
+        liveBounds.withLock { $0 = altFrame }
+        _ = try await cache.display(id: 7)
+        XCTAssertEqual(fetchCount.withLock { $0 }, 2)
 
-        // Simulate error after TTL expires -> invalidates cache so next healthy call fetches fresh.
+        // Now liveBounds matches reportedFrame again -> clears stale settledDisplayBounds entry!
+        liveBounds.withLock { $0 = CGRect(x: 0, y: 0, width: 1920, height: 1080) }
+        _ = try await cache.display(id: 7)
+        XCTAssertEqual(fetchCount.withLock { $0 }, 2)
+
+        // Moving back to altFrame later MUST trigger a refresh (not falsely skipped by stale settled entry).
+        liveBounds.withLock { $0 = altFrame }
+        reportedFrame.withLock { $0 = altFrame }
+        let movedAgain = try await cache.display(id: 7)
+        XCTAssertEqual(movedAgain.display.frame, altFrame)
+        XCTAssertEqual(fetchCount.withLock { $0 }, 3)
+
+        // Error invalidates cache so next healthy call fetches fresh.
         clock.advance(by: 35.0)
         shouldFail.withLock { $0 = true }
         do {
@@ -279,12 +295,12 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         } catch is ScreenCaptureError {
             // Expected
         }
-        XCTAssertEqual(fetchCount.withLock { $0 }, 3)
+        XCTAssertEqual(fetchCount.withLock { $0 }, 4)
 
         shouldFail.withLock { $0 = false }
         let afterRecovery = try await cache.display(id: 7)
         XCTAssertEqual(afterRecovery.display.displayID, 7)
-        XCTAssertEqual(fetchCount.withLock { $0 }, 4)
+        XCTAssertEqual(fetchCount.withLock { $0 }, 5)
     }
 
     // MARK: - ScreenCaptureService
@@ -348,6 +364,69 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         XCTAssertLessThanOrEqual(result.data.count, ImageBudgetCompressor.defaultMaxBytes)
     }
 
+    func testScreenCaptureServiceCancellationAndCompressionFailureDoNotFallBackToFull() async throws {
+        let display = ShareableDisplayInfo(
+            displayID: 1,
+            frame: CGRect(x: 0, y: 0, width: 1920, height: 1080),
+            width: 1920,
+            height: 1080
+        )
+        let targetWindow = ShareableWindowInfo(
+            windowID: 556,
+            frame: CGRect(x: 50, y: 50, width: 800, height: 600),
+            isOnScreen: true
+        )
+        let fallbackCalled = OSAllocatedUnfairLock(initialState: false)
+        let solid = try Self.makeSolidImage(width: 800, height: 600)
+        let cache = ShareableContentCache(
+            displayBoundsProvider: { _ in display.frame },
+            provider: {
+                ShareableContentSnapshot(displays: [display], windows: [targetWindow])
+            }
+        )
+
+        // 1. CancellationError must propagate directly without falling back to full display.
+        let cancelService = ScreenCaptureService(
+            watch: SCKWatch(),
+            cache: cache,
+            preflightPermission: { true },
+            windowCapturer: { _, _ in throw CancellationError() },
+            displayCapturer: { _, _ in
+                fallbackCalled.withLock { $0 = true }
+                return solid
+            }
+        )
+        do {
+            _ = try await cancelService.capture(region: .window(targetWindowID: 556))
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+        XCTAssertFalse(fallbackCalled.withLock { $0 }, "CancellationError must never trigger full-screen fallback")
+
+        // 2. compressionFailed must propagate directly without falling back to full display.
+        let compressionFailService = ScreenCaptureService(
+            watch: SCKWatch(),
+            cache: cache,
+            preflightPermission: { true },
+            maxBytes: 0,
+            windowCapturer: { _, _ in solid },
+            displayCapturer: { _, _ in
+                fallbackCalled.withLock { $0 = true }
+                return solid
+            }
+        )
+        do {
+            _ = try await compressionFailService.capture(region: .window(targetWindowID: 556))
+            XCTFail("Expected compressionFailed")
+        } catch let error as ScreenCaptureError {
+            guard case .compressionFailed = error else {
+                return XCTFail("Expected compressionFailed, got \(error)")
+            }
+        }
+        XCTAssertFalse(fallbackCalled.withLock { $0 }, "compressionFailed must never trigger full-screen fallback")
+    }
+
     func testScreenCaptureServiceWindowCaptureSucceedsWithoutFallback() async throws {
         let display = ShareableDisplayInfo(
             displayID: 1,
@@ -388,111 +467,151 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         XCTAssertLessThanOrEqual(result.data.count, ImageBudgetCompressor.defaultMaxBytes)
     }
 
-    // MARK: - GlobalHotKeyManager
+    // MARK: - GlobalHotKeyManager (@MainActor)
 
-    private final class MockHotKeyBackend: HotKeyBackend, Sendable {
-        struct State: Sendable {
-            var active: [GlobalHotKeySlot: GlobalHotKeyDescriptor] = [:]
-            var registerCalls = 0
-            var unregisterCalls = 0
-            var unregisterAllCalls = 0
-            var onTrigger: (@Sendable (GlobalHotKeySlot) -> Void)?
-        }
+    @MainActor
+    private final class MockHotKeyBackend: HotKeyBackend {
+        var active: [GlobalHotKeySlot: GlobalHotKeyDescriptor] = [:]
+        var registerCalls = 0
+        var unregisterCalls = 0
+        var unregisterAllCalls = 0
+        var teardownCalls = 0
+        var failRegisterForSlots: Set<GlobalHotKeySlot> = []
+        var failRegisterForDescriptors: Set<GlobalHotKeyDescriptor> = []
+        var failInstallHandler = false
+        var onTrigger: (@MainActor (GlobalHotKeySlot) -> Void)?
 
-        let state = OSAllocatedUnfairLock(initialState: State())
-
-        func installHandler(_ onTrigger: @escaping @Sendable (GlobalHotKeySlot) -> Void) throws {
-            state.withLock { $0.onTrigger = onTrigger }
+        func installHandler(_ onTrigger: @escaping @MainActor (GlobalHotKeySlot) -> Void) throws {
+            if failInstallHandler {
+                throw GlobalHotKeyError.eventHandlerInstallFailed(status: OSStatus(-9876))
+            }
+            self.onTrigger = onTrigger
         }
 
         func register(slot: GlobalHotKeySlot, descriptor: GlobalHotKeyDescriptor) throws {
-            state.withLock { s in
-                s.active[slot] = descriptor
-                s.registerCalls += 1
+            registerCalls += 1
+            if failRegisterForSlots.contains(slot) || failRegisterForDescriptors.contains(descriptor) {
+                throw GlobalHotKeyError.carbonRegistrationFailed(status: OSStatus(-9874))
             }
+            active[slot] = descriptor
         }
 
         func unregister(slot: GlobalHotKeySlot) {
-            state.withLock { s in
-                s.active.removeValue(forKey: slot)
-                s.unregisterCalls += 1
-            }
+            unregisterCalls += 1
+            active.removeValue(forKey: slot)
         }
 
         func unregisterAll() {
-            state.withLock { s in
-                s.active.removeAll()
-                s.unregisterAllCalls += 1
-            }
+            unregisterAllCalls += 1
+            active.removeAll()
+        }
+
+        func teardown() {
+            teardownCalls += 1
+            active.removeAll()
+            onTrigger = nil
         }
 
         func simulatePress(_ slot: GlobalHotKeySlot) {
-            let handler = state.withLock { $0.onTrigger }
-            handler?(slot)
+            onTrigger?(slot)
         }
     }
 
+    @MainActor
     func testGlobalHotKeyManagerLifecycleSuspendResumeAndClear() throws {
         let backend = MockHotKeyBackend()
         let manager = GlobalHotKeyManager(backend: backend)
-        let triggered = OSAllocatedUnfairLock(initialState: [GlobalHotKeySlot]())
+        var triggered: [GlobalHotKeySlot] = []
 
         try manager.setHandler { slot in
-            triggered.withLock { $0.append(slot) }
+            triggered.append(slot)
         }
         try manager.registerDefaults()
 
         XCTAssertEqual(manager.shortcut(for: .quickChat)?.canonicalString, "Option+Space")
         XCTAssertEqual(manager.shortcut(for: .toggleMainWindow)?.canonicalString, "Shift+Command+F")
-        XCTAssertEqual(backend.state.withLock { $0.active.count }, 2)
+        XCTAssertEqual(backend.active.count, 2)
 
-        // Fires normally when active.
         backend.simulatePress(.quickChat)
-        XCTAssertEqual(triggered.withLock { $0 }, [.quickChat])
+        XCTAssertEqual(triggered, [.quickChat])
 
-        // Dynamic update re-registers the slot.
         try manager.updateShortcut("Command+Option+K", for: .quickChat)
         XCTAssertEqual(manager.shortcut(for: .quickChat)?.canonicalString, "Option+Command+K")
-        XCTAssertEqual(backend.state.withLock { $0.active[.quickChat]?.keyCode }, UInt32(kVK_ANSI_K))
+        XCTAssertEqual(backend.active[.quickChat]?.keyCode, UInt32(kVK_ANSI_K))
 
-        // Conflict with existing slot is rejected.
-        XCTAssertThrowsError(try manager.updateShortcut("⌘⇧F", for: .quickChat)) { error in
+        XCTAssertThrowsError(try manager.updateShortcut("\u{2318}\u{21E7}F", for: .quickChat)) { error in
             XCTAssertEqual(error as? GlobalHotKeyError, .conflictingShortcut(existingSlot: .toggleMainWindow))
         }
 
-        // Suspend during shortcut recording unregisters all hotkeys while preserving bindings.
         manager.suspendAll()
         XCTAssertTrue(manager.isSuspended())
-        XCTAssertTrue(backend.state.withLock { $0.active.isEmpty })
+        XCTAssertTrue(backend.active.isEmpty)
         XCTAssertNotNil(manager.shortcut(for: .quickChat))
         XCTAssertNotNil(manager.shortcut(for: .toggleMainWindow))
 
-        // Spurious trigger while suspended is suppressed.
         backend.simulatePress(.quickChat)
-        XCTAssertEqual(triggered.withLock { $0 }, [.quickChat])
+        XCTAssertEqual(triggered, [.quickChat])
 
-        // Resume restores all non-empty bindings.
         try manager.resumeAll()
         XCTAssertFalse(manager.isSuspended())
-        XCTAssertEqual(backend.state.withLock { $0.active.count }, 2)
-        XCTAssertEqual(backend.state.withLock { $0.active[.quickChat]?.canonicalString }, "Option+Command+K")
-        XCTAssertEqual(backend.state.withLock { $0.active[.toggleMainWindow]?.canonicalString }, "Shift+Command+F")
+        XCTAssertEqual(backend.active.count, 2)
+        XCTAssertEqual(backend.active[.quickChat]?.canonicalString, "Option+Command+K")
+        XCTAssertEqual(backend.active[.toggleMainWindow]?.canonicalString, "Shift+Command+F")
 
-        // Clearing a slot with empty string immediately unregisters it.
         try manager.updateShortcut("", for: .toggleMainWindow)
         XCTAssertNil(manager.shortcut(for: .toggleMainWindow))
-        XCTAssertNil(backend.state.withLock { $0.active[.toggleMainWindow] })
-        XCTAssertEqual(backend.state.withLock { $0.active.count }, 1)
+        XCTAssertNil(backend.active[.toggleMainWindow])
+        XCTAssertEqual(backend.active.count, 1)
 
-        // Suspend + resume only restores the remaining bound slot.
         manager.suspendAll()
         try manager.resumeAll()
-        XCTAssertEqual(backend.state.withLock { $0.active.count }, 1)
-        XCTAssertNotNil(backend.state.withLock { $0.active[.quickChat] })
+        XCTAssertEqual(backend.active.count, 1)
+        XCTAssertNotNil(backend.active[.quickChat])
+
+        manager.teardown()
+        XCTAssertEqual(backend.teardownCalls, 1)
+        XCTAssertTrue(backend.active.isEmpty)
+    }
+
+    @MainActor
+    func testGlobalHotKeyManagerRollsBackOnRegistrationFailureAndResumesRemainingSlotsOnPartialFailure() throws {
+        let backend = MockHotKeyBackend()
+        let manager = GlobalHotKeyManager(backend: backend)
+        try manager.registerDefaults()
+
+        // 1. Failing to register a new shortcut rolls back binding AND re-registers prior shortcut.
+        let badDescriptor = try XCTUnwrap(GlobalHotKeyDescriptor.parse("Command+Option+J"))
+        backend.failRegisterForDescriptors = [badDescriptor]
+
+        XCTAssertThrowsError(try manager.updateShortcut("Command+Option+J", for: .quickChat)) { error in
+            XCTAssertEqual(error as? GlobalHotKeyError, .carbonRegistrationFailed(status: OSStatus(-9874)))
+        }
+        XCTAssertEqual(manager.shortcut(for: .quickChat)?.canonicalString, "Option+Space")
+        XCTAssertEqual(backend.active[.quickChat]?.canonicalString, "Option+Space")
+
+        // 2. Partial failure during resumeAll() still restores remaining healthy slots.
+        backend.failRegisterForDescriptors = []
+        manager.suspendAll()
+        backend.failRegisterForSlots = [.quickChat]
+
+        do {
+            try manager.resumeAll()
+            XCTFail("Expected partialResumeFailed when quickChat registration fails")
+        } catch let error as GlobalHotKeyError {
+            guard case let .partialResumeFailed(failures) = error else {
+                return XCTFail("Expected partialResumeFailed, got \(error)")
+            }
+            XCTAssertEqual(Set(failures.keys), [.quickChat])
+        }
+        XCTAssertNil(backend.active[.quickChat])
+        XCTAssertEqual(
+            backend.active[.toggleMainWindow]?.canonicalString,
+            "Shift+Command+F",
+            "Healthy slot must still be restored even when another slot fails during resumeAll"
+        )
     }
 
     func testGlobalHotKeyDescriptorParsingRoundTripAndCarbonStructMapping() throws {
-        // Equivalent representations parse to identical descriptors.
         let optSpace1 = try XCTUnwrap(GlobalHotKeyDescriptor.parse("Option+Space"))
         let optSpace2 = try XCTUnwrap(GlobalHotKeyDescriptor.parse("Alt+Space"))
         let optSpace3 = try XCTUnwrap(GlobalHotKeyDescriptor.parse("\u{2325}Space"))
@@ -513,19 +632,14 @@ final class SCKWatchAndHotKeyTests: XCTestCase {
         XCTAssertEqual(cmdShiftF1.canonicalString, "Shift+Command+F")
         XCTAssertEqual(cmdShiftF1.displaySymbols, "\u{21E7}\u{2318}F")
 
-        // Round-trip canonical string.
         XCTAssertEqual(try GlobalHotKeyDescriptor.parse(cmdShiftF1.canonicalString), cmdShiftF1)
-
-        // Empty string returns nil (clears shortcut).
         XCTAssertNil(try GlobalHotKeyDescriptor.parse(""))
         XCTAssertNil(try GlobalHotKeyDescriptor.parse("   "))
 
-        // Malformed shortcuts throw invalidShortcut.
-        XCTAssertThrowsError(try GlobalHotKeyDescriptor.parse("Space")) // Missing modifier
-        XCTAssertThrowsError(try GlobalHotKeyDescriptor.parse("Command+Shift")) // Modifier-only
+        XCTAssertThrowsError(try GlobalHotKeyDescriptor.parse("Space"))
+        XCTAssertThrowsError(try GlobalHotKeyDescriptor.parse("Command+Shift"))
         XCTAssertThrowsError(try GlobalHotKeyDescriptor.parse("Command+UnknownKey"))
 
-        // Real Carbon EventHotKeyID struct signature & ID verification.
         let quickChatID = CarbonHotKeyBackend.makeCarbonHotKeyID(for: .quickChat)
         let toggleID = CarbonHotKeyBackend.makeCarbonHotKeyID(for: .toggleMainWindow)
         XCTAssertEqual(quickChatID.signature, CarbonHotKeyBackend.signature)

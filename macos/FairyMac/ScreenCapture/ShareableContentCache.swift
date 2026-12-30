@@ -220,7 +220,11 @@ public actor ShareableContentCache {
     private func hasMoved(_ display: ShareableDisplayInfo) -> Bool {
         let liveBounds = displayBoundsProvider(display.displayID)
         guard !liveBounds.isEmpty else { return false }
-        return liveBounds != display.frame && settledDisplayBounds[display.displayID] != liveBounds
+        if liveBounds == display.frame {
+            settledDisplayBounds.removeValue(forKey: display.displayID)
+            return false
+        }
+        return settledDisplayBounds[display.displayID] != liveBounds
     }
 
     private func settle(_ display: ShareableDisplayInfo) {

@@ -161,7 +161,8 @@ public enum ImageBudgetCompressor {
     }
 
     /// Decodes arbitrary image bytes (PNG, HEIC, TIFF, JPEG, WebP, etc.) via `ImageIO`
-    /// and compresses them to a JPEG strictly `<= maxBytes`.
+    /// while baking any EXIF orientation transform into upright pixels, then compresses
+    /// to a JPEG strictly `<= maxBytes`.
     public static func compressToBudget(
         imageData: Data,
         maxBytes: Int = defaultMaxBytes,
@@ -170,12 +171,52 @@ public enum ImageBudgetCompressor {
         guard !imageData.isEmpty else {
             throw ScreenCaptureError.compressionFailed(reason: "empty image data")
         }
-        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else {
             throw ScreenCaptureError.compressionFailed(reason: "unable to decode source image data")
         }
+
+        let cgImage = try decodeOrientedCGImage(from: source)
         return try compressToBudget(cgImage: cgImage, maxBytes: maxBytes, ladder: ladder)
+    }
+
+    private static func decodeOrientedCGImage(from source: CGImageSource) throws -> CGImage {
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let pixelWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let pixelHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        let maxDimension = max(pixelWidth, pixelHeight)
+
+        if maxDimension > 0, orientation != 1 {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDimension,
+            ]
+            if let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return oriented
+            }
+        }
+
+        guard let base = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+            throw ScreenCaptureError.compressionFailed(reason: "unable to decode source image data")
+        }
+
+        if orientation != 1 {
+            let fallbackMax = max(base.width, base.height)
+            if fallbackMax > 0 {
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: fallbackMax,
+                ]
+                if let oriented = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                    return oriented
+                }
+            }
+        }
+        return base
     }
 
     /// Computes aspect-preserving target dimensions capped at `maxEdge`, never upscaling.
@@ -204,7 +245,8 @@ public enum ImageBudgetCompressor {
     ) throws -> CGImage {
         let alphaInfo = image.alphaInfo
         let isOpaque = alphaInfo == .none || alphaInfo == .noneSkipFirst || alphaInfo == .noneSkipLast
-        if image.width == targetWidth, image.height == targetHeight, isOpaque {
+        let is8BitSRGB = image.bitsPerComponent == 8 && image.colorSpace?.name == CGColorSpace.sRGB
+        if image.width == targetWidth, image.height == targetHeight, isOpaque, is8BitSRGB {
             return image
         }
 
