@@ -189,8 +189,12 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 	if len(env0.Data.Placeholders) != 6 || !env0.Data.Validation.Valid || len(env0.Data.Validation.Blockers) != 0 || len(env0.Data.Validation.Warnings) != 0 {
 		t.Fatalf("expected 6 placeholders and clean valid default (0 blockers, 0 warnings), got len=%d validation=%+v", len(env0.Data.Placeholders), env0.Data.Validation)
 	}
-	if !strings.Contains(env0.Data.Template, "## 2. Visible Output") || !strings.Contains(env0.Data.Template, "Lossless Summary Pointer Recall") {
-		t.Fatalf("initial default template must be PRD Appendix A unified English baseline")
+	if !strings.Contains(env0.Data.Template, "## 2. Output (`send_message`) & Status (`<fairy_status>`)") ||
+		!strings.Contains(env0.Data.Template, "## 3. Context, Attachments, Search & Memory") ||
+		!strings.Contains(env0.Data.Template, "**Summary Pointers**") ||
+		env0.Data.SHA256Prefix != "496380ed21e2e790" ||
+		env0.Data.Validation.RuneCount != 6378 {
+		t.Fatalf("initial default template must match V2.21 streamlined English baseline (sha=%s runes=%d)", env0.Data.SHA256Prefix, env0.Data.Validation.RuneCount)
 	}
 
 	// Warm both replica caches at v0.
@@ -489,7 +493,7 @@ func TestSystemPromptAuditLogContainsNoPlaintext(t *testing.T) {
 	if strings.Contains(logged, secretBody) {
 		t.Fatalf("PM-083 violation: admin audit logs leaked custom template plaintext!\n%s", logged)
 	}
-	if strings.Contains(logged, "You are {{bot_name}}") || strings.Contains(logged, "## 2. Visible Output") {
+	if strings.Contains(logged, "You are {{bot_name}}") || strings.Contains(logged, "## 2. Output (`send_message`)") {
 		t.Fatalf("PM-083 violation: admin audit logs leaked default template plaintext!\n%s", logged)
 	}
 	for _, wantField := range []string{
