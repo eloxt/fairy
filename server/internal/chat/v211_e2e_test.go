@@ -1322,3 +1322,287 @@ func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T)
 		t.Fatalf("P2-5 regression: Bubble #2 duplicated unchanged pre-pause TodoItems: %+v", b2.TodoItems)
 	}
 }
+
+func sendMsgCallFinal(id, content string, final bool, notifSummary string) llm.ToolCall {
+	payload := map[string]any{
+		"content": content,
+		"final":   final,
+	}
+	if notifSummary != "" {
+		payload["notification_summary"] = notifSummary
+	}
+	raw, _ := json.Marshal(payload)
+	return llm.ToolCall{
+		ID:        id,
+		Name:      agent.ToolNameSendMessage,
+		Arguments: raw,
+	}
+}
+
+func TestV2111_FinalShortCircuit_SingleStepAndHousekeepingE2E(t *testing.T) {
+	t.Run("single_step_final_true_completes_in_one_llm_call", func(t *testing.T) {
+		var llmCalls atomic.Int32
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+			n := llmCalls.Add(1)
+			if n == 1 {
+				return llm.FakeStreamStep{
+					Chunks: []string{"<fairy_status>整理回复</fairy_status>HIDDEN"},
+					ToolCalls: []llm.ToolCall{
+						sendMsgCallFinal("sm-final-1", "你好，一条消息直接结束！", true, "直接问候回复"),
+					},
+					Usage: llm.TokenUsage{InputTokens: 180, OutputTokens: 25},
+				}
+			}
+			t.Errorf("unexpected trailing LLM call #%d after final=true", n)
+			return llm.FakeStreamStep{}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		ctx := context.Background()
+		resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "你好呀",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		events := collectRunSSE(t, svc, resp.RunID)
+		waitRunDone(t, svc, resp.RunID)
+
+		if llmCalls.Load() != 1 {
+			t.Fatalf("expected strictly 1 LLM call, got %d", llmCalls.Load())
+		}
+		var bubblePayload *protocol.SSEMessageBubblePayload
+		var donePayload *protocol.SSEDonePayload
+		sawUsage := false
+		for _, ev := range events {
+			switch ev.Event {
+			case protocol.SSEEventMessageBubble:
+				raw, _ := json.Marshal(ev.Data)
+				var p protocol.SSEMessageBubblePayload
+				_ = json.Unmarshal(raw, &p)
+				bubblePayload = &p
+			case protocol.SSEEventUsage:
+				sawUsage = true
+			case protocol.SSEEventDone:
+				raw, _ := json.Marshal(ev.Data)
+				var p protocol.SSEDonePayload
+				_ = json.Unmarshal(raw, &p)
+				donePayload = &p
+			}
+		}
+		if bubblePayload == nil || bubblePayload.HasMoreToolWork || bubblePayload.Message.Content != "你好，一条消息直接结束！" {
+			t.Fatalf("unexpected bubble payload: %+v", bubblePayload)
+		}
+		if !sawUsage {
+			t.Fatalf("expected SSEEventUsage emitted on short-circuit turn")
+		}
+		if donePayload == nil || donePayload.BubbleCount != 1 || len(donePayload.Messages) != 1 {
+			t.Fatalf("unexpected done payload: %+v", donePayload)
+		}
+		msgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, resp.UserMessage.ID)
+		if err != nil || len(msgs) != 1 || msgs[0].Status != protocol.MessageStatusCompleted || msgs[0].TurnOutcome != string(protocol.MessageStatusCompleted) {
+			t.Fatalf("unexpected persisted bubble: %+v err=%v", msgs, err)
+		}
+		seg, err := st.GetOpenTopicSegment(ctx, "user-1", bot1.ID)
+		if err != nil || seg == nil || seg.LastPromptInputTokens != 180 {
+			t.Fatalf("expected topic segment LastPromptInputTokens=180, got seg=%+v err=%v", seg, err)
+		}
+	})
+
+	t.Run("parallel_housekeeping_todo_and_memory_short_circuits_with_HasMoreToolWork_false", func(t *testing.T) {
+		memArgs, _ := json.Marshal(map[string]any{
+			"scope":   "global",
+			"content": "User likes dark roast coffee",
+		})
+		var llmCalls atomic.Int32
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+			n := llmCalls.Add(1)
+			if n == 1 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{
+						sendMsgCallFinal("sm-hk", "记住了，你喜欢深烘咖啡，我也把清单更新好了。", true, ""),
+						{ID: "mem-hk", Name: "memory_upsert", Arguments: memArgs},
+						{ID: "todo-hk", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
+					},
+					Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 30},
+				}
+			}
+			t.Errorf("unexpected trailing LLM call #%d after silent housekeeping short-circuit", n)
+			return llm.FakeStreamStep{}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		svc.RegisterToolProvider(&p12ArtifactToolProvider{})
+		ctx := context.Background()
+		resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "记住我喜欢深烘咖啡并更新待办",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		events := collectRunSSE(t, svc, resp.RunID)
+		waitRunDone(t, svc, resp.RunID)
+
+		if llmCalls.Load() != 1 {
+			t.Fatalf("expected strictly 1 LLM call for silent housekeeping parallel batch, got %d", llmCalls.Load())
+		}
+		var bubblePayload *protocol.SSEMessageBubblePayload
+		for _, ev := range events {
+			if ev.Event == protocol.SSEEventMessageBubble {
+				raw, _ := json.Marshal(ev.Data)
+				var p protocol.SSEMessageBubblePayload
+				_ = json.Unmarshal(raw, &p)
+				bubblePayload = &p
+			}
+		}
+		if bubblePayload == nil || bubblePayload.HasMoreToolWork {
+			t.Fatalf("expected HasMoreToolWork=false for candidate housekeeping short-circuit, got %+v", bubblePayload)
+		}
+		msgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, resp.UserMessage.ID)
+		if err != nil || len(msgs) != 1 || len(msgs[0].TodoItems) != 1 || len(msgs[0].MemoryEvents) == 0 {
+			t.Fatalf("expected TodoItems and MemoryEvents persisted on bubble, got %+v err=%v", msgs, err)
+		}
+	})
+}
+
+func TestV2111_FinalShortCircuit_KVCacheHistoryParityWithLegacyTwoStep(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 30, 4, 0, 0, 0, time.UTC)
+	runTwoTurnScenario := func(t *testing.T, useFinalShortCircuit bool) (turn1LLMCalls int32, turn2MessagesJSON string, persistedStepsJSON string) {
+		t.Helper()
+		var turn atomic.Int32
+		var t1Calls atomic.Int32
+		var capturedTurn2Msgs []llm.ChatMessage
+
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+			if turn.Load() == 1 {
+				c := t1Calls.Add(1)
+				switch c {
+				case 1:
+					return llm.FakeStreamStep{
+						ToolCalls: []llm.ToolCall{
+							sendMsgCallFinal("sm-1", "好的，我先记一下项目信息。", false, ""),
+							{ID: "todo-1", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
+						},
+						Usage: llm.TokenUsage{InputTokens: 100, OutputTokens: 20},
+					}
+				case 2:
+					return llm.FakeStreamStep{
+						ToolCalls: []llm.ToolCall{
+							sendMsgCallFinal("sm-2", "已记好项目 Orion，随时可以继续。", useFinalShortCircuit, ""),
+						},
+						Usage: llm.TokenUsage{InputTokens: 140, OutputTokens: 20},
+					}
+				default:
+					if useFinalShortCircuit {
+						t.Errorf("unexpected 3rd call in short-circuit run")
+					}
+					return llm.FakeStreamStep{
+						Usage: llm.TokenUsage{InputTokens: 160, OutputTokens: 5},
+					}
+				}
+			}
+			// Turn 2: capture assembled history messages and short-circuit immediately.
+			if len(capturedTurn2Msgs) == 0 {
+				capturedTurn2Msgs = append([]llm.ChatMessage(nil), req.Messages...)
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					sendMsgCallFinal("sm-t2", "收到第二轮。", true, ""),
+				},
+				Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 10},
+			}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		svc.SetNowFunc(func() time.Time { return fixedNow })
+		svc.RegisterToolProvider(&p12ArtifactToolProvider{})
+		ctx := context.Background()
+
+		turn.Store(1)
+		r1, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "记住我在跟进 Orion 项目",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage turn 1: %v", err)
+		}
+		waitRunDone(t, svc, r1.RunID)
+
+		// Inspect persisted tool steps after filterSendMessageToolSteps.
+		t1Msgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, r1.UserMessage.ID)
+		if err != nil || len(t1Msgs) != 2 {
+			t.Fatalf("expected 2 turn-1 assistant bubbles, got %d err=%v", len(t1Msgs), err)
+		}
+		var normalizedSteps []map[string]any
+		for _, m := range t1Msgs {
+			stepsMap, err := st.ListMessageToolStepsByAssistantIDs(ctx, "user-1", bot1.ID, []string{m.ID})
+			if err != nil {
+				t.Fatalf("ListMessageToolStepsByAssistantIDs: %v", err)
+			}
+			for _, s := range stepsMap[m.ID] {
+				normalizedSteps = append(normalizedSteps, map[string]any{
+					"step_index":   s.StepIndex,
+					"tool_calls":   s.ToolCalls,
+					"tool_results": s.ToolResults,
+				})
+			}
+		}
+		stepsRaw, _ := json.Marshal(normalizedSteps)
+
+		turn.Store(2)
+		r2, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "继续聊 Orion",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage turn 2: %v", err)
+		}
+		waitRunDone(t, svc, r2.RunID)
+
+		// Strip timestamps/dynamic turn-context wrappers only if needed; check identical role/content/tool sequence.
+		type msgSig struct {
+			Role      llm.Role       `json:"role"`
+			Content   string         `json:"content"`
+			ToolCalls []llm.ToolCall `json:"tool_calls,omitempty"`
+			ToolName  string         `json:"tool_name,omitempty"`
+			CallID    string         `json:"call_id,omitempty"`
+		}
+		// Compare all history messages prior to the final live user turn (which contains dynamic current time).
+		if len(capturedTurn2Msgs) < 2 {
+			t.Fatalf("expected assembled history + current user message, got %d", len(capturedTurn2Msgs))
+		}
+		hist := capturedTurn2Msgs[:len(capturedTurn2Msgs)-1]
+		sigs := make([]msgSig, 0, len(hist))
+		for _, m := range hist {
+			s := msgSig{Role: m.Role, Content: m.Content, ToolCalls: m.ToolCalls}
+			if m.ToolResult != nil {
+				s.ToolName = m.ToolResult.Name
+				s.CallID = m.ToolResult.CallID
+			}
+			sigs = append(sigs, s)
+		}
+		histRaw, _ := json.Marshal(sigs)
+		return t1Calls.Load(), string(histRaw), string(stepsRaw)
+	}
+
+	scCalls, scHist, scSteps := runTwoTurnScenario(t, true)
+	legacyCalls, legacyHist, legacySteps := runTwoTurnScenario(t, false)
+
+	if scCalls != 2 || legacyCalls != 3 {
+		t.Fatalf("expected short-circuit calls=2 and legacy calls=3, got sc=%d legacy=%d", scCalls, legacyCalls)
+	}
+	if scSteps != legacySteps {
+		t.Fatalf("persisted filtered tool steps diverged:\nshort-circuit: %s\nlegacy:        %s", scSteps, legacySteps)
+	}
+	if strings.Contains(scSteps, agent.ToolNameSendMessage) {
+		t.Fatalf("send_message leaked into persisted tool steps: %s", scSteps)
+	}
+	if scHist != legacyHist {
+		t.Fatalf("next-turn KV cache history prefix diverged:\nshort-circuit: %s\nlegacy:        %s", scHist, legacyHist)
+	}
+}

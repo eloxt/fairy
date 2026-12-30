@@ -40,6 +40,7 @@ type SendMessageBubbleOutput struct {
 // SendMessageArgs is the strict JSON payload accepted by the send_message tool.
 type SendMessageArgs struct {
 	Content             string `json:"content"`
+	Final               *bool  `json:"final"`
 	NotificationSummary string `json:"notification_summary,omitempty"`
 }
 
@@ -77,7 +78,7 @@ func SanitizeSendMessageNotificationSummary(raw string) string {
 	return truncateStatusRunes(cleaned, MaxSendMessageNotificationRunes)
 }
 
-// SendMessageToolDefinition returns the canonical V2.11 send_message tool JSON schema.
+// SendMessageToolDefinition returns the canonical V2.11.1 send_message tool JSON schema.
 func SendMessageToolDefinition() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Name:        ToolNameSendMessage,
@@ -89,12 +90,16 @@ func SendMessageToolDefinition() llm.ToolDefinition {
 					"type":        "string",
 					"description": "要发送给用户的回复正文（支持 Markdown）。这是用户唯一能看到的回复内容；不要把给用户看的正文留在普通文本区。",
 				},
+				"final": map[string]any{
+					"type":        "boolean",
+					"description": "必填。标识本条消息是否为当前轮次的最后一条回复：true 表示本轮已向用户交付完整可见答复且无需后续读取外部结果或继续推理，服务端将在安全校验通过后直接结束本轮不再发起下一轮模型请求；false 表示后续仍需调用工具、等待结果、发起提问或继续发送消息。",
+				},
 				"notification_summary": map[string]any{
 					"type":        "string",
 					"description": "可选。当用户未聚焦窗口或定时提醒推送时的纯文本通知摘要（不超过 40 字，禁止 Markdown 符号、URL、密钥或寒暄开场白）。",
 				},
 			},
-			"required":             []string{"content"},
+			"required":             []string{"content", "final"},
 			"additionalProperties": false,
 		},
 	}
