@@ -74,10 +74,12 @@ public enum ShellANSIStripper {
 // MARK: - 2 MiB Bounded Ring Buffer & Stderr Line Tagger
 
 /// Lock-protected 2 MiB bounded ring buffer tracking absolute byte cursors for `shell_output`.
+/// Aligns defaults with Go `desktop/clienttools/shell.go` and trims incomplete UTF-8 byte sequences
+/// across ring-buffer wrap and pagination boundaries.
 public final class ShellRingBuffer: Sendable {
     public static let defaultCapacityBytes = 2 * 1024 * 1024
-    public static let defaultReadLimitBytes = 64 * 1024
-    public static let maxReadLimitBytes = 256 * 1024
+    public static let defaultReadLimitBytes = 30_000
+    public static let maxReadLimitBytes = 65_536
 
     private struct State: Sendable {
         var storage: [UInt8]
@@ -156,7 +158,7 @@ public final class ShellRingBuffer: Sendable {
             effectiveLimit = min(Self.maxReadLimitBytes, limitBytes)
         }
 
-        let extracted: (bytes: [UInt8], nextCursor: Int64, truncatedHead: Bool) = state.withLock { s in
+        let extracted: (bytes: [UInt8], startCursor: Int64, rawNextCursor: Int64, truncatedHead: Bool) = state.withLock { s in
             let cap = s.storage.count
             var truncatedHead = false
             var effectiveCursor = cursor
@@ -166,14 +168,14 @@ public final class ShellRingBuffer: Sendable {
                 effectiveCursor = s.startOffset
             }
             if effectiveCursor >= s.totalWritten {
-                return ([], s.totalWritten, truncatedHead)
+                return ([], effectiveCursor, s.totalWritten, truncatedHead)
             }
 
             let relStart = Int(effectiveCursor - s.startOffset)
             let available = s.count - relStart
             let toRead = min(available, effectiveLimit)
             guard toRead > 0 else {
-                return ([], effectiveCursor, truncatedHead)
+                return ([], effectiveCursor, effectiveCursor, truncatedHead)
             }
 
             var out = [UInt8](repeating: 0, count: toRead)
@@ -183,22 +185,34 @@ public final class ShellRingBuffer: Sendable {
                 readPos += 1
                 if readPos == cap { readPos = 0 }
             }
-            return (out, effectiveCursor + Int64(toRead), truncatedHead)
+            return (out, effectiveCursor, effectiveCursor + Int64(toRead), truncatedHead)
+        }
+
+        var bytes = extracted.bytes
+        if extracted.startCursor > 0 {
+            bytes = Self.trimLeadingIncompleteUTF8(bytes)
+        }
+        var nextCursor = extracted.rawNextCursor
+        let (trimmedTail, droppedTailCount) = Self.trimTrailingIncompleteUTF8(bytes)
+        // Only hold back trailing incomplete UTF-8 bytes when forward progress is still made.
+        if droppedTailCount > 0 && !trimmedTail.isEmpty {
+            bytes = trimmedTail
+            nextCursor -= Int64(droppedTailCount)
         }
 
         return (
-            String(decoding: extracted.bytes, as: UTF8.self),
-            extracted.nextCursor,
+            String(decoding: bytes, as: UTF8.self),
+            nextCursor,
             extracted.truncatedHead
         )
     }
 
     public func tailString(maxBytes: Int) -> String {
         guard maxBytes > 0 else { return "" }
-        let bytes: [UInt8] = state.withLock { s in
+        let extracted: (bytes: [UInt8], skippedPrefix: Bool) = state.withLock { s in
             let cap = s.storage.count
             let toRead = min(s.count, maxBytes)
-            guard toRead > 0 else { return [] }
+            guard toRead > 0 else { return ([], false) }
             let relStart = s.count - toRead
             var out = [UInt8](repeating: 0, count: toRead)
             var readPos = (s.head + relStart) % cap
@@ -207,13 +221,69 @@ public final class ShellRingBuffer: Sendable {
                 readPos += 1
                 if readPos == cap { readPos = 0 }
             }
-            return out
+            let skipped = (s.startOffset > 0) || (relStart > 0)
+            return (out, skipped)
+        }
+        var bytes = extracted.bytes
+        if extracted.skippedPrefix {
+            bytes = Self.trimLeadingIncompleteUTF8(bytes)
+        }
+        let (trimmedTail, droppedTail) = Self.trimTrailingIncompleteUTF8(bytes)
+        if droppedTail > 0 && !trimmedTail.isEmpty {
+            bytes = trimmedTail
         }
         return String(decoding: bytes, as: UTF8.self)
     }
 
     public func snapshotString() -> String {
         tailString(maxBytes: capacity)
+    }
+
+    /// Drops up to 3 leading UTF-8 continuation bytes (`0x80...0xBF`) left behind after a ring wrap or byte slice.
+    internal static func trimLeadingIncompleteUTF8(_ bytes: [UInt8]) -> [UInt8] {
+        var idx = 0
+        let limit = min(3, bytes.count)
+        while idx < limit && (bytes[idx] & 0xC0) == 0x80 {
+            idx += 1
+        }
+        return idx == 0 ? bytes : Array(bytes[idx...])
+    }
+
+    /// Drops an incomplete trailing multi-byte UTF-8 sequence (1-3 bytes) so pagination never emits U+FFFD.
+    internal static func trimTrailingIncompleteUTF8(_ bytes: [UInt8]) -> (trimmed: [UInt8], droppedCount: Int) {
+        let count = bytes.count
+        guard count > 0 else { return (bytes, 0) }
+
+        var idx = count - 1
+        var continuations = 0
+        while idx >= 0 && continuations < 3 && (bytes[idx] & 0xC0) == 0x80 {
+            continuations += 1
+            idx -= 1
+        }
+        guard idx >= 0 else {
+            return (bytes, 0)
+        }
+
+        let lead = bytes[idx]
+        if lead < 0x80 {
+            return (bytes, 0)
+        }
+        let expectedLen: Int
+        if (lead & 0xE0) == 0xC0 {
+            expectedLen = 2
+        } else if (lead & 0xF0) == 0xE0 {
+            expectedLen = 3
+        } else if (lead & 0xF8) == 0xF0 {
+            expectedLen = 4
+        } else {
+            return (bytes, 0)
+        }
+
+        let actualLen = count - idx
+        if actualLen < expectedLen {
+            return (Array(bytes[0..<idx]), actualLen)
+        }
+        return (bytes, 0)
     }
 }
 
@@ -271,8 +341,14 @@ private final class ManagedShellSession: Sendable {
         var exitCode: Int? = nil
         var finishedAt: Date? = nil
         var stopRequestedReason: String? = nil
-        var completionWaiters: [CheckedContinuation<Void, Never>] = []
+        var completionWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     }
+
+    static let blockingQueue = DispatchQueue(
+        label: "ai.fairy.clienttools.shell.blocking",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     private let state = OSAllocatedUnfairLock(initialState: SessionState())
     private let reapLock = OSAllocatedUnfairLock(initialState: false)
@@ -309,6 +385,10 @@ private final class ManagedShellSession: Sendable {
 
     var finishedAt: Date? {
         state.withLock { $0.finishedAt }
+    }
+
+    var hasStopRequested: Bool {
+        state.withLock { $0.stopRequestedReason != nil }
     }
 
     func snapshotState() -> (status: String, exitCode: Int?, durationMs: Int64, running: Bool) {
@@ -352,7 +432,7 @@ private final class ManagedShellSession: Sendable {
                 s.status = "exited"
                 s.exitCode = exitCode ?? 0
             }
-            let list = s.completionWaiters
+            let list = Array(s.completionWaiters.values)
             s.completionWaiters.removeAll()
             return list
         }
@@ -371,24 +451,87 @@ private final class ManagedShellSession: Sendable {
             }
             return false
         }
-        guard !alreadyFinished else { return }
+        if alreadyFinished {
+            // Even after leader exit, verify `-pgid` has no surviving grandchildren
+            // (e.g., `sleep 60 >/dev/null 2>&1 &`).
+            if ProcessGroupRunner.isProcessGroupAlive(pid: group.pgid) {
+                await Self.terminateProcessGroupOffPool(session: self, gracePeriod: 0.25)
+            }
+            return
+        }
 
-        await ProcessGroupRunner.terminateProcessGroup(group)
+        await Self.terminateProcessGroupOffPool(session: self, gracePeriod: 0.5)
         await waitUntilDone()
     }
 
     func waitUntilDone() async {
-        await withCheckedContinuation { continuation in
-            let doneNow: Bool = state.withLock { s in
-                if s.finishedAt != nil {
-                    return true
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let resumeNow: Bool = state.withLock { s in
+                    if s.finishedAt != nil || Task.isCancelled {
+                        return true
+                    }
+                    s.completionWaiters[waiterID] = continuation
+                    return false
                 }
-                s.completionWaiters.append(continuation)
-                return false
+                if resumeNow {
+                    continuation.resume()
+                }
             }
-            if doneNow {
+        } onCancel: {
+            let cont: CheckedContinuation<Void, Never>? = state.withLock { s in
+                s.completionWaiters.removeValue(forKey: waiterID)
+            }
+            cont?.resume()
+        }
+    }
+
+    /// Terminates `-pgid` (SIGTERM -> grace -> SIGKILL) and reaps leader on a dedicated blocking
+    /// GCD queue so the Swift cooperative thread pool is never stalled.
+    static func terminateProcessGroupOffPool(session: ManagedShellSession, gracePeriod: TimeInterval) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            blockingQueue.async {
+                terminateProcessGroupBlocking(session: session, gracePeriod: gracePeriod)
                 continuation.resume()
             }
+        }
+    }
+
+    static func terminateProcessGroupBlocking(session: ManagedShellSession, gracePeriod: TimeInterval) {
+        let pgid = session.group.pgid
+        let pid = session.group.pid
+
+        if pgid > 0 {
+            _ = Darwin.kill(-pgid, SIGTERM)
+        }
+        if pid > 0 {
+            _ = Darwin.kill(pid, SIGTERM)
+        }
+
+        let graceDeadline = Date().addingTimeInterval(max(0.05, gracePeriod))
+        while Date() < graceDeadline {
+            _ = session.tryReapExitCodeNonBlocking()
+            if !ProcessGroupRunner.isProcessGroupAlive(pid: pgid) && session.group.isLeaderReaped {
+                return
+            }
+            Darwin.usleep(20_000)
+        }
+
+        if pgid > 0 {
+            _ = Darwin.kill(-pgid, SIGKILL)
+        }
+        if pid > 0 {
+            _ = Darwin.kill(pid, SIGKILL)
+        }
+
+        let killDeadline = Date().addingTimeInterval(1.0)
+        while Date() < killDeadline {
+            _ = session.tryReapExitCodeNonBlocking()
+            if !ProcessGroupRunner.isProcessGroupAlive(pid: pgid) && session.group.isLeaderReaped {
+                return
+            }
+            Darwin.usleep(20_000)
         }
     }
 
@@ -419,8 +562,8 @@ public struct ShellToolManagerConfig: Sendable {
         progressInterval: TimeInterval = 0.25,
         silentHeartbeatInterval: TimeInterval = 1.0,
         completedSessionTTL: TimeInterval = 600.0,
-        defaultTimeoutSeconds: Int = 30,
-        maxTimeoutSeconds: Int = 600,
+        defaultTimeoutSeconds: Int = 60,
+        maxTimeoutSeconds: Int = 300,
         scratchDir: String? = nil
     ) {
         self.maxActiveSessions = max(1, maxActiveSessions)
@@ -437,18 +580,20 @@ public struct ShellToolManagerConfig: Sendable {
 /// Manages `shell_exec`, `shell_output`, and `shell_kill` with:
 /// - Default `/bin/zsh` (`-c`) plus `auto`/`zsh`/`bash`/`sh` selection
 /// - `FileSecurity` cwd containment (`requireDir: true`)
-/// - `ShellRisk.analyze` + `ShellExecutionGuard.validateApproval` dual-token gate
-/// - `ShellRisk.sanitizeShellEnv` (strips secrets & `__CFBundleIdentifier`)
+/// - `ShellRisk.analyze` + `ShellExecutionGuard.validateApproval` dual-token gate + single-use replay guard
+/// - `ShellRisk.sanitizeShellEnv` (strips secrets & `__CFBundleIdentifier`, sets verified 0700 TMPDIR)
 /// - Concurrent stdout + stderr POSIX pipe draining (zero 64 KiB pipe deadlock)
-/// - Max 4 active sessions, 2 MiB ring buffer, `[stderr] ` tagging, ANSI stripping
+/// - Max 4 active background sessions, 2 MiB UTF-8-safe ring buffer, `[stderr] ` tagging, ANSI stripping
 /// - 250ms throttled `tool_progress` + 1s silent heartbeat
 /// - Strict `bot_id` ownership isolation + `-pgid` process tree kill + 10-minute completed TTL
 public actor ShellToolManager {
     public static let progressTailMaxBytes = 4 * 1024
-    public static let outputPreviewMaxRunes = 4_000
+    public static let outputPreviewMaxRunes = 8_000
+    public static let consumedApprovalTTLSeconds: TimeInterval = 3600.0
 
     private let config: ShellToolManagerConfig
     private var sessions: [String: ManagedShellSession] = [:]
+    private var consumedApprovals: [String: Date] = [:]
 
     public init(config: ShellToolManagerConfig = ShellToolManagerConfig()) {
         self.config = config
@@ -577,6 +722,20 @@ public actor ShellToolManager {
             )
         }
 
+        // 1b. Single-use approval token anti-replay guard (each approval token executes at most once).
+        let trimmedApprovalID = request.approvalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedApprovalToken = request.approvalToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmedApprovalID.isEmpty || !trimmedApprovalToken.isEmpty {
+            let approvalKey = "\(trimmedApprovalID)|\(trimmedApprovalToken)"
+            if !consumeApprovalIfUnused(key: approvalKey) {
+                return .failure(
+                    for: request,
+                    code: "approval_replay",
+                    message: "Approval token has already been used and cannot be replayed."
+                )
+            }
+        }
+
         // 2. Working directory containment validation via FileSecurity (requireDir: true).
         let (absCWD, relCWD): (String, String)
         switch resolveWorkingDirectory(policy: policy, rawCWD: args.cwd) {
@@ -587,14 +746,17 @@ public actor ShellToolManager {
             return .failure(for: request, code: cwdFailure.code, message: cwdFailure.message)
         }
 
-        // 3. Enforce max active session quota (4 sessions max).
-        let runningCount = sessions.values.filter(\.isRunning).count
-        if runningCount >= config.maxActiveSessions {
-            return .failure(
-                for: request,
-                code: "session_limit_exceeded",
-                message: "Maximum concurrent shell session limit (\(config.maxActiveSessions)) reached."
-            )
+        // 3. Enforce max concurrent background session quota (4 background sessions max, matching Go shell.go).
+        let isBackground = args.background ?? false
+        if isBackground {
+            let runningBackgroundCount = sessions.values.filter { $0.background && $0.isRunning }.count
+            if runningBackgroundCount >= config.maxActiveSessions {
+                return .failure(
+                    for: request,
+                    code: "session_limit_exceeded",
+                    message: "Maximum concurrent shell session limit (\(config.maxActiveSessions)) reached."
+                )
+            }
         }
 
         // 4. Resolve shell executable (defaults to /bin/zsh).
@@ -624,9 +786,10 @@ public actor ShellToolManager {
             return .failure(for: request, code: "exec_start_failed", message: "Failed to create process output pipes.")
         }
 
+        let effectiveScratchDir = Self.ensureShellScratchDir(configured: config.scratchDir)
         let sanitizedEnv = ShellRisk.sanitizeShellEnv(
             ProcessInfo.processInfo.environment,
-            scratchDir: config.scratchDir
+            scratchDir: effectiveScratchDir
         )
 
         let group: SpawnedProcessGroup
@@ -636,7 +799,7 @@ public actor ShellToolManager {
                 shellPath: shellPath,
                 workingDirectory: absCWD,
                 environment: sanitizedEnv,
-                sanitizeEnvironment: false, // Already sanitized with scratchDir above.
+                sanitizeEnvironment: false, // Already sanitized with verified 0700 scratchDir above.
                 stdoutFD: stdoutPipe.writeFD,
                 stderrFD: stderrPipe.writeFD
             )
@@ -654,12 +817,11 @@ public actor ShellToolManager {
 
         let ring = ShellRingBuffer(capacity: config.ringBufferCapacityBytes)
         let sessionID = "sh_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased()
-        let isBackground = args.background ?? false
         let session = ManagedShellSession(
             id: sessionID,
             botID: request.botID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
             callID: request.callID.trimmingCharacters(in: .whitespacesAndNewlines),
-            approvalID: request.approvalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            approvalID: trimmedApprovalID,
             command: command,
             cwdDisplay: relCWD,
             riskTier: analysis.tier,
@@ -1021,7 +1183,7 @@ public actor ShellToolManager {
         let outcome = await withTaskGroup(of: String.self) { group -> String in
             group.addTask {
                 await session.waitUntilDone()
-                return ""
+                return Task.isCancelled ? "canceled" : ""
             }
             group.addTask {
                 let remaining = max(0.01, deadline.timeIntervalSinceNow)
@@ -1034,6 +1196,9 @@ public actor ShellToolManager {
             }
             let first = await group.next() ?? ""
             group.cancelAll()
+            if first == "timed_out" || first == "canceled" {
+                await session.stop(reason: first)
+            }
             return first
         }
 
@@ -1048,6 +1213,10 @@ public actor ShellToolManager {
         if stoppedReason == "timed_out" || stoppedReason == "canceled" {
             await session.stop(reason: stoppedReason)
         } else {
+            // Ensure no backgrounded grandchild survives a completed foreground command.
+            if ProcessGroupRunner.isProcessGroupAlive(pid: session.group.pgid) {
+                await ManagedShellSession.terminateProcessGroupOffPool(session: session, gracePeriod: 0.2)
+            }
             let snap = session.snapshotState()
             let written = session.ring.totalWritten
             let lastWritten = progressTracker.withLock { $0.lastWritten }
@@ -1070,7 +1239,7 @@ public actor ShellToolManager {
 
         // Dedicated concurrent stdout reader thread.
         ioGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
+        ManagedShellSession.blockingQueue.async {
             defer {
                 _ = Darwin.close(stdoutReadFD)
                 ioGroup.leave()
@@ -1092,7 +1261,7 @@ public actor ShellToolManager {
 
         // Dedicated concurrent stderr reader thread (simultaneous with stdout to prevent pipe deadlock).
         ioGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
+        ManagedShellSession.blockingQueue.async {
             defer {
                 _ = Darwin.close(stderrReadFD)
                 ioGroup.leave()
@@ -1113,9 +1282,10 @@ public actor ShellToolManager {
             }
         }
 
-        // Process reaper waits for child exit (via kqueue NOTE_EXIT + waitpid WNOHANG) AND
-        // waits for both pipe readers to flush EOF before marking the session done.
-        DispatchQueue.global(qos: .userInitiated).async {
+        // Process reaper waits for child exit (via kqueue NOTE_EXIT + waitpid WNOHANG), drains
+        // pipes with a bounded timeout (preventing setsid() FD inheritance hangs), cleans up
+        // surviving foreground `-pgid` grandchildren, and marks the session finished.
+        ManagedShellSession.blockingQueue.async {
             var capturedExitCode: Int?
             while true {
                 let attempt = session.tryReapExitCodeNonBlocking()
@@ -1125,8 +1295,24 @@ public actor ShellToolManager {
                 }
                 Self.waitForProcessExitEvent(pid: session.group.pid)
             }
-            // Wait for both stdout and stderr pipes to reach EOF so zero tail bytes are lost.
-            ioGroup.wait()
+
+            // Wait for pipes to flush EOF; bounded wait prevents setsid() grandchildren holding FDs
+            // from hanging stop()/shutdownAll() indefinitely.
+            let initialWait: DispatchTime = session.hasStopRequested
+                ? (.now() + .seconds(2))
+                : (.now() + .milliseconds(500))
+            let firstResult = ioGroup.wait(timeout: initialWait)
+
+            // For foreground commands, terminate any surviving `-pgid` grandchildren (including
+            // redirected stdio ones like `sleep 60 >/dev/null 2>&1 &`).
+            if !session.background && ProcessGroupRunner.isProcessGroupAlive(pid: session.group.pgid) {
+                ManagedShellSession.terminateProcessGroupBlocking(session: session, gracePeriod: 0.2)
+            }
+
+            if firstResult == .timedOut {
+                _ = ioGroup.wait(timeout: .now() + .seconds(2))
+            }
+
             session.markFinished(exitCode: capturedExitCode)
         }
     }
@@ -1238,6 +1424,52 @@ public actor ShellToolManager {
         guard !owner.isEmpty else { return true }
         let caller = callerBotID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return owner == caller
+    }
+
+    private func consumeApprovalIfUnused(key: String) -> Bool {
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-Self.consumedApprovalTTLSeconds)
+        consumedApprovals = consumedApprovals.filter { $0.value >= cutoff }
+        if consumedApprovals[key] != nil {
+            return false
+        }
+        consumedApprovals[key] = now
+        return true
+    }
+
+    /// Creates or validates a private `0700` scratch directory for `TMPDIR` via `lstat`,
+    /// rejecting symlinks or directories owned by another UID (matching Go `ensureShellScratchDir`).
+    internal static func ensureShellScratchDir(configured: String?) -> String? {
+        let candidate: String
+        if let raw = configured?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            candidate = raw
+        } else {
+            candidate = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fairy-shell-scratch-\(Darwin.getuid())", isDirectory: true)
+                .path
+        }
+
+        var st = stat()
+        if Darwin.lstat(candidate, &st) != 0 {
+            if errno == ENOENT {
+                guard Darwin.mkdir(candidate, 0o700) == 0 || errno == EEXIST else {
+                    return nil
+                }
+                guard Darwin.lstat(candidate, &st) == 0 else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+        }
+
+        // Must be a real directory (not a symlink) owned by the current user.
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        guard st.st_uid == Darwin.getuid() else { return nil }
+        if (st.st_mode & 0o777) != 0o700 {
+            _ = Darwin.chmod(candidate, 0o700)
+        }
+        return candidate
     }
 
     private func pruneExpiredSessions() {

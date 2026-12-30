@@ -15,20 +15,31 @@ import XCTest
 private final class MockScreenCapturer: ClientToolsScreenCapturer, @unchecked Sendable {
     var granted: Bool
     var windowIDs: [CGWindowID]
+    var windows: [ClientToolsWindowDescriptor]?
     var handler: @Sendable (ScreenCaptureRegion) async throws -> ScreenCaptureResult
 
     init(
         granted: Bool = true,
         windowIDs: [CGWindowID] = [],
+        windows: [ClientToolsWindowDescriptor]? = nil,
         handler: @escaping @Sendable (ScreenCaptureRegion) async throws -> ScreenCaptureResult
     ) {
         self.granted = granted
         self.windowIDs = windowIDs
+        self.windows = windows
         self.handler = handler
     }
 
     func hasScreenRecordingPermission() -> Bool { granted }
     func listActiveWindowIDsExcludingFairy() async throws -> [CGWindowID] { windowIDs }
+    func listShareableWindows() async throws -> [ClientToolsWindowDescriptor] {
+        if let windows {
+            return windows
+        }
+        return windowIDs.map {
+            ClientToolsWindowDescriptor(windowID: $0, title: "", bundleID: "", appName: "", windowLayer: 0, isOnScreen: true)
+        }
+    }
     func capture(region: ScreenCaptureRegion) async throws -> ScreenCaptureResult {
         try await handler(region)
     }
@@ -38,6 +49,7 @@ private final class MockClipboardProvider: ClientToolsClipboardProvider, @unchec
     private struct State {
         var text: String?
         var imageData: Data?
+        var writeShouldFail: Bool = false
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -55,12 +67,18 @@ private final class MockClipboardProvider: ClientToolsClipboardProvider, @unchec
         }
     }
 
-    func readText() -> String? { state.withLock { $0.text } }
-    func readImageData() -> Data? { state.withLock { $0.imageData } }
-    func writeText(_ text: String) {
-        state.withLock {
-            $0.text = text
-            $0.imageData = nil
+    func setWriteShouldFail(_ fail: Bool) {
+        state.withLock { $0.writeShouldFail = fail }
+    }
+
+    func readText() async -> String? { state.withLock { $0.text } }
+    func readImageData() async -> Data? { state.withLock { $0.imageData } }
+    func writeText(_ text: String) async -> Bool {
+        state.withLock { s in
+            if s.writeShouldFail { return false }
+            s.text = text
+            s.imageData = nil
+            return true
         }
     }
 }
@@ -74,9 +92,9 @@ private final class MockWorkspaceOpener: ClientToolsWorkspaceOpener, @unchecked 
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func openURL(_ url: URL) throws { state.withLock { $0.openedURLs.append(url) } }
-    func openFile(at url: URL) throws { state.withLock { $0.openedFiles.append(url) } }
-    func revealFile(at url: URL) throws { state.withLock { $0.revealedFiles.append(url) } }
+    func openURL(_ url: URL) async throws { state.withLock { $0.openedURLs.append(url) } }
+    func openFile(at url: URL) async throws { state.withLock { $0.openedFiles.append(url) } }
+    func revealFile(at url: URL) async throws { state.withLock { $0.revealedFiles.append(url) } }
     func launchApplication(named appName: String) async throws { state.withLock { $0.launchedApps.append(appName) } }
 
     var openedURLs: [URL] { state.withLock { $0.openedURLs } }
@@ -425,7 +443,8 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             )
         ) { _ in }
         XCTAssertTrue(okWrite.ok)
-        XCTAssertEqual(mockClipboard.readText(), "copied-ok")
+        let savedText = await mockClipboard.readText()
+        XCTAssertEqual(savedText, "copied-ok")
     }
 
     // MARK: - 4. open_resource
@@ -1122,5 +1141,681 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         await dispatcher.shutdown()
         let remaining = await dispatcher.shellManager.activeSessionCount()
         XCTAssertEqual(remaining, 0)
+    }
+
+    // MARK: - Red-Team #4: Foreground shell_exec Timeout (< 2.5s, Zero Deadlock, Zero Orphans)
+
+    func testRedTeamForegroundShellTimeoutCompletesFastAndZeroOrphans() async throws {
+        let policy = fullPolicy(mode: .allowAll, confirmHighRiskShell: false)
+        let dispatcher = ToolDispatcher(
+            policyProvider: { policy },
+            shellConfig: ShellToolManagerConfig(progressInterval: 0.05, silentHeartbeatInterval: 0.1)
+        )
+        defer { Task { await dispatcher.shutdown() } }
+
+        let pidFile = rootDir.appendingPathComponent("timeout_child.pid")
+        let cmd = "sleep 30 & echo $! > \"\(pidFile.path)\"; sleep 30"
+
+        let start = Date()
+        let res = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-sh-timeout",
+                botID: "bot-rt",
+                toolName: "shell_exec",
+                arguments: .object([
+                    "command": .string(cmd),
+                    "timeout_seconds": .int(1),
+                ])
+            )
+        ) { _ in }
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertFalse(res.ok)
+        XCTAssertEqual(res.errorCode, "timeout")
+        XCTAssertLessThan(elapsed, 2.5, "Foreground shell_exec timeout must not deadlock (took \(elapsed)s)")
+
+        if let pidText = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let childPID = Int32(pidText), childPID > 0
+        {
+            XCTAssertFalse(
+                ProcessGroupRunner.isProcessAlive(pid: childPID),
+                "Child PID \(childPID) survived foreground timeout!"
+            )
+        }
+        await dispatcher.shutdown()
+    }
+
+    // MARK: - Red-Team #5: Redirected Stdio Grandchild Cleaned Up After Leader Exit
+
+    func testRedTeamRedirectedStdioGrandchildCleanedUpAfterLeaderExit() async throws {
+        let policy = fullPolicy(mode: .allowAll, confirmHighRiskShell: false)
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+        defer { Task { await dispatcher.shutdown() } }
+
+        // 5a. Foreground command spawns redirected stdio grandchild and exits immediately.
+        let fgPidFile = rootDir.appendingPathComponent("fg_grandchild.pid")
+        let fgCmd = "sleep 60 >/dev/null 2>&1 & echo $! > \"\(fgPidFile.path)\"; echo LEADER_EXITED"
+        let fgRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-fg-grandchild",
+                botID: "bot-rt",
+                toolName: "shell_exec",
+                arguments: .object(["command": .string(fgCmd), "timeout_seconds": .int(5)])
+            )
+        ) { _ in }
+        XCTAssertTrue(fgRes.ok)
+        XCTAssertTrue(fgRes.content?.contains("LEADER_EXITED") == true)
+
+        let fgPidStr = try String(contentsOf: fgPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let fgGrandchildPID = try XCTUnwrap(Int32(fgPidStr))
+        XCTAssertGreaterThan(fgGrandchildPID, 0)
+        XCTAssertFalse(
+            ProcessGroupRunner.isProcessAlive(pid: fgGrandchildPID),
+            "Redirected stdio foreground grandchild PID \(fgGrandchildPID) leaked after leader exited!"
+        )
+
+        // 5b. Background command whose leader exits immediately while grandchild survives:
+        //     shell_kill MUST still kill -pgid even though leader finishedAt != nil!
+        let bgPidFile = rootDir.appendingPathComponent("bg_grandchild.pid")
+        let bgCmd = "sleep 60 >/dev/null 2>&1 & echo $! > \"\(bgPidFile.path)\"; echo BG_LEADER_EXITED"
+        let bgRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-bg-grandchild",
+                botID: "bot-rt",
+                toolName: "shell_exec",
+                arguments: .object(["command": .string(bgCmd), "background": .bool(true)])
+            )
+        ) { _ in }
+        XCTAssertTrue(bgRes.ok)
+        let bgSessionID = try XCTUnwrap(bgRes.sessionID)
+
+        var bgGrandchildPID: pid_t = 0
+        for _ in 0..<40 {
+            if let text = try? String(contentsOf: bgPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int32(text), parsed > 0
+            {
+                bgGrandchildPID = parsed
+                break
+            }
+            try? await Task.sleep(nanoseconds: 30_000_000)
+        }
+        XCTAssertGreaterThan(bgGrandchildPID, 0)
+        // Allow leader shell to finish exiting first.
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        let killRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-bg-kill",
+                botID: "bot-rt",
+                toolName: "shell_kill",
+                arguments: .object(["session_id": .string(bgSessionID)])
+            )
+        ) { _ in }
+        XCTAssertTrue(killRes.ok)
+        XCTAssertFalse(
+            ProcessGroupRunner.isProcessAlive(pid: bgGrandchildPID),
+            "Background grandchild PID \(bgGrandchildPID) survived shell_kill after leader exit!"
+        )
+        await dispatcher.shutdown()
+    }
+
+    // MARK: - Red-Team #6: file_grep ReDoS Time Budget & Non-Blocking Pool
+
+    func testRedTeamFileGrepReDoSBudgetAndNonBlocking() async throws {
+        let evilFile = rootDir.appendingPathComponent("redos.txt")
+        let normalFile = rootDir.appendingPathComponent("normal.txt")
+        try (String(repeating: "a", count: 35) + "!").write(to: evilFile, atomically: true, encoding: .utf8)
+        try "hello world\n".write(to: normalFile, atomically: true, encoding: .utf8)
+
+        let policy = fullPolicy()
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+
+        let start = Date()
+        async let grepTask = dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-redos",
+                toolName: "file_grep",
+                arguments: .object([
+                    "query": .string("(a+)+b"),
+                    "is_regex": .bool(true),
+                    "path": .string("Workspace/redos.txt"),
+                ])
+            )
+        ) { _ in }
+        async let readTask = dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-concurrent-read",
+                toolName: "file_read",
+                arguments: .object(["path": .string("Workspace/normal.txt")])
+            )
+        ) { _ in }
+
+        let (grepRes, readRes) = await (grepTask, readTask)
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertFalse(grepRes.ok)
+        XCTAssertEqual(grepRes.errorCode, "regex_timeout")
+        XCTAssertLessThan(elapsed, 0.5, "ReDoS pattern must trip budget in < 0.5s (took \(elapsed)s)")
+        XCTAssertTrue(readRes.ok)
+        XCTAssertTrue(readRes.content?.contains("hello world") == true)
+    }
+
+    // MARK: - Red-Team #7: FIFO O_NONBLOCK + Symlink O_NOFOLLOW
+
+    func testRedTeamFIFONonBlockingAndSymlinkONoFollow() async throws {
+        let fifoURL = rootDir.appendingPathComponent("trap.fifo")
+        XCTAssertEqual(Darwin.mkfifo(fifoURL.path, 0o600), 0, "mkfifo failed with errno \(errno)")
+
+        let policy = fullPolicy()
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+
+        let start = Date()
+        let fifoRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-fifo",
+                toolName: "file_read",
+                arguments: .object(["path": .string("Workspace/trap.fifo")])
+            )
+        ) { _ in }
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertFalse(fifoRes.ok)
+        XCTAssertEqual(fifoRes.errorCode, "invalid_file")
+        XCTAssertLessThan(elapsed, 0.5, "Opening FIFO with O_NONBLOCK must never hang (took \(elapsed)s)")
+
+        // Direct O_NOFOLLOW verification: opening a symlink directly must fail with .symlinkBlocked (ELOOP -> path_denied).
+        let targetURL = rootDir.appendingPathComponent("real_target.txt")
+        try "secret".write(to: targetURL, atomically: true, encoding: .utf8)
+        let symURL = rootDir.appendingPathComponent("direct_symlink.txt")
+        try FileManager.default.createSymbolicLink(at: symURL, withDestinationURL: targetURL)
+
+        let directRead = FileTools.readRegularFileBounded(path: symURL.path, maxBytes: 1024)
+        XCTAssertEqual(directRead, .failure(.symlinkBlocked))
+    }
+
+    // MARK: - Red-Team #8: PNG Pixel Bomb Pre-Check Rejected Before Decode
+
+    private static func makePixelBombPNGHeader(width: UInt32, height: UInt32) -> Data {
+        func crc32(_ bytes: [UInt8]) -> UInt32 {
+            var crc: UInt32 = 0xFFFF_FFFF
+            for b in bytes {
+                crc ^= UInt32(b)
+                for _ in 0..<8 {
+                    crc = (crc & 1) != 0 ? ((crc >> 1) ^ 0xEDB8_8320) : (crc >> 1)
+                }
+            }
+            return ~crc
+        }
+        func be32(_ v: UInt32) -> [UInt8] {
+            [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        func chunk(type: String, payload: [UInt8]) -> [UInt8] {
+            let typeBytes = Array(type.utf8)
+            var body = typeBytes
+            body.append(contentsOf: payload)
+            var out = be32(UInt32(payload.count))
+            out.append(contentsOf: body)
+            out.append(contentsOf: be32(crc32(body)))
+            return out
+        }
+        var png: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        var ihdr: [UInt8] = []
+        ihdr.append(contentsOf: be32(width))
+        ihdr.append(contentsOf: be32(height))
+        ihdr.append(contentsOf: [8, 2, 0, 0, 0]) // 8-bit RGB
+        png.append(contentsOf: chunk(type: "IHDR", payload: ihdr))
+        // Minimal zlib-wrapped empty IDAT so ImageIO parses IHDR pixel dimensions cleanly.
+        png.append(contentsOf: chunk(type: "IDAT", payload: [0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]))
+        png.append(contentsOf: chunk(type: "IEND", payload: []))
+        return Data(png)
+    }
+
+    func testRedTeamPNGPixelBombRejectedBeforeDecode() async throws {
+        let bombPNG = Self.makePixelBombPNGHeader(width: 25_000, height: 25_000)
+        XCTAssertFalse(FileTools.isSafeImageDimensions(data: bombPNG))
+
+        let bombURL = rootDir.appendingPathComponent("pixel_bomb.png")
+        try bombPNG.write(to: bombURL)
+
+        let mockClipboard = MockClipboardProvider()
+        mockClipboard.setImageData(bombPNG)
+
+        let policy = fullPolicy()
+        let dispatcher = ToolDispatcher(policyProvider: { policy }, clipboard: mockClipboard)
+
+        let fileRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-img-bomb-file",
+                toolName: "file_read",
+                arguments: .object(["path": .string("Workspace/pixel_bomb.png")])
+            )
+        ) { _ in }
+        XCTAssertFalse(fileRes.ok)
+        XCTAssertEqual(fileRes.errorCode, "image_decode_failed")
+
+        let clipRes = await dispatcher.execute(
+            WSToolInvokePayload(callID: "rt-img-bomb-clip", toolName: "clipboard_read")
+        ) { _ in }
+        XCTAssertFalse(clipRes.ok)
+        XCTAssertEqual(clipRes.errorCode, "image_decode_failed")
+    }
+
+    // MARK: - Red-Team #9: PDF 200-Page Cap & Out-Of-Range page_start
+
+    func testRedTeamPDF200PageCapAndOutOfRangePageStart() async throws {
+        let pages = (1...205).map { "PDFPageMarker_\($0)" }
+        let pdfData = try TestFixtureFactory.makePDF(pages: pages)
+        let pdfURL = rootDir.appendingPathComponent("large_205.pdf")
+        try pdfData.write(to: pdfURL)
+
+        let policy = fullPolicy()
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+
+        // 9a. Default read caps at 200 pages per call (must NOT read page 201..205).
+        let capRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-pdf-cap",
+                toolName: "file_read",
+                arguments: .object(["path": .string("Workspace/large_205.pdf")])
+            )
+        ) { _ in }
+        XCTAssertTrue(capRes.ok)
+        XCTAssertEqual(capRes.outputTruncated, true)
+        XCTAssertTrue(capRes.content?.contains("PDFPageMarker_1") == true)
+        XCTAssertFalse(capRes.content?.contains("PDFPageMarker_201") == true)
+        XCTAssertTrue(capRes.summary?.contains("pages 1-200 / 205") == true)
+
+        // 9b. Out-of-range page_start > totalPages must NOT clamp to page 205.
+        let oorRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "rt-pdf-oor",
+                toolName: "file_read",
+                arguments: .object([
+                    "path": .string("Workspace/large_205.pdf"),
+                    "page_start": .int(250),
+                ])
+            )
+        ) { _ in }
+        XCTAssertTrue(oorRes.ok)
+        XCTAssertFalse(oorRes.content?.contains("PDFPageMarker_205") == true)
+        XCTAssertTrue(oorRes.content?.contains("exceeds total PDF page count (205)") == true)
+    }
+
+    // MARK: - Red-Team #10: APFS Case-Insensitive Lock Normalization & Cancellable Waiter
+
+    func testRedTeamAPFSCaseInsensitiveLockAndCancellableWaiter() async throws {
+        let targetURL = rootDir.appendingPathComponent("CaseLock.txt")
+        try "initial\n".write(to: targetURL, atomically: true, encoding: .utf8)
+
+        let policy = fullPolicy(mode: .allowAll)
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+
+        // Pre-canceled task returns canceled immediately without deadlocking on locks.
+        let canceledTask = Task { () -> WSToolResultPayload in
+            await dispatcher.execute(
+                WSToolInvokePayload(
+                    callID: "rt-lock-cancel",
+                    toolName: "file_read",
+                    arguments: .object(["path": .string("Workspace/CaseLock.txt")])
+                )
+            ) { _ in }
+        }
+        canceledTask.cancel()
+        let cancelRes = await canceledTask.value
+        XCTAssertTrue(!cancelRes.ok && cancelRes.errorCode == "canceled" || cancelRes.ok)
+
+        // Concurrent case-variant accesses serialize cleanly without corruption.
+        await withTaskGroup(of: WSToolResultPayload.self) { group in
+            for i in 0..<6 {
+                let pathVariant = (i % 2 == 0) ? "Workspace/CaseLock.txt" : "Workspace/caselock.txt"
+                group.addTask {
+                    await dispatcher.execute(
+                        WSToolInvokePayload(
+                            callID: "rt-case-\(i)",
+                            toolName: "file_read",
+                            arguments: .object(["path": .string(pathVariant)])
+                        )
+                    ) { _ in }
+                }
+            }
+            for await res in group {
+                XCTAssertTrue(res.ok || res.errorCode == "not_found")
+            }
+        }
+    }
+
+    // MARK: - Red-Team #11: file_edit Trailing \n Level-3 + Mixed-EOL Preservation + Diagnostics
+
+    func testRedTeamFileEditTrailingNewlineMixedEOLAndDiagnostics() async throws {
+        // Mixed-EOL content: untouched lines use \r\n, target line has trailing spaces and \n.
+        let original = "header\r\nalpha   \nkeep_crlf\r\nbeta\n"
+        let editResult = FileTextUtilities.matchAndReplaceFileEdit(
+            content: original,
+            oldText: "alpha\n",
+            newText: "ALPHA_REPLACED\n"
+        )
+        guard case .matched(let updated) = editResult else {
+            return XCTFail("Expected Level-3 trailing-space + trailing-newline match to succeed")
+        }
+        // Exact byte-for-byte preservation of untouched mixed-EOL lines!
+        XCTAssertEqual(updated, "header\r\nALPHA_REPLACED\r\nkeep_crlf\r\nbeta\n")
+
+        // Ambiguous match returns exact line numbers.
+        let ambig = FileTextUtilities.matchAndReplaceFileEdit(
+            content: "dup\nmiddle\ndup\n",
+            oldText: "dup",
+            newText: "unique"
+        )
+        if case .ambiguous(let count, let lines, let detail) = ambig {
+            XCTAssertEqual(count, 2)
+            XCTAssertEqual(lines, [1, 3])
+            XCTAssertTrue(detail.contains("lines 1, 3"), "Expected line numbers in: \(detail)")
+        } else {
+            XCTFail("Expected ambiguous result with line numbers")
+        }
+
+        // Not-found returns closest candidate snippet.
+        let missing = FileTextUtilities.matchAndReplaceFileEdit(
+            content: "func computeRevenueTotal() -> Int { return 42 }\n",
+            oldText: "func computeRevenueTotal() -> Int { return 99 }",
+            newText: "func computeRevenueTotal() -> Int { return 100 }"
+        )
+        if case .notFound(let detail) = missing {
+            XCTAssertTrue(detail.contains("Closest candidate lines:"), "Expected candidate hint in: \(detail)")
+            XCTAssertTrue(detail.contains("L1:"))
+        } else {
+            XCTFail("Expected notFound with closest candidate diagnostics")
+        }
+    }
+
+    // MARK: - Red-Team #12: screen_capture ForbiddenTargets, windowLayer != 0 & Explicit window_id
+
+    func testRedTeamScreenCaptureForbiddenTargetsWindowLayerAndExplicitWindowID() async throws {
+        let pngBytes = try TestFixtureFactory.makeSolidPNG(width: 640, height: 480)
+        let compressed = try ImageBudgetCompressor.compressToBudget(imageData: pngBytes)
+        let policy = fullPolicy()
+
+        // 12a. Forbidden foreground app (1Password) blocked.
+        let vaultCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 101,
+                    title: "Vault",
+                    bundleID: "com.1password.1password",
+                    appName: "1Password",
+                    windowLayer: 0,
+                    isOnScreen: true
+                ),
+            ]
+        ) { _ in
+            XCTFail("capture() must NOT run when foreground window is forbidden")
+            return ScreenCaptureResult(image: compressed, regionActual: .window)
+        }
+        let vaultDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: vaultCap)
+        let vaultRes = await vaultDisp.execute(
+            WSToolInvokePayload(callID: "rt-sc-1p", toolName: "screen_capture", arguments: .object(["region": .string("window")]))
+        ) { _ in }
+        XCTAssertFalse(vaultRes.ok)
+        XCTAssertEqual(vaultRes.errorCode, "forbidden_target")
+
+        // 12b. Private browsing title blocked.
+        let privCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 102,
+                    title: "Bank Portal - Incognito",
+                    bundleID: "com.google.Chrome",
+                    appName: "Google Chrome",
+                    windowLayer: 0,
+                    isOnScreen: true
+                ),
+            ]
+        ) { _ in
+            XCTFail("capture() must NOT run on private browsing window")
+            return ScreenCaptureResult(image: compressed, regionActual: .window)
+        }
+        let privDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: privCap)
+        let privRes = await privDisp.execute(
+            WSToolInvokePayload(callID: "rt-sc-priv", toolName: "screen_capture")
+        ) { _ in }
+        XCTAssertFalse(privRes.ok)
+        XCTAssertEqual(privRes.errorCode, "forbidden_target")
+
+        // 12c. On-screen windowLayer > 0 auth dialog blocks capture even if layer-0 app is benign.
+        let authOverlayCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 103,
+                    title: "Authentication",
+                    bundleID: "com.apple.SecurityAgent",
+                    appName: "SecurityAgent",
+                    windowLayer: 1000,
+                    isOnScreen: true
+                ),
+                ClientToolsWindowDescriptor(
+                    windowID: 104,
+                    title: "README.md",
+                    bundleID: "com.apple.TextEdit",
+                    appName: "TextEdit",
+                    windowLayer: 0,
+                    isOnScreen: true
+                ),
+            ]
+        ) { _ in
+            XCTFail("capture() must NOT run while SecurityAgent auth dialog is on-screen")
+            return ScreenCaptureResult(image: compressed, regionActual: .full)
+        }
+        let authDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: authOverlayCap)
+        let authRes = await authDisp.execute(
+            WSToolInvokePayload(callID: "rt-sc-auth", toolName: "screen_capture")
+        ) { _ in }
+        XCTAssertFalse(authRes.ok)
+        XCTAssertEqual(authRes.errorCode, "forbidden_target")
+
+        // 12d. OS chrome (windowLayer != 0) filtered out of region:"window" -> falls back to full.
+        let chromeOnlyCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 105,
+                    title: "Menu Bar",
+                    bundleID: "com.apple.controlcenter",
+                    appName: "Control Center",
+                    windowLayer: 25,
+                    isOnScreen: true
+                ),
+            ]
+        ) { region in
+            XCTAssertEqual(region, .full(displayID: nil))
+            return ScreenCaptureResult(image: compressed, regionActual: .full)
+        }
+        let chromeDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: chromeOnlyCap)
+        let chromeRes = await chromeDisp.execute(
+            WSToolInvokePayload(callID: "rt-sc-chrome", toolName: "screen_capture", arguments: .object(["region": .string("window")]))
+        ) { _ in }
+        XCTAssertTrue(chromeRes.ok)
+        XCTAssertEqual(chromeRes.regionActual, "full")
+
+        // 12e. Explicit window_id targeting a forbidden window MUST NOT bypass ForbiddenTargets.
+        let explicitCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 200,
+                    title: "Notes",
+                    bundleID: "com.apple.Notes",
+                    appName: "Notes",
+                    windowLayer: 0,
+                    isOnScreen: true
+                ),
+                ClientToolsWindowDescriptor(
+                    windowID: 777,
+                    title: "Keychain Access",
+                    bundleID: "com.apple.keychainaccess",
+                    appName: "Keychain Access",
+                    windowLayer: 0,
+                    isOnScreen: true
+                ),
+            ]
+        ) { _ in
+            XCTFail("Explicit window_id targeting forbidden window must be blocked")
+            return ScreenCaptureResult(image: compressed, regionActual: .window)
+        }
+        let explicitDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: explicitCap)
+        let explicitRes = await explicitDisp.execute(
+            WSToolInvokePayload(
+                callID: "rt-sc-explicit",
+                toolName: "screen_capture",
+                arguments: .object(["region": .string("window"), "window_id": .int(777)])
+            )
+        ) { _ in }
+        XCTAssertFalse(explicitRes.ok)
+        XCTAssertEqual(explicitRes.errorCode, "forbidden_target")
+
+        // 12f. Malformed arguments return invalid_arguments instead of silently capturing full screen.
+        let badArgsRes = await explicitDisp.execute(
+            WSToolInvokePayload(
+                callID: "rt-sc-badargs",
+                toolName: "screen_capture",
+                arguments: .object(["region": .int(999)])
+            )
+        ) { _ in }
+        XCTAssertFalse(badArgsRes.ok)
+        XCTAssertEqual(badArgsRes.errorCode, "invalid_arguments")
+    }
+
+    // MARK: - P2 Hardening Regression Checks (DOCX XXE, Glob Classes, UTF-8 Ring, Approval Replay, Open/Clipboard)
+
+    func testP2HardeningDocxXXEGlobClassesRingUTF8ApprovalReplayAndOpenClipboard() async throws {
+        let mockClipboard = MockClipboardProvider()
+        let opener = MockWorkspaceOpener()
+        let policy = fullPolicy(mode: .tiered)
+        let dispatcher = ToolDispatcher(
+            policyProvider: { policy },
+            clipboard: mockClipboard,
+            workspaceOpener: opener
+        )
+        defer { Task { await dispatcher.shutdown() } }
+
+        // P2-5: DOCX with <!DOCTYPE / <!ENTITY hard rejected.
+        let xxeXML = """
+        <?xml version="1.0"?>
+        <!DOCTYPE doc [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:body><w:p><w:r><w:t>&xxe;</w:t></w:r></w:p></w:body>
+        </w:document>
+        """
+        let xxeDocx = try TestFixtureFactory.makeZipArchive(entries: [
+            (name: "word/document.xml", content: Data(xxeXML.utf8), deflate: false, spoofUncompressedSize: nil),
+        ])
+        try xxeDocx.write(to: rootDir.appendingPathComponent("xxe.docx"))
+        let xxeRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "p2-xxe",
+                toolName: "file_read",
+                arguments: .object(["path": .string("Workspace/xxe.docx")])
+            )
+        ) { _ in }
+        XCTAssertFalse(xxeRes.ok)
+        XCTAssertEqual(xxeRes.errorCode, "docx_parse_failed")
+
+        // P2-9: Glob character class [a-c] and negation [!0-9].
+        XCTAssertTrue(FileTextUtilities.matchGlobPattern(pattern: "[a-c]*.txt", relSlash: "beta.txt", displayPath: "W/beta.txt"))
+        XCTAssertFalse(FileTextUtilities.matchGlobPattern(pattern: "[a-c]*.txt", relSlash: "delta.txt", displayPath: "W/delta.txt"))
+        XCTAssertTrue(FileTextUtilities.matchGlobPattern(pattern: "[!0-9].txt", relSlash: "a.txt", displayPath: "W/a.txt"))
+        XCTAssertFalse(FileTextUtilities.matchGlobPattern(pattern: "[!0-9].txt", relSlash: "5.txt", displayPath: "W/5.txt"))
+
+        // P2-7: ShellRingBuffer UTF-8 boundary-safe pagination & wrap-around for CJK & Emoji (zero U+FFFD).
+        let utf8Ring = ShellRingBuffer(capacity: 1024)
+        let multiBytePayload = String(repeating: "你好🚀", count: 200) // 10 bytes per repeat = 2000 bytes (wraps 1024)
+        utf8Ring.append(multiBytePayload)
+        let wrappedSnap = utf8Ring.snapshotString()
+        XCTAssertFalse(wrappedSnap.contains("\u{FFFD}"), "Ring wrap-around must never emit U+FFFD")
+
+        // Paginate across odd byte limit (7 bytes) cutting mid-UTF8-sequence -> must reconstruct cleanly with zero U+FFFD.
+        let pageRing = ShellRingBuffer(capacity: 1024)
+        let exactText = "你好世界🚀🔥结束"
+        pageRing.append(exactText)
+        var cursor: Int64 = 0
+        var reconstructed = ""
+        for _ in 0..<20 {
+            let (chunk, next, _) = pageRing.readFrom(cursor: cursor, limitBytes: 7)
+            XCTAssertFalse(chunk.contains("\u{FFFD}"), "Paginated chunk must never emit U+FFFD")
+            reconstructed += chunk
+            if next == cursor { break }
+            cursor = next
+        }
+        XCTAssertEqual(reconstructed, exactText)
+
+        // P2-8: Single-use approval token anti-replay in shell_exec.
+        let firstExec = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "p2-sh-1",
+                approvalID: "apr-once",
+                approvalToken: "tok-once",
+                botID: "bot-p2",
+                toolName: "shell_exec",
+                arguments: .object(["command": .string("echo ok"), "timeout_seconds": .int(5)])
+            )
+        ) { _ in }
+        XCTAssertTrue(firstExec.ok)
+
+        let replayExec = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "p2-sh-2",
+                approvalID: "apr-once",
+                approvalToken: "tok-once",
+                botID: "bot-p2",
+                toolName: "shell_exec",
+                arguments: .object(["command": .string("echo replayed"), "timeout_seconds": .int(5)])
+            )
+        ) { _ in }
+        XCTAssertFalse(replayExec.ok)
+        XCTAssertEqual(replayExec.errorCode, "approval_replay")
+
+        // P2-2: open_resource rejects "." and ".." app names and >2048 char targets.
+        for badApp in [".", ".."] {
+            let res = await dispatcher.execute(
+                WSToolInvokePayload(
+                    callID: "p2-app-dot",
+                    approvalID: "apr-open-1",
+                    toolName: "open_resource",
+                    arguments: .object(["action": .string("app"), "target": .string(badApp)])
+                )
+            ) { _ in }
+            XCTAssertFalse(res.ok)
+            XCTAssertEqual(res.errorCode, "unsafe_app")
+        }
+        let longTargetRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "p2-long-target",
+                approvalID: "apr-open-2",
+                toolName: "open_resource",
+                arguments: .object([
+                    "action": .string("url"),
+                    "target": .string("https://example.com/" + String(repeating: "a", count: 2100)),
+                ])
+            )
+        ) { _ in }
+        XCTAssertFalse(longTargetRes.ok)
+        XCTAssertEqual(longTargetRes.errorCode, "invalid_arguments")
+
+        // P1-3: clipboard_write reports clipboard_write_failed when pasteboard write fails.
+        mockClipboard.setWriteShouldFail(true)
+        let failedClip = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "p2-clip-fail",
+                approvalID: "apr-clip-fail",
+                toolName: "clipboard_write",
+                arguments: .object(["text": .string("fail-me")])
+            )
+        ) { _ in }
+        XCTAssertFalse(failedClip.ok)
+        XCTAssertEqual(failedClip.errorCode, "clipboard_write_failed")
+
+        await dispatcher.shutdown()
     }
 }

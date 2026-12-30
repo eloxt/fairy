@@ -2,15 +2,69 @@ import AppKit
 import CoreGraphics
 import FairyCore
 import Foundation
+import ScreenCaptureKit
 
 // MARK: - Screen Capture & Clipboard Protocols
+
+/// Shareable window metadata used to enforce `windowLayer == 0` OS chrome filtering and
+/// `ForbiddenTargets` privacy protection (password managers, auth dialogs, private browsing).
+public struct ClientToolsWindowDescriptor: Sendable, Equatable {
+    public let windowID: CGWindowID
+    public let title: String?
+    public let bundleID: String?
+    public let appName: String?
+    public let windowLayer: Int
+    public let isOnScreen: Bool
+    public let frame: CGRect
+
+    public init(
+        windowID: CGWindowID,
+        title: String? = nil,
+        bundleID: String? = nil,
+        appName: String? = nil,
+        windowLayer: Int = 0,
+        isOnScreen: Bool = true,
+        frame: CGRect = CGRect(x: 0, y: 0, width: 800, height: 600)
+    ) {
+        self.windowID = windowID
+        self.title = title
+        self.bundleID = bundleID
+        self.appName = appName
+        self.windowLayer = windowLayer
+        self.isOnScreen = isOnScreen
+        self.frame = frame
+    }
+}
 
 /// Injectable screen capture adapter bridging `ScreenCaptureService` and `ShareableContentCache`
 /// while enabling deterministic tests without OS Screen Recording prompts.
 public protocol ClientToolsScreenCapturer: Sendable {
     func hasScreenRecordingPermission() -> Bool
+    func listShareableWindows() async throws -> [ClientToolsWindowDescriptor]
     func listActiveWindowIDsExcludingFairy() async throws -> [CGWindowID]
     func capture(region: ScreenCaptureRegion) async throws -> ScreenCaptureResult
+}
+
+public extension ClientToolsScreenCapturer {
+    func listShareableWindows() async throws -> [ClientToolsWindowDescriptor] {
+        let ids = try await listActiveWindowIDsExcludingFairy()
+        return ids.map { ClientToolsWindowDescriptor(windowID: $0) }
+    }
+
+    func listActiveWindowIDsExcludingFairy() async throws -> [CGWindowID] {
+        let excluded: Set<String> = ["com.eloxt.fairy", "com.eloxt.fairy.dev"]
+        return try await listShareableWindows()
+            .filter { win in
+                guard win.isOnScreen, win.windowLayer == 0, win.frame.width > 1, win.frame.height > 1 else {
+                    return false
+                }
+                if let bundleID = win.bundleID?.lowercased(), excluded.contains(bundleID) {
+                    return false
+                }
+                return true
+            }
+            .map(\.windowID)
+    }
 }
 
 /// Production macOS screen capture adapter delegating directly to `ScreenCaptureService`
@@ -37,14 +91,46 @@ public final class NativeClientToolsScreenCapturer: ClientToolsScreenCapturer, S
         preflight()
     }
 
-    public func listActiveWindowIDsExcludingFairy() async throws -> [CGWindowID] {
+    public func listShareableWindows() async throws -> [ClientToolsWindowDescriptor] {
         let snapshot = try await cache.freshSnapshot(maxAge: cache.windowTTL)
-        return snapshot.windows
+        if let rawContent = snapshot.rawContent {
+            return rawContent.windows.map { win in
+                ClientToolsWindowDescriptor(
+                    windowID: win.windowID,
+                    title: win.title,
+                    bundleID: win.owningApplication?.bundleIdentifier,
+                    appName: win.owningApplication?.applicationName,
+                    windowLayer: win.windowLayer,
+                    isOnScreen: win.isOnScreen,
+                    frame: win.frame
+                )
+            }
+        }
+
+        // Synthetic snapshot fallback: enrich layer & owner name from CGWindowList when available.
+        let cgMeta = Self.cgWindowMetadataByID()
+        return snapshot.windows.map { win in
+            let meta = cgMeta[win.windowID]
+            return ClientToolsWindowDescriptor(
+                windowID: win.windowID,
+                title: win.title,
+                bundleID: win.owningApplicationBundleID,
+                appName: meta?.ownerName,
+                windowLayer: meta?.layer ?? 0,
+                isOnScreen: win.isOnScreen,
+                frame: win.frame
+            )
+        }
+    }
+
+    public func listActiveWindowIDsExcludingFairy() async throws -> [CGWindowID] {
+        let windows = try await listShareableWindows()
+        return windows
             .filter { win in
-                guard win.isOnScreen, win.frame.width > 1, win.frame.height > 1 else {
+                guard win.isOnScreen, win.windowLayer == 0, win.frame.width > 1, win.frame.height > 1 else {
                     return false
                 }
-                if let bundleID = win.owningApplicationBundleID?.lowercased(),
+                if let bundleID = win.bundleID?.lowercased(),
                    excludedBundleIDs.contains(bundleID)
                 {
                     return false
@@ -57,38 +143,62 @@ public final class NativeClientToolsScreenCapturer: ClientToolsScreenCapturer, S
     public func capture(region: ScreenCaptureRegion) async throws -> ScreenCaptureResult {
         try await service.capture(region: region)
     }
+
+    private static func cgWindowMetadataByID() -> [CGWindowID: (layer: Int, ownerName: String?)] {
+        guard let list = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return [:]
+        }
+        var out: [CGWindowID: (layer: Int, ownerName: String?)] = [:]
+        out.reserveCapacity(list.count)
+        for item in list {
+            guard let idNum = item[kCGWindowNumber as String] as? NSNumber else { continue }
+            let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            let owner = item[kCGWindowOwnerName as String] as? String
+            out[CGWindowID(idNum.uint32Value)] = (layer: layer, ownerName: owner)
+        }
+        return out
+    }
 }
 
-/// Injectable clipboard provider abstracting `NSPasteboard.general` for unit testing.
+/// Injectable async clipboard provider abstracting `NSPasteboard.general` for unit testing.
 public protocol ClientToolsClipboardProvider: Sendable {
-    func readText() -> String?
-    func readImageData() -> Data?
-    func writeText(_ text: String)
+    func readText() async -> String?
+    func readImageData() async -> Data?
+    func writeText(_ text: String) async -> Bool
 }
 
-/// Production macOS `NSPasteboard.general` clipboard provider.
+/// Production macOS `NSPasteboard.general` clipboard provider serialized strictly on `@MainActor`.
 public final class NativePasteboardClipboardProvider: ClientToolsClipboardProvider, Sendable {
     public init() {}
 
-    public func readText() -> String? {
-        NSPasteboard.general.string(forType: .string)
+    public func readText() async -> String? {
+        await MainActor.run {
+            NSPasteboard.general.string(forType: .string)
+        }
     }
 
-    public func readImageData() -> Data? {
-        let pb = NSPasteboard.general
-        if let png = pb.data(forType: .png), !png.isEmpty {
-            return png
+    public func readImageData() async -> Data? {
+        await MainActor.run {
+            let pb = NSPasteboard.general
+            if let png = pb.data(forType: .png), !png.isEmpty {
+                return png
+            }
+            if let tiff = pb.data(forType: .tiff), !tiff.isEmpty {
+                return tiff
+            }
+            return nil
         }
-        if let tiff = pb.data(forType: .tiff), !tiff.isEmpty {
-            return tiff
-        }
-        return nil
     }
 
-    public func writeText(_ text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
+    public func writeText(_ text: String) async -> Bool {
+        await MainActor.run {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            return pb.setString(text, forType: .string)
+        }
     }
 }
 
@@ -144,8 +254,21 @@ public final class ScreenClipboardTools: Sendable {
             }
         }
 
-        let args = (try? request.decodeArguments(ScreenCaptureArgs.self))
-            ?? ScreenCaptureArgs(region: nil, windowID: nil)
+        let args: ScreenCaptureArgs
+        if request.arguments != nil {
+            do {
+                args = try request.decodeArguments(ScreenCaptureArgs.self)
+            } catch {
+                return .failure(
+                    for: request,
+                    code: "invalid_arguments",
+                    message: "Invalid screen_capture arguments."
+                )
+            }
+        } else {
+            args = ScreenCaptureArgs(region: nil, windowID: nil)
+        }
+
         let requestedRegion = (args.region ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let effectiveRegion = requestedRegion.isEmpty ? "full" : requestedRegion
         guard effectiveRegion == "full" || effectiveRegion == "window" else {
@@ -156,18 +279,89 @@ public final class ScreenClipboardTools: Sendable {
             )
         }
 
+        let excludedBundleIDs: Set<String> = ["com.eloxt.fairy", "com.eloxt.fairy.dev"]
+        // Permanent always-on macOS desktop chrome (Dock, Control Center, WindowServer, etc.)
+        // runs at windowLayer > 0 on every Mac. Exclude it from window selection (windowLayer == 0)
+        // and block explicit window_id capture, without falsely blocking normal full-screen capture.
+        let persistentOSChromeBundleIDs: Set<String> = [
+            "com.eloxt.fairy",
+            "com.eloxt.fairy.dev",
+            "com.apple.windowserver",
+            "com.apple.dock",
+            "com.apple.launchpad",
+            "com.apple.notificationcenterui",
+            "com.apple.controlcenter",
+            "com.apple.spotlight",
+        ]
         let captureResult: ScreenCaptureResult
         do {
-            if effectiveRegion == "window" {
-                let targetWindowID: CGWindowID?
-                if let explicitID = args.windowID, explicitID > 0 {
-                    targetWindowID = explicitID
-                } else {
-                    targetWindowID = try await screenCapturer.listActiveWindowIDsExcludingFairy().first
-                }
+            let allWindows = try await screenCapturer.listShareableWindows()
 
-                if let winID = targetWindowID {
-                    captureResult = try await screenCapturer.capture(region: .window(targetWindowID: winID))
+            // Block capture if an on-screen system authentication dialog or password overlay
+            // (e.g. SecurityAgent, CoreAuthUI, 1Password Quick Access) is visible above layer 0.
+            if allWindows.contains(where: { win in
+                guard win.isOnScreen && win.windowLayer > 0 else { return false }
+                let lowerBundle = win.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                if persistentOSChromeBundleIDs.contains(lowerBundle) {
+                    return false
+                }
+                return ForbiddenTargets.isForbiddenApp(bundleID: win.bundleID, appName: win.appName)
+            }) {
+                return .failure(
+                    for: request,
+                    code: "forbidden_target",
+                    message: "Screen capture is blocked while a sensitive authentication window is active."
+                )
+            }
+
+            let standardWindows = allWindows.filter { win in
+                guard win.isOnScreen,
+                      win.windowLayer == 0,
+                      win.frame.width > 1,
+                      win.frame.height > 1
+                else {
+                    return false
+                }
+                if let bundleID = win.bundleID?.lowercased(), excludedBundleIDs.contains(bundleID) {
+                    return false
+                }
+                return true
+            }
+
+            if effectiveRegion == "window" {
+                if let explicitID = args.windowID, explicitID > 0 {
+                    // Explicit window_id MUST resolve in window list and pass windowLayer == 0 + ForbiddenTargets.
+                    guard let targetWin = allWindows.first(where: { $0.windowID == explicitID }) else {
+                        return .failure(
+                            for: request,
+                            code: "window_not_found",
+                            message: "Requested window_id \(explicitID) is not available for capture."
+                        )
+                    }
+                    guard targetWin.windowLayer == 0 else {
+                        return .failure(
+                            for: request,
+                            code: "forbidden_target",
+                            message: "OS chrome and non-standard window layers cannot be captured."
+                        )
+                    }
+                    if Self.isForbiddenWindow(targetWin) {
+                        return .failure(
+                            for: request,
+                            code: "forbidden_target",
+                            message: "Screen capture is blocked for sensitive password manager, vault, or private browsing windows."
+                        )
+                    }
+                    captureResult = try await screenCapturer.capture(region: .window(targetWindowID: targetWin.windowID))
+                } else if let frontWin = standardWindows.first {
+                    if Self.isForbiddenWindow(frontWin) {
+                        return .failure(
+                            for: request,
+                            code: "forbidden_target",
+                            message: "Screen capture is blocked because the foreground window is a sensitive target."
+                        )
+                    }
+                    captureResult = try await screenCapturer.capture(region: .window(targetWindowID: frontWin.windowID))
                 } else {
                     let full = try await screenCapturer.capture(region: .full(displayID: nil))
                     captureResult = ScreenCaptureResult(
@@ -177,6 +371,13 @@ public final class ScreenClipboardTools: Sendable {
                     )
                 }
             } else {
+                if let frontWin = standardWindows.first, Self.isForbiddenWindow(frontWin) {
+                    return .failure(
+                        for: request,
+                        code: "forbidden_target",
+                        message: "Screen capture is blocked because the foreground window is a sensitive target."
+                    )
+                }
                 captureResult = try await screenCapturer.capture(region: .full(displayID: nil))
             }
         } catch is CancellationError {
@@ -258,7 +459,7 @@ public final class ScreenClipboardTools: Sendable {
     public func executeClipboardRead(
         policy: LocalToolsRuntimePolicy,
         request: WSToolInvokePayload
-    ) -> WSToolResultPayload {
+    ) async -> WSToolResultPayload {
         if Task.isCancelled {
             return .failure(for: request, code: "canceled", message: "Clipboard read was canceled.")
         }
@@ -270,7 +471,7 @@ public final class ScreenClipboardTools: Sendable {
             )
         }
 
-        if let text = clipboard.readText(), !text.isEmpty {
+        if let text = await clipboard.readText(), !text.isEmpty {
             let (truncated, wasTruncated) = FileTextUtilities.truncateUTF83070(
                 text,
                 maxRunes: Self.maxClipboardReadRunes
@@ -286,7 +487,14 @@ public final class ScreenClipboardTools: Sendable {
             )
         }
 
-        if let rawImage = clipboard.readImageData(), !rawImage.isEmpty {
+        if let rawImage = await clipboard.readImageData(), !rawImage.isEmpty {
+            guard FileTools.isSafeImageDimensions(data: rawImage) else {
+                return .failure(
+                    for: request,
+                    code: "image_decode_failed",
+                    message: "Clipboard image dimensions exceed safety limits."
+                )
+            }
             do {
                 let compressed = try ImageBudgetCompressor.compressToBudget(
                     imageData: rawImage,
@@ -325,7 +533,7 @@ public final class ScreenClipboardTools: Sendable {
     public func executeClipboardWrite(
         policy: LocalToolsRuntimePolicy,
         request: WSToolInvokePayload
-    ) -> WSToolResultPayload {
+    ) async -> WSToolResultPayload {
         if Task.isCancelled {
             return .failure(for: request, code: "canceled", message: "Clipboard write was canceled.")
         }
@@ -370,7 +578,13 @@ public final class ScreenClipboardTools: Sendable {
             )
         }
 
-        clipboard.writeText(text)
+        guard await clipboard.writeText(text) else {
+            return .failure(
+                for: request,
+                code: "clipboard_write_failed",
+                message: "Failed to write text to macOS clipboard."
+            )
+        }
         return WSToolResultPayload(
             callID: request.callID,
             approvalID: request.approvalID,
@@ -378,6 +592,12 @@ public final class ScreenClipboardTools: Sendable {
             ok: true,
             summary: "Copied text to clipboard"
         )
+    }
+
+    private static func isForbiddenWindow(_ window: ClientToolsWindowDescriptor) -> Bool {
+        ForbiddenTargets.isForbiddenApp(bundleID: window.bundleID, appName: window.appName)
+            || ForbiddenTargets.isPrivateBrowsingTitle(window.title)
+            || ForbiddenTargets.isSensitiveVaultTitle(window.title)
     }
 
     private func permissionRequiredResult(for request: WSToolInvokePayload) -> WSToolResultPayload {

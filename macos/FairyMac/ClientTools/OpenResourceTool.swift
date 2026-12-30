@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import FairyCore
 import Foundation
 
@@ -11,34 +12,43 @@ public enum WorkspaceOpenError: Error, Sendable, Equatable {
 
 /// Injectable resource opener abstracting `NSWorkspace` for safe zero-shell launches & deterministic tests.
 public protocol ClientToolsWorkspaceOpener: Sendable {
-    func openURL(_ url: URL) throws
-    func openFile(at url: URL) throws
-    func revealFile(at url: URL) throws
+    func openURL(_ url: URL) async throws
+    func openFile(at url: URL) async throws
+    func revealFile(at url: URL) async throws
     func launchApplication(named appName: String) async throws
 }
 
-/// Production macOS `NSWorkspace` opener with zero shell interpolation.
+/// Production macOS `NSWorkspace` opener with zero shell interpolation, `@MainActor` dispatch,
+/// `.app` bundle directory validation, and `~/Applications` symlink-escape protection.
 public final class NativeWorkspaceResourceOpener: ClientToolsWorkspaceOpener, Sendable {
     public init() {}
 
-    public func openURL(_ url: URL) throws {
-        guard NSWorkspace.shared.open(url) else {
+    public func openURL(_ url: URL) async throws {
+        let opened = await MainActor.run {
+            NSWorkspace.shared.open(url)
+        }
+        guard opened else {
             throw WorkspaceOpenError.openFailed("Failed to open URL.")
         }
     }
 
-    public func openFile(at url: URL) throws {
-        guard NSWorkspace.shared.open(url) else {
+    public func openFile(at url: URL) async throws {
+        let opened = await MainActor.run {
+            NSWorkspace.shared.open(url)
+        }
+        guard opened else {
             throw WorkspaceOpenError.openFailed("Failed to open local file.")
         }
     }
 
-    public func revealFile(at url: URL) throws {
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+    public func revealFile(at url: URL) async throws {
+        await MainActor.run {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
     }
 
     public func launchApplication(named appName: String) async throws {
-        guard let appURL = resolveApplicationURL(named: appName) else {
+        guard let appURL = await resolveApplicationURL(named: appName) else {
             throw WorkspaceOpenError.appNotFound(appName)
         }
         let configuration = NSWorkspace.OpenConfiguration()
@@ -46,40 +56,117 @@ public final class NativeWorkspaceResourceOpener: ClientToolsWorkspaceOpener, Se
         _ = try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
     }
 
-    private func resolveApplicationURL(named appName: String) -> URL? {
+    private func resolveApplicationURL(named appName: String) async -> URL? {
         let trimmed = appName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
+        let allowedRoots = Self.standardApplicationRoots()
+
         // 1. Direct bundle identifier lookup (e.g. "com.apple.TextEdit").
-        if let byBundleID = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) {
+        if let byBundleID = await MainActor.run(body: {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed)
+        }), Self.isVerifiedAppBundle(url: byBundleID, allowedRoots: allowedRoots, enforceRootContainment: false) {
             return byBundleID
         }
 
-        // 2. Direct lookup across standard macOS application directories (zero shell execution).
+        // 2. Direct lookup across standard macOS application directories (zero shell execution),
+        //    including /System/Library/CoreServices (e.g. Finder) and 1-level /Applications subfolders.
         let targetAppFile = trimmed.lowercased().hasSuffix(".app") ? trimmed : "\(trimmed).app"
         let lowerTarget = targetAppFile.lowercased()
-        let searchRoots = [
-            "/Applications",
-            "/System/Applications",
-            "/System/Applications/Utilities",
-            (NSHomeDirectory() as NSString).appendingPathComponent("Applications"),
-        ]
-
         let fm = FileManager.default
-        for root in searchRoots {
+
+        for root in allowedRoots {
             let direct = URL(fileURLWithPath: root, isDirectory: true)
                 .appendingPathComponent(targetAppFile, isDirectory: true)
-            if fm.fileExists(atPath: direct.path) {
+            if Self.isVerifiedAppBundle(url: direct, allowedRoots: allowedRoots, enforceRootContainment: true) {
                 return direct
             }
-            if let entries = try? fm.contentsOfDirectory(atPath: root) {
-                for entry in entries where entry.lowercased() == lowerTarget {
-                    return URL(fileURLWithPath: root, isDirectory: true)
-                        .appendingPathComponent(entry, isDirectory: true)
+            guard let entries = try? fm.contentsOfDirectory(atPath: root) else { continue }
+            for entry in entries where entry.lowercased() == lowerTarget {
+                let candidate = URL(fileURLWithPath: root, isDirectory: true)
+                    .appendingPathComponent(entry, isDirectory: true)
+                if Self.isVerifiedAppBundle(url: candidate, allowedRoots: allowedRoots, enforceRootContainment: true) {
+                    return candidate
                 }
             }
         }
+
+        // 3. One-level subdirectories under /Applications (e.g. /Applications/Utilities/*.app).
+        let topAppsRoot = "/Applications"
+        if let subEntries = try? fm.contentsOfDirectory(atPath: topAppsRoot) {
+            for sub in subEntries {
+                if sub.lowercased().hasSuffix(".app") { continue }
+                let subPath = (topAppsRoot as NSString).appendingPathComponent(sub)
+                var lst = stat()
+                guard Darwin.lstat(subPath, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFDIR else {
+                    continue
+                }
+                let direct = URL(fileURLWithPath: subPath, isDirectory: true)
+                    .appendingPathComponent(targetAppFile, isDirectory: true)
+                if Self.isVerifiedAppBundle(url: direct, allowedRoots: allowedRoots, enforceRootContainment: true) {
+                    return direct
+                }
+                guard let nested = try? fm.contentsOfDirectory(atPath: subPath) else { continue }
+                for entry in nested where entry.lowercased() == lowerTarget {
+                    let candidate = URL(fileURLWithPath: subPath, isDirectory: true)
+                        .appendingPathComponent(entry, isDirectory: true)
+                    if Self.isVerifiedAppBundle(url: candidate, allowedRoots: allowedRoots, enforceRootContainment: true) {
+                        return candidate
+                    }
+                }
+            }
+        }
+
         return nil
+    }
+
+    private static func standardApplicationRoots() -> [String] {
+        [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            "/System/Library/CoreServices",
+            (NSHomeDirectory() as NSString).appendingPathComponent("Applications"),
+        ]
+    }
+
+    private static func isVerifiedAppBundle(
+        url: URL,
+        allowedRoots: [String],
+        enforceRootContainment: Bool
+    ) -> Bool {
+        guard url.isFileURL else { return false }
+        guard url.pathExtension.lowercased() == "app" else { return false }
+
+        guard let resolvedPath = resolveRealpath(url.path) else {
+            return false
+        }
+        guard (resolvedPath as NSString).pathExtension.lowercased() == "app" else {
+            return false
+        }
+
+        var st = stat()
+        guard Darwin.fstatat(AT_FDCWD, resolvedPath, &st, 0) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR
+        else {
+            return false
+        }
+
+        guard enforceRootContainment else { return true }
+        let resolvedRoots = allowedRoots.compactMap(resolveRealpath)
+        for root in resolvedRoots {
+            let prefix = root.hasSuffix("/") ? root : root + "/"
+            if resolvedPath.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func resolveRealpath(_ path: String) -> String? {
+        guard let cstr = Darwin.realpath(path, nil) else { return nil }
+        defer { free(cstr) }
+        return FileSecurity.posixPathClean(String(cString: cstr))
     }
 }
 
@@ -94,6 +181,7 @@ public enum OpenResourceValidationError: Error, Sendable, Equatable {
 /// app-name injection defense, `FileSecurity` containment, and tiered approval enforcement.
 public final class OpenResourceTool: Sendable {
     public static let maxAppNameRunes = 128
+    public static let maxTargetRunes = 2048
 
     private let opener: any ClientToolsWorkspaceOpener
 
@@ -141,6 +229,9 @@ public final class OpenResourceTool: Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw OpenResourceValidationError.unsafeApp("Application name must not be empty.")
+        }
+        if trimmed == "." || trimmed == ".." {
+            throw OpenResourceValidationError.unsafeApp("Application name must not be a relative path token.")
         }
         if trimmed.unicodeScalars.count > maxAppNameRunes {
             throw OpenResourceValidationError.unsafeApp(
@@ -212,6 +303,13 @@ public final class OpenResourceTool: Sendable {
                 message: "Target must not be empty."
             )
         }
+        if target.unicodeScalars.count > Self.maxTargetRunes {
+            return .failure(
+                for: request,
+                code: "invalid_arguments",
+                message: "Target exceeds maximum length of \(Self.maxTargetRunes) characters."
+            )
+        }
 
         switch action {
         case "url":
@@ -225,7 +323,7 @@ public final class OpenResourceTool: Sendable {
             }
 
             do {
-                try opener.openURL(safeURL)
+                try await opener.openURL(safeURL)
             } catch {
                 return .failure(for: request, code: "open_failed", message: "Failed to open URL.")
             }
@@ -266,9 +364,9 @@ public final class OpenResourceTool: Sendable {
             let baseName = fileURL.lastPathComponent
             do {
                 if action == "reveal" {
-                    try opener.revealFile(at: fileURL)
+                    try await opener.revealFile(at: fileURL)
                 } else {
-                    try opener.openFile(at: fileURL)
+                    try await opener.openFile(at: fileURL)
                 }
             } catch {
                 return .failure(

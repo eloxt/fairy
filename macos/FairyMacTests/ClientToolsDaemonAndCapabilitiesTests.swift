@@ -14,9 +14,23 @@ private final class MockWebSocketConnection: ClientToolsWebSocketConnection, @un
         var outboundWaiters: [CheckedContinuation<Void, Never>] = []
         var pingCount: Int = 0
         var closed: Bool = false
+        var pingHandler: (@Sendable () async throws -> Void)? = nil
+        var sendHandler: (@Sendable (Data) async throws -> Void)? = nil
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func setPingHandler(_ handler: (@Sendable () async throws -> Void)?) {
+        state.withLock { $0.pingHandler = handler }
+    }
+
+    func setSendHandler(_ handler: (@Sendable (Data) async throws -> Void)?) {
+        state.withLock { $0.sendHandler = handler }
+    }
+
+    func isClosed() -> Bool {
+        state.withLock { $0.closed }
+    }
 
     func pushInbound(_ data: Data) {
         let waiter: CheckedContinuation<Result<Data, Error>, Never>? = state.withLock { s in
@@ -88,6 +102,10 @@ private final class MockWebSocketConnection: ClientToolsWebSocketConnection, @un
     }
 
     func send(_ data: Data) async throws {
+        let customHandler = state.withLock { $0.sendHandler }
+        if let customHandler {
+            try await customHandler(data)
+        }
         let waiters: [CheckedContinuation<Void, Never>] = state.withLock { s in
             s.outbound.append(data)
             let list = s.outboundWaiters
@@ -98,7 +116,13 @@ private final class MockWebSocketConnection: ClientToolsWebSocketConnection, @un
     }
 
     func sendPing() async throws {
-        state.withLock { $0.pingCount += 1 }
+        let customHandler: (@Sendable () async throws -> Void)? = state.withLock { s in
+            s.pingCount += 1
+            return s.pingHandler
+        }
+        if let customHandler {
+            try await customHandler()
+        }
     }
 
     func close(code: URLSessionWebSocketTask.CloseCode, reason: String?) async {
@@ -736,5 +760,250 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
         await daemon.stop()
         let finalActive = await dispatcher.shellManager.activeSessionCount()
         XCTAssertEqual(finalActive, 0)
+    }
+
+    // MARK: - 7. Red-Team #1: Half-Open WS sendPing Timeout & Teardown Without Deadlock
+
+    func testRedTeamHalfOpenPingTimeoutAndTeardownWithoutDeadlock() async throws {
+        let factory = MockWebSocketFactory()
+        let stalledConn = factory.enqueueConnectSuccess()
+        stalledConn.setPingHandler {
+            // Simulate half-open TCP connection where ping never receives PONG.
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+        }
+        let healthyConn = factory.enqueueConnectSuccess()
+
+        let policy = LocalToolsRuntimePolicy()
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+        let daemon = ClientToolsDaemon(
+            config: ClientToolsDaemonConfig(
+                baseURL: "https://fairy.eloxt.cn",
+                instanceID: "inst_mac_ping_timeout",
+                heartbeatInterval: 0.05,
+                pingTimeout: 0.12,
+                initialBackoff: 0.02,
+                maxBackoff: 0.05,
+                installSystemWakeHooks: false
+            ),
+            tokenProvider: MockTokenProvider(initial: "tok-1", refreshed: "tok-2"),
+            wsFactory: factory,
+            capabilitiesProvider: { ClientCapabilitiesDTO(instanceID: "inst_mac_ping_timeout") },
+            executor: dispatcher
+        )
+
+        let start = Date()
+        await daemon.start()
+
+        let attempts = await factory.waitForAttempts(count: 2, timeout: 2.0)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertGreaterThanOrEqual(attempts.count, 2, "Stalled ping must trigger timeout and reconnect")
+        XCTAssertLessThan(elapsed, 2.0, "Half-open ping timeout must not deadlock teardown")
+        XCTAssertTrue(stalledConn.isClosed(), "Half-open connection must be closed on ping timeout")
+
+        let healthyFrames = await healthyConn.waitForOutbound(timeout: 2.0) { $0.contains(where: { $0.type == .hello }) }
+        XCTAssertTrue(healthyFrames.contains(where: { $0.type == .hello }))
+
+        await daemon.stop()
+    }
+
+    // MARK: - 8. Red-Team #2: Persistent HTTP 401 Refresh Backoff Throttling (No 0ms Loop)
+
+    func testRedTeamPersistent401BackoffThrottlingNoTightLoop() async throws {
+        let factory = MockWebSocketFactory()
+        for _ in 0..<20 {
+            factory.enqueueConnectError(ClientToolsWebSocketError.unauthorized(statusCode: 401))
+        }
+
+        let tokenProvider = MockTokenProvider(initial: "bad-tok", refreshed: "still-bad-tok")
+        let dispatcher = ToolDispatcher(policyProvider: { LocalToolsRuntimePolicy() })
+        let daemon = ClientToolsDaemon(
+            config: ClientToolsDaemonConfig(
+                baseURL: "https://fairy.eloxt.cn",
+                instanceID: "inst_mac_401_loop",
+                initialBackoff: 0.18,
+                maxBackoff: 0.5,
+                maxConsecutiveUnauthorizedRefreshes: 2,
+                installSystemWakeHooks: false
+            ),
+            tokenProvider: tokenProvider,
+            wsFactory: factory,
+            capabilitiesProvider: { ClientCapabilitiesDTO(instanceID: "inst_mac_401_loop") },
+            executor: dispatcher
+        )
+
+        await daemon.start()
+        try? await Task.sleep(nanoseconds: 550_000_000)
+        await daemon.stop()
+
+        XCTAssertLessThanOrEqual(
+            tokenProvider.refreshCount(),
+            2,
+            "Persistent 401 must stop calling refreshAccessToken() past maxConsecutiveUnauthorizedRefreshes"
+        )
+        XCTAssertLessThanOrEqual(
+            factory.attempts().count,
+            5,
+            "Persistent 401 must obey exponential backoff rather than looping at 0ms"
+        )
+    }
+
+    // MARK: - 9. Red-Team #3: Outbound Queue Full Closes Stalled Socket + 4 MiB Payload Guard + Pre-Cancel
+
+    private final class OversizedResultExecutor: ClientToolsToolExecutor, @unchecked Sendable {
+        let payloadBytes: Int
+        init(payloadBytes: Int) { self.payloadBytes = payloadBytes }
+
+        func execute(
+            _ request: WSToolInvokePayload,
+            onProgress: @escaping @Sendable (WSToolProgressPayload) -> Void
+        ) async -> WSToolResultPayload {
+            if request.toolName == "emit_many_progress" {
+                for i in 0..<10 {
+                    onProgress(WSToolProgressPayload(
+                        callID: request.callID,
+                        toolName: request.toolName,
+                        status: "running",
+                        outputTail: "chunk-\(i)",
+                        elapsedMs: Int64(i * 10)
+                    ))
+                }
+                return WSToolResultPayload(
+                    callID: request.callID,
+                    toolName: request.toolName,
+                    ok: true,
+                    summary: "done",
+                    content: "ok"
+                )
+            }
+            return WSToolResultPayload(
+                callID: request.callID,
+                toolName: request.toolName,
+                ok: true,
+                summary: "huge",
+                content: String(repeating: "Z", count: payloadBytes)
+            )
+        }
+
+        func cancelCall(callID: String, approvalID: String?) async {}
+        func cancelForegroundCalls() async {}
+        func shutdown() async {}
+    }
+
+    func testRedTeamOutboundQueueFullClosesSocketAnd4MiBPayloadGuardAndPreCancel() async throws {
+        // 3a. 4 MiB - 4 KiB outbound frame payload guard + pre-cancel tombstone.
+        let factory = MockWebSocketFactory()
+        let conn = factory.enqueueConnectSuccess()
+        let oversizedExec = OversizedResultExecutor(payloadBytes: 4 * 1024 * 1024 + 64 * 1024)
+
+        let daemon = ClientToolsDaemon(
+            config: ClientToolsDaemonConfig(
+                baseURL: "https://fairy.eloxt.cn",
+                instanceID: "inst_mac_4mib",
+                heartbeatInterval: 30.0,
+                installSystemWakeHooks: false
+            ),
+            tokenProvider: MockTokenProvider(initial: "tok", refreshed: "tok2"),
+            wsFactory: factory,
+            capabilitiesProvider: { ClientCapabilitiesDTO(instanceID: "inst_mac_4mib") },
+            executor: oversizedExec
+        )
+
+        await daemon.start()
+        _ = await conn.waitForOutbound { $0.contains(where: { $0.type == .hello }) }
+
+        let hugeInvoke = WSToolInvokePayload(callID: "call-huge", toolName: "huge_tool")
+        conn.pushInbound(try ClientToolsWSEnvelope.encode(type: .toolInvoke, callID: "call-huge", payload: hugeInvoke))
+
+        let hugeFrames = await conn.waitForOutbound(timeout: 2.0) { frames in
+            frames.contains(where: { $0.type == .toolResult && $0.callID == "call-huge" })
+        }
+        let hugeEnv = try XCTUnwrap(hugeFrames.first(where: { $0.type == .toolResult && $0.callID == "call-huge" }))
+        let hugeRes = try hugeEnv.decodePayload(WSToolResultPayload.self)
+        XCTAssertFalse(hugeRes.ok)
+        XCTAssertEqual(hugeRes.errorCode, "payload_too_large")
+
+        // Pre-cancel arriving BEFORE tool_invoke must reject late invoke with canceled.
+        let preCancel = WSToolCancelPayload(callID: "call-late", reason: "user_stop")
+        conn.pushInbound(try ClientToolsWSEnvelope.encode(type: .toolCancel, callID: "call-late", payload: preCancel))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let lateInvoke = WSToolInvokePayload(callID: "call-late", toolName: "huge_tool")
+        conn.pushInbound(try ClientToolsWSEnvelope.encode(type: .toolInvoke, callID: "call-late", payload: lateInvoke))
+        let lateFrames = await conn.waitForOutbound(timeout: 2.0) { frames in
+            frames.contains(where: { $0.type == .toolResult && $0.callID == "call-late" })
+        }
+        let lateRes = try XCTUnwrap(
+            lateFrames.first(where: { $0.type == .toolResult && $0.callID == "call-late" })
+        ).decodePayload(WSToolResultPayload.self)
+        XCTAssertFalse(lateRes.ok)
+        XCTAssertEqual(lateRes.errorCode, "canceled")
+
+        await daemon.stop()
+
+        // 3b. Stalled writer + saturated queue with critical tool_result frames closes stalled socket.
+        let stalledFactory = MockWebSocketFactory()
+        let stalledConn = stalledFactory.enqueueConnectSuccess()
+        stalledConn.setSendHandler { _ in
+            try await Task.sleep(nanoseconds: 10_000_000_000)
+        }
+        let normalExec = OversizedResultExecutor(payloadBytes: 16)
+        let stalledDaemon = ClientToolsDaemon(
+            config: ClientToolsDaemonConfig(
+                baseURL: "https://fairy.eloxt.cn",
+                instanceID: "inst_mac_qfull",
+                heartbeatInterval: 30.0,
+                outboundQueueCapacity: 2,
+                installSystemWakeHooks: false
+            ),
+            tokenProvider: MockTokenProvider(initial: "tok", refreshed: "tok2"),
+            wsFactory: stalledFactory,
+            capabilitiesProvider: { ClientCapabilitiesDTO(instanceID: "inst_mac_qfull") },
+            executor: normalExec
+        )
+
+        await stalledDaemon.start()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        // Push 5 concurrent invokes whose tool_result frames exceed capacity=2 while writer is stalled.
+        for i in 1...5 {
+            let inv = WSToolInvokePayload(callID: "qfull-\(i)", toolName: "small")
+            stalledConn.pushInbound(try ClientToolsWSEnvelope.encode(type: .toolInvoke, callID: "qfull-\(i)", payload: inv))
+        }
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && !stalledConn.isClosed() {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(stalledConn.isClosed(), "Saturated outbound queue dropping critical tool_result must close stalled socket")
+        await stalledDaemon.stop()
+    }
+
+    // MARK: - 10. P2-1 Capabilities Fail-Closed "never", ".." Filter & 64-Scalar Collision Suffix Cap
+
+    func testCapabilitiesFailClosedNeverAndAliasLengthCap() {
+        XCTAssertEqual(LocalToolsRuntimePolicy.normalizePermissionMode(.unknown("never")), .tiered)
+        XCTAssertEqual(LocalToolsRuntimePolicy.normalizePermissionMode(.unknown("unknown_mode")), .tiered)
+        XCTAssertEqual(LocalToolsRuntimePolicy.normalizePermissionMode(.unknown("allow_all")), .allowAll)
+
+        // Top-level aliases with "..", ".", or embedded ".." are rejected (return empty and are filtered out).
+        XCTAssertEqual(CapabilitiesBuilder.sanitizeTopLevelDirAlias(".."), "")
+        XCTAssertEqual(CapabilitiesBuilder.sanitizeTopLevelDirAlias("."), "")
+        XCTAssertEqual(CapabilitiesBuilder.sanitizeTopLevelDirAlias("/tmp/evil..name"), "")
+        XCTAssertTrue(CapabilitiesBuilder.assignAuthorizedDirAliases(["/", "/tmp/evil..name"]).isEmpty)
+
+        // Colliding 64-char directory names must stay <= 64 Unicode scalars after adding " (2)".
+        let longName = String(repeating: "A", count: 64)
+        let caps = CapabilitiesBuilder.build(
+            instanceID: "inst_mac_cap64",
+            deviceName: "TestMac",
+            policy: LocalToolsRuntimePolicy(
+                authorizedDirs: ["/tmp/dir1/\(longName)", "/tmp/dir2/\(longName)"]
+            )
+        )
+        XCTAssertEqual(caps.authorizedDirAliases.count, 2)
+        XCTAssertNotEqual(caps.authorizedDirAliases[0], caps.authorizedDirAliases[1])
+        XCTAssertLessThanOrEqual(caps.authorizedDirAliases[0].unicodeScalars.count, 64)
+        XCTAssertLessThanOrEqual(caps.authorizedDirAliases[1].unicodeScalars.count, 64)
+        XCTAssertTrue(caps.authorizedDirAliases[1].hasSuffix(" (2)"))
     }
 }

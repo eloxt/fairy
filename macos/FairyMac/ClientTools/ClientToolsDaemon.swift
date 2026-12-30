@@ -47,21 +47,58 @@ public final class URLSessionClientToolsWebSocketConnection: ClientToolsWebSocke
     }
 
     public func sendPing() async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            task.sendPing { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: ())
+        let gate = OSAllocatedUnfairLock<CheckedContinuation<Void, Error>?>(initialState: nil)
+        let settled = OSAllocatedUnfairLock(initialState: false)
+        let resumeOnce: @Sendable (Result<Void, Error>) -> Void = { result in
+            let cont: CheckedContinuation<Void, Error>? = gate.withLock { stored in
+                let shouldSettle = settled.withLock { flag -> Bool in
+                    if flag { return false }
+                    flag = true
+                    return true
+                }
+                guard shouldSettle else { return nil }
+                let out = stored
+                stored = nil
+                return out
+            }
+            cont?.resume(with: result)
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let alreadySettled = gate.withLock { stored -> Bool in
+                    if settled.withLock({ $0 }) || Task.isCancelled {
+                        return true
+                    }
+                    stored = continuation
+                    return false
+                }
+                if alreadySettled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                task.sendPing { error in
+                    if let error {
+                        resumeOnce(.failure(error))
+                    } else {
+                        resumeOnce(.success(()))
+                    }
                 }
             }
+        } onCancel: {
+            resumeOnce(.failure(CancellationError()))
         }
     }
 
     public func close(code: URLSessionWebSocketTask.CloseCode, reason: String?) async {
         let reasonData = reason.map { Data($0.utf8) }
         task.cancel(with: code, reason: reasonData)
-        session.finishTasksAndInvalidate()
+        if code == .normalClosure {
+            session.finishTasksAndInvalidate()
+        } else {
+            // Abnormal/timeout closure: immediately abort any in-flight ping/read/write callbacks.
+            session.invalidateAndCancel()
+        }
     }
 }
 
@@ -149,6 +186,10 @@ public final class URLSessionClientToolsWebSocketFactory: ClientToolsWebSocketFa
                 finish(with: .failure(ClientToolsWebSocketError.unauthorized(statusCode: 401)))
                 return
             }
+            if let urlError = error as? URLError, urlError.code == .userAuthenticationRequired {
+                finish(with: .failure(ClientToolsWebSocketError.unauthorized(statusCode: 401)))
+                return
+            }
             if let error {
                 finish(with: .failure(error))
             } else {
@@ -220,36 +261,43 @@ private final class BoundedOutboundQueue: @unchecked Sendable {
         self.capacity = max(1, capacity)
     }
 
-    /// Enqueues a frame. When the queue is at capacity:
-    /// - If the incoming frame is `tool_progress`, it is dropped immediately.
-    /// - If the incoming frame is critical (`tool_result`, `hello`, `heartbeat`, `capabilities_update`),
-    ///   the oldest buffered `tool_progress` frame is evicted to preserve delivery of critical frames.
+    /// Enqueues a frame. Returns `true` ONLY when the frame was delivered or buffered, and `false`
+    /// when dropped or rejected because the queue is closed or saturated with higher-priority frames.
+    ///
+    /// Eviction order when full:
+    /// 1. Incoming `tool_progress` is dropped immediately (`false`).
+    /// 2. Incoming critical frame evicts the oldest `tool_progress`.
+    /// 3. If no `tool_progress` exists, evicts the oldest periodic frame (`heartbeat` / `capabilities_update`).
+    /// 4. If still full (all slots hold `tool_result`/`hello`), returns `false` so caller can recycle the stalled socket.
     @discardableResult
     func enqueue(_ frame: OutboundFrame) -> Bool {
-        let waiter: CheckedContinuation<OutboundFrame?, Never>? = state.withLock { s in
-            guard !s.closed else { return nil }
+        let outcome: (accepted: Bool, waiter: CheckedContinuation<OutboundFrame?, Never>?) = state.withLock { s in
+            guard !s.closed else { return (false, nil) }
             if !s.waiters.isEmpty {
-                return s.waiters.removeFirst()
+                return (true, s.waiters.removeFirst())
             }
             if s.buffer.count >= capacity {
                 if frame.type.isProgressFrame {
-                    return nil
+                    return (false, nil)
                 }
                 if let progressIdx = s.buffer.firstIndex(where: { $0.type.isProgressFrame }) {
                     s.buffer.remove(at: progressIdx)
+                } else if let periodicIdx = s.buffer.firstIndex(where: {
+                    $0.type == .heartbeat || $0.type == .capabilitiesUpdate
+                }) {
+                    s.buffer.remove(at: periodicIdx)
                 } else {
-                    return nil
+                    return (false, nil)
                 }
             }
             s.buffer.append(frame)
-            return nil
+            return (true, nil)
         }
 
-        if let waiter {
+        if let waiter = outcome.waiter {
             waiter.resume(returning: frame)
-            return true
         }
-        return state.withLock { !$0.closed }
+        return outcome.accepted
     }
 
     func dequeue() async -> OutboundFrame? {
@@ -294,9 +342,12 @@ public struct ClientToolsDaemonConfig: Sendable {
     public let baseURL: String
     public let instanceID: String
     public let heartbeatInterval: TimeInterval
+    public let pingTimeout: TimeInterval
     public let initialBackoff: TimeInterval
     public let maxBackoff: TimeInterval
+    public let maxConsecutiveUnauthorizedRefreshes: Int
     public let callDedupeTTL: TimeInterval
+    public let preCancelTombstoneTTL: TimeInterval
     public let maximumMessageSize: Int
     public let outboundQueueCapacity: Int
     public let installSystemWakeHooks: Bool
@@ -306,9 +357,12 @@ public struct ClientToolsDaemonConfig: Sendable {
         baseURL: String,
         instanceID: String,
         heartbeatInterval: TimeInterval = ClientToolsProtocolConstants.defaultHeartbeatIntervalSeconds,
+        pingTimeout: TimeInterval = ClientToolsProtocolConstants.defaultPingTimeoutSeconds,
         initialBackoff: TimeInterval = 1.0,
         maxBackoff: TimeInterval = 30.0,
+        maxConsecutiveUnauthorizedRefreshes: Int = 5,
         callDedupeTTL: TimeInterval = ClientToolsProtocolConstants.defaultCallDedupeTTLSeconds,
+        preCancelTombstoneTTL: TimeInterval = ClientToolsProtocolConstants.defaultPreCancelTTLSeconds,
         maximumMessageSize: Int = ClientToolsProtocolConstants.maxMessageSizeBytes,
         outboundQueueCapacity: Int = ClientToolsProtocolConstants.defaultOutboundQueueCapacity,
         installSystemWakeHooks: Bool = true,
@@ -317,9 +371,12 @@ public struct ClientToolsDaemonConfig: Sendable {
         self.baseURL = baseURL
         self.instanceID = instanceID
         self.heartbeatInterval = max(0.05, heartbeatInterval)
+        self.pingTimeout = max(0.05, pingTimeout)
         self.initialBackoff = max(0.005, initialBackoff)
         self.maxBackoff = max(self.initialBackoff, maxBackoff)
+        self.maxConsecutiveUnauthorizedRefreshes = max(1, maxConsecutiveUnauthorizedRefreshes)
         self.callDedupeTTL = max(1.0, callDedupeTTL)
+        self.preCancelTombstoneTTL = max(1.0, preCancelTombstoneTTL)
         self.maximumMessageSize = max(64 * 1024, maximumMessageSize)
         self.outboundQueueCapacity = max(4, outboundQueueCapacity)
         self.installSystemWakeHooks = installSystemWakeHooks
@@ -356,20 +413,35 @@ public actor ClientToolsDaemon {
     private let onHelloAck: (@Sendable (WSHelloAckPayload) -> Void)?
 
     private var isStarted = false
+    private var isStopping = false
     private var isConnectedState = false
     private var loopTask: Task<Void, Never>?
     private var activeConnection: (any ClientToolsWebSocketConnection)?
     private var activeQueue: BoundedOutboundQueue?
     private var effectiveHeartbeatInterval: TimeInterval
     private var lastHelloAck: WSHelloAckPayload?
+    private var consecutiveUnauthorizedRefreshes = 0
 
     private var recentCallIDs: [String: Date] = [:]
+    private var preCanceledCallIDs: [String: Date] = [:]
+    private var preCanceledApprovalIDs: [String: Date] = [:]
     private var inFlightCallTasks: [String: Task<Void, Never>] = [:]
     private var approvalToCallID: [String: String] = [:]
 
-    private var backoffWakeContinuation: CheckedContinuation<Void, Never>?
+    private var backoffWakeContinuation: CheckedContinuation<Bool, Never>?
+    private var backoffTimerTask: Task<Void, Never>?
+    private var backoffGeneration: UInt64 = 0
     private var pendingKick = false
-    private var systemHookCleanup: (@Sendable () -> Void)?
+    private let hookHolder = OSAllocatedUnfairLock<HookCleanupBox?>(initialState: nil)
+
+    deinit {
+        let box = hookHolder.withLock { stored -> HookCleanupBox? in
+            let current = stored
+            stored = nil
+            return current
+        }
+        box?.cleanup()
+    }
 
     public init(
         config: ClientToolsDaemonConfig,
@@ -497,10 +569,15 @@ public actor ClientToolsDaemon {
         lastHelloAck
     }
 
-    /// Starts the persistent background WebSocket loop (idempotent).
+    /// Starts the persistent background WebSocket loop (idempotent, safe against stop/start races).
     public func start() {
-        guard !isStarted else { return }
+        guard !isStarted, !isStopping else { return }
+        if let existing = loopTask, !existing.isCancelled {
+            return
+        }
         isStarted = true
+        pendingKick = false
+        consecutiveUnauthorizedRefreshes = 0
 
         if config.installSystemWakeHooks {
             installWakeAndNetworkHooks()
@@ -515,10 +592,23 @@ public actor ClientToolsDaemon {
     /// all managed tool/shell sessions cleanly.
     public func stop() async {
         guard isStarted || loopTask != nil else { return }
+        if isStopping {
+            if let existing = loopTask {
+                await existing.value
+            }
+            return
+        }
+        isStopping = true
         isStarted = false
+        pendingKick = false
+        lastHelloAck = nil
+        consecutiveUnauthorizedRefreshes = 0
+        recentCallIDs.removeAll()
+        preCanceledCallIDs.removeAll()
+        preCanceledApprovalIDs.removeAll()
 
         removeSystemHooks()
-        wakeBackoffWaiter()
+        wakeBackoffWaiter(wokenByKick: false)
 
         let task = loopTask
         loopTask = nil
@@ -541,16 +631,16 @@ public actor ClientToolsDaemon {
         if let task {
             await task.value
         }
+        isStopping = false
     }
 
     /// Wakes a sleeping backoff timer immediately (e.g. after macOS sleep/wake, app activation,
     /// or `NWPathMonitor` network recovery).
     public func kickReconnect() {
         guard isStarted, !isConnectedState else { return }
-        if let continuation = backoffWakeContinuation {
-            backoffWakeContinuation = nil
+        if backoffWakeContinuation != nil {
             pendingKick = false
-            continuation.resume()
+            wakeBackoffWaiter(wokenByKick: true)
         } else {
             pendingKick = true
         }
@@ -603,7 +693,9 @@ public actor ClientToolsDaemon {
                     jitter: config.jitterProvider
                 )
                 attempt += 1
-                await sleepBackoffOrWake(seconds: delay)
+                if await sleepBackoffOrWake(seconds: delay) {
+                    attempt = 0
+                }
                 continue
             }
 
@@ -624,7 +716,9 @@ public actor ClientToolsDaemon {
                     jitter: config.jitterProvider
                 )
                 attempt += 1
-                await sleepBackoffOrWake(seconds: delay)
+                if await sleepBackoffOrWake(seconds: delay) {
+                    attempt = 0
+                }
                 continue
             }
 
@@ -636,11 +730,9 @@ public actor ClientToolsDaemon {
                 )
             } catch let wsError as ClientToolsWebSocketError {
                 if case .unauthorized = wsError {
-                    if let refreshed = try? await tokenRefresher.refresh(), !refreshed.isEmpty {
-                        overrideToken = refreshed
-                        attempt = 0
-                        continue
-                    }
+                    let retryAction = await handleUnauthorizedBackoff(attempt: &attempt)
+                    overrideToken = retryAction.overrideToken
+                    continue
                 }
                 let delay = Self.reconnectDelay(
                     attempt: attempt,
@@ -649,7 +741,9 @@ public actor ClientToolsDaemon {
                     jitter: config.jitterProvider
                 )
                 attempt += 1
-                await sleepBackoffOrWake(seconds: delay)
+                if await sleepBackoffOrWake(seconds: delay) {
+                    attempt = 0
+                }
                 continue
             } catch {
                 let delay = Self.reconnectDelay(
@@ -659,11 +753,13 @@ public actor ClientToolsDaemon {
                     jitter: config.jitterProvider
                 )
                 attempt += 1
-                await sleepBackoffOrWake(seconds: delay)
+                if await sleepBackoffOrWake(seconds: delay) {
+                    attempt = 0
+                }
                 continue
             }
 
-            // Connected! Reset backoff attempts.
+            // Connected! Reset backoff attempts (consecutiveUnauthorizedRefreshes resets ONLY on hello_ack).
             attempt = 0
             let sessionOutcome = await runActiveSession(connection: connection)
 
@@ -678,11 +774,9 @@ public actor ClientToolsDaemon {
             guard isStarted && !Task.isCancelled else { break }
 
             if case .unauthorized = sessionOutcome {
-                if let refreshed = try? await tokenRefresher.refresh(), !refreshed.isEmpty {
-                    overrideToken = refreshed
-                    attempt = 0
-                    continue
-                }
+                let retryAction = await handleUnauthorizedBackoff(attempt: &attempt)
+                overrideToken = retryAction.overrideToken
+                continue
             }
 
             let delay = Self.reconnectDelay(
@@ -692,8 +786,57 @@ public actor ClientToolsDaemon {
                 jitter: config.jitterProvider
             )
             attempt += 1
-            await sleepBackoffOrWake(seconds: delay)
+            if await sleepBackoffOrWake(seconds: delay) {
+                attempt = 0
+            }
         }
+    }
+
+    /// Prevents 0ms tight-loop refresh storms when the server persistently rejects HTTP 401.
+    /// - First 401 since last `hello_ack`: single-flight refresh & immediate reconnect once.
+    /// - Subsequent consecutive 401s: strictly obey exponential backoff before refreshing,
+    ///   and stop calling `refreshAccessToken()` once `maxConsecutiveUnauthorizedRefreshes` is reached.
+    private func handleUnauthorizedBackoff(attempt: inout Int) async -> (overrideToken: String?, Void) {
+        if consecutiveUnauthorizedRefreshes == 0 {
+            consecutiveUnauthorizedRefreshes = 1
+            if let refreshed = try? await tokenRefresher.refresh(), !refreshed.isEmpty {
+                attempt = 0
+                return (refreshed, ())
+            }
+        } else {
+            let delay = Self.reconnectDelay(
+                attempt: attempt,
+                initial: config.initialBackoff,
+                maxDelay: config.maxBackoff,
+                jitter: config.jitterProvider
+            )
+            attempt += 1
+            let woken = await sleepBackoffOrWake(seconds: delay)
+            if woken {
+                attempt = 0
+            }
+            guard isStarted && !Task.isCancelled else { return (nil, ()) }
+            if consecutiveUnauthorizedRefreshes < config.maxConsecutiveUnauthorizedRefreshes {
+                consecutiveUnauthorizedRefreshes += 1
+                if let refreshed = try? await tokenRefresher.refresh(), !refreshed.isEmpty {
+                    return (refreshed, ())
+                }
+            }
+            return (nil, ())
+        }
+
+        // First refresh failed or returned empty token -> back off before retrying.
+        let delay = Self.reconnectDelay(
+            attempt: attempt,
+            initial: config.initialBackoff,
+            maxDelay: config.maxBackoff,
+            jitter: config.jitterProvider
+        )
+        attempt += 1
+        if await sleepBackoffOrWake(seconds: delay) {
+            attempt = 0
+        }
+        return (nil, ())
     }
 
     private enum SessionOutcome: Sendable {
@@ -713,9 +856,11 @@ public actor ClientToolsDaemon {
             type: .hello,
             callID: nil,
             payload: WSHelloPayload(capabilities: capabilitiesProvider())
-        ) {
+        ), helloData.count <= ClientToolsProtocolConstants.maxOutboundPayloadBytes {
             queue.enqueue(OutboundFrame(type: .hello, data: helloData))
         }
+
+        let pingTimeout = config.pingTimeout
 
         let writerTask = Task {
             while !Task.isCancelled {
@@ -725,6 +870,9 @@ public actor ClientToolsDaemon {
                 do {
                     try await connection.send(frame.data)
                 } catch {
+                    // Synchronously tear down queue & socket so read loop unblocks immediately.
+                    queue.close()
+                    await connection.close(code: .goingAway, reason: "write failed")
                     break
                 }
             }
@@ -742,8 +890,18 @@ public actor ClientToolsDaemon {
                 }
                 guard !Task.isCancelled else { break }
                 let sent = await self.enqueueHeartbeat(on: queue)
-                if !sent { break }
-                try? await connection.sendPing()
+                if !sent {
+                    queue.close()
+                    await connection.close(code: .goingAway, reason: "heartbeat enqueue failed")
+                    break
+                }
+                do {
+                    try await Self.sendPingWithTimeout(connection: connection, timeout: pingTimeout)
+                } catch {
+                    queue.close()
+                    await connection.close(code: .goingAway, reason: "ping timeout or error")
+                    break
+                }
             }
         }
 
@@ -751,7 +909,7 @@ public actor ClientToolsDaemon {
         while isStarted && !Task.isCancelled {
             do {
                 let raw = try await connection.receive()
-                await handleInboundFrame(raw, queue: queue)
+                await handleInboundFrame(raw, queue: queue, connection: connection)
             } catch let wsError as ClientToolsWebSocketError {
                 if case .unauthorized = wsError {
                     outcome = .unauthorized
@@ -762,19 +920,42 @@ public actor ClientToolsDaemon {
             }
         }
 
-        heartbeatTask.cancel()
-        queue.close()
-        writerTask.cancel()
+        // Strict teardown order to prevent deadlocks:
+        // 1. Mark disconnected, clear active refs, close queue, and close socket FIRST so every
+        //    blocked underlying send/receive/ping callback wakes immediately.
         setConnected(false)
-        _ = await writerTask.value
-        _ = await heartbeatTask.value
-
         if activeQueue === queue {
             activeQueue = nil
         }
         activeConnection = nil
+        queue.close()
         await connection.close(code: .goingAway, reason: "session ended")
+
+        // 2. Cancel & await background writer and heartbeat tasks cleanly.
+        heartbeatTask.cancel()
+        writerTask.cancel()
+        _ = await writerTask.value
+        _ = await heartbeatTask.value
+
         return outcome
+    }
+
+    private static func sendPingWithTimeout(
+        connection: any ClientToolsWebSocketConnection,
+        timeout: TimeInterval
+    ) async throws {
+        let timeoutNs = UInt64(max(0.02, timeout) * 1_000_000_000.0)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                try await connection.sendPing()
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNs)
+                throw ClientToolsWebSocketError.transportFailure("WebSocket ping timed out after \(timeout)s")
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
     }
 
     private func currentHeartbeatInterval() -> TimeInterval {
@@ -786,7 +967,7 @@ public actor ClientToolsDaemon {
             type: .heartbeat,
             callID: nil,
             payload: WSHeartbeatPayload(capabilities: capabilitiesProvider())
-        ) else {
+        ), data.count <= ClientToolsProtocolConstants.maxOutboundPayloadBytes else {
             return false
         }
         return queue.enqueue(OutboundFrame(type: .heartbeat, data: data))
@@ -794,7 +975,11 @@ public actor ClientToolsDaemon {
 
     // MARK: - Inbound Frame Handling
 
-    private func handleInboundFrame(_ data: Data, queue: BoundedOutboundQueue) async {
+    private func handleInboundFrame(
+        _ data: Data,
+        queue: BoundedOutboundQueue,
+        connection: any ClientToolsWebSocketConnection
+    ) async {
         guard let envelope = try? ClientToolsWSEnvelope.decode(from: data) else {
             return
         }
@@ -803,6 +988,8 @@ public actor ClientToolsDaemon {
         case .helloAck:
             if let ack = try? envelope.decodePayload(WSHelloAckPayload.self) {
                 lastHelloAck = ack
+                // Authentication & session handshake succeeded: reset 401 refresh counter.
+                consecutiveUnauthorizedRefreshes = 0
                 if ack.heartbeatIntervalSeconds > 0 {
                     // Only adopt server interval when configured with production-scale intervals,
                     // preserving tight test intervals when explicitly configured shorter.
@@ -837,7 +1024,25 @@ public actor ClientToolsDaemon {
                 permissionMode: invoke.permissionMode
             )
 
-            // Deduplicate retried call_id frames within 5-minute TTL.
+            // Reject late tool_invoke frames that were already canceled by an earlier tool_cancel tombstone.
+            if isPreCanceled(callID: callID, approvalID: normalizedInvoke.approvalID) {
+                let canceledResult = WSToolResultPayload.failure(
+                    for: normalizedInvoke,
+                    code: "canceled",
+                    message: "Local tool invocation was canceled before start."
+                )
+                await Self.encodeAndEnqueueToolResult(
+                    canceledResult,
+                    callID: callID,
+                    approvalID: normalizedInvoke.approvalID,
+                    toolName: normalizedInvoke.toolName,
+                    on: queue,
+                    connection: connection
+                )
+                return
+            }
+
+            // Deduplicate retried call_id frames within 5-minute TTL and while still in flight.
             guard markCallIfFresh(callID: callID) else {
                 return
             }
@@ -865,29 +1070,19 @@ public actor ClientToolsDaemon {
                         type: .toolProgress,
                         callID: enriched.callID,
                         payload: enriched
-                    ) {
+                    ), rawProgress.count <= ClientToolsProtocolConstants.maxOutboundPayloadBytes {
                         queue.enqueue(OutboundFrame(type: .toolProgress, data: rawProgress))
                     }
                 }
 
-                var finalResult = result
-                if finalResult.callID.isEmpty {
-                    finalResult.callID = callID
-                }
-                if finalResult.approvalID == nil {
-                    finalResult.approvalID = normalizedInvoke.approvalID
-                }
-                if finalResult.toolName == nil {
-                    finalResult.toolName = normalizedInvoke.toolName
-                }
-
-                if let rawResult = try? ClientToolsWSEnvelope.encode(
-                    type: .toolResult,
-                    callID: finalResult.callID,
-                    payload: finalResult
-                ) {
-                    queue.enqueue(OutboundFrame(type: .toolResult, data: rawResult))
-                }
+                await Self.encodeAndEnqueueToolResult(
+                    result,
+                    callID: callID,
+                    approvalID: normalizedInvoke.approvalID,
+                    toolName: normalizedInvoke.toolName,
+                    on: queue,
+                    connection: connection
+                )
                 await self?.finishInFlightCall(callID: callID, approvalID: normalizedInvoke.approvalID)
             }
             inFlightCallTasks[callID] = task
@@ -899,6 +1094,8 @@ public actor ClientToolsDaemon {
                 ? cancelPayload.callID
                 : (cancelPayload.approvalID.flatMap { approvalToCallID[$0] } ?? "")
 
+            recordPreCancelTombstone(callID: targetCallID, approvalID: cancelPayload.approvalID)
+
             if !targetCallID.isEmpty, let task = inFlightCallTasks[targetCallID] {
                 task.cancel()
             }
@@ -909,7 +1106,116 @@ public actor ClientToolsDaemon {
         }
     }
 
+    /// Encodes and enqueues a `tool_result` frame with strict 4 MiB - 4 KiB frame size guard.
+    /// Never swallows encode errors or oversized results; if the outbound queue is saturated with
+    /// critical frames and cannot accept the result, actively closes the stalled connection.
+    private static func encodeAndEnqueueToolResult(
+        _ result: WSToolResultPayload,
+        callID: String,
+        approvalID: String?,
+        toolName: String,
+        on queue: BoundedOutboundQueue,
+        connection: any ClientToolsWebSocketConnection
+    ) async {
+        var finalResult = result
+        if finalResult.callID.isEmpty {
+            finalResult.callID = callID
+        }
+        if finalResult.approvalID == nil {
+            finalResult.approvalID = approvalID
+        }
+        if finalResult.toolName == nil {
+            finalResult.toolName = toolName
+        }
+
+        let wireData: Data
+        do {
+            let encoded = try ClientToolsWSEnvelope.encode(
+                type: .toolResult,
+                callID: finalResult.callID,
+                payload: finalResult
+            )
+            if encoded.count > ClientToolsProtocolConstants.maxOutboundPayloadBytes {
+                let oversized = WSToolResultPayload(
+                    callID: finalResult.callID,
+                    approvalID: finalResult.approvalID,
+                    toolName: finalResult.toolName,
+                    ok: false,
+                    errorCode: "payload_too_large",
+                    errorMessage: "Tool result payload (\(encoded.count) bytes) exceeded maximum WebSocket frame budget."
+                )
+                wireData = (try? ClientToolsWSEnvelope.encode(
+                    type: .toolResult,
+                    callID: oversized.callID,
+                    payload: oversized
+                )) ?? Data()
+            } else {
+                wireData = encoded
+            }
+        } catch {
+            let encodeErr = WSToolResultPayload(
+                callID: finalResult.callID,
+                approvalID: finalResult.approvalID,
+                toolName: finalResult.toolName,
+                ok: false,
+                errorCode: "encode_failed",
+                errorMessage: "Failed to encode tool result payload."
+            )
+            wireData = (try? ClientToolsWSEnvelope.encode(
+                type: .toolResult,
+                callID: encodeErr.callID,
+                payload: encodeErr
+            )) ?? Data()
+        }
+
+        guard !wireData.isEmpty else { return }
+        if !queue.enqueue(OutboundFrame(type: .toolResult, data: wireData)) {
+            // Queue is closed or completely saturated with critical frames -> close blocked socket to converge via reconnect.
+            queue.close()
+            await connection.close(code: .goingAway, reason: "outbound queue saturated")
+        }
+    }
+
+    private func recordPreCancelTombstone(callID: String, approvalID: String?) {
+        let now = Date()
+        prunePreCancelTombstones(now: now)
+        let trimmedCall = callID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCall.isEmpty {
+            preCanceledCallIDs[trimmedCall] = now
+        }
+        if let trimmedApproval = approvalID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedApproval.isEmpty
+        {
+            preCanceledApprovalIDs[trimmedApproval] = now
+        }
+    }
+
+    private func isPreCanceled(callID: String, approvalID: String?) -> Bool {
+        let now = Date()
+        prunePreCancelTombstones(now: now)
+        let trimmedCall = callID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCall.isEmpty && preCanceledCallIDs[trimmedCall] != nil {
+            return true
+        }
+        if let trimmedApproval = approvalID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedApproval.isEmpty,
+           preCanceledApprovalIDs[trimmedApproval] != nil
+        {
+            return true
+        }
+        return false
+    }
+
+    private func prunePreCancelTombstones(now: Date) {
+        let cutoff = now.addingTimeInterval(-config.preCancelTombstoneTTL)
+        preCanceledCallIDs = preCanceledCallIDs.filter { $0.value >= cutoff }
+        preCanceledApprovalIDs = preCanceledApprovalIDs.filter { $0.value >= cutoff }
+    }
+
     private func markCallIfFresh(callID: String) -> Bool {
+        if inFlightCallTasks[callID] != nil {
+            return false
+        }
         let now = Date()
         let cutoff = now.addingTimeInterval(-config.callDedupeTTL)
         recentCallIDs = recentCallIDs.filter { $0.value >= cutoff }
@@ -938,37 +1244,57 @@ public actor ClientToolsDaemon {
 
     // MARK: - Backoff Sleep & System Wake Hooks
 
-    private func sleepBackoffOrWake(seconds: TimeInterval) async {
-        guard isStarted && !Task.isCancelled else { return }
+    /// Sleeps for `seconds` or until woken early by `kickReconnect()` / `stop()`.
+    /// Returns `true` when woken by `kickReconnect()` so the reconnect loop resets backoff attempt to 0.
+    private func sleepBackoffOrWake(seconds: TimeInterval) async -> Bool {
+        guard isStarted && !Task.isCancelled else { return false }
         if pendingKick {
             pendingKick = false
-            return
+            return true
         }
         let sleepNs = UInt64(max(0.001, seconds) * 1_000_000_000.0)
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                if pendingKick || !isStarted || Task.isCancelled {
+        backoffGeneration &+= 1
+        let gen = backoffGeneration
+        backoffTimerTask?.cancel()
+        backoffTimerTask = nil
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if pendingKick {
                     pendingKick = false
-                    continuation.resume()
+                    continuation.resume(returning: true)
+                    return
+                }
+                if !isStarted || Task.isCancelled {
+                    continuation.resume(returning: false)
                     return
                 }
                 backoffWakeContinuation = continuation
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: sleepNs)
-                    await self?.wakeBackoffWaiter()
+                backoffTimerTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: sleepNs)
+                    } catch {
+                        return
+                    }
+                    await self?.wakeBackoffWaiter(expectedGeneration: gen, wokenByKick: false)
                 }
             }
         } onCancel: {
             Task { [weak self] in
-                await self?.wakeBackoffWaiter()
+                await self?.wakeBackoffWaiter(expectedGeneration: gen, wokenByKick: false)
             }
         }
     }
 
-    private func wakeBackoffWaiter() {
+    private func wakeBackoffWaiter(expectedGeneration: UInt64? = nil, wokenByKick: Bool) {
+        if let expectedGeneration, expectedGeneration != backoffGeneration {
+            return
+        }
+        backoffTimerTask?.cancel()
+        backoffTimerTask = nil
         if let continuation = backoffWakeContinuation {
             backoffWakeContinuation = nil
-            continuation.resume()
+            continuation.resume(returning: wokenByKick)
         }
     }
 
@@ -983,16 +1309,33 @@ public actor ClientToolsDaemon {
 
         let monitor = NWPathMonitor()
         let monitorQueue = DispatchQueue(label: "com.eloxt.fairy.clienttools.nwpath", qos: .utility)
-        let lastSatisfied = OSAllocatedUnfairLock(initialState: true)
+
+        struct NetworkBaseline: Sendable {
+            var initialized = false
+            var satisfied = false
+            var interfaceTypes: Set<NWInterface.InterfaceType> = []
+        }
+        let baseline = OSAllocatedUnfairLock(initialState: NetworkBaseline())
 
         monitor.pathUpdateHandler = { [weak self] path in
             let nowSatisfied = path.status == .satisfied
-            let recovered = lastSatisfied.withLock { prev -> Bool in
-                let changedToSatisfied = !prev && nowSatisfied
-                prev = nowSatisfied
-                return changedToSatisfied
+            let nowInterfaces = Set(path.availableInterfaces.map(\.type))
+            let shouldKick = baseline.withLock { prev -> Bool in
+                if !prev.initialized {
+                    prev.initialized = true
+                    prev.satisfied = nowSatisfied
+                    prev.interfaceTypes = nowInterfaces
+                    return false
+                }
+                let recoveredFromOffline = !prev.satisfied && nowSatisfied
+                let switchedActiveInterface = prev.satisfied && nowSatisfied
+                    && !nowInterfaces.isEmpty
+                    && prev.interfaceTypes != nowInterfaces
+                prev.satisfied = nowSatisfied
+                prev.interfaceTypes = nowInterfaces
+                return recoveredFromOffline || switchedActiveInterface
             }
-            if recovered || nowSatisfied {
+            if shouldKick {
                 Task { [weak self] in
                     await self?.kickReconnect()
                 }
@@ -1025,14 +1368,21 @@ public actor ClientToolsDaemon {
             wakeToken: wakeToken,
             activeToken: activeToken
         )
-        systemHookCleanup = {
-            box.cleanup()
+        let previous = hookHolder.withLock { stored -> HookCleanupBox? in
+            let old = stored
+            stored = box
+            return old
         }
+        previous?.cleanup()
     }
 
     private func removeSystemHooks() {
-        systemHookCleanup?()
-        systemHookCleanup = nil
+        let box = hookHolder.withLock { stored -> HookCleanupBox? in
+            let old = stored
+            stored = nil
+            return old
+        }
+        box?.cleanup()
     }
 }
 

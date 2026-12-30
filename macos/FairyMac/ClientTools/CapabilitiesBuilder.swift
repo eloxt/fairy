@@ -85,8 +85,8 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         )
     }
 
-    /// Normalized permission mode (`.allowAll` or `.tiered`; maps `"never"` -> `.allowAll`
-    /// and `"always"` or unknown values -> `.tiered`).
+    /// Normalized permission mode (`.allowAll` or `.tiered`; strictly fail-closed so unknown
+    /// or legacy values such as `"never"` or `"always"` always fall back to `.tiered`).
     public var normalizedPermissionMode: ClientPermissionMode {
         Self.normalizePermissionMode(permissionMode)
     }
@@ -123,7 +123,7 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
             return .tiered
         case .unknown(let raw):
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if trimmed == "allow_all" || trimmed == "never" {
+            if trimmed == "allow_all" {
                 return .allowAll
             }
             return .tiered
@@ -160,6 +160,10 @@ public enum CapabilitiesBuilder {
     public static let defaultPlatform = "macos"
     public static let defaultAppVersion = "4.0.0"
     public static let defaultDeviceName = "Mac"
+    private static let cachedLocalDeviceName: String = {
+        let hostName = Host.current().localizedName ?? defaultDeviceName
+        return sanitizeDeviceName(hostName)
+    }()
 
     /// Validates `X-Fairy-Client-Instance-ID` against server rule `^[A-Za-z0-9._:-]{1,128}$`.
     public static func validateInstanceID(_ raw: String) -> Bool {
@@ -233,6 +237,7 @@ public enum CapabilitiesBuilder {
         if trimmedBase.isEmpty
             || trimmedBase == "."
             || trimmedBase == ".."
+            || trimmedBase.contains("..")
             || trimmedBase.hasPrefix("~")
             || trimmedBase.contains("/")
             || trimmedBase.contains("\\")
@@ -251,31 +256,54 @@ public enum CapabilitiesBuilder {
         }
 
         let cleaned = String(filtered).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, cleaned != ".", cleaned != "..", !cleaned.hasPrefix("~") else {
+        guard !cleaned.isEmpty,
+              cleaned != ".",
+              cleaned != "..",
+              !cleaned.contains(".."),
+              !cleaned.hasPrefix("~")
+        else {
             return ""
         }
         return truncateUnicodeScalars(cleaned, maxCount: ClientToolsProtocolConstants.maxAliasRunes)
     }
 
     /// Assigns deterministic, collision-disambiguated top-level aliases (`"Projects"`, `"Projects (2)"`, ...)
-    /// shared between cloud capability reporting and local `FileSecurity` path resolution.
+    /// shared between cloud capability reporting and local `FileSecurity` path resolution,
+    /// guaranteeing every alias remains `<= 64` Unicode scalars even after collision suffixes.
     public static func assignAuthorizedDirAliases(_ rawDirs: [String]) -> [AuthorizedDir] {
         let cleanDirs = LocalToolsRuntimePolicy.normalizeDirs(rawDirs)
         guard !cleanDirs.isEmpty else { return [] }
 
         var counts: [String: Int] = [:]
+        var usedAliases: Set<String> = []
         var result: [AuthorizedDir] = []
         result.reserveCapacity(cleanDirs.count)
 
         for dir in cleanDirs {
             let base = sanitizeTopLevelDirAlias(dir)
             guard !base.isEmpty else { continue }
-            let nextCount = (counts[base] ?? 0) + 1
+            var nextCount = (counts[base] ?? 0) + 1
+            var alias = formatAliasWithLimit(base: base, index: nextCount)
+            while !usedAliases.insert(alias).inserted {
+                nextCount += 1
+                alias = formatAliasWithLimit(base: base, index: nextCount)
+            }
             counts[base] = nextCount
-            let alias = nextCount > 1 ? "\(base) (\(nextCount))" : base
             result.append(AuthorizedDir(alias: alias, path: dir))
         }
         return result
+    }
+
+    private static func formatAliasWithLimit(base: String, index: Int) -> String {
+        let maxRunes = ClientToolsProtocolConstants.maxAliasRunes
+        if index <= 1 {
+            return truncateUnicodeScalars(base, maxCount: maxRunes)
+        }
+        let suffix = " (\(index))"
+        let suffixLen = suffix.unicodeScalars.count
+        let allowedBaseLen = max(1, maxRunes - suffixLen)
+        let prefix = truncateUnicodeScalars(base, maxCount: allowedBaseLen)
+        return prefix + suffix
     }
 
     /// Builds the wire-ready zero-privacy `ClientCapabilitiesDTO` for macOS.
@@ -292,8 +320,12 @@ public enum CapabilitiesBuilder {
         )
         let hasDirs = !normalizedPolicy.authorizedDirs.isEmpty
 
-        let rawDeviceName = deviceName ?? Host.current().localizedName ?? defaultDeviceName
-        let safeDeviceName = sanitizeDeviceName(rawDeviceName)
+        let safeDeviceName: String
+        if let explicitDeviceName = deviceName {
+            safeDeviceName = sanitizeDeviceName(explicitDeviceName)
+        } else {
+            safeDeviceName = cachedLocalDeviceName
+        }
 
         let resolvedVersion: String
         if let explicit = appVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {

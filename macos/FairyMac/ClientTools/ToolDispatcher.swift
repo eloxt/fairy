@@ -35,7 +35,11 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         "shell_kill",
     ]
 
+    public static let defaultToolTimeoutMs = 30_000
+    public static let preCancelTombstoneTTL: TimeInterval = 60.0
+
     private struct ActiveCallEntry {
+        let token: UUID
         let approvalID: String?
         let task: Task<WSToolResultPayload, Never>
     }
@@ -44,9 +48,12 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     private let screenClipboardTools: ScreenClipboardTools
     private let openResourceTool: OpenResourceTool
     private let fileTools: FileTools
+    private let shellConfig: ShellToolManagerConfig
     public let shellManager: ShellToolManager
 
     private var activeCalls: [String: ActiveCallEntry] = [:]
+    private var preCanceledCallIDs: [String: Date] = [:]
+    private var preCanceledApprovalIDs: [String: Date] = [:]
 
     public init(
         policyProvider: @escaping @Sendable () -> LocalToolsRuntimePolicy,
@@ -62,6 +69,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         )
         self.openResourceTool = OpenResourceTool(opener: workspaceOpener)
         self.fileTools = FileTools()
+        self.shellConfig = shellConfig
         self.shellManager = ShellToolManager(config: shellConfig)
     }
 
@@ -77,17 +85,25 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             return .failure(for: request, code: "canceled", message: "Local tool invocation was canceled.")
         }
 
+        let callID = request.callID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let approvalID = request.approvalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if isPreCanceled(callID: callID, approvalID: approvalID) {
+            return .failure(for: request, code: "canceled", message: "Local tool invocation was canceled before start.")
+        }
+
         let policy = policyProvider().normalizedWithoutEscalation()
-        let callID = request.callID
         let screenClipboard = self.screenClipboardTools
         let openResource = self.openResourceTool
         let files = self.fileTools
         let shells = self.shellManager
+        let effectiveTimeoutMs = Self.resolveOuterTimeoutMs(for: request, shellConfig: self.shellConfig)
+        let executionToken = UUID()
 
         let task = Task<WSToolResultPayload, Never> {
             let startedAt = Date()
-            var result = await Self.route(
+            var result = await Self.routeWithTimeout(
                 request: request,
+                timeoutMs: effectiveTimeoutMs,
                 policy: policy,
                 screenClipboard: screenClipboard,
                 openResource: openResource,
@@ -111,7 +127,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         }
 
         if !callID.isEmpty {
-            activeCalls[callID] = ActiveCallEntry(approvalID: request.approvalID, task: task)
+            activeCalls[callID] = ActiveCallEntry(token: executionToken, approvalID: request.approvalID, task: task)
         }
 
         let result = await withTaskCancellationHandler {
@@ -120,7 +136,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             task.cancel()
         }
 
-        if !callID.isEmpty {
+        if !callID.isEmpty, activeCalls[callID]?.token == executionToken {
             activeCalls.removeValue(forKey: callID)
         }
         return result
@@ -129,6 +145,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     public func cancelCall(callID: String, approvalID: String?) async {
         let trimmedCall = callID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedApproval = approvalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        recordPreCancelTombstone(callID: trimmedCall, approvalID: trimmedApproval)
 
         if !trimmedCall.isEmpty, let entry = activeCalls[trimmedCall] {
             entry.task.cancel()
@@ -155,10 +172,111 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     public func shutdown() async {
         let entries = Array(activeCalls.values)
         activeCalls.removeAll()
+        preCanceledCallIDs.removeAll()
+        preCanceledApprovalIDs.removeAll()
         for entry in entries {
             entry.task.cancel()
         }
         await shellManager.shutdownAll()
+    }
+
+    private func recordPreCancelTombstone(callID: String, approvalID: String) {
+        let now = Date()
+        prunePreCancelTombstones(now: now)
+        if !callID.isEmpty {
+            preCanceledCallIDs[callID] = now
+        }
+        if !approvalID.isEmpty {
+            preCanceledApprovalIDs[approvalID] = now
+        }
+    }
+
+    private func isPreCanceled(callID: String, approvalID: String) -> Bool {
+        let now = Date()
+        prunePreCancelTombstones(now: now)
+        if !callID.isEmpty && preCanceledCallIDs[callID] != nil {
+            return true
+        }
+        if !approvalID.isEmpty && preCanceledApprovalIDs[approvalID] != nil {
+            return true
+        }
+        return false
+    }
+
+    private func prunePreCancelTombstones(now: Date) {
+        let cutoff = now.addingTimeInterval(-Self.preCancelTombstoneTTL)
+        preCanceledCallIDs = preCanceledCallIDs.filter { $0.value >= cutoff }
+        preCanceledApprovalIDs = preCanceledApprovalIDs.filter { $0.value >= cutoff }
+    }
+
+    private static func resolveOuterTimeoutMs(
+        for request: WSToolInvokePayload,
+        shellConfig: ShellToolManagerConfig
+    ) -> Int {
+        let tool = request.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if tool == "shell_exec" {
+            let effectiveSec: Int
+            if let rawSec = request.arguments?["timeout_seconds"]?.intValue, rawSec > 0 {
+                effectiveSec = min(shellConfig.maxTimeoutSeconds, Int(rawSec))
+            } else if let reqMs = request.timeoutMs, reqMs > 0 {
+                effectiveSec = min(shellConfig.maxTimeoutSeconds, max(1, (reqMs + 999) / 1000))
+            } else {
+                effectiveSec = shellConfig.defaultTimeoutSeconds
+            }
+            return (effectiveSec * 1000) + 5_000
+        }
+        if let reqMs = request.timeoutMs, reqMs > 0 {
+            return min(600_000, max(50, reqMs))
+        }
+        return defaultToolTimeoutMs
+    }
+
+    private static func routeWithTimeout(
+        request: WSToolInvokePayload,
+        timeoutMs: Int,
+        policy: LocalToolsRuntimePolicy,
+        screenClipboard: ScreenClipboardTools,
+        openResource: OpenResourceTool,
+        files: FileTools,
+        shells: ShellToolManager,
+        onProgress: @escaping @Sendable (WSToolProgressPayload) -> Void
+    ) async -> WSToolResultPayload {
+        let timeoutNs = UInt64(max(50, timeoutMs)) * 1_000_000
+
+        return await withTaskGroup(of: WSToolResultPayload?.self) { group in
+            group.addTask {
+                await Self.route(
+                    request: request,
+                    policy: policy,
+                    screenClipboard: screenClipboard,
+                    openResource: openResource,
+                    files: files,
+                    shells: shells,
+                    onProgress: onProgress
+                )
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: timeoutNs)
+                    return .failure(
+                        for: request,
+                        code: "timeout",
+                        message: "Local tool \(request.toolName) exceeded timeout of \(timeoutMs)ms."
+                    )
+                } catch {
+                    return nil
+                }
+            }
+
+            while let next = await group.next() {
+                if let resolved = next {
+                    group.cancelAll()
+                    return resolved
+                }
+            }
+            group.cancelAll()
+            return .failure(for: request, code: "canceled", message: "Local tool invocation was canceled.")
+        }
     }
 
     // MARK: - Routing
@@ -180,9 +298,9 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         case "screen_capture":
             return await screenClipboard.executeScreenCapture(policy: policy, request: request)
         case "clipboard_read":
-            return screenClipboard.executeClipboardRead(policy: policy, request: request)
+            return await screenClipboard.executeClipboardRead(policy: policy, request: request)
         case "clipboard_write":
-            return screenClipboard.executeClipboardWrite(policy: policy, request: request)
+            return await screenClipboard.executeClipboardWrite(policy: policy, request: request)
         case "open_resource":
             return await openResource.execute(policy: policy, request: request)
         case "file_glob":

@@ -13,10 +13,13 @@ public enum ClientToolsProtocolConstants {
     public static let headerOrigin = "Origin"
 
     public static let maxMessageSizeBytes = 4 * 1024 * 1024
+    public static let maxOutboundPayloadBytes = maxMessageSizeBytes - 4 * 1024
     public static let defaultHeartbeatIntervalSeconds: TimeInterval = 45
+    public static let defaultPingTimeoutSeconds: TimeInterval = 10
     public static let defaultPresenceTTLSeconds: TimeInterval = 90
     public static let defaultOutboundQueueCapacity = 64
     public static let defaultCallDedupeTTLSeconds: TimeInterval = 300
+    public static let defaultPreCancelTTLSeconds: TimeInterval = 60
     public static let maxAuthorizedDirAliases = 32
     public static let maxAliasRunes = 64
     public static let maxDeviceNameRunes = 64
