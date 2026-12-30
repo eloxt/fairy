@@ -414,6 +414,7 @@ public actor ClientToolsDaemon {
 
     private var isStarted = false
     private var isStopping = false
+    private var stoppingTask: Task<Void, Never>?
     private var isConnectedState = false
     private var loopTask: Task<Void, Never>?
     private var activeConnection: (any ClientToolsWebSocketConnection)?
@@ -589,20 +590,32 @@ public actor ClientToolsDaemon {
     }
 
     /// Stops the daemon, closes the active WebSocket, cancels foreground calls, and shuts down
-    /// all managed tool/shell sessions cleanly.
+    /// all managed tool/shell sessions cleanly. Concurrent callers await the same in-flight stop
+    /// task so an immediately subsequent `start()` is never silently dropped.
     public func stop() async {
-        guard isStarted || loopTask != nil else { return }
-        if isStopping {
-            if let existing = loopTask {
-                await existing.value
-            }
+        if let existingStop = stoppingTask {
+            await existingStop.value
             return
         }
+        guard isStarted || loopTask != nil else { return }
         isStopping = true
+        let task = Task { [self] in
+            await self.performStop()
+        }
+        stoppingTask = task
+        await task.value
+    }
+
+    private func performStop() async {
+        defer {
+            consecutiveUnauthorizedRefreshes = 0
+            isStopping = false
+            stoppingTask = nil
+        }
+
         isStarted = false
         pendingKick = false
         lastHelloAck = nil
-        consecutiveUnauthorizedRefreshes = 0
         recentCallIDs.removeAll()
         preCanceledCallIDs.removeAll()
         preCanceledApprovalIDs.removeAll()
@@ -631,7 +644,6 @@ public actor ClientToolsDaemon {
         if let task {
             await task.value
         }
-        isStopping = false
     }
 
     /// Wakes a sleeping backoff timer immediately (e.g. after macOS sleep/wake, app activation,
@@ -729,6 +741,7 @@ public actor ClientToolsDaemon {
                     maximumMessageSize: config.maximumMessageSize
                 )
             } catch let wsError as ClientToolsWebSocketError {
+                guard isStarted && !Task.isCancelled else { break }
                 if case .unauthorized = wsError {
                     let retryAction = await handleUnauthorizedBackoff(attempt: &attempt)
                     overrideToken = retryAction.overrideToken
@@ -746,6 +759,7 @@ public actor ClientToolsDaemon {
                 }
                 continue
             } catch {
+                guard isStarted && !Task.isCancelled else { break }
                 let delay = Self.reconnectDelay(
                     attempt: attempt,
                     initial: config.initialBackoff,
@@ -757,6 +771,11 @@ public actor ClientToolsDaemon {
                     attempt = 0
                 }
                 continue
+            }
+
+            guard isStarted && !Task.isCancelled else {
+                await connection.close(code: .normalClosure, reason: "client stopping")
+                break
             }
 
             // Connected! Reset backoff attempts (consecutiveUnauthorizedRefreshes resets ONLY on hello_ack).
@@ -797,6 +816,7 @@ public actor ClientToolsDaemon {
     /// - Subsequent consecutive 401s: strictly obey exponential backoff before refreshing,
     ///   and stop calling `refreshAccessToken()` once `maxConsecutiveUnauthorizedRefreshes` is reached.
     private func handleUnauthorizedBackoff(attempt: inout Int) async -> (overrideToken: String?, Void) {
+        guard isStarted && !Task.isCancelled else { return (nil, ()) }
         if consecutiveUnauthorizedRefreshes == 0 {
             consecutiveUnauthorizedRefreshes = 1
             if let refreshed = try? await tokenRefresher.refresh(), !refreshed.isEmpty {
@@ -825,6 +845,7 @@ public actor ClientToolsDaemon {
             return (nil, ())
         }
 
+        guard isStarted && !Task.isCancelled else { return (nil, ()) }
         // First refresh failed or returned empty token -> back off before retrying.
         let delay = Self.reconnectDelay(
             attempt: attempt,

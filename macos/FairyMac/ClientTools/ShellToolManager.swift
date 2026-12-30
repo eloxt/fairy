@@ -350,8 +350,13 @@ private final class ManagedShellSession: Sendable {
         attributes: .concurrent
     )
 
+    private struct ReapCache: Sendable {
+        var reaped: Bool = false
+        var exitCode: Int? = nil
+    }
+
     private let state = OSAllocatedUnfairLock(initialState: SessionState())
-    private let reapLock = OSAllocatedUnfairLock(initialState: false)
+    private let reapLock = OSAllocatedUnfairLock(initialState: ReapCache())
 
     init(
         id: String,
@@ -399,25 +404,41 @@ private final class ManagedShellSession: Sendable {
         }
     }
 
-    /// Reaps the child leader via `waitpid(..., WNOHANG)` while capturing exact exit status
+    /// Reaps the child leader via `waitpid(..., WNOHANG)` while caching the first captured exit code
     /// and syncing `SpawnedProcessGroup.isLeaderReaped` without modifying `ShellRisk.swift`.
     func tryReapExitCodeNonBlocking() -> (reaped: Bool, exitCode: Int?) {
-        reapLock.withLock { _ in
+        reapLock.withLock { cache in
+            if cache.reaped {
+                return (true, cache.exitCode)
+            }
             if group.isLeaderReaped {
-                return (true, nil)
+                cache.reaped = true
+                return (true, cache.exitCode)
             }
             var rawStatus: Int32 = 0
             let rc = Darwin.waitpid(group.pid, &rawStatus, WNOHANG)
             if rc == group.pid {
+                let decoded = Self.decodeWaitStatus(rawStatus)
+                cache.reaped = true
+                cache.exitCode = decoded
                 // Synchronize SpawnedProcessGroup's internal leaderReaped flag (waitpid returns ECHILD).
                 _ = group.pollReapLeader()
-                return (true, Self.decodeWaitStatus(rawStatus))
+                return (true, decoded)
             }
             if rc == -1 && errno == ECHILD {
+                cache.reaped = true
                 _ = group.pollReapLeader()
-                return (true, nil)
+                return (true, cache.exitCode)
             }
             return (false, nil)
+        }
+    }
+
+    /// Signals the leader PID ONLY under `reapLock` while unreaped, eliminating PID-reuse mis-signaling.
+    func killLeaderIfUnreapedLocked(_ signal: Int32) {
+        reapLock.withLock { cache in
+            guard !cache.reaped && !group.isLeaderReaped else { return }
+            group.killLeaderIfUnreaped(signal)
         }
     }
 
@@ -453,9 +474,13 @@ private final class ManagedShellSession: Sendable {
         }
         if alreadyFinished {
             // Even after leader exit, verify `-pgid` has no surviving grandchildren
-            // (e.g., `sleep 60 >/dev/null 2>&1 &`).
-            if ProcessGroupRunner.isProcessGroupAlive(pid: group.pgid) {
-                await Self.terminateProcessGroupOffPool(session: self, gracePeriod: 0.25)
+            // (e.g., `sleep 60 >/dev/null 2>&1 &`), without ever re-signaling a reaped leader PID.
+            if !group.isGroupTerminated {
+                if ProcessGroupRunner.isProcessGroupAlive(pid: group.pgid) {
+                    await Self.terminateProcessGroupOffPool(session: self, gracePeriod: 0.25)
+                } else if group.isLeaderReaped {
+                    group.markGroupTerminated()
+                }
             }
             return
         }
@@ -499,20 +524,27 @@ private final class ManagedShellSession: Sendable {
     }
 
     static func terminateProcessGroupBlocking(session: ManagedShellSession, gracePeriod: TimeInterval) {
+        if session.group.isGroupTerminated {
+            return
+        }
         let pgid = session.group.pgid
-        let pid = session.group.pid
+
+        _ = session.tryReapExitCodeNonBlocking()
+        if session.group.isLeaderReaped && !ProcessGroupRunner.isProcessGroupAlive(pid: pgid) {
+            session.group.markGroupTerminated()
+            return
+        }
 
         if pgid > 0 {
             _ = Darwin.kill(-pgid, SIGTERM)
         }
-        if pid > 0 {
-            _ = Darwin.kill(pid, SIGTERM)
-        }
+        session.killLeaderIfUnreapedLocked(SIGTERM)
 
         let graceDeadline = Date().addingTimeInterval(max(0.05, gracePeriod))
         while Date() < graceDeadline {
             _ = session.tryReapExitCodeNonBlocking()
-            if !ProcessGroupRunner.isProcessGroupAlive(pid: pgid) && session.group.isLeaderReaped {
+            if session.group.isLeaderReaped && !ProcessGroupRunner.isProcessGroupAlive(pid: pgid) {
+                session.group.markGroupTerminated()
                 return
             }
             Darwin.usleep(20_000)
@@ -521,14 +553,13 @@ private final class ManagedShellSession: Sendable {
         if pgid > 0 {
             _ = Darwin.kill(-pgid, SIGKILL)
         }
-        if pid > 0 {
-            _ = Darwin.kill(pid, SIGKILL)
-        }
+        session.killLeaderIfUnreapedLocked(SIGKILL)
 
         let killDeadline = Date().addingTimeInterval(1.0)
         while Date() < killDeadline {
             _ = session.tryReapExitCodeNonBlocking()
-            if !ProcessGroupRunner.isProcessGroupAlive(pid: pgid) && session.group.isLeaderReaped {
+            if session.group.isLeaderReaped && !ProcessGroupRunner.isProcessGroupAlive(pid: pgid) {
+                session.group.markGroupTerminated()
                 return
             }
             Darwin.usleep(20_000)
@@ -1196,9 +1227,6 @@ public actor ShellToolManager {
             }
             let first = await group.next() ?? ""
             group.cancelAll()
-            if first == "timed_out" || first == "canceled" {
-                await session.stop(reason: first)
-            }
             return first
         }
 
@@ -1214,7 +1242,7 @@ public actor ShellToolManager {
             await session.stop(reason: stoppedReason)
         } else {
             // Ensure no backgrounded grandchild survives a completed foreground command.
-            if ProcessGroupRunner.isProcessGroupAlive(pid: session.group.pgid) {
+            if !session.group.isGroupTerminated && ProcessGroupRunner.isProcessGroupAlive(pid: session.group.pgid) {
                 await ManagedShellSession.terminateProcessGroupOffPool(session: session, gracePeriod: 0.2)
             }
             let snap = session.snapshotState()
@@ -1297,9 +1325,9 @@ public actor ShellToolManager {
             }
 
             // Wait for pipes to flush EOF; bounded wait prevents setsid() grandchildren holding FDs
-            // from hanging stop()/shutdownAll() indefinitely.
+            // from hanging stop()/shutdownAll() indefinitely (0.5s grace + 1.5s drain <= 2.0s total).
             let initialWait: DispatchTime = session.hasStopRequested
-                ? (.now() + .seconds(2))
+                ? (.now() + .milliseconds(1_500))
                 : (.now() + .milliseconds(500))
             let firstResult = ioGroup.wait(timeout: initialWait)
 
@@ -1309,8 +1337,8 @@ public actor ShellToolManager {
                 ManagedShellSession.terminateProcessGroupBlocking(session: session, gracePeriod: 0.2)
             }
 
-            if firstResult == .timedOut {
-                _ = ioGroup.wait(timeout: .now() + .seconds(2))
+            if firstResult == .timedOut && !session.hasStopRequested {
+                _ = ioGroup.wait(timeout: .now() + .milliseconds(1_500))
             }
 
             session.markFinished(exitCode: capturedExitCode)

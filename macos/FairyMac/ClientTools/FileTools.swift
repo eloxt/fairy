@@ -1209,9 +1209,38 @@ public enum DocxExtractor {
     }
 
     private static func containsForbiddenXMLDeclaration(_ xmlData: Data) -> Bool {
+        if scanASCIIForbiddenXMLDeclaration(xmlData) {
+            return true
+        }
+        // Detect UTF-16LE/BE (with BOM or NUL-byte pattern) and re-scan after transcoding to UTF-8.
+        if xmlData.count >= 2 {
+            let b0 = xmlData[xmlData.startIndex]
+            let b1 = xmlData[xmlData.index(after: xmlData.startIndex)]
+            let encodings: [String.Encoding]
+            if b0 == 0xFF && b1 == 0xFE {
+                encodings = [.utf16LittleEndian]
+            } else if b0 == 0xFE && b1 == 0xFF {
+                encodings = [.utf16BigEndian]
+            } else if xmlData.prefix(min(64, xmlData.count)).contains(0x00) {
+                encodings = [.utf16LittleEndian, .utf16BigEndian]
+            } else {
+                encodings = []
+            }
+            for enc in encodings {
+                if let decoded = String(data: xmlData, encoding: enc),
+                   scanASCIIForbiddenXMLDeclaration(Data(decoded.utf8))
+                {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func scanASCIIForbiddenXMLDeclaration(_ data: Data) -> Bool {
         let doctype: [UInt8] = Array("<!doctype".utf8)
         let entity: [UInt8] = Array("<!entity".utf8)
-        return xmlData.withUnsafeBytes { raw in
+        return data.withUnsafeBytes { raw in
             guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
             let count = raw.count
             func matchASCIIInsensitive(_ token: [UInt8], at offset: Int) -> Bool {
@@ -1243,6 +1272,9 @@ public enum DocxExtractor {
         parser.shouldProcessNamespaces = false
         parser.delegate = delegate
         let ok = parser.parse()
+        if delegate.rejectedForbiddenDeclaration {
+            throw DocxExtractionError.xmlParseFailed("XML DOCTYPE/ENTITY declarations are forbidden.")
+        }
         if !ok && !delegate.hitByteLimit {
             throw DocxExtractionError.xmlParseFailed(parser.parserError?.localizedDescription ?? "Malformed XML")
         }
@@ -1264,6 +1296,7 @@ public enum DocxExtractor {
 private final class WordXMLParserDelegate: NSObject, XMLParserDelegate {
     var outputLines: [String] = []
     private(set) var hitByteLimit = false
+    private(set) var rejectedForbiddenDeclaration = false
     private let maxOutputBytes: Int
     private var accumulatedUTF8Bytes = 0
     private var inTextNode = false
@@ -1274,6 +1307,32 @@ private final class WordXMLParserDelegate: NSObject, XMLParserDelegate {
 
     init(maxOutputBytes: Int) {
         self.maxOutputBytes = max(1024, maxOutputBytes)
+    }
+
+    func parser(_ parser: XMLParser, foundInternalEntityDeclarationWithName name: String, value: String?) {
+        rejectedForbiddenDeclaration = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundExternalEntityDeclarationWithName name: String,
+        publicID: String?,
+        systemID: String?
+    ) {
+        rejectedForbiddenDeclaration = true
+        parser.abortParsing()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        foundUnparsedEntityDeclarationWithName name: String,
+        publicID: String?,
+        systemID: String?,
+        notationName: String?
+    ) {
+        rejectedForbiddenDeclaration = true
+        parser.abortParsing()
     }
 
     private func localName(_ elementName: String) -> String {
@@ -1333,6 +1392,18 @@ private final class WordXMLParserDelegate: NSObject, XMLParserDelegate {
         paraBuf.append(string)
         if accumulatedUTF8Bytes + paraBuf.utf8.count + cellBuf.utf8.count >= maxOutputBytes {
             flushParagraph(parser: parser)
+            if inCell {
+                let trimmedCell = cellBuf.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedCell.isEmpty {
+                    rowCells.append(trimmedCell)
+                    cellBuf.removeAll(keepingCapacity: true)
+                }
+                if !rowCells.isEmpty {
+                    outputLines.append("| " + rowCells.joined(separator: " | ") + " |")
+                    rowCells.removeAll(keepingCapacity: true)
+                }
+                inCell = false
+            }
             hitByteLimit = true
             parser.abortParsing()
         }
@@ -1367,7 +1438,7 @@ private final class WordXMLParserDelegate: NSObject, XMLParserDelegate {
 
 // MARK: - Per-Path Async Lock Table & Bounded Async Concurrency Gate
 
-private actor PerPathAsyncLock {
+internal actor PerPathAsyncLock {
     private struct Waiter {
         let id: UUID
         let continuation: CheckedContinuation<Void, Error>

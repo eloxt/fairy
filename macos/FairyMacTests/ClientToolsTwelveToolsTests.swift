@@ -1174,14 +1174,13 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         XCTAssertEqual(res.errorCode, "timeout")
         XCTAssertLessThan(elapsed, 2.5, "Foreground shell_exec timeout must not deadlock (took \(elapsed)s)")
 
-        if let pidText = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           let childPID = Int32(pidText), childPID > 0
-        {
-            XCTAssertFalse(
-                ProcessGroupRunner.isProcessAlive(pid: childPID),
-                "Child PID \(childPID) survived foreground timeout!"
-            )
-        }
+        let pidText = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childPID = try XCTUnwrap(Int32(pidText))
+        XCTAssertGreaterThan(childPID, 0)
+        XCTAssertFalse(
+            ProcessGroupRunner.isProcessAlive(pid: childPID),
+            "Child PID \(childPID) survived foreground timeout!"
+        )
         await dispatcher.shutdown()
     }
 
@@ -1444,44 +1443,73 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
     // MARK: - Red-Team #10: APFS Case-Insensitive Lock Normalization & Cancellable Waiter
 
     func testRedTeamAPFSCaseInsensitiveLockAndCancellableWaiter() async throws {
-        let targetURL = rootDir.appendingPathComponent("CaseLock.txt")
-        try "initial\n".write(to: targetURL, atomically: true, encoding: .utf8)
+        let lock = PerPathAsyncLock()
+        let state = OSAllocatedUnfairLock(initialState: (
+            holderEntered: false,
+            taskBEntered: false,
+            taskCEntered: false,
+            releaseContinuation: nil as CheckedContinuation<Void, Never>?
+        ))
 
-        let policy = fullPolicy(mode: .allowAll)
-        let dispatcher = ToolDispatcher(policyProvider: { policy })
-
-        // Pre-canceled task returns canceled immediately without deadlocking on locks.
-        let canceledTask = Task { () -> WSToolResultPayload in
-            await dispatcher.execute(
-                WSToolInvokePayload(
-                    callID: "rt-lock-cancel",
-                    toolName: "file_read",
-                    arguments: .object(["path": .string("Workspace/CaseLock.txt")])
-                )
-            ) { _ in }
-        }
-        canceledTask.cancel()
-        let cancelRes = await canceledTask.value
-        XCTAssertTrue(!cancelRes.ok && cancelRes.errorCode == "canceled" || cancelRes.ok)
-
-        // Concurrent case-variant accesses serialize cleanly without corruption.
-        await withTaskGroup(of: WSToolResultPayload.self) { group in
-            for i in 0..<6 {
-                let pathVariant = (i % 2 == 0) ? "Workspace/CaseLock.txt" : "Workspace/caselock.txt"
-                group.addTask {
-                    await dispatcher.execute(
-                        WSToolInvokePayload(
-                            callID: "rt-case-\(i)",
-                            toolName: "file_read",
-                            arguments: .object(["path": .string(pathVariant)])
-                        )
-                    ) { _ in }
+        // Task A holds the lock on "Workspace/CaseLock.txt".
+        let taskA = Task {
+            try await lock.withLock(forPath: "Workspace/CaseLock.txt") {
+                state.withLock { $0.holderEntered = true }
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    state.withLock { $0.releaseContinuation = cont }
                 }
             }
-            for await res in group {
-                XCTAssertTrue(res.ok || res.errorCode == "not_found")
+        }
+
+        // Wait until Task A holds the lock.
+        for _ in 0..<40 {
+            if state.withLock({ $0.holderEntered }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(state.withLock { $0.holderEntered })
+
+        // Task B & Task C wait on case-variant paths (must serialize on the same APFS key).
+        let taskB = Task { () throws -> String in
+            try await lock.withLock(forPath: "Workspace/caselock.txt") {
+                state.withLock { $0.taskBEntered = true }
+                return "B"
             }
         }
+        let taskC = Task { () throws -> String in
+            try await lock.withLock(forPath: "Workspace/CASELOCK.TXT") {
+                state.withLock { $0.taskCEntered = true }
+                return "C"
+            }
+        }
+
+        // Verify both case-variant waiters are strictly blocked while Task A holds the lock.
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let enteredWhileHeld = state.withLock { ($0.taskBEntered, $0.taskCEntered) }
+        XCTAssertFalse(enteredWhileHeld.0, "Case-variant Task B must block on the same APFS lock")
+        XCTAssertFalse(enteredWhileHeld.1, "Case-variant Task C must block on the same APFS lock")
+
+        // Cancel Task B while queued -> MUST throw CancellationError (no weak fallback!).
+        taskB.cancel()
+        do {
+            _ = try await taskB.value
+            XCTFail("Canceled lock waiter Task B must throw CancellationError")
+        } catch is CancellationError {
+            // Expected!
+        }
+
+        // Release Task A -> Task C must now acquire the lock and finish cleanly.
+        let cont = state.withLock { s -> CheckedContinuation<Void, Never>? in
+            let c = s.releaseContinuation
+            s.releaseContinuation = nil
+            return c
+        }
+        cont?.resume()
+
+        try await taskA.value
+        let resultC = try await taskC.value
+        XCTAssertEqual(resultC, "C")
+        XCTAssertTrue(state.withLock { $0.taskCEntered })
+        XCTAssertFalse(state.withLock { $0.taskBEntered })
     }
 
     // MARK: - Red-Team #11: file_edit Trailing \n Level-3 + Mixed-EOL Preservation + Diagnostics
@@ -1700,7 +1728,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         )
         defer { Task { await dispatcher.shutdown() } }
 
-        // P2-5: DOCX with <!DOCTYPE / <!ENTITY hard rejected.
+        // P2-5: DOCX with <!DOCTYPE / <!ENTITY (UTF-8 and UTF-16LE BOM / no-BOM) hard rejected.
         let xxeXML = """
         <?xml version="1.0"?>
         <!DOCTYPE doc [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
@@ -1721,6 +1749,24 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         ) { _ in }
         XCTAssertFalse(xxeRes.ok)
         XCTAssertEqual(xxeRes.errorCode, "docx_parse_failed")
+
+        // UTF-16LE with BOM containing <!ENTITY must also be strictly rejected with docx_parse_failed.
+        let utf16XXE = try XCTUnwrap(xxeXML.data(using: .utf16LittleEndian))
+        var utf16BOM = Data([0xFF, 0xFE])
+        utf16BOM.append(utf16XXE)
+        let utf16Docx = try TestFixtureFactory.makeZipArchive(entries: [
+            (name: "word/document.xml", content: utf16BOM, deflate: false, spoofUncompressedSize: nil),
+        ])
+        try utf16Docx.write(to: rootDir.appendingPathComponent("xxe_utf16le.docx"))
+        let utf16Res = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "p2-xxe-utf16le",
+                toolName: "file_read",
+                arguments: .object(["path": .string("Workspace/xxe_utf16le.docx")])
+            )
+        ) { _ in }
+        XCTAssertFalse(utf16Res.ok)
+        XCTAssertEqual(utf16Res.errorCode, "docx_parse_failed")
 
         // P2-9: Glob character class [a-c] and negation [!0-9].
         XCTAssertTrue(FileTextUtilities.matchGlobPattern(pattern: "[a-c]*.txt", relSlash: "beta.txt", displayPath: "W/beta.txt"))
@@ -1815,6 +1861,317 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         ) { _ in }
         XCTAssertFalse(failedClip.ok)
         XCTAssertEqual(failedClip.errorCode, "clipboard_write_failed")
+
+        await dispatcher.shutdown()
+    }
+
+    // MARK: - R3 P1-1: screen_capture Explicit window_id Offscreen/1x1, .window->.full Fallback & Fairy Dev Self-Exclusion
+
+    func testR3ScreenCaptureExplicitWindowIDOffscreenDegradeAndDevSelfExclusion() async throws {
+        let pngBytes = try TestFixtureFactory.makeSolidPNG(width: 640, height: 480)
+        let compressed = try ImageBudgetCompressor.compressToBudget(imageData: pngBytes)
+        let policy = fullPolicy()
+
+        // 1. Foreground is 1Password; caller passes off-screen / minimized / 1x1 benign window_id ->
+        //    MUST return window_not_found and capture() call count MUST be 0.
+        let captureCalls1 = OSAllocatedUnfairLock(initialState: 0)
+        let offscreenCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 101,
+                    title: "Vault",
+                    bundleID: "com.1password.1password",
+                    appName: "1Password",
+                    windowLayer: 0,
+                    isOnScreen: true,
+                    frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+                ),
+                ClientToolsWindowDescriptor(
+                    windowID: 301,
+                    title: "Minimized Notes",
+                    bundleID: "com.apple.Notes",
+                    appName: "Notes",
+                    windowLayer: 0,
+                    isOnScreen: false,
+                    frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+                ),
+                ClientToolsWindowDescriptor(
+                    windowID: 302,
+                    title: "Degenerate 1x1 Notes",
+                    bundleID: "com.apple.Notes",
+                    appName: "Notes",
+                    windowLayer: 0,
+                    isOnScreen: true,
+                    frame: CGRect(x: 0, y: 0, width: 1, height: 1)
+                ),
+            ]
+        ) { _ in
+            captureCalls1.withLock { $0 += 1 }
+            return ScreenCaptureResult(image: compressed, regionActual: .full)
+        }
+        let offscreenDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: offscreenCap)
+
+        for hiddenID in [Int64(301), Int64(302)] {
+            let res = await offscreenDisp.execute(
+                WSToolInvokePayload(
+                    callID: "r3-sc-hidden-\(hiddenID)",
+                    toolName: "screen_capture",
+                    arguments: .object(["region": .string("window"), "window_id": .int(hiddenID)])
+                )
+            ) { _ in }
+            XCTAssertFalse(res.ok)
+            XCTAssertEqual(res.errorCode, "window_not_found")
+            XCTAssertNil(res.imageBase64)
+        }
+        XCTAssertEqual(captureCalls1.withLock { $0 }, 0, "capture() must never be invoked for off-screen/1x1 window_id")
+
+        // 2. Foreground is 1Password; caller passes visible benign window_id, but capture degrades
+        //    from .window to .full -> MUST discard image and return forbidden_target.
+        let degradeCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 101,
+                    title: "Vault",
+                    bundleID: "com.1password.1password",
+                    appName: "1Password",
+                    windowLayer: 0,
+                    isOnScreen: true,
+                    frame: CGRect(x: 0, y: 0, width: 800, height: 600)
+                ),
+                ClientToolsWindowDescriptor(
+                    windowID: 303,
+                    title: "Visible Notes",
+                    bundleID: "com.apple.Notes",
+                    appName: "Notes",
+                    windowLayer: 0,
+                    isOnScreen: true,
+                    frame: CGRect(x: 50, y: 50, width: 800, height: 600)
+                ),
+            ]
+        ) { _ in
+            // Simulate capture degrading to .full (exposing foreground 1Password).
+            return ScreenCaptureResult(image: compressed, regionActual: .full)
+        }
+        let degradeDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: degradeCap)
+        let degradeRes = await degradeDisp.execute(
+            WSToolInvokePayload(
+                callID: "r3-sc-degrade",
+                toolName: "screen_capture",
+                arguments: .object(["region": .string("window"), "window_id": .int(303)])
+            )
+        ) { _ in }
+        XCTAssertFalse(degradeRes.ok)
+        XCTAssertEqual(degradeRes.errorCode, "forbidden_target")
+        XCTAssertNil(degradeRes.imageBase64, "Degraded full-screen image exposing 1Password must be discarded")
+
+        // 3. Explicit window_id targeting com.eloxt.fairy.dev ("Fairy Dev") -> MUST return forbidden_target.
+        let captureCalls3 = OSAllocatedUnfairLock(initialState: 0)
+        let devCap = MockScreenCapturer(
+            granted: true,
+            windows: [
+                ClientToolsWindowDescriptor(
+                    windowID: 404,
+                    title: "Fairy Dev",
+                    bundleID: "com.eloxt.fairy.dev",
+                    appName: "Fairy Dev",
+                    windowLayer: 0,
+                    isOnScreen: true,
+                    frame: CGRect(x: 0, y: 0, width: 900, height: 700)
+                ),
+            ]
+        ) { _ in
+            captureCalls3.withLock { $0 += 1 }
+            return ScreenCaptureResult(image: compressed, regionActual: .window)
+        }
+        let devDisp = ToolDispatcher(policyProvider: { policy }, screenCapturer: devCap)
+        let devRes = await devDisp.execute(
+            WSToolInvokePayload(
+                callID: "r3-sc-dev",
+                toolName: "screen_capture",
+                arguments: .object(["region": .string("window"), "window_id": .int(404)])
+            )
+        ) { _ in }
+        XCTAssertFalse(devRes.ok)
+        XCTAssertEqual(devRes.errorCode, "forbidden_target")
+        XCTAssertEqual(captureCalls3.withLock { $0 }, 0)
+    }
+
+    // MARK: - R3 P1-2: Shell Exit Code Preservation, External Task.cancel(), and setsid() Bounded <= 2.5s Stop
+
+    func testR3ShellExitCodePreservedExternalCancelAndSetsidBoundedStop() async throws {
+        let policy = fullPolicy(mode: .allowAll, confirmHighRiskShell: false)
+        let dispatcher = ToolDispatcher(
+            policyProvider: { policy },
+            shellConfig: ShellToolManagerConfig(progressInterval: 0.05, silentHeartbeatInterval: 0.1)
+        )
+        defer { Task { await dispatcher.shutdown() } }
+
+        // 1. Background leader exits with real code 42 and is reaped while redirected grandchild survives:
+        //    exit code 42 MUST be preserved (never lost as -1) and shell_kill MUST clean up -pgid without
+        //    ever signaling the already-reaped leader PID.
+        let bgPidFile = rootDir.appendingPathComponent("r3_bg_exit42.pid")
+        let bgCmd = "sleep 60 >/dev/null 2>&1 & echo $! > \"\(bgPidFile.path)\"; exit 42"
+        let bgStart = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r3-sh-exit42",
+                botID: "bot-r3",
+                toolName: "shell_exec",
+                arguments: .object(["command": .string(bgCmd), "background": .bool(true)])
+            )
+        ) { _ in }
+        XCTAssertTrue(bgStart.ok)
+        let bgSessionID = try XCTUnwrap(bgStart.sessionID)
+
+        var grandchildPID: pid_t = 0
+        for _ in 0..<40 {
+            if let text = try? String(contentsOf: bgPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int32(text), parsed > 0
+            {
+                grandchildPID = parsed
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertGreaterThan(grandchildPID, 0)
+
+        var observedExitCode: Int? = nil
+        for _ in 0..<40 {
+            let out = await dispatcher.execute(
+                WSToolInvokePayload(
+                    callID: "r3-sh-exit42-out",
+                    botID: "bot-r3",
+                    toolName: "shell_output",
+                    arguments: .object(["session_id": .string(bgSessionID), "cursor": .int(0)])
+                )
+            ) { _ in }
+            if let code = out.exitCode {
+                observedExitCode = code
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(observedExitCode, 42, "Real leader exit code 42 must be preserved after reaping")
+
+        let killBg = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r3-sh-exit42-kill",
+                botID: "bot-r3",
+                toolName: "shell_kill",
+                arguments: .object(["session_id": .string(bgSessionID)])
+            )
+        ) { _ in }
+        XCTAssertTrue(killBg.ok)
+        XCTAssertEqual(killBg.exitCode, 42, "Cached real exit code 42 must remain intact after shell_kill")
+        XCTAssertFalse(
+            ProcessGroupRunner.isProcessAlive(pid: grandchildPID),
+            "Grandchild PID \(grandchildPID) survived shell_kill!"
+        )
+
+        // 2. External Task.cancel() interrupting foreground shell_exec completes in < 2.0s with 0 orphans.
+        let cancelPidFile = rootDir.appendingPathComponent("r3_ext_cancel.pid")
+        let cancelCmd = "sleep 30 & echo $! > \"\(cancelPidFile.path)\"; sleep 30"
+        let fgTask = Task {
+            await dispatcher.execute(
+                WSToolInvokePayload(
+                    callID: "r3-sh-ext-cancel",
+                    botID: "bot-r3",
+                    toolName: "shell_exec",
+                    arguments: .object(["command": .string(cancelCmd), "timeout_seconds": .int(30)])
+                )
+            ) { _ in }
+        }
+
+        var extChildPID: pid_t = 0
+        for _ in 0..<60 {
+            if let text = try? String(contentsOf: cancelPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int32(text), parsed > 0
+            {
+                extChildPID = parsed
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertGreaterThan(extChildPID, 0)
+
+        let cancelStart = Date()
+        fgTask.cancel()
+        let cancelRes = await fgTask.value
+        let cancelElapsed = Date().timeIntervalSince(cancelStart)
+        XCTAssertFalse(cancelRes.ok)
+        XCTAssertTrue(["stopped", "canceled"].contains(cancelRes.errorCode ?? ""))
+        XCTAssertLessThan(cancelElapsed, 2.0, "External Task.cancel() must terminate shell_exec in < 2s (took \(cancelElapsed)s)")
+        XCTAssertFalse(
+            ProcessGroupRunner.isProcessAlive(pid: extChildPID),
+            "Child PID \(extChildPID) survived external Task.cancel()!"
+        )
+
+        // 3. Simulated setsid() detached child holding inherited pipe FDs open:
+        //    shell_kill / stop() MUST return in <= 2.5s (bounded <= 2s pipe drain, never 4s or hang).
+        let setsidPidFile = rootDir.appendingPathComponent("r3_setsid_child.pid")
+        let setsidCmd = """
+        python3 -c 'import os, time
+        pid = os.fork()
+        if pid == 0:
+            os.setsid()
+            open("\(setsidPidFile.path)", "w").write(str(os.getpid()))
+            time.sleep(30)
+            os._exit(0)
+        time.sleep(30)
+        '
+        """
+        let setsidStart = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r3-sh-setsid",
+                botID: "bot-r3",
+                toolName: "shell_exec",
+                arguments: .object(["command": .string(setsidCmd), "background": .bool(true)])
+            )
+        ) { _ in }
+        XCTAssertTrue(setsidStart.ok)
+        let setsidSessionID = try XCTUnwrap(setsidStart.sessionID)
+
+        var setsidChildPID: pid_t = 0
+        defer {
+            if setsidChildPID > 0 {
+                _ = Darwin.kill(setsidChildPID, SIGKILL)
+            }
+        }
+        for _ in 0..<60 {
+            if let text = try? String(contentsOf: setsidPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int32(text), parsed > 0
+            {
+                setsidChildPID = parsed
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertGreaterThan(setsidChildPID, 0, "Detached setsid child should have started")
+
+        let stopStart = Date()
+        let setsidKill = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r3-sh-setsid-kill",
+                botID: "bot-r3",
+                toolName: "shell_kill",
+                arguments: .object(["session_id": .string(setsidSessionID)])
+            )
+        ) { _ in }
+        let stopElapsed = Date().timeIntervalSince(stopStart)
+        XCTAssertTrue(setsidKill.ok)
+        XCTAssertLessThanOrEqual(
+            stopElapsed,
+            2.5,
+            "stop() with setsid() child holding inherited pipe FDs must complete within <= 2.5s (took \(stopElapsed)s)"
+        )
+
+        // Clean up simulated detached setsid child explicitly so zero orphans remain.
+        _ = Darwin.kill(setsidChildPID, SIGKILL)
+        for _ in 0..<20 where ProcessGroupRunner.isProcessAlive(pid: setsidChildPID) {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: setsidChildPID))
 
         await dispatcher.shutdown()
     }

@@ -299,14 +299,15 @@ public final class ScreenClipboardTools: Sendable {
 
             // Block capture if an on-screen system authentication dialog or password overlay
             // (e.g. SecurityAgent, CoreAuthUI, 1Password Quick Access) is visible above layer 0.
-            if allWindows.contains(where: { win in
+            let hasForbiddenAuthOverlay = allWindows.contains(where: { win in
                 guard win.isOnScreen && win.windowLayer > 0 else { return false }
                 let lowerBundle = win.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 if persistentOSChromeBundleIDs.contains(lowerBundle) {
                     return false
                 }
                 return ForbiddenTargets.isForbiddenApp(bundleID: win.bundleID, appName: win.appName)
-            }) {
+            })
+            if hasForbiddenAuthOverlay {
                 return .failure(
                     for: request,
                     code: "forbidden_target",
@@ -330,12 +331,22 @@ public final class ScreenClipboardTools: Sendable {
 
             if effectiveRegion == "window" {
                 if let explicitID = args.windowID, explicitID > 0 {
-                    // Explicit window_id MUST resolve in window list and pass windowLayer == 0 + ForbiddenTargets.
+                    // Explicit window_id MUST resolve in window list and pass excludedBundleIDs,
+                    // windowLayer == 0, ForbiddenTargets, and on-screen non-degenerate frame checks.
                     guard let targetWin = allWindows.first(where: { $0.windowID == explicitID }) else {
                         return .failure(
                             for: request,
                             code: "window_not_found",
                             message: "Requested window_id \(explicitID) is not available for capture."
+                        )
+                    }
+                    if let bid = targetWin.bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                       excludedBundleIDs.contains(bid)
+                    {
+                        return .failure(
+                            for: request,
+                            code: "forbidden_target",
+                            message: "Fairy application windows cannot be captured."
                         )
                     }
                     guard targetWin.windowLayer == 0 else {
@@ -350,6 +361,16 @@ public final class ScreenClipboardTools: Sendable {
                             for: request,
                             code: "forbidden_target",
                             message: "Screen capture is blocked for sensitive password manager, vault, or private browsing windows."
+                        )
+                    }
+                    guard targetWin.isOnScreen,
+                          targetWin.frame.width > 1,
+                          targetWin.frame.height > 1
+                    else {
+                        return .failure(
+                            for: request,
+                            code: "window_not_found",
+                            message: "Requested window_id \(explicitID) is off-screen or minimized and cannot be captured."
                         )
                     }
                     captureResult = try await screenCapturer.capture(region: .window(targetWindowID: targetWin.windowID))
@@ -379,6 +400,19 @@ public final class ScreenClipboardTools: Sendable {
                     )
                 }
                 captureResult = try await screenCapturer.capture(region: .full(displayID: nil))
+            }
+
+            // Post-capture fallback defense: if a window capture degraded to full display,
+            // immediately discard the image when a forbidden foreground window or overlay is active.
+            if captureResult.regionActual == .full {
+                let foregroundForbidden = standardWindows.first.map(Self.isForbiddenWindow) ?? false
+                if hasForbiddenAuthOverlay || foregroundForbidden {
+                    return .failure(
+                        for: request,
+                        code: "forbidden_target",
+                        message: "Screen capture fallback to full display was blocked because a sensitive target is active."
+                    )
+                }
             }
         } catch is CancellationError {
             return .failure(for: request, code: "canceled", message: "Screen capture was canceled.")

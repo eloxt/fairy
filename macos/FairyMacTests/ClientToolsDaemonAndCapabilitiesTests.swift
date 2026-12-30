@@ -835,10 +835,20 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 550_000_000)
         await daemon.stop()
 
+        XCTAssertGreaterThanOrEqual(
+            tokenProvider.refreshCount(),
+            1,
+            "Persistent 401 must attempt at least one token refresh"
+        )
         XCTAssertLessThanOrEqual(
             tokenProvider.refreshCount(),
             2,
             "Persistent 401 must stop calling refreshAccessToken() past maxConsecutiveUnauthorizedRefreshes"
+        )
+        XCTAssertGreaterThanOrEqual(
+            factory.attempts().count,
+            2,
+            "Persistent 401 must perform at least two connection attempts"
         )
         XCTAssertLessThanOrEqual(
             factory.attempts().count,
@@ -1005,5 +1015,62 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
         XCTAssertLessThanOrEqual(caps.authorizedDirAliases[0].unicodeScalars.count, 64)
         XCTAssertLessThanOrEqual(caps.authorizedDirAliases[1].unicodeScalars.count, 64)
         XCTAssertTrue(caps.authorizedDirAliases[1].hasSuffix(" (2)"))
+    }
+
+    // MARK: - 11. R3 P2-1: Concurrent stop() Awaits stoppingTask So Immediate start() Never Drops
+
+    private final class SlowShutdownExecutor: ClientToolsToolExecutor, @unchecked Sendable {
+        let shutdownDelayNs: UInt64
+        init(shutdownDelayNs: UInt64) { self.shutdownDelayNs = shutdownDelayNs }
+
+        func execute(
+            _ request: WSToolInvokePayload,
+            onProgress: @escaping @Sendable (WSToolProgressPayload) -> Void
+        ) async -> WSToolResultPayload {
+            WSToolResultPayload(callID: request.callID, toolName: request.toolName, ok: true, summary: "ok")
+        }
+
+        func cancelCall(callID: String, approvalID: String?) async {}
+        func cancelForegroundCalls() async {}
+        func shutdown() async {
+            try? await Task.sleep(nanoseconds: shutdownDelayNs)
+        }
+    }
+
+    func testR3ConcurrentStopAwaitsStoppingTaskAndAllowsImmediateRestart() async throws {
+        let factory = MockWebSocketFactory()
+        let conn1 = factory.enqueueConnectSuccess()
+        let conn2 = factory.enqueueConnectSuccess()
+
+        let daemon = ClientToolsDaemon(
+            config: ClientToolsDaemonConfig(
+                baseURL: "https://fairy.eloxt.cn",
+                instanceID: "inst_mac_stop_race",
+                heartbeatInterval: 30.0,
+                installSystemWakeHooks: false
+            ),
+            tokenProvider: MockTokenProvider(initial: "tok-1", refreshed: "tok-2"),
+            wsFactory: factory,
+            capabilitiesProvider: { ClientCapabilitiesDTO(instanceID: "inst_mac_stop_race") },
+            executor: SlowShutdownExecutor(shutdownDelayNs: 120_000_000)
+        )
+
+        await daemon.start()
+        _ = await conn1.waitForOutbound(timeout: 2.0) { $0.contains(where: { $0.type == .hello }) }
+
+        // Fire two concurrent stop() calls; the second must await stoppingTask until isStopping == false.
+        let stopTask1 = Task { await daemon.stop() }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        await daemon.stop()
+        // Immediately restart after second stop() returns — must NOT be silently dropped!
+        await daemon.start()
+        await stopTask1.value
+
+        let attempts = await factory.waitForAttempts(count: 2, timeout: 2.0)
+        XCTAssertEqual(attempts.count, 2, "Immediate start() after concurrent stop() must reconnect cleanly")
+        let hello2 = await conn2.waitForOutbound(timeout: 2.0) { $0.contains(where: { $0.type == .hello }) }
+        XCTAssertTrue(hello2.contains(where: { $0.type == .hello }))
+
+        await daemon.stop()
     }
 }
