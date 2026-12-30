@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -850,15 +851,25 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	})
 	// Persist AutoUpdate immediately when Switch changes (skip initial mount callback)
 	autoUpdateInit := false
+	autoUpdateReverting := false
 	ui.Watch(autoUpdate.Get, func(on, prev bool) {
 		if !autoUpdateInit {
 			autoUpdateInit = true
 			return
 		}
+		if autoUpdateReverting {
+			autoUpdateReverting = false
+			return
+		}
 		if on == prev {
 			return
 		}
-		_ = sh.App.SetAutoUpdate(on)
+		if err := sh.App.SetAutoUpdate(on); err != nil {
+			errMsg.Set("保存失败：" + err.Error())
+			autoUpdateReverting = true
+			autoUpdate.Set(prev)
+			return
+		}
 		if sh.OnAutoUpdateSet != nil {
 			sh.OnAutoUpdateSet(on)
 		}
@@ -914,13 +925,18 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		errMsg,
 		statusMsg,
 	)
-	// Suspend/resume OS global hotkeys strictly around active recording (registered after shortcut
-	// watchers so clearing a shortcut while recording updates OS state before remaining hotkeys resume).
+	// Suspend/resume OS global hotkeys & recording-safe menu strictly around active recording
+	// (registered after shortcut watchers so clearing a shortcut while recording updates OS state
+	// before remaining hotkeys resume). Entering recording also clears transient green status notices
+	// so the sectionHeader trailing slot shows only one mutually exclusive message.
 	recorderPauseInit := false
 	ui.Watch(activeRecorder.Get, func(cur, _ string) {
 		if !recorderPauseInit {
 			recorderPauseInit = true
 			return
+		}
+		if cur != "" {
+			statusMsg.Set("")
 		}
 		setTabShortcutsPaused(cur != "")
 	})
@@ -942,9 +958,6 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
-		})
-		ui.Show(func() bool { return statusMsg.Get() != "" }, func() {
-			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), statusMsg)
 		})
 
 		// Section 1: 外观
@@ -998,6 +1011,9 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			sectionHeader("快捷键", func() {
 				ui.Show(func() bool { return activeRecorder.Get() != "" }, func() {
 					ui.Text(shortcutRecordingHintText).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				})
+				ui.Show(func() bool { return activeRecorder.Get() == "" && statusMsg.Get() != "" }, func() {
+					ui.Text(statusMsg).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(emeraldBadgeTextColor()))
 				})
 			})
 			insetGroup(func() {
@@ -1145,6 +1161,12 @@ func watchShortcutRecorder(
 		}
 		if onPersist != nil {
 			if err := onPersist(acc); err != nil {
+				prevAcc := strings.TrimSpace(prev.Accelerator())
+				if onRegister != nil {
+					if rbErr := onRegister(prevAcc); rbErr != nil {
+						log.Printf("desktop: rollback OS shortcut to %q failed after persist error: %v", prevAcc, rbErr)
+					}
+				}
 				errMsg.Set("保存失败：" + err.Error())
 				reverting = true
 				sig.Set(prev)

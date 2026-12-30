@@ -38,30 +38,39 @@ func (h *mygoMainWindowHandle) IsFocused() bool { return h.w.IsFocused() }
 // DesktopShell bridges MyGo OS-level features (tray, native notifications, global hotkey,
 // and main-window close-to-hide residency) with ShellUI.
 type DesktopShell struct {
-	mu                     sync.Mutex
-	shortcutOpMu           sync.Mutex
-	win                    MainWindowHandle
-	tray                   *mygo.Tray
-	trayMenu               *mygo.Menu
-	trayShowMainItem       *mygo.MenuItem
-	trayUnreadCount        int64
-	sh                     *ShellUI
-	currentShortcut        string
-	quickChatShortcut      string
-	shortcutsPaused        bool
-	mainHotkeyActive       bool
-	quickChatHotkeyActive  bool
-	explicitQuit           bool
-	platformOS             string
-	trayAvailable          bool
-	onShowApp              func()
-	onQuitApp              func()
-	notificationsSupported func() bool
-	sendNativeNotification func(opts mygo.NotificationOptions) error
-	appIsActive            func() bool
-	nowFn                  func() time.Time
-	registerShortcutFn     func(acc string, cb func()) error
-	unregisterShortcutFn   func(acc string)
+	mu sync.Mutex
+	// shortcutOpMu serializes OS global hotkey register/unregister and recording-safe
+	// app-menu swaps. Callers should invoke SetShortcutsPaused from the UI/main thread
+	// (matching mygo.App.SetMenu and OS hotkey APIs); the mutex also guards concurrent
+	// registrations and guarantees idempotent, leak-free state transitions.
+	shortcutOpMu            sync.Mutex
+	win                     MainWindowHandle
+	tray                    *mygo.Tray
+	trayMenu                *mygo.Menu
+	trayShowMainItem        *mygo.MenuItem
+	trayUnreadCount         int64
+	sh                      *ShellUI
+	currentShortcut         string
+	quickChatShortcut       string
+	shortcutsPaused         bool
+	mainHotkeyActive        bool
+	quickChatHotkeyActive   bool
+	appMenuInstalled        bool
+	appMenuSwappedForRecord bool
+	explicitQuit            bool
+	platformOS              string
+	trayAvailable           bool
+	onShowApp               func()
+	onQuitApp               func()
+	notificationsSupported  func() bool
+	sendNativeNotification  func(opts mygo.NotificationOptions) error
+	appIsActive             func() bool
+	nowFn                   func() time.Time
+	registerShortcutFn      func(acc string, cb func()) error
+	unregisterShortcutFn    func(acc string)
+	setAppMenuFn            func(m *mygo.Menu)
+	normalAppMenuBuilder    func() *mygo.Menu
+	recordingAppMenuBuilder func() *mygo.Menu
 }
 
 func NewDesktopShell(sh *ShellUI) *DesktopShell {
@@ -83,6 +92,7 @@ func NewDesktopShell(sh *ShellUI) *DesktopShell {
 		nowFn:                time.Now,
 		registerShortcutFn:   mygo.GlobalShortcut.Register,
 		unregisterShortcutFn: mygo.GlobalShortcut.Unregister,
+		setAppMenuFn:         mygo.App.SetMenu,
 	}
 	if sh != nil && sh.QuickChat != nil {
 		sh.QuickChat.SetNavigationHooks(
@@ -600,6 +610,87 @@ func (d *DesktopShell) SetShortcutHooks(reg func(acc string, cb func()) error, u
 	d.mu.Unlock()
 }
 
+// SetAppMenuBuilders configures the normal native application menu builder and the
+// accelerator-free recording-safe menu builder used while a shortcut recorder is active.
+func (d *DesktopShell) SetAppMenuBuilders(normalBuilder, recordingBuilder func() *mygo.Menu) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.normalAppMenuBuilder = normalBuilder
+	d.recordingAppMenuBuilder = recordingBuilder
+	d.mu.Unlock()
+}
+
+// SetAppMenuHook overrides mygo.App.SetMenu for headless recording-interception tests.
+func (d *DesktopShell) SetAppMenuHook(fn func(m *mygo.Menu)) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	if fn == nil {
+		d.setAppMenuFn = mygo.App.SetMenu
+	} else {
+		d.setAppMenuFn = fn
+	}
+	d.mu.Unlock()
+}
+
+// InstallNativeAppMenu installs the normal native application menu and marks menu swapping
+// eligible when shortcut recording enters/exits pause mode. Must be called on the main thread.
+func (d *DesktopShell) InstallNativeAppMenu() {
+	if d == nil {
+		return
+	}
+	d.shortcutOpMu.Lock()
+	defer d.shortcutOpMu.Unlock()
+
+	d.mu.Lock()
+	builder := d.normalAppMenuBuilder
+	setMenuFn := d.setAppMenuFn
+	d.appMenuInstalled = true
+	d.appMenuSwappedForRecord = false
+	d.mu.Unlock()
+
+	if builder != nil && setMenuFn != nil {
+		setMenuFn(builder())
+	}
+}
+
+// IsAppMenuSwappedForRecording reports whether the recording-safe menu is currently installed.
+func (d *DesktopShell) IsAppMenuSwappedForRecording() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.appMenuSwappedForRecord
+}
+
+// CleanupOnQuit restores the normal application menu if the app quits mid-recording and clears
+// pause state without transiently re-registering OS global hotkeys right before shutdown.
+func (d *DesktopShell) CleanupOnQuit() {
+	if d == nil {
+		return
+	}
+	d.shortcutOpMu.Lock()
+	defer d.shortcutOpMu.Unlock()
+
+	d.mu.Lock()
+	swapped := d.appMenuSwappedForRecord
+	setMenuFn := d.setAppMenuFn
+	normalBuilder := d.normalAppMenuBuilder
+	d.shortcutsPaused = false
+	d.mainHotkeyActive = false
+	d.quickChatHotkeyActive = false
+	d.appMenuSwappedForRecord = false
+	d.mu.Unlock()
+
+	if swapped && setMenuFn != nil && normalBuilder != nil {
+		setMenuFn(normalBuilder())
+	}
+}
+
 // ToggleQuickChat summons or hides the QuickChat floating panel on the UI thread.
 func (d *DesktopShell) ToggleQuickChat() {
 	if d == nil || d.sh == nil || d.sh.QuickChat == nil {
@@ -634,10 +725,18 @@ func (d *DesktopShell) OpenBotInMainWindow(botID string) {
 	d.ShowAndFocus()
 }
 
-// SetShortcutsPaused temporarily suspends or resumes registered OS global hotkeys.
-// It is concurrency-safe and idempotent: pausing unregisters active hotkeys so shortcut
-// recording cannot be hijacked by existing OS bindings; resuming re-registers only the
-// currently configured non-empty shortcuts (never reviving shortcuts cleared while paused).
+// SetShortcutsPaused temporarily suspends or resumes registered OS global hotkeys and
+// swaps the native application menu to an accelerator-free recording-safe menu while recording.
+//
+// Threading & lifecycle contract:
+//   - Intended to be invoked on the UI/main thread (consistent with mygo.App.SetMenu and OS
+//     hotkey APIs), while shortcutOpMu also keeps concurrent shortcut calls race-free.
+//   - Strictly idempotent: repeated true or repeated false calls are no-ops with zero leak;
+//     switching directly between two shortcut recorder rows keeps paused=true uninterrupted.
+//   - Pausing unregisters active hotkeys and installs the recording-safe menu so Cmd+Q/Cmd+W/
+//     Cmd+K/Cmd+N/Cmd+, and existing OS hotkeys cannot hijack recording.
+//   - Resuming restores the normal application menu and re-registers only currently configured
+//     non-empty shortcuts (never reviving shortcuts cleared while paused).
 func (d *DesktopShell) SetShortcutsPaused(paused bool) {
 	if d == nil {
 		return
@@ -657,6 +756,11 @@ func (d *DesktopShell) SetShortcutsPaused(paused bool) {
 	qcActive := d.quickChatHotkeyActive
 	regFn := d.registerShortcutFn
 	unregFn := d.unregisterShortcutFn
+	menuInstalled := d.appMenuInstalled
+	menuSwapped := d.appMenuSwappedForRecord
+	setMenuFn := d.setAppMenuFn
+	normalBuilder := d.normalAppMenuBuilder
+	recordingBuilder := d.recordingAppMenuBuilder
 	d.mu.Unlock()
 
 	if paused {
@@ -666,13 +770,22 @@ func (d *DesktopShell) SetShortcutsPaused(paused bool) {
 		if qcActive && qcAcc != "" && unregFn != nil {
 			unregFn(qcAcc)
 		}
+		swappedNow := menuSwapped
+		if menuInstalled && !menuSwapped && setMenuFn != nil && recordingBuilder != nil {
+			setMenuFn(recordingBuilder())
+			swappedNow = true
+		}
 		d.mu.Lock()
 		d.mainHotkeyActive = false
 		d.quickChatHotkeyActive = false
+		d.appMenuSwappedForRecord = swappedNow
 		d.mu.Unlock()
 		return
 	}
 
+	if menuSwapped && setMenuFn != nil && normalBuilder != nil {
+		setMenuFn(normalBuilder())
+	}
 	var newMainActive, newQCActive bool
 	if mainAcc != "" {
 		if regFn == nil {
@@ -691,6 +804,7 @@ func (d *DesktopShell) SetShortcutsPaused(paused bool) {
 	d.mu.Lock()
 	d.mainHotkeyActive = newMainActive
 	d.quickChatHotkeyActive = newQCActive
+	d.appMenuSwappedForRecord = false
 	d.mu.Unlock()
 }
 

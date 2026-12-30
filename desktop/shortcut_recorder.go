@@ -110,6 +110,7 @@ type appMenuShortcutEntry struct {
 	accelerator string
 	label       string
 	macOnly     bool
+	nonMacOnly  bool
 }
 
 var builtInAppMenuShortcuts = []appMenuShortcutEntry{
@@ -124,8 +125,11 @@ var builtInAppMenuShortcuts = []appMenuShortcutEntry{
 	{accelerator: "CmdOrCtrl+H", label: "隐藏 Fairy", macOnly: true},
 	{accelerator: "CmdOrCtrl+Alt+H", label: "隐藏其他", macOnly: true},
 	{accelerator: "CmdOrCtrl+M", label: "最小化", macOnly: true},
+	{accelerator: "Ctrl+Super+F", label: "进入全屏", macOnly: true},
+	{accelerator: "F11", label: "进入全屏", nonMacOnly: true},
 	{accelerator: "CmdOrCtrl+Z", label: "撤销"},
 	{accelerator: "CmdOrCtrl+Shift+Z", label: "重做"},
+	{accelerator: "Ctrl+Y", label: "重做", nonMacOnly: true},
 	{accelerator: "CmdOrCtrl+X", label: "剪切"},
 	{accelerator: "CmdOrCtrl+C", label: "复制"},
 	{accelerator: "CmdOrCtrl+V", label: "粘贴"},
@@ -141,6 +145,9 @@ func appMenuShortcutName(acc, platformOS string) (string, bool) {
 	isMac := isMacPlatform(platformOS)
 	for _, entry := range builtInAppMenuShortcuts {
 		if entry.macOnly && !isMac {
+			continue
+		}
+		if entry.nonMacOnly && isMac {
 			continue
 		}
 		if quickchat.ShortcutsConflict(acc, entry.accelerator, platformOS) {
@@ -240,7 +247,7 @@ func shortcutKeyLabel(key ui.Key, isMac bool) string {
 }
 
 // formatKeyShortcutForPlatform renders a recorded shortcut in native platform typography:
-// macOS uses Apple's modifier glyph order (⌃⌥⇧⌘, with a thin space before Space, e.g. "⌥ Space", "⌘⇧F");
+// macOS uses Fairy's V6.0 modifier glyph order (⌃⌥⌘⇧, with a space before Space, e.g. "⌥ Space", "⌘⇧F");
 // Windows/other uses "Ctrl+Alt+Shift+Win+Key" (e.g. "Alt+Shift+Space", "Ctrl+Shift+F").
 func formatKeyShortcutForPlatform(ks ui.KeyShortcut, platformOS string) string {
 	if ks.IsZero() {
@@ -366,7 +373,11 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 	})
 	shownText := ui.NewMemo(func() string {
 		if isRecording.Get() {
-			if m := formatModifiersHeldForPlatform(heldMods.Get(), opts.platformName); m != "" {
+			mods := heldMods.Get()
+			if ctx != nil {
+				mods |= ctx.Modifiers()
+			}
+			if m := formatModifiersHeldForPlatform(mods, opts.platformName); m != "" {
 				return m
 			}
 			return shortcutRecordingLabel
@@ -377,11 +388,27 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 		}
 		return formatKeyShortcutForPlatform(ks, opts.platformName)
 	})
+	if ctx != nil {
+		modsInit := false
+		ui.Watch(ctx.Modifiers, func(cur, _ ui.Modifiers) {
+			if !modsInit {
+				modsInit = true
+				return
+			}
+			if isRecording.Peek() {
+				heldMods.Set(cur & (ui.Super | ui.Ctrl | ui.Alt | ui.Shift))
+			}
+		})
+	}
 
 	var capsuleEl ui.Element
 
 	startRecording := func() {
-		heldMods.Set(0)
+		initialMods := ui.Modifiers(0)
+		if ctx != nil {
+			initialMods = ctx.Modifiers() & (ui.Super | ui.Ctrl | ui.Alt | ui.Shift)
+		}
+		heldMods.Set(initialMods)
 		opts.activeRecorder.Set(opts.id)
 		if capsuleEl.Valid() {
 			capsuleEl.Focus()
@@ -445,6 +472,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 				// 2a. Recording-state × cancel button: always visible (Opacity 1), cancels recording without mutating value.
 				ui.Show(isRecording, func() {
 					ui.Box().
+						Group().
 						Role(ui.RoleButton).
 						Label("取消录制" + opts.title).
 						Tooltip("取消录制").
@@ -464,7 +492,8 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 							stopRecording()
 						}).
 						Children(func() {
-							renderIcon(opts.sh, "xmark", svgClose, 12, s.Palette.TextMuted)
+							renderIcon(opts.sh, "xmark", svgClose, 12, s.Palette.TextMuted).
+								Style(s.GroupHover(s.TextColor(s.Palette.Text)))
 						})
 				})
 
@@ -472,6 +501,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 				// Hidden completely when unassigned ("未设置").
 				ui.Show(showClear, func() {
 					ui.Box().
+						Group().
 						Role(ui.RoleButton).
 						Label("清除" + opts.title).
 						Tooltip("清除快捷键").
@@ -498,7 +528,8 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 							opts.sig.Set(ui.KeyShortcut{})
 						}).
 						Children(func() {
-							renderIcon(opts.sh, "xmark", svgClose, 12, s.Palette.TextMuted)
+							renderIcon(opts.sh, "xmark", svgClose, 12, s.Palette.TextMuted).
+								Style(s.GroupHover(s.TextColor(s.Palette.Text)))
 						})
 				})
 
@@ -557,6 +588,17 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 						pressScaleAttr(),
 						ui.Animate(&ui.Transition{Colors: true, Shadow: true, Pose: true, Animation: animPress120}),
 					).
+					OnPointer(func(pe ui.PointerEvent) {
+						// When switching directly from another active shortcut recorder row via mouse click,
+						// hand off activeRecorder on primary PointerPress before the previous row's deferred
+						// blur handler runs, keeping OS hotkey pause & recording-safe menu active uninterrupted.
+						if pe.Kind == ui.PointerPress && pe.Button == 0 {
+							cur := opts.activeRecorder.Peek()
+							if cur != "" && cur != opts.id {
+								startRecording()
+							}
+						}
+					}).
 					OnClick(func() {
 						if !isRecording.Peek() {
 							startRecording()
@@ -565,7 +607,15 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 					OnFocus(func(in bool) {
 						rowFocused.Set(in)
 						if !in {
-							stopRecording()
+							if ctx == nil {
+								stopRecording()
+								return
+							}
+							ctx.Post(func() {
+								if !rowFocused.Peek() && opts.activeRecorder.Peek() == opts.id {
+									stopRecording()
+								}
+							})
 						}
 					}).
 					OnKey(func(k ui.KeyEvent) bool {
