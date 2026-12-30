@@ -118,4 +118,56 @@ final class BotAvatarParityTests: XCTestCase {
         XCTAssertEqual(waitingPose.eyeScaleW, 1.12, accuracy: 0.001)
         XCTAssertEqual(waitingPose.eyeScaleH, 1.02, accuracy: 0.001)
     }
+
+    func testR2_P1_2_NonHeroSlotUnmountsEvenWhenGlobalGyroIsRunning() async {
+        // Simulate global gyroscope running (e.g. a Hero avatar elsewhere is subscribed).
+        let listDriver = BotAvatarLiveDriver(isGyroRunningProvider: { true })
+        listDriver.configure(
+            slot: .interactiveList(radius: 40),
+            signals: BotAvatarMoodSignals(),
+            reduceMotion: false
+        )
+        XCTAssertFalse(listDriver.isLiveActive, "Resting interactiveList slot starts static even if global gyro runs")
+
+        // Touch activates live Metal, ending touch lets motion decay back to settled.
+        listDriver.updateTouch(x: 0.6, y: -0.3)
+        XCTAssertTrue(listDriver.isLiveActive)
+        listDriver.endTouch()
+
+        // Step frames until motion settles (~0.6s of simulated dt steps) while global gyro remains active.
+        for _ in 0..<80 {
+            try? await Task.sleep(nanoseconds: 12_000_000)
+            _ = listDriver.stepRenderParams(
+                shape: .clover,
+                color: .teal,
+                mode: .light,
+                dipSize: 42,
+                canvasDip: 48,
+                ringState: .none
+            )
+            if listDriver.shouldTeardownLiveMetal(nextMood: .idle) {
+                break
+            }
+        }
+        XCTAssertTrue(
+            listDriver.shouldTeardownLiveMetal(nextMood: .idle),
+            "Non-hero `.interactiveList` slot must enter teardown once settled & idle regardless of global gyro"
+        )
+        // Drain the queued main-queue `recomputeLiveState()` dispatch.
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(listDriver.isLiveActive, "Non-hero slot must unmount MTKView once settled")
+
+        // Contrast: `.hero` slot MUST stay live while gyroscope is running.
+        let heroDriver = BotAvatarLiveDriver(isGyroRunningProvider: { true })
+        heroDriver.configure(
+            slot: .hero(radius: 64),
+            signals: BotAvatarMoodSignals(),
+            reduceMotion: false
+        )
+        XCTAssertTrue(heroDriver.isLiveActive)
+        XCTAssertFalse(
+            heroDriver.shouldTeardownLiveMetal(nextMood: .idle),
+            "Hero slot must remain mounted while gyroscope is running"
+        )
+    }
 }

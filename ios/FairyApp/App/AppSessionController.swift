@@ -130,7 +130,13 @@ public final class AppSessionController: ObservableObject {
     @Published public var moodSignalsByBotID: [String: BotAvatarMoodSignals] = [:]
     /// Persisted SSE `Last-Event-ID` per `(botID, runID)` for lossless reconnect / background resume.
     public private(set) var runLastEventIDByKey: [String: String] = [:]
+    /// Persisted active streaming message ID per `(botID, runID)` so background resume continues
+    /// writing `.delta` chunks into the existing bubble even if no `.status` arrives first (R2-P2-5).
+    public private(set) var runActiveMessageIDByKey: [String: String] = [:]
 
+    /// Monotonically incremented on session bootstrap and teardown to fence all in-flight async
+    /// disk/network tasks against resurrecting old-account state after logout or account switch (R2-P1-1).
+    private var sessionGeneration: UInt64 = 0
     /// Bots whose full recent window has been loaded into `ledgersByBotID`.
     private var loadedBotIDs: Set<String> = []
     /// Per-bot active stream tasks + identity guards (cancelled on logout, background, or bot deletion).
@@ -138,6 +144,9 @@ public final class AppSessionController: ObservableObject {
     private var runStreamTaskIDs: [String: UUID] = [:]
     /// Per-bot FIFO update serialization queues (`PATCH /v1/bots/{id}`).
     private var botUpdateTails: [String: Task<Void, Never>] = [:]
+    /// Per-bot FIFO cache-merge serialization queues preventing concurrent `.messageCreated` overwrites (R2-P1-1).
+    private var botCacheMergeTails: [String: Task<Void, Never>] = [:]
+    private var botCacheMergeTailIDs: [String: UUID] = [:]
 
     public private(set) var tokenStore: any SecureTokenStore
     public private(set) var authActor: AuthTokenActor
@@ -157,6 +166,22 @@ public final class AppSessionController: ObservableObject {
     /// Effective user ID available both online (`currentUser?.id`) and during offline cold launch (`authenticatedUserID`).
     public var effectiveUserID: String? {
         currentUser?.id ?? authenticatedUserID
+    }
+
+    private func isSessionActive(generation expectedGen: UInt64, userID: String) -> Bool {
+        sessionGeneration == expectedGen && effectiveUserID == userID
+    }
+
+    /// Test-only helper exposing whether a bot is currently marked loaded in memory.
+    internal func isBotLoadedInMemory(_ botID: String) -> Bool {
+        loadedBotIDs.contains(botID)
+    }
+
+    /// Awaits any queued per-bot cache merge operations (used by `loadInitialMessages` and deterministic tests).
+    internal func drainBotCacheMergeQueue(for botID: String) async {
+        while let tail = botCacheMergeTails[botID] {
+            await tail.value
+        }
     }
 
     public var deviceID: String {
@@ -301,6 +326,7 @@ public final class AppSessionController: ObservableObject {
             guard let creds = try await authActor.currentCredentials(), !creds.accessToken.isEmpty else {
                 isAuthenticated = false
                 authenticatedUserID = nil
+                pendingDeepLinkRoute = nil
                 return
             }
             authenticatedUserID = creds.userID
@@ -381,6 +407,7 @@ public final class AppSessionController: ObservableObject {
 
     /// Atomically tears down caches, outbox, SSE streams, layout caches, and motion sensors on logout or fatal 401.
     private func performFullLocalTeardown(userID: String?) async {
+        sessionGeneration &+= 1
         syncStreamTask?.cancel()
         syncStreamTask = nil
         disconnectBannerTask?.cancel()
@@ -391,21 +418,15 @@ public final class AppSessionController: ObservableObject {
         runStreamTasks.removeAll()
         runStreamTaskIDs.removeAll()
         runLastEventIDByKey.removeAll()
+        runActiveMessageIDByKey.removeAll()
         for (_, task) in botUpdateTails { task.cancel() }
         botUpdateTails.removeAll()
+        for (_, task) in botCacheMergeTails { task.cancel() }
+        botCacheMergeTails.removeAll()
+        botCacheMergeTailIDs.removeAll()
         loadedBotIDs.removeAll()
 
         MotionParallaxManager.shared.stopAllImmediately()
-
-        if let userID, !userID.isEmpty {
-            await threadCache.clearUser(userID: userID)
-        }
-        if let outbox = sendOutbox {
-            await outbox.clearAll()
-        }
-        sendOutbox = nil
-        BotAvatarStaticCache.shared.clearAll()
-        ProseLayoutCache.shared.clearAll()
 
         isAuthenticated = false
         currentUser = nil
@@ -424,15 +445,28 @@ public final class AppSessionController: ObservableObject {
         lastSyncEventID = nil
         connectionBanner = .hidden
         pushSyncError = nil
+
+        if let userID, !userID.isEmpty {
+            await threadCache.clearUser(userID: userID)
+        }
+        if let outbox = sendOutbox {
+            await outbox.clearAll()
+        }
+        sendOutbox = nil
+        BotAvatarStaticCache.shared.clearAll()
+        ProseLayoutCache.shared.clearAll()
         try? await UNUserNotificationCenter.current().setBadgeCount(0)
     }
 
     // MARK: - Bootstrap & Foreground Recovery
 
     private func bootstrapAuthenticatedSession(userID: String, client: FairyAPIClient) async throws {
+        sessionGeneration &+= 1
+        let expectedGen = sessionGeneration
         authenticatedUserID = userID
         setupOutbox(for: userID)
         let bootstrap = try await client.syncBootstrap()
+        guard sessionGeneration == expectedGen else { return }
         currentUser = bootstrap.user
         authenticatedUserID = bootstrap.user.id
         bots = bootstrap.bots
@@ -441,12 +475,14 @@ public final class AppSessionController: ObservableObject {
         isAuthenticated = true
 
         if let me = try? await client.getMe() {
+            guard sessionGeneration == expectedGen else { return }
             currentUser = me.user
             authenticatedUserID = me.user.id
             activeModelSupportsVision = me.activeModelSupportsVision
         }
 
         await refreshOnlineDesktopDevices()
+        guard sessionGeneration == expectedGen else { return }
         startSyncEventStream()
         prewarmRecentBotCaches(userID: bootstrap.user.id, bots: bootstrap.bots)
         syncAppBadgeCount()
@@ -466,6 +502,7 @@ public final class AppSessionController: ObservableObject {
     /// Invoked by `ScenePhaseCoordinator` when entering `.active` or on `NWPathMonitor` network change.
     public func handleForegroundOrNetworkRecovery() async {
         guard isAuthenticated, let client = apiClient else { return }
+        let expectedGen = sessionGeneration
         connectionBanner = .syncing
 
         // Close any potentially half-open SSE stream and restart cleanly.
@@ -474,8 +511,10 @@ public final class AppSessionController: ObservableObject {
 
         do {
             let changes = try await client.syncChanges(sinceSeq: latestChangeSeq, limit: 200)
+            guard sessionGeneration == expectedGen else { return }
             if changes.resetNeeded == true {
                 let bootstrap = try await client.syncBootstrap()
+                guard sessionGeneration == expectedGen else { return }
                 currentUser = bootstrap.user
                 authenticatedUserID = bootstrap.user.id
                 bots = bootstrap.bots
@@ -483,20 +522,25 @@ public final class AppSessionController: ObservableObject {
                 latestChangeSeq = bootstrap.changeSeq
                 if let openBotID = navigationPath.last {
                     await loadInitialMessages(for: openBotID)
+                    guard sessionGeneration == expectedGen else { return }
                 }
             } else {
                 var needsBotRefresh = false
                 for event in changes.events {
+                    guard sessionGeneration == expectedGen else { return }
                     if await applySyncChangeEvent(event) {
                         needsBotRefresh = true
                     }
                 }
+                guard sessionGeneration == expectedGen else { return }
                 latestChangeSeq = max(latestChangeSeq, changes.latestSeq)
                 if needsBotRefresh {
                     await refreshBotsAndSections()
+                    guard sessionGeneration == expectedGen else { return }
                 }
             }
             await refreshOnlineDesktopDevices()
+            guard sessionGeneration == expectedGen else { return }
             startSyncEventStream()
             connectionBanner = .hidden
 
@@ -508,8 +552,10 @@ public final class AppSessionController: ObservableObject {
             }
             syncAppBadgeCount()
         } catch FairyAPIError.unauthorized {
+            guard sessionGeneration == expectedGen else { return }
             await performLocalCleanupOnAuthFailure()
         } catch {
+            guard sessionGeneration == expectedGen else { return }
             scheduleDisconnectBannerIfStillDisconnected()
             startSyncEventStream()
         }
@@ -533,38 +579,53 @@ public final class AppSessionController: ObservableObject {
     private func startSyncEventStream() {
         syncStreamTask?.cancel()
         guard let client = apiClient else { return }
+        let expectedGen = sessionGeneration
 
         syncStreamTask = Task { [weak self] in
             var backoffSeconds: UInt64 = 1
             while !Task.isCancelled {
                 // Re-read the latest sync event ID on every reconnect attempt (P1-1).
-                let currentLastID = await MainActor.run { self?.lastSyncEventID }
+                let currentState = await MainActor.run { () -> (isValid: Bool, lastID: String?) in
+                    guard let self, self.sessionGeneration == expectedGen else { return (false, nil) }
+                    return (true, self.lastSyncEventID)
+                }
+                guard currentState.isValid else { return }
                 do {
-                    let stream = try await client.streamSyncEvents(lastEventID: currentLastID)
-                    await MainActor.run {
-                        self?.disconnectBannerTask?.cancel()
-                        if self?.connectionBanner == .reconnecting {
-                            self?.connectionBanner = .hidden
+                    let stream = try await client.streamSyncEvents(lastEventID: currentState.lastID)
+                    let stillValid = await MainActor.run { () -> Bool in
+                        guard let self, self.sessionGeneration == expectedGen else { return false }
+                        self.disconnectBannerTask?.cancel()
+                        if self.connectionBanner == .reconnecting {
+                            self.connectionBanner = .hidden
                         }
+                        return true
                     }
+                    guard stillValid else { return }
                     backoffSeconds = 1
 
                     for try await event in stream {
                         if Task.isCancelled { break }
-                        await MainActor.run {
+                        let handled = await MainActor.run { () -> Bool in
+                            guard let self, self.sessionGeneration == expectedGen else { return false }
                             if let id = event.id, !id.isEmpty {
-                                self?.lastSyncEventID = id
+                                self.lastSyncEventID = id
                             }
-                            self?.handleRawSyncSSEEvent(event)
+                            self.handleRawSyncSSEEvent(event)
+                            return true
                         }
+                        if !handled { return }
                     }
                 } catch FairyAPIError.unauthorized {
-                    await self?.performLocalCleanupOnAuthFailure()
+                    await MainActor.run { [weak self] in
+                        guard let self, self.sessionGeneration == expectedGen else { return }
+                        Task { await self.performLocalCleanupOnAuthFailure() }
+                    }
                     return
                 } catch {
                     if Task.isCancelled { return }
                     await MainActor.run {
-                        self?.scheduleDisconnectBannerIfStillDisconnected()
+                        guard let self, self.sessionGeneration == expectedGen else { return }
+                        self.scheduleDisconnectBannerIfStillDisconnected()
                     }
                 }
 
@@ -624,7 +685,9 @@ public final class AppSessionController: ObservableObject {
                 runStreamTasks[decoded.botID]?.cancel()
                 runStreamTasks.removeValue(forKey: decoded.botID)
                 runStreamTaskIDs.removeValue(forKey: decoded.botID)
-                runLastEventIDByKey.removeValue(forKey: Self.runStreamKey(botID: decoded.botID, runID: decoded.runID))
+                let key = Self.runStreamKey(botID: decoded.botID, runID: decoded.runID)
+                runLastEventIDByKey.removeValue(forKey: key)
+                runActiveMessageIDByKey.removeValue(forKey: key)
                 updateMoodSignals(for: decoded.botID)
             }
             Task { await refreshBotsAndSections() }
@@ -636,12 +699,13 @@ public final class AppSessionController: ObservableObject {
             Task { await performLocalCleanupOnAuthFailure() }
 
         case .userUpdated:
-            Task {
-                if let me = try? await apiClient?.getMe() {
-                    currentUser = me.user
-                    authenticatedUserID = me.user.id
-                    activeModelSupportsVision = me.activeModelSupportsVision
-                }
+            let expectedGen = sessionGeneration
+            Task { [weak self] in
+                guard let self, let me = try? await self.apiClient?.getMe() else { return }
+                guard self.sessionGeneration == expectedGen else { return }
+                self.currentUser = me.user
+                self.authenticatedUserID = me.user.id
+                self.activeModelSupportsVision = me.activeModelSupportsVision
             }
 
         default:
@@ -649,27 +713,64 @@ public final class AppSessionController: ObservableObject {
         }
     }
 
-    /// Merges an incoming synced message without ever overwriting a full disk cache with a 1-message ledger (P0-2).
+    /// Serializes per-bot disk cache read-merge-write operations in strict FIFO order and fences every
+    /// suspension point with `sessionGeneration` + `effectiveUserID` (R2-P1-1).
+    private func enqueueBotCacheMerge(
+        botID: String,
+        userID: String,
+        expectedGen: UInt64,
+        operation: @escaping @MainActor () async -> Void
+    ) {
+        let previous = botCacheMergeTails[botID]
+        let opID = UUID()
+        botCacheMergeTailIDs[botID] = opID
+        let next = Task { @MainActor [weak self] in
+            await previous?.value
+            defer {
+                if let self, self.botCacheMergeTailIDs[botID] == opID {
+                    self.botCacheMergeTails.removeValue(forKey: botID)
+                    self.botCacheMergeTailIDs.removeValue(forKey: botID)
+                }
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.isSessionActive(generation: expectedGen, userID: userID) else {
+                return
+            }
+            await operation()
+        }
+        botCacheMergeTails[botID] = next
+    }
+
+    /// Merges an incoming synced message without ever overwriting a full disk cache with a 1-message ledger (P0-2)
+    /// and serializes concurrent merges per `botID` with `sessionGeneration` fencing (R2-P1-1).
     private func applyIncomingSyncedMessageSafely(_ message: MessageDTO, botID: String) {
+        guard let userID = effectiveUserID else { return }
+        let expectedGen = sessionGeneration
+
         if loadedBotIDs.contains(botID) {
             var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             ledger.applySyncedMessage(message)
             ledgersByBotID[botID] = ledger
             updateMoodSignals(for: botID)
-            let snapshot = ledger.orderedMessages
-            Task { [weak self] in
+            let fallbackSnapshot = ledger.orderedMessages
+
+            enqueueBotCacheMerge(botID: botID, userID: userID, expectedGen: expectedGen) { [weak self] in
                 guard let self else { return }
                 _ = try? await self.sendOutbox?.reconcileWithServerMessages([message])
-                if let userID = self.effectiveUserID {
-                    try? await self.threadCache.save(userID: userID, botID: botID, messages: snapshot)
-                }
+                guard !Task.isCancelled, self.isSessionActive(generation: expectedGen, userID: userID) else { return }
+                let snapshot = self.ledgersByBotID[botID]?.orderedMessages ?? fallbackSnapshot
+                try? await self.threadCache.save(userID: userID, botID: botID, messages: snapshot)
             }
         } else {
-            Task { [weak self] in
+            enqueueBotCacheMerge(botID: botID, userID: userID, expectedGen: expectedGen) { [weak self] in
                 guard let self else { return }
                 _ = try? await self.sendOutbox?.reconcileWithServerMessages([message])
-                guard let userID = self.effectiveUserID else { return }
+                guard !Task.isCancelled, self.isSessionActive(generation: expectedGen, userID: userID) else { return }
+
                 let existingDisk = await self.threadCache.load(userID: userID, botID: botID) ?? []
+                guard !Task.isCancelled, self.isSessionActive(generation: expectedGen, userID: userID) else { return }
+
                 if self.loadedBotIDs.contains(botID) {
                     var live = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                     live.applySyncedMessage(message)
@@ -754,14 +855,17 @@ public final class AppSessionController: ObservableObject {
 
     public func refreshBotsAndSections() async {
         guard let client = apiClient else { return }
+        let expectedGen = sessionGeneration
         do {
             async let botsResp = client.listBots()
             async let sectionsResp = client.listBotSections()
             let (b, s) = try await (botsResp, sectionsResp)
+            guard sessionGeneration == expectedGen else { return }
             bots = b.bots
             sections = s.sections
             syncAppBadgeCount()
         } catch FairyAPIError.unauthorized {
+            guard sessionGeneration == expectedGen else { return }
             await performLocalCleanupOnAuthFailure()
         } catch {
             // Retain last known list when offline.
@@ -770,7 +874,9 @@ public final class AppSessionController: ObservableObject {
 
     public func refreshOnlineDesktopDevices() async {
         guard let client = apiClient else { return }
+        let expectedGen = sessionGeneration
         if let resp = try? await client.listOnlineDesktopDevices() {
+            guard sessionGeneration == expectedGen else { return }
             onlineDesktopDevices = resp.devices
         }
     }
@@ -785,17 +891,21 @@ public final class AppSessionController: ObservableObject {
     }
 
     /// Serializes per-bot `PATCH /v1/bots/{id}` mutations in strict FIFO order.
-    /// Checks `Task.isCancelled` after awaiting predecessor so logout cancellation never sends stale PATCHes (P0-3).
+    /// Checks `Task.isCancelled` and `sessionGeneration` after awaiting predecessor so logout cancellation never sends stale PATCHes (P0-3, R2-P1-1).
     public func enqueueBotUpdate(botID: String, request: UpdateBotRequest, onComplete: (@MainActor (BotDTO?) -> Void)? = nil) {
         let previous = botUpdateTails[botID]
+        let expectedGen = sessionGeneration
         let next = Task { @MainActor [weak self] in
             await previous?.value
-            guard !Task.isCancelled, let self, let client = self.apiClient else {
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionGeneration == expectedGen,
+                  let client = self.apiClient else {
                 onComplete?(nil)
                 return
             }
             let updated = try? await client.updateBot(id: botID, request)
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, self.sessionGeneration == expectedGen else {
                 onComplete?(nil)
                 return
             }
@@ -811,10 +921,18 @@ public final class AppSessionController: ObservableObject {
 
     public func deleteBot(id: String) async throws {
         let client = try ensureAPIClient()
+        let expectedGen = sessionGeneration
         _ = try await client.deleteBot(id: id)
+        guard sessionGeneration == expectedGen else { return }
         runStreamTasks[id]?.cancel()
         runStreamTasks.removeValue(forKey: id)
         runStreamTaskIDs.removeValue(forKey: id)
+        let prefix = "\(id):"
+        runLastEventIDByKey = runLastEventIDByKey.filter { !$0.key.hasPrefix(prefix) }
+        runActiveMessageIDByKey = runActiveMessageIDByKey.filter { !$0.key.hasPrefix(prefix) }
+        botCacheMergeTails[id]?.cancel()
+        botCacheMergeTails.removeValue(forKey: id)
+        botCacheMergeTailIDs.removeValue(forKey: id)
         loadedBotIDs.remove(id)
         bots.removeAll { $0.id == id }
         ledgersByBotID.removeValue(forKey: id)
@@ -857,6 +975,11 @@ public final class AppSessionController: ObservableObject {
 
     public func loadInitialMessages(for botID: String, aroundSeq: Int64? = nil) async {
         guard let userID = effectiveUserID else { return }
+        let expectedGen = sessionGeneration
+
+        // Wait for any in-flight per-bot disk cache merges before hydrating from disk (R2-P1-1).
+        await botCacheMergeTails[botID]?.value
+        guard isSessionActive(generation: expectedGen, userID: userID) else { return }
 
         // Tier 1: zero-I/O RAM hot cache hit for instant first frame (INV-1),
         // merging safely with any concurrent optimistic/SSE writes (P0-2).
@@ -865,18 +988,21 @@ public final class AppSessionController: ObservableObject {
                 mergeCachedHistory(hot, into: botID)
                 loadedBotIDs.insert(botID)
             } else if let disk = await threadCache.load(userID: userID, botID: botID) {
+                guard isSessionActive(generation: expectedGen, userID: userID) else { return }
                 mergeCachedHistory(disk, into: botID)
                 loadedBotIDs.insert(botID)
             }
         }
 
-        guard let client = apiClient else { return }
+        guard isSessionActive(generation: expectedGen, userID: userID),
+              let client = apiClient else { return }
         var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
         let ticket = ledger.issueFetchTicket()
         ledgersByBotID[botID] = ledger
 
         do {
             let resp = try await client.listMessages(botID: botID, aroundSeq: aroundSeq, limit: 60)
+            guard isSessionActive(generation: expectedGen, userID: userID) else { return }
             var current = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             current.applySnapshot(resp.messages, ticket: ticket, hasMoreBefore: resp.hasMoreBefore)
             ledgersByBotID[botID] = current
@@ -885,7 +1011,9 @@ public final class AppSessionController: ObservableObject {
             }
             updateMoodSignals(for: botID)
             if aroundSeq == nil {
-                try? await threadCache.save(userID: userID, botID: botID, messages: current.orderedMessages)
+                let snapshot = current.orderedMessages
+                try? await threadCache.save(userID: userID, botID: botID, messages: snapshot)
+                guard isSessionActive(generation: expectedGen, userID: userID) else { return }
             }
             if let bot = bots.first(where: { $0.id == botID }),
                let runID = bot.activeRunID, !runID.isEmpty {
@@ -893,6 +1021,7 @@ public final class AppSessionController: ObservableObject {
             }
             if let maxSeq = resp.messages.map(\.seq).max(), maxSeq > 0 {
                 _ = try? await client.markBotRead(id: botID, lastReadSeq: maxSeq)
+                guard isSessionActive(generation: expectedGen, userID: userID) else { return }
                 await refreshBotsAndSections()
             }
         } catch {
@@ -911,14 +1040,17 @@ public final class AppSessionController: ObservableObject {
     }
 
     public func loadOlderMessages(for botID: String) async -> Int {
-        guard let client = apiClient,
+        guard let userID = effectiveUserID,
+              let client = apiClient,
               let ledger = ledgersByBotID[botID],
               ledger.hasMoreBefore,
               let oldestSeq = ledger.oldestPersistedSeq else {
             return 0
         }
+        let expectedGen = sessionGeneration
         do {
             let resp = try await client.listMessages(botID: botID, beforeSeq: oldestSeq, limit: 50)
+            guard isSessionActive(generation: expectedGen, userID: userID) else { return 0 }
             var current = ledgersByBotID[botID] ?? ledger
             let beforeCount = current.orderedMessages.count
             current.prependOlderPage(resp.messages, hasMoreBefore: resp.hasMoreBefore)
@@ -937,6 +1069,7 @@ public final class AppSessionController: ObservableObject {
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let userID = effectiveUserID else { return false }
+        let expectedGen = sessionGeneration
 
         let clientMsgID = existingClientMsgID ?? UUID().uuidString
         let targetDevice = desktopRouting.targetClientInstanceID(onlineDevices: onlineDesktopDevices)
@@ -971,6 +1104,7 @@ public final class AppSessionController: ObservableObject {
                 )
                 _ = try? await outbox.markSending(clientMsgID: clientMsgID)
             }
+            guard isSessionActive(generation: expectedGen, userID: userID) else { return false }
         }
 
         guard let client = apiClient else {
@@ -986,13 +1120,17 @@ public final class AppSessionController: ObservableObject {
                 targetClientInstanceID: targetDevice
             )
             let resp = try await client.sendMessage(botID: botID, req)
+            guard isSessionActive(generation: expectedGen, userID: userID) else { return false }
             _ = try? await sendOutbox?.confirmSent(clientMsgID: clientMsgID)
+            guard isSessionActive(generation: expectedGen, userID: userID) else { return false }
 
             var updatedLedger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             updatedLedger.applySendResponse(resp)
             ledgersByBotID[botID] = updatedLedger
             if loadedBotIDs.contains(botID) {
-                try? await threadCache.save(userID: userID, botID: botID, messages: updatedLedger.orderedMessages)
+                let snapshot = updatedLedger.orderedMessages
+                try? await threadCache.save(userID: userID, botID: botID, messages: snapshot)
+                guard isSessionActive(generation: expectedGen, userID: userID) else { return false }
             }
 
             if !resp.runID.isEmpty {
@@ -1001,6 +1139,7 @@ public final class AppSessionController: ObservableObject {
             updateMoodSignals(for: botID)
             return true
         } catch {
+            guard isSessionActive(generation: expectedGen, userID: userID) else { return false }
             markLocalMessageFailed(botID: botID, clientMsgID: clientMsgID, error: error.localizedDescription)
             return false
         }
@@ -1021,11 +1160,15 @@ public final class AppSessionController: ObservableObject {
 
     public func stopActiveRun(for botID: String) async {
         guard let client = apiClient, let runID = ledgersByBotID[botID]?.activeRunID else { return }
+        let expectedGen = sessionGeneration
+        let streamKey = Self.runStreamKey(botID: botID, runID: runID)
         runStreamTasks[botID]?.cancel()
         runStreamTasks.removeValue(forKey: botID)
         runStreamTaskIDs.removeValue(forKey: botID)
-        runLastEventIDByKey.removeValue(forKey: Self.runStreamKey(botID: botID, runID: runID))
+        runLastEventIDByKey.removeValue(forKey: streamKey)
+        runActiveMessageIDByKey.removeValue(forKey: streamKey)
         if let resp = try? await client.stopRun(runID: runID) {
+            guard sessionGeneration == expectedGen else { return }
             var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             ledger.applyRunStopped(runID: runID, payload: SSEStoppedPayload(emptyCanceled: resp.emptyCanceled))
             ledgersByBotID[botID] = ledger
@@ -1034,7 +1177,8 @@ public final class AppSessionController: ObservableObject {
     }
 
     /// Attaches a live SSE run stream with `Last-Event-ID` persistence, pre-switch `StreamPacer.flush()`
-    /// isolation across V2.11 multi-bubbles, bounded reconnect backoff, and task-identity cleanup (P0-1).
+    /// isolation across V2.11 multi-bubbles, bounded reconnect backoff, active-message reuse on resume,
+    /// `sessionGeneration` fencing, and task-identity cleanup (P0-1, R2-P1-1, R2-P2-5).
     public func attachRunStream(
         botID: String,
         runID: String,
@@ -1044,6 +1188,14 @@ public final class AppSessionController: ObservableObject {
         guard let client = apiClient else { return }
         let streamKey = Self.runStreamKey(botID: botID, runID: runID)
         let taskID = UUID()
+        let expectedGen = sessionGeneration
+
+        let existingStreamingMessageID: String? = runActiveMessageIDByKey[streamKey]
+            ?? ledgersByBotID[botID]?.orderedMessages.last(where: {
+                $0.role == .assistant && $0.runID == runID && $0.status == .streaming
+            })?.id
+        let initialMessageID = existingStreamingMessageID ?? "run-\(runID)"
+        runActiveMessageIDByKey[streamKey] = initialMessageID
 
         runStreamTasks[botID]?.cancel()
         runStreamTaskIDs[botID] = taskID
@@ -1062,11 +1214,11 @@ public final class AppSessionController: ObservableObject {
                 var id: String
                 init(_ id: String) { self.id = id }
             }
-            let activeMessage = ActiveMessageHolder("run-\(runID)")
+            let activeMessage = ActiveMessageHolder(initialMessageID)
 
             let pacer = StreamPacer(intervalSeconds: 0.033) { [weak self] coalesced in
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self, self.sessionGeneration == expectedGen else { return }
                     var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                     ledger.applyStreamDelta(
                         runID: runID,
@@ -1082,13 +1234,14 @@ public final class AppSessionController: ObservableObject {
             var attempt = 0
             var terminatedCleanly = false
 
-            while !Task.isCancelled && attempt < max(1, maxAttempts) {
+            while !Task.isCancelled && self.sessionGeneration == expectedGen && attempt < max(1, maxAttempts) {
                 attempt += 1
                 let resumeEventID = self.runLastEventIDByKey[streamKey]
                 do {
                     let stream = try await client.streamRun(runID: runID, lastEventID: resumeEventID)
+                    guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                     for try await event in stream {
-                        if Task.isCancelled { break }
+                        if Task.isCancelled || self.sessionGeneration != expectedGen { break }
                         if let id = event.id, !id.isEmpty {
                             self.runLastEventIDByKey[streamKey] = id
                         }
@@ -1107,7 +1260,9 @@ public final class AppSessionController: ObservableObject {
                                 // Flush previous bubble's buffered deltas BEFORE switching activeMessage.id!
                                 if payload.messageID != activeMessage.id {
                                     await pacer.flush()
+                                    guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                                     activeMessage.id = payload.messageID
+                                    self.runActiveMessageIDByKey[streamKey] = payload.messageID
                                 }
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyStreamStatus(runID: runID, messageID: payload.messageID, text: payload.text)
@@ -1116,8 +1271,10 @@ public final class AppSessionController: ObservableObject {
                             }
                         case .messageBubble:
                             await pacer.flush()
+                            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                             if let payload = try? env.decodeData(SSEMessageBubblePayload.self) {
                                 activeMessage.id = payload.message.id
+                                self.runActiveMessageIDByKey[streamKey] = payload.message.id
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyMessageBubble(payload)
                                 self.ledgersByBotID[botID] = ledger
@@ -1125,6 +1282,7 @@ public final class AppSessionController: ObservableObject {
                             }
                         case .approvalRequired:
                             await pacer.flush()
+                            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                             if let payload = try? env.decodeData(SSEApprovalRequiredPayload.self),
                                let approval = payload.approval {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
@@ -1134,6 +1292,7 @@ public final class AppSessionController: ObservableObject {
                             }
                         case .questionRequired:
                             await pacer.flush()
+                            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                             if let payload = try? env.decodeData(SSEQuestionRequiredPayload.self),
                                let question = payload.question {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
@@ -1157,6 +1316,7 @@ public final class AppSessionController: ObservableObject {
                             }
                         case .done:
                             await pacer.flush()
+                            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                             if let payload = try? env.decodeData(SSEDonePayload.self) {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyRunDone(runID: runID, payload: payload)
@@ -1164,14 +1324,19 @@ public final class AppSessionController: ObservableObject {
                                 self.updateMoodSignals(for: botID)
                                 if let uid = self.effectiveUserID, self.loadedBotIDs.contains(botID) {
                                     let msgs = ledger.orderedMessages
-                                    Task { try? await self.threadCache.save(userID: uid, botID: botID, messages: msgs) }
+                                    self.enqueueBotCacheMerge(botID: botID, userID: uid, expectedGen: expectedGen) { [weak self] in
+                                        guard let self else { return }
+                                        try? await self.threadCache.save(userID: uid, botID: botID, messages: msgs)
+                                    }
                                 }
                             }
                             self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                            self.runActiveMessageIDByKey.removeValue(forKey: streamKey)
                             terminatedCleanly = true
                             return
                         case .stopped:
                             await pacer.flush()
+                            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                             if let payload = try? env.decodeData(SSEStoppedPayload.self) {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyRunStopped(runID: runID, payload: payload)
@@ -1179,15 +1344,18 @@ public final class AppSessionController: ObservableObject {
                                 self.updateMoodSignals(for: botID)
                             }
                             self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                            self.runActiveMessageIDByKey.removeValue(forKey: streamKey)
                             terminatedCleanly = true
                             return
                         case .error:
                             await pacer.flush()
+                            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                             var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                             ledger.applyRunError(runID: runID)
                             self.ledgersByBotID[botID] = ledger
                             self.updateMoodSignals(for: botID)
                             self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                            self.runActiveMessageIDByKey.removeValue(forKey: streamKey)
                             terminatedCleanly = true
                             return
                         default:
@@ -1195,12 +1363,13 @@ public final class AppSessionController: ObservableObject {
                         }
                     }
 
-                    if Task.isCancelled { return }
+                    if Task.isCancelled || self.sessionGeneration != expectedGen { return }
                 } catch FairyAPIError.unauthorized {
+                    guard self.sessionGeneration == expectedGen else { return }
                     await self.performLocalCleanupOnAuthFailure()
                     return
                 } catch {
-                    if Task.isCancelled { return }
+                    if Task.isCancelled || self.sessionGeneration != expectedGen { return }
                     if let apiErr = error as? FairyAPIError,
                        let code = apiErr.statusCode,
                        (400..<500).contains(code) {
@@ -1208,7 +1377,7 @@ public final class AppSessionController: ObservableObject {
                     }
                 }
 
-                if attempt < maxAttempts && !Task.isCancelled {
+                if attempt < maxAttempts && !Task.isCancelled && self.sessionGeneration == expectedGen {
                     let shift = min(attempt - 1, 4)
                     let delayNs = baseBackoffNanoseconds * UInt64(1 << shift)
                     if delayNs > 0 {
@@ -1217,13 +1386,15 @@ public final class AppSessionController: ObservableObject {
                 }
             }
 
-            if !terminatedCleanly && !Task.isCancelled {
+            if !terminatedCleanly && !Task.isCancelled && self.sessionGeneration == expectedGen {
                 await pacer.flush()
+                guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                 ledger.applyRunError(runID: runID)
                 self.ledgersByBotID[botID] = ledger
                 self.updateMoodSignals(for: botID)
                 self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                self.runActiveMessageIDByKey.removeValue(forKey: streamKey)
                 await self.loadInitialMessages(for: botID)
             }
         }

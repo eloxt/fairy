@@ -182,25 +182,41 @@ public struct BotAvatarView: View {
 /// Attaches a non-blocking simultaneous drag gesture ONLY on `.interactiveList` and `.hero` slots.
 /// `.staticOnly` and `.shimmerTail` attach zero gestures, and `minimumDistance: 4` guarantees short taps
 /// pass straight through to enclosing `Button`s or `List` rows without interception (P0-5).
+/// Uses `@GestureState` + `.onChange` + `.onDisappear` so cancellation by `UIScrollView` or `swipeActions`
+/// always calls `driver.endTouch()` and never leaks a 120Hz `MTKView` (R2-P1-2).
 private struct BotAvatarInteractiveTouchModifier: ViewModifier {
     let radius: CGFloat?
     let canvasSize: CGFloat
     let reduceMotion: Bool
     let driver: BotAvatarLiveDriver
 
+    @GestureState private var isTouching = false
+
     func body(content: Content) -> some View {
         if let radius, !reduceMotion {
-            content.simultaneousGesture(
-                DragGesture(minimumDistance: 4)
-                    .onChanged { value in
-                        let nx = Double((value.location.x - canvasSize * 0.5) / radius)
-                        let ny = Double((value.location.y - canvasSize * 0.5) / radius)
-                        driver.updateTouch(x: nx, y: ny)
-                    }
-                    .onEnded { _ in
+            content
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 4)
+                        .updating($isTouching) { _, state, _ in
+                            state = true
+                        }
+                        .onChanged { value in
+                            let nx = Double((value.location.x - canvasSize * 0.5) / radius)
+                            let ny = Double((value.location.y - canvasSize * 0.5) / radius)
+                            driver.updateTouch(x: nx, y: ny)
+                        }
+                        .onEnded { _ in
+                            driver.endTouch()
+                        }
+                )
+                .onChange(of: isTouching) { _, active in
+                    if !active {
                         driver.endTouch()
                     }
-            )
+                }
+                .onDisappear {
+                    driver.endTouch()
+                }
         } else {
             content
         }
@@ -221,14 +237,30 @@ final class BotAvatarLiveDriver: ObservableObject {
     private var reduceMotion: Bool = false
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
     private var animPhaseStart: CFTimeInterval = CACurrentMediaTime()
+    private let isGyroRunningProvider: @MainActor () -> Bool
 
-    init() {
+    init(isGyroRunningProvider: @escaping @MainActor () -> Bool = { MotionParallaxManager.shared.isRunning }) {
+        self.isGyroRunningProvider = isGyroRunningProvider
         // React immediately when MotionParallaxManager stops (background, Low Power Mode, Reduce Motion) (P1-8).
         motionCancellable = MotionParallaxManager.shared.$isRunning
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.recomputeLiveState()
             }
+    }
+
+    private var isHeroSlot: Bool {
+        if case .hero = slot { return true }
+        return false
+    }
+
+    private var isGyroBlockingTeardown: Bool {
+        isHeroSlot && isGyroRunningProvider()
+    }
+
+    /// Evaluates whether the live `MTKView` should tear down back to static cached `Image` (R2-P1-2).
+    internal func shouldTeardownLiveMetal(nextMood: BotAvatarMood) -> Bool {
+        motion.isSettled && nextMood == .idle && !isGyroBlockingTeardown
     }
 
     func configure(slot: BotAvatarSlotTier, signals: BotAvatarMoodSignals, reduceMotion: Bool) {
@@ -305,7 +337,7 @@ final class BotAvatarLiveDriver: ObservableObject {
             case .interactiveList:
                 nextLive = (currentMood != .idle) || !motion.isSettled || motion.isTouching
             case .hero:
-                nextLive = (currentMood != .idle) || !motion.isSettled || motion.isTouching || MotionParallaxManager.shared.isRunning
+                nextLive = (currentMood != .idle) || !motion.isSettled || motion.isTouching || isGyroRunningProvider()
             }
         }
         if nextLive != isLiveActive {
@@ -325,7 +357,7 @@ final class BotAvatarLiveDriver: ObservableObject {
         let dt = min(0.05, max(0.001, now - lastFrameTime))
         lastFrameTime = now
 
-        if case .hero = slot, MotionParallaxManager.shared.isRunning {
+        if isHeroSlot && isGyroRunningProvider() {
             motion.updateGyroscope(
                 rawYawDeg: MotionParallaxManager.shared.rawYawDeg,
                 rawPitchDeg: MotionParallaxManager.shared.rawPitchDeg
@@ -370,7 +402,7 @@ final class BotAvatarLiveDriver: ObservableObject {
             dynRollDeg: dynRoll
         )
 
-        if motion.isSettled && nextMood == .idle && !MotionParallaxManager.shared.isRunning {
+        if shouldTeardownLiveMetal(nextMood: nextMood) {
             DispatchQueue.main.async { [weak self] in
                 self?.recomputeLiveState()
             }

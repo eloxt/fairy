@@ -72,6 +72,16 @@ private struct TestJSONEnvelopeBox<Inner: Encodable>: Encodable {
     let data: Inner
 }
 
+private struct TestMessageCreatedPayload: Encodable {
+    let botID: String
+    let message: MessageDTO
+
+    enum CodingKeys: String, CodingKey {
+        case botID = "bot_id"
+        case message
+    }
+}
+
 @MainActor
 final class SessionAndPushP0Tests: XCTestCase {
     private func makeTempDir() throws -> URL {
@@ -103,18 +113,89 @@ final class SessionAndPushP0Tests: XCTestCase {
         try FairyJSON.encoder.encode(TestJSONEnvelopeBox(data: payload))
     }
 
+    private func jsonValue<T: Encodable>(_ payload: T) throws -> JSONValue {
+        let data = try FairyJSON.encoder.encode(payload)
+        return try FairyJSON.decoder.decode(JSONValue.self, from: data)
+    }
+
+    private func runSSEFrame<T: Encodable>(
+        id: String,
+        event: SSEEventType,
+        runID: String,
+        payload: T
+    ) throws -> String {
+        let envelope = RunSSEEnvelope(
+            id: id,
+            event: event,
+            runID: runID,
+            timestamp: Date(timeIntervalSince1970: 1_781_524_800),
+            data: try jsonValue(payload)
+        )
+        let json = String(decoding: try FairyJSON.encoder.encode(envelope), as: UTF8.self)
+        return "id: \(id)\nevent: \(event.rawValue)\ndata: \(json)\n\n"
+    }
+
+    private func syncSSEEvent<T: Encodable>(
+        id: String,
+        event: UserEventType,
+        userID: String,
+        changeSeq: Int64,
+        payload: T
+    ) throws -> SSEEvent {
+        let envelope = SyncEventEnvelope(
+            event: event,
+            userID: userID,
+            changeSeq: changeSeq,
+            timestamp: Date(timeIntervalSince1970: 1_781_525_400),
+            data: try jsonValue(payload)
+        )
+        let json = String(decoding: try FairyJSON.encoder.encode(envelope), as: UTF8.self)
+        return SSEEvent(id: id, event: event.rawValue, data: json)
+    }
+
     // MARK: - P0-1: Run SSE Last-Event-ID Persistence, Reconnect & Pre-Status Pacer Flush
 
     func testP0_1_RunStreamFlushesPacerBeforeStatusSwitchAndResumesWithLastEventID() async throws {
         let tempDir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
+        let emptyMessagesData = try jsonEnvelope(
+            ListMessagesResponse(messages: [], hasMoreBefore: false, hasMoreAfter: false)
+        )
+        let attempt1Payload = try [
+            runSSEFrame(id: "evt-1", event: .delta, runID: "run-1", payload: SSEDeltaPayload(text: "Hello ")),
+            runSSEFrame(id: "evt-2", event: .delta, runID: "run-1", payload: SSEDeltaPayload(text: "bubble1")),
+            runSSEFrame(
+                id: "evt-3",
+                event: .status,
+                runID: "run-1",
+                payload: SSEStatusPayload(botID: "bot-1", messageID: "msg-b2", text: "思考第二段")
+            ),
+            runSSEFrame(id: "evt-4", event: .delta, runID: "run-1", payload: SSEDeltaPayload(text: "Second bubble")),
+        ].joined()
+        let attempt2Payload = try runSSEFrame(
+            id: "evt-5",
+            event: .done,
+            runID: "run-1",
+            payload: SSEDonePayload(
+                message: MessageDTO(
+                    id: "msg-b2",
+                    botID: "bot-1",
+                    userID: "user-1",
+                    seq: 2,
+                    role: .assistant,
+                    content: "Second bubble",
+                    status: .completed,
+                    runID: "run-1"
+                )
+            )
+        )
+
         let streamAttempt = AtomicCounter()
         let transport = MockHTTPTransport(
             sendHandler: { req in
                 if req.url.path.contains("/messages") {
-                    let body = #"{"ok":true,"data":{"messages":[],"has_more_before":false}}"#.data(using: .utf8)!
-                    return HTTPResponse(statusCode: 200, body: body)
+                    return HTTPResponse(statusCode: 200, body: emptyMessagesData)
                 }
                 return HTTPResponse(statusCode: 200, body: #"{"ok":true,"data":{"ok":true}}"#.data(using: .utf8)!)
             },
@@ -125,36 +206,10 @@ final class SessionAndPushP0Tests: XCTestCase {
                 let attempt = streamAttempt.increment()
                 let chunks = AsyncThrowingStream<Data, Error> { continuation in
                     if attempt == 1 {
-                        // Emit two deltas within 33ms pacer window, then switch bubble via `status`,
-                        // then emit bubble-2 delta and disconnect before `.done`.
-                        let payload = """
-                        id: evt-1
-                        event: delta
-                        data: {"event":"delta","data":{"text":"Hello "}}
-
-                        id: evt-2
-                        event: delta
-                        data: {"event":"delta","data":{"text":"bubble1"}}
-
-                        id: evt-3
-                        event: status
-                        data: {"event":"status","data":{"message_id":"msg-b2","text":"思考第二段"}}
-
-                        id: evt-4
-                        event: delta
-                        data: {"event":"delta","data":{"text":"Second bubble"}}
-
-                        """
-                        continuation.yield(Data(payload.utf8))
+                        continuation.yield(Data(attempt1Payload.utf8))
                         continuation.finish()
                     } else {
-                        let donePayload = """
-                        id: evt-5
-                        event: done
-                        data: {"event":"done","data":{"message":{"id":"msg-b2","bot_id":"bot-1","user_id":"user-1","seq":2,"role":"assistant","content":"Second bubble","status":"completed","run_id":"run-1","created_at":"2026-06-15T12:00:00Z","updated_at":"2026-06-15T12:00:01Z"}}}
-
-                        """
-                        continuation.yield(Data(donePayload.utf8))
+                        continuation.yield(Data(attempt2Payload.utf8))
                         continuation.finish()
                     }
                 }
@@ -199,19 +254,50 @@ final class SessionAndPushP0Tests: XCTestCase {
         let tempDir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
+        let initialChunk = try [
+            runSSEFrame(
+                id: "evt-bg-98",
+                event: .status,
+                runID: "run-bg",
+                payload: SSEStatusPayload(botID: "bot-bg", messageID: "msg-bg-live", text: "执行中")
+            ),
+            runSSEFrame(id: "evt-bg-99", event: .delta, runID: "run-bg", payload: SSEDeltaPayload(text: "Streaming...")),
+        ].joined()
+        let resumeChunk = try [
+            runSSEFrame(id: "evt-bg-100", event: .delta, runID: "run-bg", payload: SSEDeltaPayload(text: " resumed")),
+            runSSEFrame(
+                id: "evt-bg-101",
+                event: .done,
+                runID: "run-bg",
+                payload: SSEDonePayload(
+                    message: MessageDTO(
+                        id: "msg-bg-live",
+                        botID: "bot-bg",
+                        userID: "user-1",
+                        seq: 1,
+                        role: .assistant,
+                        content: "Streaming... resumed",
+                        status: .completed,
+                        runID: "run-bg"
+                    )
+                )
+            ),
+        ].joined()
+
+        let streamAttempt = AtomicCounter()
         let transport = MockHTTPTransport(
             streamHandler: { _ in
+                let attempt = streamAttempt.increment()
                 let chunks = AsyncThrowingStream<Data, Error> { continuation in
-                    let first = """
-                    id: evt-bg-99
-                    event: delta
-                    data: {"event":"delta","data":{"text":"Streaming..."}}
-
-                    """
-                    continuation.yield(Data(first.utf8))
-                    // Intentionally keep stream open until cancelled by background transition.
+                    if attempt == 1 {
+                        continuation.yield(Data(initialChunk.utf8))
+                        // Intentionally keep stream open until cancelled by background transition.
+                    } else {
+                        continuation.yield(Data(resumeChunk.utf8))
+                        continuation.finish()
+                    }
                 }
-                return HTTPStreamResponse(statusCode: 200, headers: [:], chunks: chunks)
+                return HTTPStreamResponse(statusCode: 200, headers: ["Content-Type": "text/event-stream"], chunks: chunks)
             }
         )
 
@@ -228,10 +314,13 @@ final class SessionAndPushP0Tests: XCTestCase {
         session.attachRunStream(botID: "bot-bg", runID: "run-bg", maxAttempts: 2, baseBackoffNanoseconds: 5_000_000)
 
         let key = AppSessionController.runStreamKey(botID: "bot-bg", runID: "run-bg")
-        for _ in 0..<30 where session.runLastEventIDByKey[key] == nil {
+        for _ in 0..<40 where session.runLastEventIDByKey[key] != "evt-bg-99" {
             try? await Task.sleep(nanoseconds: 15_000_000)
         }
+        // Let the 33ms pacer flush "Streaming..." into `msg-bg-live` before backgrounding.
+        try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(session.runLastEventIDByKey[key], "evt-bg-99")
+        XCTAssertEqual(session.runActiveMessageIDByKey[key], "msg-bg-live")
 
         session.handleBackgroundTransition()
         XCTAssertEqual(
@@ -239,6 +328,20 @@ final class SessionAndPushP0Tests: XCTestCase {
             "evt-bg-99",
             "Background transition must preserve Last-Event-ID for foreground resume"
         )
+        XCTAssertEqual(
+            session.runActiveMessageIDByKey[key],
+            "msg-bg-live",
+            "Background transition must preserve activeMessageID for direct `.delta` resume (R2-P2-5)"
+        )
+
+        // Foreground resume: first event is directly `.delta` (no `.status` header) and must append to `msg-bg-live`.
+        session.attachRunStream(botID: "bot-bg", runID: "run-bg", maxAttempts: 2, baseBackoffNanoseconds: 5_000_000)
+        for _ in 0..<40 where session.ledgersByBotID["bot-bg"]?.activeRunID != nil || streamAttempt.current < 2 {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let ledger = try XCTUnwrap(session.ledgersByBotID["bot-bg"])
+        XCTAssertNil(ledger.messagesByKey.values.first { $0.id == "run-run-bg" }, "Resumed `.delta` must reuse existing `msg-bg-live` rather than creating `run-run-bg`")
+        XCTAssertEqual(ledger.messagesByKey.values.first { $0.id == "msg-bg-live" }?.content, "Streaming... resumed")
     }
 
     // MARK: - P0-2: Background Cache Overwrite & Concurrent Load Race
@@ -273,38 +376,191 @@ final class SessionAndPushP0Tests: XCTestCase {
         try await session.threadCache.save(userID: "user-cache", botID: "bot-bg", messages: history)
         session.threadCache.purgeMemory()
 
-        // Deliver a Sync SSE `message.created` for `bot-bg` while it is NOT open/loaded in memory.
-        let sseJSON = """
-        {
-          "event": "message.created",
-          "change_seq": 11,
-          "data": {
-            "bot_id": "bot-bg",
-            "message": {
-              "id": "m-11",
-              "bot_id": "bot-bg",
-              "user_id": "user-cache",
-              "seq": 11,
-              "role": "assistant",
-              "content": "fresh background message",
-              "status": "completed",
-              "created_at": "2026-06-15T12:10:00Z",
-              "updated_at": "2026-06-15T12:10:00Z"
-            }
-          }
-        }
-        """
-        session.handleRawSyncSSEEvent(SSEEvent(id: "sync-11", event: "message.created", data: sseJSON))
+        // Deliver a Sync SSE `message_created` (wire value uses underscore) for unloaded `bot-bg`.
+        let sse = try syncSSEEvent(
+            id: "sync-11",
+            event: .messageCreated,
+            userID: "user-cache",
+            changeSeq: 11,
+            payload: TestMessageCreatedPayload(
+                botID: "bot-bg",
+                message: MessageDTO(
+                    id: "m-11",
+                    botID: "bot-bg",
+                    userID: "user-cache",
+                    seq: 11,
+                    role: .assistant,
+                    content: "fresh background message",
+                    status: .completed
+                )
+            )
+        )
+        session.handleRawSyncSSEEvent(sse)
+        await session.drainBotCacheMergeQueue(for: "bot-bg")
 
-        // Wait for async merge to finish saving to disk.
-        var mergedCount = 0
-        for _ in 0..<30 {
-            let loaded = await session.threadCache.load(userID: "user-cache", botID: "bot-bg") ?? []
-            mergedCount = loaded.count
-            if mergedCount == 11 { break }
-            try? await Task.sleep(nanoseconds: 20_000_000)
+        let loaded = await session.threadCache.load(userID: "user-cache", botID: "bot-bg") ?? []
+        XCTAssertEqual(loaded.count, 11, "Disk cache must merge into all 10 existing messages rather than truncating to 1")
+        XCTAssertTrue(loaded.contains { $0.id == "m-11" })
+    }
+
+    // MARK: - R2-P1-1: Concurrent Unloaded `.messageCreated` Serialization & Logout Generation Fencing
+
+    func testR2_P1_1_ConcurrentUnloadedMessageCreatedPreservesAllMessagesWithoutOverwrite() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = InMemoryTokenStore(initial: makeValidCredentials(userID: "user-fifo"))
+        let session = AppSessionController(
+            tokenStore: store,
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            transport: MockHTTPTransport(),
+            bindAppDelegateHooks: false
+        )
+        await session.restoreSessionIfPossible()
+
+        let history: [MessageDTO] = (1...10).map { seq in
+            MessageDTO(
+                id: "m-\(seq)",
+                botID: "bot-b",
+                userID: "user-fifo",
+                seq: Int64(seq),
+                role: seq.isMultiple(of: 2) ? .assistant : .user,
+                content: "history \(seq)",
+                status: .completed
+            )
         }
-        XCTAssertEqual(mergedCount, 11, "Disk cache must merge into all 10 existing messages rather than truncating to 1")
+        try await session.threadCache.save(userID: "user-fifo", botID: "bot-b", messages: history)
+        session.threadCache.purgeMemory()
+
+        // Fire two `.messageCreated` events (`m-11` and `m-12`) back-to-back for unloaded `bot-b`.
+        let sse11 = try syncSSEEvent(
+            id: "sync-11",
+            event: .messageCreated,
+            userID: "user-fifo",
+            changeSeq: 11,
+            payload: TestMessageCreatedPayload(
+                botID: "bot-b",
+                message: MessageDTO(
+                    id: "m-11",
+                    botID: "bot-b",
+                    userID: "user-fifo",
+                    seq: 11,
+                    role: .assistant,
+                    content: "concurrent 11",
+                    status: .completed
+                )
+            )
+        )
+        let sse12 = try syncSSEEvent(
+            id: "sync-12",
+            event: .messageCreated,
+            userID: "user-fifo",
+            changeSeq: 12,
+            payload: TestMessageCreatedPayload(
+                botID: "bot-b",
+                message: MessageDTO(
+                    id: "m-12",
+                    botID: "bot-b",
+                    userID: "user-fifo",
+                    seq: 12,
+                    role: .assistant,
+                    content: "concurrent 12",
+                    status: .completed
+                )
+            )
+        )
+        session.handleRawSyncSSEEvent(sse11)
+        session.handleRawSyncSSEEvent(sse12)
+        await session.drainBotCacheMergeQueue(for: "bot-b")
+
+        let loaded = await session.threadCache.load(userID: "user-fifo", botID: "bot-b") ?? []
+        XCTAssertEqual(loaded.count, 12, "Per-bot FIFO merge queue must preserve both m-11 and m-12 on disk")
+        XCTAssertTrue(loaded.contains { $0.id == "m-11" })
+        XCTAssertTrue(loaded.contains { $0.id == "m-12" })
+    }
+
+    func testR2_P1_1_LogoutFencesInFlightLoadAndMessageCreatedFromResurrectingCaches() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let oldUserMsg = MessageDTO(
+            id: "secret-1",
+            botID: "bot-secret",
+            userID: "user-old",
+            seq: 1,
+            role: .assistant,
+            content: "top secret old account text",
+            status: .completed
+        )
+        let listResponseData = try jsonEnvelope(
+            ListMessagesResponse(messages: [oldUserMsg], hasMoreBefore: false, hasMoreAfter: false)
+        )
+
+        let transport = MockHTTPTransport(
+            sendHandler: { req in
+                if req.url.path.contains("/messages") {
+                    // Delay network response so logout completes while `loadInitialMessages` is in flight.
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    return HTTPResponse(statusCode: 200, body: listResponseData)
+                }
+                return HTTPResponse(statusCode: 200, body: #"{"ok":true,"data":{"ok":true}}"#.data(using: .utf8)!)
+            }
+        )
+
+        let store = InMemoryTokenStore(initial: makeValidCredentials(userID: "user-old"))
+        let session = AppSessionController(
+            tokenStore: store,
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            transport: transport,
+            bindAppDelegateHooks: false
+        )
+        await session.restoreSessionIfPossible()
+        XCTAssertEqual(session.effectiveUserID, "user-old")
+
+        // Start in-flight `loadInitialMessages` and enqueue a background `.messageCreated` for the old user.
+        let loadTask = Task { @MainActor in
+            await session.loadInitialMessages(for: "bot-secret")
+        }
+        let sse = try syncSSEEvent(
+            id: "sync-99",
+            event: .messageCreated,
+            userID: "user-old",
+            changeSeq: 99,
+            payload: TestMessageCreatedPayload(
+                botID: "bot-secret-bg",
+                message: MessageDTO(
+                    id: "secret-bg-1",
+                    botID: "bot-secret-bg",
+                    userID: "user-old",
+                    seq: 99,
+                    role: .assistant,
+                    content: "old account background sse",
+                    status: .completed
+                )
+            )
+        )
+        session.handleRawSyncSSEEvent(sse)
+
+        // Immediately logout while `loadInitialMessages` and `.messageCreated` merge are still in flight.
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        await session.logout()
+
+        // Wait for the delayed in-flight network response to finish.
+        await loadTask.value
+        await session.drainBotCacheMergeQueue(for: "bot-secret")
+        await session.drainBotCacheMergeQueue(for: "bot-secret-bg")
+
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertNil(session.effectiveUserID)
+        XCTAssertTrue(session.ledgersByBotID.isEmpty, "In-flight load must NOT resurrect ledgersByBotID after logout")
+        XCTAssertFalse(session.isBotLoadedInMemory("bot-secret"), "In-flight load must NOT resurrect loadedBotIDs after logout")
+
+        let cachedSecret = await session.threadCache.load(userID: "user-old", botID: "bot-secret")
+        let cachedBg = await session.threadCache.load(userID: "user-old", botID: "bot-secret-bg")
+        XCTAssertNil(cachedSecret, "In-flight load must NOT write old-user plaintext back to ThreadCache disk after logout")
+        XCTAssertNil(cachedBg, "In-flight `.messageCreated` must NOT resurrect old-user ThreadCache disk after logout")
     }
 
     func testP0_2_LoadInitialMessagesPreservesConcurrentOptimisticWrite() async throws {
@@ -467,6 +723,19 @@ final class SessionAndPushP0Tests: XCTestCase {
         XCTAssertNil(session.pendingDeepLinkRoute)
         XCTAssertEqual(session.navigationPath, ["bot-deep"])
         await session.logout()
+
+        // R2-P2-5(a): Unauthenticated cold launch clears pendingDeepLinkRoute to prevent cross-account jump.
+        let anonSession = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            transport: MockHTTPTransport(),
+            bindAppDelegateHooks: false
+        )
+        anonSession.handleDeepLinkRoute(deepRoute)
+        XCTAssertEqual(anonSession.pendingDeepLinkRoute, deepRoute)
+        await anonSession.restoreSessionIfPossible()
+        XCTAssertNil(anonSession.pendingDeepLinkRoute, "Unauthenticated restore must clear buffered deep link")
     }
 
     func testP0_4_SingleShotBackgroundCompletionFiresStrictlyOnceUnderExpirationRace() {

@@ -312,6 +312,14 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                 existingSet.contains(item) && itemHashes[item] != nextHashes[item]
             }
 
+            let previousFirstMessage = lastOrderedItems.first {
+                if case .message = $0 { return true }
+                return false
+            }
+            let currentFirstMessage = orderedItems.first {
+                if case .message = $0 { return true }
+                return false
+            }
             let structureChanged = (orderedItems != lastOrderedItems)
             guard structureChanged || !changedExisting.isEmpty else { return }
 
@@ -329,8 +337,12 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
             let newCount = parent.messages.count
             lastMessageCount = newCount
 
-            // Capture prepend anchor atomically so `before_seq` pagination compensates inside the exact apply transaction (P1-5).
-            let prependAnchor = (newCount > oldCount) ? pendingPrependAnchor : nil
+            // Consume `pendingPrependAnchor` ONLY on verified head prepend (first message changed & count grew)
+            // so concurrent bottom SSE messages during older-page loading never consume the anchor (R2-P2-1).
+            let didPrependAtHead = (newCount > oldCount)
+                && (previousFirstMessage != nil)
+                && (currentFirstMessage != previousFirstMessage)
+            let prependAnchor = didPrependAtHead ? pendingPrependAnchor : nil
             if prependAnchor != nil {
                 pendingPrependAnchor = nil
             }
@@ -344,7 +356,8 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                     cv.layoutIfNeeded()
                     let deltaH = cv.contentSize.height - anchor.previousHeight
                     if deltaH > 0 {
-                        cv.setContentOffset(CGPoint(x: 0, y: anchor.previousOffsetY + deltaH), animated: false)
+                        let targetY = max(-cv.contentInset.top, anchor.previousOffsetY + deltaH)
+                        cv.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
                     }
                     return
                 }
@@ -368,6 +381,16 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                 } else if newCount > oldCount {
                     self.unseenCountWhileAway += (newCount - oldCount)
                     self.parent.onAwayFromBottomChanged(true, self.unseenCountWhileAway)
+                }
+
+                // If a bottom SSE update arrived while older-page load is still in flight, refresh the
+                // anchor height so the eventual head-prepend compensation only adds the prepended height.
+                if self.pendingPrependAnchor != nil {
+                    cv.layoutIfNeeded()
+                    self.pendingPrependAnchor = (
+                        previousHeight: cv.contentSize.height,
+                        previousOffsetY: cv.contentOffset.y
+                    )
                 }
             }
             CATransaction.commit()

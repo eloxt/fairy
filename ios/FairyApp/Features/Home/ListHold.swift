@@ -111,15 +111,27 @@ private struct HandWatchRepresentable: UIViewRepresentable {
             detach()
             observedScrollView = scrollView
             scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+            // Deduplicate per-frame KVO callbacks synchronously on main thread to avoid per-frame Task allocations (R2-P2-6).
             contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if sv.isDragging || sv.isDecelerating {
-                        self.updateHeld(true)
-                        self.scheduleDecelerationSettleWatch()
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleObservedScrollOffsetChange(in: sv)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleObservedScrollOffsetChange(in: sv)
                     }
                 }
             }
+        }
+
+        private func handleObservedScrollOffsetChange(in scrollView: UIScrollView) {
+            guard scrollView.isDragging || scrollView.isDecelerating else { return }
+            if isCurrentlyHeld && settleTask != nil {
+                return
+            }
+            updateHeld(true)
+            scheduleDecelerationSettleWatch()
         }
 
         func detach() {

@@ -468,30 +468,40 @@ private struct GlobalMemoryManagementView: View {
         }
         .sheet(isPresented: $showAdd) {
             MemoryEditorSheet(title: "新增全局记忆", initialContent: "", initialPinned: false) { content, isPinned in
+                guard let client = session.apiClient else {
+                    errorMessage = "未连接服务器，无法新增记忆"
+                    return false
+                }
                 do {
-                    _ = try await session.apiClient?.createMemory(
+                    _ = try await client.createMemory(
                         CreateMemoryRequest(scope: .global, botID: nil, content: content, isPinned: isPinned)
                     )
                     errorMessage = nil
                     await load()
+                    return true
                 } catch {
-                    FairyHaptics.error()
                     errorMessage = "新增失败：\(error.localizedDescription)"
+                    return false
                 }
             }
         }
         .sheet(item: $editing) { mem in
             MemoryEditorSheet(title: "编辑全局记忆", initialContent: mem.content, initialPinned: mem.isPinned) { content, isPinned in
+                guard let client = session.apiClient else {
+                    errorMessage = "未连接服务器，无法更新记忆"
+                    return false
+                }
                 do {
-                    _ = try await session.apiClient?.updateMemory(
+                    _ = try await client.updateMemory(
                         id: mem.id,
                         UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
                     )
                     errorMessage = nil
                     await load()
+                    return true
                 } catch {
-                    FairyHaptics.error()
                     errorMessage = "更新失败：\(error.localizedDescription)"
+                    return false
                 }
             }
         }
@@ -656,19 +666,28 @@ private struct ConnectionsSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showAddMCP) {
             MCPServerFormSheet(title: "添加个人 MCP", existing: nil) { req in
+                guard let client = session.apiClient else {
+                    statusMessage = "未连接服务器，无法添加 MCP"
+                    return false
+                }
                 do {
-                    _ = try await session.apiClient?.createPersonalMCPServer(req)
+                    _ = try await client.createPersonalMCPServer(req)
                     await load()
+                    return true
                 } catch {
-                    FairyHaptics.error()
                     statusMessage = "添加 MCP 失败：\(error.localizedDescription)"
+                    return false
                 }
             }
         }
         .sheet(item: $editingMCP) { server in
             MCPServerFormSheet(title: "编辑个人 MCP", existing: server) { req in
+                guard let client = session.apiClient else {
+                    statusMessage = "未连接服务器，无法更新 MCP"
+                    return false
+                }
                 do {
-                    _ = try await session.apiClient?.updatePersonalMCPServer(
+                    _ = try await client.updatePersonalMCPServer(
                         id: server.id,
                         UpdateMCPServerRequest(
                             name: req.name,
@@ -682,9 +701,10 @@ private struct ConnectionsSettingsView: View {
                         )
                     )
                     await load()
+                    return true
                 } catch {
-                    FairyHaptics.error()
                     statusMessage = "更新 MCP 失败：\(error.localizedDescription)"
+                    return false
                 }
             }
         }

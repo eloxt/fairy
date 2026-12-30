@@ -44,13 +44,13 @@ public struct ChartCardView: View {
 
             switch spec.chartType {
             case .bar:
-                if let selectedLabel {
+                if let selectedLabel, spec.labels.contains(selectedLabel) {
                     selectionTooltipBar(for: selectedLabel)
                 }
                 barChartBody
                 seriesLegend
             case .line:
-                if let selectedLabel {
+                if let selectedLabel, spec.labels.contains(selectedLabel) {
                     selectionTooltipBar(for: selectedLabel)
                 }
                 lineChartBody
@@ -129,7 +129,7 @@ public struct ChartCardView: View {
                 .cornerRadius(4)
                 .position(by: .value("系列", spec.stacked == true ? "stacked" : pt.seriesName))
             }
-            if let selectedLabel {
+            if let selectedLabel, spec.labels.contains(selectedLabel) {
                 RuleMark(x: .value("选中", selectedLabel))
                     .foregroundStyle(MonochromeTokens.inkMuted.opacity(0.45))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
@@ -157,29 +157,11 @@ public struct ChartCardView: View {
                     .foregroundStyle(MonochromeTokens.inkMuted)
             }
         }
-        .chartOverlay { proxy in
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(Color.clear)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                guard let plotFrame = proxy.plotFrame else { return }
-                                let origin = geo[plotFrame].origin
-                                let localX = value.location.x - origin.x
-                                if let label = proxy.value(atX: localX, as: String.self),
-                                   spec.labels.contains(label) {
-                                    if selectedLabel != label {
-                                        selectedLabel = label
-                                        FairyHaptics.selection()
-                                    }
-                                }
-                            }
-                            .onEnded { _ in
-                                selectedLabel = nil
-                            }
-                    )
+        // Native iOS 17+ chart selection cooperates with chat vertical scrolling without blocking gestures (R2-P2-2).
+        .chartXSelection(value: $selectedLabel)
+        .onChange(of: selectedLabel) { oldValue, newValue in
+            if let newValue, newValue != oldValue, spec.labels.contains(newValue) {
+                FairyHaptics.selection()
             }
         }
         .frame(height: 180)
@@ -211,7 +193,7 @@ public struct ChartCardView: View {
                     .interpolationMethod(.catmullRom)
                 }
             }
-            if let selectedLabel {
+            if let selectedLabel, spec.labels.contains(selectedLabel) {
                 RuleMark(x: .value("选中", selectedLabel))
                     .foregroundStyle(MonochromeTokens.inkMuted.opacity(0.45))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
@@ -239,29 +221,11 @@ public struct ChartCardView: View {
                     .foregroundStyle(MonochromeTokens.inkMuted)
             }
         }
-        .chartOverlay { proxy in
-            GeometryReader { geo in
-                Rectangle()
-                    .fill(Color.clear)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                guard let plotFrame = proxy.plotFrame else { return }
-                                let origin = geo[plotFrame].origin
-                                let localX = value.location.x - origin.x
-                                if let label = proxy.value(atX: localX, as: String.self),
-                                   spec.labels.contains(label) {
-                                    if selectedLabel != label {
-                                        selectedLabel = label
-                                        FairyHaptics.selection()
-                                    }
-                                }
-                            }
-                            .onEnded { _ in
-                                selectedLabel = nil
-                            }
-                    )
+        // Native iOS 17+ chart selection cooperates with chat vertical scrolling without blocking gestures (R2-P2-2).
+        .chartXSelection(value: $selectedLabel)
+        .onChange(of: selectedLabel) { oldValue, newValue in
+            if let newValue, newValue != oldValue, spec.labels.contains(newValue) {
+                FairyHaptics.selection()
             }
         }
         .frame(height: 180)

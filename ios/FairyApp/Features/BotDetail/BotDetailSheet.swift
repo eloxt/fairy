@@ -604,30 +604,38 @@ public struct BotDetailSheet: View {
         }
     }
 
-    private func createBotMemory(content: String, isPinned: Bool) async {
-        guard let client = session.apiClient else { return }
+    private func createBotMemory(content: String, isPinned: Bool) async -> Bool {
+        guard let client = session.apiClient else {
+            setStatusBanner("未连接服务器，无法新增记忆", isError: true)
+            return false
+        }
         do {
             _ = try await client.createMemory(
                 CreateMemoryRequest(scope: .bot, botID: botID, content: content, isPinned: isPinned)
             )
             await loadMemories()
+            return true
         } catch {
-            FairyHaptics.error()
             setStatusBanner("新增记忆失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
-    private func updateBotMemory(_ mem: MemoryDTO, content: String, isPinned: Bool) async {
-        guard let client = session.apiClient else { return }
+    private func updateBotMemory(_ mem: MemoryDTO, content: String, isPinned: Bool) async -> Bool {
+        guard let client = session.apiClient else {
+            setStatusBanner("未连接服务器，无法更新记忆", isError: true)
+            return false
+        }
         do {
             _ = try await client.updateMemory(
                 id: mem.id,
                 UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
             )
             await loadMemories()
+            return true
         } catch {
-            FairyHaptics.error()
             setStatusBanner("更新记忆失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
@@ -679,28 +687,36 @@ public struct BotDetailSheet: View {
         }
     }
 
-    private func updateScheduleInstruction(_ schedule: ScheduleDTO, instruction: String) async {
-        guard let client = session.apiClient else { return }
+    private func updateScheduleInstruction(_ schedule: ScheduleDTO, instruction: String) async -> Bool {
+        guard let client = session.apiClient else {
+            setStatusBanner("未连接服务器，无法保存提醒", isError: true)
+            return false
+        }
         do {
             _ = try await client.updateSchedule(
                 id: schedule.id,
                 UpdateScheduleRequest(instruction: instruction)
             )
             await loadSchedules()
+            return true
         } catch {
-            FairyHaptics.error()
             setStatusBanner("提醒保存失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
-    private func deleteSchedule(_ schedule: ScheduleDTO) async {
-        guard let client = session.apiClient else { return }
+    private func deleteSchedule(_ schedule: ScheduleDTO) async -> Bool {
+        guard let client = session.apiClient else {
+            setStatusBanner("未连接服务器，无法删除提醒", isError: true)
+            return false
+        }
         do {
             _ = try await client.deleteSchedule(id: schedule.id)
             await loadSchedules()
+            return true
         } catch {
-            FairyHaptics.error()
             setStatusBanner("删除提醒失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
@@ -712,19 +728,26 @@ public struct BotDetailSheet: View {
         }
     }
 
-    private func createBotMCP(_ req: CreateMCPServerRequest) async {
-        guard let client = session.apiClient else { return }
+    private func createBotMCP(_ req: CreateMCPServerRequest) async -> Bool {
+        guard let client = session.apiClient else {
+            setStatusBanner("未连接服务器，无法添加 MCP", isError: true)
+            return false
+        }
         do {
             _ = try await client.createBotMCPServer(botID: botID, req)
             await loadBotMCPServers()
+            return true
         } catch {
-            FairyHaptics.error()
             setStatusBanner("添加 MCP 失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
-    private func updateBotMCP(serverID: String, request: CreateMCPServerRequest) async {
-        guard let client = session.apiClient else { return }
+    private func updateBotMCP(serverID: String, request: CreateMCPServerRequest) async -> Bool {
+        guard let client = session.apiClient else {
+            setStatusBanner("未连接服务器，无法更新 MCP", isError: true)
+            return false
+        }
         do {
             _ = try await client.updateBotMCPServer(
                 botID: botID,
@@ -741,9 +764,10 @@ public struct BotDetailSheet: View {
                 )
             )
             await loadBotMCPServers()
+            return true
         } catch {
-            FairyHaptics.error()
             setStatusBanner("更新 MCP 失败：\(error.localizedDescription)", isError: true)
+            return false
         }
     }
 
@@ -793,18 +817,19 @@ struct MemoryEditorSheet: View {
     let title: String
     let initialContent: String
     let initialPinned: Bool
-    let onSave: (String, Bool) async -> Void
+    let onSave: (String, Bool) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var content: String
     @State private var isPinned: Bool
     @State private var isSaving = false
+    @State private var saveErrorMessage: String?
 
     init(
         title: String,
         initialContent: String,
         initialPinned: Bool,
-        onSave: @escaping (String, Bool) async -> Void
+        onSave: @escaping (String, Bool) async -> Bool
     ) {
         self.title = title
         self.initialContent = initialContent
@@ -817,6 +842,13 @@ struct MemoryEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let saveErrorMessage {
+                    Section {
+                        Text(saveErrorMessage)
+                            .font(.system(size: 13))
+                            .foregroundStyle(MonochromeTokens.semanticDanger)
+                    }
+                }
                 Section("记忆内容") {
                     TextEditor(text: $content)
                         .frame(minHeight: 110)
@@ -837,10 +869,17 @@ struct MemoryEditorSheet: View {
                         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty, !isSaving else { return }
                         isSaving = true
+                        saveErrorMessage = nil
                         Task {
-                            await onSave(trimmed, isPinned)
-                            FairyHaptics.success()
-                            dismiss()
+                            let ok = await onSave(trimmed, isPinned)
+                            isSaving = false
+                            if ok {
+                                FairyHaptics.success()
+                                dismiss()
+                            } else {
+                                FairyHaptics.error()
+                                saveErrorMessage = "保存失败，请检查网络后重试"
+                            }
                         }
                     }
                     .disabled(content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSaving)
@@ -995,17 +1034,18 @@ struct MemoryBlocklistSheet: View {
 
 private struct ScheduleMinimalDetailSheet: View {
     let schedule: ScheduleDTO
-    let onSaveInstruction: (String) async -> Void
-    let onDelete: () async -> Void
+    let onSaveInstruction: (String) async -> Bool
+    let onDelete: () async -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var instruction: String
     @State private var isBusy = false
+    @State private var errorMessage: String?
 
     init(
         schedule: ScheduleDTO,
-        onSaveInstruction: @escaping (String) async -> Void,
-        onDelete: @escaping () async -> Void
+        onSaveInstruction: @escaping (String) async -> Bool,
+        onDelete: @escaping () async -> Bool
     ) {
         self.schedule = schedule
         self.onSaveInstruction = onSaveInstruction
@@ -1016,6 +1056,13 @@ private struct ScheduleMinimalDetailSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.system(size: 13))
+                            .foregroundStyle(MonochromeTokens.semanticDanger)
+                    }
+                }
                 Section("执行时间（只读）") {
                     LabeledContent("标题", value: schedule.title)
                     LabeledContent("频率", value: schedule.kind.rawValue)
@@ -1035,10 +1082,17 @@ private struct ScheduleMinimalDetailSheet: View {
                 Section {
                     Button(role: .destructive) {
                         isBusy = true
+                        errorMessage = nil
                         Task {
-                            await onDelete()
-                            FairyHaptics.warning()
-                            dismiss()
+                            let ok = await onDelete()
+                            isBusy = false
+                            if ok {
+                                FairyHaptics.warning()
+                                dismiss()
+                            } else {
+                                FairyHaptics.error()
+                                errorMessage = "删除失败，请检查网络后重试"
+                            }
                         }
                     } label: {
                         Text("删除此提醒")
@@ -1059,10 +1113,17 @@ private struct ScheduleMinimalDetailSheet: View {
                         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty, !isBusy else { return }
                         isBusy = true
+                        errorMessage = nil
                         Task {
-                            await onSaveInstruction(trimmed)
-                            FairyHaptics.success()
-                            dismiss()
+                            let ok = await onSaveInstruction(trimmed)
+                            isBusy = false
+                            if ok {
+                                FairyHaptics.success()
+                                dismiss()
+                            } else {
+                                FairyHaptics.error()
+                                errorMessage = "保存失败，请检查网络后重试"
+                            }
                         }
                     }
                     .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
@@ -1076,7 +1137,7 @@ private struct ScheduleMinimalDetailSheet: View {
 struct MCPServerFormSheet: View {
     let title: String
     let existing: UserMCPServerDTO?
-    let onSave: (CreateMCPServerRequest) async -> Void
+    let onSave: (CreateMCPServerRequest) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
@@ -1087,8 +1148,9 @@ struct MCPServerFormSheet: View {
     @State private var authSecret: String
     @State private var forceReadOnly: Bool
     @State private var isSaving = false
+    @State private var saveErrorMessage: String?
 
-    init(title: String, existing: UserMCPServerDTO?, onSave: @escaping (CreateMCPServerRequest) async -> Void) {
+    init(title: String, existing: UserMCPServerDTO?, onSave: @escaping (CreateMCPServerRequest) async -> Bool) {
         self.title = title
         self.existing = existing
         self.onSave = onSave
@@ -1104,6 +1166,13 @@ struct MCPServerFormSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let saveErrorMessage {
+                    Section {
+                        Text(saveErrorMessage)
+                            .font(.system(size: 13))
+                            .foregroundStyle(MonochromeTokens.semanticDanger)
+                    }
+                }
                 Section("基本信息") {
                     TextField("名称", text: $name)
                     TextField("Streamable HTTP URL (https://...)", text: $endpointURL)
@@ -1149,10 +1218,17 @@ struct MCPServerFormSheet: View {
                             forceReadOnly: forceReadOnly
                         )
                         isSaving = true
+                        saveErrorMessage = nil
                         Task {
-                            await onSave(req)
-                            FairyHaptics.success()
-                            dismiss()
+                            let ok = await onSave(req)
+                            isSaving = false
+                            if ok {
+                                FairyHaptics.success()
+                                dismiss()
+                            } else {
+                                FairyHaptics.error()
+                                saveErrorMessage = "保存失败，请检查配置与网络后重试"
+                            }
                         }
                     }
                     .disabled(
