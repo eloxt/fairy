@@ -348,6 +348,131 @@ struct AvatarTests {
         #expect(fsm.reduceMotionPose(at: 10.65, restPose: .center) == BotAvatarPose.staticPose(for: .idle, restPose: .center))
     }
 
+    @Test("V2.17.2 R2: Active-mood (WaitingUser/Working) spring continuity on LookUpRight with zero whip and < 1e-6 static handoff")
+    func v2172R2ActiveMoodSpringContinuity() {
+        let dt = 1.0 / 60.0
+        let staticWaiting = BotAvatarPose.staticPose(for: .waitingUser, restPose: .lookUpRight)
+        let staticIdleUR = BotAvatarPose.staticPose(for: .idle, restPose: .lookUpRight)
+
+        // 1. WaitingUser cold mount -> hover enter -> hover leave -> WaitingUser -> Idle
+        var motion = BotAvatarMotionController(restPose: .lookUpRight)
+        motion.snapToStaticMood(.waitingUser)
+        #expect(motion.isSettled == true)
+
+        motion.stepWithMood(mood: .waitingUser, moodPitchDeg: 4.0, targetTiltDeg: 9.0, dt: dt)
+        let initialWaiting = motion.composeLivePose(eyeScaleW: 1.12, eyeScaleH: 1.02)
+        #expect(abs(initialWaiting.yawDeg - staticWaiting.yawDeg) < 1e-6)
+        #expect(abs(initialWaiting.pitchDeg - staticWaiting.pitchDeg) < 1e-6)
+        #expect(abs(initialWaiting.dynRollDeg - staticWaiting.dynRollDeg) < 1e-6)
+
+        // Touch enter at avatar center (0, 0): must NOT whip toward LookUpRight (+25°, +25°)
+        motion.setTouchNormalized(x: 0.0, y: 0.0)
+        motion.stepWithMood(mood: .waitingUser, moodPitchDeg: 2.0, targetTiltDeg: 9.0, dt: dt)
+        let enterPose = motion.composeLivePose(eyeScaleW: 1.12, eyeScaleH: 1.02)
+        #expect(abs(enterPose.yawDeg - initialWaiting.yawDeg) <= 0.5)
+        #expect(abs(enterPose.pitchDeg - initialWaiting.pitchDeg) <= 3.0)
+        #expect(abs(enterPose.dynRollDeg - initialWaiting.dynRollDeg) <= 0.5)
+
+        // Touch toward top-right then release -> smooth return <= 5°/frame to WaitingUser static baseline
+        var prevPose = enterPose
+        motion.setTouchNormalized(x: 0.85, y: -0.75)
+        for _ in 0..<15 {
+            motion.stepWithMood(mood: .waitingUser, moodPitchDeg: 2.0, targetTiltDeg: 9.0, dt: dt)
+            prevPose = motion.composeLivePose(eyeScaleW: 1.12, eyeScaleH: 1.02)
+        }
+        #expect(prevPose.yawDeg > 18.0)
+
+        motion.endTouch()
+        var settledWaiting = false
+        for _ in 0..<45 {
+            motion.stepWithMood(mood: .waitingUser, moodPitchDeg: 4.0, targetTiltDeg: 9.0, dt: dt)
+            let p = motion.composeLivePose(eyeScaleW: 1.12, eyeScaleH: 1.02)
+            #expect(abs(p.yawDeg - prevPose.yawDeg) <= 5.0)
+            #expect(abs(p.pitchDeg - prevPose.pitchDeg) <= 5.0)
+            prevPose = p
+            if motion.isSettled {
+                settledWaiting = true
+                break
+            }
+        }
+        #expect(settledWaiting == true)
+        #expect(abs(prevPose.yawDeg - staticWaiting.yawDeg) < 1e-3)
+        #expect(abs(prevPose.pitchDeg - staticWaiting.pitchDeg) < 1e-3)
+        #expect(abs(prevPose.dynRollDeg - staticWaiting.dynRollDeg) < 1e-3)
+
+        // Transition WaitingUser -> Idle: must smoothly spring over >= 6 frames to LookUpRight with < 1e-6 parity
+        motion.invalidateSettledIfNeeded(for: .idle)
+        #expect(motion.isSettled == false)
+        var framesToIdle = 0
+        var settledIdle = false
+        for i in 0..<60 {
+            motion.stepWithMood(mood: .idle, dt: dt)
+            let p = motion.composeLivePose()
+            framesToIdle += 1
+            if i == 0 {
+                #expect(p.yawDeg <= 6.0 && p.pitchDeg <= 10.0)
+            }
+            #expect(abs(p.yawDeg - prevPose.yawDeg) <= 5.0)
+            #expect(abs(p.pitchDeg - prevPose.pitchDeg) <= 5.0)
+            prevPose = p
+            if motion.isSettled {
+                settledIdle = true
+                break
+            }
+        }
+        #expect(settledIdle == true && framesToIdle >= 6)
+        #expect(abs(prevPose.gazeX - staticIdleUR.gazeX) < 1e-6)
+        #expect(abs(prevPose.gazeY - staticIdleUR.gazeY) < 1e-6)
+        #expect(abs(prevPose.yawDeg - staticIdleUR.yawDeg) < 1e-6)
+        #expect(abs(prevPose.pitchDeg - staticIdleUR.pitchDeg) < 1e-6)
+        #expect(abs(prevPose.dynRollDeg - staticIdleUR.dynRollDeg) < 1e-6)
+
+        // 2. Working on LookUpRight: wave -> touch enter -> release -> Working -> Idle smooth return
+        var workMotion = BotAvatarMotionController(restPose: .lookUpRight)
+        workMotion.snapToStaticMood(.working)
+        var prevWork = workMotion.composeLivePose(eyeScaleH: 1.05)
+        for i in 0..<24 {
+            let t = Double(i) * dt
+            let sinScan = sin(t * (2.0 * .pi / 1.4))
+            let sinNod = sin(t * (2.0 * .pi / 0.75))
+            workMotion.stepWithMood(
+                mood: .working,
+                moodGazeX: 0.45 * sinScan,
+                moodGazeY: 0.05 * sinNod,
+                moodYawDeg: 7.0 * sinScan,
+                moodPitchDeg: 1.0 + 3.0 * sinNod,
+                dt: dt
+            )
+            prevWork = workMotion.composeLivePose(eyeScaleH: 1.05)
+        }
+        workMotion.setTouchNormalized(x: 0.0, y: 0.0)
+        workMotion.stepWithMood(mood: .working, dt: dt)
+        let workEnter = workMotion.composeLivePose(eyeScaleH: 1.05)
+        #expect(abs(workEnter.yawDeg - prevWork.yawDeg) <= 5.0 && workEnter.yawDeg <= 10.0)
+        #expect(abs(workEnter.pitchDeg - prevWork.pitchDeg) <= 5.0 && workEnter.pitchDeg <= 8.0)
+
+        workMotion.endTouch()
+        prevWork = workEnter
+        workMotion.invalidateSettledIfNeeded(for: .idle)
+        var workFrames = 0
+        var workSettled = false
+        for _ in 0..<60 {
+            workMotion.stepWithMood(mood: .idle, dt: dt)
+            let p = workMotion.composeLivePose()
+            workFrames += 1
+            #expect(abs(p.yawDeg - prevWork.yawDeg) <= 7.0)
+            #expect(abs(p.pitchDeg - prevWork.pitchDeg) <= 7.0)
+            prevWork = p
+            if workMotion.isSettled {
+                workSettled = true
+                break
+            }
+        }
+        #expect(workSettled == true && workFrames >= 6)
+        #expect(abs(prevWork.yawDeg - staticIdleUR.yawDeg) < 1e-6)
+        #expect(abs(prevWork.pitchDeg - staticIdleUR.pitchDeg) < 1e-6)
+    }
+
     @Test("P2-9: BotAvatarColorID.normalize matches complete Go shared/protocol/bot.go exactHexColorMap")
     func p29LegacyHexColorMapParity() {
         let cases: [(String, BotAvatarColorID)] = [

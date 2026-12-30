@@ -72,7 +72,7 @@ struct BotAvatarGPUUniforms {
     var restRoll: Float
     var rectSize: SIMD2<Float>
     var pixelScale: Float
-    var pad0: Float = 0
+    var eyeShear: Float
     var pad1: Float = 0
     var pad2: Float = 0
     var bodyPose: SIMD4<Float>
@@ -112,6 +112,7 @@ struct BotAvatarGPUUniforms {
         self.restRoll = Float(params.shape.restRollDegrees) * deg2rad
         self.rectSize = SIMD2<Float>(canvasDip, canvasDip)
         self.pixelScale = max(1.0, Float(pixelScale))
+        self.eyeShear = max(0.01, Float(params.shape.eyeShearFactor))
         self.bodyPose = SIMD4<Float>(
             Float(params.yawDeg) * deg2rad,
             Float(params.pitchDeg) * deg2rad,
@@ -405,15 +406,35 @@ public final class BotAvatarMetalRenderer: @unchecked Sendable {
             let eyeW = max(params.dipSize <= 24.5 ? max(2.0, 0.12 * params.dipSize) : 0, 0.112 * d)
             let eyeH = 0.242 * d * max(0.05, CGFloat(params.eyeOpen))
             let eyeGap = 0.236 * d
-            let anchorX = center.x + CGFloat(params.shape.eyeOffsetX) * d
-            let anchorY = center.y + CGFloat(params.shape.eyeOffsetY) * d
+            let totalRollRad = CGFloat((params.shape.restRollDegrees + params.dynRollDeg) * .pi / 180.0)
+            let shearRad = CGFloat(
+                perspectiveShearDegrees(
+                    yawDeg: params.yawDeg,
+                    pitchDeg: params.pitchDeg,
+                    shearFactor: params.shape.eyeShearFactor
+                ) * .pi / 180.0
+            )
+            let cosR = cos(totalRollRad)
+            let sinR = sin(totalRollRad)
+            let localAX = CGFloat(params.shape.eyeOffsetX) * d
+            let localAY = CGFloat(params.shape.eyeOffsetY) * d
+            let pairCenterX = center.x + (cosR * localAX - sinR * localAY) + CGFloat(params.gazeX) * (0.14 * d)
+            let pairCenterY = center.y + (sinR * localAX + cosR * localAY) + CGFloat(params.gazeY) * (0.14 * d)
 
             eyeColor.setFill()
             for sign: CGFloat in [-0.5, 0.5] {
-                let ex = anchorX + sign * eyeGap - eyeW * 0.5
-                let ey = anchorY - eyeH * 0.5
-                let eyePath = UIBezierPath(roundedRect: CGRect(x: ex, y: ey, width: eyeW, height: eyeH), cornerRadius: min(eyeW, eyeH) * 0.5)
+                let offset = sign * eyeGap
+                let cx = pairCenterX + cosR * offset
+                let cy = pairCenterY + sinR * offset
+                cg.saveGState()
+                cg.translateBy(x: cx, y: cy)
+                cg.rotate(by: totalRollRad + shearRad)
+                let eyePath = UIBezierPath(
+                    roundedRect: CGRect(x: -eyeW * 0.5, y: -eyeH * 0.5, width: eyeW, height: eyeH),
+                    cornerRadius: min(eyeW, eyeH) * 0.5
+                )
                 eyePath.fill()
+                cg.restoreGState()
             }
         }
     }

@@ -1,13 +1,14 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// 1:1 port of `desktop/bot_avatar_3d.go` (`botAvatar3DKage`).
+// 1:1 port of `desktop/bot_avatar_3d.go` V2.17.2 R2 (`botAvatar3DKage`).
 // Renders all 14 pure flat-solid 3D Bot shapes with:
 // - 100% uniform flat frontCol fill inside body (ZERO lighting, ZERO highlights, ZERO dark rim)
 // - True 3D pinhole perspective foreshortening (k_persp = 0.26, denom in [0.72, 1.32])
-// - Same-color 5-tap Z-axis rounded volume envelope union (t_extrude = 0.18 * scale, bevelInset = 0.025 * scale * t^2)
-// - Upright dual vertical pill eyes on convex front surface (no RestRoll on eyes, <=24pt legibility guard,
-//   13% spherical gaze lead, near/far foreshortening, 3 eye modes: 0=pill, 1=smile '^ ^', 2=half-lid)
+// - Same-color 3-tap Z-axis rounded volume envelope union (extrude = 0.026 * scale, bevelInset = 0.006 * scale * t^2)
+// - Dual local-space vertical pill eyes bound to body totalRoll with 3D spherical perspective shear
+//   (Δθ_persp = -atan2(sin(yaw) * tan(pitchUp), 1.0) * eyeShear), 0.174*dUV gaze lead, 6-step bisection
+//   SDF inner-contour anti-clip clamp, <=24pt legibility guard, and 3 eye modes (0=pill, 1=smile '^ ^', 2=half-lid)
 // - Optional SDF-following outer contour selection ring (gap 2.6pt, stroke 1.5pt)
 // - Premultiplied RGBA output.
 
@@ -16,7 +17,7 @@ struct BotAvatarUniforms {
     float restRoll;
     float2 rectSize;
     float pixelScale;
-    float _pad0;
+    float eyeShear;    // per-shape multiplier for 3D gaze perspective shear (1.0 default, 1.55 for wedge)
     float _pad1;
     float _pad2;
     float4 bodyPose;   // x: yaw(rad), y: pitch(rad), z: dynamicRoll(rad), w: shapeScale
@@ -121,7 +122,8 @@ static inline float sdRhombus(float2 p, float2 b) {
 }
 
 static inline float sdHeartUnit(float2 p) {
-    float2 r = p + float2(-0.032, -0.034);
+    // Plump marshmallow heart calibrated to rotated (-15°) bbox center (V2.17.2)
+    float2 r = p + float2(-0.045, -0.057);
     float2 u = float2(abs(r.x) * 0.84, 0.555 - r.y * 0.86);
     if (u.y + u.x > 1.0) {
         return (sqrt(dot(u - float2(0.25, 0.75), u - float2(0.25, 0.75))) - 0.3535534) / 0.85 - 0.085;
@@ -134,7 +136,8 @@ static inline float sdHeartUnit(float2 p) {
 }
 
 static inline float sdHouseUnit(float2 p) {
-    float2 r = p + float2(-0.010, 0.036);
+    // Symmetric pentagon calibrated to rotated (-15°) bbox center (V2.17.2)
+    float2 r = p + float2(0.012, 0.062);
     float2 q = float2(abs(r.x), r.y);
     float e1 = sdSegment(q, float2(0.0, -0.70), float2(0.72, -0.08));
     float e2 = sdSegment(q, float2(0.72, -0.08), float2(0.62, 0.66));
@@ -156,7 +159,8 @@ static inline float evalShapeSDF(float2 p, int idx) {
         return (length(q) - 1.0) * 0.85;
     }
     if (idx == 1) {
-        float2 q = p + float2(0.008, -0.041);
+        // 1: cloud calibrated to rotated (-15°) bbox center (V2.17.2)
+        float2 q = p + float2(0.032, 0.014);
         float dTop = sdCircle(q - float2(0.0, -0.18), 0.50);
         float dL = sdCircle(q - float2(-0.46, 0.14), 0.40);
         float dR = sdCircle(q - float2(0.46, 0.14), 0.40);
@@ -200,7 +204,8 @@ static inline float evalShapeSDF(float2 p, int idx) {
         return sdBox(p, float2(0.28, 0.0), 0.58);
     }
     if (idx == 9) {
-        float2 q = p + float2(-0.085, 0.063);
+        // 9: wedge (onigiri) calibrated to rotated (-15°) bbox center (V2.17.2)
+        float2 q = p + float2(0.115, 0.117);
         return sdEqTriangle(float2(q.x, -q.y + 0.18), 0.62) - 0.24;
     }
     if (idx == 10) {
@@ -232,6 +237,26 @@ static inline float shapeFieldPersp(
     q = rot2(q, -totalRoll);
     float invScale = 1.0 / max(scale, 0.01);
     return evalShapeSDF(q * invScale, idx) * scale * denom;
+}
+
+static inline float eyesMaxSignedDist(
+    float2 center,
+    float halfGap, float totalRoll, float eyeAngle,
+    float rL, float hL, float rR, float hR, float safeMargin,
+    int idx,
+    float scale, float sx, float sy,
+    float sinYaw, float cosYaw, float sinPitch, float cosPitch
+) {
+    float2 pairDir = rot2(float2(1.0, 0.0), totalRoll);
+    float2 eyeAxisY = rot2(float2(0.0, 1.0), eyeAngle);
+    float2 cL = center - pairDir * halfGap;
+    float2 cR = center + pairDir * halfGap;
+
+    float d1 = shapeFieldPersp(cL - eyeAxisY * hL, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rL + safeMargin;
+    float d2 = shapeFieldPersp(cL + eyeAxisY * hL, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rL + safeMargin;
+    float d3 = shapeFieldPersp(cR - eyeAxisY * hR, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rR + safeMargin;
+    float d4 = shapeFieldPersp(cR + eyeAxisY * hR, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rR + safeMargin;
+    return max(max(d1, d2), max(d3, d4));
 }
 
 static inline float evalOneEye(float2 p, float halfW, float halfH, float mode, float side) {
@@ -286,12 +311,14 @@ fragment float4 botAvatarFragment(VertexOut in [[stage_in]], constant BotAvatarU
 
     float dFront = shapeFieldPersp(uv, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch);
 
-    float2 extrude = float2(-sinYaw, sinPitch) * (0.18 * scale);
+    // Same-color Z-axis rounded volume envelope union (V2.17.2 R2):
+    // 3-tap sweep along (-sinYaw, sinPitch) * 0.026 * scale with 0.006 * scale * t^2 bevel taper.
+    float2 extrude = float2(-sinYaw, sinPitch) * (0.026 * scale);
     float dOuter = dFront;
-    if (dot(extrude, extrude) > 0.000001) {
-        for (int i = 1; i <= 5; i++) {
-            float t = float(i) * 0.2;
-            float bevelInset = (0.025 * scale) * t * t;
+    if (dot(extrude, extrude) > 0.000001 && dFront > -aa * 1.2 && (u.ringParams.x > 0.001 || dFront < 0.22 * scale + aa * 2.0)) {
+        for (int i = 1; i <= 3; i++) {
+            float t = float(i) / 3.0;
+            float bevelInset = (0.006 * scale) * t * t;
             float dt = shapeFieldPersp(uv - extrude * t, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + bevelInset;
             if (dt < dOuter) {
                 dOuter = dt;
@@ -301,52 +328,101 @@ fragment float4 botAvatarFragment(VertexOut in [[stage_in]], constant BotAvatarU
 
     float outerAlpha = smoothstep(aa * 1.10, -aa * 1.10, dOuter);
 
-    float dUV = 1.84 * scale;
-    float canvasDip = max(u.ringParams.w, max(dipSize, 1.0));
+    // --- Dual local-space vertical pill eyes with 3D spherical perspective shear & 6-step SDF anti-clip clamp (V2.17.2) ---
+    float eyeAlpha = 0.0;
+    if (outerAlpha > 0.001) {
+        float dUV = 1.84 * scale;
+        float canvasDip = max(u.ringParams.w, max(dipSize, 1.0));
 
-    float eyeW = 0.112 * dUV;
-    if (dipSize <= 24.5) {
-        float minEyeWDip = max(2.0, 0.12 * dipSize);
-        eyeW = max(eyeW, (minEyeWDip / canvasDip) * 2.0);
+        float eyeW = 0.112 * dUV;
+        if (dipSize <= 24.5) {
+            float minEyeWDip = max(2.0, 0.12 * dipSize);
+            eyeW = max(eyeW, (minEyeWDip / canvasDip) * 2.0);
+        }
+        float eyeH = 0.242 * dUV;
+        float eyeGap = 0.236 * dUV;
+
+        float gazeX = u.eyeAnchor.z;
+        float gazeY = u.eyeAnchor.w;
+
+        float halfGap = 0.5 * eyeGap * max(0.78, cosYaw);
+        float absGX = abs(gazeX);
+        float absGY = abs(gazeY);
+
+        float nearScaleX = max(0.90, cosYaw * (1.0 + 0.06 * absGX));
+        float farScaleX = max(0.78, cosYaw * (1.0 - 0.14 * absGX));
+        float leftScaleX = (gazeX < 0.0) ? farScaleX : nearScaleX;
+        float rightScaleX = (gazeX < 0.0) ? nearScaleX : farScaleX;
+
+        float pitchScaleY = max(0.84, cosPitch * (1.0 - 0.08 * absGY));
+        float nearScaleY = pitchScaleY * (1.0 + 0.03 * absGX);
+        float farScaleY = pitchScaleY * (1.0 - 0.04 * absGX);
+        float leftScaleY = (gazeX < 0.0) ? farScaleY : nearScaleY;
+        float rightScaleY = (gazeX < 0.0) ? nearScaleY : farScaleY;
+
+        float eyeOpen = max(u.eyeParams.x, 0.05);
+        float eScaleW = u.eyeParams.y;
+        float eScaleH = u.eyeParams.z;
+        float eMode = u.eyeParams.w;
+
+        float leftHalfW = 0.5 * eyeW * eScaleW * leftScaleX;
+        float rightHalfW = 0.5 * eyeW * eScaleW * rightScaleX;
+        float leftHalfH = 0.5 * eyeH * eScaleH * eyeOpen * leftScaleY;
+        float rightHalfH = 0.5 * eyeH * eScaleH * eyeOpen * rightScaleY;
+
+        // 3D spherical gaze perspective shear angle: Δθ_persp = -atan(sin(yaw) * tan(pitchUp))
+        // Final screen eye axis angle = totalRoll + Δθ_persp (pairLine stays strictly parallel to totalRoll).
+        float tanPitch = sinPitch / max(cosPitch, 0.25);
+        float shearFactor = max(u.eyeShear, 0.01);
+        float perspShear = -atan2(sinYaw * tanPitch, 1.0) * shearFactor;
+        float eyeAngle = totalRoll + perspShear;
+
+        // Anchor offset lives in the shape's local coordinate system (rotates with totalRoll).
+        float2 localAnchor = float2(u.eyeAnchor.x * sx, u.eyeAnchor.y * sy) * dUV;
+        float2 screenAnchor = rot2(localAnchor, totalRoll);
+
+        // Calibrated spherical front-surface gaze lead (tablet LookUpRight targets dx/D ≈ +0.145, dy/D ≈ -0.141).
+        float2 desiredLead = float2(gazeX, gazeY) * (0.174 * dUV);
+
+        // Lossless bounding-band early reject
+        float eyeBoundR = halfGap + max(leftHalfH, rightHalfH) + max(leftHalfW, rightHalfW) + aa * 2.5 + 0.02;
+        if (sdSegment(uv, screenAnchor, screenAnchor + desiredLead) <= eyeBoundR) {
+            // 6-step bisection SDF inner-contour safety clamp (0 clipping across all 14 shapes x 9 directions)
+            float safeT = 1.0;
+            if (dot(desiredLead, desiredLead) > 0.000001) {
+                float rL = leftHalfW;
+                float hL = max(leftHalfH - leftHalfW, 0.0);
+                float rR = rightHalfW;
+                float hR = max(rightHalfH - rightHalfW, 0.0);
+                float safeMargin = 0.036 * dUV;
+                if (eyesMaxSignedDist(screenAnchor + desiredLead, halfGap, totalRoll, eyeAngle, rL, hL, rR, hR, safeMargin, idx, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) > 0.0) {
+                    float lo = 0.0;
+                    float hi = 1.0;
+                    for (int i = 0; i < 6; i++) {
+                        float mid = 0.5 * (lo + hi);
+                        if (eyesMaxSignedDist(screenAnchor + desiredLead * mid, halfGap, totalRoll, eyeAngle, rL, hL, rR, hR, safeMargin, idx, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) <= 0.0) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    safeT = lo;
+                }
+            }
+            float2 eyePairCenter = screenAnchor + desiredLead * safeT;
+
+            // Transform fragment UV into pair local frame rotated by totalRoll (pairLine == totalRoll),
+            // then tilt each individual eye's vertical axis by perspShear around its own center.
+            float2 ePair = rot2(uv - eyePairCenter, -totalRoll);
+            float2 pL = rot2(ePair - float2(-halfGap, 0.0), -perspShear);
+            float2 pR = rot2(ePair - float2(halfGap, 0.0), -perspShear);
+
+            float dEyeL = evalOneEye(pL, leftHalfW, leftHalfH, eMode, -1.0);
+            float dEyeR = evalOneEye(pR, rightHalfW, rightHalfH, eMode, 1.0);
+            float dEyes = min(dEyeL, dEyeR);
+            eyeAlpha = smoothstep(aa * 1.05, -aa * 1.05, dEyes) * outerAlpha;
+        }
     }
-    float eyeH = 0.242 * dUV;
-    float eyeGap = 0.236 * dUV;
-
-    float gazeX = u.eyeAnchor.z;
-    float gazeY = u.eyeAnchor.w;
-    float2 eyeLead = float2(gazeX, gazeY) * (0.13 * 0.5 * dUV);
-    float2 anchor = float2(u.eyeAnchor.x * sx, u.eyeAnchor.y * sy) * dUV;
-    float2 ePos = rot2(uv - anchor - eyeLead, -dynRoll);
-
-    float halfGap = 0.5 * eyeGap * max(0.78, cosYaw);
-    float absGX = abs(gazeX);
-    float absGY = abs(gazeY);
-
-    float nearScaleX = max(0.90, cosYaw * (1.0 + 0.06 * absGX));
-    float farScaleX = max(0.78, cosYaw * (1.0 - 0.14 * absGX));
-    float leftScaleX = (gazeX < 0.0) ? farScaleX : nearScaleX;
-    float rightScaleX = (gazeX < 0.0) ? nearScaleX : farScaleX;
-
-    float pitchScaleY = max(0.84, cosPitch * (1.0 - 0.08 * absGY));
-    float nearScaleY = pitchScaleY * (1.0 + 0.03 * absGX);
-    float farScaleY = pitchScaleY * (1.0 - 0.04 * absGX);
-    float leftScaleY = (gazeX < 0.0) ? farScaleY : nearScaleY;
-    float rightScaleY = (gazeX < 0.0) ? nearScaleY : farScaleY;
-
-    float eyeOpen = max(u.eyeParams.x, 0.05);
-    float eScaleW = u.eyeParams.y;
-    float eScaleH = u.eyeParams.z;
-    float eMode = u.eyeParams.w;
-
-    float leftHalfW = 0.5 * eyeW * eScaleW * leftScaleX;
-    float rightHalfW = 0.5 * eyeW * eScaleW * rightScaleX;
-    float leftHalfH = 0.5 * eyeH * eScaleH * eyeOpen * leftScaleY;
-    float rightHalfH = 0.5 * eyeH * eScaleH * eyeOpen * rightScaleY;
-
-    float dEyeL = evalOneEye(ePos - float2(-halfGap, 0.0), leftHalfW, leftHalfH, eMode, -1.0);
-    float dEyeR = evalOneEye(ePos - float2(halfGap, 0.0), rightHalfW, rightHalfH, eMode, 1.0);
-    float dEyes = min(dEyeL, dEyeR);
-    float eyeAlpha = smoothstep(aa * 1.05, -aa * 1.05, dEyes) * outerAlpha;
 
     float3 finalRGB = mix(u.frontCol.rgb, u.eyeCol.rgb, eyeAlpha);
     float finalAlpha = outerAlpha;
