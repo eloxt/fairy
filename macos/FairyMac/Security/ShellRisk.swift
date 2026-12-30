@@ -1,6 +1,7 @@
 import Darwin
 import FairyCore
 import Foundation
+import os
 
 // MARK: - Shell Risk Types
 
@@ -110,22 +111,99 @@ public enum ProcessGroupError: Error, Equatable, Sendable {
 }
 
 /// Handle for a child process spawned as the leader of its own POSIX process group (`pgid == pid`).
-public struct SpawnedProcessGroup: Sendable, Equatable {
+/// Protects `leaderReaped` and `waitpid` transitions with `OSAllocatedUnfairLock` so a reaped PID
+/// is never targeted by a stale `kill(pid, ...)` after OS PID recycling.
+public final class SpawnedProcessGroup: Sendable, Equatable {
     public let pid: pid_t
     public let pgid: pid_t
+
+    private struct ReapState: Sendable {
+        var leaderReaped: Bool = false
+        var exitStatus: Int32?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: ReapState())
 
     public init(pid: pid_t, pgid: pid_t? = nil) {
         self.pid = pid
         self.pgid = pgid ?? pid
     }
+
+    public static func == (lhs: SpawnedProcessGroup, rhs: SpawnedProcessGroup) -> Bool {
+        lhs.pid == rhs.pid && lhs.pgid == rhs.pgid
+    }
+
+    public var isLeaderReaped: Bool {
+        state.withLock { $0.leaderReaped }
+    }
+
+    /// Non-blocking `waitpid(pid, &status, WNOHANG)` guarded by `OSAllocatedUnfairLock`.
+    @discardableResult
+    public func pollReapLeader() -> Bool {
+        state.withLock { st in
+            if st.leaderReaped {
+                return true
+            }
+            var status: Int32 = 0
+            let waited = Darwin.waitpid(pid, &status, WNOHANG)
+            if waited == pid {
+                st.leaderReaped = true
+                st.exitStatus = status
+                return true
+            }
+            if waited == -1 && errno == ECHILD {
+                st.leaderReaped = true
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Signals `pid` ONLY while `!leaderReaped`, preventing PID-reuse mis-signaling.
+    internal func killLeaderIfUnreaped(_ signal: Int32) {
+        state.withLock { st in
+            guard !st.leaderReaped else { return }
+            _ = Darwin.kill(pid, signal)
+        }
+    }
+
+    /// Reaps `pid` synchronously if not yet reaped (invoked after `SIGKILL` escalation).
+    public func waitReapLeader() {
+        while true {
+            let result: (done: Bool, eintr: Bool) = state.withLock { st in
+                if st.leaderReaped {
+                    return (true, false)
+                }
+                var status: Int32 = 0
+                let waited = Darwin.waitpid(pid, &status, 0)
+                if waited == pid {
+                    st.leaderReaped = true
+                    st.exitStatus = status
+                    return (true, false)
+                }
+                if waited == -1 && errno == EINTR {
+                    return (false, true)
+                }
+                // ECHILD or unrecoverable waitpid error -> mark reaped so PID is never signalled again.
+                st.leaderReaped = true
+                return (true, false)
+            }
+            if result.done || !result.eintr {
+                return
+            }
+        }
+    }
 }
 
 /// Spawns child commands into an isolated POSIX process group via `posix_spawn` + `POSIX_SPAWN_SETPGROUP`
-/// (`pgroup = 0`) and terminates the entire process tree (`-pgid`) with `SIGTERM` → grace period → `SIGKILL`.
+/// (`pgroup = 0`) + `POSIX_SPAWN_CLOEXEC_DEFAULT` and terminates the entire process tree (`-pgid`) with
+/// `SIGTERM` -> grace period -> `SIGKILL`.
 public enum ProcessGroupRunner {
     public static let defaultGracePeriodNanoseconds: UInt64 = 350_000_000
 
     /// Spawns `executablePath` with `arguments` as its own process group leader (`pgid == pid`).
+    /// All parent file descriptors are closed on exec via `POSIX_SPAWN_CLOEXEC_DEFAULT` except
+    /// explicit `stdin` (`/dev/null`), `stdout` (`stdoutFD` or `/dev/null`), and `stderr` (`stderrFD` or `/dev/null`).
     public static func spawn(
         executablePath: String,
         arguments: [String],
@@ -147,7 +225,10 @@ public enum ProcessGroupRunner {
         }
         defer { posix_spawnattr_destroy(&attr) }
 
-        let setFlagsStatus = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        let setFlagsStatus = posix_spawnattr_setflags(
+            &attr,
+            Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        )
         guard setFlagsStatus == 0 else {
             throw ProcessGroupError.spawnFailed(setFlagsStatus)
         }
@@ -169,16 +250,44 @@ public enum ProcessGroupRunner {
                 throw ProcessGroupError.spawnFailed(chdirStatus)
             }
         }
+
+        // Always bind STDIN to /dev/null so child commands never block on or read parent stdin.
+        let stdinStatus = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        guard stdinStatus == 0 else {
+            throw ProcessGroupError.spawnFailed(stdinStatus)
+        }
+
         if let outFD = stdoutFD {
-            let dupStatus = posix_spawn_file_actions_adddup2(&fileActions, outFD, STDOUT_FILENO)
-            guard dupStatus == 0 else {
-                throw ProcessGroupError.spawnFailed(dupStatus)
+            let status: Int32
+            if outFD == STDOUT_FILENO {
+                status = posix_spawn_file_actions_addinherit_np(&fileActions, STDOUT_FILENO)
+            } else {
+                status = posix_spawn_file_actions_adddup2(&fileActions, outFD, STDOUT_FILENO)
+            }
+            guard status == 0 else {
+                throw ProcessGroupError.spawnFailed(status)
+            }
+        } else {
+            let status = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
+            guard status == 0 else {
+                throw ProcessGroupError.spawnFailed(status)
             }
         }
+
         if let errFD = stderrFD {
-            let dupStatus = posix_spawn_file_actions_adddup2(&fileActions, errFD, STDERR_FILENO)
-            guard dupStatus == 0 else {
-                throw ProcessGroupError.spawnFailed(dupStatus)
+            let status: Int32
+            if errFD == STDERR_FILENO {
+                status = posix_spawn_file_actions_addinherit_np(&fileActions, STDERR_FILENO)
+            } else {
+                status = posix_spawn_file_actions_adddup2(&fileActions, errFD, STDERR_FILENO)
+            }
+            guard status == 0 else {
+                throw ProcessGroupError.spawnFailed(status)
+            }
+        } else {
+            let status = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
+            guard status == 0 else {
+                throw ProcessGroupError.spawnFailed(status)
             }
         }
 
@@ -250,54 +359,78 @@ public enum ProcessGroupRunner {
         return errno == EPERM
     }
 
-    /// Terminates the entire POSIX process group `-pid`:
-    /// sends `SIGTERM`, waits up to `gracePeriodNanoseconds` (default 350ms), and escalates to
-    /// `SIGKILL` if the leader or any descendant process in `-pid` remains alive, then reaps `pid`.
+    /// Terminates the entire POSIX process group `-group.pgid` safely even inside a cancelled `Task`:
+    /// sends `SIGTERM`, waits up to `gracePeriodNanoseconds` using an uncancellable timer (zero CPU spin),
+    /// and escalates to `SIGKILL` on `-group.pgid` (only signalling `group.pid` when `!leaderReaped`),
+    /// then reaps the leader cleanly.
+    public static func terminateProcessGroup(
+        _ group: SpawnedProcessGroup,
+        gracePeriodNanoseconds: UInt64 = defaultGracePeriodNanoseconds
+    ) async {
+        let pgid = group.pgid
+        guard group.pid > 0, pgid > 0 else { return }
+
+        _ = Darwin.kill(-pgid, SIGTERM)
+
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ gracePeriodNanoseconds
+        let pollStepNs: UInt64 = 15_000_000
+
+        while true {
+            let leaderReaped = group.pollReapLeader()
+            if leaderReaped && !isProcessGroupAlive(pid: pgid) {
+                return
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadline {
+                break
+            }
+            let sleepNs = min(pollStepNs, deadline - now)
+            await uncancellableSleep(nanoseconds: sleepNs)
+        }
+
+        // Escalate to SIGKILL on the process group; only target leader PID directly if not yet reaped.
+        if isProcessGroupAlive(pid: pgid) {
+            _ = Darwin.kill(-pgid, SIGKILL)
+        }
+        group.killLeaderIfUnreaped(SIGKILL)
+
+        if !group.isLeaderReaped {
+            group.waitReapLeader()
+        }
+
+        // Brief uncancellable wait so kernel tears down any SIGKILLed grandchildren in the group.
+        let killDeadline = DispatchTime.now().uptimeNanoseconds &+ 250_000_000
+        while isProcessGroupAlive(pid: pgid) {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= killDeadline {
+                break
+            }
+            await uncancellableSleep(nanoseconds: min(10_000_000, killDeadline - now))
+        }
+    }
+
+    /// PID-based convenience overload delegating to the lock-protected `SpawnedProcessGroup` teardown.
     public static func terminateProcessGroup(
         pid: pid_t,
         gracePeriodNanoseconds: UInt64 = defaultGracePeriodNanoseconds
     ) async {
         guard pid > 0 else { return }
+        await terminateProcessGroup(
+            SpawnedProcessGroup(pid: pid, pgid: pid),
+            gracePeriodNanoseconds: gracePeriodNanoseconds
+        )
+    }
 
-        _ = Darwin.kill(-pid, SIGTERM)
-
-        var leaderReaped = false
-        var status: Int32 = 0
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ gracePeriodNanoseconds
-        let pollStepNs: UInt64 = 15_000_000
-
-        while DispatchTime.now().uptimeNanoseconds < deadline {
-            if !leaderReaped {
-                let waited = Darwin.waitpid(pid, &status, WNOHANG)
-                if waited == pid || (waited == -1 && errno == ECHILD) {
-                    leaderReaped = true
-                }
+    /// Sleeps for `nanoseconds` without short-circuiting when the calling Swift `Task` is cancelled.
+    private static func uncancellableSleep(nanoseconds: UInt64) async {
+        guard nanoseconds > 0 else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let clamped = Int(min(nanoseconds, UInt64(Int.max)))
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                deadline: .now() + DispatchTimeInterval.nanoseconds(clamped)
+            ) {
+                continuation.resume()
             }
-            if leaderReaped && !isProcessGroupAlive(pid: pid) {
-                return
-            }
-            try? await Task.sleep(nanoseconds: pollStepNs)
-        }
-
-        // Escalate to SIGKILL on the entire process group to guarantee zero orphan descendants.
-        _ = Darwin.kill(-pid, SIGKILL)
-        _ = Darwin.kill(pid, SIGKILL)
-
-        if !leaderReaped {
-            var reapStatus: Int32 = 0
-            while true {
-                let waited = Darwin.waitpid(pid, &reapStatus, 0)
-                if waited == -1 && errno == EINTR {
-                    continue
-                }
-                break
-            }
-        }
-
-        // Brief wait so kernel tears down any SIGKILLed grandchildren in the group.
-        let killDeadline = DispatchTime.now().uptimeNanoseconds &+ 250_000_000
-        while isProcessGroupAlive(pid: pid) && DispatchTime.now().uptimeNanoseconds < killDeadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
         }
     }
 }
@@ -354,6 +487,17 @@ public enum ShellRisk {
         "PGPASSWORD",
         "MYSQL_PWD",
         "__CFBUNDLEIDENTIFIER",
+        // Defense-in-depth shell startup and interpreter hook injection variables.
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "IFS",
+        "ZDOTDIR",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "NODE_OPTIONS",
+        "RUBYOPT",
+        "PERL5OPT",
     ]
 
     private static let shellEnvBlockedSubstrings: [String] = [
@@ -1130,9 +1274,14 @@ public enum ShellRisk {
 
     private static func extractDollarSubshell(
         _ bytes: [UInt8],
-        start: Int
+        start: Int,
+        arithDepth: Int = 0
     ) -> (subs: [String], arithFlags: [String], nextIdx: Int, ok: Bool) {
         let n = bytes.count
+        let depthExceededReason = "excessive nested arithmetic/command substitution depth"
+        if arithDepth > maxGroupNestingDepth {
+            return ([], [depthExceededReason], n, false)
+        }
         var subs: [String] = []
         let arithFlags: [String] = []
 
@@ -1169,7 +1318,14 @@ public enum ShellRisk {
                         if !isArithNested {
                             localAF.append("arithmetic expansion contains nested command substitution")
                         }
-                        let (nestedSubs, nestedAF, nIdx, nOK) = extractDollarSubshell(bytes, start: i)
+                        let (nestedSubs, nestedAF, nIdx, nOK) = extractDollarSubshell(
+                            bytes,
+                            start: i,
+                            arithDepth: arithDepth + 1
+                        )
+                        if !nOK && nestedAF.contains(depthExceededReason) {
+                            return ([], [depthExceededReason], n, false)
+                        }
                         if isArithNested && !nestedSubs.isEmpty {
                             localAF.append("arithmetic expansion contains nested command substitution")
                         }
@@ -1211,7 +1367,14 @@ public enum ShellRisk {
                     if !isArithNested {
                         localAF.append("arithmetic expansion contains nested command substitution")
                     }
-                    let (nestedSubs, nestedAF, nIdx, nOK) = extractDollarSubshell(bytes, start: i)
+                    let (nestedSubs, nestedAF, nIdx, nOK) = extractDollarSubshell(
+                        bytes,
+                        start: i,
+                        arithDepth: arithDepth + 1
+                    )
+                    if !nOK && nestedAF.contains(depthExceededReason) {
+                        return ([], [depthExceededReason], n, false)
+                    }
                     if isArithNested && !nestedSubs.isEmpty {
                         localAF.append("arithmetic expansion contains nested command substitution")
                     }
@@ -2046,18 +2209,18 @@ public enum ShellRisk {
         return lower
     }
 
-    /// Mirrors Go's `path.Base`.
+    /// Mirrors Go's `path.Base` using UTF-8 bytes (immune to Unicode combining marks after `/`).
     private static func posixPathBase(_ path: String) -> String {
         if path.isEmpty { return "." }
-        var p = path
-        while p.count > 1 && p.hasSuffix("/") {
-            p.removeLast()
+        var bytes = Array(path.utf8)
+        while bytes.count > 1 && bytes.last == UInt8(ascii: "/") {
+            bytes.removeLast()
         }
-        if p == "/" { return "/" }
-        if let idx = p.lastIndex(of: "/") {
-            return String(p[p.index(after: idx)...])
+        if bytes.count == 1 && bytes[0] == UInt8(ascii: "/") { return "/" }
+        if let idx = bytes.lastIndex(of: UInt8(ascii: "/")) {
+            return String(decoding: bytes[(idx + 1)...], as: UTF8.self)
         }
-        return p
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     private static func isOutputRedirectOp(_ op: String) -> Bool {
@@ -2079,7 +2242,7 @@ public enum ShellRisk {
         ]
         for p in systemPrefixes {
             let trimmedPrefix = String(p.dropLast())
-            if norm.hasPrefix(p) || norm == trimmedPrefix {
+            if norm.utf8.starts(with: p.utf8) || norm == trimmedPrefix {
                 return true
             }
         }
@@ -2810,10 +2973,17 @@ public enum ShellRisk {
     ) -> (hasExec: Bool, hasWrite: Bool, writeTarget: String) {
         var hasWrite = false
         var writeTarget = ""
-        let stmts = expr.split(whereSeparator: { $0 == ";" || $0 == "\n" })
-        for rawStmt in stmts {
-            let s = String(rawStmt).trimmingCharacters(in: .whitespacesAndNewlines)
-            if s.isEmpty || s.hasPrefix("#") { continue }
+        // Split strictly on UTF-8 bytes `;` and `\n` so CRLF (`\r\n`) is NEVER fused into a single
+        // Swift Character grapheme cluster that would bypass `\n` statement splitting.
+        let exprBytes = Array(expr.utf8)
+        let stmts = exprBytes.split(
+            omittingEmptySubsequences: false,
+            whereSeparator: { $0 == UInt8(ascii: ";") || $0 == UInt8(ascii: "\n") }
+        )
+        for rawSlice in stmts {
+            let s = String(decoding: rawSlice, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.isEmpty || s.utf8.first == UInt8(ascii: "#") { continue }
             let sBytes = Array(s.utf8)
             let idx = skipSedAddress(sBytes)
             if idx >= sBytes.count { continue }
@@ -3023,7 +3193,7 @@ public enum ShellRisk {
         ]
         for p in systemPrefixes {
             let trimmedPrefix = String(p.dropLast())
-            if norm.hasPrefix(p) || norm == trimmedPrefix {
+            if norm.utf8.starts(with: p.utf8) || norm == trimmedPrefix {
                 return true
             }
         }
@@ -3051,8 +3221,8 @@ public enum ShellRisk {
                 && ((normBytes[0] >= UInt8(ascii: "A") && normBytes[0] <= UInt8(ascii: "Z"))
                     || (normBytes[0] >= UInt8(ascii: "a") && normBytes[0] <= UInt8(ascii: "z")))
                 && normBytes[1] == UInt8(ascii: ":")
-            if norm == "-" || norm.contains("..") || norm.hasPrefix("/") || hasDrive
-                || norm.hasPrefix("~") || norm.contains("$") || norm.contains("%")
+            if norm == "-" || norm.contains("..") || norm.utf8.starts(with: "/".utf8) || hasDrive
+                || norm.utf8.starts(with: "~".utf8) || norm.contains("$") || norm.contains("%")
             {
                 tier = maxTier(tier, .write)
                 reason = "\(cmd) navigates outside local relative workspace: \(t)"
@@ -3078,10 +3248,13 @@ public enum ShellRisk {
 
     private static func isPowerShellEncodedFlag(_ arg: String) -> Bool {
         let al = arg.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if al.count < 2 || (!al.hasPrefix("-") && !al.hasPrefix("/")) {
+        let alBytes = Array(al.utf8)
+        guard alBytes.count >= 2,
+              alBytes[0] == UInt8(ascii: "-") || alBytes[0] == UInt8(ascii: "/")
+        else {
             return false
         }
-        let norm = "-" + String(al.dropFirst())
+        let norm = "-" + String(decoding: alBytes[1...], as: UTF8.self)
         return norm == "-ec" || "-encodedcommand".hasPrefix(norm)
     }
 

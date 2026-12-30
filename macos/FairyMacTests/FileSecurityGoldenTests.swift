@@ -349,5 +349,109 @@ final class FileSecurityGoldenTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: outsideTarget, encoding: .utf8), "original-outside-content")
         let stage3Files = try fm.contentsOfDirectory(atPath: stage3Dir.path)
         XCTAssertFalse(stage3Files.contains(where: { $0.hasPrefix(".fairy-tmp-") }))
+
+        // Verify default created file permissions are strictly 0o600 (respecting user umask, never world/group-readable).
+        var writtenStat = stat()
+        XCTAssertEqual(Darwin.lstat(written.realPath, &writtenStat), 0)
+        XCTAssertEqual(writtenStat.st_mode & 0o777, 0o600, "Default atomicWriteWithinAuthorizedRoots permissions must be 0o600")
+    }
+
+    func testUnicodeCombiningMarkUTF8BoundarySafety() {
+        XCTAssertTrue(
+            FileSecurity.hasRelativeParentEscape("../\u{0301}secret"),
+            "Combining acute accent after '/' must not mask '../' parent escape"
+        )
+        XCTAssertTrue(
+            FileSecurity.checkSensitivePath("/etc/\u{0301}file").blocked,
+            "Combining acute accent after '/etc/' must not bypass system directory blocklist"
+        )
+        XCTAssertTrue(
+            FileSecurity.checkSensitivePath("/Users/alice/.ssh/\u{0301}config").blocked,
+            "Combining acute accent after '.ssh/' must not bypass sensitive directory blocklist"
+        )
+        XCTAssertEqual(
+            FileSecurity.posixDirname("/Users/alice/work/\u{0301}file"),
+            "/Users/alice/work",
+            "posixDirname must split on UTF-8 '/' even when followed by a combining mark"
+        )
+        let cleanedAbs = FileSecurity.posixPathClean("/\u{0301}etc/passwd")
+        XCTAssertEqual(cleanedAbs, "/\u{0301}etc/passwd")
+        XCTAssertEqual(cleanedAbs.utf8.first, UInt8(ascii: "/"), "Leading '/' must be preserved as absolute path")
+    }
+
+    func testUnresolvedMacOSSymlinkRootsAndRelativeDotRoot() throws {
+        let fm = FileManager.default
+
+        // 1. Raw un-realpathed /tmp/... (where /tmp -> private/tmp on macOS)
+        let rawTmpAuth = "/tmp/fairy-rawtmp-\(UUID().uuidString)"
+        try fm.createDirectory(atPath: rawTmpAuth, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: rawTmpAuth) }
+
+        let rawTmpTarget = rawTmpAuth + "/sub/notes.txt"
+        XCTAssertNoThrow(
+            try FileSecurity.rejectEscapingSymlinkAncestors(
+                path: rawTmpTarget,
+                authorizedRoots: [rawTmpAuth]
+            ),
+            "Un-realpathed /tmp authorized root must stop before OS /tmp symlink"
+        )
+        let writtenTmp = try FileSecurity.atomicWriteWithinAuthorizedRoots(
+            targetPath: rawTmpTarget,
+            data: Data("tmp-ok".utf8),
+            authorizedRoots: [rawTmpAuth]
+        )
+        XCTAssertEqual(try String(contentsOfFile: writtenTmp.realPath, encoding: .utf8), "tmp-ok")
+
+        // 2. Raw un-realpathed /var/folders/... (FileManager.default.temporaryDirectory on macOS)
+        let rawVarAuth = fm.temporaryDirectory
+            .appendingPathComponent("fairy-rawvar-\(UUID().uuidString)", isDirectory: true)
+            .path
+        try fm.createDirectory(atPath: rawVarAuth, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: rawVarAuth) }
+
+        let rawVarTarget = rawVarAuth + "/nested/data.txt"
+        XCTAssertNoThrow(
+            try FileSecurity.rejectEscapingSymlinkAncestors(
+                path: rawVarTarget,
+                authorizedRoots: [rawVarAuth]
+            ),
+            "Un-realpathed /var/folders authorized root must stop before OS /var symlink"
+        )
+        let writtenVar = try FileSecurity.atomicWriteWithinAuthorizedRoots(
+            targetPath: rawVarTarget,
+            data: Data("var-ok".utf8),
+            authorizedRoots: [rawVarAuth]
+        )
+        XCTAssertEqual(try String(contentsOfFile: writtenVar.realPath, encoding: .utf8), "var-ok")
+
+        // 3. Escaping symlink inside un-realpathed /tmp root MUST still be blocked!
+        let escapingLink = rawTmpAuth + "/escape"
+        try fm.createSymbolicLink(atPath: escapingLink, withDestinationPath: "/etc")
+        XCTAssertThrowsError(
+            try FileSecurity.rejectEscapingSymlinkAncestors(
+                path: escapingLink + "/passwd",
+                authorizedRoots: [rawTmpAuth]
+            )
+        ) { err in
+            XCTAssertTrue(
+                err as? FileSecurityError == .pathOutsideAuthorizedDirs
+                    || {
+                        if case .sensitiveFileBlocked = err as? FileSecurityError { return true }
+                        return false
+                    }()
+            )
+        }
+
+        // 4. Relative authorized root "." resolves against current working directory like Go.
+        let prevCWD = fm.currentDirectoryPath
+        XCTAssertTrue(fm.changeCurrentDirectoryPath(rawVarAuth))
+        defer { _ = fm.changeCurrentDirectoryPath(prevCWD) }
+
+        let dotResolved = try FileSecurity.resolveAndValidateFS(
+            dirs: [AuthorizedDir(alias: "cwd", path: ".")],
+            rawPath: "nested/data.txt"
+        )
+        XCTAssertEqual(dotResolved.relPath, "nested/data.txt")
+        XCTAssertEqual(dotResolved.displayPath, "cwd/nested/data.txt")
     }
 }

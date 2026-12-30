@@ -1,3 +1,4 @@
+import Darwin
 import FairyCore
 import Foundation
 import SQLite3
@@ -184,6 +185,7 @@ public struct LegacyMigrationReport: Sendable, Equatable {
     public let migratedLocalToolsByUser: [String: LegacyLocalToolsConfig]
     public let migratedKeychainCredentials: Bool
     public let skippedExistingKeychainCredentials: Bool
+    public let keychainMigrationDeferred: Bool
 
     public init(
         status: Status,
@@ -191,7 +193,8 @@ public struct LegacyMigrationReport: Sendable, Equatable {
         migratedMetaKeys: [String] = [],
         migratedLocalToolsByUser: [String: LegacyLocalToolsConfig] = [:],
         migratedKeychainCredentials: Bool = false,
-        skippedExistingKeychainCredentials: Bool = false
+        skippedExistingKeychainCredentials: Bool = false,
+        keychainMigrationDeferred: Bool = false
     ) {
         self.status = status
         self.sourceDatabasePath = sourceDatabasePath
@@ -199,14 +202,31 @@ public struct LegacyMigrationReport: Sendable, Equatable {
         self.migratedLocalToolsByUser = migratedLocalToolsByUser
         self.migratedKeychainCredentials = migratedKeychainCredentials
         self.skippedExistingKeychainCredentials = skippedExistingKeychainCredentials
+        self.keychainMigrationDeferred = keychainMigrationDeferred
     }
 }
 
 /// One-shot, idempotent, strictly read-only migrator from legacy MyGo `fairy_cache.db`
-/// and legacy `"fairy"` Keychain service into `FairyMac` 4.0.
+/// and legacy MyGo Keychain services into `FairyMac` 4.0.
 public final class LegacyMyGoMigrator: @unchecked Sendable {
-    /// Persistent `UserDefaults` marker ensuring migration executes at most once.
+    /// Persistent `UserDefaults` marker ensuring migration executes at most once once both
+    /// SQLite and Keychain phases have completed without transient errors.
     public static let migrationMarkerKey = "legacy_mygo_migrated_v4"
+    /// Phase marker for read-only SQLite migration.
+    public static let sqliteMigrationMarkerKey = "legacy_mygo_sqlite_migrated_v4"
+    /// Phase marker for Keychain migration (only set when Keychain access succeeds or returns not-found).
+    public static let keychainMigrationMarkerKey = "legacy_mygo_keychain_migrated_v4"
+    private static let cachedLegacyDeviceIDKey = "legacy_mygo_cached_device_id_v4"
+    private static let cachedLegacyUserIDKey = "legacy_mygo_cached_user_id_v4"
+
+    /// Default ordered legacy MyGo Keychain services scanned for `fairyrefresh_token` and
+    /// `fairy.v1.refresh_token` (production app, unbundled dev app, dev bundle, lowercase fallback).
+    public static let defaultLegacyKeychainServices: [String] = [
+        KeychainTokenStore.primaryService,
+        "Fairy",
+        "com.eloxt.fairy.dev",
+        KeychainTokenStore.legacyService,
+    ]
 
     /// Target `UserDefaults` keys aligned with `FairyMac` and `FairyCore`.
     public static let clientInstanceIDDefaultsKey = "com.eloxt.fairy.clientInstanceID"
@@ -220,9 +240,14 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
     private let candidateDatabasePaths: [URL]
     private let keychainBackend: (any KeychainStorageBackend)?
     private let primaryKeychainService: String
-    private let legacyKeychainService: String
+    private let legacyKeychainServices: [String]
     private let keychainAccount: String
     private let fallbackDeviceID: String
+
+    /// Tombstone account matching `KeychainTokenStore.legacyTombstoneAccount` (`"\(account).legacy_migrated"`).
+    public var legacyTombstoneAccount: String {
+        "\(keychainAccount).legacy_migrated"
+    }
 
     public static func defaultCandidateDatabasePaths(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
         [
@@ -247,6 +272,7 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
         keychainBackend: (any KeychainStorageBackend)? = SystemKeychainBackend(),
         primaryKeychainService: String = KeychainTokenStore.primaryService,
         legacyKeychainService: String = KeychainTokenStore.legacyService,
+        legacyKeychainServices: [String]? = nil,
         keychainAccount: String = KeychainTokenStore.accountKey(forServerURL: "https://fairy.eloxt.cn"),
         fallbackDeviceID: String = ""
     ) {
@@ -254,9 +280,30 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
         self.candidateDatabasePaths = candidateDatabasePaths ?? Self.defaultCandidateDatabasePaths()
         self.keychainBackend = keychainBackend
         self.primaryKeychainService = primaryKeychainService
-        self.legacyKeychainService = legacyKeychainService
         self.keychainAccount = keychainAccount
         self.fallbackDeviceID = fallbackDeviceID
+
+        // Deduplicate candidate legacy services while preserving strict priority order:
+        // [primaryKeychainService ("com.eloxt.fairy"), "Fairy", "com.eloxt.fairy.dev", "fairy"]
+        let rawList: [String]
+        if let explicit = legacyKeychainServices {
+            rawList = explicit
+        } else if legacyKeychainService != KeychainTokenStore.legacyService
+            && legacyKeychainService != primaryKeychainService
+        {
+            rawList = [primaryKeychainService, legacyKeychainService] + Self.defaultLegacyKeychainServices
+        } else {
+            rawList = [primaryKeychainService] + Self.defaultLegacyKeychainServices
+        }
+        var seen: Set<String> = []
+        var ordered: [String] = []
+        for svc in rawList {
+            let trimmed = svc.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && seen.insert(trimmed).inserted {
+                ordered.append(trimmed)
+            }
+        }
+        self.legacyKeychainServices = ordered
     }
 
     /// Loads a previously migrated (or saved) `LegacyLocalToolsConfig` for `userID` from `defaults`.
@@ -274,85 +321,137 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
     }
 
     /// Executes one-shot read-only migration if `legacy_mygo_migrated_v4` is not yet set.
-    /// - Strictly opens legacy SQLite databases with `SQLITE_OPEN_READONLY` (never modifies legacy DB).
-    /// - Gracefully skips missing or corrupted databases without crashing.
+    /// - Strictly copies legacy SQLite DB (+ optional `-wal`/`-shm`) to a private temp snapshot
+    ///   before opening with `SQLITE_OPEN_READONLY` (zero bytes written to legacy directory, works
+    ///   even on `0555` read-only directories with uncheckpointed WAL data).
+    /// - Migrates ALL `user_id` rows from `local_tool_settings` into isolated per-user keys.
     /// - Never overwrites values the user already modified in `FairyMac` 4.0.
     /// - Enforces `actions_unified_v220` anti-privilege-escalation rules.
+    /// - Retries Keychain migration on a later launch if a transient error (e.g., locked Keychain) occurs.
     @discardableResult
     public func migrateIfNeeded(preferredUserID: String? = nil) -> LegacyMigrationReport {
         if defaults.bool(forKey: Self.migrationMarkerKey) {
             return LegacyMigrationReport(status: .alreadyMigrated)
         }
 
-        // Always attempt safe Keychain migration even if SQLite file is absent.
         var migratedMetaKeys: [String] = []
         var migratedLocalTools: [String: LegacyLocalToolsConfig] = [:]
         var resolvedLastUserID = preferredUserID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var resolvedDeviceID = fallbackDeviceID
+        if resolvedLastUserID.isEmpty {
+            resolvedLastUserID = defaults.string(forKey: Self.cachedLegacyUserIDKey) ?? ""
+        }
+        var resolvedDeviceID = fallbackDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resolvedDeviceID.isEmpty {
+            resolvedDeviceID = defaults.string(forKey: Self.cachedLegacyDeviceIDKey) ?? ""
+        }
         var sourceDBPath: String?
         var status: LegacyMigrationReport.Status = .noLegacyDatabaseFound
 
-        if let dbURL = firstExistingDatabaseURL() {
-            sourceDBPath = dbURL.path
-            var db: OpaquePointer?
-            let openRC = sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY, nil)
-            if openRC == SQLITE_OK, let db {
-                defer { sqlite3_close(db) }
+        let sqliteAlreadyDone = defaults.bool(forKey: Self.sqliteMigrationMarkerKey)
+        if !sqliteAlreadyDone {
+            if let dbURL = firstExistingDatabaseURL() {
+                sourceDBPath = dbURL.path
+                if let snapshot = createReadOnlySQLiteSnapshot(from: dbURL) {
+                    defer { snapshot.cleanup() }
+                    var db: OpaquePointer?
+                    let openRC = sqlite3_open_v2(snapshot.databaseURL.path, &db, SQLITE_OPEN_READONLY, nil)
+                    if openRC == SQLITE_OK, let db {
+                        defer { sqlite3_close(db) }
 
-                // Verify the file is a valid readable SQLite schema before extracting tables.
-                if isReadableSQLiteDatabase(db) {
-                    let meta = readMetaTable(db)
-                    migratedMetaKeys = applyMetaToDefaults(meta)
+                        // Verify the file is a valid readable SQLite schema before extracting tables.
+                        if isReadableSQLiteDatabase(db) {
+                            let meta = readMetaTable(db)
+                            migratedMetaKeys = applyMetaToDefaults(meta)
 
-                    if resolvedLastUserID.isEmpty,
-                       let metaUser = meta["last_user_id"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !metaUser.isEmpty
-                    {
-                        resolvedLastUserID = metaUser
-                    }
-                    if resolvedDeviceID.isEmpty,
-                       let metaDevice = meta["device_id"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !metaDevice.isEmpty
-                    {
-                        resolvedDeviceID = metaDevice
-                    }
+                            if resolvedLastUserID.isEmpty,
+                               let metaUser = meta["last_user_id"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !metaUser.isEmpty
+                            {
+                                resolvedLastUserID = metaUser
+                            }
+                            if resolvedDeviceID.isEmpty,
+                               let metaDevice = meta["device_id"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !metaDevice.isEmpty
+                            {
+                                resolvedDeviceID = metaDevice
+                            }
 
-                    let rawConfigs = readLocalToolSettings(db, preferredUserID: preferredUserID)
-                    for (uid, rawJSON) in rawConfigs {
-                        guard let data = rawJSON.data(using: .utf8),
-                              let decoded = try? JSONDecoder().decode(LegacyLocalToolsConfig.self, from: data)
-                        else {
-                            continue
+                            // Migrate ALL user accounts in local_tool_settings (never drop sibling accounts).
+                            let rawConfigs = readLocalToolSettings(db)
+                            for (uid, rawJSON) in rawConfigs {
+                                guard let data = rawJSON.data(using: .utf8),
+                                      let decoded = try? JSONDecoder().decode(LegacyLocalToolsConfig.self, from: data)
+                                else {
+                                    continue
+                                }
+                                let normalized = decoded.normalizedForV4Migration()
+                                let storageKey = Self.localToolsDefaultsKey(forUserID: uid)
+                                // Never overwrite settings already customized in FairyMac 4.0.
+                                if defaults.object(forKey: storageKey) == nil,
+                                   let encoded = try? JSONEncoder().encode(normalized)
+                                {
+                                    defaults.set(encoded, forKey: storageKey)
+                                    migratedLocalTools[uid] = normalized
+                                }
+                            }
+                            status = .migrated
+                        } else {
+                            status = .degradedOnCorruptDatabase
                         }
-                        let normalized = decoded.normalizedForV4Migration()
-                        let storageKey = Self.localToolsDefaultsKey(forUserID: uid)
-                        // Never overwrite settings already customized in FairyMac 4.0.
-                        if defaults.object(forKey: storageKey) == nil,
-                           let encoded = try? JSONEncoder().encode(normalized)
-                        {
-                            defaults.set(encoded, forKey: storageKey)
-                            migratedLocalTools[uid] = normalized
-                        }
+                    } else {
+                        if let db { sqlite3_close(db) }
+                        status = .degradedOnCorruptDatabase
                     }
-                    status = .migrated
                 } else {
                     status = .degradedOnCorruptDatabase
                 }
-            } else {
-                if let db { sqlite3_close(db) }
-                status = .degradedOnCorruptDatabase
+            }
+            defaults.set(true, forKey: Self.sqliteMigrationMarkerKey)
+        }
+
+        if !resolvedLastUserID.isEmpty {
+            defaults.set(resolvedLastUserID, forKey: Self.cachedLegacyUserIDKey)
+        }
+        if !resolvedDeviceID.isEmpty {
+            defaults.set(resolvedDeviceID, forKey: Self.cachedLegacyDeviceIDKey)
+        }
+
+        var migratedKeychain = false
+        var skippedKeychain = false
+        var keychainDeferred = false
+
+        if !defaults.bool(forKey: Self.keychainMigrationMarkerKey) {
+            let outcome = migrateKeychainCredentialsIfNeeded(
+                deviceID: resolvedDeviceID,
+                userID: resolvedLastUserID
+            )
+            switch outcome {
+            case .migrated:
+                migratedKeychain = true
+                defaults.set(true, forKey: Self.keychainMigrationMarkerKey)
+            case .skippedExistingPrimary:
+                skippedKeychain = true
+                defaults.set(true, forKey: Self.keychainMigrationMarkerKey)
+            case .noLegacyCredentials:
+                defaults.set(true, forKey: Self.keychainMigrationMarkerKey)
+            case .transientFailure:
+                // Never burn the completion marker on transient Keychain failures (e.g. locked keychain);
+                // allow automatic retry on a subsequent foreground launch.
+                keychainDeferred = true
             }
         }
 
-        let (migratedKeychain, skippedKeychain) = migrateKeychainCredentialsIfNeeded(
-            deviceID: resolvedDeviceID,
-            userID: resolvedLastUserID
-        )
         if status == .noLegacyDatabaseFound && migratedKeychain {
             status = .migrated
         }
 
-        defaults.set(true, forKey: Self.migrationMarkerKey)
+        if defaults.bool(forKey: Self.sqliteMigrationMarkerKey)
+            && defaults.bool(forKey: Self.keychainMigrationMarkerKey)
+        {
+            defaults.set(true, forKey: Self.migrationMarkerKey)
+            defaults.removeObject(forKey: Self.cachedLegacyDeviceIDKey)
+            defaults.removeObject(forKey: Self.cachedLegacyUserIDKey)
+        }
 
         return LegacyMigrationReport(
             status: status,
@@ -360,11 +459,62 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
             migratedMetaKeys: migratedMetaKeys,
             migratedLocalToolsByUser: migratedLocalTools,
             migratedKeychainCredentials: migratedKeychain,
-            skippedExistingKeychainCredentials: skippedKeychain
+            skippedExistingKeychainCredentials: skippedKeychain,
+            keychainMigrationDeferred: keychainDeferred
         )
     }
 
-    // MARK: - SQLite Read-Only Extraction
+    // MARK: - SQLite WAL-Safe Read-Only Extraction
+
+    private struct SQLiteSnapshot {
+        let directoryURL: URL
+        let databaseURL: URL
+
+        func cleanup() {
+            try? FileManager.default.removeItem(at: directoryURL)
+        }
+    }
+
+    /// Copies the legacy SQLite database plus any sibling `-wal` and `-shm` files into a private
+    /// disposable temporary directory (`0o700`) so `sqlite3_open_v2(..., SQLITE_OPEN_READONLY, nil)`
+    /// can read uncheckpointed WAL data without writing a single byte to the legacy directory
+    /// (even when the legacy directory is `chmod 0555` read-only).
+    private func createReadOnlySQLiteSnapshot(from sourceURL: URL) -> SQLiteSnapshot? {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent(
+            "fairy-legacy-mig-\(UUID().uuidString)",
+            isDirectory: true
+        )
+        do {
+            try fm.createDirectory(
+                at: tempRoot,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let dbName = sourceURL.lastPathComponent
+            let destDB = tempRoot.appendingPathComponent(dbName, isDirectory: false)
+            try copyReadableFile(from: sourceURL, to: destDB)
+
+            for suffix in ["-wal", "-shm"] {
+                let siblingSrc = URL(fileURLWithPath: sourceURL.path + suffix)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: siblingSrc.path, isDirectory: &isDir), !isDir.boolValue {
+                    let siblingDest = URL(fileURLWithPath: destDB.path + suffix)
+                    try copyReadableFile(from: siblingSrc, to: siblingDest)
+                }
+            }
+            return SQLiteSnapshot(directoryURL: tempRoot, databaseURL: destDB)
+        } catch {
+            try? fm.removeItem(at: tempRoot)
+            return nil
+        }
+    }
+
+    private func copyReadableFile(from src: URL, to dst: URL) throws {
+        let data = try Data(contentsOf: src)
+        try data.write(to: dst, options: .atomic)
+        _ = Darwin.chmod(dst.path, 0o600)
+    }
 
     private func firstExistingDatabaseURL() -> URL? {
         let fm = FileManager.default
@@ -409,32 +559,15 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
         return result
     }
 
-    private func readLocalToolSettings(
-        _ db: OpaquePointer,
-        preferredUserID: String?
-    ) -> [(userID: String, payload: String)] {
+    private func readLocalToolSettings(_ db: OpaquePointer) -> [(userID: String, payload: String)] {
         var rows: [(String, String)] = []
         var stmt: OpaquePointer?
-        let trimmedUID = preferredUserID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-        let sql: String
-        if trimmedUID.isEmpty {
-            sql = "SELECT user_id, payload FROM local_tool_settings;"
-        } else {
-            sql = "SELECT user_id, payload FROM local_tool_settings WHERE user_id = ?;"
-        }
+        let sql = "SELECT user_id, payload FROM local_tool_settings;"
 
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return rows
         }
         defer { sqlite3_finalize(stmt) }
-
-        if !trimmedUID.isEmpty {
-            let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            _ = trimmedUID.withCString { cStr in
-                sqlite3_bind_text(stmt, 1, cStr, -1, sqliteTransient)
-            }
-        }
 
         while sqlite3_step(stmt) == SQLITE_ROW {
             guard let uidPtr = sqlite3_column_text(stmt, 0),
@@ -538,59 +671,110 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
         }
     }
 
-    // MARK: - Keychain Migration ("fairy" -> "com.eloxt.fairy")
+    // MARK: - Keychain Migration (MyGo Legacy Services -> "com.eloxt.fairy" + Tombstone)
+
+    private enum KeychainMigrationOutcome {
+        case migrated
+        case skippedExistingPrimary
+        case noLegacyCredentials
+        case transientFailure
+    }
 
     private func migrateKeychainCredentialsIfNeeded(
         deviceID: String,
         userID: String
-    ) -> (migrated: Bool, skippedExisting: Bool) {
-        guard let backend = keychainBackend,
-              legacyKeychainService != primaryKeychainService
-        else {
-            return (false, false)
+    ) -> KeychainMigrationOutcome {
+        guard let backend = keychainBackend else {
+            return .noLegacyCredentials
         }
 
-        // Never overwrite existing credentials already stored under the new primary service.
-        if let existingPrimary = try? backend.readData(service: primaryKeychainService, account: keychainAccount),
-           !existingPrimary.isEmpty
-        {
-            return (false, true)
-        }
-
-        // 1. Check structured AuthCredentials JSON stored under the same account in legacy service.
-        if let legacyData = try? backend.readData(service: legacyKeychainService, account: keychainAccount),
-           let creds = try? FairyJSON.decoder.decode(AuthCredentials.self, from: legacyData),
-           (!creds.refreshToken.isEmpty || !creds.accessToken.isEmpty)
-        {
-            if (try? backend.writeData(legacyData, service: primaryKeychainService, account: keychainAccount)) != nil {
-                return (true, false)
-            }
-            return (false, false)
-        }
-
-        // 2. Check legacy MyGo raw refresh token accounts ("fairyrefresh_token", "fairy.v1.refresh_token").
-        for legacyAccount in KeychainTokenStore.legacyFallbackRefreshAccounts {
-            if let rawData = try? backend.readData(service: legacyKeychainService, account: legacyAccount),
-               let rawRefresh = String(data: rawData, encoding: .utf8)?
-                   .trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawRefresh.isEmpty
+        // 1. Check primary V4 account first; never overwrite existing credentials.
+        do {
+            if let existingPrimary = try backend.readData(service: primaryKeychainService, account: keychainAccount),
+               !existingPrimary.isEmpty
             {
-                let wrapped = AuthCredentials(
-                    accessToken: "",
-                    accessExpiresAt: Date.distantPast,
-                    refreshToken: rawRefresh,
-                    refreshExpiresAt: Date.distantFuture,
-                    deviceID: deviceID,
-                    userID: userID
+                try? backend.writeData(
+                    Data("1".utf8),
+                    service: primaryKeychainService,
+                    account: legacyTombstoneAccount
                 )
-                if let encoded = try? FairyJSON.encoder.encode(wrapped),
-                   (try? backend.writeData(encoded, service: primaryKeychainService, account: keychainAccount)) != nil
-                {
-                    return (true, false)
+                return .skippedExistingPrimary
+            }
+        } catch {
+            return .transientFailure
+        }
+
+        // 2. Honor existing legacy migration / logout tombstone so cleared credentials never resurrect.
+        do {
+            if let tombstone = try backend.readData(service: primaryKeychainService, account: legacyTombstoneAccount),
+               !tombstone.isEmpty
+            {
+                return .noLegacyCredentials
+            }
+        } catch {
+            return .transientFailure
+        }
+
+        // 3. Scan candidate legacy services in strict priority order:
+        //    [primaryKeychainService ("com.eloxt.fairy"), "Fairy", "com.eloxt.fairy.dev", "fairy"]
+        //    Same-service coexistence is safe because V4 uses "session:<url>" while legacy MyGo uses
+        //    "fairyrefresh_token" / "fairy.v1.refresh_token".
+        for legacyService in legacyKeychainServices {
+            // 3a. Structured AuthCredentials JSON under a distinct legacy service.
+            if legacyService != primaryKeychainService {
+                do {
+                    if let legacyData = try backend.readData(service: legacyService, account: keychainAccount),
+                       let creds = try? FairyJSON.decoder.decode(AuthCredentials.self, from: legacyData),
+                       (!creds.refreshToken.isEmpty || !creds.accessToken.isEmpty)
+                    {
+                        try backend.writeData(legacyData, service: primaryKeychainService, account: keychainAccount)
+                        try backend.writeData(
+                            Data("1".utf8),
+                            service: primaryKeychainService,
+                            account: legacyTombstoneAccount
+                        )
+                        return .migrated
+                    }
+                } catch {
+                    return .transientFailure
+                }
+            }
+
+            // 3b. Legacy MyGo raw refresh token accounts ("fairyrefresh_token", "fairy.v1.refresh_token").
+            for legacyAccount in KeychainTokenStore.legacyFallbackRefreshAccounts {
+                do {
+                    guard let rawData = try backend.readData(service: legacyService, account: legacyAccount),
+                          let rawRefresh = String(data: rawData, encoding: .utf8)?
+                              .trimmingCharacters(in: .whitespacesAndNewlines),
+                          !rawRefresh.isEmpty
+                    else {
+                        continue
+                    }
+
+                    let wrapped = AuthCredentials(
+                        accessToken: "",
+                        accessExpiresAt: Date.distantPast,
+                        refreshToken: rawRefresh,
+                        refreshExpiresAt: Date.distantFuture,
+                        deviceID: deviceID,
+                        userID: userID
+                    )
+                    guard let encoded = try? FairyJSON.encoder.encode(wrapped) else {
+                        continue
+                    }
+                    try backend.writeData(encoded, service: primaryKeychainService, account: keychainAccount)
+                    try backend.writeData(
+                        Data("1".utf8),
+                        service: primaryKeychainService,
+                        account: legacyTombstoneAccount
+                    )
+                    return .migrated
+                } catch {
+                    return .transientFailure
                 }
             }
         }
 
-        return (false, false)
+        return .noLegacyCredentials
     }
 }

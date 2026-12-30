@@ -233,7 +233,12 @@ public enum FileSecurity {
 
     /// Converts backslashes to forward slashes and trims surrounding whitespace.
     public static func normalizeSlash(_ raw: String) -> String {
-        trimGoSpace(raw).replacingOccurrences(of: "\\", with: "/")
+        let trimmed = trimGoSpace(raw)
+        var bytes = Array(trimmed.utf8)
+        for i in bytes.indices where bytes[i] == UInt8(ascii: "\\") {
+            bytes[i] = UInt8(ascii: "/")
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
     /// Rejects empty paths, NUL/control characters, and Windows UNC/device paths.
@@ -248,7 +253,7 @@ public enum FileSecurity {
                 return (true, "path contains control or NUL characters")
             }
         }
-        if trimmed.hasPrefix("\\\\") || trimmed.hasPrefix("//") {
+        if utf8HasPrefix(trimmed, "\\\\") || utf8HasPrefix(trimmed, "//") {
             return (true, "UNC and device paths are forbidden")
         }
         return (false, "")
@@ -258,11 +263,11 @@ public enum FileSecurity {
     /// Absolute paths are not evaluated by this helper.
     public static func hasRelativeParentEscape(_ raw: String) -> Bool {
         let norm = normalizeSlash(raw)
-        if norm.isEmpty || norm.hasPrefix("/") || hasWindowsDrivePrefix(norm) {
+        if norm.isEmpty || utf8HasPrefix(norm, "/") || hasWindowsDrivePrefix(norm) {
             return false
         }
         let cleaned = posixPathClean(norm)
-        return cleaned == ".." || cleaned.hasPrefix("../")
+        return cleaned == ".." || utf8HasPrefix(cleaned, "../")
     }
 
     /// Checks whether `rawPath` touches any blacklisted sensitive credential directory,
@@ -284,25 +289,25 @@ public enum FileSecurity {
                 cmp = drive + cmp
             }
             for prefix in blockedSystemPathPrefixes {
-                if cmp == prefix || cmp.hasPrefix(prefix + "/") {
+                if cmp == prefix || utf8HasPrefix(cmp, prefix + "/") {
                     return (true, "system sensitive directory \"\(prefix)\" is blocked")
                 }
             }
         }
 
         // Strip leading tilde home notation like ~/.ssh/id_rsa -> .ssh/id_rsa for segment matching.
-        if norm.hasPrefix("~/") {
-            norm = String(norm.dropFirst(2))
+        if utf8HasPrefix(norm, "~/") {
+            norm = utf8DropFirst(norm, 2)
         }
         if norm == "~" {
             return (false, "")
         }
 
-        let parts = norm.split(separator: "/", omittingEmptySubsequences: false)
+        let parts = utf8SplitSlash(norm)
         var nonEmpty: [String] = []
         nonEmpty.reserveCapacity(parts.count)
         for part in parts {
-            let seg = trimGoSpace(String(part))
+            let seg = trimGoSpace(part)
             if seg.isEmpty || seg == "." {
                 continue
             }
@@ -399,29 +404,27 @@ public enum FileSecurity {
         }
 
         var prefix = cmpRoot
-        if !prefix.hasSuffix("/") {
+        if !utf8HasSuffix(prefix, "/") {
             prefix.append("/")
         }
-        if !cmpTarget.hasPrefix(prefix) {
+        if !utf8HasPrefix(cmpTarget, prefix) {
             return ("", false)
         }
 
         // Preserve original casing from targetClean for the relative portion.
         var rawPrefixLen = rootClean.utf8.count
-        if !rootClean.hasSuffix("/") {
+        if !utf8HasSuffix(rootClean, "/") {
             rawPrefixLen += 1
         }
-        let targetUTF8 = targetClean.utf8
-        guard rawPrefixLen <= targetUTF8.count,
-              let splitIdx = targetUTF8.index(targetUTF8.startIndex, offsetBy: rawPrefixLen, limitedBy: targetUTF8.endIndex)
-        else {
+        let targetBytes = Array(targetClean.utf8)
+        guard rawPrefixLen <= targetBytes.count else {
             return ("", false)
         }
-        var rel = String(targetClean[splitIdx...])
+        var rel = String(decoding: targetBytes[rawPrefixLen...], as: UTF8.self)
         if rel.isEmpty {
             rel = "."
         }
-        if rel == ".." || rel.hasPrefix("../") {
+        if rel == ".." || utf8HasPrefix(rel, "../") {
             return ("", false)
         }
         return (rel, true)
@@ -469,7 +472,7 @@ public enum FileSecurity {
         let trimmed = trimGoSpace(rawPath)
         let norm = normalizeSlash(trimmed)
 
-        if norm == "~" || norm.hasPrefix("~/") {
+        if norm == "~" || utf8HasPrefix(norm, "~/") {
             let (blocked, blockReason) = checkSensitivePath(norm)
             if blocked {
                 throw FileSecurityError.sensitiveFileBlocked(blockReason)
@@ -477,7 +480,7 @@ public enum FileSecurity {
             throw FileSecurityError.pathOutsideAuthorizedDirs
         }
 
-        if norm.hasPrefix("/") || hasWindowsDrivePrefix(norm) {
+        if utf8HasPrefix(norm, "/") || hasWindowsDrivePrefix(norm) {
             return (posixPathClean(trimmed), nil)
         }
 
@@ -489,8 +492,8 @@ public enum FileSecurity {
             if norm == alias {
                 return (posixPathClean(d.path), d)
             }
-            if norm.hasPrefix(alias + "/") {
-                let sub = String(norm.dropFirst(alias.count + 1))
+            if utf8HasPrefix(norm, alias + "/") {
+                let sub = utf8DropFirst(norm, alias.utf8.count + 1)
                 return (joinPOSIXPath(d.path, sub), d)
             }
         }
@@ -506,11 +509,12 @@ public enum FileSecurity {
         var roots: [String] = []
         roots.reserveCapacity(dirs.count)
         for d in dirs {
-            let cleaned = posixPathClean(trimGoSpace(d.path))
-            if cleaned.isEmpty || cleaned == "." {
+            let trimmed = trimGoSpace(d.path)
+            if trimmed.isEmpty {
                 continue
             }
-            if case .success(let real) = darwinRealpath(cleaned) {
+            let absRoot = absolutePOSIXPath(trimmed)
+            if case .success(let real) = darwinRealpath(absRoot) {
                 roots.append(posixPathClean(real))
             }
         }
@@ -549,17 +553,18 @@ public enum FileSecurity {
         rawRoots.reserveCapacity(dirs.count)
 
         for d in dirs {
-            let cleanRoot = posixPathClean(trimGoSpace(d.path))
-            if cleanRoot.isEmpty || cleanRoot == "." {
+            let trimmedRoot = trimGoSpace(d.path)
+            if trimmedRoot.isEmpty {
                 continue
             }
-            guard case .success(let rr) = darwinRealpath(cleanRoot) else {
+            let absRoot = absolutePOSIXPath(trimmedRoot)
+            guard case .success(let rr) = darwinRealpath(absRoot) else {
                 continue
             }
             let cleanedReal = posixPathClean(rr)
             var alias = trimGoSpace(d.alias)
             if alias.isEmpty {
-                alias = (cleanedReal as NSString).lastPathComponent
+                alias = utf8Basename(cleanedReal)
             }
             realRootEntries.append(ResolvedRootEntry(alias: alias, realPath: cleanedReal))
             rawRoots.append(cleanedReal)
@@ -569,13 +574,7 @@ public enum FileSecurity {
         }
 
         let (candidate, _) = try resolveAliasInput(rawPath, dirs: dirs)
-        let absCandidate: String
-        if candidate.hasPrefix("/") {
-            absCandidate = posixPathClean(candidate)
-        } else {
-            let cwd = FileManager.default.currentDirectoryPath
-            absCandidate = posixPathClean(joinPOSIXPath(cwd, candidate))
-        }
+        let absCandidate = absolutePOSIXPath(candidate)
 
         let realTarget = try evalSymlinksTarget(absCandidate, allowNonExistent: options.allowNonExistent)
         let (matchedRoot, rel) = try validateAuthorizedPath(realRoots: rawRoots, realTarget: realTarget)
@@ -594,7 +593,7 @@ public enum FileSecurity {
             }
         }
 
-        var alias = (matchedRoot as NSString).lastPathComponent
+        var alias = utf8Basename(matchedRoot)
         for entry in realRootEntries where entry.realPath == matchedRoot {
             alias = entry.alias
             break
@@ -628,37 +627,49 @@ public enum FileSecurity {
             throw FileSecurityError.noAuthorizedDirs
         }
 
-        // Canonicalize roots so callers may pass either pre-realpathed or raw macOS paths
-        // (e.g. /var/folders/... vs /private/var/folders/...).
+        // Canonicalize roots while preserving pre-realpath boundaries (e.g. /tmp/... or /var/folders/...)
+        // whose verified realpath belongs to `realRoots`, so ancestor traversal stops at the authorized
+        // root instead of walking above it into macOS OS symlinks (/tmp -> private/tmp, /var -> private/var).
         var realRoots: [String] = []
+        var realRootSet: Set<String> = []
+        var stopBoundaries: Set<String> = []
         realRoots.reserveCapacity(authorizedRoots.count)
         for root in authorizedRoots {
             let trimmed = trimGoSpace(root)
             if trimmed.isEmpty {
                 continue
             }
-            let cleaned = posixPathClean(trimmed)
-            if case .success(let resolved) = darwinRealpath(cleaned) {
-                realRoots.append(posixPathClean(resolved))
+            let absRoot = absolutePOSIXPath(trimmed)
+            if case .success(let resolved) = darwinRealpath(absRoot) {
+                let cleanResolved = posixPathClean(resolved)
+                if realRootSet.insert(cleanResolved).inserted {
+                    realRoots.append(cleanResolved)
+                }
+                stopBoundaries.insert(cleanResolved)
+                stopBoundaries.insert(absRoot)
             } else {
-                realRoots.append(cleaned)
+                if realRootSet.insert(absRoot).inserted {
+                    realRoots.append(absRoot)
+                }
+                stopBoundaries.insert(absRoot)
             }
         }
         if realRoots.isEmpty {
             throw FileSecurityError.noAuthorizedDirs
         }
 
-        var cur = posixPathClean(targetPath)
+        var cur = absolutePOSIXPath(targetPath)
         while true {
             var st = stat()
-            if Darwin.lstat(cur, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK {
+            let lstatOK = Darwin.lstat(cur, &st) == 0
+            if lstatOK && (st.st_mode & S_IFMT) == S_IFLNK {
                 switch darwinRealpath(cur) {
                 case .success(let realLink):
                     _ = try validateAuthorizedPath(realRoots: realRoots, realTarget: posixPathClean(realLink))
                 case .failure:
                     if let linkTarget = darwinReadlink(cur) {
                         let resolvedHint: String
-                        if linkTarget.hasPrefix("/") {
+                        if utf8HasPrefix(linkTarget, "/") {
                             resolvedHint = linkTarget
                         } else {
                             resolvedHint = joinPOSIXPath(posixDirname(cur), linkTarget)
@@ -672,7 +683,15 @@ public enum FileSecurity {
                 }
             }
 
-            if realRoots.contains(cur) {
+            if stopBoundaries.contains(cur) {
+                break
+            }
+            // If `cur` is a real (non-symlink) existing directory whose realpath equals an authorized root
+            // (e.g. target under /tmp/auth while authorizedRoots passed /private/tmp/auth), stop here.
+            if lstatOK && (st.st_mode & S_IFMT) == S_IFDIR,
+               case .success(let resolvedCur) = darwinRealpath(cur),
+               realRootSet.contains(posixPathClean(resolvedCur))
+            {
                 break
             }
             let parent = posixDirname(cur)
@@ -705,13 +724,15 @@ public enum FileSecurity {
         data: Data,
         authorizedRoots: [String],
         createIntermediateDirs: Bool = true,
-        permissions: mode_t = 0o644,
+        permissions: mode_t = 0o600,
         testStageHook: (@Sendable (AtomicWriteStage) throws -> Void)? = nil
     ) throws -> ResolvedPath {
-        let dirs = authorizedRoots.map { root in
-            let cleaned = posixPathClean(trimGoSpace(root))
-            let alias = (cleaned as NSString).lastPathComponent
-            return AuthorizedDir(alias: alias.isEmpty ? "root" : alias, path: cleaned)
+        let dirs = authorizedRoots.compactMap { root -> AuthorizedDir? in
+            let trimmed = trimGoSpace(root)
+            guard !trimmed.isEmpty else { return nil }
+            let absRoot = absolutePOSIXPath(trimmed)
+            let alias = utf8Basename(absRoot)
+            return AuthorizedDir(alias: alias.isEmpty ? "root" : alias, path: absRoot)
         }
         return try atomicWriteWithinAuthorizedRoots(
             targetPath: targetPath,
@@ -730,7 +751,7 @@ public enum FileSecurity {
         data: Data,
         authorizedDirs: [AuthorizedDir],
         createIntermediateDirs: Bool = true,
-        permissions: mode_t = 0o644,
+        permissions: mode_t = 0o600,
         testStageHook: (@Sendable (AtomicWriteStage) throws -> Void)? = nil
     ) throws -> ResolvedPath {
         let resolved = try resolveAndValidateFS(
@@ -777,8 +798,12 @@ public enum FileSecurity {
 
         // Create temp file in the SAME directory with O_CREAT | O_EXCL | O_NOFOLLOW.
         let (tmpPath, fd) = try createExclusiveTempFile(inDirectory: finalParent, permissions: permissions)
+        var fdClosed = false
         var shouldUnlink = true
         defer {
+            if !fdClosed {
+                _ = Darwin.close(fd)
+            }
             if shouldUnlink {
                 _ = Darwin.unlink(tmpPath)
             }
@@ -787,19 +812,16 @@ public enum FileSecurity {
         do {
             try writeAllBytes(fd: fd, data: data)
             if Darwin.fsync(fd) != 0 {
-                _ = Darwin.close(fd)
                 throw FileSecurityError.ioError("Failed to fsync temporary file.")
             }
-            if Darwin.close(fd) != 0 {
+            let closeRC = Darwin.close(fd)
+            fdClosed = true
+            if closeRC != 0 {
                 throw FileSecurityError.ioError("Failed to close temporary file.")
-            }
-            if permissions != 0 {
-                _ = Darwin.chmod(tmpPath, permissions)
             }
         } catch let secErr as FileSecurityError {
             throw secErr
         } catch {
-            _ = Darwin.close(fd)
             throw FileSecurityError.ioError("Failed to write temporary file.")
         }
 
@@ -837,7 +859,7 @@ public enum FileSecurity {
                 _ = try validateAuthorizedPath(realRoots: realRoots, realTarget: posixPathClean(realLink))
             case .failure:
                 if let linkTarget = darwinReadlink(targetPath) {
-                    let hint = linkTarget.hasPrefix("/")
+                    let hint = utf8HasPrefix(linkTarget, "/")
                         ? linkTarget
                         : joinPOSIXPath(posixDirname(targetPath), linkTarget)
                     let (blocked, reason) = checkSensitivePath(hint)
@@ -854,7 +876,7 @@ public enum FileSecurity {
         inDirectory dir: String,
         permissions: mode_t
     ) throws -> (path: String, fd: Int32) {
-        let mode = permissions == 0 ? mode_t(0o644) : permissions
+        let mode = permissions == 0 ? mode_t(0o600) : permissions
         for _ in 0..<32 {
             let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
             let candidate = joinPOSIXPath(dir, ".fairy-tmp-\(token)")
@@ -915,7 +937,7 @@ public enum FileSecurity {
             if Darwin.lstat(cur, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
                 if let linkTarget = darwinReadlink(cur) {
                     let target: String
-                    if linkTarget.hasPrefix("/") {
+                    if utf8HasPrefix(linkTarget, "/") {
                         target = linkTarget
                     } else {
                         target = joinPOSIXPath(posixDirname(cur), linkTarget)
@@ -932,7 +954,7 @@ public enum FileSecurity {
             if parent == cur {
                 throw FileSecurityError.notFound(absPath)
             }
-            tail.append((cur as NSString).lastPathComponent)
+            tail.append(utf8Basename(cur))
             cur = parent
 
             switch darwinRealpath(cur) {
@@ -1019,30 +1041,31 @@ public enum FileSecurity {
     private static func cleanPurePath(_ p: String) -> (drive: String, cleaned: String, isAbs: Bool) {
         let norm = normalizeSlash(p)
         if hasWindowsDrivePrefix(norm) {
-            let drive = String(norm.prefix(2)).lowercased()
-            let rest = String(norm.dropFirst(2))
+            let normBytes = Array(norm.utf8)
+            let drive = String(decoding: normBytes.prefix(2), as: UTF8.self).lowercased()
+            let rest = utf8DropFirst(norm, 2)
             if rest.isEmpty || rest == "/" {
                 return (drive, "/", true)
             }
-            if !rest.hasPrefix("/") {
+            if !utf8HasPrefix(rest, "/") {
                 return (drive, posixPathClean(rest), false)
             }
             return (drive, posixPathClean(rest), true)
         }
-        if norm.hasPrefix("/") {
+        if utf8HasPrefix(norm, "/") {
             return ("", posixPathClean(norm), true)
         }
         return ("", posixPathClean(norm), false)
     }
 
-    /// Exact pure-Swift port of Go's `path.Clean`.
+    /// Exact pure-Swift UTF-8 byte port of Go's `path.Clean`.
     public static func posixPathClean(_ p: String) -> String {
         if p.isEmpty {
             return "."
         }
-        let rooted = p.hasPrefix("/")
-        let parts = p.split(separator: "/", omittingEmptySubsequences: false)
-        var stack: [Substring] = []
+        let rooted = utf8HasPrefix(p, "/")
+        let parts = utf8SplitSlash(p)
+        var stack: [String] = []
         stack.reserveCapacity(parts.count)
 
         for part in parts {
@@ -1069,18 +1092,41 @@ public enum FileSecurity {
         return stack.joined(separator: "/")
     }
 
-    private static func posixDirname(_ p: String) -> String {
+    /// UTF-8 byte-safe POSIX `dirname` matching Go's `path.Dir` (immune to combining marks after `/`).
+    public static func posixDirname(_ p: String) -> String {
         let cleaned = posixPathClean(p)
         if cleaned == "/" {
             return "/"
         }
-        guard let slashIdx = cleaned.lastIndex(of: "/") else {
+        let bytes = Array(cleaned.utf8)
+        guard let slashIdx = bytes.lastIndex(of: UInt8(ascii: "/")) else {
             return "."
         }
-        if slashIdx == cleaned.startIndex {
+        if slashIdx == 0 {
             return "/"
         }
-        return String(cleaned[..<slashIdx])
+        return String(decoding: bytes[..<slashIdx], as: UTF8.self)
+    }
+
+    private static func utf8Basename(_ p: String) -> String {
+        let cleaned = posixPathClean(p)
+        if cleaned == "/" {
+            return "/"
+        }
+        let bytes = Array(cleaned.utf8)
+        guard let slashIdx = bytes.lastIndex(of: UInt8(ascii: "/")) else {
+            return cleaned
+        }
+        return String(decoding: bytes[(slashIdx + 1)...], as: UTF8.self)
+    }
+
+    private static func absolutePOSIXPath(_ raw: String) -> String {
+        let cleaned = posixPathClean(raw)
+        if utf8HasPrefix(cleaned, "/") {
+            return cleaned
+        }
+        let cwd = FileManager.default.currentDirectoryPath
+        return posixPathClean(joinPOSIXPath(cwd, cleaned))
     }
 
     private static func joinPOSIXPath(_ base: String, _ component: String) -> String {
@@ -1090,10 +1136,39 @@ public enum FileSecurity {
         if component.isEmpty {
             return posixPathClean(base)
         }
-        if base.hasSuffix("/") {
+        if utf8HasSuffix(base, "/") {
             return posixPathClean(base + component)
         }
         return posixPathClean(base + "/" + component)
+    }
+
+    private static func utf8HasPrefix(_ s: String, _ prefix: String) -> Bool {
+        s.utf8.starts(with: prefix.utf8)
+    }
+
+    private static func utf8HasSuffix(_ s: String, _ suffix: String) -> Bool {
+        let sBytes = Array(s.utf8)
+        let sufBytes = Array(suffix.utf8)
+        guard sBytes.count >= sufBytes.count else { return false }
+        return sBytes[(sBytes.count - sufBytes.count)...].elementsEqual(sufBytes)
+    }
+
+    private static func utf8DropFirst(_ s: String, _ byteCount: Int) -> String {
+        let bytes = Array(s.utf8)
+        guard byteCount < bytes.count else { return "" }
+        return String(decoding: bytes[byteCount...], as: UTF8.self)
+    }
+
+    private static func utf8SplitSlash(_ s: String) -> [String] {
+        let bytes = Array(s.utf8)
+        var out: [String] = []
+        var start = 0
+        for i in bytes.indices where bytes[i] == UInt8(ascii: "/") {
+            out.append(String(decoding: bytes[start..<i], as: UTF8.self))
+            start = i + 1
+        }
+        out.append(String(decoding: bytes[start..<bytes.count], as: UTF8.self))
+        return out
     }
 
     private static func trimGoSpace(_ s: String) -> String {

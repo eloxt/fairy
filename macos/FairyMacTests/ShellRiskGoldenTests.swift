@@ -155,6 +155,16 @@ final class ShellRiskGoldenTests: XCTestCase {
             "REDIS_URL": "redis://localhost",
             "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
             "LD_PRELOAD": "/tmp/evil.so",
+            "BASH_ENV": "/tmp/inject.sh",
+            "ENV": "/tmp/inject_sh.sh",
+            "PROMPT_COMMAND": "id",
+            "IFS": ":",
+            "ZDOTDIR": "/tmp/zdot",
+            "PYTHONSTARTUP": "/tmp/pystart.py",
+            "PYTHONPATH": "/tmp/pylib",
+            "NODE_OPTIONS": "--require=/tmp/hook.js",
+            "RUBYOPT": "-r/tmp/hook",
+            "PERL5OPT": "-M/tmp/hook",
             "TMPDIR": "/tmp/original",
         ]
 
@@ -172,6 +182,8 @@ final class ShellRiskGoldenTests: XCTestCase {
             "GITHUB_TOKEN", "CUSTOM_TOKEN", "MY_SECRET", "DB_PASSWORD",
             "SERVICE_API_KEY", "DATABASE_URL", "REDIS_URL",
             "DYLD_INSERT_LIBRARIES", "LD_PRELOAD",
+            "BASH_ENV", "ENV", "PROMPT_COMMAND", "IFS", "ZDOTDIR",
+            "PYTHONSTARTUP", "PYTHONPATH", "NODE_OPTIONS", "RUBYOPT", "PERL5OPT",
         ]
         for key in forbiddenKeys {
             XCTAssertNil(clean[key], "Expected sensitive env var \(key) to be stripped")
@@ -260,10 +272,119 @@ final class ShellRiskGoldenTests: XCTestCase {
         XCTAssertGreaterThan(grandchildPID, 0)
         XCTAssertTrue(ProcessGroupRunner.isProcessAlive(pid: grandchildPID))
 
-        await ProcessGroupRunner.terminateProcessGroup(pid: spawned.pid, gracePeriodNanoseconds: 150_000_000)
+        await ProcessGroupRunner.terminateProcessGroup(spawned, gracePeriodNanoseconds: 150_000_000)
 
+        XCTAssertTrue(spawned.isLeaderReaped)
         XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: spawned.pid))
         XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: grandchildPID))
         XCTAssertFalse(ProcessGroupRunner.isProcessGroupAlive(pid: spawned.pid))
+    }
+
+    func testDeeplyNestedArithmeticExpansionFailsClosedWithoutStackOverflow() {
+        let depth = 200
+        let nested = "echo " + String(repeating: "$((", count: depth) + "1" + String(repeating: "))", count: depth)
+        let result = ShellRisk.analyze(nested)
+        XCTAssertEqual(
+            result.tier,
+            .highRisk,
+            "200-level nested $(( must fail-closed as high_risk without crashing; reasons=\(result.reasons)"
+        )
+    }
+
+    func testProcessGroupRunnerIsolatesParentFileDescriptorsWithCLOEXEC() async throws {
+        // Open an unrelated extra pipe in the parent that MUST NOT be inherited by the child.
+        var extraPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.pipe(&extraPipe), 0)
+        let extraRead = extraPipe[0]
+        let extraWrite = extraPipe[1]
+        defer { _ = Darwin.close(extraRead) }
+
+        // Open a stdout pipe to capture child output.
+        var outPipe: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.pipe(&outPipe), 0)
+        let outRead = outPipe[0]
+        let outWrite = outPipe[1]
+        defer { _ = Darwin.close(outRead) }
+
+        // Spawn a long-lived child that prints a marker and sleeps; also verifies stdin is /dev/null (EOF).
+        let spawned = try ProcessGroupRunner.spawnShell(
+            command: "cat; echo ready; sleep 30",
+            shellPath: "/bin/sh",
+            environment: ["PATH": "/usr/bin:/bin"],
+            stdoutFD: outWrite
+        )
+
+        // Close parent's write ends immediately after spawn.
+        _ = Darwin.close(extraWrite)
+        _ = Darwin.close(outWrite)
+
+        // If extraWrite leaked to the child, read(extraRead) would block forever!
+        // With POSIX_SPAWN_CLOEXEC_DEFAULT, read(extraRead) returns 0 (EOF) immediately.
+        var buf = [UInt8](repeating: 0, count: 16)
+        let nExtra = Darwin.read(extraRead, &buf, buf.count)
+        XCTAssertEqual(nExtra, 0, "Parent extra pipe write FD must NOT be inherited by child process")
+
+        // Also confirm child's stdin was bound to /dev/null (so `cat` immediately hit EOF) and stdout emitted `ready`.
+        var outBuf = [UInt8](repeating: 0, count: 64)
+        let nOut = Darwin.read(outRead, &outBuf, outBuf.count)
+        XCTAssertGreaterThan(nOut, 0)
+        let output = String(decoding: outBuf.prefix(nOut), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(output, "ready")
+
+        await ProcessGroupRunner.terminateProcessGroup(spawned, gracePeriodNanoseconds: 200_000_000)
+        XCTAssertTrue(spawned.isLeaderReaped)
+        XCTAssertFalse(ProcessGroupRunner.isProcessGroupAlive(pid: spawned.pgid))
+    }
+
+    func testTerminateProcessGroupHonorsGracePeriodInsideCancelledTask() async throws {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("fairy-pgid-cancelled-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let pidFile = workDir.appendingPathComponent("stubborn_cancel.pid")
+        let cmd = "trap '' TERM; (trap '' TERM; sleep 30) & echo $! > '\(pidFile.path)'; wait"
+        let spawned = try ProcessGroupRunner.spawnShell(
+            command: cmd,
+            shellPath: "/bin/sh",
+            workingDirectory: workDir.path,
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+
+        var grandchildPID: pid_t = 0
+        for _ in 0..<100 {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = pid_t(text),
+               parsed > 0
+            {
+                grandchildPID = parsed
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertGreaterThan(grandchildPID, 0)
+
+        let graceNs: UInt64 = 180_000_000
+        let cancelledTask = Task<UInt64, Never> {
+            // Ensure this task is already cancelled before entering terminateProcessGroup.
+            withUnsafeCurrentTask { $0?.cancel() }
+            XCTAssertTrue(Task.isCancelled)
+            let start = DispatchTime.now().uptimeNanoseconds
+            await ProcessGroupRunner.terminateProcessGroup(spawned, gracePeriodNanoseconds: graceNs)
+            return DispatchTime.now().uptimeNanoseconds &- start
+        }
+
+        let elapsedNs = await cancelledTask.value
+        XCTAssertGreaterThanOrEqual(
+            elapsedNs,
+            140_000_000,
+            "Grace period must wait in real time inside a cancelled Task (no 0ms busy-spin short-circuit)"
+        )
+        XCTAssertTrue(spawned.isLeaderReaped)
+        XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: spawned.pid))
+        XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: grandchildPID))
+        XCTAssertFalse(ProcessGroupRunner.isProcessGroupAlive(pid: spawned.pgid))
     }
 }
