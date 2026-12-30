@@ -825,7 +825,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		return fileErrResult(req, "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法写入本地文件。")
 	}
 	if !cfg.AllowFileWrite {
-		return fileErrResult(req, "disabled", "本机工具设置中尚未开启「允许新建和修改授权目录内的文件」。")
+		return fileErrResult(req, "disabled", "尚未开启文件写入权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。")
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id
 	// on actual file commits (never trust remote WS frame permission_mode to bypass local tiered mode).
@@ -994,7 +994,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		return fileErrResult(req, "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法编辑本地文件。")
 	}
 	if !cfg.AllowFileWrite {
-		return fileErrResult(req, "disabled", "本机工具设置中尚未开启「允许新建和修改授权目录内的文件」。")
+		return fileErrResult(req, "disabled", "尚未开启文件写入权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。")
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id
 	// on actual file commits (never trust remote WS frame permission_mode to bypass local tiered mode).

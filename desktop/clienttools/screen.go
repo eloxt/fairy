@@ -207,7 +207,7 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "screen_capture",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "本机工具设置中尚未开启「允许截屏查看当前画面」。",
+			ErrorMessage: "尚未开启截屏权限，请在「设置 → 权限 → 屏幕与剪贴板」中开启「允许截屏查看当前画面」。",
 		}
 	}
 

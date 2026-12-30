@@ -37,7 +37,10 @@ func renderRootView(sh *ShellUI) {
 		}
 		if g != model.GateReady {
 			sh.ActiveRoute.Set(RouteChat)
+			sh.SettingsTab.Set(SettingsTabGeneral)
+			sh.AdminTab.Set(AdminTabModels)
 			sh.PaletteState.Open.Set(false)
+			sh.GlobalSearchHits.Set(nil)
 			sh.NewBotDialogOpen.Set(false)
 			sh.SectionDialogOpen.Set(false)
 			sh.DeleteSectionConfirmOpen.Set(false)
@@ -77,6 +80,10 @@ func renderRootView(sh *ShellUI) {
 			return
 		}
 		if prevUID != "" && uid != prevUID {
+			sh.SettingsTab.Set(SettingsTabGeneral)
+			sh.AdminTab.Set(AdminTabModels)
+			sh.PaletteState.Open.Set(false)
+			sh.GlobalSearchHits.Set(nil)
 			if sh.ConnectionsModalOpen != nil {
 				sh.ConnectionsModalOpen.Set(false)
 			}

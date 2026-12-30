@@ -511,7 +511,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 			renderPanelNotices()
 
-			// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 3 borderless icon buttons
+			// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 2 borderless icon buttons
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
 				ui.Box().Style(s.Align(s.Center)).Children(func() {
 					ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {

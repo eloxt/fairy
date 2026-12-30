@@ -317,6 +317,17 @@ func (s *AppState) UpdateLocalToolsConfig(mutate func(*LocalToolsConfig)) error 
 	return nil
 }
 
+// DisableAllActions revokes all unified local action permissions (file write, open resource,
+// and shell exec) and marks the config as V2.20-unified without ever passing through AllowShellExec=true.
+func (s *AppState) DisableAllActions() error {
+	return s.UpdateLocalToolsConfig(func(cfg *LocalToolsConfig) {
+		cfg.AllowFileWrite = false
+		cfg.AllowOpenResource = false
+		cfg.AllowShellExec = false
+		cfg.ActionsUnifiedV220 = true
+	})
+}
+
 // AddAuthorizedDirs appends one or more local folder paths (deduplicated, normalized) and syncs capabilities.
 func (s *AppState) AddAuthorizedDirs(dirs []string) error {
 	if len(dirs) == 0 {

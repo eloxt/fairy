@@ -158,7 +158,7 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 			Submenu: []*mygo.MenuItem{
 				{
 					ID:          "menu-palette",
-					Label:       "命令面板",
+					Label:       "搜索",
 					Accelerator: "CmdOrCtrl+K",
 					Click:       togglePalette,
 				},

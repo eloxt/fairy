@@ -129,13 +129,24 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		}
 	})
 
-	// Close confirmation modals on account change / logout.
-	userWatchInit := false
-	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
-		if !userWatchInit {
-			userWatchInit = true
+	// Close confirmation modals ONLY on real account change / logout (uid change),
+	// never on same-account CurrentUser pointer refresh (SSE reconnect / user_updated).
+	currentAccountID := func() string {
+		if u := sh.App.CurrentUser.Peek(); u != nil {
+			return u.ID
+		}
+		return ""
+	}
+	lastObservedUserID := currentAccountID()
+	ui.Watch(sh.App.CurrentUser.Get, func(cur, _ *protocol.UserDTO) {
+		uid := ""
+		if cur != nil {
+			uid = cur.ID
+		}
+		if uid == lastObservedUserID {
 			return
 		}
+		lastObservedUserID = uid
 		allowAllConfirmOpen.Set(false)
 		actionsConfirmOpen.Set(false)
 		openedScreenSettings.Set(false)
@@ -448,12 +459,25 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								s.LineHeight(1.45),
 							)
 							ui.Show(legacyPartialMemo, func() {
-								ui.Text("当前保留升级前的部分本地权限，开启后将统一启用文件读写、打开应用与本机任务").Style(
-									s.MarginTop(4),
-									s.FontSize(11.5),
-									s.TextColor(textTertiaryColor()),
-									s.LineHeight(1.4),
-								)
+								ui.Row().Style(
+									s.MarginTop(6),
+									s.Align(s.Center),
+									s.Wrap(true),
+									s.Gap(8),
+								).Children(func() {
+									ui.Text("当前保留升级前的部分本地权限，开启后将统一启用文件读写、打开应用与本机任务").Style(
+										s.FontSize(11.5),
+										s.TextColor(textTertiaryColor()),
+										s.LineHeight(1.4),
+									)
+									ghostActionBtn(sh, "关闭全部遗留权限", func() {
+										if err := sh.App.DisableAllActions(); err != nil {
+											pageErr.Set("保存权限设置失败：" + err.Error())
+											return
+										}
+										pageErr.Set("")
+									})
+								})
 							})
 						})
 						fairySwitch(actionsUnifiedSig, "").Label("打开文件和运行任务")

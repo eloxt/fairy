@@ -86,6 +86,9 @@ type ShellUI struct {
 	InspectorTab      *ui.Signal[int]
 	ChatSearchOpen       *ui.Signal[bool]
 	ConnectionsModalOpen *ui.Signal[bool]
+	ConnectionsLoadErr   *ui.Signal[string]
+	ConnectionsLoading   *ui.Signal[bool]
+	connLoadSeq          atomic.Uint64
 	SidebarDragging      *ui.Signal[bool]
 	PaletteState      *command.State
 	GlobalSearchHits  *ui.Signal[[]protocol.SearchMessageHitDTO]
@@ -337,6 +340,8 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		InspectorTab:                ui.NewSignal(InspectorTabMemory),
 		ChatSearchOpen:              ui.NewSignal(false),
 		ConnectionsModalOpen:        ui.NewSignal(false),
+		ConnectionsLoadErr:          ui.NewSignal(""),
+		ConnectionsLoading:          ui.NewSignal(false),
 		SidebarDragging:             ui.NewSignal(false),
 		PaletteState:                pal,
 		GlobalSearchHits:            ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
@@ -491,6 +496,38 @@ func (sh *ShellUI) ToggleSidebar() {
 	_ = sh.App.SetSidebarCompact(nextCompact)
 }
 
+func (sh *ShellUI) ReloadConnectionsOverview() {
+	if sh == nil || sh.App == nil {
+		return
+	}
+	gen := sh.connLoadSeq.Add(1)
+	if sh.ConnectionsLoadErr != nil {
+		sh.ConnectionsLoadErr.Set("")
+	}
+	if sh.ConnectionsLoading != nil {
+		sh.ConnectionsLoading.Set(true)
+	}
+	sessCtx := sh.App.SessionContext()
+	go func() {
+		_, err := sh.App.LoadConnectionsOverview(sessCtx)
+		sh.App.RunOnUI(func() {
+			if sh.connLoadSeq.Load() != gen {
+				return
+			}
+			if sh.ConnectionsLoading != nil {
+				sh.ConnectionsLoading.Set(false)
+			}
+			if sh.ConnectionsLoadErr != nil {
+				if err != nil {
+					sh.ConnectionsLoadErr.Set(formatAdminAPIError(err))
+				} else {
+					sh.ConnectionsLoadErr.Set("")
+				}
+			}
+		})
+	}()
+}
+
 func (sh *ShellUI) OpenConnectionsModal() {
 	if sh == nil || sh.App == nil {
 		return
@@ -498,9 +535,7 @@ func (sh *ShellUI) OpenConnectionsModal() {
 	if sh.ConnectionsModalOpen != nil {
 		sh.ConnectionsModalOpen.Set(true)
 	}
-	go func() {
-		_, _ = sh.App.LoadConnectionsOverview(sh.App.SessionContext())
-	}()
+	sh.ReloadConnectionsOverview()
 }
 
 func (sh *ShellUI) ResetSidebarWidth() {

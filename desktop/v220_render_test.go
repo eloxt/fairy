@@ -705,19 +705,25 @@ func TestV220_Module5_OAuthIconUploadZeroDirtyWriteCacheETagAndFourPlaces(t *tes
 		t.Fatalf("unexpected uploaded icon payload ct=%q len=%d", gotCT, len(gotBytes))
 	}
 
-	// 3. SQLite cache persistence + ETag 304 hit on revalidation
+	// 3. SQLite cache persistence (cold start) + ClearConnectorIconCache full wipe + ETag 304 hit
 	iconURL := "/v1/connectors/oauth-apps/app-new-1/icon?v=1"
 	if err := st.SaveConnectorIcon("app-new-1", iconURL, storedETag, validPNG); err != nil {
 		t.Fatalf("SaveConnectorIcon: %v", err)
 	}
-	app.ClearConnectorIconCache()
-	// First load hydrates from SQLite immediately without blocking; then test ETag 304 directly via client.
-	if cached, ok := app.CachedConnectorIconBytes("app-new-1", iconURL); !ok || !bytes.Equal(cached, validPNG) {
-		t.Fatalf("expected SQLite persisted icon hydrated on cache miss, ok=%v len=%d", ok, len(cached))
+	coldApp := model.NewAppState(st, client, sec)
+	defer coldApp.Shutdown()
+	// Cold start hydrates from SQLite immediately without blocking; then test ETag 304 directly via client.
+	if cached, ok := coldApp.CachedConnectorIconBytes("app-new-1", iconURL); !ok || !bytes.Equal(cached, validPNG) {
+		t.Fatalf("expected SQLite persisted icon hydrated on cold start, ok=%v len=%d", ok, len(cached))
 	}
 	_, _, _, notMod, err := client.FetchConnectorIcon(context.Background(), "app-new-1", iconURL, storedETag)
 	if err != nil || !notMod || icon304Replies.Load() != 1 {
 		t.Fatalf("expected ETag 304 Not Modified hit, err=%v notMod=%v 304s=%d", err, notMod, icon304Replies.Load())
+	}
+	// ClearConnectorIconCache wipes both memory and SQLite (P0-1)
+	coldApp.ClearConnectorIconCache()
+	if _, ok := coldApp.CachedConnectorIconBytes("app-new-1", iconURL); ok {
+		t.Fatalf("expected ClearConnectorIconCache to clear memory + SQLite cache")
 	}
 
 	// 4. Verify neutral fallback initial rendering (uppercase first rune) in Approval Card (18x18)
@@ -1042,4 +1048,757 @@ func TestV220_Module7_SidebarEnlargementMarkdownStrippingAndZeroRawDialogs(t *te
 			}
 		}
 	}
+}
+
+// --- V2.20 R2 Regression Tests (P1-3, P1-4, P1-5, P1-6, P2-1, P2-2, P2-3, P2-6) ---
+
+// P1-3: Same-account CurrentUser pointer refresh must NOT close ConnectionsModal or cancel
+// pending OAuth flow; real account switch or logout MUST close it immediately.
+func TestV220_R2_P1_3_ConnectionsModalSameAccountRefreshKeepsOpenAndOAuth(t *testing.T) {
+	oauthStarted := make(chan struct{})
+	releaseOAuth := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/connectors/oauth/app-1/start":
+			select {
+			case <-oauthStarted:
+			default:
+				close(oauthStarted)
+			}
+			<-releaseOAuth
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.StartOAuthResponse{
+				AuthorizeURL: "https://auth.example.com/authorize?state=ok",
+			}))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ConnectionsOverviewResponse{
+				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+					{AppID: "app-1", Name: "Linear", Status: protocol.OAuthStatusNeedsReauth},
+				},
+			}))
+		}
+	}))
+	defer srv.Close()
+	defer close(releaseOAuth)
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "r2_p1_3.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p1-3", sec, srv.Client())
+	_ = client.SetTokens("tok-p1-3", time.Now().Add(time.Hour), "ref-p1-3")
+	app := model.NewAppState(st, client, sec)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.OpenExternalURL = func(string) error { return nil }
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "b1", UserID: "u-1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("b1")
+	app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+			{AppID: "app-1", Name: "Linear", Status: protocol.OAuthStatusNeedsReauth},
+		},
+	})
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 860)
+	tt.Frame()
+
+	sh.ConnectionsModalOpen.Set(true)
+	tt.Frame()
+
+	// Click "重新连接" to enter pending OAuth state
+	if err := tt.Click("重新连接"); err != nil {
+		t.Fatalf("click 重新连接: %v", err)
+	}
+	tt.Frame()
+	select {
+	case <-oauthStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for OAuth start")
+	}
+	if !tt.HasText("授权中…") {
+		t.Fatalf("expected 授权中… while OAuth in flight, texts=%v", tt.Texts())
+	}
+
+	// Same-account CurrentUser pointer refresh (e.g. SSE user_updated / profile edit)
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice Renamed", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	tt.Frame()
+	if !sh.ConnectionsModalOpen.Peek() {
+		t.Fatalf("same-account CurrentUser refresh must NOT close ConnectionsModal")
+	}
+	if !tt.HasText("授权中…") {
+		t.Fatalf("same-account CurrentUser refresh must NOT cancel pending OAuth, texts=%v", tt.Texts())
+	}
+
+	// Real account switch (u-1 -> u-2) MUST immediately close ConnectionsModal and cancel pending OAuth
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-2", Email: "u2@fairy.test", Nickname: "Bob", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	tt.Advance(200 * time.Millisecond)
+	if sh.ConnectionsModalOpen.Peek() {
+		t.Fatalf("account switch must close ConnectionsModal")
+	}
+	assertNoReactiveDiagnostics(t, tt)
+}
+
+// P1-4: Nested mcpModal inside ConnectionsModal must close cleanly even while Saving==true
+// (no Saving-guard bounce-back, zero modalDepthByCtx leak) on GateDisabled, account switch, or outer close.
+func TestV220_R2_P1_4_NestedMCPModalCloseOnSavingGateAndOuterClose(t *testing.T) {
+	for _, trigger := range []string{"GateDisabled", "AccountSwitch", "OuterClose"} {
+		t.Run(trigger, func(t *testing.T) {
+			postStarted := make(chan struct{})
+			releasePost := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/connections/mcp-servers" {
+					select {
+					case <-postStarted:
+					default:
+						close(postStarted)
+					}
+					<-releasePost
+					_ = json.NewEncoder(w).Encode(protocol.OK(protocol.MCPServerDTO{ID: "m1", Name: "Custom"}))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ConnectionsOverviewResponse{
+					PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+				}))
+			}))
+			defer srv.Close()
+			defer close(releasePost)
+
+			st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_4_"+trigger+".db"))
+			if err != nil {
+				t.Fatalf("OpenLocalStore: %v", err)
+			}
+			defer st.Close()
+			sec := model.NewMemorySecretStore()
+			client := model.NewClient(srv.URL, "dev-p1-4", sec, srv.Client())
+			_ = client.SetTokens("tok-p1-4", time.Now().Add(time.Hour), "ref-p1-4")
+			app := model.NewAppState(st, client, sec)
+			defer app.Shutdown()
+
+			sh := NewShellUI(app)
+			sh.PlatformOS = "darwin"
+			app.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+			app.Gate.Set(model.GateReady)
+			app.Bots.Set([]protocol.BotDTO{{ID: "b1", UserID: "u-1", Name: "Fairy", IsDefault: true}})
+			app.SelectedBotID.Set("b1")
+			app.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+				PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
+			})
+
+			var uiCtx *ui.Context
+			tt := ui.NewTester(func() {
+				if uiCtx == nil {
+					uiCtx = ui.Current()
+					app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+				}
+				renderRootView(sh)
+			}, 1280, 860)
+			tt.Frame()
+
+			sh.ConnectionsModalOpen.Set(true)
+			tt.Frame()
+			if err := tt.Click("+ 添加连接"); err != nil {
+				t.Fatalf("click + 添加连接: %v", err)
+			}
+			tt.Frame()
+			if err := tt.Click("连接名称"); err != nil {
+				t.Fatalf("focus 连接名称: %v", err)
+			}
+			tt.Type("MyService")
+			if err := tt.Click("服务地址"); err != nil {
+				t.Fatalf("focus endpoint: %v", err)
+			}
+			tt.Type("https://mcp.example.com/mcp")
+			tt.Frame()
+			if err := tt.Click("保存"); err != nil {
+				t.Fatalf("click 保存: %v", err)
+			}
+			tt.Frame()
+			select {
+			case <-postStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for MCP save POST")
+			}
+			tt.Frame()
+			if !tt.HasText("保存中…") {
+				t.Fatalf("expected 保存中… active while POST blocked, texts=%v", tt.Texts())
+			}
+
+			switch trigger {
+			case "GateDisabled":
+				app.Gate.Set(model.GateDisabled)
+			case "AccountSwitch":
+				app.CurrentUser.Set(&protocol.UserDTO{ID: "u-2", Email: "u2@fairy.test", Nickname: "Bob", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+			case "OuterClose":
+				sh.ConnectionsModalOpen.Set(false)
+			}
+			tt.Advance(250 * time.Millisecond)
+
+			if sh.ConnectionsModalOpen.Peek() {
+				t.Fatalf("%s: outer ConnectionsModal must be closed", trigger)
+			}
+			if tt.HasText("添加自定义连接") || tt.HasText("保存中…") {
+				t.Fatalf("%s: nested mcpModal must be closed without Saving-guard bounce-back, texts=%v", trigger, tt.Texts())
+			}
+			sh.modalDepthMu.Lock()
+			depth := sh.modalDepthByCtx[uiCtx]
+			sh.modalDepthMu.Unlock()
+			if depth != 0 {
+				t.Fatalf("%s: expected modalDepthByCtx == 0 (no leak), got %d", trigger, depth)
+			}
+			assertNoReactiveDiagnostics(t, tt)
+		})
+	}
+}
+
+// P1-5 & P2-2: Legacy partial permissions show direct "关闭全部遗留权限" revoke button that
+// disables all 3 flags without ever triggering AllowShellExec=true; same-account CurrentUser
+// refresh does NOT dismiss actions confirmation dialog.
+func TestV220_R2_P1_5_And_P2_2_LegacyPartialRevokeAndSameAccountConfirmPersistence(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	sh.App.Gate.Set(model.GateReady)
+	sh.ActiveRoute.Set(RouteSettings)
+	sh.SettingsTab.Set(SettingsTabLocalTools)
+
+	legacy := model.DefaultLocalToolsConfig()
+	legacy.AllowOpenResource = true
+	legacy.AllowFileWrite = false
+	legacy.AllowShellExec = false
+	legacy.ActionsUnifiedV220 = false
+	_ = sh.App.UpdateLocalToolsConfig(func(c *model.LocalToolsConfig) { *c = legacy })
+
+	var sawShellTrue atomic.Bool
+	tt := ui.NewTester(func() {
+		ui.Watch(func() bool { return sh.App.LocalTools.Get().AllowShellExec }, func(v, _ bool) {
+			if v {
+				sawShellTrue.Store(true)
+			}
+		})
+		renderRootView(sh)
+	}, 1280, 860)
+	tt.Frame()
+
+	// P2-2: Opening confirmation modal and receiving same-account CurrentUser refresh must keep dialog open
+	if err := tt.Click("打开文件和运行任务"); err != nil {
+		t.Fatalf("click switch: %v", err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if !tt.HasText("开启「打开文件和运行任务」？") {
+		t.Fatalf("expected confirmation dialog open, texts=%v", tt.Texts())
+	}
+	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice Refreshed", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	tt.Frame()
+	if !tt.HasText("开启「打开文件和运行任务」？") {
+		t.Fatalf("same-account CurrentUser refresh must NOT dismiss confirmation modal")
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("cancel dialog: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+
+	// P1-5: Click "关闭全部遗留权限" directly without escalating AllowShellExec
+	if !tt.HasText("关闭全部遗留权限") {
+		t.Fatalf("expected 关闭全部遗留权限 button in legacy partial banner, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("关闭全部遗留权限"); err != nil {
+		t.Fatalf("click 关闭全部遗留权限: %v", err)
+	}
+	tt.Frame()
+
+	after := sh.App.LocalTools.Peek()
+	if after.AllowOpenResource || after.AllowFileWrite || after.AllowShellExec || !after.ActionsUnifiedV220 {
+		t.Fatalf("expected all 3 action flags false + ActionsUnifiedV220=true, got %+v", after)
+	}
+	if sawShellTrue.Load() {
+		t.Fatalf("AllowShellExec MUST NEVER transition to true during legacy partial revocation")
+	}
+	if tt.HasText("关闭全部遗留权限") {
+		t.Fatalf("legacy partial notice should disappear after revocation")
+	}
+	assertNoReactiveDiagnostics(t, tt)
+}
+
+// P1-6 & P2-3: ConnectionsModal first-open failure shows error + 重试 button and recovers on retry;
+// initial focus does NOT land on × (Space/Enter do not accidentally close modal, Esc closes it).
+func TestV220_R2_P1_6_And_P2_3_ConnectionsModalErrorRetryAndInitialFocus(t *testing.T) {
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+	var getCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/connectors" {
+			getCalls.Add(1)
+			if failFirst.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "INTERNAL_ERROR", "message": "服务暂时不可用"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.ConnectionsOverviewResponse{
+				OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+					{AppID: "app-lin", Name: "Linear", Status: protocol.OAuthStatusNotConnected},
+				},
+			}))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "p1_6_ui.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-p1-6-ui", sec, srv.Client())
+	_ = client.SetTokens("tok-p1-6-ui", time.Now().Add(time.Hour), "ref-p1-6-ui")
+	app := model.NewAppState(st, client, sec)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "b1", UserID: "u-1", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("b1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 860)
+	tt.Frame()
+
+	sh.OpenConnectionsModal()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("重试") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("加载连接状态失败") || !tt.HasText("重试") {
+		t.Fatalf("expected error message + 重试 button on initial load failure, texts=%v", tt.Texts())
+	}
+	if tt.HasText("正在加载连接状态…") {
+		t.Fatalf("must NOT remain stuck on loading text after error")
+	}
+
+	// P2-3: Space and Enter right after opening must NOT close the modal (focus not on ×)
+	tt.Key(0, ui.KeySpace)
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(50 * time.Millisecond)
+	if !sh.ConnectionsModalOpen.Peek() {
+		t.Fatalf("P2-3: Space/Enter immediately after opening ConnectionsModal must NOT dismiss it")
+	}
+
+	// Retry recovers and renders Linear connector
+	failFirst.Store(false)
+	if err := tt.Click("重试"); err != nil {
+		t.Fatalf("click 重试: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("Linear") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("Linear") || tt.HasText("加载连接状态失败") {
+		t.Fatalf("expected Linear rendered after retry, texts=%v", tt.Texts())
+	}
+	if getCalls.Load() < 2 {
+		t.Fatalf("expected at least 2 GET /v1/connectors calls, got %d", getCalls.Load())
+	}
+
+	// Esc still closes ConnectionsModal
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(200 * time.Millisecond)
+	if sh.ConnectionsModalOpen.Peek() {
+		t.Fatalf("Esc must still close ConnectionsModal")
+	}
+	assertNoReactiveDiagnostics(t, tt)
+}
+
+// P2-1: Leaving GateReady and switching accounts reset SettingsTab, AdminTab, PaletteState.Open, and GlobalSearchHits.
+func TestV220_R2_P2_1_ResetTransientTabsAndSearchOnGateAndAccountSwitch(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	sh.App.Gate.Set(model.GateReady)
+
+	tt := ui.NewTester(func() { renderRootView(sh) }, 1280, 860)
+	tt.Frame()
+
+	// Dirty state before Gate leave
+	sh.SettingsTab.Set(SettingsTabLocalTools)
+	sh.AdminTab.Set(AdminTabUsers)
+	sh.PaletteState.Open.Set(true)
+	sh.GlobalSearchHits.Set([]protocol.SearchMessageHitDTO{{BotName: "B1", Snippet: "hit"}})
+	tt.Frame()
+
+	sh.App.Gate.Set(model.GateLogin)
+	tt.Frame()
+	if sh.SettingsTab.Peek() != SettingsTabGeneral || sh.AdminTab.Peek() != AdminTabModels || sh.PaletteState.Open.Peek() || len(sh.GlobalSearchHits.Peek()) != 0 {
+		t.Fatalf("Gate leave did not reset tabs/palette/search: settings=%d admin=%d pal=%v hits=%d",
+			sh.SettingsTab.Peek(), sh.AdminTab.Peek(), sh.PaletteState.Open.Peek(), len(sh.GlobalSearchHits.Peek()))
+	}
+
+	// Restore and dirty state before cross-account switch
+	sh.App.Gate.Set(model.GateReady)
+	sh.SettingsTab.Set(SettingsTabUsage)
+	sh.AdminTab.Set(AdminTabConnections)
+	sh.PaletteState.Open.Set(true)
+	sh.GlobalSearchHits.Set([]protocol.SearchMessageHitDTO{{BotName: "B1", Snippet: "hit"}})
+	tt.Frame()
+
+	sh.App.CurrentUser.Set(&protocol.UserDTO{ID: "u-2", Email: "u2@fairy.test", Nickname: "Bob", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	tt.Frame()
+	if sh.SettingsTab.Peek() != SettingsTabGeneral || sh.AdminTab.Peek() != AdminTabModels || sh.PaletteState.Open.Peek() || len(sh.GlobalSearchHits.Peek()) != 0 {
+		t.Fatalf("Account switch did not reset tabs/palette/search: settings=%d admin=%d pal=%v hits=%d",
+			sh.SettingsTab.Peek(), sh.AdminTab.Peek(), sh.PaletteState.Open.Peek(), len(sh.GlobalSearchHits.Peek()))
+	}
+	assertNoReactiveDiagnostics(t, tt)
+}
+
+// P2-6a: readAndValidateConnectorIconFile rejects >2 MiB and >4096x4096 files,
+// and OAuth create-succeeds + icon-upload-fails switches modal into edit mode so retry never duplicates app.
+func TestV220_R2_P2_6_OAuthIconValidationLimitsAndCreateUploadFailRetry(t *testing.T) {
+	// 1. Validate >2 MiB rejection
+	tmpDir := t.TempDir()
+	overSizePath := filepath.Join(tmpDir, "huge.png")
+	if err := os.WriteFile(overSizePath, make([]byte, protocol.MaxConnectorIconBytes+128), 0o600); err != nil {
+		t.Fatalf("write huge file: %v", err)
+	}
+	if _, _, err := readAndValidateConnectorIconFile(overSizePath); err == nil {
+		t.Fatalf("expected >2 MiB file rejected by readAndValidateConnectorIconFile")
+	}
+
+	// 2. Validate >4096x4096 PNG dimension rejection (crafted minimal PNG header with 5000x5000 IHDR)
+	overDimPath := filepath.Join(tmpDir, "huge_dim.png")
+	overDimPNG := makePNGHeaderBytes(5000, 5000)
+	if err := os.WriteFile(overDimPath, overDimPNG, 0o600); err != nil {
+		t.Fatalf("write huge_dim.png: %v", err)
+	}
+	if _, _, err := readAndValidateConnectorIconFile(overDimPath); err == nil {
+		t.Fatalf("expected >4096x4096 PNG rejected by readAndValidateConnectorIconFile")
+	}
+
+	// 3. OAuth create succeeds, icon PUT fails -> switches to edit mode, retry updates app + uploads icon (1 POST total!)
+	validPNG := makeTestPNGBytes(t, 16, 16, color.RGBA{R: 32, G: 128, B: 240, A: 255})
+	validIconPath := filepath.Join(tmpDir, "valid.png")
+	if err := os.WriteFile(validIconPath, validPNG, 0o600); err != nil {
+		t.Fatalf("write valid.png: %v", err)
+	}
+
+	var postCalls, putAppCalls, iconPutCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/admin/oauth-apps":
+			postCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminOAuthConnectorAppDTO{
+				ID:             "app-retry-1",
+				Name:           "Notion",
+				MCPEndpointURL: "https://mcp.notion.com/mcp",
+				IsEnabled:      true,
+			}))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/oauth-apps/app-retry-1":
+			putAppCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminOAuthConnectorAppDTO{
+				ID:             "app-retry-1",
+				Name:           "Notion",
+				MCPEndpointURL: "https://mcp.notion.com/mcp",
+				IsEnabled:      true,
+			}))
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/admin/oauth-apps/app-retry-1/icon":
+			n := iconPutCalls.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "INTERNAL_ERROR", "message": "图标存储暂时不可用"},
+				})
+				return
+			}
+			now := time.Now().UTC()
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminOAuthConnectorAppDTO{
+				ID:             "app-retry-1",
+				Name:           "Notion",
+				MCPEndpointURL: "https://mcp.notion.com/mcp",
+				IsEnabled:      true,
+				IconURL:        "/v1/connectors/oauth-apps/app-retry-1/icon?v=1",
+				IconUpdatedAt:  &now,
+			}))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/admin/oauth-apps":
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.AdminOAuthAppsResponse{
+				Apps: []protocol.AdminOAuthConnectorAppDTO{{ID: "app-retry-1", Name: "Notion", MCPEndpointURL: "https://mcp.notion.com/mcp", IsEnabled: true}},
+			}))
+		default:
+			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+		}
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(tmpDir, "oauth_retry.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-oauth-retry", sec, srv.Client())
+	_ = client.SetTokens("tok-retry", time.Now().Add(time.Hour), "ref-retry")
+	app := model.NewAppState(st, client, sec)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	sh.PickConnectorIconFile = func() (string, error) { return validIconPath, nil }
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-owner", Email: "owner@fairy.test", Nickname: "Owner", Role: protocol.RoleOwner, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{{ID: "b1", UserID: "u-owner", Name: "Fairy", IsDefault: true}})
+	app.SelectedBotID.Set("b1")
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabConnections)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 960)
+	tt.Frame()
+
+	if err := tt.Click("+ 添加连接器应用"); err != nil {
+		t.Fatalf("click + 添加连接器应用: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("选择图片"); err != nil {
+		t.Fatalf("click 选择图片: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("更换图片") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := tt.Click("连接器应用名称"); err != nil {
+		t.Fatalf("focus name: %v", err)
+	}
+	tt.Type("Notion")
+	if err := tt.Click("连接器服务地址"); err != nil {
+		t.Fatalf("focus endpoint: %v", err)
+	}
+	tt.Type("https://mcp.notion.com/mcp")
+	tt.Frame()
+
+	// First Save: POST succeeds, PUT icon fails -> modal stays open in edit mode!
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("first click 保存: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("编辑连接器应用") && iconPutCalls.Load() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if postCalls.Load() != 1 || iconPutCalls.Load() != 1 || !tt.HasText("编辑连接器应用") {
+		t.Fatalf("expected modal switched to edit mode after icon upload failure; post=%d iconPut=%d texts=%v",
+			postCalls.Load(), iconPutCalls.Load(), tt.Texts())
+	}
+
+	// Retry Save: must PUT existing app (NOT duplicate POST!) + succeed PUT icon and close modal
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("retry click 保存: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Advance(25 * time.Millisecond)
+		if iconPutCalls.Load() == 2 && !sh.HasBlockingModalOpen() {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if postCalls.Load() != 1 {
+		t.Fatalf("retry must NOT create duplicate OAuth app! expected 1 POST, got %d", postCalls.Load())
+	}
+	if putAppCalls.Load() < 1 || iconPutCalls.Load() != 2 || sh.HasBlockingModalOpen() {
+		t.Fatalf("expected retry update+upload success and modal closed; putApp=%d iconPut=%d modalOpen=%v",
+			putAppCalls.Load(), iconPutCalls.Load(), sh.HasBlockingModalOpen())
+	}
+	assertNoReactiveDiagnostics(t, tt)
+}
+
+func makePNGHeaderBytes(w, h uint32) []byte {
+	// Valid 8-byte PNG signature + 25-byte IHDR chunk with big-endian width & height
+	buf := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+		0x00, 0x00, 0x00, 0x0d, // IHDR length (13)
+		'I', 'H', 'D', 'R',
+		byte(w >> 24), byte(w >> 16), byte(w >> 8), byte(w),
+		byte(h >> 24), byte(h >> 16), byte(h >> 8), byte(h),
+		8, 6, 0, 0, 0, // bit depth, color type, compression, filter, interlace
+		0, 0, 0, 0, // dummy CRC
+	}
+	return buf
+}
+
+// P2-6b: Search modal out-of-order searchGen discards stale responses, backspace clears hits,
+// and pressing Enter on 0-hit query neither closes modal nor jumps.
+func TestV220_R2_P2_6_SearchModalOutOfOrderGenBackspaceAndZeroHitEnter(t *testing.T) {
+	alphaStarted := make(chan struct{})
+	releaseAlpha := make(chan struct{})
+	now := time.Now().UTC()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/search/messages" {
+			q := r.URL.Query().Get("q")
+			switch q {
+			case "alpha":
+				select {
+				case <-alphaStarted:
+				default:
+					close(alphaStarted)
+				}
+				<-releaseAlpha
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{
+					Hits: []protocol.SearchMessageHitDTO{
+						{BotName: "B1", Snippet: "AlphaStaleResult", Message: protocol.MessageDTO{ID: "m-a", BotID: "b1", Seq: 1, CreatedAt: now}},
+					},
+				}))
+			case "beta":
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{
+					Hits: []protocol.SearchMessageHitDTO{
+						{BotName: "B2", Snippet: "BetaFreshResult", Message: protocol.MessageDTO{ID: "m-b", BotID: "b2", Seq: 2, CreatedAt: now}},
+					},
+				}))
+			default:
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{Hits: nil}))
+			}
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "search_r2.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-search-r2", sec, srv.Client())
+	_ = client.SetTokens("tok-sr2", time.Now().Add(time.Hour), "ref-sr2")
+	app := model.NewAppState(st, client, sec)
+	defer app.Shutdown()
+
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	app.CurrentUser.Set(&protocol.UserDTO{ID: "u-1", Email: "u1@fairy.test", Nickname: "Alice", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{
+		{ID: "b1", UserID: "u-1", Name: "AlphaBot", IsDefault: true},
+		{ID: "b2", UserID: "u-1", Name: "BetaBot"},
+	})
+	app.SelectedBotID.Set("b1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1280, 860)
+	tt.Frame()
+
+	sh.PaletteState.Open.Set(true)
+	tt.Frame()
+
+	// 1. Trigger slow "alpha"
+	sh.PaletteState.Query.Set("alpha")
+	tt.Advance(250 * time.Millisecond)
+	select {
+	case <-alphaStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for alpha search")
+	}
+
+	// 2. Replace with fast "beta" -> returns BetaFreshResult
+	sh.PaletteState.Query.Set("beta")
+	tt.Advance(250 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("BetaFreshResult") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("BetaFreshResult") {
+		t.Fatalf("expected BetaFreshResult, texts=%v", tt.Texts())
+	}
+
+	// 3. Release slow "alpha" -> searchGen must discard stale AlphaStaleResult
+	close(releaseAlpha)
+	time.Sleep(100 * time.Millisecond)
+	tt.Frame()
+	if tt.HasText("AlphaStaleResult") || !tt.HasText("BetaFreshResult") {
+		t.Fatalf("stale searchGen response overwrote fresh results! texts=%v", tt.Texts())
+	}
+
+	// 4. Backspace to <2 chars clears GlobalSearchHits immediately
+	sh.PaletteState.Query.Set("b")
+	tt.Frame()
+	if len(sh.GlobalSearchHits.Peek()) != 0 {
+		t.Fatalf("expected backspace to <2 chars to clear GlobalSearchHits, got %d", len(sh.GlobalSearchHits.Peek()))
+	}
+
+	// 5. 0-hit query + Enter keeps modal open and does not switch bot
+	sh.PaletteState.Query.Set("zzzz_no_match_9999")
+	tt.Advance(250 * time.Millisecond)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("未找到匹配的助手或消息") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !sh.PaletteState.Open.Peek() || app.SelectedBotID.Peek() != "b1" {
+		t.Fatalf("Enter on 0-hit search must not close modal or switch bot: open=%v bot=%s",
+			sh.PaletteState.Open.Peek(), app.SelectedBotID.Peek())
+	}
+	assertNoReactiveDiagnostics(t, tt)
 }

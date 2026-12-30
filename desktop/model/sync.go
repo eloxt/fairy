@@ -69,6 +69,7 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 		}
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUserID, "")
+		s.ClearConnectorIconCache()
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
 			if !s.isCurrentAuthGen(expectedGen) {
@@ -93,6 +94,7 @@ func (s *AppState) bootstrapAndSyncForGen(ctx context.Context, expectedGen uint6
 			s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
 			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
 			s.SchedulesError.Set("")
+			s.AdminUsers.Set(nil)
 			s.AdminOAuthApps.Set(nil)
 			s.AdminOAuthCallbackURL.Set("")
 			s.AdminMCPServers.Set(nil)

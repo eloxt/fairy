@@ -31,10 +31,11 @@ type mcpModalConfig struct {
 	OnPageErr func(errMsg string)
 }
 
-// mcpModalController exposes openCreate / openEdit handles for the mounted modal.
+// mcpModalController exposes openCreate / openEdit / close handles for the mounted modal.
 type mcpModalController struct {
 	OpenCreate func()
 	OpenEdit   func(srv protocol.MCPServerDTO)
+	Close      func()
 }
 
 func renderDeJargonizedEndpointField(
@@ -154,6 +155,18 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		connModalGen++
 	})
 
+	closeModal := func() {
+		connModalGen++
+		editBaseline = nil
+		clearModalBusy()
+		deleteConfirmOpen.Set(false)
+		modalOpen.Set(false)
+		modalErr.Set("")
+		modalTestOK.Set("")
+		authSecretSig.Set("")
+		customHeadersSig.Set("")
+	}
+
 	lastObservedUserID := currentAccountID()
 	ui.Watch(sh.App.CurrentUser.Get, func(cur, _ *protocol.UserDTO) {
 		uid := ""
@@ -164,15 +177,18 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 			return
 		}
 		lastObservedUserID = uid
-		connModalGen++
-		editBaseline = nil
-		deleteConfirmOpen.Set(false)
-		modalOpen.Set(false)
-		clearModalBusy()
-		modalErr.Set("")
-		modalTestOK.Set("")
-		authSecretSig.Set("")
-		customHeadersSig.Set("")
+		closeModal()
+	})
+
+	gateWatchInit := false
+	ui.Watch(sh.App.Gate.Get, func(g, _ model.AuthGate) {
+		if !gateWatchInit {
+			gateWatchInit = true
+			return
+		}
+		if g != model.GateReady {
+			closeModal()
+		}
 	})
 
 	modalWatchInit := false
@@ -655,5 +671,6 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 	return mcpModalController{
 		OpenCreate: openCreate,
 		OpenEdit:   openEdit,
+		Close:      closeModal,
 	}
 }

@@ -116,6 +116,7 @@ func renderConnectionsModal(sh *ShellUI) {
 
 	var openCreateModal func()
 	var openEditModal func(srv protocol.MCPServerDTO)
+	var closeMCPModal func()
 
 	cancelPendingOAuth := func() {
 		oauthGen.Add(1)
@@ -157,6 +158,26 @@ func renderConnectionsModal(sh *ShellUI) {
 		cancelPendingOAuth()
 	})
 
+	closeAllConnectionsOverlays := func(closeOuter bool) {
+		cancelPendingOAuth()
+		pendingOAuthAppID.Set("")
+		syncingOAuthApps.Set(map[string]bool{})
+		testingPersonalMCPs.Set(map[string]bool{})
+		disconnectOpen.Set(false)
+		deleteMCPOpen.Set(false)
+		if closeMCPModal != nil {
+			closeMCPModal()
+		}
+		if closeOuter {
+			sh.ConnectionsModalOpen.Set(false)
+		}
+		if sh.ConnectionsLoadErr != nil {
+			sh.ConnectionsLoadErr.Set("")
+		}
+		pageErr.Set("")
+		pageNotice.Set("")
+	}
+
 	// Clear transient notices and nested dialogs when Connections modal closes.
 	connModalWatchInit := false
 	ui.Watch(sh.ConnectionsModalOpen.Get, func(open, prev bool) {
@@ -167,27 +188,42 @@ func renderConnectionsModal(sh *ShellUI) {
 		if !open && prev {
 			disconnectOpen.Set(false)
 			deleteMCPOpen.Set(false)
+			if closeMCPModal != nil {
+				closeMCPModal()
+			}
+			if sh.ConnectionsLoadErr != nil {
+				sh.ConnectionsLoadErr.Set("")
+			}
 			pageErr.Set("")
 			pageNotice.Set("")
 		}
 	})
 
-	// Reset modals, pending OAuth state, and busy flags on account switch or logout.
-	userWatchInit := false
-	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
-		if !userWatchInit {
-			userWatchInit = true
+	// Reset modals, pending OAuth state, and busy flags ONLY on real account switch or logout (uid change),
+	// never on same-account CurrentUser pointer refresh (SSE reconnect / user_updated / profile edit).
+	lastObservedUserID := currentAccountID()
+	ui.Watch(sh.App.CurrentUser.Get, func(cur, _ *protocol.UserDTO) {
+		uid := ""
+		if cur != nil {
+			uid = cur.ID
+		}
+		if uid == lastObservedUserID {
 			return
 		}
-		cancelPendingOAuth()
-		pendingOAuthAppID.Set("")
-		syncingOAuthApps.Set(map[string]bool{})
-		testingPersonalMCPs.Set(map[string]bool{})
-		disconnectOpen.Set(false)
-		deleteMCPOpen.Set(false)
-		sh.ConnectionsModalOpen.Set(false)
-		pageErr.Set("")
-		pageNotice.Set("")
+		lastObservedUserID = uid
+		closeAllConnectionsOverlays(true)
+	})
+
+	// Close outer + nested modals and cancel pending OAuth when leaving GateReady.
+	gateWatchInit := false
+	ui.Watch(sh.App.Gate.Get, func(g, _ model.AuthGate) {
+		if !gateWatchInit {
+			gateWatchInit = true
+			return
+		}
+		if g != model.GateReady {
+			closeAllConnectionsOverlays(true)
+		}
 	})
 
 	// Clear waiting OAuth badge automatically when SSE refreshes the connector to connected,
@@ -197,6 +233,9 @@ func renderConnectionsModal(sh *ShellUI) {
 		if !ovWatchInit {
 			ovWatchInit = true
 			return
+		}
+		if ov != nil && sh.ConnectionsLoadErr != nil && sh.ConnectionsLoadErr.Peek() != "" {
+			sh.ConnectionsLoadErr.Set("")
 		}
 		pending := pendingOAuthAppID.Peek()
 		if pending == "" || ov == nil {
@@ -365,8 +404,19 @@ func renderConnectionsModal(sh *ShellUI) {
 		A11yLabel:     "连接",
 		NoHeader:      true,
 		NoBodyPadding: true,
-		Body: func(_ ui.Element) {
+		Body: func(panel ui.Element) {
 			ctx := ui.Current()
+			// P2-3: Focus the modal panel container rather than the top-right × button so
+			// pressing Space or Enter immediately after opening never accidentally closes the modal.
+			panel.TabStop(true)
+			panel.Focus()
+			if ctx != nil {
+				ctx.Post(func() {
+					if panel.Valid() {
+						panel.Focus()
+					}
+				})
+			}
 			// Fixed 52px Header (Layer 4 elevated surface, 0.5dip bottom divider)
 			ui.Row().Style(
 				s.Width(s.Fill),
@@ -434,6 +484,30 @@ func renderConnectionsModal(sh *ShellUI) {
 					ui.Dynamic(func() {
 			ov := sh.App.ConnectionsOverview.Get()
 			if ov == nil {
+				loadErr := ""
+				if sh.ConnectionsLoadErr != nil {
+					loadErr = strings.TrimSpace(sh.ConnectionsLoadErr.Get())
+				}
+				if loadErr != "" {
+					insetGroup(func() {
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.Padding(20, 16),
+							s.Align(s.Center),
+							s.Gap(10),
+						).Children(func() {
+							ui.Text("加载连接状态失败：" + loadErr).Style(
+								s.FontSize(12.5),
+								s.TextColor(s.Palette.Danger),
+								s.LineHeight(1.5),
+							)
+							ghostActionBtn(sh, "重试", func() {
+								sh.ReloadConnectionsOverview()
+							})
+						})
+					})
+					return
+				}
 				insetGroup(func() {
 					ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
 						ui.Text("正在加载连接状态…").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
@@ -832,6 +906,7 @@ func renderConnectionsModal(sh *ShellUI) {
 	})
 	openCreateModal = mcpModal.OpenCreate
 	openEditModal = mcpModal.OpenEdit
+	closeMCPModal = mcpModal.Close
 
 	// Disconnect OAuth destructive confirmation (nested above Connections modal)
 	fairyAlert(sh, AlertSpec{

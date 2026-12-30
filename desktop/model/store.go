@@ -922,6 +922,11 @@ func (s *LocalStore) DeleteConnectorIcon(appID string) error {
 	return err
 }
 
+func (s *LocalStore) ClearConnectorIcons() error {
+	_, err := s.db.Exec(`DELETE FROM cached_connector_icons`)
+	return err
+}
+
 const maxCachedAttachmentThumbTotalBytes int64 = 100 * 1024 * 1024 // 100 MiB LRU cap per user
 
 func (s *LocalStore) SaveAttachmentThumb(userID, botID, attachmentID, etag string, data []byte) error {
@@ -2030,6 +2035,9 @@ func (s *LocalStore) ClearUserData(userID string) error {
 		if _, err := tx.Exec(`DELETE FROM `+tbl+` WHERE user_id = ?`, userID); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.Exec(`DELETE FROM cached_connector_icons`); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

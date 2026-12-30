@@ -141,17 +141,137 @@ func (c *Client) DeleteAdminOAuthAppIcon(ctx context.Context, appID string) (pro
 	return out, err
 }
 
-func (c *Client) FetchConnectorIcon(ctx context.Context, appID, iconURL, ifNoneMatch string) (data []byte, contentType string, etag string, notModified bool, err error) {
-	targetURL := strings.TrimSpace(iconURL)
-	if targetURL == "" {
+const connectorIconPathPrefix = "/v1/connectors/oauth-apps/"
+
+func canonicalURLOrigin(u *url.URL) (string, string, bool) {
+	if u == nil || u.User != nil {
+		return "", "", false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", "", false
+	}
+	port := strings.TrimSpace(u.Port())
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		if strings.Contains(host, ":") {
+			return scheme, "[" + host + "]:" + port, true
+		}
+		return scheme, host + ":" + port, true
+	}
+	if strings.Contains(host, ":") {
+		return scheme, "[" + host + "]", true
+	}
+	return scheme, host, true
+}
+
+func isSafeConnectorIconPath(rawPath string) bool {
+	if rawPath == "" || strings.HasPrefix(rawPath, "//") {
+		return false
+	}
+	if strings.ContainsAny(rawPath, "\r\n\x00\\") {
+		return false
+	}
+	if !strings.HasPrefix(rawPath, connectorIconPathPrefix) {
+		return false
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+		unesc, err := url.PathUnescape(seg)
+		if err != nil {
+			return false
+		}
+		if unesc == "." || unesc == ".." || strings.ContainsAny(unesc, "/\\\r\n\x00") {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveConnectorIconFetchURL strictly enforces same-origin + /v1/connectors/oauth-apps/ path
+// allowlist so Bearer tokens are never sent to external hosts or traversed endpoints.
+func resolveConnectorIconFetchURL(baseURL, appID, iconURL string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return "", errors.New("invalid base url for connector icon")
+	}
+	baseParsed, err := url.Parse(base)
+	if err != nil {
+		return "", errors.New("invalid base url for connector icon")
+	}
+	baseScheme, baseHost, ok := canonicalURLOrigin(baseParsed)
+	if !ok {
+		return "", errors.New("invalid base url origin for connector icon")
+	}
+
+	raw := strings.TrimSpace(iconURL)
+	if strings.ContainsAny(raw, "\r\n\x00\\") {
+		return "", errors.New("invalid connector icon url")
+	}
+	if raw == "" {
 		appID = strings.TrimSpace(appID)
 		if appID == "" {
-			return nil, "", "", false, errors.New("invalid connector icon target")
+			return "", errors.New("invalid connector icon target")
 		}
-		targetURL = "/v1/connectors/oauth-apps/" + url.PathEscape(appID) + "/icon"
+		return base + connectorIconPathPrefix + url.PathEscape(appID) + "/icon", nil
 	}
-	if strings.HasPrefix(targetURL, "/") {
-		targetURL = c.BaseURL() + targetURL
+
+	if strings.HasPrefix(raw, "/") {
+		if strings.HasPrefix(raw, "//") {
+			return "", errors.New("cross-origin protocol-relative connector icon url rejected")
+		}
+		rawPathPart := raw
+		if qIdx := strings.IndexAny(rawPathPart, "?#"); qIdx >= 0 {
+			rawPathPart = rawPathPart[:qIdx]
+		}
+		if !isSafeConnectorIconPath(rawPathPart) {
+			return "", errors.New("disallowed connector icon path")
+		}
+		parsed, pErr := url.Parse(raw)
+		if pErr != nil || parsed.Scheme != "" || parsed.Host != "" || parsed.User != nil {
+			return "", errors.New("invalid relative connector icon url")
+		}
+		if !isSafeConnectorIconPath(parsed.Path) {
+			return "", errors.New("disallowed connector icon path")
+		}
+		rel := parsed.EscapedPath()
+		if parsed.RawQuery != "" {
+			rel += "?" + parsed.RawQuery
+		}
+		return base + rel, nil
+	}
+
+	parsed, pErr := url.Parse(raw)
+	if pErr != nil || parsed.User != nil {
+		return "", errors.New("invalid connector icon url")
+	}
+	scheme, host, ok := canonicalURLOrigin(parsed)
+	if !ok || scheme != baseScheme || host != baseHost {
+		return "", errors.New("cross-origin connector icon url rejected")
+	}
+	rawEscPath := parsed.EscapedPath()
+	if !isSafeConnectorIconPath(rawEscPath) || !isSafeConnectorIconPath(parsed.Path) {
+		return "", errors.New("disallowed connector icon path")
+	}
+	rel := rawEscPath
+	if parsed.RawQuery != "" {
+		rel += "?" + parsed.RawQuery
+	}
+	return base + rel, nil
+}
+
+func (c *Client) FetchConnectorIcon(ctx context.Context, appID, iconURL, ifNoneMatch string) (data []byte, contentType string, etag string, notModified bool, err error) {
+	targetURL, err := resolveConnectorIconFetchURL(c.BaseURL(), appID, iconURL)
+	if err != nil {
+		return nil, "", "", false, err
 	}
 	var reqTokenGen uint64
 	attempt := func(forceRefresh bool) (*http.Response, []byte, error) {
@@ -239,7 +359,15 @@ func (s *AppState) bumpConnectorIconVersion() {
 	})
 }
 
-// ClearConnectorIconCache drops in-memory OAuth connector icon bytes on logout or account switch.
+func (s *AppState) isCurrentConnIconCacheGen(gen uint64) bool {
+	s.mu.RLock()
+	ok := s.connIconCacheGen == gen
+	s.mu.RUnlock()
+	return ok
+}
+
+// ClearConnectorIconCache drops both in-memory and SQLite OAuth connector icon caches on logout,
+// revocation, or account switch.
 func (s *AppState) ClearConnectorIconCache() {
 	if s == nil {
 		return
@@ -248,10 +376,15 @@ func (s *AppState) ClearConnectorIconCache() {
 	s.connIconBytes = make(map[string][]byte)
 	s.connIconURLs = make(map[string]string)
 	s.connIconETags = make(map[string]string)
-	s.connIconInFlight = make(map[string]bool)
+	s.connIconInFlight = make(map[string]uint64)
+	s.connIconCacheGen++
 	s.connIconGen++
 	ver := s.connIconGen
+	store := s.Store
 	s.mu.Unlock()
+	if store != nil {
+		_ = store.ClearConnectorIcons()
+	}
 	s.dispatch(func() {
 		if s.ConnectorIconVersion != nil {
 			s.ConnectorIconVersion.Set(ver)
@@ -268,12 +401,12 @@ func (s *AppState) removeCachedConnectorIcon(appID string) {
 	delete(s.connIconBytes, appID)
 	delete(s.connIconURLs, appID)
 	delete(s.connIconETags, appID)
-	delete(s.connIconInFlight, appID)
 	s.connIconGen++
 	ver := s.connIconGen
+	store := s.Store
 	s.mu.Unlock()
-	if s.Store != nil {
-		_ = s.Store.DeleteConnectorIcon(appID)
+	if store != nil {
+		_ = store.DeleteConnectorIcon(appID)
 	}
 	s.dispatch(func() {
 		if s.ConnectorIconVersion != nil {
@@ -296,16 +429,21 @@ func (s *AppState) CachedConnectorIconBytes(appID, iconURL string) ([]byte, bool
 		s.mu.RUnlock()
 		return cp, true
 	}
+	authGen := s.authGen
+	cacheGen := s.connIconCacheGen
+	store := s.Store
 	s.mu.RUnlock()
 
-	if s.Store != nil {
-		storedURL, etag, data, err := s.Store.LoadConnectorIcon(appID)
+	if store != nil {
+		storedURL, etag, data, err := store.LoadConnectorIcon(appID)
 		if err == nil && len(data) > 0 && strings.TrimSpace(storedURL) == iconURL {
 			cp := append([]byte(nil), data...)
 			s.mu.Lock()
-			s.connIconURLs[appID] = iconURL
-			s.connIconETags[appID] = etag
-			s.connIconBytes[appID] = cp
+			if s.authGen == authGen && s.connIconCacheGen == cacheGen {
+				s.connIconURLs[appID] = iconURL
+				s.connIconETags[appID] = etag
+				s.connIconBytes[appID] = cp
+			}
 			s.mu.Unlock()
 			return append([]byte(nil), cp...), true
 		}
@@ -325,22 +463,27 @@ func (s *AppState) EnsureConnectorIconLoaded(appID, iconURL string) {
 		return
 	}
 
+	inFlightKey := appID + "|" + iconURL
 	s.mu.Lock()
 	if s.connIconURLs[appID] == iconURL && len(s.connIconBytes[appID]) > 0 {
 		s.mu.Unlock()
 		return
 	}
-	if s.connIconInFlight[appID] {
+	if _, exists := s.connIconInFlight[inFlightKey]; exists {
 		s.mu.Unlock()
 		return
 	}
 	ifNoneMatch := s.connIconETags[appID]
-	s.connIconInFlight[appID] = true
+	s.connIconInFlightSeq++
+	reqToken := s.connIconInFlightSeq
+	s.connIconInFlight[inFlightKey] = reqToken
 	authGen := s.authGen
+	cacheGen := s.connIconCacheGen
+	store := s.Store
 	s.mu.Unlock()
 
-	if ifNoneMatch == "" && s.Store != nil {
-		if _, storedETag, _, err := s.Store.LoadConnectorIcon(appID); err == nil && storedETag != "" {
+	if ifNoneMatch == "" && store != nil {
+		if _, storedETag, _, err := store.LoadConnectorIcon(appID); err == nil && storedETag != "" {
 			ifNoneMatch = storedETag
 		}
 	}
@@ -348,7 +491,9 @@ func (s *AppState) EnsureConnectorIconLoaded(appID, iconURL string) {
 	go func() {
 		defer func() {
 			s.mu.Lock()
-			delete(s.connIconInFlight, appID)
+			if s.connIconInFlight[inFlightKey] == reqToken && s.authGen == authGen && s.connIconCacheGen == cacheGen {
+				delete(s.connIconInFlight, inFlightKey)
+			}
 			s.mu.Unlock()
 		}()
 		reqCtx, cancelReq, ok := s.deriveSessionRequestContext(s.SessionContext(), authGen)
@@ -359,38 +504,55 @@ func (s *AppState) EnsureConnectorIconLoaded(appID, iconURL string) {
 			defer cancelReq()
 		}
 		data, _, etag, notModified, err := s.Client.FetchConnectorIcon(reqCtx, appID, iconURL, ifNoneMatch)
+		if !s.isCurrentAuthGen(authGen) || !s.isCurrentConnIconCacheGen(cacheGen) {
+			return
+		}
 		if err != nil {
 			var apiErr *APIError
 			if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound {
-				s.removeCachedConnectorIcon(appID)
+				shouldRemove := false
+				s.mu.RLock()
+				if s.authGen == authGen && s.connIconCacheGen == cacheGen {
+					curURL := s.connIconURLs[appID]
+					shouldRemove = curURL == "" || curURL == iconURL
+				}
+				s.mu.RUnlock()
+				if shouldRemove {
+					s.removeCachedConnectorIcon(appID)
+				}
 			}
 			return
 		}
-		if !s.isCurrentAuthGen(authGen) {
-			return
-		}
 		if notModified {
+			effectiveETag := strings.TrimSpace(etag)
+			if effectiveETag == "" {
+				effectiveETag = strings.TrimSpace(ifNoneMatch)
+			}
 			var existing []byte
 			s.mu.RLock()
 			if len(s.connIconBytes[appID]) > 0 {
 				existing = append([]byte(nil), s.connIconBytes[appID]...)
 			}
 			s.mu.RUnlock()
-			if len(existing) == 0 && s.Store != nil {
-				if _, _, storedData, sErr := s.Store.LoadConnectorIcon(appID); sErr == nil && len(storedData) > 0 {
+			if len(existing) == 0 && store != nil {
+				if _, _, storedData, sErr := store.LoadConnectorIcon(appID); sErr == nil && len(storedData) > 0 {
 					existing = storedData
 				}
 			}
 			if len(existing) > 0 {
 				s.mu.Lock()
-				s.connIconURLs[appID] = iconURL
-				if etag != "" {
-					s.connIconETags[appID] = etag
+				stillCurrent := s.authGen == authGen && s.connIconCacheGen == cacheGen
+				if stillCurrent {
+					s.connIconURLs[appID] = iconURL
+					s.connIconETags[appID] = effectiveETag
+					s.connIconBytes[appID] = existing
 				}
-				s.connIconBytes[appID] = existing
 				s.mu.Unlock()
-				if s.Store != nil {
-					_ = s.Store.SaveConnectorIcon(appID, iconURL, etag, existing)
+				if !stillCurrent {
+					return
+				}
+				if store != nil {
+					_ = store.SaveConnectorIcon(appID, iconURL, effectiveETag, existing)
 				}
 				s.bumpConnectorIconVersion()
 			}
@@ -401,12 +563,18 @@ func (s *AppState) EnsureConnectorIconLoaded(appID, iconURL string) {
 		}
 		cp := append([]byte(nil), data...)
 		s.mu.Lock()
-		s.connIconURLs[appID] = iconURL
-		s.connIconETags[appID] = etag
-		s.connIconBytes[appID] = cp
+		stillCurrent := s.authGen == authGen && s.connIconCacheGen == cacheGen
+		if stillCurrent {
+			s.connIconURLs[appID] = iconURL
+			s.connIconETags[appID] = strings.TrimSpace(etag)
+			s.connIconBytes[appID] = cp
+		}
 		s.mu.Unlock()
-		if s.Store != nil {
-			_ = s.Store.SaveConnectorIcon(appID, iconURL, etag, cp)
+		if !stillCurrent {
+			return
+		}
+		if store != nil {
+			_ = store.SaveConnectorIcon(appID, iconURL, strings.TrimSpace(etag), cp)
 		}
 		s.bumpConnectorIconVersion()
 	}()
@@ -437,6 +605,7 @@ func (s *AppState) AdminUploadOAuthAppIcon(ctx context.Context, appID, contentTy
 	if !s.isCurrentAuthGen(authGen) {
 		return dto, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	if strings.TrimSpace(dto.IconURL) != "" {
 		cp := append([]byte(nil), data...)
 		s.mu.Lock()
@@ -470,10 +639,11 @@ func (s *AppState) AdminDeleteOAuthAppIcon(ctx context.Context, appID string) (p
 	if err != nil {
 		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
-	s.removeCachedConnectorIcon(appID)
 	if !s.isCurrentAuthGen(authGen) {
 		return dto, nil
 	}
+	s.bumpConnOverviewReqSeq()
+	s.removeCachedConnectorIcon(appID)
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
