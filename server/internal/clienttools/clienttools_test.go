@@ -677,7 +677,7 @@ func TestScreenCaptureVisionPreGuardAndLinuxFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !resNoVision.IsError || !strings.Contains(resNoVision.Content, "不支持看图") {
+	if !resNoVision.IsError || !strings.Contains(resNoVision.Content, "does not support vision") {
 		t.Fatalf("expected vision pre-guard message, got %+v", resNoVision)
 	}
 
@@ -992,7 +992,7 @@ func TestClientToolProviderLiveCapabilityGating(t *testing.T) {
 
 	// 2. Execute MUST block disabled clipboard_write with IsError=true and 0 WS frames dispatched.
 	execRes, err := prov.Execute(ctx, execCtx, llm.ToolCall{ID: "c4", Name: "clipboard_write", Arguments: json.RawMessage(`{"text":"hi"}`)})
-	if err != nil || !execRes.IsError || !strings.Contains(execRes.Content, "已关闭") {
+	if err != nil || !execRes.IsError || !strings.Contains(execRes.Content, "disabled") {
 		t.Fatalf("expected Execute to block disabled clipboard_write, res=%+v err=%v", execRes, err)
 	}
 
@@ -1005,7 +1005,7 @@ func TestClientToolProviderLiveCapabilityGating(t *testing.T) {
 		ToolCallID:       "c5",
 		ClientInstanceID: "mac-p12",
 	}, json.RawMessage(`{"text":"hi"}`), nil)
-	if err != nil || !apprRes.IsError || !strings.Contains(apprRes.Content, "已关闭") {
+	if err != nil || !apprRes.IsError || !strings.Contains(apprRes.Content, "disabled") {
 		t.Fatalf("expected ExecuteApprovedClientTool to block disabled tool, res=%+v err=%v", apprRes, err)
 	}
 

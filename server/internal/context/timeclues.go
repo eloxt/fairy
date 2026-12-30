@@ -431,7 +431,7 @@ func FormatCrossDayTimeClueHeader(msg store.Message, now time.Time, currentTZ st
 	if msgDate >= nowDate {
 		return ""
 	}
-	return fmt.Sprintf("[消息发送于 %s，其中时间指代：%s]", msgDate, formatClueMappings(msg.TimeClues))
+	return fmt.Sprintf("[Sent on %s; resolved time references: %s]", msgDate, formatClueMappings(msg.TimeClues))
 }
 
 // FormatTimeCluesForExtraction formats frozen time clues for background memory extraction prompts
@@ -446,7 +446,7 @@ func FormatTimeCluesForExtraction(msg store.Message, fallbackTZ string) string {
 	}
 	msgLoc, _ := loadLocationOrDefault(msgTZ)
 	msgDate := msg.CreatedAt.In(msgLoc).Format("2006-01-02")
-	return fmt.Sprintf("[sent_date=%s, time_clues: %s]", msgDate, formatClueMappings(msg.TimeClues))
+	return fmt.Sprintf("[sent_date=%s; resolved_time_refs: %s]", msgDate, formatClueMappings(msg.TimeClues))
 }
 
 func formatClueMappings(clues []store.TimeClueDTO) string {
@@ -459,9 +459,9 @@ func formatClueMappings(clues []store.TimeClueDTO) string {
 		if c.Time != "" {
 			val += " " + c.Time
 		}
-		parts = append(parts, fmt.Sprintf("“%s”=%s", c.Raw, val))
+		parts = append(parts, fmt.Sprintf("%q=%s", c.Raw, val))
 	}
-	return strings.Join(parts, "、")
+	return strings.Join(parts, ", ")
 }
 
 func maskISODates(s string) string {

@@ -16,7 +16,7 @@ import (
 
 // HighRiskVerbalApprovalRefusal is the exact PM-2 refusal text required when a user tries
 // to verbally approve a red high-risk (destructive / L3_EXEC) confirmation card.
-const HighRiskVerbalApprovalRefusal = "这项操作风险较高，为了安全请直接点击上方卡片里的『确认执行』按钮"
+const HighRiskVerbalApprovalRefusal = "This action is high-risk. For safety, please click the Confirm button on the card above directly."
 
 // VerbalApprovalToolProvider exposes the always-loaded core approval_decide tool for interactive
 // turns (V2.7: promoted to core slot 9 so tools[] stays byte-identical whether or not a pending
@@ -55,11 +55,11 @@ func (p *VerbalApprovalToolProvider) Descriptors(_ context.Context, execCtx agen
 			RiskLevel:    agent.RiskL2Write,
 			AlwaysLoaded: true,
 			DynamicTail:  false,
-			DisplayLabel: "口头确认决策",
+			DisplayLabel: "handle pending approval",
 			RunningLabel: "正在处理你的确认…",
 			ActionLabel:  "处理了确认请求",
 			CapsuleMode:  agent.CapsuleModeHidden,
-			DomainGroup:  "确认审批",
+			DomainGroup:  "Approval",
 			Definition:   approvalDecideDef(),
 		},
 	}
@@ -107,7 +107,7 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 	decision := strings.ToLower(strings.TrimSpace(args.Decision))
 	if approvalID == "" {
 		return agent.ToolExecutionResult{
-			Content:     `{"ok":false,"error":"当前没有待确认的外部操作"}`,
+			Content:     `{"ok":false,"error":"no pending external action requires confirmation"}`,
 			IsError:     true,
 			CapsuleMode: agent.CapsuleModeHidden,
 		}, errors.New("approval_id is required")
@@ -117,7 +117,7 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return agent.ToolExecutionResult{
-				Content:     `{"ok":false,"error":"当前没有待确认的外部操作"}`,
+				Content:     `{"ok":false,"error":"no pending external action requires confirmation"}`,
 				IsError:     true,
 				CapsuleMode: agent.CapsuleModeHidden,
 			}, err
@@ -140,7 +140,7 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 			"ok":          false,
 			"approval_id": row.ID,
 			"status":      row.Status,
-			"error":       "该确认卡片已失效或已处理，请勿重复操作。",
+			"error":       "this confirmation card has expired or was already handled; do not retry",
 		})
 		return agent.ToolExecutionResult{
 			Content:     string(raw),

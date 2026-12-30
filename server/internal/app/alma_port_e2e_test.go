@@ -38,10 +38,10 @@ func TestP1_3_ScheduledTurnCanExpandDeferredToolsViaToolSearch(t *testing.T) {
 		cur := step.Add(1)
 		switch cur {
 		case 1:
-			if req.SystemDynamic == "" && len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "[可用能力概览]") {
+			if req.SystemDynamic == "" && len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "[Available Capabilities]") {
 				sawSysDyn.Store(true)
 			}
-			if strings.Contains(req.SystemPrefix, "[可用能力概览]") {
+			if strings.Contains(req.SystemPrefix, "[Available Capabilities]") {
 				sawPrefixCap.Store(true)
 			}
 			return llm.FakeStreamStep{

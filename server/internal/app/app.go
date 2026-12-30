@@ -241,7 +241,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 			}
 			ch, sErr := router.Stream(fCtx, llm.StreamRequest{
 				Model:           model,
-				SystemPrefix:    "You are a precise webpage content extractor. Extract only the facts, sections, and exact figures/links relevant to the user's focus question. Do not invent information.",
+				SystemPrefix:    "You are a precise webpage content extractor. Extract only the facts, sections, and exact figures/links relevant to the user's focus question. Do not invent information. Write the summary in the same language as the focus query (or the page's primary language if unspecified), preserving proper nouns, code, and URLs verbatim.",
 				Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: fmt.Sprintf("Focus: %s\n\nWebpage content:\n%s", focus, pageText)}},
 				MaxTokens:       2048,
 				DisableThinking: true,

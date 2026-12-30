@@ -384,7 +384,7 @@ func TestV27_PrefixDiagCache_LRUDiffAndMultiStepToolSteps(t *testing.T) {
 		t.Fatalf("expected 1 persisted ToolStep with 1 call & 1 result, got %+v", res.ToolSteps)
 	}
 	trContent := res.ToolSteps[0].ToolResults[0].Content
-	if strings.Contains(trContent, "raw-png-secret-bytes") || !strings.Contains(trContent, "图片") {
+	if strings.Contains(trContent, "raw-png-secret-bytes") || !strings.Contains(trContent, "image") {
 		t.Fatalf("expected image sanitized to placeholder in ToolSteps, got %q", trContent)
 	}
 }

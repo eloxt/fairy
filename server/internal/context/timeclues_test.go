@@ -145,7 +145,7 @@ func TestFormatCrossDayTimeClueHeader_AndAssemblerZeroMutation(t *testing.T) {
 	}
 	// Cross-day: compact header with frozen mapping.
 	hdr := FormatCrossDayTimeClueHeader(m1, day2, "Asia/Shanghai")
-	if !strings.Contains(hdr, "消息发送于 2026-12-12") || !strings.Contains(hdr, "“下周五”=2026-12-18") {
+	if !strings.Contains(hdr, "Sent on 2026-12-12") || !strings.Contains(hdr, `"下周五"=2026-12-18`) {
 		t.Fatalf("unexpected cross-day header: %q", hdr)
 	}
 
@@ -164,7 +164,7 @@ func TestFormatCrossDayTimeClueHeader_AndAssemblerZeroMutation(t *testing.T) {
 		t.Fatalf("Assemble day1: %v", err)
 	}
 	m1WireDay1 := outDay1.Messages[len(outDay1.Messages)-1].Content
-	if !strings.Contains(m1WireDay1, "<time_anchor>") || !strings.Contains(m1WireDay1, "“下周五”=2026-12-18") {
+	if !strings.Contains(m1WireDay1, "<time_anchor>") || !strings.Contains(m1WireDay1, `"下周五"=2026-12-18`) {
 		t.Fatalf("expected Day 1 frozen <time_anchor> on m1, got %q", m1WireDay1)
 	}
 

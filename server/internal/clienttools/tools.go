@@ -23,7 +23,7 @@ import (
 const (
 	ClientToolSourceKey     = "client:local"
 	ClientToolServiceLabel  = "本机工具"
-	ClientOfflineToolError  = "桌面客户端当前离线，无法执行本地操作，请提示用户打开桌面端或改用云端方案"
+	ClientOfflineToolError  = "Desktop client is currently offline and cannot run local tools. Ask the user to open the desktop app or use a cloud alternative."
 	MaxClientImageBytes     = 512 << 10 // 512 KiB decoded image safety cap (PM-219)
 	MaxClipboardWriteRunes  = 200000
 	MaxOpenTargetRunes      = 2048
@@ -96,7 +96,7 @@ func (p *ClientToolProvider) verifyShellSessionOwner(sessionID, userID, botID, i
 	if owner.userID != strings.TrimSpace(userID) ||
 		owner.botID != strings.TrimSpace(botID) ||
 		owner.instanceID != strings.TrimSpace(instanceID) {
-		return errors.New("无权访问或终止其他用户、设备或助手创建的命令会话。")
+		return errors.New("permission denied: cannot access or terminate a shell session created by another user, device, or assistant")
 	}
 	return nil
 }
@@ -203,43 +203,43 @@ func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitie
 	switch name {
 	case "screen_capture":
 		if !caps.ScreenCapture {
-			return "桌面端当前已关闭「截取屏幕（screen_capture）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the screen_capture permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
 		}
 	case "clipboard_read":
 		if !caps.ClipboardRead {
-			return "桌面端当前已关闭「读取剪贴板（clipboard_read）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the clipboard_read permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
 		}
 	case "clipboard_write":
 		if !caps.ClipboardWrite {
-			return "桌面端当前已关闭「写入剪贴板（clipboard_write）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the clipboard_write permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
 		}
 	case "open_resource":
 		if !caps.OpenResource {
-			return "桌面端当前已关闭「打开链接或本地资源（open_resource）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the open_resource permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
 		}
 	case "file_glob", "file_grep", "file_read":
 		if !caps.FileRead {
-			return fmt.Sprintf("桌面端当前已关闭「读取本地文件（%s）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", name), "桌面端已关闭该工具权限", true
+			return fmt.Sprintf("Desktop client has disabled local file read permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", true
 		}
 		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("桌面端尚未授权任何本地目录，本地文件访问已关闭，无法执行「%s」。请提示用户在桌面端设置中添加至少一个授权目录后再试。", name), "桌面端尚未授权本地目录", true
+			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", true
 		}
 	case "file_write", "file_edit":
 		if !caps.FileWrite {
-			return fmt.Sprintf("桌面端当前已关闭「写入本地文件（%s）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", name), "桌面端已关闭该工具权限", true
+			return fmt.Sprintf("Desktop client has disabled local file write permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", true
 		}
 		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("桌面端尚未授权任何本地目录，本地文件访问已关闭，无法执行「%s」。请提示用户在桌面端设置中添加至少一个授权目录后再试。", name), "桌面端尚未授权本地目录", true
+			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", true
 		}
 	case "shell_exec", "shell_output", "shell_kill":
 		if !caps.ShellExec {
-			return fmt.Sprintf("桌面端当前已关闭「执行本机命令（%s）」权限开关，已拦截本次本机工具调用。请提示用户在桌面端设置中开启后再试。", name), "桌面端已关闭该工具权限", true
+			return fmt.Sprintf("Desktop client has disabled local shell execution permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", true
 		}
 		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("桌面端尚未授权任何本地目录，本机命令执行已关闭，无法执行「%s」。请提示用户在桌面端设置中添加至少一个授权目录后再试。", name), "桌面端尚未授权本地目录", true
+			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", true
 		}
 	default:
-		return fmt.Sprintf("桌面端当前不支持或已关闭「%s」权限开关，已拦截本次本机工具调用。", name), "桌面端已关闭该工具权限", true
+		return fmt.Sprintf("Desktop client does not support or has disabled permission for %s.", name), "桌面端已关闭该工具权限", true
 	}
 	return "", "", false
 }
@@ -263,24 +263,24 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 			Target:       agent.ExecutionTargetClient,
 			RiskLevel:    agent.RiskL1Read,
 			AlwaysLoaded: false,
-			DisplayLabel: "截取屏幕",
+			DisplayLabel: "capture screen",
 			RunningLabel: "正在查看当前屏幕",
 			ActionLabel:  "查看屏幕",
 			CapsuleMode:  agent.CapsuleModeReadGroup,
-			DomainGroup:  "本机电脑工具",
+			DomainGroup:  "Desktop Local Tools",
 			SearchKeywords: []string{
 				"screen", "screenshot", "capture", "window", "截屏", "截图", "屏幕", "看屏幕", "当前窗口",
 			},
 			Definition: llm.ToolDefinition{
 				Name:        "screen_capture",
-				Description: "截取用户当前电脑屏幕并送入视觉理解（支持全屏 full 或前台窗口 window；Linux 下窗口截屏可能自动平滑降级为全屏）。仅当当前模型支持视觉能力时可用。",
+				Description: "Capture the user's current computer screen for visual inspection (supports full screen 'full' or active window 'window'; Linux may fall back from window to full screen). Available only when the current model supports vision.",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"region": map[string]any{
 							"type":        "string",
 							"enum":        []string{"full", "window"},
-							"description": "截屏区域：full（全屏，默认）或 window（前台窗口）",
+							"description": "Capture region: 'full' (entire screen, default) or 'window' (active foreground window).",
 						},
 					},
 				},
@@ -296,17 +296,17 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 			Target:       agent.ExecutionTargetClient,
 			RiskLevel:    agent.RiskL1Read,
 			AlwaysLoaded: false,
-			DisplayLabel: "读取剪贴板",
+			DisplayLabel: "read clipboard",
 			RunningLabel: "正在读取剪贴板",
 			ActionLabel:  "读取剪贴板",
 			CapsuleMode:  agent.CapsuleModeReadGroup,
-			DomainGroup:  "本机电脑工具",
+			DomainGroup:  "Desktop Local Tools",
 			SearchKeywords: []string{
 				"clipboard", "paste", "read", "剪贴板", "粘贴板", "复制的内容",
 			},
 			Definition: llm.ToolDefinition{
 				Name:        "clipboard_read",
-				Description: "读取用户本机剪贴板中的文本或图片内容。",
+				Description: "Read the current text or image content from the user's local clipboard.",
 				InputSchema: map[string]any{
 					"type":       "object",
 					"properties": map[string]any{},
@@ -323,23 +323,23 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 			Target:       agent.ExecutionTargetClient,
 			RiskLevel:    agent.RiskL2Write,
 			AlwaysLoaded: false,
-			DisplayLabel: "写入剪贴板",
+			DisplayLabel: "write clipboard",
 			RunningLabel: "正在写入剪贴板",
 			ActionLabel:  "写入剪贴板",
 			CapsuleMode:  agent.CapsuleModeReceipt,
-			DomainGroup:  "本机电脑工具",
+			DomainGroup:  "Desktop Local Tools",
 			SearchKeywords: []string{
 				"clipboard", "copy", "write", "剪贴板", "复制", "写入剪贴板",
 			},
 			Definition: llm.ToolDefinition{
 				Name:        "clipboard_write",
-				Description: "将整理好的文本写入用户本机剪贴板。在分级授权模式下会先弹出确认卡片；在全部允许模式下直接写入并留下透明回执。",
+				Description: "Write prepared text to the user's local clipboard. Prompts for confirmation in tiered permission mode, or writes directly with a receipt in allow-all mode.",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"text": map[string]any{
 							"type":        "string",
-							"description": "要复制到用户剪贴板的文本内容",
+							"description": "Text content to copy to the user's clipboard.",
 						},
 					},
 					"required": []string{"text"},
@@ -356,28 +356,28 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 			Target:       agent.ExecutionTargetClient,
 			RiskLevel:    agent.RiskL2Write,
 			AlwaysLoaded: false,
-			DisplayLabel: "打开链接或本地资源",
+			DisplayLabel: "open resource",
 			RunningLabel: "正在打开资源",
 			ActionLabel:  "打开资源",
 			CapsuleMode:  agent.CapsuleModeReceipt,
-			DomainGroup:  "本机电脑工具",
+			DomainGroup:  "Desktop Local Tools",
 			SearchKeywords: []string{
 				"open", "url", "browser", "file", "reveal", "finder", "app", "打开", "浏览器", "文件", "定位", "应用",
 			},
 			Definition: llm.ToolDefinition{
 				Name:        "open_resource",
-				Description: "在用户电脑上打开网页链接（仅限 http/https）、已授权目录内的本地文件、在访达/资源管理器中定位文件，或启动指定应用。",
+				Description: "Open an http/https webpage URL, open a local file inside an authorized directory, reveal a file in Finder/Explorer, or launch an application on the user's computer.",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
 						"action": map[string]any{
 							"type":        "string",
 							"enum":        []string{"url", "file", "reveal", "app"},
-							"description": "操作类型：url（打开网页）、file（打开本地文件）、reveal（定位文件）、app（启动应用）",
+							"description": "Action type: 'url' (open webpage), 'file' (open local file), 'reveal' (show file in file manager), or 'app' (launch application).",
 						},
 						"target": map[string]any{
 							"type":        "string",
-							"description": "目标 URL、文件路径或应用名称",
+							"description": "Target URL, local file path, or application name.",
 						},
 					},
 					"required": []string{"action", "target"},
@@ -549,7 +549,7 @@ func (p *ClientToolProvider) verifyBotAllowsClientTools(ctx context.Context, use
 		return nil
 	}
 	if _, err := p.store.GetBotByID(ctx, userID, botID); err != nil {
-		return fmt.Errorf("无法校验助手本机工具权限：%w", err)
+		return fmt.Errorf("failed to verify assistant client tool permissions: %w", err)
 	}
 	return nil
 }
@@ -557,7 +557,7 @@ func (p *ClientToolProvider) verifyBotAllowsClientTools(ctx context.Context, use
 func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
 	if !clientLocalConfigAllowed(execCtx) {
 		return agent.ToolExecutionResult{
-			Content: "当前助手未启用本机工具或处于无人值守模式，无法执行该操作。",
+			Content: "Local desktop tools are unavailable in this assistant configuration or unattended mode.",
 			IsError: true,
 		}, nil
 	}
@@ -677,21 +677,21 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 	}
 	if p.hub == nil {
 		return agent.ToolExecutionResult{
-			Content: "客户端通道未初始化",
+			Content: "client tool hub is not initialized",
 			IsError: true,
 		}, fmt.Errorf("clienttools hub unavailable")
 	}
 	instanceID := strings.TrimSpace(approval.ClientInstanceID)
 	if instanceID == "" {
 		return agent.ToolExecutionResult{
-			Content: "缺少绑定的桌面客户端实例 ID，无法执行本机工具。",
+			Content: "missing bound desktop client instance ID; cannot run local tool",
 			IsError: true,
 		}, ErrClientOffline
 	}
 	rec, err := p.hub.GetPresence(ctx, approval.UserID, instanceID)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("校验客户端在线状态失败：%v", err),
+			Content: fmt.Sprintf("failed to verify desktop client online status: %v", err),
 			Summary: "校验客户端状态失败",
 			IsError: true,
 		}, err
@@ -750,7 +750,7 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 		if !res.OK {
 			msg := strings.TrimSpace(res.ErrorMessage)
 			if msg == "" {
-				msg = "本机工具执行失败"
+				msg = "local tool execution failed"
 			}
 			return agent.ToolExecutionResult{
 				Content:         msg,
@@ -765,7 +765,7 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 			}, nil
 		}
 		return agent.ToolExecutionResult{
-			Content:         firstNonEmpty(res.Content, res.Summary, "执行成功"),
+			Content:         firstNonEmpty(res.Content, res.Summary, "ok"),
 			Summary:         firstNonEmpty(res.Summary, "已完成本机操作"),
 			CapsuleMode:     agent.CapsuleModeReceipt,
 			LinesAdded:      res.LinesAdded,
@@ -782,7 +782,7 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	// Pre-guard BEFORE WS RPC: vision capability check!
 	if !execCtx.Model.SupportsVision {
 		return agent.ToolExecutionResult{
-			Content: "当前对话模型不支持视觉识别（supports_vision=false），无法查看屏幕截图。请温和提示用户当前模型不支持看图，可联系管理员切换到支持视觉的模型后再试。",
+			Content: "The active model does not support vision (supports_vision=false), so screenshots cannot be inspected. Let the user know politely that this model cannot view images and suggest switching to a vision-capable model.",
 			Summary: "当前模型不支持视觉识别",
 			IsError: true,
 		}, nil
@@ -794,7 +794,7 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	if len(bytes.TrimSpace(call.Arguments)) > 0 {
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return agent.ToolExecutionResult{
-				Content: fmt.Sprintf("screen_capture 参数 JSON 无效：%v。可选参数：region（\"full\" 或 \"window\"）。", err),
+				Content: fmt.Sprintf("screen_capture invalid JSON arguments: %v (optional parameter: region='full' or 'window')", err),
 				IsError: true,
 			}, nil
 		}
@@ -805,7 +805,7 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	}
 	if region != "full" && region != "window" {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("screen_capture 参数 region 仅支持 full 或 window，收到 %q", args.Region),
+			Content: fmt.Sprintf("screen_capture region must be 'full' or 'window', got %q", args.Region),
 			IsError: true,
 		}, nil
 	}
@@ -833,13 +833,13 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	if !res.OK {
 		if res.ErrorCode == "permission_required" {
 			return agent.ToolExecutionResult{
-				Content: "桌面端尚未获得系统的「屏幕录制」权限，无法截取屏幕。请提示用户在系统设置（如 macOS 系统设置 -> 隐私与安全性 -> 屏幕录制）中勾选 Fairy 并重启后再试。",
+				Content: "Desktop client lacks OS Screen Recording permission. Ask the user to grant Screen Recording permission to Fairy in system settings (e.g., macOS System Settings -> Privacy & Security -> Screen Recording) and restart the app.",
 				Summary: "需要开启屏幕录制权限",
 				IsError: true,
 			}, nil
 		}
 		return agent.ToolExecutionResult{
-			Content: firstNonEmpty(res.ErrorMessage, "截屏失败"),
+			Content: firstNonEmpty(res.ErrorMessage, "screen capture failed"),
 			Summary: "截屏失败",
 			IsError: true,
 		}, nil
@@ -848,7 +848,7 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	imgBytes, mimeType, err := decodeClientImage(res.ImageBase64, res.MediaType)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("桌面端返回的截图数据无效：%v", err),
+			Content: fmt.Sprintf("invalid screenshot payload from desktop client: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -860,7 +860,7 @@ func (p *ClientToolProvider) execScreenCapture(ctx context.Context, execCtx agen
 	fallbackNote := strings.TrimSpace(res.FallbackNote)
 	downgraded := region == "window" && regionActual == "full"
 	if downgraded && fallbackNote == "" {
-		fallbackNote = "当前 Linux 桌面环境不支持单窗口精确截屏，已自动平滑降级为全屏截图。"
+		fallbackNote = "Window-only capture is unsupported in this Linux desktop environment; fell back to full screen capture."
 	}
 
 	summary := "已截取当前屏幕"
@@ -916,7 +916,7 @@ func (p *ClientToolProvider) execClipboardRead(ctx context.Context, execCtx agen
 	}
 	if !res.OK {
 		return agent.ToolExecutionResult{
-			Content: firstNonEmpty(res.ErrorMessage, "读取剪贴板失败"),
+			Content: firstNonEmpty(res.ErrorMessage, "failed to read clipboard"),
 			Summary: "读取剪贴板失败",
 			IsError: true,
 		}, nil
@@ -925,7 +925,7 @@ func (p *ClientToolProvider) execClipboardRead(ctx context.Context, execCtx agen
 	if strings.TrimSpace(res.ImageBase64) != "" {
 		if !execCtx.Model.SupportsVision {
 			return agent.ToolExecutionResult{
-				Content: "剪贴板中当前为图片内容，但当前对话模型不支持视觉识别（supports_vision=false），无法直接查看图片。",
+				Content: "Clipboard currently holds an image, but the active model does not support vision (supports_vision=false).",
 				Summary: "剪贴板为图片（当前模型不支持看图）",
 				IsError: false,
 			}, nil
@@ -933,12 +933,12 @@ func (p *ClientToolProvider) execClipboardRead(ctx context.Context, execCtx agen
 		imgBytes, mimeType, err := decodeClientImage(res.ImageBase64, res.MediaType)
 		if err != nil {
 			return agent.ToolExecutionResult{
-				Content: fmt.Sprintf("剪贴板图片解析失败：%v", err),
+				Content: fmt.Sprintf("failed to decode clipboard image: %v", err),
 				IsError: true,
 			}, nil
 		}
 		return agent.ToolExecutionResult{
-			Content: `{"ok":true,"kind":"image","note":"剪贴板图片已附带，请直接结合视觉内容回答。"}`,
+			Content: `{"ok":true,"kind":"image","note":"Clipboard image attached; inspect it directly to answer."}`,
 			Summary: "已读取剪贴板图片",
 			Images: []llm.ContentPart{{
 				Type:     llm.ContentPartImage,
@@ -951,7 +951,7 @@ func (p *ClientToolProvider) execClipboardRead(ctx context.Context, execCtx agen
 
 	content := res.Content
 	if strings.TrimSpace(content) == "" {
-		content = "(剪贴板为空)"
+		content = "(clipboard is empty)"
 	}
 	return agent.ToolExecutionResult{
 		Content:     content,
@@ -970,7 +970,7 @@ func (p *ClientToolProvider) execClipboardWrite(
 	text, err := parseClipboardWriteArgs(rawArgs)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("clipboard_write 参数无效：%v", err),
+			Content: fmt.Sprintf("clipboard_write invalid arguments: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -996,10 +996,10 @@ func (p *ClientToolProvider) execClipboardWrite(
 		}, err
 	}
 	if !res.OK {
-		msg := firstNonEmpty(res.ErrorMessage, "写入剪贴板失败")
+		msg := firstNonEmpty(res.ErrorMessage, "failed to write clipboard")
 		return agent.ToolExecutionResult{
 			Content: msg,
-			Summary: msg,
+			Summary: firstNonEmpty(res.ErrorMessage, "写入剪贴板失败"),
 			IsError: true,
 		}, nil
 	}
@@ -1023,7 +1023,7 @@ func (p *ClientToolProvider) execOpenResource(
 	action, target, err := ValidateOpenResourceArgs(rawArgs)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("open_resource 参数安全校验失败：%v", err),
+			Content: fmt.Sprintf("open_resource validation failed: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -1052,10 +1052,10 @@ func (p *ClientToolProvider) execOpenResource(
 		}, err
 	}
 	if !res.OK {
-		msg := firstNonEmpty(res.ErrorMessage, "打开资源失败")
+		msg := firstNonEmpty(res.ErrorMessage, "failed to open resource")
 		return agent.ToolExecutionResult{
 			Content: msg,
-			Summary: msg,
+			Summary: firstNonEmpty(res.ErrorMessage, "打开资源失败"),
 			IsError: true,
 		}, nil
 	}
@@ -1206,13 +1206,13 @@ func formatClientInvokeError(err error) string {
 	case errors.Is(err, ErrClientOffline):
 		return ClientOfflineToolError
 	case errors.Is(err, ErrClientDisconnected):
-		return "桌面客户端连接已断开，本次本机工具执行已中断。"
+		return "Desktop client disconnected; the local tool execution was interrupted."
 	case errors.Is(err, ErrClientTimeout):
-		return "桌面客户端响应超时，未能完成本次本机操作。"
+		return "Desktop client timed out before completing the local tool action."
 	case errors.Is(err, ErrClientCanceled):
-		return "本次本机工具执行已被用户停止。"
+		return "Local tool execution was stopped by the user."
 	default:
-		return fmt.Sprintf("本机工具调用失败：%v", err)
+		return fmt.Sprintf("local tool invocation failed: %v", err)
 	}
 }
 

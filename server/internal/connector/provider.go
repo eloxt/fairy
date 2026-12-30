@@ -79,7 +79,9 @@ func (p *ExternalToolProvider) Descriptors(ctx context.Context, execCtx agent.Ex
 		}
 		domain := rt.ServiceLabel
 		if domain == "" {
-			domain = httpx.LocaleText(ctx, "外部扩展", "External Extension")
+			// DomainGroup feeds the LLM-facing <available_capabilities> block and tools_hash,
+			// so keep it stable pure English regardless of client Accept-Language (V2.21 + V3.2).
+			domain = "External Connectors"
 		}
 		out = append(out, agent.ToolDescriptor{
 			ID:             rt.LLMName,

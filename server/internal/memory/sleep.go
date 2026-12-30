@@ -1164,7 +1164,8 @@ Strict safety rules:
 4. Distinct dated events or schedules (e.g., meetings or trips on different dates) MUST be preserved with separate "keep" actions — NEVER merge different dated events into one.
 5. When two memories represent a clear chronological fact evolution of the same attribute (e.g., previously lived in City A, later moved to City B), output "supersede" with source_ids referencing the superseded older memory (or both memories) and content stating the latest current fact. If unclear whether one replaced the other, preserve both with "keep".
 6. Preserve absolute dates (YYYY-MM-DD) verbatim. If merging temporary dated plans, set expires_at (RFC3339) to the latest end date.
-7. Never drop all memories in a cluster. When unsure, output "keep".`
+7. Never drop all memories in a cluster. When unsure, output "keep".
+8. ALWAYS preserve the original natural language of the source memories—NEVER translate Chinese/Japanese/Korean memories into English. Keep proper nouns, code, file paths, and product names verbatim.`
 
 func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 	ctx context.Context,
@@ -1180,6 +1181,7 @@ func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 	}
 
 	clusterByID := make(map[string]store.Memory, len(cluster))
+	sourceContents := make([]string, 0, len(cluster))
 	var promptBuilder strings.Builder
 	promptBuilder.WriteString("<memories_data>\n")
 	totalRunes := 0
@@ -1205,9 +1207,14 @@ func (c *SleepConsolidator) runLayer3ClusterSynthesis(
 			break
 		}
 		promptBuilder.WriteString(entry)
+		sourceContents = append(sourceContents, content)
 		totalRunes += entryRunes
 	}
 	promptBuilder.WriteString("</memories_data>")
+	if lang := DetectMemoriesMajorityLanguage(sourceContents); lang != "" {
+		promptBuilder.WriteString("\n\n")
+		promptBuilder.WriteString(SleepSynthesisLanguageDirective(lang))
+	}
 
 	start := time.Now()
 	ch, err := c.router.Stream(ctx, llm.StreamRequest{

@@ -150,7 +150,7 @@ func TestAssembler_DualSystemBlockStabilityAndScheduledLoadedTools(t *testing.T)
 		!strings.Contains(outOffline.Messages[len(outOffline.Messages)-1].Content, "电脑未在线") {
 		t.Fatalf("expected capability overview in <available_capabilities> user message block")
 	}
-	if !strings.Contains(outOnline.SystemPrefix, "NEVER fabricate unverified file contents") {
+	if !strings.Contains(outOnline.SystemPrefix, "NEVER fabricate file contents") {
 		t.Fatalf("expected P2-4 anti-fabrication operational rule in SystemPrefix")
 	}
 

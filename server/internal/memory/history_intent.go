@@ -102,7 +102,7 @@ func effectiveValidFrom(m store.Memory) time.Time {
 
 func formatDateYMD(t time.Time) string {
 	if t.IsZero() {
-		return "未知日期"
+		return "unknown date"
 	}
 	return t.UTC().Format("2006-01-02")
 }
@@ -129,13 +129,13 @@ func FormatEvolutionChainBlock(scope protocol.MemoryScope, chain []store.Memory)
 		}
 		fromStr := formatDateYMD(effectiveValidFrom(m))
 		if m.Status == protocol.MemoryStatusActive && m.ValidUntil == nil {
-			sb.WriteString(fmt.Sprintf("- [%s 起（当前）] %s\n", fromStr, content))
+			sb.WriteString(fmt.Sprintf("- [since %s (current)] %s\n", fromStr, content))
 		} else {
 			until := m.UpdatedAt
 			if m.ValidUntil != nil && !m.ValidUntil.IsZero() {
 				until = *m.ValidUntil
 			}
-			sb.WriteString(fmt.Sprintf("- [%s 起 → %s 止（已更新）] %s\n", fromStr, formatDateYMD(until), content))
+			sb.WriteString(fmt.Sprintf("- [%s -> %s (superseded)] %s\n", fromStr, formatDateYMD(until), content))
 		}
 	}
 	return strings.TrimSpace(sb.String())

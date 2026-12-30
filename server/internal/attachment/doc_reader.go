@@ -415,7 +415,7 @@ func parsePDFDocument(ctx context.Context, att *store.Attachment, raw []byte) (*
 			doc.PDFEncrypted = true
 			return doc, nil
 		}
-		doc.PDFParseWarning = "PDF 结构异常或采用暂不支持的加密/压缩格式，无法提取文字"
+		doc.PDFParseWarning = "Unable to extract text: the PDF structure is malformed or uses an unsupported encryption or compression format."
 		return doc, nil
 	}
 
@@ -430,7 +430,7 @@ func parsePDFDocument(ctx context.Context, att *store.Attachment, raw []byte) (*
 	lowTextPages := 0
 	for i := 1; i <= numPages; i++ {
 		if err := ctx.Err(); err != nil {
-			doc.PDFParseWarning = "PDF 页数较多，部分页面解析超时"
+			doc.PDFParseWarning = "Partial text extraction: the PDF has many pages and timed out before all pages finished parsing."
 			break
 		}
 		txt := docExtractPDFPageTextSafe(r, i)

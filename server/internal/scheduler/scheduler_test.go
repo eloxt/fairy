@@ -1034,7 +1034,7 @@ func TestP1_2_UnattendedBlocksWriteScheduleToolsAllowsListAndInteractive(t *test
 			{ID: "u-d", Name: "schedule_delete", Arguments: json.RawMessage(`{"schedule_id":"` + existingID + `"}`)},
 		} {
 			res, execErr := tp.Execute(ctx, uctx, call)
-			if execErr == nil || !res.IsError || !strings.Contains(res.Content, "无人值守") {
+			if execErr == nil || !res.IsError || !strings.Contains(res.Content, "Unattended") {
 				t.Fatalf("P1-2: expected %s blocked in unattended/scheduled ctx, got err=%v res=%+v", call.Name, execErr, res)
 			}
 		}

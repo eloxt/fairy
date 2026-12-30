@@ -48,7 +48,7 @@ func TestExecScreenCapture_RejectsMalformedJSONArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected hard error: %v", err)
 	}
-	if !res.IsError || !strings.Contains(res.Content, "参数 JSON 无效") || !strings.Contains(res.Content, "window") {
+	if !res.IsError || !strings.Contains(res.Content, "invalid JSON arguments") || !strings.Contains(res.Content, "window") {
 		t.Fatalf("expected malformed JSON error listing valid regions, got %+v", res)
 	}
 }

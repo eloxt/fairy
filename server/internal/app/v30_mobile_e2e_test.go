@@ -1313,7 +1313,7 @@ func TestV30_E2E_AC05_DeviceDiscoveryAndCrossDeviceRoutingS1ToS6(t *testing.T) {
 	if s6.DesktopSelectionRequired || s6.OnlineDesktopCount != 0 {
 		t.Fatalf("S6 mismatch: %+v", s6)
 	}
-	if !strings.Contains(tr6, "离线") {
+	if !strings.Contains(tr6, "offline") {
 		t.Fatalf("S6 cloud-only expected offline error from clipboard_read, got %q", tr6)
 	}
 
@@ -1356,7 +1356,7 @@ func TestV30_E2E_AC05_DeviceDiscoveryAndCrossDeviceRoutingS1ToS6(t *testing.T) {
 		Content:                "S2 强制纯云端",
 		TargetClientInstanceID: "none",
 	})
-	if s2.DesktopSelectionRequired || mac1Calls.Load() != beforeS2 || !strings.Contains(tr2, "离线") {
+	if s2.DesktopSelectionRequired || mac1Calls.Load() != beforeS2 || !strings.Contains(tr2, "offline") {
 		t.Fatalf("S2 expected cloud-only with zero WS invokes, resp=%+v tr=%q", s2, tr2)
 	}
 
@@ -1372,7 +1372,7 @@ func TestV30_E2E_AC05_DeviceDiscoveryAndCrossDeviceRoutingS1ToS6(t *testing.T) {
 		Content:                "S3 离线目标",
 		TargetClientInstanceID: "mac-offline-ghost",
 	})
-	if s3Off.DesktopSelectionRequired || mac1Calls.Load() != beforeS3a || !strings.Contains(tr3Off, "离线") {
+	if s3Off.DesktopSelectionRequired || mac1Calls.Load() != beforeS3a || !strings.Contains(tr3Off, "offline") {
 		t.Fatalf("S3 offline target must NOT drift to mac-s-1, resp=%+v tr=%q", s3Off, tr3Off)
 	}
 	if !strings.Contains(dyn3Off, "<desktop_routing_notice>") {
@@ -1384,7 +1384,7 @@ func TestV30_E2E_AC05_DeviceDiscoveryAndCrossDeviceRoutingS1ToS6(t *testing.T) {
 		Content:                "S3 跨用户目标",
 		TargetClientInstanceID: "other-mac-99",
 	})
-	if s3Cross.DesktopSelectionRequired || otherCalls.Load() != 0 || !strings.Contains(tr3Cross, "离线") {
+	if s3Cross.DesktopSelectionRequired || otherCalls.Load() != 0 || !strings.Contains(tr3Cross, "offline") {
 		t.Fatalf("S3 cross-user target MUST fail closed, resp=%+v otherCalls=%d tr=%q", s3Cross, otherCalls.Load(), tr3Cross)
 	}
 	if !strings.Contains(dyn3Cross, "<desktop_routing_notice>") || strings.Contains(dyn3Cross, "别人的电脑") {
@@ -1403,7 +1403,7 @@ func TestV30_E2E_AC05_DeviceDiscoveryAndCrossDeviceRoutingS1ToS6(t *testing.T) {
 	if !s5.DesktopSelectionRequired || s5.OnlineDesktopCount != 2 {
 		t.Fatalf("S5 expected DesktopSelectionRequired=true OnlineDesktopCount=2, got %+v", s5)
 	}
-	if mac1Calls.Load() != beforeS5Mac1 || imac2Calls.Load() != 0 || !strings.Contains(tr5, "离线") {
+	if mac1Calls.Load() != beforeS5Mac1 || imac2Calls.Load() != 0 || !strings.Contains(tr5, "offline") {
 		t.Fatalf("S5 multi-desktop ambiguous request MUST NOT blindly invoke any desktop, tr=%q", tr5)
 	}
 	if !strings.Contains(dyn5, "<desktop_routing_notice>") ||

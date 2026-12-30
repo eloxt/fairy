@@ -127,7 +127,7 @@ func TestV24A_MinimalCoreSet_ToolSearchCache_MonotonicLoaded_SelfHeal_Max32Invar
 	if len(cat.CoreIDs) != 6 {
 		t.Fatalf("expected strictly 6 always-loaded core tools in Phase 1, got %d: %v", len(cat.CoreIDs), cat.CoreIDs)
 	}
-	if overview := cat.RenderCapabilityOverview(); !strings.Contains(overview, "[可用能力概览]") {
+	if overview := cat.RenderCapabilityOverview(); !strings.Contains(overview, "[Available Capabilities]") {
 		t.Fatalf("expected capability overview, got %q", overview)
 	}
 

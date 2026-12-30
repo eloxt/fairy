@@ -542,7 +542,7 @@ func TestV21_MultimodalChatLifecycle_AttachmentOnly_Retry_DeletePending_AndSSE(t
 	if !lastMsg.HasImageParts() {
 		t.Fatalf("expected ContentPartImage on LLM request 1, got %+v", lastMsg)
 	}
-	if !strings.Contains(lastMsg.CombinedText(), "请结合我发送的附件内容进行理解并回复。") {
+	if !strings.Contains(lastMsg.CombinedText(), "Please review the attached file(s) and reply accordingly.") {
 		t.Fatalf("expected hidden prompt for attachment-only message, got %q", lastMsg.CombinedText())
 	}
 
@@ -746,8 +746,8 @@ func TestV21_FidelityWindowDecay_PromptCaching_QuoteReanchor_AndMemoryExtract(t 
 	if strings.Contains(memPrompt, "ALPHA_SECRET_DOC_TOKEN_9876") {
 		t.Fatalf("memory_extract must NOT include full document body, got: %q", memPrompt)
 	}
-	if !strings.Contains(memPrompt, "[图片: chart1.png") && !strings.Contains(memPrompt, "[文本: alpha.md") {
-		t.Fatalf("memory_extract should include summary_placeholder for attached messages, got: %q", memPrompt)
+	if !strings.Contains(memPrompt, "[Image: chart1.png") || !strings.Contains(memPrompt, "[Text: alpha.md") {
+		t.Fatalf("memory_extract should include pure-English summary_placeholder for both image and document attachments, got: %q", memPrompt)
 	}
 	for _, m := range memReq.Messages {
 		if m.HasImageParts() {

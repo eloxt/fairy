@@ -2456,7 +2456,7 @@ func TestCrossTier_V24C_RealDesktopWSFilesAndShellE2E(t *testing.T) {
 						sawReadOK = true
 					}
 				case "v24c_read_env":
-					if strings.Contains(m.ToolResult.Content, filesecurity.SensitiveBlockUserMessage) || strings.Contains(m.ToolResult.Content, "敏感") {
+					if strings.Contains(m.ToolResult.Content, filesecurity.SensitiveBlockUserMessage) || strings.Contains(m.ToolResult.Content, "sensitive file path") || strings.Contains(m.ToolResult.Content, "敏感") {
 						sawEnvBlocked = true
 					}
 				}
@@ -3524,7 +3524,7 @@ func TestCrossTier_AlmaAudit_ImageBudget_ShellOverflowSearch_AndCRLFEdit(t *test
 		truncOut := shellTruncatedContent
 		ovfRes := shellOverflowSearch
 		mu.Unlock()
-		if !strings.Contains(truncOut, "ref_id=ovf_") || !strings.Contains(truncOut, "read_tool_overflow") || !strings.Contains(truncOut, "请勿将其视为完整结论") {
+		if !strings.Contains(truncOut, "ref_id=ovf_") || !strings.Contains(truncOut, "read_tool_overflow") || !strings.Contains(truncOut, "do NOT treat this as a complete result") {
 			t.Fatalf("expected 30/70 truncation + PM-228 honest truncation notice with ref_id, got: %.500s", truncOut)
 		}
 		if strings.Contains(truncOut, "\x1b[") {

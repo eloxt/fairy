@@ -326,7 +326,7 @@ func TestV28_HistoryIntent_AndFaultTolerantEvolutionChain(t *testing.T) {
 	if idxV1 < 0 || idxV3 < 0 || idxV1 > idxV3 {
 		t.Fatalf("expected chronological valid_from ASC ordering, got:\n%s", block)
 	}
-	if !strings.Contains(block, "[Memory Evolution Chain (global)]") || !strings.Contains(block, "2025-01-10 起 → 2025-06-01 止（已更新）") || !strings.Contains(block, "2026-03-15 起（当前）") {
+	if !strings.Contains(block, "[Memory Evolution Chain (global)]") || !strings.Contains(block, "2025-01-10 -> 2025-06-01 (superseded)") || !strings.Contains(block, "since 2026-03-15 (current)") {
 		t.Fatalf("unexpected evolution chain formatting:\n%s", block)
 	}
 

@@ -331,7 +331,7 @@ func TestAttachmentTools_LargeLogOver500KiB_FullSearchAndPagination(t *testing.T
 	if !strings.HasPrefix(r1.Content, AttachmentReadOnlyBanner) {
 		t.Fatalf("missing read-only banner")
 	}
-	if !strings.Contains(r1.Content, fmt.Sprintf("总行数：%d", totalLines)) || !strings.Contains(r1.Content, "尚未到达末尾") {
+	if !strings.Contains(r1.Content, fmt.Sprintf("Total Lines: %d", totalLines)) || !strings.Contains(r1.Content, "more content available") {
 		t.Fatalf("expected overview + continuation footer, got:\n%s", r1.Content)
 	}
 	if utf8.RuneCountInString(r1.Content) > MaxAttachmentToolOutputRunes {
@@ -343,7 +343,7 @@ func TestAttachmentTools_LargeLogOver500KiB_FullSearchAndPagination(t *testing.T
 
 	// 3. Jump directly to tail line and reach EOF cleanly.
 	rTail := prov.Read(ctx, AttachmentReadArgs{AttachmentID: att.ID, Offset: totalLines - 2, Limit: 10})
-	if rTail.IsError || !strings.Contains(rTail.Content, "FATAL_TAIL_NEEDLE_2026") || !strings.Contains(rTail.Content, "已到达末尾") {
+	if rTail.IsError || !strings.Contains(rTail.Content, "FATAL_TAIL_NEEDLE_2026") || !strings.Contains(rTail.Content, "End of file") {
 		t.Fatalf("expected tail read to contain needle and EOF footer, got:\n%s", rTail.Content)
 	}
 }
@@ -369,7 +369,7 @@ func TestAttachmentTools_SingleLine5MiBJSON_OversizeProtection(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("single-line 5 MiB read too slow: %v", elapsed)
 	}
-	if !strings.Contains(res.Content, "并非文件末尾") || !strings.Contains(res.Content, "attachment_search") {
+	if !strings.Contains(res.Content, "NOT end of file") || !strings.Contains(res.Content, "attachment_search") {
 		t.Fatalf("expected explicit non-EOF + attachment_search notice, got:\n%s", res.Content)
 	}
 	if utf8.RuneCountInString(res.Content) > MaxAttachmentToolOutputRunes {
@@ -507,7 +507,7 @@ func TestAttachmentTools_XLSX_OutOfOrderRels_RichText_Dates_HeaderPinning(t *tes
 	if r1.IsError {
 		t.Fatalf("xlsx first read failed: %s", r1.Content)
 	}
-	if !strings.Contains(r1.Content, "1. 汇总(2行×2列), 2. 明细(12行×4列)") {
+	if !strings.Contains(r1.Content, "1. 汇总 (2 rows x 2 cols), 2. 明细 (12 rows x 4 cols)") {
 		t.Fatalf("expected sheet inventory in overview, got:\n%s", r1.Content)
 	}
 	if !strings.Contains(r1.Content, "年度营收") || !strings.Contains(r1.Content, "880000") {
@@ -519,7 +519,7 @@ func TestAttachmentTools_XLSX_OutOfOrderRels_RichText_Dates_HeaderPinning(t *tes
 	if r2.IsError {
 		t.Fatalf("xlsx detail read failed: %s", r2.Content)
 	}
-	for _, want := range []string{"富文本产品A", "2025-01-01", "2023-01-01 12:00:00", "1900-02-28", "TRUE", "尚未到达末尾"} {
+	for _, want := range []string{"富文本产品A", "2025-01-01", "2023-01-01 12:00:00", "1900-02-28", "TRUE", "more rows available"} {
 		if !strings.Contains(r2.Content, want) {
 			t.Fatalf("expected %q in detail sheet output, got:\n%s", want, r2.Content)
 		}
@@ -605,12 +605,12 @@ func TestAttachmentTools_PPTX_TruePlaybackOrderAndSpeakerNotes(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("pptx read failed: %s", res.Content)
 	}
-	idx1 := strings.Index(res.Content, "### 第 1 页：第一页：架构总览")
-	idx2 := strings.Index(res.Content, "### 第 2 页：第二页：路线图")
+	idx1 := strings.Index(res.Content, "### Slide 1: 第一页：架构总览")
+	idx2 := strings.Index(res.Content, "### Slide 2: 第二页：路线图")
 	if idx1 < 0 || idx2 < 0 || idx1 >= idx2 {
 		t.Fatalf("slides must follow p:sldIdLst playback order (slide2 before slide10), got:\n%s", res.Content)
 	}
-	if !strings.Contains(res.Content, "| 模块 | 状态 |") || !strings.Contains(res.Content, "[演讲者备注] 演讲备注：重点强调纯 Go 零 CGO 优势") {
+	if !strings.Contains(res.Content, "| 模块 | 状态 |") || !strings.Contains(res.Content, "[Speaker Notes] 演讲备注：重点强调纯 Go 零 CGO 优势") {
 		t.Fatalf("expected slide table and speaker notes, got:\n%s", res.Content)
 	}
 
@@ -656,7 +656,7 @@ func TestAttachmentTools_DOCX_HeadingsTOCAndTables(t *testing.T) {
 	}
 	for _, want := range []string{
 		AttachmentReadOnlyBanner,
-		"标题目录：",
+		"Headings:",
 		"H1 第一章 总体设计",
 		"H2 1.1 指标对比",
 		"H3 1.1.1 尾注说明",
@@ -665,7 +665,7 @@ func TestAttachmentTools_DOCX_HeadingsTOCAndTables(t *testing.T) {
 		"| 延迟 | 12ms |",
 		"机密内部文档页眉",
 		"页脚版本号 v2.10",
-		"已到达末尾",
+		"End of file",
 	} {
 		if !strings.Contains(res.Content, want) {
 			t.Fatalf("missing %q in DOCX output:\n%s", want, res.Content)
@@ -695,7 +695,7 @@ func TestAttachmentTools_PDF_MultiPage_Encrypted_And_ScannedVisionGate(t *testin
 	if r1.IsError {
 		t.Fatalf("pdf read failed: %s", r1.Content)
 	}
-	if !strings.Contains(r1.Content, "总页数：8") || !strings.Contains(r1.Content, "第 1–5 页 / 共 8 页") || !strings.Contains(r1.Content, "尚未到达末尾") {
+	if !strings.Contains(r1.Content, "Pages: 8") || !strings.Contains(r1.Content, "pages 1-5 of 8") || !strings.Contains(r1.Content, "more pages available") {
 		t.Fatalf("unexpected pdf page 1-5 output:\n%s", r1.Content)
 	}
 
@@ -704,11 +704,11 @@ func TestAttachmentTools_PDF_MultiPage_Encrypted_And_ScannedVisionGate(t *testin
 		t.Fatalf("expected Page 7 hit, got:\n%s", sPDF.Content)
 	}
 
-	// 2. Encrypted PDF returns clear Chinese message.
+	// 2. Encrypted PDF returns clear notice.
 	encPDF := registerTestDoc(st, blobs, "att_enc_pdf", "u1", "b1", "locked.pdf", protocol.AttachmentMIMEPDF, buildEncryptedPDFBytes())
 	rEnc := prov.Read(ctxVision, AttachmentReadArgs{AttachmentID: encPDF.ID})
-	if rEnc.IsError || !strings.Contains(rEnc.Content, "已加密") {
-		t.Fatalf("expected clear Chinese encrypted notice, got err=%v content=%q", rEnc.IsError, rEnc.Content)
+	if rEnc.IsError || !strings.Contains(rEnc.Content, "Encrypted") {
+		t.Fatalf("expected clear encrypted notice, got err=%v content=%q", rEnc.IsError, rEnc.Content)
 	}
 
 	// 3. Scanned 3-page PDF with large noisy embedded JPEGs (>1600px, >320 KiB each).
@@ -734,8 +734,8 @@ func TestAttachmentTools_PDF_MultiPage_Encrypted_And_ScannedVisionGate(t *testin
 	if len(rFailClosed.Images) != 0 {
 		t.Fatalf("PM-219 VIOLATION: non-vision model received %d images", len(rFailClosed.Images))
 	}
-	if !strings.Contains(rFailClosed.Content, "当前模型不支持视觉识图") {
-		t.Fatalf("expected gentle Chinese non-vision notice, got:\n%s", rFailClosed.Content)
+	if !strings.Contains(rFailClosed.Content, "does not support vision") {
+		t.Fatalf("expected gentle non-vision notice, got:\n%s", rFailClosed.Content)
 	}
 
 	// 3c. SupportsVision=true + render_pages=true -> <= 2 pages, each <= 1600px AND <= 320 KiB JPEG!
@@ -944,7 +944,7 @@ func TestAttachmentToolProvider_AgentCatalogAndExecuteIntegration(t *testing.T) 
 	if err != nil || res.IsError {
 		t.Fatalf("Execute failed: err=%v res=%+v", err, res)
 	}
-	if !strings.Contains(res.Content, "line one") || !strings.Contains(res.Content, "已到达末尾") {
+	if !strings.Contains(res.Content, "line one") || !strings.Contains(res.Content, "End of file") {
 		t.Fatalf("unexpected Execute content:\n%s", res.Content)
 	}
 
@@ -1025,7 +1025,7 @@ func TestAttachmentTools_R1_P12_ExecuteSkip3070AndExtremeOverviewClamping(t *tes
 	if rCount := utf8.RuneCountInString(xlsxRes.Content); rCount > MaxAttachmentToolOutputRunes {
 		t.Fatalf("64-sheet XLSX output runes %d > MaxAttachmentToolOutputRunes %d", rCount, MaxAttachmentToolOutputRunes)
 	}
-	if !strings.Contains(xlsxRes.Content, "…其余 ") {
+	if !strings.Contains(xlsxRes.Content, "more omitted)") {
 		t.Fatalf("expected bounded XLSX sheet overview with ellipsis notice, got head:\n%s", docTruncateRunes(xlsxRes.Content, 800))
 	}
 	footerIdx := strings.LastIndex(xlsxRes.Content, "\n---\n")
@@ -1070,7 +1070,7 @@ func TestAttachmentTools_R1_P12_ExecuteSkip3070AndExtremeOverviewClamping(t *tes
 	if rCount := utf8.RuneCountInString(docxRes.Content); rCount > MaxAttachmentToolOutputRunes {
 		t.Fatalf("40-heading DOCX output runes %d > MaxAttachmentToolOutputRunes %d", rCount, MaxAttachmentToolOutputRunes)
 	}
-	if !strings.Contains(docxRes.Content, "…其余 ") {
+	if !strings.Contains(docxRes.Content, "more omitted)") {
 		t.Fatalf("expected bounded DOCX TOC with ellipsis notice, got head:\n%s", docTruncateRunes(docxRes.Content, 800))
 	}
 	docxFooterIdx := strings.LastIndex(docxRes.Content, "\n---\n")
@@ -1094,7 +1094,7 @@ func TestAttachmentTools_R1_P21_UnencryptedPDFWithLiteralEncryptInBody(t *testin
 	if res.IsError {
 		t.Fatalf("unencrypted PDF with literal /Encrypt in body should succeed, got error: %s", res.Content)
 	}
-	if strings.Contains(res.Content, "状态：已加密") {
+	if strings.Contains(res.Content, "Status: Encrypted") {
 		t.Fatalf("false positive encryption detection for literal /Encrypt in text stream:\n%s", res.Content)
 	}
 	if !strings.Contains(res.Content, "/Encrypt") || !strings.Contains(res.Content, "/Encrypted") {
@@ -1127,14 +1127,14 @@ func TestAttachmentTools_R1_P22_RejectSameTenantImageAndHideCrossTenantImage(t *
 	// 1. Same tenant + same bot -> friendly error rejecting image kind (NOT GB18030 decoded PNG garbage).
 	ctxOwner := WithAttachmentToolContext(context.Background(), AttachmentToolContext{UserID: "user_a", BotID: "bot_1"})
 	rOwner := prov.Read(ctxOwner, AttachmentReadArgs{AttachmentID: "att_img_p22"})
-	if !rOwner.IsError || !strings.Contains(rOwner.Content, "图片") {
+	if !rOwner.IsError || !strings.Contains(rOwner.Content, "image") {
 		t.Fatalf("same-tenant image read expected friendly image error, got err=%v content=%q", rOwner.IsError, rOwner.Content)
 	}
 	if strings.Contains(rOwner.Content, "PNG") || strings.Contains(rOwner.Content, "gb18030") {
 		t.Fatalf("same-tenant image read leaked decoded binary or encoding: %q", rOwner.Content)
 	}
 	sOwner := prov.Search(ctxOwner, AttachmentSearchArgs{AttachmentID: "att_img_p22", Query: "IHDR"})
-	if !sOwner.IsError || !strings.Contains(sOwner.Content, "图片") {
+	if !sOwner.IsError || !strings.Contains(sOwner.Content, "image") {
 		t.Fatalf("same-tenant image search expected friendly image error, got err=%v content=%q", sOwner.IsError, sOwner.Content)
 	}
 

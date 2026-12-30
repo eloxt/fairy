@@ -628,8 +628,8 @@ func TestV27_E2E_15Turn_KVCachePrefixInvariants(t *testing.T) {
 	if t1Call.Req.SystemDynamic != "" {
 		t.Fatalf("T1: expected SystemDynamic == \"\", got %q", t1Call.Req.SystemDynamic)
 	}
-	if strings.Contains(t1Call.Req.SystemPrefix, "<hot_memories>") || strings.Contains(t1Call.Req.SystemPrefix, "<available_capabilities>") {
-		t.Fatalf("T1: SystemPrefix must NOT contain <hot_memories> or <available_capabilities>")
+	if strings.Contains(t1Call.Req.SystemPrefix, "<hot_memories>") || strings.Contains(t1Call.Req.SystemPrefix, "<available_capabilities>\n") || strings.Contains(t1Call.Req.SystemPrefix, "[Available Capabilities]") {
+		t.Fatalf("T1: SystemPrefix must NOT contain injected <hot_memories> or <available_capabilities> block")
 	}
 	if !strings.Contains(t1Call.Req.SystemPrefix, "2026-06-15") {
 		t.Fatalf("T1: expected Asia/Shanghai local date 2026-06-15 in SystemPrefix, got %q", t1Call.Req.SystemPrefix)
@@ -900,7 +900,7 @@ func TestV27_E2E_15Turn_KVCachePrefixInvariants(t *testing.T) {
 	}
 	offloadPlaceholders := 0
 	for _, m := range t10Call.Req.Messages {
-		offloadPlaceholders += strings.Count(m.CombinedText(), "[较早图片已卸载以节省上下文:")
+		offloadPlaceholders += strings.Count(m.CombinedText(), "[Earlier image offloaded to save context:")
 	}
 	if offloadPlaceholders != 4 {
 		t.Fatalf("T10: expected exactly 4 deterministic image offload placeholders, got %d", offloadPlaceholders)

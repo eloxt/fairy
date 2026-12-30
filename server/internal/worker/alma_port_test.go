@@ -126,8 +126,8 @@ func TestActiveTodosPreservationInTopicCompact(t *testing.T) {
 	if len(captured.Messages) == 0 || !strings.Contains(captured.Messages[0].Content, "<active_todos>") {
 		t.Fatalf("expected <active_todos> injected into compaction prompt")
 	}
-	if !strings.Contains(captured.SystemPrefix, "当前诉求") {
-		t.Fatalf("expected structured skeleton instructions in compaction system prompt")
+	if !strings.Contains(captured.SystemPrefix, "handover brief") {
+		t.Fatalf("expected adaptive handover brief instructions in compaction system prompt")
 	}
 
 	updated, err := st.GetTopicSegmentByID(ctx, u.ID, seg.ID)

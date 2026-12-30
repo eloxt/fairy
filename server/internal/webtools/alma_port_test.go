@@ -114,7 +114,7 @@ func TestWebFetch_AntiBotGuidanceSPADetectionAnd120KCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch SPA: %v", err)
 	}
-	if !strings.Contains(spaOut.Content, "JavaScript 动态渲染") {
+	if !strings.Contains(spaOut.Content, "JavaScript-rendered SPA") {
 		t.Fatalf("expected SPA guidance notice in output, got %q", spaOut.Content)
 	}
 
@@ -131,7 +131,7 @@ func TestWebFetch_AntiBotGuidanceSPADetectionAnd120KCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch huge text: %v", err)
 	}
-	if !bigOut.Truncated || !strings.Contains(bigOut.Content, "120,000 字符") {
+	if !bigOut.Truncated || !strings.Contains(bigOut.Content, "120,000-char") {
 		t.Fatalf("expected 120K rune cap notice, truncated=%v", bigOut.Truncated)
 	}
 }

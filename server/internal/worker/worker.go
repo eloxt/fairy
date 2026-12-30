@@ -497,16 +497,20 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 
 	hasUserMsg := false
 	var maxSeq int64
+	var userTexts []string
+	var existingContents []string
 	var userPrompt strings.Builder
 	if len(existingGlobal) > 0 || len(existingBot) > 0 {
 		var regularBuilder strings.Builder
 		for _, m := range existingGlobal {
+			existingContents = append(existingContents, m.Content)
 			if _, inTemp := tempMemByID[m.ID]; inTemp {
 				continue
 			}
 			regularBuilder.WriteString(fmt.Sprintf("[id=%s scope=global] %s\n", m.ID, m.Content))
 		}
 		for _, m := range existingBot {
+			existingContents = append(existingContents, m.Content)
 			if _, inTemp := tempMemByID[m.ID]; inTemp {
 				continue
 			}
@@ -521,6 +525,7 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 	if len(tempMemories) > 0 {
 		userPrompt.WriteString("## Active Temporary & Episodic Memories (eligible for complete/cancel)\n")
 		for _, m := range tempMemories {
+			existingContents = append(existingContents, m.Content)
 			userPrompt.WriteString(formatTempMemoryPromptLine(m))
 		}
 		userPrompt.WriteString("\n")
@@ -535,6 +540,11 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 		}
 		if m.Role == protocol.MessageRoleUser {
 			hasUserMsg = true
+			if pure := strings.TrimSpace(memory.ExtractPureUserText(m.Content)); pure != "" {
+				userTexts = append(userTexts, pure)
+			} else if trimmed := strings.TrimSpace(m.Content); trimmed != "" {
+				userTexts = append(userTexts, trimmed)
+			}
 		}
 		// Security/cost boundary: only pass message text + concise summary_placeholder to memory extractor,
 		// never raw image bytes or full extracted document text.
@@ -563,6 +573,15 @@ func (w *Worker) handleMemoryExtract(ctx context.Context, job store.BGJob, now t
 	}
 	if !hasUserMsg {
 		return nil
+	}
+	if lang := memory.DetectPrimaryMemoryLanguage(strings.Join(userTexts, "\n")); lang != "" {
+		userPrompt.WriteString("\n")
+		userPrompt.WriteString(memory.MemoryExtractionLanguageDirective(lang))
+		userPrompt.WriteString("\n")
+	} else if fallbackLang := memory.DetectMemoriesMajorityLanguage(existingContents); fallbackLang != "" {
+		userPrompt.WriteString("\n")
+		userPrompt.WriteString(memory.MemoryExtractionLanguageDirective(fallbackLang))
+		userPrompt.WriteString("\n")
 	}
 
 	health := w.healthTracker()
@@ -989,14 +1008,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		userPrompt = userPrompt + "\n" + idBlock
 	}
 
-	sysPrompt := `Summarize this closed conversation segment concisely (<= 300 tokens) in the same primary language as the conversation for future context recall.
-Format the summary value using this exact compact 4-line structure:
-目标：<当前诉求与核心任务 (core goal and task)>
-结论：<key confirmed decisions, hard constraints, or completed deliverables>
-待办：<unfinished items and next steps (must retain all unfinished items from <active_todos>)>
-关键指针：<key opaque identifiers from <identifiers> plus 2 to 4 verbatim pointers copied from [msg:<id> | YYYY-MM-DD HH:MM] or [att:<id> | filename] in the transcript>
-NEVER fabricate or alter any message_id or attachment_id.
-Return strict JSON: {"summary":"目标：...\n结论：...\n待办：...\n关键指针：...","key_entities":["entity1","entity2"]}.`
+	sysPrompt := chatctx.AdaptiveTopicBriefSystemPrompt + "\n\nReturn strict JSON: {\"summary\":\"...\",\"key_entities\":[\"entity1\",\"entity2\"]}."
 
 	rawText, _, err := w.runLLMAndBill(ctx, payload.UserID, &botID, &jobID, protocol.CallTypeContextCompact, model, sysPrompt, userPrompt)
 	if err != nil {

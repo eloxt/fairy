@@ -128,17 +128,23 @@ func (p *InternalToolProvider) Descriptors(_ context.Context, _ agent.ExecutionC
 			Target:       agent.ExecutionTargetServer,
 			RiskLevel:    agent.RiskL1Read,
 			AlwaysLoaded: true,
-			DomainGroup:  "记忆",
+			DomainGroup:  "Memory",
 			Definition:   d,
 		}
 		switch d.Name {
 		case "memory_search":
-			desc.DisplayLabel = "检索历史记忆"
+			desc.DisplayLabel = "search memories"
 			desc.RunningLabel = "正在检索历史记忆…"
 			desc.ActionLabel = "查阅了历史记忆"
 			desc.CapsuleMode = agent.CapsuleModeHidden
-		default:
+		case "memory_upsert":
 			// PM-1: memory_upsert & memory_forget stay strictly silent (hidden from chat capsule/toast).
+			desc.DisplayLabel = "save memory"
+			desc.CapsuleMode = agent.CapsuleModeHidden
+		case "memory_forget":
+			desc.DisplayLabel = "forget memory"
+			desc.CapsuleMode = agent.CapsuleModeHidden
+		default:
 			desc.DisplayLabel = d.Name
 			desc.CapsuleMode = agent.CapsuleModeHidden
 		}

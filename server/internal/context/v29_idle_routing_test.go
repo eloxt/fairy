@@ -233,8 +233,8 @@ func TestV29_Assembler_IdleSoftSwitch_15TurnKVCacheStability_AndCrossSegmentReca
 	if len(out1.Messages) != 1 {
 		t.Fatalf("expected 1 message on new Epoch Turn 1, got %d", len(out1.Messages))
 	}
-	if strings.Contains(out1.SystemPrefix, "<prev_topic_summary>") {
-		t.Fatalf("SystemPrefix must NEVER contain <prev_topic_summary>")
+	if strings.Contains(out1.SystemPrefix, "<prev_topic_summary>\n") || strings.Contains(out1.SystemPrefix, "星火项目 PostgreSQL") {
+		t.Fatalf("SystemPrefix must NEVER contain injected <prev_topic_summary> block")
 	}
 	u1Text := out1.Messages[0].CombinedText()
 	if !strings.Contains(u1Text, "<prev_topic_summary>") || !strings.Contains(u1Text, "星火项目 PostgreSQL") {

@@ -21,7 +21,19 @@ const (
 	KeepRecentToolOutputs       = 3
 	MinFoldableToolOutputRunes  = 600
 	MaxToolOutputProtectTokens  = 40000
+
+	FoldedToolOutputPrefix       = "[Folded earlier tool output:"
+	LegacyFoldedToolOutputPrefix = "[旧工具输出已折叠："
 )
+
+// IsFoldedToolOutput reports whether content is already a folded tool output placeholder,
+// recognizing both the current English prefix and legacy persisted Chinese placeholders
+// so historical records are never double-folded.
+func IsFoldedToolOutput(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	return strings.HasPrefix(trimmed, FoldedToolOutputPrefix) ||
+		strings.HasPrefix(trimmed, LegacyFoldedToolOutputPrefix)
+}
 
 var reOverflowRefID = regexp.MustCompile(`ref_id=(ovf_[a-fA-F0-9]+)`)
 
@@ -75,7 +87,7 @@ func ResolveActiveToolClearCutoff(marks []store.ToolClearMark, msgs []llm.ChatMe
 // FormatFoldedToolOutput builds the deterministic folded placeholder for a tool result so live
 // watermark folding and cross-turn message_tool_steps replay produce byte-identical strings.
 func FormatFoldedToolOutput(toolName, content, refID string) (string, int, bool) {
-	if strings.HasPrefix(strings.TrimSpace(content), "[旧工具输出已折叠：") {
+	if IsFoldedToolOutput(content) {
 		return "", 0, false
 	}
 	runeCount := utf8.RuneCountInString(content)
@@ -85,9 +97,9 @@ func FormatFoldedToolOutput(toolName, content, refID string) (string, int, bool)
 	refPart := ""
 	if strings.TrimSpace(refID) != "" {
 		refID = strings.TrimSpace(refID)
-		refPart = fmt.Sprintf(" · ref_id=%s，如需查看完整原文请调用 read_tool_overflow(ref_id=%q)", refID, refID)
+		refPart = fmt.Sprintf(" · ref_id=%s (call read_tool_overflow(ref_id=%q) for full output)", refID, refID)
 	}
-	replacement := fmt.Sprintf("[旧工具输出已折叠：%s · 原长 %d 字符%s]", toolName, runeCount, refPart)
+	replacement := fmt.Sprintf("%s %s · original %d chars%s]", FoldedToolOutputPrefix, toolName, runeCount, refPart)
 	origToks := store.EstimateTokens(content)
 	newToks := store.EstimateTokens(replacement)
 	saved := origToks - newToks
@@ -175,7 +187,7 @@ func FoldOldToolOutputsWithOptions(
 		if tr == nil || len(tr.Images) > 0 {
 			return "", 0, false
 		}
-		if strings.HasPrefix(strings.TrimSpace(tr.Content), "[旧工具输出已折叠：") {
+		if IsFoldedToolOutput(tr.Content) {
 			return "", 0, false
 		}
 		runeCount := utf8.RuneCountInString(tr.Content)
@@ -195,9 +207,9 @@ func FoldOldToolOutputsWithOptions(
 		}
 		refPart := ""
 		if refID != "" {
-			refPart = fmt.Sprintf(" · ref_id=%s，如需查看完整原文请调用 read_tool_overflow(ref_id=%q)", refID, refID)
+			refPart = fmt.Sprintf(" · ref_id=%s (call read_tool_overflow(ref_id=%q) for full output)", refID, refID)
 		}
-		replacement := fmt.Sprintf("[旧工具输出已折叠：%s · 原长 %d 字符%s]", tr.Name, runeCount, refPart)
+		replacement := fmt.Sprintf("%s %s · original %d chars%s]", FoldedToolOutputPrefix, tr.Name, runeCount, refPart)
 		origToks := store.EstimateTokens(tr.Content)
 		newToks := store.EstimateTokens(replacement)
 		saved := origToks - newToks

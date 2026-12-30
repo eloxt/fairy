@@ -187,7 +187,7 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 	if execCtx.Unattended || execCtx.IsScheduled {
 		switch call.Name {
 		case "schedule_create", "schedule_update", "schedule_delete":
-			msg := "定时任务在无人值守期间不允许自动创建、修改或删除提醒；请直接在回复中向用户说明建议的变更，由用户主动确认后操作。"
+			msg := "Unattended scheduled turns cannot automatically create, modify, or delete reminders. Describe the suggested change in your reply so the user can confirm and apply it."
 			return agent.ToolExecutionResult{Content: msg, IsError: true}, errors.New(msg)
 		}
 	}

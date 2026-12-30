@@ -306,8 +306,8 @@ func TestV27_ImageOffload_HalfThresholdBatchSequenceAndToolResultImages(t *testi
 	if out[0].HasImageParts() {
 		t.Fatalf("expected msg[0] to have 0 image parts remaining")
 	}
-	if !strings.Contains(out[0].Content, "[较早图片已卸载以节省上下文: a.png (640x480, attachment_id=att11111)]") ||
-		!strings.Contains(out[0].Content, "[较早图片已卸载以节省上下文: b.png (attachment_id=att22222)]") {
+	if !strings.Contains(out[0].Content, "[Earlier image offloaded to save context: a.png (640x480, attachment_id=att11111)]") ||
+		!strings.Contains(out[0].Content, "[Earlier image offloaded to save context: b.png (attachment_id=att22222)]") {
 		t.Fatalf("unexpected msg[0] offloaded placeholder content: %q", out[0].Content)
 	}
 	// Msg 1 (tool result): oldest 2 images offloaded, 1 newest tool image preserved!
@@ -363,14 +363,16 @@ func TestV27_ImageOffload_HalfThresholdBatchSequenceAndToolResultImages(t *testi
 		}); err != nil {
 			t.Fatalf("CreateAttachment turn %d: %v", turn, err)
 		}
+		turnNow := now.Add(time.Duration(turn) * time.Minute)
 		u := store.Message{
-			ID:      msgID,
-			UserID:  "user-1",
-			BotID:   bot.ID,
-			Seq:     int64(turn*2 - 1),
-			Role:    protocol.MessageRoleUser,
-			Content: fmt.Sprintf("look at shot %d", turn),
-			Status:  protocol.MessageStatusCompleted,
+			ID:        msgID,
+			UserID:    "user-1",
+			BotID:     bot.ID,
+			Seq:       int64(turn*2 - 1),
+			Role:      protocol.MessageRoleUser,
+			Content:   fmt.Sprintf("look at shot %d", turn),
+			Status:    protocol.MessageStatusCompleted,
+			CreatedAt: turnNow,
 		}
 		out, err := asm.Assemble(ctx, AssembleInput{
 			UserID:      "user-1",
@@ -378,7 +380,7 @@ func TestV27_ImageOffload_HalfThresholdBatchSequenceAndToolResultImages(t *testi
 			Model:       model,
 			UserMessage: u,
 			Timezone:    "UTC",
-			Now:         now.Add(time.Duration(turn) * time.Minute),
+			Now:         turnNow,
 		})
 		if err != nil {
 			t.Fatalf("Assemble turn %d: %v", turn, err)
@@ -395,6 +397,7 @@ func TestV27_ImageOffload_HalfThresholdBatchSequenceAndToolResultImages(t *testi
 			Content:        fmt.Sprintf("saw shot %d", turn),
 			Status:         protocol.MessageStatusCompleted,
 			TopicSegmentID: &segID,
+			CreatedAt:      turnNow.Add(5 * time.Second),
 		})
 		return out
 	}
@@ -661,10 +664,10 @@ func TestV27_WatermarkMultiMark_ResolveAndReplayAfterCompaction(t *testing.T) {
 	if folded != 2 {
 		t.Fatalf("expected 2 folded outputs, got %d", folded)
 	}
-	if !strings.Contains(replayed[1].ToolResult.Content, "[旧工具输出已折叠：file_read") || !strings.Contains(replayed[1].ToolResult.Content, "ref_id=ovf_111111111111") {
+	if !strings.Contains(replayed[1].ToolResult.Content, "[Folded earlier tool output: file_read") || !strings.Contains(replayed[1].ToolResult.Content, "ref_id=ovf_111111111111") {
 		t.Fatalf("unexpected folded call-1 content: %q", replayed[1].ToolResult.Content)
 	}
-	if !strings.Contains(replayed[2].ToolResult.Content, "[旧工具输出已折叠：file_read") || !strings.Contains(replayed[2].ToolResult.Content, store.ComputeOverflowRefID(bigOut2)) {
+	if !strings.Contains(replayed[2].ToolResult.Content, "[Folded earlier tool output: file_read") || !strings.Contains(replayed[2].ToolResult.Content, store.ComputeOverflowRefID(bigOut2)) {
 		t.Fatalf("unexpected folded call-2 content: %q", replayed[2].ToolResult.Content)
 	}
 	if replayed[3].ToolResult.Content != bigOut3 {

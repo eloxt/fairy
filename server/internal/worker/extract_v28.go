@@ -209,9 +209,12 @@ Extract ONLY durable, factual user preferences, standing behavioral rules, perso
 Return a strict JSON array of objects:
 [{"scope":"global|bot","action":"create|update|supersede|complete|cancel","memory_kind":"profile|procedural|semantic|episodic","target_memory_id":"optional existing memory id","content":"...","source_message_id":"...","source_quote":"exact quote from user message","expires_at":"optional RFC3339"}]
 
+Language rule:
+- Write every memory's "content" in the same natural language the user uses, preserving proper nouns, code, file paths, and product names verbatim. Never translate non-English user facts into English.
+
 Classification rules for memory_kind:
-- "profile": stable identity, role, location, family, or long-term personal attributes (e.g. "用户在杭州工作").
-- "procedural": standing cross-turn collaboration rules or formatting/workflow constraints explicitly meant to apply repeatedly (e.g. "以后写代码优先使用 Go 并且回复尽量精简"). NEVER classify one-off task instructions (e.g. "帮我翻译这段话", "这次请用英文总结") as "procedural".
+- "profile": stable identity, role, location, family, or long-term personal attributes (e.g., where the user lives or works, job role, family context).
+- "procedural": standing cross-turn collaboration rules or formatting/workflow constraints explicitly meant to apply repeatedly (e.g., preferred programming language, reply conciseness, recurring formatting conventions). NEVER classify one-off task requests (e.g., translating a single passage or summarizing one message in another language) as "procedural".
 - "semantic": general factual preferences, projects, tools, or non-expiring knowledge about the user.
 - "episodic": dated plans, temporary errands, trips, deadlines, or time-bounded events (usually with expires_at).
 
@@ -219,12 +222,12 @@ Action rules:
 - source_message_id MUST refer to a message with role=user.
 - source_quote MUST be a verbatim substring from that user message.
 - "create": store a brand-new durable fact or dated plan.
-- "supersede" (or "update"): when a new user statement evolves or replaces an existing active memory listed above (e.g. moved cities, switched jobs, changed preference), set action="supersede" and target_memory_id to that existing memory's id.
-- "complete": when the user explicitly confirms an item in "Active Temporary & Episodic Memories" is finished/done (e.g. "机票已经订好了", "面试结束了"), set action="complete", target_memory_id to that memory's id, and content="".
-- "cancel": when the user explicitly cancels or calls off an item in "Active Temporary & Episodic Memories" (e.g. "这周的行程取消了", "不去了"), set action="cancel", target_memory_id to that memory's id, and content="".
+- "supersede" (or "update"): when a new user statement evolves or replaces an existing active memory listed above (e.g., moved cities, switched jobs, changed preference), set action="supersede" and target_memory_id to that existing memory's id.
+- "complete": when the user explicitly confirms an item in "Active Temporary & Episodic Memories" is finished/done, set action="complete", target_memory_id to that memory's id, and content="".
+- "cancel": when the user explicitly cancels or calls off an item in "Active Temporary & Episodic Memories", set action="cancel", target_memory_id to that memory's id, and content="".
 - NEVER emit "complete" or "cancel" unless the user explicitly states completion or cancellation and target_memory_id comes verbatim from "Active Temporary & Episodic Memories".
-- When a user message includes frozen time_clues (e.g. [sent_date=..., time_clues: “下周五”=2026-12-18]), ALWAYS write absolute YYYY-MM-DD dates in content instead of relative words, and for temporary dated plans/trips set expires_at to the end of that absolute end date (RFC3339).
-- Never invent numbers, dates, URLs, emails, or file paths not present in the user message or its frozen time_clues.
+- When a user message includes frozen time clues (e.g., [sent_date=..., resolved_time_refs: "next Friday"=2026-12-18]), ALWAYS write absolute YYYY-MM-DD dates in content instead of relative words, and for temporary dated plans/trips set expires_at to the end of that absolute end date (RFC3339).
+- Never invent numbers, dates, URLs, emails, or file paths not present in the user message or its frozen time clues.
 - If there are no facts or lifecycle transitions to extract, return [].`
 
 func formatTempMemoryPromptLine(m store.Memory) string {

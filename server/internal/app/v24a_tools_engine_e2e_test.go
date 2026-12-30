@@ -1233,12 +1233,12 @@ func TestV24A_E2E_P1_5_RuntimeWatermarkFoldingAndSegmentPersistence(t *testing.T
 			if strings.Contains(realResults[0], shortBody) && !strings.HasPrefix(realResults[0], "[旧工具输出已折叠：") {
 				sawShortIntact.Store(true)
 			}
-			if strings.HasPrefix(realResults[1], "[旧工具输出已折叠：web_fetch") && strings.HasPrefix(realResults[2], "[旧工具输出已折叠：web_fetch") {
+			if strings.HasPrefix(realResults[1], "[Folded earlier tool output: web_fetch") && strings.HasPrefix(realResults[2], "[Folded earlier tool output: web_fetch") {
 				sawFolded.Store(true)
 			}
 			var recent int32
 			for _, tr := range realResults[3:] {
-				if !strings.HasPrefix(tr, "[旧工具输出已折叠：") && strings.Contains(tr, "水位线微折叠") {
+				if !strings.HasPrefix(tr, "[Folded earlier tool output:") && strings.Contains(tr, "水位线微折叠") {
 					recent++
 				}
 			}

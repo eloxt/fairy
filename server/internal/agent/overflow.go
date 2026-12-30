@@ -184,7 +184,7 @@ func (m *OverflowManager) SearchBlob(
 
 	if len(matchLineIdx) == 0 {
 		return OverflowSearchResult{
-			Formatted:  fmt.Sprintf("[overflow_search ref_id=%s query=%q matches=0 total_lines=%d total_chars=%d]\n(未匹配到任何行；可尝试更换关键词或改用 offset/limit 分段读取)", refID, query, totalLines, totalChars),
+			Formatted:  fmt.Sprintf("[overflow_search ref_id=%s query=%q matches=0 total_lines=%d total_chars=%d]\n(No matching lines found; try different keywords or use offset/limit pagination)", refID, query, totalLines, totalChars),
 			MatchCount: 0,
 			TotalLines: totalLines,
 			TotalChars: totalChars,
@@ -233,11 +233,11 @@ func (m *OverflowManager) SearchBlob(
 			lineText := lines[i]
 			if utf8.RuneCountInString(lineText) > maxLineDisplayRunes {
 				lineRunes := []rune(lineText)
-				lineText = string(lineRunes[:maxLineDisplayRunes]) + "…[行过长已截断]"
+				lineText = string(lineRunes[:maxLineDisplayRunes]) + "...[line truncated]"
 			}
 			formattedLine := fmt.Sprintf("%sL%d: %s\n", prefix, i+1, lineText)
 			if utf8.RuneCountInString(sb.String())+utf8.RuneCountInString(formattedLine) > outputBudget {
-				sb.WriteString("... [搜索结果片段达到输出上限，可缩小 query 关键词或调小 context_lines]\n")
+				sb.WriteString("... [search results hit output limit; narrow query or reduce context_lines]\n")
 				outTruncated = true
 				goto done
 			}
@@ -279,11 +279,11 @@ func (p *OverflowToolProvider) Descriptors(_ context.Context, _ ExecutionContext
 			Target:       ExecutionTargetServer,
 			RiskLevel:    RiskL1Read,
 			AlwaysLoaded: true,
-			DisplayLabel: "分段读取或检索长输出",
+			DisplayLabel: "read overflow output",
 			RunningLabel: "正在读取完整工具输出…",
 			ActionLabel:  "读取了分段输出",
 			CapsuleMode:  CapsuleModeHidden,
-			DomainGroup:  "核心工具",
+			DomainGroup:  "Core",
 			Definition:   readToolOverflowDef(),
 		},
 	}

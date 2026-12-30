@@ -34,18 +34,18 @@ func TestFoldOldToolOutputs_WatermarkBatchBehavior(t *testing.T) {
 	if res.FoldedCount != 2 || res.ReclaimedToks < MinReclaimableToolTokens || res.NewWatermarkID != 12 {
 		t.Fatalf("unexpected fold result: folded=%d reclaimed=%d watermark=%d", res.FoldedCount, res.ReclaimedToks, res.NewWatermarkID)
 	}
-	if !strings.Contains(res.Messages[0].ToolResult.Content, "[旧工具输出已折叠：web_fetch") ||
+	if !strings.Contains(res.Messages[0].ToolResult.Content, "[Folded earlier tool output: web_fetch") ||
 		!strings.Contains(res.Messages[0].ToolResult.Content, "ref_id=ovf_112233445566") {
 		t.Fatalf("expected c0 folded with ref_id preserved, got %q", res.Messages[0].ToolResult.Content)
 	}
 	if len(res.Messages[1].ToolResult.Content) != 200 {
 		t.Fatalf("expected short output c1 (<600 chars) untouched")
 	}
-	if !strings.HasPrefix(res.Messages[2].ToolResult.Content, "[旧工具输出已折叠：web_search") {
+	if !strings.HasPrefix(res.Messages[2].ToolResult.Content, "[Folded earlier tool output: web_search") {
 		t.Fatalf("expected c2 folded, got %q", res.Messages[2].ToolResult.Content)
 	}
 	for _, keepIdx := range []int{3, 4, 5} {
-		if strings.HasPrefix(res.Messages[keepIdx].ToolResult.Content, "[旧工具输出已折叠：") {
+		if strings.HasPrefix(res.Messages[keepIdx].ToolResult.Content, "[Folded earlier tool output:") {
 			t.Fatalf("expected latest 3 tool outputs (idx=%d) preserved untouched", keepIdx)
 		}
 	}

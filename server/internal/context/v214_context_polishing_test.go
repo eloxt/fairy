@@ -339,12 +339,15 @@ func TestV214_Assembler_StalePendingFallsBackToSyncAndDeterministicFourSection(t
 	if out.NextCompactedThroughSeq <= 2 {
 		t.Fatalf("expected sync compaction to advance beyond stale seq 2, got %d", out.NextCompactedThroughSeq)
 	}
-	// Deterministic fallback MUST follow 4-section format and include real pointers!
+	// Deterministic fallback MUST follow V2.21 elastic format (omitting Open Threads when no unfinished todos exist) and include real pointers!
 	summaryMsg := out.Messages[0].Content
-	for _, want := range []string{SectionHeaderGoal, SectionHeaderDecisions, SectionHeaderPending, SectionHeaderEntities, "[msg:" + firstUserID + " |", "[att:att-stale-1 | spec.pdf]"} {
+	for _, want := range []string{SectionHeaderGoal, SectionHeaderDecisions, SectionHeaderEntities, "[msg:" + firstUserID + " |", "[att:att-stale-1 | spec.pdf]"} {
 		if !strings.Contains(summaryMsg, want) {
 			t.Fatalf("deterministic fallback summary missing %q:\n%s", want, summaryMsg)
 		}
+	}
+	if strings.Contains(summaryMsg, SectionHeaderPending) {
+		t.Fatalf("deterministic fallback summary should omit %q when no pending todos exist:\n%s", SectionHeaderPending, summaryMsg)
 	}
 	// AC-8: Compacted attachment pointer MUST keep NeedsAttachmentTools == true!
 	if !out.NeedsAttachmentTools {
@@ -562,7 +565,7 @@ func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Assemble default: %v", err)
 	}
-	for _, needle := range []string{"Lossless Summary Pointer Recall", "search_conversations(expand_id=", "attachment_read(attachment_id=", "synthesize the answer naturally"} {
+	for _, needle := range []string{"Summary Pointers", "search_conversations(expand_id=", "attachment_read(attachment_id=", "synthesize the answer naturally"} {
 		if !strings.Contains(outDefault.SystemPrefix, needle) {
 			t.Fatalf("default SystemPrefix missing PRD Appendix A guidance %q", needle)
 		}
@@ -598,7 +601,7 @@ func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
 	if !strings.Contains(outCustom.SystemPrefix, "Custom Enterprise Persona for FairyCustom") {
 		t.Fatalf("expected custom admin template preserved, got:\n%s", outCustom.SystemPrefix)
 	}
-	if strings.Contains(outCustom.SystemPrefix, "Lossless Summary Pointer Recall") {
+	if strings.Contains(outCustom.SystemPrefix, "Summary Pointers") {
 		t.Fatalf("default template MUST NOT overwrite admin custom template:\n%s", outCustom.SystemPrefix)
 	}
 
@@ -627,7 +630,7 @@ func TestV214_AdminCustomSystemPromptPreservedOverDefaultUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Assemble reset: %v", err)
 	}
-	if !strings.Contains(outReset.SystemPrefix, "You are FairyReset,") || !strings.Contains(outReset.SystemPrefix, "Lossless Summary Pointer Recall") {
+	if !strings.Contains(outReset.SystemPrefix, "You are FairyReset,") || !strings.Contains(outReset.SystemPrefix, "Summary Pointers") {
 		t.Fatalf("expected reset to restore unified English default template, got:\n%s", outReset.SystemPrefix)
 	}
 }
@@ -848,7 +851,7 @@ func TestV214_R1_CarryoverSummaryUsesUserTimezoneAndFourLineFallback(t *testing.
 		t.Fatalf("expected NeedsAttachmentTools == true from 4-line fallback [att:%s]", prevAtt.ID)
 	}
 	joined := out.Messages[len(out.Messages)-1].CombinedText()
-	for _, want := range []string{"目标：", "关键指针：", "[att:" + prevAtt.ID, "[msg:" + prevU.ID + " | 2026-06-15 12:30]"} {
+	for _, want := range []string{"Recent exchange covered:", "Refs:", "[att:" + prevAtt.ID, "[msg:" + prevU.ID + " | 2026-06-15 12:30]"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("expected %q in Assembler <prev_topic_summary>:\n%s", want, joined)
 		}

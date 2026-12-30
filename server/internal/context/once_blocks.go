@@ -265,7 +265,7 @@ func ComputeHotMemoryBlockForTurn(earlierMemoryBlocks []string, globalHot, botHo
 	}
 	sort.Strings(removedIDs)
 	for _, sid := range removedIDs {
-		diffLines = append(diffLines, fmt.Sprintf("- [m:%s] (已移除/归档)", sid))
+		diffLines = append(diffLines, fmt.Sprintf("- [m:%s] (removed/archived)", sid))
 	}
 
 	if len(diffLines) == 0 {
@@ -403,7 +403,7 @@ func ComputeProceduralUpdateBlockForTurn(
 	}
 	sort.Strings(removedMidEpoch)
 	for _, k := range removedMidEpoch {
-		diffLines = append(diffLines, fmt.Sprintf("- [p:%s] (已移除/归档)", k))
+		diffLines = append(diffLines, fmt.Sprintf("- [p:%s] (removed/archived)", k))
 	}
 
 	if len(diffLines) == 0 {
@@ -454,7 +454,7 @@ func FormatToolsToLoadBlock(toolNames []string) string {
 		return ""
 	}
 	sort.Strings(clean)
-	body := "当前对话上下文较长，为保持缓存命中，以下工具未自动注入工具列表。如本轮确实需要，请先调用 tool_search 加载：\n" + strings.Join(clean, ", ")
+	body := "Long conversation cache freeze is active, so the following tools were not auto-injected. Call tool_search to load any of them if needed this turn:\n" + strings.Join(clean, ", ")
 	return WrapXMLBlock("tools_to_load", body)
 }
 
@@ -552,11 +552,11 @@ func FormatApprovalUpdatesBlock(approvals []store.ToolApproval, alreadySent map[
 				lines = append(lines, fmt.Sprintf("- [approval:%s] %s -> failed", sid, a.HumanTitle))
 			}
 		case protocol.ToolApprovalCanceled:
-			lines = append(lines, fmt.Sprintf("- [approval:%s] %s -> canceled: 用户已取消", sid, a.HumanTitle))
+			lines = append(lines, fmt.Sprintf("- [approval:%s] %s -> canceled: canceled by user", sid, a.HumanTitle))
 		case protocol.ToolApprovalStopped:
-			lines = append(lines, fmt.Sprintf("- [approval:%s] %s -> stopped: 用户已终止", sid, a.HumanTitle))
+			lines = append(lines, fmt.Sprintf("- [approval:%s] %s -> stopped: stopped by user", sid, a.HumanTitle))
 		case protocol.ToolApprovalExpired:
-			lines = append(lines, fmt.Sprintf("- [approval:%s] %s -> expired: 已过期未执行", sid, a.HumanTitle))
+			lines = append(lines, fmt.Sprintf("- [approval:%s] %s -> expired: expired without execution", sid, a.HumanTitle))
 		}
 	}
 	return WrapXMLBlock("approval_updates", strings.Join(lines, "\n"))
@@ -587,9 +587,9 @@ func FormatTimeAnchorBlock(msg store.Message, now time.Time, activeTZ string, pr
 	}
 
 	var lines []string
-	lines = append(lines, fmt.Sprintf("发送日期：%s (%s, %s)", msgDate, localMsgTime.Weekday().String(), tzName))
+	lines = append(lines, fmt.Sprintf("Sent date: %s (%s, %s)", msgDate, localMsgTime.Weekday().String(), tzName))
 	if len(msg.TimeClues) > 0 {
-		lines = append(lines, "时间指代："+formatClueMappings(msg.TimeClues))
+		lines = append(lines, "Resolved time references: "+formatClueMappings(msg.TimeClues))
 	}
 	return WrapXMLBlock("time_anchor", strings.Join(lines, "\n"))
 }

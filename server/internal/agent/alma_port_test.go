@@ -226,13 +226,13 @@ func TestTruncateToolOutput3070_NewlineSnapAndPM228HonestyNotice(t *testing.T) {
 	if !truncated {
 		t.Fatalf("expected truncation")
 	}
-	if !strings.Contains(out, "行 /") {
+	if !strings.Contains(out, "lines /") {
 		t.Fatalf("expected omitted lines and chars count in separator, got:\n%s", out)
 	}
-	if !strings.Contains(out, `query="关键词"`) || !strings.Contains(out, "offset") {
+	if !strings.Contains(out, `query="keyword"`) || !strings.Contains(out, "offset") {
 		t.Fatalf("expected both search query and offset/limit hints in separator")
 	}
-	if !strings.Contains(out, "上方输出已被截断，并非完整结果") {
+	if !strings.Contains(out, "The output above was truncated and is NOT complete") {
 		t.Fatalf("expected PM-228 non-complete honesty notice when truncated content claims complete:true / truncated:false")
 	}
 }
@@ -400,7 +400,7 @@ func TestTurnExecutor_IrreparableJSON_RunawayAlternation_PrecheckSeq_AndTokenLim
 			}
 		default:
 			for _, m := range req.Messages {
-				if m.ToolResult != nil && m.ToolResult.CallID == "c1" && m.ToolResult.IsError && strings.Contains(m.ToolResult.Content, "不是合法的 JSON 对象") {
+				if m.ToolResult != nil && m.ToolResult.CallID == "c1" && m.ToolResult.IsError && strings.Contains(m.ToolResult.Content, "not a valid JSON object") {
 					sawStructuredBadJSONErr.Store(true)
 				}
 			}
@@ -479,7 +479,7 @@ func TestTurnExecutor_IrreparableJSON_RunawayAlternation_PrecheckSeq_AndTokenLim
 			if strings.Contains(m.Content, "<retrieved_context") {
 				hasRetrieved = true
 			}
-			if m.ToolResult != nil && m.ToolResult.CallID == "old_t" && strings.Contains(m.ToolResult.Content, "[旧工具输出已折叠：") {
+			if m.ToolResult != nil && m.ToolResult.CallID == "old_t" && strings.Contains(m.ToolResult.Content, "[Folded earlier tool output:") {
 				oldFolded = true
 			}
 		}

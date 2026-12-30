@@ -91,11 +91,11 @@ func (p *ToolSearchProvider) Descriptors(_ context.Context, _ ExecutionContext) 
 			Target:       ExecutionTargetServer,
 			RiskLevel:    RiskL1Read,
 			AlwaysLoaded: true,
-			DisplayLabel: "工具检索",
+			DisplayLabel: "tool search",
 			RunningLabel: "正在查找可用工具…",
 			ActionLabel:  "加载了扩展工具",
 			CapsuleMode:  CapsuleModeHidden,
-			DomainGroup:  "核心工具",
+			DomainGroup:  "Core",
 			Definition:   toolSearchDef(),
 		},
 	}
@@ -142,7 +142,7 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 	catalog := execCtx.ActiveCatalog
 	if catalog == nil || len(catalog.DeferredIDs) == 0 {
 		return ToolExecutionResult{
-			Content:     `{"loaded_tools":[],"message":"当前没有可额外加载的扩展工具"}`,
+			Content:     `{"loaded_tools":[],"message":"No additional deferred tools are available to load."}`,
 			CapsuleMode: CapsuleModeHidden,
 		}, nil
 	}
@@ -150,7 +150,7 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 	candidateIDs := filterDeferredByScope(catalog, scope)
 	if len(candidateIDs) == 0 {
 		return ToolExecutionResult{
-			Content:     fmt.Sprintf(`{"loaded_tools":[],"scope":%q,"message":"当前 scope 下没有可额外加载的扩展工具"}`, scope),
+			Content:     fmt.Sprintf(`{"loaded_tools":[],"scope":%q,"message":"No additional deferred tools are available in the requested scope."}`, scope),
 			CapsuleMode: CapsuleModeHidden,
 		}, nil
 	}
@@ -236,7 +236,7 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 		"loaded_tools": activated,
 		"tools":        items,
 		"cache_hit":    cacheHit,
-		"instruction":  "已激活上述工具的完整参数 Schema，你可以在下一步直接调用它们。",
+		"instruction":  "Full parameter schemas for the tools above are now loaded. You may invoke them directly in the next step.",
 	})
 
 	return ToolExecutionResult{
@@ -645,7 +645,7 @@ func filterExistingIDs(catalog *ToolCatalog, ids []string) []string {
 func toolSearchDef() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Name:        "tool_search",
-		Description: "Search and load deferred tool schemas on demand (such as web_fetch, schedules, Gmail, Google Calendar, Notion, GitHub, or MCP tools). Call this whenever you need a capability listed in [可用能力概览] that is not yet loaded.",
+		Description: "Search and load deferred tool schemas on demand (such as web_fetch, schedules, Gmail, Google Calendar, Notion, GitHub, or MCP tools). Call this whenever you need a capability listed in <available_capabilities> that is not yet loaded.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

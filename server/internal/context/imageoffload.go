@@ -70,9 +70,9 @@ func FormatOffloadedImagePlaceholder(meta ImagePartMeta, fallbackIdx int) string
 		details = append(details, fmt.Sprintf("attachment_id=%s", shortID))
 	}
 	if len(details) > 0 {
-		return fmt.Sprintf("[较早图片已卸载以节省上下文: %s (%s)]", name, strings.Join(details, ", "))
+		return fmt.Sprintf("[Earlier image offloaded to save context: %s (%s)]", name, strings.Join(details, ", "))
 	}
-	return fmt.Sprintf("[较早图片已卸载以节省上下文: %s]", name)
+	return fmt.Sprintf("[Earlier image offloaded to save context: %s]", name)
 }
 
 // OffloadOldestImages scans user message Parts and tool result Images in chronological order

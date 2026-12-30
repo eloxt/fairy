@@ -47,32 +47,32 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				Target:       agent.ExecutionTargetClient,
 				RiskLevel:    agent.RiskL1Read,
 				AlwaysLoaded: false,
-				DisplayLabel: "查找本地文件",
+				DisplayLabel: "find files",
 				RunningLabel: "正在查找本地文件",
 				ActionLabel:  "查找本地文件",
 				CapsuleMode:  agent.CapsuleModeHidden,
-				DomainGroup:  "本机文件",
+				DomainGroup:  "Local Files",
 				SearchKeywords: []string{
 					"file", "glob", "find", "list", "dir", "directory", "folder", "文件", "目录", "查找文件", "列出文件",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_glob",
-					Description: "按通配符列出已授权目录内的本地文件" + aliasHint + "，自动跳过 .git / node_modules 等无关目录，最多返回 200 条按修改时间倒序的结果。",
+					Description: "List local files matching a glob pattern inside authorized directories" + aliasHint + ". Automatically skips .git, node_modules, and similar noise directories; returns up to 200 results sorted by most recently modified.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"pattern": map[string]any{
 								"type":        "string",
-								"description": "匹配模式（默认 \"**/*\"，例如 \"*.md\"、\"src/**/*.go\"）",
+								"description": "Glob pattern (default \"**/*\", e.g. \"*.md\", \"src/**/*.go\").",
 								"default":     "**/*",
 							},
 							"path": map[string]any{
 								"type":        "string",
-								"description": "可选限定目录（授权目录别名或子路径）",
+								"description": "Optional directory scope (authorized directory alias or subpath).",
 							},
 							"limit": map[string]any{
 								"type":        "integer",
-								"description": "最多返回文件数量（默认 200，上限 200）",
+								"description": "Maximum number of files to return (default 200, max 200).",
 								"default":     200,
 							},
 						},
@@ -86,45 +86,45 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				Target:       agent.ExecutionTargetClient,
 				RiskLevel:    agent.RiskL1Read,
 				AlwaysLoaded: false,
-				DisplayLabel: "搜索本地文件内容",
+				DisplayLabel: "search file text",
 				RunningLabel: "正在搜索本地文件内容",
 				ActionLabel:  "搜索本地文件",
 				CapsuleMode:  agent.CapsuleModeHidden,
-				DomainGroup:  "本机文件",
+				DomainGroup:  "Local Files",
 				SearchKeywords: []string{
 					"file", "grep", "search", "regex", "text", "code", "搜索文件", "全文检索", "查找内容",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_grep",
-					Description: "在已授权目录内的文本文件中检索关键词或正则表达式" + aliasHint + "，自动跳过二进制与敏感密钥文件，最多返回 100 处命中及上下文。",
+					Description: "Search text files inside authorized directories by literal keyword or regex" + aliasHint + ". Automatically skips binaries and sensitive credential files; returns up to 100 matches with surrounding context.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"query": map[string]any{
 								"type":        "string",
-								"description": "要搜索的文本或 Go RE2 正则表达式",
+								"description": "Literal text or Go RE2 regular expression to search for.",
 							},
 							"path": map[string]any{
 								"type":        "string",
-								"description": "可选限定搜索的子目录或文件",
+								"description": "Optional subdirectory or file path to restrict the search.",
 							},
 							"glob": map[string]any{
 								"type":        "string",
-								"description": "可选文件名过滤通配符（如 \"*.go\"、\"*.md\"）",
+								"description": "Optional filename filter glob (e.g. \"*.go\", \"*.md\").",
 							},
 							"is_regex": map[string]any{
 								"type":        "boolean",
-								"description": "是否按正则匹配（默认 false，字面量搜索）",
+								"description": "Treat query as a regex when true (default false for literal search).",
 								"default":     false,
 							},
 							"case_sensitive": map[string]any{
 								"type":        "boolean",
-								"description": "是否区分大小写（默认 false）",
+								"description": "Enable case-sensitive matching (default false).",
 								"default":     false,
 							},
 							"limit": map[string]any{
 								"type":        "integer",
-								"description": "最多返回命中数（默认 100，上限 100）",
+								"description": "Maximum number of matches to return (default 100, max 100).",
 								"default":     100,
 							},
 						},
@@ -139,41 +139,41 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				Target:       agent.ExecutionTargetClient,
 				RiskLevel:    agent.RiskL1Read,
 				AlwaysLoaded: false,
-				DisplayLabel: "读取本地文件",
+				DisplayLabel: "read file",
 				RunningLabel: "正在读取本地文件",
 				ActionLabel:  "读取本地文件",
 				CapsuleMode:  agent.CapsuleModeHidden,
-				DomainGroup:  "本机文件",
+				DomainGroup:  "Local Files",
 				SearchKeywords: []string{
 					"file", "read", "cat", "view", "open", "pdf", "docx", "image", "读取文件", "查看文件", "本地文件",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_read",
-					Description: "读取已授权目录内的本地文件内容" + aliasHint + "，支持文本/代码分页读取、PDF/DOCX 文本提取，以及图片（当当前模型支持视觉时）。严禁读取密钥、证书、.env 等敏感文件。",
+					Description: "Read a local file inside authorized directories" + aliasHint + ". Supports paginated text/code reading, PDF/DOCX text extraction, and images (when the active model supports vision). Sensitive files such as keys, certificates, and .env are blocked.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"path": map[string]any{
 								"type":        "string",
-								"description": "目标文件路径（授权目录别名/相对路径，或授权目录内路径）",
+								"description": "Target file path (authorized directory alias/relative path or path within an authorized directory).",
 							},
 							"offset": map[string]any{
 								"type":        "integer",
-								"description": "文本起始行号（1-based，默认 1）",
+								"description": "Starting line number for text files (1-based, default 1).",
 								"default":     1,
 							},
 							"limit": map[string]any{
 								"type":        "integer",
-								"description": "最多读取行数（默认 500，上限 2000）",
+								"description": "Maximum number of lines to read (default 500, max 2000).",
 								"default":     500,
 							},
 							"page_start": map[string]any{
 								"type":        "integer",
-								"description": "PDF 起始页码（1-based，可选）",
+								"description": "Optional starting PDF page number (1-based).",
 							},
 							"page_end": map[string]any{
 								"type":        "integer",
-								"description": "PDF 结束页码（1-based，可选）",
+								"description": "Optional ending PDF page number (1-based).",
 							},
 						},
 						"required": []string{"path"},
@@ -193,31 +193,31 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				RiskLevel:      agent.RiskL2Write,
 				AlwaysLoaded:   false,
 				CompanionTools: []string{"file_read"},
-				DisplayLabel:   "写入本地文件",
+				DisplayLabel:   "write file",
 				RunningLabel:   "正在写入本地文件",
 				ActionLabel:    "写入本地文件",
 				CapsuleMode:    agent.CapsuleModeReceipt,
-				DomainGroup:    "本机文件",
+				DomainGroup:    "Local Files",
 				SearchKeywords: []string{
 					"file", "write", "create", "save", "overwrite", "写入文件", "新建文件", "保存文件",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_write",
-					Description: "在已授权目录内新建或完整覆写本地文件（上限 2 MiB，自动原子替换）" + aliasHint + "。分级授权模式下会先预检并生成 Diff 确认卡；敏感密钥文件不可写入。",
+					Description: "Create or atomically overwrite a local file inside authorized directories (up to 2 MiB)" + aliasHint + ". Runs a dry-run diff precheck and prompts for confirmation in tiered mode; sensitive credential files are blocked.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"path": map[string]any{
 								"type":        "string",
-								"description": "目标文件路径（位于已授权目录内）",
+								"description": "Target file path within an authorized directory.",
 							},
 							"content": map[string]any{
 								"type":        "string",
-								"description": "要写入的完整文本内容（上限 2 MiB）",
+								"description": "Full text content to write (max 2 MiB).",
 							},
 							"expected_hash": map[string]any{
 								"type":        "string",
-								"description": "可选，原文件 SHA-256 哈希用于并发冲突校验",
+								"description": "Optional SHA-256 hash of the existing file for optimistic concurrency checking.",
 							},
 						},
 						"required": []string{"path", "content"},
@@ -232,35 +232,35 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				RiskLevel:      agent.RiskL2Write,
 				AlwaysLoaded:   false,
 				CompanionTools: []string{"file_read"},
-				DisplayLabel:   "编辑本地文件",
+				DisplayLabel:   "edit file",
 				RunningLabel:   "正在编辑本地文件",
 				ActionLabel:    "编辑本地文件",
 				CapsuleMode:    agent.CapsuleModeReceipt,
-				DomainGroup:    "本机文件",
+				DomainGroup:    "Local Files",
 				SearchKeywords: []string{
 					"file", "edit", "modify", "patch", "replace", "编辑文件", "修改文件", "替换内容",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_edit",
-					Description: "在已授权目录内对已有文本文件执行精确唯一片段替换（old_text 必须在文件中唯一命中一次）" + aliasHint + "。分级授权模式下会先执行 dry_run_diff 预检并生成 Diff 确认卡。",
+					Description: "Perform an exact unique snippet replacement in an existing text file inside authorized directories (old_text must match exactly once)" + aliasHint + ". Runs a dry-run diff precheck and prompts for confirmation in tiered mode.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"path": map[string]any{
 								"type":        "string",
-								"description": "目标文件路径（位于已授权目录内）",
+								"description": "Target file path within an authorized directory.",
 							},
 							"old_text": map[string]any{
 								"type":        "string",
-								"description": "原文件中待替换的精确唯一文本片段",
+								"description": "Exact unique text snippet in the existing file to replace.",
 							},
 							"new_text": map[string]any{
 								"type":        "string",
-								"description": "替换后的新文本内容",
+								"description": "Replacement text content.",
 							},
 							"expected_hash": map[string]any{
 								"type":        "string",
-								"description": "可选，原文件 SHA-256 哈希用于并发冲突校验",
+								"description": "Optional SHA-256 hash of the existing file for optimistic concurrency checking.",
 							},
 						},
 						"required": []string{"path", "old_text", "new_text"},
@@ -280,42 +280,42 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				RiskLevel:      agent.RiskL3Exec,
 				AlwaysLoaded:   false,
 				CompanionTools: []string{"shell_output", "shell_kill"},
-				DisplayLabel:   "执行本机命令",
+				DisplayLabel:   "run shell command",
 				RunningLabel:   "正在执行本机命令",
 				ActionLabel:    "执行本机命令",
 				CapsuleMode:    agent.CapsuleModeReceipt,
-				DomainGroup:    "本机命令执行",
+				DomainGroup:    "Local Shell",
 				SearchKeywords: []string{
 					"shell", "exec", "command", "bash", "zsh", "powershell", "cmd", "terminal", "run", "命令", "终端", "脚本", "执行命令",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "shell_exec",
-					Description: "在用户本机受控工作目录内执行 Shell/PowerShell 命令（默认 60s 超时，上限 300s；可选 background=true 后台运行并配合 shell_output/shell_kill 管控）。高危命令始终强制弹红标确认卡且不可口头批准。",
+					Description: "Execute a Shell/PowerShell command inside an authorized working directory on the user's computer (default timeout 60s, max 300s; set background=true to run asynchronously with shell_output and shell_kill). High-risk commands always require physical button confirmation and cannot be verbally approved.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"command": map[string]any{
 								"type":        "string",
-								"description": "要执行的完整命令行",
+								"description": "Full command line to execute.",
 							},
 							"cwd": map[string]any{
 								"type":        "string",
-								"description": "可选工作目录（必须位于已授权目录内；省略时默认首个授权目录）",
+								"description": "Optional working directory (must be within an authorized directory; defaults to the first authorized directory).",
 							},
 							"timeout_seconds": map[string]any{
 								"type":        "integer",
-								"description": "前台超时秒数（默认 60，上限 300）",
+								"description": "Foreground timeout in seconds (default 60, max 300).",
 								"default":     ShellDefaultTimeout,
 							},
 							"background": map[string]any{
 								"type":        "boolean",
-								"description": "是否以后台会话模式运行（默认 false）",
+								"description": "Run in background session mode when true (default false).",
 								"default":     false,
 							},
 							"shell": map[string]any{
 								"type":        "string",
 								"enum":        []string{"auto", "zsh", "bash", "sh", "powershell", "cmd"},
-								"description": "可选指定解释器（默认 auto）",
+								"description": "Optional shell interpreter override (default 'auto').",
 							},
 						},
 						"required": []string{"command"},
@@ -329,32 +329,32 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				Target:       agent.ExecutionTargetClient,
 				RiskLevel:    agent.RiskL1Read,
 				AlwaysLoaded: false,
-				DisplayLabel: "读取命令输出",
+				DisplayLabel: "read shell output",
 				RunningLabel: "正在查看命令输出",
 				ActionLabel:  "查看命令输出",
 				CapsuleMode:  agent.CapsuleModeHidden,
-				DomainGroup:  "本机命令执行",
+				DomainGroup:  "Local Shell",
 				SearchKeywords: []string{
 					"shell", "output", "logs", "stdout", "session", "命令输出", "日志",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "shell_output",
-					Description: "增量读取后台运行中或刚结束的本机命令会话输出日志。",
+					Description: "Incrementally read stdout/stderr logs from a running or recently finished background shell session.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"session_id": map[string]any{
 								"type":        "string",
-								"description": "shell_exec 后台模式返回的 session_id",
+								"description": "Background session_id returned by shell_exec.",
 							},
 							"cursor": map[string]any{
 								"type":        "integer",
-								"description": "可选字节偏移游标（默认 0）",
+								"description": "Optional byte offset cursor (default 0).",
 								"default":     0,
 							},
 							"limit_bytes": map[string]any{
 								"type":        "integer",
-								"description": "单次最多读取字节数（默认 30000）",
+								"description": "Maximum bytes to read per call (default 30000).",
 								"default":     30000,
 							},
 						},
@@ -369,23 +369,23 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				Target:       agent.ExecutionTargetClient,
 				RiskLevel:    agent.RiskL2Write,
 				AlwaysLoaded: false,
-				DisplayLabel: "停止本机命令",
+				DisplayLabel: "stop shell command",
 				RunningLabel: "正在停止本机命令",
 				ActionLabel:  "停止本机命令",
 				CapsuleMode:  agent.CapsuleModeReceipt,
-				DomainGroup:  "本机命令执行",
+				DomainGroup:  "Local Shell",
 				SearchKeywords: []string{
 					"shell", "kill", "stop", "terminate", "cancel", "停止命令", "终止进程",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "shell_kill",
-					Description: "终止由 shell_exec 启动的后台本机命令会话及其整棵子进程树。",
+					Description: "Terminate a background shell session started by shell_exec along with its entire child process tree.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"session_id": map[string]any{
 								"type":        "string",
-								"description": "要终止的后台命令 session_id",
+								"description": "Background session_id to terminate.",
 							},
 						},
 						"required": []string{"session_id"},
@@ -532,13 +532,13 @@ func validateFilePathServerSide(rawPath string, allowEmpty bool) error {
 		return fmt.Errorf("path is required")
 	}
 	if bad, reason := filesecurity.IsUnsafeRawPath(trimmed); bad {
-		return fmt.Errorf("路径无效：%s", reason)
+		return fmt.Errorf("invalid path: %s", reason)
 	}
 	if filesecurity.HasRelativeParentEscape(trimmed) {
-		return fmt.Errorf("路径不能越出授权目录（禁止使用 .. 越级访问）")
+		return fmt.Errorf("path cannot escape authorized directories ('..' parent traversal is forbidden)")
 	}
 	if blocked, _ := filesecurity.CheckSensitivePath(trimmed); blocked {
-		return fmt.Errorf("%s", filesecurity.SensitiveBlockUserMessage)
+		return fmt.Errorf("access denied: sensitive file path is protected by security policy")
 	}
 	return nil
 }
@@ -546,14 +546,14 @@ func validateFilePathServerSide(rawPath string, allowEmpty bool) error {
 func parseAndValidateFileWriteArgs(raw json.RawMessage) (fileWriteArgs, json.RawMessage, error) {
 	var args fileWriteArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return fileWriteArgs{}, nil, fmt.Errorf("file_write 参数 JSON 无效：%w", err)
+		return fileWriteArgs{}, nil, fmt.Errorf("file_write invalid JSON arguments: %w", err)
 	}
 	args.Path = strings.TrimSpace(args.Path)
 	if err := validateFilePathServerSide(args.Path, false); err != nil {
 		return fileWriteArgs{}, nil, err
 	}
 	if len(args.Content) > MaxFileWriteBytes {
-		return fileWriteArgs{}, nil, fmt.Errorf("文件内容超过单次写入上限（最大 2 MiB）")
+		return fileWriteArgs{}, nil, fmt.Errorf("file content exceeds single-write limit (max 2 MiB)")
 	}
 	norm, _ := json.Marshal(args)
 	return args, norm, nil
@@ -562,20 +562,20 @@ func parseAndValidateFileWriteArgs(raw json.RawMessage) (fileWriteArgs, json.Raw
 func parseAndValidateFileEditArgs(raw json.RawMessage) (fileEditArgs, json.RawMessage, error) {
 	var args fileEditArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return fileEditArgs{}, nil, fmt.Errorf("file_edit 参数 JSON 无效：%w", err)
+		return fileEditArgs{}, nil, fmt.Errorf("file_edit invalid JSON arguments: %w", err)
 	}
 	args.Path = strings.TrimSpace(args.Path)
 	if err := validateFilePathServerSide(args.Path, false); err != nil {
 		return fileEditArgs{}, nil, err
 	}
 	if args.OldText == "" {
-		return fileEditArgs{}, nil, fmt.Errorf("old_text 不能为空，请提供文件中待替换的精确文本片段")
+		return fileEditArgs{}, nil, fmt.Errorf("old_text is required; provide the exact snippet in the file to replace")
 	}
 	if args.OldText == args.NewText {
-		return fileEditArgs{}, nil, fmt.Errorf("old_text 与 new_text 完全一致，无需修改")
+		return fileEditArgs{}, nil, fmt.Errorf("old_text and new_text are identical; no change needed")
 	}
 	if len(args.NewText) > MaxFileWriteBytes {
-		return fileEditArgs{}, nil, fmt.Errorf("替换内容超过单次写入上限（最大 2 MiB）")
+		return fileEditArgs{}, nil, fmt.Errorf("replacement content exceeds single-write limit (max 2 MiB)")
 	}
 	norm, _ := json.Marshal(args)
 	return args, norm, nil
@@ -584,16 +584,16 @@ func parseAndValidateFileEditArgs(raw json.RawMessage) (fileEditArgs, json.RawMe
 func parseAndValidateShellExecArgs(raw json.RawMessage) (shellExecArgs, json.RawMessage, error) {
 	var args shellExecArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
-		return shellExecArgs{}, nil, fmt.Errorf("shell_exec 参数 JSON 无效：%w", err)
+		return shellExecArgs{}, nil, fmt.Errorf("shell_exec invalid JSON arguments: %w", err)
 	}
 	args.Command = strings.TrimSpace(args.Command)
 	if args.Command == "" {
-		return shellExecArgs{}, nil, fmt.Errorf("command 不能为空")
+		return shellExecArgs{}, nil, fmt.Errorf("command is required")
 	}
 	args.CWD = strings.TrimSpace(args.CWD)
 	if args.CWD != "" {
 		if err := validateFilePathServerSide(args.CWD, false); err != nil {
-			return shellExecArgs{}, nil, fmt.Errorf("cwd 校验失败：%w", err)
+			return shellExecArgs{}, nil, fmt.Errorf("invalid cwd: %w", err)
 		}
 	}
 	if args.TimeoutSeconds <= 0 {
@@ -607,7 +607,7 @@ func parseAndValidateShellExecArgs(raw json.RawMessage) (shellExecArgs, json.Raw
 		switch args.Shell {
 		case "auto", "zsh", "bash", "sh", "powershell", "cmd":
 		default:
-			return shellExecArgs{}, nil, fmt.Errorf("不支持的 shell 类型 %q", args.Shell)
+			return shellExecArgs{}, nil, fmt.Errorf("unsupported shell %q", args.Shell)
 		}
 	}
 	norm, _ := json.Marshal(args)
@@ -706,7 +706,7 @@ func (p *ClientToolProvider) inspectFileMutation(
 			"ok":              false,
 			"precheck_failed": true,
 			"error_code":      "client_hub_unavailable",
-			"error":           "客户端通道未初始化，无法执行文件变更预检。",
+			"error":           "client tool hub is not initialized; cannot run file diff precheck",
 		})
 		return agent.ToolCallInspection{
 			Found:            true,
@@ -750,9 +750,9 @@ func (p *ClientToolProvider) inspectFileMutation(
 	}
 	if !res.OK {
 		errCode := firstNonEmpty(res.ErrorCode, "dry_run_diff_failed")
-		errMsg := firstNonEmpty(res.ErrorMessage, "文件变更预检未通过，未生成确认卡片。")
+		errMsg := firstNonEmpty(res.ErrorMessage, "File change precheck failed; no confirmation card was created.")
 		if call.Name == "file_edit" && !strings.Contains(errMsg, "file_read") {
-			errMsg += " 请先调用 file_read 确认目标文件最新内容与精确上下文后再重试。"
+			errMsg += " Call file_read first to confirm the latest file contents and exact surrounding lines before retrying."
 		}
 		errPayload, _ := json.Marshal(map[string]any{
 			"ok":              false,
@@ -943,51 +943,51 @@ func (p *ClientToolProvider) executeV24CTool(
 	switch call.Name {
 	case "file_glob":
 		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未启用本地文件只读权限或未配置授权目录。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file read permission or has no authorized directories.", IsError: true}, nil, true
 		}
 		res, err := p.execFileGlob(ctx, execCtx, call)
 		return res, err, true
 
 	case "file_grep":
 		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未启用本地文件只读权限或未配置授权目录。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file read permission or has no authorized directories.", IsError: true}, nil, true
 		}
 		res, err := p.execFileGrep(ctx, execCtx, call)
 		return res, err, true
 
 	case "file_read":
 		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未启用本地文件只读权限或未配置授权目录。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file read permission or has no authorized directories.", IsError: true}, nil, true
 		}
 		res, err := p.execFileRead(ctx, execCtx, call)
 		return res, err, true
 
 	case "file_write":
 		if !caps.FileWrite || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未启用本地文件写入权限或未配置授权目录。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file write permission or has no authorized directories.", IsError: true}, nil, true
 		}
 		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, "", call.ID, "file_write", call.Arguments, "", caps.PermissionMode, onProgress)
 		return res, err, true
 
 	case "file_edit":
 		if !caps.FileWrite || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未启用本地文件编辑权限或未配置授权目录。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file edit permission or has no authorized directories.", IsError: true}, nil, true
 		}
 		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, "", call.ID, "file_edit", call.Arguments, "", caps.PermissionMode, onProgress)
 		return res, err, true
 
 	case "shell_exec":
 		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力或未配置授权目录，已拦截本次命令执行。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local shell execution or has no authorized directories.", IsError: true}, nil, true
 		}
 		// Hard Red Lines #2 & #3 (server-side defense-in-depth):
 		// Direct unapproved execution is strictly forbidden in tiered mode and for high-risk commands when ConfirmHighRiskShell=true.
 		if caps.PermissionMode.Normalize() != protocol.ClientPermissionAllowAll {
-			return agent.ToolExecutionResult{Content: "当前处于分层权限模式，本机命令须经用户确认后方可执行。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Tiered permission mode is active; local shell commands require user confirmation before execution.", IsError: true}, nil, true
 		}
 		if parsedArgs, _, pErr := parseAndValidateShellExecArgs(call.Arguments); pErr == nil {
 			if shellrisk.Analyze(parsedArgs.Command).Tier == shellrisk.TierHighRisk && caps.ConfirmHighRiskShell {
-				return agent.ToolExecutionResult{Content: "高危命令受安全防线保护，必须经过用户点击确认卡上的『确认执行』后方可执行。", IsError: true}, nil, true
+				return agent.ToolExecutionResult{Content: "High-risk shell commands require the user to click Confirm on the confirmation card before execution.", IsError: true}, nil, true
 			}
 		}
 		res, err := p.execShellExec(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", "", call.ID, call.Arguments, caps.PermissionMode, onProgress)
@@ -995,14 +995,14 @@ func (p *ClientToolProvider) executeV24CTool(
 
 	case "shell_output":
 		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力或未配置授权目录。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local shell execution or has no authorized directories.", IsError: true}, nil, true
 		}
 		res, err := p.execShellOutput(ctx, execCtx, call)
 		return res, err, true
 
 	case "shell_kill":
 		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "客户端未开启「允许执行本机命令」能力或未配置授权目录。", IsError: true}, nil, true
+			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local shell execution or has no authorized directories.", IsError: true}, nil, true
 		}
 		res, err := p.execShellKill(ctx, execCtx, call)
 		return res, err, true
@@ -1037,7 +1037,7 @@ func (p *ClientToolProvider) execFileGlob(ctx context.Context, execCtx agent.Exe
 	}
 	if len(call.Arguments) > 0 {
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
-			return agent.ToolExecutionResult{Content: fmt.Sprintf("file_glob 参数无效：%v", err), IsError: true}, nil
+			return agent.ToolExecutionResult{Content: fmt.Sprintf("file_glob invalid arguments: %v", err), IsError: true}, nil
 		}
 	}
 	if err := validateFilePathServerSide(args.Path, true); err != nil {
@@ -1064,10 +1064,10 @@ func (p *ClientToolProvider) execFileGlob(ctx context.Context, execCtx agent.Exe
 		return agent.ToolExecutionResult{Content: formatClientInvokeError(err), Summary: "查找文件失败", IsError: true}, nil
 	}
 	if !res.OK {
-		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "查找本地文件失败"), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "failed to list local files"), IsError: true}, nil
 	}
 	return agent.ToolExecutionResult{
-		Content:     firstNonEmpty(res.Content, "(未匹配到文件)"),
+		Content:     firstNonEmpty(res.Content, "(no matching files)"),
 		Summary:     firstNonEmpty(res.Summary, "已查找本地文件"),
 		CapsuleMode: agent.CapsuleModeHidden,
 		DurationMs:  res.DurationMs,
@@ -1084,10 +1084,10 @@ func (p *ClientToolProvider) execFileGrep(ctx context.Context, execCtx agent.Exe
 		Limit         int    `json:"limit,omitempty"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return agent.ToolExecutionResult{Content: fmt.Sprintf("file_grep 参数无效：%v", err), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: fmt.Sprintf("file_grep invalid arguments: %v", err), IsError: true}, nil
 	}
 	if strings.TrimSpace(args.Query) == "" {
-		return agent.ToolExecutionResult{Content: "file_grep 缺少必填参数 query", IsError: true}, nil
+		return agent.ToolExecutionResult{Content: "file_grep requires query", IsError: true}, nil
 	}
 	if err := validateFilePathServerSide(args.Path, true); err != nil {
 		return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, nil
@@ -1110,10 +1110,10 @@ func (p *ClientToolProvider) execFileGrep(ctx context.Context, execCtx agent.Exe
 		return agent.ToolExecutionResult{Content: formatClientInvokeError(err), Summary: "搜索文件失败", IsError: true}, nil
 	}
 	if !res.OK {
-		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "搜索本地文件失败"), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "failed to search local files"), IsError: true}, nil
 	}
 	return agent.ToolExecutionResult{
-		Content:     firstNonEmpty(res.Content, "(未检索到匹配项)"),
+		Content:     firstNonEmpty(res.Content, "(no matches found)"),
 		Summary:     firstNonEmpty(res.Summary, "已搜索本地文件"),
 		CapsuleMode: agent.CapsuleModeHidden,
 		DurationMs:  res.DurationMs,
@@ -1129,7 +1129,7 @@ func (p *ClientToolProvider) execFileRead(ctx context.Context, execCtx agent.Exe
 		PageEnd   int    `json:"page_end,omitempty"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return agent.ToolExecutionResult{Content: fmt.Sprintf("file_read 参数无效：%v", err), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: fmt.Sprintf("file_read invalid arguments: %v", err), IsError: true}, nil
 	}
 	args.Path = strings.TrimSpace(args.Path)
 	if err := validateFilePathServerSide(args.Path, false); err != nil {
@@ -1159,7 +1159,7 @@ func (p *ClientToolProvider) execFileRead(ctx context.Context, execCtx agent.Exe
 		return agent.ToolExecutionResult{Content: formatClientInvokeError(err), Summary: "读取文件失败", IsError: true}, nil
 	}
 	if !res.OK {
-		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "读取本地文件失败"), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "failed to read local file"), IsError: true}, nil
 	}
 
 	// Multimodal tool-image pipeline reuse (V2.4-B): if desktop returns an image file,
@@ -1167,7 +1167,7 @@ func (p *ClientToolProvider) execFileRead(ctx context.Context, execCtx agent.Exe
 	if strings.TrimSpace(res.ImageBase64) != "" {
 		if !execCtx.Model.SupportsVision {
 			return agent.ToolExecutionResult{
-				Content:     "目标文件为图片，但当前对话模型不支持视觉识别（supports_vision=false），无法直接查看图片内容。",
+				Content:     "Target file is an image, but the active model does not support vision (supports_vision=false).",
 				Summary:     "图片文件（当前模型不支持看图）",
 				IsError:     false,
 				CapsuleMode: agent.CapsuleModeHidden,
@@ -1176,7 +1176,7 @@ func (p *ClientToolProvider) execFileRead(ctx context.Context, execCtx agent.Exe
 		imgBytes, mimeType, decErr := decodeClientImage(res.ImageBase64, res.MediaType)
 		if decErr != nil {
 			return agent.ToolExecutionResult{
-				Content: fmt.Sprintf("本地图片文件解析失败：%v", decErr),
+				Content: fmt.Sprintf("failed to decode local image file: %v", decErr),
 				IsError: true,
 			}, nil
 		}
@@ -1201,7 +1201,7 @@ func (p *ClientToolProvider) execFileRead(ctx context.Context, execCtx agent.Exe
 	}
 
 	return agent.ToolExecutionResult{
-		Content:     firstNonEmpty(res.Content, "(文件为空)"),
+		Content:     firstNonEmpty(res.Content, "(file is empty)"),
 		Summary:     firstNonEmpty(res.Summary, "已读取本地文件"),
 		CapsuleMode: agent.CapsuleModeHidden,
 		DurationMs:  res.DurationMs,
@@ -1267,13 +1267,13 @@ func (p *ClientToolProvider) execFileWriteOrEdit(
 		}, err
 	}
 	if !res.OK {
-		msg := firstNonEmpty(res.ErrorMessage, "本地文件写入失败")
+		msg := firstNonEmpty(res.ErrorMessage, "failed to write local file")
 		if toolName == "file_edit" && !strings.Contains(msg, "file_read") {
-			msg += " 请先调用 file_read 确认目标文件最新内容与精确上下文后再重试。"
+			msg += " Call file_read first to confirm the latest file contents and exact surrounding lines before retrying."
 		}
 		return agent.ToolExecutionResult{
 			Content: msg,
-			Summary: msg,
+			Summary: firstNonEmpty(res.ErrorMessage, "本地文件写入失败"),
 			IsError: true,
 		}, nil
 	}
@@ -1356,12 +1356,12 @@ func (p *ClientToolProvider) execShellExec(
 		}
 	}
 	if !res.OK {
-		msg := firstNonEmpty(res.ErrorMessage, "本机命令执行失败")
+		msg := firstNonEmpty(res.ErrorMessage, "local shell command failed")
 		outContent := firstNonEmpty(res.Content, msg)
 		outPreview := firstNonEmpty(res.OutputPreview, buildOutputPreview(outContent))
 		return agent.ToolExecutionResult{
 			Content:         outContent,
-			Summary:         firstNonEmpty(res.Summary, msg),
+			Summary:         firstNonEmpty(res.Summary, "本机命令执行失败"),
 			IsError:         true,
 			CapsuleMode:     agent.CapsuleModeReceipt,
 			ActionLabel:     "执行本机命令",
@@ -1381,11 +1381,11 @@ func (p *ClientToolProvider) execShellExec(
 			"ok":         true,
 			"session_id": res.SessionID,
 			"status":     "running",
-			"summary":    firstNonEmpty(res.Summary, "命令已在后台启动"),
+			"summary":    firstNonEmpty(res.Summary, "command started in background"),
 		})
 	}
 	if outContent == "" {
-		outContent = "(命令执行完成，无输出)"
+		outContent = "(command completed with no output)"
 	}
 	outPreview := firstNonEmpty(res.OutputPreview, buildOutputPreview(outContent))
 	summary := firstNonEmpty(res.Summary, formatShellSummary(exitCode, durMs, res.SessionID))
@@ -1409,11 +1409,11 @@ func (p *ClientToolProvider) execShellOutput(ctx context.Context, execCtx agent.
 		LimitBytes int    `json:"limit_bytes,omitempty"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return agent.ToolExecutionResult{Content: fmt.Sprintf("shell_output 参数无效：%v", err), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: fmt.Sprintf("shell_output invalid arguments: %v", err), IsError: true}, nil
 	}
 	args.SessionID = strings.TrimSpace(args.SessionID)
 	if args.SessionID == "" {
-		return agent.ToolExecutionResult{Content: "shell_output 缺少必填参数 session_id", IsError: true}, nil
+		return agent.ToolExecutionResult{Content: "shell_output requires session_id", IsError: true}, nil
 	}
 	if err := p.verifyShellSessionOwner(args.SessionID, execCtx.UserID, execCtx.BotID, execCtx.ClientInstanceID); err != nil {
 		return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, nil
@@ -1435,10 +1435,10 @@ func (p *ClientToolProvider) execShellOutput(ctx context.Context, execCtx agent.
 		return agent.ToolExecutionResult{Content: formatClientInvokeError(err), Summary: "读取命令输出失败", IsError: true}, nil
 	}
 	if !res.OK {
-		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "读取命令输出失败"), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "failed to read shell output"), IsError: true}, nil
 	}
 	return agent.ToolExecutionResult{
-		Content:     firstNonEmpty(res.Content, "(暂无新输出)"),
+		Content:     firstNonEmpty(res.Content, "(no new output)"),
 		Summary:     firstNonEmpty(res.Summary, "已获取命令输出"),
 		CapsuleMode: agent.CapsuleModeHidden,
 		ExitCode:    res.ExitCode,
@@ -1451,11 +1451,11 @@ func (p *ClientToolProvider) execShellKill(ctx context.Context, execCtx agent.Ex
 		SessionID string `json:"session_id"`
 	}
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
-		return agent.ToolExecutionResult{Content: fmt.Sprintf("shell_kill 参数无效：%v", err), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: fmt.Sprintf("shell_kill invalid arguments: %v", err), IsError: true}, nil
 	}
 	args.SessionID = strings.TrimSpace(args.SessionID)
 	if args.SessionID == "" {
-		return agent.ToolExecutionResult{Content: "shell_kill 缺少必填参数 session_id", IsError: true}, nil
+		return agent.ToolExecutionResult{Content: "shell_kill requires session_id", IsError: true}, nil
 	}
 	if err := p.verifyShellSessionOwner(args.SessionID, execCtx.UserID, execCtx.BotID, execCtx.ClientInstanceID); err != nil {
 		return agent.ToolExecutionResult{Content: err.Error(), IsError: true}, nil
@@ -1474,7 +1474,7 @@ func (p *ClientToolProvider) execShellKill(ctx context.Context, execCtx agent.Ex
 		return agent.ToolExecutionResult{Content: formatClientInvokeError(err), Summary: "停止命令失败", IsError: true}, nil
 	}
 	if !res.OK {
-		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "停止命令失败"), IsError: true}, nil
+		return agent.ToolExecutionResult{Content: firstNonEmpty(res.ErrorMessage, "failed to stop shell command"), IsError: true}, nil
 	}
 	p.deleteShellSessionOwner(args.SessionID)
 	summary := firstNonEmpty(res.Summary, fmt.Sprintf("已停止后台命令会话 %s", args.SessionID))

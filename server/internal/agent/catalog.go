@@ -277,7 +277,7 @@ func (c *ToolCatalog) RenderCapabilityOverview() string {
 			d := c.ByID[id]
 			dg := strings.TrimSpace(d.DomainGroup)
 			if dg == "" {
-				dg = "扩展工具"
+				dg = "Extensions"
 			}
 			b := buckets[dg]
 			if b == nil {
@@ -296,15 +296,15 @@ func (c *ToolCatalog) RenderCapabilityOverview() string {
 		}
 		sort.Strings(names)
 
-		sb.WriteString("[可用能力概览]\n")
-		sb.WriteString("除当前已加载的核心工具外，你还可以通过调用 tool_search 按需加载以下领域工具：\n")
+		sb.WriteString("[Available Capabilities]\n")
+		sb.WriteString("Beyond currently loaded core tools, call tool_search to load tools from these domains on demand:\n")
 		for _, name := range names {
 			b := buckets[name]
 			examples := b.tools
 			if len(examples) > 3 {
 				examples = examples[:3]
 			}
-			sb.WriteString(fmt.Sprintf("- %s（%d 项，如：%s）\n", b.name, len(b.tools), strings.Join(examples, "、")))
+			sb.WriteString(fmt.Sprintf("- %s (%d tools, e.g.: %s)\n", b.name, len(b.tools), strings.Join(examples, ", ")))
 		}
 	}
 	return strings.TrimSpace(sb.String())
@@ -708,63 +708,67 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.CapsuleMode = CapsuleModeHidden
 		d.Source = ToolSourceBuiltinServer
 		d.SourceKey = SourceKeyBuiltinSendMessage
-		d.DomainGroup = "核心工具"
-		d.DisplayLabel = "发送回复"
+		d.DomainGroup = "Core"
+		d.DisplayLabel = "send reply"
 	case "tool_search":
 		d.AlwaysLoaded = true
 		d.CapsuleMode = CapsuleModeHidden
-		d.DomainGroup = "核心工具"
-		d.DisplayLabel = "工具检索"
+		d.DomainGroup = "Core"
+		d.DisplayLabel = "tool search"
 	case "read_tool_overflow":
 		d.AlwaysLoaded = true
 		d.CapsuleMode = CapsuleModeHidden
-		d.DomainGroup = "核心工具"
-		d.DisplayLabel = "分段读取长输出"
+		d.DomainGroup = "Core"
+		d.DisplayLabel = "read overflow output"
 		d.RunningLabel = "正在分段读取完整输出…"
 		d.ActionLabel = "读取了分段输出"
 	case "web_search":
 		d.AlwaysLoaded = true
 		d.CompanionTools = []string{"web_fetch"}
 		d.CapsuleMode = CapsuleModeHidden
-		d.DomainGroup = "联网搜索"
-		d.DisplayLabel = "联网搜索"
+		d.DomainGroup = "Web Search"
+		d.DisplayLabel = "web search"
 		d.RunningLabel = "正在联网搜索…"
 		d.ActionLabel = "联网搜索"
 	case "web_fetch":
 		d.AlwaysLoaded = false
 		d.CapsuleMode = CapsuleModeHidden
-		d.DomainGroup = "联网浏览"
-		d.DisplayLabel = "抓取网页正文"
+		d.DomainGroup = "Web Fetch"
+		d.DisplayLabel = "fetch webpage"
 		d.RunningLabel = "正在读取网页…"
 		d.ActionLabel = "读取了网页"
 		d.SearchKeywords = []string{"网页", "链接", "抓取", "打开", "阅读", "url", "http", "fetch", "webpage"}
 	case "memory_search":
 		d.AlwaysLoaded = true
 		d.CapsuleMode = CapsuleModeHidden
-		d.DomainGroup = "记忆"
-		d.DisplayLabel = "检索历史记忆"
+		d.DomainGroup = "Memory"
+		d.DisplayLabel = "search memories"
 		d.RunningLabel = "正在检索历史记忆…"
 		d.ActionLabel = "查阅了历史记忆"
 	case "memory_upsert", "memory_forget":
 		d.AlwaysLoaded = true
 		d.CapsuleMode = CapsuleModeHidden // PM-1: strictly silent!
-		d.DomainGroup = "记忆"
-		d.DisplayLabel = def.Name
+		d.DomainGroup = "Memory"
+		if def.Name == "memory_upsert" {
+			d.DisplayLabel = "save memory"
+		} else {
+			d.DisplayLabel = "forget memory"
+		}
 	case ToolNameSearchConversations:
 		d.AlwaysLoaded = true
 		d.SourceKey = SourceKeyBuiltinConversationSearch
 		d.RiskLevel = RiskL1Read
 		d.CapsuleMode = CapsuleModeHidden
-		d.DomainGroup = "历史会话"
-		d.DisplayLabel = "检索历史会话"
+		d.DomainGroup = "Conversation History"
+		d.DisplayLabel = "search past conversations"
 	case ToolNameAttachmentRead:
 		d.AlwaysLoaded = false
 		d.SourceKey = SourceKeyBuiltinAttachment
 		d.RiskLevel = RiskL1Read
 		d.CapsuleMode = CapsuleModeHidden
 		d.CompanionTools = []string{ToolNameAttachmentSearch}
-		d.DomainGroup = "文档附件"
-		d.DisplayLabel = "分页阅读附件"
+		d.DomainGroup = "Document Attachments"
+		d.DisplayLabel = "read attachment"
 		d.RunningLabel = "正在阅读附件…"
 		d.ActionLabel = "阅读了附件"
 		d.SearchKeywords = []string{"附件", "文档", "表格", "pdf", "docx", "xlsx", "pptx", "阅读", "read", "attachment"}
@@ -774,33 +778,33 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		d.RiskLevel = RiskL1Read
 		d.CapsuleMode = CapsuleModeHidden
 		d.CompanionTools = []string{ToolNameAttachmentRead}
-		d.DomainGroup = "文档附件"
-		d.DisplayLabel = "检索附件内容"
+		d.DomainGroup = "Document Attachments"
+		d.DisplayLabel = "search attachment"
 		d.RunningLabel = "正在检索附件…"
 		d.ActionLabel = "检索了附件"
 		d.SearchKeywords = []string{"附件", "文档", "搜索", "查找", "检索", "search", "attachment"}
 	case "schedule_create", "schedule_update", "schedule_delete", "schedule_list":
 		d.AlwaysLoaded = false
-		d.DomainGroup = "定时提醒与日程"
+		d.DomainGroup = "Reminders & Schedules"
 		d.SearchKeywords = []string{"提醒", "定时", "日程", "闹钟", "计划", "schedule", "reminder", "cron"}
 		switch def.Name {
 		case "schedule_list":
-			d.DisplayLabel = "查看定时提醒"
+			d.DisplayLabel = "list reminders"
 			d.RunningLabel = "正在查看定时提醒…"
 			d.ActionLabel = "查看了定时提醒"
 			d.CapsuleMode = CapsuleModeHidden
 		case "schedule_create":
-			d.DisplayLabel = "创建定时提醒"
+			d.DisplayLabel = "create reminder"
 			d.RunningLabel = "正在创建定时提醒…"
 			d.ActionLabel = "创建了定时提醒"
 			d.CapsuleMode = CapsuleModeHidden
 		case "schedule_update":
-			d.DisplayLabel = "更新定时提醒"
+			d.DisplayLabel = "update reminder"
 			d.RunningLabel = "正在更新定时提醒…"
 			d.ActionLabel = "更新了定时提醒"
 			d.CapsuleMode = CapsuleModeHidden
 		case "schedule_delete":
-			d.DisplayLabel = "删除定时提醒"
+			d.DisplayLabel = "delete reminder"
 			d.RunningLabel = "正在删除定时提醒…"
 			d.ActionLabel = "删除了定时提醒"
 			d.CapsuleMode = CapsuleModeHidden
@@ -812,10 +816,10 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 		switch {
 		case strings.HasPrefix(def.Name, "mcp_"):
 			d.Source = ToolSourceRemoteMCP
-			d.DomainGroup = "外部扩展 MCP"
+			d.DomainGroup = "External Connectors"
 			d.SearchKeywords = []string{"mcp", "外部", "插件", "工具"}
 		default:
-			d.DomainGroup = "扩展工具"
+			d.DomainGroup = "Extensions"
 		}
 	}
 	return d
