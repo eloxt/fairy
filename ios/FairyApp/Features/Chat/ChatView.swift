@@ -123,6 +123,33 @@ public struct ChatView: View {
             : Color.white.opacity(0.95)
     }
 
+    /// Computes the bottom `contentInset` applied to `BottomAnchoredChatList`.
+    /// When `usesBottomSafeAreaInset` is `true`, SwiftUI's `.safeAreaInset(edge: .bottom, spacing: 0)`
+    /// already shrinks `UICollectionView.frame` above the floating `ComposerBarView` (including
+    /// quote/attachment strips and `safeAreaBottom`), so only a lightweight `12pt` breathing margin
+    /// is applied — never duplicating composer height or `safeAreaBottom` (`R3-P1-2`).
+    public nonisolated static func listBottomContentInset(
+        usesBottomSafeAreaInset: Bool = true,
+        hasQuotePreview: Bool = false,
+        hasAttachments: Bool = false,
+        safeAreaBottom: CGFloat = 0
+    ) -> CGFloat {
+        if usesBottomSafeAreaInset {
+            return 12
+        }
+        return (hasQuotePreview ? 42 : 0) + (hasAttachments ? 72 : 0) + 92 + safeAreaBottom
+    }
+
+    /// Computes bottom padding for `emptyConversationHero`.
+    /// Inside `.safeAreaInset(edge: .bottom, spacing: 0)`, the hero container is already inset above
+    /// the composer and bottom safe area, so only a lightweight `12pt` breathing margin is applied.
+    public nonisolated static func emptyHeroBottomPadding(
+        usesBottomSafeAreaInset: Bool = true,
+        safeAreaBottom: CGFloat = 0
+    ) -> CGFloat {
+        usesBottomSafeAreaInset ? 12 : (84 + safeAreaBottom)
+    }
+
     public var body: some View {
         GeometryReader { geo in
             let resolvedTop = safeAreaTop > 0 ? safeAreaTop : geo.safeAreaInsets.top
@@ -137,7 +164,13 @@ public struct ChatView: View {
                     emptyConversationHero
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.top, resolvedTop + 84)
-                        .padding(.bottom, 84 + safeAreaBottom)
+                        .padding(
+                            .bottom,
+                            Self.emptyHeroBottomPadding(
+                                usesBottomSafeAreaInset: true,
+                                safeAreaBottom: safeAreaBottom
+                            )
+                        )
                 } else {
                     BottomAnchoredChatList(
                         bot: bot,
@@ -149,7 +182,12 @@ public struct ChatView: View {
                         draftStore: draftStore,
                         scrollController: scrollController,
                         apiClient: session.apiClient,
-                        bottomInset: (quotePreview == nil ? 0 : 42) + (attachmentUploader.items.isEmpty ? 0 : 72) + 92 + safeAreaBottom,
+                        bottomInset: Self.listBottomContentInset(
+                            usesBottomSafeAreaInset: true,
+                            hasQuotePreview: quotePreview != nil,
+                            hasAttachments: !attachmentUploader.items.isEmpty,
+                            safeAreaBottom: safeAreaBottom
+                        ),
                         topInset: headerTopInset,
                         onLoadOlder: {
                             await session.loadOlderMessages(for: botID)
@@ -292,6 +330,7 @@ public struct ChatView: View {
                 .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isAwayFromBottom)
             }
         }
+        .background(MonochromeTokens.surfaceCanvas)
         .photosPicker(
             isPresented: $showPhotosPicker,
             selection: $selectedPhotoItems,

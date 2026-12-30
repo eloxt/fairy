@@ -823,8 +823,18 @@ public final class AppSessionController: ObservableObject {
             RegisterRequest(email: email, password: password, nickname: nickname, signupNote: signupNote)
         )
         if resp.user.status == .pending {
-            blockedAccountEmail = resp.user.email
-            blockedAccountGateStatus = .pending
+            // Automatically login with submitted credentials to obtain & persist the pending token
+            // (matching desktop/model/state.go), so tapping "Refresh Status" calls GET /v1/auth/me.
+            do {
+                try await login(email: email, password: password)
+            } catch {
+                // Only fall back to tokenless pending gate if automatic login unexpectedly fails.
+                let fallbackEmail = resp.user.email.isEmpty
+                    ? email.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : resp.user.email
+                blockedAccountEmail = fallbackEmail
+                blockedAccountGateStatus = .pending
+            }
         }
         return resp
     }
@@ -1031,6 +1041,14 @@ public final class AppSessionController: ObservableObject {
 
     /// Invoked by `ScenePhaseCoordinator` when entering `.active` or on `NWPathMonitor` network change.
     public func handleForegroundOrNetworkRecovery() async {
+        if !isAuthenticated && !requiresAccountGate {
+            if !isBootstrapping,
+               let creds = try? await authActor.currentCredentials(),
+               !creds.accessToken.isEmpty {
+                await restoreSessionIfPossible()
+            }
+            return
+        }
         guard isAuthenticated, !requiresAccountGate, let client = apiClient else { return }
         let expectedGen = sessionGeneration
         connectionBanner = .syncing

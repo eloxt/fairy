@@ -1087,4 +1087,373 @@ final class Stage2RedesignAndI18nTests: XCTestCase {
             "留空将保留已有请求头"
         )
     }
+
+    // MARK: - 7. R3 Regression Tests (2 P1 + 2 P2 Closure)
+
+    func testR3_P1_1_RegisterPendingAutoLogsInAndRefreshStatusCallsAuthMe() async throws {
+        let error403Body: @Sendable (String, String) -> Data = { code, message in
+            Data("{\"ok\":false,\"error\":{\"code\":\"\(code)\",\"message\":\"\(message)\"}}".utf8)
+        }
+
+        // Path A: register(.pending) auto-calls POST /v1/auth/login -> persists pending token ->
+        // after admin approval, refreshAccountStatus() calls GET /v1/auth/me -> transitions seamlessly to `.main`.
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let pendingUser = UserDTO(
+                id: "u-r3-pend",
+                email: "r3pend@fairy.test",
+                nickname: "R3Pending",
+                role: .user,
+                status: .pending
+            )
+            let activeUser = UserDTO(
+                id: "u-r3-pend",
+                email: "r3pend@fairy.test",
+                nickname: "R3Pending",
+                role: .user,
+                status: .active
+            )
+            let defaultBot = makeBot(id: "bot-r3-1", userID: "u-r3-pend", name: "Fairy", isDefault: true)
+
+            let registerBody = try jsonEnvelope(RegisterResponse(user: pendingUser))
+            let loginBody = try jsonEnvelope(
+                AuthResponse(
+                    accessToken: "pending-access-token",
+                    accessExpiresAt: Date().addingTimeInterval(3600),
+                    refreshToken: "pending-refresh-token",
+                    refreshExpiresAt: Date().addingTimeInterval(86400),
+                    user: pendingUser
+                )
+            )
+            let pendingMeBody = try jsonEnvelope(MeResponse(user: pendingUser, activeModelSupportsVision: true))
+            let activeMeBody = try jsonEnvelope(MeResponse(user: activeUser, activeModelSupportsVision: true))
+            let bootstrapBody = try jsonEnvelope(
+                SyncBootstrapResponse(
+                    user: activeUser,
+                    bots: [defaultBot],
+                    changeSeq: 7,
+                    serverTime: Date()
+                )
+            )
+
+            final class RequestRecorder: @unchecked Sendable {
+                private let lock = NSLock()
+                var paths: [String] = []
+                var adminApproved = false
+
+                func record(_ path: String) -> Bool {
+                    lock.withLock {
+                        paths.append(path)
+                        return adminApproved
+                    }
+                }
+
+                func approveAdmin() {
+                    lock.withLock { adminApproved = true }
+                }
+
+                func recordedPaths() -> [String] {
+                    lock.withLock { paths }
+                }
+            }
+
+            let recorder = RequestRecorder()
+            let store = Stage2TokenStore()
+            let transport = MockHTTPTransport { req in
+                let approved = recorder.record(req.url.path)
+                if req.url.path.hasSuffix("/v1/auth/register") {
+                    return HTTPResponse(statusCode: 200, body: registerBody)
+                }
+                if req.url.path.hasSuffix("/v1/auth/login") {
+                    return HTTPResponse(statusCode: 200, body: loginBody)
+                }
+                if req.url.path.hasSuffix("/v1/auth/me") {
+                    return HTTPResponse(statusCode: 200, body: approved ? activeMeBody : pendingMeBody)
+                }
+                if req.url.path.hasSuffix("/v1/sync/bootstrap") {
+                    return HTTPResponse(statusCode: 200, body: bootstrapBody)
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+
+            let session = AppSessionController(
+                tokenStore: store,
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+
+            let regResp = try await session.register(
+                email: "r3pend@fairy.test",
+                password: "password123",
+                nickname: "R3Pending",
+                signupNote: nil
+            )
+            XCTAssertEqual(regResp.user.status, .pending)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(.pending))
+            XCTAssertTrue(session.isAuthenticated)
+            XCTAssertEqual(session.currentUser?.id, "u-r3-pend")
+            XCTAssertEqual(try store.load()?.accessToken, "pending-access-token")
+            XCTAssertTrue(recorder.recordedPaths().contains(where: { $0.hasSuffix("/v1/auth/login") }))
+
+            // Refresh while still pending -> must issue a genuine GET /v1/auth/me request
+            let statusBeforeApproval = try await session.refreshAccountStatus()
+            XCTAssertEqual(statusBeforeApproval, .pending)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(.pending))
+            XCTAssertEqual(recorder.recordedPaths().filter { $0.hasSuffix("/v1/auth/me") }.count, 1)
+
+            // Admin approves -> refreshAccountStatus() issues GET /v1/auth/me -> bootstraps directly to `.main`
+            recorder.approveAdmin()
+            let statusAfterApproval = try await session.refreshAccountStatus()
+            XCTAssertEqual(statusAfterApproval, .active)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.main)
+            XCTAssertEqual(session.bots.map(\.id), ["bot-r3-1"])
+            XCTAssertGreaterThanOrEqual(
+                recorder.recordedPaths().filter { $0.hasSuffix("/v1/auth/me") }.count,
+                2
+            )
+            XCTAssertTrue(recorder.recordedPaths().contains(where: { $0.hasSuffix("/v1/sync/bootstrap") }))
+
+            await session.logout()
+        }
+
+        // Path B: register(.pending) -> auto login -> admin rejects -> refreshAccountStatus() hits 403 ERR_ACCOUNT_REJECTED
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let pendingUser = UserDTO(
+                id: "u-r3-rej",
+                email: "r3rej@fairy.test",
+                nickname: "R3Rej",
+                role: .user,
+                status: .pending
+            )
+            let registerBody = try jsonEnvelope(RegisterResponse(user: pendingUser))
+            let loginBody = try jsonEnvelope(
+                AuthResponse(
+                    accessToken: "pending-rej-token",
+                    accessExpiresAt: Date().addingTimeInterval(3600),
+                    refreshToken: "pending-rej-refresh",
+                    refreshExpiresAt: Date().addingTimeInterval(86400),
+                    user: pendingUser
+                )
+            )
+            let store = Stage2TokenStore()
+            let transport = MockHTTPTransport { req in
+                if req.url.path.hasSuffix("/v1/auth/register") {
+                    return HTTPResponse(statusCode: 200, body: registerBody)
+                }
+                if req.url.path.hasSuffix("/v1/auth/login") {
+                    return HTTPResponse(statusCode: 200, body: loginBody)
+                }
+                if req.url.path.hasSuffix("/v1/auth/me") {
+                    return HTTPResponse(statusCode: 403, body: error403Body("ERR_ACCOUNT_REJECTED", "rejected"))
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+
+            let session = AppSessionController(
+                tokenStore: store,
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+
+            _ = try await session.register(
+                email: "r3rej@fairy.test",
+                password: "password123",
+                nickname: "R3Rej",
+                signupNote: nil
+            )
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(.pending))
+            XCTAssertNotNil(try store.load())
+
+            let status = try await session.refreshAccountStatus()
+            XCTAssertEqual(status, .rejected)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(.rejected))
+            XCTAssertEqual(session.blockedAccountEmail, "r3rej@fairy.test")
+            XCTAssertNil(try store.load())
+        }
+    }
+
+    func testR3_P1_2_ChatViewBottomContentInsetAvoidsDoubleSafeAreaPadding() {
+        // Under `.safeAreaInset(edge: .bottom, spacing: 0)`, SwiftUI already shrinks UICollectionView.frame
+        // above ComposerBarView + safeAreaBottom. List bottom inset must stay a single lightweight 12pt
+        // breathing margin — never duplicating 92pt + safeAreaBottom (~126pt) when keyboard is closed or open.
+        XCTAssertEqual(
+            ChatView.listBottomContentInset(
+                usesBottomSafeAreaInset: true,
+                hasQuotePreview: false,
+                hasAttachments: false,
+                safeAreaBottom: 34
+            ),
+            12
+        )
+        XCTAssertEqual(
+            ChatView.listBottomContentInset(
+                usesBottomSafeAreaInset: true,
+                hasQuotePreview: true,
+                hasAttachments: true,
+                safeAreaBottom: 34
+            ),
+            12
+        )
+        XCTAssertEqual(
+            ChatView.listBottomContentInset(
+                usesBottomSafeAreaInset: true,
+                hasQuotePreview: false,
+                hasAttachments: false,
+                safeAreaBottom: 0
+            ),
+            12
+        )
+
+        // Empty conversation hero must likewise avoid duplicating 84 + safeAreaBottom inside safeAreaInset.
+        XCTAssertEqual(
+            ChatView.emptyHeroBottomPadding(usesBottomSafeAreaInset: true, safeAreaBottom: 34),
+            12
+        )
+        XCTAssertEqual(
+            ChatView.emptyHeroBottomPadding(usesBottomSafeAreaInset: true, safeAreaBottom: 0),
+            12
+        )
+    }
+
+    func testR3_P2_1_DrawerEdgePanInstallerCancelsTouchesInView() {
+        let coordinator = DrawerEdgePanInstaller.Coordinator(
+            isDrawerOpen: false,
+            drawerWidth: 290,
+            onBegan: {},
+            onChanged: { _ in },
+            onEnded: { _, _ in }
+        )
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        coordinator.attach(to: window)
+        XCTAssertEqual(coordinator.installedPanRecognizer?.cancelsTouchesInView, true)
+        coordinator.detach()
+        XCTAssertNil(coordinator.installedPanRecognizer)
+    }
+
+    func testR3_P2_2_OfflineColdLaunchRecoversSessionOnForegroundOrNetworkRecovery() async throws {
+        // Phase 1: Offline cold launch with persisted credentials stays out of `.main` while preserving tokens.
+        // Phase 2: Network returns -> handleForegroundOrNetworkRecovery() invokes restoreSessionIfPossible()
+        //          and transitions automatically into `.main`.
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let user = UserDTO(
+                id: "u-offline-rec",
+                email: "offline@fairy.test",
+                nickname: "Offline",
+                role: .user,
+                status: .active
+            )
+            let bot = makeBot(id: "bot-offline-1", userID: "u-offline-rec", name: "Fairy", isDefault: true)
+            let bootstrapBody = try jsonEnvelope(
+                SyncBootstrapResponse(
+                    user: user,
+                    bots: [bot],
+                    changeSeq: 3,
+                    serverTime: Date()
+                )
+            )
+            let meBody = try jsonEnvelope(MeResponse(user: user, activeModelSupportsVision: false))
+
+            final class NetworkState: @unchecked Sendable {
+                private let lock = NSLock()
+                var online = false
+                var bootstrapAttempts = 0
+
+                func attemptBootstrap() -> Bool {
+                    lock.withLock {
+                        bootstrapAttempts += 1
+                        return online
+                    }
+                }
+
+                func setOnline(_ value: Bool) {
+                    lock.withLock { online = value }
+                }
+
+                func attempts() -> Int {
+                    lock.withLock { bootstrapAttempts }
+                }
+            }
+
+            let net = NetworkState()
+            let store = Stage2TokenStore(initial: makeValidCredentials(userID: "u-offline-rec"))
+            let transport = MockHTTPTransport { req in
+                if req.url.path.hasSuffix("/v1/sync/bootstrap") {
+                    if !net.attemptBootstrap() {
+                        throw FairyAPIError.transportError("offline")
+                    }
+                    return HTTPResponse(statusCode: 200, body: bootstrapBody)
+                }
+                if req.url.path.hasSuffix("/v1/auth/me") {
+                    return HTTPResponse(statusCode: 200, body: meBody)
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+
+            let session = AppSessionController(
+                tokenStore: store,
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+
+            // Cold launch while offline
+            await session.restoreSessionIfPossible()
+            XCTAssertFalse(session.isAuthenticated)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.auth)
+            XCTAssertNotNil(try store.load())
+            XCTAssertEqual(net.attempts(), 1)
+
+            // Network recovers -> handleForegroundOrNetworkRecovery() auto-restores session
+            net.setOnline(true)
+            await session.handleForegroundOrNetworkRecovery()
+            XCTAssertTrue(session.isAuthenticated)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.main)
+            XCTAssertEqual(session.currentUser?.id, "u-offline-rec")
+            XCTAssertEqual(session.bots.map(\.id), ["bot-offline-1"])
+            XCTAssertEqual(net.attempts(), 2)
+
+            await session.logout()
+        }
+
+        // Logged-out session (no saved credentials) must NOT trigger network calls on recovery
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            final class CallCounter: @unchecked Sendable {
+                private let lock = NSLock()
+                var count = 0
+                func inc() { lock.withLock { count += 1 } }
+                func value() -> Int { lock.withLock { count } }
+            }
+            let counter = CallCounter()
+            let transport = MockHTTPTransport { _ in
+                counter.inc()
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+            let session = AppSessionController(
+                tokenStore: Stage2TokenStore(),
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+            await session.handleForegroundOrNetworkRecovery()
+            XCTAssertEqual(counter.value(), 0)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.auth)
+        }
+    }
 }

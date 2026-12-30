@@ -489,7 +489,7 @@ private struct WindowSafeAreaReader: UIViewRepresentable {
 /// - When closed: triggers strictly on left edge `x0 ∈ [0, 28pt]`, rightward `vx > 0`, `abs(vx) >= 1.35 * abs(vy)`.
 /// - When open: triggers on horizontal swipe left (or drag anywhere across the exposed chat strip).
 /// - Zero conflict with `SwipeReplyOverlay` (`edgeExclusion = 28pt`, `vx < 0`) and vertical scrolling.
-private struct DrawerEdgePanInstaller: UIViewRepresentable {
+internal struct DrawerEdgePanInstaller: UIViewRepresentable {
     let isDrawerOpen: Bool
     let drawerWidth: CGFloat
     let onBegan: () -> Void
@@ -554,6 +554,10 @@ private struct DrawerEdgePanInstaller: UIViewRepresentable {
         private var panRecognizer: UIPanGestureRecognizer?
         private var startProgress: CGFloat = 0
 
+        internal var installedPanRecognizer: UIPanGestureRecognizer? {
+            panRecognizer
+        }
+
         init(
             isDrawerOpen: Bool,
             drawerWidth: CGFloat,
@@ -572,7 +576,7 @@ private struct DrawerEdgePanInstaller: UIViewRepresentable {
             guard attachedWindow !== window else { return }
             detach()
             let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-            pan.cancelsTouchesInView = false
+            pan.cancelsTouchesInView = true
             pan.delegate = self
             window.addGestureRecognizer(pan)
             self.attachedWindow = window
