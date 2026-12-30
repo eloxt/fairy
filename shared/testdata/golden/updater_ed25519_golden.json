@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "description": "Deterministic 5-domain Ed25519 cross-verification golden vectors signed by scripts/release-tool/signing.go",
+  "seed_label": "fairy-v4-updater-ed25519-golden-seed-v1",
+  "public_key_base64": "ql2awdPUt18pM3MnYB8i8zfc7RkgXFsW4YU5jlVSoYA=",
+  "public_key_raw_url_base64": "ql2awdPUt18pM3MnYB8i8zfc7RkgXFsW4YU5jlVSoYA",
+  "public_key_hex": "aa5d9ac1d3d4b75f29337327601f22f337dced19205c5b16e185398e5552a180",
+  "latest_manifest": {
+    "raw_utf8": "{\n  \"schema_version\": 1,\n  \"channel\": \"stable\",\n  \"version\": \"4.0.0\",\n  \"min_supported_version\": \"3.2.0\",\n  \"released_at\": \"2026-12-30T12:00:00Z\",\n  \"release_notes\": [\n    \"Native macOS Swift 6 client\",\n    \"Pure CryptoKit Plan A+ self-updater\"\n  ],\n  \"download_page_url\": \"https://releases.fairy.eloxt.cn/fairy/download\",\n  \"platforms\": {\n    \"darwin-arm64\": {\n      \"mygo_manifest_url\": \"https://releases.fairy.eloxt.cn/fairy/releases/stable/update-darwin-arm64.json\",\n      \"installer_url\": \"https://releases.fairy.eloxt.cn/fairy/releases/v4.0.0/Fairy-4.0.0-darwin-arm64.dmg\",\n      \"installer_size\": 12345678,\n      \"installer_sha256\": \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n    }\n  }\n}\n",
+    "canonical_payload_base64": "ZmFpcnktbGF0ZXN0LXYxCnsKICAic2NoZW1hX3ZlcnNpb24iOiAxLAogICJjaGFubmVsIjogInN0YWJsZSIsCiAgInZlcnNpb24iOiAiNC4wLjAiLAogICJtaW5fc3VwcG9ydGVkX3ZlcnNpb24iOiAiMy4yLjAiLAogICJyZWxlYXNlZF9hdCI6ICIyMDI2LTEyLTMwVDEyOjAwOjAwWiIsCiAgInJlbGVhc2Vfbm90ZXMiOiBbCiAgICAiTmF0aXZlIG1hY09TIFN3aWZ0IDYgY2xpZW50IiwKICAgICJQdXJlIENyeXB0b0tpdCBQbGFuIEErIHNlbGYtdXBkYXRlciIKICBdLAogICJkb3dubG9hZF9wYWdlX3VybCI6ICJodHRwczovL3JlbGVhc2VzLmZhaXJ5LmVsb3h0LmNuL2ZhaXJ5L2Rvd25sb2FkIiwKICAicGxhdGZvcm1zIjogewogICAgImRhcndpbi1hcm02NCI6IHsKICAgICAgIm15Z29fbWFuaWZlc3RfdXJsIjogImh0dHBzOi8vcmVsZWFzZXMuZmFpcnkuZWxveHQuY24vZmFpcnkvcmVsZWFzZXMvc3RhYmxlL3VwZGF0ZS1kYXJ3aW4tYXJtNjQuanNvbiIsCiAgICAgICJpbnN0YWxsZXJfdXJsIjogImh0dHBzOi8vcmVsZWFzZXMuZmFpcnkuZWxveHQuY24vZmFpcnkvcmVsZWFzZXMvdjQuMC4wL0ZhaXJ5LTQuMC4wLWRhcndpbi1hcm02NC5kbWciLAogICAgICAiaW5zdGFsbGVyX3NpemUiOiAxMjM0NTY3OCwKICAgICAgImluc3RhbGxlcl9zaGEyNTYiOiAiMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZiIKICAgIH0KICB9Cn0K",
+    "signature_base64": "2QhCwqCUK0sF6WCXwYCh+DiGWK3BPjpvStW7CPctVhp0t3sNhokquIW30Soyd83sbhElA7M3WOQB1C5RwL7rBw==",
+    "signature_raw_url_base64": "2QhCwqCUK0sF6WCXwYCh-DiGWK3BPjpvStW7CPctVhp0t3sNhokquIW30Soyd83sbhElA7M3WOQB1C5RwL7rBw",
+    "signature_hex": "d90842c2a0942b4b05e96097c180a1f8388658adc13e3a6f4ad5bb08f72d561a74b77b0d86892ab885b7d12a3277cdec6e112503b33758e401d42e51c0beeb07"
+  },
+  "sha256_sums": {
+    "raw_utf8": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Fairy-4.0.0-darwin-arm64.dmg\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210  Fairy-4.0.0-darwin-arm64.tar.gz\n",
+    "canonical_payload_base64": "ZmFpcnktc2hhMjU2c3Vtcy12MQowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmICBGYWlyeS00LjAuMC1kYXJ3aW4tYXJtNjQuZG1nCmZlZGNiYTk4NzY1NDMyMTBmZWRjYmE5ODc2NTQzMjEwZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTAgIEZhaXJ5LTQuMC4wLWRhcndpbi1hcm02NC50YXIuZ3oK",
+    "signature_base64": "bpictLKErDACYSOSQ+X6AY6i3Sv1SIs0do0BN18DsithTX/38P1343ROw5jMNIBDyGWYJoRCPgW/cDZ29ceQCQ==",
+    "signature_raw_url_base64": "bpictLKErDACYSOSQ-X6AY6i3Sv1SIs0do0BN18DsithTX_38P1343ROw5jMNIBDyGWYJoRCPgW_cDZ29ceQCQ",
+    "signature_hex": "6e989cb4b284ac300261239243e5fa018ea2dd2bf5488b34768d01375f03b22b614d7ff7f0fd77e3744ec398cc348043c865982684423e05bf703676f5c79009"
+  },
+  "installers": [
+    {
+      "name": "arm64_standard_lowercase",
+      "target": "darwin-arm64",
+      "version": "4.0.0",
+      "sha256_hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "canonical_payload_base64": "ZmFpcnktaW5zdGFsbGVyLXYxCmFwcCBjb20uZWxveHQuZmFpcnkKdGFyZ2V0IGRhcndpbi1hcm02NAp2ZXJzaW9uIDQuMC4wCnNoYTI1NiAwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmCg==",
+      "signature_base64": "XXMYqOS+UzS5qlcGkdGl5DqpKRmWt4+LsMFy5PVAz4+hV/7ajWeaZUl7GZPlEozvmHzO+zqz13INT9oWmvznDg==",
+      "signature_raw_url_base64": "XXMYqOS-UzS5qlcGkdGl5DqpKRmWt4-LsMFy5PVAz4-hV_7ajWeaZUl7GZPlEozvmHzO-zqz13INT9oWmvznDg",
+      "signature_hex": "5d7318a8e4be5334b9aa570691d1a5e43aa9291996b78f8bb0c172e4f540cf8fa157feda8d679a65497b1993e5128cef987ccefb3ab3d7720d4fda169afce70e"
+    },
+    {
+      "name": "amd64_v_prefix_uppercase_hex_trimmed",
+      "target": " darwin-amd64 ",
+      "version": " v4.0.1-rc.1 ",
+      "sha256_hex": "  ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789  ",
+      "canonical_payload_base64": "ZmFpcnktaW5zdGFsbGVyLXYxCmFwcCBjb20uZWxveHQuZmFpcnkKdGFyZ2V0IGRhcndpbi1hbWQ2NAp2ZXJzaW9uIDQuMC4xLXJjLjEKc2hhMjU2IGFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODkK",
+      "signature_base64": "VLpE8r7GvMezHs/ZZ4kqbXavD47QBPtvPxigBE/b8En0xmfDCmFSSAk7uljT5wquxDX+CuiDw++ULPonaK8gAw==",
+      "signature_raw_url_base64": "VLpE8r7GvMezHs_ZZ4kqbXavD47QBPtvPxigBE_b8En0xmfDCmFSSAk7uljT5wquxDX-CuiDw--ULPonaK8gAw",
+      "signature_hex": "54ba44f2bec6bcc7b31ecfd967892a6d76af0f8ed004fb6f3f18a0044fdbf049f4c667c30a615248093bba58d3e70aaec435fe0ae883c3ef942cfa2768af2003"
+    }
+  ],
+  "archives": [
+    {
+      "name": "arm64_archive_empty_from",
+      "kind": "archive",
+      "target": "darwin-arm64",
+      "version": "4.0.0",
+      "from": "",
+      "sha256_hex": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "legacy_v1_payload_base64": "/ty6mHZUMhD+3LqYdlQyEP7cuph2VDIQ/ty6mHZUMhA=",
+      "legacy_v1_signature_base64": "sokIaswJGrlvnRanSvIu7MKqblHYPUSPMa92CfxXRHAbghZFNmn0aH9y/qs8tzCQSAYzSKy61q5jro62J2koCw==",
+      "legacy_v1_signature_raw_url_base64": "sokIaswJGrlvnRanSvIu7MKqblHYPUSPMa92CfxXRHAbghZFNmn0aH9y_qs8tzCQSAYzSKy61q5jro62J2koCw",
+      "legacy_v1_signature_hex": "b289086acc091ab96f9d16a74af22eecc2aa6e51d83d448f31af7609fc5744701b8216453669f4687f72feab3cb7309048063348acbad6ae63ae8eb62769280b",
+      "v2_payload_base64": "bXlnby11cGRhdGUtZmlsZS0yCmFwcCBjb20uZWxveHQuZmFpcnkKa2luZCBhcmNoaXZlCnRhcmdldCBkYXJ3aW4tYXJtNjQKdmVyc2lvbiA0LjAuMApmcm9tIApzaGEyNTYgZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTBmZWRjYmE5ODc2NTQzMjEwZmVkY2JhOTg3NjU0MzIxMAo=",
+      "v2_signature_base64": "aNqBZEQ30n3YW6fSw4DLXaD0AmhH0Duj+3YW1wcfnVz4GDsicQJXRL7coGj1ReI6lUVfqL+0mCx9tGWbQ8TjCA==",
+      "v2_signature_raw_url_base64": "aNqBZEQ30n3YW6fSw4DLXaD0AmhH0Duj-3YW1wcfnVz4GDsicQJXRL7coGj1ReI6lUVfqL-0mCx9tGWbQ8TjCA",
+      "v2_signature_hex": "68da81644437d27dd85ba7d2c380cb5da0f4026847d03ba3fb7616d7071f9d5cf8183b2271025744bedca068f545e23a95455fa8bfb4982c7db4659b43c4e308"
+    },
+    {
+      "name": "amd64_delta_v_prefix_nonempty_from",
+      "kind": "delta",
+      "target": "darwin-amd64",
+      "version": "v4.0.1-beta.2",
+      "from": "4.0.0",
+      "sha256_hex": "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+      "legacy_v1_payload_base64": "iavN7wEjRWeJq83vASNFZ4mrze8BI0VniavN7wEjRWc=",
+      "legacy_v1_signature_base64": "jOzXgEeAYgokOErLNcrU9SKrEPAfnbE+laOA8svs5sNAfPZCskldeyRZ3zFT0+XGo3cFCRulKqB6tKz7m+z5AQ==",
+      "legacy_v1_signature_raw_url_base64": "jOzXgEeAYgokOErLNcrU9SKrEPAfnbE-laOA8svs5sNAfPZCskldeyRZ3zFT0-XGo3cFCRulKqB6tKz7m-z5AQ",
+      "legacy_v1_signature_hex": "8cecd7804780620a24384acb35cad4f522ab10f01f9db13e95a380f2cbece6c3407cf642b2495d7b2459df3153d3e5c6a37705091ba52aa07ab4acfb9becf901",
+      "v2_payload_base64": "bXlnby11cGRhdGUtZmlsZS0yCmFwcCBjb20uZWxveHQuZmFpcnkKa2luZCBkZWx0YQp0YXJnZXQgZGFyd2luLWFtZDY0CnZlcnNpb24gdjQuMC4xLWJldGEuMgpmcm9tIDQuMC4wCnNoYTI1NiA4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3Cg==",
+      "v2_signature_base64": "3esVmT6ckZSszBZwJV3KjmaYmblxmJ3z0NkK18QNkBnkhmMxdtXqIhBGZvLhRM/JfVsQlEoUaLai+hlyMMJDDw==",
+      "v2_signature_raw_url_base64": "3esVmT6ckZSszBZwJV3KjmaYmblxmJ3z0NkK18QNkBnkhmMxdtXqIhBGZvLhRM_JfVsQlEoUaLai-hlyMMJDDw",
+      "v2_signature_hex": "ddeb15993e9c9194accc1670255dca8e669899b971989df3d0d90ad7c40d9019e486633176d5ea22104666f2e144cfc97d5b10944a1468b6a2fa197230c2430f"
+    }
+  ]
+}
