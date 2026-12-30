@@ -156,15 +156,15 @@ func TestV214_DeterministicCheckpointAndFourLineAndLegacyCompat(t *testing.T) {
 		t.Fatalf("completed todo should not appear in pending section:\n%s", cp)
 	}
 
-	// Compress structured 4-section checkpoint to <= 300-token compact 4-line summary.
+	// Compress structured checkpoint to <= 300-token adaptive natural English brief.
 	compact := CompressCheckpointToCompactFourLines(cp, PrevSummaryMaxTokens)
-	for _, prefix := range []string{"目标：", "结论：", "待办：", "关键指针："} {
-		if !strings.Contains(compact, prefix) {
-			t.Fatalf("compressed 4-line summary missing %q:\n%s", prefix, compact)
+	for _, needle := range []string{"强制 CGO_ENABLED=0 且禁止改 desktop/", "Open:", "Refs:"} {
+		if !strings.Contains(compact, needle) {
+			t.Fatalf("compressed adaptive brief missing %q:\n%s", needle, compact)
 		}
 	}
 	if store.EstimateTokens(compact) > PrevSummaryMaxTokens {
-		t.Fatalf("compressed 4-line summary exceeded %d tokens: %d", PrevSummaryMaxTokens, store.EstimateTokens(compact))
+		t.Fatalf("compressed adaptive brief exceeded %d tokens: %d", PrevSummaryMaxTokens, store.EstimateTokens(compact))
 	}
 
 	// AC-11: Legacy free-text summary without ## headings passes through untouched (bounded by maxTokens).

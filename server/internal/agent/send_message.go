@@ -112,21 +112,21 @@ func SanitizeSendMessageNotificationSummary(raw string) string {
 func SendMessageToolDefinition() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Name:        ToolNameSendMessage,
-		Description: "向用户发送一条可见的聊天回复气泡（支持 Markdown）。这是用户唯一能看到的回复通道；支持单轮多次调用拆分自然回复，普通输出区文本不会展示给用户。",
+		Description: "Send a user-visible chat reply bubble (Markdown supported). This is the ONLY channel the user can see; plain assistant text is hidden. May be called multiple times per turn to pace natural replies.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"content": map[string]any{
 					"type":        "string",
-					"description": "要发送给用户的回复正文（支持 Markdown）。这是用户唯一能看到的回复内容；不要把给用户看的正文留在普通文本区。",
+					"description": "The user-visible reply body (Markdown supported). Never leave user-facing content in plain assistant text.",
 				},
 				"final": map[string]any{
 					"type":        "boolean",
-					"description": "必填。标识本条消息是否为当前轮次的最后一条回复：true 表示本轮已向用户交付完整可见答复且无需后续读取外部结果或继续推理，服务端将在安全校验通过后直接结束本轮不再发起下一轮模型请求；false 表示后续仍需调用工具、等待结果、发起提问或继续发送消息。",
+					"description": "Required. Set true when this message completes your reply for the turn and no further tool calls, results, or messages are needed (ends the turn immediately after validation). Set false when you still need to run tools, wait for results, ask clarifying questions, or send another message afterward.",
 				},
 				"notification_summary": map[string]any{
 					"type":        "string",
-					"description": "可选。当用户未聚焦窗口或定时提醒推送时的纯文本通知摘要（不超过 40 字，禁止 Markdown 符号、URL、密钥或寒暄开场白）。",
+					"description": "Optional plain-text one-line takeaway for push notifications or scheduled reminders (<= 40 characters; no Markdown, URLs, secrets, or greetings).",
 				},
 			},
 			"required":             []string{"content", "final"},
@@ -149,8 +149,8 @@ func SendMessageToolDescriptor() ToolDescriptor {
 		RequiresApproval: false,
 		SilentStatus:     true,
 		CapsuleMode:      CapsuleModeHidden,
-		DomainGroup:      "核心工具",
-		DisplayLabel:     "发送回复",
+		DomainGroup:      "Core",
+		DisplayLabel:     "send reply",
 		Definition:       SendMessageToolDefinition(),
 		ProviderName:     "send_message",
 	}
@@ -197,7 +197,7 @@ func (p *SendMessageProvider) InspectTool(_ context.Context, _ ExecutionContext,
 
 func (p *SendMessageProvider) Execute(_ context.Context, _ ExecutionContext, _ llm.ToolCall) (ToolExecutionResult, error) {
 	return ToolExecutionResult{
-		Content: `{"ok":false,"error":"send_message_unavailable","message":"当前会话未启用 send_message 工具模式。"}`,
+		Content: `{"ok":false,"error":"send_message_unavailable","message":"send_message tool mode is not enabled for this session."}`,
 		IsError: true,
 	}, nil
 }

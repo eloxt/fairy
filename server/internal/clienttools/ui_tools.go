@@ -89,17 +89,17 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 		Target:       agent.ExecutionTargetServer,
 		RiskLevel:    agent.RiskL0UI,
 		AlwaysLoaded: true,
-		DisplayLabel: "结构化澄清提问",
+		DisplayLabel: "ask user question",
 		RunningLabel: "等待确认偏好",
 		ActionLabel:  "澄清提问",
 		CapsuleMode:  agent.CapsuleModeHidden,
-		DomainGroup:  "原生交互组件",
+		DomainGroup:  "Interactive UI",
 		SearchKeywords: []string{
 			"ask", "question", "clarify", "questionnaire", "提问", "澄清", "选择", "选项",
 		},
 		Definition: llm.ToolDefinition{
 			Name:        "ask_user_question",
-			Description: "当存在多个关键决策分支需要用户明确偏好时，向用户呈现 1-4 道结构化单选/多选卡片（前端会自动附带「其他」自由输入项，无需手动添加「其他」选项）。调用后会暂停等待用户作答。",
+			Description: "Present 1-4 structured single-select or multi-select question cards when multiple key decision branches require explicit user preferences (the UI automatically adds an 'Other' free-text option, so do not add one manually). Pauses the turn until the user responds.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -107,13 +107,13 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 						"type":        "array",
 						"minItems":    1,
 						"maxItems":    MaxQuestionItems,
-						"description": "1 至 4 道需要用户确认的问题",
+						"description": "1 to 4 structured questions for the user to confirm.",
 						"items": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
-								"id":           map[string]any{"type": "string", "description": "问题唯一 ID，例如 q1"},
-								"prompt":       map[string]any{"type": "string", "description": "简明扼要的问题描述"},
-								"multi_select": map[string]any{"type": "boolean", "description": "是否允许多选，默认 false"},
+								"id":           map[string]any{"type": "string", "description": "Unique question ID, e.g. q1."},
+								"prompt":       map[string]any{"type": "string", "description": "Concise question prompt."},
+								"multi_select": map[string]any{"type": "boolean", "description": "Whether multiple options may be selected (default false)."},
 								"options": map[string]any{
 									"type":     "array",
 									"minItems": 1,
@@ -146,17 +146,17 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 		Target:       agent.ExecutionTargetServer,
 		RiskLevel:    agent.RiskL0UI,
 		AlwaysLoaded: true,
-		DisplayLabel: "任务进度清单",
+		DisplayLabel: "update task checklist",
 		RunningLabel: "正在更新任务进度",
 		ActionLabel:  "更新任务清单",
 		CapsuleMode:  agent.CapsuleModeHidden,
-		DomainGroup:  "原生交互组件",
+		DomainGroup:  "Interactive UI",
 		SearchKeywords: []string{
 			"todo", "plan", "progress", "steps", "任务", "清单", "进度", "步骤",
 		},
 		Definition: llm.ToolDefinition{
 			Name:        "todo_write",
-			Description: "在执行 3 步及以上复杂任务时，实时维护顶部紧凑型任务进度条（1-15 项）。每次调用传入完整最新列表。",
+			Description: "Maintain a compact live task checklist (1-15 items) during multi-step tasks (3+ steps). Pass the full updated list on each call.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -190,17 +190,17 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 				Target:       agent.ExecutionTargetServer,
 				RiskLevel:    agent.RiskL0UI,
 				AlwaysLoaded: false,
-				DisplayLabel: "原生图表",
+				DisplayLabel: "render chart",
 				RunningLabel: "正在绘制图表",
 				ActionLabel:  "绘制原生图表",
 				CapsuleMode:  agent.CapsuleModeHidden,
-				DomainGroup:  "原生图表与富卡片",
+				DomainGroup:  "Charts & Rich Widgets",
 				SearchKeywords: []string{
 					"chart", "bar", "line", "pie", "donut", "graph", "plot", "图表", "柱状图", "折线图", "饼图", "环图", "趋势图", "可视化",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "ui_chart",
-					Description: "渲染原生交互式数据图表（bar 柱状图 / line 折线图 / pie 环图默认 donut=true）。返回经服务端校验的 block_id，可选在正文中用 ```fairy-block <block_id>``` 穿插定位。",
+					Description: "Render a native interactive data chart (bar, line, or pie with donut=true by default). Returns a server-verified block_id that can optionally be positioned inline via ```fairy-block <block_id>```.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -223,7 +223,7 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 									"required": []string{"name", "values"},
 								},
 							},
-							"donut":        map[string]any{"type": "boolean", "description": "饼图默认 true（环图）"},
+							"donut":        map[string]any{"type": "boolean", "description": "For pie charts, defaults to true (donut style)."},
 							"center_label": map[string]any{"type": "string"},
 							"center_value": map[string]any{"type": "string"},
 							"show_area":    map[string]any{"type": "boolean"},
@@ -240,26 +240,26 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 				Target:       agent.ExecutionTargetServer,
 				RiskLevel:    agent.RiskL0UI,
 				AlwaysLoaded: false,
-				DisplayLabel: "结构化富卡片",
+				DisplayLabel: "render interactive widget",
 				RunningLabel: "正在生成信息卡片",
 				ActionLabel:  "生成富卡片",
 				CapsuleMode:  agent.CapsuleModeHidden,
-				DomainGroup:  "原生图表与富卡片",
+				DomainGroup:  "Charts & Rich Widgets",
 				SearchKeywords: []string{
 					"widget", "card", "metrics", "kpi", "comparison", "summary", "checklist", "卡片", "指标", "对比表", "摘要卡", "清单",
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "ui_widget",
-					Description: "渲染受控安全声明式卡片（metrics 2-4 指标格 / comparison 至多 4 列方案对比 / summary_card 预设图标摘要卡 / checklist 互动核对清单）。返回经服务端校验的 block_id。",
+					Description: "Render a safe declarative UI widget (metrics: 2-4 KPI cards; comparison: up to 4 option columns; summary_card: preset-icon summary card; checklist: interactive checklist). Returns a server-verified block_id.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"widget_type":  map[string]any{"type": "string", "enum": []string{"metrics", "comparison", "summary_card", "checklist"}},
 							"title":        map[string]any{"type": "string"},
-							"metrics":      map[string]any{"type": "array", "description": "2-4 个指标项（widget_type=metrics 时必填）"},
-							"comparison":   map[string]any{"type": "object", "description": "方案对比（widget_type=comparison 时必填，options 上限 4 列）"},
-							"summary_card": map[string]any{"type": "object", "description": "摘要卡（widget_type=summary_card 时必填，icon_id 仅限 16 个预设安全图标，bullets 3-5 条，actions 0-2 项）"},
-							"checklist":    map[string]any{"type": "object", "description": "互动清单（widget_type=checklist 时必填）"},
+							"metrics":      map[string]any{"type": "array", "description": "2-4 KPI metric items (required when widget_type=metrics)."},
+							"comparison":   map[string]any{"type": "object", "description": "Option comparison matrix (required when widget_type=comparison, max 4 option columns)."},
+							"summary_card": map[string]any{"type": "object", "description": "Summary card payload (required when widget_type=summary_card; icon_id must be from the 16 preset safe icons, 3-5 bullets, 0-2 actions)."},
+							"checklist":    map[string]any{"type": "object", "description": "Interactive checklist payload (required when widget_type=checklist)."},
 						},
 						"required": []string{"widget_type"},
 					},
@@ -274,7 +274,7 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 func (p *UIToolProvider) Execute(_ context.Context, execCtx agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
 	if !serverInteractiveUIAllowed(execCtx) {
 		return agent.ToolExecutionResult{
-			Content: "当前为定时或无人值守任务，无法使用交互组件。",
+			Content: "Interactive UI tools are unavailable during scheduled or unattended turns.",
 			IsError: true,
 		}, nil
 	}
@@ -287,13 +287,13 @@ func (p *UIToolProvider) Execute(_ context.Context, execCtx agent.ExecutionConte
 	case "ui_chart":
 		if !richClientUIAllowed(execCtx) {
 			return agent.ToolExecutionResult{
-				Content: "本助手未启用富交互图表组件，无法使用该工具。",
+				Content: "Rich interactive chart widgets are not enabled for this assistant.",
 				IsError: true,
 			}, nil
 		}
 		if execCtx.ClientOnline && execCtx.ClientCapabilities != nil && !execCtx.ClientCapabilities.UIRich {
 			return agent.ToolExecutionResult{
-				Content: "当前桌面端未开启富交互组件权限（ui_rich），无法渲染图表，请改用纯文本或 Markdown 表格呈现。",
+				Content: "The desktop client has disabled rich UI widgets (ui_rich). Present the data using plain text or a Markdown table instead.",
 				IsError: true,
 			}, nil
 		}
@@ -301,13 +301,13 @@ func (p *UIToolProvider) Execute(_ context.Context, execCtx agent.ExecutionConte
 	case "ui_widget":
 		if !richClientUIAllowed(execCtx) {
 			return agent.ToolExecutionResult{
-				Content: "本助手未启用富交互卡片组件，无法使用该工具。",
+				Content: "Rich interactive card widgets are not enabled for this assistant.",
 				IsError: true,
 			}, nil
 		}
 		if execCtx.ClientOnline && execCtx.ClientCapabilities != nil && !execCtx.ClientCapabilities.UIRich {
 			return agent.ToolExecutionResult{
-				Content: "当前桌面端未开启富交互组件权限（ui_rich），无法渲染富卡片，请改用纯文本或 Markdown 呈现。",
+				Content: "The desktop client has disabled rich UI widgets (ui_rich). Present the information using plain text or Markdown instead.",
 				IsError: true,
 			}, nil
 		}
@@ -326,14 +326,14 @@ func executeAskUserQuestion(raw json.RawMessage) (agent.ToolExecutionResult, err
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("ask_user_question 参数解析失败：%v", err),
+			Content: fmt.Sprintf("ask_user_question invalid arguments: %v", err),
 			IsError: true,
 		}, nil
 	}
 	validated, err := ValidateQuestionItems(args.Questions)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("ask_user_question 校验失败：%v", err),
+			Content: fmt.Sprintf("ask_user_question validation failed: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -425,7 +425,7 @@ func executeTodoWrite(raw json.RawMessage) (agent.ToolExecutionResult, error) {
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("todo_write 参数解析失败：%v", err),
+			Content: fmt.Sprintf("todo_write invalid arguments: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -436,7 +436,7 @@ func executeTodoWrite(raw json.RawMessage) (agent.ToolExecutionResult, error) {
 	validated, err := ValidateTodoItems(items)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("todo_write 校验失败：%v", err),
+			Content: fmt.Sprintf("todo_write validation failed: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -495,14 +495,14 @@ func executeUIChart(raw json.RawMessage) (agent.ToolExecutionResult, error) {
 	var spec protocol.UIChartSpec
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("ui_chart 参数解析失败：%v", err),
+			Content: fmt.Sprintf("ui_chart invalid arguments: %v", err),
 			IsError: true,
 		}, nil
 	}
 	validated, err := ValidateUIChartSpec(spec)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("ui_chart 校验失败：%v", err),
+			Content: fmt.Sprintf("ui_chart validation failed: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -518,7 +518,7 @@ func executeUIChart(raw json.RawMessage) (agent.ToolExecutionResult, error) {
 	resp, _ := json.Marshal(map[string]any{
 		"ok":       true,
 		"block_id": blockID,
-		"hint":     fmt.Sprintf("图表已生成并持久化。若希望在正文特定位置穿插显示，可输出独立行 ```fairy-block %s```；否则将自动紧跟正文末尾渲染。", blockID),
+		"hint":     fmt.Sprintf("Chart created and saved. To place it at a specific spot in your reply, output a standalone line ```fairy-block %s```; otherwise it renders automatically at the end.", blockID),
 	})
 	return agent.ToolExecutionResult{
 		Content:     string(resp),
@@ -619,14 +619,14 @@ func executeUIWidget(raw json.RawMessage) (agent.ToolExecutionResult, error) {
 	var spec protocol.UIWidgetSpec
 	if err := json.Unmarshal(raw, &spec); err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("ui_widget 参数解析失败：%v", err),
+			Content: fmt.Sprintf("ui_widget invalid arguments: %v", err),
 			IsError: true,
 		}, nil
 	}
 	validated, title, err := ValidateUIWidgetSpec(spec)
 	if err != nil {
 		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("ui_widget 校验失败：%v", err),
+			Content: fmt.Sprintf("ui_widget validation failed: %v", err),
 			IsError: true,
 		}, nil
 	}
@@ -641,7 +641,7 @@ func executeUIWidget(raw json.RawMessage) (agent.ToolExecutionResult, error) {
 	resp, _ := json.Marshal(map[string]any{
 		"ok":       true,
 		"block_id": blockID,
-		"hint":     fmt.Sprintf("结构化卡片已生成并持久化。若希望在正文特定位置穿插显示，可输出独立行 ```fairy-block %s```；否则将自动紧跟正文末尾渲染。", blockID),
+		"hint":     fmt.Sprintf("Widget created and saved. To place it at a specific spot in your reply, output a standalone line ```fairy-block %s```; otherwise it renders automatically at the end.", blockID),
 	})
 	return agent.ToolExecutionResult{
 		Content:     string(resp),

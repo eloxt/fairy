@@ -35,7 +35,7 @@ const (
 // NonFCDirectModeNotice is appended statically at the end of rendered SystemPrefix when
 // Model.SupportsTools == false so non-tool models reply directly in plain text while
 // preserving byte-identical prefix stability for that model.
-const NonFCDirectModeNotice = "\n\n[非工具模型直出模式]\n当前模型不支持工具调用（Function Calling），系统已自动切换为直接文本输出模式：请直接向用户输出完整回复正文，不要尝试调用 send_message 或其他工具；如需展示等待进度，仍可在正文前使用 <fairy_status> 标签。"
+const NonFCDirectModeNotice = "\n\n[Direct Text Output Mode (No Tool Calling)]\nThe current model does not support tool calling (Function Calling). Output your complete response directly in plain assistant text—do NOT attempt to call send_message or any other tool. You may still emit <fairy_status> tags before your reply to show brief progress."
 
 type AssembleInput struct {
 	UserID                string
@@ -46,7 +46,7 @@ type AssembleInput struct {
 	Now                   time.Time
 	IsRetry               bool
 	Unattended            bool                 // True for unattended/scheduled runs; never idle-splits or updates last_user_interaction_at
-	CapabilityOverview    string               // Compact [可用能力概览] injected as <available_capabilities> once-block
+	CapabilityOverview    string               // Compact [Available Capabilities] injected as <available_capabilities> once-block
 	DeferredToolNames     []string             // Unloaded deferred tool IDs for <tools_to_load> during 32K freeze
 	ConvergedQuestions    []store.ToolQuestion // Pending questions answered by this free-text user message
 	EphemeralContext      *EphemeralContext    // Single-turn QuickChat context (memory-only, never persisted)
@@ -1152,7 +1152,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 				}
 				pointerNote := ""
 				if ContainsAnySummaryPointer(summary) {
-					pointerNote = "\n[其中 msg:<id> / att:<id> 为内部回溯指针，可调用 search_conversations(expand_id) 或 attachment_read(attachment_id) 回查，严禁向用户输出任何 msg:/att: 标签或 UUID]"
+					pointerNote = "\n[Internal reference pointers [msg:<id> | time] and [att:<id> | filename] can be expanded via search_conversations(expand_id) or attachment_read(attachment_id). NEVER output raw msg:/att: tags or UUIDs to the user.]"
 				}
 				var prevBody string
 				if prevStartSeq > 0 || prevEndSeq > 0 {
@@ -1788,7 +1788,7 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 func formatConvergedQuestionsBlock(qs []store.ToolQuestion) string {
 	var sb strings.Builder
 	sb.WriteString("<answered_questions>\n")
-	sb.WriteString("用户刚刚以自由文本回复了你之前通过 ask_user_question 发出的提问，请直接结合用户本条消息中的回答继续推进，无需重复追问同一问题：\n")
+	sb.WriteString("The user just replied in free text to your earlier ask_user_question prompt(s). Use their answer in this message directly and continue without asking the same question again:\n")
 	for _, q := range qs {
 		sb.WriteString(fmt.Sprintf("- question_id=%s", q.ID))
 		if len(q.Questions) > 0 {
@@ -1807,7 +1807,8 @@ func formatConvergedQuestionsBlock(qs []store.ToolQuestion) string {
 func formatPendingApprovalsBlock(apps []store.ToolApproval) string {
 	var sb strings.Builder
 	sb.WriteString("<pending_approvals>\n")
-	sb.WriteString("当前对话存在待用户确认的操作卡片。如果用户最新消息明确表示批准（如「好」「执行吧」「确认」）、取消（如「算了」「不用了」）或修改参数重发（如「收件人改成 xxx」），你可以调用 approval_decide 工具处理。注意：标记为 shell_risk_tier=high_risk 或非普通命令的高危红标卡片（risk=destructive）严禁口头批准，只能由用户亲自点击上方卡片里的『确认执行』按钮；口头仅允许取消或修改参数。\n")
+	sb.WriteString("There are pending action confirmation cards awaiting the user's decision. If the user's latest message clearly approves, cancels, or requests parameter edits for an action, call approval_decide accordingly.\n")
+	sb.WriteString("IMPORTANT: Cards marked shell_risk_tier=high_risk or risk=destructive MUST NEVER be approved verbally—the user must physically click Confirm on the card itself; verbal input may only cancel or modify parameters.\n")
 	for _, ap := range apps {
 		sb.WriteString(fmt.Sprintf("- approval_id=%s | tool=%s | risk=%s | title=%s", ap.ID, ap.ToolName, ap.RiskLevel, ap.HumanTitle))
 		if ap.UIMeta != nil {
@@ -2637,42 +2638,4 @@ func truncateHeadTailToTokens(s string, maxTokens int) string {
 	}
 	tail := string(runes[len(runes)-tLo:])
 	return strings.TrimSpace(head) + marker + strings.TrimSpace(tail)
-}
-
-func appendApprovalSummaries(content string, approvals []store.ToolApproval) string {
-	if len(approvals) == 0 {
-		return content
-	}
-	lines := make([]string, 0, len(approvals))
-	for _, a := range approvals {
-		detail := strings.TrimSpace(a.ResultSummary)
-		if detail == "" {
-			detail = strings.TrimSpace(a.ErrorMessage)
-		}
-		switch a.Status {
-		case protocol.ToolApprovalSucceeded:
-			if detail != "" {
-				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> succeeded: %s]", a.HumanTitle, detail))
-			} else {
-				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> succeeded]", a.HumanTitle))
-			}
-		case protocol.ToolApprovalFailed:
-			if detail != "" {
-				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> failed: %s]", a.HumanTitle, detail))
-			} else {
-				lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> failed]", a.HumanTitle))
-			}
-		case protocol.ToolApprovalCanceled:
-			lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> canceled: 用户已取消]", a.HumanTitle))
-		case protocol.ToolApprovalExpired:
-			lines = append(lines, fmt.Sprintf("[外部操作确认结果：%s -> expired: 已过期未执行]", a.HumanTitle))
-		default:
-			lines = append(lines, fmt.Sprintf("[外部操作待确认：%s -> %s]", a.HumanTitle, a.Status))
-		}
-	}
-	summaryBlock := strings.Join(lines, "\n")
-	if strings.TrimSpace(content) == "" {
-		return summaryBlock
-	}
-	return content + "\n" + summaryBlock
 }

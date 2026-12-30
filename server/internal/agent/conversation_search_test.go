@@ -422,7 +422,7 @@ func TestSearchConversations_ExpandMessageWindowAnd2000RuneBudget(t *testing.T) 
 		if m["id"] == longMsgs[3].ID && content == longMsgs[3].Content {
 			foundIntactTarget = true
 		}
-		if strings.Contains(content, "[已截断]") {
+		if strings.Contains(content, "[truncated]") {
 			foundMarker = true
 		}
 	}
@@ -433,7 +433,7 @@ func TestSearchConversations_ExpandMessageWindowAnd2000RuneBudget(t *testing.T) 
 		t.Fatalf("expected target message prioritized and kept intact")
 	}
 	if !foundMarker {
-		t.Fatalf("expected [已截断] marker on truncated boundary message: %s", resB.Content)
+		t.Fatalf("expected [truncated] marker on truncated boundary message: %s", resB.Content)
 	}
 }
 
@@ -704,7 +704,7 @@ func TestSearchConversations_AntiInjectionNoticeAndLightweightAttachmentPlacehol
 		if out["notice"] != conversationSearchNotice {
 			t.Fatalf("%s mode missing exact anti-injection notice, got %v", mode, out["notice"])
 		}
-		if !strings.Contains(raw, "[附件: q4-finance-report.pdf]") {
+		if !strings.Contains(raw, "[Attachment: q4-finance-report.pdf]") {
 			t.Fatalf("%s mode missing lightweight attachment placeholder: %s", mode, raw)
 		}
 		if strings.Contains(raw, "secret-storage-key-xyz") || strings.Contains(raw, "SUPER_LONG_EXTRACTED_PDF_BODY_DO_NOT_LEAK") {
@@ -790,12 +790,12 @@ func TestSearchConversations_Mode1CapsSingleHitAttachments(t *testing.T) {
 	}
 	for i := 0; i < 5; i++ {
 		s := atts[i].(string)
-		if !strings.HasPrefix(s, "[附件: ") || !strings.HasSuffix(s, "]") {
+		if !strings.HasPrefix(s, "[Attachment: ") || !strings.HasSuffix(s, "]") {
 			t.Fatalf("expected attachment placeholder at idx %d, got %q", i, s)
 		}
 	}
-	if atts[5].(string) != "+5 个附件" {
-		t.Fatalf("expected 6th entry '+5 个附件', got %q", atts[5].(string))
+	if atts[5].(string) != "+5 more attachments" {
+		t.Fatalf("expected 6th entry '+5 more attachments', got %q", atts[5].(string))
 	}
 }
 

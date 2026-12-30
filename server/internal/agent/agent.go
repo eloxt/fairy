@@ -913,7 +913,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		recordPersistedResult := func(callID, toolName, content string, isError bool, imgCount int, toolSeq int64) {
 			persistedContent := content
 			if imgCount > 0 {
-				imgNote := fmt.Sprintf("[工具返回图片共 %d 张，已省略原始图像数据以节省存储]", imgCount)
+				imgNote := fmt.Sprintf("[Tool returned %d image(s); raw image data omitted to save storage]", imgCount)
 				if strings.TrimSpace(persistedContent) == "" {
 					persistedContent = imgNote
 				} else {
@@ -1108,7 +1108,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				errPayload, _ := json.Marshal(map[string]any{
 					"ok":      false,
 					"error":   "invalid_arguments",
-					"message": fmt.Sprintf("%s 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", ToolNameSendMessage, parsed.repErr),
+					"message": fmt.Sprintf("%s arguments must be a valid JSON object (%v). Provide a valid JSON object containing a content string.", ToolNameSendMessage, parsed.repErr),
 				})
 				setOutcome(idx, tc.ID, tc.Name, string(errPayload), true, nil)
 				continue
@@ -1116,19 +1116,19 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			tc.Arguments = parsed.repaired
 
 			if parsed.unmErr != nil {
-				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"invalid_arguments","message":"%s 参数必须是包含 content 字符串的合法 JSON 对象。"}`, ToolNameSendMessage), true, nil)
+				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"invalid_arguments","message":"%s arguments must be a valid JSON object containing a content string."}`, ToolNameSendMessage), true, nil)
 				continue
 			}
 			args := parsed.args
 
 			cleanedContent := StripHiddenProtocolTags(args.Content)
 			if strings.TrimSpace(cleanedContent) == "" {
-				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"empty_content","message":"content 不能为空，请传入要展示给用户的正文。"}`, true, nil)
+				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"empty_content","message":"content must not be empty; provide the user-visible message text."}`, true, nil)
 				continue
 			}
 
 			if sentBubbleCount >= MaxSendMessagesPerTurn {
-				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"send_message_limit_reached","message":"本轮已达到最多 8 条气泡上限，请停止继续发送。"}`, true, nil)
+				setOutcome(idx, tc.ID, tc.Name, `{"ok":false,"error":"send_message_limit_reached","message":"Reached the maximum of 8 send_message calls in a single turn. Stop sending additional messages."}`, true, nil)
 				continue
 			}
 
@@ -1190,7 +1190,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			if rejectNonSendMessage {
 				usedInTurn[tc.Name] = true
-				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"tool_budget_exhausted","message":"已达到本轮工具调用上限，禁止再调用业务工具。请仅调用 %s 发送最终结论。"}`, ToolNameSendMessage), true, nil)
+				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"tool_budget_exhausted","message":"Tool call budget exhausted for this turn. Stop calling business tools and call %s(final=true) with your final reply."}`, ToolNameSendMessage), true, nil)
 				continue
 			}
 
@@ -1206,7 +1206,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if _, existsInCatalog := catalog.ByID[tc.Name]; existsInCatalog {
 					if execCtx.FreezeToolExpansion {
 						usedInTurn[tc.Name] = true
-						frozenContent := fmt.Sprintf(`{"error":"tool_not_loaded","tool":%q,"instruction":"当前长对话已冻结自动工具展开以保护缓存。如需使用工具 %s，请先显式调用 tool_search 加载它。"}`, tc.Name, tc.Name)
+						frozenContent := fmt.Sprintf(`{"error":"tool_not_loaded","tool":%q,"instruction":"Long-conversation cache freeze is active. Call tool_search to load %s explicitly before invoking it."}`, tc.Name, tc.Name)
 						setOutcome(idx, tc.ID, tc.Name, frozenContent, true, nil)
 						continue
 					}
@@ -1215,7 +1215,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						expanded := catalog.ExpandCompanions([]string{tc.Name})
 						appendLoadedUnique(expanded)
 						refreshActiveTools()
-						healContent := fmt.Sprintf(`{"self_healed":true,"loaded_tools":%s,"instruction":"工具 %s 的完整参数 Schema 已自动加载完毕，请根据已加载的 Schema 重新调用它。"}`, mustMarshalStrings(expanded), tc.Name)
+						healContent := fmt.Sprintf(`{"self_healed":true,"loaded_tools":%s,"instruction":"Full parameter schema for %s has been loaded. Retry the call using the loaded schema."}`, mustMarshalStrings(expanded), tc.Name)
 						setOutcome(idx, tc.ID, tc.Name, healContent, false, nil)
 						continue
 					}
@@ -1235,13 +1235,13 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			repaired, _, repErr := RepairToolCallArguments(tc.Arguments, toolSchema)
 			if repErr != nil {
 				usedInTurn[tc.Name] = true
-				errContent := fmt.Sprintf("工具 %s 的参数不是合法的 JSON 对象（%v）。请严格按照该工具的参数 Schema 重新生成合法 JSON 参数后再调用。", tc.Name, repErr)
+				errContent := fmt.Sprintf("Arguments for tool %s are not a valid JSON object (%v). Regenerate valid JSON strictly matching the tool parameter schema and retry.", tc.Name, repErr)
 				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, errContent, true); tripped {
 					forceFinalStep = true
 					if sendMessageMode {
-						errContent = errContent + fmt.Sprintf("\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 %s 基于现有信息向用户作答或说明卡点。]", ToolNameSendMessage)
+						errContent = errContent + fmt.Sprintf("\n\n[System circuit breaker: You called the same tool with identical arguments 3 times in a row and got the same result. Stop retrying and call %s(final=true) to answer with available information or explain the blocker.]", ToolNameSendMessage)
 					} else {
-						errContent = errContent + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+						errContent = errContent + "\n\n[System circuit breaker: You called the same tool with identical arguments 3 times in a row and got the same result. Stop calling tools and answer directly with available information or explain the blocker.]"
 					}
 				}
 				setOutcome(idx, tc.ID, tc.Name, errContent, true, nil)
@@ -1259,9 +1259,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, precheckMsg, true); tripped {
 					forceFinalStep = true
 					if sendMessageMode {
-						precheckMsg = precheckMsg + fmt.Sprintf("\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 %s 基于现有信息向用户作答或说明卡点。]", ToolNameSendMessage)
+						precheckMsg = precheckMsg + fmt.Sprintf("\n\n[System circuit breaker: You called the same tool with identical arguments 3 times in a row and got the same result. Stop retrying and call %s(final=true) to answer with available information or explain the blocker.]", ToolNameSendMessage)
 					} else {
-						precheckMsg = precheckMsg + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+						precheckMsg = precheckMsg + "\n\n[System circuit breaker: You called the same tool with identical arguments 3 times in a row and got the same result. Stop calling tools and answer directly with available information or explain the blocker.]"
 					}
 				}
 				setOutcome(idx, tc.ID, tc.Name, precheckMsg, true, nil)
@@ -1569,9 +1569,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			if tripped, _ := loopBreaker.Record(tc.Name, tc.Arguments, rawResultContent, res.IsError); tripped {
 				forceFinalStep = true
 				if sendMessageMode {
-					res.Content = res.Content + fmt.Sprintf("\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用业务工具，直接调用 %s 基于现有信息向用户作答或说明卡点。]", ToolNameSendMessage)
+					res.Content = res.Content + fmt.Sprintf("\n\n[System circuit breaker: You called the same tool with identical arguments 3 times in a row and got the same result. Stop retrying and call %s(final=true) to answer with available information or explain the blocker.]", ToolNameSendMessage)
 				} else {
-					res.Content = res.Content + "\n\n[系统熔断提示：你已连续 3 次以完全相同的参数调用该工具并获得相同结果。请停止继续调用工具，直接基于现有信息向用户作答或说明卡点。]"
+					res.Content = res.Content + "\n\n[System circuit breaker: You called the same tool with identical arguments 3 times in a row and got the same result. Stop calling tools and answer directly with available information or explain the blocker.]"
 				}
 			}
 
@@ -1718,7 +1718,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					forceFinalNoticeAppended = true
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: fmt.Sprintf("[系统提示：已达到本轮工具调用上限，请停止调用其他业务工具，仅基于已有信息立即调用 %s 工具向用户发送最终结论。]", ToolNameSendMessage),
+						Content: fmt.Sprintf("[System notice: Tool call budget for this turn is exhausted. Stop calling business tools and call %s(final=true) now with your best conclusion based on gathered information.]", ToolNameSendMessage),
 					})
 				}
 			} else {
@@ -1727,7 +1727,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					forceFinalNoticeAppended = true
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: "[系统提示：已达到本轮工具调用上限，请基于已有信息直接用文字回答用户，不要再调用任何工具。]",
+						Content: "[System notice: Tool call budget for this turn is exhausted. Respond directly in plain text based on gathered information without calling more tools.]",
 					})
 				}
 			}
@@ -1911,10 +1911,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			sampleHint := ""
 			if errors.As(streamErr, &rErr) {
 				if strings.TrimSpace(rErr.ToolName) != "" {
-					toolHint = fmt.Sprintf("（工具：%s）", strings.TrimSpace(rErr.ToolName))
+					toolHint = fmt.Sprintf(" (tool: %s)", strings.TrimSpace(rErr.ToolName))
 				}
 				if strings.TrimSpace(rErr.RepeatedSample) != "" {
-					sampleHint = fmt.Sprintf("，检测到重复片段 %q", strings.TrimSpace(rErr.RepeatedSample))
+					sampleHint = fmt.Sprintf(" (repeated fragment: %q)", strings.TrimSpace(rErr.RepeatedSample))
 				}
 			}
 			noRepeatHint := ""
@@ -1924,16 +1924,16 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					Content: partial,
 				})
 				if !sendMessageMode {
-					noRepeatHint = "不要重复前文已输出的内容，直接"
+					noRepeatHint = "Do not repeat previously output text; "
 				}
 			}
 			if sendMessageMode && sentBubbleCount > 0 {
-				noRepeatHint = fmt.Sprintf("不要重复已通过 %s 发送给用户的内容，直接", ToolNameSendMessage)
+				noRepeatHint = fmt.Sprintf("Do not repeat content already sent via %s; ", ToolNameSendMessage)
 			}
 			if runawayRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
-					Content: fmt.Sprintf("[系统提示：上一次工具调用参数%s出现重复复读已被自动中止%s。请%s精简参数避免重复后重新调用，或直接回答用户。]", toolHint, sampleHint, noRepeatHint),
+					Content: fmt.Sprintf("[System notice: Previous tool call arguments%s were aborted due to repetitive looping%s. %sSimplify your arguments to avoid repetition and retry, or answer the user directly.]", toolHint, sampleHint, noRepeatHint),
 				})
 				continue
 			}
@@ -1942,12 +1942,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if sendMessageMode {
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用其他业务工具，%s仅调用一次简洁清晰的 %s 回复用户。]", toolHint, noRepeatHint, ToolNameSendMessage),
+						Content: fmt.Sprintf("[System circuit breaker: Tool call arguments%s looped repeatedly. Stop calling business tools; %scall %s(final=true) once with a clear, concise reply.]", toolHint, noRepeatHint, ToolNameSendMessage),
 					})
 				} else {
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: fmt.Sprintf("[系统熔断提示：工具调用参数%s多次复读异常已熔断。请停止调用工具，%s用简洁清晰的文字回复用户。]", toolHint, noRepeatHint),
+						Content: fmt.Sprintf("[System circuit breaker: Tool call arguments%s looped repeatedly. Stop calling tools; %srespond directly with a clear, concise reply.]", toolHint, noRepeatHint),
 					})
 				}
 				continue
@@ -1988,7 +1988,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			var cErr *llm.CutoffToolCallError
 			toolHint := ""
 			if errors.As(streamErr, &cErr) && strings.TrimSpace(cErr.ToolName) != "" {
-				toolHint = fmt.Sprintf("（工具：%s）", strings.TrimSpace(cErr.ToolName))
+				toolHint = fmt.Sprintf(" (tool: %s)", strings.TrimSpace(cErr.ToolName))
 			}
 			noRepeatHint := ""
 			if partial := strings.TrimSpace(stepText.String()); partial != "" {
@@ -1997,16 +1997,16 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					Content: partial,
 				})
 				if !sendMessageMode {
-					noRepeatHint = "不要重复前文已输出内容，直接"
+					noRepeatHint = "Do not repeat previously output text; "
 				}
 			}
 			if sendMessageMode && sentBubbleCount > 0 {
-				noRepeatHint = fmt.Sprintf("不要重复已通过 %s 发送给用户的内容，直接", ToolNameSendMessage)
+				noRepeatHint = fmt.Sprintf("Do not repeat content already sent via %s; ", ToolNameSendMessage)
 			}
 			if cutoffRetries == 1 && step < maxSteps {
 				appendMessage(llm.ChatMessage{
 					Role:    llm.RoleUser,
-					Content: fmt.Sprintf("[系统提示：上一次工具调用%s在输出中途被截断（参数未闭合）。请%s缩短单次工具参数或拆分为更小步骤重试。]", toolHint, noRepeatHint),
+					Content: fmt.Sprintf("[System notice: Previous tool call%s was truncated mid-output (incomplete JSON arguments). %sUse shorter arguments or split into smaller steps and retry.]", toolHint, noRepeatHint),
 				})
 				continue
 			}
@@ -2015,12 +2015,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if sendMessageMode {
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请停止调用其他业务工具，%s仅基于当前已有信息调用简短的 %s 向用户作答。]", toolHint, noRepeatHint, ToolNameSendMessage),
+						Content: fmt.Sprintf("[System notice: Tool calls%s were repeatedly truncated. Stop calling business tools; %scall a concise %s(final=true) based on current information.]", toolHint, noRepeatHint, ToolNameSendMessage),
 					})
 				} else {
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
-						Content: fmt.Sprintf("[系统提示：工具调用%s连续被截断。请%s基于当前已有信息向用户作答，不要再发起工具调用。]", toolHint, noRepeatHint),
+						Content: fmt.Sprintf("[System notice: Tool calls%s were repeatedly truncated. Stop calling tools; %srespond concisely based on current information.]", toolHint, noRepeatHint),
 					})
 				}
 				continue
@@ -2131,9 +2131,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 							Content: hidden,
 						})
 					}
-					nudgeText := fmt.Sprintf("[系统提示：你刚才没有调用 %s 工具，用户看不到普通文本区域的内容。请立即调用 %s 工具把给用户的完整回复发送出去。]", ToolNameSendMessage, ToolNameSendMessage)
+					nudgeText := fmt.Sprintf("[System reminder: You did not call %s, and plain text is invisible to the user. Call %s now to deliver your complete reply.]", ToolNameSendMessage, ToolNameSendMessage)
 					if execCtx.SilentIfNoChange {
-						nudgeText = fmt.Sprintf("[系统提示：你刚才没有调用 %s 工具，用户看不到任何内容。如果需要向用户汇报，请立即调用 %s 工具发送回复；如果本次巡检确无任何变化需要告知用户，请直接输出 <fairy_no_output/>。]", ToolNameSendMessage, ToolNameSendMessage)
+						nudgeText = fmt.Sprintf("[System reminder: You did not call %s, so nothing was delivered. Call %s if the user needs an update, or output ONLY <fairy_no_output/> if nothing requires attention.]", ToolNameSendMessage, ToolNameSendMessage)
 					}
 					appendMessage(llm.ChatMessage{
 						Role:    llm.RoleUser,
@@ -2478,7 +2478,11 @@ func emergencySlimMessagesForTokenLimit(
 	if len(toolIndices) > 1 {
 		for _, idx := range toolIndices[:len(toolIndices)-1] {
 			tr := out[idx].ToolResult
-			if tr == nil || len(tr.Images) > 0 || strings.HasPrefix(strings.TrimSpace(tr.Content), "[旧工具输出已折叠：") {
+			if tr == nil || len(tr.Images) > 0 {
+				continue
+			}
+			trimmedTr := strings.TrimSpace(tr.Content)
+			if strings.HasPrefix(trimmedTr, "[Folded earlier tool output:") || strings.HasPrefix(trimmedTr, "[旧工具输出已折叠：") {
 				continue
 			}
 			rc := utf8.RuneCountInString(tr.Content)
@@ -2493,10 +2497,10 @@ func emergencySlimMessagesForTokenLimit(
 			}
 			refPart := ""
 			if refID != "" {
-				refPart = fmt.Sprintf(" · ref_id=%s，如需查看完整原文请调用 read_tool_overflow(ref_id=%q)", refID, refID)
+				refPart = fmt.Sprintf(" · ref_id=%s (call read_tool_overflow(ref_id=%q) for full output)", refID, refID)
 			}
 			cp := *tr
-			cp.Content = fmt.Sprintf("[旧工具输出已折叠：%s · 原长 %d 字符%s]", tr.Name, rc, refPart)
+			cp.Content = fmt.Sprintf("[Folded earlier tool output: %s · original %d chars%s]", tr.Name, rc, refPart)
 			out[idx].ToolResult = &cp
 			slimmed = true
 			if idx < len(messageSeqs) && messageSeqs[idx] > newWM {
@@ -2741,7 +2745,7 @@ func truncateToRunesHardCap(s string, maxRunes int) string {
 	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
 		return s
 	}
-	const notice = "\n...[已触发 32,000 字符绝对安全上限截断]"
+	const notice = "\n...[Truncated at 32,000-char hard safety limit]"
 	noticeRunes := utf8.RuneCountInString(notice)
 	keep := maxRunes - noticeRunes
 	if keep <= 0 {

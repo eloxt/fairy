@@ -446,7 +446,7 @@ func StripImagesFromMessages(messages []ChatMessage) []ChatMessage {
 			if removed > 0 {
 				filtered = append(filtered, ContentPart{
 					Type: ContentPartText,
-					Text: "[图片已省略：当前上游模型拒绝图像输入，请仅基于文本继续处理或向用户说明]",
+					Text: "[Image omitted: current upstream model rejected image input. Continue based on text only or explain clearly to the user.]",
 				})
 			}
 			cp.Parts = filtered
@@ -455,8 +455,8 @@ func StripImagesFromMessages(messages []ChatMessage) []ChatMessage {
 			tr := *m.ToolResult
 			if len(tr.Images) > 0 {
 				tr.Images = nil
-				if !strings.Contains(tr.Content, "图片已省略") {
-					tr.Content = strings.TrimSpace(tr.Content + "\n[图片已省略：当前上游模型拒绝图像输入]")
+				if !strings.Contains(tr.Content, "图片已省略") && !strings.Contains(tr.Content, "Image omitted:") {
+					tr.Content = strings.TrimSpace(tr.Content + "\n[Image omitted: current upstream model rejected image input]")
 				}
 			}
 			cp.ToolResult = &tr

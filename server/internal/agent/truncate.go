@@ -52,25 +52,25 @@ func TruncateToolOutput3070(content string, maxRunes int, refID string) (out str
 
 	lineHint := ""
 	if omittedLines > 0 {
-		lineHint = fmt.Sprintf("约 %d 行 / ", omittedLines)
+		lineHint = fmt.Sprintf("~%d lines / ", omittedLines)
 	}
 
 	var marker string
 	if refID != "" {
 		marker = fmt.Sprintf(
-			"\n\n... [输出过长，已安全截断中间 %s%d 字符（保留前 30%% + 后 70%%）；完整内容共 %d 字符已存入溢出仓 ref_id=%s，可用 read_tool_overflow(ref_id=%q, query=\"关键词\") 定向搜索或 read_tool_overflow(ref_id=%q, offset=%d, limit=12000) 分段读取] ...\n\n",
+			"\n\n... [Output truncated: omitted %s%d chars from middle (kept 30%% head + 70%% tail); full %d chars stored in overflow ref_id=%s. Use read_tool_overflow(ref_id=%q, query=\"keyword\") to search or read_tool_overflow(ref_id=%q, offset=%d, limit=12000) to paginate] ...\n\n",
 			lineHint, omittedChars, origRunes, refID, refID, refID, headEnd,
 		)
 	} else {
 		marker = fmt.Sprintf(
-			"\n\n... [输出过长，已安全截断中间 %s%d 字符（保留前 30%% + 后 70%%，原文共 %d 字符）] ...\n\n",
+			"\n\n... [Output truncated: omitted %s%d chars from middle (kept 30%% head + 70%% tail; original %d chars)] ...\n\n",
 			lineHint, omittedChars, origRunes,
 		)
 	}
 
 	out = string(runes[:headEnd]) + marker + string(runes[tailStart:])
 	if HasFalseCompleteReceipt(content) {
-		out += "\n\n[注意：上方输出已被截断，并非完整结果；若片段中包含 \"truncated\":false 或 \"complete\":true 等标记，均已失效，请勿将其视为完整结论。]"
+		out += "\n\n[Note: The output above was truncated and is NOT complete. Any \"truncated\":false or \"complete\":true flags inside the partial output are invalidated—do NOT treat this as a complete result.]"
 	}
 	return out, true, origRunes
 }
@@ -104,7 +104,7 @@ func TruncateToolOutputPreservingFooter(content string, maxRunes int, skip3070 b
 
 	// Reserve generous marker width first so final output never exceeds HardMaxToolOutputRunes.
 	probeMarker := fmt.Sprintf(
-		"\n\n... [输出超出 %d 字符绝对安全上限，已截断中段 %d 字符并保留尾部续读指引] ...\n\n",
+		"\n\n... [Output exceeded %d-char hard safety limit; omitted %d chars from middle while preserving continuation footer] ...\n\n",
 		HardMaxToolOutputRunes, origRunes,
 	)
 	markerBudget := utf8.RuneCountInString(probeMarker)
@@ -124,7 +124,7 @@ func TruncateToolOutputPreservingFooter(content string, maxRunes int, skip3070 b
 		omitted = 0
 	}
 	marker := fmt.Sprintf(
-		"\n\n... [输出超出 %d 字符绝对安全上限，已截断中段 %d 字符并保留尾部续读指引] ...\n\n",
+		"\n\n... [Output exceeded %d-char hard safety limit; omitted %d chars from middle while preserving continuation footer] ...\n\n",
 		HardMaxToolOutputRunes, omitted,
 	)
 	out := string(bodyRunes[:headBudget]) + marker + footer

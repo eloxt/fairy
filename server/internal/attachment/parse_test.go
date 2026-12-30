@@ -76,7 +76,7 @@ func TestParseUpload_V210LightweightFormatsAndEncodings(t *testing.T) {
 	if parsedXLSX.MIMEType != protocol.AttachmentMIMEXLSX || parsedXLSX.ExtractedText != "" || parsedXLSX.ExtractedTruncated {
 		t.Fatalf("unexpected xlsx parsed: %+v", parsedXLSX)
 	}
-	if !strings.HasPrefix(parsedXLSX.SummaryPlaceholder, "[表格: Q3预算.xlsx") {
+	if !strings.HasPrefix(parsedXLSX.SummaryPlaceholder, "[Spreadsheet: Q3预算.xlsx") {
 		t.Fatalf("unexpected xlsx placeholder: %q", parsedXLSX.SummaryPlaceholder)
 	}
 
@@ -92,7 +92,7 @@ func TestParseUpload_V210LightweightFormatsAndEncodings(t *testing.T) {
 	if parsedPPTX.MIMEType != protocol.AttachmentMIMEPPTX || parsedPPTX.ExtractedText != "" {
 		t.Fatalf("unexpected pptx parsed: %+v", parsedPPTX)
 	}
-	if !strings.HasPrefix(parsedPPTX.SummaryPlaceholder, "[演示文稿: 方案.pptx") {
+	if !strings.HasPrefix(parsedPPTX.SummaryPlaceholder, "[Presentation: 方案.pptx") {
 		t.Fatalf("unexpected pptx placeholder: %q", parsedPPTX.SummaryPlaceholder)
 	}
 

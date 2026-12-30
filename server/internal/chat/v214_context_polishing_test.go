@@ -301,7 +301,7 @@ func TestV214_ChatService_AC8_RealSearchConversationsExpandIDAndAttachmentReadE2
 		mu.Lock()
 		defer mu.Unlock()
 
-		if strings.Contains(req.SystemPrefix, "Lossless Summary Pointer Recall") &&
+		if strings.Contains(req.SystemPrefix, "Summary Pointers") &&
 			strings.Contains(req.SystemPrefix, "search_conversations(expand_id=") {
 			promptHasPointerGuide = true
 		}

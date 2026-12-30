@@ -18,7 +18,6 @@ import (
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
-	"github.com/eloxt/fairy/shared/filesecurity"
 	"github.com/eloxt/fairy/shared/protocol"
 	"github.com/eloxt/fairy/shared/shellrisk"
 )
@@ -63,8 +62,8 @@ func TestV24C_CapabilityGatingAndCompanions(t *testing.T) {
 			t.Fatalf("expected InspectTool(%q) to block disabled tool without approval card, got %+v", id, insp)
 		}
 		res, err := prov.Execute(context.Background(), zeroDirCtx, llm.ToolCall{ID: "e-" + id, Name: id, Arguments: json.RawMessage(`{}`)})
-		if err != nil || !res.IsError || !strings.Contains(res.Content, "已关闭") {
-			t.Fatalf("expected Execute(%q) clear Chinese disabled error, got res=%+v err=%v", id, res, err)
+		if err != nil || !res.IsError || (!strings.Contains(res.Content, "disabled") && !strings.Contains(res.Content, "no authorized local directories")) {
+			t.Fatalf("expected Execute(%q) clear disabled error, got res=%+v err=%v", id, res, err)
 		}
 	}
 
@@ -240,7 +239,7 @@ func TestV24C_DryRunDiffPrecheck_SuccessFailureAndSensitiveBlock(t *testing.T) {
 	if inspSens.RequiresApproval {
 		t.Fatal("sensitive path MUST NOT require approval (must short-circuit via PrecheckError)")
 	}
-	if !strings.Contains(inspSens.PrecheckError, filesecurity.SensitiveBlockUserMessage) {
+	if !strings.Contains(inspSens.PrecheckError, "sensitive file path is protected") {
 		t.Fatalf("expected sensitive block message in PrecheckError, got %q", inspSens.PrecheckError)
 	}
 
@@ -461,7 +460,7 @@ func TestV24C_FileReadMultimodalImageVisionGuard(t *testing.T) {
 		Name:      "file_read",
 		Arguments: json.RawMessage(`{"path":"工作区/diagram.png"}`),
 	})
-	if err != nil || len(resNoVision.Images) != 0 || !strings.Contains(resNoVision.Content, "不支持视觉") {
+	if err != nil || len(resNoVision.Images) != 0 || !strings.Contains(resNoVision.Content, "does not support vision") {
 		t.Fatalf("expected graceful non-vision degradation, got res=%+v err=%v", resNoVision, err)
 	}
 }
@@ -553,7 +552,7 @@ func TestV24C_ShellSessionOwnershipAndDirectExecRedLine(t *testing.T) {
 		Name:      "shell_exec",
 		Arguments: json.RawMessage(`{"command":"python3 -c 'print(1)'"}`),
 	})
-	if err != nil || !highRes.IsError || !strings.Contains(highRes.Content, "确认执行") {
+	if err != nil || !highRes.IsError || !strings.Contains(highRes.Content, "Confirm") {
 		t.Fatalf("expected direct high-risk shell_exec blocked server-side, got res=%+v err=%v", highRes, err)
 	}
 
@@ -585,7 +584,7 @@ func TestV24C_ShellSessionOwnershipAndDirectExecRedLine(t *testing.T) {
 		Name:      "shell_exec",
 		Arguments: json.RawMessage(`{"command":"pwd"}`),
 	})
-	if err != nil || !tieredRes.IsError || !strings.Contains(tieredRes.Content, "分层权限") {
+	if err != nil || !tieredRes.IsError || !strings.Contains(tieredRes.Content, "Tiered permission mode") {
 		t.Fatalf("expected direct tiered shell_exec blocked server-side, got res=%+v err=%v", tieredRes, err)
 	}
 
@@ -632,7 +631,7 @@ func TestV24C_ShellSessionOwnershipAndDirectExecRedLine(t *testing.T) {
 		Name:      "shell_output",
 		Arguments: json.RawMessage(`{"session_id":"sh_owner_01"}`),
 	})
-	if err != nil || !crossOut.IsError || !strings.Contains(crossOut.Content, "无权访问") {
+	if err != nil || !crossOut.IsError || !strings.Contains(crossOut.Content, "permission denied") {
 		t.Fatalf("expected cross-bot shell_output rejected server-side, got res=%+v err=%v", crossOut, err)
 	}
 
@@ -648,7 +647,7 @@ func TestV24C_ShellSessionOwnershipAndDirectExecRedLine(t *testing.T) {
 		Name:      "shell_kill",
 		Arguments: json.RawMessage(`{"session_id":"sh_owner_01"}`),
 	})
-	if err != nil || !crossKill.IsError || !strings.Contains(crossKill.Content, "无权访问") {
+	if err != nil || !crossKill.IsError || !strings.Contains(crossKill.Content, "permission denied") {
 		t.Fatalf("expected cross-bot shell_kill rejected server-side, got res=%+v err=%v", crossKill, err)
 	}
 
@@ -807,7 +806,7 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 			t.Fatalf("P1-2 violation: expected InspectTool(%s) Found=false when AuthorizedDirCount=0", name)
 		}
 		res, err := prov.Execute(ctx, staleAllOnCtx, toolCalls[name])
-		if err != nil || !res.IsError || !strings.Contains(res.Content, "已关闭") {
+		if err != nil || !res.IsError || !strings.Contains(res.Content, "no authorized local directories") {
 			t.Fatalf("P1-2 violation: expected Execute(%s) disabled error, got res=%+v err=%v", name, res, err)
 		}
 	}
@@ -821,7 +820,7 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 			ClientInstanceID: "dev-r2",
 		}
 		res, err := prov.ExecuteApprovedClientTool(ctx, appr, toolCalls[name].Arguments, nil)
-		if err != nil || !res.IsError || !strings.Contains(res.Content, "已关闭") {
+		if err != nil || !res.IsError || !strings.Contains(res.Content, "no authorized local directories") {
 			t.Fatalf("P1-2 violation: expected ExecuteApprovedClientTool(%s) disabled error, got res=%+v err=%v", name, res, err)
 		}
 	}
@@ -839,7 +838,7 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 			t.Fatalf("P1-2 violation: expected InspectTool(%s) Found=false when ShellExec=false", name)
 		}
 		res, err := prov.Execute(ctx, staleAllOnCtx, toolCalls[name])
-		if err != nil || !res.IsError || !strings.Contains(res.Content, "已关闭") {
+		if err != nil || !res.IsError || !strings.Contains(res.Content, "disabled") {
 			t.Fatalf("P1-2 violation: expected Execute(%s) disabled error, got res=%+v err=%v", name, res, err)
 		}
 	}
@@ -852,7 +851,7 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 		ClientInstanceID: "dev-r2",
 	}
 	shApprRes, shApprErr := prov.ExecuteApprovedClientTool(ctx, shAppr, toolCalls["shell_exec"].Arguments, nil)
-	if shApprErr != nil || !shApprRes.IsError || !strings.Contains(shApprRes.Content, "已关闭") {
+	if shApprErr != nil || !shApprRes.IsError || !strings.Contains(shApprRes.Content, "disabled") {
 		t.Fatalf("P1-2 violation: expected ExecuteApprovedClientTool(shell_exec) disabled error, got res=%+v err=%v", shApprRes, shApprErr)
 	}
 	if got := wsInvokeCount.Load(); got != 0 {

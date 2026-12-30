@@ -45,7 +45,7 @@ func TestReviewFix_B_P2_4_SpillFailureSkipsNonForceFold(t *testing.T) {
 	if resForce.FoldedCount != 1 {
 		t.Fatalf("expected Force=true fold to proceed even if spill fails, got FoldedCount=%d", resForce.FoldedCount)
 	}
-	if !strings.HasPrefix(resForce.Messages[1].ToolResult.Content, "[旧工具输出已折叠：shell_exec") {
+	if !strings.HasPrefix(resForce.Messages[1].ToolResult.Content, "[Folded earlier tool output: shell_exec") {
 		t.Fatalf("expected folded placeholder in Force mode, got %q", resForce.Messages[1].ToolResult.Content)
 	}
 }

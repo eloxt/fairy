@@ -1601,7 +1601,7 @@ func TestV24B_E2E_Round1Regressions_PM6RememberApprovalID_LiveToggleGating_AndAp
 		t.Fatalf("approve turn 3 status=%d body=%s", appr3Resp.StatusCode, string(appr3Raw))
 	}
 	dec3 := decodeEnvelope[protocol.ApprovalDecisionResponse](t, appr3Raw).Data
-	if dec3.Approval.Status != protocol.ToolApprovalFailed || !strings.Contains(dec3.Approval.ErrorMessage, "已关闭") {
+	if dec3.Approval.Status != protocol.ToolApprovalFailed || !strings.Contains(dec3.Approval.ErrorMessage, "disabled") {
 		t.Fatalf("P1-2B violation: expected failed approval with disabled message, got %+v", dec3.Approval)
 	}
 	if dec3.RunID != "" {

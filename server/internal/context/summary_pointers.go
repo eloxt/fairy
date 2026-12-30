@@ -16,36 +16,46 @@ import (
 )
 
 const (
-	// MaxCheckpointSummaryPointers caps verified [msg:...] / [att:...] pointers in 4-section checkpoint summaries.
+	// MaxCheckpointSummaryPointers caps verified [msg:...] / [att:...] pointers in checkpoint summaries.
 	MaxCheckpointSummaryPointers = 12
-	// MaxCompactSummaryPointers caps verified [msg:...] / [att:...] pointers in 4-line compact summaries (<=300 tokens).
+	// MaxCompactSummaryPointers caps verified [msg:...] / [att:...] pointers in adaptive topic briefs (<=300 tokens).
 	MaxCompactSummaryPointers = 4
 
-	SectionHeaderGoal      = "## 当前目标"
-	SectionHeaderDecisions = "## 已敲定结论与约束"
-	SectionHeaderPending   = "## 未完成待办与待决问题"
-	SectionHeaderEntities  = "## 关键实体与原文指针"
+	SectionHeaderRecap     = "## Conversation Recap"
+	SectionHeaderGoal      = SectionHeaderRecap
+	SectionHeaderDecisions = "## Key Facts, Decisions & Constraints"
+	SectionHeaderPending   = "## Open Threads"
+	SectionHeaderEntities  = "## Reference Pointers"
+
+	// Legacy V2.14 Chinese section headings kept for lossless rolling inheritance and projection
+	// of persisted historical summaries (zero DB migration).
+	LegacySectionHeaderGoal      = "## 当前目标"
+	LegacySectionHeaderDecisions = "## 已敲定结论与约束"
+	LegacySectionHeaderPending   = "## 未完成待办与待决问题"
+	LegacySectionHeaderEntities  = "## 关键实体与原文指针"
 )
 
 // CheckpointCompactionSystemPrompt instructs both 70% async pre-compaction and 80% sync compaction
-// to emit the V2.14 4-section pointer-aware structured Markdown summary (<= 1,500 tokens).
+// to emit the V2.21 elastic English pointer-aware Markdown summary (<= 1,500 tokens).
 const CheckpointCompactionSystemPrompt = `You are Fairy's conversation context compactor.
-Merge <previous_summary> (if present) with <dropped_turns> into a concise, strictly factual rolling checkpoint summary (<= 1500 tokens) written in the same primary language as the conversation.
+Merge <previous_summary> (if present) with <dropped_turns> into a concise, strictly factual rolling checkpoint summary (<= 1500 tokens) written in clear, natural English.
+Preserve proper nouns, person/place/product names, filenames, file paths, code identifiers, URLs, exact numbers, and specific non-English terms verbatim (do NOT translate proper names or domain terms).
 
-You MUST use these exact 4 Markdown section headings in order:
-## 当前目标
-- Summarize the core task, current stage, and background goal.
+Use these Markdown section headings in order (omit optional sections when not applicable):
+## Conversation Recap
+- Natural, coherent English narrative recapping how the conversation progressed, its tone/topic, and current state.
 
-## 已敲定结论与约束
-- [MANDATORY INHERITANCE] List all confirmed decisions, hard parameters, tech choices, ports, budgets, deadlines, and non-negotiable constraints.
-- If <previous_summary> exists, you MUST preserve every confirmed conclusion and constraint from its "## 已敲定结论与约束" section unless explicitly overturned or revised in <dropped_turns> (when revised, note the update briefly). Never silently drop prior hard constraints.
+## Key Facts, Decisions & Constraints
+- [MANDATORY INHERITANCE on rolling compaction] Confirmed facts, user preferences/requirements, technical choices, ports, budgets, deadlines, and non-negotiable constraints.
+- If <previous_summary> exists, you MUST preserve all prior confirmed items from its "## Key Facts, Decisions & Constraints" (or legacy "## 已敲定结论与约束") section unless explicitly overturned or revised in <dropped_turns> (briefly note revisions). Never silently drop prior hard constraints.
+- Omit this section if the conversation was pure casual chat with no durable facts or constraints.
 
-## 未完成待办与待决问题
-- List in-progress steps, ALL unfinished items from <active_todos>, and open questions awaiting user confirmation. Never claim truncated or unverified work is completed.
+## Open Threads
+- Strictly on-demand: include ONLY genuine unfinished steps, ALL unfinished items from <active_todos>, or unresolved questions awaiting user input. Never claim truncated or unverified work is completed.
+- Omit this entire section for casual chat or concluded topics—NEVER fabricate todos or write "None".
 
-## 关键实体与原文指针
-- List key proper nouns, file paths, URLs, versions, overflow ref_ids (ovf_*), dates, and exact numbers from <identifiers> and the turns.
-- Include 8 to 12 high-value traceable pointers (at most 12) copied VERBATIM from the [msg:<id> | YYYY-MM-DD HH:MM] and [att:<id> | filename] annotations in <dropped_turns> or <previous_summary>, each followed by a brief factual takeaway:
+## Reference Pointers
+- On-demand key identifiers (paths, URLs, versions, ovf_* ref_ids, exact numbers from <identifiers> and turns) and 8 to 12 high-value verified verbatim pointers (max 12) copied from the [msg:<id> | YYYY-MM-DD HH:MM] and [att:<id> | filename] annotations in <dropped_turns> or <previous_summary>:
   - [msg:<message_id> | YYYY-MM-DD HH:MM] concise factual note
   - [att:<attachment_id> | filename] concise factual note
 
@@ -53,19 +63,28 @@ STRICT RULES:
 1. NEVER fabricate, shorten, modify, or guess any message_id or attachment_id. Only copy exact IDs present in the input.
 2. Output plain Markdown text ONLY. Do NOT wrap in code fences and do NOT emit <analysis>, <thinking>, or <reasoning> blocks.`
 
-// CompactFourLineSystemPrompt guides V2.9/V2.14 compact carryover/preheat summaries (<= 300 tokens).
-const CompactFourLineSystemPrompt = `You are Fairy's lightweight background conversation summarizer.
-Summarize the active conversation segment into a concise 4-line handover brief (<= 300 tokens) in the same primary language as the conversation.
+// AdaptiveTopicBriefSystemPrompt is the single authoritative prompt for V2.21 prev_topic_summary
+// (shared by topic_preheat and handleTopicCompact, <= 300 tokens).
+const AdaptiveTopicBriefSystemPrompt = `You are Fairy's lightweight background conversation summarizer.
+Summarize the conversation segment into a concise, natural English handover brief (<= 300 tokens).
+Preserve proper nouns, person/place/product names, filenames, file paths, code identifiers, URLs, exact numbers, and specific non-English terms verbatim.
 
-You MUST use this exact 4-line structure:
-目标：<core user goal and current task>
-结论：<key confirmed decisions, hard constraints, or completed deliverables>
-待办：<unfinished items and next steps; MUST retain all unfinished items from <active_todos>>
-关键指针：<key opaque identifiers from <identifiers> plus 2 to 4 high-value verbatim pointers copied from [msg:<id> | YYYY-MM-DD HH:MM] or [att:<id> | filename] in the transcript>
+Output format:
+- Start with 1 to 3 sentences of plain, unlabeled English narrative prose capturing what the conversation was actually about (its tone, topic, progress, or outcome). For casual chat, emotional venting, or concluded quick Q&A, simply recap naturally—NEVER invent a "Goal" or "Conclusion".
+- ONLY if there are genuine unfinished tasks, unresolved questions awaiting user input, unfulfilled commitments, or unfinished items in <active_todos>, add a new line starting with:
+  Open: <concise unfinished items>
+  If the topic is casual chat or concluded, OMIT the "Open:" line completely—NEVER write "Open: None" or "Open: N/A".
+- ONLY if there are high-value key identifiers from <identifiers> or worthwhile verbatim reference pointers from the transcript (at most 4), add a new line starting with:
+  Refs: [msg:<id> | YYYY-MM-DD HH:MM], [att:<id> | filename]
+  If it was casual chat with no high-value reference anchors, OMIT the "Refs:" line completely.
 
 STRICT RULES:
-1. NEVER fabricate or modify any message_id or attachment_id. Only copy exact IDs present in the input.
-2. Output ONLY the 4 lines of plain text (no markdown fences, no <analysis>/<thinking> blocks, no preamble).`
+1. NEVER fabricate, shorten, modify, or guess any message_id or attachment_id. Only copy exact IDs present in the input.
+2. NEVER use rigid ticket labels like "Goal:", "Conclusion:", "Todos:", or "Key pointers:" (in any language).
+3. Output ONLY plain text (no markdown fences, no <analysis>/<thinking> blocks, no preamble).`
+
+// CompactFourLineSystemPrompt aliases AdaptiveTopicBriefSystemPrompt for backward compatibility.
+const CompactFourLineSystemPrompt = AdaptiveTopicBriefSystemPrompt
 
 var (
 	scratchpadTagNames = map[string]struct{}{
@@ -649,8 +668,69 @@ func BuildStructuredCompactionTranscript(
 	}
 }
 
+func sectionHeadingMatches(candidate, target string) bool {
+	if candidate == target {
+		return true
+	}
+	groups := [][]string{
+		{SectionHeaderRecap, LegacySectionHeaderGoal, "## 核心目标与当前进展"},
+		{SectionHeaderDecisions, LegacySectionHeaderDecisions},
+		{SectionHeaderPending, LegacySectionHeaderPending, "## 待办与下一步"},
+		{SectionHeaderEntities, LegacySectionHeaderEntities},
+	}
+	for _, g := range groups {
+		hasTarget := false
+		hasCandidate := false
+		for _, h := range g {
+			if h == target {
+				hasTarget = true
+			}
+			if h == candidate {
+				hasCandidate = true
+			}
+		}
+		if hasTarget && hasCandidate {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStructuredCheckpointHeaders(summary string) bool {
+	for _, h := range []string{
+		SectionHeaderRecap,
+		SectionHeaderDecisions,
+		SectionHeaderPending,
+		SectionHeaderEntities,
+		LegacySectionHeaderGoal,
+		LegacySectionHeaderDecisions,
+		LegacySectionHeaderPending,
+		LegacySectionHeaderEntities,
+		"## 核心目标与当前进展",
+		"## 待办与下一步",
+	} {
+		if strings.Contains(summary, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmptyPlaceholderLine(line string) bool {
+	c := strings.ToLower(strings.TrimSpace(strings.TrimLeft(line, "-*• ")))
+	c = strings.TrimRight(c, ".。!！;；")
+	switch c {
+	case "", "none", "n/a", "nil", "no open threads", "no unfinished items", "no pending items",
+		"无", "暂无", "暂无未完成待办", "暂无待办", "暂无新增已敲定结论", "暂无额外实体指针":
+		return true
+	default:
+		return false
+	}
+}
+
 // ExtractSectionLines extracts non-empty content lines under a specific "## ..." heading from a
-// 4-section checkpoint summary. Returns nil when the heading is absent (e.g. legacy free-text).
+// structured checkpoint summary, transparently matching both V2.21 English headings and legacy
+// V2.14 Chinese headings for zero-migration backward compatibility.
 func ExtractSectionLines(summary, heading string) []string {
 	if strings.TrimSpace(summary) == "" {
 		return nil
@@ -661,7 +741,7 @@ func ExtractSectionLines(summary, heading string) []string {
 	for _, raw := range lines {
 		trimmed := strings.TrimSpace(raw)
 		if strings.HasPrefix(trimmed, "## ") {
-			if trimmed == heading {
+			if sectionHeadingMatches(trimmed, heading) {
 				inSection = true
 				continue
 			}
@@ -676,10 +756,11 @@ func ExtractSectionLines(summary, heading string) []string {
 	return out
 }
 
-// BuildDeterministicCheckpointSummaryWithMeta produces a 4-section pointer-aware checkpoint
-// summary purely in Go (0 LLM) with exact structural parity to the LLM path, mandatory
-// inheritance of prior "## 已敲定结论与约束", unfinished active_todos, opaque identifiers,
-// and up to 12 real [msg:...] / [att:...] pointers bounded within maxTokens.
+// BuildDeterministicCheckpointSummaryWithMeta produces an elastic English pointer-aware checkpoint
+// summary purely in Go (0 LLM) with structural parity to the LLM path, mandatory inheritance of
+// prior confirmed decisions/constraints (from both English and legacy Chinese summaries),
+// on-demand Open Threads, opaque identifiers, and up to 12 real [msg:...] / [att:...] pointers
+// bounded within maxTokens.
 func BuildDeterministicCheckpointSummaryWithMeta(
 	prevSummary string,
 	dropped []CompactionTurn,
@@ -694,30 +775,30 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 	loc, _ := loadLocationOrDefault(activeTZ)
 	allowedMsgIDs, allowedAttIDs := ExtractValidatedPointerIDs(prevSummary)
 
-	// 1. Goal section: inherit from prevSummary or derive from earliest/latest dropped user turn.
-	goalLines := ExtractSectionLines(prevSummary, SectionHeaderGoal)
-	if len(goalLines) == 0 {
+	// 1. Conversation Recap: inherit from prevSummary or derive from earliest dropped user turn.
+	recapLines := ExtractSectionLines(prevSummary, SectionHeaderRecap)
+	if len(recapLines) == 0 {
 		for _, trn := range dropped {
 			for _, m := range trn.Messages {
 				if m.Role == protocol.MessageRoleUser {
 					if txt := strings.TrimSpace(StripAllSummaryPointers(memory.ExtractPureUserText(m.Content))); txt != "" {
-						goalLines = append(goalLines, "- "+truncateRunes(strings.Join(strings.Fields(txt), " "), 180))
+						recapLines = append(recapLines, "- "+truncateRunes(strings.Join(strings.Fields(txt), " "), 180))
 						break
 					}
 				}
 			}
-			if len(goalLines) > 0 {
+			if len(recapLines) > 0 {
 				break
 			}
 		}
 	}
-	if len(goalLines) == 0 {
-		goalLines = []string{"- 延续当前会话上下文与既定任务。"}
+	if len(recapLines) == 0 {
+		recapLines = []string{"- Continuing the earlier conversation context."}
 	}
 
-	// 2. Confirmed Decisions & Constraints (MANDATORY INHERITANCE across rolling compactions).
+	// 2. Key Facts, Decisions & Constraints (MANDATORY INHERITANCE across rolling compactions).
 	decisionLines := ExtractSectionLines(prevSummary, SectionHeaderDecisions)
-	if len(decisionLines) == 0 && strings.TrimSpace(prevSummary) != "" && !strings.Contains(prevSummary, SectionHeaderGoal) {
+	if len(decisionLines) == 0 && strings.TrimSpace(prevSummary) != "" && !hasStructuredCheckpointHeaders(prevSummary) {
 		// Backward compatibility: legacy free-text previous summary becomes inherited baseline.
 		decisionLines = append(decisionLines, "- "+truncateToTokens(strings.TrimSpace(prevSummary), maxTokens/4))
 	}
@@ -745,11 +826,8 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 			}
 		}
 	}
-	if len(decisionLines) == 0 {
-		decisionLines = []string{"- 暂无新增已敲定结论，细节见下方原文指针。"}
-	}
 
-	// 3. Pending todos & open questions.
+	// 3. Open Threads (STRICTLY ON-DEMAND: omit section when no genuine unfinished items exist).
 	var pendingLines []string
 	var latestTodos []protocol.TodoItemDTO
 	if len(activeTodos) > 0 {
@@ -777,21 +855,19 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 		}
 	}
 	if len(pendingLines) == 0 {
-		prevPending := ExtractSectionLines(prevSummary, SectionHeaderPending)
-		if len(prevPending) > 0 {
-			pendingLines = append(pendingLines, prevPending...)
-		} else {
-			pendingLines = []string{"- 暂无未完成待办。"}
+		for _, prevLine := range ExtractSectionLines(prevSummary, SectionHeaderPending) {
+			if !isEmptyPlaceholderLine(prevLine) {
+				pendingLines = append(pendingLines, prevLine)
+			}
 		}
 	}
 
-	// 4. Key entities & verified [msg:...] / [att:...] pointers (max 12).
+	// 4. Reference Pointers (verified [msg:...] / [att:...] pointers up to 12 + key identifiers).
 	var entityLines []string
 	var corpus strings.Builder
 	corpus.WriteString(prevSummary)
 	corpus.WriteByte('\n')
 
-	// Collect candidate pointers (prioritize attachment-bearing & key messages, keeping balance).
 	type ptrCandidate struct {
 		line string
 	}
@@ -799,7 +875,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 	var msgPtrs []ptrCandidate
 	seenPtr := make(map[string]struct{})
 
-	// Inherit up to 4 existing pointers from prevSummary's entities section first.
+	// Inherit up to 4 existing pointers from prevSummary's reference section first.
 	for _, line := range ExtractSectionLines(prevSummary, SectionHeaderEntities) {
 		if ContainsAnySummaryPointer(line) && len(msgPtrs) < 4 {
 			msgPtrs = append(msgPtrs, ptrCandidate{line: ensureBullet(line)})
@@ -852,7 +928,7 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 
 	ids := summaryutil.ExtractIdentifiers(corpus.String())
 	if len(ids) > 0 {
-		entityLines = append(entityLines, "- 关键标识："+strings.Join(ids, ", "))
+		entityLines = append(entityLines, "- Key identifiers: "+strings.Join(ids, ", "))
 	}
 
 	// Select up to MaxCheckpointSummaryPointers (12): attachments first, then balanced head/tail messages.
@@ -880,22 +956,21 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 		entityLines = append(entityLines, mp.line)
 		budgetPtrs--
 	}
-	if len(entityLines) == 0 {
-		entityLines = []string{"- 暂无额外实体指针。"}
+
+	var sections []string
+	sections = append(sections, SectionHeaderRecap+"\n"+strings.Join(recapLines, "\n"))
+	if len(decisionLines) > 0 {
+		sections = append(sections, SectionHeaderDecisions+"\n"+strings.Join(decisionLines, "\n"))
+	}
+	if len(pendingLines) > 0 {
+		sections = append(sections, SectionHeaderPending+"\n"+strings.Join(pendingLines, "\n"))
+	}
+	if len(entityLines) > 0 {
+		sections = append(sections, SectionHeaderEntities+"\n"+strings.Join(entityLines, "\n"))
 	}
 
-	var sb strings.Builder
-	sb.WriteString(SectionHeaderGoal + "\n")
-	sb.WriteString(strings.Join(goalLines, "\n") + "\n\n")
-	sb.WriteString(SectionHeaderDecisions + "\n")
-	sb.WriteString(strings.Join(decisionLines, "\n") + "\n\n")
-	sb.WriteString(SectionHeaderPending + "\n")
-	sb.WriteString(strings.Join(pendingLines, "\n") + "\n\n")
-	sb.WriteString(SectionHeaderEntities + "\n")
-	sb.WriteString(strings.Join(entityLines, "\n"))
-
 	sanitized, _ := ValidateAndSanitizeSummaryPointers(
-		strings.TrimSpace(sb.String()),
+		strings.TrimSpace(strings.Join(sections, "\n\n")),
 		allowedMsgIDs,
 		allowedAttIDs,
 		MaxCheckpointSummaryPointers,
@@ -903,8 +978,9 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 	return truncateToTokens(sanitized, maxTokens)
 }
 
-// BuildDeterministicFourLineSummary produces the compact 4-line summary format (<= 300 tokens,
-// 2-4 verified pointers) shared by topic_preheat, carryover_summary, and topic_compact fallbacks.
+// BuildDeterministicFourLineSummary produces the adaptive natural English handover brief (<= 300 tokens,
+// optional Open: only when unfinished todos exist, optional Refs: with up to 4 verified pointers)
+// shared by topic_preheat, carryover_summary, and topic_compact 0ms fallbacks.
 func BuildDeterministicFourLineSummary(
 	msgs []store.Message,
 	attByMsgID map[string][]store.Attachment,
@@ -919,14 +995,14 @@ func BuildDeterministicFourLineSummary(
 	loc, _ := loadLocationOrDefault(activeTZ)
 
 	var (
-		goalPart       string
-		conclusionPart string
-		corpus         strings.Builder
-		attPtrs        []string
-		msgPtrs        []string
-		seenPtr        = make(map[string]struct{})
-		allowedMsgIDs  = make(map[string]struct{})
-		allowedAttIDs  = make(map[string]struct{})
+		userPart      string
+		assistantPart string
+		corpus        strings.Builder
+		attPtrs       []string
+		msgPtrs       []string
+		seenPtr       = make(map[string]struct{})
+		allowedMsgIDs = make(map[string]struct{})
+		allowedAttIDs = make(map[string]struct{})
 	)
 
 	for _, m := range msgs {
@@ -942,10 +1018,10 @@ func BuildDeterministicFourLineSummary(
 			corpus.WriteString(single)
 			corpus.WriteByte('\n')
 			if m.Role == protocol.MessageRoleUser {
-				goalPart = truncateRunes(single, 90)
+				userPart = truncateRunes(single, 110)
 			}
 			if m.Role == protocol.MessageRoleAssistant {
-				conclusionPart = truncateRunes(single, 90)
+				assistantPart = truncateRunes(single, 110)
 			}
 			if m.ID != "" {
 				key := "msg:" + m.ID
@@ -973,14 +1049,21 @@ func BuildDeterministicFourLineSummary(
 		}
 	}
 
-	if goalPart == "" && conclusionPart == "" && len(latestTodos) == 0 && len(identifiers) == 0 && len(attPtrs) == 0 {
+	if userPart == "" && assistantPart == "" && len(latestTodos) == 0 && len(identifiers) == 0 && len(attPtrs) == 0 {
 		return ""
 	}
-	if goalPart == "" {
-		goalPart = "延续先前对话主题"
-	}
-	if conclusionPart == "" {
-		conclusionPart = "详见关键原文指针"
+
+	buildProse := func(u, a string) string {
+		switch {
+		case u != "" && a != "":
+			return fmt.Sprintf("Recent exchange covered: %s; assistant replied: %s.", u, a)
+		case u != "":
+			return fmt.Sprintf("Recent exchange covered: %s.", u)
+		case a != "":
+			return fmt.Sprintf("Recent exchange covered: %s.", a)
+		default:
+			return "Continued the previous conversation."
+		}
 	}
 
 	var unfinished []string
@@ -992,10 +1075,6 @@ func BuildDeterministicFourLineSummary(
 		if title := strings.TrimSpace(td.Title); title != "" {
 			unfinished = append(unfinished, truncateRunes(title, 50))
 		}
-	}
-	todoPart := "无"
-	if len(unfinished) > 0 {
-		todoPart = strings.Join(unfinished, "；")
 	}
 
 	mergedIDs := identifiers
@@ -1030,33 +1109,39 @@ func BuildDeterministicFourLineSummary(
 		ptrParts = append(ptrParts, mp)
 		rem--
 	}
-	pointerPart := "无"
-	if len(ptrParts) > 0 {
-		pointerPart = strings.Join(ptrParts, "；")
+
+	compose := func(u, a, todoStr, refStr string) string {
+		lines := []string{buildProse(u, a)}
+		if todoStr != "" {
+			lines = append(lines, "Open: "+todoStr)
+		}
+		if refStr != "" {
+			lines = append(lines, "Refs: "+refStr)
+		}
+		return strings.Join(lines, "\n")
 	}
 
-	// Compose compact 4-line summary, enforce pointer allowlist, and strictly fit within maxTokens.
-	lines := []string{
-		"目标：" + goalPart,
-		"结论：" + conclusionPart,
-		"待办：" + todoPart,
-		"关键指针：" + pointerPart,
-	}
-	res, _ := ValidateAndSanitizeSummaryPointers(strings.Join(lines, "\n"), allowedMsgIDs, allowedAttIDs, MaxCompactSummaryPointers)
+	todoStr := strings.Join(unfinished, "; ")
+	refStr := strings.Join(ptrParts, "; ")
+
+	res, _ := ValidateAndSanitizeSummaryPointers(compose(userPart, assistantPart, todoStr, refStr), allowedMsgIDs, allowedAttIDs, MaxCompactSummaryPointers)
 	if store.EstimateTokens(res) <= maxTokens {
 		return res
 	}
-	// Shrink body segments proportionally while keeping all 4 labels and active todos/pointers intact.
-	lines[0] = "目标：" + truncateRunes(goalPart, 48)
-	lines[1] = "结论：" + truncateRunes(conclusionPart, 56)
-	lines[2] = "待办：" + truncateRunes(todoPart, 64)
-	lines[3] = "关键指针：" + truncateRunes(pointerPart, 120)
-	res, _ = ValidateAndSanitizeSummaryPointers(strings.Join(lines, "\n"), allowedMsgIDs, allowedAttIDs, MaxCompactSummaryPointers)
+	// Shrink body segments proportionally while keeping Open: todos and Refs: pointers intact.
+	res, _ = ValidateAndSanitizeSummaryPointers(
+		compose(truncateRunes(userPart, 52), truncateRunes(assistantPart, 52), truncateRunes(todoStr, 64), truncateRunes(refStr, 120)),
+		allowedMsgIDs,
+		allowedAttIDs,
+		MaxCompactSummaryPointers,
+	)
 	return truncateToTokens(res, maxTokens)
 }
 
-// CompressCheckpointToCompactFourLines converts a 4-section checkpoint summary into the compact
-// 4-line format (<= maxTokens, <= 4 pointers) while gracefully preserving legacy free-text summaries.
+// CompressCheckpointToCompactFourLines projects a structured checkpoint summary (supporting both
+// V2.21 English headings and legacy V2.14 Chinese headings) into an adaptive natural English
+// handover brief (<= maxTokens, <= 4 pointers, Open: strictly on-demand), while passing legacy
+// unstructured summaries through cleanly.
 func CompressCheckpointToCompactFourLines(checkpointSummary string, maxTokens int) string {
 	trimmed := strings.TrimSpace(checkpointSummary)
 	if trimmed == "" {
@@ -1065,33 +1150,51 @@ func CompressCheckpointToCompactFourLines(checkpointSummary string, maxTokens in
 	if maxTokens <= 0 {
 		maxTokens = PrevSummaryMaxTokens
 	}
-	// If already in 4-line format or legacy free-text without 4-section headers, truncate cleanly.
-	if !strings.Contains(trimmed, SectionHeaderGoal) && !strings.Contains(trimmed, SectionHeaderDecisions) {
+	// If already an adaptive brief or legacy free-text without structured ## headings, truncate cleanly.
+	if !hasStructuredCheckpointHeaders(trimmed) {
 		return truncateToTokens(trimmed, maxTokens)
 	}
 
-	joinClean := func(lines []string, maxRunes int, fallback string) string {
+	joinClean := func(lines []string, maxRunes int, skipPlaceholders bool) string {
 		var parts []string
 		for _, l := range lines {
+			if skipPlaceholders && isEmptyPlaceholderLine(l) {
+				continue
+			}
 			c := strings.TrimSpace(strings.TrimLeft(l, "-*• "))
 			if c != "" {
 				parts = append(parts, c)
 			}
 		}
 		if len(parts) == 0 {
-			return fallback
+			return ""
 		}
-		return truncateRunes(strings.Join(parts, "；"), maxRunes)
+		return truncateRunes(strings.Join(parts, "; "), maxRunes)
 	}
 
-	goal := joinClean(ExtractSectionLines(trimmed, SectionHeaderGoal), 70, "延续先前对话")
-	decisions := joinClean(ExtractSectionLines(trimmed, SectionHeaderDecisions), 100, "详见原文指针")
-	pending := joinClean(ExtractSectionLines(trimmed, SectionHeaderPending), 80, "无")
+	recap := joinClean(ExtractSectionLines(trimmed, SectionHeaderRecap), 90, true)
+	decisions := joinClean(ExtractSectionLines(trimmed, SectionHeaderDecisions), 110, true)
+	pending := joinClean(ExtractSectionLines(trimmed, SectionHeaderPending), 90, true)
 
-	// Extract up to MaxCompactSummaryPointers (4) verified pointer lines from entities section.
+	var proseParts []string
+	if recap != "" {
+		proseParts = append(proseParts, recap)
+	}
+	if decisions != "" {
+		proseParts = append(proseParts, decisions)
+	}
+	prose := "Continued the previous conversation."
+	if len(proseParts) > 0 {
+		prose = strings.Join(proseParts, " ")
+	}
+
+	// Extract up to MaxCompactSummaryPointers (4) verified pointer lines from reference section.
 	var ptrLines []string
 	var otherEnts []string
 	for _, l := range ExtractSectionLines(trimmed, SectionHeaderEntities) {
+		if isEmptyPlaceholderLine(l) {
+			continue
+		}
 		c := strings.TrimSpace(strings.TrimLeft(l, "-*• "))
 		if c == "" {
 			continue
@@ -1109,17 +1212,16 @@ func CompressCheckpointToCompactFourLines(checkpointSummary string, maxTokens in
 	if len(allPtr) == 0 {
 		allPtr = append(allPtr, otherEnts...)
 	}
-	pointers := "无"
+
+	lines := []string{prose}
+	if pending != "" {
+		lines = append(lines, "Open: "+pending)
+	}
 	if len(allPtr) > 0 {
-		pointers = strings.Join(allPtr, "；")
+		lines = append(lines, "Refs: "+strings.Join(allPtr, "; "))
 	}
 
-	out := strings.Join([]string{
-		"目标：" + goal,
-		"结论：" + decisions,
-		"待办：" + pending,
-		"关键指针：" + pointers,
-	}, "\n")
+	out := strings.Join(lines, "\n")
 	if store.EstimateTokens(out) <= maxTokens {
 		return out
 	}

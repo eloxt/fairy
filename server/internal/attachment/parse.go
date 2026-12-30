@@ -1116,20 +1116,20 @@ func buildLightSummaryPlaceholder(filename, mimeType string, sizeBytes int64, pa
 	switch mimeType {
 	case protocol.AttachmentMIMEPDF:
 		if pageCount != nil && *pageCount > 0 {
-			return fmt.Sprintf("[文档: %s (%d页, %s)]", filename, *pageCount, sizeStr)
+			return fmt.Sprintf("[Document: %s (%d pages, %s)]", filename, *pageCount, sizeStr)
 		}
 		if isEncrypted {
-			return fmt.Sprintf("[文档: %s (已加密, %s)]", filename, sizeStr)
+			return fmt.Sprintf("[Document: %s (encrypted, %s)]", filename, sizeStr)
 		}
-		return fmt.Sprintf("[文档: %s (%s)]", filename, sizeStr)
+		return fmt.Sprintf("[Document: %s (%s)]", filename, sizeStr)
 	case protocol.AttachmentMIMEXLSX:
-		return fmt.Sprintf("[表格: %s (%s)]", filename, sizeStr)
+		return fmt.Sprintf("[Spreadsheet: %s (%s)]", filename, sizeStr)
 	case protocol.AttachmentMIMEPPTX:
-		return fmt.Sprintf("[演示文稿: %s (%s)]", filename, sizeStr)
+		return fmt.Sprintf("[Presentation: %s (%s)]", filename, sizeStr)
 	case protocol.AttachmentMIMEDOCX:
-		return fmt.Sprintf("[文档: %s (%s)]", filename, sizeStr)
+		return fmt.Sprintf("[Document: %s (%s)]", filename, sizeStr)
 	default:
-		return fmt.Sprintf("[文本: %s (%s)]", filename, sizeStr)
+		return fmt.Sprintf("[Text: %s (%s)]", filename, sizeStr)
 	}
 }
 

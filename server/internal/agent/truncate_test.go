@@ -68,7 +68,7 @@ func TestTruncateToolOutputPreservingFooter_HardCeilingPreservesLastLineWithoutS
 func TestTruncateToolOutputPreservingFooter_NonSkipUses3070(t *testing.T) {
 	input := strings.Repeat("x", 35000)
 	got := TruncateToolOutputPreservingFooter(input, 10000, false)
-	if !strings.Contains(got, "保留前 30% + 后 70%") {
+	if !strings.Contains(got, "kept 30% head + 70% tail") {
 		t.Fatalf("expected 30/70 truncation marker when skip3070=false, got len=%d", len(got))
 	}
 }

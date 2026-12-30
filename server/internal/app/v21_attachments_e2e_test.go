@@ -542,7 +542,7 @@ func TestV21_MultimodalChatLifecycle_AttachmentOnly_Retry_DeletePending_AndSSE(t
 	if !lastMsg.HasImageParts() {
 		t.Fatalf("expected ContentPartImage on LLM request 1, got %+v", lastMsg)
 	}
-	if !strings.Contains(lastMsg.CombinedText(), "请结合我发送的附件内容进行理解并回复。") {
+	if !strings.Contains(lastMsg.CombinedText(), "Please review the attached file(s) and reply accordingly.") {
 		t.Fatalf("expected hidden prompt for attachment-only message, got %q", lastMsg.CombinedText())
 	}
 

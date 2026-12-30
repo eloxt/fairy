@@ -43,7 +43,7 @@ const (
 	topicCompactFallbackLineMaxRunes = 160
 )
 
-const topicPreheatSystemPrompt = chatctx.CompactFourLineSystemPrompt
+const topicPreheatSystemPrompt = chatctx.AdaptiveTopicBriefSystemPrompt
 
 // TopicPreheatLockKey returns the canonical StateCache lock key for segmentID.
 func TopicPreheatLockKey(segmentID string) string {

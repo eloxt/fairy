@@ -78,7 +78,7 @@ func (p *ExternalToolProvider) Descriptors(ctx context.Context, execCtx agent.Ex
 		}
 		domain := rt.ServiceLabel
 		if domain == "" {
-			domain = "外部扩展"
+			domain = "External Connectors"
 		}
 		out = append(out, agent.ToolDescriptor{
 			ID:             rt.LLMName,

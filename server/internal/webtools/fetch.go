@@ -84,11 +84,11 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
-			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d（目标网站拒绝自动抓取、开启了反爬保护或需要登录；请改用 web_search 搜索其他公开来源，或请用户直接提供页面内容）", resp.StatusCode)
+			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d (target site blocked automated fetching, enabled bot protection, or requires login; try web_search for other public sources or ask the user to share the page content)", resp.StatusCode)
 		case http.StatusTooManyRequests:
-			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 429（目标网站触发频率限制，请稍后重试或改用 web_search 获取其他公开来源）")
+			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 429 (rate-limited by target site; retry later or use web_search for alternative public sources)")
 		case http.StatusServiceUnavailable:
-			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 503（目标网站暂时不可用或开启了人机校验，请改用 web_search 查找替代来源）")
+			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 503 (target site is temporarily unavailable or behind a verification challenge; try web_search for alternative sources)")
 		default:
 			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d", resp.StatusCode)
 		}
@@ -120,7 +120,7 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	case isHTML:
 		title, text = ExtractHTMLToMarkdown(rawBody, finalURL)
 		if len(rawBody) > 2048 && utf8.RuneCountInString(strings.TrimSpace(text)) < 80 {
-			spaNotice := "[提示：该网页提取到的正文内容极少，可能是 JavaScript 动态渲染页面（SPA）或需要登录查看。建议改用 web_search 搜索相关公开资料，或请用户直接提供页面文本。]"
+			spaNotice := "[Note: Very little readable text was extracted from this page; it may be a JavaScript-rendered SPA or require login. Consider using web_search for public alternatives or asking the user to paste the page content.]"
 			if strings.TrimSpace(text) == "" {
 				text = spaNotice
 			} else {
@@ -156,10 +156,10 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	}
 	wrapped.WriteString(text)
 	if rawTruncated {
-		wrapped.WriteString("\n\n[内容已截断：原始响应体超过 5 MiB 安全上限]")
+		wrapped.WriteString("\n\n[Content truncated: raw response body exceeded the 5 MiB safety limit]")
 	}
 	if extractTruncated {
-		wrapped.WriteString("\n\n[内容已截断：提取文本超过 120,000 字符安全上限]")
+		wrapped.WriteString("\n\n[Content truncated: extracted text exceeded the 120,000-char safety limit]")
 	}
 	wrapped.WriteString("\n</web_page>")
 
@@ -251,7 +251,7 @@ func fallbackStripHTML(raw []byte) string {
 	s = reFallbackHTMLTags.ReplaceAllString(s, " ")
 	s = html.UnescapeString(s)
 	cleaned := normalizeMarkdownWhitespace(s)
-	const notice = "（注：页面 HTML 结构过于复杂，已降级为纯文本提取）"
+	const notice = "(Note: page HTML structure was too complex and fell back to plain-text extraction.)"
 	if cleaned == "" {
 		return notice
 	}

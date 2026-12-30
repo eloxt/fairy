@@ -21,8 +21,11 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 	if len(res.SHA256Prefix) != 16 {
 		t.Fatalf("expected 16-char sha256 prefix, got %q", res.SHA256Prefix)
 	}
-	if res.SHA256Prefix != "bf5d9e792b61b265" {
-		t.Fatalf("DefaultSystemPromptTemplate SHA256 prefix mismatch: got %q want %q", res.SHA256Prefix, "bf5d9e792b61b265")
+	if res.SHA256Prefix != "496380ed21e2e790" {
+		t.Fatalf("DefaultSystemPromptTemplate SHA256 prefix mismatch: got %q want %q", res.SHA256Prefix, "496380ed21e2e790")
+	}
+	if res.RuneCount != 6378 {
+		t.Fatalf("DefaultSystemPromptTemplate rune count mismatch: got %d want 6378", res.RuneCount)
 	}
 	if res.RuneCount != utf8.RuneCountInString(DefaultSystemPromptTemplate) {
 		t.Fatalf("rune count mismatch: got %d want %d", res.RuneCount, utf8.RuneCountInString(DefaultSystemPromptTemplate))
@@ -30,13 +33,13 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 	// Verify key Appendix A phrases & all 3 default placeholders appear.
 	for _, needle := range []string{
 		"You are {{bot_name}}, a warm, sharp, and dependable personal AI assistant.",
-		"## 1. Communication Style & Core Principles",
-		"do NOT include `[1]`/`[2]` citation markers or list reference websites/URLs",
-		"## 2. Visible Output (`send_message`) & Live Status (`<fairy_status>`)",
-		"**Always set `final` on `send_message`**",
-		"## 3. Context, Attachments, Conversation Search & Memory",
-		"Proactive Conversation Search (`search_conversations`)",
-		"Lossless Summary Pointer Recall",
+		"## 1. Communication & Core Principles",
+		"without `[1]`/`[2]` citation markers or reference URL lists",
+		"## 2. Output (`send_message`) & Status (`<fairy_status>`)",
+		"Always set `final=true` when a `send_message` call completes your reply",
+		"## 3. Context, Attachments, Search & Memory",
+		"Conversation Search (`search_conversations`)",
+		"Summary Pointers",
 		"search_conversations(expand_id=",
 		"attachment_read(attachment_id=",
 		"## 4. Security, Grounding & Action Boundaries",
