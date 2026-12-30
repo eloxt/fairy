@@ -3,8 +3,6 @@ import FairyCore
 import SwiftUI
 
 /// Three-segment Inspector tab model (Memory | Reminders | Settings).
-/// M1-W2 delivers the complete structural shell and width/auto-collapse contract;
-/// M1-W3 populates the full memory, reminder, and bot MCP business panes.
 public enum InspectorSegment: String, CaseIterable, Identifiable, Sendable {
     case memory
     case reminders
@@ -22,15 +20,23 @@ public enum InspectorSegment: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// AppKit controller hosting the right-hand Inspector column (`[280, 420pt]`, default `320pt`).
+/// Accepts optional `fixedBotID` so both `MainSplitViewController` (tracking `selectedBot`) and
+/// `PopoutBotWindowController` (locked to one bot) share the exact same Inspector UI.
 @MainActor
 public final class InspectorShellViewController: NSViewController {
     public let session: AppSessionController
     public let workspaceStore: WorkspaceStore
+    public let fixedBotID: String?
     public var onCloseRequested: (() -> Void)?
 
-    public init(session: AppSessionController, workspaceStore: WorkspaceStore) {
+    public init(
+        session: AppSessionController,
+        workspaceStore: WorkspaceStore,
+        fixedBotID: String? = nil
+    ) {
         self.session = session
         self.workspaceStore = workspaceStore
+        self.fixedBotID = fixedBotID
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -47,6 +53,7 @@ public final class InspectorShellViewController: NSViewController {
         let rootView = InspectorShellView(
             session: session,
             workspace: workspaceStore,
+            fixedBotID: fixedBotID,
             onClose: { [weak self] in self?.onCloseRequested?() }
         )
         let hosting = NSHostingController(rootView: rootView)
@@ -60,16 +67,32 @@ public final class InspectorShellViewController: NSViewController {
 private struct InspectorShellView: View {
     let session: AppSessionController
     let workspace: WorkspaceStore
+    let fixedBotID: String?
     let onClose: () -> Void
 
     @State private var selectedSegment: InspectorSegment = .memory
+    @State private var isHoveringClose: Bool = false
+    @State private var isHoveringAvatar: Bool = false
+    @State private var showAvatarPopover: Bool = false
+    @State private var isEditingName: Bool = false
+    @State private var draftBotName: String = ""
+    @State private var headerErrorMessage: String?
+    @FocusState private var isNameFocused: Bool
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
     }
 
+    private var activeBot: BotDTO? {
+        if let fixedBotID {
+            return workspace.bot(for: fixedBotID)
+        }
+        return workspace.selectedBot
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            // Top-right 26x26pt r6 borderless close button.
             HStack {
                 Spacer(minLength: 0)
                 Button(action: onClose) {
@@ -78,33 +101,19 @@ private struct InspectorShellView: View {
                         .foregroundStyle(FairyTheme.inkSecondary)
                         .frame(width: 26, height: 26)
                         .background(
-                            FairyTheme.inkFillHover.opacity(0.01),
+                            isHoveringClose ? FairyTheme.inkFillHover : Color.clear,
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                         )
                 }
                 .buttonStyle(.plain)
+                .onHover { isHoveringClose = $0 }
                 .help(l10n.localized("inspector.close_tooltip"))
             }
             .padding(.top, 12)
             .padding(.horizontal, 12)
 
-            if let bot = workspace.selectedBot {
-                VStack(spacing: 10) {
-                    BotAvatarMacView(
-                        shape: bot.normalizedShape,
-                        color: bot.normalizedColor,
-                        slot: .hero
-                    )
-
-                    Text(bot.name)
-                        .font(FairyTheme.Typography.heading17)
-                        .foregroundStyle(FairyTheme.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .padding(.top, 4)
-                .padding(.bottom, 16)
-                .padding(.horizontal, 16)
+            if let bot = activeBot {
+                heroHeader(for: bot)
             }
 
             // Recessed 3-segment switcher (28pt height, r8 track, r6 elevated thumb).
@@ -143,7 +152,30 @@ private struct InspectorShellView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
-                    segmentContentCard
+                    if let bot = activeBot {
+                        switch selectedSegment {
+                        case .memory:
+                            MemoryInspectorView(
+                                session: session,
+                                scope: .bot,
+                                botID: bot.id
+                            )
+                            .id("mem-\(bot.id)")
+                        case .reminders:
+                            ReminderInspectorView(
+                                session: session,
+                                botID: bot.id
+                            )
+                            .id("rem-\(bot.id)")
+                        case .settings:
+                            BotSettingsInspectorView(
+                                session: session,
+                                workspace: workspace,
+                                bot: bot
+                            )
+                            .id("set-\(bot.id)")
+                        }
+                    }
                 }
                 .padding(14)
             }
@@ -153,41 +185,317 @@ private struct InspectorShellView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(FairyTheme.surfaceInspector)
         .environment(\.locale, l10n.locale)
+        .onChange(of: activeBot?.id) { _, _ in
+            isEditingName = false
+            showAvatarPopover = false
+            headerErrorMessage = nil
+        }
     }
 
-    private var segmentContentCard: some View {
-        let titleKey: String
-        let bodyKey: String
-        switch selectedSegment {
-        case .memory:
-            titleKey = "inspector.memory.empty_title"
-            bodyKey = "inspector.memory.empty_body"
-        case .reminders:
-            titleKey = "inspector.reminders.empty_title"
-            bodyKey = "inspector.reminders.empty_body"
-        case .settings:
-            titleKey = "inspector.settings.section_title"
-            bodyKey = "inspector.settings.section_body"
+    private func heroHeader(for bot: BotDTO) -> some View {
+        VStack(spacing: 10) {
+            // 64x64pt Hero BotAvatar: hover Scale(1.05) with zero gray hover box + 20x20pt pencil badge.
+            Button {
+                showAvatarPopover = true
+            } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    BotAvatarMacView(
+                        shape: bot.normalizedShape,
+                        color: bot.normalizedColor,
+                        slot: .hero
+                    )
+                    .scaleEffect(isHoveringAvatar ? 1.05 : 1.0)
+                    .animation(
+                        FairyAccessibility.shouldReduceMotion ? nil : .easeOut(duration: 0.14),
+                        value: isHoveringAvatar
+                    )
+
+                    Circle()
+                        .fill(FairyTheme.surfaceElevated)
+                        .frame(width: 20, height: 20)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                        )
+                        .overlay(
+                            Image(systemName: "pencil")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                        )
+                        .shadow(color: Color.black.opacity(0.10), radius: 2, x: 0, y: 1)
+                        .opacity(isHoveringAvatar || showAvatarPopover ? 1.0 : 0.85)
+                }
+                .frame(width: 68, height: 68)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringAvatar = $0 }
+            .help(l10n.localized("inspector.avatar.edit_tooltip"))
+            .background(
+                AvatarPickerNSPopoverAnchor(
+                    isPresented: $showAvatarPopover,
+                    bot: bot,
+                    l10n: l10n,
+                    onSave: { shape, color in
+                        Task { @MainActor in
+                            do {
+                                _ = try await workspace.updateBotAvatar(id: bot.id, shape: shape, color: color)
+                                headerErrorMessage = nil
+                            } catch {
+                                headerErrorMessage = session.localizedError(error)
+                            }
+                        }
+                    }
+                )
+            )
+
+            // Inline click-to-rename slot with V6.3 1.5pt monochrome focus ring.
+            if isEditingName {
+                TextField(l10n.localized("new_bot.name_placeholder"), text: $draftBotName)
+                    .textFieldStyle(.plain)
+                    .focusEffectDisabled()
+                    .multilineTextAlignment(.center)
+                    .font(FairyTheme.Typography.heading17)
+                    .foregroundStyle(FairyTheme.inkPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 30)
+                    .background(
+                        FairyTheme.surfaceElevated,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                    )
+                    .fairyFocusRing(isFocused: isNameFocused, cornerRadius: 7)
+                    .focused($isNameFocused)
+                    .onSubmit {
+                        commitRename(for: bot)
+                    }
+                    .onExitCommand {
+                        isEditingName = false
+                    }
+                    .onChange(of: isNameFocused) { _, focused in
+                        if !focused && isEditingName {
+                            commitRename(for: bot)
+                        }
+                    }
+            } else {
+                Button {
+                    draftBotName = bot.name
+                    isEditingName = true
+                    DispatchQueue.main.async {
+                        isNameFocused = true
+                    }
+                } label: {
+                    Text(bot.name)
+                        .font(FairyTheme.Typography.heading17)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(l10n.localized("inspector.rename.tooltip"))
+            }
+
+            if let headerErrorMessage, !headerErrorMessage.isEmpty {
+                Text(headerErrorMessage)
+                    .font(FairyTheme.Typography.micro11)
+                    .foregroundStyle(FairyTheme.semanticDanger)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(.top, 4)
+        .padding(.bottom, 16)
+        .padding(.horizontal, 16)
+    }
+
+    private func commitRename(for bot: BotDTO) {
+        let trimmed = draftBotName.trimmingCharacters(in: .whitespacesAndNewlines)
+        isEditingName = false
+        guard !trimmed.isEmpty, trimmed != bot.name else { return }
+        Task { @MainActor in
+            do {
+                _ = try await workspace.renameBot(id: bot.id, name: trimmed)
+                headerErrorMessage = nil
+            } catch {
+                headerErrorMessage = session.localizedError(error)
+            }
+        }
+    }
+}
+
+/// Native `332pt`-wide `NSPopover` anchor presenting the `2x7` (`36x36pt`) shape grid
+/// and `11`-color WCAG AA swatch row for editing the Hero bot avatar.
+private struct AvatarPickerNSPopoverAnchor: NSViewRepresentable {
+    @Binding var isPresented: Bool
+    let bot: BotDTO
+    let l10n: LanguageCoordinator
+    let onSave: (BotAvatarShape, BotAvatarColorID) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        NSView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.parent = self
+        if isPresented {
+            if !context.coordinator.popover.isShown, nsView.window != nil {
+                context.coordinator.show(relativeTo: nsView)
+            }
+        } else if context.coordinator.popover.isShown {
+            context.coordinator.popover.performClose(nil)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSPopoverDelegate {
+        var parent: AvatarPickerNSPopoverAnchor
+        let popover: NSPopover
+
+        init(_ parent: AvatarPickerNSPopoverAnchor) {
+            self.parent = parent
+            self.popover = NSPopover()
+            super.init()
+            self.popover.behavior = .transient
+            self.popover.animates = !FairyAccessibility.shouldReduceMotion
+            self.popover.delegate = self
         }
 
-        return VStack(alignment: .leading, spacing: 6) {
-            Text(l10n.localized(titleKey))
-                .font(FairyTheme.Typography.body13Medium)
-                .foregroundStyle(FairyTheme.inkPrimary)
-            Text(l10n.localized(bodyKey))
-                .font(FairyTheme.Typography.caption12)
-                .foregroundStyle(FairyTheme.inkMuted)
-                .fixedSize(horizontal: false, vertical: true)
+        func show(relativeTo anchorView: NSView) {
+            let content = BotAvatarPickerPopoverContent(
+                initialShape: parent.bot.normalizedShape,
+                initialColor: parent.bot.normalizedColor,
+                l10n: parent.l10n,
+                onConfirm: { [weak self] shape, color in
+                    self?.parent.onSave(shape, color)
+                    self?.popover.performClose(nil)
+                },
+                onCancel: { [weak self] in
+                    self?.popover.performClose(nil)
+                }
+            )
+            let hosting = NSHostingController(rootView: content)
+            popover.contentViewController = hosting
+            popover.contentSize = NSSize(width: 332, height: 224)
+            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minX)
+        }
+
+        func popoverDidClose(_ notification: Notification) {
+            if parent.isPresented {
+                parent.isPresented = false
+            }
+        }
+    }
+}
+
+private struct BotAvatarPickerPopoverContent: View {
+    @State private var selectedShape: BotAvatarShape
+    @State private var selectedColor: BotAvatarColorID
+    let l10n: LanguageCoordinator
+    let onConfirm: (BotAvatarShape, BotAvatarColorID) -> Void
+    let onCancel: () -> Void
+
+    init(
+        initialShape: BotAvatarShape,
+        initialColor: BotAvatarColorID,
+        l10n: LanguageCoordinator,
+        onConfirm: @escaping (BotAvatarShape, BotAvatarColorID) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        _selectedShape = State(initialValue: initialShape)
+        _selectedColor = State(initialValue: initialColor)
+        self.l10n = l10n
+        self.onConfirm = onConfirm
+        self.onCancel = onCancel
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(l10n.localized("main.avatar.shape"))
+                .font(FairyTheme.Typography.caption12Medium)
+                .foregroundStyle(FairyTheme.inkSecondary)
+
+            LazyVGrid(
+                columns: Array(repeating: GridItem(.fixed(36), spacing: 8), count: 7),
+                spacing: 8
+            ) {
+                ForEach(BotAvatarShape.allCases, id: \.self) { shape in
+                    Button {
+                        selectedShape = shape
+                    } label: {
+                        BotAvatarMacView(
+                            shape: shape,
+                            color: selectedColor,
+                            slot: .pickerTile,
+                            ringState: selectedShape == shape ? .selected : .none
+                        )
+                        .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Text(l10n.localized("main.avatar.color"))
+                .font(FairyTheme.Typography.caption12Medium)
+                .foregroundStyle(FairyTheme.inkSecondary)
+
+            HStack(spacing: 6) {
+                ForEach(BotAvatarColorID.allCases, id: \.self) { colorID in
+                    Button {
+                        selectedColor = colorID
+                    } label: {
+                        Circle()
+                            .fill(FairyTheme.bot3DSwatchColor(for: colorID))
+                            .frame(width: 20, height: 20)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        selectedColor == colorID ? FairyTheme.inkPrimary : FairyTheme.hairlineDefault,
+                                        lineWidth: selectedColor == colorID ? 2.0 : 0.5
+                                    )
+                                    .padding(-2)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Button(l10n.localized("common.cancel"), action: onCancel)
+                    .buttonStyle(.plain)
+                    .font(FairyTheme.Typography.caption12Medium)
+                    .foregroundStyle(FairyTheme.inkSecondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+
+                Button {
+                    onConfirm(selectedShape, selectedColor)
+                } label: {
+                    Text(l10n.localized("common.save"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.accentText)
+                        .padding(.horizontal, 12)
+                        .frame(height: 26)
+                        .background(
+                            FairyTheme.accentPrimary,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
         }
         .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            FairyTheme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-        )
+        .frame(width: 332)
+        .background(FairyTheme.surfaceElevated)
+        .environment(\.locale, l10n.locale)
     }
 }

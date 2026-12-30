@@ -92,9 +92,6 @@ public final class BotThreadState {
 @MainActor
 @Observable
 public final class ThreadStore {
-    public static let softCharacterWarningLimit = 350
-    public static let hardCharacterLimit = 1000
-
     public let session: AppSessionController
     public private(set) var threadsByBotID: [String: BotThreadState] = [:]
     public private(set) var inFlightQuestionIDs: Set<String> = []
@@ -215,6 +212,26 @@ public final class ThreadStore {
         }
     }
 
+    /// Loads messages centered around `aroundSeq` (used by Spotlight message jump) and merges them into the ledger.
+    @discardableResult
+    public func loadMessagesAround(botID: String, seq: Int64, limit: Int = 50) async -> Bool {
+        guard seq > 0, let client = try? session.activeAPIClient() else { return false }
+        let thread = state(for: botID)
+        do {
+            let resp = try await client.listMessages(botID: botID, aroundSeq: seq, limit: limit)
+            for msg in resp.messages {
+                thread.ledger.applySyncedMessage(msg)
+            }
+            thread.hasLoadedInitial = true
+            thread.lastError = nil
+            thread.bumpVersion()
+            return true
+        } catch {
+            thread.lastError = session.localizedError(error)
+            return false
+        }
+    }
+
     // MARK: - Sending, Stopping & V2.11 Single-Group Retry
 
     public func sendMessage(botID: String, contentOverride: String? = nil) async {
@@ -226,7 +243,6 @@ public final class ThreadStore {
 
         guard !hasUploading else { return }
         guard !trimmed.isEmpty || !uploadedAttachmentIDs.isEmpty else { return }
-        guard rawText.unicodeScalars.count <= Self.hardCharacterLimit else { return }
         guard let client = try? session.activeAPIClient() else { return }
 
         let clientMsgID = UUID().uuidString.lowercased()

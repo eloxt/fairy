@@ -109,6 +109,8 @@ public final class AppSessionController {
     }
 
     public let languageCoordinator: LanguageCoordinator
+    public let userAvatarStore = UserAvatarStore()
+    public let connectorIconCache: ConnectorIconDiskCache
     public private(set) var tokenStore: any SecureTokenStore
     public private(set) var authActor: AuthTokenActor
     public private(set) var apiClient: FairyAPIClient?
@@ -205,8 +207,10 @@ public final class AppSessionController {
         }
         self.tokenStore = resolvedStore
         self.authActor = AuthTokenActor(store: resolvedStore)
-        self.connectorIconsCacheDirectory = connectorIconsCacheDirectory
+        let resolvedIconsDir = connectorIconsCacheDirectory
             ?? Self.defaultConnectorIconsCacheDirectory()
+        self.connectorIconsCacheDirectory = resolvedIconsDir
+        self.connectorIconCache = ConnectorIconDiskCache(directoryURL: resolvedIconsDir)
     }
 
     public static func defaultConnectorIconsCacheDirectory() -> URL {
@@ -293,6 +297,13 @@ public final class AppSessionController {
 
     public func localizedError(_ error: Error) -> String {
         FairyErrorLocalizer.localize(error, locale: languageCoordinator.resolvedBundleCode)
+    }
+
+    /// Updates the cached `currentUser` profile after avatar upload/removal or profile mutation.
+    public func updateCurrentUser(_ user: UserDTO) {
+        currentUser = user
+        authenticatedUserID = user.id
+        persistCachedUser(user)
     }
 
     /// Returns the active `FairyAPIClient`, constructing one lazily if not yet initialized.
@@ -618,11 +629,16 @@ public final class AppSessionController {
         }
 
         BotAvatarMacStaticCache.shared.clearAll()
+        userAvatarStore.clear()
         URLCache.shared.removeAllCachedResponses()
         purgeConnectorIconsCache()
     }
 
     private func purgeConnectorIconsCache() {
+        connectorIconCache.clearAll()
+        if connectorIconsCacheDirectory == Self.defaultConnectorIconsCacheDirectory() {
+            ConnectorIconDiskCache.shared.clearAll()
+        }
         let fm = FileManager.default
         guard fm.fileExists(atPath: connectorIconsCacheDirectory.path) else { return }
         if let items = try? fm.contentsOfDirectory(at: connectorIconsCacheDirectory, includingPropertiesForKeys: nil) {

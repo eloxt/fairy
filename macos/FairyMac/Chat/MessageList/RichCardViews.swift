@@ -871,13 +871,17 @@ public final class ActiveQuestionHotkeyRegistry {
         let owner = entries
             .filter { $0.window === window }
             .max { lhs, rhs in
-                if lhs.messageSeq > 0, rhs.messageSeq > 0, lhs.messageSeq != rhs.messageSeq {
-                    return lhs.messageSeq < rhs.messageSeq
-                }
-                if lhs.timestamp != rhs.timestamp {
-                    return lhs.timestamp < rhs.timestamp
-                }
-                return lhs.registrationOrder < rhs.registrationOrder
+                let lhsKey = (
+                    lhs.messageSeq == 0 ? Int64.max : lhs.messageSeq,
+                    lhs.timestamp,
+                    lhs.registrationOrder
+                )
+                let rhsKey = (
+                    rhs.messageSeq == 0 ? Int64.max : rhs.messageSeq,
+                    rhs.timestamp,
+                    rhs.registrationOrder
+                )
+                return lhsKey < rhsKey
             }
         return owner?.token == token
     }

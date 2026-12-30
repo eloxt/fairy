@@ -1,0 +1,273 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import FairyCore
+import Foundation
+import Observation
+
+/// Per-user/per-device local tool permission configuration aligned 1:1 with `desktop/model/local_tools.go`.
+/// Strictly preserves `actions_unified_v220` to prevent silent privilege escalation when migrating
+/// pre-V2.20 configs where `allow_open_resource` or `allow_file_write` was true while `allow_shell_exec` was false.
+public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
+    public var permissionMode: ClientPermissionMode
+    public var confirmHighRiskShell: Bool
+    public var allowScreenCapture: Bool
+    public var allowClipboard: Bool
+    public var authorizedDirs: [String]
+    public var allowFileWrite: Bool
+    public var allowOpenResource: Bool
+    public var allowShellExec: Bool
+    public var quickChatAutoContext: Bool
+    public var actionsUnifiedV220: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case permissionMode = "permission_mode"
+        case confirmHighRiskShell = "confirm_high_risk_shell"
+        case allowScreenCapture = "allow_screen_capture"
+        case allowClipboard = "allow_clipboard"
+        case authorizedDirs = "authorized_dirs"
+        case allowFileWrite = "allow_file_write"
+        case allowOpenResource = "allow_open_resource"
+        case allowShellExec = "allow_shell_exec"
+        case quickChatAutoContext = "quickchat_auto_context"
+        case actionsUnifiedV220 = "actions_unified_v220"
+    }
+
+    public init(
+        permissionMode: ClientPermissionMode = .tiered,
+        confirmHighRiskShell: Bool = true,
+        allowScreenCapture: Bool = false,
+        allowClipboard: Bool = false,
+        authorizedDirs: [String] = [],
+        allowFileWrite: Bool = false,
+        allowOpenResource: Bool = false,
+        allowShellExec: Bool = false,
+        quickChatAutoContext: Bool = true,
+        actionsUnifiedV220: Bool = false
+    ) {
+        self.permissionMode = permissionMode
+        self.confirmHighRiskShell = confirmHighRiskShell
+        self.allowScreenCapture = allowScreenCapture
+        self.allowClipboard = allowClipboard
+        self.authorizedDirs = Self.normalizeDirs(authorizedDirs)
+        self.allowFileWrite = allowFileWrite
+        self.allowOpenResource = allowOpenResource
+        self.allowShellExec = allowShellExec
+        self.quickChatAutoContext = quickChatAutoContext
+        self.actionsUnifiedV220 = actionsUnifiedV220
+    }
+
+    /// Returns the UI switch state for the V2.20 unified "Open files and run tasks" toggle
+    /// without silently escalating legacy configs where `allowShellExec` was false.
+    public var actionsUnifiedEnabled: Bool {
+        if actionsUnifiedV220 {
+            return allowFileWrite && allowOpenResource && allowShellExec
+        }
+        return allowShellExec
+    }
+
+    /// True when a pre-V2.20 config has partial local action permissions enabled
+    /// (`allowOpenResource` or `allowFileWrite`) while `allowShellExec` remains disabled.
+    public var hasLegacyPartialActions: Bool {
+        !actionsUnifiedV220 && !allowShellExec && (allowOpenResource || allowFileWrite)
+    }
+
+    /// Applies a user-confirmed unified toggle change.
+    /// Enabling sets `actionsUnifiedV220 = true` and enables all 3 action capabilities;
+    /// disabling sets `actionsUnifiedV220 = true` and disables all 3 action capabilities.
+    public mutating func applyUnifiedActionsToggle(_ enabled: Bool) {
+        actionsUnifiedV220 = true
+        allowFileWrite = enabled
+        allowOpenResource = enabled
+        allowShellExec = enabled
+    }
+
+    /// Normalizes a legacy config on load without ever escalating `allowShellExec`.
+    public mutating func normalizeLegacyWithoutEscalation() {
+        authorizedDirs = Self.normalizeDirs(authorizedDirs)
+        if !actionsUnifiedV220 && allowShellExec {
+            actionsUnifiedV220 = true
+            allowFileWrite = true
+            allowOpenResource = true
+        }
+    }
+
+    public static func normalizeDirs(_ rawDirs: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in rawDirs {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let standardized = (trimmed as NSString).standardizingPath
+            if seen.insert(standardized).inserted {
+                result.append(standardized)
+            }
+        }
+        return result
+    }
+
+    /// Formats an absolute directory path with `~/` home redaction for Settings display.
+    public static func formatDisplayPath(_ absPath: String, homePath: String = NSHomeDirectory()) -> String {
+        let cleaned = (absPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).standardizingPath
+        let cleanHome = (homePath as NSString).standardizingPath
+        if cleaned == cleanHome {
+            return "~"
+        }
+        let prefix = cleanHome.hasSuffix("/") ? cleanHome : cleanHome + "/"
+        if cleaned.hasPrefix(prefix) {
+            return "~/" + cleaned.dropFirst(prefix.count)
+        }
+        return cleaned
+    }
+}
+
+/// Abstraction over macOS TCC status probes so unit tests can run deterministically without OS state coupling.
+@MainActor
+public protocol SystemPermissionProbing: AnyObject {
+    func isAccessibilityTrusted() -> Bool
+    func isScreenRecordingGranted() -> Bool
+    func openSystemSettingsPrivacyPane(_ pane: SystemPrivacyPane)
+}
+
+public enum SystemPrivacyPane: String, Sendable {
+    case accessibility = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    case screenCapture = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+
+    public var url: URL {
+        URL(string: rawValue)!
+    }
+}
+
+/// Production macOS TCC probe strictly adhering to zero-side-effect rules:
+/// - Accessibility uses `AXIsProcessTrusted()` with ZERO prompt (never calls `AXIsProcessTrustedWithOptions` prompt).
+/// - Screen Recording uses `CGPreflightScreenCaptureAccess()`.
+@MainActor
+public final class MacSystemPermissionProbe: SystemPermissionProbing {
+    public init() {}
+
+    public func isAccessibilityTrusted() -> Bool {
+        AXIsProcessTrusted()
+    }
+
+    public func isScreenRecordingGranted() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    public func openSystemSettingsPrivacyPane(_ pane: SystemPrivacyPane) {
+        NSWorkspace.shared.open(pane.url)
+    }
+}
+
+/// `@MainActor @Observable` store for the 4-section V2.20 Permissions Settings tab.
+@MainActor
+@Observable
+public final class LocalPermissionsStore {
+    private static let configDefaultsKeyPrefix = "com.eloxt.fairy.localPermissions.v1."
+
+    public private(set) var config: LocalToolsPermissionsConfig
+    public private(set) var isAccessibilityTrusted: Bool = false
+    public private(set) var isScreenRecordingGranted: Bool = false
+
+    private let defaults: UserDefaults
+    private let probe: any SystemPermissionProbing
+    private var activeUserID: String
+
+    public init(
+        userID: String = "default",
+        defaults: UserDefaults = .standard,
+        probe: any SystemPermissionProbing = MacSystemPermissionProbe()
+    ) {
+        let resolvedID = userID.isEmpty ? "default" : userID
+        self.defaults = defaults
+        self.probe = probe
+        self.activeUserID = resolvedID
+        self.config = Self.loadConfig(forUserID: resolvedID, defaults: defaults)
+        refreshSystemPermissionStatus()
+    }
+
+    public func switchUser(userID: String?) {
+        let resolved = (userID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "default"
+        guard resolved != activeUserID else { return }
+        activeUserID = resolved
+        config = Self.loadConfig(forUserID: resolved, defaults: defaults)
+        refreshSystemPermissionStatus()
+    }
+
+    public func refreshSystemPermissionStatus() {
+        isAccessibilityTrusted = probe.isAccessibilityTrusted()
+        isScreenRecordingGranted = probe.isScreenRecordingGranted()
+    }
+
+    public func openPrivacyPane(_ pane: SystemPrivacyPane) {
+        probe.openSystemSettingsPrivacyPane(pane)
+    }
+
+    public func setPermissionMode(_ mode: ClientPermissionMode) {
+        config.permissionMode = mode
+        persist()
+    }
+
+    public func setConfirmHighRiskShell(_ enabled: Bool) {
+        config.confirmHighRiskShell = enabled
+        persist()
+    }
+
+    public func setQuickChatAutoContext(_ enabled: Bool) {
+        config.quickChatAutoContext = enabled
+        persist()
+    }
+
+    public func setAllowScreenCapture(_ enabled: Bool) {
+        config.allowScreenCapture = enabled
+        persist()
+    }
+
+    public func setAllowClipboard(_ enabled: Bool) {
+        config.allowClipboard = enabled
+        persist()
+    }
+
+    public func setActionsUnified(_ enabled: Bool) {
+        config.applyUnifiedActionsToggle(enabled)
+        persist()
+    }
+
+    public func addAuthorizedDirectory(_ path: String) {
+        var next = config.authorizedDirs
+        next.append(path)
+        config.authorizedDirs = LocalToolsPermissionsConfig.normalizeDirs(next)
+        persist()
+    }
+
+    public func removeAuthorizedDirectory(_ path: String) {
+        config.authorizedDirs.removeAll { $0 == path }
+        persist()
+    }
+
+    /// Loads an externally supplied config (e.g. from legacy migration or tests) safely without privilege escalation.
+    public func importLegacyConfig(_ legacy: LocalToolsPermissionsConfig) {
+        var normalized = legacy
+        normalized.normalizeLegacyWithoutEscalation()
+        config = normalized
+        persist()
+    }
+
+    private func persist() {
+        if let data = try? JSONEncoder().encode(config) {
+            defaults.set(data, forKey: Self.storageKey(forUserID: activeUserID))
+        }
+    }
+
+    private static func storageKey(forUserID userID: String) -> String {
+        "\(configDefaultsKeyPrefix)\(userID)"
+    }
+
+    private static func loadConfig(forUserID userID: String, defaults: UserDefaults) -> LocalToolsPermissionsConfig {
+        guard let data = defaults.data(forKey: storageKey(forUserID: userID)),
+              var decoded = try? JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: data) else {
+            return LocalToolsPermissionsConfig()
+        }
+        decoded.normalizeLegacyWithoutEscalation()
+        return decoded
+    }
+}

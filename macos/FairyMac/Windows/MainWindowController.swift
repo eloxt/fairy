@@ -32,6 +32,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
     public let workspaceStore: WorkspaceStore
     public let splitViewController: MainSplitViewController
 
+    public var onRequestOpenSettings: (() -> Void)?
+    public var onRequestOpenConnections: (() -> Void)?
+    public var onRequestOpenBotInNewWindow: ((String) -> Void)?
+    public var onRequestSpotlightSearch: (() -> Void)?
+
     private nonisolated let languageCoordinator: LanguageCoordinator
     private var hasPresentedOnce: Bool = false
     private let restoredSavedFrame: Bool
@@ -84,6 +89,15 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
         }
         splitViewController.onRequestSpotlightSearch = { [weak self] in
             self?.openSpotlightSearch()
+        }
+        splitViewController.onRequestOpenSettings = { [weak self] in
+            self?.onRequestOpenSettings?()
+        }
+        splitViewController.onRequestOpenConnections = { [weak self] in
+            self?.onRequestOpenConnections?()
+        }
+        splitViewController.onRequestOpenBotInNewWindow = { [weak self] botID in
+            self?.onRequestOpenBotInNewWindow?(botID)
         }
 
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
@@ -156,9 +170,11 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
     }
 
     public func openSpotlightSearch() {
-        // M1-W3 will replace this hook with the full SpotlightSearchPanel.
-        // In M1-W2, route cleanly to in-chat find without expanding the 92pt narrow sidebar.
-        splitViewController.chatPaneController.presentFindBar()
+        if let onRequestSpotlightSearch {
+            onRequestSpotlightSearch()
+        } else {
+            splitViewController.chatPaneController.presentFindBar()
+        }
     }
 
     // MARK: - NSWindowDelegate (Resident Close Protection)
