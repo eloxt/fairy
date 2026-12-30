@@ -25,10 +25,6 @@ private struct AdminPendingUsersListResponse: Sendable, Codable {
     @NullSafeArray var users: [UserDTO]
 }
 
-private struct RawAPIEnvelope<T: Decodable>: Decodable {
-    let data: T?
-}
-
 /// `@MainActor @Observable` workspace store managing bots, sections, unread counts,
 /// real-time `/v1/sync/events` SSE synchronization, and admin `/admin` SSO handoff.
 @MainActor
@@ -178,8 +174,11 @@ public final class WorkspaceStore {
             }
         }
 
-        if let currentBotID = selectedBotID {
-            await threadStore.loadInitialMessagesIfNeeded(botID: currentBotID)
+        if let currentBot = selectedBot {
+            await threadStore.loadInitialMessagesIfNeeded(botID: currentBot.id)
+            if let activeRunID = currentBot.activeRunID, !activeRunID.isEmpty {
+                threadStore.attachToActiveRunIfNeeded(botID: currentBot.id, runID: activeRunID)
+            }
         }
 
         await refreshPendingAdminUserCount()
@@ -194,11 +193,14 @@ public final class WorkspaceStore {
     // MARK: - Selection & Section Collapse
 
     public func selectBot(_ botID: String) {
-        guard bots.contains(where: { $0.id == botID }) else { return }
+        guard let targetBot = bots.first(where: { $0.id == botID }) else { return }
         selectedBotID = botID
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.threadStore.loadInitialMessagesIfNeeded(botID: botID)
+            if let activeRunID = targetBot.activeRunID, !activeRunID.isEmpty {
+                self.threadStore.attachToActiveRunIfNeeded(botID: botID, runID: activeRunID)
+            }
             if self.unreadCount(forBotID: botID) > 0 {
                 await self.markRead(botID: botID)
             }
@@ -353,6 +355,7 @@ public final class WorkspaceStore {
     // MARK: - Admin Badge & One-Click `/admin` SSO Handoff
 
     /// Queries pending registration users ONLY when the signed-in account is an admin/owner.
+    /// Routed through `FairyAPIClient.requestAuthenticatedJSON` for unified single-flight 401 refresh retry.
     public func refreshPendingAdminUserCount() async {
         guard isCurrentUserAdmin else {
             pendingAdminUserCount = 0
@@ -360,32 +363,19 @@ public final class WorkspaceStore {
         }
         guard let client = try? session.activeAPIClient() else { return }
         do {
-            let token = try await client.authActor.validAccessToken()
-            var components = URLComponents(url: client.baseURL.appendingPathComponent("v1/admin/users"), resolvingAgainstBaseURL: false)
-            components?.queryItems = [URLQueryItem(name: "status", value: "pending")]
-            guard let url = components?.url else { return }
-            let request = HTTPRequest(
+            let resp: AdminPendingUsersListResponse = try await client.requestAuthenticatedJSON(
                 method: "GET",
-                url: url,
-                headers: [
-                    "Accept": "application/json",
-                    "Authorization": "Bearer \(token)",
-                    FairyAPIClient.acceptLanguageHeader: session.languageCoordinator.acceptLanguageHeader,
-                    FairyAPIClient.clientPlatformHeader: DevicePlatform.macos.rawValue,
-                    FairyAPIClient.timezoneHeader: TimeZone.current.identifier,
-                ]
+                path: "/v1/admin/users",
+                queryItems: [URLQueryItem(name: "status", value: "pending")]
             )
-            let response = try await client.transport.send(request)
-            guard (200..<300).contains(response.statusCode) else { return }
-            let envelope = try FairyJSON.decoder.decode(RawAPIEnvelope<AdminPendingUsersListResponse>.self, from: response.body)
-            pendingAdminUserCount = envelope.data?.users.count ?? 0
+            pendingAdminUserCount = resp.users.count
         } catch {
             // Non-fatal badge poll error; keep previous count.
         }
     }
 
-    /// Requests a 30-second one-time SSO code from `POST /v1/auth/admin-handoff` and opens
-    /// `<serverBaseURL>/admin/sso#code=<code>` in the default system browser.
+    /// Requests a 30-second one-time SSO code from `POST /v1/auth/admin-handoff` via `FairyAPIClient`
+    /// (unified single-flight 401 refresh retry) and opens `<serverBaseURL>/admin/sso#code=<code>`.
     /// The `#code=` fragment is never written to logs.
     @discardableResult
     public func openAdminConsole() async throws -> URL {
@@ -396,30 +386,13 @@ public final class WorkspaceStore {
             )
         }
         let client = try session.activeAPIClient()
-        let token = try await client.authActor.validAccessToken()
-        let url = client.baseURL.appendingPathComponent("v1/auth/admin-handoff")
-        let req = HTTPRequest(
+        let resp: AdminHandoffResponse = try await client.requestAuthenticatedJSON(
             method: "POST",
-            url: url,
-            headers: [
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "Authorization": "Bearer \(token)",
-                FairyAPIClient.acceptLanguageHeader: session.languageCoordinator.acceptLanguageHeader,
-                FairyAPIClient.clientPlatformHeader: DevicePlatform.macos.rawValue,
-                FairyAPIClient.timezoneHeader: TimeZone.current.identifier,
-            ],
-            body: Data("{}".utf8)
+            path: "/v1/auth/admin-handoff",
+            rawBody: Data("{}".utf8)
         )
-        let response = try await client.transport.send(req)
-        guard (200..<300).contains(response.statusCode) else {
-            throw FairyAPIError.httpError(
-                statusCode: response.statusCode,
-                apiError: APIErrorDTO(code: .internal, message: "Admin handoff failed")
-            )
-        }
-        let envelope = try FairyJSON.decoder.decode(RawAPIEnvelope<AdminHandoffResponse>.self, from: response.body)
-        guard let code = envelope.data?.code.trimmingCharacters(in: .whitespacesAndNewlines), !code.isEmpty else {
+        let code = resp.code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else {
             throw FairyAPIError.decodingError("Missing handoff code")
         }
 
@@ -529,6 +502,8 @@ public final class WorkspaceStore {
                 }
                 if selectedBotID == finished.botID {
                     await threadStore.refreshMessages(botID: finished.botID)
+                } else {
+                    threadStore.markNeedsRefresh(botID: finished.botID)
                 }
             }
 

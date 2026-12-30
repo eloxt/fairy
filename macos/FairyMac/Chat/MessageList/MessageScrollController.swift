@@ -93,13 +93,23 @@ public struct ScrollAnchorStateMachine: Sendable, Equatable {
         }
     }
 
-    /// Continuous scroll offset update while user is scrolling.
-    public mutating func handleScrollOffsetChanged(distanceFromBottom: CGFloat, isLiveScrolling: Bool) {
-        if isLiveScrolling && distanceFromBottom > Self.bottomTolerance {
-            if case .userDetached = mode {
-                return
+    /// Continuous scroll offset update while user is scrolling (live gesture, scrollbar thumb drag, or PageUp/PageDown).
+    public mutating func handleScrollOffsetChanged(
+        distanceFromBottom: CGFloat,
+        isLiveScrolling: Bool,
+        isProgrammatic: Bool = false
+    ) {
+        guard !isProgrammatic else { return }
+        if distanceFromBottom > Self.bottomTolerance {
+            if isLiveScrolling {
+                if case .userDetached = mode {
+                    return
+                }
+                mode = .userDetached(unreadSinceDetach: 0)
+            } else if case .pinnedToBottom = mode {
+                // Non-programmatic scroll away from bottom (e.g. scrollbar thumb drag or PageUp/PageDown).
+                mode = .userDetached(unreadSinceDetach: 0)
             }
-            mode = .userDetached(unreadSinceDetach: 0)
         }
     }
 
@@ -144,6 +154,16 @@ public struct ScrollAnchorStateMachine: Sendable, Equatable {
         let compensatedOriginY = max(-topInset, newAnchorRowMinY - anchorOffsetFromTop)
         mode = .userDetached(unreadSinceDetach: 0)
         return compensatedOriginY
+    }
+
+    /// Cancels an in-flight `.prependingHistory` state when pagination fails, exits early, or returns 0 rows.
+    public mutating func cancelPrependingHistory(distanceFromBottom: CGFloat) {
+        guard case .prependingHistory = mode else { return }
+        if distanceFromBottom <= Self.bottomTolerance {
+            mode = .pinnedToBottom
+        } else {
+            mode = .userDetached(unreadSinceDetach: 0)
+        }
     }
 
     /// Begins a jump to a specific message (e.g., from Cmd+F find bar or quote click).
@@ -204,21 +224,33 @@ public struct HoverActionBarLayout: Sendable, Equatable {
         visibleRect: CGRect,
         barSize: CGSize,
         isUserMessage: Bool,
-        containerWidth: CGFloat
+        containerWidth: CGFloat,
+        safeTopInset: CGFloat = 0,
+        safeBottomInset: CGFloat = 0
     ) -> HoverActionBarLayout? {
-        let intersection = bubbleFrame.intersection(visibleRect)
+        let effectiveVisible = CGRect(
+            x: visibleRect.minX,
+            y: visibleRect.minY + safeTopInset,
+            width: visibleRect.width,
+            height: max(0, visibleRect.height - safeTopInset - safeBottomInset)
+        )
+        let intersection = bubbleFrame.intersection(effectiveVisible)
         guard !intersection.isNull, intersection.height >= barSize.height else {
             return nil
         }
 
         let naturalY = bubbleFrame.maxY - barSize.height
-        let minVisibleY = intersection.minY + viewportEdgePadding
-        let maxVisibleY = intersection.maxY - barSize.height - viewportEdgePadding
+        let viewportMinY = effectiveVisible.minY + viewportEdgePadding
+        let viewportMaxY = effectiveVisible.maxY - barSize.height - viewportEdgePadding
         let clampedY: CGFloat
         let isClamped: Bool
 
-        if bubbleFrame.maxY > visibleRect.maxY - viewportEdgePadding {
-            clampedY = max(minVisibleY, min(naturalY, maxVisibleY))
+        if bubbleFrame.maxY > effectiveVisible.maxY - viewportEdgePadding {
+            let minY = max(bubbleFrame.minY, min(viewportMinY, viewportMaxY))
+            clampedY = max(minY, min(naturalY, viewportMaxY))
+            isClamped = true
+        } else if naturalY < effectiveVisible.minY {
+            clampedY = max(effectiveVisible.minY, min(naturalY, viewportMaxY))
             isClamped = true
         } else {
             clampedY = max(bubbleFrame.minY, naturalY)
@@ -330,6 +362,7 @@ public final class MessageScrollController: NSViewController {
     private var isStreamingActive: Bool = false
     private var hasMoreBefore: Bool = false
     private var isLiveScrolling: Bool = false
+    private var isProgrammaticScroll: Bool = false
     private var lastKnownWidth: CGFloat = 0
     private var topContentInset: CGFloat = 58
     private var bottomContentInset: CGFloat = 116
@@ -436,6 +469,15 @@ public final class MessageScrollController: NSViewController {
         }
     }
 
+    /// Resets any pending upward pagination lock when `loadOlderMessages` fails, exits early, or returns 0 messages.
+    public func cancelPendingPrependIfNeeded() {
+        pendingLoadOlderTriggered = false
+        if case .prependingHistory = anchorStateMachine.mode {
+            anchorStateMachine.cancelPrependingHistory(distanceFromBottom: currentDistanceFromBottom())
+            callbacks.onAnchorStateChanged(anchorStateMachine.mode)
+        }
+    }
+
     /// Applies the latest bot + keyed messages + streaming status into the AppKit row pool.
     public func applySnapshot(
         bot: BotDTO?,
@@ -464,6 +506,7 @@ public final class MessageScrollController: NSViewController {
             offscreenReflowQueue.removeAll()
             offscreenReflowTask?.cancel()
             offscreenReflowTask = nil
+            highlightedRowKey = nil
             anchorStateMachine.pinToBottom()
         }
 
@@ -478,6 +521,7 @@ public final class MessageScrollController: NSViewController {
         }
 
         let viewportWidth = max(320, scrollView.contentSize.width)
+        let widthChanged = abs(viewportWidth - lastKnownWidth) > 0.5
         lastKnownWidth = viewportWidth
         let bubbleColor = bot?.normalizedColor ?? .graphite
 
@@ -492,11 +536,14 @@ public final class MessageScrollController: NSViewController {
                     session: session,
                     callbacks: callbacks
                 )
+                row.onRowHeightChanged = { [weak self] _ in
+                    self?.handleAsyncRowHeightChanged()
+                }
                 retainedRows[keyed.id] = row
                 documentView.addSubview(row)
             }
 
-            row.configure(
+            _ = row.configure(
                 keyedMessage: keyed,
                 botColor: bubbleColor,
                 showGroupRetry: showRetry,
@@ -506,20 +553,29 @@ public final class MessageScrollController: NSViewController {
         }
 
         updateShimmerTail(bot: bot, isStreaming: isStreaming, statusText: statusText)
-        relayoutAllRows(containerWidth: viewportWidth)
+        if widthChanged {
+            relayoutAllRows(containerWidth: viewportWidth)
+        } else {
+            relayoutFramesOnly(containerWidth: viewportWidth)
+        }
 
         // Post-layout scroll anchoring.
-        if case .prependingHistory(let anchorKey, _) = anchorStateMachine.mode,
-           let anchorRow = retainedRows[anchorKey],
-           let compensatedY = anchorStateMachine.completePrependingHistory(
-               newAnchorRowMinY: anchorRow.frame.minY,
-               topInset: topContentInset
-           ) {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            clipView.scroll(to: NSPoint(x: 0, y: compensatedY))
-            scrollView.reflectScrolledClipView(clipView)
-            CATransaction.commit()
+        if case .prependingHistory(let anchorKey, _) = anchorStateMachine.mode {
+            if let anchorRow = retainedRows[anchorKey],
+               let compensatedY = anchorStateMachine.completePrependingHistory(
+                   newAnchorRowMinY: anchorRow.frame.minY,
+                   topInset: topContentInset
+               ) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                performProgrammaticScroll {
+                    clipView.scroll(to: NSPoint(x: 0, y: compensatedY))
+                    scrollView.reflectScrolledClipView(clipView)
+                }
+                CATransaction.commit()
+            } else {
+                anchorStateMachine.cancelPrependingHistory(distanceFromBottom: currentDistanceFromBottom())
+            }
         } else if anchorStateMachine.isPinnedToBottom {
             scrollToBottomImmediately()
         } else if !botChanged, messages.count > previousCount || messages.last?.id != previousLastKey {
@@ -535,6 +591,7 @@ public final class MessageScrollController: NSViewController {
         anchorStateMachine.pinToBottom()
         let targetY = currentPinnedBottomOriginY()
         if animated && !FairyAccessibility.shouldReduceMotion {
+            isProgrammaticScroll = true
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -543,6 +600,7 @@ public final class MessageScrollController: NSViewController {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.scrollView.reflectScrolledClipView(self.clipView)
+                    self.isProgrammaticScroll = false
                     self.updateHoverClampingForVisibleRows()
                 }
             }
@@ -555,6 +613,9 @@ public final class MessageScrollController: NSViewController {
     /// Jumps to a matching message row (used by `Cmd+F` In-Chat Find Bar) and triggers highlight pulse.
     public func jumpToMessage(rowKey: String) {
         guard let row = retainedRows[rowKey] else { return }
+        if let previousKey = highlightedRowKey, previousKey != rowKey {
+            retainedRows[previousKey]?.setHighlighted(false)
+        }
         highlightedRowKey = rowKey
         anchorStateMachine.beginJumpToMessage(rowKey: rowKey)
 
@@ -564,8 +625,10 @@ public final class MessageScrollController: NSViewController {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        clipView.scroll(to: NSPoint(x: 0, y: clampedY))
-        scrollView.reflectScrolledClipView(clipView)
+        performProgrammaticScroll {
+            clipView.scroll(to: NSPoint(x: 0, y: clampedY))
+            scrollView.reflectScrolledClipView(clipView)
+        }
         CATransaction.commit()
 
         row.pulseHighlight()
@@ -658,17 +721,34 @@ public final class MessageScrollController: NSViewController {
 
     private func handleClipBoundsChanged() {
         let dist = currentDistanceFromBottom()
-        anchorStateMachine.handleScrollOffsetChanged(distanceFromBottom: dist, isLiveScrolling: isLiveScrolling)
+        anchorStateMachine.handleScrollOffsetChanged(
+            distanceFromBottom: dist,
+            isLiveScrolling: isLiveScrolling,
+            isProgrammatic: isProgrammaticScroll
+        )
         updateHoverClampingForVisibleRows()
 
         // Trigger upward before_seq pagination when approaching the top of the document.
         let visibleMinY = clipView.documentVisibleRect.minY
-        if hasMoreBefore && !pendingLoadOlderTriggered && visibleMinY <= 120 {
+        if !isProgrammaticScroll && hasMoreBefore && !pendingLoadOlderTriggered && visibleMinY <= 120 {
             pendingLoadOlderTriggered = true
             capturePrependAnchor()
             callbacks.onRequestLoadOlder()
         }
         callbacks.onAnchorStateChanged(anchorStateMachine.mode)
+    }
+
+    private func handleAsyncRowHeightChanged() {
+        let width = max(320, scrollView.contentSize.width)
+        let wasPinned = anchorStateMachine.isPinnedToBottom
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        relayoutFramesOnly(containerWidth: width)
+        if wasPinned {
+            scrollToBottomImmediately()
+        }
+        CATransaction.commit()
+        updateHoverClampingForVisibleRows()
     }
 
     /// FlowDown-inspired progressive width reflow:
@@ -729,13 +809,33 @@ public final class MessageScrollController: NSViewController {
 
                 if changed {
                     let wasPinned = self.anchorStateMachine.isPinnedToBottom
+                    let safeVisible = self.safeVisibleRectInDocument()
+                    let anchorKey: String? = wasPinned ? nil : self.currentMessages.first(where: { km in
+                        guard let row = self.retainedRows[km.id] else { return false }
+                        return row.frame.maxY >= safeVisible.minY
+                    })?.id
+                    let beforeAnchorMinY = anchorKey.flatMap { self.retainedRows[$0]?.frame.minY }
+                    let beforeOriginY = self.clipView.bounds.origin.y
+
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     self.relayoutFramesOnly(containerWidth: targetWidth)
                     if wasPinned {
                         self.scrollToBottomImmediately()
+                    } else if let anchorKey,
+                              let beforeAnchorMinY,
+                              let afterRow = self.retainedRows[anchorKey] {
+                        let deltaY = afterRow.frame.minY - beforeAnchorMinY
+                        if abs(deltaY) > 0.5 {
+                            let compensatedY = max(-self.topContentInset, beforeOriginY + deltaY)
+                            self.performProgrammaticScroll {
+                                self.clipView.scroll(to: NSPoint(x: 0, y: compensatedY))
+                                self.scrollView.reflectScrolledClipView(self.clipView)
+                            }
+                        }
                     }
                     CATransaction.commit()
+                    self.updateHoverClampingForVisibleRows()
                 }
 
                 if !self.offscreenReflowQueue.isEmpty {
@@ -799,14 +899,28 @@ public final class MessageScrollController: NSViewController {
         }
     }
 
+    private func safeVisibleRectInDocument() -> CGRect {
+        let raw = clipView.documentVisibleRect
+        let safeY = raw.minY + topContentInset
+        let safeH = max(0, raw.height - topContentInset - bottomContentInset)
+        return CGRect(x: raw.minX, y: safeY, width: raw.width, height: safeH)
+    }
+
     private func updateHoverClampingForVisibleRows() {
-        let visibleRect = clipView.documentVisibleRect
+        let safeVisible = safeVisibleRectInDocument()
         for km in currentMessages {
             guard let row = retainedRows[km.id] else { continue }
-            if row.frame.intersects(visibleRect) {
-                row.updateVisibleViewport(visibleRectInDocument: visibleRect)
+            if row.frame.intersects(safeVisible) {
+                row.updateVisibleViewport(visibleRectInDocument: safeVisible)
             }
         }
+    }
+
+    private func performProgrammaticScroll(_ work: () -> Void) {
+        let previous = isProgrammaticScroll
+        isProgrammaticScroll = true
+        defer { isProgrammaticScroll = previous }
+        work()
     }
 
     private func currentDistanceFromBottom() -> CGFloat {
@@ -829,8 +943,10 @@ public final class MessageScrollController: NSViewController {
 
     private func scrollToBottomImmediately() {
         let targetY = currentPinnedBottomOriginY()
-        clipView.scroll(to: NSPoint(x: 0, y: targetY))
-        scrollView.reflectScrolledClipView(clipView)
+        performProgrammaticScroll {
+            clipView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+        }
     }
 
     private func isSameAssistantTurn(_ prev: MessageDTO, _ curr: MessageDTO) -> Bool {

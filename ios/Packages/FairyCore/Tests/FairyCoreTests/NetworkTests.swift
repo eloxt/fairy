@@ -1097,6 +1097,79 @@ struct NetworkTests {
         let botsReq = try #require(reqs.first(where: { $0.url.path == "/v1/bots" }))
         #expect(botsReq.headers["X-Fairy-Client-Platform"] == "macos")
     }
+
+    @Test("V4-M1-W2: requestAuthenticatedJSON performs single-flight 401 refresh retry and decodes envelope")
+    func requestAuthenticatedJSONRetriesOnceAfter401WithSingleFlightRefresh() async throws {
+        struct HandoffPayload: Sendable, Codable, Equatable {
+            let code: String
+        }
+
+        let initialCreds = AuthCredentials(
+            accessToken: "stale_acc",
+            accessExpiresAt: Date().addingTimeInterval(3600),
+            refreshToken: "valid_ref",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_mac_handoff",
+            userID: "u_admin"
+        )
+        let store = InMemoryTokenStore(initial: initialCreds)
+        let authActor = AuthTokenActor(store: store)
+
+        let transport = MockHTTPTransport { req in
+            if req.url.path == "/v1/auth/refresh" {
+                let body = """
+                {
+                  "data": {
+                    "user": {
+                      "id": "u_admin",
+                      "email": "admin@example.com",
+                      "nickname": "Admin",
+                      "role": "admin",
+                      "status": "active",
+                      "token_version": 1,
+                      "created_at": "2026-12-30T00:00:00Z",
+                      "updated_at": "2026-12-30T00:00:00Z"
+                    },
+                    "access_token": "fresh_admin_acc",
+                    "access_expires_at": "2027-12-30T00:00:00Z",
+                    "refresh_token": "fresh_admin_ref",
+                    "refresh_expires_at": "2028-12-30T00:00:00Z"
+                  }
+                }
+                """
+                return HTTPResponse(statusCode: 200, body: Data(body.utf8))
+            }
+            if req.url.path == "/v1/auth/admin-handoff" {
+                if req.headers["Authorization"] == "Bearer stale_acc" {
+                    return HTTPResponse(statusCode: 401)
+                }
+                return HTTPResponse(statusCode: 200, body: Data(#"{"data":{"code":"sso-123"}}"#.utf8))
+            }
+            return HTTPResponse(statusCode: 404)
+        }
+
+        let client = try FairyAPIClient(
+            baseURLString: "https://fairy.example.com",
+            transport: transport,
+            authActor: authActor,
+            clientPlatform: .macos
+        )
+        await client.installDefaultRefreshHandler()
+
+        let result: HandoffPayload = try await client.requestAuthenticatedJSON(
+            method: "POST",
+            path: "/v1/auth/admin-handoff",
+            rawBody: Data("{}".utf8)
+        )
+        #expect(result == HandoffPayload(code: "sso-123"))
+
+        let reqs = await transport.recordedRequests
+        let handoffReqs = reqs.filter { $0.url.path == "/v1/auth/admin-handoff" }
+        #expect(handoffReqs.count == 2)
+        #expect(handoffReqs[0].headers["Authorization"] == "Bearer stale_acc")
+        #expect(handoffReqs[1].headers["Authorization"] == "Bearer fresh_admin_acc")
+        #expect(handoffReqs[1].headers["X-Fairy-Client-Platform"] == "macos")
+    }
 }
 
 private actor GatedTokenStore: SecureTokenStore {

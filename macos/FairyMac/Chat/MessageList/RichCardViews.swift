@@ -95,6 +95,7 @@ public struct MessageRichCardsStackView: View {
                 ForEach(approvals) { approval in
                     ToolApprovalCardView(
                         approval: approval,
+                        session: session,
                         l10n: session.languageCoordinator,
                         onApprove: { remember in onApproveTool(approval.id, remember) },
                         onCancel: { onCancelTool(approval.id) },
@@ -179,6 +180,44 @@ public struct UIChartCardView: View {
         )
     }
 
+    private var pieColorDomain: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for pt in points where seen.insert(pt.label).inserted {
+            out.append(pt.label)
+        }
+        return out
+    }
+
+    private var pieColorRange: [Color] {
+        let domain = pieColorDomain
+        let firstSeriesTone = chart.series.first?.resolvedTone
+        return domain.enumerated().map { idx, _ in
+            if idx == 0, let tone = firstSeriesTone {
+                return Self.color(for: tone, fallbackIndex: 0)
+            }
+            return Self.color(for: nil, fallbackIndex: idx)
+        }
+    }
+
+    private var seriesColorDomain: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for s in chart.series where seen.insert(s.name).inserted {
+            out.append(s.name)
+        }
+        return out
+    }
+
+    private var seriesColorRange: [Color] {
+        var seen = Set<String>()
+        var out: [Color] = []
+        for (idx, s) in chart.series.enumerated() where seen.insert(s.name).inserted {
+            out.append(Self.color(for: s.resolvedTone, fallbackIndex: idx))
+        }
+        return out
+    }
+
     @ViewBuilder
     private var chartBody: some View {
         switch chart.chartType {
@@ -191,6 +230,7 @@ public struct UIChartCardView: View {
                 )
                 .foregroundStyle(by: .value("Label", pt.label))
             }
+            .chartForegroundStyleScale(domain: pieColorDomain, range: pieColorRange)
             .chartOverlay { _ in
                 if chart.donut == true, let centerVal = chart.centerValue {
                     VStack(spacing: 2) {
@@ -225,6 +265,7 @@ public struct UIChartCardView: View {
                 .interpolationMethod(.catmullRom)
                 .symbol(Circle())
             }
+            .chartForegroundStyleScale(domain: seriesColorDomain, range: seriesColorRange)
             .chartOverlay { proxy in
                 hoverOverlay(proxy: proxy)
             }
@@ -238,6 +279,7 @@ public struct UIChartCardView: View {
                 .foregroundStyle(by: .value("Series", pt.seriesName))
                 .cornerRadius(4)
             }
+            .chartForegroundStyleScale(domain: seriesColorDomain, range: seriesColorRange)
             .chartOverlay { proxy in
                 hoverOverlay(proxy: proxy)
             }
@@ -538,6 +580,7 @@ public struct AskUserQuestionCardView: View {
     @State private var currentIndex: Int = 0
     @State private var selectedByQuestionID: [String: Set<String>] = [:]
     @State private var customTextByQuestionID: [String: String] = [:]
+    @State private var isSubmitting: Bool = false
     @FocusState private var isCustomInputFocused: Bool
 
     public init(
@@ -555,6 +598,13 @@ public struct AskUserQuestionCardView: View {
     private var activeItem: ToolQuestionItemDTO? {
         guard currentIndex < question.questions.count else { return nil }
         return question.questions[currentIndex]
+    }
+
+    private var hasValidAnswerForActiveItem: Bool {
+        guard let item = activeItem else { return false }
+        let hasSelected = !(selectedByQuestionID[item.id]?.isEmpty ?? true)
+        let hasCustom = !(customTextByQuestionID[item.id]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasSelected || hasCustom
     }
 
     public var body: some View {
@@ -618,6 +668,7 @@ public struct AskUserQuestionCardView: View {
                     )
                 )
                 .textFieldStyle(.plain)
+                .focusEffectDisabled()
                 .font(FairyTheme.Typography.body13)
                 .foregroundStyle(FairyTheme.inkPrimary)
                 .padding(.horizontal, 10)
@@ -629,6 +680,7 @@ public struct AskUserQuestionCardView: View {
                 )
                 .fairyFocusRing(isFocused: isCustomInputFocused, cornerRadius: 7)
                 .focused($isCustomInputFocused)
+                .disabled(isSubmitting)
 
                 HStack(spacing: 8) {
                     Text(l10n.localized("chat.question.or_reply_in_chat"))
@@ -639,7 +691,7 @@ public struct AskUserQuestionCardView: View {
 
                     Spacer(minLength: 4)
 
-                    Button(action: onSkip) {
+                    Button(action: handleSkip) {
                         Text(l10n.localized("chat.question.skip"))
                             .font(FairyTheme.Typography.caption12Medium)
                             .foregroundStyle(FairyTheme.inkSecondary)
@@ -649,6 +701,8 @@ public struct AskUserQuestionCardView: View {
                             .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+                    .opacity(isSubmitting ? 0.5 : 1.0)
 
                     Button(action: handleAdvanceOrSubmit) {
                         Text(primaryActionLabel)
@@ -660,6 +714,8 @@ public struct AskUserQuestionCardView: View {
                             .background(FairyTheme.accentPrimary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .disabled(!hasValidAnswerForActiveItem || isSubmitting)
+                    .opacity((!hasValidAnswerForActiveItem || isSubmitting) ? 0.45 : 1.0)
                 }
             }
         }
@@ -669,11 +725,14 @@ public struct AskUserQuestionCardView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
+        .onChange(of: question.status) { _, _ in
+            isSubmitting = false
+        }
         .background(
             QuestionSafeHotkeyMonitor(
-                isEnabled: question.status == .pending,
+                isEnabled: question.status == .pending && !isSubmitting,
                 onDigit: handleDigitHotkey,
-                onEscape: onSkip
+                onEscape: handleSkip
             )
         )
     }
@@ -720,17 +779,25 @@ public struct AskUserQuestionCardView: View {
     }
 
     private func handleDigitHotkey(_ digit: Int) {
-        guard let item = activeItem else { return }
+        guard !isSubmitting, let item = activeItem else { return }
         let idx = digit - 1
         guard idx >= 0 && idx < item.options.count else { return }
         toggleOption(item.options[idx].id, in: item)
     }
 
+    private func handleSkip() {
+        guard !isSubmitting else { return }
+        isSubmitting = true
+        onSkip()
+    }
+
     private func handleAdvanceOrSubmit() {
+        guard !isSubmitting, hasValidAnswerForActiveItem else { return }
         if currentIndex + 1 < question.questions.count {
             currentIndex += 1
             return
         }
+        isSubmitting = true
         let answers: [ToolQuestionAnswerDTO] = question.questions.map { item in
             let ids = Array(selectedByQuestionID[item.id] ?? [])
             let other = customTextByQuestionID[item.id]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -744,11 +811,92 @@ public struct AskUserQuestionCardView: View {
     }
 }
 
+/// Ensures only the latest active pending `AskUserQuestionCardView` in a window handles quick keys.
+@MainActor
+public final class ActiveQuestionHotkeyRegistry {
+    public static let shared = ActiveQuestionHotkeyRegistry()
+
+    private struct Entry {
+        let token: UUID
+        weak var window: NSWindow?
+    }
+
+    private var entries: [Entry] = []
+
+    public func register(token: UUID, window: NSWindow?) {
+        entries.removeAll { $0.token == token || $0.window == nil }
+        entries.append(Entry(token: token, window: window))
+    }
+
+    public func unregister(token: UUID) {
+        entries.removeAll { $0.token == token }
+    }
+
+    public func isActiveOwner(token: UUID, in window: NSWindow) -> Bool {
+        entries.removeAll { $0.window == nil }
+        return entries.last(where: { $0.window === window })?.token == token
+    }
+
+    public func resetForTesting() {
+        entries.removeAll()
+    }
+}
+
+/// Pure, testable guard evaluating whether `1..9` / `Esc` quick hotkeys may be intercepted
+/// by an `AskUserQuestionCardView` without hijacking modal sheets, background windows,
+/// text editors, or active CJK IME compositions.
+@MainActor
+public enum QuestionHotkeyGuard {
+    public static func shouldIntercept(
+        modifierFlags: NSEvent.ModifierFlags,
+        hostWindow: NSWindow?,
+        keyWindow: NSWindow?,
+        modalWindow: NSWindow?,
+        isActiveCardOwner: Bool
+    ) -> Bool {
+        guard modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            return false
+        }
+        guard modalWindow == nil else {
+            return false
+        }
+        guard let hostWindow, let keyWindow, hostWindow === keyWindow else {
+            return false
+        }
+        guard hostWindow.attachedSheet == nil else {
+            return false
+        }
+        guard isActiveCardOwner else {
+            return false
+        }
+        if let responder = keyWindow.firstResponder {
+            if responder is NSTextView || responder is NSTextField || responder is NSText {
+                return false
+            }
+            if let textInput = responder as? NSTextInputClient, textInput.hasMarkedText() {
+                return false
+            }
+        }
+        return true
+    }
+}
+
 /// Safe local keyDown monitor for `ask_user_question` (`1..9` & `Esc`).
 /// Strictly fires ONLY when:
-/// - No modal sheet is attached to the key window
-/// - First responder is NOT an `NSTextView` / `NSTextField`
-/// - First responder has NO active IME marked text (`!hasMarkedText()`).
+/// - Host view's window is the active `NSApp.keyWindow`
+/// - `NSApp.modalWindow == nil` and no modal sheet is attached
+/// - First responder is NOT an `NSTextView` / `NSTextField` / `NSText`
+/// - First responder has NO active IME marked text (`!hasMarkedText()`)
+/// - This card is the sole active/latest pending question card in the key window.
+private final class QuestionHotkeyHostView: NSView {
+    var onWindowChanged: ((NSWindow?) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChanged?(window)
+    }
+}
+
 private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
     let isEnabled: Bool
     let onDigit: @MainActor (Int) -> Void
@@ -759,12 +907,17 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView()
+        let view = QuestionHotkeyHostView()
+        context.coordinator.hostView = view
+        view.onWindowChanged = { [weak coordinator = context.coordinator] window in
+            coordinator?.handleWindowChanged(window)
+        }
         context.coordinator.update(isEnabled: isEnabled, onDigit: onDigit, onEscape: onEscape)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
         context.coordinator.update(isEnabled: isEnabled, onDigit: onDigit, onEscape: onEscape)
     }
 
@@ -774,18 +927,34 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
 
     @MainActor
     final class Coordinator {
+        weak var hostView: NSView?
+        private let ownershipToken = UUID()
+        private var isEnabled: Bool = false
         private var monitor: Any?
         private var onDigit: (@MainActor (Int) -> Void)?
         private var onEscape: (@MainActor () -> Void)?
+
+        func handleWindowChanged(_ window: NSWindow?) {
+            guard isEnabled else { return }
+            if let window {
+                ActiveQuestionHotkeyRegistry.shared.register(token: ownershipToken, window: window)
+            } else {
+                ActiveQuestionHotkeyRegistry.shared.unregister(token: ownershipToken)
+            }
+        }
 
         func update(
             isEnabled: Bool,
             onDigit: @escaping @MainActor (Int) -> Void,
             onEscape: @escaping @MainActor () -> Void
         ) {
+            self.isEnabled = isEnabled
             self.onDigit = onDigit
             self.onEscape = onEscape
             if isEnabled {
+                if let window = hostView?.window {
+                    ActiveQuestionHotkeyRegistry.shared.register(token: ownershipToken, window: window)
+                }
                 installIfNeeded()
             } else {
                 teardown()
@@ -796,7 +965,25 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self else { return event }
-                guard Self.isSafeToInterceptQuickKey(event: event) else { return event }
+                let hostWindow = self.hostView?.window
+                if let hostWindow {
+                    // Refresh ownership entry once the hosting NSView is attached to a window.
+                    if !ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: self.ownershipToken, in: hostWindow) {
+                        return event
+                    }
+                }
+                let isOwner = hostWindow.map {
+                    ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: self.ownershipToken, in: $0)
+                } ?? false
+                guard QuestionHotkeyGuard.shouldIntercept(
+                    modifierFlags: event.modifierFlags,
+                    hostWindow: hostWindow,
+                    keyWindow: NSApp.keyWindow,
+                    modalWindow: NSApp.modalWindow,
+                    isActiveCardOwner: isOwner
+                ) else {
+                    return event
+                }
                 if event.keyCode == 53 { // Escape
                     self.onEscape?()
                     return nil
@@ -813,28 +1000,11 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
         }
 
         func teardown() {
+            ActiveQuestionHotkeyRegistry.shared.unregister(token: ownershipToken)
             if let monitor {
                 NSEvent.removeMonitor(monitor)
                 self.monitor = nil
             }
-        }
-
-        private static func isSafeToInterceptQuickKey(event: NSEvent) -> Bool {
-            guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
-                return false
-            }
-            guard let window = NSApp.keyWindow, window.attachedSheet == nil else {
-                return false
-            }
-            if let responder = window.firstResponder {
-                if responder is NSTextView || responder is NSTextField {
-                    return false
-                }
-                if let textInput = responder as? NSTextInputClient, textInput.hasMarkedText() {
-                    return false
-                }
-            }
-            return true
         }
     }
 }
@@ -843,21 +1013,26 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
 
 public struct ToolApprovalCardView: View {
     public let approval: ToolApprovalDTO
+    public let session: AppSessionController?
     public let l10n: LanguageCoordinator
     public let onApprove: (Bool) -> Void
     public let onCancel: () -> Void
     public let onStop: () -> Void
 
     @State private var rememberForTurn: Bool = false
+    @State private var isSubmittingDecision: Bool = false
+    @State private var connectorIconImage: NSImage?
 
     public init(
         approval: ToolApprovalDTO,
+        session: AppSessionController? = nil,
         l10n: LanguageCoordinator,
         onApprove: @escaping (Bool) -> Void,
         onCancel: @escaping () -> Void,
         onStop: @escaping () -> Void
     ) {
         self.approval = approval
+        self.session = session
         self.l10n = l10n
         self.onApprove = onApprove
         self.onCancel = onCancel
@@ -946,7 +1121,11 @@ public struct ToolApprovalCardView: View {
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
 
-                    Button(action: onCancel) {
+                    Button {
+                        guard !isSubmittingDecision else { return }
+                        isSubmittingDecision = true
+                        onCancel()
+                    } label: {
                         Text(l10n.localized("chat.approval.reject"))
                             .font(FairyTheme.Typography.caption12Medium)
                             .foregroundStyle(FairyTheme.inkPrimary)
@@ -959,8 +1138,12 @@ public struct ToolApprovalCardView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isSubmittingDecision)
+                    .opacity(isSubmittingDecision ? 0.5 : 1.0)
 
                     Button {
+                        guard !isSubmittingDecision else { return }
+                        isSubmittingDecision = true
                         onApprove(!isDestructive && rememberForTurn)
                     } label: {
                         Text(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: localeCode))
@@ -974,6 +1157,8 @@ public struct ToolApprovalCardView: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .disabled(isSubmittingDecision)
+                    .opacity(isSubmittingDecision ? 0.5 : 1.0)
                 }
             } else if approval.status == .executing {
                 HStack {
@@ -983,10 +1168,15 @@ public struct ToolApprovalCardView: View {
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkSecondary)
                     Spacer()
-                    Button(l10n.localized("chat.approval.stop"), action: onStop)
-                        .buttonStyle(.plain)
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.semanticDanger)
+                    Button(l10n.localized("chat.approval.stop")) {
+                        guard !isSubmittingDecision else { return }
+                        isSubmittingDecision = true
+                        onStop()
+                    }
+                    .buttonStyle(.plain)
+                    .font(FairyTheme.Typography.caption12Medium)
+                    .foregroundStyle(FairyTheme.semanticDanger)
+                    .disabled(isSubmittingDecision)
                 }
             }
         }
@@ -999,20 +1189,43 @@ public struct ToolApprovalCardView: View {
                     lineWidth: FairyTheme.hairlineWidth
                 )
         )
+        .onChange(of: approval.status) { _, _ in
+            isSubmittingDecision = false
+        }
+        .task(id: approval.resolvedConnectorIconURL) {
+            await loadAuthenticatedConnectorIcon()
+        }
     }
 
     @ViewBuilder
     private var connectorIconView: some View {
-        if let rawURL = approval.resolvedConnectorIconURL, let url = URL(string: rawURL) {
-            AsyncImage(url: url) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                fallbackConnectorGlyph
-            }
-            .frame(width: 18, height: 18)
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        if let image = connectorIconImage {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 18, height: 18)
+                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         } else {
             fallbackConnectorGlyph
+        }
+    }
+
+    private func loadAuthenticatedConnectorIcon() async {
+        guard let iconPath = approval.resolvedConnectorIconURL,
+              !iconPath.isEmpty,
+              let client = try? session?.activeAPIClient() else {
+            connectorIconImage = nil
+            return
+        }
+        do {
+            let payload = try await client.fetchConnectorIcon(urlPath: iconPath)
+            guard !payload.data.isEmpty, let image = NSImage(data: payload.data) else {
+                connectorIconImage = nil
+                return
+            }
+            connectorIconImage = image
+        } catch {
+            connectorIconImage = nil
         }
     }
 

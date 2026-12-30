@@ -115,11 +115,14 @@ public actor MarkdownPrecomputeActor {
 
     private var blockCache: [MarkdownBlockCacheKey: PrecomputedMarkdownBlock] = [:]
     private var incrementalStates: [String: IncrementalMarkdownState] = [:]
+    private var incrementalStateOrder: [String] = []
     private var lruKeys: [MarkdownBlockCacheKey] = []
     private let maxCacheEntries: Int
+    private let maxIncrementalStates: Int
 
-    public init(maxCacheEntries: Int = 1024) {
+    public init(maxCacheEntries: Int = 1024, maxIncrementalStates: Int = 64) {
         self.maxCacheEntries = max(64, maxCacheEntries)
+        self.maxIncrementalStates = max(8, maxIncrementalStates)
     }
 
     public func precompute(
@@ -134,9 +137,12 @@ public actor MarkdownPrecomputeActor {
         if !isStreaming {
             state.finalize()
         }
-        incrementalStates[messageID] = state
-
         let blocks = state.allBlocks
+        if isStreaming {
+            storeIncrementalState(state, for: messageID)
+        } else {
+            evictIncrementalState(for: messageID)
+        }
         var results: [PrecomputedMarkdownBlock] = []
         results.reserveCapacity(blocks.count)
 
@@ -180,11 +186,34 @@ public actor MarkdownPrecomputeActor {
     public func clearCache() {
         blockCache.removeAll()
         incrementalStates.removeAll()
+        incrementalStateOrder.removeAll()
         lruKeys.removeAll()
     }
 
     public func cacheCount() -> Int {
         blockCache.count
+    }
+
+    public func incrementalStateCount() -> Int {
+        incrementalStates.count
+    }
+
+    public func evictIncrementalState(for messageID: String) {
+        incrementalStates.removeValue(forKey: messageID)
+        incrementalStateOrder.removeAll { $0 == messageID }
+    }
+
+    private func storeIncrementalState(_ state: IncrementalMarkdownState, for messageID: String) {
+        incrementalStates[messageID] = state
+        incrementalStateOrder.removeAll { $0 == messageID }
+        incrementalStateOrder.append(messageID)
+        if incrementalStateOrder.count > maxIncrementalStates {
+            let overflow = incrementalStateOrder.count - maxIncrementalStates
+            for evictedID in incrementalStateOrder.prefix(overflow) {
+                incrementalStates.removeValue(forKey: evictedID)
+            }
+            incrementalStateOrder.removeFirst(overflow)
+        }
     }
 
     private func store(_ value: PrecomputedMarkdownBlock, forKey key: MarkdownBlockCacheKey) {

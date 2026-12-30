@@ -15,11 +15,23 @@ public final class AssistantBubbleRowView: NSView {
     public static let bubblePaddingV: CGFloat = 11
     public static let blockSpacing: CGFloat = 8
 
+    private struct BlockRenderSignature: Equatable {
+        let id: String
+        let contentHash: UInt64
+        let tokenCount: Int
+        let widthBucket: Int
+        let isDark: Bool
+    }
+
     public let session: AppSessionController
     public private(set) var measuredSize: NSSize = NSSize(width: 240, height: 40)
+    /// Telemetry counter tracking how many individual block subviews were instantiated (used by P0-2 tests).
+    public private(set) var blockViewCreationCount: Int = 0
 
     private let bubbleLayerView = NSView()
     private var blockViews: [NSView] = []
+    private var renderedSignatures: [BlockRenderSignature] = []
+    private var renderedSizes: [NSSize] = []
     private var currentMessageID: String = ""
     private var currentMarkdown: String = ""
     private var currentIsStreaming: Bool = false
@@ -49,7 +61,7 @@ public final class AssistantBubbleRowView: NSView {
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyAppearanceColors()
-        rebuildBlockSubviews(maxWidth: max(200, lastLayoutMaxWidth))
+        syncBlockSubviews(maxWidth: max(200, lastLayoutMaxWidth))
     }
 
     public func configure(
@@ -61,24 +73,36 @@ public final class AssistantBubbleRowView: NSView {
     ) {
         let clampedMax = min(Self.maxBubbleWidth, max(180, maxWidth))
         let contentChanged = (currentMessageID != messageID || currentMarkdown != markdown || currentIsStreaming != isStreaming)
-        let widthChanged = abs(clampedMax - lastLayoutMaxWidth) > 1.0
+        let widthChanged = abs(clampedMax - lastLayoutMaxWidth) > 0.5
+
+        if !contentChanged && !widthChanged && !blockViews.isEmpty {
+            return
+        }
 
         currentMessageID = messageID
         currentMarkdown = markdown
         currentIsStreaming = isStreaming
         lastLayoutMaxWidth = clampedMax
 
-        if !contentChanged && !widthChanged && !blockViews.isEmpty {
-            return
-        }
-
-        // Synchronous immediate parse for zero-blank first frame; background actor warms highlight cache.
-        let parsed = MarkdownBlockParser.parse(markdown)
         let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
         let innerWidth = clampedMax - Self.bubblePaddingH * 2
 
         if currentBlocks.isEmpty || contentChanged {
+            let parsed = MarkdownBlockParser.parse(markdown)
+            let previousBlocks = currentBlocks
             currentBlocks = parsed.enumerated().map { idx, blk in
+                // Reuse existing highlighted tokens for unchanged historical code blocks.
+                if idx < previousBlocks.count,
+                   previousBlocks[idx].block.contentHash == blk.contentHash,
+                   previousBlocks[idx].block.kind == blk.kind {
+                    return PrecomputedMarkdownBlock(
+                        id: blk.id,
+                        blockIndex: idx,
+                        block: blk,
+                        estimatedHeight: previousBlocks[idx].estimatedHeight,
+                        highlightedCodeTokens: previousBlocks[idx].highlightedCodeTokens
+                    )
+                }
                 let tokens: [HighlightToken]?
                 if case .codeBlock(let lang, let code, _) = blk.kind {
                     tokens = NativeHighlighter.highlight(code, language: lang)
@@ -95,9 +119,11 @@ public final class AssistantBubbleRowView: NSView {
             }
         }
 
-        rebuildBlockSubviews(maxWidth: clampedMax)
+        syncBlockSubviews(maxWidth: clampedMax)
 
-        // Also feed the background precompute actor so LRU block cache stays populated.
+        guard contentChanged else { return }
+
+        // Warm the background precompute actor cache; ignore estimatedHeight differences when comparing.
         precomputeTask?.cancel()
         precomputeTask = Task { [weak self] in
             let computed = await MarkdownPrecomputeActor.shared.precompute(
@@ -109,11 +135,16 @@ public final class AssistantBubbleRowView: NSView {
             )
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.currentMessageID == messageID, self.currentMarkdown == markdown else { return }
-                if self.currentBlocks != computed {
+                guard let self,
+                      self.currentMessageID == messageID,
+                      self.currentMarkdown == markdown else { return }
+                if !Self.blocksContentEqual(self.currentBlocks, computed) {
+                    let oldSize = self.measuredSize
                     self.currentBlocks = computed
-                    self.rebuildBlockSubviews(maxWidth: clampedMax)
-                    onAsyncRelayout()
+                    self.syncBlockSubviews(maxWidth: self.lastLayoutMaxWidth)
+                    if abs(self.measuredSize.height - oldSize.height) > 0.5 || abs(self.measuredSize.width - oldSize.width) > 0.5 {
+                        onAsyncRelayout()
+                    }
                 }
             }
         }
@@ -121,8 +152,27 @@ public final class AssistantBubbleRowView: NSView {
 
     public func relayout(maxWidth: CGFloat) {
         let clampedMax = min(Self.maxBubbleWidth, max(180, maxWidth))
+        if abs(clampedMax - lastLayoutMaxWidth) <= 0.5 && !blockViews.isEmpty {
+            return
+        }
         lastLayoutMaxWidth = clampedMax
-        rebuildBlockSubviews(maxWidth: clampedMax)
+        syncBlockSubviews(maxWidth: clampedMax)
+    }
+
+    private static func blocksContentEqual(
+        _ lhs: [PrecomputedMarkdownBlock],
+        _ rhs: [PrecomputedMarkdownBlock]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) {
+            if a.id != b.id
+                || a.blockIndex != b.blockIndex
+                || a.block != b.block
+                || a.highlightedCodeTokens != b.highlightedCodeTokens {
+                return false
+            }
+        }
+        return true
     }
 
     private func applyAppearanceColors() {
@@ -132,43 +182,92 @@ public final class AssistantBubbleRowView: NSView {
         }
     }
 
-    private func rebuildBlockSubviews(maxWidth: CGFloat) {
+    private func syncBlockSubviews(maxWidth: CGFloat) {
         applyAppearanceColors()
-        for view in blockViews {
-            view.removeFromSuperview()
-        }
-        blockViews.removeAll(keepingCapacity: true)
 
         let innerMaxWidth = max(120, maxWidth - Self.bubblePaddingH * 2)
+        let widthBucket = Int((innerMaxWidth * 2.0).rounded())
+        let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
         var cursorY: CGFloat = Self.bubblePaddingV
         var maxUsedWidth: CGFloat = 0
 
         if currentBlocks.isEmpty {
-            let emptyLabel = makeReadOnlyTextView(
-                attributed: NSAttributedString(
-                    string: currentMarkdown,
-                    attributes: MarkdownAttributedBuilder.baseAttributes(isDark: FairyTheme.isDarkAppearance(effectiveAppearance))
-                ),
-                maxWidth: innerMaxWidth
+            let emptySig = BlockRenderSignature(
+                id: "__empty__",
+                contentHash: UInt64(bitPattern: Int64(currentMarkdown.hashValue)),
+                tokenCount: 0,
+                widthBucket: widthBucket,
+                isDark: isDark
             )
-            let size = emptyLabel.intrinsicSize
-            emptyLabel.frame = NSRect(x: Self.bubblePaddingH, y: cursorY, width: size.width, height: size.height)
-            bubbleLayerView.addSubview(emptyLabel)
-            blockViews.append(emptyLabel)
-            maxUsedWidth = max(maxUsedWidth, size.width)
-            cursorY += size.height
+            if renderedSignatures.count == 1, renderedSignatures[0] == emptySig, let existing = blockViews.first, let size = renderedSizes.first {
+                existing.frame = NSRect(x: Self.bubblePaddingH, y: cursorY, width: size.width, height: size.height)
+                maxUsedWidth = max(maxUsedWidth, size.width)
+                cursorY += size.height
+            } else {
+                for view in blockViews { view.removeFromSuperview() }
+                blockViews.removeAll(keepingCapacity: true)
+                renderedSignatures.removeAll(keepingCapacity: true)
+                renderedSizes.removeAll(keepingCapacity: true)
+
+                let emptyLabel = makeReadOnlyTextView(
+                    attributed: NSAttributedString(
+                        string: currentMarkdown,
+                        attributes: MarkdownAttributedBuilder.baseAttributes(isDark: isDark)
+                    ),
+                    maxWidth: innerMaxWidth
+                )
+                let size = emptyLabel.intrinsicSize
+                emptyLabel.frame = NSRect(x: Self.bubblePaddingH, y: cursorY, width: size.width, height: size.height)
+                bubbleLayerView.addSubview(emptyLabel)
+                blockViews.append(emptyLabel)
+                renderedSignatures.append(emptySig)
+                renderedSizes.append(size)
+                blockViewCreationCount += 1
+                maxUsedWidth = max(maxUsedWidth, size.width)
+                cursorY += size.height
+            }
         } else {
-            let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+            // Trim extra trailing views if block count shrank.
+            while blockViews.count > currentBlocks.count {
+                blockViews.removeLast().removeFromSuperview()
+                if renderedSignatures.count > currentBlocks.count { renderedSignatures.removeLast() }
+                if renderedSizes.count > currentBlocks.count { renderedSizes.removeLast() }
+            }
+
             for (idx, item) in currentBlocks.enumerated() {
                 if idx > 0 {
                     cursorY += Self.blockSpacing
                 }
-                let (view, size) = makeBlockView(item, maxWidth: innerMaxWidth, isDark: isDark)
-                view.frame = NSRect(x: Self.bubblePaddingH, y: cursorY, width: size.width, height: size.height)
-                bubbleLayerView.addSubview(view)
-                blockViews.append(view)
-                maxUsedWidth = max(maxUsedWidth, size.width)
-                cursorY += size.height
+                let sig = BlockRenderSignature(
+                    id: item.id,
+                    contentHash: item.block.contentHash,
+                    tokenCount: item.highlightedCodeTokens?.count ?? 0,
+                    widthBucket: widthBucket,
+                    isDark: isDark
+                )
+                if idx < blockViews.count, idx < renderedSignatures.count, renderedSignatures[idx] == sig {
+                    let size = renderedSizes[idx]
+                    blockViews[idx].frame = NSRect(x: Self.bubblePaddingH, y: cursorY, width: size.width, height: size.height)
+                    maxUsedWidth = max(maxUsedWidth, size.width)
+                    cursorY += size.height
+                } else {
+                    let (view, size) = makeBlockView(item, maxWidth: innerMaxWidth, isDark: isDark)
+                    blockViewCreationCount += 1
+                    view.frame = NSRect(x: Self.bubblePaddingH, y: cursorY, width: size.width, height: size.height)
+                    if idx < blockViews.count {
+                        blockViews[idx].removeFromSuperview()
+                        blockViews[idx] = view
+                        renderedSignatures[idx] = sig
+                        renderedSizes[idx] = size
+                    } else {
+                        blockViews.append(view)
+                        renderedSignatures.append(sig)
+                        renderedSizes.append(size)
+                    }
+                    bubbleLayerView.addSubview(view)
+                    maxUsedWidth = max(maxUsedWidth, size.width)
+                    cursorY += size.height
+                }
             }
         }
 
@@ -291,8 +390,39 @@ private final class CodeBlockMacView: NSView {
         let codeFont = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         let highlighted = MarkdownAttributedBuilder.highlightedCode(code: code, tokens: tokens, font: codeFont)
 
-        let codeTextView = StaticSelectableTextView(attributedString: highlighted, maxWidth: max(120, width - 24))
-        let contentHeight = max(24, codeTextView.intrinsicSize.height)
+        // Unconstrained text container width (`greatestFiniteMagnitude` + `widthTracksTextView = false`)
+        // so long code lines never soft-wrap and horizontal scrolling works natively.
+        let visibleScrollWidth = max(100, width - 24)
+        let textStorage = NSTextStorage(attributedString: highlighted)
+        let layoutManager = NSLayoutManager()
+        let textContainer = NSTextContainer(
+            size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        )
+        textContainer.widthTracksTextView = false
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
+        textStorage.addLayoutManager(layoutManager)
+
+        layoutManager.ensureLayout(for: textContainer)
+        let usedRect = layoutManager.usedRect(for: textContainer)
+        let contentWidth = max(visibleScrollWidth, ceil(usedRect.width) + 6)
+        let contentHeight = max(24, ceil(usedRect.height) + 4)
+
+        let codeTextView = NSTextView(
+            frame: NSRect(x: 0, y: 0, width: contentWidth, height: contentHeight),
+            textContainer: textContainer
+        )
+        codeTextView.isEditable = false
+        codeTextView.isSelectable = true
+        codeTextView.drawsBackground = false
+        codeTextView.isRichText = true
+        codeTextView.importsGraphics = false
+        codeTextView.isHorizontallyResizable = true
+        codeTextView.isVerticallyResizable = false
+        codeTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: contentHeight)
+        codeTextView.textContainerInset = .zero
+        codeTextView.focusRingType = .none
+
         self.measuredHeight = headerHeight + contentHeight + 18
 
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: measuredHeight))
@@ -325,13 +455,12 @@ private final class CodeBlockMacView: NSView {
         }
         addSubview(hairline)
 
-        let scroll = NSScrollView(frame: NSRect(x: 12, y: headerHeight + 8, width: max(100, width - 24), height: contentHeight + 4))
+        let scroll = NSScrollView(frame: NSRect(x: 12, y: headerHeight + 8, width: visibleScrollWidth, height: contentHeight + 4))
         scroll.drawsBackground = false
         scroll.hasHorizontalScroller = true
         scroll.hasVerticalScroller = false
         scroll.autohidesScrollers = true
         scroll.documentView = codeTextView
-        codeTextView.frame = NSRect(x: 0, y: 0, width: max(width - 24, codeTextView.intrinsicSize.width), height: contentHeight)
         addSubview(scroll)
     }
 

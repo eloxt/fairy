@@ -182,4 +182,348 @@ final class SidebarAndShellTests: XCTestCase {
         XCTAssertFalse(shouldClose, "MainWindowController must intercept close and hide window instead of exiting")
         controller.tearDownWorkspace()
     }
+
+    // MARK: - 5. P0-1 FairySplitView Top 32pt Three-Column Hit Testing
+
+    @MainActor
+    func testFairySplitViewTop32ptHitTestResolvesAllThreeColumnsWithoutDoubleConversion() {
+        final class PassThroughView: NSView {
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1220, height: 760))
+        let split = FairySplitView(frame: container.bounds)
+        split.isVertical = true
+        container.addSubview(split)
+
+        let col0 = NSView(frame: NSRect(x: 0, y: 0, width: 268, height: 760))
+        let col1 = NSView(frame: NSRect(x: 268, y: 0, width: 632, height: 760))
+        let col2 = NSView(frame: NSRect(x: 900, y: 0, width: 320, height: 760))
+        let passThroughOverlay = PassThroughView(frame: NSRect(x: 0, y: 0, width: 1220, height: 32))
+
+        split.addSubview(col0)
+        split.addSubview(col1)
+        split.addSubview(col2)
+        split.addSubview(passThroughOverlay)
+
+        // Note: container is non-flipped while split is flipped; convert(point, from: superview) converts from container.
+        // Test hitTest at local y = 16pt (inside top 32pt safe strip) across all 3 columns.
+        let p0 = split.convert(NSPoint(x: 40, y: 16), to: container)
+        let p1 = split.convert(NSPoint(x: 420, y: 16), to: container)
+        let p2 = split.convert(NSPoint(x: 1050, y: 16), to: container)
+
+        XCTAssertTrue(split.hitTest(p0) === col0, "Column 0 at origin.x = 0 must resolve cleanly at y = 16pt")
+        XCTAssertTrue(split.hitTest(p1) === col1, "Column 1 at origin.x = 268 must resolve cleanly at y = 16pt")
+        XCTAssertTrue(split.hitTest(p2) === col2, "Column 2 at origin.x = 900 must resolve cleanly at y = 16pt")
+    }
+
+    // MARK: - 6. P1-2 Q4 Hover Action Bar Deducts Top & Bottom Floating Insets
+
+    func testHoverActionBarDeductsSafeTopAndBottomInsetsForTallBubble() throws {
+        let barSize = CGSize(width: 56, height: 26)
+        let visibleRect = CGRect(x: 0, y: 0, width: 760, height: 600)
+        let tallBubble = CGRect(x: 30, y: 20, width: 540, height: 1200)
+
+        let layout = try XCTUnwrap(
+            HoverActionBarLayout.calculate(
+                bubbleFrame: tallBubble,
+                visibleRect: visibleRect,
+                barSize: barSize,
+                isUserMessage: false,
+                containerWidth: 760,
+                safeTopInset: 56,
+                safeBottomInset: 116
+            )
+        )
+        XCTAssertTrue(layout.isClampedToViewport)
+        // Effective safe bottom is 600 - 116 = 484; clamped Y = 484 - 26 - 8 = 450.
+        XCTAssertEqual(layout.origin.y, 450)
+        XCTAssertLessThanOrEqual(layout.origin.y + barSize.height, 600 - 116)
+    }
+
+    // MARK: - 7. P1-6 AskUserQuestion Hotkey Guard & Active Card Ownership
+
+    @MainActor
+    func testAskUserQuestionHotkeyGuardChecksWindowModalFocusIMEAndSingleActiveOwner() {
+        ActiveQuestionHotkeyRegistry.shared.resetForTesting()
+        defer { ActiveQuestionHotkeyRegistry.shared.resetForTesting() }
+
+        let mainWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let otherWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+
+        let card1 = UUID()
+        let card2 = UUID()
+        ActiveQuestionHotkeyRegistry.shared.register(token: card1, window: mainWindow)
+        ActiveQuestionHotkeyRegistry.shared.register(token: card2, window: mainWindow)
+        XCTAssertFalse(ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: card1, in: mainWindow))
+        XCTAssertTrue(ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: card2, in: mainWindow))
+
+        // Allowed when keyWindow matches, no modalWindow, no text input focus, and card is active owner.
+        XCTAssertTrue(
+            QuestionHotkeyGuard.shouldIntercept(
+                modifierFlags: [],
+                hostWindow: mainWindow,
+                keyWindow: mainWindow,
+                modalWindow: nil,
+                isActiveCardOwner: true
+            )
+        )
+
+        // Blocked when another window is key, modal window is open, modifier pressed, or not active owner.
+        XCTAssertFalse(
+            QuestionHotkeyGuard.shouldIntercept(
+                modifierFlags: [],
+                hostWindow: mainWindow,
+                keyWindow: otherWindow,
+                modalWindow: nil,
+                isActiveCardOwner: true
+            )
+        )
+        XCTAssertFalse(
+            QuestionHotkeyGuard.shouldIntercept(
+                modifierFlags: [],
+                hostWindow: mainWindow,
+                keyWindow: mainWindow,
+                modalWindow: otherWindow,
+                isActiveCardOwner: true
+            )
+        )
+        XCTAssertFalse(
+            QuestionHotkeyGuard.shouldIntercept(
+                modifierFlags: [.command],
+                hostWindow: mainWindow,
+                keyWindow: mainWindow,
+                modalWindow: nil,
+                isActiveCardOwner: true
+            )
+        )
+        XCTAssertFalse(
+            QuestionHotkeyGuard.shouldIntercept(
+                modifierFlags: [],
+                hostWindow: mainWindow,
+                keyWindow: mainWindow,
+                modalWindow: nil,
+                isActiveCardOwner: false
+            )
+        )
+
+        // Blocked when firstResponder is an NSTextView (e.g., Composer or Find field).
+        let editor = FairyComposerTextView()
+        mainWindow.contentView?.addSubview(editor)
+        _ = mainWindow.makeFirstResponder(editor)
+        XCTAssertFalse(
+            QuestionHotkeyGuard.shouldIntercept(
+                modifierFlags: [],
+                hostWindow: mainWindow,
+                keyWindow: mainWindow,
+                modalWindow: nil,
+                isActiveCardOwner: true
+            )
+        )
+    }
+
+    // MARK: - 8. P1-12 Admin Handoff SSO URL Assembly & 401 Refresh Retry + P2-9 Reorder / Default Bot Protection
+
+    @MainActor
+    func testAdminHandoffURLAssemblyReorderAndDefaultBotDeleteProtection() async throws {
+        final class ShellMockTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _handler: @Sendable (HTTPRequest) async throws -> HTTPResponse
+            private var _requests: [HTTPRequest] = []
+
+            init(_ handler: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse) {
+                self._handler = handler
+            }
+
+            var requests: [HTTPRequest] {
+                lock.withLock { _requests }
+            }
+
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                lock.withLock { _requests.append(request) }
+                let h = lock.withLock { _handler }
+                return try await h(request)
+            }
+
+            func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+                try await send(request)
+            }
+
+            func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+                HTTPStreamResponse(statusCode: 200, headers: [:], chunks: AsyncThrowingStream { $0.finish() })
+            }
+        }
+
+        let suite = "com.eloxt.fairy.tests.ws.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let adminUser = UserDTO(
+            id: "u-admin",
+            email: "admin@fairy.test",
+            nickname: "Admin",
+            role: .admin,
+            status: .active,
+            tokenVersion: 1,
+            createdAt: now,
+            updatedAt: now
+        )
+        let defaultBot = BotDTO(
+            id: "bot-default",
+            userID: "u-admin",
+            name: "Fairy",
+            avatarIcon: "clover",
+            avatarColor: "graphite",
+            sortOrder: 0,
+            pinnedOrder: 0,
+            isPinned: true,
+            isDefault: true,
+            createdAt: now,
+            updatedAt: now
+        )
+        let customBot = BotDTO(
+            id: "bot-custom",
+            userID: "u-admin",
+            name: "Research",
+            avatarIcon: "sparkle",
+            avatarColor: "cobalt",
+            sortOrder: 1,
+            pinnedOrder: 1,
+            isPinned: false,
+            isDefault: false,
+            createdAt: now,
+            updatedAt: now
+        )
+
+        let authResp = AuthResponse(
+            accessToken: "stale-admin-token",
+            accessExpiresAt: now.addingTimeInterval(3600),
+            refreshToken: "admin-refresh-token",
+            refreshExpiresAt: now.addingTimeInterval(86400),
+            user: adminUser
+        )
+        let refreshedAuthResp = AuthResponse(
+            accessToken: "fresh-admin-token",
+            accessExpiresAt: now.addingTimeInterval(3600),
+            refreshToken: "admin-refresh-token-2",
+            refreshExpiresAt: now.addingTimeInterval(86400),
+            user: adminUser
+        )
+        let loginData = try FairyJSON.encoder.encode(APIResponse(data: authResp, error: nil))
+        let refreshData = try FairyJSON.encoder.encode(APIResponse(data: refreshedAuthResp, error: nil))
+        let reorderedBot = BotDTO(
+            id: "bot-custom",
+            userID: "u-admin",
+            name: "Research",
+            avatarIcon: "sparkle",
+            avatarColor: "cobalt",
+            sortOrder: 0,
+            pinnedOrder: 0,
+            isPinned: true,
+            isDefault: false,
+            createdAt: now,
+            updatedAt: now
+        )
+        let reorderedDefaultBot = BotDTO(
+            id: "bot-default",
+            userID: "u-admin",
+            name: "Fairy",
+            avatarIcon: "clover",
+            avatarColor: "graphite",
+            sortOrder: 1,
+            pinnedOrder: 1,
+            isPinned: true,
+            isDefault: true,
+            createdAt: now,
+            updatedAt: now
+        )
+        let organizeData = try FairyJSON.encoder.encode(
+            APIResponse(data: OrganizeBotResponse(bot: reorderedBot, bots: [reorderedBot, reorderedDefaultBot]), error: nil)
+        )
+        let deletedData = try FairyJSON.encoder.encode(APIResponse(data: DeletedResponse(deleted: true), error: nil))
+
+        let transport = ShellMockTransport { req in
+            switch req.url.path {
+            case "/v1/auth/login":
+                return HTTPResponse(statusCode: 200, body: loginData)
+            case "/v1/auth/refresh":
+                return HTTPResponse(statusCode: 200, body: refreshData)
+            case "/v1/auth/admin-handoff":
+                if req.headers["Authorization"] == "Bearer stale-admin-token" {
+                    return HTTPResponse(statusCode: 401)
+                }
+                return HTTPResponse(statusCode: 200, body: Data(#"{"data":{"code":"one-time-sso-xyz","expires_in":30}}"#.utf8))
+            case "/v1/admin/users":
+                return HTTPResponse(statusCode: 200, body: Data(#"{"data":{"users":[{"id":"u-p1","email":"p1@fairy.test","nickname":"P1","role":"user","status":"pending","token_version":1,"created_at":"2026-12-30T00:00:00Z","updated_at":"2026-12-30T00:00:00Z"}]}}"#.utf8))
+            case "/v1/bots/bot-custom/organize":
+                return HTTPResponse(statusCode: 200, body: organizeData)
+            case "/v1/bots/bot-custom":
+                return HTTPResponse(statusCode: 200, body: deletedData)
+            default:
+                return HTTPResponse(statusCode: 404)
+            }
+        }
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults),
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await session.login(email: "admin@fairy.test", password: "password123")
+
+        var openedURLs: [URL] = []
+        let workspace = WorkspaceStore(
+            session: session,
+            defaults: defaults,
+            externalURLOpener: { url in
+                openedURLs.append(url)
+                return true
+            }
+        )
+        workspace.seedForPreviewOrTest(bots: [defaultBot, customBot], selectedBotID: defaultBot.id)
+
+        // 1. Admin handoff transparently handles 401 refresh retry and opens exact /admin/sso#code=... URL.
+        let url = try await workspace.openAdminConsole()
+        XCTAssertEqual(url.absoluteString, "https://fairy.eloxt.cn/admin/sso#code=one-time-sso-xyz")
+        XCTAssertEqual(openedURLs, [url])
+
+        // 2. Pending admin user badge count queries via FairyAPIClient.
+        await workspace.refreshPendingAdminUserCount()
+        XCTAssertEqual(workspace.pendingAdminUserCount, 1)
+
+        // 3. Drag-drop reorder updates pinned bots order.
+        await workspace.reorderBot(customBot.id, isPinned: true, targetIndex: 0, orderedBotIDs: [customBot.id, defaultBot.id])
+        XCTAssertEqual(workspace.pinnedBots.first?.id, customBot.id)
+
+        // 4. Default Fairy bot is strictly protected from deletion.
+        do {
+            try await workspace.deleteBot(id: defaultBot.id)
+            XCTFail("Deleting default bot must throw defaultBotProtected")
+        } catch let apiError as FairyAPIError {
+            if case .httpError(let status, let dto) = apiError {
+                XCTAssertEqual(status, 403)
+                XCTAssertEqual(dto?.code, .defaultBotProtected)
+            } else {
+                XCTFail("Unexpected error: \(apiError)")
+            }
+        }
+
+        // 5. Non-default bot deletes cleanly.
+        try await workspace.deleteBot(id: customBot.id)
+        XCTAssertFalse(workspace.bots.contains(where: { $0.id == customBot.id }))
+    }
 }

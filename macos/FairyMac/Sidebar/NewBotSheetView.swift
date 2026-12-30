@@ -80,6 +80,7 @@ public struct NewBotSheetView: View {
 
                 TextField(l10n.localized("new_bot.name_placeholder"), text: $name)
                     .textFieldStyle(.plain)
+                    .focusEffectDisabled()
                     .font(FairyTheme.Typography.body14)
                     .foregroundStyle(FairyTheme.inkPrimary)
                     .padding(.horizontal, 10)

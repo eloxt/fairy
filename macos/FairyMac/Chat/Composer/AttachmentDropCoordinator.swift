@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 public final class AttachmentDropCoordinatorView: NSView {
     public var onFilesDropped: (([URL]) -> Void)?
+    public var onImageDropped: ((NSImage) -> Void)?
     public var onDragActiveChanged: ((Bool) -> Void)?
 
     private var isDragTargeted: Bool = false {
@@ -35,7 +36,7 @@ public final class AttachmentDropCoordinatorView: NSView {
     }
 
     public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard !extractFileURLs(from: sender).isEmpty else {
+        guard hasDroppableContent(in: sender) else {
             return []
         }
         isDragTargeted = true
@@ -43,7 +44,7 @@ public final class AttachmentDropCoordinatorView: NSView {
     }
 
     public override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        extractFileURLs(from: sender).isEmpty ? [] : .copy
+        hasDroppableContent(in: sender) ? .copy : []
     }
 
     public override func draggingExited(_ sender: (any NSDraggingInfo)?) {
@@ -53,9 +54,23 @@ public final class AttachmentDropCoordinatorView: NSView {
     public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         isDragTargeted = false
         let urls = extractFileURLs(from: sender)
-        guard !urls.isEmpty else { return false }
-        onFilesDropped?(urls)
-        return true
+        if !urls.isEmpty {
+            onFilesDropped?(urls)
+            return true
+        }
+        if let image = extractImage(from: sender) {
+            onImageDropped?(image)
+            return true
+        }
+        return false
+    }
+
+    private func hasDroppableContent(in info: any NSDraggingInfo) -> Bool {
+        if !extractFileURLs(from: info).isEmpty {
+            return true
+        }
+        let types = Set(info.draggingPasteboard.types ?? [])
+        return types.contains(.png) || types.contains(.tiff)
     }
 
     private func extractFileURLs(from info: any NSDraggingInfo) -> [URL] {
@@ -67,6 +82,14 @@ public final class AttachmentDropCoordinatorView: NSView {
             return []
         }
         return urls.filter(\.isFileURL)
+    }
+
+    private func extractImage(from info: any NSDraggingInfo) -> NSImage? {
+        let pb = info.draggingPasteboard
+        guard let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage] else {
+            return nil
+        }
+        return images.first
     }
 
     private func updateHighlightBorder() {

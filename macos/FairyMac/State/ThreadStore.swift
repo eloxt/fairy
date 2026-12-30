@@ -45,6 +45,7 @@ public final class BotThreadState {
     public let botID: String
     public var ledger: ThreadLedger
     public var hasLoadedInitial: Bool = false
+    public var needsRefresh: Bool = false
     public var isLoadingInitial: Bool = false
     public var isLoadingOlder: Bool = false
     public var isSending: Bool = false
@@ -99,17 +100,24 @@ public final class ThreadStore {
 
     private var runStreamTasks: [String: Task<Void, Never>] = [:]
     private var activeRunIDByBot: [String: String] = [:]
+    private var runLastEventIDByKey: [String: String] = [:]
     private let deltaThrottleIntervalSeconds: TimeInterval
     private let statusThrottleIntervalSeconds: TimeInterval
+    private let maxStreamReconnectAttempts: Int
+    private let streamReconnectBaseBackoffNanoseconds: UInt64
 
     public init(
         session: AppSessionController,
         deltaThrottleIntervalSeconds: TimeInterval = 0.016,
-        statusThrottleIntervalSeconds: TimeInterval = 0.150
+        statusThrottleIntervalSeconds: TimeInterval = 0.150,
+        maxStreamReconnectAttempts: Int = 5,
+        streamReconnectBaseBackoffNanoseconds: UInt64 = 500_000_000
     ) {
         self.session = session
         self.deltaThrottleIntervalSeconds = deltaThrottleIntervalSeconds
         self.statusThrottleIntervalSeconds = statusThrottleIntervalSeconds
+        self.maxStreamReconnectAttempts = max(1, maxStreamReconnectAttempts)
+        self.streamReconnectBaseBackoffNanoseconds = streamReconnectBaseBackoffNanoseconds
     }
 
     /// Returns the shared `BotThreadState` for `botID`, creating one lazily if absent.
@@ -126,6 +134,7 @@ public final class ThreadStore {
         runStreamTasks[botID]?.cancel()
         runStreamTasks.removeValue(forKey: botID)
         activeRunIDByBot.removeValue(forKey: botID)
+        runLastEventIDByKey = runLastEventIDByKey.filter { !$0.key.hasPrefix("\(botID)|") }
         threadsByBotID.removeValue(forKey: botID)
     }
 
@@ -135,13 +144,18 @@ public final class ThreadStore {
         }
         runStreamTasks.removeAll()
         activeRunIDByBot.removeAll()
+        runLastEventIDByKey.removeAll()
+    }
+
+    public func markNeedsRefresh(botID: String) {
+        state(for: botID).needsRefresh = true
     }
 
     // MARK: - Message Fetching & Upward `before_seq` Pagination
 
     public func loadInitialMessagesIfNeeded(botID: String, limit: Int = 50) async {
         let thread = state(for: botID)
-        guard !thread.hasLoadedInitial, !thread.isLoadingInitial else { return }
+        guard (!thread.hasLoadedInitial || thread.needsRefresh), !thread.isLoadingInitial else { return }
         await refreshMessages(botID: botID, limit: limit)
     }
 
@@ -160,6 +174,7 @@ public final class ThreadStore {
                 hasMoreBefore: resp.hasMoreBefore
             )
             thread.hasLoadedInitial = true
+            thread.needsRefresh = false
             thread.lastError = nil
             thread.bumpVersion()
         } catch {
@@ -209,12 +224,13 @@ public final class ThreadStore {
 
         guard !hasUploading else { return }
         guard !trimmed.isEmpty || !uploadedAttachmentIDs.isEmpty else { return }
-        guard rawText.count <= Self.hardCharacterLimit else { return }
+        guard rawText.unicodeScalars.count <= Self.hardCharacterLimit else { return }
         guard let client = try? session.activeAPIClient() else { return }
 
         let clientMsgID = UUID().uuidString.lowercased()
         let quoted = thread.quotedMessage
-        let optimisticAttachments = thread.pendingAttachments.compactMap(\.uploadedDTO)
+        let savedPendingAttachments = thread.pendingAttachments
+        let optimisticAttachments = savedPendingAttachments.compactMap(\.uploadedDTO)
 
         let optimisticMessage = MessageDTO(
             id: "local-\(clientMsgID)",
@@ -268,6 +284,17 @@ public final class ThreadStore {
                 attachToActiveRunIfNeeded(botID: botID, runID: resp.runID)
             }
         } catch {
+            // Roll back failed optimistic bubble and restore user draft, quote, and attachments.
+            thread.ledger.tombstoneMessage(id: optimisticMessage.id)
+            if contentOverride == nil && thread.draftText.isEmpty {
+                thread.draftText = rawText
+            }
+            if thread.quotedMessage == nil {
+                thread.quotedMessage = quoted
+            }
+            if thread.pendingAttachments.isEmpty && !savedPendingAttachments.isEmpty {
+                thread.pendingAttachments = savedPendingAttachments
+            }
             thread.isSending = false
             thread.lastError = session.localizedError(error)
             thread.bumpVersion()
@@ -526,16 +553,19 @@ public final class ThreadStore {
         guard let client = try? session.activeAPIClient() else { return }
         let thread = state(for: botID)
         let userID = session.effectiveUserID ?? ""
+        let streamKey = "\(botID)|\(runID)"
 
         var throttle = StreamingThrottleState(
             deltaInterval: deltaThrottleIntervalSeconds,
             statusInterval: statusThrottleIntervalSeconds
         )
-        var pendingFlushTask: Task<Void, Never>?
+        // Decoupled timers so 150ms status throttling NEVER starves or delays 16ms delta flushes.
+        var deltaFlushTask: Task<Void, Never>?
+        var statusFlushTask: Task<Void, Never>?
 
-        func flushPending() {
-            pendingFlushTask?.cancel()
-            pendingFlushTask = nil
+        func flushPendingDelta() {
+            deltaFlushTask?.cancel()
+            deltaFlushTask = nil
             let now = Date().timeIntervalSinceReferenceDate
             if let delta = throttle.flushDelta(at: now) {
                 let targetMsgID = thread.activeStreamingMessageID ?? "run-\(runID)"
@@ -545,152 +575,225 @@ public final class ThreadStore {
                     deltaText: delta,
                     userID: userID
                 )
+                thread.bumpVersion()
             }
+        }
+
+        func flushPendingStatus() {
+            statusFlushTask?.cancel()
+            statusFlushTask = nil
+            let now = Date().timeIntervalSinceReferenceDate
             if let status = throttle.flushStatus(at: now) {
                 let targetMsgID = thread.activeStreamingMessageID ?? "run-\(runID)"
                 thread.ledger.applyStreamStatus(runID: runID, messageID: targetMsgID, text: status)
+                thread.bumpVersion()
             }
-            thread.bumpVersion()
         }
 
-        func scheduleFlush(after seconds: TimeInterval) {
-            guard pendingFlushTask == nil else { return }
-            let delayNs = UInt64(max(0.002, seconds) * 1_000_000_000)
-            pendingFlushTask = Task { @MainActor in
+        func flushAllPending() {
+            flushPendingDelta()
+            flushPendingStatus()
+        }
+
+        func scheduleDeltaFlush() {
+            guard deltaFlushTask == nil else { return }
+            let delayNs = UInt64(max(0.002, deltaThrottleIntervalSeconds) * 1_000_000_000)
+            deltaFlushTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: delayNs)
                 guard !Task.isCancelled else { return }
-                flushPending()
+                flushPendingDelta()
+            }
+        }
+
+        func scheduleStatusFlush() {
+            guard statusFlushTask == nil else { return }
+            let delayNs = UInt64(max(0.005, statusThrottleIntervalSeconds) * 1_000_000_000)
+            statusFlushTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled else { return }
+                flushPendingStatus()
             }
         }
 
         defer {
-            pendingFlushTask?.cancel()
+            deltaFlushTask?.cancel()
+            statusFlushTask?.cancel()
         }
 
-        do {
-            let stream = try await client.streamRun(runID: runID)
-            for try await sseEvent in stream {
-                guard !Task.isCancelled else { break }
-                guard let rawData = sseEvent.data.data(using: .utf8),
-                      let envelope = try? FairyJSON.decoder.decode(RunSSEEnvelope.self, from: rawData) else {
-                    continue
-                }
-                let now = Date().timeIntervalSinceReferenceDate
+        var attempt = 0
+        var terminatedCleanly = false
 
-                switch envelope.event {
-                case .delta:
-                    if let payload = try? envelope.decodeData(SSEDeltaPayload.self) {
-                        if let ready = throttle.receiveDelta(payload.text, at: now) {
-                            let targetMsgID = thread.activeStreamingMessageID ?? "run-\(runID)"
-                            thread.ledger.applyStreamDelta(
-                                runID: runID,
-                                messageID: targetMsgID,
-                                deltaText: ready,
-                                userID: userID
+        while !Task.isCancelled && attempt < maxStreamReconnectAttempts {
+            attempt += 1
+            let resumeEventID = runLastEventIDByKey[streamKey]
+            do {
+                let stream = try await client.streamRun(runID: runID, lastEventID: resumeEventID)
+                guard !Task.isCancelled else { return }
+
+                for try await sseEvent in stream {
+                    guard !Task.isCancelled else { break }
+                    if let eventID = sseEvent.id, !eventID.isEmpty {
+                        runLastEventIDByKey[streamKey] = eventID
+                    }
+                    guard let rawData = sseEvent.data.data(using: .utf8),
+                          let envelope = try? FairyJSON.decoder.decode(RunSSEEnvelope.self, from: rawData) else {
+                        continue
+                    }
+                    let now = Date().timeIntervalSinceReferenceDate
+
+                    switch envelope.event {
+                    case .delta:
+                        if let payload = try? envelope.decodeData(SSEDeltaPayload.self) {
+                            if let ready = throttle.receiveDelta(payload.text, at: now) {
+                                let targetMsgID = thread.activeStreamingMessageID ?? "run-\(runID)"
+                                thread.ledger.applyStreamDelta(
+                                    runID: runID,
+                                    messageID: targetMsgID,
+                                    deltaText: ready,
+                                    userID: userID
+                                )
+                                thread.bumpVersion()
+                            } else {
+                                scheduleDeltaFlush()
+                            }
+                        }
+
+                    case .status:
+                        if let payload = try? envelope.decodeData(SSEStatusPayload.self) {
+                            // Flush buffered deltas for the PREVIOUS bubble BEFORE switching activeStreamingMessageID!
+                            if !payload.messageID.isEmpty,
+                               payload.messageID != thread.activeStreamingMessageID {
+                                flushAllPending()
+                                thread.activeStreamingMessageID = payload.messageID
+                            }
+                            if let ready = throttle.receiveStatus(payload.text, at: now) {
+                                let targetMsgID = payload.messageID.isEmpty
+                                    ? (thread.activeStreamingMessageID ?? "run-\(runID)")
+                                    : payload.messageID
+                                thread.ledger.applyStreamStatus(runID: runID, messageID: targetMsgID, text: ready)
+                                thread.bumpVersion()
+                            } else {
+                                scheduleStatusFlush()
+                            }
+                        }
+
+                    case .messageBubble:
+                        flushAllPending()
+                        if let payload = try? envelope.decodeData(SSEMessageBubblePayload.self) {
+                            thread.ledger.applyMessageBubble(payload)
+                            thread.activeStreamingMessageID = payload.message.id
+                            thread.bumpVersion()
+                        }
+
+                    case .uiBlockAdded:
+                        if let payload = try? envelope.decodeData(SSEUIBlockAddedPayload.self),
+                           let msgID = payload.messageID ?? thread.activeStreamingMessageID {
+                            thread.ledger.applyUIBlock(payload.block, messageID: msgID)
+                            thread.bumpVersion()
+                        }
+
+                    case .todoUpdated:
+                        if let payload = try? envelope.decodeData(SSETodoUpdatedPayload.self),
+                           let msgID = payload.messageID ?? thread.activeStreamingMessageID {
+                            thread.ledger.applyTodoUpdate(payload.items, messageID: msgID)
+                            thread.bumpVersion()
+                        }
+
+                    case .approvalRequired:
+                        flushAllPending()
+                        if let payload = try? envelope.decodeData(SSEApprovalRequiredPayload.self),
+                           let approval = payload.approval {
+                            thread.ledger.applyApprovalUpdate(approval)
+                            thread.bumpVersion()
+                        }
+
+                    case .questionRequired:
+                        flushAllPending()
+                        if let payload = try? envelope.decodeData(SSEQuestionRequiredPayload.self),
+                           let question = payload.question {
+                            thread.ledger.applyQuestionUpdate(question)
+                            thread.bumpVersion()
+                        }
+
+                    case .done:
+                        flushAllPending()
+                        let payload = (try? envelope.decodeData(SSEDonePayload.self)) ?? SSEDonePayload()
+                        thread.ledger.applyRunDone(runID: runID, payload: payload)
+                        thread.activeStreamingMessageID = nil
+                        runLastEventIDByKey.removeValue(forKey: streamKey)
+                        thread.bumpVersion()
+                        terminatedCleanly = true
+                        return
+
+                    case .stopped:
+                        flushAllPending()
+                        let payload = (try? envelope.decodeData(SSEStoppedPayload.self)) ?? SSEStoppedPayload(emptyCanceled: false)
+                        thread.ledger.applyRunStopped(runID: runID, payload: payload)
+                        thread.activeStreamingMessageID = nil
+                        runLastEventIDByKey.removeValue(forKey: streamKey)
+                        thread.bumpVersion()
+                        terminatedCleanly = true
+                        return
+
+                    case .error:
+                        flushAllPending()
+                        if let payload = try? envelope.decodeData(SSEErrorPayload.self) {
+                            thread.lastError = FairyErrorLocalizer.localize(
+                                FairyAPIError.httpError(
+                                    statusCode: 500,
+                                    apiError: APIErrorDTO(code: payload.code, message: payload.message)
+                                ),
+                                locale: session.languageCoordinator.resolvedBundleCode
                             )
-                            thread.bumpVersion()
-                        } else {
-                            scheduleFlush(after: deltaThrottleIntervalSeconds)
                         }
-                    }
-
-                case .status:
-                    if let payload = try? envelope.decodeData(SSEStatusPayload.self) {
-                        if !payload.messageID.isEmpty {
-                            thread.activeStreamingMessageID = payload.messageID
-                        }
-                        if let ready = throttle.receiveStatus(payload.text, at: now) {
-                            let targetMsgID = payload.messageID.isEmpty ? (thread.activeStreamingMessageID ?? "run-\(runID)") : payload.messageID
-                            thread.ledger.applyStreamStatus(runID: runID, messageID: targetMsgID, text: ready)
-                            thread.bumpVersion()
-                        } else {
-                            scheduleFlush(after: statusThrottleIntervalSeconds)
-                        }
-                    }
-
-                case .messageBubble:
-                    flushPending()
-                    if let payload = try? envelope.decodeData(SSEMessageBubblePayload.self) {
-                        thread.ledger.applyMessageBubble(payload)
-                        thread.activeStreamingMessageID = payload.message.id
+                        thread.ledger.applyRunError(runID: runID)
+                        thread.activeStreamingMessageID = nil
+                        runLastEventIDByKey.removeValue(forKey: streamKey)
                         thread.bumpVersion()
+                        terminatedCleanly = true
+                        return
+
+                    default:
+                        break
                     }
+                }
 
-                case .uiBlockAdded:
-                    if let payload = try? envelope.decodeData(SSEUIBlockAddedPayload.self),
-                       let msgID = payload.messageID ?? thread.activeStreamingMessageID {
-                        thread.ledger.applyUIBlock(payload.block, messageID: msgID)
-                        thread.bumpVersion()
-                    }
-
-                case .todoUpdated:
-                    if let payload = try? envelope.decodeData(SSETodoUpdatedPayload.self),
-                       let msgID = payload.messageID ?? thread.activeStreamingMessageID {
-                        thread.ledger.applyTodoUpdate(payload.items, messageID: msgID)
-                        thread.bumpVersion()
-                    }
-
-                case .approvalRequired:
-                    flushPending()
-                    if let payload = try? envelope.decodeData(SSEApprovalRequiredPayload.self),
-                       let approval = payload.approval {
-                        thread.ledger.applyApprovalUpdate(approval)
-                        thread.bumpVersion()
-                    }
-
-                case .questionRequired:
-                    flushPending()
-                    if let payload = try? envelope.decodeData(SSEQuestionRequiredPayload.self),
-                       let question = payload.question {
-                        thread.ledger.applyQuestionUpdate(question)
-                        thread.bumpVersion()
-                    }
-
-                case .done:
-                    flushPending()
-                    let payload = (try? envelope.decodeData(SSEDonePayload.self)) ?? SSEDonePayload()
-                    thread.ledger.applyRunDone(runID: runID, payload: payload)
-                    thread.activeStreamingMessageID = nil
-                    thread.bumpVersion()
-                    return
-
-                case .stopped:
-                    flushPending()
-                    let payload = (try? envelope.decodeData(SSEStoppedPayload.self)) ?? SSEStoppedPayload(emptyCanceled: false)
-                    thread.ledger.applyRunStopped(runID: runID, payload: payload)
-                    thread.activeStreamingMessageID = nil
-                    thread.bumpVersion()
-                    return
-
-                case .error:
-                    flushPending()
-                    if let payload = try? envelope.decodeData(SSEErrorPayload.self) {
-                        thread.lastError = FairyErrorLocalizer.localize(
-                            FairyAPIError.httpError(
-                                statusCode: 500,
-                                apiError: APIErrorDTO(code: payload.code, message: payload.message)
-                            ),
-                            locale: session.languageCoordinator.resolvedBundleCode
-                        )
-                    }
-                    thread.ledger.applyRunError(runID: runID)
-                    thread.activeStreamingMessageID = nil
-                    thread.bumpVersion()
-                    return
-
-                default:
+                // Normal EOF without a terminal event: flush buffered deltas and loop to resume with Last-Event-ID.
+                flushAllPending()
+                guard !Task.isCancelled else { return }
+            } catch FairyAPIError.unauthorized {
+                flushAllPending()
+                runLastEventIDByKey.removeValue(forKey: streamKey)
+                await session.handleForegroundRecovery()
+                return
+            } catch {
+                if Task.isCancelled { return }
+                flushAllPending()
+                if let apiErr = error as? FairyAPIError,
+                   let code = apiErr.statusCode,
+                   (400..<500).contains(code) {
                     break
                 }
             }
-            flushPending()
-        } catch {
-            if !Task.isCancelled {
-                flushPending()
-                thread.ledger.applyRunError(runID: runID)
-                thread.activeStreamingMessageID = nil
-                thread.lastError = session.localizedError(error)
-                thread.bumpVersion()
+
+            if attempt < maxStreamReconnectAttempts && !Task.isCancelled {
+                let shift = min(attempt - 1, 4)
+                let delayNs = streamReconnectBaseBackoffNanoseconds * UInt64(1 << shift)
+                if delayNs > 0 {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                }
             }
+        }
+
+        // Terminal event missing or reconnect attempts exhausted: clear local active run lock
+        // and reconcile authoritative thread state from the server so messages never stick in `.streaming`.
+        if !terminatedCleanly && !Task.isCancelled {
+            flushAllPending()
+            thread.ledger.applyRunError(runID: runID)
+            thread.activeStreamingMessageID = nil
+            runLastEventIDByKey.removeValue(forKey: streamKey)
+            thread.bumpVersion()
+            await refreshMessages(botID: botID)
         }
     }
 

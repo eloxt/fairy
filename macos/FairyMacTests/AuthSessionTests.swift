@@ -810,6 +810,18 @@ final class AuthSessionTests: XCTestCase {
 
     @MainActor
     func testForegroundRecoveryUnauthorizedDoesNotDoubleCleanUp() async throws {
+        actor CountingTokenStore: SecureTokenStore {
+            private var storage: AuthCredentials?
+            private(set) var clearCount: Int = 0
+
+            func load() async throws -> AuthCredentials? { storage }
+            func save(_ credentials: AuthCredentials) async throws { storage = credentials }
+            func clear() async throws {
+                clearCount += 1
+                storage = nil
+            }
+        }
+
         let (defaults, suite) = makeIsolatedDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -824,7 +836,7 @@ final class AuthSessionTests: XCTestCase {
             default: return HTTPResponse(statusCode: 404)
             }
         }
-        let tokenStore = InMemoryTokenStore()
+        let tokenStore = CountingTokenStore()
         let session = AppSessionController(
             tokenStore: tokenStore,
             defaults: defaults,
@@ -846,5 +858,7 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertFalse(session.isAuthenticated)
         let creds = try await tokenStore.load()
         XCTAssertNil(creds)
+        let clears = await tokenStore.clearCount
+        XCTAssertEqual(clears, 1, "Unauthorized foreground recovery must clear TokenStore strictly once")
     }
 }

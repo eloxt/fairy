@@ -15,17 +15,30 @@ import SwiftUI
 ///   clamped to `bubbleFrame ∩ visibleRect` visible bottom edge outside tall bubbles).
 @MainActor
 public final class MessageRowView: NSView {
+    private struct RowRenderSignature: Equatable {
+        let message: MessageDTO
+        let displayContent: String
+        let botColor: BotAvatarColorID
+        let showGroupRetry: Bool
+        let languageRevision: UInt64
+    }
+
     public let rowKey: String
     public let session: AppSessionController
     public let callbacks: MessageRowCallbacks
+    public var onRowHeightChanged: ((String) -> Void)?
 
     public private(set) var measuredHeight: CGFloat = 44
+    /// Counter tracking how many times content subviews were actually reconfigured (used by P0-2 regression tests).
+    public private(set) var contentConfigureCount: Int = 0
 
     private var keyedMessage: KeyedMessage?
+    private var lastRenderedSignature: RowRenderSignature?
     private var botColor: BotAvatarColorID = .graphite
     private var showGroupRetry: Bool = false
-    private var isHighlighted: Bool = false
-    private var containerWidth: CGFloat = 680
+    public private(set) var isHighlighted: Bool = false
+    private var highlightPulseGeneration: UInt64 = 0
+    private var containerWidth: CGFloat = 0
     private var isHovered: Bool = false
     private var lastVisibleRectInDocument: CGRect = .zero
 
@@ -78,22 +91,50 @@ public final class MessageRowView: NSView {
         updateHoverBarVisibilityAndPosition()
     }
 
+    /// Configures the row only when message content/state or container width actually changed.
+    /// Returns `true` if content or layout changed, `false` on a zero-work equality short-circuit.
+    @discardableResult
     public func configure(
         keyedMessage: KeyedMessage,
         botColor: BotAvatarColorID,
         showGroupRetry: Bool,
         isHighlighted: Bool,
         containerWidth: CGFloat
-    ) {
+    ) -> Bool {
+        let clampedWidth = max(320, containerWidth)
+        let signature = RowRenderSignature(
+            message: keyedMessage.message,
+            displayContent: keyedMessage.displayContent,
+            botColor: botColor,
+            showGroupRetry: showGroupRetry,
+            languageRevision: session.languageCoordinator.revision
+        )
+        let contentUnchanged = (lastRenderedSignature == signature)
+        let widthUnchanged = abs(clampedWidth - self.containerWidth) <= 0.5
+
+        if contentUnchanged && widthUnchanged {
+            if self.isHighlighted != isHighlighted {
+                setHighlighted(isHighlighted)
+            }
+            return false
+        }
+
         self.keyedMessage = keyedMessage
         self.botColor = botColor
         self.showGroupRetry = showGroupRetry
-        self.isHighlighted = isHighlighted
-        self.containerWidth = containerWidth
+        self.containerWidth = clampedWidth
 
-        rebuildContentViews()
-        relayoutForWidth(containerWidth)
-        setHighlighted(isHighlighted)
+        if !contentUnchanged {
+            self.lastRenderedSignature = signature
+            self.contentConfigureCount += 1
+            rebuildContentViews()
+        }
+
+        relayoutForWidth(clampedWidth)
+        if self.isHighlighted != isHighlighted {
+            setHighlighted(isHighlighted)
+        }
+        return true
     }
 
     public func relayoutForWidth(_ width: CGFloat) {
@@ -170,6 +211,9 @@ public final class MessageRowView: NSView {
     }
 
     public func setHighlighted(_ highlighted: Bool) {
+        if !highlighted {
+            highlightPulseGeneration &+= 1
+        }
         isHighlighted = highlighted
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = highlighted ? FairyTheme.semanticWarningSoftNS.cgColor : NSColor.clear.cgColor
@@ -177,11 +221,13 @@ public final class MessageRowView: NSView {
         }
     }
 
-    public func pulseHighlight() {
+    public func pulseHighlight(durationNanoseconds: UInt64 = 1_200_000_000) {
+        highlightPulseGeneration &+= 1
+        let gen = highlightPulseGeneration
         setHighlighted(true)
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            guard let self, !self.isHighlighted else { return }
+            try? await Task.sleep(nanoseconds: durationNanoseconds)
+            guard let self, self.highlightPulseGeneration == gen, self.isHighlighted else { return }
             self.setHighlighted(false)
         }
     }
@@ -251,7 +297,11 @@ public final class MessageRowView: NSView {
                     maxWidth: min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
                 ) { [weak self] in
                     guard let self else { return }
+                    let oldHeight = self.measuredHeight
                     self.relayoutForWidth(self.containerWidth)
+                    if abs(self.measuredHeight - oldHeight) > 0.5 {
+                        self.onRowHeightChanged?(self.rowKey)
+                    }
                 }
             } else {
                 assistantBubbleView?.removeFromSuperview()
@@ -395,6 +445,9 @@ private final class UserBubbleMacView: NSView {
     private var quoteLabel: NSTextField?
     private var currentMessage: MessageDTO?
     private var colorID: BotAvatarColorID = .graphite
+    private var lastLayoutMessage: MessageDTO?
+    private var lastLayoutColorID: BotAvatarColorID?
+    private var lastLayoutMaxWidth: CGFloat = 0
     private(set) var measuredSize: NSSize = NSSize(width: 80, height: 36)
 
     override var isFlipped: Bool { true }
@@ -428,6 +481,16 @@ private final class UserBubbleMacView: NSView {
     func relayout(maxWidth: CGFloat) {
         guard let message = currentMessage else { return }
         applyColors()
+
+        if lastLayoutMessage == message,
+           lastLayoutColorID == colorID,
+           abs(lastLayoutMaxWidth - maxWidth) <= 0.5,
+           textView != nil {
+            return
+        }
+        lastLayoutMessage = message
+        lastLayoutColorID = colorID
+        lastLayoutMaxWidth = maxWidth
 
         textView?.removeFromSuperview()
         quoteLabel?.removeFromSuperview()

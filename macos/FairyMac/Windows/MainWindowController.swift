@@ -26,6 +26,7 @@ public protocol MainWorkspaceWindowPresenting: AnyObject {
 public final class MainWindowController: NSWindowController, NSWindowDelegate, MainWorkspaceWindowPresenting {
     public static let defaultWindowSize = NSSize(width: 1180, height: 760)
     public static let minimumWindowSize = NSSize(width: 760, height: 600)
+    public static let windowFrameAutosaveName = "com.eloxt.fairy.mainWindow.frame"
 
     public let session: AppSessionController
     public let workspaceStore: WorkspaceStore
@@ -33,6 +34,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
 
     private nonisolated let languageCoordinator: LanguageCoordinator
     private var hasPresentedOnce: Bool = false
+    private let restoredSavedFrame: Bool
     private nonisolated(unsafe) var languageObserverID: UUID?
 
     public init(
@@ -65,6 +67,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
         window.backgroundColor = FairyTheme.surfaceCanvasNS
         window.isReleasedWhenClosed = false
         window.contentViewController = splitViewController
+
+        let isRunningUnitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        if defaults === UserDefaults.standard && !isRunningUnitTests {
+            self.restoredSavedFrame = window.setFrameUsingName(Self.windowFrameAutosaveName)
+            window.setFrameAutosaveName(Self.windowFrameAutosaveName)
+        } else {
+            self.restoredSavedFrame = false
+        }
 
         super.init(window: window)
         window.delegate = self
@@ -102,7 +112,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
         workspaceStore.start()
         if !hasPresentedOnce {
             hasPresentedOnce = true
-            window.center()
+            if !restoredSavedFrame {
+                window.center()
+            }
         }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)

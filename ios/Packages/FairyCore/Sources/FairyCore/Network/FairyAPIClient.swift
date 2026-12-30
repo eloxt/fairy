@@ -737,6 +737,25 @@ public final class FairyAPIClient: Sendable {
         try await requestJSON(method: "GET", path: "/v1/client-tools/devices", authenticated: true)
     }
 
+    /// Executes an authenticated JSON request through the unified single-flight 401 refresh retry pipeline.
+    public func requestAuthenticatedJSON<Response: Sendable & Codable>(
+        method: String,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        rawBody: Data? = nil
+    ) async throws -> Response {
+        let url = try Self.makeEndpointURL(baseURL: baseURL, path: path, queryItems: queryItems)
+        let response = try await executeWithAuthRetry(authenticated: true) { token in
+            var headers = self.baseHeaders(accessToken: token, accept: "application/json")
+            if rawBody != nil {
+                headers["Content-Type"] = "application/json"
+            }
+            let req = HTTPRequest(method: method, url: url, headers: headers, body: rawBody)
+            return try await self.transport.send(req)
+        }
+        return try Self.decodeEnvelope(response)
+    }
+
     // MARK: - Internal Request Machinery
 
     private func requestJSON<Response: Sendable & Codable>(

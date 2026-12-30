@@ -24,6 +24,8 @@ public struct SidebarView: View {
 
     @State private var draggedBotID: String?
     @State private var isPinnedDropTargeted: Bool = false
+    @State private var dragCleanupTask: Task<Void, Never>?
+    @State private var adminErrorMessage: String?
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
@@ -40,6 +42,24 @@ public struct SidebarView: View {
             }
         }
         .environment(\.locale, l10n.locale)
+        .onDisappear {
+            cancelDragCleanup()
+            draggedBotID = nil
+            isPinnedDropTargeted = false
+        }
+        .alert(
+            l10n.localized("sidebar.admin_console_error_title"),
+            isPresented: Binding(
+                get: { adminErrorMessage != nil },
+                set: { if !$0 { adminErrorMessage = nil } }
+            )
+        ) {
+            Button(l10n.localized("common.ok"), role: .cancel) {
+                adminErrorMessage = nil
+            }
+        } message: {
+            Text(adminErrorMessage ?? "")
+        }
     }
 
     // MARK: - Expanded Sidebar (`[240, 400pt]`, default `268pt`)
@@ -143,9 +163,18 @@ public struct SidebarView: View {
                 }
             }
         }
-        .onDrop(of: [UTType.plainText], isTargeted: $isPinnedDropTargeted) { providers in
-            handleDrop(providers: providers, isPinned: true, sectionID: nil, beforeBotID: nil)
-        }
+        .onDrop(
+            of: [UTType.plainText],
+            delegate: SidebarBotDropDelegate(
+                isTargeted: $isPinnedDropTargeted,
+                onExited: {
+                    isPinnedDropTargeted = false
+                },
+                onPerformDrop: { providers in
+                    handleDrop(providers: providers, isPinned: true, sectionID: nil, beforeBotID: nil)
+                }
+            )
+        )
     }
 
     private func pinnedBotTile(_ bot: BotDTO, columns: Int) -> some View {
@@ -197,7 +226,7 @@ public struct SidebarView: View {
             )
         )
         .onDrag {
-            draggedBotID = bot.id
+            beginDraggingBot(bot.id)
             return NSItemProvider(object: bot.id as NSString)
         }
         .onDrop(of: [UTType.plainText], isTargeted: nil) { providers in
@@ -312,7 +341,7 @@ public struct SidebarView: View {
             )
         )
         .onDrag {
-            draggedBotID = bot.id
+            beginDraggingBot(bot.id)
             return NSItemProvider(object: bot.id as NSString)
         }
         .onDrop(of: [UTType.plainText], isTargeted: nil) { providers in
@@ -484,8 +513,12 @@ public struct SidebarView: View {
                 cornerRadius: cornerRadius,
                 tooltip: l10n.localized("sidebar.admin_console_tooltip")
             ) {
-                Task {
-                    _ = try? await workspace.openAdminConsole()
+                Task { @MainActor in
+                    do {
+                        _ = try await workspace.openAdminConsole()
+                    } catch {
+                        adminErrorMessage = session.localizedError(error)
+                    }
                 }
             }
 
@@ -538,17 +571,47 @@ public struct SidebarView: View {
 
     // MARK: - Drag & Drop Reorder
 
+    private func beginDraggingBot(_ botID: String) {
+        draggedBotID = botID
+        dragCleanupTask?.cancel()
+        dragCleanupTask = Task { @MainActor in
+            // Wait briefly for the AppKit drag session to begin, then clear the transient
+            // dashed drop indicator once the mouse button is released or the drag is cancelled.
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            while !Task.isCancelled && draggedBotID == botID {
+                if NSEvent.pressedMouseButtons == 0 {
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    if !Task.isCancelled && draggedBotID == botID {
+                        draggedBotID = nil
+                        isPinnedDropTargeted = false
+                    }
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+            }
+        }
+    }
+
+    private func cancelDragCleanup() {
+        dragCleanupTask?.cancel()
+        dragCleanupTask = nil
+    }
+
     private func handleDrop(
         providers: [NSItemProvider],
         isPinned: Bool,
         sectionID: String?,
         beforeBotID: String?
     ) -> Bool {
+        cancelDragCleanup()
+        draggedBotID = nil
+        isPinnedDropTargeted = false
         guard let provider = providers.first else { return false }
         provider.loadObject(ofClass: NSString.self) { object, _ in
             guard let rawID = object as? String else { return }
             Task { @MainActor in
                 self.draggedBotID = nil
+                self.isPinnedDropTargeted = false
                 guard rawID != beforeBotID else { return }
 
                 let currentGroup: [BotDTO] = isPinned
@@ -769,5 +832,29 @@ private enum SidebarTimestampFormatter {
             formatter.dateFormat = "yy/MM/dd"
         }
         return formatter.string(from: date)
+    }
+}
+
+private struct SidebarBotDropDelegate: DropDelegate {
+    @Binding var isTargeted: Bool
+    let onExited: () -> Void
+    let onPerformDrop: ([NSItemProvider]) -> Bool
+
+    func dropEntered(info: DropInfo) {
+        isTargeted = true
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+        onExited()
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        return onPerformDrop(info.itemProviders(for: [UTType.plainText]))
     }
 }

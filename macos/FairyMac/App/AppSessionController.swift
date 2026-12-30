@@ -320,14 +320,11 @@ public final class AppSessionController {
         let previous = lastKnownNetworkSatisfied
         lastKnownNetworkSatisfied = isSatisfied
 
-        guard isSatisfied, !isRecoveringForeground else { return }
+        guard isSatisfied else { return }
         // Trigger automatic re-verification when recovering from offline (either path transition or offline session).
         if previous == false || isOfflineSession {
-            isRecoveringForeground = true
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.isRecoveringForeground = false }
-                await self.handleForegroundRecovery()
+                await self?.handleForegroundRecovery()
             }
         }
     }
@@ -393,6 +390,10 @@ public final class AppSessionController {
 
     /// Invoked when the app returns to foreground or network connectivity recovers.
     public func handleForegroundRecovery() async {
+        guard !isRecoveringForeground else { return }
+        isRecoveringForeground = true
+        defer { isRecoveringForeground = false }
+
         guard isAuthenticated || requiresAccountGate else {
             if !isBootstrapping,
                let creds = try? await authActor.currentCredentials(),
@@ -593,13 +594,11 @@ public final class AppSessionController {
     }
 
     private func performLocalCleanupOnAuthFailure() async {
-        let uid: String?
-        if let id = effectiveUserID {
-            uid = id
-        } else {
-            uid = (try? await authActor.currentCredentials())?.userID
+        let existingCreds = try? await authActor.currentCredentials()
+        let uid = effectiveUserID ?? existingCreds?.userID
+        if existingCreds != nil {
+            await authActor.clearCredentials()
         }
-        await authActor.clearCredentials()
         await performFullLocalTeardown(userID: uid)
     }
 

@@ -125,6 +125,7 @@ private struct InChatFindCapsuleView: View {
                 )
             )
             .textFieldStyle(.plain)
+            .focusEffectDisabled()
             .font(FairyTheme.Typography.body13)
             .foregroundStyle(FairyTheme.inkPrimary)
             .focused($isSearchFocused)

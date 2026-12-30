@@ -198,10 +198,10 @@ public final class FairySplitView: NSSplitView {
         let local = convert(point, from: superview)
         if local.y < MainSplitLayoutModel.dividerHitTopInset {
             // Pass through to child subviews inside the top 32pt strip so dividers never block traffic lights.
+            // AppKit's subview.hitTest(_:) takes coordinates in the subview's superview (FairySplitView's `local`).
             for subview in subviews.reversed() where !subview.isHidden {
-                let subPoint = subview.convert(point, from: superview)
-                if subview.bounds.contains(subPoint) {
-                    return subview.hitTest(subPoint)
+                if subview.frame.contains(local), let hit = subview.hitTest(local) {
+                    return hit
                 }
             }
         }
@@ -466,6 +466,11 @@ public final class MainSplitViewController: NSSplitViewController {
         if actualSidebarWidth > 0 {
             let previousWidth = layoutModel.sidebarWidth
             let snapped = layoutModel.applyProposedSidebarWidth(actualSidebarWidth)
+            if !isProgrammaticSplitUpdate && abs(snapped - actualSidebarWidth) > 0.5 {
+                isProgrammaticSplitUpdate = true
+                splitView.setPosition(snapped, ofDividerAt: 0)
+                isProgrammaticSplitUpdate = false
+            }
             let crossedQ3 = MainSplitLayoutModel.didCrossPinnedGridBreakpoint(from: previousWidth, to: snapped)
             if crossedQ3 {
                 CATransaction.begin()
@@ -487,8 +492,11 @@ public final class MainSplitViewController: NSSplitViewController {
 
         if !inspectorItem.isCollapsed {
             let actualInspectorWidth = inspectorViewController.view.frame.width
-            if actualInspectorWidth >= MainSplitLayoutModel.inspectorMinWidth {
-                layoutModel.applyProposedInspectorWidth(actualInspectorWidth)
+            if actualInspectorWidth > 0 {
+                let clampedInspector = layoutModel.applyProposedInspectorWidth(actualInspectorWidth)
+                if !isProgrammaticSplitUpdate && abs(clampedInspector - actualInspectorWidth) > 0.5 {
+                    applyInspectorWidth(clampedInspector, animated: false)
+                }
             }
         }
 
@@ -513,11 +521,18 @@ public final class MainSplitViewController: NSSplitViewController {
     }
 
     private func applyCurrentLayout(animated: Bool) {
+        let containerWidth = splitView.bounds.width > 0
+            ? splitView.bounds.width
+            : (view.window?.contentLayoutRect.width ?? MainWindowController.defaultWindowSize.width)
+        _ = layoutModel.evaluateWindowWidth(containerWidth)
+        isProgrammaticSplitUpdate = true
+        inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
+        isProgrammaticSplitUpdate = false
+
         applySidebarPosition(layoutModel.sidebarWidth, animated: animated)
         if !layoutModel.isInspectorCollapsed {
             applyInspectorWidth(layoutModel.inspectorWidth, animated: animated)
         }
-        inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
         sidebarViewController.updateSidebarGeometry(
             width: layoutModel.sidebarWidth,
             isNarrow: layoutModel.isSidebarNarrow,

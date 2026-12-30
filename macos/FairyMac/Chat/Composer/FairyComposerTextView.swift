@@ -16,7 +16,7 @@ public struct ComposerCharacterGuard: Sendable, Equatable {
     public let status: Status
 
     public init(text: String) {
-        self.count = text.count
+        self.count = text.unicodeScalars.count
         if self.count > Self.hardLimit {
             self.status = .overLimit
         } else if self.count >= Self.softWarningThreshold {
@@ -105,6 +105,7 @@ public final class FairyComposerTextView: NSTextView {
         font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
         textColor = FairyTheme.inkPrimaryNS
         insertionPointColor = FairyTheme.inkPrimaryNS
+        registerForDraggedTypes([.fileURL, .png, .tiff])
     }
 
     public override func hasMarkedText() -> Bool {
@@ -154,26 +155,110 @@ public final class FairyComposerTextView: NSTextView {
         super.keyDown(with: event)
     }
 
-    public override func paste(_ sender: Any?) {
-        let pb = NSPasteboard.general
+    public enum PasteIntent {
+        case fileURLs([URL])
+        case image(NSImage)
+        case plainText
+    }
 
-        // 1. Prefer pasted file URLs (Finder Copy -> Cmd+V).
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            onPasteFileURLs?(urls)
-            return
+    /// Resolves clipboard paste intent while ensuring browser/Preview image copies are NOT blocked
+    /// merely because an accompanying URL or filename `.string` also sits on the pasteboard.
+    public static func resolvePasteIntent(from pb: NSPasteboard) -> PasteIntent {
+        // 1. Prefer real local file URLs (Finder Copy -> Cmd+V).
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            let fileURLs = urls.filter(\.isFileURL)
+            if !fileURLs.isEmpty {
+                return .fileURLs(fileURLs)
+            }
         }
 
-        // 2. Next check clipboard raster image (Screenshots / Preview Copy).
-        if let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
-           let firstImage = images.first,
-           pb.string(forType: .string) == nil {
-            onPasteImage?(firstImage)
-            return
+        // 2. Check standalone raster image types (Screenshots / Preview / Browser "Copy Image").
+        let types = Set(pb.types ?? [])
+        let hasRasterImageType = types.contains(.png)
+            || types.contains(.tiff)
+            || types.contains(NSPasteboard.PasteboardType("public.jpeg"))
+            || types.contains(NSPasteboard.PasteboardType("public.heic"))
+            || types.contains(NSPasteboard.PasteboardType("public.webp"))
+        let hasRichDocumentText = types.contains(.rtf) || types.contains(.rtfd)
+
+        if hasRasterImageType && !hasRichDocumentText,
+           let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let firstImage = images.first {
+            let plainString = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let hasHTML = types.contains(.html)
+            let isLikelyImageOnlyHTML: Bool = {
+                guard let html = pb.string(forType: .html)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+                    return false
+                }
+                return html.contains("<img") && !html.contains("<p") && !html.contains("<div")
+            }()
+            let isURLString = plainString.hasPrefix("http://") || plainString.hasPrefix("https://")
+
+            // Accept image when:
+            // - no accompanying string, OR
+            // - no HTML (e.g. Preview/Screenshot copy that attaches filename as string), OR
+            // - browser "Copy Image" where string is the image URL or HTML is pure <img>.
+            if plainString.isEmpty || !hasHTML || isURLString || isLikelyImageOnlyHTML {
+                return .image(firstImage)
+            }
         }
 
         // 3. Plain text paste prevents rich HTML/RTF font pollution.
-        pasteAsPlainText(sender)
+        return .plainText
+    }
+
+    public override func paste(_ sender: Any?) {
+        switch Self.resolvePasteIntent(from: NSPasteboard.general) {
+        case .fileURLs(let urls):
+            onPasteFileURLs?(urls)
+        case .image(let image):
+            onPasteImage?(image)
+        case .plainText:
+            pasteAsPlainText(sender)
+        }
+    }
+
+    // MARK: - Drag & Drop Coordination (Never Swallow File/Image Drops Into Text)
+
+    public override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if hasDroppableAttachment(in: sender) {
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    public override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if hasDroppableAttachment(in: sender) {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    public override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            let fileURLs = urls.filter(\.isFileURL)
+            if !fileURLs.isEmpty {
+                onPasteFileURLs?(fileURLs)
+                return true
+            }
+        }
+        if let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let first = images.first {
+            onPasteImage?(first)
+            return true
+        }
+        return super.performDragOperation(sender)
+    }
+
+    private func hasDroppableAttachment(in info: any NSDraggingInfo) -> Bool {
+        let pb = info.draggingPasteboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           urls.contains(where: \.isFileURL) {
+            return true
+        }
+        let types = Set(pb.types ?? [])
+        return types.contains(.png) || types.contains(.tiff)
     }
 
     public override func didChangeText() {

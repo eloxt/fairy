@@ -11,7 +11,7 @@ import SwiftUI
 ///   tabular digit counter, and Send / Stop-Generation button (`POST /v1/runs/{run_id}/stop`).
 @MainActor
 public final class ComposerContainerView: NSView {
-    public static let cornerRadius: CGFloat = 18
+    public static let cornerRadius: CGFloat = 16
     public static let maxDockWidth: CGFloat = 700
 
     public let session: AppSessionController
@@ -29,6 +29,7 @@ public final class ComposerContainerView: NSView {
     public private(set) var currentTotalHeight: CGFloat = 86
 
     private let dockSurface = NSView()
+    private let focusHaloLayer = CAShapeLayer()
     private let focusBorderLayer = CAShapeLayer()
     private let textScrollView = NSScrollView()
     private let attachButton = NSButton()
@@ -42,6 +43,7 @@ public final class ComposerContainerView: NSView {
     private var attachments: [PendingAttachmentItem] = []
     private var textAreaHeight: CGFloat = FairyComposerTextView.minimumHeight
     private var accessoryHeight: CGFloat = 0
+    private var lastTextLayoutWidth: CGFloat = 0
 
     public override var isFlipped: Bool { true }
 
@@ -72,14 +74,20 @@ public final class ComposerContainerView: NSView {
         draft: String,
         quotedMessage: MessageDTO?,
         attachments: [PendingAttachmentItem],
-        isStreaming: Bool
+        isStreaming: Bool,
+        isSwitchingBot: Bool = false
     ) {
         self.quotedMessage = quotedMessage
         self.attachments = attachments
         self.isStreaming = isStreaming
 
         textView.placeholderText = session.languageCoordinator.localized("chat.composer.placeholder")
-        if textView.string != draft && !textView.hasMarkedText() {
+        if isSwitchingBot {
+            if textView.hasMarkedText() {
+                textView.unmarkText()
+            }
+            textView.setTextProgrammatically(draft)
+        } else if textView.string != draft && !textView.hasMarkedText() {
             textView.setTextProgrammatically(draft)
         }
 
@@ -98,6 +106,11 @@ public final class ComposerContainerView: NSView {
         dockSurface.layer?.borderWidth = FairyTheme.hairlineWidth
         dockSurface.layer?.masksToBounds = false
         addSubview(dockSurface)
+
+        focusHaloLayer.fillColor = NSColor.clear.cgColor
+        focusHaloLayer.lineWidth = 4.0
+        focusHaloLayer.opacity = 0
+        dockSurface.layer?.addSublayer(focusHaloLayer)
 
         focusBorderLayer.fillColor = NSColor.clear.cgColor
         focusBorderLayer.lineWidth = FairyTheme.Metrics.focusRingLineWidth
@@ -202,8 +215,19 @@ public final class ComposerContainerView: NSView {
             cursorY += accessoryHeight + 4
         }
 
-        textScrollView.frame = NSRect(x: 12, y: cursorY, width: dockW - 24, height: textAreaHeight)
-        textView.frame.size.width = max(100, dockW - 24)
+        let textWidth = max(100, dockW - 24)
+        if abs(textWidth - lastTextLayoutWidth) > 0.5 {
+            lastTextLayoutWidth = textWidth
+            textView.frame.size.width = textWidth
+            textView.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+            let recomputed = textView.recomputePreferredHeight()
+            textAreaHeight = recomputed
+            textScrollView.hasVerticalScroller = recomputed >= FairyComposerTextView.maximumHeight
+        } else {
+            textView.frame.size.width = textWidth
+        }
+
+        textScrollView.frame = NSRect(x: 12, y: cursorY, width: textWidth, height: textAreaHeight)
         cursorY += textAreaHeight + 4
 
         let barY = cursorY
@@ -216,10 +240,18 @@ public final class ComposerContainerView: NSView {
 
         let inset = FairyTheme.Metrics.focusRingLineWidth * 0.5
         let ringRect = dockSurface.bounds.insetBy(dx: inset, dy: inset)
-        focusBorderLayer.path = CGPath(
+        let ringPath = CGPath(
             roundedRect: ringRect,
             cornerWidth: Self.cornerRadius - inset,
             cornerHeight: Self.cornerRadius - inset,
+            transform: nil
+        )
+        focusBorderLayer.path = ringPath
+        let haloRect = dockSurface.bounds.insetBy(dx: -1.0, dy: -1.0)
+        focusHaloLayer.path = CGPath(
+            roundedRect: haloRect,
+            cornerWidth: Self.cornerRadius + 1.0,
+            cornerHeight: Self.cornerRadius + 1.0,
             transform: nil
         )
 
@@ -266,20 +298,15 @@ public final class ComposerContainerView: NSView {
             dockSurface.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
             dockSurface.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
 
-            // Preserve elevation2Shadow while smoothly blending monochrome V6.3 focus halo.
+            // Always preserve elevation2Shadow; render V6.3 focus halo on dedicated `focusHaloLayer`.
             let shadow = NSShadow()
-            if showRing {
-                shadow.shadowColor = isOverLimit ? FairyTheme.focusRingDangerHaloNS : FairyTheme.focusRingHaloNS
-                shadow.shadowBlurRadius = 7
-                shadow.shadowOffset = NSSize(width: 0, height: -2)
-            } else {
-                shadow.shadowColor = NSColor.black.withAlphaComponent(FairyTheme.isDarkAppearance(effectiveAppearance) ? 0.28 : 0.08)
-                shadow.shadowBlurRadius = 10
-                shadow.shadowOffset = NSSize(width: 0, height: -3)
-            }
+            shadow.shadowColor = NSColor.black.withAlphaComponent(FairyTheme.isDarkAppearance(effectiveAppearance) ? 0.28 : 0.08)
+            shadow.shadowBlurRadius = 10
+            shadow.shadowOffset = NSSize(width: 0, height: -3)
             dockSurface.shadow = shadow
 
             let strokeColor = isOverLimit ? FairyTheme.semanticDangerNS.cgColor : FairyTheme.focusRingStrokeNS.cgColor
+            let haloColor = isOverLimit ? FairyTheme.focusRingDangerHaloNS.cgColor : FairyTheme.focusRingHaloNS.cgColor
             CATransaction.begin()
             if animated {
                 CATransaction.setAnimationDuration(FairyTheme.Metrics.focusRingAnimationDuration)
@@ -287,6 +314,8 @@ public final class ComposerContainerView: NSView {
             } else {
                 CATransaction.setDisableActions(true)
             }
+            focusHaloLayer.strokeColor = haloColor
+            focusHaloLayer.opacity = showRing ? 1.0 : 0.0
             focusBorderLayer.strokeColor = strokeColor
             focusBorderLayer.opacity = showRing ? 1.0 : 0.0
             CATransaction.commit()

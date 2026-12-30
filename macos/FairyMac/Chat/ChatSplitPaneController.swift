@@ -86,6 +86,13 @@ public final class ChatSplitPaneController: NSViewController {
         dropCoordinator.onFilesDropped = { [weak self] urls in
             self?.handleUploadFiles(urls)
         }
+        dropCoordinator.onImageDropped = { [weak self] image in
+            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            Task { @MainActor in
+                await self.workspaceStore.threadStore.uploadPastedImage(botID: botID, image: image)
+                self.syncComposerState()
+            }
+        }
         root.addSubview(dropCoordinator)
 
         wireCallbacks()
@@ -159,9 +166,15 @@ public final class ChatSplitPaneController: NSViewController {
                 }
             },
             onRequestLoadOlder: { [weak self] in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.workspaceStore.selectedBot?.id else {
+                    self?.messageScrollController.cancelPendingPrependIfNeeded()
+                    return
+                }
                 Task { @MainActor in
-                    _ = await self.workspaceStore.threadStore.loadOlderMessages(botID: botID)
+                    let loadedCount = await self.workspaceStore.threadStore.loadOlderMessages(botID: botID)
+                    if loadedCount == 0 {
+                        self.messageScrollController.cancelPendingPrependIfNeeded()
+                    }
                 }
             },
             onAnchorStateChanged: { [weak self] mode in
@@ -287,7 +300,8 @@ public final class ChatSplitPaneController: NSViewController {
                 draft: thread.draftText,
                 quotedMessage: thread.quotedMessage,
                 attachments: thread.pendingAttachments,
-                isStreaming: thread.isStreaming
+                isStreaming: thread.isStreaming,
+                isSwitchingBot: botChanged
             )
         } else {
             messageScrollController.applySnapshot(
@@ -298,7 +312,13 @@ public final class ChatSplitPaneController: NSViewController {
                 hasMoreBefore: false,
                 resetScrollToBottom: true
             )
-            composerView.updateState(draft: "", quotedMessage: nil, attachments: [], isStreaming: false)
+            composerView.updateState(
+                draft: "",
+                quotedMessage: nil,
+                attachments: [],
+                isStreaming: false,
+                isSwitchingBot: botChanged
+            )
         }
 
         layoutOverlays()
@@ -398,10 +418,12 @@ private final class FloatingTitlebarDragView: NSView {
 private final class FloatingBotCapsuleView: NSView {
     var onTapped: (() -> Void)?
 
+    private let solidSurfaceView = NSView()
     private let effectView = NSVisualEffectView()
     private let topHighlight = NSView()
     private let contentHost = NSHostingView(rootView: CapsulePillContent(bot: nil, fallbackTitle: "Fairy"))
     private var cachedWidth: CGFloat = 144
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: cachedWidth, height: 34)
@@ -414,6 +436,14 @@ private final class FloatingBotCapsuleView: NSView {
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = false
 
+        solidSurfaceView.wantsLayer = true
+        solidSurfaceView.layer?.cornerRadius = 17
+        solidSurfaceView.layer?.cornerCurve = .continuous
+        solidSurfaceView.layer?.masksToBounds = true
+        solidSurfaceView.layer?.borderWidth = FairyTheme.hairlineWidth
+        solidSurfaceView.autoresizingMask = [.width, .height]
+        addSubview(solidSurfaceView)
+
         effectView.material = .hudWindow
         effectView.blendingMode = .withinWindow
         effectView.state = .active
@@ -421,17 +451,32 @@ private final class FloatingBotCapsuleView: NSView {
         effectView.layer?.cornerRadius = 17
         effectView.layer?.cornerCurve = .continuous
         effectView.layer?.masksToBounds = true
-        effectView.layer?.borderWidth = FairyTheme.hairlineWidth
         effectView.autoresizingMask = [.width, .height]
-        addSubview(effectView)
+        solidSurfaceView.addSubview(effectView)
 
         topHighlight.wantsLayer = true
-        effectView.addSubview(topHighlight)
+        solidSurfaceView.addSubview(topHighlight)
 
         contentHost.autoresizingMask = [.width, .height]
-        effectView.addSubview(contentHost)
+        solidSurfaceView.addSubview(contentHost)
+
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyChrome()
+            }
+        }
 
         applyChrome()
+    }
+
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     @available(*, unavailable)
@@ -441,9 +486,10 @@ private final class FloatingBotCapsuleView: NSView {
 
     override func layout() {
         super.layout()
-        effectView.frame = bounds
+        solidSurfaceView.frame = bounds
+        effectView.frame = solidSurfaceView.bounds
         topHighlight.frame = NSRect(x: 16, y: bounds.height - 1, width: max(0, bounds.width - 32), height: FairyTheme.hairlineWidth)
-        contentHost.frame = bounds
+        contentHost.frame = solidSurfaceView.bounds
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -469,12 +515,12 @@ private final class FloatingBotCapsuleView: NSView {
             let reduceTrans = FairyAccessibility.shouldReduceTransparency
             let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
 
-            effectView.isHidden = false
+            effectView.isHidden = reduceTrans
             effectView.state = reduceTrans ? .inactive : .active
-            effectView.layer?.backgroundColor = reduceTrans
+            solidSurfaceView.layer?.backgroundColor = reduceTrans
                 ? FairyTheme.surfaceElevatedNS.cgColor
                 : NSColor.clear.cgColor
-            effectView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+            solidSurfaceView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
             topHighlight.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.70)).cgColor
 
             let shadow = NSShadow()
