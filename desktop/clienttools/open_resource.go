@@ -246,7 +246,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:     "open_resource",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "本机工具设置中尚未开启「允许打开网页、本地文件和应用」。",
+			ErrorMessage: "尚未开启打开网页、本地文件和应用权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。",
 		}
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id.

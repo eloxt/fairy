@@ -727,7 +727,7 @@ func (e *Executor) execShellExec(
 	onProgress func(protocol.WSToolProgressPayload),
 ) protocol.WSToolResultPayload {
 	if !cfg.AllowShellExec {
-		return failResult(req, "permission_denied", "本机未开启「允许执行本机命令」能力，已拒绝执行。")
+		return failResult(req, "permission_denied", "尚未开启运行本机任务权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。")
 	}
 
 	var args shellExecInput

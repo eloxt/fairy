@@ -37,14 +37,18 @@ func renderRootView(sh *ShellUI) {
 		}
 		if g != model.GateReady {
 			sh.ActiveRoute.Set(RouteChat)
+			sh.SettingsTab.Set(SettingsTabGeneral)
+			sh.AdminTab.Set(AdminTabModels)
 			sh.PaletteState.Open.Set(false)
+			sh.GlobalSearchHits.Set(nil)
 			sh.NewBotDialogOpen.Set(false)
 			sh.SectionDialogOpen.Set(false)
 			sh.DeleteSectionConfirmOpen.Set(false)
 			sh.ClearDeleteBotDialog()
 			sh.ChatSearchOpen.Set(false)
-			sh.SidebarSearchOpen.Set(false)
-			sh.App.BotSearchQuery.Set("")
+			if sh.ConnectionsModalOpen != nil {
+				sh.ConnectionsModalOpen.Set(false)
+			}
 			if sh.MainLightbox != nil {
 				sh.MainLightbox.Close()
 			}
@@ -54,6 +58,8 @@ func renderRootView(sh *ShellUI) {
 			sh.clearQuestionDrafts()
 			sh.clearTodoCollapsed()
 			sh.clearAttachmentBitmaps()
+			sh.clearConnectorIconBitmaps()
+			sh.App.ClearConnectorIconCache()
 			sh.StandaloneWindows.CloseAll()
 			if sh.QuickChat != nil {
 				sh.QuickChat.ResetForLogout()
@@ -73,8 +79,19 @@ func renderRootView(sh *ShellUI) {
 			userWatchInit = true
 			return
 		}
-		if prevUID != "" && uid != prevUID && sh.QuickChat != nil {
-			sh.QuickChat.ResetForLogout()
+		if prevUID != "" && uid != prevUID {
+			sh.SettingsTab.Set(SettingsTabGeneral)
+			sh.AdminTab.Set(AdminTabModels)
+			sh.PaletteState.Open.Set(false)
+			sh.GlobalSearchHits.Set(nil)
+			if sh.ConnectionsModalOpen != nil {
+				sh.ConnectionsModalOpen.Set(false)
+			}
+			sh.clearConnectorIconBitmaps()
+			sh.App.ClearConnectorIconCache()
+			if sh.QuickChat != nil {
+				sh.QuickChat.ResetForLogout()
+			}
 		}
 	})
 
@@ -102,9 +119,14 @@ func renderRootView(sh *ShellUI) {
 		go func() {
 			sessCtx := sh.App.SessionContext()
 			_ = sh.App.LoadMemoryScope(sessCtx, protocol.MemoryScopeGlobal, nil)
-			_, _ = sh.App.LoadConnectionsOverview(sessCtx)
 			_ = sh.App.LoadMyUsage(sessCtx)
 		}()
+	})
+	ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyF, func() {
+		if sh.App.Gate.Peek() != model.GateReady {
+			return
+		}
+		sh.PaletteState.Open.Set(true)
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
 		if sh.App.Gate.Peek() != model.GateReady {
@@ -137,10 +159,6 @@ func renderRootView(sh *ShellUI) {
 		}
 		if sh.ChatSearchOpen.Peek() {
 			sh.ChatSearchOpen.Set(false)
-		}
-		if sh.SidebarSearchOpen.Peek() {
-			sh.SidebarSearchOpen.Set(false)
-			sh.App.BotSearchQuery.Set("")
 		}
 	})
 
@@ -235,8 +253,9 @@ func renderRootView(sh *ShellUI) {
 		})
 	})
 
-	// Global dialogs & overlays: Cmd/Ctrl+K Command Palette, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal, V2.1 Lightbox
+	// Global dialogs & overlays: Search Modal, Connections Modal, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal, V2.1 Lightbox
 	renderCommandPalette(sh)
+	renderConnectionsModal(sh)
 	renderNewBotDialog(sh)
 	renderSectionDialogs(sh)
 	renderDeleteBotDialog(sh, "")

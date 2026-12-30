@@ -181,7 +181,6 @@ func renderMemoryLengthAndSecretHints(contentSig *ui.Signal[string]) {
 // compact=true is used in the 272px right Inspector; compact=false is used in the Settings Global Profile view.
 func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, panel *model.MemoryPanelState, compact bool, sourceWindowID string) {
 	olderMemoriesExpanded := ui.NewSignal(false)
-	createOpen := ui.NewSignal(false)
 	revisionsOpen := ui.NewSignal(false)
 	blocklistOpen := ui.NewSignal(false)
 	revBusyID := ui.NewSignal("")
@@ -198,17 +197,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	editErr := ui.NewSignal("")
 	editSaving := ui.NewSignal(false)
 
-	createContent := ui.NewSignal("")
-	createPinned := ui.NewSignal(false)
-	createTTLDays := ui.NewSignal("")
-	createErr := ui.NewSignal("")
-	createSaving := ui.NewSignal(false)
-
-	scopeTitle := "助手记忆"
-	emptyHint := "该助手记住的重要信息会显示在这里"
+	emptyHint := "在对话中告诉当前助手相关背景或偏好，会自动沉淀在这里"
 	if scope == protocol.MemoryScopeGlobal {
-		scopeTitle = "全局画像"
-		emptyHint = "关于你的通用偏好会显示在这里"
+		emptyHint = "在对话中告诉助手你的偏好与习惯，会自动记录在这里"
 	}
 
 	hotCountMemo := ui.NewMemo(func() int {
@@ -219,22 +210,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			}
 		}
 		return n
-	})
-
-	// Cleanly reset Create Memory form state whenever dialog closes
-	createOpenInit := false
-	ui.Watch(createOpen.Get, func(on, _ bool) {
-		if !createOpenInit {
-			createOpenInit = true
-			return
-		}
-		if !on && !createSaving.Peek() {
-			createContent.Set("")
-			createPinned.Set(false)
-			createTTLDays.Set("")
-			createErr.Set("")
-			createSaving.Set(false)
-		}
 	})
 
 	// Cleanly reset Edit Memory error state whenever dialog closes
@@ -397,12 +372,12 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	}
 
 	if !compact {
-		// V4.6 Settings -> Global Profile: macOS Inset Grouped Style (0 full-width lines, 100% de-technified)
+		// V6.2 Settings -> 记忆: macOS Inset Grouped Style (0 full-width lines, 100% de-technified)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
-			// Top header: title + count on left, 3 borderless actions on right
+			// Top header: title + count on left, 2 borderless actions on right (变更历史 / 不再记住)
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					ui.Text("全局画像").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+					ui.Text("记忆").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 					ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
 						ui.Text(func() string {
 							return fmt.Sprintf("%d 条记忆", hotCountMemo.Get())
@@ -416,10 +391,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					textLinkBtn("不再记住", s.Palette.TextMuted, func() {
 						blocklistOpen.Set(true)
 					})
-					textLinkBtn("+ 新增", s.Palette.Accent, func() {
-						createErr.Set("")
-						createOpen.Set(true)
-					}).Label("新增记忆")
 				})
 			})
 
@@ -540,7 +511,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 			renderPanelNotices()
 
-			// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 3 borderless icon buttons
+			// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 2 borderless icon buttons
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
 				ui.Box().Style(s.Align(s.Center)).Children(func() {
 					ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
@@ -559,10 +530,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					})
 					renderIconButton(sh, "不再记住", "不再记住", "nosign", svgBan, 14, false, func() {
 						blocklistOpen.Set(true)
-					})
-					renderIconButton(sh, "新增记忆", "新增记忆", "plus", svgPlus, 15, false, func() {
-						createErr.Set("")
-						createOpen.Set(true)
 					})
 				})
 			})
@@ -666,100 +633,6 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		})
 	}
-
-	// A-09: Create Memory Modal (MD 480, top-aligned labels + fairySwitch, empty disables Save)
-	createSaveDisabled := func() bool {
-		if createSaving.Get() {
-			return true
-		}
-		trimmed := strings.TrimSpace(createContent.Get())
-		return trimmed == "" || utf8.RuneCountInString(trimmed) > memoryHardLimitRunes
-	}
-	fairyModal(sh, ModalSpec{
-		Open:       createOpen,
-		Size:       ModalSizeMD,
-		Title:      "新增记忆 · " + scopeTitle,
-		Scrollable: true,
-		Saving:     createSaving,
-		Body: func(_ ui.Element) {
-			modalField("记忆内容", func() {
-				ta := ui.TextArea(createContent).Lines(4, 8).Placeholder("写下希望助手记住的内容…")
-				ta.Label("记忆内容").Style(s.Width(s.Fill))
-				ta.Focus()
-			})
-			renderMemoryLengthAndSecretHints(createContent)
-
-			modalSwitchRow("置顶记忆", createPinned, "")
-
-			modalField("有效期（天）", func() {
-				ui.TextInput(createTTLDays).Placeholder("留空表示长期有效").Label("有效期（天）").Style(modalInputStyle())
-			})
-		},
-		Banners: func() {
-			ui.Show(func() bool { return createErr.Get() != "" }, func() {
-				flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), createErr)
-			})
-		},
-		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, createSaving, func() {
-				if createSaving.Peek() {
-					return
-				}
-				createErr.Set("")
-				createOpen.Set(false)
-			})
-		},
-		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "保存", func() string {
-				if createSaving.Get() {
-					return "保存中…"
-				}
-				return "保存"
-			}, createSaveDisabled, func() {
-				if createSaving.Peek() {
-					return
-				}
-				text := strings.TrimSpace(createContent.Peek())
-				if text == "" {
-					createErr.Set("记忆内容不能为空")
-					return
-				}
-				if utf8.RuneCountInString(text) > memoryHardLimitRunes {
-					createErr.Set("超出字数限制（最多 1,000 字）")
-					return
-				}
-				createErr.Set("")
-				var exp *time.Time
-				if d, err := strconv.Atoi(strings.TrimSpace(createTTLDays.Peek())); err == nil && d > 0 {
-					t := time.Now().UTC().AddDate(0, 0, d)
-					exp = &t
-				}
-				req := protocol.CreateMemoryRequest{
-					Scope:     scope,
-					BotID:     botID,
-					Content:   text,
-					IsPinned:  createPinned.Peek(),
-					ExpiresAt: exp,
-				}
-				createSaving.Set(true)
-				go func() {
-					_, err := sh.App.CreateMemory(context.Background(), req)
-					sh.App.RunOnUI(func() {
-						createSaving.Set(false)
-						if err != nil {
-							createErr.Set(formatMemoryActionError(err))
-							return
-						}
-						createContent.Set("")
-						createPinned.Set(false)
-						createTTLDays.Set("")
-						createErr.Set("")
-						createOpen.Set(false)
-					})
-				}()
-			})
-		},
-	})
 
 	// A-10: Edit Memory Modal (MD 480, clearing expiry auto-disables TTL input, unified "保存" verb)
 	editSaveDisabled := func() bool {

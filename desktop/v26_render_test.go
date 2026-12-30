@@ -144,9 +144,9 @@ func TestHeadlessV26_ZeroSSEControlsAndLegacySSEMigrationHint(t *testing.T) {
 			}
 			tt.Frame()
 
-			// Switch to User Settings -> Connections: verify legacy SSE recovery hint & zero SSE control in Personal MCP modal.
-			sh.ActiveRoute.Set(RouteSettings)
-			sh.SettingsTab.Set(SettingsTabConnections)
+			// Open Independent Connections Modal: verify legacy SSE recovery hint & zero SSE control in Personal MCP modal.
+			sh.ActiveRoute.Set(RouteChat)
+			sh.ConnectionsModalOpen.Set(true)
 			tt.Frame()
 			if !tt.HasText("旧版个人服务") || !tt.HasText(model.LegacySSEMigrationDefaultNotice) {
 				t.Fatalf("expected User Personal MCP legacy SSE recovery notice, texts=%v", tt.Texts())
@@ -298,21 +298,14 @@ func TestHeadlessV26_AdminDynamicOAuthCRUDModalAndBlocking(t *testing.T) {
 				t.Fatalf("expected BindBlockingModal active while Admin OAuth modal is open")
 			}
 
-			colorSwatches := 0
-			iconButtons := 0
+			// V2.20: Old 11 color swatches & 16 icon grid removed; replaced by 48x48 icon upload row.
 			for _, ai := range tt.AccessAll() {
-				if strings.HasPrefix(ai.Name, "颜色 ") {
-					colorSwatches++
-				}
-				if strings.HasPrefix(ai.Name, "图标 ") {
-					iconButtons++
+				if strings.HasPrefix(ai.Name, "颜色 ") || strings.HasPrefix(ai.Name, "图标 ") {
+					t.Fatalf("V2.20 Admin OAuth modal must NOT render legacy swatch/symbol picker: %+v", ai)
 				}
 			}
-			if colorSwatches != 11 {
-				t.Fatalf("expected 11 color swatches, got %d", colorSwatches)
-			}
-			if iconButtons != 16 {
-				t.Fatalf("expected 16 icon buttons, got %d", iconButtons)
+			if !tt.HasText("应用图标") || !tt.HasText("选择图片") {
+				t.Fatalf("expected V2.20 OAuth icon upload control in Admin OAuth modal, texts=%v", tt.Texts())
 			}
 
 			if !tt.HasText("https://fairy.example.com/v1/oauth/callback") {
@@ -377,15 +370,9 @@ func TestHeadlessV26_AdminDynamicOAuthCRUDModalAndBlocking(t *testing.T) {
 			}
 			tt.Frame()
 
-			// 6. Scroll back to top of modal, pick custom color & icon, fill form, then scroll down to test draft & save
+			// 6. Scroll back to top of modal, fill form, then scroll down to test draft & save (V2.20 uses icon upload instead of color/icon grid)
 			tt.Scroll(modalCenter, 0, -600)
 			tt.Frame()
-			if err := tt.Click("颜色 晴空蓝"); err != nil {
-				t.Fatalf("select color 晴空蓝: %v", err)
-			}
-			if err := tt.Click("图标 阅读"); err != nil {
-				t.Fatalf("select icon 阅读: %v", err)
-			}
 			if err := tt.Click("连接器应用名称"); err != nil {
 				t.Fatalf("focus 连接器应用名称: %v", err)
 			}
@@ -443,7 +430,7 @@ func TestHeadlessV26_AdminDynamicOAuthCRUDModalAndBlocking(t *testing.T) {
 			mu.Lock()
 			gotCreate := lastCreateReq
 			mu.Unlock()
-			if createCalls.Load() != 1 || gotCreate.Icon != "book" || gotCreate.Color != "sky" || !gotCreate.AllowPrivateIP {
+			if createCalls.Load() != 1 || !gotCreate.AllowPrivateIP {
 				t.Fatalf("unexpected create request: calls=%d req=%+v", createCalls.Load(), gotCreate)
 			}
 
@@ -631,8 +618,8 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 			})
 			app.SetGate(model.GateReady)
 
-			sh.ActiveRoute.Set(RouteSettings)
-			sh.SettingsTab.Set(SettingsTabConnections)
+			sh.ActiveRoute.Set(RouteChat)
+			sh.ConnectionsModalOpen.Set(true)
 
 			var uiCtx *ui.Context
 			tt := ui.NewTester(func() {
@@ -835,14 +822,15 @@ func TestHeadlessV26_UserSettingsConnectionsDynamicCopyRefreshAndPrivateIP(t *te
 			}
 			deadline = time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
-				tt.Frame()
-				if !sh.HasBlockingModalOpen() && tt.HasText("本地 MCP") && tt.HasText("内网") {
+				tt.Advance(25 * time.Millisecond)
+				if !tt.HasText("添加自定义连接") && tt.HasText("本地 MCP") && tt.HasText("内网") {
 					break
 				}
 				time.Sleep(15 * time.Millisecond)
 			}
-			if sh.HasBlockingModalOpen() || createCalls.Load() != 1 {
-				t.Fatalf("expected Personal MCP saved and modal closed, open=%v calls=%d", sh.HasBlockingModalOpen(), createCalls.Load())
+			if tt.HasText("添加自定义连接") || createCalls.Load() != 1 || !sh.ConnectionsModalOpen.Peek() {
+				t.Fatalf("expected Personal MCP saved and nested modal closed while outer Connections modal stays open, nestedOpen=%v outerOpen=%v calls=%d",
+					tt.HasText("添加自定义连接"), sh.ConnectionsModalOpen.Peek(), createCalls.Load())
 			}
 			mu.Lock()
 			gotCreate := lastCreateReq
@@ -1136,8 +1124,8 @@ func TestR2_P1_6_P1_7_P2_10_SettingsOAuthCancelSyncFailureOverviewClearAndSwitch
 		},
 		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
 	})
-	sh.ActiveRoute.Set(RouteSettings)
-	sh.SettingsTab.Set(SettingsTabConnections)
+	sh.ActiveRoute.Set(RouteChat)
+	sh.ConnectionsModalOpen.Set(true)
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -1433,9 +1421,9 @@ func TestR2_P1_8_P1_9_P2_8_PersistentMCPRecoveryAndAdminCopy(t *testing.T) {
 	}
 	tt.Frame()
 
-	// [P1-8] Switch to User Settings -> Connections and click per-row "测试 旧版个人服务" -> clears legacy SSE notice!
-	sh.ActiveRoute.Set(RouteSettings)
-	sh.SettingsTab.Set(SettingsTabConnections)
+	// [P1-8] Open independent Connections modal and click per-row "测试 旧版个人服务" -> clears legacy SSE notice!
+	sh.ActiveRoute.Set(RouteChat)
+	sh.ConnectionsModalOpen.Set(true)
 	tt.Frame()
 	if !tt.HasText(model.LegacySSEMigrationDefaultNotice) {
 		t.Fatalf("expected user legacy SSE warning before test, texts=%v", tt.Texts())

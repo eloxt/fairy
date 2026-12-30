@@ -16,10 +16,12 @@ import (
 type ModalSize int
 
 const (
-	ModalSizeSM ModalSize = iota // 400 x min(440, 84vh)
-	ModalSizeMD                  // 480 x min(620, 84vh)
-	ModalSizeLG                  // 560 x min(660, 84vh)
-	ModalSizeXL                  // 680 x min(640, 84vh)
+	ModalSizeSM     ModalSize = iota // 400 x min(440, 84vh)
+	ModalSizeMD                      // 480 x min(620, 84vh)
+	ModalSizeLG                      // 560 x min(660, 84vh)
+	ModalSizeSearch                  // 620 x min(620, 84vh) (V6.2 independent Search modal)
+	ModalSizeXL                      // 680 x min(640, 84vh)
+	ModalSizeWide                    // 760 x min(680, 80vh) (V6.2 independent Connections modal)
 )
 
 func modalTierDimensions(size ModalSize) (width, maxH float32) {
@@ -30,14 +32,22 @@ func modalTierDimensions(size ModalSize) (width, maxH float32) {
 		return 480, 620
 	case ModalSizeLG:
 		return 560, 660
+	case ModalSizeSearch:
+		return 620, 620
 	case ModalSizeXL:
 		return 680, 640
+	case ModalSizeWide:
+		return 760, 680
 	default:
 		return 480, 620
 	}
 }
 
 func modalViewportWidth(ctx *ui.Context, tierW float32) float32 {
+	return modalViewportWidthForSize(ctx, ModalSizeMD, tierW)
+}
+
+func modalViewportWidthForSize(ctx *ui.Context, size ModalSize, tierW float32) float32 {
 	if ctx == nil {
 		return tierW
 	}
@@ -45,7 +55,11 @@ func modalViewportWidth(ctx *ui.Context, tierW float32) float32 {
 	if winW <= 0 {
 		return tierW
 	}
-	avail := winW - 32
+	margin := float32(32)
+	if size == ModalSizeWide {
+		margin = 48
+	}
+	avail := winW - margin
 	if avail < 0 {
 		avail = 0
 	}
@@ -56,6 +70,10 @@ func modalViewportWidth(ctx *ui.Context, tierW float32) float32 {
 }
 
 func modalViewportMaxHeight(ctx *ui.Context, tierMaxH float32) float32 {
+	return modalViewportMaxHeightForSize(ctx, ModalSizeMD, tierMaxH)
+}
+
+func modalViewportMaxHeightForSize(ctx *ui.Context, size ModalSize, tierMaxH float32) float32 {
 	if ctx == nil {
 		return tierMaxH
 	}
@@ -63,9 +81,13 @@ func modalViewportMaxHeight(ctx *ui.Context, tierMaxH float32) float32 {
 	if winH <= 0 {
 		return tierMaxH
 	}
-	vh84 := winH * 0.84
-	if vh84 < tierMaxH {
-		return vh84
+	ratio := float32(0.84)
+	if size == ModalSizeWide {
+		ratio = 0.80
+	}
+	vh := winH * ratio
+	if vh < tierMaxH {
+		return vh
 	}
 	return tierMaxH
 }
@@ -589,8 +611,8 @@ func fairyModal(sh *ShellUI, spec ModalSpec) {
 			s.Overflow(s.Clip),
 			modalMotionAttr(),
 			s.Dynamic(func() s.Attr {
-				w := modalViewportWidth(ctx, tierW)
-				mh := modalViewportMaxHeight(ctx, tierMaxH)
+				w := modalViewportWidthForSize(ctx, spec.Size, tierW)
+				mh := modalViewportMaxHeightForSize(ctx, spec.Size, tierMaxH)
 				return s.Of(s.Width(w), s.MaxHeight(mh))
 			}),
 		}
@@ -679,7 +701,7 @@ func fairyModal(sh *ShellUI, spec ModalSpec) {
 					s.Grow(1),
 					s.MinHeight(0),
 					s.Dynamic(func() s.Attr {
-						mh := modalViewportMaxHeight(ctx, tierMaxH) - chromeReserve
+						mh := modalViewportMaxHeightForSize(ctx, spec.Size, tierMaxH) - chromeReserve
 						if mh < 120 {
 							mh = 120
 						}

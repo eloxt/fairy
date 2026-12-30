@@ -30,12 +30,11 @@ const (
 )
 
 const (
-	SettingsTabAccount     = 0
-	SettingsTabConnections = 1
-	SettingsTabLocalTools  = 2
-	SettingsTabGeneral     = 3
-	SettingsTabProfile     = 4
-	SettingsTabUsage       = 5
+	SettingsTabGeneral    = 0
+	SettingsTabAccount    = 1
+	SettingsTabProfile    = 2
+	SettingsTabUsage      = 3
+	SettingsTabLocalTools = 4
 )
 
 const (
@@ -85,9 +84,12 @@ type ShellUI struct {
 	AdminTab          *ui.Signal[int]
 	InspectorOpen     *ui.Signal[bool]
 	InspectorTab      *ui.Signal[int]
-	ChatSearchOpen    *ui.Signal[bool]
-	SidebarSearchOpen *ui.Signal[bool]
-	SidebarDragging   *ui.Signal[bool]
+	ChatSearchOpen       *ui.Signal[bool]
+	ConnectionsModalOpen *ui.Signal[bool]
+	ConnectionsLoadErr   *ui.Signal[string]
+	ConnectionsLoading   *ui.Signal[bool]
+	connLoadSeq          atomic.Uint64
+	SidebarDragging      *ui.Signal[bool]
 	PaletteState      *command.State
 	GlobalSearchHits  *ui.Signal[[]protocol.SearchMessageHitDTO]
 	NewBotDialogOpen  *ui.Signal[bool]
@@ -133,6 +135,7 @@ type ShellUI struct {
 	OnCheckUpdates              func()
 	OnAutoUpdateSet             func(on bool)
 	PickAvatarFile              func() (string, error)
+	PickConnectorIconFile       func() (string, error)
 	PickAttachmentFiles         func() ([]string, error)
 	PickAuthorizedDirs          func() ([]string, error)
 	CheckScreenRecording        func() clienttools.ScreenRecordingStatus
@@ -165,6 +168,11 @@ type ShellUI struct {
 	avatarBitmapVer uint64
 	avatarBitmapLen int
 	avatarBitmap    *ui.Bitmap
+
+	// Cached decoded OAuth connector icon bitmaps keyed by "appID|iconURL" with userID isolation.
+	connIconBmpMu     sync.Mutex
+	connIconBmpUserID string
+	connIconBitmaps   map[string]*ui.Bitmap
 
 	// Cached decoded attachment thumbnail bitmaps with userID & botID isolation.
 	attBmpMu          sync.Mutex
@@ -294,6 +302,9 @@ func (sh *ShellUI) HasBlockingModalOpen() bool {
 	if sh.PaletteState != nil && sh.PaletteState.Open != nil && sh.PaletteState.Open.Peek() {
 		return true
 	}
+	if sh.ConnectionsModalOpen != nil && sh.ConnectionsModalOpen.Peek() {
+		return true
+	}
 	if sh.NewBotDialogOpen != nil && sh.NewBotDialogOpen.Peek() {
 		return true
 	}
@@ -314,21 +325,23 @@ func (sh *ShellUI) HasBlockingModalOpen() bool {
 
 func NewShellUI(app *model.AppState) *ShellUI {
 	pal := command.NewState()
-	pal.Label = "快速切换与全局消息搜索"
-	pal.Placeholder = "搜索助手、命令或历史消息…"
+	pal.Label = "搜索"
+	pal.Placeholder = "搜索助手、历史消息或操作…"
 	pal.EmptyText = "未找到匹配的助手或消息"
-	pal.Width = 560
-	pal.Height = 340
+	pal.Width = 620
+	pal.Height = 420
 
 	sh := &ShellUI{
 		App:                         app,
 		ActiveRoute:                 ui.NewSignal(RouteChat),
-		SettingsTab:                 ui.NewSignal(SettingsTabAccount),
+		SettingsTab:                 ui.NewSignal(SettingsTabGeneral),
 		AdminTab:                    ui.NewSignal(AdminTabModels),
 		InspectorOpen:               ui.NewSignal(false),
 		InspectorTab:                ui.NewSignal(InspectorTabMemory),
 		ChatSearchOpen:              ui.NewSignal(false),
-		SidebarSearchOpen:           ui.NewSignal(false),
+		ConnectionsModalOpen:        ui.NewSignal(false),
+		ConnectionsLoadErr:          ui.NewSignal(""),
+		ConnectionsLoading:          ui.NewSignal(false),
 		SidebarDragging:             ui.NewSignal(false),
 		PaletteState:                pal,
 		GlobalSearchHits:            ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
@@ -346,6 +359,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		WindowFocused:               ui.NewSignal(true),
 		HugeMsgModal:                newHugeMessageModalState(),
 		PickAvatarFile:              defaultPickAvatarFile,
+		PickConnectorIconFile:       defaultPickConnectorIconFile,
 		PickAttachmentFiles:         defaultPickAttachmentFiles,
 		PickAuthorizedDirs:          defaultPickAuthorizedDirs,
 		OpenScreenRecordingSettings: clienttools.OpenScreenRecordingSettings,
@@ -365,6 +379,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		attThumbBotIDs:              make(map[string]string),
 		draftThumbBitmaps:           make(map[string]*ui.Bitmap),
 		draftThumbBotIDs:            make(map[string]string),
+		connIconBitmaps:             make(map[string]*ui.Bitmap),
 		modalDepthByCtx:             make(map[*ui.Context]int32),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
@@ -473,16 +488,54 @@ func (sh *ShellUI) ToggleSidebar() {
 		return
 	}
 	nextCompact := !sh.App.SidebarCompact.Peek()
-	if nextCompact {
-		sh.SidebarSearchOpen.Set(false)
-		sh.App.BotSearchQuery.Set("")
-	}
 	if sh.SidebarDragging.Peek() {
 		sh.SidebarDragging.Set(false)
 		_ = sh.App.SetSidebarState(sh.App.SidebarWidth.Peek(), nextCompact)
 		return
 	}
 	_ = sh.App.SetSidebarCompact(nextCompact)
+}
+
+func (sh *ShellUI) ReloadConnectionsOverview() {
+	if sh == nil || sh.App == nil {
+		return
+	}
+	gen := sh.connLoadSeq.Add(1)
+	if sh.ConnectionsLoadErr != nil {
+		sh.ConnectionsLoadErr.Set("")
+	}
+	if sh.ConnectionsLoading != nil {
+		sh.ConnectionsLoading.Set(true)
+	}
+	sessCtx := sh.App.SessionContext()
+	go func() {
+		_, err := sh.App.LoadConnectionsOverview(sessCtx)
+		sh.App.RunOnUI(func() {
+			if sh.connLoadSeq.Load() != gen {
+				return
+			}
+			if sh.ConnectionsLoading != nil {
+				sh.ConnectionsLoading.Set(false)
+			}
+			if sh.ConnectionsLoadErr != nil {
+				if err != nil {
+					sh.ConnectionsLoadErr.Set(formatAdminAPIError(err))
+				} else {
+					sh.ConnectionsLoadErr.Set("")
+				}
+			}
+		})
+	}()
+}
+
+func (sh *ShellUI) OpenConnectionsModal() {
+	if sh == nil || sh.App == nil {
+		return
+	}
+	if sh.ConnectionsModalOpen != nil {
+		sh.ConnectionsModalOpen.Set(true)
+	}
+	sh.ReloadConnectionsOverview()
 }
 
 func (sh *ShellUI) ResetSidebarWidth() {
@@ -2261,7 +2314,7 @@ func friendlyAuthError(raw string) string {
 
 func scopeLabel(sc protocol.MemoryScope) string {
 	if sc == protocol.MemoryScopeGlobal {
-		return "全局画像"
+		return "记忆"
 	}
 	return "助手记忆"
 }

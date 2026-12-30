@@ -485,7 +485,7 @@ func TestHeadless_PinnedBotsGridHorizontallyCenteredAndUniformSlotWidth(t *testi
 		t.Fatalf("expected 3-col tile width capped at 92px at 360px sidebar, got %.1f", rWide[0].W)
 	}
 
-	// Case 8: 92px compact icon-only rail -> 54x54px capsules centered horizontally along 92px rail.
+	// Case 8: 92px compact icon-only rail -> V6.2 58x58px capsules centered horizontally along 92px rail.
 	sh.App.SetSidebarCompact(true)
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
@@ -493,8 +493,8 @@ func TestHeadless_PinnedBotsGridHorizontallyCenteredAndUniformSlotWidth(t *testi
 	if !ok {
 		t.Fatalf("compact rail item Fairy not found")
 	}
-	if absF(railItem.W-54) > 1.5 || absF(railItem.H-54) > 1.5 {
-		t.Fatalf("expected 54x54 compact rail capsule, got %.1fx%.1f", railItem.W, railItem.H)
+	if absF(railItem.W-58) > 1.5 || absF(railItem.H-58) > 1.5 {
+		t.Fatalf("expected 58x58 compact rail capsule, got %.1fx%.1f", railItem.W, railItem.H)
 	}
 	railCenterX := railItem.X + railItem.W/2
 	if absF(railCenterX-model.CompactSidebarWidth/2) > 2.0 {

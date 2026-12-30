@@ -1242,6 +1242,72 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 	})
 }
 
+func resolveApprovalOAuthIconInfo(sh *ShellUI, ap protocol.ToolApprovalDTO) (isOAuth bool, appID, appName, iconURL string) {
+	src := strings.TrimSpace(ap.SourceKey)
+	appID = approvalMetaString(ap.UIMeta, "connector_app_id")
+	if appID == "" && strings.HasPrefix(src, "oauth:") {
+		appID = strings.TrimSpace(strings.TrimPrefix(src, "oauth:"))
+	}
+	iconURL = strings.TrimSpace(ap.ConnectorIconURL)
+	if iconURL == "" {
+		iconURL = approvalMetaString(ap.UIMeta, "connector_icon_url")
+	}
+	appName = approvalMetaString(ap.UIMeta, "connector_name")
+	if appName == "" {
+		appName = strings.TrimSpace(ap.ServiceLabel)
+	}
+	if strings.HasPrefix(src, "oauth:") || appID != "" || iconURL != "" {
+		isOAuth = true
+	}
+	if !isOAuth || sh == nil || sh.App == nil {
+		return isOAuth, appID, appName, iconURL
+	}
+	if iconURL == "" || appName == "" || appID == "" {
+		ov := sh.App.ConnectionsOverview.Peek()
+		if ov == nil {
+			ov = sh.App.CachedConnectionsOverview()
+		}
+		if ov != nil {
+			for _, item := range ov.OAuthConnectors {
+				if (appID != "" && item.AppID == appID) || (src != "" && (item.SourceKey == src || protocol.OAuthAppSourceKey(item.AppID) == src)) {
+					if appID == "" {
+						appID = item.AppID
+					}
+					if appName == "" {
+						appName = item.Name
+					}
+					if iconURL == "" {
+						iconURL = strings.TrimSpace(item.IconURL)
+					}
+					break
+				}
+			}
+		}
+	}
+	if (iconURL == "" || appName == "") && ap.BotID != "" {
+		botConns := sh.App.BotState(ap.BotID).Connectors.Peek()
+		if len(botConns) == 0 {
+			botConns = sh.App.CachedBotConnectors(ap.BotID)
+		}
+		for _, item := range botConns {
+			itemAppID := strings.TrimPrefix(strings.TrimSpace(item.SourceKey), "oauth:")
+			if (appID != "" && itemAppID == appID && strings.HasPrefix(item.SourceKey, "oauth:")) || (src != "" && item.SourceKey == src) {
+				if appID == "" && strings.HasPrefix(item.SourceKey, "oauth:") {
+					appID = itemAppID
+				}
+				if appName == "" {
+					appName = item.DisplayName
+				}
+				if iconURL == "" {
+					iconURL = strings.TrimSpace(item.IconURL)
+				}
+				break
+			}
+		}
+	}
+	return isOAuth, appID, appName, iconURL
+}
+
 func resolveApprovalConnectorIconColor(sh *ShellUI, ap protocol.ToolApprovalDTO) (string, string) {
 	icon := strings.TrimSpace(ap.Icon)
 	color := strings.TrimSpace(ap.Color)
@@ -1329,8 +1395,12 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 			s.Gap(8),
 		).Children(func() {
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-				connIcon, connColor := resolveApprovalConnectorIconColor(sh, ap)
-				renderConnectorServiceIcon(connIcon, connColor, 18)
+				if isOAuth, appID, appName, iconURL := resolveApprovalOAuthIconInfo(sh, ap); isOAuth {
+					renderConnectorAppIcon(sh, appID, appName, iconURL, 18, 5)
+				} else {
+					connIcon, connColor := resolveApprovalConnectorIconColor(sh, ap)
+					renderConnectorServiceIcon(connIcon, connColor, 18)
+				}
 				title := strings.TrimSpace(ap.HumanTitle)
 				if title == "" {
 					title = "确认外部写操作"

@@ -555,13 +555,15 @@ func TestHeadlessV47SettingsAccountAvatarPasswordSessionsAndSlimGeneral(t *testi
 		renderRootView(sh)
 	}, 1360, 880)
 
-	// 1. Open Settings -> default tab MUST be SettingsTabAccount (4-item nav: 账号/通用/全局画像/用量)
+	// 1. Open Settings -> default tab MUST be SettingsTabGeneral (V2.20 5-item nav: 通用/账号/记忆/用量/权限), then switch to 账号
 	sh.ActiveRoute.Set(RouteSettings)
 	tt.Frame()
-	if sh.SettingsTab.Peek() != SettingsTabAccount {
-		t.Fatalf("expected default SettingsTabAccount, got %d", sh.SettingsTab.Peek())
+	if sh.SettingsTab.Peek() != SettingsTabGeneral {
+		t.Fatalf("expected default SettingsTabGeneral, got %d", sh.SettingsTab.Peek())
 	}
-	for _, want := range []string{"账号", "通用", "全局画像", "用量", "个人资料", "上传头像", "登录安全", "修改密码…", "设备会话", "退出当前设备", "退出全部设备"} {
+	sh.SettingsTab.Set(SettingsTabAccount)
+	tt.Frame()
+	for _, want := range []string{"通用", "账号", "记忆", "用量", "权限", "个人资料", "上传头像", "登录安全", "修改密码…", "设备会话", "退出当前设备", "退出全部设备"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Settings -> 账号 missing %q, texts=%v", want, tt.Texts())
 		}

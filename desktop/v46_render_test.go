@@ -198,12 +198,12 @@ func TestHeadlessV46_SettingsAndAdminInsetGroupedPureUSDDualMode(t *testing.T) {
 		}
 		assertNoCNY("Settings General (" + mode + ")")
 
-		// 2. Settings -> Global Profile (Inset Grouped + collapsible older memories, 0 technical words)
+		// 2. Settings -> Memory (V2.20 renamed from 全局画像 to 记忆; Inset Grouped + collapsible older memories, 0 technical words)
 		sh.SettingsTab.Set(SettingsTabProfile)
 		tt.Frame()
-		for _, want := range []string{"全局画像", "2 条记忆", "偏好简洁直观的中文表达", "常驻上海时区", "更多较早记忆（1 条）"} {
+		for _, want := range []string{"记忆", "2 条记忆", "偏好简洁直观的中文表达", "常驻上海时区", "更多较早记忆（1 条）"} {
 			if !tt.HasText(want) {
-				t.Fatalf("[%s] Settings Global Profile missing %q, texts=%v", mode, want, tt.Texts())
+				t.Fatalf("[%s] Settings Memory missing %q, texts=%v", mode, want, tt.Texts())
 			}
 		}
 		for _, forbidden := range []string{"Token", "tokens", "缓存命中", "冷记忆", "热记忆", "409"} {

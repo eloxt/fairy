@@ -704,6 +704,7 @@ func cloneConnectionsOverview(ov protocol.ConnectionsOverviewResponse) protocol.
 
 func (s *AppState) clearConnectionsCacheLocked() {
 	s.connCacheGen++
+	s.connOverviewReqSeq++
 	s.cachedConnectionsOverview = nil
 	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	s.cachedBotMCPServers = make(map[string]protocol.BotMCPServersResponse)
@@ -713,6 +714,21 @@ func (s *AppState) clearConnectionsCacheLocked() {
 	s.approvalStopInFlight = make(map[string]bool)
 	s.approvalTerminal = make(map[string]bool)
 	s.approvalProgress = make(map[string]protocol.ApprovalProgressEventData)
+}
+
+func (s *AppState) bumpConnOverviewReqSeq() uint64 {
+	s.mu.Lock()
+	s.connOverviewReqSeq++
+	seq := s.connOverviewReqSeq
+	s.mu.Unlock()
+	return seq
+}
+
+func (s *AppState) isConnOverviewReqCurrent(uid string, gen, seq uint64) bool {
+	s.mu.RLock()
+	ok := s.connCacheGen == gen && s.connOverviewReqSeq == seq && (uid == "" || s.cachedUserID == uid)
+	s.mu.RUnlock()
+	return ok
 }
 
 func (s *AppState) currentConnGen() (string, uint64) {
@@ -753,19 +769,25 @@ func (s *AppState) CachedBotConnectors(botID string) []protocol.BotConnectorItem
 }
 
 func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.ConnectionsOverviewResponse, error) {
-	authGen := s.currentAuthGen()
-	uid, gen := s.currentConnGen()
+	s.mu.Lock()
+	authGen := s.authGen
+	uid := s.cachedUserID
+	gen := s.connCacheGen
+	s.connOverviewReqSeq++
+	reqSeq := s.connOverviewReqSeq
+	s.mu.Unlock()
+
 	if s.isOffline() {
 		if uid != "" && s.Store != nil {
 			if cached, err := s.Store.LoadConnectionsOverview(uid); err == nil && cached != nil {
 				cp := cloneConnectionsOverview(*cached)
 				s.mu.Lock()
-				if s.connCacheGen == gen && s.cachedUserID == uid && s.authGen == authGen {
+				if s.connCacheGen == gen && s.connOverviewReqSeq == reqSeq && s.cachedUserID == uid && s.authGen == authGen {
 					s.cachedConnectionsOverview = &cp
 				}
 				s.mu.Unlock()
 				s.dispatch(func() {
-					if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
+					if !s.isCurrentAuthGen(authGen) || !s.isConnOverviewReqCurrent(uid, gen, reqSeq) {
 						return
 					}
 					c2 := cloneConnectionsOverview(cp)
@@ -789,20 +811,24 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.Connec
 	if err != nil {
 		return protocol.ConnectionsOverviewResponse{}, err
 	}
-	if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
+	if !s.isCurrentAuthGen(authGen) || !s.isConnOverviewReqCurrent(uid, gen, reqSeq) {
 		return resp, nil
 	}
 	cp := cloneConnectionsOverview(resp)
-	if uid != "" && s.Store != nil {
-		_ = s.Store.SaveConnectionsOverview(uid, cp)
-	}
 	s.mu.Lock()
-	if s.authGen == authGen && s.connCacheGen == gen && (uid == "" || s.cachedUserID == uid) {
+	stillCurrent := s.authGen == authGen && s.connCacheGen == gen && s.connOverviewReqSeq == reqSeq && (uid == "" || s.cachedUserID == uid)
+	if stillCurrent {
 		s.cachedConnectionsOverview = &cp
 	}
 	s.mu.Unlock()
+	if !stillCurrent {
+		return resp, nil
+	}
+	if uid != "" && s.Store != nil {
+		_ = s.Store.SaveConnectionsOverview(uid, cp)
+	}
 	s.dispatch(func() {
-		if !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
+		if !s.isCurrentAuthGen(authGen) || !s.isConnOverviewReqCurrent(uid, gen, reqSeq) {
 			return
 		}
 		c2 := cloneConnectionsOverview(cp)
@@ -854,6 +880,7 @@ func (s *AppState) SyncOAuthConnection(ctx context.Context, appID string) (proto
 	if !s.isCurrentAuthGen(authGen) {
 		return resp, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
 	return resp, nil
@@ -874,6 +901,7 @@ func (s *AppState) DisconnectOAuthConnection(ctx context.Context, appID string) 
 	if !s.isCurrentAuthGen(authGen) {
 		return nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
 	return nil
@@ -895,6 +923,7 @@ func (s *AppState) SetSharedMCPPreference(ctx context.Context, serverID string, 
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
 	return srv, nil
@@ -916,6 +945,7 @@ func (s *AppState) CreateUserMCPServer(ctx context.Context, req protocol.CreateM
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
 	s.refreshOpenBotMCPServersAsync()
@@ -938,6 +968,7 @@ func (s *AppState) UpdateUserMCPServer(ctx context.Context, serverID string, req
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
 	s.refreshOpenBotMCPServersAsync()
@@ -959,6 +990,7 @@ func (s *AppState) DeleteUserMCPServer(ctx context.Context, serverID string) err
 	if !s.isCurrentAuthGen(authGen) {
 		return nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
 	s.refreshOpenBotMCPServersAsync()
@@ -981,6 +1013,7 @@ func (s *AppState) TestUserMCPServer(ctx context.Context, serverID string) (prot
 	if !s.isCurrentAuthGen(authGen) {
 		return resp, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
 	return resp, nil
@@ -1146,6 +1179,7 @@ func (s *AppState) CreateBotMCPServer(ctx context.Context, botID string, req pro
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadBotMCPServers(reqCtx, botID)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	return srv, nil
@@ -1167,6 +1201,7 @@ func (s *AppState) UpdateBotMCPServer(ctx context.Context, botID, serverID strin
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadBotMCPServers(reqCtx, botID)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	return srv, nil
@@ -1187,6 +1222,7 @@ func (s *AppState) DeleteBotMCPServer(ctx context.Context, botID, serverID strin
 	if !s.isCurrentAuthGen(authGen) {
 		return nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadBotMCPServers(reqCtx, botID)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	return nil
@@ -1443,6 +1479,7 @@ func (s *AppState) AdminCreateOAuthApp(ctx context.Context, req protocol.UpsertA
 	if !s.isCurrentAuthGen(authGen) {
 		return dto, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
@@ -1465,6 +1502,7 @@ func (s *AppState) AdminUpdateOAuthApp(ctx context.Context, appID string, req pr
 	if !s.isCurrentAuthGen(authGen) {
 		return dto, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
@@ -1486,6 +1524,8 @@ func (s *AppState) AdminDeleteOAuthApp(ctx context.Context, appID string) error 
 	if !s.isCurrentAuthGen(authGen) {
 		return nil
 	}
+	s.bumpConnOverviewReqSeq()
+	s.removeCachedConnectorIcon(appID)
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
@@ -1539,6 +1579,7 @@ func (s *AppState) AdminCreateMCPServer(ctx context.Context, req protocol.Create
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
@@ -1561,6 +1602,7 @@ func (s *AppState) AdminUpdateMCPServer(ctx context.Context, serverID string, re
 	if !s.isCurrentAuthGen(authGen) {
 		return srv, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
@@ -1582,6 +1624,7 @@ func (s *AppState) AdminDeleteMCPServer(ctx context.Context, serverID string) er
 	if !s.isCurrentAuthGen(authGen) {
 		return nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
@@ -1604,6 +1647,7 @@ func (s *AppState) AdminTestMCPServer(ctx context.Context, serverID string) (pro
 	if !s.isCurrentAuthGen(authGen) {
 		return resp, nil
 	}
+	s.bumpConnOverviewReqSeq()
 	_ = s.LoadAdminConnections(reqCtx)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotConnectorsAsync()
@@ -1646,6 +1690,7 @@ func (s *AppState) AdminUpdatePersonalMCPPolicy(ctx context.Context, req protoco
 		p := policy
 		s.AdminPersonalMCPPolicy.Set(&p)
 	})
+	s.bumpConnOverviewReqSeq()
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	s.refreshOpenBotMCPServersAsync()
 	return policy, nil

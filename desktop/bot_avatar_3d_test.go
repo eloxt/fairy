@@ -777,13 +777,13 @@ func TestBotAvatar3D_P1_6_And_P2_8_Default260pxSidebar3PinnedBotsFitAndUnreadVis
 	}, 260, 720)
 	tt.Frame()
 
-	// Verify V5.9 pinnedGridLayout at default 260px (>=248px) returns cols=3, boxSize=48 (and <248px returns cols=2, boxSize=52).
+	// Verify V6.2 pinnedGridLayout at default 260px (>=248px) returns cols=3, boxSize=54 (and <248px returns cols=2, boxSize=58).
 	cols, iconSz := pinnedGridLayout(260, 3)
-	if cols != 3 || iconSz != 48 {
-		t.Fatalf("expected pinnedGridLayout(260, 3) = (3, 48), got (%d, %.0f)", cols, iconSz)
+	if cols != 3 || iconSz != 54 {
+		t.Fatalf("expected pinnedGridLayout(260, 3) = (3, 54), got (%d, %.0f)", cols, iconSz)
 	}
-	if c2, sz2 := pinnedGridLayout(240, 3); c2 != 2 || sz2 != 52 {
-		t.Fatalf("expected pinnedGridLayout(240, 3) = (2, 52), got (%d, %.0f)", c2, sz2)
+	if c2, sz2 := pinnedGridLayout(240, 3); c2 != 2 || sz2 != 58 {
+		t.Fatalf("expected pinnedGridLayout(240, 3) = (2, 58), got (%d, %.0f)", c2, sz2)
 	}
 
 	// Verify pinned tile renders cleanly within 260px sidebar.
@@ -826,15 +826,15 @@ func TestBotAvatar3D_P1_6_And_P2_8_Default260pxSidebar3PinnedBotsFitAndUnreadVis
 	ttPin.Frame()
 	cb := containerEl.Bounds()
 	ab := avatarEl.Bounds()
-	if ab.W > cb.W+0.5 || ab.H > cb.H+0.5 || math.Abs(float64(ab.W-48)) > 0.5 {
-		t.Fatalf("P1-6 regression at 260px: expected 48x48 avatar fitting container %.1fx%.1f, got %.1fx%.1f", cb.W, cb.H, ab.W, ab.H)
+	if ab.W > cb.W+0.5 || ab.H > cb.H+0.5 || math.Abs(float64(ab.W-54)) > 0.5 {
+		t.Fatalf("P1-6 regression at 260px: expected 54x54 avatar fitting container %.1fx%.1f, got %.1fx%.1f", cb.W, cb.H, ab.W, ab.H)
 	}
 	sidebarW.Set(220)
 	ttPin.Frame()
 	cb2 := containerEl.Bounds()
 	ab2 := avatarEl.Bounds()
-	if math.Abs(float64(ab2.W-52)) > 0.5 || ab2.W > cb2.W+0.5 {
-		t.Fatalf("P1-6 regression at 220px: expected 52x52 avatar fitting container %.1fx%.1f, got %.1fx%.1f", cb2.W, cb2.H, ab2.W, ab2.H)
+	if math.Abs(float64(ab2.W-58)) > 0.5 || ab2.W > cb2.W+0.5 {
+		t.Fatalf("P1-6 regression at 220px: expected 58x58 avatar fitting container %.1fx%.1f, got %.1fx%.1f", cb2.W, cb2.H, ab2.W, ab2.H)
 	}
 
 	// P2-8: Streaming bots with UnreadCount > 0 MUST still display their unread dot ("未读")!

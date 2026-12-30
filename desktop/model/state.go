@@ -637,6 +637,13 @@ type AppState struct {
 	cachedBotMCPServers       map[string]protocol.BotMCPServersResponse
 	botMCPLoadInFlight        map[string]int
 	botMCPLoadSeq             map[string]uint64
+	connIconBytes             map[string][]byte
+	connIconURLs              map[string]string
+	connIconETags             map[string]string
+	connIconInFlight          map[string]uint64
+	connIconInFlightSeq       uint64
+	connIconCacheGen          uint64
+	connIconGen               uint64
 	approvalInFlight          map[string]bool
 	approvalStopInFlight      map[string]bool
 	approvalTerminal          map[string]bool
@@ -646,6 +653,7 @@ type AppState struct {
 	botFeedbackPulses         map[string]BotFeedbackPulse
 	botFeedbackSeq            uint64
 	connCacheGen              uint64
+	connOverviewReqSeq        uint64
 	cachedSchedules           protocol.ListSchedulesResponse
 	cachedScheduleMeta        map[string]ScheduleV25Meta
 	cachedScheduledSends      map[string]ScheduledSendDTO
@@ -703,8 +711,8 @@ type AppState struct {
 	Models                    *ui.Signal[[]protocol.ModelDTO]
 	ActiveModelSupportsVision *ui.Signal[bool]
 	AttachmentThumbVersion    *ui.Signal[uint64]
+	ConnectorIconVersion      *ui.Signal[uint64]
 	SelectedBotID             *ui.Signal[string]
-	BotSearchQuery            *ui.Signal[string]
 
 	// Active timeline for SelectedBotID
 	Messages              *ui.Signal[[]protocol.MessageDTO]
@@ -830,6 +838,10 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		cachedBotMCPServers:       make(map[string]protocol.BotMCPServersResponse),
 		botMCPLoadInFlight:        make(map[string]int),
 		botMCPLoadSeq:             make(map[string]uint64),
+		connIconBytes:             make(map[string][]byte),
+		connIconURLs:              make(map[string]string),
+		connIconETags:             make(map[string]string),
+		connIconInFlight:          make(map[string]uint64),
 		approvalInFlight:          make(map[string]bool),
 		approvalStopInFlight:      make(map[string]bool),
 		approvalTerminal:          make(map[string]bool),
@@ -875,8 +887,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		Models:                    ui.NewSignalFunc([]protocol.ModelDTO(nil), nil),
 		ActiveModelSupportsVision: ui.NewSignal(false),
 		AttachmentThumbVersion:    ui.NewSignal[uint64](0),
+		ConnectorIconVersion:      ui.NewSignal[uint64](0),
 		SelectedBotID:             ui.NewSignal(""),
-		BotSearchQuery:            ui.NewSignal(""),
 		Messages:                  ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
 		HasMoreBefore:             ui.NewSignal(false),
 		HasMoreAfter:              ui.NewSignal(false),
@@ -2504,6 +2516,7 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 		}
 		s.mu.Unlock()
 		s.removeAttachmentDiskCache(prevUID, "")
+		s.ClearConnectorIconCache()
 		s.bumpAttachmentThumbVersion()
 		s.dispatch(func() {
 			if !s.isCurrentAuthGen(expectedGen) {
@@ -2522,6 +2535,7 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 			s.ScheduleMeta.Set(map[string]ScheduleV25Meta{})
 			s.BotScheduledSends.Set(map[string]ScheduledSendDTO{})
 			s.RateLimitFailures.Set(map[string]RateLimitFailureInfo{})
+			s.AdminUsers.Set(nil)
 			s.AdminOAuthApps.Set(nil)
 			s.AdminOAuthCallbackURL.Set("")
 			s.AdminMCPServers.Set(nil)
@@ -2684,6 +2698,7 @@ func (s *AppState) Logout(ctx context.Context, allDevices bool) {
 	if uid != "" {
 		s.removeAttachmentDiskCache(uid, "")
 	}
+	s.ClearConnectorIconCache()
 	s.resetSessionSignals(GateLogin, "")
 }
 
@@ -2706,6 +2721,7 @@ func (s *AppState) HandleAccountRevoked(code protocol.ErrorCode, message string)
 	if uid != "" {
 		s.removeAttachmentDiskCache(uid, "")
 	}
+	s.ClearConnectorIconCache()
 	targetGate := GateLogin
 	switch code {
 	case protocol.ErrAccountDisabled:
@@ -2765,6 +2781,7 @@ func (s *AppState) resetSessionSignals(gate AuthGate, errMsg string) {
 	if prevAttUser != "" {
 		s.removeAttachmentDiskCache(prevAttUser, "")
 	}
+	s.ClearConnectorIconCache()
 	for _, t := range droppedTasks {
 		if t == nil {
 			continue

@@ -64,7 +64,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "clipboard_read",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "本机工具设置中尚未开启「允许读写剪贴板」。",
+			ErrorMessage: "尚未开启剪贴板权限，请在「设置 → 权限 → 屏幕与剪贴板」中开启「允许读写剪贴板」。",
 		}
 	}
 
@@ -136,7 +136,7 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 			ToolName:     "clipboard_write",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "本机工具设置中尚未开启「允许读写剪贴板」。",
+			ErrorMessage: "尚未开启剪贴板权限，请在「设置 → 权限 → 屏幕与剪贴板」中开启「允许读写剪贴板」。",
 		}
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id.

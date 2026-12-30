@@ -413,18 +413,21 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 		{ID: "bot-go", UserID: "u1", Name: "Go 架构师", AvatarIcon: "terminal", AvatarColor: "sky", LastMessageAt: &now},
 	})
 	sh.App.SelectedBotID.Set("bot-fairy")
+	sh.App.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "m-seed", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-fairy"), Tier: protocol.MemoryTierHot, Content: "偏好中文回复", Version: 1},
+	})
 	tt.Frame()
 
-	if !tt.HasText("Fairy") || !tt.HasText("新增记忆") {
-		t.Fatalf("expected Fairy chat & inspector auto-mounted after first login, texts=%v", tt.Texts())
+	if !tt.HasText("Fairy") || !tt.HasText("变更历史") || tt.HasText("新增记忆") {
+		t.Fatalf("expected Fairy chat & inspector auto-mounted without manual 新增记忆, texts=%v", tt.Texts())
 	}
 
-	// Open "新增记忆" dialog in Inspector, then flood Bots with unread updates -> dialog MUST stay open!
-	if err := tt.Click("新增记忆"); err != nil {
-		t.Fatalf("click 新增记忆: %v", err)
+	// Open "编辑" memory dialog in Inspector, then flood Bots with unread updates -> dialog MUST stay open!
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑: %v", err)
 	}
-	if !tt.HasText("新增记忆 · 助手记忆") {
-		t.Fatalf("expected create memory dialog open, texts=%v", tt.Texts())
+	if !tt.HasText("编辑记忆") {
+		t.Fatalf("expected edit memory dialog open, texts=%v", tt.Texts())
 	}
 	for i := int64(1); i <= 5; i++ {
 		sh.App.Bots.Set([]protocol.BotDTO{
@@ -433,7 +436,7 @@ func TestHeadlessBotSelectionReactivityAndUnreadNoRebuild(t *testing.T) {
 		})
 		tt.Frame()
 	}
-	if !tt.HasText("新增记忆 · 助手记忆") {
+	if !tt.HasText("编辑记忆") {
 		t.Fatalf("background Bots unread updates must NOT tear down open memory dialog, texts=%v", tt.Texts())
 	}
 	_ = tt.Click("取消")
@@ -509,6 +512,12 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 				Memory: protocol.MemoryDTO{ID: "m-ok", Scope: protocol.MemoryScopeBot, Content: "ok", Version: 1},
 			}))
 		case r.Method == http.MethodPatch && r.URL.Path == "/v1/memories/mem-1":
+			createCalls.Add(1)
+			if return422.Load() {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(protocol.Fail(protocol.ErrMemoryBudgetExceeded, "hot memory full", nil))
+				return
+			}
 			var req protocol.UpdateMemoryRequest
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			mu.Lock()
@@ -543,6 +552,9 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	app.Gate.Set(model.GateReady)
 	app.Bots.Set([]protocol.BotDTO{{ID: "bot-1", UserID: "u1", Name: "Fairy", IsDefault: true}})
 	app.SelectedBotID.Set("bot-1")
+	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "mem-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "短记忆", Version: 1},
+	})
 	sh.InspectorOpen.Set(true)
 
 	var uiCtx *ui.Context
@@ -554,10 +566,13 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 		renderRootView(sh)
 	}, 1360, 860)
 
-	// 1. Test 422 budget exceeded inline error inside Create Memory dialog (de-technified, hidden char counter <350)
+	// 1. Test 422 budget exceeded inline error inside Edit Memory dialog (V2.20 removed manual create)
 	return422.Store(true)
-	if err := tt.Click("新增记忆"); err != nil {
-		t.Fatalf("click 新增记忆: %v", err)
+	if tt.HasText("新增记忆") {
+		t.Fatalf("V2.20 must not render manual 新增记忆 button")
+	}
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑: %v", err)
 	}
 	if tt.HasText("/ 1,000") || tt.HasText("/ 1000") {
 		t.Fatalf("V4.3 progressive char count must stay hidden below 350 runes, texts=%v", tt.Texts())
@@ -565,6 +580,8 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容: %v", err)
 	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
 	tt.Type("一条短记忆触发422")
 	tt.Frame()
 	if err := tt.Click("保存"); err != nil {
@@ -578,12 +595,13 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("记忆已满，请先清理几条后再添加") || !tt.HasText("新增记忆 · 助手记忆") {
-		t.Fatalf("expected de-technified inline 422 error inside open create memory dialog, texts=%v", tt.Texts())
+	if !tt.HasText("记忆已满，请先清理几条后再添加") || !tt.HasText("编辑记忆") {
+		t.Fatalf("expected de-technified inline 422 error inside open edit memory dialog, texts=%v", tt.Texts())
 	}
 	if tt.HasText("soft buffer") || tt.HasText("热记忆容量已满") {
 		t.Fatalf("V4.3 must NOT expose technical 422 text, texts=%v", tt.Texts())
 	}
+	return422.Store(false)
 
 	// 2. Progressive char reveal: 350..400 shows "N / 1,000"; >400 amber warning; >1000 red hard block + disabled save!
 	beforeCalls := createCalls.Load()
@@ -965,7 +983,7 @@ func TestHeadlessV3FullWidthNavigationRBACAndNaming(t *testing.T) {
 	if tt.HasText("专属科研助手") {
 		t.Fatalf("V3 RouteSettings must hide Bot sidebar list for full-width 2-col layout")
 	}
-	if !tt.HasText("通用") || !tt.HasText("全局画像") || !tt.HasText("用量") || !tt.HasText("返回") {
+	if !tt.HasText("通用") || !tt.HasText("账号") || !tt.HasText("记忆") || !tt.HasText("用量") || !tt.HasText("权限") || !tt.HasText("返回") {
 		t.Fatalf("expected full-width Settings nav items, texts=%v", tt.Texts())
 	}
 
@@ -1914,23 +1932,23 @@ func TestHeadlessV4SidebarResizeCollapseSearchBotSwatchesAndInspectorTabs(t *tes
 		t.Fatalf("expected second Cmd+\\ to restore expanded sidebar")
 	}
 
-	// 3. Inline sidebar search bar opens on 🔍 click, filters bot list, and closes on Escape
-	if err := tt.Click("搜索助手"); err != nil {
-		t.Fatalf("click 搜索助手: %v", err)
+	// 3. Independent Search modal opens on 🔍 click, filters bots, and closes on Escape
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("click 搜索: %v", err)
 	}
 	tt.Frame()
-	if !sh.SidebarSearchOpen.Peek() {
-		t.Fatalf("expected SidebarSearchOpen=true")
+	if !sh.PaletteState.Open.Peek() {
+		t.Fatalf("expected PaletteState.Open=true")
 	}
-	sh.App.BotSearchQuery.Set("Architect")
+	sh.PaletteState.Query.Set("Architect")
 	tt.Frame()
 	if !tt.HasText("Architect") {
 		t.Fatalf("expected Architect visible when filtering by Architect")
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if sh.SidebarSearchOpen.Peek() || sh.App.BotSearchQuery.Peek() != "" {
-		t.Fatalf("expected Escape to close sidebar search and clear query")
+	if sh.PaletteState.Open.Peek() || sh.PaletteState.Query.Peek() != "" {
+		t.Fatalf("expected Escape to close Search modal and clear query")
 	}
 
 	// 4. Inspector borderless sliding pill tabs & V5.9 Hero Avatar Popover 11-color picker
@@ -2562,7 +2580,7 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	// Item #1: Instant 0ms view switch Chat <-> Settings <-> Admin (no fade-in delay on immediate Frame)
 	sh.ActiveRoute.Set(RouteSettings)
 	tt.Frame()
-	if !tt.HasText("全局画像") {
+	if !tt.HasText("记忆") || !tt.HasText("通用") {
 		t.Fatalf("expected Settings view rendered immediately (0ms) on RouteSettings switch, texts=%v", tt.Texts())
 	}
 	sh.ActiveRoute.Set(RouteAdmin)
@@ -2595,13 +2613,13 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	}
 
 	// Item #3: NO Fairy brand centerpiece above bot list (pinned card starts immediately below 52px top bar;
-	// in V4.5 its 46px big icon sits above the "Fairy" label, so label Y sits around ~114-124px, never below a brand header).
+	// in V6.2 its 58px big icon sits above the "Fairy" label, so label Y sits around ~130-140px, never below a brand header).
 	firstBotRect, ok := tt.Find("Fairy")
 	if !ok {
 		t.Fatalf("expected Fairy bot item in expanded sidebar")
 	}
-	if firstBotRect.Y > 130 {
-		t.Fatalf("expected first bot label immediately below 52px top bar + 46px pinned icon (no brand centerpiece), got Y=%.1f", firstBotRect.Y)
+	if firstBotRect.Y > 145 {
+		t.Fatalf("expected first bot label immediately below 52px top bar + 58px pinned icon (no brand centerpiece), got Y=%.1f", firstBotRect.Y)
 	}
 
 	// Item #7: Open Inspector and verify top bar has ONLY 收起右侧栏 (×), NO top-left gear button
@@ -2676,24 +2694,25 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		t.Fatalf("expected 92px compact rail width, got ok=%v rect=%+v", ok, railRect)
 	}
 	plusRect, okPlus := tt.Find("新建助手")
-	searchRect, okSearch := tt.Find("搜索助手")
+	searchRect, okSearch := tt.Find("搜索")
+	connRect, okConn := tt.Find("连接")
 	adminRect, okAdmin := tt.Find("管理后台")
 	avatarRect, okAvatar := tt.Find("设置")
-	if !okPlus || !okSearch || !okAdmin || !okAvatar {
-		t.Fatalf("expected compact rail footer buttons (+, 🔍, ⊞, avatar), got plus=%v search=%v admin=%v avatar=%v",
-			okPlus, okSearch, okAdmin, okAvatar)
+	if !okPlus || !okSearch || !okConn || !okAdmin || !okAvatar {
+		t.Fatalf("expected compact rail footer buttons (+, 🔍, ⊞, 🛡, avatar), got plus=%v search=%v conn=%v admin=%v avatar=%v",
+			okPlus, okSearch, okConn, okAdmin, okAvatar)
 	}
 	// Top of 92px rail must NOT contain + or 🔍 (both moved to bottom footer!)
 	if plusRect.Y < 500 || searchRect.Y < 500 {
 		t.Fatalf("expected + and 🔍 at bottom footer of 92px rail (Y>=500), got plus=%+v search=%+v", plusRect, searchRect)
 	}
-	// Exact vertical order in bottom footer: + < 🔍 < ⊞ < user avatar
-	if !(plusRect.Y < searchRect.Y && searchRect.Y < adminRect.Y && adminRect.Y < avatarRect.Y) {
-		t.Fatalf("expected exact compact rail footer vertical order (+ < 🔍 < ⊞ < avatar), got Y=%.1f, %.1f, %.1f, %.1f",
-			plusRect.Y, searchRect.Y, adminRect.Y, avatarRect.Y)
+	// Exact vertical order in bottom footer: + < 🔍 < ⊞ 连接 < 🛡 管理后台 < user avatar
+	if !(plusRect.Y < searchRect.Y && searchRect.Y < connRect.Y && connRect.Y < adminRect.Y && adminRect.Y < avatarRect.Y) {
+		t.Fatalf("expected exact compact rail footer vertical order (+ < 🔍 < ⊞ < 🛡 < avatar), got Y=%.1f, %.1f, %.1f, %.1f, %.1f",
+			plusRect.Y, searchRect.Y, connRect.Y, adminRect.Y, avatarRect.Y)
 	}
 	// Centered horizontally inside 92px rail (center ≈ 46px)
-	for name, r := range map[string]ui.Rect{"+": plusRect, "🔍": searchRect, "⊞": adminRect, "avatar": avatarRect} {
+	for name, r := range map[string]ui.Rect{"+": plusRect, "🔍": searchRect, "⊞": connRect, "🛡": adminRect, "avatar": avatarRect} {
 		cx := r.X + r.W/2
 		if cx < 42 || cx > 50 {
 			t.Fatalf("expected compact rail button %s centered near x=46, got cx=%.1f (%+v)", name, cx, r)
@@ -2708,7 +2727,7 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 		}
 	}
 
-	// RBAC check in 88px compact rail: normal RoleUser must NOT see 管理后台 (⊞)
+	// RBAC check in 92px compact rail: normal RoleUser sees 连接 but must NOT see 管理后台 (🛡)
 	sh.App.CurrentUser.Set(&protocol.UserDTO{
 		ID:       "u-normal",
 		Email:    "user@fairy.test",
@@ -2718,25 +2737,27 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	})
 	tt.Frame()
 	if _, ok := tt.Find("管理后台"); ok {
-		t.Fatalf("normal RoleUser must NOT see 管理后台 icon in 88px compact rail")
+		t.Fatalf("normal RoleUser must NOT see 管理后台 icon in 92px compact rail")
+	}
+	if _, ok := tt.Find("连接"); !ok {
+		t.Fatalf("normal RoleUser must see 连接 icon in 92px compact rail")
 	}
 
-	// Clicking 🔍 in 88px compact rail automatically expands sidebar and opens inline search!
-	if err := tt.Click("搜索助手"); err != nil {
-		t.Fatalf("click 搜索助手 in 88px compact rail: %v", err)
+	// Clicking 🔍 in 92px compact rail opens independent Search modal WITHOUT expanding sidebar!
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("click 搜索 in 92px compact rail: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	if sh.App.SidebarCompact.Peek() {
-		t.Fatalf("expected clicking 🔍 in compact rail to expand sidebar (SidebarCompact=false)")
+	if !sh.App.SidebarCompact.Peek() {
+		t.Fatalf("expected clicking 🔍 in compact rail to keep SidebarCompact=true")
 	}
-	if !sh.SidebarSearchOpen.Peek() {
-		t.Fatalf("expected clicking 🔍 in compact rail to open inline search bar")
+	if !sh.PaletteState.Open.Peek() {
+		t.Fatalf("expected clicking 🔍 in compact rail to open independent Search modal")
 	}
-	if _, ok := tt.Find("搜索助手输入框"); !ok {
-		t.Fatalf("expected inline search input visible after clicking 🔍 in compact rail")
-	}
+	sh.PaletteState.Open.Set(false)
+	tt.Frame()
 
-	// Verify Windows 88px compact rail calibration too: 14px top breathing space, zero top buttons, bottom vertical stack
+	// Verify Windows 92px compact rail calibration too: 14px top breathing space, zero top buttons, bottom vertical stack
 	shWin := newTestShell(t)
 	shWin.PlatformOS = "windows"
 	shWin.App.CurrentUser.Set(&protocol.UserDTO{
@@ -2755,14 +2776,15 @@ func TestHeadlessV42_AllTenChangesAndCompactRailCalibration(t *testing.T) {
 	ttWin := ui.NewTester(func() { renderRootView(shWin) }, 1280, 820)
 	ttWin.Frame()
 	winPlus, okWP := ttWin.Find("新建助手")
-	winSearch, okWS := ttWin.Find("搜索助手")
+	winSearch, okWS := ttWin.Find("搜索")
+	winConn, okWC := ttWin.Find("连接")
 	winAdmin, okWA := ttWin.Find("管理后台")
 	winAvatar, okWV := ttWin.Find("设置")
-	if !okWP || !okWS || !okWA || !okWV {
-		t.Fatalf("expected Windows 88px rail footer stack (+, 🔍, ⊞, avatar), got %v/%v/%v/%v", okWP, okWS, okWA, okWV)
+	if !okWP || !okWS || !okWC || !okWA || !okWV {
+		t.Fatalf("expected Windows 92px rail footer stack (+, 🔍, ⊞, 🛡, avatar), got %v/%v/%v/%v/%v", okWP, okWS, okWC, okWA, okWV)
 	}
-	if winPlus.Y < 500 || !(winPlus.Y < winSearch.Y && winSearch.Y < winAdmin.Y && winAdmin.Y < winAvatar.Y) {
-		t.Fatalf("unexpected Windows 88px rail footer order: Y=%.1f, %.1f, %.1f, %.1f", winPlus.Y, winSearch.Y, winAdmin.Y, winAvatar.Y)
+	if winPlus.Y < 500 || !(winPlus.Y < winSearch.Y && winSearch.Y < winConn.Y && winConn.Y < winAdmin.Y && winAdmin.Y < winAvatar.Y) {
+		t.Fatalf("unexpected Windows 92px rail footer order: Y=%.1f, %.1f, %.1f, %.1f, %.1f", winPlus.Y, winSearch.Y, winConn.Y, winAdmin.Y, winAvatar.Y)
 	}
 
 	// Verify zero reactive hygiene issues
@@ -3056,10 +3078,10 @@ func TestHeadlessV42_P1_WindowsExpandedSidebarNoDuplicateBrand(t *testing.T) {
 	if rect, ok := tt.Find("Fairy"); ok && rect.Y >= 36 {
 		t.Fatalf("Windows expanded sidebar must NOT render duplicate Fairy brand text below 36px titlebar, got rect=%+v", rect)
 	}
-	searchRect, okS := tt.Find("搜索助手")
+	searchRect, okS := tt.Find("搜索")
 	newBotRect, okN := tt.Find("新建助手")
 	if !okS || !okN {
-		t.Fatalf("expected Windows expanded sidebar top actions 搜索助手 & 新建助手, ok=%v/%v", okS, okN)
+		t.Fatalf("expected Windows expanded sidebar top actions 搜索 & 新建助手, ok=%v/%v", okS, okN)
 	}
 	if searchRect.X < 140 || newBotRect.X < 170 {
 		t.Fatalf("expected Windows sidebar top actions right-aligned, got search=%+v newBot=%+v", searchRect, newBotRect)
@@ -3097,25 +3119,25 @@ func TestHeadlessV42_P2_CompactRailSearchAndInChatSearchAutoFocus(t *testing.T) 
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Clicking 🔍 in 88px compact rail expands sidebar AND auto-focuses inline search input so typing filters immediately!
-	if err := tt.Click("搜索助手"); err != nil {
-		t.Fatalf("click 搜索助手 in 88px compact rail: %v", err)
+	// 1. Clicking 🔍 in 92px compact rail opens independent Search modal WITHOUT expanding sidebar AND auto-focuses input!
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("click 搜索 in 92px compact rail: %v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	if sh.App.SidebarCompact.Peek() || !sh.SidebarSearchOpen.Peek() {
-		t.Fatalf("expected compact rail 🔍 to expand sidebar and open search, compact=%v searchOpen=%v",
-			sh.App.SidebarCompact.Peek(), sh.SidebarSearchOpen.Peek())
+	if !sh.App.SidebarCompact.Peek() || !sh.PaletteState.Open.Peek() {
+		t.Fatalf("expected compact rail 🔍 to keep SidebarCompact=true and open Search modal, compact=%v searchOpen=%v",
+			sh.App.SidebarCompact.Peek(), sh.PaletteState.Open.Peek())
 	}
 	tt.Type("Arch")
 	tt.Frame()
-	if got := sh.App.BotSearchQuery.Peek(); got != "Arch" {
-		t.Fatalf("expected inline sidebar search input to receive keyboard focus immediately after clicking compact rail 🔍, got BotSearchQuery=%q", got)
+	if got := sh.PaletteState.Query.Peek(); got != "Arch" {
+		t.Fatalf("expected Search modal input to receive keyboard focus immediately after clicking compact rail 🔍, got Query=%q", got)
 	}
 	if !tt.HasText("Architect") {
-		t.Fatalf("expected Architect visible after typing Arch into auto-focused sidebar search")
+		t.Fatalf("expected Architect visible after typing Arch into auto-focused Search modal")
 	}
 
-	// Dismiss sidebar search via Escape
+	// Dismiss Search modal via Escape
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 
@@ -3283,7 +3305,7 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 			t.Fatalf("V4.3 chat/memory must NOT render %q, texts=%v", forbidden, tt.Texts())
 		}
 	}
-	if !tt.HasText("该助手记住的重要信息会显示在这里") {
+	if !tt.HasText("在对话中告诉当前助手相关背景或偏好，会自动沉淀在这里") {
 		t.Fatalf("expected Bot Inspector empty state copy, texts=%v", tt.Texts())
 	}
 
@@ -3449,17 +3471,26 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 
-	// 5. Add Memory modal: progressive char reveal (<350 hidden, 350-400 count, 401-1000 warn, >1000 red & disabled), secret redaction & 422 copy
-	if err := tt.Click("新增记忆"); err != nil {
-		t.Fatalf("click 新增记忆: %v", err)
+	// 5. V2.20: manual 新增记忆 removed; Edit Memory modal retains progressive char reveal (<350 hidden, 350-400 count, 401-1000 warn, >1000 red & disabled)
+	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "m-edit-de", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "x", Version: 1},
+	})
+	tt.Frame()
+	if tt.HasText("新增记忆") {
+		t.Fatalf("V2.20 must not render manual 新增记忆 button")
+	}
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑: %v", err)
 	}
 	tt.Frame()
 	if tt.HasText("/ 1,000") {
-		t.Fatalf("char counter must be hidden at 0 chars, texts=%v", tt.Texts())
+		t.Fatalf("char counter must be hidden at 1 char, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容: %v", err)
 	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
 	tt.Type(strings.Repeat("a", 349))
 	tt.Frame()
 	if tt.HasText("/ 1,000") {
@@ -3522,12 +3553,12 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		}
 	}
 
-	// 7. Settings -> Global Profile empty state + de-technified toolbar
+	// 7. Settings -> Memory empty state + de-technified toolbar (V2.20 updated natural copy)
 	app.GlobalMemory.Memories.Set(nil)
 	sh.SettingsTab.Set(SettingsTabProfile)
 	sh.ActiveRoute.Set(RouteSettings)
 	tt.Frame()
-	if !tt.HasText("关于你的通用偏好会显示在这里") || !tt.HasText("变更历史") || !tt.HasText("不再记住") {
+	if !tt.HasText("在对话中告诉助手你的偏好与习惯，会自动记录在这里") || !tt.HasText("变更历史") || !tt.HasText("不再记住") {
 		t.Fatalf("expected Global Profile de-technified empty state & toolbar, texts=%v", tt.Texts())
 	}
 	for _, forbidden := range []string{"全部", "热", "冷", "tokens", "遗忘屏蔽列表", "修订历史"} {
@@ -3810,14 +3841,23 @@ func TestHeadlessV43_Round2DeTechRegressions(t *testing.T) {
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 
-	// 3. P2-2 & P2-5: Chinese multi-byte rune boundaries (349/350/400/401/1000/1001) + comma formatting at 1,000
-	if err := tt.Click("新增记忆"); err != nil {
-		t.Fatalf("click 新增记忆: %v", err)
+	// 3. P2-2 & P2-5: Chinese multi-byte rune boundaries (349/350/400/401/1000/1001) + comma formatting at 1,000 via Edit modal
+	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "m-r2", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "x", Version: 1},
+	})
+	tt.Frame()
+	if tt.HasText("新增记忆") {
+		t.Fatalf("V2.20 must remove manual 新增记忆 button")
+	}
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("click 编辑: %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容: %v", err)
 	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
 	tt.Type(strings.Repeat("记", 349))
 	tt.Frame()
 	if tt.HasText("/ 1,000") {
@@ -3848,24 +3888,30 @@ func TestHeadlessV43_Round2DeTechRegressions(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		tt.Frame()
-		if createCalls.Load() == 1 && !tt.HasText("内容较长，建议拆成几条（1,000 / 1,000）") {
+		tt.Advance(25 * time.Millisecond)
+		if !tt.HasText("编辑记忆") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if createCalls.Load() != 1 {
-		t.Fatalf("P2-5: expected Save at 1,000 Chinese runes to fire 1 HTTP POST, got %d", createCalls.Load())
+	if tt.HasText("编辑记忆") {
+		t.Fatalf("P2-5: expected Save at 1,000 Chinese runes to close edit modal")
 	}
 
-	// Re-open and test 1001 Chinese runes -> red hard limit & disabled Save
-	if err := tt.Click("新增记忆"); err != nil {
-		t.Fatalf("re-open 新增记忆: %v", err)
+	// Re-open Edit and test 1001 Chinese runes -> red hard limit & disabled Save
+	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
+		{ID: "m-r2", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "x", Version: 2},
+	})
+	tt.Frame()
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("re-open 编辑: %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("记忆内容"); err != nil {
 		t.Fatalf("focus 记忆内容 for 1001 runes: %v", err)
 	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
 	tt.Type(strings.Repeat("超", 1001))
 	tt.Frame()
 	if !tt.HasText("超出字数限制（最多 1,000 字）") {
@@ -3874,8 +3920,8 @@ func TestHeadlessV43_Round2DeTechRegressions(t *testing.T) {
 	_ = tt.Click("保存")
 	time.Sleep(40 * time.Millisecond)
 	tt.Frame()
-	if createCalls.Load() != 1 {
-		t.Fatalf("P2-5: Save button must stay disabled at 1001 Chinese runes, got %d total calls", createCalls.Load())
+	if !tt.HasText("编辑记忆") {
+		t.Fatalf("P2-5: Save button must stay disabled at 1001 Chinese runes")
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()

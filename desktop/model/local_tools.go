@@ -29,6 +29,24 @@ type LocalToolsConfig struct {
 	AllowOpenResource    bool                          `json:"allow_open_resource"`
 	AllowShellExec       bool                          `json:"allow_shell_exec"`
 	QuickChatAutoContext bool                          `json:"quickchat_auto_context"`
+	ActionsUnifiedV220   bool                          `json:"actions_unified_v220,omitempty"`
+}
+
+// ActionsUnifiedEnabled returns the UI switch state for the V2.20 unified
+// "打开文件和运行任务" toggle without silently escalating legacy configs where
+// AllowOpenResource or AllowFileWrite was true while AllowShellExec was false.
+func (c LocalToolsConfig) ActionsUnifiedEnabled() bool {
+	if c.ActionsUnifiedV220 {
+		return c.AllowFileWrite && c.AllowOpenResource && c.AllowShellExec
+	}
+	return c.AllowShellExec
+}
+
+// HasLegacyPartialActions reports whether a pre-V2.20 config has partial local
+// action permissions enabled (AllowOpenResource or AllowFileWrite) while
+// AllowShellExec remains disabled.
+func (c LocalToolsConfig) HasLegacyPartialActions() bool {
+	return !c.ActionsUnifiedV220 && !c.AllowShellExec && (c.AllowOpenResource || c.AllowFileWrite)
 }
 
 func DefaultLocalToolsConfig() LocalToolsConfig {
@@ -227,6 +245,20 @@ func (s *AppState) LoadLocalToolsForUser(userID string) {
 			cfg = NormalizeLocalToolsConfig(loaded)
 		}
 	}
+	// V2.20 safe migration: legacy configs that already explicitly enabled AllowShellExec
+	// unify cleanly into the 3-in-1 toggle with zero privilege escalation. Legacy configs
+	// with AllowShellExec == false are NEVER silently escalated.
+	migratedUnified := false
+	if !cfg.ActionsUnifiedV220 && cfg.AllowShellExec {
+		cfg.AllowFileWrite = true
+		cfg.AllowOpenResource = true
+		cfg.AllowShellExec = true
+		cfg.ActionsUnifiedV220 = true
+		migratedUnified = true
+	}
+	if migratedUnified && strings.TrimSpace(userID) != "" && s.Store != nil {
+		_ = s.Store.SaveLocalToolsConfig(userID, cfg)
+	}
 	s.mu.Lock()
 	s.cachedLocalTools = cfg.Clone()
 	ws := s.wsClient
@@ -283,6 +315,17 @@ func (s *AppState) UpdateLocalToolsConfig(mutate func(*LocalToolsConfig)) error 
 		_ = ws.UpdateCapabilities(s.CurrentClientCapabilities())
 	}
 	return nil
+}
+
+// DisableAllActions revokes all unified local action permissions (file write, open resource,
+// and shell exec) and marks the config as V2.20-unified without ever passing through AllowShellExec=true.
+func (s *AppState) DisableAllActions() error {
+	return s.UpdateLocalToolsConfig(func(cfg *LocalToolsConfig) {
+		cfg.AllowFileWrite = false
+		cfg.AllowOpenResource = false
+		cfg.AllowShellExec = false
+		cfg.ActionsUnifiedV220 = true
+	})
 }
 
 // AddAuthorizedDirs appends one or more local folder paths (deduplicated, normalized) and syncs capabilities.
