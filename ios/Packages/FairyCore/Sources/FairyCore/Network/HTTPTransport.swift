@@ -56,8 +56,17 @@ public protocol HTTPTransport: Sendable {
 public final class URLSessionHTTPTransport: HTTPTransport {
     private let session: URLSession
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    /// Default session disables `URLCache` disk/memory persistence so authenticated responses
+    /// (such as private attachments with `Cache-Control: private, max-age=3600`) never leak to disk across accounts.
+    public static func makeDefaultNoCacheSession() -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.makeDefaultNoCacheSession()
     }
 
     public func send(_ request: HTTPRequest) async throws -> HTTPResponse {
@@ -141,7 +150,11 @@ public final class URLSessionHTTPTransport: HTTPTransport {
     }
 
     private func makeURLRequest(_ request: HTTPRequest) -> URLRequest {
-        var urlRequest = URLRequest(url: request.url, timeoutInterval: request.timeoutInterval)
+        var urlRequest = URLRequest(
+            url: request.url,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: request.timeoutInterval
+        )
         urlRequest.httpMethod = request.method
         urlRequest.httpBody = request.body
         for (key, value) in request.headers {

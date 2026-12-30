@@ -40,6 +40,8 @@ targets:
             destination: resources
     dependencies:
       - package: FairyCore
+      - target: FairyShare
+        embed: true
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: CoreMotion.framework
@@ -49,6 +51,9 @@ targets:
       - sdk: Security.framework
       - sdk: UniformTypeIdentifiers.framework
       - sdk: PhotosUI.framework
+      - sdk: Speech.framework
+      - sdk: AVFoundation.framework
+      - sdk: ImageIO.framework
       - sdk: UserNotifications.framework
       - sdk: UIKit.framework
       - sdk: SwiftUI.framework
@@ -61,6 +66,40 @@ targets:
         CODE_SIGN_ENTITLEMENTS: FairyApp/Resources/Fairy.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        MARKETING_VERSION: "3.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+      configs:
+        Debug:
+          CODE_SIGN_STYLE: Automatic
+        Release:
+          CODE_SIGN_STYLE: Automatic
+
+  FairyShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: FairyShare
+        excludes:
+          - "**/*.md"
+          - "Info.plist"
+          - "FairyShare.entitlements"
+    dependencies:
+      - package: FairyCore
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: ImageIO.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.fairy.app.share
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: FairyShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: FairyShare/FairyShare.entitlements
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
         ENABLE_USER_SCRIPT_SANDBOXING: YES

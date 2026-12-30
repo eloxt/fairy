@@ -10,6 +10,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         _ approvalID: String,
         _ approve: Bool,
         _ botID: String?,
+        _ notificationIdentifier: String?,
         _ completion: @escaping @Sendable () -> Void
     ) -> Void
 
@@ -19,7 +20,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
 
     @MainActor public static var pendingDeepLinkRoute: DeepLinkRoute?
     @MainActor public static var pendingPushToken: String?
-    @MainActor public static var pendingQuickApprovals: [(approvalID: String, approve: Bool, botID: String?, completion: @Sendable () -> Void)] = []
+    @MainActor public static var pendingQuickApprovals: [(approvalID: String, approve: Bool, botID: String?, notificationIdentifier: String?, completion: @Sendable () -> Void)] = []
 
     public nonisolated static let approvalCategoryIdentifier = "FAIRY_APPROVAL"
     public nonisolated static let approveActionIdentifier = "APPROVE_ACTION"
@@ -79,6 +80,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let actionID = response.actionIdentifier
+        let notificationIdentifier = response.notification.request.identifier
         let userInfo = response.notification.request.content.userInfo
         let payload = Self.parsePayload(from: userInfo)
         nonisolated(unsafe) let finish = completionHandler
@@ -92,9 +94,9 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
             }
             DispatchQueue.main.async {
                 if let handler = Self.onQuickApprovalAction {
-                    handler(approvalID, approve, botID, wrappedFinish)
+                    handler(approvalID, approve, botID, notificationIdentifier, wrappedFinish)
                 } else {
-                    Self.pendingQuickApprovals.append((approvalID, approve, botID, wrappedFinish))
+                    Self.pendingQuickApprovals.append((approvalID, approve, botID, notificationIdentifier, wrappedFinish))
                 }
             }
             return
@@ -117,7 +119,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
 
     // MARK: - Helpers
 
-    private func registerNotificationCategories(center: UNUserNotificationCenter) {
+    public nonisolated static func buildNotificationCategories() -> Set<UNNotificationCategory> {
         let approveAction = UNNotificationAction(
             identifier: Self.approveActionIdentifier,
             title: "允许",
@@ -134,15 +136,67 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
             intentIdentifiers: [],
             options: []
         )
-        center.setNotificationCategories([approvalCategory])
+        return [approvalCategory]
     }
 
-    private nonisolated static func parsePayload(from userInfo: [AnyHashable: Any]) -> FairyPushPayload? {
+    private func registerNotificationCategories(center: UNUserNotificationCenter) {
+        center.setNotificationCategories(Self.buildNotificationCategories())
+    }
+
+    public nonisolated static func parsePayload(from userInfo: [AnyHashable: Any]) -> FairyPushPayload? {
         guard JSONSerialization.isValidJSONObject(userInfo),
               let data = try? JSONSerialization.data(withJSONObject: userInfo, options: []) else {
             return nil
         }
         return FairyPushPayload.parse(apnsJSONData: data)
+    }
+}
+
+/// Resolves APNs environment (`sandbox` vs `production`) from `embedded.mobileprovision` `aps-environment`
+/// when present, falling back to `#if DEBUG ? .sandbox : .production`.
+public enum PushEnvironmentDetector {
+    public nonisolated static func currentEnvironment(bundle: Bundle = .main) -> PushEnvironment {
+        let provisionData: Data? = bundle
+            .url(forResource: "embedded", withExtension: "mobileprovision")
+            .flatMap { try? Data(contentsOf: $0) }
+        #if DEBUG
+        let isDebug = true
+        #else
+        let isDebug = false
+        #endif
+        return detect(mobileProvisionData: provisionData, isDebugBuild: isDebug)
+    }
+
+    public nonisolated static func detect(mobileProvisionData: Data?, isDebugBuild: Bool) -> PushEnvironment {
+        if let data = mobileProvisionData,
+           let apsEnv = extractAPSEnvironment(from: data) {
+            switch apsEnv.lowercased() {
+            case "development":
+                return .sandbox
+            case "production":
+                return .production
+            default:
+                break
+            }
+        }
+        return isDebugBuild ? .sandbox : .production
+    }
+
+    internal nonisolated static func extractAPSEnvironment(from data: Data) -> String? {
+        let startMarker = Data("<plist".utf8)
+        let endMarker = Data("</plist>".utf8)
+        guard let startRange = data.range(of: startMarker),
+              let endRange = data.range(of: endMarker, options: [], in: startRange.lowerBound..<data.endIndex),
+              startRange.lowerBound < endRange.upperBound else {
+            return nil
+        }
+        let plistData = data.subdata(in: startRange.lowerBound..<endRange.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+              let entitlements = plist["Entitlements"] as? [String: Any],
+              let env = entitlements["aps-environment"] as? String else {
+            return nil
+        }
+        return env.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 

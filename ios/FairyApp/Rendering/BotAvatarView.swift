@@ -305,6 +305,8 @@ final class BotAvatarLiveDriver: ObservableObject {
     }
 
     func endTouch() {
+        // R3-P2-3: Avoid marking untouched `.interactiveList` rows unsettled during `onDisappear`.
+        guard motion.isTouching else { return }
         motion.endTouch()
         recomputeLiveState()
     }

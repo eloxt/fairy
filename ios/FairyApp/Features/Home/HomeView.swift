@@ -210,6 +210,20 @@ public struct HomeView: View {
                 session.navigationPath = [created.id]
             }
         }
+        .sheet(
+            isPresented: Binding(
+                get: { session.activeShareBatch != nil },
+                set: { presented in
+                    if !presented, session.activeShareBatch != nil {
+                        session.dismissActiveShareBatch(deleteBatch: true)
+                    }
+                }
+            )
+        ) {
+            if let batch = session.activeShareBatch {
+                ShareTargetSheet(session: session, batch: batch)
+            }
+        }
         .confirmationDialog(
             "删除助手「\(pendingDeleteBot?.name ?? "")」？",
             isPresented: Binding(

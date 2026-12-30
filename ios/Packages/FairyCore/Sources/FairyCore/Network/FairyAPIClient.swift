@@ -841,7 +841,7 @@ public final class FairyAPIClient: Sendable {
     private static let pathSegmentAllowed: CharacterSet = CharacterSet.urlPathAllowed
         .subtracting(CharacterSet(charactersIn: "/\\?#%;"))
 
-    private func escapePathSegment(_ raw: String) throws -> String {
+    public static func escapePathSegment(_ raw: String) throws -> String {
         guard !raw.isEmpty, raw != ".", raw != ".." else {
             throw FairyAPIError.invalidPathParameter("Path parameter must not be empty or dot segment")
         }
@@ -862,6 +862,10 @@ public final class FairyAPIClient: Sendable {
             throw FairyAPIError.invalidPathParameter("Failed to encode path parameter")
         }
         return encoded
+    }
+
+    private func escapePathSegment(_ raw: String) throws -> String {
+        try Self.escapePathSegment(raw)
     }
 
     private static func makeEndpointURL(
