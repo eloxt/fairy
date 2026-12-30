@@ -1,0 +1,40 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSAccessibilityUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fairy uses Accessibility access when you enable QuickChat context awareness to read the active window title, browser URL, or selected text."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "当你启用瞬时悬浮问上下文感知时，Fairy 需要使用辅助功能权限以读取当前窗口标题、浏览器网址或选中文本。"
+          }
+        }
+      }
+    },
+    "NSScreenCaptureUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fairy uses Screen Recording access only when you explicitly attach the current screen or authorize screen capture tools."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅在你主动附带当前画面或授权截屏工具时，Fairy 才会使用屏幕录制权限。"
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

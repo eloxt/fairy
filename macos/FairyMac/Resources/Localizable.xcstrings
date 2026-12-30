@@ -1,0 +1,510 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "app.name" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Fairy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "Fairy" } }
+      }
+    },
+    "appearance.option.dark" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Dark" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "深色" } }
+      }
+    },
+    "appearance.option.light" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Light" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "浅色" } }
+      }
+    },
+    "appearance.option.system" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "System" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跟随系统" } }
+      }
+    },
+    "appearance.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Appearance" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "外观" } }
+      }
+    },
+    "auth.back_to_sign_in" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Back to Sign In" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "返回登录" } }
+      }
+    },
+    "auth.confirm_new_password" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Confirm New Password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "确认新密码" } }
+      }
+    },
+    "auth.confirm_password" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Confirm Password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "确认密码" } }
+      }
+    },
+    "auth.debug.server_action" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Server" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "服务器" } }
+      }
+    },
+    "auth.debug.server_hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Debug builds only. Remote servers require HTTPS; localhost allows HTTP." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "仅调试构建可见。远程地址需使用 HTTPS；本地开发允许 localhost HTTP。" } }
+      }
+    },
+    "auth.debug.server_title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Debug Server URL" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "调试服务器地址" } }
+      }
+    },
+    "auth.debug.server_updated" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Server URL updated." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已更新服务器地址。" } }
+      }
+    },
+    "auth.email" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Email" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "邮箱" } }
+      }
+    },
+    "auth.gate.disabled.body" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Your account has been disabled. Please contact an administrator to restore access." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "你的账号已被停用，请联系管理员恢复访问。" } }
+      }
+    },
+    "auth.gate.disabled.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Account Disabled" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "账号已停用" } }
+      }
+    },
+    "auth.gate.pending.body" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Your account is awaiting administrator approval. Check back shortly or refresh status." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "你的账号正在等待管理员审核，请稍后刷新状态。" } }
+      }
+    },
+    "auth.gate.pending.still_waiting" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Your account is still pending approval. Please try again later." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "账号仍在审核中，请稍后再试。" } }
+      }
+    },
+    "auth.gate.pending.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Pending Approval" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "账号审核中" } }
+      }
+    },
+    "auth.gate.rejected.body" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Your registration request was not approved. Please contact an administrator for details." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "你的账号注册申请未通过，请联系管理员了解详情。" } }
+      }
+    },
+    "auth.gate.rejected.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Registration Declined" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "注册未通过" } }
+      }
+    },
+    "auth.link.forgot_password" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Forgot password? Use reset code" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "忘记密码？使用重置口令" } }
+      }
+    },
+    "auth.link.no_account" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "No account yet? Create one" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "没有账号？去注册" } }
+      }
+    },
+    "auth.new_password" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "New Password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "新密码" } }
+      }
+    },
+    "auth.nickname" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Nickname" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "昵称" } }
+      }
+    },
+    "auth.password" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "密码" } }
+      }
+    },
+    "auth.password.hide" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Hide password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "隐藏密码" } }
+      }
+    },
+    "auth.password.show" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Show password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示密码" } }
+      }
+    },
+    "auth.refresh_status" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Refresh Status" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "刷新状态" } }
+      }
+    },
+    "auth.register.success_info" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Account created. Sign in with your email and password." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "账号创建成功，请使用邮箱和密码登录。" } }
+      }
+    },
+    "auth.reset.success_info" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Password reset. Sign in with your new password." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "密码已重置，请使用新密码登录。" } }
+      }
+    },
+    "auth.reset_password.action" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Reset Password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重置密码" } }
+      }
+    },
+    "auth.reset_password.code" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "One-time reset code" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "一次性重置口令" } }
+      }
+    },
+    "auth.reset_password.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Reset Password" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "重置密码" } }
+      }
+    },
+    "auth.sign_in.action" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Sign In" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "登录" } }
+      }
+    },
+    "auth.sign_in.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Sign in to Fairy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "登录 Fairy" } }
+      }
+    },
+    "auth.sign_out" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Sign Out" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "退出登录" } }
+      }
+    },
+    "auth.sign_up.action" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Create Account" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "创建账号" } }
+      }
+    },
+    "auth.sign_up.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Create Fairy Account" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "创建 Fairy 账号" } }
+      }
+    },
+    "auth.validation.password_length" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Password must be 8–128 characters." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "密码长度需为 8–128 个字符。" } }
+      }
+    },
+    "auth.validation.password_mismatch" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Passwords do not match." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "两次输入的密码不一致。" } }
+      }
+    },
+    "common.cancel" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Cancel" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "取消" } }
+      }
+    },
+    "common.save" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Save" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "保存" } }
+      }
+    },
+    "language.option.en" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "English" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "English" } }
+      }
+    },
+    "language.option.system" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "System" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "跟随系统" } }
+      }
+    },
+    "language.option.zh_cn" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "简体中文" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "简体中文" } }
+      }
+    },
+    "language.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Language" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "语言" } }
+      }
+    },
+    "main.avatar.color" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Color" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "配色" } }
+      }
+    },
+    "main.avatar.hint" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Hover to engage 60/120Hz Metal tracking; leave to settle and return to 0% idle cache." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "悬停启动 60/120Hz Metal 视线追踪；移出回弹收敛后自动销毁恢复 0% 静息缓存。" } }
+      }
+    },
+    "main.avatar.mood" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Mood" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "表情" } }
+      }
+    },
+    "main.avatar.mood.idle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Idle" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "静息" } }
+      }
+    },
+    "main.avatar.mood.thinking" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Thinking" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "思考中" } }
+      }
+    },
+    "main.avatar.mood.waiting" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Waiting" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "等待确认" } }
+      }
+    },
+    "main.avatar.mood.working" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Working" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "执行中" } }
+      }
+    },
+    "main.avatar.section" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Metal 3D Avatar Preview" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "Metal 3D 头像交互预览" } }
+      }
+    },
+    "main.avatar.shape" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Shape" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "造型" } }
+      }
+    },
+    "main.foundation_subtitle" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "macOS Native Foundation Shell — Ready for Three-Column Workspace" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "macOS 原生基础壳层 — 已就绪承接三栏主工作区" } }
+      }
+    },
+    "main.offline_badge" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Offline Session" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "离线会话" } }
+      }
+    },
+    "main.signed_in_as" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Signed in as {{name}}" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已登录：{{name}}" } }
+      }
+    },
+    "menu.app.about" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "About Fairy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "关于 Fairy" } }
+      }
+    },
+    "menu.app.hide" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Hide Fairy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "隐藏 Fairy" } }
+      }
+    },
+    "menu.app.hide_others" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Hide Others" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "隐藏其他" } }
+      }
+    },
+    "menu.app.quit" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Quit Fairy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "退出 Fairy" } }
+      }
+    },
+    "menu.app.show_all" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Show All" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "全部显示" } }
+      }
+    },
+    "menu.edit.copy" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Copy" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "拷贝" } }
+      }
+    },
+    "menu.edit.cut" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Cut" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "剪切" } }
+      }
+    },
+    "menu.edit.paste" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Paste" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "粘贴" } }
+      }
+    },
+    "menu.edit.select_all" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Select All" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "全选" } }
+      }
+    },
+    "menu.edit.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Edit" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "编辑" } }
+      }
+    },
+    "menu.window.close" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Close Window" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "关闭窗口" } }
+      }
+    },
+    "menu.window.minimize" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Minimize" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "最小化" } }
+      }
+    },
+    "menu.window.title" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Window" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "窗口" } }
+      }
+    },
+    "menu.window.zoom" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Zoom" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "缩放" } }
+      }
+    }
+  },
+  "version" : "1.0"
+}

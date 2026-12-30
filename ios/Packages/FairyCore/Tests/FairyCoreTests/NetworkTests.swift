@@ -979,6 +979,124 @@ struct NetworkTests {
         let sent = await transport.recordedRequests
         #expect(sent.isEmpty)
     }
+
+    @Test("V4-P1-2: Offline/transport refresh failure preserves stored credentials and propagates transport error")
+    func offlineRefreshFailurePreservesStoredCredentials() async throws {
+        let expiredCreds = AuthCredentials(
+            accessToken: "expired_acc",
+            accessExpiresAt: Date().addingTimeInterval(-1200),
+            refreshToken: "valid_ref",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_mac_1",
+            userID: "u_offline"
+        )
+        let store = InMemoryTokenStore(initial: expiredCreds)
+        let authActor = AuthTokenActor(store: store) { _, _ in
+            throw FairyAPIError.transportError("network offline")
+        }
+
+        await #expect(throws: FairyAPIError.transportError("network offline")) {
+            _ = try await authActor.validAccessToken()
+        }
+
+        #expect(try await store.load() == expiredCreds)
+        #expect(try await authActor.currentCredentials() == expiredCreds)
+
+        // URLError must also preserve credentials without throwing .unauthorized.
+        await authActor.setRefreshHandler { _, _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        do {
+            _ = try await authActor.validAccessToken()
+            Issue.record("Expected URLError.notConnectedToInternet")
+        } catch let urlError as URLError {
+            #expect(urlError.code == .notConnectedToInternet)
+        }
+        #expect(try await store.load() == expiredCreds)
+    }
+
+    @Test("V4-P1-2: Refresh HTTP 403 ERR_ACCOUNT_DISABLED/REJECTED propagates 403 without swallowing as unauthorized")
+    func refreshHTTP403PropagatesAccountGateError() async throws {
+        let expiredCreds = AuthCredentials(
+            accessToken: "expired_acc",
+            accessExpiresAt: Date().addingTimeInterval(-1200),
+            refreshToken: "ref_disabled",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_mac_1",
+            userID: "u_disabled"
+        )
+        let store = InMemoryTokenStore(initial: expiredCreds)
+        let disabledError = FairyAPIError.httpError(
+            statusCode: 403,
+            apiError: APIErrorDTO(code: .accountDisabled, message: "Account disabled")
+        )
+        let authActor = AuthTokenActor(store: store) { _, _ in
+            throw disabledError
+        }
+
+        await #expect(throws: disabledError) {
+            _ = try await authActor.validAccessToken()
+        }
+        #expect(try await store.load() == nil)
+    }
+
+    @Test("V4-P2-2: FairyAPIClient configured for .macos sends X-Fairy-Client-Platform: macos on requests and refresh")
+    func macOSClientPlatformSentOnRequestsAndRefresh() async throws {
+        let expiredCreds = AuthCredentials(
+            accessToken: "old_acc",
+            accessExpiresAt: Date().addingTimeInterval(-1200),
+            refreshToken: "ref_mac",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_mac_42",
+            userID: "u_mac"
+        )
+        let store = InMemoryTokenStore(initial: expiredCreds)
+        let authActor = AuthTokenActor(store: store)
+        let transport = MockHTTPTransport { req in
+            if req.url.path == "/v1/auth/refresh" {
+                let body = """
+                {
+                  "data": {
+                    "user": {
+                      "id": "u_mac",
+                      "email": "mac@example.com",
+                      "nickname": "Mac",
+                      "role": "user",
+                      "status": "active",
+                      "token_version": 1,
+                      "created_at": "2026-12-30T00:00:00Z",
+                      "updated_at": "2026-12-30T00:00:00Z"
+                    },
+                    "access_token": "fresh_mac_acc",
+                    "access_expires_at": "2027-12-30T00:00:00Z",
+                    "refresh_token": "fresh_mac_ref",
+                    "refresh_expires_at": "2028-12-30T00:00:00Z"
+                  }
+                }
+                """
+                return HTTPResponse(statusCode: 200, body: Data(body.utf8))
+            }
+            return HTTPResponse(statusCode: 200, body: Data(#"{"data":{"bots":[]}}"#.utf8))
+        }
+
+        let client = try FairyAPIClient(
+            baseURLString: "https://fairy.example.com",
+            transport: transport,
+            authActor: authActor,
+            clientPlatform: .macos
+        )
+        await client.installDefaultRefreshHandler()
+        _ = try await client.listBots()
+
+        let reqs = await transport.recordedRequests
+        let refreshReq = try #require(reqs.first(where: { $0.url.path == "/v1/auth/refresh" }))
+        #expect(refreshReq.headers["X-Fairy-Client-Platform"] == "macos")
+        let decodedRefresh = try FairyJSON.decoder.decode(RefreshRequest.self, from: try #require(refreshReq.body))
+        #expect(decodedRefresh.platform == .macos)
+
+        let botsReq = try #require(reqs.first(where: { $0.url.path == "/v1/bots" }))
+        #expect(botsReq.headers["X-Fairy-Client-Platform"] == "macos")
+    }
 }
 
 private actor GatedTokenStore: SecureTokenStore {
