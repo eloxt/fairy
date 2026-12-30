@@ -20,6 +20,11 @@ func ModelAPIFormatOptionValues() []string {
 	}
 }
 
+// ModelAPIFormatHelperTextLocalized returns the localized guidance beneath the api_format selector.
+func ModelAPIFormatHelperTextLocalized() string {
+	return T("admin.model.api_format_helper")
+}
+
 // ModelAPIFormatOptionLabel maps a protocol.ModelAPIFormat value to its admin UI label.
 func ModelAPIFormatOptionLabel(raw string) string {
 	switch protocol.NormalizeModelAPIFormat(raw) {
@@ -28,7 +33,7 @@ func ModelAPIFormatOptionLabel(raw string) string {
 	case protocol.ModelAPIFormatOpenAIResponses:
 		return "Responses API"
 	default:
-		return "自动探测（推荐）"
+		return T("admin.model.api_format_auto")
 	}
 }
 

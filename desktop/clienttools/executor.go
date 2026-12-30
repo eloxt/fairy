@@ -2,7 +2,6 @@ package clienttools
 
 import (
 	"context"
-	"fmt"
 	"image"
 	"runtime"
 	"strings"
@@ -198,7 +197,7 @@ func (e *Executor) Execute(ctx context.Context, req protocol.WSToolInvokePayload
 			ToolName:     req.ToolName,
 			OK:           false,
 			ErrorCode:    "canceled",
-			ErrorMessage: "本机工具执行已取消。",
+			ErrorMessage: ctT("ct.exec.canceled"),
 		}
 	}
 
@@ -235,7 +234,7 @@ func (e *Executor) Execute(ctx context.Context, req protocol.WSToolInvokePayload
 			ToolName:     req.ToolName,
 			OK:           false,
 			ErrorCode:    "unsupported_tool",
-			ErrorMessage: fmt.Sprintf("当前版本桌面端暂不支持本机工具：%s", req.ToolName),
+			ErrorMessage: ctTf("ct.exec.unsupported_tool", req.ToolName),
 		}
 	}
 }

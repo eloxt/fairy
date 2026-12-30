@@ -116,7 +116,7 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 
 func renderAuthBackLink(sh *ShellUI, onClick func()) {
 	ui.ButtonBase().
-		Label("返回登录").
+		Label(trFn(sh, "auth.back_to_login")).
 		Style(
 			s.AlignSelf(s.Start),
 			s.Padding(4, 6),
@@ -131,7 +131,7 @@ func renderAuthBackLink(sh *ShellUI, onClick func()) {
 		OnClick(onClick).
 		Children(func() {
 			renderIcon(sh, "arrow.left", svgArrowLeft, 13.5, s.Palette.TextMuted)
-			ui.Text("返回登录").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			ui.Text(trFn(sh, "auth.back_to_login")).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 		})
 }
 
@@ -142,7 +142,9 @@ func renderAuthErrorNotice(sh *ShellUI) {
 		s.Radius(8),
 		s.Background(dangerSoftColor()),
 	).Children(func() {
-		ui.Text(func() string { return friendlyAuthError(sh.App.AuthError.Get()) }).Style(
+		ui.Text(func() string {
+			return localizeAuthErrorMessage(activeUILang(sh), sh.App.AuthError.Get())
+		}).Style(
 			s.FontSize(12.5),
 			s.TextColor(s.Palette.Danger),
 			s.LineHeight(1.45),
@@ -236,7 +238,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 		em := strings.TrimSpace(email.Peek())
 		pw := password.Peek()
 		if em == "" || pw == "" {
-			sh.App.AuthError.Set("请输入邮箱和密码")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_email_pwd_req"))
 			return
 		}
 		authViewGen++
@@ -268,23 +270,23 @@ func renderLoginRegisterView(sh *ShellUI) {
 		pw := regPassword.Peek()
 		cpw := regConfirmPassword.Peek()
 		if nick == "" {
-			sh.App.AuthError.Set("请输入昵称")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_nickname_req"))
 			return
 		}
 		if em == "" {
-			sh.App.AuthError.Set("请输入邮箱")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_email_req"))
 			return
 		}
 		if len(pw) < 8 {
-			sh.App.AuthError.Set("密码长度至少 8 位")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_pwd_min"))
 			return
 		}
 		if len(pw) > 128 {
-			sh.App.AuthError.Set("密码长度不能超过 128 位")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_pwd_max"))
 			return
 		}
 		if pw != cpw {
-			sh.App.AuthError.Set("两次输入的密码不一致")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_pwd_mismatch"))
 			return
 		}
 		sh.App.AuthError.Set("")
@@ -322,19 +324,19 @@ func renderLoginRegisterView(sh *ShellUI) {
 		npw := newPassword.Peek()
 		cnpw := confirmNewPassword.Peek()
 		if em == "" || code == "" {
-			sh.App.AuthError.Set("请填写邮箱和一次性重置口令")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_email_code_req"))
 			return
 		}
 		if len(npw) < 8 {
-			sh.App.AuthError.Set("新密码长度至少 8 位")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_new_pwd_min"))
 			return
 		}
 		if len(npw) > 128 {
-			sh.App.AuthError.Set("新密码长度不能超过 128 位")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_new_pwd_max"))
 			return
 		}
 		if npw != cnpw {
-			sh.App.AuthError.Set("两次输入的新密码不一致")
+			sh.App.AuthError.Set(trPeek(sh, "auth.err_new_pwd_mismatch"))
 			return
 		}
 		sh.App.AuthError.Set("")
@@ -368,7 +370,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 					newPassword.Set("")
 					confirmNewPassword.Set("")
 					password.Set("")
-					sh.App.AuthInfo.Set("密码已重置，请使用新密码登录")
+					sh.App.AuthInfo.Set(trPeek(sh, "auth.reset_success"))
 					subView.Set(authViewLogin)
 				})
 			}
@@ -381,7 +383,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 			case authViewRegister:
 				// View B: Standalone Register View (zero card, zero tabs, zero server URL)
 				renderAuthBackLink(sh, func() { switchSubView(authViewLogin) })
-				ui.Text("创建账号").Style(
+				ui.Text(trFn(sh, "auth.register_title")).Style(
 					typoDisplay(),
 					s.TextColor(s.Palette.Text),
 					s.MarginBottom(22),
@@ -394,30 +396,30 @@ func renderLoginRegisterView(sh *ShellUI) {
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					ui.TextInput(nickname).Placeholder("如何称呼你").Label("昵称").Style(authInputStyle())
-					ui.TextInput(email).Placeholder("邮箱").Label("邮箱").Style(authInputStyle())
-					ui.TextInput(regPassword).Password(true).Placeholder("密码（至少 8 位字符）").Label("密码").Style(authInputStyle())
-					ui.TextInput(regConfirmPassword).Password(true).Placeholder("确认密码").OnSubmit(submitRegister).Label("确认密码").Style(authInputStyle())
+					ui.TextInput(nickname).Placeholder(trFn(sh, "auth.nickname_placeholder")).Label(trFn(sh, "auth.nickname_label")).Style(authInputStyle())
+					ui.TextInput(email).Placeholder(trFn(sh, "auth.email_label")).Label(trFn(sh, "auth.email_label")).Style(authInputStyle())
+					ui.TextInput(regPassword).Password(true).Placeholder(trFn(sh, "auth.password_placeholder")).Label(trFn(sh, "auth.password_label")).Style(authInputStyle())
+					ui.TextInput(regConfirmPassword).Password(true).Placeholder(trFn(sh, "auth.confirm_pwd_label")).OnSubmit(submitRegister).Label(trFn(sh, "auth.confirm_pwd_label")).Style(authInputStyle())
 
 					ui.Box().Style(s.Width(s.Fill), s.MarginTop(6)).Children(func() {
 						authBrandPrimaryBtn(func() string {
 							if busy.Get() {
-								return "提交中…"
+								return trLive(sh, "auth.submitting")
 							}
-							return "提交注册"
+							return trLive(sh, "auth.submit_register")
 						}, registerDisabled, submitRegister)
 					})
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Align(s.Center), s.Gap(2), s.MarginTop(22)).Children(func() {
-					ui.Text("已有账号？").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-					textLinkBtn("返回登录", s.Palette.Accent, func() { switchSubView(authViewLogin) })
+					ui.Text(trFn(sh, "auth.have_account")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+					textLinkBtn(trFn(sh, "auth.back_to_login"), s.Palette.Accent, func() { switchSubView(authViewLogin) })
 				})
 
 			case authViewReset:
 				// View C: Standalone Reset Password View (zero card, zero tabs, zero server URL)
 				renderAuthBackLink(sh, func() { switchSubView(authViewLogin) })
-				ui.Text("重置密码").Style(
+				ui.Text(trFn(sh, "auth.reset_title")).Style(
 					typoDisplay(),
 					s.TextColor(s.Palette.Text),
 					s.MarginBottom(22),
@@ -430,17 +432,17 @@ func renderLoginRegisterView(sh *ShellUI) {
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					ui.TextInput(email).Placeholder("邮箱").Label("邮箱").Style(authInputStyle())
-					ui.TextInput(resetCode).Placeholder("请输入管理员提供的一次性口令").Label("一次性重置口令").Style(authInputStyle(), s.Font("monospace"))
-					ui.TextInput(newPassword).Password(true).Placeholder("新密码（至少 8 位）").Label("新密码").Style(authInputStyle())
-					ui.TextInput(confirmNewPassword).Password(true).Placeholder("确认新密码").OnSubmit(submitReset).Label("确认新密码").Style(authInputStyle())
+					ui.TextInput(email).Placeholder(trFn(sh, "auth.email_label")).Label(trFn(sh, "auth.email_label")).Style(authInputStyle())
+					ui.TextInput(resetCode).Placeholder(trFn(sh, "auth.reset_code_placeholder")).Label(trFn(sh, "auth.reset_code_label")).Style(authInputStyle(), s.Font("monospace"))
+					ui.TextInput(newPassword).Password(true).Placeholder(trFn(sh, "auth.new_pwd_placeholder")).Label(trFn(sh, "auth.new_pwd_label")).Style(authInputStyle())
+					ui.TextInput(confirmNewPassword).Password(true).Placeholder(trFn(sh, "auth.confirm_new_pwd_label")).OnSubmit(submitReset).Label(trFn(sh, "auth.confirm_new_pwd_label")).Style(authInputStyle())
 
 					ui.Box().Style(s.Width(s.Fill), s.MarginTop(6)).Children(func() {
 						authBrandPrimaryBtn(func() string {
 							if busy.Get() {
-								return "提交中…"
+								return trLive(sh, "auth.submitting")
 							}
-							return "重置密码"
+							return trLive(sh, "auth.reset_title")
 						}, resetDisabled, submitReset)
 					})
 				})
@@ -448,8 +450,8 @@ func renderLoginRegisterView(sh *ShellUI) {
 			default:
 				// View A: Standalone Login View (default entry; zero card, zero tabs, zero server URL)
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.MarginBottom(28)).Children(func() {
-					renderObsidianCloverMark(48)
-					ui.Text("登录 Fairy").Style(
+					renderObsidianCloverMark(48, sh)
+					ui.Text(trFn(sh, "auth.login_title")).Style(
 						typoDisplay(),
 						s.TextColor(s.Palette.Text),
 					)
@@ -457,28 +459,30 @@ func renderLoginRegisterView(sh *ShellUI) {
 
 				ui.Show(func() bool { return sh.App.AuthInfo.Get() != "" }, func() {
 					ui.Box().Style(s.MarginBottom(12)).Children(func() {
-						flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), sh.App.AuthInfo)
+						flatInlineNotice(emeraldBadgeTextColor(), emeraldBadgeBgColor(), func() string {
+							return localizeAuthInfoMessage(activeUILang(sh), sh.App.AuthInfo.Get())
+						})
 					})
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					loginEmailEl = ui.TextInput(email).Placeholder("邮箱").Label("邮箱").Style(authInputStyle())
+					loginEmailEl = ui.TextInput(email).Placeholder(trFn(sh, "auth.email_label")).Label(trFn(sh, "auth.email_label")).Style(authInputStyle())
 
 					// Password field with trailing minimalist visibility toggle
 					ui.Box().Style(s.Width(s.Fill)).Children(func() {
 						ui.TextInput(password).
 							Password(func() bool { return !showLoginPwd.Get() }).
-							Placeholder("密码").
+							Placeholder(trFn(sh, "auth.password_label")).
 							OnSubmit(submitLogin).
-							Label("密码").
+							Label(trFn(sh, "auth.password_label")).
 							Style(authInputStyle(), s.Padding(0, 38, 0, 13))
 
 						ui.ButtonBase().
 							Label(func() string {
 								if showLoginPwd.Get() {
-									return "隐藏密码"
+									return trLive(sh, "auth.hide_password")
 								}
-								return "显示密码"
+								return trLive(sh, "auth.show_password")
 							}).
 							Style(
 								s.Position(s.Absolute),
@@ -505,7 +509,9 @@ func renderLoginRegisterView(sh *ShellUI) {
 					})
 
 					ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
-						ui.Text(func() string { return friendlyAuthError(sh.App.AuthError.Get()) }).Style(
+						ui.Text(func() string {
+							return localizeAuthErrorMessage(activeUILang(sh), sh.App.AuthError.Get())
+						}).Style(
 							s.FontSize(12.5),
 							s.TextColor(s.Palette.Danger),
 							s.LineHeight(1.45),
@@ -515,21 +521,21 @@ func renderLoginRegisterView(sh *ShellUI) {
 					ui.Box().Style(s.Width(s.Fill), s.MarginTop(6)).Children(func() {
 						authBrandPrimaryBtn(func() string {
 							if busy.Get() {
-								return "登录中…"
+								return trLive(sh, "auth.logging_in")
 							}
-							return "登录"
+							return trLive(sh, "auth.login_btn")
 						}, loginDisabled, submitLogin)
 					})
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.MarginTop(22)).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-						ui.Text("还没有账号？").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-						textLinkBtn("去注册", s.Palette.Accent, func() { switchSubView(authViewRegister) })
+						ui.Text(trFn(sh, "auth.no_account")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+						textLinkBtn(trFn(sh, "auth.go_register"), s.Palette.Accent, func() { switchSubView(authViewRegister) })
 					})
 					ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-						ui.Text("忘记密码？").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-						textLinkBtn("使用重置口令", s.Palette.Accent, func() { switchSubView(authViewReset) })
+						ui.Text(trFn(sh, "auth.forgot_pwd")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+						textLinkBtn(trFn(sh, "auth.use_reset_code"), s.Palette.Accent, func() { switchSubView(authViewReset) })
 					})
 				})
 			}
@@ -542,8 +548,8 @@ func renderPendingGateView(sh *ShellUI) {
 
 	renderAuthCanvas(sh, 340, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-			renderObsidianCloverMark(48)
-			ui.Text("等待管理员审核").Style(
+			renderObsidianCloverMark(48, sh)
+			ui.Text(trFn(sh, "auth.pending_title")).Style(
 				typoDisplay(),
 				s.TextColor(s.Palette.Text),
 			)
@@ -560,7 +566,7 @@ func renderPendingGateView(sh *ShellUI) {
 					ui.Text(accountLine).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
 				}
 			})
-			ui.Text("你的账号正在等待管理员通过，审核通过后即可开始使用。").Style(
+			ui.Text(trFn(sh, "auth.pending_desc")).Style(
 				s.FontSize(13.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.TextAlign(s.Center),
@@ -574,9 +580,9 @@ func renderPendingGateView(sh *ShellUI) {
 
 			authBrandPrimaryBtn(func() string {
 				if refreshing.Get() {
-					return "刷新中…"
+					return trLive(sh, "common.refreshing")
 				}
-				return "刷新状态"
+				return trLive(sh, "auth.refresh_status")
 			}, refreshing, func() {
 				refreshing.Set(true)
 				go func() {
@@ -586,7 +592,7 @@ func renderPendingGateView(sh *ShellUI) {
 			})
 
 			ui.Box().Style(s.MarginTop(10)).Children(func() {
-				textLinkBtn("退出并返回登录", s.Palette.Accent, func() {
+				textLinkBtn(trFn(sh, "auth.sign_out_to_login"), s.Palette.Accent, func() {
 					go sh.App.Logout(context.Background(), false)
 				})
 			})
@@ -595,21 +601,21 @@ func renderPendingGateView(sh *ShellUI) {
 }
 
 func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
-	title := "账号已停用"
-	desc := "你的账号已被管理员停用，本地缓存已清除。如有疑问请联系管理员恢复。"
+	titleKey := "auth.disabled_title"
+	descKey := "auth.disabled_desc"
 	if gate == model.GateRejected {
-		title = "注册申请未通过"
-		desc = "你的注册申请未通过审核，如需开通请联系管理员处理，或更换其他账号重新登录。"
+		titleKey = "auth.rejected_title"
+		descKey = "auth.rejected_desc"
 	}
 
 	renderAuthCanvas(sh, 340, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Icon(svgAlert).Style(s.Size(44), s.TextColor(s.Palette.Danger))
-			ui.Text(title).Style(
+			ui.Text(trFn(sh, titleKey)).Style(
 				typoDisplay(),
 				s.TextColor(s.Palette.Text),
 			)
-			ui.Text(desc).Style(
+			ui.Text(trFn(sh, descKey)).Style(
 				s.FontSize(13.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.TextAlign(s.Center),
@@ -619,7 +625,7 @@ func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
 			ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
 				renderAuthErrorNotice(sh)
 			})
-			authBrandPrimaryBtn("返回登录", nil, func() {
+			authBrandPrimaryBtn(trFn(sh, "auth.back_to_login"), nil, func() {
 				sh.App.AuthError.Set("")
 				sh.App.SetGate(model.GateLogin)
 			})

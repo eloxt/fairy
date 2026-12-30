@@ -125,22 +125,22 @@ var (
 	// 16 pure-path flat scene-symbol SVGs for non-Bot UI (OAuth connectors, summary_card, approval badges).
 	// Strictly decoupled from the 14 V2.17 3D Bot avatar shapes (bot3DShapePresets).
 	sceneSymbolPresets = []sceneSymbolPreset{
-		{ID: "spark", Name: "综合", SVG: mustLoadEmbeddedSVG("assets/avatars/spark.svg")},
-		{ID: "terminal", Name: "编程", SVG: mustLoadEmbeddedSVG("assets/avatars/terminal.svg")},
-		{ID: "feather", Name: "写作", SVG: mustLoadEmbeddedSVG("assets/avatars/feather.svg")},
-		{ID: "book", Name: "阅读", SVG: mustLoadEmbeddedSVG("assets/avatars/book.svg")},
-		{ID: "compass", Name: "探索", SVG: mustLoadEmbeddedSVG("assets/avatars/compass.svg")},
-		{ID: "bolt", Name: "速答", SVG: mustLoadEmbeddedSVG("assets/avatars/bolt.svg")},
-		{ID: "coffee", Name: "日常", SVG: mustLoadEmbeddedSVG("assets/avatars/coffee.svg")},
-		{ID: "bulb", Name: "灵感", SVG: mustLoadEmbeddedSVG("assets/avatars/bulb.svg")},
-		{ID: "globe", Name: "翻译", SVG: mustLoadEmbeddedSVG("assets/avatars/globe.svg")},
-		{ID: "calendar", Name: "日程", SVG: mustLoadEmbeddedSVG("assets/avatars/calendar.svg")},
-		{ID: "chart", Name: "数据", SVG: mustLoadEmbeddedSVG("assets/avatars/chart.svg")},
-		{ID: "wallet", Name: "财务", SVG: mustLoadEmbeddedSVG("assets/avatars/wallet.svg")},
-		{ID: "plane", Name: "旅行", SVG: mustLoadEmbeddedSVG("assets/avatars/plane.svg")},
-		{ID: "heart", Name: "健康", SVG: mustLoadEmbeddedSVG("assets/avatars/heart.svg")},
-		{ID: "music", Name: "创意", SVG: mustLoadEmbeddedSVG("assets/avatars/music.svg")},
-		{ID: "briefcase", Name: "工作", SVG: mustLoadEmbeddedSVG("assets/avatars/briefcase.svg")},
+		{ID: "spark", Name: "General", SVG: mustLoadEmbeddedSVG("assets/avatars/spark.svg")},
+		{ID: "terminal", Name: "Code", SVG: mustLoadEmbeddedSVG("assets/avatars/terminal.svg")},
+		{ID: "feather", Name: "Writing", SVG: mustLoadEmbeddedSVG("assets/avatars/feather.svg")},
+		{ID: "book", Name: "Reading", SVG: mustLoadEmbeddedSVG("assets/avatars/book.svg")},
+		{ID: "compass", Name: "Explore", SVG: mustLoadEmbeddedSVG("assets/avatars/compass.svg")},
+		{ID: "bolt", Name: "Quick", SVG: mustLoadEmbeddedSVG("assets/avatars/bolt.svg")},
+		{ID: "coffee", Name: "Daily", SVG: mustLoadEmbeddedSVG("assets/avatars/coffee.svg")},
+		{ID: "bulb", Name: "Ideas", SVG: mustLoadEmbeddedSVG("assets/avatars/bulb.svg")},
+		{ID: "globe", Name: "Translate", SVG: mustLoadEmbeddedSVG("assets/avatars/globe.svg")},
+		{ID: "calendar", Name: "Schedule", SVG: mustLoadEmbeddedSVG("assets/avatars/calendar.svg")},
+		{ID: "chart", Name: "Data", SVG: mustLoadEmbeddedSVG("assets/avatars/chart.svg")},
+		{ID: "wallet", Name: "Finance", SVG: mustLoadEmbeddedSVG("assets/avatars/wallet.svg")},
+		{ID: "plane", Name: "Travel", SVG: mustLoadEmbeddedSVG("assets/avatars/plane.svg")},
+		{ID: "heart", Name: "Health", SVG: mustLoadEmbeddedSVG("assets/avatars/heart.svg")},
+		{ID: "music", Name: "Creative", SVG: mustLoadEmbeddedSVG("assets/avatars/music.svg")},
+		{ID: "briefcase", Name: "Work", SVG: mustLoadEmbeddedSVG("assets/avatars/briefcase.svg")},
 	}
 
 	sceneSymbolMap = func() map[string]*ui.SVG {
@@ -170,7 +170,7 @@ func renderIcon(_ *ShellUI, _ string, fallback *ui.SVG, size float32, color s.Co
 
 // renderBorderlessIconBtn creates a V6.0 native borderless toolbar icon button
 // (transparent at rest, translucent hover ink wash, Scale(0.98) press, HitSlop(3)).
-func renderBorderlessIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, boxSize, radius, iconSize float32, active bool, onClick func()) ui.Element {
+func renderBorderlessIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, boxSize, radius, iconSize float32, active bool, onClick func()) ui.Element {
 	fg := s.Palette.TextMuted
 	bg := s.Transparent
 	if active {
@@ -200,13 +200,13 @@ func renderBorderlessIconBtn(sh *ShellUI, label, tooltip, sfName string, fallbac
 }
 
 // renderIconButton creates a compact 26x26 r6 borderless micro icon button.
-func renderIconButton(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, size float32, active bool, onClick func()) ui.Element {
+func renderIconButton[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, size float32, active bool, onClick func()) ui.Element {
 	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 26, 6, size, active, onClick)
 }
 
 // renderCircleIconBtn creates a V6.0 borderless 28x28 r7 toolbar icon button (or subtle
 // floating optical pill when floatingShadow is requested).
-func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, active bool, floatingShadow bool, onClick func()) ui.Element {
+func renderCircleIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, iconSize float32, active bool, floatingShadow bool, onClick func()) ui.Element {
 	if !floatingShadow {
 		return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 28, 7, iconSize, active, onClick)
 	}
@@ -236,12 +236,12 @@ func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 }
 
 // renderSquareIconBtn creates a V6.0 borderless 26x26 r7 footer icon button.
-func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
+func renderSquareIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
 	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 26, 7, iconSize, false, onClick)
 }
 
 // renderRailIconBtn creates a V6.2 borderless 32x32 r8 minimalist icon button for the compact rail footer.
-func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
+func renderRailIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Tooltip(tooltip).
@@ -357,14 +357,18 @@ func renderConnectorServiceIcon(icon, colorID string, boxSize float32) ui.Elemen
 // renderObsidianCloverMark renders the unified V6.0 Scheme A "Obsidian Clover"
 // brand mark (pixel-identical to the OS application icon) across Login (48px),
 // Settings -> About & Updates (40px), and Windows custom titlebar (20px).
-func renderObsidianCloverMark(boxSize float32) ui.Element {
+func renderObsidianCloverMark(boxSize float32, shOpt ...*ShellUI) ui.Element {
+	var sh *ShellUI
+	if len(shOpt) > 0 {
+		sh = shOpt[0]
+	}
 	// The 1024px master includes 9.8% macOS HIG margin; scaling the image slightly
 	// inside an overflow-clipped squircle frame makes small in-app marks (20/40/48px)
 	// align tightly to the exact requested visual boxSize without extra outer dead space.
 	imgSize := boxSize / 0.805
 	radius := boxSize * 0.225
 	bmp := appBrandBitmap()
-	return ui.Box().Label("Fairy 品牌标识").Style(
+	return ui.Box().Label(trFn(sh, "a11y.brand_mark")).Style(
 		s.Size(boxSize),
 		s.Radius(radius),
 		s.Overflow(s.Clip),
@@ -388,6 +392,6 @@ func renderObsidianCloverMark(boxSize float32) ui.Element {
 }
 
 // renderBrandBadge renders the unified V6.0 Obsidian Clover brand emblem.
-func renderBrandBadge(_ *ShellUI, boxSize float32) {
-	renderObsidianCloverMark(boxSize)
+func renderBrandBadge(sh *ShellUI, boxSize float32) {
+	renderObsidianCloverMark(boxSize, sh)
 }

@@ -515,7 +515,7 @@ func renderStandaloneBotViewWithFocus(
 		return model.DefaultInspectorWidth
 	})
 
-	ui.Box().Label("独立助手窗口").Style(
+	ui.Box().Label(trFn(sh, "a11y.standalone_window")).Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(canvasSurfaceColor()),
@@ -540,7 +540,7 @@ func renderStandaloneBotViewWithFocus(
 		ui.Show(func() bool {
 			return inspectorOpen.Get() && !dockedModeMemo.Get()
 		}, func() {
-			ui.Box().Label("抽屉遮罩").Style(
+			ui.Box().Label(trFn(sh, "a11y.drawer_backdrop")).Style(
 				s.Position(s.Absolute),
 				s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
 				s.ZIndex(30),
@@ -549,7 +549,7 @@ func renderStandaloneBotViewWithFocus(
 				inspectorOpen.Set(false)
 			})
 
-			ui.Box().Label("右侧抽屉容器").Style(
+			ui.Box().Label(trFn(sh, "a11y.drawer_container")).Style(
 				s.Position(s.Absolute),
 				s.Top(0), s.Right(0), s.Bottom(0),
 				s.ZIndex(31),

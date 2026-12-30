@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	truncatedMiddleMarker = "\n…（已截断中间内容）…\n"
+	truncatedMiddleMarker = "\n…[truncated]…\n"
 	redactedPathToken     = "<redacted-path>"
 	redactedSecretToken   = "<redacted-secret>"
 )

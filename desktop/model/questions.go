@@ -23,7 +23,7 @@ func (e *QuestionConflictError) Error() string {
 	if strings.TrimSpace(e.Message) != "" {
 		return e.Message
 	}
-	return "该提问状态已更新"
+	return T("question.state_updated")
 }
 
 func parseQuestionConflictError(err error) error {
@@ -123,7 +123,7 @@ func (s *AppState) releaseQuestionInFlight(uid string, gen uint64, questionID st
 // and attaches to the resumed run stream when returned by the server.
 func (s *AppState) AnswerToolQuestion(ctx context.Context, q protocol.ToolQuestionDTO, answers []protocol.ToolQuestionAnswerDTO) (protocol.QuestionDecisionResponse, error) {
 	if strings.TrimSpace(q.ID) == "" {
-		return protocol.QuestionDecisionResponse{}, errors.New("缺少提问卡片 ID")
+		return protocol.QuestionDecisionResponse{}, errors.New(T("question.missing_id"))
 	}
 	if q.Status != protocol.ToolQuestionPending {
 		return protocol.QuestionDecisionResponse{Question: q}, nil
@@ -159,7 +159,7 @@ func (s *AppState) AnswerToolQuestion(ctx context.Context, q protocol.ToolQuesti
 // CancelToolQuestion cancels a pending ask_user_question card.
 func (s *AppState) CancelToolQuestion(ctx context.Context, q protocol.ToolQuestionDTO) (protocol.QuestionDecisionResponse, error) {
 	if strings.TrimSpace(q.ID) == "" {
-		return protocol.QuestionDecisionResponse{}, errors.New("缺少提问卡片 ID")
+		return protocol.QuestionDecisionResponse{}, errors.New(T("question.missing_id"))
 	}
 	if q.Status != protocol.ToolQuestionPending {
 		return protocol.QuestionDecisionResponse{Question: q}, nil

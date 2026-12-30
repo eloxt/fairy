@@ -14,27 +14,27 @@ import (
 // Chinese messages without ever exposing raw *os.PathError paths, usernames, or host directories.
 func sanitizeFSError(action string, err error) string {
 	if action == "" {
-		action = "访问本地文件"
+		action = ctT("ct.fs.action_access")
 	}
 	switch {
 	case err == nil:
-		return action + "失败。"
+		return ctTf("ct.fs.failed", action)
 	case errors.Is(err, context.Canceled):
-		return action + "已取消。"
+		return ctTf("ct.fs.canceled", action)
 	case errors.Is(err, context.DeadlineExceeded):
-		return action + "超时。"
+		return ctTf("ct.fs.timeout", action)
 	case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT):
-		return action + "失败：目标文件或目录不存在。"
+		return ctTf("ct.fs.not_exist", action)
 	case errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM):
-		return action + "失败：权限不足，无法访问目标路径。"
+		return ctTf("ct.fs.permission", action)
 	case errors.Is(err, syscall.ENOTDIR):
-		return action + "失败：路径前缀不是有效目录。"
+		return ctTf("ct.fs.not_dir", action)
 	case errors.Is(err, syscall.EISDIR):
-		return action + "失败：目标是一个目录而非普通文件。"
+		return ctTf("ct.fs.is_dir", action)
 	case errors.Is(err, syscall.ENAMETOOLONG):
-		return action + "失败：目标路径或文件名过长。"
+		return ctTf("ct.fs.name_too_long", action)
 	default:
-		return action + "失败：本机文件系统或进程操作异常。"
+		return ctTf("ct.fs.generic", action)
 	}
 }
 

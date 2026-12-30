@@ -248,6 +248,12 @@ func FormatAttachmentSize(sizeBytes int64) string {
 	return fmt.Sprintf("%.1f MB", float64(sizeBytes)/(1024.0*1024.0))
 }
 
+// FolderDropNotSupportedText returns the localized folder drop error message.
+func FolderDropNotSupportedText() string { return T("att.folder_not_supported") }
+
+// MaxAttachmentsExceededText returns the localized max-attachments notice.
+func MaxAttachmentsExceededText() string { return T("att.max_exceeded") }
+
 // BuildAttachmentPreview produces a compact sidebar/quote preview when a message has attachments and empty text.
 func BuildAttachmentPreview(content string, atts []protocol.AttachmentDTO) string {
 	trimmed := textutil.StripMarkdownForPreview(content)
@@ -270,14 +276,14 @@ func BuildAttachmentPreview(content string, atts []protocol.AttachmentDTO) strin
 	}
 	if allImages {
 		if len(atts) == 1 {
-			return "[图片]"
+			return T("att.preview_image_one")
 		}
-		return fmt.Sprintf("[图片 ×%d]", len(atts))
+		return Tf("att.preview_image_many", len(atts))
 	}
 	if len(atts) == 1 {
-		return "[文档] " + atts[0].Filename
+		return Tf("att.preview_doc_one", atts[0].Filename)
 	}
-	return fmt.Sprintf("[附件 ×%d]", len(atts))
+	return Tf("att.preview_many", len(atts))
 }
 
 func detectAttachmentImageMagicAndDims(data []byte) (string, int, int, bool) {
@@ -343,32 +349,32 @@ func looksLikePrintableText(sample []byte) bool {
 // staying aligned with shared/protocol and server attachment validation rules.
 func ValidateLocalAttachment(rawFilename string, data []byte) (protocol.AttachmentKind, string, error) {
 	if len(data) == 0 {
-		return "", "", errors.New("附件内容为空，请重新选择文件")
+		return "", "", errors.New(T("att.empty_file"))
 	}
 	filename := SanitizeAttachmentFilename(rawFilename)
 	ext := strings.ToLower(filepath.Ext(filename))
 
 	if mimeType, w, h, ok := detectAttachmentImageMagicAndDims(data); ok {
 		if int64(len(data)) > protocol.MaxImageAttachmentBytes {
-			return "", "", errors.New("图片附件大小不能超过 10 MB")
+			return "", "", errors.New(T("att.image_too_large"))
 		}
 		if !protocol.IsWithinAttachmentImageDimensions(w, h) {
-			return "", "", errors.New("图片分辨率不能超过 8192×8192（总像素不超过 3200 万）")
+			return "", "", errors.New(T("att.image_too_wide"))
 		}
 		return protocol.AttachmentKindImage, mimeType, nil
 	}
 
 	if _, isImgExt := protocol.AttachmentImageExtensions[ext]; isImgExt {
-		return "", "", errors.New("仅支持有效的 PNG、JPEG、WebP 或 GIF 图片")
+		return "", "", errors.New(T("att.image_invalid_format"))
 	}
 	if _, blocked := protocol.AttachmentDisallowedExtensions[ext]; blocked {
-		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
+		return "", "", errors.New(T("att.unsupported_format"))
 	}
 	if looksLikeExecutableBinary(data) {
-		return "", "", errors.New("不支持可执行程序或二进制文件")
+		return "", "", errors.New(T("att.binary_not_supported"))
 	}
 	if int64(len(data)) > protocol.MaxDocumentAttachmentBytes {
-		return "", "", errors.New("文档附件大小不能超过 20 MB")
+		return "", "", errors.New(T("att.doc_too_large"))
 	}
 
 	if bytes.HasPrefix(data, attPDFMagic) {
@@ -383,11 +389,11 @@ func ValidateLocalAttachment(rawFilename string, data []byte) (protocol.Attachme
 		case ".pptx":
 			return protocol.AttachmentKindDocument, protocol.AttachmentMIMEPPTX, nil
 		default:
-			return "", "", errors.New("仅支持 .docx、.xlsx 或 .pptx 格式的办公文档")
+			return "", "", errors.New(T("att.office_only"))
 		}
 	}
 	if ext == ".pdf" || ext == ".docx" || ext == ".xlsx" || ext == ".pptx" {
-		return "", "", errors.New("文件内容与格式不匹配，请检查后重试")
+		return "", "", errors.New(T("att.content_mismatch"))
 	}
 
 	// Plain text / Markdown / CSV / structured / source code preflight (first 8 KiB):
@@ -395,7 +401,7 @@ func ValidateLocalAttachment(rawFilename string, data []byte) (protocol.Attachme
 	sniffLen := min(len(data), 8*1024)
 	enc, ok := detectLocalTextEncoding(data[:sniffLen], len(data) > sniffLen)
 	if !ok {
-		return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
+		return "", "", errors.New(T("att.unsupported_format"))
 	}
 	mimeType, knownExt := protocol.TextDocumentMIMEForFilename(filename)
 	if !knownExt {
@@ -403,12 +409,12 @@ func ValidateLocalAttachment(rawFilename string, data []byte) (protocol.Attachme
 			if enc == "utf-8" {
 				cleanedBytes := bytes.TrimPrefix(data[:sniffLen], []byte{0xEF, 0xBB, 0xBF})
 				if !looksLikePrintableText(cleanedBytes[:min(len(cleanedBytes), 4096)]) {
-					return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
+					return "", "", errors.New(T("att.unsupported_format"))
 				}
 			}
 			mimeType = "text/plain; charset=utf-8"
 		} else {
-			return "", "", errors.New("暂不支持该文件格式，请选择图片、PDF、Word、Excel、PPT 或常见文本/代码文件")
+			return "", "", errors.New(T("att.unsupported_format"))
 		}
 	}
 	return protocol.AttachmentKindDocument, mimeType, nil
@@ -558,31 +564,31 @@ func looksLikeGB18030(sample []byte, truncated bool) bool {
 func ValidateAndReadAttachmentPath(p string) (filename string, kind protocol.AttachmentKind, data []byte, err error) {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {
-		return "", "", nil, errors.New("文件路径无效")
+		return "", "", nil, errors.New(T("att.invalid_path"))
 	}
 	info, statErr := os.Stat(trimmed)
 	if statErr != nil {
-		return "", "", nil, errors.New("无法读取所选文件")
+		return "", "", nil, errors.New(T("att.cannot_read"))
 	}
 	if info.IsDir() {
-		return "", "", nil, errors.New(FolderDropNotSupportedMessage)
+		return "", "", nil, errors.New(FolderDropNotSupportedText())
 	}
 	filename = SanitizeAttachmentFilename(trimmed)
 	ext := strings.ToLower(filepath.Ext(filename))
 	if _, isImgExt := protocol.AttachmentImageExtensions[ext]; isImgExt && info.Size() > protocol.MaxImageAttachmentBytes {
-		return "", "", nil, errors.New("图片附件大小不能超过 10 MB")
+		return "", "", nil, errors.New(T("att.image_too_large"))
 	}
 	if info.Size() > protocol.MaxDocumentAttachmentBytes {
-		return "", "", nil, errors.New("文档附件大小不能超过 20 MB")
+		return "", "", nil, errors.New(T("att.doc_too_large"))
 	}
 	f, openErr := os.Open(trimmed)
 	if openErr != nil {
-		return "", "", nil, errors.New("无法打开所选文件")
+		return "", "", nil, errors.New(T("att.cannot_open"))
 	}
 	defer f.Close()
 	buf, readErr := io.ReadAll(io.LimitReader(f, protocol.MaxDocumentAttachmentBytes+1))
 	if readErr != nil {
-		return "", "", nil, errors.New("读取文件失败")
+		return "", "", nil, errors.New(T("att.read_failed"))
 	}
 	kind, _, valErr := ValidateLocalAttachment(filename, buf)
 	if valErr != nil {
@@ -737,10 +743,10 @@ func (s *AppState) persistBotDraftAttachments(uid, botID string) {
 // to botID's draft queue, and uploads it asynchronously with (userID, botID, draftGen) guards.
 func (s *AppState) EnqueueDraftAttachmentBytes(ctx context.Context, botID, filename string, data []byte) (string, error) {
 	if botID == "" {
-		return "", errors.New("请先选择助手")
+		return "", errors.New(T("att.select_bot_first"))
 	}
 	if s.isOffline() {
-		err := errors.New("当前处于离线只读模式")
+		err := errors.New(T("err.offline_readonly"))
 		s.setBotAttachmentNotice(botID, err.Error())
 		return "", err
 	}
@@ -764,8 +770,8 @@ func (s *AppState) EnqueueDraftAttachmentBytes(ctx context.Context, botID, filen
 	s.mu.Lock()
 	if len(s.draftAttachments[botID]) >= protocol.MaxAttachmentsPerMessage {
 		s.mu.Unlock()
-		s.setBotAttachmentNotice(botID, MaxAttachmentsExceededMessage)
-		return "", errors.New(MaxAttachmentsExceededMessage)
+		s.setBotAttachmentNotice(botID, MaxAttachmentsExceededText())
+		return "", errors.New(MaxAttachmentsExceededText())
 	}
 	startUserID := s.cachedUserID
 	if s.draftGen == nil {
@@ -904,7 +910,7 @@ func (s *AppState) runDraftAttachmentUpload(ctx context.Context, startUserID, bo
 // RetryDraftAttachment retries uploading a previously failed attachment in botID's draft queue.
 func (s *AppState) RetryDraftAttachment(ctx context.Context, botID, localID string) error {
 	if s.isOffline() {
-		return errors.New("当前处于离线只读模式")
+		return errors.New(T("err.offline_readonly"))
 	}
 	s.mu.Lock()
 	list := s.draftAttachments[botID]
@@ -917,11 +923,11 @@ func (s *AppState) RetryDraftAttachment(ctx context.Context, botID, localID stri
 	}
 	if idx < 0 {
 		s.mu.Unlock()
-		return errors.New("附件不存在")
+		return errors.New(T("att.not_found"))
 	}
 	if list[idx].Status != DraftAttachmentFailed || len(list[idx].LocalBytes) == 0 {
 		s.mu.Unlock()
-		return errors.New("该附件无法重试上传")
+		return errors.New(T("att.cannot_retry"))
 	}
 	if list[idx].Kind == protocol.AttachmentKindImage && !s.cachedVisionSupported {
 		s.mu.Unlock()
@@ -1021,20 +1027,21 @@ func (s *AppState) ClearDraftAttachments(botID string, deleteRemote bool) {
 func (s *AppState) SendComposerMessage(ctx context.Context, botID, content string, replyToID *string) (protocol.SendMessageResponse, error) {
 	drafts := s.DraftAttachmentsForBot(botID)
 	if DraftHasUploading(drafts) {
-		return protocol.SendMessageResponse{}, errors.New("附件正在上传中，请稍候")
+		return protocol.SendMessageResponse{}, errors.New(T("att.uploading_wait"))
 	}
 	if DraftHasFailed(drafts) {
-		return protocol.SendMessageResponse{}, errors.New("存在上传失败的附件，请先重试或移除")
+		return protocol.SendMessageResponse{}, errors.New(T("att.has_failed"))
 	}
 	if len(drafts) > protocol.MaxAttachmentsPerMessage {
-		return protocol.SendMessageResponse{}, errors.New(MaxAttachmentsExceededMessage)
+		return protocol.SendMessageResponse{}, errors.New(MaxAttachmentsExceededText())
 	}
 	if !s.ActiveVisionSupported() && DraftNeedsVision(drafts) {
-		s.setBotAttachmentNotice(botID, protocol.VisionUnsupportedMessage)
+		msg := LocalizeAPIError(ActiveLang(), protocol.ErrVisionNotSupported, http.StatusBadRequest, "")
+		s.setBotAttachmentNotice(botID, msg)
 		return protocol.SendMessageResponse{}, &APIError{
 			StatusCode: http.StatusBadRequest,
 			Code:       protocol.ErrVisionNotSupported,
-			Message:    protocol.VisionUnsupportedMessage,
+			Message:    msg,
 		}
 	}
 
@@ -1189,7 +1196,7 @@ func (s *AppState) bumpAttachmentThumbVersion() {
 // FetchAttachmentContent downloads the full original bytes of an attachment (with auth & ownership check).
 func (s *AppState) FetchAttachmentContent(ctx context.Context, att protocol.AttachmentDTO) ([]byte, string, error) {
 	if att.ID == "" {
-		return nil, "", errors.New("无效的附件 ID")
+		return nil, "", errors.New(T("att.invalid_id"))
 	}
 	if ctx == nil {
 		ctx = context.Background()

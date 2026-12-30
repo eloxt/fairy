@@ -25,7 +25,7 @@ func renderUIWidgetBlock(sh *ShellUI, bot protocol.BotDTO, msgID string, block p
 	}
 
 	ui.Column().
-		Label("原生富卡片").
+		Label(trFn(sh, "widget.rich_card_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(560),
@@ -40,9 +40,9 @@ func renderUIWidgetBlock(sh *ShellUI, bot protocol.BotDTO, msgID string, block p
 		Children(func() {
 			switch spec.WidgetType {
 			case protocol.UIWidgetMetrics:
-				renderMetricsWidget(spec, block.Title)
+				renderMetricsWidget(sh, spec, block.Title)
 			case protocol.UIWidgetComparison:
-				renderComparisonWidget(spec, block.Title)
+				renderComparisonWidget(sh, spec, block.Title)
 			case protocol.UIWidgetSummaryCard:
 				renderSummaryCardWidget(sh, spec, block.Title)
 			case protocol.UIWidgetChecklist:
@@ -51,7 +51,7 @@ func renderUIWidgetBlock(sh *ShellUI, bot protocol.BotDTO, msgID string, block p
 		})
 }
 
-func renderMetricsWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
+func renderMetricsWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackTitle string) {
 	if len(spec.Metrics) == 0 {
 		return
 	}
@@ -68,7 +68,7 @@ func renderMetricsWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
 	}
 
 	ui.Row().
-		Label("指标概览卡片").
+		Label(trFn(sh, "widget.metric_card_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.Wrap(true),
@@ -134,7 +134,7 @@ func renderMetricTrendPill(delta, trend string) {
 	statusPill(prefix+delta, fg, bg)
 }
 
-func renderComparisonWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
+func renderComparisonWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackTitle string) {
 	comp := spec.Comparison
 	if comp == nil || len(comp.Options) == 0 {
 		return
@@ -156,7 +156,7 @@ func renderComparisonWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
 		opts = opts[:4]
 	}
 
-	ui.Column().Label("方案对比卡片").Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
+	ui.Column().Label(trFn(sh, "widget.compare_card_a11y")).Style(s.Width(s.Fill), s.Gap(0)).Children(func() {
 		// Header row (no vertical gridlines)
 		ui.Row().Style(
 			s.Width(s.Fill),
@@ -164,7 +164,7 @@ func renderComparisonWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
 			s.Padding(6, 0, 8, 0),
 			s.Gap(10),
 		).Children(func() {
-			ui.Text("维度").Style(
+			ui.Text(trFn(sh, "widget.compare_dimension")).Style(
 				s.Width(84),
 				s.NoShrink(true),
 				s.FontSize(11.5),
@@ -180,11 +180,10 @@ func renderComparisonWidget(spec *protocol.UIWidgetSpec, fallbackTitle string) {
 						s.TextColor(s.Palette.Text),
 					)
 					badge := strings.TrimSpace(o.Badge)
-					if badge == "" && o.Recommended {
-						badge = "推荐"
-					}
 					if badge != "" {
 						statusPill(badge, activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+					} else if o.Recommended {
+						statusPill(trFn(sh, "common.recommended"), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 					}
 				})
 			}
@@ -254,7 +253,7 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 		}
 	})
 
-	ui.Column().Label("信息摘要卡片").Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+	ui.Column().Label(trFn(sh, "widget.summary_card_a11y")).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		// Header: 32x32 softly tinted preset icon + title + tags
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10)).Children(func() {
 			ui.Box().Style(
@@ -389,7 +388,7 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 							Children(func() {
 								ui.Text(func() string {
 									if copiedIdx.Get() == actionIdx {
-										return "已复制"
+										return trLive(sh, "common.copied")
 									}
 									return a.Label
 								}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
@@ -404,7 +403,7 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 								opener = sh.OpenExternalURL
 							}
 							if err := opener(a.Payload); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
-								sh.App.OnToast("打开链接失败", err.Error(), "warning")
+								sh.App.OnToast(trPeek(sh, "widget.open_link_failed"), err.Error(), "warning")
 							}
 						})
 					}
@@ -419,15 +418,12 @@ func renderChecklistWidget(sh *ShellUI, bot protocol.BotDTO, msgID, blockID stri
 	if ck == nil || len(ck.Items) == 0 {
 		return
 	}
-	title := strings.TrimSpace(ck.Title)
-	if title == "" {
-		title = strings.TrimSpace(spec.Title)
+	rawTitle := strings.TrimSpace(ck.Title)
+	if rawTitle == "" {
+		rawTitle = strings.TrimSpace(spec.Title)
 	}
-	if title == "" {
-		title = strings.TrimSpace(fallbackTitle)
-	}
-	if title == "" {
-		title = "清单"
+	if rawTitle == "" {
+		rawTitle = strings.TrimSpace(fallbackTitle)
 	}
 
 	persisted := sh.App.GetChecklistStates(msgID, blockID)
@@ -453,10 +449,15 @@ func renderChecklistWidget(sh *ShellUI, bot protocol.BotDTO, msgID, blockID stri
 		return done
 	})
 
-	ui.Column().Label("勾选清单卡片").Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+	ui.Column().Label(trFn(sh, "widget.checklist_a11y")).Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		// Header: title + progress fraction (tnum)
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-			ui.Text(title).Style(
+			ui.Text(func() string {
+				if rawTitle != "" {
+					return rawTitle
+				}
+				return trLive(sh, "widget.checklist_title")
+			}).Style(
 				s.FontSize(13.5),
 				s.FontWeight(s.Semibold),
 				s.TextColor(s.Palette.Text),
@@ -479,7 +480,7 @@ func renderChecklistWidget(sh *ShellUI, bot protocol.BotDTO, msgID, blockID stri
 			for _, item := range ck.Items {
 				it := item
 				ui.ButtonBase().
-					Label("勾选清单项："+it.Text).
+					Label(trfFn(sh, "widget.checklist_item_a11y", it.Text)).
 					Style(
 						s.Width(s.Fill),
 						s.Padding(6, 8),
@@ -549,13 +550,17 @@ func renderChecklistWidget(sh *ShellUI, bot protocol.BotDTO, msgID, blockID stri
 				return syncing.Get() || sh.App.OfflineMode.Get() || sh.App.StreamingBotIDs.Get()[bot.ID]
 			}
 			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.PaddingTop(2)).Children(func() {
-				btn := ghostActionBtn(sh, "同步勾选给助手", func() {
+				btn := ghostActionBtn(sh, trFn(sh, "widget.sync_checklist_btn"), func() {
 					if disabled() {
 						return
 					}
 					cur := checkedMap.Peek()
+					syncTitle := rawTitle
+					if syncTitle == "" {
+						syncTitle = trPeek(sh, "widget.checklist_title")
+					}
 					var lines []string
-					lines = append(lines, fmt.Sprintf("我已更新清单「%s」的勾选状态：", title))
+					lines = append(lines, trfPeek(sh, "widget.sync_checklist_msg", syncTitle))
 					for _, it := range ck.Items {
 						mark := "[ ]"
 						if cur[it.ID] {
@@ -570,7 +575,7 @@ func renderChecklistWidget(sh *ShellUI, bot protocol.BotDTO, msgID, blockID stri
 						sh.App.RunOnUI(func() {
 							syncing.Set(false)
 							if err != nil && sh.App.OnToast != nil {
-								sh.App.OnToast("同步失败", err.Error(), "warning")
+								sh.App.OnToast(trPeek(sh, "widget.sync_failed"), err.Error(), "warning")
 							}
 						})
 					}()

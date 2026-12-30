@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -347,7 +346,7 @@ func (m *ShellSessionManager) CheckBackgroundQuota() error {
 	defer m.mu.Unlock()
 	m.pruneExpiredLocked(time.Now())
 	if m.activeBackgroundCountLocked() >= maxConcurrentBgShells {
-		return fmt.Errorf("后台运行命令数已达上限（最多同时运行 %d 个），请先停止旧会话后再启动", maxConcurrentBgShells)
+		return errors.New(ctTf("ct.shell.bg_quota", maxConcurrentBgShells))
 	}
 	return nil
 }
@@ -357,7 +356,7 @@ func (m *ShellSessionManager) Register(sess *ShellSession) error {
 	defer m.mu.Unlock()
 	m.pruneExpiredLocked(time.Now())
 	if sess.Background && m.activeBackgroundCountLocked() >= maxConcurrentBgShells {
-		return fmt.Errorf("后台运行命令数已达上限（最多同时运行 %d 个），请先停止旧会话后再启动", maxConcurrentBgShells)
+		return errors.New(ctTf("ct.shell.bg_quota", maxConcurrentBgShells))
 	}
 	m.sessions[sess.ID] = sess
 	return nil
@@ -500,7 +499,7 @@ func (m *ShellSessionManager) ActiveCount() int {
 func resolveShellCWD(cfg ConfigSnapshot, rawCWD string) (absCWD string, relDisplay string, errCode string, errMsg string) {
 	dirs := buildAuthorizedDirs(cfg.AuthorizedDirs)
 	if len(dirs) == 0 {
-		return "", "", "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法执行本机命令。"
+		return "", "", "no_authorized_dirs", ctT("ct.shell.no_auth_dirs")
 	}
 	trimmed := strings.TrimSpace(rawCWD)
 	if trimmed != "" {
@@ -509,7 +508,7 @@ func resolveShellCWD(cfg ConfigSnapshot, rawCWD string) (absCWD string, relDispl
 		})
 		if err != nil {
 			code, msg := mapFileSecurityError(err)
-			return "", "", code, "工作目录校验失败：" + msg
+			return "", "", code, ctTf("ct.shell.cwd_check_fail", msg)
 		}
 		if errCode, errMsg := verifyExistingShellDir(res.RealPath); errCode != "" {
 			return "", "", errCode, errMsg
@@ -528,19 +527,19 @@ func resolveShellCWD(cfg ConfigSnapshot, rawCWD string) (absCWD string, relDispl
 			}
 		}
 	}
-	return "", "", "directory_required", "已配置的授权文件夹均不可访问或已被删除，无法确定命令工作目录。"
+	return "", "", "directory_required", ctT("ct.shell.no_valid_auth_dir")
 }
 
 func verifyExistingShellDir(absDir string) (string, string) {
 	st, err := os.Stat(absDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return "cwd_not_found", "工作目录不存在或已被删除，请检查授权文件夹路径。"
+			return "cwd_not_found", ctT("ct.shell.cwd_not_found")
 		}
-		return "cwd_inaccessible", sanitizeFSError("访问工作目录", err)
+		return "cwd_inaccessible", sanitizeFSError(ctT("ct.fs.action_cwd"), err)
 	}
 	if !st.IsDir() {
-		return "directory_required", "指定的工作目录不是有效的文件夹。"
+		return "directory_required", ctT("ct.shell.cwd_not_dir")
 	}
 	return "", ""
 }
@@ -727,18 +726,18 @@ func (e *Executor) execShellExec(
 	onProgress func(protocol.WSToolProgressPayload),
 ) protocol.WSToolResultPayload {
 	if !cfg.AllowShellExec {
-		return failResult(req, "permission_denied", "尚未开启运行本机任务权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。")
+		return failResult(req, "permission_denied", ctT("ct.shell.disabled"))
 	}
 
 	var args shellExecInput
 	if len(req.Arguments) > 0 {
 		if err := json.Unmarshal(req.Arguments, &args); err != nil {
-			return failResult(req, "invalid_args", fmt.Sprintf("shell_exec 参数无效：%v", err))
+			return failResult(req, "invalid_args", ctTf("ct.shell.exec_invalid_args", err))
 		}
 	}
 	args.Command = strings.TrimSpace(args.Command)
 	if args.Command == "" {
-		return failResult(req, "invalid_args", "缺少必填参数 command。")
+		return failResult(req, "invalid_args", ctT("ct.shell.missing_command"))
 	}
 
 	// Local defense-in-depth risk classification via shared/shellrisk.
@@ -748,12 +747,12 @@ func (e *Executor) execShellExec(
 	// Hard Red Line #3 (client-side defense-in-depth):
 	// When ConfirmHighRiskShell is true, high_risk commands NEVER run without explicit approval token.
 	if analysis.Tier == shellrisk.TierHighRisk && cfg.ConfirmHighRiskShell && !hasApproval {
-		return failResult(req, "high_risk_approval_required", "高危命令受本地安全防线保护，必须经过用户手动二次确认后方可执行。")
+		return failResult(req, "high_risk_approval_required", ctT("ct.shell.high_risk_approval"))
 	}
 	// Hard Red Line #2 (client-side defense-in-depth):
 	// In tiered mode, shell_exec never supports remember-for-turn and always requires explicit approval.
 	if cfg.PermissionMode.Normalize() != protocol.ClientPermissionAllowAll && !hasApproval {
-		return failResult(req, "approval_required", "当前处于分层权限模式，本机命令须经确认后方可执行。")
+		return failResult(req, "approval_required", ctT("ct.shell.approval_required"))
 	}
 
 	absCWD, relCWD, cwdErrCode, cwdErrMsg := resolveShellCWD(cfg, args.CWD)
@@ -803,7 +802,7 @@ func (e *Executor) execShellExec(
 	}
 
 	if err := cmd.Start(); err != nil {
-		return failResult(req, "exec_start_failed", sanitizeFSError("启动命令进程", err))
+		return failResult(req, "exec_start_failed", sanitizeFSError(ctT("ct.fs.action_start_proc"), err))
 	}
 	sess.procHandle = attachPlatformProcessHandle(cmd)
 
@@ -823,7 +822,7 @@ func (e *Executor) execShellExec(
 	// Background mode: return session handle immediately and keep session tracked until killed/exited.
 	if args.Background {
 		// Brief yield to catch instant startup failures (e.g. syntax error in 10ms) while staying snappy.
-		summary := fmt.Sprintf("已在后台启动命令（会话 %s，Shell：%s）", sess.ID, shellName)
+		summary := ctTf("ct.shell.bg_started", sess.ID, shellName)
 		payload, _ := json.Marshal(map[string]any{
 			"ok":              true,
 			"session_id":      sess.ID,
@@ -925,7 +924,7 @@ WaitLoop:
 	anyTruncated := contentTruncated || previewTruncated
 
 	if stoppedReason == "timed_out" || status == "timed_out" {
-		msg := fmt.Sprintf("命令执行超过 %d 秒上限已自动终止（已清理进程树）。", timeoutSec)
+		msg := ctTf("ct.shell.timeout", timeoutSec)
 		if truncatedContent == "" {
 			truncatedContent = msg
 		}
@@ -947,7 +946,7 @@ WaitLoop:
 	}
 
 	if stoppedReason == "canceled" || status == "stopped" {
-		msg := "已手动停止命令执行。"
+		msg := ctT("ct.shell.stopped_msg")
 		if truncatedContent == "" {
 			truncatedContent = msg
 		}
@@ -958,7 +957,7 @@ WaitLoop:
 			OK:              false,
 			ErrorCode:       "stopped",
 			ErrorMessage:    msg,
-			Summary:         "已手动停止",
+			Summary:         ctT("ct.shell.stopped_summary"),
 			Content:         truncatedContent,
 			ExitCode:        exitCode,
 			ShellRiskTier:   string(analysis.Tier),
@@ -973,7 +972,7 @@ WaitLoop:
 		codeVal = *exitCode
 	}
 	if codeVal != 0 {
-		msg := fmt.Sprintf("命令执行失败（退出码 %d，耗时 %dms）", codeVal, durMs)
+		msg := ctTf("ct.shell.failed_exit", codeVal, durMs)
 		if truncatedContent == "" {
 			truncatedContent = msg
 		}
@@ -994,9 +993,9 @@ WaitLoop:
 		}
 	}
 
-	summary := fmt.Sprintf("命令执行成功（退出码 0，耗时 %dms）", durMs)
+	summary := ctTf("ct.shell.ok_exit", durMs)
 	if truncatedContent == "" {
-		truncatedContent = "(命令执行完成，无输出)"
+		truncatedContent = ctT("ct.shell.no_output")
 	}
 	return protocol.WSToolResultPayload{
 		CallID:          req.CallID,
@@ -1015,25 +1014,25 @@ WaitLoop:
 
 func (e *Executor) execShellOutput(_ context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
 	if !cfg.AllowShellExec {
-		return failResult(req, "permission_denied", "本机未开启「允许执行本机命令」能力。")
+		return failResult(req, "permission_denied", ctT("ct.shell.not_enabled"))
 	}
 	var args shellOutputInput
 	if len(req.Arguments) > 0 {
 		if err := json.Unmarshal(req.Arguments, &args); err != nil {
-			return failResult(req, "invalid_args", fmt.Sprintf("shell_output 参数无效：%v", err))
+			return failResult(req, "invalid_args", ctTf("ct.shell.output_invalid_args", err))
 		}
 	}
 	args.SessionID = strings.TrimSpace(args.SessionID)
 	if args.SessionID == "" {
-		return failResult(req, "invalid_args", "缺少必填参数 session_id。")
+		return failResult(req, "invalid_args", ctT("ct.shell.missing_session_id"))
 	}
 
 	sess, found, forbidden := e.shells.GetForOwner(args.SessionID, req.BotID)
 	if forbidden {
-		return failResult(req, "permission_denied", "无权访问其他助手创建的命令会话输出。")
+		return failResult(req, "permission_denied", ctT("ct.shell.output_forbidden"))
 	}
 	if !found {
-		return failResult(req, "session_not_found", fmt.Sprintf("未找到命令会话 %s（可能已过期或已清理）。", args.SessionID))
+		return failResult(req, "session_not_found", ctTf("ct.shell.session_not_found", args.SessionID))
 	}
 
 	chunk, nextCursor, dropped := sess.buf.ReadFrom(args.Cursor, args.LimitBytes)
@@ -1057,7 +1056,7 @@ func (e *Executor) execShellOutput(_ context.Context, cfg ConfigSnapshot, req pr
 		ApprovalID: req.ApprovalID,
 		ToolName:   req.ToolName,
 		OK:         true,
-		Summary:    fmt.Sprintf("已获取命令会话 %s 输出（状态：%s）", sess.ID, status),
+		Summary:    ctTf("ct.shell.output_summary", sess.ID, status),
 		Content:    string(payload),
 		SessionID:  sess.ID,
 		ExitCode:   exitCode,
@@ -1067,28 +1066,28 @@ func (e *Executor) execShellOutput(_ context.Context, cfg ConfigSnapshot, req pr
 
 func (e *Executor) execShellKill(_ context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
 	if !cfg.AllowShellExec {
-		return failResult(req, "permission_denied", "本机未开启「允许执行本机命令」能力。")
+		return failResult(req, "permission_denied", ctT("ct.shell.not_enabled"))
 	}
 	var args shellKillInput
 	if len(req.Arguments) > 0 {
 		if err := json.Unmarshal(req.Arguments, &args); err != nil {
-			return failResult(req, "invalid_args", fmt.Sprintf("shell_kill 参数无效：%v", err))
+			return failResult(req, "invalid_args", ctTf("ct.shell.kill_invalid_args", err))
 		}
 	}
 	args.SessionID = strings.TrimSpace(args.SessionID)
 	if args.SessionID == "" {
-		return failResult(req, "invalid_args", "缺少必填参数 session_id。")
+		return failResult(req, "invalid_args", ctT("ct.shell.missing_session_id"))
 	}
 
 	sess, found, forbidden := e.shells.KillSessionForOwner(args.SessionID, req.BotID)
 	if forbidden {
-		return failResult(req, "permission_denied", "无权终止其他助手创建的命令会话。")
+		return failResult(req, "permission_denied", ctT("ct.shell.kill_forbidden"))
 	}
 	if !found {
-		return failResult(req, "session_not_found", fmt.Sprintf("未找到命令会话 %s（可能已结束或不存在）。", args.SessionID))
+		return failResult(req, "session_not_found", ctTf("ct.shell.kill_not_found", args.SessionID))
 	}
 	status, exitCode, elapsedMs, _ := sess.snapshotState()
-	summary := fmt.Sprintf("已停止后台命令会话 %s", sess.ID)
+	summary := ctTf("ct.shell.kill_summary", sess.ID)
 	payload, _ := json.Marshal(map[string]any{
 		"ok":         true,
 		"session_id": sess.ID,

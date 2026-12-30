@@ -317,9 +317,61 @@ func (d *DesktopShell) ToggleWindow() {
 // surface cleanly inside the tray menu without crowding the macOS menu bar with text.
 func formatTrayShowMainLabel(total int64) string {
 	if total > 0 {
-		return fmt.Sprintf("显示 Fairy 主窗口（%d 条未读）", total)
+		return tUIf("tray.show_main_unread", total)
 	}
-	return "显示 Fairy 主窗口"
+	return tUI("tray.show_main")
+}
+
+func formatTrayQuickChatLabel(sh *ShellUI, platformOS string) string {
+	if sh != nil && sh.App != nil && sh.App.QuickChatShortcut != nil {
+		if acc := strings.TrimSpace(sh.App.QuickChatShortcut.Peek()); acc != "" {
+			if ks, err := parseShortcutForPlatform(acc, platformOS); err == nil && !ks.IsZero() {
+				if disp := strings.TrimSpace(formatKeyShortcutForPlatform(ks, platformOS)); disp != "" {
+					return tUIf("tray.quickchat_shortcut", disp)
+				}
+			}
+		}
+	}
+	return tUI("tray.quickchat")
+}
+
+func (d *DesktopShell) buildTrayMenuLocked(unread int64, platformOS string) (*mygo.Menu, *mygo.MenuItem) {
+	showMainItem := &mygo.MenuItem{
+		Label: formatTrayShowMainLabel(unread),
+		Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ShowAndFocus() },
+	}
+	menu := mygo.NewMenu([]*mygo.MenuItem{
+		showMainItem,
+		{Label: formatTrayQuickChatLabel(d.sh, platformOS), Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ToggleQuickChat() }},
+		updaterMenuItem(d.sh),
+		mygo.Separator(),
+		{Label: tUI("tray.quit"), Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.RequestQuit() }},
+	})
+	return menu, showMainItem
+}
+
+// RebuildTrayMenu rebuilds the system tray menu in the active UI language,
+// preserving live unread count and QuickChat shortcut hint.
+func (d *DesktopShell) RebuildTrayMenu() *mygo.Menu {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	platformOS := d.platformOS
+	if platformOS == "" {
+		platformOS = runtime.GOOS
+	}
+	unread := d.trayUnreadCount
+	tray := d.tray
+	menu, showMainItem := d.buildTrayMenuLocked(unread, platformOS)
+	d.trayMenu = menu
+	d.trayShowMainItem = showMainItem
+	d.mu.Unlock()
+	if tray != nil {
+		tray.SetTitle("")
+		tray.SetMenu(menu)
+	}
+	return menu
 }
 
 // buildTrayOptionsForOS returns the platform-calibrated MyGo tray options:
@@ -355,17 +407,7 @@ func (d *DesktopShell) InitTrayAndNotifications() {
 		platformOS = runtime.GOOS
 	}
 
-	showMainItem := &mygo.MenuItem{
-		Label: formatTrayShowMainLabel(unread),
-		Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ShowAndFocus() },
-	}
-	menu := mygo.NewMenu([]*mygo.MenuItem{
-		showMainItem,
-		{Label: "瞬时悬浮问（QuickChat）", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.ToggleQuickChat() }},
-		updaterMenuItem(d.sh),
-		mygo.Separator(),
-		{Label: "退出 Fairy", Click: func(_ *mygo.MenuItem, _ *mygo.Window) { d.RequestQuit() }},
-	})
+	menu, showMainItem := d.buildTrayMenuLocked(unread, platformOS)
 	tray, err := mygo.NewTray(buildTrayOptionsForOS(platformOS, menu))
 	d.mu.Lock()
 	d.trayMenu = menu
@@ -533,7 +575,7 @@ func (d *DesktopShell) NotifyRunFinishedIfUnfocused(botID, botName, preview stri
 	cleanPreview := model.SanitizeNotificationSummary(preview, "")
 	body := truncateText(cleanPreview, 100)
 	if body == "" {
-		body = "回复已完成，点击查看"
+		body = trPeek(d.sh, "notif.reply_done")
 	}
 	d.deliverNotification(mygo.NotificationOptions{
 		ID:    notifID,
@@ -570,11 +612,11 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 		group = "fairy-approval"
 		toastKind = "warning"
 		if strings.TrimSpace(ev.ScheduleTitle) != "" {
-			title = title + " · 请求确认"
+			title = trfPeek(d.sh, "notif.approval_title_sfx", title)
 		}
 		body = truncateText(cleanPreview, 100)
 		if body == "" {
-			body = "定时提醒发起了一项外部写操作，请在 2 小时内确认"
+			body = trPeek(d.sh, "notif.approval_body")
 		}
 	} else {
 		notifID = model.FormatScheduleNotificationID(ev.BotID, ev.ScheduleRunID)
@@ -583,9 +625,9 @@ func (d *DesktopShell) NotifyScheduleTriggered(ev protocol.ScheduleTriggeredEven
 		body = truncateText(cleanPreview, 100)
 		if body == "" {
 			if strings.TrimSpace(ev.ScheduleTitle) != "" {
-				body = "定时提醒「" + strings.TrimSpace(ev.ScheduleTitle) + "」已送达"
+				body = trfPeek(d.sh, "notif.schedule_delivered", strings.TrimSpace(ev.ScheduleTitle))
 			} else {
-				body = "定时提醒已送达，点击查看"
+				body = trPeek(d.sh, "notif.schedule_default")
 			}
 		}
 	}
@@ -636,8 +678,11 @@ func (d *DesktopShell) SetAppMenuHook(fn func(m *mygo.Menu)) {
 	d.mu.Unlock()
 }
 
-// InstallNativeAppMenu installs the normal native application menu and marks menu swapping
-// eligible when shortcut recording enters/exits pause mode. Must be called on the main thread.
+// InstallNativeAppMenu installs the native application menu and marks menu swapping
+// eligible when shortcut recording enters/exits pause mode. If shortcut recording is
+// currently active (appMenuSwappedForRecord == true), it rebuilds and installs the
+// recording-safe menu instead so locale refreshes never break recording protection.
+// Must be called on the main thread.
 func (d *DesktopShell) InstallNativeAppMenu() {
 	if d == nil {
 		return
@@ -646,10 +691,13 @@ func (d *DesktopShell) InstallNativeAppMenu() {
 	defer d.shortcutOpMu.Unlock()
 
 	d.mu.Lock()
+	swapped := d.appMenuSwappedForRecord
 	builder := d.normalAppMenuBuilder
+	if swapped && d.recordingAppMenuBuilder != nil {
+		builder = d.recordingAppMenuBuilder
+	}
 	setMenuFn := d.setAppMenuFn
 	d.appMenuInstalled = true
-	d.appMenuSwappedForRecord = false
 	d.mu.Unlock()
 
 	if builder != nil && setMenuFn != nil {

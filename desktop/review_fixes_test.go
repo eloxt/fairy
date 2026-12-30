@@ -127,7 +127,7 @@ func TestReviewFix_D_P2_2_ChartTooltipBoundedAndTruncated(t *testing.T) {
 	tt := ui.NewTester(func() {
 		ui.Box().Style(s.Width(320), s.Height(200), s.Position(s.Relative)).Children(func() {
 			ui.Box().Style(s.Position(s.Absolute), s.Top(8), s.Right(8)).Children(func() {
-				renderChartTooltipCard(longTitle, []chartTooltipRow{
+				renderChartTooltipCard(nil, longTitle, []chartTooltipRow{
 					{Label: longLabel, Value: "12345", Color: s.Palette.Accent},
 				})
 			})

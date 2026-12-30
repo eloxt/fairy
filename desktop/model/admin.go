@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -41,25 +40,25 @@ func NormalizeAttachmentStorageDriver(d protocol.AttachmentStorageDriver) protoc
 // without ever echoing plaintext secrets.
 func FormatAttachmentStorageSecretPlaceholder(hasSecret bool, masked string) string {
 	if !hasSecret {
-		return "输入 Secret Access Key"
+		return T("admin.storage.secret_placeholder")
 	}
 	m := strings.TrimSpace(masked)
 	if m != "" {
-		return "已保存 " + m + "（留空保持不变）"
+		return Tf("admin.storage.secret_saved_masked", m)
 	}
-	return "已保存（留空保持不变）"
+	return T("admin.storage.secret_saved")
 }
 
 // AttachmentStorageStatusBadge returns the right-side section header status pill copy
 // and semantic tone ("active" or "muted") per V5.5 monochrome palette spec.
 func AttachmentStorageStatusBadge(cfg *protocol.AttachmentStorageConfigDTO) (label string, tone string) {
 	if cfg != nil && cfg.Source == protocol.AttachmentStorageSourceEnvDefault {
-		return "环境变量默认", "muted"
+		return T("admin.storage.source_env"), "muted"
 	}
 	if cfg != nil && cfg.Driver == protocol.AttachmentStorageDriverS3 {
-		return "使用中 · 对象存储", "active"
+		return T("admin.storage.source_s3"), "active"
 	}
-	return "使用中 · 本地磁盘", "active"
+	return T("admin.storage.source_local"), "active"
 }
 
 // AdminGetAttachmentStorage fetches the effective admin attachment storage configuration.
@@ -117,7 +116,7 @@ func (s *AppState) applyAttachmentStorageToSettings(cfg protocol.AttachmentStora
 // LoadAdminAttachmentStorage loads GET /v1/admin/attachment-storage and updates AppState.AdminSettings on the UI thread.
 func (s *AppState) LoadAdminAttachmentStorage(ctx context.Context) (protocol.AttachmentStorageConfigDTO, error) {
 	if s.Client == nil {
-		return protocol.AttachmentStorageConfigDTO{}, errors.New("未连接到服务器")
+		return protocol.AttachmentStorageConfigDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -147,7 +146,7 @@ func (s *AppState) LoadAdminAttachmentStorage(ctx context.Context) (protocol.Att
 // UpdateAdminAttachmentStorage saves PUT /v1/admin/attachment-storage and updates AppState.AdminSettings on the UI thread.
 func (s *AppState) UpdateAdminAttachmentStorage(ctx context.Context, req protocol.UpdateAttachmentStorageRequest) (protocol.AttachmentStorageConfigDTO, error) {
 	if s.Client == nil {
-		return protocol.AttachmentStorageConfigDTO{}, errors.New("未连接到服务器")
+		return protocol.AttachmentStorageConfigDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -177,7 +176,7 @@ func (s *AppState) UpdateAdminAttachmentStorage(ctx context.Context, req protoco
 // TestAdminAttachmentStorage sends POST /v1/admin/attachment-storage/test with session lifecycle cancellation.
 func (s *AppState) TestAdminAttachmentStorage(ctx context.Context, req protocol.TestAttachmentStorageRequest) (protocol.TestAttachmentStorageResponse, error) {
 	if s.Client == nil {
-		return protocol.TestAttachmentStorageResponse{}, errors.New("未连接到服务器")
+		return protocol.TestAttachmentStorageResponse{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
@@ -209,7 +208,7 @@ func (e *AdminSystemPromptValidationError) Error() string {
 	if strings.TrimSpace(e.Message) != "" {
 		return strings.TrimSpace(e.Message)
 	}
-	return "系统提示词校验未通过"
+	return T("admin.prompt.validation_failed")
 }
 
 // AdminSystemPromptConflictError carries optimistic-lock version mismatch details from HTTP 409 ERR_CONFLICT.
@@ -227,9 +226,9 @@ func (e *AdminSystemPromptConflictError) Error() string {
 		return strings.TrimSpace(e.Message)
 	}
 	if e.CurrentVersion > 0 {
-		return fmt.Sprintf("系统提示词已被其他管理员更新为 v%d，请刷新最新内容后再保存", e.CurrentVersion)
+		return Tf("admin.prompt.conflict_version", e.CurrentVersion)
 	}
-	return "系统提示词已被其他管理员更新，请刷新最新内容后再保存"
+	return T("admin.prompt.conflict")
 }
 
 // CloneAdminSystemPromptDTO returns a deep copy of src (or nil when src is nil).
@@ -346,7 +345,7 @@ func (c *Client) AdminPreviewSystemPrompt(ctx context.Context, req protocol.Prev
 // LoadAdminSystemPrompt fetches GET /v1/admin/system-prompt and updates AppState.AdminSystemPrompt on the UI thread.
 func (s *AppState) LoadAdminSystemPrompt(ctx context.Context) (protocol.AdminSystemPromptDTO, error) {
 	if s.Client == nil {
-		return protocol.AdminSystemPromptDTO{}, errors.New("未连接到服务器")
+		return protocol.AdminSystemPromptDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -378,7 +377,7 @@ func (s *AppState) LoadAdminSystemPrompt(ctx context.Context) (protocol.AdminSys
 // UpdateAdminSystemPrompt saves PUT /v1/admin/system-prompt and updates AppState.AdminSystemPrompt on the UI thread.
 func (s *AppState) UpdateAdminSystemPrompt(ctx context.Context, req protocol.UpdateAdminSystemPromptRequest) (protocol.AdminSystemPromptDTO, error) {
 	if s.Client == nil {
-		return protocol.AdminSystemPromptDTO{}, errors.New("未连接到服务器")
+		return protocol.AdminSystemPromptDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -410,7 +409,7 @@ func (s *AppState) UpdateAdminSystemPrompt(ctx context.Context, req protocol.Upd
 // ResetAdminSystemPrompt calls POST /v1/admin/system-prompt/reset and updates AppState.AdminSystemPrompt on the UI thread.
 func (s *AppState) ResetAdminSystemPrompt(ctx context.Context, req protocol.ResetAdminSystemPromptRequest) (protocol.AdminSystemPromptDTO, error) {
 	if s.Client == nil {
-		return protocol.AdminSystemPromptDTO{}, errors.New("未连接到服务器")
+		return protocol.AdminSystemPromptDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -442,7 +441,7 @@ func (s *AppState) ResetAdminSystemPrompt(ctx context.Context, req protocol.Rese
 // PreviewAdminSystemPrompt calls POST /v1/admin/system-prompt/preview with session lifecycle cancellation.
 func (s *AppState) PreviewAdminSystemPrompt(ctx context.Context, req protocol.PreviewAdminSystemPromptRequest) (protocol.PreviewAdminSystemPromptResponse, error) {
 	if s.Client == nil {
-		return protocol.PreviewAdminSystemPromptResponse{}, errors.New("未连接到服务器")
+		return protocol.PreviewAdminSystemPromptResponse{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
@@ -500,7 +499,7 @@ func (c *Client) AdminTestDecisionConfig(ctx context.Context, req protocol.TestD
 // LoadAdminDecisionConfig fetches GET /v1/admin/decision-config and updates AppState.AdminDecisionConfig on the UI thread.
 func (s *AppState) LoadAdminDecisionConfig(ctx context.Context) (protocol.DecisionConfigDTO, error) {
 	if s.Client == nil {
-		return protocol.DecisionConfigDTO{}, errors.New("未连接到服务器")
+		return protocol.DecisionConfigDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -532,7 +531,7 @@ func (s *AppState) LoadAdminDecisionConfig(ctx context.Context) (protocol.Decisi
 // SaveAdminDecisionConfig saves PUT /v1/admin/decision-config and updates AppState.AdminDecisionConfig on the UI thread.
 func (s *AppState) SaveAdminDecisionConfig(ctx context.Context, req protocol.UpdateDecisionConfigRequest) (protocol.DecisionConfigDTO, error) {
 	if s.Client == nil {
-		return protocol.DecisionConfigDTO{}, errors.New("未连接到服务器")
+		return protocol.DecisionConfigDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -564,7 +563,7 @@ func (s *AppState) SaveAdminDecisionConfig(ctx context.Context, req protocol.Upd
 // TestAdminDecisionConfig sends POST /v1/admin/decision-config/test without mutating AppState.AdminDecisionConfig.
 func (s *AppState) TestAdminDecisionConfig(ctx context.Context, req protocol.TestDecisionConfigRequest) (protocol.TestDecisionConfigResponse, error) {
 	if s.Client == nil {
-		return protocol.TestDecisionConfigResponse{}, errors.New("未连接到服务器")
+		return protocol.TestDecisionConfigResponse{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
@@ -580,7 +579,7 @@ func (s *AppState) TestAdminDecisionConfig(ctx context.Context, req protocol.Tes
 // TestAdminEmbeddingConfig sends POST /v1/admin/embedding-config/test without mutating AppState.AdminEmbeddingConfig.
 func (s *AppState) TestAdminEmbeddingConfig(ctx context.Context, req protocol.TestEmbeddingConfigRequest) (protocol.TestEmbeddingConfigResponse, error) {
 	if s.Client == nil {
-		return protocol.TestEmbeddingConfigResponse{}, errors.New("未连接到服务器")
+		return protocol.TestEmbeddingConfigResponse{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)

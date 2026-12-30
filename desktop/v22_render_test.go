@@ -955,16 +955,17 @@ func TestHeadlessV22_RowToggleRevertSingleRequestAndAccountSwitchReset(t *testin
 	if err := tt.Click("启用 公司知识库"); err != nil {
 		t.Fatalf("click shared MCP switch: %v", err)
 	}
+	wantErrText := model.TrLang(model.LangZhHans, "err.code.ERR_INTERNAL")
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("upstream unavailable") {
+		if tt.HasText(wantErrText) {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("upstream unavailable") {
-		t.Fatalf("expected error banner after failed toggle, texts=%v", tt.Texts())
+	if !tt.HasText(wantErrText) {
+		t.Fatalf("expected error banner %q after failed toggle, texts=%v", wantErrText, tt.Texts())
 	}
 	// Pump extra frames and wait briefly to ensure revert did not trigger a second HTTP call.
 	time.Sleep(80 * time.Millisecond)
@@ -988,7 +989,7 @@ func TestHeadlessV22_RowToggleRevertSingleRequestAndAccountSwitchReset(t *testin
 	if tt.HasText("添加自定义连接") {
 		t.Fatalf("expected custom MCP modal closed after account switch")
 	}
-	if tt.HasText("upstream unavailable") {
+	if tt.HasText(wantErrText) {
 		t.Fatalf("expected previous user's error cleared after account switch")
 	}
 

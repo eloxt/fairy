@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
-	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -73,17 +72,17 @@ func detectLocalImageMagic(data []byte) (string, bool) {
 func decodeAndResizeLocalImage(data []byte) ([]byte, int, int, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("图片元数据解析失败：%w", err)
+		return nil, 0, 0, ctWrapErr("ct.doc.img_meta_fail", err)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, 0, 0, errors.New("图片尺寸无效")
+		return nil, 0, 0, errors.New(ctT("ct.doc.img_invalid_size"))
 	}
 	if cfg.Width > localImageMaxDim || cfg.Height > localImageMaxDim || int64(cfg.Width)*int64(cfg.Height) > localImageMaxPixels {
-		return nil, 0, 0, fmt.Errorf("图片分辨率过大（%dx%d），已拒绝解码以防止内存溢出", cfg.Width, cfg.Height)
+		return nil, 0, 0, errors.New(ctTf("ct.doc.img_too_large", cfg.Width, cfg.Height))
 	}
 	img, _, err := DecodeImageUpright(data)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("图片解码失败：%w", err)
+		return nil, 0, 0, ctWrapErr("ct.doc.img_decode_fail", err)
 	}
 	b := img.Bounds()
 	jpegBytes, err := EncodeLocalImageJPEG(img, MaxCapturedImageWidth, MaxLocalImageBytes)
@@ -101,10 +100,10 @@ func extractDocxTextLocal(ctx context.Context, data []byte) (string, bool, error
 
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
-		return "", false, errors.New("无效的 Word (.docx) 文件格式")
+		return "", false, errors.New(ctT("ct.doc.docx_invalid"))
 	}
 	if len(zr.File) > localDocxMaxEntries {
-		return "", false, errors.New("Word 文档内部条目数量超限，已拒绝解析")
+		return "", false, errors.New(ctT("ct.doc.docx_too_many_entries"))
 	}
 
 	var (
@@ -113,18 +112,18 @@ func extractDocxTextLocal(ctx context.Context, data []byte) (string, bool, error
 	)
 	for _, f := range zr.File {
 		if parseCtx.Err() != nil {
-			return "", false, errors.New("Word 文档解析超时")
+			return "", false, errors.New(ctT("ct.doc.docx_timeout"))
 		}
 		name := f.Name
 		if strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") || strings.Contains(name, "..") || strings.ContainsRune(name, '\\') {
-			return "", false, errors.New("Word 文档包含非法内部路径，已拒绝")
+			return "", false, errors.New(ctT("ct.doc.docx_bad_path"))
 		}
 		if f.UncompressedSize64 > localDocxMaxSingleEntry {
-			return "", false, errors.New("Word 文档解压体积超限，已拒绝")
+			return "", false, errors.New(ctT("ct.doc.docx_too_large"))
 		}
 		if f.CompressedSize64 > 0 && f.UncompressedSize64 > localDocxRatioCheckMinBytes &&
 			f.UncompressedSize64/f.CompressedSize64 > localDocxMaxCompressRatio {
-			return "", false, errors.New("检测到异常压缩率，已拒绝解析该文档")
+			return "", false, errors.New(ctT("ct.doc.docx_bad_ratio"))
 		}
 		lower := strings.ToLower(name)
 		if lower == "word/document.xml" {
@@ -135,7 +134,7 @@ func extractDocxTextLocal(ctx context.Context, data []byte) (string, bool, error
 		}
 	}
 	if !hasDocumentXML {
-		return "", false, errors.New("无效的 Word (.docx) 文档（缺少正文内容）")
+		return "", false, errors.New(ctT("ct.doc.docx_missing_body"))
 	}
 
 	sort.Slice(targetEntries, func(i, j int) bool {
@@ -149,7 +148,7 @@ func extractDocxTextLocal(ctx context.Context, data []byte) (string, bool, error
 	)
 	for _, f := range targetEntries {
 		if parseCtx.Err() != nil {
-			return "", false, errors.New("Word 文档解析超时")
+			return "", false, errors.New(ctT("ct.doc.docx_timeout"))
 		}
 		rawXML, err := readLocalZipEntrySafe(f, &totalUncomp)
 		if err != nil {
@@ -157,7 +156,7 @@ func extractDocxTextLocal(ctx context.Context, data []byte) (string, bool, error
 		}
 		part, err := extractLocalWordXMLText(rawXML)
 		if err != nil {
-			return "", false, errors.New("Word 文档 XML 解析失败")
+			return "", false, errors.New(ctT("ct.doc.docx_xml_fail"))
 		}
 		if part == "" {
 			continue
@@ -195,13 +194,13 @@ func localDocxEntryOrder(name string) string {
 func readLocalZipEntrySafe(f *zip.File, totalUncomp *int64) ([]byte, error) {
 	rc, err := f.Open()
 	if err != nil {
-		return nil, errors.New("读取 Word 文档条目失败")
+		return nil, errors.New(ctT("ct.doc.docx_read_entry_fail"))
 	}
 	defer rc.Close()
 
 	remGlobal := localDocxMaxTotalUncomp - *totalUncomp
 	if remGlobal < 0 {
-		return nil, errors.New("Word 文档解压总体积超限，已拒绝")
+		return nil, errors.New(ctT("ct.doc.docx_total_too_large"))
 	}
 	maxRead := int64(localDocxMaxSingleEntry)
 	if remGlobal < maxRead {
@@ -209,14 +208,14 @@ func readLocalZipEntrySafe(f *zip.File, totalUncomp *int64) ([]byte, error) {
 	}
 	data, err := io.ReadAll(io.LimitReader(rc, maxRead+1))
 	if err != nil {
-		return nil, errors.New("解压 Word 文档失败")
+		return nil, errors.New(ctT("ct.doc.docx_unzip_fail"))
 	}
 	if int64(len(data)) > maxRead {
-		return nil, errors.New("Word 文档解压体积超限，已拒绝")
+		return nil, errors.New(ctT("ct.doc.docx_too_large"))
 	}
 	if f.CompressedSize64 > 0 && int64(len(data)) > localDocxRatioCheckMinBytes &&
 		uint64(len(data))/f.CompressedSize64 > localDocxMaxCompressRatio {
-		return nil, errors.New("检测到异常压缩率，已拒绝解析该文档")
+		return nil, errors.New(ctT("ct.doc.docx_bad_ratio"))
 	}
 	*totalUncomp += int64(len(data))
 	return data, nil
@@ -368,7 +367,7 @@ func checkPDFDecompressionBudget(ctx context.Context, data []byte) error {
 
 func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd int) (text string, totalPages int, truncated bool, err error) {
 	if !bytes.HasPrefix(data, magicPDF) {
-		return "", 0, false, errors.New("无效的 PDF 文件格式")
+		return "", 0, false, errors.New(ctT("ct.doc.pdf_invalid"))
 	}
 	parseCtx, cancel := context.WithTimeout(ctx, localDocParseTimeout)
 	defer cancel()
@@ -377,7 +376,7 @@ func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd in
 	case pdfParseSem <- struct{}{}:
 		defer func() { <-pdfParseSem }()
 	case <-parseCtx.Done():
-		return "", 0, true, errors.New("PDF 文件解析超时")
+		return "", 0, true, errors.New(ctT("ct.doc.pdf_timeout"))
 	}
 
 	budgetErr := checkPDFDecompressionBudget(parseCtx, data)
@@ -417,7 +416,7 @@ func extractPDFTextLocal(ctx context.Context, data []byte, pageStart, pageEnd in
 	case r := <-ch:
 		return r.text, r.totalPages, r.truncated, nil
 	case <-parseCtx.Done():
-		return "", 0, true, errors.New("PDF 文件解析超时")
+		return "", 0, true, errors.New(ctT("ct.doc.pdf_timeout"))
 	}
 }
 
@@ -470,7 +469,7 @@ func extractPDFWithDslipak(ctx context.Context, data []byte, pageStart, pageEnd 
 		if sb.Len() > 0 {
 			sb.WriteString("\n\n")
 		}
-		chunk := fmt.Sprintf("--- 第 %d 页 ---\n%s", pNum, pageText)
+		chunk := ctTf("ct.doc.pdf_page_header", pNum) + pageText
 		rem := localDocExtractMaxBytes - sb.Len()
 		if rem <= 0 {
 			truncated = true
@@ -613,7 +612,7 @@ func parsePDFContentStreams(ctx context.Context, data []byte, pageStart, pageEnd
 		if sb.Len() > 0 {
 			sb.WriteString("\n\n")
 		}
-		header := fmt.Sprintf("--- 第 %d 页 ---\n", i+1)
+		header := ctTf("ct.doc.pdf_page_header", i+1)
 		chunk := header + pageTexts[i]
 		rem := localDocExtractMaxBytes - sb.Len()
 		if rem <= 0 {

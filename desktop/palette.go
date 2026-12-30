@@ -219,6 +219,7 @@ func renderCommandPalette(sh *ShellUI) {
 	}, nil)
 
 	filteredItems := ui.NewMemoFunc(func() []paletteItem {
+		_ = activeUILang(sh)
 		q := strings.TrimSpace(sh.PaletteState.Query.Get())
 		allBots := sh.App.Bots.Get()
 		botMap := botLookupMemo.Get()
@@ -229,9 +230,9 @@ func renderCommandPalette(sh *ShellUI) {
 			{
 				ID:        "action:new_bot",
 				Kind:      paletteItemAction,
-				Title:     "新建助手",
+				Title:     tr(sh, "sidebar.new_bot"),
 				Meta:      sh.ShortcutLabel("⌘N", "Ctrl+N"),
-				Keywords:  "new create bot 新建 助手",
+				Keywords:  "new create bot assistant",
 				Group:     "commands",
 				ActionSVG: svgPlus,
 				ActionSF:  "plus",
@@ -239,8 +240,8 @@ func renderCommandPalette(sh *ShellUI) {
 			{
 				ID:        "action:connections",
 				Kind:      paletteItemAction,
-				Title:     "连接",
-				Keywords:  "connections oauth mcp 外部服务 连接 常用服务 自定义连接",
+				Title:     tr(sh, "sidebar.connections"),
+				Keywords:  "connections oauth mcp external services",
 				Group:     "commands",
 				ActionSVG: svgLayoutGrid,
 				ActionSF:  "square.grid.2x2",
@@ -248,9 +249,9 @@ func renderCommandPalette(sh *ShellUI) {
 			{
 				ID:        "action:settings",
 				Kind:      paletteItemAction,
-				Title:     "设置",
+				Title:     tr(sh, "sidebar.settings"),
 				Meta:      sh.ShortcutLabel("⌘,", "Ctrl+,"),
-				Keywords:  "settings general account memory usage permissions 设置 通用 账号 记忆 用量 权限 画像",
+				Keywords:  "settings general account memory usage permissions language",
 				Group:     "commands",
 				ActionSVG: svgSettings,
 				ActionSF:  "gearshape",
@@ -258,9 +259,9 @@ func renderCommandPalette(sh *ShellUI) {
 			{
 				ID:        "action:find",
 				Kind:      paletteItemAction,
-				Title:     "当前对话查找",
+				Title:     tr(sh, "palette.act.find"),
 				Meta:      sh.ShortcutLabel("⌘F", "Ctrl+F"),
-				Keywords:  "find search chat 查找 搜索 对话 在当前对话中查找",
+				Keywords:  "find search chat messages",
 				Group:     "commands",
 				ActionSVG: svgSearch,
 				ActionSF:  "magnifyingglass",
@@ -268,9 +269,9 @@ func renderCommandPalette(sh *ShellUI) {
 			{
 				ID:        "action:toggle_sidebar",
 				Kind:      paletteItemAction,
-				Title:     "切换左栏图标模式",
+				Title:     tr(sh, "palette.act.toggle_sidebar"),
 				Meta:      sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
-				Keywords:  "sidebar compact rail 左侧栏 仅图标 展开",
+				Keywords:  "sidebar compact rail icon",
 				Group:     "commands",
 				ActionSVG: svgLayoutGrid,
 				ActionSF:  "sidebar.left",
@@ -278,9 +279,9 @@ func renderCommandPalette(sh *ShellUI) {
 			{
 				ID:        "action:toggle_inspector",
 				Kind:      paletteItemAction,
-				Title:     "切换右侧栏",
+				Title:     tr(sh, "palette.act.toggle_inspector"),
 				Meta:      sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\"),
-				Keywords:  "inspector memory 记忆 面板 右侧栏",
+				Keywords:  "inspector memory reminders panel",
 				Group:     "commands",
 				ActionSVG: svgSparkles,
 				ActionSF:  "sidebar.right",
@@ -290,15 +291,15 @@ func renderCommandPalette(sh *ShellUI) {
 			actions = append(actions, paletteItem{
 				ID:        "action:admin",
 				Kind:      paletteItemAction,
-				Title:     "管理后台",
-				Keywords:  "admin owner 管理 后台 审核 模型 用户 连接",
+				Title:     tr(sh, "sidebar.admin"),
+				Keywords:  "admin owner console models users connections",
 				Group:     "commands",
 				ActionSVG: svgShield,
 				ActionSF:  "shield",
 			})
 		}
 
-		// Empty query state: 最近活跃助手 (up to 6) + 快捷操作
+		// Empty query state: Recent Assistants (up to 6) + Quick Actions
 		if q == "" {
 			recent := sortBotsByRecentActivity(allBots)
 			if len(recent) > 6 {
@@ -310,7 +311,7 @@ func renderCommandPalette(sh *ShellUI) {
 				out = append(out, paletteItem{
 					ID:           "hdr:recent_bots",
 					Kind:         paletteItemHeader,
-					Title:        "最近活跃助手",
+					Title:        tr(sh, "palette.hdr.recent_bots"),
 					IsHeader:     true,
 					IsFirstGroup: firstGroup,
 				})
@@ -322,7 +323,7 @@ func renderCommandPalette(sh *ShellUI) {
 						Kind:        paletteItemBot,
 						Title:       b.Name,
 						Subtitle:    preview,
-						Keywords:    b.Name + " " + preview + " bot 助手",
+						Keywords:    b.Name + " " + preview + " bot " + tr(sh, "common.assistant"),
 						Group:       "bots",
 						BotID:       b.ID,
 						AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
@@ -334,7 +335,7 @@ func renderCommandPalette(sh *ShellUI) {
 				out = append(out, paletteItem{
 					ID:           "hdr:commands",
 					Kind:         paletteItemHeader,
-					Title:        "快捷操作",
+					Title:        tr(sh, "palette.hdr.commands"),
 					IsHeader:     true,
 					IsFirstGroup: firstGroup,
 				})
@@ -343,7 +344,7 @@ func renderCommandPalette(sh *ShellUI) {
 			return out
 		}
 
-		// Non-empty query state: 助手 + 历史消息 + 快捷操作
+		// Non-empty query state: Assistants + Messages + Quick Actions
 		var matchedBots, matchedMsgs, matchedCmds []paletteItem
 		for _, b := range allBots {
 			preview := textutil.StripMarkdownForPreview(b.LastMessagePreview)
@@ -352,7 +353,7 @@ func renderCommandPalette(sh *ShellUI) {
 				Kind:        paletteItemBot,
 				Title:       b.Name,
 				Subtitle:    preview,
-				Keywords:    b.Name + " " + preview + " bot 助手",
+				Keywords:    b.Name + " " + preview + " bot " + tr(sh, "common.assistant"),
 				Group:       "bots",
 				BotID:       b.ID,
 				AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
@@ -379,7 +380,7 @@ func renderCommandPalette(sh *ShellUI) {
 				colorID = protocol.NormalizeBotAvatarColor(b.AvatarColor)
 			}
 			if botName == "" {
-				botName = "助手"
+				botName = tr(sh, "common.assistant")
 			}
 			matchedMsgs = append(matchedMsgs, paletteItem{
 				ID:          fmt.Sprintf("msg:%s:%d", hit.Message.BotID, hit.Message.Seq),
@@ -407,7 +408,7 @@ func renderCommandPalette(sh *ShellUI) {
 			out = append(out, paletteItem{
 				ID:           "hdr:bots",
 				Kind:         paletteItemHeader,
-				Title:        "助手",
+				Title:        tr(sh, "palette.hdr.bots"),
 				IsHeader:     true,
 				IsFirstGroup: firstGroup,
 			})
@@ -418,7 +419,7 @@ func renderCommandPalette(sh *ShellUI) {
 			out = append(out, paletteItem{
 				ID:           "hdr:messages",
 				Kind:         paletteItemHeader,
-				Title:        "历史消息",
+				Title:        tr(sh, "palette.hdr.messages"),
 				IsHeader:     true,
 				IsFirstGroup: firstGroup,
 			})
@@ -429,7 +430,7 @@ func renderCommandPalette(sh *ShellUI) {
 			out = append(out, paletteItem{
 				ID:           "hdr:commands",
 				Kind:         paletteItemHeader,
-				Title:        "快捷操作",
+				Title:        tr(sh, "palette.hdr.commands"),
 				IsHeader:     true,
 				IsFirstGroup: firstGroup,
 			})
@@ -487,13 +488,19 @@ func renderCommandPalette(sh *ShellUI) {
 		}
 	}
 
-	label := sh.PaletteState.Label
-	if label == "" {
-		label = "搜索"
+	labelFn := func() string {
+		label := sh.PaletteState.Label
+		if label == "" || label == trLang(model.LangZhHans, "palette.label") || label == trLang(model.LangEn, "palette.label") {
+			return trLive(sh, "palette.label")
+		}
+		return label
 	}
-	placeholder := sh.PaletteState.Placeholder
-	if placeholder == "" {
-		placeholder = "搜索助手、历史消息或操作…"
+	placeholderFn := func() string {
+		placeholder := sh.PaletteState.Placeholder
+		if placeholder == "" || placeholder == trLang(model.LangZhHans, "palette.placeholder") || placeholder == trLang(model.LangEn, "palette.placeholder") {
+			return trLive(sh, "palette.placeholder")
+		}
+		return placeholder
 	}
 	baseListHeight := sh.PaletteState.Height
 	if baseListHeight <= 0 {
@@ -504,7 +511,7 @@ func renderCommandPalette(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:          sh.PaletteState.Open,
 		Size:          ModalSizeSearch,
-		A11yLabel:     label,
+		A11yLabel:     labelFn,
 		NoHeader:      true,
 		HideClose:     true,
 		NoBodyPadding: true,
@@ -655,14 +662,14 @@ func renderCommandPalette(sh *ShellUI) {
 			field.Children(func() {
 				renderIcon(sh, "magnifyingglass", svgSearch, 16, s.Palette.TextMuted)
 				in := ui.TextInput(sh.PaletteState.Query).
-					Placeholder(placeholder).
+					Placeholder(placeholderFn).
 					OnSubmit(func() {
 						if id := activeIDMemo.Peek(); id != "" {
 							chooseItem(id)
 						}
 					})
 				in.FocusRing(false)
-				in.Label(label).Style(
+				in.Label(labelFn).Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Height(s.Fill),
@@ -679,7 +686,7 @@ func renderCommandPalette(sh *ShellUI) {
 				// Right dynamic slot: searching indicator OR 20x20 clear button
 				ui.Dynamic(func() {
 					if searching.Get() {
-						ui.Text("搜索中…").Style(
+						ui.Text(trFn(sh, "palette.searching")).Style(
 							s.FontSize(12),
 							s.TextColor(s.Palette.TextMuted),
 							s.NoShrink(true),
@@ -688,8 +695,8 @@ func renderCommandPalette(sh *ShellUI) {
 					}
 					if sh.PaletteState.Query.Get() != "" {
 						ui.ButtonBase().
-							Label("清除搜索").
-							Tooltip("清除搜索").
+							Label(trFn(sh, "palette.clear_search")).
+							Tooltip(trFn(sh, "palette.clear_search")).
 							Style(
 								s.Size(20),
 								s.Radius(999),
@@ -757,7 +764,7 @@ func renderCommandPalette(sh *ShellUI) {
 
 			// Empty / async loading stage centered cleanly (zero 340px hole)
 			ui.Show(func() bool { return len(filteredItems.Get()) == 0 }, func() {
-				ui.Column().Label("搜索结果空态").Style(
+				ui.Column().Label(trFn(sh, "palette.empty_a11y")).Style(
 					s.Width(s.Fill),
 					s.Height(180),
 					s.Align(s.Center),
@@ -766,8 +773,9 @@ func renderCommandPalette(sh *ShellUI) {
 					s.Padding(16),
 				).Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						if searching.Get() {
-							ui.Text("正在搜索历史消息…").Role(ui.RoleStatus).Style(
+							ui.Text(tr(sh, "palette.searching_messages")).Role(ui.RoleStatus).Style(
 								s.TextColor(s.Palette.TextMuted),
 								s.FontSize(12.5),
 							)
@@ -775,9 +783,9 @@ func renderCommandPalette(sh *ShellUI) {
 						}
 						renderIcon(sh, "magnifyingglass", svgSearch, 20, textTertiaryColor())
 						q := strings.TrimSpace(sh.PaletteState.Query.Get())
-						msg := "未找到匹配的助手或消息"
+						msg := tr(sh, "palette.empty")
 						if q != "" {
-							msg = fmt.Sprintf("未找到与「%s」匹配的助手或消息", q)
+							msg = trf(sh, "palette.empty_for_query", q)
 						}
 						ui.Text(msg).Role(ui.RoleStatus).Style(
 							s.TextColor(s.Palette.TextMuted),
@@ -787,7 +795,7 @@ func renderCommandPalette(sh *ShellUI) {
 					})
 				})
 			}, func() {
-				sv := ui.ScrollView().TrackScroll(scrollState).Label("搜索结果列表").Style(
+				sv := ui.ScrollView().TrackScroll(scrollState).Label(trFn(sh, "palette.list_a11y")).Style(
 					s.Width(s.Fill),
 					s.Grow(1),
 					s.MinHeight(0),
@@ -1008,7 +1016,7 @@ func renderCommandPalette(sh *ShellUI) {
 				s.BorderColor(hairlineSubtleColor()),
 				s.NoShrink(true),
 			).Children(func() {
-				ui.Text("↑↓ 选择 · ↵ 打开 · Esc 关闭").Style(
+				ui.Text(trFn(sh, "palette.footer_hint")).Style(
 					s.FontSize(11),
 					s.TextColor(s.Palette.TextMuted),
 				)

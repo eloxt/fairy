@@ -35,27 +35,7 @@ func looksLikeSecretContent(text string) bool {
 }
 
 func formatMemoryPanelWarning(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	parts := strings.Split(raw, "；")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		switch {
-		case strings.Contains(p, "脱敏") || strings.Contains(p, "密码或密钥"):
-			out = append(out, "已自动隐藏疑似密码或密钥内容")
-		case strings.Contains(p, "400") || strings.Contains(p, "拆成几条"):
-			out = append(out, "内容较长，建议拆成几条")
-		default:
-			out = append(out, p)
-		}
-	}
-	return strings.Join(out, "；")
+	return localizeMemoryPanelWarning(model.ActiveLang(), raw)
 }
 
 func formatMemoryActionError(err error) string {
@@ -140,8 +120,9 @@ func formatRuneCount(n int) string {
 
 // renderMemoryLengthAndSecretHints implements PRD v1.4 progressive character disclosure:
 // <350: hidden; 350..400: light gray "N / 1,000"; 401..1000: amber soft suggestion; >1000: red hard block.
-func renderMemoryLengthAndSecretHints(contentSig *ui.Signal[string]) {
+func renderMemoryLengthAndSecretHints(sh *ShellUI, contentSig *ui.Signal[string]) {
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		txt := contentSig.Get()
 		n := utf8.RuneCountInString(txt)
 
@@ -150,10 +131,10 @@ func renderMemoryLengthAndSecretHints(contentSig *ui.Signal[string]) {
 			var col s.Color
 			switch {
 			case n > memoryHardLimitRunes:
-				msg = "超出字数限制（最多 1,000 字）"
+				msg = tr(sh, "memory.err_too_long")
 				col = memoryDangerColor()
 			case n > memorySoftWarnRunes:
-				msg = fmt.Sprintf("内容较长，建议拆成几条（%s / 1,000）", formatRuneCount(n))
+				msg = trf(sh, "memory.warn_long_count", formatRuneCount(n))
 				col = memoryWarnColor()
 			default:
 				msg = fmt.Sprintf("%s / 1,000", formatRuneCount(n))
@@ -172,7 +153,7 @@ func renderMemoryLengthAndSecretHints(contentSig *ui.Signal[string]) {
 
 		if looksLikeSecretContent(txt) {
 			flatInlineNotice(memoryWarnColor(), warnSoftColor(),
-				"疑似包含密码或密钥内容，保存时将自动隐藏")
+				tr(sh, "memory.secret_hint"))
 		}
 	})
 }
@@ -197,9 +178,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	editErr := ui.NewSignal("")
 	editSaving := ui.NewSignal(false)
 
-	emptyHint := "在对话中告诉当前助手相关背景或偏好，会自动沉淀在这里"
+	emptyHintKey := "memory.empty_bot"
 	if scope == protocol.MemoryScopeGlobal {
-		emptyHint = "在对话中告诉助手你的偏好与习惯，会自动记录在这里"
+		emptyHintKey = "memory.empty_global"
 	}
 
 	hotCountMemo := ui.NewMemo(func() int {
@@ -270,7 +251,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				if !older && mem.IsPinned {
 					ui.Row().Style(s.Align(s.Center), s.Gap(3)).Children(func() {
 						renderIcon(sh, "pin", svgPin, 11, textTertiaryColor())
-						ui.Text("已置顶").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+						ui.Text(tr(sh, "memory.pinned")).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
 					})
 				}
 				if older && archiveReasonLabel != "" {
@@ -292,15 +273,16 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			).Children(func() {
 				if older {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						offline := sh.App.OfflineMode.Get()
 						restoring := sh.App.MemoryRestoreBusyIDs.Get()[mem.ID]
-						lbl := "恢复"
+						lbl := tr(sh, "memory.restore")
 						if restoring {
-							lbl = "恢复中…"
+							lbl = tr(sh, "memory.restoring")
 						}
 						btn := textLinkBtn(lbl, s.Palette.Accent, func() {
 							if sh.App.OfflineMode.Peek() {
-								panel.Error.Set("当前处于离线只读模式，暂无法恢复记忆")
+								panel.Error.Set(trPeek(sh, "memory.err_offline_restore"))
 								return
 							}
 							if sh.App.MemoryRestoreBusyIDs.Peek()[mem.ID] {
@@ -313,15 +295,15 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						btn.Disabled(offline || restoring)
 					})
 				} else {
-					pinTxt := "置顶"
+					pinTxt := tr(sh, "memory.pin")
 					nextPin := true
 					if mem.IsPinned {
-						pinTxt = "取消置顶"
+						pinTxt = tr(sh, "memory.unpin")
 						nextPin = false
 					}
 					textLinkBtn(pinTxt, s.Palette.TextMuted, func() {
 						if sh.App.OfflineMode.Peek() {
-							panel.Error.Set("当前处于离线只读模式，暂无法修改记忆")
+							panel.Error.Set(trPeek(sh, "memory.err_offline_modify"))
 							return
 						}
 						go func() {
@@ -329,16 +311,16 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						}()
 					})
 				}
-				textLinkBtn("编辑", s.Palette.TextMuted, func() {
+				textLinkBtn(tr(sh, "common.edit"), s.Palette.TextMuted, func() {
 					if sh.App.OfflineMode.Peek() {
-						panel.Error.Set("当前处于离线只读模式，暂无法编辑记忆")
+						panel.Error.Set(trPeek(sh, "memory.err_offline_edit"))
 						return
 					}
 					openEditDialog(mem)
 				})
-				textLinkBtn("删除", memoryDangerColor(), func() {
+				textLinkBtn(tr(sh, "common.delete"), memoryDangerColor(), func() {
 					if sh.App.OfflineMode.Peek() {
-						panel.Error.Set("当前处于离线只读模式，暂无法删除记忆")
+						panel.Error.Set(trPeek(sh, "memory.err_offline_delete"))
 						return
 					}
 					go func() { _ = sh.App.DeleteMemory(sh.App.SessionContext(), mem) }()
@@ -359,9 +341,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				s.Gap(6),
 			).Children(func() {
 				ui.Text(func() string {
-					return formatMemoryPanelWarning(panel.Warning.Get())
+					return localizeMemoryPanelWarning(activeUILang(sh), panel.Warning.Get())
 				}).Style(s.FontSize(11.5), s.TextColor(memoryWarnColor()), s.Grow(1))
-				renderIconButton(sh, "关闭提示", "关闭", "xmark", svgClose, 11, false, func() {
+				renderIconButton(sh, trFn(sh, "memory.dismiss_tip_a11y"), trFn(sh, "common.close"), "xmark", svgClose, 11, false, func() {
 					panel.Warning.Set("")
 				})
 			})
@@ -372,24 +354,28 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	}
 
 	if !compact {
-		// V6.2 Settings -> 记忆: macOS Inset Grouped Style (0 full-width lines, 100% de-technified)
+		// V6.2 Settings -> Memory: macOS Inset Grouped Style (0 full-width lines, 100% de-technified)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
-			// Top header: title + count on left, 2 borderless actions on right (变更历史 / 不再记住)
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					ui.Text("记忆").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-					ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
-						ui.Text(func() string {
-							return fmt.Sprintf("%d 条记忆", hotCountMemo.Get())
-						}).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()), tnumAttr())
+			// Top header: title + count on left, 2 borderless actions on right
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
+					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Text(tr(sh, "memory.title")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+						ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
+							ui.Text(func() string {
+								cnt := hotCountMemo.Get()
+								return trCountLive(sh, cnt, "memory.count_one", "memory.count", cnt)
+							}).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()), tnumAttr())
+						})
 					})
-				})
-				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					textLinkBtn("变更历史", s.Palette.TextMuted, func() {
-						revisionsOpen.Set(true)
-					})
-					textLinkBtn("不再记住", s.Palette.TextMuted, func() {
-						blocklistOpen.Set(true)
+					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+						textLinkBtn(tr(sh, "memory.revisions"), s.Palette.TextMuted, func() {
+							revisionsOpen.Set(true)
+						})
+						textLinkBtn(tr(sh, "memory.blocklist"), s.Palette.TextMuted, func() {
+							blocklistOpen.Set(true)
+						})
 					})
 				})
 			})
@@ -399,6 +385,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			// Primary Inset Group: hot memories separated by 16px-indented dividers
 			insetGroup(func() {
 				ui.Dynamic(func() {
+					_ = activeUILang(sh)
 					mems := panel.Memories.Get()
 					var pinnedHot, normalHot []protocol.MemoryDTO
 					for _, m := range mems {
@@ -415,9 +402,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 					if len(hotMems) == 0 {
 						loading := panel.Loading != nil && panel.Loading.Get()
-						hint := emptyHint
+						hint := tr(sh, emptyHintKey)
 						if loading {
-							hint = "正在加载记忆…"
+							hint = tr(sh, "memory.loading")
 						}
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(28, 16)).Children(func() {
 							ui.Text(hint).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()), s.TextAlign(s.Center))
@@ -446,6 +433,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 			// Independent collapsible Inset Group for older memories (shown only when cold memories exist)
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				mems := panel.Memories.Get()
 				var memMeta map[string]model.MemoryV25Meta
 				if panel.MemoryMeta != nil {
@@ -461,7 +449,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					return
 				}
 
-				foldLabel := fmt.Sprintf("更多较早记忆（%d 条）", len(coldMems))
+				foldLabel := trf(sh, "memory.older_group", len(coldMems))
 				insetGroup(func() {
 					ui.ButtonBase().
 						Label(foldLabel).
@@ -511,25 +499,31 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 			renderPanelNotices()
 
-			// Compact Toolbar Row: left "N 条记忆" (hidden when N==0), right 2 borderless icon buttons
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
-				ui.Box().Style(s.Align(s.Center)).Children(func() {
-					ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
-						ui.Text(func() string {
-							return fmt.Sprintf("%d 条记忆", hotCountMemo.Get())
-						}).Style(
-							s.FontSize(11.5),
-							s.TextColor(textTertiaryColor()),
-							tnumAttr(),
-						)
+			// Compact Toolbar Row: left count (hidden when N==0), right 2 borderless icon buttons
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
+					ui.Box().Style(s.Align(s.Center)).Children(func() {
+						ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
+							ui.Text(func() string {
+								cnt := hotCountMemo.Get()
+								return trCountLive(sh, cnt, "memory.count_one", "memory.count", cnt)
+							}).Style(
+								s.FontSize(11.5),
+								s.TextColor(textTertiaryColor()),
+								tnumAttr(),
+							)
+						})
 					})
-				})
-				ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-					renderIconButton(sh, "变更历史", "变更历史", "clock.arrow.circlepath", svgHistory, 14, false, func() {
-						revisionsOpen.Set(true)
-					})
-					renderIconButton(sh, "不再记住", "不再记住", "nosign", svgBan, 14, false, func() {
-						blocklistOpen.Set(true)
+					ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
+						revLbl := tr(sh, "memory.revisions")
+						blkLbl := tr(sh, "memory.blocklist")
+						renderIconButton(sh, revLbl, revLbl, "clock.arrow.circlepath", svgHistory, 14, false, func() {
+							revisionsOpen.Set(true)
+						})
+						renderIconButton(sh, blkLbl, blkLbl, "nosign", svgBan, 14, false, func() {
+							blocklistOpen.Set(true)
+						})
 					})
 				})
 			})
@@ -547,6 +541,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			}
 
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				mems := panel.Memories.Get()
 				var memMeta map[string]model.MemoryV25Meta
 				if panel.MemoryMeta != nil {
@@ -568,9 +563,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 
 				if len(hotMems) == 0 && len(coldMems) == 0 {
 					loading := panel.Loading != nil && panel.Loading.Get()
-					hint := emptyHint
+					hint := tr(sh, emptyHintKey)
 					if loading {
-						hint = "正在加载记忆…"
+						hint = tr(sh, "memory.loading")
 					}
 					insetGroup(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(24, 12)).Children(func() {
@@ -593,7 +588,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					}
 
 					if len(coldMems) > 0 {
-						foldLabel := fmt.Sprintf("更多较早记忆（%d 条）", len(coldMems))
+						foldLabel := trf(sh, "memory.older_group", len(coldMems))
 						insetGroup(func() {
 							ui.ButtonBase().
 								Label(foldLabel).
@@ -634,7 +629,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		})
 	}
 
-	// A-10: Edit Memory Modal (MD 480, clearing expiry auto-disables TTL input, unified "保存" verb)
+	// A-10: Edit Memory Modal (MD 480, clearing expiry auto-disables TTL input, unified Save verb)
 	editSaveDisabled := func() bool {
 		if editSaving.Get() {
 			return true
@@ -645,27 +640,32 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	fairyModal(sh, ModalSpec{
 		Open:       editOpen,
 		Size:       ModalSizeMD,
-		Title:      "编辑记忆",
+		Title:      func() string { return trLive(sh, "memory.edit_title") },
 		Scrollable: true,
 		Saving:     editSaving,
 		Body: func(_ ui.Element) {
-			modalField("记忆内容", func() {
-				ta := fairyTextArea(editContent).Lines(4, 8)
-				ta.Label("记忆内容").Style(s.Width(s.Fill))
-				ta.Focus()
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				contentLbl := tr(sh, "memory.field_content")
+				modalField(contentLbl, func() {
+					ta := fairyTextArea(editContent).Lines(4, 8)
+					ta.Label(contentLbl).Style(s.Width(s.Fill))
+					ta.Focus()
+				})
+				renderMemoryLengthAndSecretHints(sh, editContent)
+
+				modalSwitchRow(tr(sh, "memory.field_pin"), editPinned, "")
+
+				ttlLbl := tr(sh, "memory.field_ttl")
+				modalField(ttlLbl, func() {
+					ttlInput := ui.TextInput(editTTLDays).Placeholder(tr(sh, "memory.field_ttl_ph"))
+					ttlInput.Label(ttlLbl).
+						Disabled(editClearExpiry).
+						Style(modalInputStyle(), s.Disabled(s.Opacity(0.45)))
+				})
+
+				modalSwitchRow(tr(sh, "memory.field_clear_expiry"), editClearExpiry, "")
 			})
-			renderMemoryLengthAndSecretHints(editContent)
-
-			modalSwitchRow("置顶记忆", editPinned, "")
-
-			modalField("更新有效期（天）", func() {
-				ttlInput := ui.TextInput(editTTLDays).Placeholder("留空保持原有效期")
-				ttlInput.Label("更新有效期（天）").
-					Disabled(editClearExpiry).
-					Style(modalInputStyle(), s.Disabled(s.Opacity(0.45)))
-			})
-
-			modalSwitchRow("清除过期时间", editClearExpiry, "")
 		},
 		Banners: func() {
 			ui.Show(func() bool { return editErr.Get() != "" }, func() {
@@ -673,7 +673,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, editSaving, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, editSaving, func() {
 				if editSaving.Peek() {
 					return
 				}
@@ -682,11 +682,11 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "保存", func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "common.save"), func() string {
 				if editSaving.Get() {
-					return "保存中…"
+					return trLive(sh, "common.saving")
 				}
-				return "保存"
+				return trLive(sh, "common.save")
 			}, editSaveDisabled, func() {
 				if editSaving.Peek() {
 					return
@@ -697,11 +697,11 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				}
 				draftText := strings.TrimSpace(editContent.Peek())
 				if draftText == "" {
-					editErr.Set("记忆内容不能为空")
+					editErr.Set(trPeek(sh, "memory.err_content_empty"))
 					return
 				}
 				if utf8.RuneCountInString(draftText) > memoryHardLimitRunes {
-					editErr.Set("超出字数限制（最多 1,000 字）")
+					editErr.Set(trPeek(sh, "memory.err_too_long"))
 					return
 				}
 				editErr.Set("")
@@ -736,16 +736,17 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	fairyModal(sh, ModalSpec{
 		Open:       revisionsOpen,
 		Size:       ModalSizeMD,
-		Title:      "变更历史",
+		Title:      func() string { return trLive(sh, "memory.revisions") },
 		Scrollable: true,
 		Body: func(_ ui.Element) {
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				revs := panel.Revisions.Get()
 				busyID := revBusyID.Get()
 				appRevertBusy := sh.App.MemoryRevertBusyIDs.Get()
 				offline := sh.App.OfflineMode.Get()
 				if len(revs) == 0 {
-					ui.Text("暂无变更记录").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(12, 0))
+					ui.Text(tr(sh, "memory.revisions_empty")).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(12, 0))
 					return
 				}
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
@@ -766,7 +767,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 							pillFg, pillBg = reauthBadgeTextColor(), reauthBadgeBgColor()
 						}
 						if rev.RevertedByRevisionID != nil {
-							actionText = "已撤销"
+							actionText = tr(sh, "memory.reverted")
 							pillFg, pillBg = mutedBadgeTextColor(), mutedBadgeBgColor()
 						}
 						relTime := formatRelativeTime(rev.CreatedAt)
@@ -795,16 +796,16 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 							if rev.RevertedByRevisionID == nil && rev.Action != protocol.MemoryActionRevert {
 								isRevBusy := busyID == rev.ID || appRevertBusy[rev.ID]
 								anyRevBusy := busyID != "" || len(appRevertBusy) > 0
-								lbl := "撤销"
+								lbl := tr(sh, "memory.revert")
 								if isRevBusy {
-									lbl = "撤销中…"
+									lbl = tr(sh, "memory.reverting")
 								}
 								btn := ghostActionBtn(sh, lbl, func() {
 									if revBusyID.Peek() != "" || len(sh.App.MemoryRevertBusyIDs.Peek()) > 0 {
 										return
 									}
 									if sh.App.OfflineMode.Peek() {
-										revErr.Set("当前处于离线只读模式，暂无法撤销记忆变更")
+										revErr.Set(trPeek(sh, "memory.err_offline_revert"))
 										return
 									}
 									revErr.Set("")
@@ -816,7 +817,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 												revBusyID.Set("")
 											}
 											if err != nil {
-												revErr.Set("撤销失败：" + formatMemoryActionError(err))
+												revErr.Set(trfPeek(sh, "memory.err_revert_failed", formatMemoryActionError(err)))
 											}
 										})
 									}(rev.ID)
@@ -835,7 +836,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		},
 	})
 
-	// A-12: 「不再记住」Modal (MD 480, subtitle, 0.5dip list dividers, loading/error/offline guard, Header × sole close)
+	// A-12: Don't Remember Modal (MD 480, subtitle, 0.5dip list dividers, loading/error/offline guard, Header × sole close)
 	blockOpenInit := false
 	ui.Watch(blocklistOpen.Get, func(on, _ bool) {
 		if !blockOpenInit {
@@ -850,16 +851,17 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	fairyModal(sh, ModalSpec{
 		Open:       blocklistOpen,
 		Size:       ModalSizeMD,
-		Title:      "不再记住",
-		Subtitle:   "助手将跳过自动记录以下主题或偏好，可随时恢复",
+		Title:      func() string { return trLive(sh, "memory.blocklist") },
+		Subtitle:   func() string { return trLive(sh, "memory.blocklist_sub") },
 		Scrollable: true,
 		Body: func(_ ui.Element) {
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				items := panel.Blocklist.Get()
 				busyID := blockBusyID.Get()
 				offline := sh.App.OfflineMode.Get()
 				if len(items) == 0 {
-					ui.Text("暂无「不再记住」的内容").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(12, 0))
+					ui.Text(tr(sh, "memory.blocklist_empty")).Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(12, 0))
 					return
 				}
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
@@ -871,9 +873,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						}
 						isBusy := busyID == item.ID
 						anyBusy := busyID != ""
-						lbl := "恢复允许记录"
+						lbl := tr(sh, "memory.blocklist_restore")
 						if isBusy {
-							lbl = "恢复中…"
+							lbl = tr(sh, "memory.restoring")
 						}
 						ui.Row().Style(
 							s.Width(s.Fill),
@@ -890,7 +892,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 									return
 								}
 								if sh.App.OfflineMode.Peek() {
-									blockErr.Set("当前处于离线只读模式，暂无法恢复")
+									blockErr.Set(trPeek(sh, "memory.err_offline_block_rest"))
 									return
 								}
 								blockErr.Set("")
@@ -902,7 +904,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 											blockBusyID.Set("")
 										}
 										if err != nil {
-											blockErr.Set("恢复失败：" + formatMemoryActionError(err))
+											blockErr.Set(trfPeek(sh, "memory.err_restore_failed", formatMemoryActionError(err)))
 										}
 									})
 								}(item)
@@ -978,24 +980,26 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 	fairyModal(sh, ModalSpec{
 		Open:       open,
 		Size:       ModalSizeXL,
-		Title:      "记忆内容有更新",
-		Subtitle:   "该条记忆已在其他位置修改，请对比并合并要保留的内容",
+		Title:      func() string { return trLive(sh, "memory.conflict_title") },
+		Subtitle:   func() string { return trLive(sh, "memory.conflict_sub") },
 		Scrollable: true,
 		Saving:     submitting,
 		Body: func(_ ui.Element) {
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				c := sh.App.MemoryConflict.Get()
 				if !matchesWindow(c) {
 					return
 				}
 				ui.Row().Style(s.Width(s.Fill), s.Gap(16), s.Align(s.Start)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(8)).Children(func() {
-						modalField("合并后的记忆内容", func() {
-							ta := fairyTextArea(mergedDraft).Lines(5, 10).Placeholder("编辑合并后的记忆内容…")
-							ta.Label("合并后的记忆内容").Style(s.Width(s.Fill))
+						mergedLbl := tr(sh, "memory.conflict_merged_label")
+						modalField(mergedLbl, func() {
+							ta := fairyTextArea(mergedDraft).Lines(5, 10).Placeholder(tr(sh, "memory.conflict_merged_ph"))
+							ta.Label(mergedLbl).Style(s.Width(s.Fill))
 							ta.Focus()
 						})
-						renderMemoryLengthAndSecretHints(mergedDraft)
+						renderMemoryLengthAndSecretHints(sh, mergedDraft)
 					})
 
 					ui.Column().Style(
@@ -1008,10 +1012,10 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 					).Children(func() {
 						modalWell(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-								ui.Text("当前最新内容").Style(
+								ui.Text(tr(sh, "memory.conflict_latest")).Style(
 									s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
 								)
-								textLinkBtn("追加到草稿", s.Palette.Accent, func() {
+								textLinkBtn(tr(sh, "memory.conflict_append"), s.Palette.Accent, func() {
 									cur := strings.TrimSpace(mergedDraft.Peek())
 									if cur == "" {
 										mergedDraft.Set(c.ServerLatest.Content)
@@ -1034,7 +1038,7 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "放弃修改", nil, submitting, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "memory.conflict_discard"), func() string { return trLive(sh, "memory.conflict_discard") }, submitting, func() {
 				if submitting.Peek() {
 					return
 				}
@@ -1043,22 +1047,22 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "覆盖保存", func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "memory.conflict_overwrite"), func() string {
 				if submitting.Get() {
-					return "保存中…"
+					return trLive(sh, "common.saving")
 				}
-				return "覆盖保存"
+				return trLive(sh, "memory.conflict_overwrite")
 			}, conflictSaveDisabled, func() {
 				if submitting.Peek() {
 					return
 				}
 				trimmed := strings.TrimSpace(mergedDraft.Peek())
 				if trimmed == "" {
-					conflictErr.Set("记忆内容不能为空")
+					conflictErr.Set(trPeek(sh, "memory.err_content_empty"))
 					return
 				}
 				if utf8.RuneCountInString(trimmed) > memoryHardLimitRunes {
-					conflictErr.Set("超出字数限制（最多 1,000 字）")
+					conflictErr.Set(trPeek(sh, "memory.err_too_long"))
 					return
 				}
 				conflictErr.Set("")

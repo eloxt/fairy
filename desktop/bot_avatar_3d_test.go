@@ -718,12 +718,13 @@ func TestBotAvatar3D_P1_5_InspectorHero332pxPopoverZeroClippingSingleRow11Swatch
 				// Verify all 14 3D shapes fit in 2x7 grid inside the 332px Popover with zero clipping.
 				shapeRows := make(map[int]int)
 				for _, sp := range bot3DShapePresets {
-					b, ok := tt.Find("头像 " + sp.Name)
+					spName := sp.DisplayName()
+					b, ok := tt.Find(tUIf("avatar.shape_a11y", spName))
 					if !ok {
-						t.Fatalf("width %.0f: missing 3D shape %q in Popover", w, sp.Name)
+						t.Fatalf("width %.0f: missing 3D shape %q in Popover", w, spName)
 					}
 					if b.W <= 0 || b.H <= 0 || b.X < popRect.X-0.5 || b.X+b.W > popRect.X+popRect.W+0.5 {
-						t.Fatalf("P1-5 clipping at inspector width %.0f: shape %q bounds %+v exceeds popover %+v", w, sp.Name, b, popRect)
+						t.Fatalf("P1-5 clipping at inspector width %.0f: shape %q bounds %+v exceeds popover %+v", w, spName, b, popRect)
 					}
 					shapeRows[int(math.Round(float64(b.Y/16.0)))]++
 				}
@@ -734,15 +735,16 @@ func TestBotAvatar3D_P1_5_InspectorHero332pxPopoverZeroClippingSingleRow11Swatch
 				// Verify all 11 color swatches fit in a single row inside the 332px Popover with zero clipping.
 				ys := make(map[int]int)
 				for _, cp := range botColorPresets {
-					b, ok := tt.Find("颜色 " + cp.Name)
+					cpName := cp.DisplayName()
+					b, ok := tt.Find(tUIf("avatar.color_a11y", cpName))
 					if !ok {
-						t.Fatalf("width %.0f: missing color swatch %q", w, cp.Name)
+						t.Fatalf("width %.0f: missing color swatch %q", w, cpName)
 					}
 					if b.W <= 0 || b.H <= 0 {
-						t.Fatalf("width %.0f: swatch %q has invalid bounds %+v", w, cp.Name, b)
+						t.Fatalf("width %.0f: swatch %q has invalid bounds %+v", w, cpName, b)
 					}
 					if b.X < popRect.X-0.5 || b.X+b.W > popRect.X+popRect.W+0.5 {
-						t.Fatalf("P1-5 clipping at width %.0f: swatch %q bounds %+v exceeds popover %+v", w, cp.Name, b, popRect)
+						t.Fatalf("P1-5 clipping at width %.0f: swatch %q bounds %+v exceeds popover %+v", w, cpName, b, popRect)
 					}
 					rowKey := int(math.Round(float64(b.Y / 8.0)))
 					ys[rowKey]++

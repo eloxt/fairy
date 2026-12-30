@@ -23,21 +23,21 @@ import (
 
 func defaultPickAttachmentFiles() ([]string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "添加图片或文档",
-		ButtonLabel: "添加",
+		Title:       tUI("att.pick_title"),
+		ButtonLabel: tUI("att.pick_btn"),
 		Multiple:    true,
 		Filters: []mygo.FileFilter{
 			{
-				Name:       "支持的文件",
+				Name:       tUI("att.filter_supported"),
 				Extensions: protocol.AllowedAttachmentPickerExtensions(),
 			},
 			{
-				Name:       "仅图片",
+				Name:       tUI("att.filter_images"),
 				Extensions: []string{"png", "jpg", "jpeg", "webp", "gif"},
 				MIMETypes:  []string{"image/png", "image/jpeg", "image/webp", "image/gif"},
 			},
 			{
-				Name:       "所有文件",
+				Name:       tUI("att.filter_all"),
 				Extensions: []string{"*"},
 			},
 		},
@@ -51,8 +51,8 @@ func defaultPickAttachmentFiles() ([]string, error) {
 func defaultSaveAttachmentFile(defaultName string) (string, error) {
 	clean := model.SanitizeAttachmentFilename(defaultName)
 	return mygo.Dialog.Save(mygo.SaveDialogOptions{
-		Title:       "保存附件",
-		ButtonLabel: "保存",
+		Title:       tUI("att.save_title"),
+		ButtonLabel: tUI("common.save"),
 		DefaultPath: clean,
 	})
 }
@@ -73,7 +73,7 @@ func defaultRevealLocalPath(path string) error {
 	if st, err := os.Stat(parent); err == nil && st.IsDir() {
 		return mygo.Shell.OpenPath(parent)
 	}
-	return errors.New("无法在文件管理器中定位该路径")
+	return errors.New(tUI("att.err_reveal_path"))
 }
 
 // RevealAuthorizedFile validates rawPath strictly against the user's authorized directories and
@@ -82,7 +82,7 @@ func defaultRevealLocalPath(path string) error {
 // to remain strictly inside the user's authorized directories.
 func (sh *ShellUI) RevealAuthorizedFile(rawPath string) error {
 	if sh == nil || sh.App == nil {
-		return errors.New("应用状态未初始化")
+		return errors.New(trPeek(sh, "att.err_app_uninit"))
 	}
 	resolved, err := sh.App.ResolveAuthorizedPathForReveal(rawPath)
 	if err != nil {
@@ -103,7 +103,7 @@ func (sh *ShellUI) RevealAuthorizedFile(rawPath string) error {
 			return mygo.Shell.OpenPath(verifiedParent)
 		}
 	}
-	return errors.New("无法在文件管理器中定位该文件")
+	return errors.New(trPeek(sh, "att.err_reveal_file"))
 }
 
 func defaultReadClipboardFiles() ([]string, error) {
@@ -568,7 +568,7 @@ func (lb *lightboxState) loadCurrent(sh *ShellUI, att protocol.AttachmentDTO) {
 				}
 				lb.loading.Set(false)
 				if lb.bitmap.Peek() == nil {
-					lb.errMsg.Set("原图加载失败，请稍后重试")
+					lb.errMsg.Set(trPeek(sh, "att.err_load_original"))
 				}
 			})
 			return
@@ -587,7 +587,7 @@ func (lb *lightboxState) loadCurrent(sh *ShellUI, att protocol.AttachmentDTO) {
 			lb.loading.Set(false)
 			if decErr != nil || bmp == nil {
 				if lb.bitmap.Peek() == nil {
-					lb.errMsg.Set("无法解码该图片")
+					lb.errMsg.Set(trPeek(sh, "att.err_decode_image"))
 				}
 				return
 			}
@@ -610,11 +610,11 @@ func saveAttachmentToUserPath(sh *ShellUI, att protocol.AttachmentDTO) {
 	if picker == nil {
 		picker = defaultSaveAttachmentFile
 	}
-	toastSaveErr := func(desc string) {
+	toastSaveErr := func(descKey string) {
 		if sh.App.OnToast != nil {
 			sh.App.RunOnUI(func() {
 				if sh.App.CurrentUserID() == startUID {
-					sh.App.OnToast("保存失败", desc, "error")
+					sh.App.OnToast(trPeek(sh, "att.toast_save_failed"), trPeek(sh, descKey), "error")
 				}
 			})
 		}
@@ -629,7 +629,7 @@ func saveAttachmentToUserPath(sh *ShellUI, att protocol.AttachmentDTO) {
 		}
 		data, _, err := sh.App.FetchAttachmentContent(context.Background(), a)
 		if err != nil {
-			toastSaveErr("无法下载附件内容")
+			toastSaveErr("att.err_download_att")
 			return
 		}
 		if sh.App.CurrentUserID() != uid {
@@ -637,24 +637,24 @@ func saveAttachmentToUserPath(sh *ShellUI, att protocol.AttachmentDTO) {
 		}
 		dir := filepath.Dir(targetPath)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			toastSaveErr("无法创建目标目录，请检查路径权限后重试")
+			toastSaveErr("att.err_create_dir")
 			return
 		}
 		tmp, err := os.CreateTemp(dir, ".fairy-save-*")
 		if err != nil {
-			toastSaveErr("无法写入目标文件，请检查路径权限后重试")
+			toastSaveErr("att.err_write_target")
 			return
 		}
 		tmpPath := tmp.Name()
 		if _, err := tmp.Write(data); err != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmpPath)
-			toastSaveErr("写入文件失败，请检查磁盘空间与权限后重试")
+			toastSaveErr("att.err_write_disk")
 			return
 		}
 		if err := tmp.Close(); err != nil {
 			_ = os.Remove(tmpPath)
-			toastSaveErr("写入文件失败，请重试")
+			toastSaveErr("att.err_write_retry")
 			return
 		}
 		_ = os.Chmod(tmpPath, 0o600)
@@ -664,13 +664,13 @@ func saveAttachmentToUserPath(sh *ShellUI, att protocol.AttachmentDTO) {
 		}
 		if err := os.Rename(tmpPath, targetPath); err != nil {
 			_ = os.Remove(tmpPath)
-			toastSaveErr("无法保存到目标路径，请检查路径权限后重试")
+			toastSaveErr("att.err_save_path")
 			return
 		}
 		if sh.App.OnToast != nil {
 			sh.App.RunOnUI(func() {
 				if sh.App.CurrentUserID() == uid {
-					sh.App.OnToast("已保存", filepath.Base(targetPath), "success")
+					sh.App.OnToast(trPeek(sh, "common.saved"), filepath.Base(targetPath), "success")
 				}
 			})
 		}
@@ -695,7 +695,7 @@ func openAttachmentInDefaultApp(sh *ShellUI, att protocol.AttachmentDTO) {
 			if sh.App.OnToast != nil && sh.App.CurrentUserID() == uid {
 				sh.App.RunOnUI(func() {
 					if sh.App.CurrentUserID() == uid {
-						sh.App.OnToast("打开失败", "无法下载文档到本地缓存", "error")
+						sh.App.OnToast(trPeek(sh, "att.toast_open_failed"), trPeek(sh, "att.err_download_cache"), "error")
 					}
 				})
 			}
@@ -707,7 +707,7 @@ func openAttachmentInDefaultApp(sh *ShellUI, att protocol.AttachmentDTO) {
 		if err := opener(localPath); err != nil && sh.App.OnToast != nil && sh.App.CurrentUserID() == uid {
 			sh.App.RunOnUI(func() {
 				if sh.App.CurrentUserID() == uid {
-					sh.App.OnToast("打开失败", "系统默认应用未能打开该文档", "error")
+					sh.App.OnToast(trPeek(sh, "att.toast_open_failed"), trPeek(sh, "att.err_open_default_app"), "error")
 				}
 			})
 		}
@@ -785,12 +785,26 @@ func attachmentFileBadgeForSurface(filename string, onWhiteSurface bool) (badge 
 
 // --- Composer Pending Attachment Queue & Pre-Send Warnings ---
 
+func localizeAttachmentWarning(sh *ShellUI, raw string) string {
+	w := strings.TrimSpace(raw)
+	switch w {
+	case "":
+		return ""
+	case protocol.ScannedPDFUnreadableWarning:
+		return tr(sh, "att.scanned_pdf_unreadable")
+	case protocol.DocumentTruncatedNotice:
+		return tr(sh, "att.doc_truncated")
+	default:
+		return w
+	}
+}
+
 func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatState) {
 	if bs == nil {
 		return
 	}
 	ui.Show(func() bool { return len(bs.DraftAttachments.Get()) > 0 }, func() {
-		ui.Column().Label("待发附件队列").Style(
+		ui.Column().Label(trFn(sh, "att.queue_a11y")).Style(
 			s.Width(s.Fill),
 			s.Padding(10, 12, 4, 12),
 			s.Gap(6),
@@ -802,6 +816,7 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 				s.Align(s.Center),
 			).Children(func() {
 				ui.Dynamic(func() {
+					_ = activeUILang(sh)
 					items := bs.DraftAttachments.Get()
 					_ = sh.App.AttachmentThumbVersion.Get()
 					for _, item := range items {
@@ -817,6 +832,7 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 
 			// Surface real parse warnings, non-vision scanned PDF readability notices, and truncation notices cleanly
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				items := bs.DraftAttachments.Get()
 				visionOK := sh.App.ActiveModelSupportsVision.Get()
 				var warnNotices []string
@@ -834,10 +850,10 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 				var hasTruncated bool
 				for _, it := range items {
 					if it.DTO != nil {
-						if w := strings.TrimSpace(it.DTO.ParseWarning); w != "" {
+						if w := localizeAttachmentWarning(sh, it.DTO.ParseWarning); w != "" {
 							addWarn(w)
 						} else if !visionOK && it.DTO.IsScannedPDF {
-							addWarn(protocol.ScannedPDFUnreadableWarning)
+							addWarn(tr(sh, "att.scanned_pdf_unreadable"))
 						}
 						if it.DTO.ExtractedTruncated {
 							hasTruncated = true
@@ -848,7 +864,7 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 					flatInlineNotice(memoryWarnColor(), warnSoftColor(), w)
 				}
 				if hasTruncated {
-					flatInlineNotice(s.Palette.TextMuted, subtleFillColor(), protocol.DocumentTruncatedNotice)
+					flatInlineNotice(s.Palette.TextMuted, subtleFillColor(), tr(sh, "att.doc_truncated"))
 				}
 			})
 		})
@@ -857,7 +873,7 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 
 func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment) {
 	bmp := sh.decodedDraftThumbBitmap(item)
-	ui.Box().Label("待发图片 "+item.Filename).Style(
+	ui.Box().Label(trf(sh, "att.draft_img_a11y", item.Filename)).Style(
 		s.Size(56),
 		s.Radius(10),
 		s.Background(hoverSurfaceColor()),
@@ -882,12 +898,12 @@ func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment)
 				s.Align(s.Center),
 				s.Justify(s.Center),
 			).Children(func() {
-				ui.Text("上传中").Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
+				ui.Text(tr(sh, "att.uploading")).Style(s.FontSize(10), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
 			})
 		} else if item.Status == model.DraftAttachmentFailed {
 			ui.ButtonBase().
-				Label("重试上传 "+item.Filename).
-				Tooltip("上传失败，点击重试").
+				Label(trf(sh, "att.retry_upload_a11y", item.Filename)).
+				Tooltip(tr(sh, "att.upload_failed_tip")).
 				Style(
 					s.Position(s.Absolute),
 					s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
@@ -901,13 +917,13 @@ func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment)
 					}()
 				}).
 				Children(func() {
-					ui.Text("重试").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
+					ui.Text(tr(sh, "common.retry")).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#FFFFFF")))
 				})
 		}
 
 		ui.ButtonBase().
-			Label("移除附件 "+item.Filename).
-			Tooltip("移除").
+			Label(trf(sh, "att.remove_att_a11y", item.Filename)).
+			Tooltip(tr(sh, "common.remove")).
 			Style(
 				s.Position(s.Absolute),
 				s.Top(3), s.Right(3),
@@ -930,7 +946,7 @@ func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment)
 
 func renderDraftDocCapsule(sh *ShellUI, botID string, item model.DraftAttachment) {
 	badge, badgeCol := attachmentFileBadge(item.Filename)
-	ui.Row().Label("待发文档 "+item.Filename).Style(
+	ui.Row().Label(trf(sh, "att.draft_doc_a11y", item.Filename)).Style(
 		s.Height(56),
 		s.MaxWidth(220),
 		s.Padding(6, 8, 6, 10),
@@ -964,15 +980,15 @@ func renderDraftDocCapsule(sh *ShellUI, botID string, item model.DraftAttachment
 			)
 			switch item.Status {
 			case model.DraftAttachmentUploading:
-				ui.Text("上传中…").Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
+				ui.Text(tr(sh, "att.uploading_ellipsis")).Style(s.FontSize(10.5), s.TextColor(s.Palette.TextMuted))
 			case model.DraftAttachmentFailed:
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text("上传失败").Style(s.FontSize(10.5), s.TextColor(s.Palette.Danger))
-					textLinkBtn("重试", s.Palette.Accent, func() {
+					ui.Text(tr(sh, "att.upload_failed")).Style(s.FontSize(10.5), s.TextColor(s.Palette.Danger))
+					textLinkBtn(tr(sh, "common.retry"), s.Palette.Accent, func() {
 						go func() {
 							_ = sh.App.RetryDraftAttachment(context.Background(), botID, item.LocalID)
 						}()
-					}).Label("重试上传 " + item.Filename)
+					}).Label(trf(sh, "att.retry_upload_a11y", item.Filename))
 				})
 			default:
 				ui.Text(model.FormatAttachmentSize(item.SizeBytes)).Style(
@@ -984,8 +1000,8 @@ func renderDraftDocCapsule(sh *ShellUI, botID string, item model.DraftAttachment
 		})
 
 		ui.ButtonBase().
-			Label("移除附件 "+item.Filename).
-			Tooltip("移除").
+			Label(trf(sh, "att.remove_att_a11y", item.Filename)).
+			Tooltip(tr(sh, "common.remove")).
 			Style(
 				s.Size(20),
 				s.Radius(999),
@@ -1053,7 +1069,7 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 		tileW, tileH, radius = 96, 96, 10
 	}
 
-	ui.Row().Label("消息图片网格").Style(
+	ui.Row().Label(trFn(sh, "att.image_grid_a11y")).Style(
 		s.Wrap(true),
 		s.Gap(6),
 		s.MaxWidth(310),
@@ -1064,8 +1080,8 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 			sh.App.EnsureThumbnailLoaded(botID, a)
 
 			ui.ButtonBase().
-				Label("查看大图 "+a.Filename).
-				Tooltip("点击查看大图").
+				Label(trfFn(sh, "att.view_image_a11y", a.Filename)).
+				Tooltip(trFn(sh, "att.view_image_tip")).
 				Style(
 					s.Width(tileW),
 					s.Height(tileH),
@@ -1083,6 +1099,7 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 				}).
 				Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						_ = sh.App.AttachmentThumbVersion.Get()
 						if bmp := sh.decodedAttachmentThumbBitmap(a); bmp != nil {
 							ui.Image(bmp).Fit(ui.Cover).Style(s.Width(tileW), s.Height(tileH), s.Radius(radius))
@@ -1096,7 +1113,7 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 							s.Gap(4),
 						).Children(func() {
 							renderIcon(sh, "photo", svgImageFile, 22, s.RGBA(255, 255, 255, 0.78))
-							ui.Text("加载中…").Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+							ui.Text(tr(sh, "common.loading")).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
 						})
 					})
 				})
@@ -1125,7 +1142,7 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 		badgeBg = s.RGBA(255, 255, 255, 0.92)
 	}
 
-	ui.Column().Label("文档附件 "+doc.Filename).Style(
+	ui.Column().Label(trfFn(sh, "att.doc_att_a11y", doc.Filename)).Style(
 		s.MaxWidth(340),
 		s.Padding(8, 10),
 		s.Radius(10),
@@ -1136,8 +1153,8 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.ButtonBase().
-				Label("打开文档 "+doc.Filename).
-				Tooltip("使用系统默认应用打开").
+				Label(trfFn(sh, "att.open_doc_a11y", doc.Filename)).
+				Tooltip(trFn(sh, "att.open_doc_tip")).
 				Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).
 				OnClick(func() {
 					openAttachmentInDefaultApp(sh, doc)
@@ -1171,8 +1188,8 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 				})
 
 			ui.ButtonBase().
-				Label("保存文档 "+doc.Filename).
-				Tooltip("另存为").
+				Label(trfFn(sh, "att.save_doc_a11y", doc.Filename)).
+				Tooltip(trFn(sh, "att.save_as")).
 				Style(
 					s.Padding(4, 8),
 					s.Radius(7),
@@ -1183,19 +1200,22 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 					saveAttachmentToUserPath(sh, doc)
 				}).
 				Children(func() {
-					ui.Text("保存").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(actionCol))
+					ui.Text(func() string { return trLive(sh, "common.save") }).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(actionCol))
 				})
 		})
 
-		if w := strings.TrimSpace(doc.ParseWarning); w != "" {
-			ui.Text(w).Style(
+		if strings.TrimSpace(doc.ParseWarning) != "" {
+			ui.Text(func() string {
+				_ = activeUILang(sh)
+				return localizeAttachmentWarning(sh, doc.ParseWarning)
+			}).Style(
 				s.FontSize(11),
 				s.TextColor(metaCol),
 				s.LineHeight(1.35),
 			)
 		} else if doc.IsScannedPDF {
 			ui.Show(func() bool { return !sh.App.ActiveModelSupportsVision.Get() }, func() {
-				ui.Text(protocol.ScannedPDFUnreadableWarning).Style(
+				ui.Text(func() string { return trLive(sh, "att.scanned_pdf_unreadable") }).Style(
 					s.FontSize(11),
 					s.TextColor(metaCol),
 					s.LineHeight(1.35),
@@ -1203,7 +1223,7 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 			})
 		}
 		if doc.ExtractedTruncated {
-			ui.Text(protocol.DocumentTruncatedNotice).Style(
+			ui.Text(func() string { return trLive(sh, "att.doc_truncated") }).Style(
 				s.FontSize(11),
 				s.TextColor(metaCol),
 				s.LineHeight(1.35),
@@ -1221,7 +1241,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 	ui.Show(lb.open, func() {
 		ui.Overlay(func() {
 			ui.Box().
-				Label("图片大图预览").
+				Label(trFn(sh, "att.lightbox_a11y")).
 				Modal().
 				OverlayShortcut(0, ui.KeyEscape, func() { lb.Close() }).
 				OverlayShortcut(0, ui.KeyLeft, func() { lb.Step(sh, -1) }).
@@ -1281,34 +1301,37 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 						})
 
 						// Right: Vector Zoom controls, Save As, Vector Close
-						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-							lightboxToolbarIconBtn(sh, "缩小", "minus", svgMinus, func() { lb.AdjustZoom(-0.25) })
-							ui.ButtonBase().
-								Label("重置缩放").
-								Style(
-									s.Height(28),
-									s.Padding(0, 9),
-									s.Radius(7),
-									s.Align(s.Center),
-									s.Justify(s.Center),
-									s.Background(s.RGBA(255, 255, 255, 0.10)),
-									s.Hover(s.Background(s.RGBA(255, 255, 255, 0.20))),
-								).
-								OnClick(func() { lb.ResetZoom() }).
-								Children(func() {
-									ui.Text(func() string {
-										return fmt.Sprintf("%d%%", int(math.Round(float64(lb.zoom.Get())*100)))
-									}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")), tnumAttr())
+						ui.Dynamic(func() {
+							_ = activeUILang(sh)
+							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+								lightboxToolbarIconBtn(sh, tr(sh, "att.zoom_out"), "minus", svgMinus, func() { lb.AdjustZoom(-0.25) })
+								ui.ButtonBase().
+									Label(tr(sh, "att.zoom_reset")).
+									Style(
+										s.Height(28),
+										s.Padding(0, 9),
+										s.Radius(7),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.Background(s.RGBA(255, 255, 255, 0.10)),
+										s.Hover(s.Background(s.RGBA(255, 255, 255, 0.20))),
+									).
+									OnClick(func() { lb.ResetZoom() }).
+									Children(func() {
+										ui.Text(func() string {
+											return fmt.Sprintf("%d%%", int(math.Round(float64(lb.zoom.Get())*100)))
+										}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")), tnumAttr())
+									})
+								lightboxToolbarIconBtn(sh, tr(sh, "att.zoom_in"), "plus", svgPlus, func() { lb.AdjustZoom(0.25) })
+								lightboxToolbarBtn(tr(sh, "att.save_as"), tr(sh, "att.save_as_ellipsis"), func() {
+									items := lb.items.Peek()
+									idx := lb.index.Peek()
+									if idx >= 0 && idx < len(items) {
+										saveAttachmentToUserPath(sh, items[idx])
+									}
 								})
-							lightboxToolbarIconBtn(sh, "放大", "plus", svgPlus, func() { lb.AdjustZoom(0.25) })
-							lightboxToolbarBtn("另存为", "另存为…", func() {
-								items := lb.items.Peek()
-								idx := lb.index.Peek()
-								if idx >= 0 && idx < len(items) {
-									saveAttachmentToUserPath(sh, items[idx])
-								}
+								lightboxToolbarIconBtn(sh, tr(sh, "att.close_preview"), "xmark", svgClose, func() { lb.Close() })
 							})
-							lightboxToolbarIconBtn(sh, "关闭预览", "xmark", svgClose, func() { lb.Close() })
 						})
 					})
 
@@ -1316,7 +1339,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					var dragging bool
 					var dragLastX, dragLastY float32
 					ui.Box().
-						Label("大图舞台").
+						Label(trFn(sh, "att.stage_a11y")).
 						Style(
 							s.Align(s.Center),
 							s.Justify(s.Center),
@@ -1345,6 +1368,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 						OnClick(func() {}).
 						Children(func() {
 							ui.Dynamic(func() {
+								_ = activeUILang(sh)
 								bmp := lb.bitmap.Get()
 								errText := lb.errMsg.Get()
 								loading := lb.loading.Get()
@@ -1377,11 +1401,11 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 									return
 								}
 								if errText != "" {
-									ui.Text(errText).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
+									ui.Text(relocalizeCatalogString(activeUILang(sh), errText, "att.err_load_original", "att.err_decode_image")).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
 									return
 								}
 								if loading {
-									ui.Text("正在加载原图…").Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
+									ui.Text(tr(sh, "att.loading_original")).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.78)))
 								}
 							})
 						})
@@ -1389,8 +1413,8 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					// Multi-image left/right navigation buttons
 					ui.Show(func() bool { return len(lb.items.Get()) > 1 }, func() {
 						ui.ButtonBase().
-							Label("上一张").
-							Tooltip("上一张 (←)").
+							Label(trFn(sh, "att.prev_image")).
+							Tooltip(trFn(sh, "att.prev_image_tip")).
 							Style(
 								s.Position(s.Absolute),
 								s.Left(18),
@@ -1408,8 +1432,8 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 							})
 
 						ui.ButtonBase().
-							Label("下一张").
-							Tooltip("下一张 (→)").
+							Label(trFn(sh, "att.next_image")).
+							Tooltip(trFn(sh, "att.next_image_tip")).
 							Style(
 								s.Position(s.Absolute),
 								s.Right(18),
@@ -1473,7 +1497,7 @@ func lightboxToolbarIconBtn(sh *ShellUI, label, sfName string, icon *ui.SVG, onC
 
 func renderFileDropzoneOverlay(sh *ShellUI, dragOver *ui.Signal[bool]) {
 	ui.Show(dragOver, func() {
-		ui.Box().Label("文件拖拽落区").Style(
+		ui.Box().Label(trFn(sh, "att.dropzone_a11y")).Style(
 			s.Position(s.Absolute),
 			s.Top(12), s.Left(12), s.Right(12), s.Bottom(12),
 			s.ZIndex(40),
@@ -1490,12 +1514,12 @@ func renderFileDropzoneOverlay(sh *ShellUI, dragOver *ui.Signal[bool]) {
 		).PassThrough(true).Children(func() {
 			ui.Column().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				renderIcon(sh, "doc.badge.plus", svgFileDoc, 28, s.Palette.TextMuted)
-				ui.Text("松开即可添加附件").Style(
+				ui.Text(func() string { return trLive(sh, "att.dropzone_title") }).Style(
 					s.FontSize(15),
 					s.FontWeight(s.Semibold),
 					s.TextColor(s.Palette.Text),
 				)
-				ui.Text("图片 ≤ 10 MB，文档 ≤ 20 MB，单条最多 5 个").Style(
+				ui.Text(func() string { return trLive(sh, "att.dropzone_sub") }).Style(
 					s.FontSize(12),
 					s.TextColor(s.Palette.TextMuted),
 				)

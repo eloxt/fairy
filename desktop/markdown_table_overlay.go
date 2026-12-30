@@ -30,7 +30,7 @@ func defaultSaveCSVFile(defaultName string) (string, error) {
 		defaultName = "table.csv"
 	}
 	return mygo.Dialog.Save(mygo.SaveDialogOptions{
-		Title:       "导出表格为 CSV",
+		Title:       tUI("table.export_csv_title"),
 		DefaultPath: defaultName,
 		Filters: []mygo.FileFilter{
 			{Name: "CSV", Extensions: []string{"csv"}},
@@ -146,7 +146,7 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 			if err != nil {
 				if sh != nil && sh.App != nil && sh.App.OnToast != nil {
 					sh.App.RunOnUI(func() {
-						sh.App.OnToast("导出 CSV 失败", err.Error(), "warning")
+						sh.App.OnToast(trPeek(sh, "table.export_csv_failed"), err.Error(), "warning")
 					})
 				}
 				return
@@ -157,14 +157,14 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 			if wErr := os.WriteFile(path, []byte(payload), 0o644); wErr != nil {
 				if sh != nil && sh.App != nil && sh.App.OnToast != nil {
 					sh.App.RunOnUI(func() {
-						sh.App.OnToast("导出 CSV 失败", wErr.Error(), "warning")
+						sh.App.OnToast(trPeek(sh, "table.export_csv_failed"), wErr.Error(), "warning")
 					})
 				}
 				return
 			}
 			if sh != nil && sh.App != nil && sh.App.OnToast != nil {
 				sh.App.RunOnUI(func() {
-					sh.App.OnToast("已导出 CSV", "表格已保存为 CSV 文件", "success")
+					sh.App.OnToast(trPeek(sh, "table.export_csv_ok"), trPeek(sh, "table.export_csv_ok_desc"), "success")
 				})
 			}
 		}(csvData)
@@ -172,7 +172,7 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 
 	ui.Box().
 		Group().
-		Label("Markdown 表格容器").
+		Label(trFn(sh, "table.container_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.Position(s.Relative),
@@ -181,7 +181,7 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 			markdown.View(rawTableMD, innerOpts)
 
 			ui.Row().
-				Label("表格操作工具栏").
+				Label(trFn(sh, "table.toolbar_a11y")).
 				Style(
 					s.Position(s.Absolute),
 					s.Top(5),
@@ -206,8 +206,8 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 				).
 				Children(func() {
 					ui.ButtonBase().
-						Label("复制 Markdown").
-						Tooltip("复制 Markdown").
+						Label(trFn(sh, "table.copy_markdown")).
+						Tooltip(trFn(sh, "table.copy_markdown")).
 						Style(
 							s.Size(24),
 							s.Radius(6),
@@ -246,8 +246,8 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 						})
 
 					ui.ButtonBase().
-						Label("导出 CSV").
-						Tooltip("导出 CSV").
+						Label(trFn(sh, "table.export_csv")).
+						Tooltip(trFn(sh, "table.export_csv")).
 						Style(
 							s.Size(24),
 							s.Radius(6),

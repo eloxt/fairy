@@ -18,11 +18,11 @@ import (
 
 func defaultPickConnectorIconFile() (string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "选择应用图标",
-		ButtonLabel: "选择",
+		Title:       tUI("conn_icon.pick_title"),
+		ButtonLabel: tUI("avatar.pick_btn"),
 		Filters: []mygo.FileFilter{
 			{
-				Name:       "图片 (PNG / JPEG / WebP)",
+				Name:       tUI("avatar.filter_images"),
 				Extensions: []string{"png", "jpg", "jpeg", "webp"},
 				MIMETypes:  []string{"image/png", "image/jpeg", "image/webp"},
 			},
@@ -46,23 +46,23 @@ func readAndValidateConnectorIconFile(path string) ([]byte, string, error) {
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, "", errors.New("无法读取所选图标文件")
+		return nil, "", errors.New(tUI("conn_icon.err_read_file"))
 	}
 	if info.IsDir() {
-		return nil, "", errors.New("请选择有效的图标图片文件")
+		return nil, "", errors.New(tUI("conn_icon.err_invalid_file"))
 	}
 	if info.Size() > int64(protocol.MaxConnectorIconBytes) {
-		return nil, "", errors.New("图标文件大小不能超过 2 MB")
+		return nil, "", errors.New(model.T("conn_icon.too_large"))
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, "", errors.New("无法打开所选图标文件")
+		return nil, "", errors.New(tUI("conn_icon.err_open_file"))
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, int64(protocol.MaxConnectorIconBytes)+1))
 	if err != nil {
-		return nil, "", errors.New("读取图标文件失败")
+		return nil, "", errors.New(tUI("conn_icon.err_read_failed"))
 	}
 	ct, err := model.ValidateConnectorIconBytes(data)
 	if err != nil {

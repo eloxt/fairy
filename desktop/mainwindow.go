@@ -291,7 +291,7 @@ func renderWindowsTitleBar(sh *ShellUI) {
 			s.Gap(8),
 		)
 	})).DragWindow().Children(func() {
-		renderObsidianCloverMark(20)
+		renderObsidianCloverMark(20, sh)
 		ui.Text("Fairy").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.LetterSpacing(-0.05), s.TextColor(s.Palette.Text))
 	})
 }

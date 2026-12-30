@@ -883,7 +883,7 @@ func (s *AppState) LoadScheduledSend(ctx context.Context, botID string) (*Schedu
 
 func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req UpsertScheduledSendRequest) (ScheduledSendDTO, error) {
 	if s.isOffline() {
-		return ScheduledSendDTO{}, fmt.Errorf("离线状态下暂无法设置自动发送计划")
+		return ScheduledSendDTO{}, fmt.Errorf("%s", T("sched.autosend_offline"))
 	}
 	uid, gen, ok := s.claimScheduledSendInFlight(botID)
 	if !ok {
@@ -892,7 +892,7 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 	defer s.releaseScheduledSendInFlight(uid, gen, botID)
 
 	if strings.TrimSpace(req.Content) == "" {
-		req.Content = "继续"
+		req.Content = T("sched.autosend_default_msg")
 	}
 	if strings.TrimSpace(req.Source) == "" {
 		req.Source = "rate_limit_resume"
@@ -900,7 +900,7 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 	created, err := s.Client.UpsertScheduledSend(ctx, botID, req)
 	if err != nil {
 		if s.isSchedGenCurrent(uid, gen) {
-			s.toast("设置自动续发失败", err.Error(), "error")
+			s.toast(T("sched.autosend_set_fail"), LocalizeError(ActiveLang(), err), "error")
 		}
 		return ScheduledSendDTO{}, err
 	}
@@ -941,14 +941,14 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 		})
 	}
 	if s.isSchedGenCurrent(uid, gen) {
-		s.toast("已设置自动发送", FormatScheduledSendStripText(created, LoadLocationOrLocal(s.LocalTimezone()), time.Now()), "info")
+		s.toast(T("sched.autosend_set_ok"), FormatScheduledSendStripText(created, LoadLocationOrLocal(s.LocalTimezone()), time.Now()), "info")
 	}
 	return created, nil
 }
 
 func (s *AppState) CancelScheduledSend(ctx context.Context, botID string) error {
 	if s.isOffline() {
-		return fmt.Errorf("离线状态下暂无法修改待发送计划")
+		return fmt.Errorf("%s", T("sched.autosend_cancel_offline"))
 	}
 	uid, gen, ok := s.claimScheduledSendInFlight(botID)
 	if !ok {
@@ -958,7 +958,7 @@ func (s *AppState) CancelScheduledSend(ctx context.Context, botID string) error 
 
 	if err := s.Client.DeleteScheduledSend(ctx, botID); err != nil {
 		if s.isSchedGenCurrent(uid, gen) {
-			s.toast("取消自动发送失败", err.Error(), "error")
+			s.toast(T("sched.autosend_cancel_fail"), LocalizeError(ActiveLang(), err), "error")
 		}
 		return err
 	}
@@ -967,7 +967,7 @@ func (s *AppState) CancelScheduledSend(ctx context.Context, botID string) error 
 	}
 	s.setScheduledSendLocalForGen(uid, gen, botID, nil)
 	if s.isSchedGenCurrent(uid, gen) {
-		s.toast("已取消自动发送", "", "info")
+		s.toast(T("sched.autosend_cancel_ok"), "", "info")
 	}
 	return nil
 }
@@ -1046,17 +1046,28 @@ func (s *AppState) ClearHighlightedApproval() {
 
 // --- Zero-Cron Human-Readable Schedule Formatting & Preview Helpers ---
 
-var weekdayShortZH = map[int]string{
-	1: "周一",
-	2: "周二",
-	3: "周三",
-	4: "周四",
-	5: "周五",
-	6: "周六",
-	7: "周日",
+func weekdayShortLabel(d int) string {
+	switch d {
+	case 1:
+		return T("sched.weekday.1")
+	case 2:
+		return T("sched.weekday.2")
+	case 3:
+		return T("sched.weekday.3")
+	case 4:
+		return T("sched.weekday.4")
+	case 5:
+		return T("sched.weekday.5")
+	case 6:
+		return T("sched.weekday.6")
+	case 7:
+		return T("sched.weekday.7")
+	default:
+		return ""
+	}
 }
 
-// ScheduleFrequencySummary formats a schedule's recurrence in pure natural Chinese (ZERO Cron syntax).
+// ScheduleFrequencySummary formats a schedule's recurrence in localized natural language (ZERO Cron syntax).
 func ScheduleFrequencySummary(sc protocol.ScheduleDTO) string {
 	loc := LoadLocationOrLocal(sc.Timezone)
 	hhmm := strings.TrimSpace(sc.TimeOfDay)
@@ -1065,43 +1076,43 @@ func ScheduleFrequencySummary(sc protocol.ScheduleDTO) string {
 	case protocol.ScheduleKindOnce:
 		if sc.RunAt != nil && !sc.RunAt.IsZero() {
 			local := sc.RunAt.In(loc)
-			return "一次性 · " + local.Format("2006-01-02 15:04")
+			return Tf("sched.once_with_dt", local.Format("2006-01-02 15:04"))
 		}
 		if hhmm != "" {
-			return "一次性 · " + hhmm
+			return Tf("sched.once_with_dt", hhmm)
 		}
-		return "一次性提醒"
+		return T("sched.once_label")
 	case protocol.ScheduleKindDaily:
-		return strings.TrimSpace("每天 " + hhmm)
+		return strings.TrimSpace(Tf("sched.daily", hhmm))
 	case protocol.ScheduleKindWeekdays:
-		return strings.TrimSpace("工作日 " + hhmm)
+		return strings.TrimSpace(Tf("sched.weekdays", hhmm))
 	case protocol.ScheduleKindWeekly:
 		days := append([]int(nil), sc.Weekdays...)
 		sort.Ints(days)
 		labels := make([]string, 0, len(days))
 		for _, d := range days {
-			if l, ok := weekdayShortZH[d]; ok {
+			if l := weekdayShortLabel(d); l != "" {
 				labels = append(labels, l)
 			}
 		}
 		if len(labels) == 0 {
-			return strings.TrimSpace("每周 " + hhmm)
+			return strings.TrimSpace(Tf("sched.weekly_plain", hhmm))
 		}
-		return strings.TrimSpace("每" + strings.Join(labels, "、") + " " + hhmm)
+		return strings.TrimSpace(Tf("sched.weekly_days", strings.Join(labels, T("sched.weekday_sep")), hhmm))
 	case protocol.ScheduleKindMonthly:
 		if sc.LastDayOfMonth {
-			return strings.TrimSpace("每月月末 " + hhmm)
+			return strings.TrimSpace(Tf("sched.monthly_last_day", hhmm))
 		}
 		if sc.DayOfMonth != nil && *sc.DayOfMonth >= 1 && *sc.DayOfMonth <= 31 {
-			return strings.TrimSpace(fmt.Sprintf("每月 %d 日 %s", *sc.DayOfMonth, hhmm))
+			return strings.TrimSpace(Tf("sched.monthly_day", *sc.DayOfMonth, hhmm))
 		}
-		return strings.TrimSpace("每月 " + hhmm)
+		return strings.TrimSpace(Tf("sched.monthly_plain", hhmm))
 	default:
 		return hhmm
 	}
 }
 
-// FormatLocalTriggerTime formats a trigger timestamp relative to now in natural Chinese (e.g. "今天 08:30", "明天 08:30", "04-12 09:30").
+// FormatLocalTriggerTime formats a trigger timestamp relative to now in localized natural language.
 func FormatLocalTriggerTime(t time.Time, loc *time.Location, now time.Time) string {
 	if t.IsZero() {
 		return ""
@@ -1112,15 +1123,15 @@ func FormatLocalTriggerTime(t time.Time, loc *time.Location, now time.Time) stri
 	lt := t.In(loc)
 	ln := now.In(loc)
 	if lt.Year() == ln.Year() && lt.YearDay() == ln.YearDay() {
-		return "今天 " + lt.Format("15:04")
+		return Tf("sched.today_time", lt.Format("15:04"))
 	}
 	tomorrow := ln.AddDate(0, 0, 1)
 	if lt.Year() == tomorrow.Year() && lt.YearDay() == tomorrow.YearDay() {
-		return "明天 " + lt.Format("15:04")
+		return Tf("sched.tomorrow_time", lt.Format("15:04"))
 	}
 	yesterday := ln.AddDate(0, 0, -1)
 	if lt.Year() == yesterday.Year() && lt.YearDay() == yesterday.YearDay() {
-		return "昨天 " + lt.Format("15:04")
+		return Tf("sched.yesterday_time", lt.Format("15:04"))
 	}
 	if lt.Year() == ln.Year() {
 		return lt.Format("01-02 15:04")
@@ -1133,15 +1144,15 @@ func ParseHHMM(raw string) (hour, minute int, err error) {
 	trimmed := strings.TrimSpace(raw)
 	parts := strings.Split(trimmed, ":")
 	if len(parts) != 2 {
-		return 0, 0, fmt.Errorf("请按 HH:MM 格式填写时间（例如 08:30）")
+		return 0, 0, fmt.Errorf("%s", T("sched.err_time_format"))
 	}
 	h, err := strconv.Atoi(strings.TrimSpace(parts[0]))
 	if err != nil || h < 0 || h > 23 {
-		return 0, 0, fmt.Errorf("小时需在 00 到 23 之间")
+		return 0, 0, fmt.Errorf("%s", T("sched.err_hour_range"))
 	}
 	m, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 	if err != nil || m < 0 || m > 59 {
-		return 0, 0, fmt.Errorf("分钟需在 00 到 59 之间")
+		return 0, 0, fmt.Errorf("%s", T("sched.err_minute_range"))
 	}
 	return h, m, nil
 }
@@ -1169,11 +1180,11 @@ func ComputeScheduleNextRunPreview(
 		dStr := strings.TrimSpace(dateStr)
 		parsedDate, err := time.ParseInLocation("2006-01-02", dStr, loc)
 		if err != nil {
-			return time.Time{}, fmt.Errorf("请按 YYYY-MM-DD 格式填写日期（例如 2026-12-31）")
+			return time.Time{}, fmt.Errorf("%s", T("sched.err_date_format"))
 		}
 		target := time.Date(parsedDate.Year(), parsedDate.Month(), parsedDate.Day(), hour, minute, 0, 0, loc)
 		if !target.After(nowLocal) {
-			return time.Time{}, fmt.Errorf("一次性提醒时间需晚于当前时间")
+			return time.Time{}, fmt.Errorf("%s", T("sched.err_once_future"))
 		}
 		return target, nil
 
@@ -1196,11 +1207,11 @@ func ComputeScheduleNextRunPreview(
 				return cand, nil
 			}
 		}
-		return time.Time{}, fmt.Errorf("无法计算下次工作日触发时间")
+		return time.Time{}, fmt.Errorf("%s", T("sched.err_calc_weekdays"))
 
 	case protocol.ScheduleKindWeekly:
 		if len(weekdays) == 0 {
-			return time.Time{}, fmt.Errorf("请至少选择一个星期")
+			return time.Time{}, fmt.Errorf("%s", T("sched.err_pick_weekday"))
 		}
 		allowed := make(map[int]bool, len(weekdays))
 		for _, d := range weekdays {
@@ -1209,7 +1220,7 @@ func ComputeScheduleNextRunPreview(
 			}
 		}
 		if len(allowed) == 0 {
-			return time.Time{}, fmt.Errorf("请至少选择一个星期")
+			return time.Time{}, fmt.Errorf("%s", T("sched.err_pick_weekday"))
 		}
 		for offset := 0; offset <= 7; offset++ {
 			day := nowLocal.AddDate(0, 0, offset)
@@ -1225,11 +1236,11 @@ func ComputeScheduleNextRunPreview(
 				return cand, nil
 			}
 		}
-		return time.Time{}, fmt.Errorf("无法计算下次每周触发时间")
+		return time.Time{}, fmt.Errorf("%s", T("sched.err_calc_weekly"))
 
 	case protocol.ScheduleKindMonthly:
 		if !lastDayOfMonth && (dayOfMonth < 1 || dayOfMonth > 31) {
-			return time.Time{}, fmt.Errorf("每月日期需在 1 到 31 日之间，或选择月末最后一天")
+			return time.Time{}, fmt.Errorf("%s", T("sched.err_month_day_range"))
 		}
 		for monthOffset := 0; monthOffset <= 12; monthOffset++ {
 			firstOfMonth := time.Date(nowLocal.Year(), nowLocal.Month()+time.Month(monthOffset), 1, 0, 0, 0, 0, loc)
@@ -1243,34 +1254,34 @@ func ComputeScheduleNextRunPreview(
 				return cand, nil
 			}
 		}
-		return time.Time{}, fmt.Errorf("无法计算下次每月触发时间")
+		return time.Time{}, fmt.Errorf("%s", T("sched.err_calc_monthly"))
 
 	default:
-		return time.Time{}, fmt.Errorf("不支持的重复周期")
+		return time.Time{}, fmt.Errorf("%s", T("sched.err_unsupported_kind"))
 	}
 }
 
-var scheduleInternalNoteLabels = map[string]string{
-	"late_noticed_after_downtime":    "已迟到补发",
-	"missed_over_24h":                "已超时跳过",
-	"missed_catchup_window":          "已跳过错过窗口",
-	"interrupted_by_shutdown":        "服务维护中断，已重新排队",
-	"recovered_orphan_once_schedule": "已自动收口",
-	"bot busy, backing off":          "助手繁忙，稍后重试",
-	"schedule deleted":               "提醒已删除",
-	"user not active":                "账号未激活",
-	"bot deleted":                    "助手已删除",
+var scheduleInternalNoteKeys = map[string]string{
+	"late_noticed_after_downtime":    "sched.reason.late_noticed",
+	"missed_over_24h":                "sched.reason.missed_24h",
+	"missed_catchup_window":          "sched.reason.missed_catchup",
+	"interrupted_by_shutdown":        "sched.reason.shutdown",
+	"recovered_orphan_once_schedule": "sched.reason.orphan_once",
+	"bot busy, backing off":          "sched.reason.bot_busy",
+	"schedule deleted":               "sched.reason.schedule_deleted",
+	"user not active":                "sched.reason.user_inactive",
+	"bot deleted":                    "sched.reason.bot_deleted",
 }
 
-// FormatScheduleNote converts internal schedule status/error codes into natural Chinese copy
+// FormatScheduleNote converts internal schedule status/error codes into localized natural copy
 // and guarantees raw underscore-delimited internal error codes are never exposed in the UI.
 func FormatScheduleNote(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if mapped, ok := scheduleInternalNoteLabels[strings.ToLower(s)]; ok {
-		return mapped
+	if key, ok := scheduleInternalNoteKeys[strings.ToLower(s)]; ok {
+		return T(key)
 	}
 	// Detect raw ASCII internal snake_case / UPPER_SNAKE error codes (e.g., "foo_bar_baz", "ERR_INTERNAL").
 	hasNonASCII := false
@@ -1285,7 +1296,7 @@ func FormatScheduleNote(raw string) string {
 		}
 	}
 	if !hasNonASCII && hasUnderscore {
-		return "任务状态已更新"
+		return T("sched.reason.default")
 	}
 	return s
 }

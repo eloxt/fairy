@@ -3,7 +3,6 @@ package model
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -150,7 +149,7 @@ func FormatMemoryExtractHealth(h *protocol.MemoryExtractHealthDTO, loc *time.Loc
 	case MemoryExtractHealthStateDegraded:
 		return MemoryExtractHealthPresentation{
 			State:               MemoryExtractHealthStateDegraded,
-			StatusText:          fmt.Sprintf("连续失败 %d 次", h.ConsecutiveFailures),
+			StatusText:          TCount(h.ConsecutiveFailures, "admin.memory_health.consecutive_failures_one", "admin.memory_health.consecutive_failures", h.ConsecutiveFailures),
 			Reason:              normalizeHealthReason(h.LastErrorSummary),
 			ConsecutiveFailures: h.ConsecutiveFailures,
 		}
@@ -158,7 +157,7 @@ func FormatMemoryExtractHealth(h *protocol.MemoryExtractHealthDTO, loc *time.Loc
 		ts := FormatMemoryExtractHealthTime(*h.LastSuccessAt, loc, now)
 		return MemoryExtractHealthPresentation{
 			State:               MemoryExtractHealthStateOK,
-			StatusText:          fmt.Sprintf("运行正常（最近成功 %s）", ts),
+			StatusText:          Tf("admin.memory_health.healthy_with_ts", ts),
 			ConsecutiveFailures: h.ConsecutiveFailures,
 		}
 	default:
@@ -168,7 +167,7 @@ func FormatMemoryExtractHealth(h *protocol.MemoryExtractHealthDTO, loc *time.Loc
 		}
 		return MemoryExtractHealthPresentation{
 			State:               MemoryExtractHealthStateEmpty,
-			StatusText:          "尚无提炼记录",
+			StatusText:          T("admin.memory_health.no_runs"),
 			ConsecutiveFailures: fails,
 		}
 	}
@@ -203,7 +202,7 @@ func (c *Client) AdminUpdateSettingsWithHealthRefresh(ctx context.Context, req p
 // and V2.5 MemorySleep metadata) and syncs AppState on the UI thread.
 func (s *AppState) LoadAdminSystemSettings(ctx context.Context) (protocol.SystemSettingsDTO, SystemSettingsV25Meta, error) {
 	if s.Client == nil {
-		return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, errors.New("未连接到服务器")
+		return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()
@@ -239,7 +238,7 @@ func (s *AppState) LoadAdminSystemSettings(ctx context.Context) (protocol.System
 // when extract_model_id is updated) and syncs AppState.AdminSettings on the UI thread.
 func (s *AppState) UpdateAdminSystemSettings(ctx context.Context, req protocol.UpdateSystemSettingsRequest, memorySleep *MemorySleepPolicyConfig) (protocol.SystemSettingsDTO, SystemSettingsV25Meta, error) {
 	if s.Client == nil {
-		return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, errors.New("未连接到服务器")
+		return protocol.SystemSettingsDTO{}, SystemSettingsV25Meta{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid, connGen := s.currentConnGen()

@@ -64,29 +64,33 @@ func restProfileForScene(scene BotAvatarScene) BotAvatarRestProfile {
 type bot3DShapePreset struct {
 	Index          int32
 	ID             string
-	Name           string
+	NameKey        string
 	RestRoll       float32 // static resting CCW Z-roll in degrees (local-space eyes follow totalRoll)
 	EyeOffsetX     float32 // local-space normalized eye anchor offset X (fraction of D)
 	EyeOffsetY     float32 // local-space normalized eye anchor offset Y (fraction of D)
 	EyeShearFactor float32 // multiplier for 3D gaze perspective shear (1.0 default; wedge >1 for steep facet)
 }
 
+func (p bot3DShapePreset) DisplayName() string {
+	return tUI(p.NameKey)
+}
+
 // bot3DShapePresets matches protocol.ValidBotAvatarIcons in exact 2x7 picker order (V2.17.2 §3.1).
 var bot3DShapePresets = []bot3DShapePreset{
-	{Index: 0, ID: "blob", Name: "柔豆", RestRoll: -22, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 1, ID: "cloud", Name: "云朵", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.05, EyeShearFactor: 1.0},
-	{Index: 2, ID: "square", Name: "方块", RestRoll: -16, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 3, ID: "sparkle", Name: "闪星", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 4, ID: "clover", Name: "四叶草", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 5, ID: "heart", Name: "爱心", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: -0.02, EyeShearFactor: 1.0},
-	{Index: 6, ID: "flower", Name: "花瓣", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 7, ID: "teardrop", Name: "水滴", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.06, EyeShearFactor: 1.0},
-	{Index: 8, ID: "tablet", Name: "胶囊", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 9, ID: "wedge", Name: "饭团", RestRoll: -15, EyeOffsetX: -0.02, EyeOffsetY: 0.05, EyeShearFactor: 1.55},
-	{Index: 10, ID: "house", Name: "小屋", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.05, EyeShearFactor: 1.0},
-	{Index: 11, ID: "star", Name: "六角星", RestRoll: -16, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 12, ID: "hex", Name: "六边形", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
-	{Index: 13, ID: "gem", Name: "菱钻", RestRoll: -20, EyeOffsetX: 0, EyeOffsetY: 0.01, EyeShearFactor: 1.0},
+	{Index: 0, ID: "blob", NameKey: "avatar.shape.blob", RestRoll: -22, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 1, ID: "cloud", NameKey: "avatar.shape.cloud", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.05, EyeShearFactor: 1.0},
+	{Index: 2, ID: "square", NameKey: "avatar.shape.square", RestRoll: -16, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 3, ID: "sparkle", NameKey: "avatar.shape.sparkle", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 4, ID: "clover", NameKey: "avatar.shape.clover", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 5, ID: "heart", NameKey: "avatar.shape.heart", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: -0.02, EyeShearFactor: 1.0},
+	{Index: 6, ID: "flower", NameKey: "avatar.shape.flower", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 7, ID: "teardrop", NameKey: "avatar.shape.teardrop", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.06, EyeShearFactor: 1.0},
+	{Index: 8, ID: "tablet", NameKey: "avatar.shape.tablet", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 9, ID: "wedge", NameKey: "avatar.shape.wedge", RestRoll: -15, EyeOffsetX: -0.02, EyeOffsetY: 0.05, EyeShearFactor: 1.55},
+	{Index: 10, ID: "house", NameKey: "avatar.shape.house", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.05, EyeShearFactor: 1.0},
+	{Index: 11, ID: "star", NameKey: "avatar.shape.star", RestRoll: -16, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 12, ID: "hex", NameKey: "avatar.shape.hex", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 13, ID: "gem", NameKey: "avatar.shape.gem", RestRoll: -20, EyeOffsetX: 0, EyeOffsetY: 0.01, EyeShearFactor: 1.0},
 }
 
 var bot3DShapePresetMap = func() map[string]bot3DShapePreset {
@@ -1176,9 +1180,10 @@ func renderBot3DAppearancePicker(
 					for _, shPreset := range rowShapes {
 						item := shPreset
 						hovered := ui.NewSignal(false)
+						shapeName := item.DisplayName()
 						btn := ui.ButtonBase().
-							Label("头像 "+item.Name).
-							Tooltip(item.Name).
+							Label(tUIf("avatar.shape_a11y", shapeName)).
+							Tooltip(shapeName).
 							Style(
 								s.Height(cellSize),
 								s.Radius(10),
@@ -1248,9 +1253,10 @@ func renderBot3DAppearancePicker(
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(gap)).Children(func() {
 						for _, cp := range items {
 							sw := cp
+							colorName := sw.DisplayName()
 							ui.ButtonBase().
-								Label("颜色 "+sw.Name).
-								Tooltip(sw.Name).
+								Label(tUIf("avatar.color_a11y", colorName)).
+								Tooltip(colorName).
 								Style(
 									s.Size(dotSlot),
 									s.Radius(999),

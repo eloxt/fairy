@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -325,9 +324,9 @@ func (sh *ShellUI) HasBlockingModalOpen() bool {
 
 func NewShellUI(app *model.AppState) *ShellUI {
 	pal := command.NewState()
-	pal.Label = "搜索"
-	pal.Placeholder = "搜索助手、历史消息或操作…"
-	pal.EmptyText = "未找到匹配的助手或消息"
+	pal.Label = tUI("palette.label")
+	pal.Placeholder = tUI("palette.placeholder")
+	pal.EmptyText = tUI("palette.empty")
 	pal.Width = 620
 	pal.Height = 420
 
@@ -1386,7 +1385,7 @@ func tnumAttr() s.Attr {
 
 type botColorPreset struct {
 	ID             string
-	Name           string
+	NameKey        string
 	LightHex       string // Light mode bot avatar icon & swatch dot
 	DarkIconHex    string // Dark mode bot avatar icon & swatch dot
 	LightBubbleHex string // Light mode WCAG AA calibrated user message bubble fill (white #FFFFFF text)
@@ -1394,18 +1393,22 @@ type botColorPreset struct {
 	DarkBubbleFg   string // Dark mode foreground over DarkBubbleHex (#F2F2F2 for graphite, #FFFFFF for others)
 }
 
+func (p botColorPreset) DisplayName() string {
+	return tUI(p.NameKey)
+}
+
 var botColorPresets = []botColorPreset{
-	{ID: "graphite", Name: "石墨黑", LightHex: "#171717", DarkIconHex: "#E5E5E5", LightBubbleHex: "#171717", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
-	{ID: "caramel", Name: "焦糖棕", LightHex: "#9A6537", DarkIconHex: "#C88B57", LightBubbleHex: "#9A6537", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
-	{ID: "coral", Name: "珊瑚红", LightHex: "#E53945", DarkIconHex: "#FF5C66", LightBubbleHex: "#D9303C", DarkBubbleHex: "#C62834", DarkBubbleFg: "#FFFFFF"},
-	{ID: "orange", Name: "暖橙", LightHex: "#E86412", DarkIconHex: "#FF8438", LightBubbleHex: "#C94F08", DarkBubbleHex: "#B84706", DarkBubbleFg: "#FFFFFF"},
-	{ID: "amber", Name: "琥珀黄", LightHex: "#D9840B", DarkIconHex: "#F5AD31", LightBubbleHex: "#A96300", DarkBubbleHex: "#9C5B00", DarkBubbleFg: "#FFFFFF"},
-	{ID: "emerald", Name: "翠绿", LightHex: "#169A56", DarkIconHex: "#2AC774", LightBubbleHex: "#12854A", DarkBubbleHex: "#0F7641", DarkBubbleFg: "#FFFFFF"},
-	{ID: "teal", Name: "青碧", LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", LightBubbleHex: "#0B8277", DarkBubbleHex: "#097268", DarkBubbleFg: "#FFFFFF"},
-	{ID: "sky", Name: "晴空蓝", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", LightBubbleHex: "#1472E6", DarkBubbleHex: "#1266D0", DarkBubbleFg: "#FFFFFF"},
-	{ID: "violet", Name: "星云紫", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", LightBubbleHex: "#7B5CE8", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
-	{ID: "rose", Name: "玫粉", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", LightBubbleHex: "#D4267E", DarkBubbleHex: "#BE1F6E", DarkBubbleFg: "#FFFFFF"},
-	{ID: "slate", Name: "中性灰", LightHex: "#737373", DarkIconHex: "#A3A3A3", LightBubbleHex: "#737373", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
+	{ID: "graphite", NameKey: "color.graphite", LightHex: "#171717", DarkIconHex: "#E5E5E5", LightBubbleHex: "#171717", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
+	{ID: "caramel", NameKey: "color.caramel", LightHex: "#9A6537", DarkIconHex: "#C88B57", LightBubbleHex: "#9A6537", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
+	{ID: "coral", NameKey: "color.coral", LightHex: "#E53945", DarkIconHex: "#FF5C66", LightBubbleHex: "#D9303C", DarkBubbleHex: "#C62834", DarkBubbleFg: "#FFFFFF"},
+	{ID: "orange", NameKey: "color.orange", LightHex: "#E86412", DarkIconHex: "#FF8438", LightBubbleHex: "#C94F08", DarkBubbleHex: "#B84706", DarkBubbleFg: "#FFFFFF"},
+	{ID: "amber", NameKey: "color.amber", LightHex: "#D9840B", DarkIconHex: "#F5AD31", LightBubbleHex: "#A96300", DarkBubbleHex: "#9C5B00", DarkBubbleFg: "#FFFFFF"},
+	{ID: "emerald", NameKey: "color.emerald", LightHex: "#169A56", DarkIconHex: "#2AC774", LightBubbleHex: "#12854A", DarkBubbleHex: "#0F7641", DarkBubbleFg: "#FFFFFF"},
+	{ID: "teal", NameKey: "color.teal", LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", LightBubbleHex: "#0B8277", DarkBubbleHex: "#097268", DarkBubbleFg: "#FFFFFF"},
+	{ID: "sky", NameKey: "color.sky", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", LightBubbleHex: "#1472E6", DarkBubbleHex: "#1266D0", DarkBubbleFg: "#FFFFFF"},
+	{ID: "violet", NameKey: "color.violet", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", LightBubbleHex: "#7B5CE8", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
+	{ID: "rose", NameKey: "color.rose", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", LightBubbleHex: "#D4267E", DarkBubbleHex: "#BE1F6E", DarkBubbleFg: "#FFFFFF"},
+	{ID: "slate", NameKey: "color.slate", LightHex: "#737373", DarkIconHex: "#A3A3A3", LightBubbleHex: "#737373", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
 }
 
 var botColorPresetMap = func() map[string]botColorPreset {
@@ -1540,7 +1543,7 @@ func flatSectionHead(title string, trailing func()) {
 
 // --- V4.6 Reusable macOS Inset Grouped Primitives ---
 
-func sectionHeader(title string, trailing func()) {
+func sectionHeader[V ui.StringValue](title V, trailing func()) {
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Align(s.Center),
@@ -1597,7 +1600,7 @@ func insetGroupDivider() ui.Element {
 	})
 }
 
-func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
+func insetRow[V1, V2 ui.StringValue](label V1, sub V2, hoverable bool, control func()) ui.Element {
 	row := ui.Row().Style(
 		s.Width(s.Fill),
 		s.MinHeight(48),
@@ -1615,7 +1618,11 @@ func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
 	return row.Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-			if strings.TrimSpace(sub) != "" {
+			showSub := true
+			if sVal, ok := any(sub).(string); ok && strings.TrimSpace(sVal) == "" {
+				showSub = false
+			}
+			if showSub {
 				ui.Text(sub).Style(typoCaption(), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 			}
 		})
@@ -1625,7 +1632,7 @@ func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
 	})
 }
 
-func statusPill(label string, fg, bg s.Color) ui.Element {
+func statusPill[V ui.StringValue](label V, fg, bg s.Color) ui.Element {
 	return ui.Box().Style(
 		s.Padding(2, 8),
 		s.Radius(999),
@@ -1653,7 +1660,7 @@ func kvRow(label string, control func()) {
 	})
 }
 
-func flatInlineNotice(col, bg s.Color, text string) {
+func flatInlineNotice[V ui.StringValue](col, bg s.Color, text V) {
 	ui.Box().Style(
 		s.Width(s.Fill),
 		s.Background(bg),
@@ -1675,7 +1682,7 @@ func flatInlineNoticeSig(col, bg s.Color, textSig *ui.Signal[string]) {
 	})
 }
 
-func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
+func textLinkBtn[V ui.StringValue](label V, col s.Color, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1691,7 +1698,7 @@ func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
 		})
 }
 
-func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
+func ghostActionBtn[V ui.StringValue](_ *ShellUI, label V, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1714,9 +1721,8 @@ func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 		})
 }
 
-func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, disabled any, onClick func()) ui.Element {
+func ghostActionBtnDisabled[V ui.StringValue](_ *ShellUI, label V, labelFn func() string, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
-		Label(label).
 		Style(
 			s.MinHeight(28),
 			s.Padding(5, 12),
@@ -1740,6 +1746,11 @@ func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, dis
 				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 			}
 		})
+	if labelFn != nil {
+		btn.Label(labelFn)
+	} else {
+		btn.Label(label)
+	}
 	switch d := disabled.(type) {
 	case *ui.Signal[bool]:
 		if d != nil {
@@ -1759,7 +1770,7 @@ func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, dis
 	return btn
 }
 
-func primaryActionBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
+func primaryActionBtn[V ui.StringValue](_ *ShellUI, label V, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1914,7 +1925,7 @@ func fairySwitch(on *ui.Signal[bool], label string) ui.Element {
 	return el
 }
 
-func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
+func dangerSoftBtn[V ui.StringValue](_ *ShellUI, label V, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1935,7 +1946,7 @@ func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 		})
 }
 
-func dangerSolidBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
+func dangerSolidBtn[V ui.StringValue](_ *ShellUI, label V, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
@@ -2021,7 +2032,7 @@ func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount 
 		btn.Style(sidebarSelectedStyle(), s.Hover(s.Background(sidebarSelectedBg())))
 	}
 	btn.Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
 			if sh != nil && !sh.IsMacOS() {
 				barCol := s.Transparent
 				if active {
@@ -2029,10 +2040,10 @@ func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount 
 				}
 				ui.Box().Style(s.Width(3), s.Height(16), s.Radius(99), s.Background(barCol), s.NoShrink(true))
 			}
-			ui.Text(label).Style(s.FontSize(13), s.FontWeight(weight), s.TextColor(fg))
+			ui.Text(label).Style(s.FontSize(13), s.FontWeight(weight), s.TextColor(fg), s.SingleLine(true))
 		})
 		if trailingCount > 0 {
-			ui.Textf("%d", trailingCount).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr())
+			ui.Textf("%d", trailingCount).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr(), s.NoShrink(true))
 		}
 	})
 }
@@ -2053,9 +2064,10 @@ func renderBotColorSwatches(
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(gap)).Children(func() {
 				for _, item := range items {
 					sw := item
+					swName := botColorDisplayName(sw.ID)
 					ui.ButtonBase().
-						Label("颜色 "+sw.Name).
-						Tooltip(sw.Name).
+						Label(tUIf("a11y.color_prefix", swName)).
+						Tooltip(swName).
 						Style(
 							s.Size(swatchSize),
 							s.Radius(999),
@@ -2128,9 +2140,10 @@ func renderSceneSymbolGrid(
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(gap)).Children(func() {
 				for _, item := range rowItems {
 					ic := item
+					icName := sceneSymbolDisplayName(ic.ID)
 					btn := ui.ButtonBase().
-						Label("图标 "+ic.Name).
-						Tooltip(ic.Name).
+						Label(tUIf("a11y.icon_prefix", icName)).
+						Tooltip(icName).
 						Style(
 							s.Height(cellH),
 							s.Radius(10),
@@ -2195,20 +2208,20 @@ func providerLabel(p protocol.ModelProvider) string {
 	case protocol.ProviderAnthropic:
 		return "Anthropic"
 	case protocol.ProviderOpenAICompat:
-		return "OpenAI 兼容"
+		return tUI("provider.openai_compat")
 	case protocol.ProviderGemini:
 		return "Gemini"
 	case protocol.ProviderEmbedding:
-		return "向量检索"
+		return tUI("provider.embedding")
 	case protocol.ModelProvider(protocol.DecisionProtocolOpenAI):
-		return "OpenAI 决策"
+		return tUI("provider.openai_decision")
 	case protocol.ModelProvider(protocol.DecisionProtocolSystemOne):
 		return "System One"
 	case protocol.ModelProvider(protocol.DecisionProtocolGemini):
-		return "Gemini 决策"
+		return tUI("provider.gemini_decision")
 	default:
 		if strings.TrimSpace(string(p)) == "" {
-			return "未配置"
+			return tUI("provider.unconfigured")
 		}
 		return string(p)
 	}
@@ -2217,24 +2230,24 @@ func providerLabel(p protocol.ModelProvider) string {
 func roleLabel(r protocol.UserRole) string {
 	switch r {
 	case protocol.RoleOwner:
-		return "所有者"
+		return tUI("role.owner")
 	case protocol.RoleAdmin:
-		return "管理员"
+		return tUI("role.admin")
 	default:
-		return "成员"
+		return tUI("role.user")
 	}
 }
 
 func userStatusLabel(st protocol.UserStatus) string {
 	switch st {
 	case protocol.UserStatusPending:
-		return "待审核"
+		return tUI("user_status.pending")
 	case protocol.UserStatusActive:
-		return "已激活"
+		return tUI("user_status.active")
 	case protocol.UserStatusDisabled:
-		return "已停用"
+		return tUI("user_status.disabled")
 	case protocol.UserStatusRejected:
-		return "已拒绝"
+		return tUI("user_status.rejected")
 	default:
 		return string(st)
 	}
@@ -2243,19 +2256,19 @@ func userStatusLabel(st protocol.UserStatus) string {
 func memoryActionLabel(a protocol.MemoryRevisionAction) string {
 	switch a {
 	case protocol.MemoryActionCreate, protocol.MemoryActionRestore:
-		return "新增"
+		return tUI("mem_action.create")
 	case protocol.MemoryActionUpdate, protocol.MemoryActionArchive:
-		return "修改"
+		return tUI("mem_action.update")
 	case model.MemoryActionSleepArchive:
-		return "自动归档"
+		return tUI("mem_action.sleep_archive")
 	case model.MemoryActionSleepMerge:
-		return "自动整合"
+		return tUI("mem_action.sleep_merge")
 	case protocol.MemoryActionDelete, protocol.MemoryActionForget:
-		return "删除"
+		return tUI("mem_action.delete")
 	case protocol.MemoryActionRevert:
-		return "已撤销"
+		return tUI("mem_action.revert")
 	default:
-		return "修改"
+		return tUI("mem_action.update")
 	}
 }
 
@@ -2266,21 +2279,21 @@ func formatRelativeTime(t time.Time) string {
 	now := time.Now()
 	d := now.Sub(t)
 	if d < time.Minute {
-		return "刚刚"
+		return tUI("time.just_now")
 	}
 	if d < time.Hour {
-		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+		return tUIf("time.minutes_ago", int(d.Minutes()))
 	}
 	local := t.Local()
 	if sameLocalDate(local, now) {
-		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+		return tUIf("time.hours_ago", int(d.Hours()))
 	}
 	yesterday := now.AddDate(0, 0, -1)
 	if sameLocalDate(local, yesterday) {
-		return "昨天"
+		return tUI("time.yesterday")
 	}
 	if d < 7*24*time.Hour {
-		return fmt.Sprintf("%d 天前", int(d.Hours()/24))
+		return tUIf("time.days_ago", int(d.Hours()/24))
 	}
 	if local.Year() == now.Year() {
 		return local.Format("01-02")
@@ -2294,25 +2307,25 @@ func formatExpiryCleanLabel(t *time.Time) string {
 	}
 	hours := time.Until(*t).Hours()
 	if hours <= 0 {
-		return "即将清理"
+		return tUI("expiry.soon")
 	}
 	days := int(math.Ceil(hours / 24.0))
 	if days <= 90 {
-		return fmt.Sprintf("%d 天后清理", days)
+		return tUIf("expiry.in_days", days)
 	}
-	return fmt.Sprintf("将于 %s 清理", t.Local().Format("01/02"))
+	return tUIf("expiry.on_date", t.Local().Format("01/02"))
 }
 
 func callGroupLabel(g protocol.UsageCallGroup) string {
 	switch g {
 	case protocol.CallGroupChat:
-		return "对话"
+		return tUI("usage.group.chat")
 	case protocol.CallGroupBackgroundMemory:
-		return "后台记忆"
+		return tUI("usage.group.bg_memory")
 	case protocol.CallGroupEmbedding:
-		return "向量检索"
+		return tUI("usage.group.embedding")
 	case protocol.CallGroupScheduled:
-		return "定时任务"
+		return tUI("usage.group.scheduled")
 	default:
 		return string(g)
 	}
@@ -2321,23 +2334,23 @@ func callGroupLabel(g protocol.UsageCallGroup) string {
 func callTypeLabel(c protocol.UsageCallType) string {
 	switch c {
 	case protocol.CallTypeChatMain:
-		return "主对话"
+		return tUI("usage.type.chat_main")
 	case protocol.CallTypeTopicRouting:
-		return "话题路由决策"
+		return tUI("usage.type.routing")
 	case protocol.CallTypeMemoryRewrite:
-		return "检索查询改写"
+		return tUI("usage.type.rewrite")
 	case protocol.CallTypeMemoryExtract:
-		return "记忆提取"
+		return tUI("usage.type.extract")
 	case protocol.CallTypeMemorySleep:
-		return "记忆睡眠整理"
+		return tUI("usage.type.sleep")
 	case protocol.CallTypeContextCompact:
-		return "上下文压缩"
+		return tUI("usage.type.compact")
 	case protocol.CallTypeMemoryEmbedding:
-		return "向量检索"
+		return tUI("usage.type.embedding")
 	case protocol.CallTypeScheduledRun:
-		return "定时任务"
+		return tUI("usage.type.scheduled")
 	case protocol.CallTypeToolSearch:
-		return "工具检索"
+		return tUI("usage.type.tool_search")
 	default:
 		return string(c)
 	}
@@ -2398,24 +2411,30 @@ func formatAdminAPIError(err error) string {
 	if err == nil {
 		return ""
 	}
-	var apiErr *model.APIError
-	if errors.As(err, &apiErr) && strings.TrimSpace(apiErr.Message) != "" {
-		return strings.TrimSpace(apiErr.Message)
-	}
-	return err.Error()
+	return model.LocalizeError(model.ActiveLang(), err)
 }
 
-// friendlyAuthError translates backend/network auth errors into clean natural Chinese
+// friendlyAuthError translates backend/network auth errors into clean localized copy
 // without leaking raw HTTP status codes, protocol error codes, or technical stack traces.
 func friendlyAuthError(raw string) string {
+	return friendlyAuthErrorLang(raw, model.ActiveLang())
+}
+
+// friendlyAuthErrorLang translates backend/network auth errors for an explicit resolved language.
+func friendlyAuthErrorLang(raw, lang string) string {
+	lang = model.NormalizeResolvedLang(lang)
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
 	// Strip leading protocol error codes such as "ERR_UNAUTHORIZED: " or "http 401: ".
+	var errCode protocol.ErrorCode
 	if idx := strings.Index(trimmed, ": "); idx > 0 {
 		prefix := trimmed[:idx]
-		if strings.HasPrefix(prefix, "ERR_") || strings.HasPrefix(strings.ToLower(prefix), "http ") {
+		if strings.HasPrefix(prefix, "ERR_") {
+			errCode = protocol.ErrorCode(prefix)
+			trimmed = strings.TrimSpace(trimmed[idx+2:])
+		} else if strings.HasPrefix(strings.ToLower(prefix), "http ") {
 			trimmed = strings.TrimSpace(trimmed[idx+2:])
 		}
 	}
@@ -2423,25 +2442,40 @@ func friendlyAuthError(raw string) string {
 	switch {
 	case strings.Contains(low, "invalid email or password"),
 		strings.Contains(low, "invalid credentials"),
-		strings.Contains(low, "unauthorized") && !strings.Contains(trimmed, "密码"):
-		return "邮箱或密码不正确"
+		strings.Contains(low, "unauthorized") && !strings.Contains(low, "password"):
+		return trLang(lang, "auth.err_bad_credentials")
 	case strings.Contains(low, "current password") && strings.Contains(low, "incorrect"):
-		return "当前密码不正确"
+		return trLang(lang, "auth.err_bad_current_password")
 	case strings.Contains(low, "connection refused"),
 		strings.Contains(low, "no such host"),
 		strings.Contains(low, "context deadline exceeded"),
 		strings.Contains(low, "eof"):
-		return "无法连接到服务器，请检查网络后重试"
+		return trLang(lang, "auth.err_network")
 	default:
+		if errCode != "" {
+			return model.LocalizeAPIError(lang, errCode, 0, trimmed)
+		}
+		if lang == model.LangEn && hasHanRunes(trimmed) {
+			return model.TrLang(model.LangEn, "err.request_failed")
+		}
 		return trimmed
 	}
 }
 
+func hasHanRunes(s string) bool {
+	for _, r := range s {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			return true
+		}
+	}
+	return false
+}
+
 func scopeLabel(sc protocol.MemoryScope) string {
 	if sc == protocol.MemoryScopeGlobal {
-		return "记忆"
+		return tUI("scope.global")
 	}
-	return "助手记忆"
+	return tUI("scope.bot")
 }
 
 func formatUSDMicros(micros int64) string {
@@ -2481,7 +2515,7 @@ func formatShortTime(t time.Time) string {
 	}
 	yesterday := now.AddDate(0, 0, -1)
 	if local.Year() == yesterday.Year() && local.YearDay() == yesterday.YearDay() {
-		return "昨天"
+		return tUI("time.yesterday")
 	}
 	if local.Year() == now.Year() {
 		return local.Format("01-02")
@@ -2507,16 +2541,22 @@ func formatTimeSeparatorAt(t, now time.Time) string {
 	nowLocal := now.Local()
 	hm := local.Format("15:04")
 	if local.Year() == nowLocal.Year() && local.YearDay() == nowLocal.YearDay() {
-		return "今天 " + hm
+		return tUIf("time.today_hm", hm)
 	}
 	yesterday := nowLocal.AddDate(0, 0, -1)
 	if local.Year() == yesterday.Year() && local.YearDay() == yesterday.YearDay() {
-		return "昨天 " + hm
+		return tUIf("time.yesterday_hm", hm)
 	}
 	if local.Year() == nowLocal.Year() {
-		return fmt.Sprintf("%d月%d日 %s", int(local.Month()), local.Day(), hm)
+		if isEnglishActive() {
+			return fmt.Sprintf("%s %d, %s", local.Format("Jan"), local.Day(), hm)
+		}
+		return tUIf("time.md_hm", int(local.Month()), local.Day(), hm)
 	}
-	return fmt.Sprintf("%d年%d月%d日 %s", local.Year(), int(local.Month()), local.Day(), hm)
+	if isEnglishActive() {
+		return fmt.Sprintf("%s %d, %d %s", local.Format("Jan"), local.Day(), local.Year(), hm)
+	}
+	return tUIf("time.ymd_hm", local.Year(), int(local.Month()), local.Day(), hm)
 }
 
 func sameLocalDate(a, b time.Time) bool {

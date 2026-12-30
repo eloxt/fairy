@@ -30,10 +30,10 @@ func defaultSaveDiagnosticLogFile(defaultName string) (string, error) {
 		defaultName = "fairy-diagnostics.txt"
 	}
 	return mygo.Dialog.Save(mygo.SaveDialogOptions{
-		Title:       "导出诊断日志",
+		Title:       tUI("settings.diag.save_title"),
 		DefaultPath: defaultName,
 		Filters: []mygo.FileFilter{
-			{Name: "文本文件", Extensions: []string{"txt"}},
+			{Name: tUI("settings.diag.filter_txt"), Extensions: []string{"txt"}},
 		},
 	})
 }
@@ -62,36 +62,40 @@ func renderSettingsView(sh *ShellUI) {
 				})).DragWindow()
 			}
 
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Padding(6, 12, 12, 12),
-				s.Align(s.Center),
-				s.Gap(10),
-			).Children(func() {
-				renderBorderlessIconBtn(sh, "返回", "返回对话", "arrow.left", svgArrowLeft, 26, 7, 14, false, func() {
-					sh.ActiveRoute.Set(RouteChat)
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(6, 12, 12, 12),
+					s.Align(s.Center),
+					s.Gap(10),
+				).Children(func() {
+					renderBorderlessIconBtn(sh, tr(sh, "common.back"), tr(sh, "settings.back_to_chat"), "arrow.left", svgArrowLeft, 26, 7, 14, false, func() {
+						sh.ActiveRoute.Set(RouteChat)
+					})
+					ui.Text(tr(sh, "sidebar.settings")).Style(typoSubheadline(), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 				})
-				ui.Text("设置").Style(typoSubheadline(), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
 				ui.Dynamic(func() {
+					_ = activeUILang(sh)
 					active := sh.SettingsTab.Get()
-					renderNavSidebarItem(sh, "通用", active == SettingsTabGeneral, 0, func() {
+					renderNavSidebarItem(sh, tr(sh, "settings.tab.general"), active == SettingsTabGeneral, 0, func() {
 						sh.SettingsTab.Set(SettingsTabGeneral)
 					})
-					renderNavSidebarItem(sh, "账号", active == SettingsTabAccount, 0, func() {
+					renderNavSidebarItem(sh, tr(sh, "settings.tab.account"), active == SettingsTabAccount, 0, func() {
 						sh.SettingsTab.Set(SettingsTabAccount)
 					})
-					renderNavSidebarItem(sh, "记忆", active == SettingsTabProfile, 0, func() {
+					renderNavSidebarItem(sh, tr(sh, "settings.tab.memory"), active == SettingsTabProfile, 0, func() {
 						sh.SettingsTab.Set(SettingsTabProfile)
 						go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil) }()
 					})
-					renderNavSidebarItem(sh, "用量", active == SettingsTabUsage, 0, func() {
+					renderNavSidebarItem(sh, tr(sh, "settings.tab.usage"), active == SettingsTabUsage, 0, func() {
 						sh.SettingsTab.Set(SettingsTabUsage)
 						go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 					})
-					renderNavSidebarItem(sh, "权限", active == SettingsTabLocalTools, 0, func() {
+					renderNavSidebarItem(sh, tr(sh, "settings.tab.permissions"), active == SettingsTabLocalTools, 0, func() {
 						sh.SettingsTab.Set(SettingsTabLocalTools)
 					})
 				})
@@ -272,7 +276,7 @@ func renderAccountTab(sh *ShellUI) {
 						return
 					}
 					avatarBusy.Set(false)
-					errMsg.Set("选择图片失败：" + friendlyAuthError(pickErr.Error()))
+					errMsg.Set(trfPeek(sh, "settings.account.pick_avatar_failed", friendlyAuthErrorLang(pickErr.Error(), peekUILang(sh))))
 				})
 				return
 			}
@@ -303,10 +307,10 @@ func renderAccountTab(sh *ShellUI) {
 				}
 				avatarBusy.Set(false)
 				if upErr != nil {
-					errMsg.Set(friendlyAuthError(upErr.Error()))
+					errMsg.Set(friendlyAuthErrorLang(upErr.Error(), peekUILang(sh)))
 					return
 				}
-				setTransientStatus("头像已更新", 0)
+				setTransientStatus(trPeek(sh, "settings.account.avatar_updated"), 0)
 			})
 		}()
 	}
@@ -329,10 +333,10 @@ func renderAccountTab(sh *ShellUI) {
 				}
 				avatarBusy.Set(false)
 				if delErr != nil {
-					errMsg.Set(friendlyAuthError(delErr.Error()))
+					errMsg.Set(friendlyAuthErrorLang(delErr.Error(), peekUILang(sh)))
 					return
 				}
-				setTransientStatus("已移除头像", 0)
+				setTransientStatus(trPeek(sh, "settings.account.avatar_removed"), 0)
 			})
 		}()
 	}
@@ -345,19 +349,19 @@ func renderAccountTab(sh *ShellUI) {
 		next := newPwd.Peek()
 		conf := confirmPwd.Peek()
 		if cur == "" {
-			pwdErr.Set("请输入当前密码")
+			pwdErr.Set(trPeek(sh, "settings.account.err_cur_pwd_req"))
 			return
 		}
 		if len(next) < 8 {
-			pwdErr.Set("新密码长度至少 8 位")
+			pwdErr.Set(trPeek(sh, "auth.err_new_pwd_min"))
 			return
 		}
 		if len(next) > 128 {
-			pwdErr.Set("新密码长度不能超过 128 位")
+			pwdErr.Set(trPeek(sh, "auth.err_new_pwd_max"))
 			return
 		}
 		if next != conf {
-			pwdErr.Set("两次输入的新密码不一致")
+			pwdErr.Set(trPeek(sh, "auth.err_new_pwd_mismatch"))
 			return
 		}
 		pwdModalGen++
@@ -373,13 +377,13 @@ func renderAccountTab(sh *ShellUI) {
 				}
 				pwdSaving.Set(false)
 				if err != nil {
-					pwdErr.Set(friendlyAuthError(err.Error()))
+					pwdErr.Set(friendlyAuthErrorLang(err.Error(), peekUILang(sh)))
 					return
 				}
 				clearPwdForm()
 				changePwdOpen.Set(false)
 				errMsg.Set("")
-				setTransientStatus("密码已更新", pwdSuccessDismissDelay)
+				setTransientStatus(trPeek(sh, "settings.account.pwd_updated"), pwdSuccessDismissDelay)
 			})
 		}()
 	}
@@ -408,7 +412,7 @@ func renderAccountTab(sh *ShellUI) {
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text("账号").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(trFn(sh, "settings.tab.account")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
@@ -419,7 +423,7 @@ func renderAccountTab(sh *ShellUI) {
 
 		// Section 1: 个人资料 (64px circular avatar + upload/replace/remove)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("个人资料", nil)
+			sectionHeader(trFn(sh, "settings.account.sec_profile"), nil)
 			insetGroup(func() {
 				ui.Row().Style(
 					s.Width(s.Fill),
@@ -429,10 +433,11 @@ func renderAccountTab(sh *ShellUI) {
 					s.Gap(14),
 				).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(14), s.Grow(1), s.MinWidth(0)).Children(func() {
-						renderUserAvatarCircle(sh, 64, 24, "用户头像预览")
+						renderUserAvatarCircle(sh, 64, 24, trFn(sh, "settings.account.avatar_preview"))
 						ui.Dynamic(func() {
+							_ = activeUILang(sh)
 							u := sh.App.CurrentUser.Get()
-							nick := "未登录"
+							nick := tr(sh, "settings.account.not_signed_in")
 							email := ""
 							role := protocol.RoleUser
 							if u != nil {
@@ -468,12 +473,12 @@ func renderAccountTab(sh *ShellUI) {
 						ui.ButtonBase().
 							Label(func() string {
 								if avatarBusy.Get() {
-									return "上传中…"
+									return trLive(sh, "settings.account.uploading")
 								}
 								if hasCustomAvatar.Get() {
-									return "更换头像"
+									return trLive(sh, "settings.account.change_avatar")
 								}
-								return "上传头像"
+								return trLive(sh, "settings.account.upload_avatar")
 							}).
 							Disabled(avatarBusy).
 							Style(
@@ -495,18 +500,18 @@ func renderAccountTab(sh *ShellUI) {
 							Children(func() {
 								ui.Text(func() string {
 									if avatarBusy.Get() {
-										return "上传中…"
+										return trLive(sh, "settings.account.uploading")
 									}
 									if hasCustomAvatar.Get() {
-										return "更换头像"
+										return trLive(sh, "settings.account.change_avatar")
 									}
-									return "上传头像"
+									return trLive(sh, "settings.account.upload_avatar")
 								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 							})
 
 						ui.Show(hasCustomAvatar, func() {
 							ui.ButtonBase().
-								Label("移除头像").
+								Label(trFn(sh, "settings.account.remove_avatar")).
 								Disabled(avatarBusy).
 								Style(
 									s.Padding(5, 9),
@@ -518,7 +523,7 @@ func renderAccountTab(sh *ShellUI) {
 								).
 								OnClick(handleRemoveAvatar).
 								Children(func() {
-									ui.Text("移除头像").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+									ui.Text(trFn(sh, "settings.account.remove_avatar")).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 								})
 						})
 					})
@@ -528,10 +533,10 @@ func renderAccountTab(sh *ShellUI) {
 
 		// Section 2: 登录安全 (0 internal dividers)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("登录安全", nil)
+			sectionHeader(trFn(sh, "settings.account.sec_security"), nil)
 			insetGroup(func() {
-				insetRow("登录密码", "", false, func() {
-					ghostActionBtn(sh, "修改密码…", func() {
+				insetRow(trFn(sh, "settings.account.login_pwd"), "", false, func() {
+					ghostActionBtn(sh, trFn(sh, "settings.account.change_pwd_btn"), func() {
 						clearPwdForm()
 						changePwdOpen.Set(true)
 					})
@@ -541,16 +546,16 @@ func renderAccountTab(sh *ShellUI) {
 
 		// Section 3: 设备会话 (2 rows separated by indented subtle hairline)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("设备会话", nil)
+			sectionHeader(trFn(sh, "settings.account.sec_sessions"), nil)
 			insetGroup(func() {
-				insetRow("退出当前设备", "", true, func() {
-					ghostActionBtn(sh, "退出登录", func() {
+				insetRow(trFn(sh, "settings.account.logout_cur"), "", true, func() {
+					ghostActionBtn(sh, trFn(sh, "settings.account.logout_btn"), func() {
 						logoutCurrentConfirm.Set(true)
 					})
 				})
 				insetGroupDivider()
-				insetRow("退出全部设备", "使其他设备上的登录立即失效", true, func() {
-					dangerSoftBtn(sh, "全部退出", func() {
+				insetRow(trFn(sh, "settings.account.logout_all"), trFn(sh, "settings.account.logout_all_sub"), true, func() {
+					dangerSoftBtn(sh, trFn(sh, "settings.account.logout_all_btn"), func() {
 						logoutAllConfirm.Set(true)
 					})
 				})
@@ -562,8 +567,8 @@ func renderAccountTab(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:      changePwdOpen,
 		Size:      ModalSizeSM,
-		Title:     "修改登录密码",
-		A11yLabel: "修改登录密码弹窗",
+		Title:     trFn(sh, "settings.account.pwd_modal_title"),
+		A11yLabel: trFn(sh, "settings.account.pwd_modal_a11y"),
 		Saving:    pwdSaving,
 		OnClose: func() {
 			clearPwdForm()
@@ -571,15 +576,15 @@ func renderAccountTab(sh *ShellUI) {
 		},
 		Body: func(_ ui.Element) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-				modalField("当前密码", func() {
-					curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder("输入当前密码").Label("当前密码").Style(modalInputStyle())
+				modalField(trFn(sh, "settings.account.cur_pwd_label"), func() {
+					curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder(trFn(sh, "settings.account.cur_pwd_ph")).Label(trFn(sh, "settings.account.cur_pwd_label")).Style(modalInputStyle())
 					curPwdEl.Focus()
 				})
-				modalField("新密码", func() {
-					ui.TextInput(newPwd).Password(true).Placeholder("至少 8 位字符").Label("新密码").Style(modalInputStyle())
+				modalField(trFn(sh, "auth.new_pwd_label"), func() {
+					ui.TextInput(newPwd).Password(true).Placeholder(trFn(sh, "settings.account.new_pwd_ph")).Label(trFn(sh, "auth.new_pwd_label")).Style(modalInputStyle())
 				})
-				modalField("确认新密码", func() {
-					ui.TextInput(confirmPwd).Password(true).Placeholder("再次输入新密码").OnSubmit(submitChangePwd).Label("确认新密码").Style(modalInputStyle())
+				modalField(trFn(sh, "auth.confirm_new_pwd_label"), func() {
+					ui.TextInput(confirmPwd).Password(true).Placeholder(trFn(sh, "settings.account.confirm_pwd_ph")).OnSubmit(submitChangePwd).Label(trFn(sh, "auth.confirm_new_pwd_label")).Style(modalInputStyle())
 				})
 			})
 		},
@@ -589,30 +594,30 @@ func renderAccountTab(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, pwdSaving, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "common.cancel"), nil, pwdSaving, func() {
 				clearPwdForm()
 				changePwdOpen.Set(false)
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "保存", func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "common.save"), func() string {
 				if pwdSaving.Get() {
-					return "保存中…"
+					return trLive(sh, "common.saving")
 				}
-				return "保存"
+				return trLive(sh, "common.save")
 			}, pwdSaving, submitChangePwd)
 		},
 	})
 
 	// Destructive confirmation for Logout Current Device
 	fairyAlert(sh, AlertSpec{
-		Open:         logoutCurrentConfirm,
-		Severity:     AlertDestructive,
-		Icon:         svgLogout,
-		Title:        "退出当前设备？",
-		Message:      "退出后将清除本机登录状态与本地缓存，需重新登录。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "退出登录",
+		Open:           logoutCurrentConfirm,
+		Severity:       AlertDestructive,
+		Icon:           svgLogout,
+		Title:          trFn(sh, "settings.account.logout_cur_title"),
+		Message:        trFn(sh, "settings.account.logout_cur_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "settings.account.logout_btn"),
 		OnPrimary: func() {
 			resetOverlays()
 			go sh.App.Logout(context.Background(), false)
@@ -621,13 +626,13 @@ func renderAccountTab(sh *ShellUI) {
 
 	// Destructive confirmation for Logout All Devices
 	fairyAlert(sh, AlertSpec{
-		Open:         logoutAllConfirm,
-		Severity:     AlertDestructive,
-		Icon:         svgLogout,
-		Title:        "退出全部设备？",
-		Message:      "将退出当前设备及其他全部已登录设备，所有设备需重新登录。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "全部退出",
+		Open:           logoutAllConfirm,
+		Severity:       AlertDestructive,
+		Icon:           svgLogout,
+		Title:          trFn(sh, "settings.account.logout_all_title"),
+		Message:        trFn(sh, "settings.account.logout_all_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "settings.account.logout_all_btn"),
 		OnPrimary: func() {
 			resetOverlays()
 			go sh.App.Logout(context.Background(), true)
@@ -643,6 +648,11 @@ func renderAccountTab(sh *ShellUI) {
 // Plus a subtle bottom row for privacy-first local diagnostic log export.
 func renderPersonalPrefsTab(sh *ShellUI) {
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
+	initUILang := model.UILanguageSystem
+	if sh.App != nil && sh.App.UILanguagePref != nil {
+		initUILang = model.NormalizeUILanguagePref(sh.App.UILanguagePref.Peek())
+	}
+	uiLangSig := ui.NewSignal(initUILang)
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
 	initQHEnabled, initQHStart, initQHEnd := sh.App.QuietHoursPrefs()
 	quietEnabled := ui.NewSignal(initQHEnabled)
@@ -721,7 +731,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 						return
 					}
 					diagExportBusy.Set(false)
-					errMsg.Set("导出诊断日志失败，请稍后重试")
+					errMsg.Set(trPeek(sh, "settings.general.diag_failed"))
 				})
 				return
 			}
@@ -744,11 +754,11 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 				}
 				diagExportBusy.Set(false)
 				if writeErr != nil {
-					errMsg.Set("导出诊断日志失败，请稍后重试")
+					errMsg.Set(trPeek(sh, "settings.general.diag_failed"))
 					return
 				}
 				gen := diagStatusGen.Add(1)
-				diagStatusMsg.Set("诊断日志已导出")
+				diagStatusMsg.Set(trPeek(sh, "settings.general.diag_exported"))
 				if old := diagTimerMu.Swap(nil); old != nil {
 					old.Stop()
 				}
@@ -772,7 +782,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		endH := model.NormalizeQuietHour(end.Hour(), model.DefaultQuietHoursEnd)
 		errMsg.Set("")
 		if err := sh.App.SetQuietHours(enabled, startH, endH); err != nil {
-			errMsg.Set("保存安静时段失败：" + err.Error())
+			errMsg.Set(trfPeek(sh, "settings.general.qh_save_failed", err.Error()))
 		}
 	}
 
@@ -788,6 +798,32 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		}
 		_ = sh.App.SetAppearance(appearanceIndexToMode(idx))
 	})
+	// Persist UI Language immediately when Select changes (zero-restart hot switch across all 5 surfaces)
+	syncingUILangFromApp := false
+	uiLangInit := false
+	ui.Watch(uiLangSig.Get, func(val, prev string) {
+		if !uiLangInit {
+			uiLangInit = true
+			return
+		}
+		if syncingUILangFromApp || val == prev {
+			return
+		}
+		if err := sh.App.SetUILanguage(val); err != nil {
+			errMsg.Set(trfPeek(sh, "inspector.save_failed", err.Error()))
+		}
+	})
+	if sh.App != nil && sh.App.UILanguagePref != nil {
+		ui.Watch(sh.App.UILanguagePref.Get, func(pref, _ string) {
+			norm := model.NormalizeUILanguagePref(pref)
+			if syncingUILangFromApp || uiLangSig.Peek() == norm {
+				return
+			}
+			syncingUILangFromApp = true
+			uiLangSig.Set(norm)
+			syncingUILangFromApp = false
+		})
+	}
 	// Persist Quiet Hours immediately when toggled or hour bounds change (skip initial mount callback)
 	syncingQuietFromApp := false
 	quietEnabledInit := false
@@ -876,7 +912,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			return
 		}
 		if err := sh.App.SetAutoUpdate(on); err != nil {
-			errMsg.Set("保存失败：" + err.Error())
+			errMsg.Set(trfPeek(sh, "inspector.save_failed", err.Error()))
 			autoUpdateReverting = true
 			autoUpdate.Set(prev)
 			return
@@ -965,63 +1001,89 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text("通用").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(trFn(sh, "settings.tab.general")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
 		})
 
-		// Section 1: 外观
+		// Section 1: 外观 & 语言 (V3.2 Appearance + Language insetGroup)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("外观", nil)
+			sectionHeader(trFn(sh, "settings.general.sec_appearance"), nil)
 			insetGroup(func() {
-				insetRow("外观", "", false, func() {
-					ui.Segmented(appearanceIdx, "自动", "浅色", "深色").Label("外观")
+				insetRow(trFn(sh, "settings.general.sec_appearance"), "", false, func() {
+					ui.Dynamic(func() {
+						lang := activeUILang(sh)
+						ui.Segmented(
+							appearanceIdx,
+							trLang(lang, "settings.general.appearance_auto"),
+							trLang(lang, "settings.general.appearance_light"),
+							trLang(lang, "settings.general.appearance_dark"),
+						).Label(trLang(lang, "settings.general.sec_appearance"))
+					})
+				})
+				insetGroupDivider()
+				insetRow(trFn(sh, "lang.label"), "", false, func() {
+					ui.Dynamic(func() {
+						lang := activeUILang(sh)
+						ui.SelectNamed(uiLangSig, languagePrefValues(), func(v string) string {
+							return languagePrefLabel(lang, v)
+						}).
+							Label(trLang(lang, "lang.label")).
+							Style(s.MinWidth(160), s.Height(30), s.Radius(7))
+					})
 				})
 			})
 		})
 
 		// Section 2: 通知 (V2.5-A 本地安静时段)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("通知", nil)
+			sectionHeader(trFn(sh, "settings.general.sec_notifications"), nil)
 			insetGroup(func() {
 				insetRow(
-					"通知安静时段",
-					"开启后在设定时段内仍会执行提醒与接收回复，但暂停弹出桌面通知和提示音",
+					trFn(sh, "settings.general.qh_title"),
+					trFn(sh, "settings.general.qh_sub"),
 					false,
 					func() {
-						fairySwitch(quietEnabled, "").Label("通知安静时段")
+						fairySwitch(quietEnabled, "").Label(trFn(sh, "settings.general.qh_title"))
 					},
 				)
 				ui.Show(quietEnabled, func() {
 					insetGroupDivider()
-					insetRow("安静时段", "", false, func() {
+					insetRow(trFn(sh, "settings.general.qh_range_label"), "", false, func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 							ui.TimeInput(quietStartSig).
-								Label("安静时段开始").
+								Label(trFn(sh, "settings.general.qh_start_a11y")).
 								Style(s.Width(112), tnumAttr())
-							ui.Text("至").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+							ui.Text(trFn(sh, "settings.general.qh_to")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 							ui.Show(func() bool {
 								shVal := quietStartSig.Get().Hour()
 								ehVal := quietEndSig.Get().Hour()
-								return model.QuietHoursCrossesMidnight(shVal, ehVal)
+								return !isEnglishUI(sh) && model.QuietHoursCrossesMidnight(shVal, ehVal)
 							}, func() {
-								ui.Text("次日").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+								ui.Text(trFn(sh, "settings.general.qh_next_day")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 							})
 							ui.TimeInput(quietEndSig).
-								Label("安静时段结束").
+								Label(trFn(sh, "settings.general.qh_end_a11y")).
 								Style(s.Width(112), tnumAttr())
+							ui.Show(func() bool {
+								shVal := quietStartSig.Get().Hour()
+								ehVal := quietEndSig.Get().Hour()
+								return isEnglishUI(sh) && model.QuietHoursCrossesMidnight(shVal, ehVal)
+							}, func() {
+								ui.Text(trFn(sh, "settings.general.qh_next_day")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+							})
 						})
 					})
 				})
 			})
 		})
 
-		// Section 3: 快捷键 (V6.0 瞬时悬浮问 + 全局唤起 Fairy，支持删除置空与全中文录制胶囊)
+		// Section 3: 快捷键 (V6.0 瞬时悬浮问 + 全局唤起 Fairy，支持删除置空与双语录制胶囊)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("快捷键", func() {
+			sectionHeader(trFn(sh, "settings.general.sec_shortcuts"), func() {
 				ui.Show(func() bool { return activeRecorder.Get() != "" }, func() {
-					ui.Text(shortcutRecordingHintText).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+					ui.Text(trFn(sh, "shortcut.recording_hint")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				})
 				ui.Show(func() bool { return activeRecorder.Get() == "" && statusMsg.Get() != "" }, func() {
 					ui.Text(statusMsg).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(emeraldBadgeTextColor()))
@@ -1031,8 +1093,8 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 				renderShortcutSettingRow(shortcutSettingRowOpts{
 					sh:              sh,
 					id:              "quickchat",
-					title:           "瞬时悬浮问（QuickChat）",
-					sub:             "在任意应用上方呼出轻量悬浮提问窗",
+					titleKey:        "settings.general.sc_quickchat_title",
+					subKey:          "settings.general.sc_quickchat_sub",
 					sig:             qcShortcutSig,
 					defaultShortcut: defaultQCShortcut,
 					defaultAcc:      quickchat.DefaultShortcutForPlatform(platformName),
@@ -1048,8 +1110,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 				renderShortcutSettingRow(shortcutSettingRowOpts{
 					sh:              sh,
 					id:              "global",
-					title:           "全局唤起 Fairy",
-					sub:             "",
+					titleKey:        "settings.general.sc_main_title",
 					sig:             shortcutSig,
 					defaultShortcut: defaultShortcut,
 					defaultAcc:      quickchat.DefaultMainShortcut,
@@ -1071,16 +1132,16 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
 			insetGroup(func() {
 				insetRow(
-					"导出诊断日志",
-					"仅包含脱敏后的运行状态与操作轨迹，不含任何聊天内容、文件路径或凭据，不会自动上传",
+					trFn(sh, "settings.diag.save_title"),
+					trFn(sh, "settings.general.diag_sub"),
 					false,
 					func() {
 						ui.ButtonBase().
 							Label(func() string {
 								if diagExportBusy.Get() {
-									return "导出中…"
+									return trLive(sh, "settings.general.exporting")
 								}
-								return "导出…"
+								return trLive(sh, "settings.general.export_btn")
 							}).
 							Disabled(diagExportBusy).
 							Style(
@@ -1102,9 +1163,9 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 							Children(func() {
 								ui.Text(func() string {
 									if diagExportBusy.Get() {
-										return "导出中…"
+										return trLive(sh, "settings.general.exporting")
 									}
-									return "导出…"
+									return trLive(sh, "settings.general.export_btn")
 								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 							})
 					},
@@ -1156,7 +1217,7 @@ func watchShortcutRecorder(
 				return
 			}
 			if otherAccFn != nil && quickchat.ShortcutsConflict(acc, otherAccFn(), platformName) {
-				conflictMsg.Set(shortcutConflictNotice)
+				conflictMsg.Set(tUI("shortcut.conflict_notice"))
 				reverting = true
 				sig.Set(prev)
 				return
@@ -1164,7 +1225,7 @@ func watchShortcutRecorder(
 		}
 		if onRegister != nil {
 			if err := onRegister(acc); err != nil {
-				conflictMsg.Set(shortcutConflictNotice)
+				conflictMsg.Set(tUI("shortcut.conflict_notice"))
 				reverting = true
 				sig.Set(prev)
 				return
@@ -1178,63 +1239,57 @@ func watchShortcutRecorder(
 						log.Printf("desktop: rollback OS shortcut to %q failed after persist error: %v", prevAcc, rbErr)
 					}
 				}
-				errMsg.Set("保存失败：" + err.Error())
+				errMsg.Set(tUIf("inspector.save_failed", err.Error()))
 				reverting = true
 				sig.Set(prev)
 				return
 			}
 		}
 		if acc == "" {
-			statusMsg.Set(shortcutClearedNotice)
+			statusMsg.Set(tUI("shortcut.cleared_notice"))
 			return
 		}
-		statusMsg.Set(shortcutUpdatedNotice)
+		statusMsg.Set(tUI("shortcut.updated_notice"))
 	})
 }
 
 func updateRowSubtitle(snap UpdateSnapshot, autoOn bool) string {
 	switch snap.Status {
 	case UpdateStatusChecking:
-		return msgUpdateChecking
+		return tUI("updater.checking")
 	case UpdateStatusUpToDate:
-		return msgUpdateUpToDate
+		return tUI("updater.up_to_date")
 	case UpdateStatusUnconfigured:
-		return msgUpdateUnconfigured
+		return tUI("updater.unconfigured")
 	case UpdateStatusAvailable:
 		if snap.AvailableVersion != "" {
-			return "发现新版本 Fairy " + snap.AvailableVersion
+			return tUIf("updater.available_ver", snap.AvailableVersion)
 		}
-		return "发现新版本"
+		return tUI("updater.available")
 	case UpdateStatusMandatoryRequired:
-		return msgUpdateMandatorySubtitle
+		return tUI("updater.mandatory_subtitle")
 	case UpdateStatusDownloading:
-		if snap.Message != "" {
-			return snap.Message
-		}
-		return fmt.Sprintf("正在下载更新… %d%%", snap.DownloadPercent)
+		return tUIf("updater.downloading_pct", snap.DownloadPercent)
 	case UpdateStatusVerifying:
-		return "正在校验安装包…"
+		return tUI("updater.verifying")
 	case UpdateStatusReadyToRelaunch:
-		return msgUpdateReadyToRelaunch
+		return tUI("updater.ready_to_relaunch")
 	case UpdateStatusVerifyFailed:
-		return msgUpdateVerifyFailed
+		return tUI("updater.verify_failed")
 	case UpdateStatusFallbackFolderOpened:
-		return "已下载新版安装包，请手动覆盖后重启"
+		return tUI("settings.updates.fallback_sub")
 	case UpdateStatusCheckFailed:
-		if snap.Message != "" {
-			return snap.Message
+		if snap.Message == msgUpdateSyncDefer || snap.Message == trLang(model.LangEn, "updater.sync_defer") {
+			return tUI("updater.sync_defer")
 		}
-		return msgUpdateCheckFailed
+		return tUI("updater.check_failed")
 	case UpdateStatusError:
-		if snap.Message != "" {
-			return snap.Message
-		}
-		return msgUpdateDownloadFailed
+		return tUI("updater.download_failed")
 	default:
 		if autoOn {
-			return "自动检查更新已开启"
+			return tUI("settings.updates.auto_on")
 		}
-		return "自动检查更新已关闭"
+		return tUI("settings.updates.auto_off")
 	}
 }
 
@@ -1278,7 +1333,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 	}
 
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		sectionHeader("关于与更新", nil)
+		sectionHeader(trFn(sh, "settings.updates.sec_title"), nil)
 		insetGroup(func() {
 			// Primary row: 40px Obsidian Clover brand mark + Fairy <version> + subtitle | 检查更新 + 自动检查更新 Switch
 			ui.Row().Style(
@@ -1289,7 +1344,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 				s.Gap(16),
 			).Children(func() {
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
-					renderObsidianCloverMark(40)
+					renderObsidianCloverMark(40, sh)
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 						ui.Text("Fairy "+buildinfo.DisplayVersion()).Style(
 							s.FontSize(13.5),
@@ -1297,6 +1352,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 							s.TextColor(s.Palette.Text),
 						)
 						ui.Text(func() string {
+							_ = activeUILang(sh)
 							return updateRowSubtitle(getSnap(), autoUpdate.Get())
 						}).Style(
 							s.FontSize(12),
@@ -1307,7 +1363,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 				})
 				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.NoShrink(true)).Children(func() {
 					ui.ButtonBase().
-						Label("检查更新").
+						Label(trFn(sh, "settings.updates.check_btn")).
 						Disabled(checkBusyMemo).
 						Style(
 							s.MinHeight(28),
@@ -1328,14 +1384,14 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 						Children(func() {
 							ui.Text(func() string {
 								if getSnap().Status == UpdateStatusChecking {
-									return "检查中…"
+									return trLive(sh, "settings.updates.checking_btn")
 								}
-								return "检查更新"
+								return trLive(sh, "settings.updates.check_btn")
 							}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 						})
 					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text("自动更新").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-						fairySwitch(autoUpdate, "").Label("自动检查更新")
+						ui.Text(trFn(sh, "settings.updates.auto_label")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						fairySwitch(autoUpdate, "").Label(trFn(sh, "settings.updates.auto_a11y"))
 					})
 				})
 			})
@@ -1343,38 +1399,33 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 			// Non-intrusive embedded update card (V5.2)
 			ui.Show(func() bool { return shouldShowEmbeddedUpdateCard(getSnap().Status) }, func() {
 				insetGroupDivider()
-				ui.Box().Label("版本更新卡片").Style(
+				ui.Box().Label(trFn(sh, "settings.updates.card_a11y")).Style(
 					s.Width(s.Fill),
 					s.Padding(14, 16),
 				).Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						snap := getSnap()
 						switch snap.Status {
 						case UpdateStatusUnconfigured:
 							// Owner + UI&UX requirement: gentle neutral inline notice, zero red box, zero technical terms.
-							flatInlineNotice(s.Palette.TextMuted, subtleFillColor(), msgUpdateUnconfigured)
+							flatInlineNotice(s.Palette.TextMuted, subtleFillColor(), tr(sh, "updater.unconfigured"))
 
 						case UpdateStatusCheckFailed:
-							msg := snap.Message
-							if msg == "" {
-								msg = msgUpdateCheckFailed
-							}
+							msg := localizeUpdateSnapshotMessage(sh, snap)
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msg)
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-									ghostActionBtn(sh, "重试", triggerManualCheck)
+									ghostActionBtn(sh, tr(sh, "common.retry"), triggerManualCheck)
 								})
 							})
 
 						case UpdateStatusError:
-							msg := snap.Message
-							if msg == "" {
-								msg = msgUpdateDownloadFailed
-							}
+							msg := localizeUpdateSnapshotMessage(sh, snap)
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msg)
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-									ghostActionBtn(sh, "重试", func() {
+									ghostActionBtn(sh, tr(sh, "common.retry"), func() {
 										if sh.Updater != nil {
 											if snap.AvailableVersion != "" {
 												sh.Updater.StartUpdate()
@@ -1388,9 +1439,9 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 
 						case UpdateStatusVerifyFailed:
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msgUpdateVerifyFailed)
+								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), tr(sh, "updater.verify_failed"))
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-									ghostActionBtn(sh, "重试", func() {
+									ghostActionBtn(sh, tr(sh, "common.retry"), func() {
 										if sh.Updater != nil {
 											if snap.AvailableVersion != "" {
 												sh.Updater.StartUpdate()
@@ -1406,13 +1457,13 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-										ui.Text("发现新版本 Fairy "+snap.AvailableVersion).Style(
+										ui.Text(trf(sh, "updater.available_ver", snap.AvailableVersion)).Style(
 											s.FontSize(13.5),
 											s.FontWeight(s.Semibold),
 											s.TextColor(s.Palette.Text),
 										)
 										if snap.Mandatory {
-											statusPill("需要更新", reauthBadgeTextColor(), reauthBadgeBgColor())
+											statusPill(tr(sh, "settings.updates.mandatory_pill"), reauthBadgeTextColor(), reauthBadgeBgColor())
 										}
 									})
 									if snap.ReleasedAt != "" {
@@ -1420,7 +1471,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 									}
 								})
 								if snap.Mandatory {
-									ui.Text(msgUpdateMandatorySubtitle).Style(
+									ui.Text(tr(sh, "updater.mandatory_subtitle")).Style(
 										s.FontSize(12.5),
 										s.TextColor(reauthBadgeTextColor()),
 									)
@@ -1440,18 +1491,18 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 									})
 								}
 								ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-									primaryActionBtn(sh, "立即更新", nil, func() {
+									primaryActionBtn(sh, tr(sh, "settings.updates.update_now"), nil, func() {
 										if sh.Updater != nil {
 											sh.Updater.StartUpdate()
 										}
 									})
 									if !snap.Mandatory {
-										ghostActionBtn(sh, "稍后提醒", func() {
+										ghostActionBtn(sh, tr(sh, "settings.updates.remind_later"), func() {
 											if sh.Updater != nil {
 												sh.Updater.RemindLater()
 											}
 										})
-										textLinkBtn("跳过此版本", s.Palette.TextMuted, func() {
+										textLinkBtn(tr(sh, "settings.updates.skip_version"), s.Palette.TextMuted, func() {
 											if sh.Updater != nil {
 												sh.Updater.SkipAvailableVersion()
 											}
@@ -1468,12 +1519,9 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 							if pct > 100 {
 								pct = 100
 							}
-							label := snap.Message
+							label := localizeUpdateSnapshotMessage(sh, snap)
 							if snap.Status == UpdateStatusVerifying {
-								label = "正在校验安装包…"
 								pct = 100
-							} else if label == "" {
-								label = fmt.Sprintf("正在下载更新… %d%%", snap.DownloadPercent)
 							}
 							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 								ui.Text(label).Style(
@@ -1501,20 +1549,20 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 							})
 
 						case UpdateStatusReadyToRelaunch:
-							title := msgUpdateReadyToRelaunch
+							title := tr(sh, "updater.ready_to_relaunch")
 							if snap.AvailableVersion != "" {
-								title = fmt.Sprintf("Fairy %s 已准备就绪，重启后生效", snap.AvailableVersion)
+								title = trf(sh, "settings.updates.ready_ver", snap.AvailableVersion)
 							}
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 								flatInlineNotice(emeraldBadgeTextColor(), emeraldBadgeBgColor(), title)
 								ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-									primaryActionBtn(sh, "立即重启完成更新", nil, func() {
+									primaryActionBtn(sh, tr(sh, "settings.updates.relaunch_now"), nil, func() {
 										if sh.Updater != nil {
 											sh.Updater.RelaunchNow()
 										}
 									})
 									if !snap.Mandatory {
-										ghostActionBtn(sh, "稍后重启", func() {
+										ghostActionBtn(sh, tr(sh, "settings.updates.relaunch_later"), func() {
 											if sh.Updater != nil {
 												sh.Updater.RemindLater()
 											}
@@ -1525,9 +1573,9 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 
 						case UpdateStatusFallbackFolderOpened:
 							ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), msgUpdateFallbackReadOnly)
+								flatInlineNotice(reauthBadgeTextColor(), reauthBadgeBgColor(), tr(sh, "updater.fallback_readonly"))
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-									ghostActionBtn(sh, "打开安装包文件夹", func() {
+									ghostActionBtn(sh, tr(sh, "settings.updates.open_folder"), func() {
 										if sh.Updater != nil {
 											sh.Updater.RevealFallbackInstaller()
 										}
@@ -1551,13 +1599,14 @@ func renderPersonalUsageTab(sh *ShellUI) {
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("用量").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, "刷新用量", "刷新用量", "arrow.clockwise", svgRefresh, 14, false, func() {
+			ui.Text(trFn(sh, "settings.tab.usage")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			renderIconButton(sh, trFn(sh, "settings.usage.refresh_a11y"), trFn(sh, "settings.usage.refresh_a11y"), "arrow.clockwise", svgRefresh, 14, false, func() {
 				go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 			})
 		})
 
 		ui.Dynamic(func() {
+			_ = activeUILang(sh)
 			usage := sh.App.MyUsage.Get()
 			bots := sh.App.Bots.Get()
 			curPeriod := periodIdx.Get()
@@ -1570,8 +1619,8 @@ func renderPersonalUsageTab(sh *ShellUI) {
 						s.Justify(s.Center),
 						s.Gap(12),
 					).Children(func() {
-						ui.Text("暂无用量记录").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-						ghostActionBtn(sh, "加载用量", func() {
+						ui.Text(tr(sh, "settings.usage.empty")).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+						ghostActionBtn(sh, tr(sh, "settings.usage.load_btn"), func() {
 							go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 						})
 					})
@@ -1581,22 +1630,22 @@ func renderPersonalUsageTab(sh *ShellUI) {
 
 			// Section 1: Pure USD 3-Column Overview inside Inset Group (ZERO CNY, ZERO technical terms)
 			ui.Column().Style(s.Width(s.Fill)).Children(func() {
-				sectionHeader("费用概览（USD）", nil)
+				sectionHeader(tr(sh, "settings.usage.cost_overview"), nil)
 				renderInsetCostSelector([]metricCellData{
 					{
-						Label:    "今日",
+						Label:    tr(sh, "settings.usage.today"),
 						Value:    formatUSDMicros(usage.Today.Total.CostUSDMicros),
 						Selected: curPeriod == 0,
 						OnClick:  func() { periodIdx.Set(0) },
 					},
 					{
-						Label:    "本月",
+						Label:    tr(sh, "settings.usage.this_month"),
 						Value:    formatUSDMicros(usage.ThisMonth.Total.CostUSDMicros),
 						Selected: curPeriod == 1,
 						OnClick:  func() { periodIdx.Set(1) },
 					},
 					{
-						Label:    "累计",
+						Label:    tr(sh, "settings.usage.all_time"),
 						Value:    formatUSDMicros(usage.AllTime.Total.CostUSDMicros),
 						Selected: curPeriod == 2,
 						OnClick:  func() { periodIdx.Set(2) },
@@ -1616,11 +1665,11 @@ func renderPersonalUsageTab(sh *ShellUI) {
 
 			// Section 2: Per-bot pure USD distribution inside Inset Group
 			ui.Column().Style(s.Width(s.Fill)).Children(func() {
-				sectionHeader("按助手分布", nil)
+				sectionHeader(tr(sh, "settings.usage.by_bot"), nil)
 				insetGroup(func() {
 					if len(active.ByBot) == 0 {
 						ui.Row().Style(s.Width(s.Fill), s.Padding(28, 16), s.Justify(s.Center)).Children(func() {
-							ui.Text("暂无用量记录").Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
+							ui.Text(tr(sh, "settings.usage.empty")).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
 						})
 						return
 					}

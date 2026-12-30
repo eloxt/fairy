@@ -8,6 +8,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/eloxt/fairy/desktop/model"
 )
 
 const (
@@ -25,13 +27,15 @@ type hugeMessageChunk struct {
 type hugeMessageModalState struct {
 	Open     *ui.Signal[bool]
 	Title    *ui.Signal[string]
+	TitleKey *ui.Signal[string]
 	FullText *ui.Signal[string]
 }
 
 func newHugeMessageModalState() *hugeMessageModalState {
 	return &hugeMessageModalState{
 		Open:     ui.NewSignal(false),
-		Title:    ui.NewSignal("完整消息"),
+		Title:    ui.NewSignal(""),
+		TitleKey: ui.NewSignal("huge.title"),
 		FullText: ui.NewSignal(""),
 	}
 }
@@ -40,10 +44,31 @@ func (m *hugeMessageModalState) Show(title, content string) {
 	if m == nil {
 		return
 	}
-	if strings.TrimSpace(title) == "" {
-		title = "完整消息"
+	trimmed := strings.TrimSpace(title)
+	switch trimmed {
+	case "", trLang(model.LangZhHans, "huge.title"), trLang(model.LangEn, "huge.title"):
+		m.TitleKey.Set("huge.title")
+		m.Title.Set("")
+	case trLang(model.LangZhHans, "huge.full_content_title"), trLang(model.LangEn, "huge.full_content_title"):
+		m.TitleKey.Set("huge.full_content_title")
+		m.Title.Set("")
+	default:
+		m.TitleKey.Set("")
+		m.Title.Set(trimmed)
 	}
-	m.Title.Set(title)
+	m.FullText.Set(content)
+	m.Open.Set(true)
+}
+
+func (m *hugeMessageModalState) ShowKey(titleKey, content string) {
+	if m == nil {
+		return
+	}
+	if strings.TrimSpace(titleKey) == "" {
+		titleKey = "huge.title"
+	}
+	m.TitleKey.Set(titleKey)
+	m.Title.Set("")
 	m.FullText.Set(content)
 	m.Open.Set(true)
 }
@@ -314,7 +339,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 		btnTextCol = s.Hex("#FFFFFF")
 	}
 	ui.Row().
-		Label("超长消息折叠提示").
+		Label(trFn(sh, "huge.folded_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MarginTop(4),
@@ -328,7 +353,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 			s.Gap(8),
 		).
 		Children(func() {
-			ui.Textf("内容较长，已折叠后续 %s（共 %s）", formatByteSizeHuman(omittedBytes), formatByteSizeHuman(len(fullContent))).Style(
+			ui.Text(trfFn(sh, "huge.folded_summary", formatByteSizeHuman(omittedBytes), formatByteSizeHuman(len(fullContent)))).Style(
 				s.Grow(1),
 				s.MinWidth(0),
 				s.FontSize(12),
@@ -336,7 +361,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 				tnumAttr(),
 			)
 			ui.ButtonBase().
-				Label("查看全文").
+				Label(trFn(sh, "huge.view_full")).
 				Style(
 					s.MinHeight(26),
 					s.Padding(4, 10),
@@ -353,11 +378,11 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 				).
 				OnClick(func() {
 					if modal != nil {
-						modal.Show("完整消息内容", fullContent)
+						modal.ShowKey("huge.full_content_title", fullContent)
 					}
 				}).
 				Children(func() {
-					ui.Text("查看全文").Style(
+					ui.Text(trFn(sh, "huge.view_full")).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.TextColor(btnTextCol),
@@ -394,14 +419,27 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 
 	// A-15: V6.1 XL 680 Full-Text Viewer (removes hardcoded 740x580, 0.5dip list border, in-place green copy)
 	fairyModal(sh, ModalSpec{
-		Open:          m.Open,
-		Size:          ModalSizeXL,
-		Title:         m.Title,
-		A11yLabel:     "完整消息全文弹窗",
+		Open: m.Open,
+		Size: ModalSizeXL,
+		Title: func() string {
+			lang := activeUILang(sh)
+			if k := m.TitleKey.Get(); k != "" {
+				return trLang(lang, k)
+			}
+			if t := strings.TrimSpace(m.Title.Get()); t != "" {
+				return t
+			}
+			return trLang(lang, "huge.title")
+		},
+		A11yLabel: func() string {
+			return trLang(activeUILang(sh), "huge.modal_a11y")
+		},
 		NoBodyPadding: true,
 		Subtitle: func() string {
+			lang := activeUILang(sh)
 			full := m.FullText.Get()
-			return fmt.Sprintf("%s · %d 段", formatByteSizeHuman(len(full)), len(chunksMemo.Get()))
+			nChunks := len(chunksMemo.Get())
+			return trCountLang(lang, nChunks, "huge.subtitle_one", "huge.subtitle", formatByteSizeHuman(len(full)), nChunks)
 		},
 		OnClose: func() {
 			m.Close()
@@ -443,15 +481,18 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 			})
 		},
 		CustomFooter: func() {
-			fairyModalFooter(sh, true,
-				func() {
-					modalCopyButton(sh, "复制全文", func() string { return m.FullText.Peek() }, false)
-				},
-				func() {
-					ghostActionBtn(sh, "关闭", func() { m.Close() })
-				},
-				nil,
-			)
+			ui.Dynamic(func() {
+				lang := activeUILang(sh)
+				fairyModalFooter(sh, true,
+					func() {
+						modalCopyButton(sh, trLang(lang, "huge.copy_full"), func() string { return m.FullText.Peek() }, false)
+					},
+					func() {
+						ghostActionBtn(sh, trLang(lang, "common.close"), func() { m.Close() })
+					},
+					nil,
+				)
+			})
 		},
 	})
 }

@@ -19,10 +19,10 @@ import (
 )
 
 var (
-	ErrUnsafeURLScheme      = errors.New("不支持或存在安全风险的链接协议，仅允许 http/https")
-	ErrNoAuthorizedDirs     = errors.New("尚未在设置中添加授权文件夹，无法访问本地路径")
-	ErrOutsideAuthorizedDir = errors.New("目标路径不在已授权文件夹范围内，已拒绝访问")
-	ErrSensitiveFileBlocked = errors.New(filesecurity.SensitiveBlockUserMessage)
+	ErrUnsafeURLScheme      error = &localizedSentinelError{key: "ct.open.err_unsafe_url"}
+	ErrNoAuthorizedDirs     error = &localizedSentinelError{key: "ct.open.err_no_auth_dirs"}
+	ErrOutsideAuthorizedDir error = &localizedSentinelError{key: "ct.open.err_outside_dir"}
+	ErrSensitiveFileBlocked error = &localizedSentinelError{key: "ct.files.sensitive_blocked"}
 )
 
 const MaxOpenAppNameRunes = 128
@@ -98,21 +98,21 @@ func AssignAuthorizedDirAliases(dirs []string) []AuthorizedDirAlias {
 func ValidateOpenResourceAppName(raw string) (string, error) {
 	target := strings.TrimSpace(raw)
 	if target == "" {
-		return "", errors.New("应用名称不能为空")
+		return "", errors.New(ctT("ct.open.err_app_empty"))
 	}
 	if utf8.RuneCountInString(target) > MaxOpenAppNameRunes {
-		return "", fmt.Errorf("应用名称超过最大长度限制（%d 字符）", MaxOpenAppNameRunes)
+		return "", errors.New(ctTf("ct.open.err_app_too_long", MaxOpenAppNameRunes))
 	}
 	if strings.HasPrefix(target, "-") {
-		return "", errors.New("应用名称不能以 '-' 开头")
+		return "", errors.New(ctT("ct.open.err_app_dash"))
 	}
 	for _, r := range target {
 		if r < 0x20 || r == 0x7F {
-			return "", errors.New("应用名称包含非法控制字符")
+			return "", errors.New(ctT("ct.open.err_app_ctrl"))
 		}
 	}
 	if strings.ContainsAny(target, `/\;|&$<>`+"`") || strings.Contains(target, "..") {
-		return "", errors.New("应用名称包含非法字符，已拒绝启动。")
+		return "", errors.New(ctT("ct.open.err_app_illegal"))
 	}
 	return target, nil
 }
@@ -127,7 +127,7 @@ func ValidateOpenResourceURL(raw string) (string, error) {
 	}
 	for _, r := range s {
 		if r < 32 || r == 127 {
-			return "", errors.New("链接包含非法控制字符")
+			return "", errors.New(ctT("ct.open.err_url_ctrl"))
 		}
 	}
 	u, err := url.Parse(s)
@@ -138,7 +138,7 @@ func ValidateOpenResourceURL(raw string) (string, error) {
 	switch scheme {
 	case "http", "https":
 		if u.User != nil {
-			return "", errors.New("链接包含非法用户信息")
+			return "", errors.New(ctT("ct.open.err_url_userinfo"))
 		}
 		if strings.TrimSpace(u.Hostname()) == "" {
 			return "", ErrUnsafeURLScheme
@@ -165,7 +165,7 @@ func IsSensitivePath(p string) bool {
 func ResolveAuthorizedLocalPath(rawPath string, authorizedDirs []string) (string, error) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
-		return "", errors.New("本地路径不能为空")
+		return "", errors.New(ctT("ct.open.err_path_empty"))
 	}
 	if len(authorizedDirs) == 0 {
 		return "", ErrNoAuthorizedDirs
@@ -184,7 +184,7 @@ func ResolveAuthorizedLocalPath(rawPath string, authorizedDirs []string) (string
 		case errors.Is(err, filesecurity.ErrPathOutsideAuthorizedDirs), errors.Is(err, filesecurity.ErrInvalidPath):
 			return "", ErrOutsideAuthorizedDir
 		default:
-			return "", errors.New(sanitizeFSError("定位目标文件", err))
+			return "", errors.New(sanitizeFSError(ctT("ct.fs.action_locate"), err))
 		}
 	}
 	if IsSensitivePath(resolved.RealPath) {
@@ -194,7 +194,7 @@ func ResolveAuthorizedLocalPath(rawPath string, authorizedDirs []string) (string
 }
 
 // ErrAppNotFound indicates the requested application could not be located on this host.
-var ErrAppNotFound = errors.New("未找到已安装的应用")
+var ErrAppNotFound error = &localizedSentinelError{key: "ct.open.err_app_not_found"}
 
 type nativeResourceOpener struct{}
 
@@ -236,7 +236,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:     "open_resource",
 			OK:           false,
 			ErrorCode:    "canceled",
-			ErrorMessage: "打开资源已取消。",
+			ErrorMessage: ctT("ct.open.canceled"),
 		}
 	}
 	if !cfg.AllowOpenResource {
@@ -246,7 +246,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:     "open_resource",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "尚未开启打开网页、本地文件和应用权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。",
+			ErrorMessage: ctT("ct.open.disabled"),
 		}
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id.
@@ -257,7 +257,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:     "open_resource",
 			OK:           false,
 			ErrorCode:    "approval_required",
-			ErrorMessage: "当前处于分级授权模式，打开外部资源前需要先确认。",
+			ErrorMessage: ctT("ct.open.approval"),
 		}
 	}
 
@@ -272,7 +272,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:     "open_resource",
 			OK:           false,
 			ErrorCode:    "invalid_arguments",
-			ErrorMessage: "打开资源参数格式无效。",
+			ErrorMessage: ctT("ct.open.invalid_args"),
 		}
 	}
 	action := strings.ToLower(strings.TrimSpace(args.Action))
@@ -284,7 +284,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:     "open_resource",
 			OK:           false,
 			ErrorCode:    "invalid_arguments",
-			ErrorMessage: "打开目标不能为空。",
+			ErrorMessage: ctT("ct.open.target_empty"),
 		}
 	}
 
@@ -308,7 +308,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 				ToolName:     "open_resource",
 				OK:           false,
 				ErrorCode:    "open_failed",
-				ErrorMessage: sanitizeFSError("打开网页", err),
+				ErrorMessage: sanitizeFSError(ctT("ct.fs.action_open_url"), err),
 			}
 		}
 		displayHost := safeURL
@@ -320,7 +320,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ApprovalID: req.ApprovalID,
 			ToolName:   "open_resource",
 			OK:         true,
-			Summary:    fmt.Sprintf("已打开网页「%s」", displayHost),
+			Summary:    ctTf("ct.open.url_summary", displayHost),
 		}
 
 	case "file", "reveal":
@@ -347,18 +347,18 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 		if action == "reveal" {
 			opErr = e.deps.Resource.RevealItem(resolved)
 			if e.platform() == "darwin" || e.platform() == "macos" {
-				summary = fmt.Sprintf("已在访达中定位「%s」", base)
+				summary = ctTf("ct.open.reveal_finder", base)
 			} else {
-				summary = fmt.Sprintf("已在文件夹中定位「%s」", base)
+				summary = ctTf("ct.open.reveal_folder", base)
 			}
 		} else {
 			opErr = e.deps.Resource.OpenPath(resolved)
-			summary = fmt.Sprintf("已打开文件「%s」", base)
+			summary = ctTf("ct.open.file_summary", base)
 		}
 		if opErr != nil {
-			actionLabel := "打开本地文件"
+			actionLabel := ctT("ct.fs.action_open_file")
 			if action == "reveal" {
-				actionLabel = "定位本地文件"
+				actionLabel = ctT("ct.fs.action_reveal_file")
 			}
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
@@ -391,9 +391,9 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			}
 		}
 		if err := e.deps.Resource.LaunchApp(safeApp); err != nil {
-			msg := sanitizeFSError("启动应用", err)
-			if errors.Is(err, ErrAppNotFound) || strings.HasPrefix(err.Error(), "未找到已安装的应用") {
-				msg = fmt.Sprintf("未找到已安装的应用「%s」", safeApp)
+			msg := sanitizeFSError(ctT("ct.fs.action_launch_app"), err)
+			if errors.Is(err, ErrAppNotFound) {
+				msg = ctTf("ct.open.app_not_found_named", safeApp)
 			}
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
@@ -409,7 +409,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ApprovalID: req.ApprovalID,
 			ToolName:   "open_resource",
 			OK:         true,
-			Summary:    fmt.Sprintf("已打开应用「%s」", safeApp),
+			Summary:    ctTf("ct.open.app_summary", safeApp),
 		}
 
 	default:
@@ -419,7 +419,7 @@ func (e *Executor) execOpenResource(ctx context.Context, cfg ConfigSnapshot, req
 			ToolName:     "open_resource",
 			OK:           false,
 			ErrorCode:    "invalid_arguments",
-			ErrorMessage: fmt.Sprintf("不支持的打开动作：%s", args.Action),
+			ErrorMessage: ctTf("ct.open.unsupported_action", args.Action),
 		}
 	}
 }

@@ -69,11 +69,11 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 
 	doPickAttachments := func() {
 		if sh.App.OfflineMode.Peek() {
-			sendErr.Set("当前处于离线只读模式")
+			sendErr.Set(model.T("err.offline_readonly"))
 			return
 		}
 		if botState != nil && len(botState.DraftAttachments.Peek()) >= protocol.MaxAttachmentsPerMessage {
-			botState.AttachmentNotice.Set(model.MaxAttachmentsExceededMessage)
+			botState.AttachmentNotice.Set(model.MaxAttachmentsExceededText())
 			return
 		}
 		picker := sh.PickAttachmentFiles
@@ -92,7 +92,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 
 	doSend := func() {
 		if sh.App.OfflineMode.Peek() {
-			sendErr.Set("当前处于离线只读模式")
+			sendErr.Set(model.T("err.offline_readonly"))
 			return
 		}
 		if sh.App.StreamingBotIDs.Peek()[bot.ID] {
@@ -101,11 +101,11 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 		if botState != nil {
 			drafts := botState.DraftAttachments.Peek()
 			if model.DraftHasUploading(drafts) {
-				sendErr.Set("附件正在上传中，请稍候")
+				sendErr.Set(trPeek(sh, "composer.att_uploading"))
 				return
 			}
 			if model.DraftHasFailed(drafts) {
-				sendErr.Set("存在上传失败的附件，请先重试或移除")
+				sendErr.Set(trPeek(sh, "composer.att_failed_exists"))
 				return
 			}
 		}
@@ -174,7 +174,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						s.Grow(1),
 						s.LineHeight(1.4),
 					)
-					renderIconButton(sh, "关闭附件提示", "关闭", "xmark", svgClose, 11, false, func() {
+					renderIconButton(sh, trFn(sh, "composer.close_att_notice"), trFn(sh, "common.close"), "xmark", svgClose, 11, false, func() {
 						botState.AttachmentNotice.Set("")
 					})
 				})
@@ -190,6 +190,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 
 		// V2.5-A Pending Scheduled Send Strip (32px height, 10px radius, 6px gap above composer)
 		ui.Dynamic(func() {
+			_ = activeUILang(sh)
 			ss, ok := sh.App.BotScheduledSends.Get()[bot.ID]
 			if !ok || !ss.IsActive() {
 				return
@@ -198,14 +199,14 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 			busy := sh.App.ScheduledSendBusyIDs.Get()[bot.ID]
 			loc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
 			stripText := model.FormatScheduledSendStripText(ss, loc, time.Now())
-			cancelTip := "取消自动发送"
+			cancelTip := tr(sh, "composer.cancel_autosend")
 			if offline {
-				cancelTip = "离线状态下暂无法修改待发送计划"
+				cancelTip = tr(sh, "composer.autosend_offline")
 			} else if busy {
-				cancelTip = "正在处理自动发送计划…"
+				cancelTip = tr(sh, "composer.autosend_busy")
 			}
 			ui.Row().
-				Label("待发送计划条").
+				Label(tr(sh, "composer.autosend_strip_a11y")).
 				Style(
 					s.Width(s.Fill),
 					s.Height(32),
@@ -234,7 +235,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						})
 
 					ui.ButtonBase().
-						Label("取消自动发送").
+						Label(tr(sh, "composer.cancel_autosend")).
 						Tooltip(cancelTip).
 						Disabled(offline || busy).
 						Style(
@@ -256,7 +257,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							}(bot.ID)
 						}).
 						Children(func() {
-							ui.Text("取消").Style(
+							ui.Text(tr(sh, "common.cancel")).Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.TextMuted),
@@ -266,7 +267,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 		})
 
 		// V6.3 Optical Floating Composer Dock (r16, 0.5dip hairline, Elevation 2 + 1.5dip zero-jitter FocusWithin ring)
-		ui.Column().Label("消息输入框容器").Style(
+		ui.Column().Label(trFn(sh, "composer.box_a11y")).Style(
 			s.Width(s.Fill),
 			s.Radius(16),
 			s.Background(elevatedSurfaceColor()),
@@ -286,15 +287,16 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					s.Exit(s.Collapse(true), s.Opacity(0)),
 				).Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						qt := bindings.QuoteTarget.Get()
 						if qt == nil {
 							return
 						}
 						who := botSyncedName(sh, bot.ID, bot.Name)
 						if qt.Role == protocol.MessageRoleUser {
-							who = "我"
+							who = tr(sh, "composer.me")
 						}
-						previewText := model.BuildAttachmentPreview(qt.Content, qt.Attachments)
+						previewText := localizeSidebarPreview(activeUILang(sh), model.BuildAttachmentPreview(qt.Content, qt.Attachments))
 						ui.Row().Style(
 							s.Width(s.Fill),
 							s.Padding(5, 8, 5, 10),
@@ -306,13 +308,13 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							s.Justify(s.SpaceBetween),
 							s.Gap(8),
 						).Children(func() {
-							ui.Textf("正在引用 %s (#%d)：%s", who, qt.Seq, truncateText(previewText, 72)).Style(
+							ui.Text(trf(sh, "composer.quoting", who, qt.Seq, truncateText(previewText, 72))).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.SingleLine(true),
 								s.Grow(1),
 							)
-							renderIconButton(sh, "取消引用", "取消引用", "xmark", svgClose, 12, false, func() {
+							renderIconButton(sh, tr(sh, "composer.cancel_quote"), tr(sh, "composer.cancel_quote"), "xmark", svgClose, 12, false, func() {
 								bindings.QuoteTarget.Set(nil)
 							})
 						})
@@ -332,8 +334,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 			).Children(func() {
 				// V6.0 Left compact '+' Add Attachment button (28x28 r7 borderless)
 				ui.ButtonBase().
-					Label("添加附件").
-					Tooltip("添加图片或文档").
+					Label(trFn(sh, "composer.add_attachment")).
+					Tooltip(trFn(sh, "composer.add_attachment_tip")).
 					Disabled(func() bool {
 						if sh.App.OfflineMode.Get() || sh.App.StreamingBotIDs.Get()[bot.ID] {
 							return true
@@ -360,7 +362,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 
 				ta := ui.TextAreaBase(bindings.ComposerText).
 					Lines(1, 5).
-					Placeholder("给 " + bot.Name + " 发消息").
+					Placeholder(trf(sh, "composer.placeholder", bot.Name)).
 					OnPaste(func(text string) bool {
 						if sh.App.OfflineMode.Peek() {
 							return false
@@ -443,15 +445,16 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					return false
 				})
 				ui.Effect(func() {
+					_ = activeUILang(sh)
 					if hasPendingQuestion.Get() {
-						ta.Placeholder("可直接回复提问内容…")
+						ta.Placeholder(tr(sh, "composer.placeholder_question"))
 						return
 					}
 					if hasPendingApproval.Get() {
-						ta.Placeholder("可直接回复确认、取消或修改要求…")
+						ta.Placeholder(tr(sh, "composer.placeholder_approval"))
 						return
 					}
-					ta.Placeholder("给 " + botSyncedName(sh, bot.ID, bot.Name) + " 发消息")
+					ta.Placeholder(trf(sh, "composer.placeholder", botSyncedName(sh, bot.ID, bot.Name)))
 				})
 				ta.FocusRing(false)
 				ta.Style(
@@ -468,8 +471,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				// Send / Stop circular button (28x28): V5.5 unified pure monochrome across all bots
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
 					ui.ButtonBase().
-						Label("停止生成").
-						Tooltip("停止生成").
+						Label(trFn(sh, "composer.stop")).
+						Tooltip(trFn(sh, "composer.stop")).
 						Style(
 							s.Size(28),
 							s.Radius(999),
@@ -490,8 +493,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						})
 				}, func() {
 					ui.ButtonBase().
-						Label("发送").
-						Tooltip("发送").
+						Label(trFn(sh, "composer.send")).
+						Tooltip(trFn(sh, "composer.send")).
 						Disabled(func() bool { return !canSend(true) }).
 						Style(
 							s.Size(28),

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/buildinfo"
@@ -126,7 +127,7 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 				mygo.Separator(),
 				{
 					ID:          "menu-settings",
-					Label:       "设置…",
+					Label:       trPeek(shellUI, "menu.settings"),
 					Accelerator: "CmdOrCtrl+,",
 					Click:       openSettings,
 				},
@@ -140,11 +141,11 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 			},
 		},
 		{
-			Label: "文件",
+			Label: trPeek(shellUI, "menu.file"),
 			Submenu: []*mygo.MenuItem{
 				{
 					ID:          "menu-new-bot",
-					Label:       "新建助手",
+					Label:       trPeek(shellUI, "menu.new_bot"),
 					Accelerator: "CmdOrCtrl+N",
 					Click:       openNewBot,
 				},
@@ -154,29 +155,29 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 		},
 		{Role: mygo.RoleEditMenu},
 		{
-			Label: "视图",
+			Label: trPeek(shellUI, "menu.view"),
 			Submenu: []*mygo.MenuItem{
 				{
 					ID:          "menu-palette",
-					Label:       "搜索",
+					Label:       trPeek(shellUI, "menu.search"),
 					Accelerator: "CmdOrCtrl+K",
 					Click:       togglePalette,
 				},
 				{
 					ID:          "menu-find",
-					Label:       "在当前对话中查找",
+					Label:       trPeek(shellUI, "menu.find_in_chat"),
 					Accelerator: "CmdOrCtrl+F",
 					Click:       toggleSearch,
 				},
 				{
 					ID:          "menu-sidebar",
-					Label:       "切换左栏图标模式",
+					Label:       trPeek(shellUI, "menu.toggle_sidebar"),
 					Accelerator: "CmdOrCtrl+\\",
 					Click:       toggleSidebar,
 				},
 				{
 					ID:          "menu-inspector",
-					Label:       "切换右侧栏",
+					Label:       trPeek(shellUI, "menu.toggle_inspector"),
 					Accelerator: "CmdOrCtrl+Shift+\\",
 					Click:       toggleInspector,
 				},
@@ -197,21 +198,28 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 func buildRecordingSafeAppMenu() *mygo.Menu {
 	placeholder := func() []*mygo.MenuItem {
 		return []*mygo.MenuItem{
-			{Label: "正在录制快捷键…", Disabled: true},
+			{Label: tUI("menu.recording_active"), Disabled: true},
 		}
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "Fairy", Submenu: placeholder()},
-		{Label: "文件", Submenu: placeholder()},
-		{Label: "编辑", Submenu: placeholder()},
-		{Label: "视图", Submenu: placeholder()},
-		{Label: "窗口", Submenu: placeholder()},
+		{Label: tUI("menu.file"), Submenu: placeholder()},
+		{Label: tUI("menu.edit"), Submenu: placeholder()},
+		{Label: tUI("menu.view"), Submenu: placeholder()},
+		{Label: tUI("menu.window"), Submenu: placeholder()},
 	})
 }
 
 func main() {
 	mygo.App.SetName("Fairy")
 	mygo.App.SetVersion(buildinfo.Version)
+	mygo.App.SetLanguages(model.LangZhHans, model.LangEn)
+	model.RegisterOSPreferredLanguagesFunc(func() []string {
+		if mygo.App.IsReady() {
+			return mygo.App.PreferredLanguages()
+		}
+		return nil
+	})
 	// Judge the updated start before opening local state so a failed database
 	// or settings initialization can still roll back to the previous build.
 	mygo.Updater.JudgeStart()
@@ -279,6 +287,16 @@ func main() {
 	appState.OnScheduleTriggeredNotify = func(ev protocol.ScheduleTriggeredEventData) {
 		desktopShell.NotifyScheduleTriggered(ev)
 	}
+	appState.OnLocaleChanged = func(_ string) {
+		mygo.RunOnMain(func() {
+			applyMyGoLocale(appState, mygo.App.SetLocale)
+			desktopShell.InstallNativeAppMenu()
+			desktopShell.RebuildTrayMenu()
+		})
+	}
+	mygo.App.OnLocaleChanged(func(_ string) {
+		appState.SyncSystemLocale(model.DetectOSLocale())
+	})
 
 	var uiCtx *ui.Context
 	appState.OnToast = func(title, desc, kind string) {
@@ -331,6 +349,9 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
+		// Re-resolve OS preferred language now that MyGo App is ready (first-frame zero flicker).
+		_ = appState.SyncSystemLocale(model.DetectOSLocale())
+		applyMyGoLocale(appState, mygo.App.SetLocale)
 		desktopShell.InstallNativeAppMenu()
 
 		desktopShell.InitTrayAndNotifications()
@@ -358,4 +379,14 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatalf("mygo run: %v", err)
 	}
+}
+
+// applyMyGoLocale applies the app's effective MyGo locale override.
+// When UILanguagePref is "system", it passes "" so MyGo clears any explicit override
+// and continues delivering OS locale change events.
+func applyMyGoLocale(appState *model.AppState, setLocale func(string)) {
+	if appState == nil || setLocale == nil {
+		return
+	}
+	setLocale(appState.MyGoLocaleOverride())
 }

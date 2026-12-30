@@ -24,8 +24,6 @@ import (
 const (
 	MaxCapturedImageWidth = 1024
 	DefaultJPEGQuality    = 78
-	// MacOSScreenPermissionRestartHint is the exact soft restart hint mandated by V5.1 / OPS-6.
-	MacOSScreenPermissionRestartHint = "开启后如状态未刷新，重启 Fairy 即可生效"
 )
 
 // ScreenRecordingStatus summarizes system screen capture permission for Settings UI.
@@ -207,7 +205,7 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "screen_capture",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "尚未开启截屏权限，请在「设置 → 权限 → 屏幕与剪贴板」中开启「允许截屏查看当前画面」。",
+			ErrorMessage: ctT("ct.screen.disabled"),
 		}
 	}
 
@@ -215,16 +213,17 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 	if plat == "darwin" || plat == "macos" {
 		granted, supported, _ := e.deps.Permission.CheckScreenRecording()
 		if supported && !granted && !e.deps.Screen.HasAccess() {
+			restartHint := MacOSScreenPermissionRestartHintText()
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
 				ToolName:     "screen_capture",
 				OK:           false,
 				ErrorCode:    "permission_required",
-				ErrorMessage: "尚未开启系统「屏幕录制」权限，请前往系统设置 -> 隐私与安全性 -> 录屏与系统录音中勾选 Fairy。" + MacOSScreenPermissionRestartHint + "。",
-				Summary:      "需要开启屏幕录制权限",
+				ErrorMessage: ctTf("ct.screen.macos_no_perm", restartHint),
+				Summary:      ctT("ct.screen.need_perm_summary"),
 				UIMeta: map[string]any{
 					"permission_required": "screen_recording",
-					"restart_hint":        MacOSScreenPermissionRestartHint,
+					"restart_hint":        restartHint,
 				},
 			}
 		}
@@ -246,7 +245,7 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "screen_capture",
 			OK:           false,
 			ErrorCode:    "invalid_arguments",
-			ErrorMessage: fmt.Sprintf("不支持的截屏区域：%s", args.Region),
+			ErrorMessage: ctTf("ct.screen.unsupported_region", args.Region),
 		}
 	}
 
@@ -260,14 +259,14 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 	if region == "window" {
 		if plat == "linux" {
 			regionActual = "full"
-			fallbackNote = "当前 Linux 桌面环境不支持单窗口精确截屏，已自动平滑降级为全屏截图（已唤起系统截图选择器）。"
+			fallbackNote = ctT("ct.screen.linux_fallback")
 			img, err = e.deps.Screen.CaptureFull(ctx)
 		} else {
 			wins, wErr := e.deps.Screen.ListWindows(ctx)
 			if wErr != nil {
 				if errors.Is(wErr, errors.ErrUnsupported) {
 					regionActual = "full"
-					fallbackNote = "当前桌面环境不支持按窗口枚举截屏，已自动平滑降级为全屏截图。"
+					fallbackNote = ctT("ct.screen.no_win_enum_fallback")
 					img, err = e.deps.Screen.CaptureFull(ctx)
 				} else {
 					err = wErr
@@ -283,7 +282,7 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 				}
 				if targetID == 0 {
 					regionActual = "full"
-					fallbackNote = "未检测到可截取的前台其他窗口，已自动截取全屏画面。"
+					fallbackNote = ctT("ct.screen.no_other_win_fallback")
 					img, err = e.deps.Screen.CaptureFull(ctx)
 				} else {
 					img, err = e.deps.Screen.CaptureWindow(ctx, targetID)
@@ -296,16 +295,17 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 
 	if err != nil {
 		if errors.Is(err, screencapture.ErrDenied) {
+			restartHint := MacOSScreenPermissionRestartHintText()
 			return protocol.WSToolResultPayload{
 				CallID:       req.CallID,
 				ToolName:     "screen_capture",
 				OK:           false,
 				ErrorCode:    "permission_required",
-				ErrorMessage: "截屏权限被拒绝或系统弹窗已取消。请前往系统设置授予屏幕录制权限；" + MacOSScreenPermissionRestartHint + "。",
-				Summary:      "需要开启屏幕录制权限",
+				ErrorMessage: ctTf("ct.screen.denied", restartHint),
+				Summary:      ctT("ct.screen.need_perm_summary"),
 				UIMeta: map[string]any{
 					"permission_required": "screen_recording",
-					"restart_hint":        MacOSScreenPermissionRestartHint,
+					"restart_hint":        restartHint,
 				},
 			}
 		}
@@ -314,7 +314,7 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "screen_capture",
 			OK:           false,
 			ErrorCode:    "capture_failed",
-			ErrorMessage: fmt.Sprintf("截屏失败：%v", err),
+			ErrorMessage: ctTf("ct.screen.capture_fail", err),
 		}
 	}
 
@@ -325,15 +325,15 @@ func (e *Executor) execScreenCapture(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "screen_capture",
 			OK:           false,
 			ErrorCode:    "encode_failed",
-			ErrorMessage: fmt.Sprintf("截图压缩失败：%v", encErr),
+			ErrorMessage: ctTf("ct.screen.encode_fail", encErr),
 		}
 	}
 
-	summary := "已截取当前屏幕"
+	summary := ctT("ct.screen.summary_full")
 	if region == "window" && regionActual == "full" {
-		summary = "已截取全屏（窗口截屏已降级为全屏）"
+		summary = ctT("ct.screen.summary_fallback")
 	} else if regionActual == "window" {
-		summary = "已截取当前窗口"
+		summary = ctT("ct.screen.summary_window")
 	}
 
 	return protocol.WSToolResultPayload{
