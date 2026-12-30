@@ -637,6 +637,8 @@ type AppState struct {
 	cachedBotMCPServers       map[string]protocol.BotMCPServersResponse
 	botMCPLoadInFlight        map[string]int
 	botMCPLoadSeq             map[string]uint64
+	botMCPLoadAppliedSeq      map[string]uint64
+	botMCPApplyMu             sync.Mutex
 	connIconBytes             map[string][]byte
 	connIconURLs              map[string]string
 	connIconETags             map[string]string
@@ -654,6 +656,8 @@ type AppState struct {
 	botFeedbackSeq            uint64
 	connCacheGen              uint64
 	connOverviewReqSeq        uint64
+	connOverviewAppliedSeq    uint64
+	connOverviewApplyMu       sync.Mutex
 	cachedSchedules           protocol.ListSchedulesResponse
 	cachedScheduleMeta        map[string]ScheduleV25Meta
 	cachedScheduledSends      map[string]ScheduledSendDTO
@@ -838,6 +842,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		cachedBotMCPServers:       make(map[string]protocol.BotMCPServersResponse),
 		botMCPLoadInFlight:        make(map[string]int),
 		botMCPLoadSeq:             make(map[string]uint64),
+		botMCPLoadAppliedSeq:      make(map[string]uint64),
 		connIconBytes:             make(map[string][]byte),
 		connIconURLs:              make(map[string]string),
 		connIconETags:             make(map[string]string),
@@ -4317,6 +4322,7 @@ func (s *AppState) removeBotLocal(ctx context.Context, botID string) {
 	delete(s.cachedBotMCPServers, botID)
 	delete(s.botMCPLoadInFlight, botID)
 	delete(s.botMCPLoadSeq, botID)
+	delete(s.botMCPLoadAppliedSeq, botID)
 	delete(s.waitingUserBots, botID)
 	delete(s.botFeedbackPulses, botID)
 	nextWaiting := copyBoolMap(s.waitingUserBots)

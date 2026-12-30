@@ -705,30 +705,67 @@ func cloneConnectionsOverview(ov protocol.ConnectionsOverviewResponse) protocol.
 func (s *AppState) clearConnectionsCacheLocked() {
 	s.connCacheGen++
 	s.connOverviewReqSeq++
+	s.connOverviewAppliedSeq = s.connOverviewReqSeq
 	s.cachedConnectionsOverview = nil
 	s.cachedBotConnectors = make(map[string][]protocol.BotConnectorItemDTO)
 	s.cachedBotMCPServers = make(map[string]protocol.BotMCPServersResponse)
 	s.botMCPLoadInFlight = make(map[string]int)
 	s.botMCPLoadSeq = make(map[string]uint64)
+	s.botMCPLoadAppliedSeq = make(map[string]uint64)
 	s.approvalInFlight = make(map[string]bool)
 	s.approvalStopInFlight = make(map[string]bool)
 	s.approvalTerminal = make(map[string]bool)
 	s.approvalProgress = make(map[string]protocol.ApprovalProgressEventData)
 }
 
+// bumpConnOverviewReqSeq advances the monotonic sequence watermark after a local
+// mutation completes on the server so any pre-mutation LoadConnectionsOverview still
+// in flight cannot overwrite newer state, while post-mutation refreshes started after
+// this barrier remain eligible to apply in monotonic order.
 func (s *AppState) bumpConnOverviewReqSeq() uint64 {
 	s.mu.Lock()
 	s.connOverviewReqSeq++
+	s.connOverviewAppliedSeq = s.connOverviewReqSeq
 	seq := s.connOverviewReqSeq
 	s.mu.Unlock()
 	return seq
 }
 
-func (s *AppState) isConnOverviewReqCurrent(uid string, gen, seq uint64) bool {
+func (s *AppState) isConnOverviewAppliedCurrent(authGen uint64, uid string, gen, seq uint64) bool {
 	s.mu.RLock()
-	ok := s.connCacheGen == gen && s.connOverviewReqSeq == seq && (uid == "" || s.cachedUserID == uid)
+	ok := s.authGen == authGen && s.connCacheGen == gen && s.connOverviewAppliedSeq == seq && (uid == "" || s.cachedUserID == uid)
 	s.mu.RUnlock()
 	return ok
+}
+
+func (s *AppState) commitConnectionsOverview(authGen uint64, uid string, gen, reqSeq uint64, cp protocol.ConnectionsOverviewResponse, persistSQLite bool) bool {
+	s.connOverviewApplyMu.Lock()
+	defer s.connOverviewApplyMu.Unlock()
+
+	s.mu.Lock()
+	stillValid := s.authGen == authGen && s.connCacheGen == gen && (uid == "" || s.cachedUserID == uid) && reqSeq > s.connOverviewAppliedSeq
+	if stillValid {
+		s.connOverviewAppliedSeq = reqSeq
+		memCopy := cloneConnectionsOverview(cp)
+		s.cachedConnectionsOverview = &memCopy
+	}
+	s.mu.Unlock()
+	if !stillValid {
+		return false
+	}
+	if persistSQLite && uid != "" && s.Store != nil {
+		if s.isConnOverviewAppliedCurrent(authGen, uid, gen, reqSeq) {
+			_ = s.Store.SaveConnectionsOverview(uid, cp)
+		}
+	}
+	s.dispatch(func() {
+		if !s.isConnOverviewAppliedCurrent(authGen, uid, gen, reqSeq) {
+			return
+		}
+		c2 := cloneConnectionsOverview(cp)
+		s.ConnectionsOverview.Set(&c2)
+	})
+	return true
 }
 
 func (s *AppState) currentConnGen() (string, uint64) {
@@ -781,18 +818,7 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.Connec
 		if uid != "" && s.Store != nil {
 			if cached, err := s.Store.LoadConnectionsOverview(uid); err == nil && cached != nil {
 				cp := cloneConnectionsOverview(*cached)
-				s.mu.Lock()
-				if s.connCacheGen == gen && s.connOverviewReqSeq == reqSeq && s.cachedUserID == uid && s.authGen == authGen {
-					s.cachedConnectionsOverview = &cp
-				}
-				s.mu.Unlock()
-				s.dispatch(func() {
-					if !s.isCurrentAuthGen(authGen) || !s.isConnOverviewReqCurrent(uid, gen, reqSeq) {
-						return
-					}
-					c2 := cloneConnectionsOverview(cp)
-					s.ConnectionsOverview.Set(&c2)
-				})
+				s.commitConnectionsOverview(authGen, uid, gen, reqSeq, cp, false)
 				return cp, nil
 			}
 		}
@@ -811,29 +837,8 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.Connec
 	if err != nil {
 		return protocol.ConnectionsOverviewResponse{}, err
 	}
-	if !s.isCurrentAuthGen(authGen) || !s.isConnOverviewReqCurrent(uid, gen, reqSeq) {
-		return resp, nil
-	}
 	cp := cloneConnectionsOverview(resp)
-	s.mu.Lock()
-	stillCurrent := s.authGen == authGen && s.connCacheGen == gen && s.connOverviewReqSeq == reqSeq && (uid == "" || s.cachedUserID == uid)
-	if stillCurrent {
-		s.cachedConnectionsOverview = &cp
-	}
-	s.mu.Unlock()
-	if !stillCurrent {
-		return resp, nil
-	}
-	if uid != "" && s.Store != nil {
-		_ = s.Store.SaveConnectionsOverview(uid, cp)
-	}
-	s.dispatch(func() {
-		if !s.isCurrentAuthGen(authGen) || !s.isConnOverviewReqCurrent(uid, gen, reqSeq) {
-			return
-		}
-		c2 := cloneConnectionsOverview(cp)
-		s.ConnectionsOverview.Set(&c2)
-	})
+	s.commitConnectionsOverview(authGen, uid, gen, reqSeq, cp, true)
 	return cp, nil
 }
 
@@ -1050,21 +1055,55 @@ func (s *AppState) CachedBotMCPServers(botID string) (protocol.BotMCPServersResp
 	return cloneBotMCPServersResp(resp), true
 }
 
-func (s *AppState) applyBotMCPServers(uid string, gen uint64, botID string, bs *BotChatState, resp protocol.BotMCPServersResponse) {
+func (s *AppState) bumpBotMCPLoadSeq(botID string) uint64 {
+	if strings.TrimSpace(botID) == "" {
+		return 0
+	}
+	s.mu.Lock()
+	if s.botMCPLoadSeq == nil {
+		s.botMCPLoadSeq = make(map[string]uint64)
+	}
+	if s.botMCPLoadAppliedSeq == nil {
+		s.botMCPLoadAppliedSeq = make(map[string]uint64)
+	}
+	s.botMCPLoadSeq[botID]++
+	seq := s.botMCPLoadSeq[botID]
+	s.botMCPLoadAppliedSeq[botID] = seq
+	s.mu.Unlock()
+	return seq
+}
+
+func (s *AppState) isBotMCPLoadAppliedCurrent(authGen uint64, uid string, gen uint64, botID string, seq uint64) bool {
+	s.mu.RLock()
+	ok := s.authGen == authGen && s.connCacheGen == gen && !s.deletedBots[botID] && s.botMCPLoadAppliedSeq[botID] == seq && (uid == "" || s.cachedUserID == uid)
+	s.mu.RUnlock()
+	return ok
+}
+
+func (s *AppState) commitBotMCPServers(authGen uint64, uid string, gen uint64, botID string, loadSeq uint64, bs *BotChatState, resp protocol.BotMCPServersResponse) bool {
+	s.botMCPApplyMu.Lock()
+	defer s.botMCPApplyMu.Unlock()
+
 	cp := cloneBotMCPServersResp(resp)
 	s.mu.Lock()
-	if s.connCacheGen != gen || (uid != "" && s.cachedUserID != uid) || s.deletedBots[botID] {
-		s.mu.Unlock()
-		return
+	stillValid := s.authGen == authGen && s.connCacheGen == gen && (uid == "" || s.cachedUserID == uid) && !s.deletedBots[botID] && loadSeq > s.botMCPLoadAppliedSeq[botID]
+	if stillValid {
+		if s.botMCPLoadAppliedSeq == nil {
+			s.botMCPLoadAppliedSeq = make(map[string]uint64)
+		}
+		s.botMCPLoadAppliedSeq[botID] = loadSeq
+		if s.cachedBotMCPServers == nil {
+			s.cachedBotMCPServers = make(map[string]protocol.BotMCPServersResponse)
+		}
+		s.cachedBotMCPServers[botID] = cp
 	}
-	if s.cachedBotMCPServers == nil {
-		s.cachedBotMCPServers = make(map[string]protocol.BotMCPServersResponse)
-	}
-	s.cachedBotMCPServers[botID] = cp
 	s.mu.Unlock()
+	if !stillValid {
+		return false
+	}
 
 	s.dispatch(func() {
-		if !s.isConnGenCurrent(uid, gen) || bs == nil {
+		if !s.isBotMCPLoadAppliedCurrent(authGen, uid, gen, botID, loadSeq) || bs == nil {
 			return
 		}
 		if bs.BotMCPServers != nil {
@@ -1078,6 +1117,7 @@ func (s *AppState) applyBotMCPServers(uid string, gen uint64, botID string, bs *
 			bs.BotMCPTotalPersonalCount.Set(cp.TotalPersonalCount)
 		}
 	})
+	return true
 }
 
 func (s *AppState) LoadBotMCPServers(ctx context.Context, botID string) (protocol.BotMCPServersResponse, error) {
@@ -1092,8 +1132,19 @@ func (s *AppState) LoadBotMCPServers(ctx context.Context, botID string) (protoco
 	bs := s.BotState(botID)
 
 	if s.isOffline() {
+		s.mu.Lock()
+		if s.cachedUserID != uid || s.connCacheGen != gen || s.authGen != authGen {
+			s.mu.Unlock()
+			return protocol.BotMCPServersResponse{}, nil
+		}
+		if s.botMCPLoadSeq == nil {
+			s.botMCPLoadSeq = make(map[string]uint64)
+		}
+		s.botMCPLoadSeq[botID]++
+		offlineSeq := s.botMCPLoadSeq[botID]
+		s.mu.Unlock()
 		if cached, ok := s.CachedBotMCPServers(botID); ok {
-			s.applyBotMCPServers(uid, gen, botID, bs, cached)
+			s.commitBotMCPServers(authGen, uid, gen, botID, offlineSeq, bs, cached)
 			return cached, nil
 		}
 		return protocol.BotMCPServersResponse{}, nil
@@ -1153,13 +1204,7 @@ func (s *AppState) LoadBotMCPServers(ctx context.Context, botID string) (protoco
 	if err != nil {
 		return protocol.BotMCPServersResponse{}, err
 	}
-	s.mu.RLock()
-	latest := s.botMCPLoadSeq[botID] == loadSeq
-	s.mu.RUnlock()
-	if !latest || !s.isCurrentAuthGen(authGen) || !s.isConnGenCurrent(uid, gen) {
-		return resp, nil
-	}
-	s.applyBotMCPServers(uid, gen, botID, bs, resp)
+	s.commitBotMCPServers(authGen, uid, gen, botID, loadSeq, bs, resp)
 	return resp, nil
 }
 
@@ -1180,6 +1225,7 @@ func (s *AppState) CreateBotMCPServer(ctx context.Context, botID string, req pro
 		return srv, nil
 	}
 	s.bumpConnOverviewReqSeq()
+	s.bumpBotMCPLoadSeq(botID)
 	_, _ = s.LoadBotMCPServers(reqCtx, botID)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	return srv, nil
@@ -1202,6 +1248,7 @@ func (s *AppState) UpdateBotMCPServer(ctx context.Context, botID, serverID strin
 		return srv, nil
 	}
 	s.bumpConnOverviewReqSeq()
+	s.bumpBotMCPLoadSeq(botID)
 	_, _ = s.LoadBotMCPServers(reqCtx, botID)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	return srv, nil
@@ -1223,6 +1270,7 @@ func (s *AppState) DeleteBotMCPServer(ctx context.Context, botID, serverID strin
 		return nil
 	}
 	s.bumpConnOverviewReqSeq()
+	s.bumpBotMCPLoadSeq(botID)
 	_, _ = s.LoadBotMCPServers(reqCtx, botID)
 	_, _ = s.LoadConnectionsOverview(reqCtx)
 	return nil
@@ -1244,6 +1292,7 @@ func (s *AppState) TestBotMCPServer(ctx context.Context, botID, serverID string)
 	if !s.isCurrentAuthGen(authGen) {
 		return resp, nil
 	}
+	s.bumpBotMCPLoadSeq(botID)
 	_, _ = s.LoadBotMCPServers(reqCtx, botID)
 	return resp, nil
 }
