@@ -1,3 +1,4 @@
+import { StrictMode, useState } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
@@ -9,6 +10,10 @@ import {
 import { resetSsoExchangeCacheForTest } from '../auth/AuthProvider';
 import { Modal } from '../components/ui/Modal';
 import { Switch } from '../components/ui/Switch';
+import { ToastProvider, useToast } from '../components/ui/Toast';
+import { I18nProvider, useI18n } from '../i18n/I18nProvider';
+import { AdminShell } from '../layout/AdminShell';
+import { ThemeProvider } from '../theme/ThemeProvider';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -53,7 +58,7 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
     vi.restoreAllMocks();
   });
 
-  it('scrubs #code= via history.replaceState on first frame, exchanges once, enters /admin/models without persisting token', async () => {
+  it('scrubs #code= via history.replaceState on first frame under React StrictMode, exchanges once, enters /admin/models without persisting token', async () => {
     window.history.replaceState(null, '', '/admin/sso#code=secret-sso-999');
     const replaceSpy = vi.spyOn(window.history, 'replaceState');
 
@@ -78,10 +83,27 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
       if (url === '/v1/admin/models') {
         return jsonResponse({ data: [] });
       }
+      if (url === '/v1/admin/settings') {
+        return jsonResponse({
+          data: {
+            memory_budget: { hot_max_tokens: 2500, hot_max_count: 150, soft_buffer_ratio: 0.2 },
+            schedule_policy: {
+              max_active_per_user: 25,
+              catchup_window_minutes: 15,
+              once_late_notice_max_hours: 24,
+              max_consecutive_failures: 3,
+            },
+          },
+        });
+      }
       return jsonResponse({ data: {} });
     });
 
-    render(<App />);
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
 
     // First-frame scrub must erase #code= immediately.
     expect(replaceSpy).toHaveBeenCalledWith(null, '', '/admin/');
@@ -100,6 +122,15 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
     // Pending users badge (1) should be rendered in navigation.
     await waitFor(() => {
       expect(screen.getAllByText('1').length).toBeGreaterThan(0);
+    });
+
+    // Navigate to System tab and verify real backend nested fields render.
+    const systemBtns = screen.getAllByRole('button', { name: /系统/ });
+    expect(systemBtns.length).toBeGreaterThan(0);
+    fireEvent.click(systemBtns[0]!);
+    await waitFor(() => {
+      expect(screen.getByText('150')).toBeInTheDocument();
+      expect(screen.getByText('25')).toBeInTheDocument();
     });
   });
 
@@ -183,19 +214,43 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
     expect(window.localStorage.getItem('fairy_admin_lang')).toBe('en');
   });
 
-  it('supports nested Modal backdrop attenuation and accessible Switch', () => {
+  it('supports nested Modal LIFO Escape handling, backdrop attenuation, and accessible Switch', () => {
     const onToggle = vi.fn();
-    render(
-      <div>
-        <Switch checked={false} onChange={onToggle} ariaLabel="Enable feature" />
-        <Modal open title="Outer Modal" onClose={() => {}}>
-          <div>Outer</div>
-          <Modal open title="Inner Confirm" size="sm" onClose={() => {}}>
-            <div>Inner</div>
+    const onOuterClose = vi.fn();
+    const onInnerClose = vi.fn();
+
+    function NestedModalHarness() {
+      const [outerOpen, setOuterOpen] = useState(true);
+      const [innerOpen, setInnerOpen] = useState(true);
+      return (
+        <div>
+          <Switch checked={false} onChange={onToggle} ariaLabel="Enable feature" />
+          <Modal
+            open={outerOpen}
+            title="Outer Modal"
+            onClose={() => {
+              onOuterClose();
+              setOuterOpen(false);
+            }}
+          >
+            <div>Outer</div>
+            <Modal
+              open={innerOpen}
+              title="Inner Confirm"
+              size="sm"
+              onClose={() => {
+                onInnerClose();
+                setInnerOpen(false);
+              }}
+            >
+              <div>Inner</div>
+            </Modal>
           </Modal>
-        </Modal>
-      </div>,
-    );
+        </div>
+      );
+    }
+
+    render(<NestedModalHarness />);
 
     const sw = screen.getByRole('switch', { name: 'Enable feature' });
     expect(sw).toHaveAttribute('aria-checked', 'false');
@@ -206,5 +261,89 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
     expect(dialogs).toHaveLength(2);
     expect(dialogs[0]).toHaveAttribute('data-modal-depth', '1');
     expect(dialogs[1]).toHaveAttribute('data-modal-depth', '2');
+
+    // P2-7: First Escape closes ONLY the top-most (inner) modal.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onInnerClose).toHaveBeenCalledTimes(1);
+    expect(onOuterClose).toHaveBeenCalledTimes(0);
+    expect(screen.getAllByRole('dialog')).toHaveLength(1);
+
+    // Second Escape closes the now top-most outer modal.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onOuterClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByRole('dialog')).toHaveLength(0);
+  });
+
+  it('hot-switches theme system -> light -> dark and renders mobile sticky 5-tab bar', () => {
+    const onSelectTab = vi.fn();
+    render(
+      <ThemeProvider>
+        <I18nProvider>
+          <AdminShell
+            activeTab="models"
+            onSelectTab={onSelectTab}
+            user={OWNER_USER}
+            pendingUsersCount={2}
+            onSignOut={() => {}}
+          >
+            <div>Tab Body</div>
+          </AdminShell>
+        </I18nProvider>
+      </ThemeProvider>,
+    );
+
+    // Theme cycling: system -> light -> dark on desktop sidebar theme control.
+    const themeSystemBtn = screen.getAllByRole('button', { name: '外观: 跟随系统' })[0]!;
+    fireEvent.click(themeSystemBtn);
+    expect(document.documentElement.dataset.theme).toBe('light');
+    expect(window.localStorage.getItem('fairy_admin_theme')).toBe('light');
+
+    const themeLightBtn = screen.getAllByRole('button', { name: '外观: 浅色' })[0]!;
+    fireEvent.click(themeLightBtn);
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    expect(window.localStorage.getItem('fairy_admin_theme')).toBe('dark');
+
+    // Mobile sticky horizontal 5-tab strip (no bottom fixed tab bar).
+    const mobileStickyBar = document.querySelector('div.sticky.top-0');
+    expect(mobileStickyBar).not.toBeNull();
+    expect(document.querySelector('nav.fixed.bottom-0')).toBeNull();
+
+    const mobileTabs = mobileStickyBar!.querySelectorAll('nav button');
+    expect(mobileTabs).toHaveLength(5);
+    fireEvent.click(mobileTabs[2]!); // Users tab
+    expect(onSelectTab).toHaveBeenCalledWith('users');
+  });
+
+  it('P2-8: Toast dismiss button uses localized aria-label and fairy-focus-ring', () => {
+    function ToastHarness() {
+      const { pushToast } = useToast();
+      const { setLanguage } = useI18n();
+      return (
+        <div>
+          <button type="button" onClick={() => pushToast('Saved successfully', 'success')}>
+            Push Toast
+          </button>
+          <button type="button" onClick={() => setLanguage('en')}>
+            To English
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <I18nProvider>
+        <ToastProvider>
+          <ToastHarness />
+        </ToastProvider>
+      </I18nProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Push Toast' }));
+    const dismissZh = screen.getByRole('button', { name: '关闭' });
+    expect(dismissZh).toHaveClass('fairy-focus-ring');
+
+    fireEvent.click(screen.getByRole('button', { name: 'To English' }));
+    const dismissEn = screen.getByRole('button', { name: 'Close' });
+    expect(dismissEn).toHaveClass('fairy-focus-ring');
   });
 });

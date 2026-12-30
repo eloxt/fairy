@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   apiRequest,
   getAccessToken,
+  logoutAdmin,
+  refreshSession,
   registerAuthCallbacks,
   resetApiClientStateForTest,
   setAccessToken,
@@ -14,6 +16,17 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { 'Content-Type': 'application/json' },
   });
 }
+
+const OWNER_USER = {
+  id: 'u-1',
+  email: 'owner@fairy.test',
+  nickname: 'Owner',
+  role: 'owner' as const,
+  status: 'active' as const,
+  token_version: 1,
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+};
 
 describe('api client security & 401 single-flight refresh', () => {
   beforeEach(() => {
@@ -36,7 +49,7 @@ describe('api client security & 401 single-flight refresh', () => {
     expect(JSON.stringify(window.sessionStorage)).not.toContain('jwt-in-memory-secret-token');
   });
 
-  it('coalesces concurrent 401s into a single POST /v1/auth/refresh and retries requests with new token', async () => {
+  it('coalesces concurrent 401s into a single POST /v1/auth/refresh with JSON body and retries requests with new token', async () => {
     setAccessToken('expired-jwt-1');
     setApiLanguage('en');
 
@@ -50,21 +63,15 @@ describe('api client security & 401 single-flight refresh', () => {
 
       if (url === '/v1/auth/refresh') {
         refreshCalls += 1;
+        // P2-3: explicit JSON content type & empty object body.
+        expect(headers.get('Content-Type')).toBe('application/json');
+        expect(init?.body).toBe('{}');
         await new Promise((resolve) => setTimeout(resolve, 15));
         return jsonResponse({
           data: {
             access_token: 'fresh-jwt-2',
             access_expires_at: '2026-12-30T12:00:00Z',
-            user: {
-              id: 'u-1',
-              email: 'owner@fairy.test',
-              nickname: 'Owner',
-              role: 'owner',
-              status: 'active',
-              token_version: 1,
-              created_at: '2026-01-01T00:00:00Z',
-              updated_at: '2026-01-01T00:00:00Z',
-            },
+            user: OWNER_USER,
           },
         });
       }
@@ -114,5 +121,105 @@ describe('api client security & 401 single-flight refresh', () => {
     await expect(apiRequest('/v1/admin/models')).rejects.toThrow();
     expect(getAccessToken()).toBeNull();
     expect(onExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it('P1-6: prevents an in-flight refresh from resurrecting a session after logoutAdmin()', async () => {
+    setAccessToken('active-jwt-1');
+    const onUpdated = vi.fn();
+    registerAuthCallbacks({ onSessionUpdated: onUpdated });
+
+    const slowRefreshDeferred: { resolve?: (res: Response) => void } = {};
+    let refreshSignalAborted = false;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/v1/auth/refresh') {
+        init?.signal?.addEventListener('abort', () => {
+          refreshSignalAborted = true;
+        });
+        return new Promise<Response>((resolve) => {
+          slowRefreshDeferred.resolve = resolve;
+        });
+      }
+      if (url === '/v1/auth/logout') {
+        return Promise.resolve(jsonResponse({ data: { ok: true } }));
+      }
+      return Promise.resolve(jsonResponse({ data: {} }));
+    });
+
+    const slowRefreshPromise = refreshSession();
+    await logoutAdmin();
+
+    expect(refreshSignalAborted).toBe(true);
+    expect(getAccessToken()).toBeNull();
+
+    // Even if the underlying fetch resolves after logout (ignoring AbortSignal), epoch guard discards it.
+    slowRefreshDeferred.resolve?.(
+      jsonResponse({
+        data: {
+          access_token: 'zombie-jwt-should-be-discarded',
+          access_expires_at: '2026-12-30T12:00:00Z',
+          user: OWNER_USER,
+        },
+      }),
+    );
+
+    const refreshResult = await slowRefreshPromise;
+    expect(refreshResult).toBeNull();
+    expect(getAccessToken()).toBeNull();
+    expect(onUpdated).not.toHaveBeenCalled();
+  });
+
+  it('P2-6: skips auto-refresh on /v1/auth/* 401s, caps non-auth retries to 1, and rejects non-admin refresh payloads', async () => {
+    let refreshCalls = 0;
+    let modelsCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/v1/auth/refresh') {
+        refreshCalls += 1;
+        return jsonResponse({
+          data: {
+            access_token: 'fresh-jwt-still-401',
+            access_expires_at: '2026-12-30T12:00:00Z',
+            user: OWNER_USER,
+          },
+        });
+      }
+      if (url === '/v1/auth/me') {
+        return jsonResponse({ error: { code: 'ERR_UNAUTHORIZED', message: 'unauth' } }, 401);
+      }
+      if (url === '/v1/admin/models') {
+        modelsCalls += 1;
+        return jsonResponse({ error: { code: 'ERR_UNAUTHORIZED', message: 'still unauth' } }, 401);
+      }
+      return jsonResponse({ data: {} });
+    });
+
+    // 1. /v1/auth/* 401 must never trigger /v1/auth/refresh.
+    await expect(apiRequest('/v1/auth/me')).rejects.toThrow();
+    expect(refreshCalls).toBe(0);
+
+    // 2. Non-auth 401 triggers refresh ONCE and retries target ONCE even if retry also returns 401.
+    await expect(apiRequest('/v1/admin/models')).rejects.toThrow();
+    expect(refreshCalls).toBe(1);
+    expect(modelsCalls).toBe(2);
+
+    // 3. refreshSession rejects non-admin user role.
+    const onUpdated = vi.fn();
+    registerAuthCallbacks({ onSessionUpdated: onUpdated });
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      jsonResponse({
+        data: {
+          access_token: 'member-jwt',
+          access_expires_at: '2026-12-30T12:00:00Z',
+          user: { ...OWNER_USER, role: 'user' },
+        },
+      }),
+    );
+    const nonAdmin = await refreshSession();
+    expect(nonAdmin).toBeNull();
+    expect(getAccessToken()).toBeNull();
+    expect(onUpdated).not.toHaveBeenCalled();
   });
 });

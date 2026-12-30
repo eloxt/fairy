@@ -22,3 +22,7 @@ coverage.html
 .vscode/
 *.swp
 *.swo
+**/node_modules/
+server/internal/adminweb/dist/*
+!server/internal/adminweb/dist/.gitkeep
+!server/internal/adminweb/dist/.gitignore

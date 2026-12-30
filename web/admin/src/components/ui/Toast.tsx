@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
+import { useOptionalI18n } from '../../i18n/I18nProvider';
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'danger';
 
@@ -19,6 +20,8 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 let nextToastId = 1;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const i18n = useOptionalI18n();
+  const closeLabel = i18n ? i18n.t('common.close') : 'Close';
   const [items, setItems] = useState<ToastItem[]>([]);
 
   const removeToast = useCallback((id: number) => {
@@ -67,9 +70,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               <span className="flex-1 leading-snug">{item.message}</span>
               <button
                 type="button"
-                aria-label="Dismiss"
+                aria-label={closeLabel}
                 onClick={() => removeToast(item.id)}
-                className="inline-flex items-center justify-center w-5 h-5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="inline-flex items-center justify-center w-5 h-5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer fairy-focus-ring"
               >
                 <X size={13} strokeWidth={1.6} />
               </button>

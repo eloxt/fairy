@@ -172,6 +172,8 @@ export function AuthProvider({
   const signOut = useCallback(async () => {
     try {
       await logoutAdmin();
+    } catch {
+      // Ensure local session clears even if the logout request fails offline.
     } finally {
       clearAccessToken();
       setUser(null);

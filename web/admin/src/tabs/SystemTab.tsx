@@ -38,13 +38,13 @@ export function SystemTab() {
         <CardRow className="flex items-center justify-between text-[13px]">
           <span className="text-[var(--text-secondary)]">{t('system.memoryLimitLabel')}</span>
           <span className="font-medium text-[var(--text-primary)] tnum">
-            {settings?.max_memories_per_bot ?? '—'}
+            {settings?.memory_budget?.hot_max_count ?? '—'}
           </span>
         </CardRow>
         <CardRow className="flex items-center justify-between text-[13px]">
           <span className="text-[var(--text-secondary)]">{t('system.scheduleLimitLabel')}</span>
           <span className="font-medium text-[var(--text-primary)] tnum">
-            {settings?.max_schedules_per_user ?? '—'}
+            {settings?.schedule_policy?.max_active_per_user ?? '—'}
           </span>
         </CardRow>
       </CardSection>

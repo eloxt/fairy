@@ -79,20 +79,77 @@ export function buildUpdateSystemPromptPayload(
   return pickAllowedKeys(input, SYSTEM_PROMPT_UPDATE_KEYS);
 }
 
-const SYSTEM_SETTINGS_UPDATE_KEYS = [
-  'memory_extraction_model_id',
-  'context_compaction_model_id',
-  'max_memories_per_bot',
-  'max_schedules_per_user',
-  'sleep_consolidation_enabled',
-  'allow_user_custom_mcp',
-  'max_user_custom_mcp',
+const EMBEDDING_MODEL_KEYS = [
+  'provider',
+  'provider_model_id',
+  'base_url',
+  'api_key_ref',
+  'dimensions',
+  'price_input_micros',
+] as const;
+
+const MEMORY_BUDGET_KEYS = [
+  'hot_max_tokens',
+  'hot_max_count',
+  'soft_buffer_ratio',
+] as const;
+
+const SCHEDULE_POLICY_KEYS = [
+  'max_active_per_user',
+  'catchup_window_minutes',
+  'once_late_notice_max_hours',
+  'max_consecutive_failures',
+] as const;
+
+const MEMORY_SLEEP_POLICY_KEYS = [
+  'enabled',
+  'daily_time',
+  'temporary_grace_days',
+  'similarity_merge_threshold',
+  'llm_merge_low',
+  'llm_batch_size',
+  'max_cluster_size',
+  'max_llm_calls_per_user_run',
+  'max_users_per_tick',
+  'consecutive_fail_backoff',
+] as const;
+
+/** Mirrors server/internal/admin.UpdateSystemSettingsRequestV25 (PUT /v1/admin/settings). */
+const SYSTEM_SETTINGS_SCALAR_KEYS = [
+  'extract_model_id',
+  'context_compact_model_id',
   'outbound_ssrf_mode',
   'outbound_ssrf_fakeip_cidrs',
 ] as const;
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 export function buildUpdateSystemSettingsPayload(
   input: Record<string, unknown>,
-): Partial<Record<(typeof SYSTEM_SETTINGS_UPDATE_KEYS)[number], unknown>> {
-  return pickAllowedKeys(input, SYSTEM_SETTINGS_UPDATE_KEYS);
+): Record<string, unknown> {
+  const out: Record<string, unknown> = pickAllowedKeys(input, SYSTEM_SETTINGS_SCALAR_KEYS);
+  if (isPlainRecord(input.embedding_model)) {
+    out.embedding_model = pickAllowedKeys(input.embedding_model, EMBEDDING_MODEL_KEYS);
+  }
+  if (isPlainRecord(input.memory_budget)) {
+    out.memory_budget = pickAllowedKeys(input.memory_budget, MEMORY_BUDGET_KEYS);
+  }
+  if (isPlainRecord(input.schedule_policy)) {
+    out.schedule_policy = pickAllowedKeys(input.schedule_policy, SCHEDULE_POLICY_KEYS);
+  }
+  if (isPlainRecord(input.memory_sleep)) {
+    out.memory_sleep = pickAllowedKeys(input.memory_sleep, MEMORY_SLEEP_POLICY_KEYS);
+  }
+  return out;
+}
+
+/** Mirrors shared/protocol.PersonalMCPPolicyDTO (PUT /v1/admin/connections/policy). */
+const PERSONAL_MCP_POLICY_KEYS = ['allow_personal_mcp', 'max_per_user'] as const;
+
+export function buildUpdatePersonalMCPPolicyPayload(
+  input: Record<string, unknown>,
+): Partial<Record<(typeof PERSONAL_MCP_POLICY_KEYS)[number], unknown>> {
+  return pickAllowedKeys(input, PERSONAL_MCP_POLICY_KEYS);
 }

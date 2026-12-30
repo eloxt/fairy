@@ -14,7 +14,7 @@ import (
 var embeddedDist embed.FS
 
 const (
-	cspHeaderValue = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'"
+	cspHeaderValue = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 )
 
 // ApplySecurityHeaders enforces the four mandatory security headers for /admin responses.
@@ -25,9 +25,58 @@ func ApplySecurityHeaders(h http.Header) {
 	h.Set("Content-Security-Policy", cspHeaderValue)
 }
 
-// RedirectToAdminRoot redirects GET /admin to /admin/ with security headers applied.
+// ProtectAdminPrefix wraps the application handler (outside CORS and ServeMux) so every request
+// targeting /admin or /admin/* receives the four mandatory security headers (including 405, 404,
+// and OPTIONS preflight) and suspicious paths (such as /admin//evil.com or /admin/../secret) are
+// rejected with 404 + no-store before ServeMux path cleaning can emit a 307 redirect.
+func ProtectAdminPrefix(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawPath := requestRawPath(r)
+		if isAdminScopePath(r.URL.Path) || isAdminScopePath(r.URL.RawPath) || isAdminScopePath(rawPath) {
+			ApplySecurityHeaders(w.Header())
+			if hasSuspiciousPath(r.URL.Path, r.URL.RawPath, r.URL.EscapedPath(), rawPath) {
+				writeNotFound(w)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isAdminScopePath(p string) bool {
+	return p == "/admin" || strings.HasPrefix(p, "/admin/")
+}
+
+func requestRawPath(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if r.RequestURI != "" {
+		raw := r.RequestURI
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			raw = raw[:idx]
+		}
+		return raw
+	}
+	if r.URL != nil {
+		if r.URL.RawPath != "" {
+			return r.URL.RawPath
+		}
+		return r.URL.Path
+	}
+	return ""
+}
+
+// RedirectToAdminRoot redirects GET/HEAD /admin to /admin/ with security headers applied,
+// and rejects non-GET/HEAD methods with 405 Method Not Allowed.
 func RedirectToAdminRoot(w http.ResponseWriter, r *http.Request) {
 	ApplySecurityHeaders(w.Header())
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	http.Redirect(w, r, "/admin/", http.StatusFound)
 }
 
@@ -57,7 +106,7 @@ func NewHandlerFromFS(fsys fs.FS) http.Handler {
 			return
 		}
 
-		if hasSuspiciousPath(r.URL.Path, r.URL.RawPath, r.URL.EscapedPath()) {
+		if hasSuspiciousPath(r.URL.Path, r.URL.RawPath, r.URL.EscapedPath(), requestRawPath(r)) {
 			writeNotFound(w)
 			return
 		}
@@ -152,6 +201,8 @@ func hasSuspiciousPath(candidates ...string) bool {
 		lower := strings.ToLower(raw)
 		if strings.ContainsRune(raw, '\x00') ||
 			strings.ContainsRune(raw, '\\') ||
+			strings.Contains(raw, "//") ||
+			strings.Contains(lower, "%2f%2f") ||
 			strings.Contains(lower, "%5c") ||
 			strings.Contains(lower, "%2e%2e") ||
 			strings.Contains(lower, "..") {

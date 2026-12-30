@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -37,11 +38,27 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/users/{id}/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleGetUserAvatar)))
 }
 
+func writeAuthError(w http.ResponseWriter, err error) {
+	var appErr *httpx.AppError
+	if errors.As(err, &appErr) && appErr.HTTPStatus == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "60")
+	}
+	httpx.WriteError(w, err)
+}
+
+func shouldClearAdminCookieOnRefreshError(err error) bool {
+	var appErr *httpx.AppError
+	if errors.As(err, &appErr) {
+		return appErr.HTTPStatus == http.StatusUnauthorized || appErr.HTTPStatus == http.StatusForbidden
+	}
+	return false
+}
+
 func (h *Handler) handleAdminHandoff(w http.ResponseWriter, r *http.Request) {
 	p, _ := PrincipalFromContext(r.Context())
 	resp, err := h.svc.AdminHandoff(r.Context(), p)
 	if err != nil {
-		httpx.WriteError(w, err)
+		writeAuthError(w, err)
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, resp)
@@ -55,7 +72,7 @@ func (h *Handler) handleAdminExchange(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := h.svc.AdminExchange(r.Context(), req, clientIP(r, h.svc.TrustProxy()))
 	if err != nil {
-		httpx.WriteError(w, err)
+		writeAuthError(w, err)
 		return
 	}
 	setAdminRefreshCookie(w, r, h.svc.TrustProxy(), resp.RefreshToken, h.svc.RefreshTokenTTL())
@@ -112,6 +129,10 @@ func (h *Handler) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	fromCookie := false
 	if strings.TrimSpace(req.RefreshToken) == "" {
 		if c, err := r.Cookie(AdminRefreshCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+			if csrfErr := validateSameOriginForCookieAuth(r); csrfErr != nil {
+				httpx.WriteError(w, csrfErr)
+				return
+			}
 			req.RefreshToken = strings.TrimSpace(c.Value)
 			fromCookie = true
 		} else {
@@ -119,9 +140,17 @@ func (h *Handler) handleRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	resp, err := h.svc.Refresh(r.Context(), req)
+	var (
+		resp protocol.AuthTokenResponse
+		err  error
+	)
+	if fromCookie {
+		resp, err = h.svc.RefreshAdminCookie(r.Context(), req)
+	} else {
+		resp, err = h.svc.Refresh(r.Context(), req)
+	}
 	if err != nil {
-		if fromCookie {
+		if fromCookie && shouldClearAdminCookieOnRefreshError(err) {
 			clearAdminRefreshCookie(w, r, h.svc.TrustProxy())
 		}
 		httpx.WriteError(w, err)
@@ -143,6 +172,12 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	var cookieToken string
 	if c, err := r.Cookie(AdminRefreshCookieName); err == nil {
 		cookieToken = strings.TrimSpace(c.Value)
+	}
+	if cookieToken != "" {
+		if csrfErr := validateSameOriginForCookieAuth(r); csrfErr != nil {
+			httpx.WriteError(w, csrfErr)
+			return
+		}
 	}
 
 	p, authErr := h.svc.authenticateRequest(r, true)
@@ -295,9 +330,21 @@ func (h *Handler) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			// Scan from right to left so client-supplied leftmost spoofed entries cannot bypass rate limiting;
+			// the rightmost valid IP is the one appended by the trusted reverse proxy.
 			parts := strings.Split(xff, ",")
-			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
-				return strings.TrimSpace(parts[0])
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if cand == "" {
+					continue
+				}
+				if h, _, err := net.SplitHostPort(cand); err == nil {
+					cand = h
+				}
+				cand = strings.Trim(cand, "[]")
+				if ip := net.ParseIP(cand); ip != nil {
+					return ip.String()
+				}
 			}
 		}
 	}

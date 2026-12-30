@@ -4,6 +4,7 @@ import {
   buildLoginPayload,
   buildLogoutPayload,
 } from './payloads';
+import { isAdminRole } from './types';
 import type {
   APIResponse,
   AdminModelSummary,
@@ -31,7 +32,9 @@ export class APIError extends Error {
 // SECURITY INVARIANT: NEVER persist Access Token to localStorage, sessionStorage, or document.cookie.
 let memoryAccessToken: string | null = null;
 let currentLanguage: AdminLanguage = 'zh-CN';
+let authEpoch = 0;
 let inflightRefresh: Promise<AdminSessionResponse | null> | null = null;
+let refreshAbortController: AbortController | null = null;
 let sessionUpdatedListener: ((session: AdminSessionResponse) => void) | null = null;
 let sessionExpiredListener: (() => void) | null = null;
 
@@ -44,7 +47,13 @@ export function setAccessToken(token: string | null): void {
 }
 
 export function clearAccessToken(): void {
+  authEpoch += 1;
   memoryAccessToken = null;
+  if (refreshAbortController) {
+    refreshAbortController.abort();
+    refreshAbortController = null;
+  }
+  inflightRefresh = null;
 }
 
 export function setApiLanguage(lang: AdminLanguage): void {
@@ -73,6 +82,11 @@ export function registerAuthCallbacks(callbacks: {
 
 /** Reset internal state (for unit tests). */
 export function resetApiClientStateForTest(): void {
+  if (refreshAbortController) {
+    refreshAbortController.abort();
+    refreshAbortController = null;
+  }
+  authEpoch = 0;
   memoryAccessToken = null;
   inflightRefresh = null;
   sessionUpdatedListener = null;
@@ -104,22 +118,40 @@ export async function refreshSession(): Promise<AdminSessionResponse | null> {
     return inflightRefresh;
   }
 
-  inflightRefresh = (async () => {
+  const epoch = authEpoch;
+  const controller = new AbortController();
+  refreshAbortController = controller;
+
+  let task!: Promise<AdminSessionResponse | null>;
+  task = (async () => {
     try {
       const res = await fetch('/v1/auth/refresh', {
         method: 'POST',
         credentials: 'same-origin',
         headers: {
           'Accept-Language': currentLanguage,
+          'Content-Type': 'application/json',
         },
+        body: '{}',
+        signal: controller.signal,
       });
+      if (epoch !== authEpoch) {
+        return null;
+      }
       if (!res.ok) {
-        clearAccessToken();
+        if (epoch === authEpoch) {
+          memoryAccessToken = null;
+        }
         return null;
       }
       const env = await parseEnvelope<AdminSessionResponse>(res);
-      if (!env.data || !env.data.access_token) {
-        clearAccessToken();
+      if (epoch !== authEpoch) {
+        return null;
+      }
+      if (!env.data || !env.data.access_token || !isAdminRole(env.data.user?.role)) {
+        if (epoch === authEpoch) {
+          memoryAccessToken = null;
+        }
         return null;
       }
       setAccessToken(env.data.access_token);
@@ -128,16 +160,24 @@ export async function refreshSession(): Promise<AdminSessionResponse | null> {
     } catch {
       return null;
     } finally {
-      inflightRefresh = null;
+      if (inflightRefresh === task) {
+        inflightRefresh = null;
+      }
+      if (refreshAbortController === controller) {
+        refreshAbortController = null;
+      }
     }
   })();
 
-  return inflightRefresh;
+  inflightRefresh = task;
+  return task;
 }
 
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const method = options.method ?? 'GET';
   const useAuth = options.auth ?? true;
+  const isAuthPath = path.startsWith('/v1/auth/');
+  const requestEpoch = authEpoch;
 
   const exec = async (tokenOverride?: string | null): Promise<Response> => {
     const headers: Record<string, string> = {
@@ -162,13 +202,15 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
 
   let res = await exec();
 
-  if (res.status === 401 && useAuth && !options.skipAuthRetry) {
+  if (res.status === 401 && useAuth && !options.skipAuthRetry && !isAuthPath) {
     const refreshed = await refreshSession();
-    if (refreshed && refreshed.access_token) {
-      res = await exec(refreshed.access_token);
-    } else {
-      clearAccessToken();
-      sessionExpiredListener?.();
+    if (requestEpoch === authEpoch) {
+      if (refreshed && refreshed.access_token) {
+        res = await exec(refreshed.access_token);
+      } else {
+        clearAccessToken();
+        sessionExpiredListener?.();
+      }
     }
   }
 
@@ -217,16 +259,15 @@ export async function logoutAdmin(options?: { all_devices?: boolean; tokenOverri
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  try {
-    await fetch('/v1/auth/logout', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers,
-      body: JSON.stringify(payload),
-    });
-  } finally {
-    clearAccessToken();
-  }
+  // Invalidate authEpoch and abort any in-flight refresh BEFORE awaiting the network logout call
+  // so a slow refresh response can never resurrect a logged-out session.
+  clearAccessToken();
+  await fetch('/v1/auth/logout', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function fetchMe(): Promise<MeResponse> {

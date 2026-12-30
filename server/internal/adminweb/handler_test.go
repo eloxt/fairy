@@ -19,7 +19,7 @@ func assertSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
 	if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("Referrer-Policy = %q, want no-referrer", got)
 	}
-	wantCSP := "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'"
+	wantCSP := "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
 	if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
 		t.Fatalf("Content-Security-Policy = %q, want %q", got, wantCSP)
 	}
@@ -43,8 +43,9 @@ func TestAdminWebHandler_ServingCachingFallbackAndSecurity(t *testing.T) {
 	mux.HandleFunc("GET /v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 	})
-	mux.HandleFunc("GET /admin", RedirectToAdminRoot)
-	mux.Handle("GET /admin/{path...}", NewHandlerFromFS(fsys))
+	mux.HandleFunc("/admin", RedirectToAdminRoot)
+	mux.Handle("/admin/{path...}", NewHandlerFromFS(fsys))
+	handler := ProtectAdminPrefix(mux)
 
 	t.Run("GET /admin redirects 302 to /admin/", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/admin", nil)
@@ -137,24 +138,61 @@ func TestAdminWebHandler_ServingCachingFallbackAndSecurity(t *testing.T) {
 		}
 	})
 
-	t.Run("dotfiles and path traversal blocked with 404", func(t *testing.T) {
-		h := NewHandlerFromFS(fsys)
+	t.Run("dotfiles, double-slash, and path traversal blocked with 404 through full middleware+mux (no 307)", func(t *testing.T) {
 		for _, p := range []string{
 			"/admin/.gitkeep",
 			"/admin/.gitignore",
 			"/admin/../secret",
 			"/admin/%2e%2e/secret",
+			"/admin/%2E%2E/secret",
 			"/admin/assets/../../etc/passwd",
 			"/admin/foo\\bar",
+			"/admin//evil.com",
 		} {
 			req := httptest.NewRequest(http.MethodGet, p, nil)
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			handler.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusNotFound {
-				t.Fatalf("%s: status = %d, want 404", p, rec.Code)
+				t.Fatalf("%s: status = %d (Location=%q), want 404", p, rec.Code, rec.Header().Get("Location"))
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("%s: Cache-Control = %q, want no-store", p, cc)
 			}
 			assertSecurityHeaders(t, rec)
+		}
+	})
+
+	t.Run("non-GET methods on /admin and /admin/* return 405 with all 4 security headers", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/admin"},
+			{http.MethodPost, "/admin/"},
+			{http.MethodPut, "/admin/models"},
+			{http.MethodDelete, "/admin/"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("%s %s: status = %d, want 405", tc.method, tc.path, rec.Code)
+			}
+			if allow := rec.Header().Get("Allow"); allow != "GET, HEAD" {
+				t.Fatalf("%s %s: Allow = %q, want GET, HEAD", tc.method, tc.path, allow)
+			}
+			assertSecurityHeaders(t, rec)
+		}
+	})
+
+	t.Run("/admin-something is not matched by ProtectAdminPrefix", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/admin-something", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Security-Policy"); got != "" {
+			t.Fatalf("expected no /admin CSP on /admin-something, got %q", got)
 		}
 	})
 

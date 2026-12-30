@@ -27,6 +27,7 @@ RUN GOWORK=off go mod download
 
 COPY shared /src/shared
 COPY server /src/server
+RUN rm -rf /src/server/internal/adminweb/dist
 COPY --from=admin-web-builder /src/server/internal/adminweb/dist /src/server/internal/adminweb/dist
 
 RUN GOWORK=off CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \

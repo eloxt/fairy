@@ -58,13 +58,70 @@ export interface AdminModelSummary {
   is_enabled: boolean;
 }
 
+export type OutboundSSRFMode = 'strict' | 'transparent_proxy' | 'basic';
+
+export interface EmbeddingModelConfig {
+  provider?: string;
+  provider_model_id?: string;
+  base_url?: string;
+  api_key_ref?: string;
+  dimensions?: number;
+  price_input_micros?: number;
+}
+
+export interface MemoryBudgetConfig {
+  hot_max_tokens: number;
+  hot_max_count: number;
+  soft_buffer_ratio: number;
+}
+
+export interface SchedulePolicyConfig {
+  max_active_per_user: number;
+  catchup_window_minutes: number;
+  once_late_notice_max_hours: number;
+  max_consecutive_failures: number;
+}
+
+export interface MemorySleepPolicyConfig {
+  enabled: boolean;
+  daily_time: string;
+  temporary_grace_days: number;
+  similarity_merge_threshold: number;
+  llm_merge_low: number;
+  llm_batch_size: number;
+  max_cluster_size: number;
+  max_llm_calls_per_user_run: number;
+  max_users_per_tick: number;
+  consecutive_fail_backoff: number;
+}
+
+export interface MemorySleepOverviewDTO {
+  last_run_at?: string;
+  last_status: string;
+  completed_users_24h: number;
+  failed_users_24h: number;
+}
+
+/** Mirrors server/internal/store.SystemSettingsDTOV25 (GET /v1/admin/settings). */
 export interface AdminSettingsSummary {
-  default_model_id?: string;
-  memory_extraction_model_id?: string;
-  context_compaction_model_id?: string;
-  max_memories_per_bot?: number;
-  max_schedules_per_user?: number;
-  sleep_consolidation_enabled?: boolean;
+  default_chat_model_id?: string;
+  decision_model_id?: string;
+  extract_model_id?: string;
+  context_compact_model_id?: string;
+  embedding_model?: EmbeddingModelConfig;
+  memory_budget?: MemoryBudgetConfig;
+  schedule_policy?: SchedulePolicyConfig;
+  memory_sleep?: MemorySleepPolicyConfig;
+  memory_sleep_status?: MemorySleepOverviewDTO;
+  outbound_ssrf_mode?: OutboundSSRFMode;
+  outbound_ssrf_fakeip_cidrs?: string;
+  updated_at?: string;
+}
+
+/** Mirrors shared/protocol.PersonalMCPPolicyDTO (GET/PUT /v1/admin/connections/policy). */
+export interface PersonalMCPPolicyDTO {
+  allow_personal_mcp: boolean;
+  max_per_user: number;
 }
 
 export function isAdminRole(role?: string | null): boolean {

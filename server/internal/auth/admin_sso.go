@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -23,6 +24,7 @@ const (
 	adminHandoffRateLimit  = 10
 	adminExchangeRateLimit = 20
 	adminSSORateWindow     = time.Minute
+	adminSSOCodeMaxLen     = 128
 )
 
 type adminSSOPayload struct {
@@ -40,18 +42,40 @@ func (s *Service) RefreshTokenTTL() time.Duration {
 }
 
 // AdminHandoff generates a 30-second single-use SSO code stored in StateCache for an authenticated admin.
+// Always re-validates live account role/status/token_version and originating session directly against the
+// store to eliminate the 5-minute AuthState cache staleness window.
 func (s *Service) AdminHandoff(ctx context.Context, p Principal) (protocol.AdminHandoffResponse, error) {
-	if !p.Role.IsAdmin() {
-		return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "administrator access required")
-	}
-	if p.Status != protocol.UserStatusActive {
-		return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "active administrator account required")
-	}
 	if s.cache == nil {
 		return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "state cache unavailable")
 	}
 
-	allowed, _, err := s.cache.AllowRateLimit(ctx, "admin_handoff:user:"+p.UserID, adminHandoffRateLimit, adminSSORateWindow)
+	u, err := s.store.GetUserByID(ctx, p.UserID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "account not found")
+		}
+		return protocol.AdminHandoffResponse{}, err
+	}
+	if u.Status != protocol.UserStatusActive {
+		if statusErr := checkLoginStatus(u.Status); statusErr != nil {
+			return protocol.AdminHandoffResponse{}, statusErr
+		}
+		return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrAccountPending, "active administrator account required")
+	}
+	if !u.Role.IsAdmin() {
+		return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "administrator access required")
+	}
+	if p.TokenVersion > 0 && u.TokenVersion != p.TokenVersion {
+		return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "session has been revoked, please log in again")
+	}
+	if p.SessionID != "" {
+		sess, sessErr := s.store.GetSessionByID(ctx, p.SessionID)
+		if sessErr != nil || sess.UserID != u.ID || sess.RevokedAt != nil || !s.now().Before(sess.ExpiresAt) {
+			return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "session has been revoked, please log in again")
+		}
+	}
+
+	allowed, _, err := s.cache.AllowRateLimit(ctx, "admin_handoff:user:"+u.ID, adminHandoffRateLimit, adminSSORateWindow)
 	if err == nil && !allowed {
 		return protocol.AdminHandoffResponse{}, httpx.NewError(http.StatusTooManyRequests, protocol.ErrRateLimited, "too many admin sign-in handoff requests, please try again later")
 	}
@@ -61,9 +85,9 @@ func (s *Service) AdminHandoff(ctx context.Context, p Principal) (protocol.Admin
 		return protocol.AdminHandoffResponse{}, err
 	}
 	payload := adminSSOPayload{
-		UserID:       p.UserID,
+		UserID:       u.ID,
 		SessionID:    p.SessionID,
-		TokenVersion: p.TokenVersion,
+		TokenVersion: u.TokenVersion,
 		IssuedAt:     s.now().Unix(),
 	}
 	raw, err := json.Marshal(payload)
@@ -80,6 +104,20 @@ func (s *Service) AdminHandoff(ctx context.Context, p Principal) (protocol.Admin
 	}, nil
 }
 
+func isValidAdminSSOCode(code string) bool {
+	if len(code) == 0 || len(code) > adminSSOCodeMaxLen {
+		return false
+	}
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		isAlphaNum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 // AdminExchange atomically consumes a one-time SSO code via CompareAndDeleteKV, re-validates the admin
 // account and originating session, and mints a fresh platform="web" token pair.
 func (s *Service) AdminExchange(ctx context.Context, req protocol.AdminExchangeRequest, rateKey string) (protocol.AuthTokenResponse, error) {
@@ -94,7 +132,7 @@ func (s *Service) AdminExchange(ctx context.Context, req protocol.AdminExchangeR
 	}
 
 	code := strings.TrimSpace(req.Code)
-	if code == "" {
+	if !isValidAdminSSOCode(code) {
 		return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "invalid or expired sign-in code")
 	}
 
@@ -153,6 +191,8 @@ func (s *Service) AdminExchange(ctx context.Context, req protocol.AdminExchangeR
 
 // LogoutByRefreshCookie revokes the session associated with an HttpOnly fairy_admin_refresh cookie,
 // allowing logout cleanup even when the caller's Access JWT has already expired.
+// All revocation validity checks execute transactionally under AcquireUserAuthLock so already-revoked
+// or expired sessions are handled idempotently without duplicate revoke events or TOCTOU races.
 func (s *Service) LogoutByRefreshCookie(ctx context.Context, rawRefresh string, allDevices bool) error {
 	rawRefresh = strings.TrimSpace(rawRefresh)
 	if rawRefresh == "" {
@@ -166,23 +206,18 @@ func (s *Service) LogoutByRefreshCookie(ctx context.Context, rawRefresh string, 
 		}
 		return err
 	}
-	if allDevices {
-		if peek.RevokedAt != nil || !s.now().Before(peek.ExpiresAt) {
-			return nil
-		}
-		return s.LogoutAll(ctx, peek.UserID)
-	}
 
+	now := s.now()
 	var (
-		revokedID string
-		user      store.User
+		revokedID     string
+		revokedAll    bool
+		updatedUser   store.User
+		allChangeSeq  int64
+		sessionUser   store.User
 	)
 	err = s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		if err := tx.AcquireUserAuthLock(ctx, peek.UserID); err != nil {
 			return err
-		}
-		if u, uErr := tx.GetUserByID(ctx, peek.UserID); uErr == nil {
-			user = u
 		}
 		sess, sErr := tx.GetSessionByRefreshHash(ctx, hash)
 		if sErr != nil {
@@ -190,6 +225,43 @@ func (s *Service) LogoutByRefreshCookie(ctx context.Context, rawRefresh string, 
 				return nil
 			}
 			return sErr
+		}
+		if sess.RevokedAt != nil || !now.Before(sess.ExpiresAt) {
+			return nil
+		}
+		if allDevices {
+			var bumpErr error
+			updatedUser, bumpErr = tx.BumpUserTokenVersion(ctx, sess.UserID)
+			if bumpErr != nil {
+				return bumpErr
+			}
+			if err := tx.RevokeAllUserSessions(ctx, sess.UserID); err != nil {
+				return err
+			}
+			if _, delErr := tx.DeletePushTokensByUserID(ctx, sess.UserID); delErr != nil {
+				return delErr
+			}
+			payload, _ := json.Marshal(map[string]any{
+				"reason":        "logout_all_devices",
+				"token_version": updatedUser.TokenVersion,
+			})
+			var seqErr error
+			allChangeSeq, seqErr = tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     sess.UserID,
+				EntityType: protocol.SyncEntityUserState,
+				EntityID:   sess.UserID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    payload,
+			})
+			if seqErr != nil {
+				return seqErr
+			}
+			revokedAll = true
+			return nil
+		}
+
+		if u, uErr := tx.GetUserByID(ctx, sess.UserID); uErr == nil {
+			sessionUser = u
 		}
 		if err := tx.RevokeSessionByID(ctx, sess.ID); err != nil {
 			return err
@@ -203,17 +275,54 @@ func (s *Service) LogoutByRefreshCookie(ctx context.Context, rawRefresh string, 
 	if err != nil {
 		return err
 	}
+	if revokedAll {
+		_ = s.SyncAuthStateCache(ctx, updatedUser)
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventAccountRevoked,
+			UserID:    updatedUser.ID,
+			ChangeSeq: allChangeSeq,
+			Data: protocol.AccountRevokedEventData{
+				Reason:       "logout_all_devices",
+				Status:       updatedUser.Status,
+				TokenVersion: updatedUser.TokenVersion,
+			},
+		})
+		return nil
+	}
 	if revokedID != "" && peek.UserID != "" {
 		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
 			Event:  protocol.UserEventAccountRevoked,
 			UserID: peek.UserID,
 			Data: protocol.AccountRevokedEventData{
 				Reason:          "logout_session",
-				Status:          user.Status,
-				TokenVersion:    user.TokenVersion,
+				Status:          sessionUser.Status,
+				TokenVersion:    sessionUser.TokenVersion,
 				TargetSessionID: revokedID,
 			},
 		})
+	}
+	return nil
+}
+
+// validateSameOriginForCookieAuth provides defense-in-depth CSRF protection on cookie-authenticated
+// mutation endpoints (/v1/auth/refresh, /v1/auth/logout) by enforcing Sec-Fetch-Site and Origin when present.
+func validateSameOriginForCookieAuth(r *http.Request) error {
+	if r == nil {
+		return nil
+	}
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" {
+		if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+			return httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "cross-site cookie authentication request rejected")
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if strings.EqualFold(origin, "null") {
+			return httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "cross-origin cookie authentication request rejected")
+		}
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Host == "" || !strings.EqualFold(parsed.Host, strings.TrimSpace(r.Host)) {
+			return httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "cross-origin cookie authentication request rejected")
+		}
 	}
 	return nil
 }
@@ -262,13 +371,30 @@ func shouldSetSecureCookie(r *http.Request, trustProxy bool) bool {
 			return true
 		}
 	}
-	host := strings.TrimSpace(r.Host)
+	if isLoopbackHost(r.Host) && isLoopbackRemoteAddr(r.RemoteAddr) {
+		return false
+	}
+	return true
+}
+
+func isLoopbackHost(hostPort string) bool {
+	host := strings.TrimSpace(hostPort)
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	host = strings.Trim(strings.ToLower(host), "[]")
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if host == "" {
 		return false
 	}
-	return true
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

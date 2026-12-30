@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect } from 'react';
+import { createContext, useContext, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import { X } from 'lucide-react';
 
@@ -12,6 +12,31 @@ const MAX_WIDTH_PX: Record<ModalSize, number> = {
 };
 
 const ModalDepthContext = createContext<number>(0);
+
+interface OpenModalEntry {
+  id: symbol;
+  depth: number;
+  order: number;
+}
+
+// Tracks open modal instances by nesting depth and open order so pressing Escape closes ONLY
+// the top-most modal even when parent & nested child mount in the same React render commit.
+const openModalStack: OpenModalEntry[] = [];
+let nextModalOrder = 1;
+
+function isTopMostModal(id: symbol | null): boolean {
+  if (id === null || openModalStack.length === 0) {
+    return false;
+  }
+  let top = openModalStack[0]!;
+  for (let i = 1; i < openModalStack.length; i += 1) {
+    const cand = openModalStack[i]!;
+    if (cand.depth > top.depth || (cand.depth === top.depth && cand.order > top.order)) {
+      top = cand;
+    }
+  }
+  return top.id === id;
+}
 
 export interface ModalProps {
   open: boolean;
@@ -40,11 +65,29 @@ export function Modal({
 }: ModalProps) {
   const depth = useContext(ModalDepthContext);
   const nextDepth = depth + 1;
+  const modalIdRef = useRef<symbol | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const id = Symbol('fairy-modal');
+    modalIdRef.current = id;
+    openModalStack.push({ id, depth: nextDepth, order: nextModalOrder++ });
+    return () => {
+      const idx = openModalStack.findIndex((entry) => entry.id === id);
+      if (idx >= 0) {
+        openModalStack.splice(idx, 1);
+      }
+      if (modalIdRef.current === id) {
+        modalIdRef.current = null;
+      }
+    };
+  }, [open, nextDepth]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busy) {
+      if (event.key === 'Escape' && !busy && isTopMostModal(modalIdRef.current)) {
+        event.preventDefault();
         event.stopPropagation();
         onClose();
       }

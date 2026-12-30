@@ -452,10 +452,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	syncHandler.RegisterRoutes(mux)
 
 	adminWebHandler := adminweb.NewHandler()
-	mux.HandleFunc("GET /admin", adminweb.RedirectToAdminRoot)
-	mux.Handle("GET /admin/{path...}", adminWebHandler)
+	mux.HandleFunc("/admin", adminweb.RedirectToAdminRoot)
+	mux.Handle("/admin/{path...}", adminWebHandler)
 
-	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, httpx.LocaleMiddleware(mux)))
+	handler := httpx.Recover(adminweb.ProtectAdminPrefix(httpx.CORS(cfg.AllowOrigin, httpx.LocaleMiddleware(mux))))
 
 	return &App{
 		Config:            cfg,
