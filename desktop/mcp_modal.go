@@ -585,7 +585,12 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		FooterSecondary: func() {
 			ghostActionBtnDisabled(sh, "取消", nil, func() bool {
 				return modalSaving.Get() || modalDeleting.Get()
-			}, func() { modalOpen.Set(false) })
+			}, func() {
+				if modalBusyGuard.Peek() {
+					return
+				}
+				modalOpen.Set(false)
+			})
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, "保存", func() string {

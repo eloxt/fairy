@@ -546,21 +546,11 @@ func (sh *ShellUI) OpenDeleteBotDialogForWindow(bot protocol.BotDTO, sourceWindo
 	sh.DeleteBotConfirmOpen.Set(true)
 }
 
-// ClearDeleteBotDialogForWindow clears shared Delete Bot confirmation state owned by windowID
-// (or unconditionally when windowID == "", e.g. on logout/global reset) so closing a standalone
-// window while the alert is open never locks HasBlockingModalOpen or re-pops on reopen.
-func (sh *ShellUI) ClearDeleteBotDialogForWindow(windowID string) {
+// ClearDeleteBotDialog unconditionally clears shared Delete Bot confirmation state
+// (used on global resets such as logout or account revocation).
+func (sh *ShellUI) ClearDeleteBotDialog() {
 	if sh == nil {
 		return
-	}
-	if windowID != "" {
-		src := ""
-		if sh.DeleteBotSourceWindow != nil {
-			src = sh.DeleteBotSourceWindow.Peek()
-		}
-		if src != windowID {
-			return
-		}
 	}
 	if sh.DeleteBotConfirmOpen != nil && sh.DeleteBotConfirmOpen.Peek() {
 		sh.DeleteBotConfirmOpen.Set(false)
@@ -571,6 +561,23 @@ func (sh *ShellUI) ClearDeleteBotDialogForWindow(windowID string) {
 	if sh.DeleteBotTarget != nil && sh.DeleteBotTarget.Peek() != nil {
 		sh.DeleteBotTarget.Set(nil)
 	}
+}
+
+// ClearDeleteBotDialogForWindow clears shared Delete Bot confirmation state only when it is
+// strictly owned by windowID (including "" for the main window) so closing or switching away
+// from one window never clobbers a Delete Bot confirmation dialog owned by another window.
+func (sh *ShellUI) ClearDeleteBotDialogForWindow(windowID string) {
+	if sh == nil {
+		return
+	}
+	src := ""
+	if sh.DeleteBotSourceWindow != nil {
+		src = sh.DeleteBotSourceWindow.Peek()
+	}
+	if src != windowID {
+		return
+	}
+	sh.ClearDeleteBotDialog()
 }
 
 func (sh *ShellUI) OpenStandaloneBotWindow(botID string) {

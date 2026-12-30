@@ -1435,3 +1435,94 @@ func TestV61_R2_C02_DeleteModelSingleAndDualButtonDynamicSwitch(t *testing.T) {
 
 	assertV61ReactiveClean(t, tt, "V61_R2_C02_DeleteModel")
 }
+
+// TestV61_R3_DeleteBotDialogMainWindowSwitchDoesNotClobberStandalone verifies P1-R2-1:
+// ClearDeleteBotDialogForWindow strictly checks window ownership even for windowID == "",
+// so switching from a main-window Delete Bot dialog to a standalone-window Delete Bot dialog
+// (or unmounting/closing the main window) never clobbers the standalone dialog, while
+// ClearDeleteBotDialog() unconditionally clears state on logout/global reset.
+func TestV61_R3_DeleteBotDialogMainWindowSwitchDoesNotClobberStandalone(t *testing.T) {
+	sh := newTestShell(t)
+	botA := protocol.BotDTO{ID: "bot-1", Name: "主窗助手", IsDefault: false}
+	botB := protocol.BotDTO{ID: "bot-2", Name: "独立助手", IsDefault: false}
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-0", Name: "Fairy", IsDefault: true},
+		botA,
+		botB,
+	})
+	sh.App.SelectedBotID.Set("bot-0")
+
+	standaloneWinID := "standalone:" + botB.ID
+	mainMounted := ui.NewSignal(true)
+
+	ttMain := ui.NewTester(func() {
+		ui.Show(mainMounted, func() {
+			renderDeleteBotDialog(sh, "")
+		})
+	}, 900, 680)
+	ttStandalone := ui.NewTester(func() {
+		renderDeleteBotDialog(sh, standaloneWinID)
+	}, 760, 620)
+
+	ttMain.Frame()
+	ttStandalone.Frame()
+
+	// 1. Open Delete Bot dialog in main window ("").
+	sh.OpenDeleteBotDialogForWindow(botA, "")
+	ttMain.Frame()
+	ttStandalone.Frame()
+	if !sh.DeleteBotConfirmOpen.Peek() || sh.DeleteBotSourceWindow.Peek() != "" || !ttMain.HasText("删除助手「主窗助手」？") {
+		t.Fatalf("R3: expected main window delete bot dialog open, open=%v src=%q",
+			sh.DeleteBotConfirmOpen.Peek(), sh.DeleteBotSourceWindow.Peek())
+	}
+
+	// 2. Without closing main window's dialog, open Delete Bot dialog in standalone window ("standalone:bot-2").
+	sh.OpenDeleteBotDialogForWindow(botB, standaloneWinID)
+	// Flush main window first (its winOpen flips true->false and fires watch), then standalone window.
+	ttMain.Frame()
+	ttStandalone.Frame()
+	ttMain.Advance(220 * time.Millisecond)
+	ttStandalone.Frame()
+
+	if !sh.DeleteBotConfirmOpen.Peek() {
+		t.Fatalf("R3: DeleteBotConfirmOpen was clobbered after switching from main to standalone window")
+	}
+	if sh.DeleteBotSourceWindow.Peek() != standaloneWinID {
+		t.Fatalf("R3: expected DeleteBotSourceWindow=%q, got %q", standaloneWinID, sh.DeleteBotSourceWindow.Peek())
+	}
+	if tgt := sh.DeleteBotTarget.Peek(); tgt == nil || tgt.ID != botB.ID {
+		t.Fatalf("R3: expected DeleteBotTarget.ID=%q, got %+v", botB.ID, tgt)
+	}
+	if !ttStandalone.HasText("删除助手「独立助手」？") || ttMain.HasText("删除助手「主窗助手」？") {
+		t.Fatalf("R3: expected standalone alert visible and main alert dismissed, main=%v standalone=%v",
+			ttMain.Texts(), ttStandalone.Texts())
+	}
+
+	// 3. Unmounting main window or calling ClearDeleteBotDialogForWindow("") must NOT clobber standalone alert.
+	mainMounted.Set(false)
+	ttMain.Advance(220 * time.Millisecond)
+	sh.ClearDeleteBotDialogForWindow("")
+	ttStandalone.Frame()
+
+	if !sh.DeleteBotConfirmOpen.Peek() || sh.DeleteBotSourceWindow.Peek() != standaloneWinID {
+		t.Fatalf("R3: main window unmount/clear must not clobber standalone alert, open=%v src=%q",
+			sh.DeleteBotConfirmOpen.Peek(), sh.DeleteBotSourceWindow.Peek())
+	}
+	if tgt := sh.DeleteBotTarget.Peek(); tgt == nil || tgt.ID != botB.ID {
+		t.Fatalf("R3: DeleteBotTarget was unexpectedly cleared by main window unmount, got %+v", tgt)
+	}
+	if !ttStandalone.HasText("删除助手「独立助手」？") {
+		t.Fatalf("R3: standalone alert disappeared after main window unmount")
+	}
+
+	// 4. Unconditional ClearDeleteBotDialog() (logout/global reset) clears regardless of owner window.
+	sh.ClearDeleteBotDialog()
+	ttStandalone.Advance(220 * time.Millisecond)
+	if sh.DeleteBotConfirmOpen.Peek() || sh.DeleteBotSourceWindow.Peek() != "" || sh.DeleteBotTarget.Peek() != nil || sh.HasBlockingModalOpen() {
+		t.Fatalf("R3: ClearDeleteBotDialog must unconditionally clear all state, open=%v src=%q target=%v blocking=%v",
+			sh.DeleteBotConfirmOpen.Peek(), sh.DeleteBotSourceWindow.Peek(), sh.DeleteBotTarget.Peek(), sh.HasBlockingModalOpen())
+	}
+
+	assertV61ReactiveClean(t, ttMain, "V61_R3_DeleteBot_Main")
+	assertV61ReactiveClean(t, ttStandalone, "V61_R3_DeleteBot_Standalone")
+}

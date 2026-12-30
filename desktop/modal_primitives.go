@@ -940,6 +940,9 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 
 				if spec.LeftActionLabel != "" {
 					leftBtn := ghostActionBtnDisabled(sh, spec.LeftActionLabel, nil, spec.Saving, func() {
+						if spec.Saving != nil && spec.Saving.Peek() {
+							return
+						}
 						handledByButton.Store(true)
 						spec.Open.Set(false)
 						if spec.OnLeftAction != nil {
