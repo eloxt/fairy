@@ -186,12 +186,10 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	blocklistOpen := ui.NewSignal(false)
 	revBusyID := ui.NewSignal("")
 	revErr := ui.NewSignal("")
+	blockBusyID := ui.NewSignal("")
+	blockErr := ui.NewSignal("")
 
 	editOpen := ui.NewSignal(false)
-	sh.BindBlockingModal(createOpen)
-	sh.BindBlockingModal(editOpen)
-	sh.BindBlockingModal(revisionsOpen)
-	sh.BindBlockingModal(blocklistOpen)
 	editingMem := ui.NewSignalFunc[*protocol.MemoryDTO](nil, nil)
 	editContent := ui.NewSignal("")
 	editPinned := ui.NewSignal(false)
@@ -230,7 +228,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			createOpenInit = true
 			return
 		}
-		if !on {
+		if !on && !createSaving.Peek() {
 			createContent.Set("")
 			createPinned.Set(false)
 			createTTLDays.Set("")
@@ -246,7 +244,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			editOpenInit = true
 			return
 		}
-		if !on {
+		if !on && !editSaving.Peek() {
 			editErr.Set("")
 			editSaving.Set(false)
 		}
@@ -669,188 +667,205 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		})
 	}
 
-	// Create Memory Dialog (progressive char reveal >=350, amber >400, red & disabled >1000, de-technified 422 error)
-	ui.Dialog(createOpen, func(el ui.Element) {
-		el.Style(modalPanelStyle(480, 540))
-		ui.Text("新增记忆 · "+scopeTitle).Style(s.FontSize(16), s.FontWeight(s.Semibold))
-
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(390)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				ui.Field("记忆内容", func() {
-					ui.TextArea(createContent).Lines(4, 8).Placeholder("写下希望助手记住的内容…").Style(s.Width(s.Fill))
-				})
-				renderMemoryLengthAndSecretHints(createContent)
-
-				ui.Show(func() bool { return createErr.Get() != "" }, func() {
-					flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), createErr)
-				})
-
-				kvRow("置顶记忆", func() {
-					fairySwitch(createPinned, "")
-				})
-				ui.Field("有效期（天）", func() {
-					ui.TextInput(createTTLDays).Placeholder("留空表示长期有效").Style(s.Width(s.Fill))
-				})
-			})
-		})
-
-		createSaveDisabled := func() bool {
-			return createSaving.Get() || utf8.RuneCountInString(createContent.Get()) > memoryHardLimitRunes
+	// A-09: Create Memory Modal (MD 480, top-aligned labels + fairySwitch, empty disables Save)
+	createSaveDisabled := func() bool {
+		if createSaving.Get() {
+			return true
 		}
+		trimmed := strings.TrimSpace(createContent.Get())
+		return trimmed == "" || utf8.RuneCountInString(trimmed) > memoryHardLimitRunes
+	}
+	fairyModal(sh, ModalSpec{
+		Open:       createOpen,
+		Size:       ModalSizeMD,
+		Title:      "新增记忆 · " + scopeTitle,
+		Scrollable: true,
+		Saving:     createSaving,
+		Body: func(_ ui.Element) {
+			modalField("记忆内容", func() {
+				ta := ui.TextArea(createContent).Lines(4, 8).Placeholder("写下希望助手记住的内容…")
+				ta.Label("记忆内容").Style(s.Width(s.Fill))
+				ta.Focus()
+			})
+			renderMemoryLengthAndSecretHints(createContent)
 
-		dialogFooter(sh,
-			func() {
-				ghostActionBtn(sh, "取消", func() {
-					createErr.Set("")
-					createOpen.Set(false)
-				})
-			},
-			func() {
-				primaryActionBtn(sh, "保存", createSaveDisabled, func() {
-					if createSaving.Peek() {
-						return
-					}
-					text := strings.TrimSpace(createContent.Peek())
-					if text == "" {
-						createErr.Set("记忆内容不能为空")
-						return
-					}
-					if utf8.RuneCountInString(text) > memoryHardLimitRunes {
-						createErr.Set("超出字数限制（最多 1,000 字）")
-						return
-					}
-					createErr.Set("")
-					var exp *time.Time
-					if d, err := strconv.Atoi(strings.TrimSpace(createTTLDays.Peek())); err == nil && d > 0 {
-						t := time.Now().UTC().AddDate(0, 0, d)
-						exp = &t
-					}
-					req := protocol.CreateMemoryRequest{
-						Scope:     scope,
-						BotID:     botID,
-						Content:   text,
-						IsPinned:  createPinned.Peek(),
-						ExpiresAt: exp,
-					}
-					createSaving.Set(true)
-					go func() {
-						_, err := sh.App.CreateMemory(context.Background(), req)
-						sh.App.RunOnUI(func() {
-							createSaving.Set(false)
-							if err != nil {
-								createErr.Set(formatMemoryActionError(err))
-								return
-							}
-							createContent.Set("")
-							createPinned.Set(false)
-							createTTLDays.Set("")
-							createErr.Set("")
-							createOpen.Set(false)
-						})
-					}()
-				})
-			},
-		)
+			modalSwitchRow("置顶记忆", createPinned, "")
+
+			modalField("有效期（天）", func() {
+				ui.TextInput(createTTLDays).Placeholder("留空表示长期有效").Label("有效期（天）").Style(modalInputStyle())
+			})
+		},
+		Banners: func() {
+			ui.Show(func() bool { return createErr.Get() != "" }, func() {
+				flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), createErr)
+			})
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, createSaving, func() {
+				if createSaving.Peek() {
+					return
+				}
+				createErr.Set("")
+				createOpen.Set(false)
+			})
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if createSaving.Get() {
+					return "保存中…"
+				}
+				return "保存"
+			}, createSaveDisabled, func() {
+				if createSaving.Peek() {
+					return
+				}
+				text := strings.TrimSpace(createContent.Peek())
+				if text == "" {
+					createErr.Set("记忆内容不能为空")
+					return
+				}
+				if utf8.RuneCountInString(text) > memoryHardLimitRunes {
+					createErr.Set("超出字数限制（最多 1,000 字）")
+					return
+				}
+				createErr.Set("")
+				var exp *time.Time
+				if d, err := strconv.Atoi(strings.TrimSpace(createTTLDays.Peek())); err == nil && d > 0 {
+					t := time.Now().UTC().AddDate(0, 0, d)
+					exp = &t
+				}
+				req := protocol.CreateMemoryRequest{
+					Scope:     scope,
+					BotID:     botID,
+					Content:   text,
+					IsPinned:  createPinned.Peek(),
+					ExpiresAt: exp,
+				}
+				createSaving.Set(true)
+				go func() {
+					_, err := sh.App.CreateMemory(context.Background(), req)
+					sh.App.RunOnUI(func() {
+						createSaving.Set(false)
+						if err != nil {
+							createErr.Set(formatMemoryActionError(err))
+							return
+						}
+						createContent.Set("")
+						createPinned.Set(false)
+						createTTLDays.Set("")
+						createErr.Set("")
+						createOpen.Set(false)
+					})
+				}()
+			})
+		},
 	})
 
-	// Edit Memory Dialog (progressive char reveal, red & disabled >1000, 409 triggers ConflictDialog)
-	ui.Dialog(editOpen, func(el ui.Element) {
-		el.Style(modalPanelStyle(480, 540))
-		ui.Text("编辑记忆").Style(s.FontSize(16), s.FontWeight(s.Semibold))
-
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(390)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				ui.Field("记忆内容", func() {
-					ui.TextArea(editContent).Lines(4, 8).Style(s.Width(s.Fill))
-				})
-				renderMemoryLengthAndSecretHints(editContent)
-
-				ui.Show(func() bool { return editErr.Get() != "" }, func() {
-					flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), editErr)
-				})
-
-				kvRow("置顶记忆", func() {
-					fairySwitch(editPinned, "")
-				})
-				ui.Field("更新有效期（天）", func() {
-					ui.TextInput(editTTLDays).Placeholder("留空保持原有效期").Style(s.Width(s.Fill))
-				})
-				kvRow("清除过期时间", func() {
-					fairySwitch(editClearExpiry, "")
-				})
-			})
-		})
-
-		editSaveDisabled := func() bool {
-			return editSaving.Get() || utf8.RuneCountInString(editContent.Get()) > memoryHardLimitRunes
+	// A-10: Edit Memory Modal (MD 480, clearing expiry auto-disables TTL input, unified "保存" verb)
+	editSaveDisabled := func() bool {
+		if editSaving.Get() {
+			return true
 		}
+		trimmed := strings.TrimSpace(editContent.Get())
+		return trimmed == "" || utf8.RuneCountInString(trimmed) > memoryHardLimitRunes
+	}
+	fairyModal(sh, ModalSpec{
+		Open:       editOpen,
+		Size:       ModalSizeMD,
+		Title:      "编辑记忆",
+		Scrollable: true,
+		Saving:     editSaving,
+		Body: func(_ ui.Element) {
+			modalField("记忆内容", func() {
+				ta := ui.TextArea(editContent).Lines(4, 8)
+				ta.Label("记忆内容").Style(s.Width(s.Fill))
+				ta.Focus()
+			})
+			renderMemoryLengthAndSecretHints(editContent)
 
-		dialogFooter(sh,
-			func() {
-				ghostActionBtn(sh, "取消", func() {
-					editErr.Set("")
-					editOpen.Set(false)
-				})
-			},
-			func() {
-				primaryActionBtn(sh, "保存修改", editSaveDisabled, func() {
-					if editSaving.Peek() {
-						return
-					}
-					mem := editingMem.Peek()
-					if mem == nil {
-						return
-					}
-					draftText := strings.TrimSpace(editContent.Peek())
-					if draftText == "" {
-						editErr.Set("记忆内容不能为空")
-						return
-					}
-					if utf8.RuneCountInString(draftText) > memoryHardLimitRunes {
-						editErr.Set("超出字数限制（最多 1,000 字）")
-						return
-					}
-					editErr.Set("")
-					var exp *time.Time
+			modalSwitchRow("置顶记忆", editPinned, "")
+
+			modalField("更新有效期（天）", func() {
+				ttlInput := ui.TextInput(editTTLDays).Placeholder("留空保持原有效期")
+				ttlInput.Label("更新有效期（天）").
+					Disabled(editClearExpiry).
+					Style(modalInputStyle(), s.Disabled(s.Opacity(0.45)))
+			})
+
+			modalSwitchRow("清除过期时间", editClearExpiry, "")
+		},
+		Banners: func() {
+			ui.Show(func() bool { return editErr.Get() != "" }, func() {
+				flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), editErr)
+			})
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, editSaving, func() {
+				if editSaving.Peek() {
+					return
+				}
+				editErr.Set("")
+				editOpen.Set(false)
+			})
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if editSaving.Get() {
+					return "保存中…"
+				}
+				return "保存"
+			}, editSaveDisabled, func() {
+				if editSaving.Peek() {
+					return
+				}
+				mem := editingMem.Peek()
+				if mem == nil {
+					return
+				}
+				draftText := strings.TrimSpace(editContent.Peek())
+				if draftText == "" {
+					editErr.Set("记忆内容不能为空")
+					return
+				}
+				if utf8.RuneCountInString(draftText) > memoryHardLimitRunes {
+					editErr.Set("超出字数限制（最多 1,000 字）")
+					return
+				}
+				editErr.Set("")
+				clearExp := editClearExpiry.Peek()
+				var exp *time.Time
+				if !clearExp {
 					if d, err := strconv.Atoi(strings.TrimSpace(editTTLDays.Peek())); err == nil && d > 0 {
 						t := time.Now().UTC().AddDate(0, 0, d)
 						exp = &t
 					}
-					clearExp := editClearExpiry.Peek()
-					pinned := editPinned.Peek()
-					editSaving.Set(true)
-					go func() {
-						_, err := sh.App.UpdateMemoryFromWindow(context.Background(), sourceWindowID, *mem, draftText, pinned, exp, clearExp)
-						sh.App.RunOnUI(func() {
-							editSaving.Set(false)
-							var conflictErr *model.MemoryConflictError
-							if err == nil || errors.As(err, &conflictErr) {
-								editErr.Set("")
-								editOpen.Set(false)
-								return
-							}
-							editErr.Set(formatMemoryActionError(err))
-						})
-					}()
-				})
-			},
-		)
+				}
+				pinned := editPinned.Peek()
+				editSaving.Set(true)
+				go func() {
+					_, err := sh.App.UpdateMemoryFromWindow(context.Background(), sourceWindowID, *mem, draftText, pinned, exp, clearExp)
+					sh.App.RunOnUI(func() {
+						editSaving.Set(false)
+						var conflictErr *model.MemoryConflictError
+						if err == nil || errors.As(err, &conflictErr) {
+							editErr.Set("")
+							editOpen.Set(false)
+							return
+						}
+						editErr.Set(formatMemoryActionError(err))
+					})
+				}()
+			})
+		},
 	})
 
-	// Change History Dialog (V4.3 / V2.5-A de-technified: 新增/修改/删除/自动归档/自动整合/已撤销 + relative time + summary + 撤销)
-	ui.Dialog(revisionsOpen, func(el ui.Element) {
-		el.Style(modalPanelStyle(520, 520))
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("变更历史").Style(s.FontSize(16), s.FontWeight(s.Semibold))
-			renderIconButton(sh, "关闭", "关闭", "xmark", svgClose, 13, false, func() {
-				revisionsOpen.Set(false)
-			})
-		})
-		ui.Show(func() bool { return revErr.Get() != "" }, func() {
-			flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), revErr)
-		})
-		hairlineDivider()
-		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MaxHeight(400)).Children(func() {
+	// A-11: Change History Modal (MD 480, 0.5dip list dividers, semantic action pills, Header × sole close)
+	fairyModal(sh, ModalSpec{
+		Open:       revisionsOpen,
+		Size:       ModalSizeMD,
+		Title:      "变更历史",
+		Scrollable: true,
+		Body: func(_ ui.Element) {
 			ui.Dynamic(func() {
 				revs := panel.Revisions.Get()
 				busyID := revBusyID.Get()
@@ -863,34 +878,45 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					for idx, rv := range revs {
 						rev := rv
-						bw := s.BorderWidth(0, 0, 1, 0)
+						bw := s.BorderWidth(0, 0, 0.5, 0)
 						if idx == len(revs)-1 {
 							bw = s.BorderWidth(0)
 						}
 						actionText := memoryActionLabel(rev.Action)
+						pillFg, pillBg := mutedBadgeTextColor(), mutedBadgeBgColor()
+						switch rev.Action {
+						case protocol.MemoryActionCreate, protocol.MemoryActionRestore:
+							pillFg, pillBg = successBadgeTextColor(), successBadgeBgColor()
+						case protocol.MemoryActionDelete, protocol.MemoryActionForget:
+							pillFg, pillBg = s.Palette.Danger, dangerSoftColor()
+						case protocol.MemoryActionArchive, model.MemoryActionSleepArchive, model.MemoryActionSleepMerge:
+							pillFg, pillBg = reauthBadgeTextColor(), reauthBadgeBgColor()
+						}
 						if rev.RevertedByRevisionID != nil {
 							actionText = "已撤销"
+							pillFg, pillBg = mutedBadgeTextColor(), mutedBadgeBgColor()
 						}
 						relTime := formatRelativeTime(rev.CreatedAt)
-						headline := actionText
-						if relTime != "" {
-							headline = actionText + " · " + relTime
-						}
 						summary := extractRevisionSummary(rev)
 
 						ui.Row().Style(
 							s.Width(s.Fill),
 							s.Padding(10, 0),
 							bw,
-							s.BorderColor(s.Palette.Border),
+							s.BorderColor(hairlineSubtleColor()),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
 							s.Gap(10),
 						).Children(func() {
-							ui.Column().Style(s.Gap(3), s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Text(headline).Style(s.FontSize(12.5), s.FontWeight(s.Medium), tnumAttr())
+							ui.Column().Style(s.Gap(4), s.Grow(1), s.MinWidth(0)).Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									statusPill(actionText, pillFg, pillBg)
+									if relTime != "" {
+										ui.Text(relTime).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), tnumAttr())
+									}
+								})
 								if summary != "" {
-									ui.Text(summary).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+									ui.Text(summary).Style(s.FontSize(12), s.TextColor(s.Palette.Text), s.LineHeight(1.45))
 								}
 							})
 							if rev.RevertedByRevisionID == nil && rev.Action != protocol.MemoryActionRevert {
@@ -928,22 +954,37 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					}
 				})
 			})
-		})
+		},
+		Banners: func() {
+			ui.Show(func() bool { return revErr.Get() != "" }, func() {
+				flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), revErr)
+			})
+		},
 	})
 
-	// 「不再记住」Dialog (V4.3 de-technified replacement for 遗忘屏蔽列表 / 黑名单)
-	ui.Dialog(blocklistOpen, func(el ui.Element) {
-		el.Style(modalPanelStyle(500, 480))
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("不再记住").Style(s.FontSize(16), s.FontWeight(s.Semibold))
-			renderIconButton(sh, "关闭", "关闭", "xmark", svgClose, 13, false, func() {
-				blocklistOpen.Set(false)
-			})
-		})
-		hairlineDivider()
-		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MaxHeight(360)).Children(func() {
+	// A-12: 「不再记住」Modal (MD 480, subtitle, 0.5dip list dividers, loading/error/offline guard, Header × sole close)
+	blockOpenInit := false
+	ui.Watch(blocklistOpen.Get, func(on, _ bool) {
+		if !blockOpenInit {
+			blockOpenInit = true
+			return
+		}
+		if !on {
+			blockErr.Set("")
+			blockBusyID.Set("")
+		}
+	})
+	fairyModal(sh, ModalSpec{
+		Open:       blocklistOpen,
+		Size:       ModalSizeMD,
+		Title:      "不再记住",
+		Subtitle:   "助手将跳过自动记录以下主题或偏好，可随时恢复",
+		Scrollable: true,
+		Body: func(_ ui.Element) {
 			ui.Dynamic(func() {
 				items := panel.Blocklist.Get()
+				busyID := blockBusyID.Get()
+				offline := sh.App.OfflineMode.Get()
 				if len(items) == 0 {
 					ui.Text("暂无「不再记住」的内容").Style(s.FontSize(12), s.TextColor(textTertiaryColor()), s.Padding(12, 0))
 					return
@@ -951,32 +992,63 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					for idx, bi := range items {
 						item := bi
-						bw := s.BorderWidth(0, 0, 1, 0)
+						bw := s.BorderWidth(0, 0, 0.5, 0)
 						if idx == len(items)-1 {
 							bw = s.BorderWidth(0)
+						}
+						isBusy := busyID == item.ID
+						anyBusy := busyID != ""
+						lbl := "恢复允许记录"
+						if isBusy {
+							lbl = "恢复中…"
 						}
 						ui.Row().Style(
 							s.Width(s.Fill),
 							s.Padding(10, 0),
 							bw,
-							s.BorderColor(s.Palette.Border),
+							s.BorderColor(hairlineSubtleColor()),
 							s.Align(s.Center),
 							s.Justify(s.SpaceBetween),
 							s.Gap(10),
 						).Children(func() {
 							ui.Text(item.IntentText).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.Grow(1), s.MinWidth(0))
-							ghostActionBtn(sh, "恢复允许记录", func() {
-								go func() { _ = sh.App.DeleteBlocklistItem(context.Background(), item) }()
+							btn := ghostActionBtn(sh, lbl, func() {
+								if blockBusyID.Peek() != "" {
+									return
+								}
+								if sh.App.OfflineMode.Peek() {
+									blockErr.Set("当前处于离线只读模式，暂无法恢复")
+									return
+								}
+								blockErr.Set("")
+								blockBusyID.Set(item.ID)
+								go func(target protocol.MemoryBlocklistDTO) {
+									err := sh.App.DeleteBlocklistItem(context.Background(), target)
+									sh.App.RunOnUI(func() {
+										if blockBusyID.Peek() == target.ID {
+											blockBusyID.Set("")
+										}
+										if err != nil {
+											blockErr.Set("恢复失败：" + formatMemoryActionError(err))
+										}
+									})
+								}(item)
 							})
+							btn.Disabled(offline || anyBusy)
 						})
 					}
 				})
 			})
-		})
+		},
+		Banners: func() {
+			ui.Show(func() bool { return blockErr.Get() != "" }, func() {
+				flatInlineNoticeSig(memoryDangerColor(), dangerSoftColor(), blockErr)
+			})
+		},
 	})
 }
 
-// renderMemoryConflictDialog renders the 409 Optimistic Lock Conflict modal scoped to windowID
+// renderMemoryConflictDialog renders the A-13 409 Optimistic Lock Conflict modal (XL 680) scoped to windowID
 // ("" = main window, "standalone:<botID>" = standalone window) so only the originating window
 // displays the modal and open windows never show duplicate dialogs.
 func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
@@ -989,7 +1061,6 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 		initialDraft = initialConflict.DraftContent
 	}
 	open := ui.NewSignal(matchesWindow(initialConflict))
-	sh.BindBlockingModal(open)
 	mergedDraft := ui.NewSignal(initialDraft)
 	conflictErr := ui.NewSignal("")
 	submitting := ui.NewSignal(false)
@@ -1001,6 +1072,7 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 			submitting.Set(false)
 			open.Set(true)
 		} else {
+			submitting.Set(false)
 			open.Set(false)
 		}
 	}
@@ -1017,38 +1089,51 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 			openInit = true
 			return
 		}
-		if !on && matchesWindow(sh.App.MemoryConflict.Peek()) {
+		if !on && !submitting.Peek() && matchesWindow(sh.App.MemoryConflict.Peek()) {
 			sh.App.SetMemoryConflict(nil)
 		}
 	})
 
-	ui.Dialog(open, func(el ui.Element) {
-		el.Style(modalPanelStyle(640, 540))
-		ui.Dynamic(func() {
-			c := sh.App.MemoryConflict.Get()
-			if !matchesWindow(c) {
-				return
-			}
-			ui.Text("记忆内容有更新").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Warning))
+	conflictSaveDisabled := func() bool {
+		if submitting.Get() {
+			return true
+		}
+		trimmed := strings.TrimSpace(mergedDraft.Get())
+		return trimmed == "" || utf8.RuneCountInString(trimmed) > memoryHardLimitRunes
+	}
 
-			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(380)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Gap(16), s.Align(s.Start)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(8)).Children(func() {
-							ui.Field("合并后的记忆内容", func() {
-								ui.TextArea(mergedDraft).Lines(5, 10).Placeholder("编辑合并后的记忆内容…").Style(s.Width(s.Fill))
-							})
-							renderMemoryLengthAndSecretHints(mergedDraft)
+	fairyModal(sh, ModalSpec{
+		Open:       open,
+		Size:       ModalSizeXL,
+		Title:      "记忆内容有更新",
+		Subtitle:   "该条记忆已在其他位置修改，请对比并合并要保留的内容",
+		Scrollable: true,
+		Saving:     submitting,
+		Body: func(_ ui.Element) {
+			ui.Dynamic(func() {
+				c := sh.App.MemoryConflict.Get()
+				if !matchesWindow(c) {
+					return
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Gap(16), s.Align(s.Start)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(8)).Children(func() {
+						modalField("合并后的记忆内容", func() {
+							ta := ui.TextArea(mergedDraft).Lines(5, 10).Placeholder("编辑合并后的记忆内容…")
+							ta.Label("合并后的记忆内容").Style(s.Width(s.Fill))
+							ta.Focus()
 						})
+						renderMemoryLengthAndSecretHints(mergedDraft)
+					})
 
-						ui.Column().Style(
-							s.Grow(1),
-							s.MinWidth(0),
-							s.BorderWidth(0, 0, 0, 1),
-							s.BorderColor(s.Palette.Border),
-							s.PaddingLeft(16),
-							s.Gap(8),
-						).Children(func() {
+					ui.Column().Style(
+						s.Grow(1),
+						s.MinWidth(0),
+						s.BorderWidth(0, 0, 0, 0.5),
+						s.BorderColor(hairlineSubtleColor()),
+						s.PaddingLeft(16),
+						s.Gap(8),
+					).Children(func() {
+						modalWell(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 								ui.Text("当前最新内容").Style(
 									s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
@@ -1067,51 +1152,54 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 							)
 						})
 					})
-
-					ui.Show(func() bool { return conflictErr.Get() != "" }, func() {
-						flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), conflictErr)
-					})
 				})
 			})
-
-			dialogFooter(sh,
-				func() {
-					ghostActionBtn(sh, "放弃修改，保留最新", func() {
-						conflictErr.Set("")
-						sh.App.ResolveMemoryConflictUseLatest(context.Background())
+		},
+		Banners: func() {
+			ui.Show(func() bool { return conflictErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), conflictErr)
+			})
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "放弃修改", nil, submitting, func() {
+				if submitting.Peek() {
+					return
+				}
+				conflictErr.Set("")
+				sh.App.ResolveMemoryConflictUseLatest(context.Background())
+			})
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "覆盖保存", func() string {
+				if submitting.Get() {
+					return "保存中…"
+				}
+				return "覆盖保存"
+			}, conflictSaveDisabled, func() {
+				if submitting.Peek() {
+					return
+				}
+				trimmed := strings.TrimSpace(mergedDraft.Peek())
+				if trimmed == "" {
+					conflictErr.Set("记忆内容不能为空")
+					return
+				}
+				if utf8.RuneCountInString(trimmed) > memoryHardLimitRunes {
+					conflictErr.Set("超出字数限制（最多 1,000 字）")
+					return
+				}
+				conflictErr.Set("")
+				submitting.Set(true)
+				go func() {
+					err := sh.App.ResolveMemoryConflictSubmit(context.Background(), trimmed)
+					sh.App.RunOnUI(func() {
+						submitting.Set(false)
+						if err != nil {
+							conflictErr.Set(formatMemoryActionError(err))
+						}
 					})
-				},
-				func() {
-					conflictSaveDisabled := func() bool {
-						return submitting.Get() || utf8.RuneCountInString(mergedDraft.Get()) > memoryHardLimitRunes
-					}
-					primaryActionBtn(sh, "覆盖保存我的内容", conflictSaveDisabled, func() {
-						if submitting.Peek() {
-							return
-						}
-						trimmed := strings.TrimSpace(mergedDraft.Peek())
-						if trimmed == "" {
-							conflictErr.Set("记忆内容不能为空")
-							return
-						}
-						if utf8.RuneCountInString(trimmed) > memoryHardLimitRunes {
-							conflictErr.Set("超出字数限制（最多 1,000 字）")
-							return
-						}
-						conflictErr.Set("")
-						submitting.Set(true)
-						go func() {
-							err := sh.App.ResolveMemoryConflictSubmit(context.Background(), trimmed)
-							sh.App.RunOnUI(func() {
-								submitting.Set(false)
-								if err != nil {
-									conflictErr.Set(formatMemoryActionError(err))
-								}
-							})
-						}()
-					})
-				},
-			)
-		})
+				}()
+			})
+		},
 	})
 }

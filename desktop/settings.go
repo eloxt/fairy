@@ -240,6 +240,9 @@ func renderAccountTab(sh *ShellUI) {
 			pwdOpenInit = true
 			return
 		}
+		if !open && prev && pwdSaving.Peek() {
+			return
+		}
 		if open != prev {
 			pwdModalGen++
 			clearPwdForm()
@@ -561,67 +564,80 @@ func renderAccountTab(sh *ShellUI) {
 		})
 	})
 
-	// 360px Centered Change Password Modal (Escape / Cancel / Save all wipe password inputs!)
-	ui.Dialog(changePwdOpen, func(panel ui.Element) {
-		panel.Label("修改登录密码弹窗").Style(modalPanelStyle(360, 420))
-		ui.Text("修改登录密码").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-
-		ui.Show(func() bool { return pwdErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pwdErr)
-		})
-
-		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder("当前密码").Label("当前密码").Style(authInputStyle())
-			ui.TextInput(newPwd).Password(true).Placeholder("新密码（至少 8 位）").Label("新密码").Style(authInputStyle())
-			ui.TextInput(confirmPwd).Password(true).Placeholder("确认新密码").OnSubmit(submitChangePwd).Label("确认新密码").Style(authInputStyle())
-		})
-
-		dialogFooter(sh,
-			func() {
-				ghostActionBtn(sh, "取消", func() {
-					clearPwdForm()
-					changePwdOpen.Set(false)
+	// V6.1 SM (400px) Change Password Modal (Escape / Cancel / Save wipe password inputs; saving guards close)
+	fairyModal(sh, ModalSpec{
+		Open:      changePwdOpen,
+		Size:      ModalSizeSM,
+		Title:     "修改登录密码",
+		A11yLabel: "修改登录密码弹窗",
+		Saving:    pwdSaving,
+		OnClose: func() {
+			clearPwdForm()
+			changePwdOpen.Set(false)
+		},
+		Body: func(_ ui.Element) {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+				modalField("当前密码", func() {
+					curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder("输入当前密码").Label("当前密码").Style(modalInputStyle())
 				})
-			},
-			func() {
-				primaryActionBtn(sh, "保存", pwdSaving, submitChangePwd)
-			},
-		)
+				modalField("新密码", func() {
+					ui.TextInput(newPwd).Password(true).Placeholder("至少 8 位字符").Label("新密码").Style(modalInputStyle())
+				})
+				modalField("确认新密码", func() {
+					ui.TextInput(confirmPwd).Password(true).Placeholder("再次输入新密码").OnSubmit(submitChangePwd).Label("确认新密码").Style(modalInputStyle())
+				})
+			})
+		},
+		Banners: func() {
+			ui.Show(func() bool { return pwdErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pwdErr)
+			})
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, pwdSaving, func() {
+				clearPwdForm()
+				changePwdOpen.Set(false)
+			})
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if pwdSaving.Get() {
+					return "保存中…"
+				}
+				return "保存"
+			}, pwdSaving, submitChangePwd)
+		},
 	})
 
-	// Light confirmation modal for Logout Current Device
-	platformAlertDialog(
-		sh,
-		logoutCurrentConfirm,
-		"退出当前设备？",
-		"退出后将清除本机登录状态与本地缓存，需重新登录。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "退出登录",
-			Destructive: true,
-			OnClick: func() {
-				resetOverlays()
-				go sh.App.Logout(context.Background(), false)
-			},
+	// Destructive confirmation for Logout Current Device
+	fairyAlert(sh, AlertSpec{
+		Open:         logoutCurrentConfirm,
+		Severity:     AlertDestructive,
+		Icon:         svgLogout,
+		Title:        "退出当前设备？",
+		Message:      "退出后将清除本机登录状态与本地缓存，需重新登录。",
+		CancelLabel:  "取消",
+		PrimaryLabel: "退出登录",
+		OnPrimary: func() {
+			resetOverlays()
+			go sh.App.Logout(context.Background(), false)
 		},
-	)
+	})
 
-	// Secondary confirmation modal for Logout All Devices
-	platformAlertDialog(
-		sh,
-		logoutAllConfirm,
-		"退出全部设备？",
-		"将退出当前设备及其他全部已登录设备，所有设备需重新登录。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "全部退出",
-			Destructive: true,
-			OnClick: func() {
-				resetOverlays()
-				go sh.App.Logout(context.Background(), true)
-			},
+	// Destructive confirmation for Logout All Devices
+	fairyAlert(sh, AlertSpec{
+		Open:         logoutAllConfirm,
+		Severity:     AlertDestructive,
+		Icon:         svgLogout,
+		Title:        "退出全部设备？",
+		Message:      "将退出当前设备及其他全部已登录设备，所有设备需重新登录。",
+		CancelLabel:  "取消",
+		PrimaryLabel: "全部退出",
+		OnPrimary: func() {
+			resetOverlays()
+			go sh.App.Logout(context.Background(), true)
 		},
-	)
+	})
 }
 
 // renderPersonalPrefsTab implements "设置 → 通用" with 4 Inset Groups (V5.2):

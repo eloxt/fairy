@@ -68,10 +68,8 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 	deleteConfirmOpen := ui.NewSignal(false)
 	deleteTarget := ui.NewSignalFunc[*protocol.ScheduleDTO](nil, nil)
 
-	// Minimal 400x440 Schedule Detail modal state
+	// Minimal SM 400px Schedule Detail modal state (BindBlockingModal handled automatically by fairyModal/fairyAlert)
 	modalOpen := ui.NewSignal(false)
-	sh.BindBlockingModal(modalOpen)
-	sh.BindBlockingModal(deleteConfirmOpen)
 
 	detailSchedule := ui.NewSignalFunc[*protocol.ScheduleDTO](nil, nil)
 	instructionSig := ui.NewSignal("")
@@ -111,7 +109,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 	}
 
 	ui.Watch(modalOpen.Get, func(on, prev bool) {
-		if !on && prev {
+		if !on && prev && !modalSaving.Peek() {
 			resetModal()
 		}
 	})
@@ -332,58 +330,51 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		})
 	})
 
-	// Minimal 400x440 "提醒详情" Modal
-	ui.Dialog(modalOpen, func(el ui.Element) {
-		el.Label("提醒详情弹窗").Style(modalPanelStyle(400, 440))
+	// A-07: V6.1 SM 400px "提醒详情" Modal (fixes double-padding bug, modalWell time card, scroll fallback)
+	fairyModal(sh, ModalSpec{
+		Open:       modalOpen,
+		Size:       ModalSizeSM,
+		Title:      "提醒详情",
+		A11yLabel:  "提醒详情弹窗",
+		Scrollable: true,
+		Saving:     modalSaving,
+		Body: func(_ ui.Element) {
+			ui.Dynamic(func() {
+				sc := detailSchedule.Get()
+				if sc == nil {
+					return
+				}
+				isCompleted := sc.Status == protocol.ScheduleStatusCompleted
+				freqSummary := model.ScheduleFrequencySummary(*sc)
+				nextRunText, nextMuted := formatScheduleNextRunField(*sc, time.Now())
 
-		// Top bar: title "提醒详情" + right × close button
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("提醒详情").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, "关闭提醒详情", "关闭", "xmark", svgClose, 13, false, func() {
-				modalOpen.Set(false)
-			})
-		})
-
-		ui.Dynamic(func() {
-			sc := detailSchedule.Get()
-			if sc == nil {
-				return
-			}
-			isCompleted := sc.Status == protocol.ScheduleStatusCompleted
-			freqSummary := model.ScheduleFrequencySummary(*sc)
-			nextRunText, nextMuted := formatScheduleNextRunField(*sc, time.Now())
-
-			ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
-				// 1. 指令 section
-				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-					ui.Text("指令").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-					if isCompleted {
-						insetSubbox(func() {
-							ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(13)).Children(func() {
+					// 1. 指令 section
+					modalField("指令", func() {
+						if isCompleted {
+							modalWell(func() {
 								ui.Text(scheduleCardDisplayText(*sc)).Style(
 									s.FontSize(13),
 									s.TextColor(s.Palette.Text),
 									s.LineHeight(1.5),
 								)
 							})
-						})
-					} else {
-						ui.TextArea(instructionSig).
-							Placeholder("输入提醒指令…").
-							Label("指令").
-							Style(
-								s.Width(s.Fill),
-								s.MinHeight(96),
-								s.MaxHeight(168),
-								s.FontSize(13),
-								s.LineHeight(1.5),
-							)
-					}
-				})
+						} else {
+							ui.TextArea(instructionSig).
+								Placeholder("输入提醒指令…").
+								Label("指令").
+								Style(
+									s.Width(s.Fill),
+									s.MinHeight(96),
+									s.MaxHeight(168),
+									s.FontSize(13),
+									s.LineHeight(1.5),
+								)
+						}
+					})
 
-				// 2. Read-only schedule time info box (运行时间 + 下次运行时间)
-				insetSubbox(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(10)).Children(func() {
+					// 2. Read-only schedule time info well (single 12/14 padding, zero double-padding)
+					modalWell(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 							ui.Text("运行时间").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 							ui.Text(freqSummary).Style(
@@ -395,7 +386,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 							)
 						})
 
-						ui.Box().Style(s.Width(s.Fill), s.Height(0), s.BorderWidth(0.5, 0, 0, 0), s.BorderColor(insetDividerColor()))
+						hairlineDivider()
 
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 							ui.Text("下次运行时间").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
@@ -413,116 +404,114 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 						})
 					})
 				})
-
-				// 3. Inline error banner (on demand)
-				ui.Show(func() bool { return modalErr.Get() != "" }, func() {
-					flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), modalErr)
-				})
 			})
-
-			// Footer: left red 删除; right platform-ordered 取消/保存 (or 关闭 for completed)
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.MarginTop(8),
-				s.Gap(8),
-			).Children(func() {
-				delBtn := textLinkBtn("删除", s.Palette.Danger, func() {
-					if sh.App.OfflineMode.Peek() || modalSaving.Peek() {
-						return
+		},
+		Banners: func() {
+			ui.Show(func() bool { return modalErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), modalErr)
+			})
+		},
+		CustomFooter: func() {
+			ui.Dynamic(func() {
+				sc := detailSchedule.Get()
+				if sc == nil {
+					return
+				}
+				isCompleted := sc.Status == protocol.ScheduleStatusCompleted
+				leftFn := func() {
+					delBtn := textLinkBtn("删除", s.Palette.Danger, func() {
+						if sh.App.OfflineMode.Peek() || modalSaving.Peek() {
+							return
+						}
+						cp := *sc
+						deleteTarget.Set(&cp)
+						deleteConfirmOpen.Set(true)
+					})
+					delBtn.Label("删除提醒").Disabled(func() bool {
+						return sh.App.OfflineMode.Get() || modalSaving.Get()
+					})
+				}
+				if isCompleted {
+					// Completed state: Header × is sole close entry; Footer keeps only left red 删除 link.
+					fairyModalFooter(sh, true, leftFn, nil, nil)
+					return
+				}
+				saveDisabled := func() bool {
+					if sh.App.OfflineMode.Get() || modalSaving.Get() {
+						return true
 					}
-					cp := *sc
-					deleteTarget.Set(&cp)
-					deleteConfirmOpen.Set(true)
-				})
-				delBtn.Label("删除提醒").Disabled(func() bool {
-					return sh.App.OfflineMode.Get() || modalSaving.Get()
-				})
-
-				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-					if isCompleted {
-						ghostActionBtn(sh, "关闭", func() {
+					trimmed := strings.TrimSpace(instructionSig.Get())
+					if trimmed == "" || utf8.RuneCountInString(trimmed) > maxScheduleInstructionRunes {
+						return true
+					}
+					return trimmed == baselineInstruction.Get()
+				}
+				fairyModalFooter(sh, true, leftFn,
+					func() {
+						ghostActionBtnDisabled(sh, "取消", nil, modalSaving, func() {
+							if modalSaving.Peek() {
+								return
+							}
 							modalOpen.Set(false)
 						})
-						return
-					}
-					saveDisabled := func() bool {
-						if sh.App.OfflineMode.Get() || modalSaving.Get() {
-							return true
-						}
-						trimmed := strings.TrimSpace(instructionSig.Get())
-						if trimmed == "" || utf8.RuneCountInString(trimmed) > maxScheduleInstructionRunes {
-							return true
-						}
-						return trimmed == baselineInstruction.Get()
-					}
-					cancelFn := func() {
-						ghostActionBtn(sh, "取消", func() {
-							modalOpen.Set(false)
-						})
-					}
-					saveFn := func() {
-						primaryActionBtn(sh, "保存", saveDisabled, submitDetailEdit)
-					}
-					if sh != nil && !sh.IsMacOS() {
-						saveFn()
-						cancelFn()
-					} else {
-						cancelFn()
-						saveFn()
-					}
-				})
+					},
+					func() {
+						primaryActionBtnDyn(sh, "保存", func() string {
+							if modalSaving.Get() {
+								return "保存中…"
+							}
+							return "保存"
+						}, saveDisabled, submitDetailEdit)
+					},
+				)
 			})
-		})
+		},
 	})
 
-	// Delete Schedule Confirmation Dialog
-	platformAlertDialog(
-		sh,
-		deleteConfirmOpen,
-		"删除这条提醒？",
-		func() string {
+	// A-08: Delete Schedule Confirmation Alert (nested scrim steps down automatically over A-07)
+	fairyAlert(sh, AlertSpec{
+		Open:     deleteConfirmOpen,
+		Severity: AlertDestructive,
+		Icon:     svgTrash,
+		Title:    "删除这条提醒？",
+		Message: func() string {
 			if t := deleteTarget.Get(); t != nil {
 				return fmt.Sprintf("删除后「%s」将不再触发，但已发送到聊天时间线的历史消息会保留。", truncateText(scheduleCardDisplayText(*t), 28))
 			}
 			return "删除后该提醒将不再触发，已发送的历史消息会保留。"
 		},
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "确认删除",
-			Destructive: true,
-			OnClick: func() {
-				target := deleteTarget.Peek()
-				if target == nil {
-					return
-				}
-				id := target.ID
-				startUID := currentAccountID()
-				schedModalGen++
-				myGen := schedModalGen
-				go func() {
-					err := sh.App.DeleteSchedule(sh.App.SessionContext(), id)
-					sh.App.RunOnUI(func() {
-						if !tabAlive || currentAccountID() != startUID {
-							return
+		CancelLabel:  "取消",
+		PrimaryLabel: "删除提醒",
+		OnPrimary: func() {
+			target := deleteTarget.Peek()
+			if target == nil {
+				return
+			}
+			id := target.ID
+			startUID := currentAccountID()
+			schedModalGen++
+			myGen := schedModalGen
+			go func() {
+				err := sh.App.DeleteSchedule(sh.App.SessionContext(), id)
+				sh.App.RunOnUI(func() {
+					if !tabAlive || currentAccountID() != startUID {
+						return
+					}
+					if err != nil {
+						if modalOpen.Peek() && schedModalGen == myGen {
+							modalErr.Set(formatAdminAPIError(err))
+						} else {
+							actionErr.Set(formatAdminAPIError(err))
 						}
-						if err != nil {
-							if modalOpen.Peek() && schedModalGen == myGen {
-								modalErr.Set(formatAdminAPIError(err))
-							} else {
-								actionErr.Set(formatAdminAPIError(err))
-							}
-							return
-						}
-						if schedModalGen == myGen {
-							modalOpen.Set(false)
-						}
-					})
-				}()
-			},
+						return
+					}
+					if schedModalGen == myGen {
+						modalOpen.Set(false)
+					}
+				})
+			}()
 		},
-	)
+	})
 }
 
 func renderScheduleCard(

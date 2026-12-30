@@ -297,16 +297,18 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 		t.Fatalf("expected sparse PATCH with ONLY ContextCompactModelID=m-dec, got %+v", p0)
 	}
 
-	// 4. Delete confirmation dialog for single-slot & 2-slot references (AC-11)
+	// 4. Delete confirmation dialog for single-slot & 2-slot references (AC-11 + V6.1 C-02 single-button guard)
 	if err := tt.Click("删除 GPT-6 Luna Decision"); err != nil {
 		t.Fatalf("click delete on m-dec: %v", err)
 	}
 	tt.Frame()
-	wantSingleDel := "该模型正被「辅助模型」中的上下文压缩引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
-	if !tt.HasText(wantSingleDel) {
-		t.Fatalf("expected single-slot delete warning %q, texts=%v", wantSingleDel, tt.Texts())
+	wantSingleDel := "该模型正被「辅助模型」中的上下文压缩引用，请先切换或清空对应槽位后再删除。"
+	if !tt.HasText(wantSingleDel) || !tt.HasText("知道了") {
+		t.Fatalf("expected single-slot delete warning %q with 知道了, texts=%v", wantSingleDel, tt.Texts())
 	}
-	_ = tt.Click("取消")
+	if err := tt.Click("知道了"); err != nil {
+		t.Fatalf("close single-slot guard modal: %v", err)
+	}
 	tt.Frame()
 
 	// Bind m-dec to BOTH 记忆提取模型 and 上下文压缩模型 (plus residual legacy DecisionModelID which must be ignored)
@@ -322,11 +324,13 @@ func TestHeadlessV57_AdminModelsThreeSlotsSparsePatchDeleteWarningAndDirtyRef(t 
 		t.Fatalf("click delete on m-dec (2-slot): %v", err)
 	}
 	tt.Frame()
-	wantMultiDel := "该模型正被「辅助模型」中的记忆提取、上下文压缩引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。"
-	if !tt.HasText(wantMultiDel) {
-		t.Fatalf("expected 2-slot delete warning %q, texts=%v", wantMultiDel, tt.Texts())
+	wantMultiDel := "该模型正被「辅助模型」中的记忆提取、上下文压缩引用，请先切换或清空对应槽位后再删除。"
+	if !tt.HasText(wantMultiDel) || !tt.HasText("知道了") {
+		t.Fatalf("expected 2-slot delete warning %q with 知道了, texts=%v", wantMultiDel, tt.Texts())
 	}
-	_ = tt.Click("取消")
+	if err := tt.Click("知道了"); err != nil {
+		t.Fatalf("close 2-slot guard modal: %v", err)
+	}
 	tt.Frame()
 
 	// 5. Dirty reference state in Dark mode: shows 已移除模型 + amber inline notice for 记忆提取模型

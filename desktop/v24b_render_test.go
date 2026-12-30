@@ -162,8 +162,8 @@ func TestHeadlessV24B_SettingsSixTabsLocalToolsFiveSectionsAndModals(t *testing.
 	if sh.App.LocalTools.Peek().AllowShellExec {
 		t.Fatalf("AllowShellExec must stay false before modal confirmation")
 	}
-	if err := tt.Click("了解风险并开启"); err != nil {
-		t.Fatalf("click 了解风险并开启: %v", err)
+	if err := tt.Click("开启命令执行"); err != nil {
+		t.Fatalf("click 开启命令执行: %v", err)
 	}
 	tt.Advance(60 * time.Millisecond)
 	if !sh.App.LocalTools.Peek().AllowShellExec {

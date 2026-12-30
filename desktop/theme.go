@@ -102,6 +102,7 @@ type ShellUI struct {
 	DeleteSectionTarget      *ui.Signal[*protocol.BotSectionDTO]
 	DeleteBotConfirmOpen     *ui.Signal[bool]
 	DeleteBotTarget          *ui.Signal[*protocol.BotDTO]
+	DeleteBotSourceWindow    *ui.Signal[string]
 
 	// V4.5 Focused Single-Bot Standalone Window Manager (shared state keyed by botID).
 	StandaloneWindows *StandaloneWindowManager
@@ -179,6 +180,42 @@ type ShellUI struct {
 	// Reference count of view-local blocking modals (e.g. Inspector schedule/memory dialogs)
 	// registered via BindBlockingModal so Chat shortcuts (1..9, Escape) never leak through.
 	blockingModalCount atomic.Int32
+
+	// Active depth of open V6.1 DialogBase modals/alerts so nested second-layer overlays
+	// automatically step down scrim opacity instead of double-darkening.
+	modalDepth atomic.Int32
+}
+
+// pushModalLayer increments the active V6.1 modal depth and returns the depth BEFORE increment.
+func (sh *ShellUI) pushModalLayer() int32 {
+	if sh == nil {
+		return 0
+	}
+	return sh.modalDepth.Add(1) - 1
+}
+
+// popModalLayer decrements the active V6.1 modal depth (clamped at 0).
+func (sh *ShellUI) popModalLayer() {
+	if sh == nil {
+		return
+	}
+	for {
+		cur := sh.modalDepth.Load()
+		if cur <= 0 {
+			return
+		}
+		if sh.modalDepth.CompareAndSwap(cur, cur-1) {
+			return
+		}
+	}
+}
+
+// activeModalDepth returns the current number of open V6.1 modal/alert layers.
+func (sh *ShellUI) activeModalDepth() int32 {
+	if sh == nil {
+		return 0
+	}
+	return sh.modalDepth.Load()
 }
 
 // PushBlockingModal increments the active view-local blocking modal counter.
@@ -292,6 +329,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		DeleteSectionTarget:         ui.NewSignal[*protocol.BotSectionDTO](nil),
 		DeleteBotConfirmOpen:        ui.NewSignal(false),
 		DeleteBotTarget:             ui.NewSignal[*protocol.BotDTO](nil),
+		DeleteBotSourceWindow:       ui.NewSignal(""),
 		WindowFocused:               ui.NewSignal(true),
 		HugeMsgModal:                newHugeMessageModalState(),
 		PickAvatarFile:              defaultPickAvatarFile,
@@ -479,11 +517,18 @@ func (sh *ShellUI) OpenDeleteSectionDialog(sec protocol.BotSectionDTO) {
 }
 
 func (sh *ShellUI) OpenDeleteBotDialog(bot protocol.BotDTO) {
+	sh.OpenDeleteBotDialogForWindow(bot, "")
+}
+
+func (sh *ShellUI) OpenDeleteBotDialogForWindow(bot protocol.BotDTO, sourceWindowID string) {
 	if sh == nil || bot.IsDefault {
 		return
 	}
 	cp := bot
 	sh.DeleteBotTarget.Set(&cp)
+	if sh.DeleteBotSourceWindow != nil {
+		sh.DeleteBotSourceWindow.Set(sourceWindowID)
+	}
 	sh.DeleteBotConfirmOpen.Set(true)
 }
 
@@ -775,7 +820,7 @@ func elevation3Shadow() s.Attr {
 		s.BoxShadow{
 			Y:     0.5,
 			Blur:  0,
-			Color: s.LightDark(s.Transparent, s.RGBA(255, 255, 255, 0.08)),
+			Color: s.LightDark(s.Transparent, s.RGBA(255, 255, 255, 0.09)),
 			Inset: true,
 		},
 	)
@@ -1106,24 +1151,6 @@ func promptRangeErrorTextColor() s.Color {
 
 func tnumAttr() s.Attr {
 	return s.FontFeatures("tnum")
-}
-
-// modalPanelStyle gives every Dialog V6.0 elevated surface styling (r14 concentric, 0.5dip hairline, Elevation 3).
-func modalPanelStyle(width, maxHeight float32) s.Attr {
-	return s.Of(
-		s.Width(width),
-		s.MaxHeight(maxHeight),
-		s.Padding(20),
-		s.Gap(12),
-		s.Radius(14),
-		s.Background(elevatedSurfaceColor()),
-		s.BorderWidth(0.5),
-		s.BorderColor(hairlineDefaultColor()),
-		elevation3Shadow(),
-		ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animModal200}),
-		s.Enter(s.Opacity(0), s.Scale(0.95), s.Y(6)),
-		s.Exit(s.Opacity(0), s.Scale(0.95), s.Y(4)),
-	)
 }
 
 // --- V5.5 11-Color Dual-Channel Bot Palette (Synced via BotDTO.AvatarColor) ---
@@ -1723,37 +1750,6 @@ func dangerSolidBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.E
 		btn.Disabled(d)
 	}
 	return btn
-}
-
-// dialogFooter orders action buttons per platform convention:
-// macOS: secondary (Cancel) left, primary right; Windows: primary left, secondary right.
-func dialogFooter(sh *ShellUI, secondary func(), primary func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Align(s.Center), s.Gap(8), s.MarginTop(12)).Children(func() {
-		if sh != nil && !sh.IsMacOS() {
-			if primary != nil {
-				primary()
-			}
-			if secondary != nil {
-				secondary()
-			}
-			return
-		}
-		if secondary != nil {
-			secondary()
-		}
-		if primary != nil {
-			primary()
-		}
-	})
-}
-
-// platformAlertDialog opens a native AlertDialog with platform-ordered buttons.
-func platformAlertDialog[T, M ui.StringValue](sh *ShellUI, open *ui.Signal[bool], title T, msg M, cancel, primary ui.AlertButton) {
-	if sh != nil && !sh.IsMacOS() {
-		ui.AlertDialog(open, title, msg, primary, cancel)
-		return
-	}
-	ui.AlertDialog(open, title, msg, cancel, primary)
 }
 
 // renderMainSurface wraps the V6.0 Layer 3 (#F5F5F7 / #161617) content backdrop for Settings & Admin

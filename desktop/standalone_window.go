@@ -460,9 +460,7 @@ func renderStandaloneBotViewWithFocus(
 		}
 	})
 
-	ui.ToastViewport(func(v ui.Element) {
-		v.Style(s.AlignSelf(s.End), s.Margin(16))
-	})
+	renderFairyToastViewport(sh)
 
 	if ctx != nil {
 		ctx.Root().Style(s.Background(canvasSurfaceColor()))
@@ -542,7 +540,8 @@ func renderStandaloneBotViewWithFocus(
 		})
 	})
 
-	// P1-2: Standalone 409 Memory Conflict modal, V2.1 Lightbox & P1-3 Huge Message modal scoped strictly to this standalone window.
+	// P1-2: Standalone 409 Memory Conflict modal, unified Delete Bot alert, V2.1 Lightbox & P1-3 Huge Message modal scoped strictly to this standalone window.
+	renderDeleteBotDialog(sh, bindings.SourceWindowID)
 	renderMemoryConflictDialog(sh, bindings.SourceWindowID)
 	renderLightboxOverlay(sh, lightbox)
 	renderHugeMessageModalWithState(sh, standaloneHugeModal)

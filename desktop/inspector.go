@@ -184,8 +184,7 @@ func renderInspectorForBot(
 	isDrawer bool,
 	inspectorDragging *ui.Signal[bool],
 ) {
-	deleteConfirmOpen := ui.NewSignal(false)
-	sh.BindBlockingModal(deleteConfirmOpen)
+	// A-04 + A-05 unified: Delete Bot confirmation is mounted once at window root (renderDeleteBotDialog).
 	if inspectorDragging == nil {
 		inspectorDragging = ui.NewSignal(false)
 	}
@@ -594,12 +593,13 @@ func renderInspectorForBot(
 						panel.Label("选择头像与颜色").Style(
 							s.Width(332),
 							s.Padding(14),
-							s.Gap(12),
+							s.Gap(10),
 							s.Radius(14),
 							s.Background(elevatedSurfaceColor()),
 							s.BorderWidth(0.5),
 							s.BorderColor(hairlineDefaultColor()),
 							elevation2Shadow(),
+							popoverMotionAttr(),
 						)
 						renderBot3DAppearancePicker(
 							hero.iconSig,
@@ -609,6 +609,9 @@ func renderInspectorForBot(
 							elevatedSurfaceColor(),
 							func(_, _ string) { commitAvatarFields() },
 						)
+						ui.Show(func() bool { return hero.heroErr.Get() != "" }, func() {
+							flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), hero.heroErr)
+						})
 					}, ui.Placement{
 						Side:       ui.SideBottom,
 						Align:      s.Center,
@@ -776,7 +779,7 @@ func renderInspectorForBot(
 								ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animTabPanel190}),
 								s.Enter(s.Opacity(0), s.X(6)),
 							).Children(func() {
-								renderInspectorConfigTab(sh, b, heroMeta, deleteConfirmOpen)
+								renderInspectorConfigTab(sh, b, heroMeta, bindings.SourceWindowID)
 							})
 						case InspectorTabSchedules:
 							ui.Box().Style(
@@ -799,24 +802,6 @@ func renderInspectorForBot(
 					})
 				})
 
-				// Delete custom Bot AlertDialog with exact V2.16 isolation warning (includes bot-exclusive connections)
-				platformAlertDialog(
-					sh,
-					deleteConfirmOpen,
-					func() string { return "删除助手“" + heroMeta.Get().Name + "”？" },
-					"删除该助手将同时永久清空其所有聊天记录、该助手专属记忆与该助手专属外部连接（不影响您的全局个人画像、通用外部连接与其他助手）。此操作不可撤销。",
-					ui.AlertButton{Label: "取消"},
-					ui.AlertButton{
-						Label:       "确认删除",
-						Destructive: true,
-						OnClick: func() {
-							if cur := sh.App.BotByID(b.ID); cur == nil || cur.IsDefault {
-								return
-							}
-							go func() { _ = sh.App.DeleteBot(context.Background(), b.ID) }()
-						},
-					},
-				)
 			})
 		})
 	})
@@ -858,7 +843,7 @@ func renderInspectorConfigTab(
 	sh *ShellUI,
 	b protocol.BotDTO,
 	heroMeta *ui.Memo[inspectorHeroMeta],
-	deleteConfirmOpen *ui.Signal[bool],
+	sourceWindowID string,
 ) {
 	bs := sh.App.BotState(b.ID)
 	tabErr := ui.NewSignal("")
@@ -1145,7 +1130,15 @@ func renderInspectorConfigTab(
 				s.BorderColor(hairlineSubtleColor()),
 			).Children(func() {
 				textLinkBtn("删除助手", s.Palette.Danger, func() {
-					deleteConfirmOpen.Set(true)
+					curBot := b
+					if latest := sh.App.BotByID(b.ID); latest != nil {
+						curBot = *latest
+					} else {
+						meta := heroMeta.Peek()
+						curBot.Name = meta.Name
+						curBot.IsDefault = meta.IsDefault
+					}
+					sh.OpenDeleteBotDialogForWindow(curBot, sourceWindowID)
 				})
 			})
 		})

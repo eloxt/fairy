@@ -1292,13 +1292,22 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 					ui.Box().Style(
 						s.Width(s.Fill),
 						s.Padding(0, 14, 8, 14),
+						ui.Animate(&ui.Transition{
+							Opacity:      true,
+							Pose:         true,
+							Animation:    ui.Animation{Duration: 140 * time.Millisecond, Ease: easePop},
+							ExitDuration: 110 * time.Millisecond,
+							ExitEase:     easeGlide,
+						}),
+						s.Enter(s.Opacity(0), s.Y(-4)),
+						s.Exit(s.Opacity(0), s.Y(-4)),
 					).Children(func() {
 						ui.Box().Style(
 							s.Width(s.Fill),
 							s.MaxHeight(172),
 							s.Radius(12),
 							s.Background(quickChatPreviewBg()),
-							s.BorderWidth(1),
+							s.BorderWidth(0.5),
 							s.BorderColor(elevatedBorderColor()),
 							s.Padding(4),
 						).Children(func() {
@@ -1419,14 +1428,26 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 					selOK := fc.HasSelectedTextChip() && !m.SelectedChipDismissed.Get()
 					shotOK := len(m.ScreenshotJPEG.Get()) > 0 && !m.ScreenshotDismissed.Get()
 
-					ui.Box().Style(s.Width(s.Fill), s.Padding(2, 14, 6, 14)).Children(func() {
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Padding(2, 14, 6, 14),
+						ui.Animate(&ui.Transition{
+							Opacity:      true,
+							Pose:         true,
+							Animation:    ui.Animation{Duration: 140 * time.Millisecond, Ease: easePop},
+							ExitDuration: 110 * time.Millisecond,
+							ExitEase:     easeGlide,
+						}),
+						s.Enter(s.Opacity(0), s.Y(-4)),
+						s.Exit(s.Opacity(0), s.Y(-4)),
+					).Children(func() {
 						ui.Column().Label("上下文预览卡").Style(
 							s.Width(s.Fill),
 							s.MaxWidth(320),
 							s.Padding(10, 12),
 							s.Radius(10),
 							s.Background(quickChatPreviewBg()),
-							s.BorderWidth(1),
+							s.BorderWidth(0.5),
 							s.BorderColor(elevatedBorderColor()),
 							s.Gap(4),
 						).Children(func() {

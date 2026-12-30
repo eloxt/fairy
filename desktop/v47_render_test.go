@@ -780,7 +780,17 @@ func TestHeadlessV47ChangePasswordModalGenGuardPreventsStaleClose(t *testing.T) 
 		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
-	defer srv.Close()
+	closeRelease := func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}
+	defer func() {
+		closeRelease()
+		srv.Close()
+	}()
 
 	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v47_pwd_gen.db"))
 	if err != nil {
@@ -822,18 +832,30 @@ func TestHeadlessV47ChangePasswordModalGenGuardPreventsStaleClose(t *testing.T) 
 		t.Fatalf("click 保存: %v", err)
 	}
 	<-started
+	tt.Frame()
 
-	// User dismisses modal via Escape and re-opens a fresh modal BEFORE stale response returns
+	// V6.1 saving guard refuses Escape while save is in flight (anti-accidental-close)
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
+	if !tt.HasText("修改登录密码") {
+		t.Fatalf("V6.1 saving guard must keep change password modal open on Escape while saving")
+	}
+
+	// Release response -> error appears, then closing & reopening gives a clean modal with zero stale error!
+	closeRelease()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("stale error") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(200 * time.Millisecond)
 	if err := tt.Click("修改密码…"); err != nil {
 		t.Fatalf("re-open 修改密码…: %v", err)
 	}
-	tt.Frame()
-
-	// Release stale response -> MUST NOT inject stale error into the newly opened modal!
-	close(release)
-	time.Sleep(120 * time.Millisecond)
 	tt.Frame()
 	if !tt.HasText("修改登录密码") {
 		t.Fatalf("newly opened change password modal must remain open")

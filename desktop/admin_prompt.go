@@ -148,7 +148,6 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	var saveGen uint64
 	var resetGen uint64
 	var previewGen uint64
-	var copyGen uint64
 
 	ui.OnCleanup(func() {
 		sectionAlive.Store(false)
@@ -156,7 +155,6 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		saveGen++
 		resetGen++
 		previewGen++
-		copyGen++
 	})
 
 	currentAccountID := func() string {
@@ -202,14 +200,10 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	conflictMsgSig := ui.NewSignal("")
 	serverBlockersSig := ui.NewSignalFunc([]prompttmpl.ValidationIssue(nil), nil)
 
-	// 3 Blocking Modals
+	// 3 Blocking Modals (auto BindBlockingModal via fairyModal/fairyAlert)
 	previewModalOpen := ui.NewSignal(false)
 	warningConfirmOpen := ui.NewSignal(false)
 	resetModalOpen := ui.NewSignal(false)
-
-	sh.BindBlockingModal(previewModalOpen)
-	sh.BindBlockingModal(warningConfirmOpen)
-	sh.BindBlockingModal(resetModalOpen)
 
 	// Preview modal signals
 	previewEmptyProcSig := ui.NewSignal(false)
@@ -217,7 +211,6 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	previewRuneCountSig := ui.NewSignal(0)
 	previewEstTokensSig := ui.NewSignal(0)
 	previewLoadingSig := ui.NewSignal(false)
-	previewCopiedSig := ui.NewSignal(false)
 
 	// Sync initial server DTO arrival into draft when user hasn't edited yet.
 	// P1-6: Compare against lastSyncedTemplate instead of a boolean flag because MyGo
@@ -295,7 +288,6 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		saveGen++
 		resetGen++
 		previewGen++
-		copyGen++
 		savingSig.Set(false)
 		resettingSig.Set(false)
 		loadingLatestSig.Set(false)
@@ -307,7 +299,6 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		previewModalOpen.Set(false)
 		warningConfirmOpen.Set(false)
 		resetModalOpen.Set(false)
-		previewCopiedSig.Set(false)
 		userEditedDraft = false
 		lastSyncedTemplate = draftSig.Peek()
 	})
@@ -636,7 +627,6 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 					ghostActionBtn(sh, "预览渲染效果", func() {
-						previewCopiedSig.Set(false)
 						previewModalOpen.Set(true)
 						refreshPreview()
 					})
@@ -988,40 +978,36 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		})
 	})
 
-	// Modal 1: Live Render Preview (640x620)
-	ui.Dialog(previewModalOpen, func(panel ui.Element) {
-		panel.Style(modalPanelStyle(640, 620))
-		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Gap(12)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
-				ui.Text("实时渲染预览").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-				ui.Dynamic(func() {
-					rc := previewRuneCountSig.Get()
-					tk := previewEstTokensSig.Get()
-					suffix := ""
-					if previewLoadingSig.Get() {
-						suffix = " · 同步中…"
-					}
-					ui.Textf("%s 字符 · 约 %s Tokens%s", formatPromptCommaInt(rc), formatPromptCommaInt(tk), suffix).Style(
-						s.FontSize(12),
-						s.TextColor(s.Palette.TextMuted),
-						tnumAttr(),
-					)
-				})
-			})
-
-			ui.Text(func() string {
-				return fmt.Sprintf(
-					"示例上下文：助手「%s」 · 时区 %s · 日期 %s",
-					sampleBotName(),
-					sampleTimezone(),
-					time.Now().Format("2006-01-02"),
-				)
-			}).Style(
-				s.FontSize(11.5),
-				s.TextColor(textTertiaryColor()),
-				tnumAttr(),
+	// Modal 1: Live Render Preview (C-14: V6.1 XL 680px)
+	fairyModal(sh, ModalSpec{
+		Open:      previewModalOpen,
+		Size:      ModalSizeXL,
+		Title:     "实时渲染预览",
+		A11yLabel: "实时渲染预览弹窗",
+		Subtitle: func() string {
+			return fmt.Sprintf(
+				"示例上下文：助手「%s」 · 时区 %s · 日期 %s",
+				sampleBotName(),
+				sampleTimezone(),
+				time.Now().Format("2006-01-02"),
 			)
-
+		},
+		HeaderTrailing: func() {
+			ui.Dynamic(func() {
+				rc := previewRuneCountSig.Get()
+				tk := previewEstTokensSig.Get()
+				suffix := ""
+				if previewLoadingSig.Get() {
+					suffix = " · 同步中…"
+				}
+				ui.Textf("%s 字符 · 约 %s Tokens%s", formatPromptCommaInt(rc), formatPromptCommaInt(tk), suffix).Style(
+					s.FontSize(12),
+					s.TextColor(s.Palette.TextMuted),
+					tnumAttr(),
+				)
+			})
+		},
+		Body: func(_ ui.Element) {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
 				ui.Checkbox(previewEmptyProcSig, "模拟无长期偏好")
 				ui.Text("使用示例变量替换全部 6 个白名单占位符").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
@@ -1033,74 +1019,31 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				s.Width(s.Fill),
 				s.Grow(1),
 				s.MinHeight(260),
-				s.MaxHeight(370),
+				s.MaxHeight(390),
 				s.Font("monospace"),
 				s.FontSize(12),
 				s.LineHeight(1.55),
 				s.TextColor(s.Palette.Text),
-				s.Background(promptEditorBgColor()),
-				s.BorderWidth(1),
-				s.BorderColor(promptEditorBorderColor()),
-				s.Radius(8),
+				s.Background(modalWellBgColor()),
+				s.BorderWidth(0.5),
+				s.BorderColor(modalWellBorderColor()),
+				s.Radius(10),
 				s.Padding(12, 14),
 			)
-
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-				ui.ButtonBase().
-					Label("复制预览文本").
-					Style(
-						s.MinHeight(28),
-						s.Padding(5, 12),
-						s.Radius(7),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Background(elevatedSurfaceColor()),
-						s.BorderWidth(0.5),
-						s.BorderColor(btnBorderColor()),
-						elevation1Shadow(),
-						s.Hover(s.Background(hoverSurfaceColor())),
-						pressScaleAttr(),
-						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-					).
-					OnClick(func() {
-						txt := previewRenderedSig.Peek()
-						if sh != nil && sh.WriteClipboard != nil {
-							sh.WriteClipboard(txt)
-						}
-						previewCopiedSig.Set(true)
-						copyGen++
-						gen := copyGen
-						startUID := currentAccountID()
-						time.AfterFunc(1200*time.Millisecond, func() {
-							if sh == nil || sh.App == nil {
-								return
-							}
-							sh.App.RunOnUI(func() {
-								if !sectionAlive.Load() || copyGen != gen || currentAccountID() != startUID {
-									return
-								}
-								previewCopiedSig.Set(false)
-							})
-						})
-					}).
-					Children(func() {
-						ui.Dynamic(func() {
-							if previewCopiedSig.Get() {
-								ui.Text("✓ 已复制").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Success))
-								return
-							}
-							ui.Text("复制预览文本").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-						})
-					})
-
-				primaryActionBtn(sh, "关闭", false, func() {
-					previewModalOpen.Set(false)
-				})
+		},
+		FooterLeft: func() {
+			modalCopyButton(sh, "复制预览文本", func() string {
+				return previewRenderedSig.Peek()
+			}, false)
+		},
+		FooterPrimary: func() {
+			ghostActionBtn(sh, "关闭", func() {
+				previewModalOpen.Set(false)
 			})
-		})
+		},
 	})
 
-	// Modal 2: Soft-Warning Confirmation AlertDialog
+	// Modal 2: Soft-Warning Confirmation Alert (C-15: V6.1 AlertWarning, safe focus on "返回修改")
 	warningMsgMemo := ui.NewMemo(func() string {
 		ws := validationMemo.Get().Warnings
 		lines := make([]string, 0, len(ws)+1)
@@ -1110,32 +1053,27 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		lines = append(lines, "以上为非阻塞协议提醒，确认仍然保存当前系统提示词吗？")
 		return strings.Join(lines, "\n")
 	})
-	platformAlertDialog(
-		sh,
-		warningConfirmOpen,
-		"缺少关键协议标记，确认继续保存吗？",
-		warningMsgMemo,
-		ui.AlertButton{
-			Label: "返回修改",
-			OnClick: func() {
-				warningConfirmOpen.Set(false)
-			},
+	fairyAlert(sh, AlertSpec{
+		Open:         warningConfirmOpen,
+		Severity:     AlertWarning,
+		Title:        "缺少关键协议标记，确认继续保存吗？",
+		Message:      warningMsgMemo,
+		CancelLabel:  "返回修改",
+		PrimaryLabel: "仍然保存",
+		OnPrimary: func() {
+			executeSave()
 		},
-		ui.AlertButton{
-			Label: "仍然保存",
-			OnClick: func() {
-				warningConfirmOpen.Set(false)
-				executeSave()
-			},
-		},
-	)
+	})
 
-	// Modal 3: Reset Default Dialog (440px, dual action: fill draft vs reset & save immediately)
-	ui.Dialog(resetModalOpen, func(panel ui.Element) {
-		panel.Style(modalPanelStyle(440, 400))
-		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			ui.Text("恢复默认系统提示词").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			ui.Text("将使用 Fairy V2.11 内置默认模板（包含 send_message 多气泡规范、<fairy_status> 进度引导与防注入护栏）。你可以先填入编辑区预览修改，或直接恢复并立即保存（版本号将递增）。").Style(
+	// Modal 3: Reset Default Modal (C-16: V6.1 SM 400px, dual action: fill draft vs reset & save immediately)
+	fairyModal(sh, ModalSpec{
+		Open:      resetModalOpen,
+		Size:      ModalSizeSM,
+		Title:     "恢复默认系统提示词",
+		A11yLabel: "恢复默认系统提示词弹窗",
+		Saving:    resettingSig,
+		Body: func(_ ui.Element) {
+			ui.Text("将使用 Fairy V2.11 内置默认模板（包含 send_message 多气泡规范、<fairy_status> 进度引导与防注入护栏）。你可以先填入编辑区预览修改，或直接恢复并保存（版本号将递增）。").Style(
 				s.FontSize(12.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.LineHeight(1.5),
@@ -1144,32 +1082,34 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				flatInlineNotice(
 					reauthBadgeTextColor(),
 					warnSoftColor(),
-					"当前已开启「立即对所有活跃会话生效」：恢复并立即保存后，所有活跃会话将在下一轮强制重锚定默认系统提示词并重建 Prompt Cache。",
+					"当前已开启「立即对所有活跃会话生效」：恢复并保存后，所有活跃会话将在下一轮强制重锚定默认系统提示词并重建 Prompt Cache。",
 				)
 			})
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.End),
-				s.Wrap(true),
-				s.Gap(8),
-				s.MarginTop(4),
-			).Children(func() {
-				ghostActionBtn(sh, "取消", func() {
-					resetModalOpen.Set(false)
-				})
-				ghostActionBtn(sh, "填入编辑区预览", func() {
-					draftSig.Set(defaultTemplateText())
-					conflictMsgSig.Set("")
-					serverBlockersSig.Set(nil)
-					errNoteSig.Set("")
-					savedNoteSig.Set("")
-					resetModalOpen.Set(false)
-				})
-				primaryActionBtn(sh, "恢复并立即保存", resettingSig, func() {
-					executeReset()
-				})
+		},
+		FooterLeft: func() {
+			ghostActionBtnDisabled(sh, "填入编辑区预览", nil, resettingSig, func() {
+				draftSig.Set(defaultTemplateText())
+				conflictMsgSig.Set("")
+				serverBlockersSig.Set(nil)
+				errNoteSig.Set("")
+				savedNoteSig.Set("")
+				resetModalOpen.Set(false)
 			})
-		})
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, resettingSig, func() {
+				resetModalOpen.Set(false)
+			})
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "恢复并保存", func() string {
+				if resettingSig.Get() {
+					return "恢复中…"
+				}
+				return "恢复并保存"
+			}, resettingSig, func() {
+				executeReset()
+			})
+		},
 	})
 }
