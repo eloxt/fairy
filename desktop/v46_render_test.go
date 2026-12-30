@@ -297,11 +297,11 @@ func TestHeadlessV46_SettingsAndAdminInsetGroupedPureUSDDualMode(t *testing.T) {
 		t.Fatalf("click 复制口令: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("已复制口令到剪贴板") {
+	if !tt.HasText("✓ 已复制") {
 		t.Fatalf("expected copied feedback in reset modal, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("完成"); err != nil {
-		t.Fatalf("click 完成: %v", err)
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("click 关闭: %v", err)
 	}
 	tt.Frame()
 	if tt.HasText("FAIRY-9482-XK") {
@@ -575,25 +575,18 @@ func TestHeadlessV46_AdminUnifiedModelCenterDiscoverLookupActivateAnd409(t *test
 		t.Fatalf("expected POST /v1/admin/models/m-mini/activate to be called")
 	}
 
-	// 2. Delete active model triggers 409 Chinese error banner
+	// 2. Delete active model degrades to single-button C-02 guard modal ("无法删除模型「GPT-4o mini」" / "知道了")
 	if err := tt.Click("删除 GPT-4o mini"); err != nil {
 		t.Fatalf("click 删除 GPT-4o mini: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("确认删除"); err != nil {
-		t.Fatalf("click 确认删除: %v", err)
+	if !tt.HasText("无法删除模型「GPT-4o mini」") || !tt.HasText("当前模型正在作为全站主对话模型使用。请先启用其他对话模型后再删除当前主模型。") || !tt.HasText("知道了") {
+		t.Fatalf("expected V6.1 C-02 single-button guard modal for active model, texts=%v", tt.Texts())
 	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Frame()
-		if tt.HasText("当前主对话模型不能直接删除，请先启用其他对话模型") {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	if err := tt.Click("知道了"); err != nil {
+		t.Fatalf("click 知道了: %v", err)
 	}
-	if !tt.HasText("当前主对话模型不能直接删除，请先启用其他对话模型") {
-		t.Fatalf("expected 409 Chinese conflict banner, texts=%v", tt.Texts())
-	}
+	tt.Frame()
 
 	// 3. Background Task Models: pick inactive saved model (Claude Sonnet 4) for 记忆提取
 	if err := tt.Click("记忆提取"); err != nil {
@@ -863,7 +856,19 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
 		}
 	}))
-	defer srv.Close()
+	closeSafe := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	defer func() {
+		closeSafe(releaseLookupGate)
+		closeSafe(releaseSaveGate)
+		closeSafe(releaseEmbGate)
+		srv.Close()
+	}()
 
 	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v46_modal_guards.db"))
 	if err != nil {
@@ -942,7 +947,7 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 		t.Fatalf("stale lookup overwrote modified modelID or left loading stuck! texts=%v", tt.Texts())
 	}
 
-	// 2. Add/Edit modal onSave generation guard: closing & reopening while save is in flight must discard stale error
+	// 2. V6.1 saving guard refuses Esc while save is in flight; after failure completes, reopening clears stale error.
 	if err := tt.Click("保存"); err != nil {
 		t.Fatalf("click 保存: %v", err)
 	}
@@ -951,31 +956,38 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("model save request did not reach server")
 	}
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !sh.HasBlockingModalOpen() || !tt.HasText("添加模型") {
+		t.Fatalf("V6.1 saving guard must keep Add Model modal open on Escape while saving")
+	}
+	closeSafe(releaseSaveGate)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("STALE-MODEL-SAVE-ERROR") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if err := tt.Click("取消"); err != nil {
-		t.Fatalf("click 取消 during in-flight save: %v", err)
+		t.Fatalf("close model modal after save settled: %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("+ 添加模型"); err != nil {
 		t.Fatalf("reopen + 添加模型: %v", err)
 	}
 	tt.Frame()
-	close(releaseSaveGate)
-	for i := 0; i < 8; i++ {
-		tt.Frame()
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !sh.HasBlockingModalOpen() || !tt.HasText("添加模型") {
-		t.Fatalf("stale model save callback unexpectedly closed reopened modal")
-	}
 	if tt.HasText("STALE-MODEL-SAVE-ERROR") {
-		t.Fatalf("stale model save callback leaked error into reopened modal! texts=%v", tt.Texts())
+		t.Fatalf("stale model save error leaked into reopened modal! texts=%v", tt.Texts())
 	}
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("close model modal: %v", err)
 	}
 	tt.Frame()
 
-	// 3. Embedding modal commitEmbeddingSave generation guard: closing & reopening while save is in flight must discard stale error
+	// 3. Embedding modal V6.1 saving guard refuses Esc while save is in flight; reopening after settle clears stale error.
 	if err := tt.Click("编辑向量模型"); err != nil {
 		t.Fatalf("click 编辑向量模型: %v", err)
 	}
@@ -988,23 +1000,30 @@ func TestHeadlessV46_ModalGenerationAndLookupModelIDGuards(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("embedding save request did not reach server")
 	}
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !sh.HasBlockingModalOpen() || !tt.HasText("编辑向量模型") {
+		t.Fatalf("V6.1 saving guard must keep Embedding modal open on Escape while saving")
+	}
+	closeSafe(releaseEmbGate)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("STALE-EMB-SAVE-ERROR") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	if err := tt.Click("取消"); err != nil {
-		t.Fatalf("click 取消 during in-flight embedding save: %v", err)
+		t.Fatalf("close embedding modal after save settled: %v", err)
 	}
 	tt.Frame()
 	if err := tt.Click("编辑向量模型"); err != nil {
 		t.Fatalf("reopen 编辑向量模型: %v", err)
 	}
 	tt.Frame()
-	close(releaseEmbGate)
-	for i := 0; i < 8; i++ {
-		tt.Frame()
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !sh.HasBlockingModalOpen() || !tt.HasText("编辑向量模型") {
-		t.Fatalf("stale embedding save callback unexpectedly closed reopened modal")
-	}
 	if tt.HasText("STALE-EMB-SAVE-ERROR") {
-		t.Fatalf("stale embedding save callback leaked error into reopened modal! texts=%v", tt.Texts())
+		t.Fatalf("stale embedding save error leaked into reopened modal! texts=%v", tt.Texts())
 	}
 }

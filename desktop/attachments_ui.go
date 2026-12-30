@@ -1238,7 +1238,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					s.Position(s.Absolute),
 					s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
 					s.ZIndex(90),
-					s.Background(s.RGBA(12, 12, 12, 0.88)),
+					s.Background(s.RGBA(12, 12, 12, 0.86)),
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					ui.Animate(&ui.Transition{Opacity: true, Animation: animModal200}),
@@ -1249,13 +1249,19 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					lb.Close()
 				}).
 				Children(func() {
-					// Top floating toolbar
+					// Top dark frosted pill toolbar (sharp contrast even over bright white zoomed images)
 					ui.Row().Style(
 						s.Position(s.Absolute),
 						s.Top(16), s.Left(20), s.Right(20),
 						s.ZIndex(92),
 						s.Align(s.Center),
 						s.Justify(s.SpaceBetween),
+						s.Padding(6, 12),
+						s.Radius(12),
+						s.Background(s.RGBA(24, 24, 27, 0.78)),
+						s.BorderWidth(0.5),
+						s.BorderColor(s.RGBA(255, 255, 255, 0.14)),
+						s.Gap(12),
 					).OnClick(func() {}).Children(func() {
 						// Left: filename & counter
 						ui.Row().Style(s.Align(s.Center), s.Gap(10), s.MinWidth(0)).Children(func() {
@@ -1274,15 +1280,18 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 							})
 						})
 
-						// Right: Zoom controls, Save As, Close
+						// Right: Vector Zoom controls, Save As, Vector Close
 						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-							lightboxToolbarBtn("缩小", "−", func() { lb.AdjustZoom(-0.25) })
+							lightboxToolbarIconBtn(sh, "缩小", "minus", svgMinus, func() { lb.AdjustZoom(-0.25) })
 							ui.ButtonBase().
 								Label("重置缩放").
 								Style(
-									s.Padding(5, 9),
-									s.Radius(8),
-									s.Background(s.RGBA(255, 255, 255, 0.12)),
+									s.Height(28),
+									s.Padding(0, 9),
+									s.Radius(7),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Background(s.RGBA(255, 255, 255, 0.10)),
 									s.Hover(s.Background(s.RGBA(255, 255, 255, 0.20))),
 								).
 								OnClick(func() { lb.ResetZoom() }).
@@ -1291,7 +1300,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 										return fmt.Sprintf("%d%%", int(math.Round(float64(lb.zoom.Get())*100)))
 									}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")), tnumAttr())
 								})
-							lightboxToolbarBtn("放大", "+", func() { lb.AdjustZoom(0.25) })
+							lightboxToolbarIconBtn(sh, "放大", "plus", svgPlus, func() { lb.AdjustZoom(0.25) })
 							lightboxToolbarBtn("另存为", "另存为…", func() {
 								items := lb.items.Peek()
 								idx := lb.index.Peek()
@@ -1299,7 +1308,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 									saveAttachmentToUserPath(sh, items[idx])
 								}
 							})
-							lightboxToolbarBtn("关闭预览", "×", func() { lb.Close() })
+							lightboxToolbarIconBtn(sh, "关闭预览", "xmark", svgClose, func() { lb.Close() })
 						})
 					})
 
@@ -1340,14 +1349,21 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 								errText := lb.errMsg.Get()
 								loading := lb.loading.Get()
 								if bmp != nil {
-									const (
-										baseW float32 = 680
-										baseH float32 = 520
-									)
+									ctx := ui.Current()
 									ui.Image(bmp).
 										Fit(ui.Contain).
 										Style(
 											s.Dynamic(func() s.Attr {
+												baseW, baseH := float32(680), float32(520)
+												if ctx != nil {
+													sz := ctx.Size().Get()
+													if sz.Width > 0 {
+														baseW = sz.Width * 0.84
+													}
+													if sz.Height > 0 {
+														baseH = sz.Height * 0.80
+													}
+												}
 												z := lb.zoom.Get()
 												return s.Of(
 													s.MaxWidth(baseW*z),
@@ -1419,15 +1435,37 @@ func lightboxToolbarBtn(label, text string, onClick func()) {
 	ui.ButtonBase().
 		Label(label).
 		Style(
-			s.Padding(5, 10),
-			s.Radius(8),
-			s.Background(s.RGBA(255, 255, 255, 0.12)),
-			s.Hover(s.Background(s.RGBA(255, 255, 255, 0.22))),
+			s.Height(28),
+			s.Padding(0, 10),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Background(s.RGBA(255, 255, 255, 0.10)),
+			s.Hover(s.Background(s.RGBA(255, 255, 255, 0.20))),
 			s.Pressed(s.Scale(0.95)),
 		).
 		OnClick(onClick).
 		Children(func() {
 			ui.Text(text).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
+		})
+}
+
+func lightboxToolbarIconBtn(sh *ShellUI, label, sfName string, icon *ui.SVG, onClick func()) {
+	ui.ButtonBase().
+		Label(label).
+		Tooltip(label).
+		Style(
+			s.Size(28),
+			s.Radius(7),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Background(s.RGBA(255, 255, 255, 0.10)),
+			s.Hover(s.Background(s.RGBA(255, 255, 255, 0.20))),
+			s.Pressed(s.Scale(0.95)),
+		).
+		OnClick(onClick).
+		Children(func() {
+			renderIcon(sh, sfName, icon, 14, s.Hex("#FFFFFF"))
 		})
 }
 
@@ -1441,7 +1479,8 @@ func renderFileDropzoneOverlay(sh *ShellUI, dragOver *ui.Signal[bool]) {
 			s.ZIndex(40),
 			s.Radius(18),
 			s.Background(s.LightDark(s.RGBA(255, 255, 255, 0.90), s.RGBA(20, 20, 20, 0.88))),
-			s.BorderWidth(2),
+			s.BorderWidth(1.5),
+			s.BorderStyle(s.Dashed),
 			s.BorderColor(dragDashedBorderColor()),
 			s.Align(s.Center),
 			s.Justify(s.Center),

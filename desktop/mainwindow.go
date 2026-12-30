@@ -41,7 +41,7 @@ func renderRootView(sh *ShellUI) {
 			sh.NewBotDialogOpen.Set(false)
 			sh.SectionDialogOpen.Set(false)
 			sh.DeleteSectionConfirmOpen.Set(false)
-			sh.DeleteBotConfirmOpen.Set(false)
+			sh.ClearDeleteBotDialog()
 			sh.ChatSearchOpen.Set(false)
 			sh.SidebarSearchOpen.Set(false)
 			sh.App.BotSearchQuery.Set("")
@@ -144,9 +144,7 @@ func renderRootView(sh *ShellUI) {
 		}
 	})
 
-	ui.ToastViewport(func(v ui.Element) {
-		v.Style(s.AlignSelf(s.End), s.Margin(16))
-	})
+	renderFairyToastViewport(sh)
 
 	// Global modal overlays mounted once at root.
 	renderHugeMessageModal(sh)
@@ -241,7 +239,7 @@ func renderRootView(sh *ShellUI) {
 	renderCommandPalette(sh)
 	renderNewBotDialog(sh)
 	renderSectionDialogs(sh)
-	renderSidebarDeleteBotDialog(sh)
+	renderDeleteBotDialog(sh, "")
 	renderMemoryConflictDialog(sh, "")
 	renderLightboxOverlay(sh, sh.MainLightbox)
 }

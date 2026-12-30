@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -335,7 +336,15 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 	headerMeta := newChatHeaderMetaMemo(sh, initialBot)
 	searchQuery := ui.NewSignal("")
 	searchHits := ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil)
+	searchDoneQuery := ui.NewSignal("")
+	var searchGen atomic.Int64
 	var chatSearchInputEl ui.Element
+
+	resetSearchState := func() {
+		searchGen.Add(1)
+		searchHits.Set(nil)
+		searchDoneQuery.Set("")
+	}
 
 	chatSearchInit := false
 	ui.Watch(bindings.ChatSearchOpen.Get, func(open, _ bool) {
@@ -343,7 +352,11 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 			chatSearchInit = true
 			return
 		}
-		if open && ctx != nil {
+		if !open {
+			resetSearchState()
+			return
+		}
+		if ctx != nil {
 			ctx.Post(func() {
 				if chatSearchInputEl.Valid() {
 					chatSearchInputEl.Focus()
@@ -352,20 +365,39 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 		}
 	})
 
+	searchQueryInit := false
+	ui.Watch(searchQuery.Get, func(q, _ string) {
+		if !searchQueryInit {
+			searchQueryInit = true
+			return
+		}
+		if strings.TrimSpace(q) == "" {
+			resetSearchState()
+		}
+	})
+
 	runLocalSearch := func() {
 		q := strings.TrimSpace(searchQuery.Peek())
 		if q == "" {
-			searchHits.Set(nil)
+			resetSearchState()
 			return
 		}
+		gen := searchGen.Add(1)
+		searchDoneQuery.Set("")
 		targetBotID := botID
-		go func() {
-			resp, err := sh.App.Client.SearchMessages(context.Background(), q, &targetBotID, 15)
+		go func(query string, reqGen int64) {
+			resp, err := sh.App.Client.SearchMessages(context.Background(), query, &targetBotID, 15)
 			if err != nil {
 				return
 			}
-			sh.App.RunOnUI(func() { searchHits.Set(resp.Hits) })
-		}()
+			sh.App.RunOnUI(func() {
+				if searchGen.Load() != reqGen || !bindings.ChatSearchOpen.Peek() || strings.TrimSpace(searchQuery.Peek()) != query {
+					return
+				}
+				searchHits.Set(resp.Hits)
+				searchDoneQuery.Set(query)
+			})
+		}(q, gen)
 	}
 
 	// V6.0 Optical Floating Bot Capsule Header (34px r999, 0.5dip hairline, Elevation 2, subtle backdrop blur):
@@ -536,10 +568,10 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 						if ev.Key == ui.KeyEscape {
 							if searchQuery.Peek() != "" {
 								searchQuery.Set("")
-								searchHits.Set(nil)
+								resetSearchState()
 							} else {
 								bindings.ChatSearchOpen.Set(false)
-								searchHits.Set(nil)
+								resetSearchState()
 							}
 							return true
 						}
@@ -577,7 +609,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 							).
 							OnClick(func() {
 								searchQuery.Set("")
-								searchHits.Set(nil)
+								resetSearchState()
 								if chatSearchInputEl.Valid() {
 									chatSearchInputEl.Focus()
 								}
@@ -587,26 +619,57 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 							})
 					})
 					ui.Dynamic(func() {
-						if n := len(searchHits.Get()); n > 0 {
+						hits := searchHits.Get()
+						if n := len(hits); n > 0 {
 							ui.Textf("%d 条", n).Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
+							return
+						}
+						q := strings.TrimSpace(searchQuery.Get())
+						if q != "" && searchDoneQuery.Get() == q {
+							ui.Text("无匹配").Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
 						}
 					})
 					textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
 					renderBorderlessIconBtn(sh, "关闭查找", "关闭", "xmark", svgClose, 24, 6, 12, false, func() {
 						bindings.ChatSearchOpen.Set(false)
-						searchHits.Set(nil)
+						resetSearchState()
 					})
 				})
-				renderSearchHitsOverlay(sh, searchHits, bindings)
+				renderSearchHitsOverlay(sh, searchHits, searchQuery, searchDoneQuery, bindings)
 			})
 		})
 	})
 }
 
-func renderSearchHitsOverlay(sh *ShellUI, searchHits *ui.Signal[[]protocol.SearchMessageHitDTO], bindings chatViewBindings) {
+func renderSearchHitsOverlay(
+	sh *ShellUI,
+	searchHits *ui.Signal[[]protocol.SearchMessageHitDTO],
+	searchQuery *ui.Signal[string],
+	searchDoneQuery *ui.Signal[string],
+	bindings chatViewBindings,
+) {
 	ui.Dynamic(func() {
 		hits := searchHits.Get()
 		if len(hits) == 0 {
+			q := strings.TrimSpace(searchQuery.Get())
+			if q != "" && searchDoneQuery.Get() == q {
+				ui.Box().Label("无匹配消息提示").Style(
+					s.Width(s.Fill),
+					s.Radius(12),
+					s.Padding(12, 14),
+					s.Background(elevatedSurfaceColor()),
+					s.BorderWidth(0.5),
+					s.BorderColor(hairlineDefaultColor()),
+					elevation2Shadow(),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+				).Children(func() {
+					ui.Text("未找到与「" + truncateText(q, 32) + "」相关的消息").Style(
+						s.FontSize(12),
+						s.TextColor(s.Palette.TextMuted),
+					)
+				})
+			}
 			return
 		}
 		ui.ScrollView().Style(

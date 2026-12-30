@@ -185,49 +185,6 @@ func renderSingleInstanceConfigCard(
 	})
 }
 
-func renderSingleInstanceModalFooter(
-	sh *ShellUI,
-	testLabel string,
-	testingSig *ui.Signal[bool],
-	savingSig *ui.Signal[bool],
-	onTest func(),
-	onCancel func(),
-	onSave func(),
-) {
-	actionBusy := func() bool {
-		return (testingSig != nil && testingSig.Get()) || (savingSig != nil && savingSig.Get())
-	}
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Align(s.Center),
-		s.Justify(s.SpaceBetween),
-		s.Gap(10),
-		s.MarginTop(8),
-	).Children(func() {
-		ghostActionBtnDisabled(
-			sh,
-			testLabel,
-			func() string {
-				if testingSig != nil && testingSig.Get() {
-					return "测试中…"
-				}
-				return testLabel
-			},
-			actionBusy,
-			onTest,
-		)
-		ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-			if sh != nil && !sh.IsMacOS() {
-				primaryActionBtn(sh, "保存", actionBusy, onSave)
-				ghostActionBtn(sh, "取消", onCancel)
-			} else {
-				ghostActionBtn(sh, "取消", onCancel)
-				primaryActionBtn(sh, "保存", actionBusy, onSave)
-			}
-		})
-	})
-}
-
 func renderAdminView(sh *ShellUI) {
 	ui.Dynamic(func() {
 		renderAdminViewBody(sh)
@@ -452,9 +409,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 	deleteConfirmOpen := ui.NewSignal(false)
 	pendingDeleteModel := ui.NewSignalFunc[*protocol.AdminModelDTO](nil, nil)
 
-	sh.BindBlockingModal(modalOpen)
-	sh.BindBlockingModal(deleteConfirmOpen)
-
 	currentAccountID := func() string {
 		if u := sh.App.CurrentUser.Peek(); u != nil {
 			return u.ID
@@ -546,7 +500,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			modalOpenInit = true
 			return
 		}
-		if !on {
+		if !on && !modalSaving.Peek() {
 			resetModalTransient()
 		}
 	})
@@ -1103,8 +1057,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 	decTestOKNote := ui.NewSignal("")
 	var decModalGen, decToggleGen uint64
 
-	sh.BindBlockingModal(decModalOpen)
-
 	syncedDecProtocol := string(protocol.DecisionProtocolOpenAI)
 	lastDecDraftSnap := decisionDraftSnapshot{
 		Protocol: string(protocol.DecisionProtocolOpenAI),
@@ -1223,7 +1175,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			decModalOpenInit = true
 			return
 		}
-		if !on {
+		if !on && !decSaving.Peek() {
 			decModalGen++
 			decAPIKey.Set("")
 			decModalErr.Set("")
@@ -1241,6 +1193,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		decModalErr.Set("")
 		decTestOKNote.Set("")
 		decPageErr.Set("")
+		decSavedNote.Set("")
 		decSaving.Set(false)
 		decTesting.Set(false)
 		decModalOpen.Set(true)
@@ -1333,9 +1286,6 @@ func renderAdminModelsTab(sh *ShellUI) {
 		Dimensions: "1536",
 		PriceUSD:   "0.13",
 	}
-
-	sh.BindBlockingModal(embModalOpen)
-	sh.BindBlockingModal(embSwitchConfirmOpen)
 
 	ui.OnCleanup(func() {
 		tabAlive.Store(false)
@@ -1489,7 +1439,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			embModalOpenInit = true
 			return
 		}
-		if !on {
+		if !on && !embSaving.Peek() {
 			embModalGen++
 			embAPIKey.Set("")
 			embErr.Set("")
@@ -1525,11 +1475,13 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	openEmbModal := func() {
 		embModalGen++
+		embSavedNoteGen.Add(1)
 		cfg := sh.App.AdminEmbeddingConfig.Peek()
 		embModalWasConfigured.Set(isEmbeddingConfigConfigured(cfg))
 		hydrateEmbForm(cfg)
 		embErr.Set("")
 		embTestOKNote.Set("")
+		embSavedNote.Set("")
 		embPageErr.Set("")
 		embSaving.Set(false)
 		embTesting.Set(false)
@@ -1937,14 +1889,42 @@ func renderAdminModelsTab(sh *ShellUI) {
 		)
 	})
 
-	// === Delete Chat Model Confirmation Dialog (dynamic warning for active or bg-referenced models) ===
+	// === Delete Chat Model Confirmation Alert (C-02: single-button "知道了" when active or auxiliary-referenced) ===
+	isDeleteBlocked := func() bool {
+		m := pendingDeleteModel.Get()
+		if m == nil {
+			return false
+		}
+		if m.IsEnabled {
+			return true
+		}
+		if cfg := sh.App.AdminSettings.Get(); cfg != nil {
+			if cfg.ExtractModelID != nil && strings.TrimSpace(*cfg.ExtractModelID) == m.ID {
+				return true
+			}
+			if cfg.ContextCompactModelID != nil && strings.TrimSpace(*cfg.ContextCompactModelID) == m.ID {
+				return true
+			}
+		}
+		return false
+	}
+	deleteTitle := func() string {
+		m := pendingDeleteModel.Get()
+		if m != nil && strings.TrimSpace(m.DisplayName) != "" {
+			if isDeleteBlocked() {
+				return "无法删除模型「" + m.DisplayName + "」"
+			}
+			return "删除模型「" + m.DisplayName + "」？"
+		}
+		return "删除对话模型？"
+	}
 	deleteMsg := func() string {
 		m := pendingDeleteModel.Get()
 		if m == nil {
 			return "删除后该模型将从可用列表移除。确认继续删除吗？"
 		}
 		if m.IsEnabled {
-			return "当前模型正在作为全站主对话模型使用。请先启用其他对话模型后再删除当前主模型（继续提交将触发服务端 409 冲突保护）。"
+			return "当前模型正在作为全站主对话模型使用。请先启用其他对话模型后再删除当前主模型。"
 		}
 		if cfg := sh.App.AdminSettings.Get(); cfg != nil {
 			var hits []string
@@ -1955,64 +1935,247 @@ func renderAdminModelsTab(sh *ShellUI) {
 				hits = append(hits, "上下文压缩")
 			}
 			if len(hits) > 0 {
-				return fmt.Sprintf("该模型正被「辅助模型」中的%s引用，请先切换或清空对应槽位后再删除（直接删除将被服务端拦截）。", strings.Join(hits, "、"))
+				return fmt.Sprintf("该模型正被「辅助模型」中的%s引用，请先切换或清空对应槽位后再删除。", strings.Join(hits, "、"))
 			}
 		}
-		return fmt.Sprintf("确认删除模型「%s」？删除后无法恢复。", m.DisplayName)
+		return fmt.Sprintf("删除模型「%s」后将无法恢复，确认继续吗？", m.DisplayName)
 	}
-	platformAlertDialog(
-		sh,
-		deleteConfirmOpen,
-		"删除对话模型？",
-		deleteMsg,
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "确认删除",
-			Destructive: true,
-			OnClick: func() {
-				m := pendingDeleteModel.Peek()
-				if m == nil {
+	fairyAlert(sh, AlertSpec{
+		Open:              deleteConfirmOpen,
+		Severity:          AlertDestructive,
+		Icon:              svgTrash,
+		Title:             deleteTitle,
+		Message:           deleteMsg,
+		SingleButtonFn:    isDeleteBlocked,
+		SingleButtonLabel: "知道了",
+		CancelLabel:       "取消",
+		PrimaryLabel:      "删除模型",
+		OnPrimary: func() {
+			m := pendingDeleteModel.Peek()
+			if m == nil {
+				return
+			}
+			errMsg.Set("")
+			startUID := currentAccountID()
+			sessCtx := sh.App.SessionContext()
+			go func(id, uid string, reqCtx context.Context) {
+				if err := sh.App.DeleteAdminModel(reqCtx, id); err != nil {
+					sh.App.RunOnUI(func() {
+						if !tabAlive.Load() || currentAccountID() != uid {
+							return
+						}
+						errMsg.Set(formatAdminAPIError(err))
+					})
 					return
 				}
-				errMsg.Set("")
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				go func(id, uid string, reqCtx context.Context) {
-					if err := sh.App.DeleteAdminModel(reqCtx, id); err != nil {
-						sh.App.RunOnUI(func() {
-							if !tabAlive.Load() || currentAccountID() != uid {
-								return
-							}
-							errMsg.Set(formatAdminAPIError(err))
-						})
+				refreshAdminAndUserModels(reqCtx, sh)
+			}(m.ID, startUID, sessCtx)
+		},
+	})
+
+	// === Unified Add / Edit Chat Model Modal (C-01: V6.1 LG 560px) ===
+	lockActivate := func() bool {
+		if modalMode.Get() == "edit" && editingWasActive.Get() {
+			return true
+		}
+		if modalMode.Get() == "create" {
+			n := 0
+			for _, m := range sh.App.AdminModels.Get() {
+				if m.Provider != protocol.ProviderEmbedding {
+					n++
+				}
+			}
+			return n == 0
+		}
+		return false
+	}
+	saveDisabled := func() bool {
+		return modalSaving.Get() || strings.TrimSpace(modelID.Get()) == ""
+	}
+	onSaveChatModel := func() {
+		if modalSaving.Peek() {
+			return
+		}
+		pmID := strings.TrimSpace(modelID.Peek())
+		if pmID == "" {
+			modalErr.Set("请填写模型 ID")
+			return
+		}
+		dn := strings.TrimSpace(displayName.Peek())
+		if dn == "" {
+			dn = pmID
+		}
+		cw := 128000
+		if raw := strings.TrimSpace(ctxWindow.Peek()); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v <= 0 {
+				modalErr.Set("上下文窗口必须为正整数")
+				return
+			}
+			cw = v
+		}
+		mo := 4096
+		if raw := strings.TrimSpace(maxOut.Peek()); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v <= 0 {
+				modalErr.Set("最大输出必须为正整数")
+				return
+			}
+			mo = v
+		}
+		inM, err := parseUSDPerMillionToMicros(pInUSD.Peek())
+		if err != nil {
+			modalErr.Set("输入单价必须为非负美元数值")
+			return
+		}
+		outM, err := parseUSDPerMillionToMicros(pOutUSD.Peek())
+		if err != nil {
+			modalErr.Set("输出单价必须为非负美元数值")
+			return
+		}
+		crM, err := parseUSDPerMillionToMicros(pCRUSD.Peek())
+		if err != nil {
+			modalErr.Set("缓存读取单价必须为非负美元数值")
+			return
+		}
+		cwM, err := parseUSDPerMillionToMicros(pCWUSD.Peek())
+		if err != nil {
+			modalErr.Set("缓存写入单价必须为非负美元数值")
+			return
+		}
+
+		modalErr.Set("")
+		modalSaving.Set(true)
+		mySaveGen := modalGen
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		mode := modalMode.Peek()
+		prov := modelProviderFromIndex(providerIdx.Peek())
+		resolvedAPIFormat := string(model.ResolveModelAPIFormat(prov, apiFormat.Peek()))
+		trimmedKey := strings.TrimSpace(apiKey.Peek())
+		trimmedKeyRef := strings.TrimSpace(apiKeyRef.Peek())
+		trimmedBaseURL := strings.TrimSpace(baseURL.Peek())
+		wantActive := activateOnSave.Peek()
+		tools := supportsTools.Peek()
+		caching := supportsCaching.Peek()
+		cachingTouched := supportsCachingTouched
+		cachingFromCatalog := supportsCachingFromCatalog
+		vision := supportsVision.Peek()
+
+		if mode == "edit" {
+			mid := editingID.Peek()
+			wasActive := editingWasActive.Peek()
+			apiFmtVal := resolvedAPIFormat
+			req := protocol.UpdateModelRequest{
+				DisplayName:           &dn,
+				ProviderModelID:       &pmID,
+				APIFormat:             &apiFmtVal,
+				BaseURL:               &trimmedBaseURL,
+				APIKeyRef:             &trimmedKeyRef,
+				SupportsTools:         &tools,
+				SupportsCaching:       &caching,
+				SupportsVision:        &vision,
+				ContextWindow:         &cw,
+				MaxOutputTokens:       &mo,
+				PriceInputMicros:      &inM,
+				PriceCacheWriteMicros: &cwM,
+				PriceCacheReadMicros:  &crM,
+				PriceOutputMicros:     &outM,
+			}
+			if trimmedKey != "" {
+				req.APIKey = &trimmedKey
+			}
+			if wantActive && !wasActive {
+				t := true
+				req.IsEnabled = &t
+				req.IsDefault = &t
+			}
+			go func(id string, p protocol.ModelProvider, r protocol.UpdateModelRequest, gen uint64, uid string, reqCtx context.Context) {
+				if _, err := sh.App.UpdateAdminModel(reqCtx, id, p, r); err != nil {
+					sh.App.RunOnUI(func() {
+						if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
+							return
+						}
+						modalSaving.Set(false)
+						modalErr.Set(formatAdminAPIError(err))
+					})
+					return
+				}
+				refreshAdminAndUserModels(reqCtx, sh)
+				sh.App.RunOnUI(func() {
+					if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
 						return
 					}
-					refreshAdminAndUserModels(reqCtx, sh)
-				}(m.ID, startUID, sessCtx)
-			},
-		},
-	)
+					modalSaving.Set(false)
+					modalOpen.Set(false)
+				})
+			}(mid, prov, req, mySaveGen, startUID, sessCtx)
+			return
+		}
 
-	// === Unified Add / Edit Chat Model Modal (480px) ===
-	ui.Dialog(modalOpen, func(el ui.Element) {
-		el.Style(modalPanelStyle(480, 620))
-
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text(func() string {
-				if modalMode.Get() == "edit" {
-					return "编辑模型"
+		var bURLPtr *string
+		if trimmedBaseURL != "" {
+			bURLPtr = &trimmedBaseURL
+		}
+		req := protocol.CreateModelRequest{
+			Provider:              prov,
+			ProviderModelID:       pmID,
+			APIFormat:             resolvedAPIFormat,
+			BaseURL:               bURLPtr,
+			APIKey:                trimmedKey,
+			APIKeyRef:             trimmedKeyRef,
+			DisplayName:           dn,
+			SupportsTools:         tools,
+			SupportsCaching:       model.ResolveCreateSupportsCaching(caching, cachingTouched, cachingFromCatalog),
+			SupportsVision:        vision,
+			ContextWindow:         cw,
+			MaxOutputTokens:       mo,
+			PriceInputMicros:      inM,
+			PriceCacheWriteMicros: cwM,
+			PriceCacheReadMicros:  crM,
+			PriceOutputMicros:     outM,
+			IsDefault:             wantActive,
+			IsEnabled:             wantActive,
+		}
+		go func(r protocol.CreateModelRequest, gen uint64, uid string, reqCtx context.Context) {
+			if _, err := sh.App.CreateAdminModel(reqCtx, r); err != nil {
+				sh.App.RunOnUI(func() {
+					if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
+						return
+					}
+					modalSaving.Set(false)
+					modalErr.Set(formatAdminAPIError(err))
+				})
+				return
+			}
+			refreshAdminAndUserModels(reqCtx, sh)
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
+					return
 				}
-				return "添加模型"
-			}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, "关闭弹窗", "关闭", "xmark", svgClose, 13, false, func() {
+				modalSaving.Set(false)
 				modalOpen.Set(false)
 			})
-		})
+		}(req, mySaveGen, startUID, sessCtx)
+	}
 
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(470)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				// 1. Top Connection Subbox (Provider + Base URL + API Key + 拉取模型)
-				insetSubbox(func() {
+	fairyModal(sh, ModalSpec{
+		Open:       modalOpen,
+		Size:       ModalSizeLG,
+		Scrollable: true,
+		Saving:     modalSaving,
+		A11yLabel:  "对话模型配置",
+		Title: func() string {
+			if modalMode.Get() == "edit" {
+				return "编辑模型"
+			}
+			return "添加模型"
+		},
+		Body: func(_ ui.Element) {
+			// 1. Connection & Credentials Block
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				modalSectionCaption("连接与凭据")
+				modalWell(func() {
 					ui.Dynamic(func() {
 						if modalMode.Get() == "edit" {
 							prov := modelProviderFromIndex(providerIdx.Get())
@@ -2023,7 +2186,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 							return
 						}
 						ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-							ui.Text("供应商").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+							ui.Text("供应商").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
 							ui.Segmented(providerIdx, "Anthropic", "OpenAI 兼容", "Gemini").
 								Label("供应商").
 								Style(s.Width(s.Fill))
@@ -2032,19 +2195,20 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text("Base URL").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+							ui.Text("Base URL").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
 							ui.Text(func() string {
 								return "默认：" + providerDefaultBaseURL(modelProviderFromIndex(providerIdx.Get()))
 							}).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), s.SingleLine(true))
 						})
-						ui.TextInput(baseURL).
+						baseURLInput := ui.TextInput(baseURL).
 							Placeholder("留空使用官方默认地址").
 							Label("Base URL").
 							Style(s.Width(s.Fill))
+						baseURLInput.Focus()
 					})
 
 					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-						ui.Text("API Key").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+						ui.Text("API Key").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 							ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 								ui.Dynamic(func() {
@@ -2065,14 +2229,20 @@ func renderAdminModelsTab(sh *ShellUI) {
 								Label("拉取模型").
 								Disabled(discoverLoading).
 								Style(
-									s.Padding(6.5, 12),
-									s.Radius(sh.ControlRadius()),
+									s.MinHeight(28),
+									s.Padding(5, 12),
+									s.Radius(7),
+									s.Align(s.Center),
+									s.Justify(s.Center),
 									s.Background(elevatedSurfaceColor()),
-									s.BorderWidth(1),
+									s.BorderWidth(0.5),
 									s.BorderColor(btnBorderColor()),
+									elevation1Shadow(),
 									s.Hover(s.Background(hoverSurfaceColor())),
+									pressScaleAttr(),
 									s.Disabled(s.Opacity(0.5)),
 									s.NoShrink(true),
+									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 								).
 								OnClick(triggerDiscoverModels).
 								Children(func() {
@@ -2091,763 +2261,593 @@ func renderAdminModelsTab(sh *ShellUI) {
 						flatInlineNoticeSig(memoryWarnColor(), warnSoftColor(), discoverErr)
 					})
 				})
+			})
 
-				// 2. Model ID Selection (Discovered Select + One-Click Manual Input Fallback)
-				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text("模型 ID").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-						ui.Dynamic(func() {
-							hasDiscovered := len(discoveredModels.Get()) > 0
-							if !hasDiscovered {
-								return
-							}
-							if manualModelMode.Get() {
-								textLinkBtn("选择已拉取模型", s.Palette.Accent, func() {
-									manualModelMode.Set(false)
-								})
-							} else {
-								textLinkBtn("手动输入模型 ID", s.Palette.Accent, func() {
-									manualModelMode.Set(true)
-								})
-							}
-						})
-					})
-
+			// 2. Model ID Selection (Discovered Select + One-Click Manual Input Fallback)
+			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+					modalSectionCaption("模型标识")
 					ui.Dynamic(func() {
-						dms := discoveredModels.Get()
-						if !manualModelMode.Get() && len(dms) > 0 {
-							ids := make([]string, 0, len(dms))
-							labels := make(map[string]string, len(dms))
-							for _, dm := range dms {
-								ids = append(ids, dm.ID)
-								if strings.TrimSpace(dm.DisplayName) != "" && dm.DisplayName != dm.ID {
-									labels[dm.ID] = fmt.Sprintf("%s (%s)", dm.DisplayName, dm.ID)
-								} else {
-									labels[dm.ID] = dm.ID
-								}
-							}
-							ui.SelectNamed(selectedDiscoveredID, ids, func(v string) string {
-								if l, ok := labels[v]; ok {
-									return l
-								}
-								return v
-							}).Label("已拉取模型").Style(s.Width(s.Fill))
+						hasDiscovered := len(discoveredModels.Get()) > 0
+						if !hasDiscovered {
 							return
 						}
+						if manualModelMode.Get() {
+							textLinkBtn("选择已拉取模型", s.Palette.Accent, func() {
+								manualModelMode.Set(false)
+							})
+						} else {
+							textLinkBtn("手动输入模型 ID", s.Palette.Accent, func() {
+								manualModelMode.Set(true)
+							})
+						}
+					})
+				})
 
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-							inp := ui.TextInput(modelID).
-								Placeholder("例如：claude-sonnet-4-20250514 或 gpt-4o-mini").
-								OnSubmit(func() {
-									triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
-								}).
-								Label("模型 ID").
-								Style(s.Grow(1), s.MinWidth(0))
-							inp.OnFocusLeave(func() {
+				ui.Dynamic(func() {
+					dms := discoveredModels.Get()
+					if !manualModelMode.Get() && len(dms) > 0 {
+						ids := make([]string, 0, len(dms))
+						labels := make(map[string]string, len(dms))
+						for _, dm := range dms {
+							ids = append(ids, dm.ID)
+							if strings.TrimSpace(dm.DisplayName) != "" && dm.DisplayName != dm.ID {
+								labels[dm.ID] = fmt.Sprintf("%s (%s)", dm.DisplayName, dm.ID)
+							} else {
+								labels[dm.ID] = dm.ID
+							}
+						}
+						ui.SelectNamed(selectedDiscoveredID, ids, func(v string) string {
+							if l, ok := labels[v]; ok {
+								return l
+							}
+							return v
+						}).Label("已拉取模型").Style(s.Width(s.Fill))
+						return
+					}
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						inp := ui.TextInput(modelID).
+							Placeholder("例如：claude-sonnet-4-20250514 或 gpt-4o-mini").
+							OnSubmit(func() {
 								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
-							})
-							ghostActionBtn(sh, "查询参数", func() {
-								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), true)
-							}).Label("查询模型参数")
+							}).
+							Label("模型 ID").
+							Style(s.Grow(1), s.MinWidth(0))
+						inp.OnFocusLeave(func() {
+							triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
 						})
+						ghostActionBtn(sh, "查询参数", func() {
+							triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), true)
+						}).Label("查询模型参数")
 					})
 				})
+			})
 
-				// 3. models.dev Lookup Summary & Collapsible Manual Parameter Tuning
-				ui.Show(lookupLoading, func() {
-					flatInlineNotice(s.Palette.TextMuted, insetGroupBgColor(), "正在查询模型参数…")
+			// 3. models.dev Lookup Summary & Collapsible Manual Parameter Tuning
+			ui.Show(lookupLoading, func() {
+				flatInlineNotice(s.Palette.TextMuted, modalWellBgColor(), "正在查询模型参数…")
+			})
+
+			ui.Show(func() bool { return !lookupLoading.Get() && lookupMatched.Get() }, func() {
+				modalWell(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("模型参数摘要").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+						ui.ButtonBase().
+							Label("切换手动微调参数").
+							Style(s.Padding(2, 6), s.Radius(6), s.Hover(s.Background(insetRowHoverColor()))).
+							OnClick(func() {
+								tuningExpanded.Set(!tuningExpanded.Peek())
+							}).
+							Children(func() {
+								ui.Text(func() string {
+									if tuningExpanded.Get() {
+										return "收起微调 ▾"
+									}
+									return "手动微调参数 ▸"
+								}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
+							})
+					})
+
+					ui.Text(func() string {
+						cwVal, _ := strconv.Atoi(strings.TrimSpace(ctxWindow.Get()))
+						moVal, _ := strconv.Atoi(strings.TrimSpace(maxOut.Get()))
+						toolTxt := "不支持工具调用"
+						if supportsTools.Get() {
+							toolTxt = "支持工具调用"
+						}
+						visionTxt := "不支持看图"
+						if supportsVision.Get() {
+							visionTxt = "支持看图"
+						}
+						return fmt.Sprintf(
+							"上下文 %s · 最大输出 %s · 输入 $%s / 输出 $%s / 缓存读 $%s / 缓存写 $%s (per 1M) · %s · %s",
+							formatContextTokens(cwVal),
+							formatContextTokens(moVal),
+							strings.TrimSpace(pInUSD.Get()),
+							strings.TrimSpace(pOutUSD.Get()),
+							strings.TrimSpace(pCRUSD.Get()),
+							strings.TrimSpace(pCWUSD.Get()),
+							toolTxt,
+							visionTxt,
+						)
+					}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.5), tnumAttr())
 				})
+			})
 
-				ui.Show(func() bool { return !lookupLoading.Get() && lookupMatched.Get() }, func() {
-					insetSubbox(func() {
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text("模型参数摘要").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-							ui.ButtonBase().
-								Label("切换手动微调参数").
-								Style(s.Padding(2, 6), s.Radius(6), s.Hover(s.Background(insetRowHoverColor()))).
-								OnClick(func() {
-									tuningExpanded.Set(!tuningExpanded.Peek())
-								}).
-								Children(func() {
-									ui.Text(func() string {
-										if tuningExpanded.Get() {
-											return "收起微调 ▾"
-										}
-										return "手动微调参数 ▸"
-									}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
-								})
-						})
+			ui.Show(func() bool { return !lookupLoading.Get() && !lookupMatched.Get() && lookupMessage.Get() != "" }, func() {
+				flatInlineNoticeSig(memoryWarnColor(), warnSoftColor(), lookupMessage)
+			})
 
-						ui.Text(func() string {
-							cwVal, _ := strconv.Atoi(strings.TrimSpace(ctxWindow.Get()))
-							moVal, _ := strconv.Atoi(strings.TrimSpace(maxOut.Get()))
-							toolTxt := "不支持工具调用"
-							if supportsTools.Get() {
-								toolTxt = "支持工具调用"
-							}
-							visionTxt := "不支持看图"
-							if supportsVision.Get() {
-								visionTxt = "支持看图"
-							}
-							return fmt.Sprintf(
-								"上下文 %s · 最大输出 %s · 输入 $%s / 输出 $%s / 缓存读 $%s / 缓存写 $%s (per 1M) · %s · %s",
-								formatContextTokens(cwVal),
-								formatContextTokens(moVal),
-								strings.TrimSpace(pInUSD.Get()),
-								strings.TrimSpace(pOutUSD.Get()),
-								strings.TrimSpace(pCRUSD.Get()),
-								strings.TrimSpace(pCWUSD.Get()),
-								toolTxt,
-								visionTxt,
+			ui.Show(func() bool { return !lookupLoading.Get() && !lookupMatched.Get() && !tuningExpanded.Get() }, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+					textLinkBtn("手动微调参数 ▸", s.Palette.Accent, func() {
+						tuningExpanded.Set(true)
+					})
+				})
+			})
+
+			ui.Show(tuningExpanded, func() {
+				modalWell(func() {
+					modalSectionCaption("手动微调参数")
+
+					ui.Field("展示名称（可选）", func() {
+						ui.TextInput(displayName).Placeholder("留空默认使用模型 ID").Label("展示名称").Style(s.Width(s.Fill))
+					})
+
+					ui.Show(func() bool { return modelProviderFromIndex(providerIdx.Get()) == protocol.ProviderOpenAICompat }, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+							ui.Field("接口协议", func() {
+								ui.SelectNamed(apiFormat, model.ModelAPIFormatOptionValues(), model.ModelAPIFormatOptionLabel).
+									Label("选择接口协议").
+									Style(s.Width(s.Fill))
+							})
+							ui.Text(model.ModelAPIFormatHelperText).Style(
+								s.FontSize(11),
+								s.TextColor(textTertiaryColor()),
+								s.LineHeight(1.4),
 							)
-						}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.5), tnumAttr())
-					})
-				})
-
-				ui.Show(func() bool { return !lookupLoading.Get() && !lookupMatched.Get() && lookupMessage.Get() != "" }, func() {
-					flatInlineNoticeSig(memoryWarnColor(), warnSoftColor(), lookupMessage)
-				})
-
-				ui.Show(func() bool { return !lookupLoading.Get() && !lookupMatched.Get() && !tuningExpanded.Get() }, func() {
-					ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
-						textLinkBtn("手动微调参数 ▸", s.Palette.Accent, func() {
-							tuningExpanded.Set(true)
 						})
 					})
-				})
 
-				ui.Show(tuningExpanded, func() {
-					insetSubbox(func() {
-						ui.Text("手动微调参数").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-
-						ui.Field("展示名称（可选）", func() {
-							ui.TextInput(displayName).Placeholder("留空默认使用模型 ID").Label("展示名称").Style(s.Width(s.Fill))
-						})
-
-						ui.Show(func() bool { return modelProviderFromIndex(providerIdx.Get()) == protocol.ProviderOpenAICompat }, func() {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-								ui.Field("接口协议", func() {
-									ui.SelectNamed(apiFormat, model.ModelAPIFormatOptionValues(), model.ModelAPIFormatOptionLabel).
-										Label("选择接口协议").
-										Style(s.Width(s.Fill))
-								})
-								ui.Text(model.ModelAPIFormatHelperText).Style(
-									s.FontSize(11),
-									s.TextColor(textTertiaryColor()),
-									s.LineHeight(1.4),
-								)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Field("上下文窗口", func() {
+								ui.TextInput(ctxWindow).Label("上下文窗口").Style(s.Width(s.Fill), tnumAttr())
 							})
 						})
-
-						ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Field("上下文窗口", func() {
-									ui.TextInput(ctxWindow).Label("上下文窗口").Style(s.Width(s.Fill), tnumAttr())
-								})
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Field("最大输出", func() {
+								ui.TextInput(maxOut).Label("最大输出").Style(s.Width(s.Fill), tnumAttr())
 							})
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Field("最大输出", func() {
-									ui.TextInput(maxOut).Label("最大输出").Style(s.Width(s.Fill), tnumAttr())
-								})
-							})
-						})
-
-						ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Field("输入单价 ($/1M)", func() {
-									ui.TextInput(pInUSD).Label("输入单价").Style(s.Width(s.Fill), tnumAttr())
-								})
-							})
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Field("输出单价 ($/1M)", func() {
-									ui.TextInput(pOutUSD).Label("输出单价").Style(s.Width(s.Fill), tnumAttr())
-								})
-							})
-						})
-
-						ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Field("缓存读取 ($/1M)", func() {
-									ui.TextInput(pCRUSD).Label("缓存读取").Style(s.Width(s.Fill), tnumAttr())
-								})
-							})
-							ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-								ui.Field("缓存写入 ($/1M)", func() {
-									ui.TextInput(pCWUSD).Label("缓存写入").Style(s.Width(s.Fill), tnumAttr())
-								})
-							})
-						})
-
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text("支持工具调用").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
-							fairySwitch(supportsTools, "").Label("支持工具调用")
-						})
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text("支持图片输入").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
-							fairySwitch(supportsVision, "").Label("支持图片输入")
-						})
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Text("支持提示词缓存").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
-							fairySwitch(supportsCaching, "").Label("支持提示词缓存")
-						})
-						ui.Field("环境变量 Key 引用（可选）", func() {
-							ui.TextInput(apiKeyRef).Placeholder("例如：ANTHROPIC_API_KEY").Label("API Key Ref").Style(s.Width(s.Fill))
 						})
 					})
-				})
 
-				ui.Show(func() bool { return modalErr.Get() != "" }, func() {
-					flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), modalErr)
+					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Field("输入单价 ($/1M)", func() {
+								ui.TextInput(pInUSD).Label("输入单价").Style(s.Width(s.Fill), tnumAttr())
+							})
+						})
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Field("输出单价 ($/1M)", func() {
+								ui.TextInput(pOutUSD).Label("输出单价").Style(s.Width(s.Fill), tnumAttr())
+							})
+						})
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Field("缓存读取 ($/1M)", func() {
+								ui.TextInput(pCRUSD).Label("缓存读取").Style(s.Width(s.Fill), tnumAttr())
+							})
+						})
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							ui.Field("缓存写入 ($/1M)", func() {
+								ui.TextInput(pCWUSD).Label("缓存写入").Style(s.Width(s.Fill), tnumAttr())
+							})
+						})
+					})
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("支持工具调用").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
+						fairySwitch(supportsTools, "").Label("支持工具调用")
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("支持图片输入").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
+						fairySwitch(supportsVision, "").Label("支持图片输入")
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text("支持提示词缓存").Style(s.FontSize(12.5), s.TextColor(s.Palette.Text))
+						fairySwitch(supportsCaching, "").Label("支持提示词缓存")
+					})
+					ui.Field("环境变量 Key 引用（可选）", func() {
+						ui.TextInput(apiKeyRef).Placeholder("例如：ANTHROPIC_API_KEY").Label("API Key Ref").Style(s.Width(s.Fill))
+					})
 				})
 			})
-		})
-
-		// Footer: Left activate checkbox + Right platform-ordered Cancel / Save
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Gap(10),
-			s.MarginTop(8),
-		).Children(func() {
-			lockActivate := func() bool {
-				if modalMode.Get() == "edit" && editingWasActive.Get() {
-					return true
-				}
-				if modalMode.Get() == "create" {
-					n := 0
-					for _, m := range sh.App.AdminModels.Get() {
-						if m.Provider != protocol.ProviderEmbedding {
-							n++
-						}
-					}
-					return n == 0
-				}
-				return false
-			}
-			ui.Checkbox(activateOnSave, "保存后立即设为当前主对话模型").
+		},
+		Banners: func() {
+			ui.Show(func() bool { return modalErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), modalErr)
+			})
+		},
+		FooterLeft: func() {
+			ui.Checkbox(activateOnSave, "设为当前主对话模型").
 				Disabled(lockActivate)
-
-			saveDisabled := func() bool {
-				return modalSaving.Get() || strings.TrimSpace(modelID.Get()) == ""
-			}
-			onSave := func() {
-				if modalSaving.Peek() {
-					return
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, modalSaving, func() { modalOpen.Set(false) })
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if modalSaving.Get() {
+					return "保存中…"
 				}
-				pmID := strings.TrimSpace(modelID.Peek())
-				if pmID == "" {
-					modalErr.Set("请填写模型 ID")
-					return
-				}
-				dn := strings.TrimSpace(displayName.Peek())
-				if dn == "" {
-					dn = pmID
-				}
-				cw := 128000
-				if raw := strings.TrimSpace(ctxWindow.Peek()); raw != "" {
-					v, err := strconv.Atoi(raw)
-					if err != nil || v <= 0 {
-						modalErr.Set("上下文窗口必须为正整数")
-						return
-					}
-					cw = v
-				}
-				mo := 4096
-				if raw := strings.TrimSpace(maxOut.Peek()); raw != "" {
-					v, err := strconv.Atoi(raw)
-					if err != nil || v <= 0 {
-						modalErr.Set("最大输出必须为正整数")
-						return
-					}
-					mo = v
-				}
-				inM, err := parseUSDPerMillionToMicros(pInUSD.Peek())
-				if err != nil {
-					modalErr.Set("输入单价必须为非负美元数值")
-					return
-				}
-				outM, err := parseUSDPerMillionToMicros(pOutUSD.Peek())
-				if err != nil {
-					modalErr.Set("输出单价必须为非负美元数值")
-					return
-				}
-				crM, err := parseUSDPerMillionToMicros(pCRUSD.Peek())
-				if err != nil {
-					modalErr.Set("缓存读取单价必须为非负美元数值")
-					return
-				}
-				cwM, err := parseUSDPerMillionToMicros(pCWUSD.Peek())
-				if err != nil {
-					modalErr.Set("缓存写入单价必须为非负美元数值")
-					return
-				}
-
-				modalErr.Set("")
-				modalSaving.Set(true)
-				mySaveGen := modalGen
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				mode := modalMode.Peek()
-				prov := modelProviderFromIndex(providerIdx.Peek())
-				resolvedAPIFormat := string(model.ResolveModelAPIFormat(prov, apiFormat.Peek()))
-				trimmedKey := strings.TrimSpace(apiKey.Peek())
-				trimmedKeyRef := strings.TrimSpace(apiKeyRef.Peek())
-				trimmedBaseURL := strings.TrimSpace(baseURL.Peek())
-				wantActive := activateOnSave.Peek()
-				tools := supportsTools.Peek()
-				caching := supportsCaching.Peek()
-				cachingTouched := supportsCachingTouched
-				cachingFromCatalog := supportsCachingFromCatalog
-				vision := supportsVision.Peek()
-
-				if mode == "edit" {
-					mid := editingID.Peek()
-					wasActive := editingWasActive.Peek()
-					apiFmtVal := resolvedAPIFormat
-					req := protocol.UpdateModelRequest{
-						DisplayName:           &dn,
-						ProviderModelID:       &pmID,
-						APIFormat:             &apiFmtVal,
-						BaseURL:               &trimmedBaseURL,
-						APIKeyRef:             &trimmedKeyRef,
-						SupportsTools:         &tools,
-						SupportsCaching:       &caching,
-						SupportsVision:        &vision,
-						ContextWindow:         &cw,
-						MaxOutputTokens:       &mo,
-						PriceInputMicros:      &inM,
-						PriceCacheWriteMicros: &cwM,
-						PriceCacheReadMicros:  &crM,
-						PriceOutputMicros:     &outM,
-					}
-					if trimmedKey != "" {
-						req.APIKey = &trimmedKey
-					}
-					if wantActive && !wasActive {
-						t := true
-						req.IsEnabled = &t
-						req.IsDefault = &t
-					}
-					go func(id string, p protocol.ModelProvider, r protocol.UpdateModelRequest, gen uint64, uid string, reqCtx context.Context) {
-						if _, err := sh.App.UpdateAdminModel(reqCtx, id, p, r); err != nil {
-							sh.App.RunOnUI(func() {
-								if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
-									return
-								}
-								modalSaving.Set(false)
-								modalErr.Set(formatAdminAPIError(err))
-							})
-							return
-						}
-						refreshAdminAndUserModels(reqCtx, sh)
-						sh.App.RunOnUI(func() {
-							if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
-								return
-							}
-							modalSaving.Set(false)
-							modalOpen.Set(false)
-						})
-					}(mid, prov, req, mySaveGen, startUID, sessCtx)
-					return
-				}
-
-				var bURLPtr *string
-				if trimmedBaseURL != "" {
-					bURLPtr = &trimmedBaseURL
-				}
-				req := protocol.CreateModelRequest{
-					Provider:              prov,
-					ProviderModelID:       pmID,
-					APIFormat:             resolvedAPIFormat,
-					BaseURL:               bURLPtr,
-					APIKey:                trimmedKey,
-					APIKeyRef:             trimmedKeyRef,
-					DisplayName:           dn,
-					SupportsTools:         tools,
-					SupportsCaching:       model.ResolveCreateSupportsCaching(caching, cachingTouched, cachingFromCatalog),
-					SupportsVision:        vision,
-					ContextWindow:         cw,
-					MaxOutputTokens:       mo,
-					PriceInputMicros:      inM,
-					PriceCacheWriteMicros: cwM,
-					PriceCacheReadMicros:  crM,
-					PriceOutputMicros:     outM,
-					IsDefault:             wantActive,
-					IsEnabled:             wantActive,
-				}
-				go func(r protocol.CreateModelRequest, gen uint64, uid string, reqCtx context.Context) {
-					if _, err := sh.App.CreateAdminModel(reqCtx, r); err != nil {
-						sh.App.RunOnUI(func() {
-							if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
-								return
-							}
-							modalSaving.Set(false)
-							modalErr.Set(formatAdminAPIError(err))
-						})
-						return
-					}
-					refreshAdminAndUserModels(reqCtx, sh)
-					sh.App.RunOnUI(func() {
-						if !tabAlive.Load() || !modalOpen.Peek() || modalGen != gen || currentAccountID() != uid {
-							return
-						}
-						modalSaving.Set(false)
-						modalOpen.Set(false)
-					})
-				}(req, mySaveGen, startUID, sessCtx)
-			}
-
-			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-				if sh != nil && !sh.IsMacOS() {
-					primaryActionBtn(sh, "保存", saveDisabled, onSave)
-					ghostActionBtn(sh, "取消", func() { modalOpen.Set(false) })
-				} else {
-					ghostActionBtn(sh, "取消", func() { modalOpen.Set(false) })
-					primaryActionBtn(sh, "保存", saveDisabled, onSave)
-				}
-			})
-		})
+				return "保存"
+			}, saveDisabled, onSaveChatModel)
+		},
 	})
 
-	// === Decision Model Unified Modal (480px) ===
-	ui.Dialog(decModalOpen, func(el ui.Element) {
-		el.Label("决策模型配置").Style(modalPanelStyle(480, 580))
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text(func() string {
-				if decModalWasConfigured.Get() {
-					return "编辑决策模型"
+	// === Decision Model Unified Modal (C-03: V6.1 MD 480px) ===
+	decActionBusy := func() bool {
+		return decTesting.Get() || decSaving.Get()
+	}
+	onTestDec := func() {
+		if decTesting.Peek() || decSaving.Peek() {
+			return
+		}
+		decTestOKNote.Set("")
+		decModalErr.Set("")
+		mID := strings.TrimSpace(decModelID.Peek())
+		if mID == "" {
+			decModalErr.Set("请填写模型 ID")
+			return
+		}
+		proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Peek()))
+		if !proto.IsValid() {
+			proto = protocol.DecisionProtocolOpenAI
+		}
+		allowPriv := decAllowPrivate.Peek()
+		req := protocol.TestDecisionConfigRequest{
+			Protocol:       proto,
+			BaseURL:        strings.TrimSpace(decBaseURL.Peek()),
+			APIKey:         strings.TrimSpace(decAPIKey.Peek()),
+			ModelID:        mID,
+			AllowPrivateIP: &allowPriv,
+		}
+		decTesting.Set(true)
+		myGen := decModalGen
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		go func(r protocol.TestDecisionConfigRequest, gen uint64, uid string, reqCtx context.Context) {
+			resp, err := sh.App.TestAdminDecisionConfig(reqCtx, r)
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || !decModalOpen.Peek() || decModalGen != gen || currentAccountID() != uid {
+					return
 				}
-				return "配置决策模型"
-			}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, "关闭决策模型弹窗", "关闭", "xmark", svgClose, 13, false, func() {
-				decModalOpen.Set(false)
+				decTesting.Set(false)
+				if err != nil {
+					decModalErr.Set(formatAdminAPIError(err))
+					return
+				}
+				if !resp.OK {
+					msg := strings.TrimSpace(resp.Message)
+					if msg == "" {
+						msg = "连接失败：上游决策接口返回错误"
+					}
+					decModalErr.Set(msg)
+					return
+				}
+				decTestOKNote.Set(fmt.Sprintf("✓ 连接正常（%d ms · 返回概率 %.2f）", resp.LatencyMs, resp.Probability))
 			})
-		})
+		}(req, myGen, startUID, sessCtx)
+	}
+	onSaveDec := func() {
+		if decSaving.Peek() || decTesting.Peek() {
+			return
+		}
+		decModalErr.Set("")
+		decTestOKNote.Set("")
+		mID := strings.TrimSpace(decModelID.Peek())
+		if mID == "" {
+			decModalErr.Set("请填写模型 ID")
+			return
+		}
+		var priceInPtr *int64
+		if rawPrice := strings.TrimSpace(decPriceUSD.Peek()); rawPrice != "" {
+			priceIn, pErr := parseUSDPerMillionToMicros(rawPrice)
+			if pErr != nil || priceIn < 0 {
+				decModalErr.Set("输入单价必须为非负美元数值（$/1M）")
+				return
+			}
+			priceInPtr = &priceIn
+		}
+		proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Peek()))
+		if !proto.IsValid() {
+			proto = protocol.DecisionProtocolOpenAI
+		}
+		nextEnabled := true
+		if decModalWasConfigured.Peek() {
+			if cur := sh.App.AdminDecisionConfig.Peek(); cur != nil {
+				nextEnabled = cur.Enabled
+			}
+		}
+		req := protocol.UpdateDecisionConfigRequest{
+			Enabled:          nextEnabled,
+			Protocol:         proto,
+			BaseURL:          strings.TrimSpace(decBaseURL.Peek()),
+			APIKey:           strings.TrimSpace(decAPIKey.Peek()),
+			ModelID:          mID,
+			PriceInputMicros: priceInPtr,
+			AllowPrivateIP:   decAllowPrivate.Peek(),
+		}
+		decSaving.Set(true)
+		myGen := decModalGen
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		go func(r protocol.UpdateDecisionConfigRequest, gen uint64, uid string, reqCtx context.Context) {
+			updated, err := sh.App.SaveAdminDecisionConfig(reqCtx, r)
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || !decModalOpen.Peek() || decModalGen != gen || currentAccountID() != uid {
+					return
+				}
+				decSaving.Set(false)
+				if err != nil {
+					decModalErr.Set("保存失败：" + formatAdminAPIError(err))
+					return
+				}
+				lastSyncedDecEnabled = updated.Enabled
+				decToggleSig.Set(updated.Enabled)
+				decAPIKey.Set("")
+				decModalOpen.Set(false)
+				scheduleTransientSavedNote(sh, &tabAlive, &decSavedNoteGen, decSavedNote, "已保存")
+			})
+		}(req, myGen, startUID, sessCtx)
+	}
+	fairyModal(sh, ModalSpec{
+		Open:       decModalOpen,
+		Size:       ModalSizeMD,
+		Scrollable: true,
+		Saving:     decSaving,
+		A11yLabel:  "决策模型配置",
+		Title: func() string {
+			if decModalWasConfigured.Get() {
+				return "编辑决策模型"
+			}
+			return "配置决策模型"
+		},
+		Body: func(_ ui.Element) {
+			didFocusDec := false
+			ui.Field("协议格式", func() {
+				ui.SelectNamed(decProtocol, []string{
+					string(protocol.DecisionProtocolOpenAI),
+					string(protocol.DecisionProtocolSystemOne),
+					string(protocol.DecisionProtocolGemini),
+				}, func(v string) string {
+					switch protocol.DecisionProtocol(v) {
+					case protocol.DecisionProtocolSystemOne:
+						return "System One (/v1/systemone · Jev / 阿里云百炼)"
+					case protocol.DecisionProtocolGemini:
+						return "Google Gemini Decisions (/v1beta/decisions)"
+					default:
+						return "OpenAI Decisions (/v1/decisions)"
+					}
+				}).Label("决策模型协议格式").Style(s.Width(s.Fill))
+			})
 
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(430)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				insetSubbox(func() {
-					ui.Field("协议格式", func() {
-						ui.SelectNamed(decProtocol, []string{
-							string(protocol.DecisionProtocolOpenAI),
-							string(protocol.DecisionProtocolSystemOne),
-							string(protocol.DecisionProtocolGemini),
-						}, func(v string) string {
-							switch protocol.DecisionProtocol(v) {
-							case protocol.DecisionProtocolSystemOne:
-								return "System One (/v1/systemone · Jev / 阿里云百炼)"
-							case protocol.DecisionProtocolGemini:
-								return "Google Gemini Decisions (/v1beta/decisions)"
-							default:
-								return "OpenAI Decisions (/v1/decisions)"
-							}
-						}).Label("决策模型协议格式").Style(s.Width(s.Fill))
-					})
+			ui.Field("Base URL", func() {
+				ui.Dynamic(func() {
+					proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
+					inp := ui.TextInput(decBaseURL).
+						Placeholder(decisionProtocolDefaultBaseURL(proto)).
+						Label("决策模型 Base URL").
+						Style(s.Width(s.Fill))
+					if !didFocusDec {
+						didFocusDec = true
+						inp.Focus()
+					}
+				})
+			})
 
-					ui.Field("Base URL", func() {
+			ui.Field("API Key", func() {
+				ui.Dynamic(func() {
+					cfg := sh.App.AdminDecisionConfig.Get()
+					hasKey := cfg != nil && cfg.HasAPIKey
+					masked := ""
+					if cfg != nil {
+						masked = cfg.APIKeyMasked
+					}
+					ui.TextInput(decAPIKey).
+						Password(true).
+						Placeholder(secretInputPlaceholder(hasKey, masked, "输入 API Key")).
+						Label("决策模型 API Key").
+						Style(s.Width(s.Fill))
+				})
+			})
+
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("模型 ID", func() {
 						ui.Dynamic(func() {
 							proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
-							ui.TextInput(decBaseURL).
-								Placeholder(decisionProtocolDefaultBaseURL(proto)).
-								Label("决策模型 Base URL").
+							ui.TextInput(decModelID).
+								Placeholder(decisionProtocolModelPlaceholder(proto)).
+								Label("决策模型 ID").
 								Style(s.Width(s.Fill))
 						})
 					})
-
-					ui.Field("API Key", func() {
-						ui.Dynamic(func() {
-							cfg := sh.App.AdminDecisionConfig.Get()
-							hasKey := cfg != nil && cfg.HasAPIKey
-							masked := ""
-							if cfg != nil {
-								masked = cfg.APIKeyMasked
-							}
-							ui.TextInput(decAPIKey).
-								Password(true).
-								Placeholder(secretInputPlaceholder(hasKey, masked, "输入 API Key")).
-								Label("决策模型 API Key").
-								Style(s.Width(s.Fill))
-						})
-					})
-
-					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("模型 ID", func() {
-								ui.Dynamic(func() {
-									proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
-									ui.TextInput(decModelID).
-										Placeholder(decisionProtocolModelPlaceholder(proto)).
-										Label("决策模型 ID").
-										Style(s.Width(s.Fill))
-								})
-							})
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("输入单价 ($/1M)", func() {
-								ui.TextInput(decPriceUSD).
-									Placeholder("0.10").
-									Label("决策模型输入单价").
-									Style(s.Width(s.Fill), tnumAttr())
-							})
-						})
-					})
-
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-						ui.Text("允许访问本地或内网地址").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-						fairySwitch(decAllowPrivate, "").Label("允许访问本地或内网地址")
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("输入单价 ($/1M)", func() {
+						ui.TextInput(decPriceUSD).
+							Placeholder("0.10").
+							Label("决策模型输入单价").
+							Style(s.Width(s.Fill), tnumAttr())
 					})
 				})
 			})
-		})
 
-		renderModalTestSuccessBanner(decTestOKNote)
-		ui.Show(func() bool { return decModalErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), decModalErr)
-		})
-
-		renderSingleInstanceModalFooter(
-			sh,
-			"测试连接",
-			decTesting,
-			decSaving,
-			func() {
-				if decTesting.Peek() || decSaving.Peek() {
-					return
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Padding(2, 0)).Children(func() {
+				ui.Text("允许访问本地或内网地址").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+				fairySwitch(decAllowPrivate, "").Label("允许访问本地或内网地址")
+			})
+		},
+		Banners: func() {
+			renderModalTestSuccessBanner(decTestOKNote)
+			ui.Show(func() bool { return decModalErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), decModalErr)
+			})
+		},
+		FooterLeft: func() {
+			ghostActionBtnDisabled(sh, "测试连接", func() string {
+				if decTesting.Get() {
+					return "测试中…"
 				}
-				decTestOKNote.Set("")
-				decModalErr.Set("")
-				mID := strings.TrimSpace(decModelID.Peek())
-				if mID == "" {
-					decModalErr.Set("请填写模型 ID")
-					return
+				return "测试连接"
+			}, decActionBusy, onTestDec)
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, decSaving, func() { decModalOpen.Set(false) })
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if decSaving.Get() {
+					return "保存中…"
 				}
-				proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Peek()))
-				if !proto.IsValid() {
-					proto = protocol.DecisionProtocolOpenAI
-				}
-				allowPriv := decAllowPrivate.Peek()
-				req := protocol.TestDecisionConfigRequest{
-					Protocol:       proto,
-					BaseURL:        strings.TrimSpace(decBaseURL.Peek()),
-					APIKey:         strings.TrimSpace(decAPIKey.Peek()),
-					ModelID:        mID,
-					AllowPrivateIP: &allowPriv,
-				}
-				decTesting.Set(true)
-				myGen := decModalGen
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				go func(r protocol.TestDecisionConfigRequest, gen uint64, uid string, reqCtx context.Context) {
-					resp, err := sh.App.TestAdminDecisionConfig(reqCtx, r)
-					sh.App.RunOnUI(func() {
-						if !tabAlive.Load() || !decModalOpen.Peek() || decModalGen != gen || currentAccountID() != uid {
-							return
-						}
-						decTesting.Set(false)
-						if err != nil {
-							decModalErr.Set(formatAdminAPIError(err))
-							return
-						}
-						if !resp.OK {
-							msg := strings.TrimSpace(resp.Message)
-							if msg == "" {
-								msg = "连接失败：上游决策接口返回错误"
-							}
-							decModalErr.Set(msg)
-							return
-						}
-						decTestOKNote.Set(fmt.Sprintf("✓ 连接正常（%d ms · 返回概率 %.2f）", resp.LatencyMs, resp.Probability))
-					})
-				}(req, myGen, startUID, sessCtx)
-			},
-			func() { decModalOpen.Set(false) },
-			func() {
-				if decSaving.Peek() || decTesting.Peek() {
-					return
-				}
-				decModalErr.Set("")
-				decTestOKNote.Set("")
-				mID := strings.TrimSpace(decModelID.Peek())
-				if mID == "" {
-					decModalErr.Set("请填写模型 ID")
-					return
-				}
-				var priceInPtr *int64
-				if rawPrice := strings.TrimSpace(decPriceUSD.Peek()); rawPrice != "" {
-					priceIn, pErr := parseUSDPerMillionToMicros(rawPrice)
-					if pErr != nil || priceIn < 0 {
-						decModalErr.Set("输入单价必须为非负美元数值（$/1M）")
-						return
-					}
-					priceInPtr = &priceIn
-				}
-				proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Peek()))
-				if !proto.IsValid() {
-					proto = protocol.DecisionProtocolOpenAI
-				}
-				nextEnabled := true
-				if decModalWasConfigured.Peek() {
-					if cur := sh.App.AdminDecisionConfig.Peek(); cur != nil {
-						nextEnabled = cur.Enabled
-					}
-				}
-				req := protocol.UpdateDecisionConfigRequest{
-					Enabled:          nextEnabled,
-					Protocol:         proto,
-					BaseURL:          strings.TrimSpace(decBaseURL.Peek()),
-					APIKey:           strings.TrimSpace(decAPIKey.Peek()),
-					ModelID:          mID,
-					PriceInputMicros: priceInPtr,
-					AllowPrivateIP:   decAllowPrivate.Peek(),
-				}
-				decSaving.Set(true)
-				myGen := decModalGen
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				go func(r protocol.UpdateDecisionConfigRequest, gen uint64, uid string, reqCtx context.Context) {
-					updated, err := sh.App.SaveAdminDecisionConfig(reqCtx, r)
-					sh.App.RunOnUI(func() {
-						if !tabAlive.Load() || !decModalOpen.Peek() || decModalGen != gen || currentAccountID() != uid {
-							return
-						}
-						decSaving.Set(false)
-						if err != nil {
-							decModalErr.Set("保存失败：" + formatAdminAPIError(err))
-							return
-						}
-						lastSyncedDecEnabled = updated.Enabled
-						decToggleSig.Set(updated.Enabled)
-						decAPIKey.Set("")
-						decModalOpen.Set(false)
-						scheduleTransientSavedNote(sh, &tabAlive, &decSavedNoteGen, decSavedNote, "已保存")
-					})
-				}(req, myGen, startUID, sessCtx)
-			},
-		)
+				return "保存"
+			}, decActionBusy, onSaveDec)
+		},
 	})
 
-	// === Embedding Model Unified Modal (480px) ===
-	ui.Dialog(embModalOpen, func(el ui.Element) {
-		el.Label("向量模型配置").Style(modalPanelStyle(480, 600))
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text(func() string {
-				if embModalWasConfigured.Get() {
-					return "编辑向量模型"
+	// === Embedding Model Unified Modal (C-04: V6.1 LG 560px so Base URL never truncates) ===
+	embActionBusy := func() bool {
+		return embTesting.Get() || embSaving.Get()
+	}
+	fairyModal(sh, ModalSpec{
+		Open:       embModalOpen,
+		Size:       ModalSizeLG,
+		Scrollable: true,
+		Saving:     embSaving,
+		A11yLabel:  "向量模型配置",
+		Title: func() string {
+			if embModalWasConfigured.Get() {
+				return "编辑向量模型"
+			}
+			return "配置向量模型"
+		},
+		Body: func(_ ui.Element) {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("服务商", func() {
+						ui.SelectNamed(embProvider, []string{
+							string(protocol.ProviderOpenAICompat),
+							string(protocol.ProviderGemini),
+						}, func(v string) string {
+							return providerLabel(protocol.ModelProvider(v))
+						}).Label("向量服务商").Style(s.Width(s.Fill))
+					})
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("向量模型名", func() {
+						embModelInput := ui.TextInput(embModelID).Placeholder("text-embedding-3-small").Label("向量模型名").Style(s.Width(s.Fill))
+						embModelInput.Focus()
+					})
+				})
+			})
+
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("展示名称", func() {
+						ui.TextInput(embDisplayName).Placeholder("OpenAI Embedding 3 Small").Label("向量展示名称").Style(s.Width(s.Fill))
+					})
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("Base URL", func() {
+						ui.TextInput(embBaseURL).Placeholder("https://api.openai.com/v1").Label("向量 Base URL").Style(s.Width(s.Fill))
+					})
+				})
+			})
+
+			ui.Field("API Key", func() {
+				ui.Dynamic(func() {
+					cfg := sh.App.AdminEmbeddingConfig.Get()
+					hasKey := cfg != nil && cfg.HasAPIKey
+					masked := ""
+					if cfg != nil {
+						masked = cfg.APIKeyMasked
+					}
+					ui.TextInput(embAPIKey).
+						Password(true).
+						Placeholder(secretInputPlaceholder(hasKey, masked, "输入 API Key")).
+						Label("向量 API Key").
+						Style(s.Width(s.Fill))
+				})
+			})
+
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("向量维度", func() {
+						ui.TextInput(embDimensions).Placeholder("1536").Label("向量维度").Style(s.Width(s.Fill), tnumAttr())
+					})
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("输入单价 ($/1M)", func() {
+						ui.TextInput(embPriceUSD).Placeholder("0.13").Label("向量输入单价").Style(s.Width(s.Fill), tnumAttr())
+					})
+				})
+			})
+
+			ui.Show(func() bool { return isEmbeddingSwitched(true) }, func() {
+				flatInlineNotice(memoryWarnColor(), warnSoftColor(), embeddingSwitchWarningText)
+			})
+		},
+		Banners: func() {
+			renderModalTestSuccessBanner(embTestOKNote)
+			ui.Show(func() bool { return embErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), embErr)
+			})
+		},
+		FooterLeft: func() {
+			ghostActionBtnDisabled(sh, "测试连接", func() string {
+				if embTesting.Get() {
+					return "测试中…"
 				}
-				return "配置向量模型"
-			}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, "关闭向量模型弹窗", "关闭", "xmark", svgClose, 13, false, func() {
-				embModalOpen.Set(false)
-			})
-		})
-
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(450)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				insetSubbox(func() {
-					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("服务商", func() {
-								ui.SelectNamed(embProvider, []string{
-									string(protocol.ProviderOpenAICompat),
-									string(protocol.ProviderGemini),
-								}, func(v string) string {
-									return providerLabel(protocol.ModelProvider(v))
-								}).Label("向量服务商").Style(s.Width(s.Fill))
-							})
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("向量模型名", func() {
-								ui.TextInput(embModelID).Placeholder("text-embedding-3-small").Label("向量模型名").Style(s.Width(s.Fill))
-							})
-						})
-					})
-
-					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("展示名称", func() {
-								ui.TextInput(embDisplayName).Placeholder("OpenAI Embedding 3 Small").Label("向量展示名称").Style(s.Width(s.Fill))
-							})
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("Base URL", func() {
-								ui.TextInput(embBaseURL).Placeholder("https://api.openai.com/v1").Label("向量 Base URL").Style(s.Width(s.Fill))
-							})
-						})
-					})
-
-					ui.Field("API Key", func() {
-						ui.Dynamic(func() {
-							cfg := sh.App.AdminEmbeddingConfig.Get()
-							hasKey := cfg != nil && cfg.HasAPIKey
-							masked := ""
-							if cfg != nil {
-								masked = cfg.APIKeyMasked
-							}
-							ui.TextInput(embAPIKey).
-								Password(true).
-								Placeholder(secretInputPlaceholder(hasKey, masked, "输入 API Key")).
-								Label("向量 API Key").
-								Style(s.Width(s.Fill))
-						})
-					})
-
-					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("向量维度", func() {
-								ui.TextInput(embDimensions).Placeholder("1536").Label("向量维度").Style(s.Width(s.Fill), tnumAttr())
-							})
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("输入单价 ($/1M)", func() {
-								ui.TextInput(embPriceUSD).Placeholder("0.13").Label("向量输入单价").Style(s.Width(s.Fill), tnumAttr())
-							})
-						})
-					})
-				})
-
-				ui.Show(func() bool { return isEmbeddingSwitched(true) }, func() {
-					flatInlineNotice(s.Palette.Warning, warnSoftColor(), embeddingSwitchWarningText)
-				})
-			})
-		})
-
-		renderModalTestSuccessBanner(embTestOKNote)
-		ui.Show(func() bool { return embErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), embErr)
-		})
-
-		renderSingleInstanceModalFooter(
-			sh,
-			"测试连接",
-			embTesting,
-			embSaving,
-			testEmbeddingDraft,
-			func() { embModalOpen.Set(false) },
-			func() {
+				return "测试连接"
+			}, embActionBusy, testEmbeddingDraft)
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, embSaving, func() { embModalOpen.Set(false) })
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if embSaving.Get() {
+					return "保存中…"
+				}
+				return "保存"
+			}, embActionBusy, func() {
 				if isEmbeddingSwitched(false) {
 					embSwitchConfirmOpen.Set(true)
 					return
 				}
 				commitEmbeddingSave(false)
-			},
-		)
+			})
+		},
 	})
 
-	// Confirm AlertDialog when switching an existing embedding provider/model/dimensions
-	platformAlertDialog(
-		sh,
-		embSwitchConfirmOpen,
-		"确认切换全局向量检索模型？",
-		embeddingSwitchWarningText+"。确认继续保存新配置吗？",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label: "确认保存",
-			OnClick: func() {
-				commitEmbeddingSave(true)
-			},
+	// Nested Warning Alert when switching an existing embedding provider/model/dimensions (C-05)
+	fairyAlert(sh, AlertSpec{
+		Open:         embSwitchConfirmOpen,
+		Severity:     AlertWarning,
+		IsNested:     true,
+		Title:        "确认切换全局向量检索模型？",
+		Message:      embeddingSwitchWarningText + "。确认继续保存新配置吗？",
+		CancelLabel:  "取消",
+		PrimaryLabel: "确认保存",
+		OnPrimary: func() {
+			commitEmbeddingSave(true)
 		},
-	)
+	})
 }
 
 func renderAdminUsersTab(sh *ShellUI) {
@@ -2866,7 +2866,6 @@ func renderAdminUsersTab(sh *ShellUI) {
 	resetModalCode := ui.NewSignal("")
 	resetModalExpires := ui.NewSignal("")
 	resetModalErr := ui.NewSignal("")
-	resetModalCopied := ui.NewSignal(false)
 	var resetGen uint64
 
 	resetModalInit := false
@@ -2881,7 +2880,6 @@ func renderAdminUsersTab(sh *ShellUI) {
 			resetModalCode.Set("")
 			resetModalExpires.Set("")
 			resetModalErr.Set("")
-			resetModalCopied.Set(false)
 		}
 	})
 
@@ -2893,7 +2891,6 @@ func renderAdminUsersTab(sh *ShellUI) {
 		resetModalCode.Set("")
 		resetModalExpires.Set("")
 		resetModalErr.Set("")
-		resetModalCopied.Set(false)
 		resetModalLoading.Set(true)
 		resetModalOpen.Set(true)
 
@@ -3076,130 +3073,147 @@ func renderAdminUsersTab(sh *ShellUI) {
 		})
 	})
 
-	// 380px Centered One-Time Reset Code Modal
-	ui.Dialog(resetModalOpen, func(el ui.Element) {
-		el.Style(modalPanelStyle(380, 340))
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("一次性重置口令").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, "关闭重置口令弹窗", "关闭", "xmark", svgClose, 13, false, func() {
+	// V6.1 SM (400px) One-Time Reset Code Modal (C-06: auto BindBlockingModal, monospace well, green copy)
+	fairyModal(sh, ModalSpec{
+		Open:      resetModalOpen,
+		Size:      ModalSizeSM,
+		Title:     "一次性重置口令",
+		A11yLabel: "一次性重置口令弹窗",
+		Subtitle: func() string {
+			if u := resetModalUser.Get(); u != nil {
+				return fmt.Sprintf("目标账号：%s（%s）", u.Nickname, u.Email)
+			}
+			return ""
+		},
+		Body: func(_ ui.Element) {
+			ui.Dynamic(func() {
+				if resetModalLoading.Get() {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(20, 0), s.Justify(s.Center)).Children(func() {
+						ui.Text("正在生成一次性重置口令…").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+					})
+					return
+				}
+
+				if em := resetModalErr.Get(); em != "" {
+					flatInlineNotice(s.Palette.Danger, dangerSoftColor(), em)
+					return
+				}
+
+				code := resetModalCode.Get()
+				exp := resetModalExpires.Get()
+				if code != "" {
+					modalWell(func() {
+						ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(6, 0)).Children(func() {
+							ui.Text(code).Selectable().Style(
+								s.Font("monospace"),
+								s.FontSize(20),
+								s.FontWeight(s.Semibold),
+								s.TextColor(s.Palette.Text),
+								tnumAttr(),
+							)
+							if exp != "" {
+								ui.Textf("单次有效 · 有效期至 %s", exp).Style(
+									s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr(),
+								)
+							}
+						})
+					})
+				}
+			})
+		},
+		FooterLeft: func() {
+			ui.Show(func() bool { return resetModalCode.Get() != "" }, func() {
+				modalCopyButton(sh, "复制口令", func() string {
+					return resetModalCode.Peek()
+				}, false)
+			})
+		},
+		FooterPrimary: func() {
+			ghostActionBtn(sh, "关闭", func() {
 				resetModalOpen.Set(false)
 			})
-		})
-
-		ui.Dynamic(func() {
-			u := resetModalUser.Get()
-			if u != nil {
-				ui.Textf("目标账号：%s（%s）", u.Nickname, u.Email).Style(
-					s.FontSize(12.5), s.TextColor(s.Palette.TextMuted),
-				)
-			}
-
-			if resetModalLoading.Get() {
-				ui.Row().Style(s.Width(s.Fill), s.Padding(20, 0), s.Justify(s.Center)).Children(func() {
-					ui.Text("正在生成一次性重置口令…").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-				})
-				return
-			}
-
-			if em := resetModalErr.Get(); em != "" {
-				flatInlineNotice(s.Palette.Danger, dangerSoftColor(), em)
-				return
-			}
-
-			code := resetModalCode.Get()
-			exp := resetModalExpires.Get()
-			if code != "" {
-				insetSubbox(func() {
-					ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Padding(6, 0)).Children(func() {
-						ui.Text(code).Selectable().Style(
-							s.FontSize(20),
-							s.FontWeight(s.Semibold),
-							s.TextColor(s.Palette.Text),
-							tnumAttr(),
-						)
-						if exp != "" {
-							ui.Textf("单次有效 · 有效期至 %s", exp).Style(
-								s.FontSize(11.5), s.TextColor(textTertiaryColor()), tnumAttr(),
-							)
-						}
-					})
-				})
-				ui.Show(resetModalCopied, func() {
-					ui.Text("已复制口令到剪贴板").Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-				})
-			}
-		})
-
-		dialogFooter(sh,
-			func() {
-				ui.Show(func() bool { return resetModalCode.Get() != "" }, func() {
-					ghostActionBtn(sh, "复制口令", func() {
-						if cur := ui.Current(); cur != nil {
-							cur.Clipboard().SetText(resetModalCode.Peek())
-						}
-						resetModalCopied.Set(true)
-					})
-				})
-			},
-			func() {
-				primaryActionBtn(sh, "完成", nil, func() {
-					resetModalOpen.Set(false)
-				})
-			},
-		)
+		},
 	})
 
-	// Secondary confirmation for Rejecting a pending user
-	platformAlertDialog(
-		sh,
-		rejectConfirmOpen,
-		"拒绝该注册申请？",
-		"拒绝后该用户将无法进入 Fairy，后续可在「已拒绝」列表中随时恢复通过。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "确认拒绝",
-			Destructive: true,
-			OnClick: func() {
-				u := targetUser.Peek()
-				if u == nil {
+	// Destructive confirmation for Rejecting a pending user (C-07: auto BindBlockingModal + concrete user name/email)
+	fairyAlert(sh, AlertSpec{
+		Open:     rejectConfirmOpen,
+		Severity: AlertDestructive,
+		Icon:     svgTrash,
+		Title: func() string {
+			if u := targetUser.Get(); u != nil {
+				label := strings.TrimSpace(u.Nickname)
+				if label == "" {
+					label = strings.TrimSpace(u.Email)
+				}
+				if label != "" {
+					return "拒绝「" + label + "」的注册申请？"
+				}
+			}
+			return "拒绝该注册申请？"
+		},
+		Message: func() string {
+			if u := targetUser.Get(); u != nil && strings.TrimSpace(u.Email) != "" {
+				return fmt.Sprintf("拒绝账号 %s 后，该用户将无法进入 Fairy，后续可在「已拒绝」列表中随时恢复通过。", u.Email)
+			}
+			return "拒绝后该用户将无法进入 Fairy，后续可在「已拒绝」列表中随时恢复通过。"
+		},
+		CancelLabel:  "取消",
+		PrimaryLabel: "拒绝注册",
+		OnPrimary: func() {
+			u := targetUser.Peek()
+			if u == nil {
+				return
+			}
+			go func(id string) {
+				if _, err := sh.App.Client.AdminRejectUser(context.Background(), id); err != nil {
+					sh.App.RunOnUI(func() { actionErr.Set(formatAdminAPIError(err)) })
 					return
 				}
-				go func(id string) {
-					if _, err := sh.App.Client.AdminRejectUser(context.Background(), id); err != nil {
-						sh.App.RunOnUI(func() { actionErr.Set(formatAdminAPIError(err)) })
-						return
-					}
-					refreshUsers()
-				}(u.ID)
-			},
+				refreshUsers()
+			}(u.ID)
 		},
-	)
+	})
 
-	// Secondary confirmation for Disabling an active user
-	platformAlertDialog(
-		sh,
-		disableConfirmOpen,
-		"停用该用户账号？",
-		"停用后该用户将被立即登出并撤销令牌，停用期间无法登录或对话。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "确认停用",
-			Destructive: true,
-			OnClick: func() {
-				u := targetUser.Peek()
-				if u == nil {
+	// Destructive confirmation for Disabling an active user (C-08: auto BindBlockingModal + concrete user name/email)
+	fairyAlert(sh, AlertSpec{
+		Open:     disableConfirmOpen,
+		Severity: AlertDestructive,
+		Icon:     svgAlert,
+		Title: func() string {
+			if u := targetUser.Get(); u != nil {
+				label := strings.TrimSpace(u.Nickname)
+				if label == "" {
+					label = strings.TrimSpace(u.Email)
+				}
+				if label != "" {
+					return "停用用户「" + label + "」？"
+				}
+			}
+			return "停用该用户账号？"
+		},
+		Message: func() string {
+			if u := targetUser.Get(); u != nil && strings.TrimSpace(u.Email) != "" {
+				return fmt.Sprintf("停用账号 %s 后，该用户将被立即登出并撤销令牌，停用期间无法登录或对话。", u.Email)
+			}
+			return "停用后该用户将被立即登出并撤销令牌，停用期间无法登录或对话。"
+		},
+		CancelLabel:  "取消",
+		PrimaryLabel: "停用账号",
+		OnPrimary: func() {
+			u := targetUser.Peek()
+			if u == nil {
+				return
+			}
+			go func(id string) {
+				if _, err := sh.App.Client.AdminDisableUser(context.Background(), id); err != nil {
+					sh.App.RunOnUI(func() { actionErr.Set(formatAdminAPIError(err)) })
 					return
 				}
-				go func(id string) {
-					if _, err := sh.App.Client.AdminDisableUser(context.Background(), id); err != nil {
-						sh.App.RunOnUI(func() { actionErr.Set(formatAdminAPIError(err)) })
-						return
-					}
-					refreshUsers()
-				}(u.ID)
-			},
+				refreshUsers()
+			}(u.ID)
 		},
-	)
+	})
 }
 
 func currentWebSearchConfig(sh *ShellUI, peek bool) *protocol.WebSearchConfigDTO {
@@ -3397,8 +3411,6 @@ func renderAdminSettingsTab(sh *ShellUI) {
 	wsTestNote := ui.NewSignal("")
 	wsModalErr := ui.NewSignal("")
 
-	sh.BindBlockingModal(wsModalOpen)
-
 	lastWSDraftSnap := wsDraftSnapshot{
 		SearchType:    string(protocol.ExaSearchTypeAuto),
 		ContentMode:   string(protocol.ExaContentModeHighlights),
@@ -3464,11 +3476,13 @@ func renderAdminSettingsTab(sh *ShellUI) {
 
 	openWSModal := func() {
 		wsModalGen++
+		wsSavedNoteGen.Add(1)
 		cfg := currentWebSearchConfig(sh, true)
 		wsModalWasConfigured.Set(isWebSearchConfigured(cfg))
 		hydrateWSModal(cfg)
 		wsModalErr.Set("")
 		wsTestNote.Set("")
+		wsSavedNote.Set("")
 		wsPageErr.Set("")
 		wsSaving.Set(false)
 		wsTesting.Set(false)
@@ -3757,7 +3771,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			wsModalOpenInit = true
 			return
 		}
-		if !on {
+		if !on && !wsSaving.Peek() {
 			wsModalGen++
 			wsAPIKeySig.Set("")
 			wsModalErr.Set("")
@@ -4464,40 +4478,6 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					ui.Box()
 				})
 
-				// D5 Option A: gentle inline confirmation when saving unverified S3 draft
-				ui.Show(attConfirmUnverified.Get, func() {
-					ui.Box().Style(s.Width(s.Fill), s.PaddingTop(10)).Children(func() {
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.Background(warnSoftColor()),
-							s.BorderWidth(1),
-							s.BorderColor(reauthBadgeBgColor()),
-							s.Radius(10),
-							s.Padding(10, 14),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Wrap(true),
-							s.Gap(10),
-						).Children(func() {
-							ui.Text("当前对象存储配置尚未测试通过，仍要保存吗？").Style(
-								s.FontSize(12.5),
-								s.FontWeight(s.Medium),
-								s.TextColor(reauthBadgeTextColor()),
-							)
-							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-								ghostActionBtn(sh, "先测试连接", func() {
-									runAttachmentStorageTest()
-								})
-								primaryActionBtn(sh, "仍要保存", func() bool {
-									return attSaving.Get() || attTesting.Get()
-								}, func() {
-									runAttachmentStorageSave()
-								})
-							})
-						})
-					})
-				})
-
 				// Bottom Action Bar
 				ui.Row().Style(
 					s.Width(s.Fill),
@@ -4603,6 +4583,27 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							})
 						saveBtn.Disabled(func() bool { return attSaving.Get() || attTesting.Get() })
 					})
+				})
+
+				// C-17: Unverified S3 Storage Warning Alert (upgraded from inline amber bar to unified fairyAlert Warning)
+				fairyAlert(sh, AlertSpec{
+					Open:            attConfirmUnverified,
+					Severity:        AlertWarning,
+					A11yLabel:       "未测通对象存储保存确认弹窗",
+					Title:           "当前对象存储配置尚未测试通过，仍要保存吗？",
+					Message:         "尚未验证当前对象存储地址与访问凭据的连通性。建议先测试连接，确认无误后再保存，避免新上传附件失败。",
+					LeftActionLabel: "先测试连接",
+					OnLeftAction: func() {
+						runAttachmentStorageTest()
+					},
+					CancelLabel:  "取消",
+					PrimaryLabel: "仍要保存",
+					PrimaryDisabled: func() bool {
+						return attSaving.Get() || attTesting.Get()
+					},
+					OnPrimary: func() {
+						runAttachmentStorageSave()
+					},
 				})
 			})
 
@@ -4835,249 +4836,258 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		return st, cm, numRes, maxChars, maxAge, timeoutSec, ""
 	}
 
-	ui.Dialog(wsModalOpen, func(el ui.Element) {
-		el.Label("联网搜索配置").Style(modalPanelStyle(480, 600))
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text(func() string {
-				if wsModalWasConfigured.Get() {
-					return "编辑联网搜索"
+	// C-09: Web Search Configuration Modal (V6.1 MD 480px)
+	wsActionBusy := func() bool {
+		return wsTesting.Get() || wsSaving.Get()
+	}
+	onTestWS := func() {
+		if wsTesting.Peek() || wsSaving.Peek() {
+			return
+		}
+		wsModalErr.Set("")
+		wsTestNote.Set("")
+		st, cm, _, maxChars, maxAge, timeoutSec, errText := parseExaDraft()
+		if errText != "" {
+			wsModalErr.Set(errText)
+			return
+		}
+		req := protocol.TestWebSearchRequest{
+			BaseURL:        strings.TrimSpace(wsBaseURLSig.Peek()),
+			APIKey:         strings.TrimSpace(wsAPIKeySig.Peek()),
+			TimeoutSeconds: timeoutSec,
+			SearchType:     st,
+			ContentMode:    cm,
+			MaxCharacters:  maxChars,
+			MaxAgeHours:    &maxAge,
+		}
+		wsTesting.Set(true)
+		myGen := wsModalGen
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		go func(r protocol.TestWebSearchRequest, gen uint64, uid string, reqCtx context.Context) {
+			resp, err := sh.App.TestAdminWebSearch(reqCtx, r)
+			sh.App.RunOnUI(func() {
+				if !tabAlive || !wsModalOpen.Peek() || wsModalGen != gen || currentAccountID() != uid {
+					return
 				}
-				return "配置联网搜索"
-			}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, "关闭联网搜索弹窗", "关闭", "xmark", svgClose, 13, false, func() {
-				wsModalOpen.Set(false)
-			})
-		})
-
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(450)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				insetSubbox(func() {
-					// Row 1: API Key (full width, single placeholder)
-					ui.Field("API Key", func() {
-						ui.Dynamic(func() {
-							cfg := currentWebSearchConfig(sh, false)
-							hasKey := cfg != nil && cfg.HasAPIKey
-							masked := ""
-							if cfg != nil {
-								masked = cfg.APIKeyMasked
-							}
-							ui.TextInput(wsAPIKeySig).
-								Password(true).
-								Placeholder(secretInputPlaceholder(hasKey, masked, "输入 Exa API Key")).
-								Label("联网搜索 API Key").
-								Style(s.Width(s.Fill))
-						})
-					})
-
-					// Row 2: Search Mode + Content Mode
-					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("搜索模式", func() {
-								ui.SelectNamed(wsSearchTypeSig, []string{
-									string(protocol.ExaSearchTypeAuto),
-									string(protocol.ExaSearchTypeLite),
-									string(protocol.ExaSearchTypeDeepLite),
-									string(protocol.ExaSearchTypeDeep),
-								}, exaSearchTypeOptionLabel).Label("Exa 搜索模式").Style(s.Width(s.Fill))
-							})
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("内容提取", func() {
-								ui.SelectNamed(wsContentModeSig, []string{
-									string(protocol.ExaContentModeHighlights),
-									string(protocol.ExaContentModeText),
-								}, exaContentModeOptionLabel).Label("Exa 内容提取").Style(s.Width(s.Fill))
-							})
-						})
-					})
-
-					// Row 3: Default Num Results + Max Characters
-					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("默认结果条数", func() {
-								ui.TextInput(wsNumResultsSig).
-									Placeholder("5").
-									Label("默认结果条数").
-									Style(s.Width(s.Fill), tnumAttr())
-							})
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("单页最大字符", func() {
-								ui.TextInput(wsMaxCharsSig).
-									Placeholder("2000").
-									Label("单页最大字符").
-									Style(s.Width(s.Fill), tnumAttr())
-							})
-						})
-					})
-
-					// Row 4: Content Freshness (disabled + dimmed under lite mode while preserving selected value)
-					isLiteMode := func() bool {
-						return wsSearchTypeSig.Get() == string(protocol.ExaSearchTypeLite)
+				wsTesting.Set(false)
+				if err != nil {
+					wsModalErr.Set(formatAdminAPIError(err))
+					return
+				}
+				if !resp.OK {
+					msg := strings.TrimSpace(resp.Message)
+					if msg == "" {
+						msg = "连接失败：搜索服务未返回有效结果"
 					}
-					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-						ui.Field("内容新鲜度", func() {
-							sel := ui.SelectNamed(wsMaxAgeHoursSig, []string{"-1", "24", "1", "0"}, exaMaxAgeOptionLabel).
-								Label("Exa 内容新鲜度").
-								Style(
-									s.Width(s.Fill),
-									s.Disabled(s.Opacity(0.45)),
-									s.Dynamic(func() s.Attr {
-										if isLiteMode() {
-											return s.Opacity(0.45)
-										}
-										return s.Of()
-									}),
-								)
-							sel.Disabled(isLiteMode)
-						})
-						ui.Show(isLiteMode, func() {
-							ui.Text("极速缓存模式固定读取索引缓存，不生效新鲜度设置").Style(
-								s.FontSize(11.5),
-								s.TextColor(s.Palette.TextMuted),
-								s.LineHeight(1.4),
-							)
-						})
-					})
+					wsModalErr.Set(msg)
+					return
+				}
+				wsTestNote.Set(fmt.Sprintf("✓ 连接正常（%d ms）", resp.LatencyMs))
+			})
+		}(req, myGen, startUID, sessCtx)
+	}
+	onSaveWS := func() {
+		if wsSaving.Peek() || wsTesting.Peek() {
+			return
+		}
+		wsModalErr.Set("")
+		wsTestNote.Set("")
+		st, cm, numRes, maxChars, maxAge, timeoutSec, errText := parseExaDraft()
+		if errText != "" {
+			wsModalErr.Set(errText)
+			return
+		}
+		apiKey := strings.TrimSpace(wsAPIKeySig.Peek())
+		cur := currentWebSearchConfig(sh, true)
+		if apiKey == "" && (cur == nil || !cur.HasAPIKey) {
+			wsModalErr.Set("请填写 Exa API Key")
+			return
+		}
+		nextEnabled := true
+		if wsModalWasConfigured.Peek() && cur != nil {
+			nextEnabled = cur.Enabled
+		}
+		req := protocol.UpdateWebSearchConfigRequest{
+			Enabled:        nextEnabled,
+			Provider:       protocol.WebSearchProviderExa,
+			BaseURL:        strings.TrimSpace(wsBaseURLSig.Peek()),
+			APIKey:         apiKey,
+			TimeoutSeconds: timeoutSec,
+			SearchType:     st,
+			ContentMode:    cm,
+			NumResults:     numRes,
+			MaxCharacters:  maxChars,
+			MaxAgeHours:    &maxAge,
+		}
+		wsSaving.Set(true)
+		myGen := wsModalGen
+		startUID := currentAccountID()
+		sessCtx := sh.App.SessionContext()
+		go func(r protocol.UpdateWebSearchConfigRequest, gen uint64, uid string, reqCtx context.Context) {
+			updated, err := sh.App.UpdateAdminWebSearchConfig(reqCtx, r)
+			sh.App.RunOnUI(func() {
+				if !tabAlive || !wsModalOpen.Peek() || wsModalGen != gen || currentAccountID() != uid {
+					return
+				}
+				wsSaving.Set(false)
+				if err != nil {
+					wsModalErr.Set("保存失败：" + formatAdminAPIError(err))
+					return
+				}
+				lastSyncedWSEnabled = updated.Enabled
+				wsToggleSig.Set(updated.Enabled)
+				wsAPIKeySig.Set("")
+				wsModalOpen.Set(false)
+				scheduleTransientSavedNote(sh, &settingsTabAlive, &wsSavedNoteGen, wsSavedNote, "已保存")
+			})
+		}(req, myGen, startUID, sessCtx)
+	}
+	fairyModal(sh, ModalSpec{
+		Open:       wsModalOpen,
+		Size:       ModalSizeMD,
+		Scrollable: true,
+		Saving:     wsSaving,
+		A11yLabel:  "联网搜索配置",
+		Title: func() string {
+			if wsModalWasConfigured.Get() {
+				return "编辑联网搜索"
+			}
+			return "配置联网搜索"
+		},
+		Body: func(_ ui.Element) {
+			didFocusWS := false
+			// Row 1: API Key (full width, single placeholder)
+			ui.Field("API Key", func() {
+				ui.Dynamic(func() {
+					cfg := currentWebSearchConfig(sh, false)
+					hasKey := cfg != nil && cfg.HasAPIKey
+					masked := ""
+					if cfg != nil {
+						masked = cfg.APIKeyMasked
+					}
+					inp := ui.TextInput(wsAPIKeySig).
+						Password(true).
+						Placeholder(secretInputPlaceholder(hasKey, masked, "输入 Exa API Key")).
+						Label("联网搜索 API Key").
+						Style(s.Width(s.Fill))
+					if !didFocusWS {
+						didFocusWS = true
+						inp.Focus()
+					}
+				})
+			})
 
-					// Row 5: Base URL (Grow 2) + Timeout Seconds (Grow 1)
-					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(2), s.MinWidth(0)).Children(func() {
-							ui.Field("Base URL", func() {
-								ui.TextInput(wsBaseURLSig).
-									Placeholder("https://api.exa.ai").
-									Label("联网搜索 Base URL").
-									Style(s.Width(s.Fill))
-							})
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							ui.Field("超时 (秒)", func() {
-								ui.TextInput(wsTimeoutSig).
-									Placeholder("15").
-									Label("超时 (秒)").
-									Style(s.Width(s.Fill), tnumAttr())
-							})
-						})
+			// Row 2: Search Mode + Content Mode
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("搜索模式", func() {
+						ui.SelectNamed(wsSearchTypeSig, []string{
+							string(protocol.ExaSearchTypeAuto),
+							string(protocol.ExaSearchTypeLite),
+							string(protocol.ExaSearchTypeDeepLite),
+							string(protocol.ExaSearchTypeDeep),
+						}, exaSearchTypeOptionLabel).Label("Exa 搜索模式").Style(s.Width(s.Fill))
+					})
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("内容提取", func() {
+						ui.SelectNamed(wsContentModeSig, []string{
+							string(protocol.ExaContentModeHighlights),
+							string(protocol.ExaContentModeText),
+						}, exaContentModeOptionLabel).Label("Exa 内容提取").Style(s.Width(s.Fill))
 					})
 				})
 			})
-		})
 
-		renderModalTestSuccessBanner(wsTestNote)
-		ui.Show(func() bool { return wsModalErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), wsModalErr)
-		})
+			// Row 3: Default Num Results + Max Characters
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("默认结果条数", func() {
+						ui.TextInput(wsNumResultsSig).
+							Placeholder("5").
+							Label("默认结果条数").
+							Style(s.Width(s.Fill), tnumAttr())
+					})
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("单页最大字符", func() {
+						ui.TextInput(wsMaxCharsSig).
+							Placeholder("2000").
+							Label("单页最大字符").
+							Style(s.Width(s.Fill), tnumAttr())
+					})
+				})
+			})
 
-		renderSingleInstanceModalFooter(
-			sh,
-			"测试搜索",
-			wsTesting,
-			wsSaving,
-			func() {
-				if wsTesting.Peek() || wsSaving.Peek() {
-					return
-				}
-				wsModalErr.Set("")
-				wsTestNote.Set("")
-				st, cm, _, maxChars, maxAge, timeoutSec, errText := parseExaDraft()
-				if errText != "" {
-					wsModalErr.Set(errText)
-					return
-				}
-				req := protocol.TestWebSearchRequest{
-					BaseURL:        strings.TrimSpace(wsBaseURLSig.Peek()),
-					APIKey:         strings.TrimSpace(wsAPIKeySig.Peek()),
-					TimeoutSeconds: timeoutSec,
-					SearchType:     st,
-					ContentMode:    cm,
-					MaxCharacters:  maxChars,
-					MaxAgeHours:    &maxAge,
-				}
-				wsTesting.Set(true)
-				myGen := wsModalGen
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				go func(r protocol.TestWebSearchRequest, gen uint64, uid string, reqCtx context.Context) {
-					resp, err := sh.App.TestAdminWebSearch(reqCtx, r)
-					sh.App.RunOnUI(func() {
-						if !tabAlive || !wsModalOpen.Peek() || wsModalGen != gen || currentAccountID() != uid {
-							return
-						}
-						wsTesting.Set(false)
-						if err != nil {
-							wsModalErr.Set(formatAdminAPIError(err))
-							return
-						}
-						if !resp.OK {
-							msg := strings.TrimSpace(resp.Message)
-							if msg == "" {
-								msg = "连接失败：搜索服务未返回有效结果"
-							}
-							wsModalErr.Set(msg)
-							return
-						}
-						wsTestNote.Set(fmt.Sprintf("✓ 连接正常（%d ms）", resp.LatencyMs))
+			// Row 4: Content Freshness (disabled + dimmed under lite mode while preserving selected value)
+			isLiteMode := func() bool {
+				return wsSearchTypeSig.Get() == string(protocol.ExaSearchTypeLite)
+			}
+			ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+				ui.Field("内容新鲜度", func() {
+					sel := ui.SelectNamed(wsMaxAgeHoursSig, []string{"-1", "24", "1", "0"}, exaMaxAgeOptionLabel).
+						Label("Exa 内容新鲜度").
+						Style(
+							s.Width(s.Fill),
+							s.Disabled(s.Opacity(0.45)),
+						)
+					sel.Disabled(isLiteMode)
+				})
+				ui.Show(isLiteMode, func() {
+					ui.Text("极速缓存模式固定读取索引缓存，不生效新鲜度设置").Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.LineHeight(1.4),
+					)
+				})
+			})
+
+			// Row 5: Base URL (Grow 2) + Timeout Seconds (Grow 1)
+			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+				ui.Column().Style(s.Grow(2), s.MinWidth(0)).Children(func() {
+					ui.Field("Base URL", func() {
+						ui.TextInput(wsBaseURLSig).
+							Placeholder("https://api.exa.ai").
+							Label("联网搜索 Base URL").
+							Style(s.Width(s.Fill))
 					})
-				}(req, myGen, startUID, sessCtx)
-			},
-			func() { wsModalOpen.Set(false) },
-			func() {
-				if wsSaving.Peek() || wsTesting.Peek() {
-					return
-				}
-				wsModalErr.Set("")
-				wsTestNote.Set("")
-				st, cm, numRes, maxChars, maxAge, timeoutSec, errText := parseExaDraft()
-				if errText != "" {
-					wsModalErr.Set(errText)
-					return
-				}
-				apiKey := strings.TrimSpace(wsAPIKeySig.Peek())
-				cur := currentWebSearchConfig(sh, true)
-				if apiKey == "" && (cur == nil || !cur.HasAPIKey) {
-					wsModalErr.Set("请填写 Exa API Key")
-					return
-				}
-				nextEnabled := true
-				if wsModalWasConfigured.Peek() && cur != nil {
-					nextEnabled = cur.Enabled
-				}
-				req := protocol.UpdateWebSearchConfigRequest{
-					Enabled:        nextEnabled,
-					Provider:       protocol.WebSearchProviderExa,
-					BaseURL:        strings.TrimSpace(wsBaseURLSig.Peek()),
-					APIKey:         apiKey,
-					TimeoutSeconds: timeoutSec,
-					SearchType:     st,
-					ContentMode:    cm,
-					NumResults:     numRes,
-					MaxCharacters:  maxChars,
-					MaxAgeHours:    &maxAge,
-				}
-				wsSaving.Set(true)
-				myGen := wsModalGen
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				go func(r protocol.UpdateWebSearchConfigRequest, gen uint64, uid string, reqCtx context.Context) {
-					updated, err := sh.App.UpdateAdminWebSearchConfig(reqCtx, r)
-					sh.App.RunOnUI(func() {
-						if !tabAlive || !wsModalOpen.Peek() || wsModalGen != gen || currentAccountID() != uid {
-							return
-						}
-						wsSaving.Set(false)
-						if err != nil {
-							wsModalErr.Set("保存失败：" + formatAdminAPIError(err))
-							return
-						}
-						lastSyncedWSEnabled = updated.Enabled
-						wsToggleSig.Set(updated.Enabled)
-						wsAPIKeySig.Set("")
-						wsModalOpen.Set(false)
-						scheduleTransientSavedNote(sh, &settingsTabAlive, &wsSavedNoteGen, wsSavedNote, "已保存")
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					ui.Field("超时 (秒)", func() {
+						ui.TextInput(wsTimeoutSig).
+							Placeholder("15").
+							Label("超时 (秒)").
+							Style(s.Width(s.Fill), tnumAttr())
 					})
-				}(req, myGen, startUID, sessCtx)
-			},
-		)
+				})
+			})
+		},
+		Banners: func() {
+			renderModalTestSuccessBanner(wsTestNote)
+			ui.Show(func() bool { return wsModalErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), wsModalErr)
+			})
+		},
+		FooterLeft: func() {
+			ghostActionBtnDisabled(sh, "测试搜索", func() string {
+				if wsTesting.Get() {
+					return "测试中…"
+				}
+				return "测试搜索"
+			}, wsActionBusy, onTestWS)
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, wsSaving, func() { wsModalOpen.Set(false) })
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if wsSaving.Get() {
+					return "保存中…"
+				}
+				return "保存"
+			}, wsActionBusy, onSaveWS)
+		},
 	})
 }
 

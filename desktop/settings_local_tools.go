@@ -512,69 +512,45 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		})
 	})
 
-	// Modal 1: First-time "全部允许" risk confirmation modal (400px, radius 18px)
-	ui.Dialog(allowAllConfirmOpen, func(panel ui.Element) {
-		panel.Label("开启全部允许模式确认弹窗").Style(modalPanelStyle(400, 420))
-		ui.Text("开启「全部允许」模式？").Style(
-			s.FontSize(15),
-			s.FontWeight(s.Semibold),
-			s.TextColor(s.Palette.Text),
-		)
-		ui.Text("开启后，已启用的本机能力（如读写授权目录文件、剪贴板和打开应用）将直接执行，不再逐次弹窗确认，但会在对话中保留清晰操作回执。授权目录边界与敏感密钥拦截仍持续生效。").Style(
-			s.FontSize(12.5),
-			s.TextColor(s.Palette.TextMuted),
-			s.LineHeight(1.55),
-		)
-		dialogFooter(
-			sh,
-			func() {
-				ghostActionBtn(sh, "取消", func() {
-					allowAllConfirmOpen.Set(false)
-				})
-			},
-			func() {
-				primaryActionBtn(sh, "确认开启", false, func() {
-					allowAllConfirmOpen.Set(false)
-					saveConfig(func(cfg *model.LocalToolsConfig) {
-						cfg.PermissionMode = protocol.ClientPermissionAllowAll
-					})
-				})
-			},
-		)
+	// Modal 1: First-time "全部允许" risk confirmation alert (B-08, auto BindBlockingModal)
+	fairyAlert(sh, AlertSpec{
+		Open:         allowAllConfirmOpen,
+		Severity:     AlertConfirm,
+		Icon:         svgShield,
+		A11yLabel:    "开启全部允许模式确认弹窗",
+		Title:        "开启「全部允许」模式？",
+		Message:      "开启后，已启用的本机能力（如读写授权目录文件、剪贴板和打开应用）将直接执行，不再逐次弹窗确认，但会在对话中保留清晰操作回执。授权目录边界与敏感密钥拦截仍持续生效。",
+		CancelLabel:  "取消",
+		PrimaryLabel: "确认开启",
+		OnPrimary: func() {
+			saveConfig(func(cfg *model.LocalToolsConfig) {
+				cfg.PermissionMode = protocol.ClientPermissionAllowAll
+			})
+		},
 	})
 
-	// Modal 2: "允许执行本机命令" risk confirmation modal (400px, radius 18px)
-	ui.Dialog(shellConfirmOpen, func(panel ui.Element) {
-		panel.Label("开启本机命令风险确认弹窗").Style(modalPanelStyle(400, 420))
-		ui.Text("开启「允许执行本机命令」？").Style(
-			s.FontSize(15),
-			s.FontWeight(s.Semibold),
-			s.TextColor(s.Palette.Text),
-		)
-		ui.Text("开启后，助手可在授权目录内请求运行终端命令或脚本。默认每次执行前都会弹出完整命令确认卡片，你也可以在运行中随时点击停止。请确认你了解相关风险。").Style(
-			s.FontSize(12.5),
-			s.TextColor(s.Palette.TextMuted),
-			s.LineHeight(1.55),
-		)
-		dialogFooter(
-			sh,
-			func() {
-				ghostActionBtn(sh, "取消", func() {
-					shellConfirmOpen.Set(false)
-					if allowShellExecSig.Peek() {
-						allowShellExecSig.Set(false)
-					}
-				})
-			},
-			func() {
-				dangerSolidBtn(sh, "了解风险并开启", false, func() {
-					shellConfirmOpen.Set(false)
-					saveConfig(func(cfg *model.LocalToolsConfig) {
-						cfg.AllowShellExec = true
-					})
-				})
-			},
-		)
+	// Modal 2: "允许执行本机命令" destructive risk confirmation alert (B-09, auto BindBlockingModal)
+	resetShellSwitch := func() {
+		if allowShellExecSig.Peek() {
+			allowShellExecSig.Set(false)
+		}
+	}
+	fairyAlert(sh, AlertSpec{
+		Open:         shellConfirmOpen,
+		Severity:     AlertDestructive,
+		Icon:         sceneSymbolSVG("terminal"),
+		A11yLabel:    "开启本机命令风险确认弹窗",
+		Title:        "开启「允许执行本机命令」？",
+		Message:      "开启后，助手可在授权目录内请求运行终端命令或脚本。默认每次执行前都会弹出完整命令确认卡片，你也可以在运行中随时点击停止。请确认你了解相关风险。",
+		CancelLabel:  "取消",
+		PrimaryLabel: "开启命令执行",
+		OnCancel:     resetShellSwitch,
+		OnDismiss:    resetShellSwitch,
+		OnPrimary: func() {
+			saveConfig(func(cfg *model.LocalToolsConfig) {
+				cfg.AllowShellExec = true
+			})
+		},
 	})
 }
 

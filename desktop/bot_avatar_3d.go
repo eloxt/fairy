@@ -1157,7 +1157,7 @@ func renderBot3DAppearancePicker(
 			s.Padding(padV, padH),
 			s.Gap(10),
 			s.Background(pickerBg),
-			s.BorderWidth(1),
+			s.BorderWidth(0.5),
 			s.BorderColor(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))),
 		)
 	}
@@ -1232,11 +1232,12 @@ func renderBot3DAppearancePicker(
 			}
 		})
 
-		// 2. Crisp 1px hairline divider
+		// 2. Crisp 0.5dip hairline divider
 		ui.Box().Style(
 			s.Width(s.Fill),
-			s.Height(1),
-			s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))),
+			s.Height(0),
+			s.BorderWidth(0.5, 0, 0, 0),
+			s.BorderColor(hairlineSubtleColor()),
 		)
 
 		// 3. 11-Color Swatch Row (single row in lg or wide compact; 6+5 fallback when narrow)

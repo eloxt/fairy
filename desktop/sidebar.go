@@ -1602,112 +1602,175 @@ func renderSectionDialogs(sh *ShellUI) {
 		}()
 	}
 
-	ui.Dialog(sh.SectionDialogOpen, func(panel ui.Element) {
-		panel.Label("分组编辑弹窗").Style(modalPanelStyle(340, 260))
-		ui.Text(func() string {
+	fairyModal(sh, ModalSpec{
+		Open:      sh.SectionDialogOpen,
+		Size:      ModalSizeSM,
+		Saving:    saving,
+		A11yLabel: "分组编辑弹窗",
+		Title: func() string {
 			if sh.SectionDialogMode.Get() == "rename" {
 				return "重命名分组"
 			}
 			return "新建分组"
-		}).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-
-		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
-		})
-
-		ui.Field("分组名称", func() {
-			inp := ui.TextInput(sh.SectionDialogName).
-				Placeholder("例如：工作、学习").
-				OnSubmit(submit)
-			inp.Label("分组名称").Style(s.Width(s.Fill))
-			nameInput = inp
-		})
-
-		dialogFooter(sh,
-			func() {
-				ghostActionBtn(sh, "取消", func() {
-					errMsg.Set("")
-					sh.SectionDialogOpen.Set(false)
-				})
-			},
-			func() {
-				ui.Dynamic(func() {
-					btnLabel := "创建"
-					if sh.SectionDialogMode.Get() == "rename" {
-						btnLabel = "确定"
+		},
+		Subtitle: func() string {
+			if sh.SectionDialogMode.Get() != "rename" {
+				if moveID := sh.SectionDialogMoveBotID.Get(); moveID != "" {
+					return "创建后将自动移入助手「" + botSyncedName(sh, moveID, "所选助手") + "」"
+				}
+			}
+			return ""
+		},
+		Body: func(_ ui.Element) {
+			modalField("分组名称", func() {
+				inp := ui.TextInput(sh.SectionDialogName).
+					Placeholder("例如：工作、学习").
+					OnSubmit(submit)
+				inp.Label("分组名称").Style(modalInputStyle())
+				inp.Focus()
+				nameInput = inp
+			})
+		},
+		Banners: func() {
+			ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
+			})
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, saving, func() {
+				if saving.Peek() {
+					return
+				}
+				errMsg.Set("")
+				sh.SectionDialogOpen.Set(false)
+			})
+		},
+		FooterPrimary: func() {
+			ui.Dynamic(func() {
+				isRename := sh.SectionDialogMode.Get() == "rename"
+				idleLbl := "创建"
+				busyLbl := "创建中…"
+				if isRename {
+					idleLbl = "保存"
+					busyLbl = "保存中…"
+				}
+				primaryActionBtnDyn(sh, idleLbl, func() string {
+					if saving.Get() {
+						return busyLbl
 					}
-					primaryActionBtn(sh, btnLabel, submitDisabled, submit)
-				})
-			},
-		)
+					return idleLbl
+				}, submitDisabled, submit)
+			})
+		},
 	})
 
-	// Delete Section Confirmation Dialog: explicitly reassures that bots are NOT deleted!
-	platformAlertDialog(
-		sh,
-		sh.DeleteSectionConfirmOpen,
-		func() string {
+	// A-03: Delete Section Confirmation Alert (V6.1 fairyAlert Destructive)
+	fairyAlert(sh, AlertSpec{
+		Open:     sh.DeleteSectionConfirmOpen,
+		Severity: AlertDestructive,
+		Icon:     svgTrash,
+		Title: func() string {
 			if target := sh.DeleteSectionTarget.Get(); target != nil {
-				return "删除分组『" + target.Name + "』？"
+				return "删除分组「" + target.Name + "」？"
 			}
 			return "删除分组？"
 		},
-		func() string {
+		Message: func() string {
 			name := ""
 			if target := sh.DeleteSectionTarget.Get(); target != nil {
 				name = target.Name
 			}
-			return "删除分组『" + name + "』不会删除其中的助手，组内所有助手将自动移回未分组列表。"
+			return "删除分组「" + name + "」不会删除其中的助手，组内所有助手将自动移回未分组列表。"
 		},
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "删除分组",
-			Destructive: true,
-			OnClick: func() {
-				target := sh.DeleteSectionTarget.Peek()
-				sh.DeleteSectionTarget.Set(nil)
-				if target != nil {
-					go func() {
-						_, _ = sh.App.DeleteBotSection(context.Background(), target.ID)
-					}()
-				}
-			},
+		CancelLabel:  "取消",
+		PrimaryLabel: "删除分组",
+		OnPrimary: func() {
+			target := sh.DeleteSectionTarget.Peek()
+			sh.DeleteSectionTarget.Set(nil)
+			if target != nil {
+				go func() {
+					_, _ = sh.App.DeleteBotSection(context.Background(), target.ID)
+				}()
+			}
 		},
-	)
+	})
 }
 
-// renderSidebarDeleteBotDialog handles deleting a custom Bot from sidebar right-click without switching SelectedBotID.
-func renderSidebarDeleteBotDialog(sh *ShellUI) {
-	platformAlertDialog(
-		sh,
-		sh.DeleteBotConfirmOpen,
-		func() string {
+// renderDeleteBotDialog is the unified root-level Delete Bot confirmation alert (merging A-04 sidebar + A-05 inspector),
+// scoped to sourceWindowID ("" = main window, "standalone:<botID>" = standalone window).
+func renderDeleteBotDialog(sh *ShellUI, sourceWindowID string) {
+	matchesWin := func() bool {
+		if !sh.DeleteBotConfirmOpen.Get() {
+			return false
+		}
+		if sh.DeleteBotSourceWindow == nil {
+			return sourceWindowID == ""
+		}
+		return sh.DeleteBotSourceWindow.Get() == sourceWindowID
+	}
+	initOpen := false
+	if sh.DeleteBotConfirmOpen.Peek() {
+		if sh.DeleteBotSourceWindow == nil {
+			initOpen = sourceWindowID == ""
+		} else {
+			initOpen = sh.DeleteBotSourceWindow.Peek() == sourceWindowID
+		}
+	}
+	winOpen := ui.NewSignal(initOpen)
+	ui.Watch(matchesWin, func(on, _ bool) {
+		winOpen.Set(on)
+	})
+	syncInit := false
+	ui.Watch(winOpen.Get, func(on, _ bool) {
+		if !syncInit {
+			syncInit = true
+			return
+		}
+		if !on && sh.DeleteBotConfirmOpen.Peek() {
+			sh.ClearDeleteBotDialogForWindow(sourceWindowID)
+		}
+	})
+	ui.OnCleanup(func() {
+		sh.ClearDeleteBotDialogForWindow(sourceWindowID)
+	})
+
+	fairyAlert(sh, AlertSpec{
+		Open:      winOpen,
+		Severity:  AlertDestructive,
+		Icon:      svgTrash,
+		A11yLabel: "删除助手确认弹窗",
+		Title: func() string {
 			if target := sh.DeleteBotTarget.Get(); target != nil {
-				return "删除助手“" + target.Name + "”？"
+				return "删除助手「" + botSyncedName(sh, target.ID, target.Name) + "」？"
 			}
 			return "删除助手？"
 		},
-		"删除该助手将同时永久清空其所有聊天记录、该助手专属记忆与该助手专属外部连接（不影响您的全局个人画像、通用外部连接与其他助手）。此操作不可撤销。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "确认删除",
-			Destructive: true,
-			OnClick: func() {
-				target := sh.DeleteBotTarget.Peek()
-				sh.DeleteBotTarget.Set(nil)
-				if target != nil && !target.IsDefault {
-					go func() {
-						_ = sh.App.DeleteBot(context.Background(), target.ID)
-					}()
+		Message:      "删除该助手将同时永久清空其所有聊天记录、该助手专属记忆与该助手专属外部连接（不影响您的全局个人画像、通用外部连接与其他助手）。此操作不可撤销。",
+		CancelLabel:  "取消",
+		PrimaryLabel: "删除助手",
+		OnPrimary: func() {
+			target := sh.DeleteBotTarget.Peek()
+			sh.ClearDeleteBotDialogForWindow(sourceWindowID)
+			if target != nil && !target.IsDefault {
+				if cur := sh.App.BotByID(target.ID); cur != nil && cur.IsDefault {
+					return
 				}
-			},
+				go func() {
+					_ = sh.App.DeleteBot(context.Background(), target.ID)
+				}()
+			}
 		},
-	)
+	})
 }
 
-// renderNewBotDialog implements the V2.17 / V5.10 §六.2 440px zero-scroll Create Bot dialog:
-// Centered 96px Live 3D preview (116px overflow draw rect, dialog-wide hover gaze, random 14x10 vivid default),
-// Name input, unified 2x7 14-shape + 11-color appearance picker card, and Cancel/Create buttons.
+// renderSidebarDeleteBotDialog delegates to the unified root-level Delete Bot alert for the main window.
+func renderSidebarDeleteBotDialog(sh *ShellUI) {
+	renderDeleteBotDialog(sh, "")
+}
+
+// renderNewBotDialog implements the V6.1 MD 480px Create Bot dialog with small-screen scroll fallback:
+// Centered 96px Live 3D preview (dialog-wide hover gaze), Name input, unified 2x7 14-shape + 11-color picker,
+// saving refusable guard, and Cancel / Create buttons.
 func renderNewBotDialog(sh *ShellUI) {
 	ctx := ui.Current()
 	name := ui.NewSignal("")
@@ -1743,7 +1806,7 @@ func renderNewBotDialog(sh *ShellUI) {
 					}
 				})
 			}
-		} else if !open && prev {
+		} else if !open && prev && !saving.Peek() {
 			resetForm(false)
 		}
 	})
@@ -1791,19 +1854,22 @@ func renderNewBotDialog(sh *ShellUI) {
 		}()
 	}
 
-	ui.Dialog(sh.NewBotDialogOpen, func(panel ui.Element) {
-		panel.Label("新建助手弹窗").Style(modalPanelStyle(440, 680))
-		dialogGaze := newBotAvatarGazeHandle(124)
-		dialogGaze.AttachHotzone(panel)
+	fairyModal(sh, ModalSpec{
+		Open:       sh.NewBotDialogOpen,
+		Size:       ModalSizeMD,
+		Title:      "新建助手",
+		A11yLabel:  "新建助手弹窗",
+		Scrollable: true,
+		Saving:     saving,
+		OnClose: func() {
+			resetForm(false)
+			sh.NewBotDialogOpen.Set(false)
+		},
+		Body: func(panel ui.Element) {
+			dialogGaze := newBotAvatarGazeHandle(124)
+			dialogGaze.AttachHotzone(panel)
 
-		ui.Text("新建助手").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-
-		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
-		})
-
-		ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			// 1. Centered 96x96 Live 3D Hero Preview (zero Flex overflow, dialog-wide 60fps gaze, restrained Idle blink, Q-bounce on switch)
+			// 1. Centered 96x96 Live 3D Hero Preview (zero Flex overflow, dialog-wide 60fps gaze)
 			ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Align(s.Center), s.Height(104), s.Overflow(s.Visible)).Children(func() {
 				renderBotAvatarLive(botAvatarLiveOpts{
 					Shell:    sh,
@@ -1817,15 +1883,16 @@ func renderNewBotDialog(sh *ShellUI) {
 			})
 
 			// 2. Name (max 50 chars, auto-focus)
-			ui.Field("名称", func() {
+			modalField("名称", func() {
 				inp := ui.TextInput(name).
 					Placeholder("例如：代码助手").
 					OnSubmit(submitCreate)
-				inp.Label("名称").Style(s.Width(s.Fill))
+				inp.Label("名称").Style(modalInputStyle())
+				inp.Focus()
 				nameInputEl = inp.Element
 			})
 
-			// 3. Unified V5.10 3D Appearance Picker (2x7 14 shapes + 1px divider + 11 colors single row)
+			// 3. Unified V5.10 3D Appearance Picker (0.5dip outer border & divider)
 			renderBot3DAppearancePicker(
 				avatarIcon,
 				avatarColor,
@@ -1834,18 +1901,28 @@ func renderNewBotDialog(sh *ShellUI) {
 				bot3DPickerSurfaceBg(),
 				nil,
 			)
-		})
-
-		dialogFooter(sh,
-			func() {
-				ghostActionBtn(sh, "取消", func() {
-					resetForm(false)
-					sh.NewBotDialogOpen.Set(false)
-				})
-			},
-			func() {
-				primaryActionBtn(sh, "创建", createDisabled, submitCreate)
-			},
-		)
+		},
+		Banners: func() {
+			ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
+			})
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, saving, func() {
+				if saving.Peek() {
+					return
+				}
+				resetForm(false)
+				sh.NewBotDialogOpen.Set(false)
+			})
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "创建", func() string {
+				if saving.Get() {
+					return "创建中…"
+				}
+				return "创建"
+			}, createDisabled, submitCreate)
+		},
 	})
 }

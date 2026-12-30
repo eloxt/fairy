@@ -498,7 +498,7 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 		"添加全站共享远端 MCP",
 		"允许访问本地或内网地址",
 		"将此服务标记为仅只读（免确认）",
-		"测试连接并刷新工具列表",
+		"测试连接",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("expected %q in Shared MCP modal, texts=%v", want, tt.Texts())
@@ -515,8 +515,8 @@ func TestHeadlessV22_AdminConnectionsNavOAuthSharedMCPAndPolicy(t *testing.T) {
 	}
 	tt.Type("https://mcp.company.example.com/mcp")
 	tt.Frame()
-	if err := tt.Click("测试连接并刷新工具列表"); err != nil {
-		t.Fatalf("click 测试连接并刷新工具列表: %v", err)
+	if err := tt.Click("测试连接"); err != nil {
+		t.Fatalf("click 测试连接: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {

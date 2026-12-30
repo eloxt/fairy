@@ -455,11 +455,11 @@ func TestHeadlessV26_AdminDynamicOAuthCRUDModalAndBlocking(t *testing.T) {
 			if !sh.HasBlockingModalOpen() {
 				t.Fatalf("expected BindBlockingModal active on delete confirmation dialog")
 			}
-			if !tt.HasText("删除连接器应用“内网知识库”？") || !tt.HasText("删除后，所有已授权该应用的用户的连接将同步断开，且无法恢复。") {
+			if !tt.HasText("删除连接器应用「内网知识库」？") || !tt.HasText("删除后，所有已授权该应用的用户的连接将同步断开，且无法恢复。") {
 				t.Fatalf("expected cascade-disconnect confirmation copy, texts=%v", tt.Texts())
 			}
-			if err := tt.Click("确认删除"); err != nil {
-				t.Fatalf("click 确认删除: %v", err)
+			if err := tt.Click("删除应用"); err != nil {
+				t.Fatalf("click 删除应用: %v", err)
 			}
 			deadline = time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
@@ -1323,7 +1323,14 @@ func TestR2_P1_8_P1_9_P2_8_PersistentMCPRecoveryAndAdminCopy(t *testing.T) {
 			writeJSON(w, http.StatusOK, protocol.OK(map[string]any{}))
 		}
 	}))
-	defer srv.Close()
+	defer func() {
+		select {
+		case <-releaseDraftTest:
+		default:
+			close(releaseDraftTest)
+		}
+		srv.Close()
+	}()
 
 	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "r2_mcp_recovery.db"))
 	if err != nil {

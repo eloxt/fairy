@@ -102,9 +102,6 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 	deleteMCPOpen := ui.NewSignal(false)
 	deleteMCPTarget := ui.NewSignalFunc[*protocol.MCPServerDTO](nil, nil)
 
-	sh.BindBlockingModal(disconnectOpen)
-	sh.BindBlockingModal(deleteMCPOpen)
-
 	var oauthGen atomic.Uint64
 	var oauthStartCancel context.CancelFunc
 	var tabAlive atomic.Bool
@@ -710,83 +707,79 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		})
 	})
 
-	// Disconnect OAuth confirmation dialog
-	platformAlertDialog(
-		sh,
-		disconnectOpen,
-		func() string {
+	// Disconnect OAuth destructive confirmation
+	fairyAlert(sh, AlertSpec{
+		Open:     disconnectOpen,
+		Severity: AlertDestructive,
+		Icon:     svgLink,
+		Title: func() string {
 			if t := disconnectTarget.Get(); t != nil {
-				return "断开与“" + t.Name + "”的连接？"
+				return "断开与「" + t.Name + "」的连接？"
 			}
 			return "断开外部连接？"
 		},
-		"断开后，您的所有助手将不再访问该服务，已保存的授权凭证将立即撤销。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "断开连接",
-			Destructive: true,
-			OnClick: func() {
-				t := disconnectTarget.Peek()
-				if t == nil {
-					return
-				}
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				go func(appID, label string) {
-					err := sh.App.DisconnectOAuthConnection(sessCtx, appID)
-					sh.App.RunOnUI(func() {
-						if !tabAlive.Load() || currentAccountID() != startUID {
-							return
-						}
-						if err != nil {
-							pageErr.Set(formatAdminAPIError(err))
-							return
-						}
-						pageErr.Set("")
-						pageNotice.Set("已断开与 " + label + " 的连接")
-					})
-				}(t.AppID, t.Name)
-			},
+		Message:      "断开后，您的所有助手将不再访问该服务，已保存的授权凭证将立即撤销。",
+		CancelLabel:  "取消",
+		PrimaryLabel: "断开连接",
+		OnPrimary: func() {
+			t := disconnectTarget.Peek()
+			if t == nil {
+				return
+			}
+			startUID := currentAccountID()
+			sessCtx := sh.App.SessionContext()
+			go func(appID, label string) {
+				err := sh.App.DisconnectOAuthConnection(sessCtx, appID)
+				sh.App.RunOnUI(func() {
+					if !tabAlive.Load() || currentAccountID() != startUID {
+						return
+					}
+					if err != nil {
+						pageErr.Set(formatAdminAPIError(err))
+						return
+					}
+					pageErr.Set("")
+					pageNotice.Set("已断开与 " + label + " 的连接")
+				})
+			}(t.AppID, t.Name)
 		},
-	)
+	})
 
-	// Delete personal MCP confirmation dialog
-	platformAlertDialog(
-		sh,
-		deleteMCPOpen,
-		func() string {
+	// Delete personal MCP destructive confirmation
+	fairyAlert(sh, AlertSpec{
+		Open:     deleteMCPOpen,
+		Severity: AlertDestructive,
+		Icon:     svgTrash,
+		Title: func() string {
 			if t := deleteMCPTarget.Get(); t != nil {
-				return "删除自定义连接“" + t.Name + "”？"
+				return "删除自定义连接「" + t.Name + "」？"
 			}
 			return "删除自定义连接？"
 		},
-		"删除后将清除该连接配置及认证凭据，且助手无法再使用其能力。",
-		ui.AlertButton{Label: "取消"},
-		ui.AlertButton{
-			Label:       "删除",
-			Destructive: true,
-			OnClick: func() {
-				t := deleteMCPTarget.Peek()
-				if t == nil {
-					return
-				}
-				startUID := currentAccountID()
-				sessCtx := sh.App.SessionContext()
-				go func(id, name string) {
-					err := sh.App.DeleteUserMCPServer(sessCtx, id)
-					sh.App.RunOnUI(func() {
-						if !tabAlive.Load() || currentAccountID() != startUID {
-							return
-						}
-						if err != nil {
-							pageErr.Set(formatAdminAPIError(err))
-							return
-						}
-						pageErr.Set("")
-						pageNotice.Set("已删除自定义连接「" + name + "」")
-					})
-				}(t.ID, t.Name)
-			},
+		Message:      "删除后将清除该连接配置及认证凭据，且助手无法再使用其能力。",
+		CancelLabel:  "取消",
+		PrimaryLabel: "删除连接",
+		OnPrimary: func() {
+			t := deleteMCPTarget.Peek()
+			if t == nil {
+				return
+			}
+			startUID := currentAccountID()
+			sessCtx := sh.App.SessionContext()
+			go func(id, name string) {
+				err := sh.App.DeleteUserMCPServer(sessCtx, id)
+				sh.App.RunOnUI(func() {
+					if !tabAlive.Load() || currentAccountID() != startUID {
+						return
+					}
+					if err != nil {
+						pageErr.Set(formatAdminAPIError(err))
+						return
+					}
+					pageErr.Set("")
+					pageNotice.Set("已删除自定义连接「" + name + "」")
+				})
+			}(t.ID, t.Name)
 		},
-	)
+	})
 }

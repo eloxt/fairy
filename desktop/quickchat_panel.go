@@ -1289,16 +1289,42 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 				ui.Dynamic(func() {
 					bots := quickChatSortedBots(sh.App.Bots.Get())
 					curID := m.BotID.Get()
+					dropCtx := ui.Current()
 					ui.Box().Style(
 						s.Width(s.Fill),
 						s.Padding(0, 14, 8, 14),
+						s.Dynamic(func() s.Attr {
+							if dropCtx != nil && dropCtx.Preferences().ReduceMotion {
+								return s.Of(
+									ui.Animate(&ui.Transition{
+										Opacity:      true,
+										Animation:    ui.Animation{Duration: 140 * time.Millisecond, Ease: easePop},
+										ExitDuration: 110 * time.Millisecond,
+										ExitEase:     easeGlide,
+									}),
+									s.Enter(s.Opacity(0)),
+									s.Exit(s.Opacity(0)),
+								)
+							}
+							return s.Of(
+								ui.Animate(&ui.Transition{
+									Opacity:      true,
+									Pose:         true,
+									Animation:    ui.Animation{Duration: 140 * time.Millisecond, Ease: easePop},
+									ExitDuration: 110 * time.Millisecond,
+									ExitEase:     easeGlide,
+								}),
+								s.Enter(s.Opacity(0), s.Y(-4)),
+								s.Exit(s.Opacity(0), s.Y(-4)),
+							)
+						}),
 					).Children(func() {
 						ui.Box().Style(
 							s.Width(s.Fill),
 							s.MaxHeight(172),
 							s.Radius(12),
 							s.Background(quickChatPreviewBg()),
-							s.BorderWidth(1),
+							s.BorderWidth(0.5),
 							s.BorderColor(elevatedBorderColor()),
 							s.Padding(4),
 						).Children(func() {
@@ -1418,15 +1444,44 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 					appOK := fc.HasAppChip() && !m.AppChipDismissed.Get()
 					selOK := fc.HasSelectedTextChip() && !m.SelectedChipDismissed.Get()
 					shotOK := len(m.ScreenshotJPEG.Get()) > 0 && !m.ScreenshotDismissed.Get()
+					previewCtx := ui.Current()
 
-					ui.Box().Style(s.Width(s.Fill), s.Padding(2, 14, 6, 14)).Children(func() {
+					ui.Box().Style(
+						s.Width(s.Fill),
+						s.Padding(2, 14, 6, 14),
+						s.Dynamic(func() s.Attr {
+							if previewCtx != nil && previewCtx.Preferences().ReduceMotion {
+								return s.Of(
+									ui.Animate(&ui.Transition{
+										Opacity:      true,
+										Animation:    ui.Animation{Duration: 140 * time.Millisecond, Ease: easePop},
+										ExitDuration: 110 * time.Millisecond,
+										ExitEase:     easeGlide,
+									}),
+									s.Enter(s.Opacity(0)),
+									s.Exit(s.Opacity(0)),
+								)
+							}
+							return s.Of(
+								ui.Animate(&ui.Transition{
+									Opacity:      true,
+									Pose:         true,
+									Animation:    ui.Animation{Duration: 140 * time.Millisecond, Ease: easePop},
+									ExitDuration: 110 * time.Millisecond,
+									ExitEase:     easeGlide,
+								}),
+								s.Enter(s.Opacity(0), s.Y(-4)),
+								s.Exit(s.Opacity(0), s.Y(-4)),
+							)
+						}),
+					).Children(func() {
 						ui.Column().Label("上下文预览卡").Style(
 							s.Width(s.Fill),
 							s.MaxWidth(320),
 							s.Padding(10, 12),
 							s.Radius(10),
 							s.Background(quickChatPreviewBg()),
-							s.BorderWidth(1),
+							s.BorderWidth(0.5),
 							s.BorderColor(elevatedBorderColor()),
 							s.Gap(4),
 						).Children(func() {
@@ -1808,7 +1863,12 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 
 	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 		// Hairline divider separating composer and reply area
-		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(elevatedBorderColor()))
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Height(0),
+			s.BorderWidth(0.5, 0, 0, 0),
+			s.BorderColor(elevatedBorderColor()),
+		)
 
 		// Middle scrollable reply content (0 SetSize calls during multi-bubble arrival)
 		ui.ScrollView().Label("QuickChat 回复区").Style(

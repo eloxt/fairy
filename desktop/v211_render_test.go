@@ -675,8 +675,8 @@ func TestHeadlessV211_AdminSystemPromptV56_EditorChipsValidationModalsAndConflic
 				t.Fatalf("re-open reset modal: %v", err)
 			}
 			tt.Frame()
-			if err := tt.Click("恢复并立即保存"); err != nil {
-				t.Fatalf("click 恢复并立即保存: %v", err)
+			if err := tt.Click("恢复并保存"); err != nil {
+				t.Fatalf("click 恢复并保存: %v", err)
 			}
 			deadline = time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
@@ -1021,8 +1021,8 @@ func TestHeadlessV211_ZeroClickAsyncHydrationWatchFlushGuards(t *testing.T) {
 		t.Fatalf("click 恢复默认: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("恢复并立即保存"); err != nil {
-		t.Fatalf("click 恢复并立即保存: %v", err)
+	if err := tt.Click("恢复并保存"); err != nil {
+		t.Fatalf("click 恢复并保存: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {

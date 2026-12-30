@@ -390,7 +390,7 @@ func TestHeadlessV216_InspectorPersistentHeroMemoryPruningSchedulesAndBotMCP(t *
 	if err := tt.Click("更换头像与颜色"); err != nil {
 		t.Fatalf("open Hero Popover on Memory tab: %v", err)
 	}
-	tt.Frame()
+	tt.Advance(180 * time.Millisecond)
 	if popRect, ok := tt.Find("选择头像与颜色"); !ok || popRect.W < 328 || popRect.W > 336 {
 		t.Fatalf("expected 332px V5.10 Hero Avatar Popover, got ok=%v rect=%+v", ok, popRect)
 	}
@@ -476,15 +476,15 @@ func TestHeadlessV216_InspectorPersistentHeroMemoryPruningSchedulesAndBotMCP(t *
 	if sh.HasBlockingModalOpen() || tt.HasText("下次运行时间") {
 		t.Fatalf("clicking right fairySwitch must NOT open 提醒详情 modal")
 	}
-	// Left click completed card opens read-only 提醒详情 modal with 关闭 + 删除 (NO 保存)
+	// Left click completed card opens read-only 提醒详情 modal with header xmark + 删除 (NO redundant footer 关闭 or 保存)
 	if err := tt.Click("已完成提醒卡片 确认迁移脚本和回归测试通过"); err != nil {
 		t.Fatalf("click completed schedule card: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("提醒详情") || !tt.HasText("关闭") || !tt.HasText("删除") || tt.HasText("保存") {
-		t.Fatalf("completed schedule modal must show 提醒详情/关闭/删除 and hide 保存, texts=%v", tt.Texts())
+	if !tt.HasText("提醒详情") || !tt.HasText("删除") || tt.HasText("保存") {
+		t.Fatalf("completed schedule modal must show 提醒详情/删除 and hide 保存, texts=%v", tt.Texts())
 	}
-	if err := tt.Click("关闭"); err != nil {
+	if err := tt.Click("关闭弹窗"); err != nil {
 		t.Fatalf("close completed schedule modal: %v", err)
 	}
 	tt.Frame()
@@ -517,12 +517,12 @@ func TestHeadlessV216_InspectorPersistentHeroMemoryPruningSchedulesAndBotMCP(t *
 	}
 	assertZeroV216OrdinaryJargon(t, tt.Texts(), "bot-mcp-edit-modal")
 
-	// Delete inside edit modal -> platformAlertDialog -> 确认删除
+	// Delete inside edit modal -> fairyAlert -> 删除连接
 	if err := tt.Click("删除专属外部连接"); err != nil {
 		t.Fatalf("click 删除专属外部连接 in edit modal: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("删除"); err != nil {
+	if err := tt.Click("删除连接"); err != nil {
 		t.Fatalf("confirm delete bot MCP: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)

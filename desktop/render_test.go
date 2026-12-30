@@ -279,8 +279,8 @@ func TestHeadlessMemoryPanelBudgetSoftBufferAnd409Conflict(t *testing.T) {
 		"我精心编辑的新草稿内容",
 		"当前最新内容",
 		"手机端刚刚修改的 v4 版本",
-		"放弃修改，保留最新",
-		"覆盖保存我的内容",
+		"放弃修改",
+		"覆盖保存",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("409 conflict modal missing %q, texts=%v", want, tt.Texts())
@@ -638,7 +638,7 @@ func TestHeadlessMemoryLimitsInlineErrorsAndEditable409Merge(t *testing.T) {
 	tt.Type(" + 手动合并")
 	tt.Frame()
 
-	if err := tt.Click("覆盖保存我的内容"); err != nil {
+	if err := tt.Click("覆盖保存"); err != nil {
 		t.Fatalf("click submit merged conflict: %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
@@ -1534,8 +1534,8 @@ func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *
 	if err := tt.Click("编辑"); err != nil {
 		t.Fatalf("click 编辑: %v", err)
 	}
-	if err := tt.Click("保存修改"); err != nil {
-		t.Fatalf("click 保存修改 (409): %v", err)
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 (409): %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -1560,8 +1560,8 @@ func TestHeadlessV3P1_ConflictDismissedClearsStateAndNext422ShowsInlineError(t *
 	if err := tt.Click("编辑"); err != nil {
 		t.Fatalf("re-open 编辑: %v", err)
 	}
-	if err := tt.Click("保存修改"); err != nil {
-		t.Fatalf("click 保存修改 (422): %v", err)
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("click 保存 (422): %v", err)
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -2162,12 +2162,12 @@ func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testi
 	deadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("删除助手“旧助手名”？") {
+		if tt.HasText("删除助手「旧助手名」？") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !tt.HasText("删除助手“旧助手名”？") {
+	if !tt.HasText("删除助手「旧助手名」？") {
 		t.Fatalf("expected delete dialog title rolled back to 旧助手名 after failed PATCH, texts=%v", tt.Texts())
 	}
 	if err := tt.Click("取消"); err != nil {
@@ -2184,7 +2184,7 @@ func TestHeadlessV41P1_InspectorHeroReactiveUpdatePreservesSettingsForm(t *testi
 		t.Fatalf("click 删除助手 after remote rename: %v", err)
 	}
 	tt.Frame()
-	if !tt.HasText("删除助手“新助手名”？") {
+	if !tt.HasText("删除助手「新助手名」？") {
 		t.Fatalf("expected delete dialog title to reflect renamed bot 新助手名, texts=%v", tt.Texts())
 	}
 }
@@ -3378,7 +3378,7 @@ func TestHeadlessV43_NormalUserDeTechnificationAndAdminRetainsMetrics(t *testing
 		t.Fatalf("click 变更历史: %v", err)
 	}
 	tt.Frame()
-	for _, want := range []string{"新增 ·", "修改 · 昨天", "已撤销 ·", "出差清单默认包含降噪耳机", "撤销"} {
+	for _, want := range []string{"新增", "修改", "昨天", "已撤销", "出差清单默认包含降噪耳机", "撤销"} {
 		if !tt.HasText(want) {
 			t.Fatalf("change history missing %q, texts=%v", want, tt.Texts())
 		}
@@ -3797,7 +3797,7 @@ func TestHeadlessV43_Round2DeTechRegressions(t *testing.T) {
 		},
 	})
 	tt.Frame()
-	for _, want := range []string{"记忆内容有更新", "当前最新内容", "放弃修改，保留最新", "覆盖保存我的内容"} {
+	for _, want := range []string{"记忆内容有更新", "当前最新内容", "放弃修改", "覆盖保存"} {
 		if !tt.HasText(want) {
 			t.Fatalf("P1-2: conflict dialog missing %q, texts=%v", want, tt.Texts())
 		}

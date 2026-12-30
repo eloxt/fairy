@@ -49,7 +49,7 @@ func renderDeJargonizedEndpointField(
 					return "服务地址（支持本地或内网 HTTP）"
 				}
 				return "服务地址（HTTPS）"
-			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
 
 			inp := ui.TextInput(endpointSig).
 				Placeholder(func() string {
@@ -59,24 +59,28 @@ func renderDeJargonizedEndpointField(
 					return "https://example.com/service"
 				}).
 				Label(inputLabel)
-			inp.Style(s.Width(s.Fill))
+			inp.Style(modalInputStyle())
 		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-			ui.Checkbox(allowPrivSig, "允许访问本地或内网地址").Label(checkboxLabel)
-			ui.Show(allowPrivSig, func() {
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.Padding(0, 0, 0, 22),
-					ui.Animate(&ui.Transition{Opacity: true, Animation: animHover150}),
-					s.Enter(s.Opacity(0)),
-				).Children(func() {
-					ui.Text("允许连接本机、局域网或内网中的外部服务，且支持使用 http:// 地址").Style(
-						s.FontSize(11.5),
-						s.TextColor(s.Palette.TextMuted),
-						s.LineHeight(1.45),
-					)
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(12),
+				s.Padding(2, 0),
+			).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+					ui.Text("允许访问本地或内网地址").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					ui.Show(allowPrivSig, func() {
+						ui.Text("允许连接本机、局域网或内网中的外部服务，且支持使用 http:// 地址").Style(
+							s.FontSize(11.5),
+							s.TextColor(s.Palette.TextMuted),
+							s.LineHeight(1.45),
+						)
+					})
 				})
+				fairySwitch(allowPrivSig, "").Label(checkboxLabel)
 			})
 		})
 	})
@@ -99,13 +103,26 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 	modalSaving := ui.NewSignal(false)
 	modalTesting := ui.NewSignal(false)
 	modalDeleting := ui.NewSignal(false)
+	modalBusyGuard := ui.NewSignal(false)
 	modalErr := ui.NewSignal("")
 	modalTestOK := ui.NewSignal("")
 
-	deleteConfirmOpen := ui.NewSignal(false)
+	setModalSaving := func(v bool) {
+		modalSaving.Set(v)
+		modalBusyGuard.Set(v || modalDeleting.Peek())
+	}
+	setModalDeleting := func(v bool) {
+		modalDeleting.Set(v)
+		modalBusyGuard.Set(modalSaving.Peek() || v)
+	}
+	clearModalBusy := func() {
+		modalSaving.Set(false)
+		modalTesting.Set(false)
+		modalDeleting.Set(false)
+		modalBusyGuard.Set(false)
+	}
 
-	sh.BindBlockingModal(modalOpen)
-	sh.BindBlockingModal(deleteConfirmOpen)
+	deleteConfirmOpen := ui.NewSignal(false)
 
 	var connModalGen uint64
 	var editBaseline *protocol.MCPServerDTO
@@ -150,9 +167,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		editBaseline = nil
 		deleteConfirmOpen.Set(false)
 		modalOpen.Set(false)
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalDeleting.Set(false)
+		clearModalBusy()
 		modalErr.Set("")
 		modalTestOK.Set("")
 		authSecretSig.Set("")
@@ -166,10 +181,11 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 			return
 		}
 		if !open && prev {
+			if modalSaving.Peek() || modalDeleting.Peek() {
+				return
+			}
 			connModalGen++
-			modalSaving.Set(false)
-			modalTesting.Set(false)
-			modalDeleting.Set(false)
+			clearModalBusy()
 			modalErr.Set("")
 			modalTestOK.Set("")
 			authSecretSig.Set("")
@@ -190,9 +206,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		authHeaderSig.Set("X-API-Key")
 		authSecretSig.Set("")
 		customHeadersSig.Set("")
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalDeleting.Set(false)
+		clearModalBusy()
 		modalErr.Set("")
 		modalTestOK.Set("")
 		modalOpen.Set(true)
@@ -220,9 +234,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		}
 		authSecretSig.Set("")
 		customHeadersSig.Set("")
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalDeleting.Set(false)
+		clearModalBusy()
 		modalErr.Set("")
 		modalTestOK.Set("")
 		modalOpen.Set(true)
@@ -350,7 +362,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		startUID := currentAccountID()
 		sessCtx := sh.App.SessionContext()
 		modalErr.Set("")
-		modalSaving.Set(true)
+		setModalSaving(true)
 		go func() {
 			saved, err := saveOrUpdate(sessCtx, isEdit, targetID, name, endpoint, allowPriv, authType, headerName, secret, headers)
 			var (
@@ -368,7 +380,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 				if !alive.Load() || connModalGen != gen || currentAccountID() != startUID {
 					return
 				}
-				modalSaving.Set(false)
+				setModalSaving(false)
 				if err != nil {
 					modalErr.Set(formatAdminAPIError(err))
 					return
@@ -469,179 +481,173 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		}()
 	}
 
-	// Shared 440x580 Add / Edit Modal
-	ui.Dialog(modalOpen, func(panel ui.Element) {
-		panel.Label(dialogA11yLabel).Style(modalPanelStyle(440, 580))
-		ui.Text(func() string {
+	// Shared V6.1 MD (480px) Add / Edit External Connection Modal
+	actionBusy := func() bool {
+		return sh.App.OfflineMode.Get() || modalSaving.Get() || modalTesting.Get() || modalDeleting.Get()
+	}
+	fairyModal(sh, ModalSpec{
+		Open:       modalOpen,
+		Size:       ModalSizeMD,
+		Scrollable: true,
+		Saving:     modalBusyGuard,
+		A11yLabel:  dialogA11yLabel,
+		Title: func() string {
 			if modalMode.Get() == "edit" {
 				return editTitle
 			}
 			return createTitle
-		}).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(410)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				ui.Field("连接名称", func() {
-					ui.TextInput(nameSig).Placeholder("例如：公司知识库").Label("连接名称").Style(s.Width(s.Fill))
-				})
-
-				renderDeJargonizedEndpointField(
-					endpointSig,
-					allowPrivSig,
-					"服务地址",
-					"允许访问本地或内网地址",
-				)
-
-				ui.Field("认证方式", func() {
-					ui.SelectNamed(authTypeSig, []string{
-						string(protocol.MCPAuthNone),
-						string(protocol.MCPAuthBearer),
-						string(protocol.MCPAuthAPIKey),
-						string(protocol.MCPAuthCustomHeaders),
-					}, func(v string) string {
-						return mcpAuthTypeLabel(protocol.MCPAuthType(v))
-					}).Label("认证方式").Style(s.Width(s.Fill))
-				})
-
-				ui.Dynamic(func() {
-					at := protocol.MCPAuthType(authTypeSig.Get())
-					hasSec := editHasSecret.Get()
-					secPlaceholder := "输入访问令牌或密钥"
-					if hasSec {
-						secPlaceholder = "已加密保存（留空保持不变）"
-					}
-					switch at {
-					case protocol.MCPAuthBearer:
-						ui.Field("Bearer Token", func() {
-							ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("Bearer Token").Style(s.Width(s.Fill))
-						})
-					case protocol.MCPAuthAPIKey:
-						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-							ui.Field("Header 名称", func() {
-								ui.TextInput(authHeaderSig).Placeholder("X-API-Key").Label("Header 名称").Style(s.Width(s.Fill))
-							})
-							ui.Field("API Key", func() {
-								ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("API Key").Style(s.Width(s.Fill))
-							})
-						})
-					case protocol.MCPAuthCustomHeaders:
-						ui.Field("自定义请求头（每行 Header: Value）", func() {
-							ph := "X-Workspace-ID: team-1"
-							if hasSec {
-								ph = "已加密保存（留空保持不变）"
-							}
-							ui.TextArea(customHeadersSig).Placeholder(ph).Label("自定义请求头").Style(s.Width(s.Fill), s.Height(76))
-						})
-					}
-				})
-
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-					ghostActionBtn(sh, "测试连接", testConnection)
-					ui.Show(func() bool { return modalTesting.Get() }, func() {
-						ui.Text("正在测试连接…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-					})
-				})
-
-				ui.Show(func() bool { return modalTestOK.Get() != "" }, func() {
-					flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), modalTestOK)
-				})
-				ui.Show(func() bool { return modalErr.Get() != "" }, func() {
-					flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), modalErr)
-				})
+		},
+		Body: func(_ ui.Element) {
+			modalField("连接名称", func() {
+				inp := ui.TextInput(nameSig).Placeholder("例如：公司知识库").Label("连接名称").Style(modalInputStyle())
+				inp.Focus()
 			})
-		})
 
-		// Footer: edit mode on bot scope places red "删除" on left; right follows platform Cancel/Save order.
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.MarginTop(12),
-			s.Gap(8),
-		).Children(func() {
-			ui.Box().Style(s.Align(s.Center)).Children(func() {
-				if isBotScope {
-					ui.Show(func() bool { return modalMode.Get() == "edit" && editingID.Get() != "" }, func() {
-						delBtn := textLinkBtn("删除", s.Palette.Danger, func() {
-							if sh.App.OfflineMode.Peek() || modalSaving.Peek() || modalDeleting.Peek() {
-								return
-							}
-							deleteConfirmOpen.Set(true)
+			renderDeJargonizedEndpointField(
+				endpointSig,
+				allowPrivSig,
+				"服务地址",
+				"允许访问本地或内网地址",
+			)
+
+			modalField("认证方式", func() {
+				ui.SelectNamed(authTypeSig, []string{
+					string(protocol.MCPAuthNone),
+					string(protocol.MCPAuthBearer),
+					string(protocol.MCPAuthAPIKey),
+					string(protocol.MCPAuthCustomHeaders),
+				}, func(v string) string {
+					return mcpAuthTypeLabel(protocol.MCPAuthType(v))
+				}).Label("认证方式").Style(s.Width(s.Fill))
+			})
+
+			ui.Dynamic(func() {
+				at := protocol.MCPAuthType(authTypeSig.Get())
+				hasSec := editHasSecret.Get()
+				secPlaceholder := "输入访问令牌或密钥"
+				if hasSec {
+					secPlaceholder = "已加密保存（留空保持不变）"
+				}
+				switch at {
+				case protocol.MCPAuthBearer:
+					modalField("Bearer Token", func() {
+						ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("Bearer Token").Style(modalInputStyle())
+					})
+				case protocol.MCPAuthAPIKey:
+					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						modalField("Header 名称", func() {
+							ui.TextInput(authHeaderSig).Placeholder("X-API-Key").Label("Header 名称").Style(modalInputStyle())
 						})
-						delBtn.Label("删除专属外部连接").Disabled(func() bool {
-							return sh.App.OfflineMode.Get() || modalSaving.Get() || modalDeleting.Get()
+						modalField("API Key", func() {
+							ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("API Key").Style(modalInputStyle())
 						})
+					})
+				case protocol.MCPAuthCustomHeaders:
+					modalField("自定义请求头（每行 Header: Value）", func() {
+						ph := "X-Workspace-ID: team-1"
+						if hasSec {
+							ph = "已加密保存（留空保持不变）"
+						}
+						ui.TextArea(customHeadersSig).Placeholder(ph).Label("自定义请求头").Style(s.Width(s.Fill), s.Height(76))
 					})
 				}
 			})
-
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-				cancelFn := func() {
-					ghostActionBtn(sh, "取消", func() { modalOpen.Set(false) })
-				}
-				saveFn := func() {
-					primaryActionBtn(sh, "保存", func() bool {
-						return sh.App.OfflineMode.Get() || modalSaving.Get() || modalTesting.Get() || modalDeleting.Get()
-					}, submitForm)
-				}
-				if sh != nil && !sh.IsMacOS() {
-					saveFn()
-					cancelFn()
-				} else {
-					cancelFn()
-					saveFn()
-				}
+		},
+		Banners: func() {
+			ui.Show(func() bool { return modalTestOK.Get() != "" }, func() {
+				flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), modalTestOK)
 			})
-		})
+			ui.Show(func() bool { return modalErr.Get() != "" }, func() {
+				flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), modalErr)
+			})
+		},
+		FooterLeft: func() {
+			if isBotScope {
+				ui.Show(func() bool { return modalMode.Get() == "edit" && editingID.Get() != "" }, func() {
+					delBtn := textLinkBtn("删除", s.Palette.Danger, func() {
+						if sh.App.OfflineMode.Peek() || modalSaving.Peek() || modalDeleting.Peek() {
+							return
+						}
+						deleteConfirmOpen.Set(true)
+					})
+					delBtn.Label("删除专属外部连接").Disabled(func() bool {
+						return sh.App.OfflineMode.Get() || modalSaving.Get() || modalDeleting.Get()
+					})
+				})
+			}
+			ghostActionBtnDisabled(sh, "测试连接", func() string {
+				if modalTesting.Get() {
+					return "测试中…"
+				}
+				return "测试连接"
+			}, actionBusy, testConnection)
+		},
+		FooterSecondary: func() {
+			ghostActionBtnDisabled(sh, "取消", nil, func() bool {
+				return modalSaving.Get() || modalDeleting.Get()
+			}, func() {
+				if modalBusyGuard.Peek() {
+					return
+				}
+				modalOpen.Set(false)
+			})
+		},
+		FooterPrimary: func() {
+			primaryActionBtnDyn(sh, "保存", func() string {
+				if modalSaving.Get() {
+					return "保存中…"
+				}
+				return "保存"
+			}, actionBusy, submitForm)
+		},
 	})
 
-	// Delete confirmation AlertDialog (used by bot-scope modal edit footer)
+	// Nested destructive confirmation Alert (used by bot-scope modal edit footer)
 	if isBotScope {
-		platformAlertDialog(
-			sh,
-			deleteConfirmOpen,
-			func() string {
+		fairyAlert(sh, AlertSpec{
+			Open:     deleteConfirmOpen,
+			Severity: AlertDestructive,
+			Icon:     svgTrash,
+			IsNested: true,
+			Title: func() string {
 				if n := strings.TrimSpace(nameSig.Get()); n != "" {
-					return "删除专属外部连接“" + n + "”？"
+					return "删除专属外部连接「" + n + "」？"
 				}
 				return "删除专属外部连接？"
 			},
-			"删除后将清除该连接配置及认证凭据，且该助手无法再使用其能力。",
-			ui.AlertButton{Label: "取消"},
-			ui.AlertButton{
-				Label:       "删除",
-				Destructive: true,
-				OnClick: func() {
-					id := editingID.Peek()
-					name := strings.TrimSpace(nameSig.Peek())
-					if id == "" {
-						return
-					}
-					connModalGen++
-					gen := connModalGen
-					startUID := currentAccountID()
-					sessCtx := sh.App.SessionContext()
-					modalDeleting.Set(true)
-					go func(serverID, serverName string) {
-						err := sh.App.DeleteBotMCPServer(sessCtx, cfg.BotID, serverID)
-						sh.App.RunOnUI(func() {
-							if !alive.Load() || connModalGen != gen || currentAccountID() != startUID {
-								return
-							}
-							modalDeleting.Set(false)
-							if err != nil {
-								modalErr.Set(formatAdminAPIError(err))
-								return
-							}
-							modalOpen.Set(false)
-							if cfg.OnDeleted != nil {
-								cfg.OnDeleted(serverName)
-							}
-						})
-					}(id, name)
-				},
+			Message:      "删除后将清除该连接配置及认证凭据，且该助手无法再使用其能力。",
+			CancelLabel:  "取消",
+			PrimaryLabel: "删除连接",
+			OnPrimary: func() {
+				id := editingID.Peek()
+				name := strings.TrimSpace(nameSig.Peek())
+				if id == "" {
+					return
+				}
+				connModalGen++
+				gen := connModalGen
+				startUID := currentAccountID()
+				sessCtx := sh.App.SessionContext()
+				setModalDeleting(true)
+				go func(serverID, serverName string) {
+					err := sh.App.DeleteBotMCPServer(sessCtx, cfg.BotID, serverID)
+					sh.App.RunOnUI(func() {
+						if !alive.Load() || connModalGen != gen || currentAccountID() != startUID {
+							return
+						}
+						setModalDeleting(false)
+						if err != nil {
+							modalErr.Set(formatAdminAPIError(err))
+							return
+						}
+						modalOpen.Set(false)
+						if cfg.OnDeleted != nil {
+							cfg.OnDeleted(serverName)
+						}
+					})
+				}(id, name)
 			},
-		)
+		})
 	}
 
 	return mcpModalController{

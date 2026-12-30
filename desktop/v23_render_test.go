@@ -283,8 +283,10 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 		patchCount    atomic.Int32
 		lastPatchBody map[string]any
 		releaseFirst  = make(chan struct{})
+		releaseOnce   sync.Once
 		firstInFlight = make(chan struct{})
 	)
+	defer releaseOnce.Do(func() { close(releaseFirst) })
 	now := time.Now().UTC()
 	nextRun := now.Add(4 * time.Hour)
 
@@ -407,7 +409,8 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 		t.Fatalf("focusable field %q not found", accName)
 	}
 
-	// 2. schedModalGen race guard: submit slow failing PATCH #1, close & reopen modal before response returns.
+	// 2. V6.1 saving guard + stale error cleanup on close/reopen:
+	// while PATCH #1 is in-flight, Cancel and Escape are refused so users cannot lose work mid-save.
 	focusAndReplace("指令", "第一次提交测试竞态守卫")
 	if err := tt.Click("保存"); err != nil {
 		t.Fatalf("click 保存 #1: %v", err)
@@ -417,16 +420,30 @@ func TestHeadlessV23ZeroCronCreateEditModalAndGenGuard(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for slow request #1")
 	}
-	if err := tt.Click("取消"); err != nil {
-		t.Fatalf("click 取消 to abort modal #1: %v", err)
+	tt.Frame()
+	_ = tt.Click("取消")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !tt.HasText("提醒详情") {
+		t.Fatalf("V6.1 saving guard FAILED: modal closed while PATCH #1 was still in-flight")
 	}
+	releaseOnce.Do(func() { close(releaseFirst) })
+	deadlineErr := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadlineErr) {
+		tt.Frame()
+		if tt.HasText("stale-first-request-error") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("click 取消 after PATCH #1 settled: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
 	tt.Frame()
 	if err := tt.Click("查看提醒详情 旧提醒指令"); err != nil {
 		t.Fatalf("reopen 提醒详情: %v", err)
 	}
-	tt.Frame()
-	close(releaseFirst)
-	time.Sleep(60 * time.Millisecond)
 	tt.Frame()
 	if tt.HasText("stale-first-request-error") {
 		t.Fatalf("schedModalGen guard FAILED: stale error leaked into reopened modal!")

@@ -1241,8 +1241,8 @@ func TestHeadlessV45Round2_StandaloneMemory409ConflictDialogScoped(t *testing.T)
 		t.Fatalf("click 编辑 in standalone window: %v", err)
 	}
 	ttSA.Frame()
-	if err := ttSA.Click("保存修改"); err != nil {
-		t.Fatalf("click 保存修改 in standalone window: %v", err)
+	if err := ttSA.Click("保存"); err != nil {
+		t.Fatalf("click 保存 in standalone window: %v", err)
 	}
 	waitConflict := time.Now().Add(2 * time.Second)
 	for time.Now().Before(waitConflict) && sh.App.MemoryConflict.Peek() == nil {
@@ -1258,7 +1258,7 @@ func TestHeadlessV45Round2_StandaloneMemory409ConflictDialogScoped(t *testing.T)
 	ttSA.Frame()
 	ttMain.Frame()
 
-	for _, want := range []string{"记忆内容有更新", "覆盖保存我的内容", "放弃修改，保留最新", "服务端最新偏好"} {
+	for _, want := range []string{"记忆内容有更新", "覆盖保存", "放弃修改", "服务端最新偏好"} {
 		if !ttSA.HasText(want) {
 			t.Fatalf("P1-2: standalone window missing 409 conflict dialog text %q, texts=%v", want, ttSA.Texts())
 		}
@@ -1267,19 +1267,19 @@ func TestHeadlessV45Round2_StandaloneMemory409ConflictDialogScoped(t *testing.T)
 		t.Fatalf("P1-2: main window MUST NOT duplicate standalone 409 conflict dialog")
 	}
 
-	// Click "覆盖保存我的内容" in standalone window -> saves with version 2 and clears MemoryConflict!
-	if err := ttSA.Click("覆盖保存我的内容"); err != nil {
-		t.Fatalf("click 覆盖保存我的内容: %v", err)
+	// Click "覆盖保存" in standalone window -> saves with version 2 and clears MemoryConflict!
+	if err := ttSA.Click("覆盖保存"); err != nil {
+		t.Fatalf("click 覆盖保存: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && sh.App.MemoryConflict.Peek() != nil {
 		time.Sleep(15 * time.Millisecond)
 		ttSA.Frame()
 	}
-	ttSA.Frame()
+	ttSA.Advance(200 * time.Millisecond)
 	ttMain.Frame()
 	if sh.App.MemoryConflict.Peek() != nil {
-		t.Fatalf("expected MemoryConflict cleared after clicking 覆盖保存我的内容")
+		t.Fatalf("expected MemoryConflict cleared after clicking 覆盖保存")
 	}
 	if ttSA.HasText("记忆内容有更新") {
 		t.Fatalf("expected standalone conflict dialog closed after overwrite save")

@@ -3,11 +3,8 @@ package main
 import (
 	"fmt"
 	"strings"
-	"sync/atomic"
-	"time"
 	"unicode/utf8"
 
-	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -395,127 +392,66 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 		return splitHugeMessageIntoChunks(m.FullText.Get(), hugeMessageChunkBytes)
 	}, nil)
 
-	ui.Dialog(m.Open, func(panel ui.Element) {
-		ctx := ui.Current()
-		copied := ui.NewSignal(false)
-		var alive atomic.Bool
-		alive.Store(true)
-		var resetTimer *time.Timer
-		ui.OnCleanup(func() {
-			alive.Store(false)
-			if resetTimer != nil {
-				resetTimer.Stop()
+	// A-15: V6.1 XL 680 Full-Text Viewer (removes hardcoded 740x580, 0.5dip list border, in-place green copy)
+	fairyModal(sh, ModalSpec{
+		Open:          m.Open,
+		Size:          ModalSizeXL,
+		Title:         m.Title,
+		A11yLabel:     "完整消息全文弹窗",
+		NoBodyPadding: true,
+		Subtitle: func() string {
+			full := m.FullText.Get()
+			return fmt.Sprintf("%s · %d 段", formatByteSizeHuman(len(full)), len(chunksMemo.Get()))
+		},
+		OnClose: func() {
+			m.Close()
+		},
+		PanelStyle: []s.Attr{
+			s.Dynamic(func() s.Attr {
+				ctx := ui.Current()
+				h := modalViewportMaxHeight(ctx, 640)
+				return s.Height(h)
+			}),
+		},
+		Body: func(_ ui.Element) {
+			hairlineDivider()
+			chunkOpts := &markdown.Options{
+				Theme:              assistantMarkdownTheme,
+				PreserveLineBreaks: true,
+				OnLink: func(dest string) bool {
+					openExternalMarkdownLink(sh, dest)
+					return true
+				},
 			}
-		})
-
-		panel.Label("完整消息全文弹窗").Style(
-			modalPanelStyle(740, 620),
-			s.Height(580),
-		)
-
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Align(s.Center),
-			s.Justify(s.SpaceBetween),
-			s.Gap(10),
-		).Children(func() {
-			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Text(m.Title).Style(
-					typoHeadline(),
-					s.TextColor(s.Palette.Text),
-				)
-				ui.Text(func() string {
-					full := m.FullText.Get()
-					return fmt.Sprintf("%s · %d 段", formatByteSizeHuman(len(full)), len(chunksMemo.Get()))
-				}).Style(
-					s.FontSize(11.5),
-					s.TextColor(s.Palette.TextMuted),
-					tnumAttr(),
-				)
-			})
-
-			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-				ui.ButtonBase().
-					Label("复制全文").
-					Style(
-						s.MinHeight(28),
-						s.Padding(5, 12),
-						s.Radius(7),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						s.Background(elevatedSurfaceColor()),
-						s.BorderWidth(0.5),
-						s.BorderColor(btnBorderColor()),
-						elevation1Shadow(),
-						s.Hover(s.Background(hoverSurfaceColor())),
-						pressScaleAttr(),
-						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
-					).
-					OnClick(func() {
-						full := m.FullText.Peek()
-						if sh.WriteClipboard != nil {
-							sh.WriteClipboard(full)
-						} else {
-							mygo.Clipboard.WriteText(full)
-						}
-						copied.Set(true)
-						if resetTimer != nil {
-							resetTimer.Stop()
-						}
-						resetTimer = time.AfterFunc(1200*time.Millisecond, func() {
-							if !alive.Load() {
-								return
-							}
-							if ctx != nil {
-								ctx.Post(func() {
-									if alive.Load() {
-										copied.Set(false)
-									}
-								})
-							}
-						})
-					}).
-					Children(func() {
-						ui.Text(func() string {
-							if copied.Get() {
-								return "已复制全文"
-							}
-							return "复制全文"
-						}).Style(
-							s.FontSize(12),
-							s.FontWeight(s.Medium),
-							s.TextColor(s.Palette.Text),
-						)
+			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Padding(14, 20)).Children(func() {
+				listEl := ui.List(chunksMemo, func(ch hugeMessageChunk) string { return ch.Key }, func(ch hugeMessageChunk, _ ui.ListRow) {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(4, 2)).Children(func() {
+						markdown.View(ch.Text, chunkOpts)
 					})
-
-				ghostActionBtn(sh, "关闭", func() {
-					m.Close()
 				})
+				listEl.EstimatedRowHeight(180).Style(
+					s.Grow(1),
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.MinHeight(0),
+					s.Radius(10),
+					s.Background(modalWellBgColor()),
+					s.BorderWidth(0.5),
+					s.BorderColor(modalWellBorderColor()),
+					s.Padding(10, 14),
+				)
 			})
-		})
-
-		chunkOpts := &markdown.Options{
-			Theme:              assistantMarkdownTheme,
-			PreserveLineBreaks: true,
-			OnLink: func(dest string) bool {
-				openExternalMarkdownLink(sh, dest)
-				return true
-			},
-		}
-		listEl := ui.List(chunksMemo, func(ch hugeMessageChunk) string { return ch.Key }, func(ch hugeMessageChunk, _ ui.ListRow) {
-			ui.Box().Style(s.Width(s.Fill), s.Padding(4, 2)).Children(func() {
-				markdown.View(ch.Text, chunkOpts)
-			})
-		})
-		listEl.EstimatedRowHeight(180).Style(
-			s.Grow(1),
-			s.Width(s.Fill),
-			s.MinHeight(0),
-			s.Radius(10),
-			s.Background(canvasSurfaceColor()),
-			s.BorderWidth(1),
-			s.BorderColor(insetGroupBorderColor()),
-			s.Padding(10, 14),
-		)
+		},
+		CustomFooter: func() {
+			fairyModalFooter(sh, true,
+				func() {
+					modalCopyButton(sh, "复制全文", func() string { return m.FullText.Peek() }, false)
+				},
+				func() {
+					ghostActionBtn(sh, "关闭", func() { m.Close() })
+				},
+				nil,
+			)
+		},
 	})
 }
