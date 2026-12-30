@@ -566,7 +566,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 						if hasSec {
 							ph = "已加密保存（留空保持不变）"
 						}
-						ui.TextArea(customHeadersSig).Placeholder(ph).Label("自定义请求头").Style(s.Width(s.Fill), s.Height(76))
+						fairyTextArea(customHeadersSig).Placeholder(ph).Label("自定义请求头").Style(s.Width(s.Fill), s.Height(76))
 					})
 				}
 			})

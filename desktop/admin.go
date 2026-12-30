@@ -2200,7 +2200,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								return "默认：" + providerDefaultBaseURL(modelProviderFromIndex(providerIdx.Get()))
 							}).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), s.SingleLine(true))
 						})
-						baseURLInput := ui.TextInput(baseURL).
+						baseURLInput := fairyTextInput(baseURL).
 							Placeholder("留空使用官方默认地址").
 							Label("Base URL").
 							Style(s.Width(s.Fill))
@@ -2217,7 +2217,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 										editAPIKeyMasked.Get(),
 										"输入 API Key",
 									)
-									ui.TextInput(apiKey).
+									fairyTextInput(apiKey).
 										Password(true).
 										Placeholder(ph).
 										Label("API Key").
@@ -2307,7 +2307,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					}
 
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-						inp := ui.TextInput(modelID).
+						inp := fairyTextInput(modelID).
 							Placeholder("例如：claude-sonnet-4-20250514 或 gpt-4o-mini").
 							OnSubmit(func() {
 								triggerCatalogLookup(modelProviderFromIndex(providerIdx.Peek()), modelID.Peek(), false)
@@ -2392,7 +2392,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					modalSectionCaption("手动微调参数")
 
 					ui.Field("展示名称（可选）", func() {
-						ui.TextInput(displayName).Placeholder("留空默认使用模型 ID").Label("展示名称").Style(s.Width(s.Fill))
+						fairyTextInput(displayName).Placeholder("留空默认使用模型 ID").Label("展示名称").Style(s.Width(s.Fill))
 					})
 
 					ui.Show(func() bool { return modelProviderFromIndex(providerIdx.Get()) == protocol.ProviderOpenAICompat }, func() {
@@ -2413,12 +2413,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 							ui.Field("上下文窗口", func() {
-								ui.TextInput(ctxWindow).Label("上下文窗口").Style(s.Width(s.Fill), tnumAttr())
+								fairyTextInput(ctxWindow).Label("上下文窗口").Style(s.Width(s.Fill), tnumAttr())
 							})
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 							ui.Field("最大输出", func() {
-								ui.TextInput(maxOut).Label("最大输出").Style(s.Width(s.Fill), tnumAttr())
+								fairyTextInput(maxOut).Label("最大输出").Style(s.Width(s.Fill), tnumAttr())
 							})
 						})
 					})
@@ -2426,12 +2426,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 							ui.Field("输入单价 ($/1M)", func() {
-								ui.TextInput(pInUSD).Label("输入单价").Style(s.Width(s.Fill), tnumAttr())
+								fairyTextInput(pInUSD).Label("输入单价").Style(s.Width(s.Fill), tnumAttr())
 							})
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 							ui.Field("输出单价 ($/1M)", func() {
-								ui.TextInput(pOutUSD).Label("输出单价").Style(s.Width(s.Fill), tnumAttr())
+								fairyTextInput(pOutUSD).Label("输出单价").Style(s.Width(s.Fill), tnumAttr())
 							})
 						})
 					})
@@ -2439,12 +2439,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 							ui.Field("缓存读取 ($/1M)", func() {
-								ui.TextInput(pCRUSD).Label("缓存读取").Style(s.Width(s.Fill), tnumAttr())
+								fairyTextInput(pCRUSD).Label("缓存读取").Style(s.Width(s.Fill), tnumAttr())
 							})
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 							ui.Field("缓存写入 ($/1M)", func() {
-								ui.TextInput(pCWUSD).Label("缓存写入").Style(s.Width(s.Fill), tnumAttr())
+								fairyTextInput(pCWUSD).Label("缓存写入").Style(s.Width(s.Fill), tnumAttr())
 							})
 						})
 					})
@@ -2462,7 +2462,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 						fairySwitch(supportsCaching, "").Label("支持提示词缓存")
 					})
 					ui.Field("环境变量 Key 引用（可选）", func() {
-						ui.TextInput(apiKeyRef).Placeholder("例如：ANTHROPIC_API_KEY").Label("API Key Ref").Style(s.Width(s.Fill))
+						fairyTextInput(apiKeyRef).Placeholder("例如：ANTHROPIC_API_KEY").Label("API Key Ref").Style(s.Width(s.Fill))
 					})
 				})
 			})
@@ -2639,7 +2639,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ui.Field("Base URL", func() {
 				ui.Dynamic(func() {
 					proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
-					inp := ui.TextInput(decBaseURL).
+					inp := fairyTextInput(decBaseURL).
 						Placeholder(decisionProtocolDefaultBaseURL(proto)).
 						Label("决策模型 Base URL").
 						Style(s.Width(s.Fill))
@@ -2658,7 +2658,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					if cfg != nil {
 						masked = cfg.APIKeyMasked
 					}
-					ui.TextInput(decAPIKey).
+					fairyTextInput(decAPIKey).
 						Password(true).
 						Placeholder(secretInputPlaceholder(hasKey, masked, "输入 API Key")).
 						Label("决策模型 API Key").
@@ -2671,7 +2671,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					ui.Field("模型 ID", func() {
 						ui.Dynamic(func() {
 							proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
-							ui.TextInput(decModelID).
+							fairyTextInput(decModelID).
 								Placeholder(decisionProtocolModelPlaceholder(proto)).
 								Label("决策模型 ID").
 								Style(s.Width(s.Fill))
@@ -2680,7 +2680,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("输入单价 ($/1M)", func() {
-						ui.TextInput(decPriceUSD).
+						fairyTextInput(decPriceUSD).
 							Placeholder("0.10").
 							Label("决策模型输入单价").
 							Style(s.Width(s.Fill), tnumAttr())
@@ -2750,7 +2750,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("向量模型名", func() {
-						embModelInput := ui.TextInput(embModelID).Placeholder("text-embedding-3-small").Label("向量模型名").Style(s.Width(s.Fill))
+						embModelInput := fairyTextInput(embModelID).Placeholder("text-embedding-3-small").Label("向量模型名").Style(s.Width(s.Fill))
 						embModelInput.Focus()
 					})
 				})
@@ -2759,12 +2759,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("展示名称", func() {
-						ui.TextInput(embDisplayName).Placeholder("OpenAI Embedding 3 Small").Label("向量展示名称").Style(s.Width(s.Fill))
+						fairyTextInput(embDisplayName).Placeholder("OpenAI Embedding 3 Small").Label("向量展示名称").Style(s.Width(s.Fill))
 					})
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("Base URL", func() {
-						ui.TextInput(embBaseURL).Placeholder("https://api.openai.com/v1").Label("向量 Base URL").Style(s.Width(s.Fill))
+						fairyTextInput(embBaseURL).Placeholder("https://api.openai.com/v1").Label("向量 Base URL").Style(s.Width(s.Fill))
 					})
 				})
 			})
@@ -2777,7 +2777,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					if cfg != nil {
 						masked = cfg.APIKeyMasked
 					}
-					ui.TextInput(embAPIKey).
+					fairyTextInput(embAPIKey).
 						Password(true).
 						Placeholder(secretInputPlaceholder(hasKey, masked, "输入 API Key")).
 						Label("向量 API Key").
@@ -2788,12 +2788,12 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("向量维度", func() {
-						ui.TextInput(embDimensions).Placeholder("1536").Label("向量维度").Style(s.Width(s.Fill), tnumAttr())
+						fairyTextInput(embDimensions).Placeholder("1536").Label("向量维度").Style(s.Width(s.Fill), tnumAttr())
 					})
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("输入单价 ($/1M)", func() {
-						ui.TextInput(embPriceUSD).Placeholder("0.13").Label("向量输入单价").Style(s.Width(s.Fill), tnumAttr())
+						fairyTextInput(embPriceUSD).Placeholder("0.13").Label("向量输入单价").Style(s.Width(s.Fill), tnumAttr())
 					})
 				})
 			})
@@ -2924,7 +2924,7 @@ func renderAdminUsersTab(sh *ShellUI) {
 			ui.Segmented(statusIdx, "全部", "待审核", "已激活", "已停用", "已拒绝").
 				Label("用户状态筛选").
 				Style(s.MaxWidth(420))
-			ui.TextInput(searchQuery).
+			fairyTextInput(searchQuery).
 				Placeholder("搜索昵称或邮箱…").
 				Label("搜索用户").
 				Style(s.Width(220))
@@ -3940,13 +3940,13 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				sectionHeader("记忆容量", nil)
 				insetGroup(func() {
 					insetRow("Token 上限", "", false, func() {
-						ui.TextInput(hotTokensSig).Label("Token 上限").Style(s.Width(160), tnumAttr())
+						fairyTextInput(hotTokensSig).Label("Token 上限").Style(s.Width(160), tnumAttr())
 					})
 					insetRow("条数上限", "", false, func() {
-						ui.TextInput(hotCountSig).Label("条数上限").Style(s.Width(160), tnumAttr())
+						fairyTextInput(hotCountSig).Label("条数上限").Style(s.Width(160), tnumAttr())
 					})
 					insetRow("弹性缓冲比例", "", false, func() {
-						ui.TextInput(softRatioSig).Placeholder("0–1").Label("弹性缓冲比例").Style(s.Width(160), tnumAttr())
+						fairyTextInput(softRatioSig).Placeholder("0–1").Label("弹性缓冲比例").Style(s.Width(160), tnumAttr())
 					})
 				})
 			})
@@ -3959,7 +3959,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 						"",
 						false,
 						func() {
-							ui.TextInput(maxActiveSchedSig).Placeholder("1–200").Label("单用户活跃上限").Style(s.Width(160), tnumAttr())
+							fairyTextInput(maxActiveSchedSig).Placeholder("1–200").Label("单用户活跃上限").Style(s.Width(160), tnumAttr())
 						},
 					)
 				})
@@ -4334,7 +4334,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							// Row 1: Endpoint (full width)
 							ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 								ui.Text("端点地址").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-								ui.TextInput(attEndpointSig).
+								fairyTextInput(attEndpointSig).
 									Placeholder("https://s3.cn-east-1.qiniucs.com").
 									Label("对象存储端点地址").
 									Style(s.Width(s.Fill))
@@ -4344,14 +4344,14 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(12)).Children(func() {
 								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
 									ui.Text("存储空间（Bucket）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-									ui.TextInput(attBucketSig).
+									fairyTextInput(attBucketSig).
 										Placeholder("fairy-attachments").
 										Label("对象存储 Bucket").
 										Style(s.Width(s.Fill))
 								})
 								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
 									ui.Text("区域（Region）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-									ui.TextInput(attRegionSig).
+									fairyTextInput(attRegionSig).
 										Placeholder("cn-east-1").
 										Label("对象存储 Region").
 										Style(s.Width(s.Fill))
@@ -4362,7 +4362,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(12)).Children(func() {
 								ui.Column().Style(s.Grow(1), s.MinWidth(220), s.Gap(5)).Children(func() {
 									ui.Text("Access Key").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-									ui.TextInput(attAccessKeySig).
+									fairyTextInput(attAccessKeySig).
 										Placeholder("输入 Access Key ID").
 										Label("对象存储 Access Key").
 										Style(s.Width(s.Fill))
@@ -4377,7 +4377,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 											masked = cfg.S3.SecretKeyMasked
 										}
 										placeholder := model.FormatAttachmentStorageSecretPlaceholder(hasSecret, masked)
-										ui.TextInput(attSecretKeySig).
+										fairyTextInput(attSecretKeySig).
 											Password(true).
 											Placeholder(placeholder).
 											Label("对象存储 Secret Key").
@@ -4389,7 +4389,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							// Row 4: Optional Key Prefix (full width)
 							ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 								ui.Text("路径前缀（可选）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-								ui.TextInput(attKeyPrefixSig).
+								fairyTextInput(attKeyPrefixSig).
 									Placeholder("fairy/attachments").
 									Label("对象存储路径前缀").
 									Style(s.Width(s.Fill))
@@ -4710,7 +4710,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Text),
 							)
-							ui.TextInput(ssrfCIDRsSig).
+							fairyTextInput(ssrfCIDRsSig).
 								Placeholder(protocol.DefaultOutboundSSRFFakeIPCIDRs).
 								Label("Fake-IP 网段（CIDR）").
 								Style(s.Width(s.Fill))
@@ -4966,7 +4966,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					if cfg != nil {
 						masked = cfg.APIKeyMasked
 					}
-					inp := ui.TextInput(wsAPIKeySig).
+					inp := fairyTextInput(wsAPIKeySig).
 						Password(true).
 						Placeholder(secretInputPlaceholder(hasKey, masked, "输入 Exa API Key")).
 						Label("联网搜索 API Key").
@@ -5004,7 +5004,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("默认结果条数", func() {
-						ui.TextInput(wsNumResultsSig).
+						fairyTextInput(wsNumResultsSig).
 							Placeholder("5").
 							Label("默认结果条数").
 							Style(s.Width(s.Fill), tnumAttr())
@@ -5012,7 +5012,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("单页最大字符", func() {
-						ui.TextInput(wsMaxCharsSig).
+						fairyTextInput(wsMaxCharsSig).
 							Placeholder("2000").
 							Label("单页最大字符").
 							Style(s.Width(s.Fill), tnumAttr())
@@ -5047,7 +5047,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 				ui.Column().Style(s.Grow(2), s.MinWidth(0)).Children(func() {
 					ui.Field("Base URL", func() {
-						ui.TextInput(wsBaseURLSig).
+						fairyTextInput(wsBaseURLSig).
 							Placeholder("https://api.exa.ai").
 							Label("联网搜索 Base URL").
 							Style(s.Width(s.Fill))
@@ -5055,7 +5055,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("超时 (秒)", func() {
-						ui.TextInput(wsTimeoutSig).
+						fairyTextInput(wsTimeoutSig).
 							Placeholder("15").
 							Label("超时 (秒)").
 							Style(s.Width(s.Fill), tnumAttr())
@@ -5311,12 +5311,12 @@ func renderAdminUsageTab(sh *ShellUI) {
 				ui.Row().Style(s.Width(s.Fill), s.Padding(12, 16), s.Align(s.End), s.Gap(10), s.Wrap(true)).Children(func() {
 					ui.Box().Style(s.Width(180)).Children(func() {
 						ui.Field("开始日期 (from)", func() {
-							ui.TextInput(fromInput).Placeholder("YYYY-MM-DD").Label("开始日期 (from)").Style(s.Width(s.Fill), tnumAttr())
+							fairyTextInput(fromInput).Placeholder("YYYY-MM-DD").Label("开始日期 (from)").Style(s.Width(s.Fill), tnumAttr())
 						})
 					})
 					ui.Box().Style(s.Width(180)).Children(func() {
 						ui.Field("结束日期 (to)", func() {
-							ui.TextInput(toInput).Placeholder("YYYY-MM-DD").Label("结束日期 (to)").Style(s.Width(s.Fill), tnumAttr())
+							fairyTextInput(toInput).Placeholder("YYYY-MM-DD").Label("结束日期 (to)").Style(s.Width(s.Fill), tnumAttr())
 						})
 					})
 					primaryActionBtn(sh, "查询", loading, runQuery)

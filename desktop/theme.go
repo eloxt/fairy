@@ -927,6 +927,131 @@ func elevation3Shadow() s.Attr {
 	)
 }
 
+// --- V6.3 (V3.1) Zero-Jitter Unified Input Focus Ring Tokens & Helpers ---
+// Strictly paint-only (BorderColor + BoxShadow, zero BorderWidth/Padding changes in Focused/FocusWithin)
+// so MyGo triggers dirtyPaint only and never dirtyLayout (0px text/caret shift).
+// All tiers converge to an exact 1.5dip (3.0px @ 2x Retina) opaque solid stroke + restrained outer halo.
+
+func inputFocusStrokeColor() s.Color {
+	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
+}
+
+func inputFocusHaloColor() s.Color {
+	return s.LightDark(s.RGBA(23, 23, 23, 0.10), s.RGBA(242, 242, 242, 0.14))
+}
+
+func inputErrorFocusStrokeColor() s.Color {
+	return s.Palette.Danger
+}
+
+func inputErrorFocusHaloColor() s.Color {
+	return s.LightDark(s.RGBA(220, 38, 38, 0.14), s.RGBA(255, 105, 97, 0.18))
+}
+
+func inputFocusTransition() *ui.Transition {
+	return &ui.Transition{Colors: true, Shadow: true, Animation: animHover140}
+}
+
+// fairyFloatingCapsuleFocusShadows aligns indices [0..2] with elevation2Shadow() so MyGo's shadowsMix()
+// interpolates smoothly across 140ms without double-shadow flicker:
+//   [0] drop1 (Y:10 Blur:24, !Inset)   — matches elevation2Shadow()[0]
+//   [1] drop2 (Y:2  Blur:6,  !Inset)   — matches elevation2Shadow()[1]
+//   [2] insetStroke (Spread:1, Inset)  — matches elevation2Shadow()[2] Inset slot (0.5 + 1.0 = 1.5dip)
+//   [3] outerHalo (Spread:3, !Inset)   — smoothly fades in from transparent zero shadow
+func fairyFloatingCapsuleFocusShadows() []s.BoxShadow {
+	return []s.BoxShadow{
+		{Y: 10, Blur: 24, Color: s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(0, 0, 0, 0.46))},
+		{Y: 2, Blur: 6, Color: s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(0, 0, 0, 0.28))},
+		{Spread: 1.0, Color: inputFocusStrokeColor(), Inset: true},
+		{Spread: 3.0, Color: inputFocusHaloColor()},
+	}
+}
+
+func fairyHairlineInputFocusShadows() []s.BoxShadow {
+	return []s.BoxShadow{
+		{Spread: 2.5, Color: inputFocusHaloColor()},
+		{Spread: 1.0, Color: inputFocusStrokeColor(), Inset: true},
+	}
+}
+
+func fairyInputFocusShadows() []s.BoxShadow {
+	return []s.BoxShadow{
+		{Spread: 2.5, Color: inputFocusHaloColor()},
+		{Spread: 0.5, Color: inputFocusStrokeColor(), Inset: true},
+	}
+}
+
+func fairyInputErrorFocusShadows(isHairline bool) []s.BoxShadow {
+	insetSpread := float32(0.5)
+	if isHairline {
+		insetSpread = 1.0
+	}
+	return []s.BoxShadow{
+		{Spread: 2.5, Color: inputErrorFocusHaloColor()},
+		{Spread: insetSpread, Color: inputErrorFocusStrokeColor(), Inset: true},
+	}
+}
+
+// fairyFloatingCapsuleFocusAttr styles floating 0.5dip capsules with elevation2Shadow (Composer, Cmd+F search).
+func fairyFloatingCapsuleFocusAttr() s.Attr {
+	return s.Of(
+		s.FocusWithin(
+			s.BorderColor(inputFocusStrokeColor()),
+			s.Shadow(fairyFloatingCapsuleFocusShadows()),
+		),
+		ui.Animate(inputFocusTransition()),
+	)
+}
+
+// fairyHairlineInputFocusAttr styles flat 0.5dip hairline inputs (authInputStyle, modalInputStyle, 0.5dip editors).
+func fairyHairlineInputFocusAttr() s.Attr {
+	return s.Of(
+		s.Focused(
+			s.BorderColor(inputFocusStrokeColor()),
+			s.Shadow(fairyHairlineInputFocusShadows()),
+		),
+		ui.Animate(inputFocusTransition()),
+	)
+}
+
+// fairyInputFocusAttr styles standard 1.0dip form TextInput / TextArea controls (1.0 + 0.5 inset = 1.5dip).
+func fairyInputFocusAttr() s.Attr {
+	return s.Of(
+		s.Focused(
+			s.BorderColor(inputFocusStrokeColor()),
+			s.Shadow(fairyInputFocusShadows()),
+		),
+		ui.Animate(inputFocusTransition()),
+	)
+}
+
+// fairyInputErrorFocusAttr styles invalid/error-state inputs (0.5dip hairline or 1.0dip standard) with Danger ring.
+func fairyInputErrorFocusAttr(isHairline bool) s.Attr {
+	return s.Of(
+		s.BorderColor(inputErrorFocusStrokeColor()),
+		s.Hover(s.BorderColor(inputErrorFocusStrokeColor())),
+		s.Focused(
+			s.BorderColor(inputErrorFocusStrokeColor()),
+			s.Shadow(fairyInputErrorFocusShadows(isHairline)),
+		),
+		ui.Animate(inputFocusTransition()),
+	)
+}
+
+// fairyTextInput returns a standard 1.0dip ui.TextInput pre-wired with V6.3 zero-jitter focus ring styling.
+func fairyTextInput(value *ui.Signal[string]) *ui.TextInputElement {
+	el := ui.TextInput(value)
+	el.Style(fairyInputFocusAttr())
+	return el
+}
+
+// fairyTextArea returns a standard 1.0dip ui.TextArea pre-wired with V6.3 zero-jitter focus ring styling.
+func fairyTextArea(value *ui.Signal[string]) *ui.TextAreaElement {
+	el := ui.TextArea(value)
+	el.Style(fairyInputFocusAttr())
+	return el
+}
+
 var (
 	pressScaleNormalAttr  = s.Pressed(s.Scale(0.98))
 	pressScaleReducedAttr = s.Pressed(s.Scale(1.0))
@@ -1219,7 +1344,7 @@ func promptEditorBorderColor() s.Color {
 }
 
 func promptEditorFocusBorderColor() s.Color {
-	return s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))
+	return inputFocusStrokeColor()
 }
 
 func promptChipBgColor() s.Color {

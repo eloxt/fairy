@@ -361,7 +361,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 								)
 							})
 						} else {
-							ta := ui.TextArea(instructionSig).
+							ta := fairyTextArea(instructionSig).
 								Placeholder("输入提醒指令…")
 							ta.Label("指令").
 								Style(

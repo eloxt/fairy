@@ -73,6 +73,7 @@ func authInputStyle() s.Attr {
 		s.Background(elevatedSurfaceColor()),
 		s.BorderWidth(0.5),
 		s.BorderColor(hairlineStrongColor()),
+		fairyHairlineInputFocusAttr(),
 	)
 }
 

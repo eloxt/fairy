@@ -32,7 +32,7 @@ func renderEndpointWithPrivateIPField(
 				return "服务地址（HTTPS）"
 			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 
-			inp := ui.TextInput(endpointSig).
+			inp := fairyTextInput(endpointSig).
 				Placeholder("https://mcp.example.com/mcp").
 				Label(inputLabel)
 			inp.Style(s.Width(s.Fill))
@@ -1292,7 +1292,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					fairySwitch(policyAllowSig, "").Label("允许用户添加自定义连接")
 				})
 				insetRow("单用户数量上限", "", false, func() {
-					inp := ui.TextInput(policyMaxSig).Placeholder("1–50").Label("单用户数量上限").Style(s.Width(100), tnumAttr())
+					inp := fairyTextInput(policyMaxSig).Placeholder("1–50").Label("单用户数量上限").Style(s.Width(100), tnumAttr())
 					inp.Disabled(func() bool { return !policyAllowSig.Get() })
 				})
 			})
@@ -1424,14 +1424,14 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					})
 
 					ui.Field("名称", func() {
-						inp := ui.TextInput(oauthNameSig).
+						inp := fairyTextInput(oauthNameSig).
 							Placeholder("例如：Notion、GitHub、企业知识库").
 							Label("连接器应用名称").
 							Style(s.Width(s.Fill))
 						inp.Focus()
 					})
 					ui.Field("一句话用途说明", func() {
-						ui.TextInput(oauthDescSig).
+						fairyTextInput(oauthDescSig).
 							Placeholder("例如：搜索与阅读页面，经确认后新建或追加内容").
 							Label("连接器应用用途说明").
 							Style(s.Width(s.Fill))
@@ -1522,13 +1522,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 								ui.Show(oauthAutoPreRegOpen, func() {
 									modalWell(func() {
 										ui.Field("Client ID（可选）", func() {
-											ui.TextInput(oauthClientIDSig).
+											fairyTextInput(oauthClientIDSig).
 												Placeholder("仅当目标服务要求预先申请时填写").
 												Label("预申请 Client ID").
 												Style(s.Width(s.Fill))
 										})
 										ui.Field("Client Secret（可选）", func() {
-											ui.TextInput(oauthSecretSig).
+											fairyTextInput(oauthSecretSig).
 												Password(true).
 												Placeholder(secPlaceholder).
 												Label("预申请 Client Secret").
@@ -1543,32 +1543,32 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						// Manual mode (5 fields)
 						modalWell(func() {
 							ui.Field("授权地址（Authorization URL）", func() {
-								ui.TextInput(oauthManualAuthSig).
+								fairyTextInput(oauthManualAuthSig).
 									Placeholder("https://provider.example.com/oauth/authorize").
 									Label("授权地址").
 									Style(s.Width(s.Fill))
 							})
 							ui.Field("令牌地址（Token URL）", func() {
-								ui.TextInput(oauthManualTokenSig).
+								fairyTextInput(oauthManualTokenSig).
 									Placeholder("https://provider.example.com/oauth/token").
 									Label("令牌地址").
 									Style(s.Width(s.Fill))
 							})
 							ui.Field("Client ID", func() {
-								ui.TextInput(oauthClientIDSig).
+								fairyTextInput(oauthClientIDSig).
 									Placeholder("输入预先申请的 Client ID").
 									Label("手动 Client ID").
 									Style(s.Width(s.Fill))
 							})
 							ui.Field("Client Secret", func() {
-								ui.TextInput(oauthSecretSig).
+								fairyTextInput(oauthSecretSig).
 									Password(true).
 									Placeholder(secPlaceholder).
 									Label("手动 Client Secret").
 									Style(s.Width(s.Fill))
 							})
 							ui.Field("权限范围（Scopes，空格分隔，可选）", func() {
-								ui.TextInput(oauthManualScopesSig).
+								fairyTextInput(oauthManualScopesSig).
 									Placeholder("例如：read:pages write:pages").
 									Label("权限范围").
 									Style(s.Width(s.Fill))
@@ -1679,11 +1679,11 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		},
 		Body: func(_ ui.Element) {
 			ui.Field("显示名称", func() {
-				inp := ui.TextInput(mcpNameSig).Placeholder("例如：公司知识库").Label("显示名称").Style(s.Width(s.Fill))
+				inp := fairyTextInput(mcpNameSig).Placeholder("例如：公司知识库").Label("显示名称").Style(s.Width(s.Fill))
 				inp.Focus()
 			})
 			ui.Field("一句话用途说明", func() {
-				ui.TextInput(mcpDescSig).Placeholder("展示给普通用户的通俗用途说明").Label("一句话用途说明").Style(s.Width(s.Fill))
+				fairyTextInput(mcpDescSig).Placeholder("展示给普通用户的通俗用途说明").Label("一句话用途说明").Style(s.Width(s.Fill))
 			})
 
 			renderEndpointWithPrivateIPField(
@@ -1714,15 +1714,15 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				switch at {
 				case protocol.MCPAuthBearer:
 					ui.Field("Bearer Token", func() {
-						ui.TextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label("共享 Bearer Token").Style(s.Width(s.Fill))
+						fairyTextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label("共享 Bearer Token").Style(s.Width(s.Fill))
 					})
 				case protocol.MCPAuthAPIKey:
 					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 						ui.Field("Header 名称", func() {
-							ui.TextInput(mcpAuthHeaderSig).Placeholder("X-API-Key").Label("共享 Header 名称").Style(s.Width(s.Fill))
+							fairyTextInput(mcpAuthHeaderSig).Placeholder("X-API-Key").Label("共享 Header 名称").Style(s.Width(s.Fill))
 						})
 						ui.Field("API Key", func() {
-							ui.TextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label("共享 API Key").Style(s.Width(s.Fill))
+							fairyTextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label("共享 API Key").Style(s.Width(s.Fill))
 						})
 					})
 				case protocol.MCPAuthCustomHeaders:
@@ -1731,7 +1731,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						if hasSec {
 							hph = "已加密保存（留空保持不变）"
 						}
-						ui.TextArea(mcpCustomHeadersSig).Placeholder(hph).Label("共享自定义请求头").Style(s.Width(s.Fill), s.Height(72))
+						fairyTextArea(mcpCustomHeadersSig).Placeholder(hph).Label("共享自定义请求头").Style(s.Width(s.Fill), s.Height(72))
 					})
 				}
 			})

@@ -650,7 +650,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		Saving:     editSaving,
 		Body: func(_ ui.Element) {
 			modalField("记忆内容", func() {
-				ta := ui.TextArea(editContent).Lines(4, 8)
+				ta := fairyTextArea(editContent).Lines(4, 8)
 				ta.Label("记忆内容").Style(s.Width(s.Fill))
 				ta.Focus()
 			})
@@ -991,7 +991,7 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(16), s.Align(s.Start)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(8)).Children(func() {
 						modalField("合并后的记忆内容", func() {
-							ta := ui.TextArea(mergedDraft).Lines(5, 10).Placeholder("编辑合并后的记忆内容…")
+							ta := fairyTextArea(mergedDraft).Lines(5, 10).Placeholder("编辑合并后的记忆内容…")
 							ta.Label("合并后的记忆内容").Style(s.Width(s.Fill))
 							ta.Focus()
 						})

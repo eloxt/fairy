@@ -672,7 +672,7 @@ func renderCommandPalette(sh *ShellUI) {
 					s.Padding(0),
 					s.FontSize(15),
 					s.Hover(s.Background(s.Transparent)),
-					s.Focused(s.BorderWidth(0), s.Background(s.Transparent)),
+					s.Focused(s.BorderWidth(0), s.Background(s.Transparent), s.Shadow(s.BoxShadow{})),
 				).Focus()
 				inputEl = in.Element
 
