@@ -27,9 +27,12 @@ import (
 const (
 	oauthDiscoveryProbeTimeout = 8 * time.Second
 	oauthDCRDistLockTTL        = 20 * time.Second
-	msgMCPNoOAuthRequired      = "该 MCP 地址未要求 OAuth 授权，请改为添加到共享 MCP 或个人 MCP"
-	msgOAuthDiscoverFailed     = "无法自动发现授权配置，请改用「手动配置」"
-	msgOAuthManualClientNeeded = "已自动发现授权服务，但该服务要求填写预先申请的 Client ID"
+	msgMCPNoOAuthRequired        = "该 MCP 地址未要求 OAuth 授权，请改为添加到共享 MCP 或个人 MCP"
+	msgMCPNoOAuthRequiredEn      = "This MCP endpoint does not require OAuth; please add it as a shared or personal MCP server instead"
+	msgOAuthDiscoverFailed       = "无法自动发现授权配置，请改用「手动配置」"
+	msgOAuthDiscoverFailedEn     = "Unable to auto-discover OAuth configuration; please switch to Manual mode"
+	msgOAuthManualClientNeeded   = "已自动发现授权服务，但该服务要求填写预先申请的 Client ID"
+	msgOAuthManualClientNeededEn = "OAuth endpoints discovered, but this provider requires a pre-registered Client ID"
 )
 
 var (
@@ -529,8 +532,9 @@ func (s *Service) acquireAppDCRDistLock(ctx context.Context, appID string) (func
 
 // registerDCRClient executes RFC 7591 Dynamic Client Registration for an app under single-flight locks.
 func (s *Service) registerDCRClient(ctx context.Context, app store.OAuthConnectorApp, regEndpoint string, authMethods []string, redirectURI string) (store.OAuthConnectorApp, error) {
+	manualClientMsg := httpx.LocaleText(ctx, msgOAuthManualClientNeeded, msgOAuthManualClientNeededEn)
 	if strings.TrimSpace(regEndpoint) == "" {
-		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthManualClientNeeded)
+		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, manualClientMsg)
 	}
 	mu := s.appDCRMutex(app.ID)
 	mu.Lock()
@@ -550,7 +554,7 @@ func (s *Service) registerDCRClient(ctx context.Context, app store.OAuthConnecto
 
 	opts := s.appSSRFOptions(app.AllowPrivateIP)
 	if _, err := ssrfguard.ValidateURL(regEndpoint, opts); err != nil {
-		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 	}
 
 	reqBody, _ := json.Marshal(map[string]any{
@@ -571,19 +575,19 @@ func (s *Service) registerDCRClient(ctx context.Context, app store.OAuthConnecto
 
 	resp, err := s.doValidatedAppRequest(req, app.AllowPrivateIP)
 	if err != nil {
-		if msg := ssrfguard.UserMessage(err); msg != "" {
+		if msg := ssrfguard.UserMessageForLocale(err, httpx.LocaleFromContext(ctx)); msg != "" {
 			return app, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msg)
 		}
-		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthManualClientNeeded)
+		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, manualClientMsg)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, ssrfguard.UserMessage(ssrfguard.ErrRedirectDisallowed))
+		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, ssrfguard.UserMessageForLocale(ssrfguard.ErrRedirectDisallowed, httpx.LocaleFromContext(ctx)))
 	}
 	raw, err := ssrfguard.ReadLimitedBody(resp.Body, ssrfguard.DefaultMaxResponseBytes)
 	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthManualClientNeeded)
+		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, manualClientMsg)
 	}
 
 	var parsed struct {
@@ -593,7 +597,7 @@ func (s *Service) registerDCRClient(ctx context.Context, app store.OAuthConnecto
 		TokenEndpointAuthMethod string `json:"token_endpoint_auth_method"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil || strings.TrimSpace(parsed.ClientID) == "" {
-		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthManualClientNeeded)
+		return app, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, manualClientMsg)
 	}
 
 	secretPlain := strings.TrimSpace(parsed.ClientSecret)

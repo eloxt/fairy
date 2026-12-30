@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 )
@@ -140,7 +141,7 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 		}
 		out, err := p.svc.Fetch(ctx, args.URL, args.Focus, execCtx.Model)
 		if err != nil {
-			return agent.ToolExecutionResult{Content: sanitizeWebToolError(err), IsError: true}, err
+			return agent.ToolExecutionResult{Content: sanitizeWebToolErrorCtx(ctx, err), IsError: true}, err
 		}
 		domain := extractDomain(out.FinalURL)
 		label := domain
@@ -149,11 +150,11 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 		}
 		return agent.ToolExecutionResult{
 			Content:         out.Content,
-			Summary:         fmt.Sprintf("已读取网页 %s", label),
+			Summary:         fmt.Sprintf(httpx.LocaleText(ctx, "已读取网页 %s", "Read webpage %s"), label),
 			OutputTruncated: out.Truncated,
 			CapsuleMode:     agent.CapsuleModeHidden,
-			RunningLabel:    fmt.Sprintf("正在读取 %s…", label),
-			ActionLabel:     fmt.Sprintf("读取了 %s", label),
+			RunningLabel:    fmt.Sprintf(httpx.LocaleText(ctx, "正在读取 %s…", "Reading %s…"), label),
+			ActionLabel:     fmt.Sprintf(httpx.LocaleText(ctx, "读取了 %s", "Read %s"), label),
 		}, nil
 
 	default:
@@ -162,23 +163,29 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 }
 
 func sanitizeWebToolError(err error) string {
+	return sanitizeWebToolErrorCtx(context.Background(), err)
+}
+
+func sanitizeWebToolErrorCtx(ctx context.Context, err error) string {
 	if err == nil {
 		return ""
 	}
+	loc := httpx.LocaleFromContext(ctx)
+	blockedMsg := ssrfguard.UserMessageForLocale(ssrfguard.ErrSSRFBlocked, loc)
 	if errors.Is(err, ssrfguard.ErrSSRFBlocked) {
-		msg := ssrfguard.UserMessage(err)
+		msg := ssrfguard.UserMessageForLocale(err, loc)
 		switch msg {
-		case "", ssrfguard.MsgPrivateNotAllowed:
-			return ssrfguard.MsgBlockedSecurity
+		case "", ssrfguard.MsgPrivateNotAllowed, ssrfguard.MsgPrivateNotAllowedEn:
+			return blockedMsg
 		default:
 			return msg
 		}
 	}
 	if errors.Is(err, ssrfguard.ErrRedirectDisallowed) {
-		if msg := ssrfguard.UserMessage(err); msg != "" {
+		if msg := ssrfguard.UserMessageForLocale(err, loc); msg != "" {
 			return msg
 		}
-		return ssrfguard.MsgBlockedSecurity
+		return blockedMsg
 	}
 	return err.Error()
 }

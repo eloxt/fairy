@@ -226,6 +226,10 @@ func TestPostgresV30SQLContracts(t *testing.T) {
 		"UPDATE user_push_tokens",
 		"SET session_id = $2::uuid",
 		"ON CONFLICT (platform, push_token) DO UPDATE SET",
+		"locale = CASE",
+		"EXCLUDED.locale",
+		"updated_at = now()",
+		"t.locale",
 		"INNER JOIN user_sessions s ON s.id = t.session_id",
 		"INNER JOIN users u ON u.id = t.user_id",
 		"s.revoked_at IS NULL",
@@ -247,5 +251,80 @@ func TestPostgresV30SQLContracts(t *testing.T) {
 		if !strings.Contains(string(rawV22), needle) {
 			t.Errorf("postgres_v22.go missing expected oauth_states column: %s", needle)
 		}
+	}
+}
+
+func TestMemoryStore_V32PushTokenLocaleSwitchAndBackwardCompat(t *testing.T) {
+	ctx := context.Background()
+	st := NewMemoryStore()
+
+	userA, _ := st.CreateUser(ctx, User{Email: "locale-a@example.com", PasswordHash: "x", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	userB, _ := st.CreateUser(ctx, User{Email: "locale-b@example.com", PasswordHash: "x", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	sessA, _ := st.CreateSession(ctx, UserSession{UserID: userA.ID, RefreshTokenHash: "h-la", DeviceID: "iphone-a", Platform: protocol.PlatformIOS, ExpiresAt: exp})
+	sessB, _ := st.CreateSession(ctx, UserSession{UserID: userB.ID, RefreshTokenHash: "h-lb", DeviceID: "iphone-a", Platform: protocol.PlatformIOS, ExpiresAt: exp})
+
+	tok := strings.Repeat("f", 64)
+
+	// 1. Initial registration with zh-Hans-CN normalizes to "zh-CN".
+	saved1, err := st.UpsertPushToken(ctx, UserPushToken{
+		UserID: userA.ID, SessionID: sessA.ID, DeviceID: sessA.DeviceID,
+		Platform: "ios", Environment: "production", PushToken: tok, BundleID: "com.fairy.app",
+		Locale: "zh-Hans-CN",
+	})
+	if err != nil {
+		t.Fatalf("initial upsert: %v", err)
+	}
+	if saved1.Locale != protocol.LocaleZhCN {
+		t.Fatalf("initial Locale = %q, want %q", saved1.Locale, protocol.LocaleZhCN)
+	}
+
+	time.Sleep(5 * time.Millisecond)
+
+	// 2. Switching locale on the same (user_id, token) atomically updates locale and updated_at.
+	saved2, err := st.UpsertPushToken(ctx, UserPushToken{
+		UserID: userA.ID, SessionID: sessA.ID, DeviceID: sessA.DeviceID,
+		Platform: "ios", Environment: "production", PushToken: tok, BundleID: "com.fairy.app",
+		Locale: "en-US",
+	})
+	if err != nil {
+		t.Fatalf("locale switch upsert: %v", err)
+	}
+	if saved2.Locale != protocol.LocaleEn {
+		t.Fatalf("switched Locale = %q, want %q", saved2.Locale, protocol.LocaleEn)
+	}
+	if !saved2.UpdatedAt.After(saved1.UpdatedAt) {
+		t.Fatalf("expected UpdatedAt to advance on locale switch: before=%v after=%v", saved1.UpdatedAt, saved2.UpdatedAt)
+	}
+
+	// 3. Same-user legacy re-registration with empty locale preserves existing "en".
+	saved3, err := st.UpsertPushToken(ctx, UserPushToken{
+		UserID: userA.ID, SessionID: sessA.ID, DeviceID: sessA.DeviceID,
+		Platform: "ios", Environment: "production", PushToken: tok, BundleID: "com.fairy.app",
+		Locale: "",
+	})
+	if err != nil {
+		t.Fatalf("legacy re-register upsert: %v", err)
+	}
+	if saved3.Locale != protocol.LocaleEn {
+		t.Fatalf("legacy re-register should preserve existing Locale %q, got %q", protocol.LocaleEn, saved3.Locale)
+	}
+
+	// 4. Cross-account transfer with empty locale resets locale so previous user's locale does not leak.
+	saved4, err := st.UpsertPushToken(ctx, UserPushToken{
+		UserID: userB.ID, SessionID: sessB.ID, DeviceID: sessB.DeviceID,
+		Platform: "ios", Environment: "production", PushToken: tok, BundleID: "com.fairy.app",
+		Locale: "",
+	})
+	if err != nil {
+		t.Fatalf("cross-account transfer upsert: %v", err)
+	}
+	if saved4.Locale != "" {
+		t.Fatalf("cross-account transfer with empty locale should reset Locale to empty, got %q", saved4.Locale)
+	}
+
+	gotB, err := st.ListActivePushTokensByUserID(ctx, userB.ID)
+	if err != nil || len(gotB) != 1 || gotB[0].Locale != "" {
+		t.Fatalf("ListActivePushTokensByUserID(B) = %+v, err=%v", gotB, err)
 	}
 }

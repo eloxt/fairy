@@ -113,6 +113,13 @@ func (h *Handler) handleRegisterPushToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	locale := protocol.NormalizeLocale(req.Locale)
+	if strings.TrimSpace(req.Locale) == "" {
+		if hdrLocale := protocol.ParseAcceptLanguageOptional(r.Header.Get(protocol.HeaderAcceptLanguage)); hdrLocale != "" {
+			locale = hdrLocale
+		}
+	}
+
 	saved, err := h.store.UpsertPushToken(r.Context(), store.UserPushToken{
 		UserID:            p.UserID,
 		SessionID:         sess.ID,
@@ -125,6 +132,7 @@ func (h *Handler) handleRegisterPushToken(w http.ResponseWriter, r *http.Request
 		QuietStartHour:    req.QuietStartHour,
 		QuietEndHour:      req.QuietEndHour,
 		Timezone:          tz,
+		Locale:            locale,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -144,6 +152,7 @@ func (h *Handler) handleRegisterPushToken(w http.ResponseWriter, r *http.Request
 		QuietStartHour:    saved.QuietStartHour,
 		QuietEndHour:      saved.QuietEndHour,
 		Timezone:          saved.Timezone,
+		Locale:            saved.Locale,
 	})
 }
 

@@ -60,24 +60,47 @@ type PresenceRecord struct {
 	Capabilities protocol.ClientCapabilitiesDTO `json:"capabilities"`
 }
 
-// EffectiveDeviceName returns the sanitized human-readable device name or a platform fallback.
+// EffectiveDeviceName returns the sanitized human-readable device name or a platform fallback (zh-CN default).
 func (r PresenceRecord) EffectiveDeviceName() string {
+	return r.EffectiveDeviceNameForLocale(protocol.DefaultLocale)
+}
+
+// EffectiveDeviceNameForLocale returns the sanitized human-readable device name or a localized platform fallback.
+func (r PresenceRecord) EffectiveDeviceNameForLocale(locale string) string {
 	if name := sanitizeDeviceNameRaw(r.Capabilities.DeviceName); name != "" {
 		return name
 	}
-	return FallbackDeviceName(r.Capabilities.Platform)
+	return FallbackDeviceNameForLocale(r.Capabilities.Platform, locale)
 }
 
-// FallbackDeviceName returns a localized platform display name when a desktop client omits device_name.
+// FallbackDeviceName returns a Chinese platform display name when a desktop client omits device_name.
 func FallbackDeviceName(platform string) string {
+	return FallbackDeviceNameForLocale(platform, protocol.DefaultLocale)
+}
+
+// FallbackDeviceNameForLocale returns a localized platform display name ("zh-CN" or "en") when a desktop client omits device_name.
+func FallbackDeviceNameForLocale(platform string, locale string) string {
+	isEn := protocol.IsEnglishLocale(locale)
 	switch strings.ToLower(strings.TrimSpace(platform)) {
 	case "macos", "darwin":
+		if isEn {
+			return "macOS Desktop"
+		}
 		return "macOS 电脑"
 	case "windows", "win32":
+		if isEn {
+			return "Windows Desktop"
+		}
 		return "Windows 电脑"
 	case "linux":
+		if isEn {
+			return "Linux Desktop"
+		}
 		return "Linux 电脑"
 	default:
+		if isEn {
+			return "Desktop"
+		}
 		return "桌面电脑"
 	}
 }
@@ -117,6 +140,7 @@ type clientConn struct {
 	id         string
 	userID     string
 	instanceID string
+	locale     string
 	ws         *websocket.Conn
 	cancel     context.CancelFunc
 	sendCh     chan []byte
@@ -306,7 +330,8 @@ func (h *Hub) handleListDevices(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "unauthorized"))
 		return
 	}
-	devices, err := h.ListUserDevices(r.Context(), p.UserID)
+	ctx := httpx.RequestContextWithLocale(r)
+	devices, err := h.ListUserDevices(ctx, p.UserID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -454,11 +479,13 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 	wsConn.SetReadLimit(DefaultWSReadLimitBytes)
 
 	now := time.Now().UTC()
-	connCtx, connCancel := context.WithCancel(h.shutdownCtx)
+	wsLocale := httpx.LocaleFromContext(httpx.RequestContextWithLocale(r))
+	connCtx, connCancel := context.WithCancel(httpx.WithLocale(h.shutdownCtx, wsLocale))
 	cc := &clientConn{
 		id:          uuid.NewString(),
 		userID:      p.UserID,
 		instanceID:  instanceID,
+		locale:      wsLocale,
 		ws:          wsConn,
 		cancel:      connCancel,
 		sendCh:      make(chan []byte, DefaultOutboundQueueSize),
@@ -666,16 +693,20 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 		}
 	}
 	if isCurrent {
-		h.publishDesktopDevicesChanged(cc.userID)
+		h.publishDesktopDevicesChanged(cc.userID, cc.locale)
 	}
 
 	// Millisecond convergence: fail every in-flight call on this disconnected client immediately.
+	disconnectMsg := "桌面客户端连接已断开，工具执行已中断。"
+	if protocol.IsEnglishLocale(cc.locale) {
+		disconnectMsg = "Desktop client disconnected; tool execution was interrupted."
+	}
 	for _, callID := range remoteCallIDs {
 		h.deliverToolResult(context.Background(), cc.userID, cc.instanceID, protocol.WSToolResultPayload{
 			CallID:       callID,
 			OK:           false,
 			ErrorCode:    "client_disconnected",
-			ErrorMessage: "桌面客户端连接已断开，工具执行已中断。",
+			ErrorMessage: disconnectMsg,
 		})
 	}
 }
@@ -699,11 +730,11 @@ func (h *Hub) persistPresence(ctx context.Context, cc *clientConn) {
 	}
 }
 
-func (h *Hub) publishDesktopDevicesChanged(userID string) {
+func (h *Hub) publishDesktopDevicesChanged(userID string, locale string) {
 	if h.bus == nil || strings.TrimSpace(userID) == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(httpx.WithLocale(context.Background(), locale), 2*time.Second)
 	defer cancel()
 	devices, err := h.ListUserDevices(ctx, userID)
 	if err != nil {
@@ -745,7 +776,7 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 			HeartbeatInterval: int(h.heartbeatInterval.Seconds()),
 			PresenceTTL:       int(h.presenceTTL.Seconds()),
 		})
-		h.publishDesktopDevicesChanged(cc.userID)
+		h.publishDesktopDevicesChanged(cc.userID, cc.locale)
 
 	case protocol.WSMsgCapabilitiesUpdate:
 		if len(env.Payload) > 0 {
@@ -764,7 +795,7 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 				cc.capabilities = SanitizeCapabilities(caps, cc.instanceID)
 				cc.mu.Unlock()
 				h.persistPresence(ctx, cc)
-				h.publishDesktopDevicesChanged(cc.userID)
+				h.publishDesktopDevicesChanged(cc.userID, cc.locale)
 			}
 		}
 
@@ -1024,12 +1055,13 @@ func (h *Hub) ListUserDevices(ctx context.Context, userID string) ([]protocol.Cl
 		}
 	}
 
+	reqLocale := httpx.LocaleFromContext(ctx)
 	out := make([]protocol.ClientDeviceDTO, 0, len(byInst))
 	for _, rec := range byInst {
 		caps := rec.Capabilities
 		out = append(out, protocol.ClientDeviceDTO{
 			InstanceID:         rec.InstanceID,
-			DeviceName:         rec.EffectiveDeviceName(),
+			DeviceName:         rec.EffectiveDeviceNameForLocale(reqLocale),
 			Platform:           caps.Platform,
 			AppVersion:         caps.AppVersion,
 			PermissionMode:     caps.PermissionMode.Normalize(),

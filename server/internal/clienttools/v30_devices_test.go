@@ -383,3 +383,95 @@ func TestV30_ListUserDevices_CrossReplicaLazyCleanupIsolationAndEvents(t *testin
 		t.Fatalf("expected only mac-office-1 after disconnect, got %+v", evtDisconnect.Devices)
 	}
 }
+
+func TestV32_FallbackDeviceNameLocaleAndAcceptLanguageHeader(t *testing.T) {
+	// 1. Unit checks for FallbackDeviceNameForLocale
+	cases := []struct {
+		platform string
+		zh       string
+		en       string
+	}{
+		{"macos", "macOS 电脑", "macOS Desktop"},
+		{"windows", "Windows 电脑", "Windows Desktop"},
+		{"linux", "Linux 电脑", "Linux Desktop"},
+		{"unknown", "桌面电脑", "Desktop"},
+	}
+	for _, tc := range cases {
+		if got := FallbackDeviceNameForLocale(tc.platform, protocol.LocaleZhCN); got != tc.zh {
+			t.Errorf("FallbackDeviceNameForLocale(%q, zh-CN) = %q, want %q", tc.platform, got, tc.zh)
+		}
+		if got := FallbackDeviceNameForLocale(tc.platform, ""); got != tc.zh {
+			t.Errorf("FallbackDeviceNameForLocale(%q, empty) = %q, want %q", tc.platform, got, tc.zh)
+		}
+		if got := FallbackDeviceNameForLocale(tc.platform, protocol.LocaleEn); got != tc.en {
+			t.Errorf("FallbackDeviceNameForLocale(%q, en) = %q, want %q", tc.platform, got, tc.en)
+		}
+	}
+
+	// 2. HTTP GET /v1/client-tools/devices respects Accept-Language header for fallback device names.
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	authSvc, _, tokenA := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	hub := NewHub(authSvc, bus, cache, HubOptions{NodeID: "replica-i18n"})
+	defer hub.Shutdown(context.Background())
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	conn, _, err := websocket.Dial(ctx, wsURL(srv.URL)+"/v1/client-tools/ws", &websocket.DialOptions{
+		HTTPHeader: http.Header{
+			"Authorization":                      []string{"Bearer " + tokenA},
+			protocol.HeaderFairyClientInstanceID: []string{"win-unnamed-1"},
+			protocol.HeaderAcceptLanguage:        []string{"en-US,en;q=0.9"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dial ws: %v", err)
+	}
+	defer conn.Close(websocket.StatusNormalClosure, "done")
+	sendHelloAndReadAck(t, ctx, conn, protocol.ClientCapabilitiesDTO{
+		Platform:   "win32",
+		DeviceName: "",
+	})
+
+	fetchDevices := func(acceptLang string) []protocol.ClientDeviceDTO {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/client-tools/devices", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenA)
+		if acceptLang != "" {
+			req.Header.Set(protocol.HeaderAcceptLanguage, acceptLang)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /devices (%q): %v", acceptLang, err)
+		}
+		defer resp.Body.Close()
+		var out protocol.APIResponse[protocol.ListClientDevicesResponse]
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return out.Data.Devices
+	}
+
+	devsEn := fetchDevices("en-US,en;q=0.9")
+	if len(devsEn) != 1 || devsEn[0].DeviceName != "Windows Desktop" {
+		t.Fatalf("Accept-Language en devices = %+v, want Windows Desktop", devsEn)
+	}
+	devsZh := fetchDevices("zh-CN,zh;q=0.9")
+	if len(devsZh) != 1 || devsZh[0].DeviceName != "Windows 电脑" {
+		t.Fatalf("Accept-Language zh-CN devices = %+v, want Windows 电脑", devsZh)
+	}
+	devsDefault := fetchDevices("")
+	if len(devsDefault) != 1 || devsDefault[0].DeviceName != "Windows 电脑" {
+		t.Fatalf("default devices = %+v, want Windows 电脑", devsDefault)
+	}
+}

@@ -42,8 +42,11 @@ const (
 	maxStoredErrorRunes        = 512
 
 	msgSSERemoved                   = "已不再支持 SSE 连接方式，请使用 Streamable HTTP 地址"
+	msgSSERemovedEn                 = "SSE transport is no longer supported; please use a Streamable HTTP URL"
 	msgToolsTruncated               = "该服务提供工具较多，已加载前 64 项"
+	msgToolsTruncatedEn             = "This service exposes many tools; loaded the first 64"
 	msgCallbackSyncRetry            = "授权成功，但同步能力列表超时，可点击「刷新」重试"
+	msgCallbackSyncRetryEn          = "Authorized successfully, but syncing capabilities timed out; click Refresh to retry"
 	oauthExpectedIssuerOriginPrefix = "origin:"
 	DefaultMobileOAuthCallbackURI   = "fairy://oauth/callback"
 )
@@ -274,52 +277,68 @@ func sanitizeBoundedError(msg string, maxRunes int) string {
 }
 
 func formatOutboundError(err error) string {
+	return formatOutboundErrorCtx(context.Background(), err)
+}
+
+func formatOutboundErrorCtx(ctx context.Context, err error) string {
 	if err == nil {
 		return ""
 	}
-	if msg := ssrfguard.UserMessage(err); msg != "" {
+	if msg := ssrfguard.UserMessageForLocale(err, httpx.LocaleFromContext(ctx)); msg != "" {
 		return msg
 	}
 	return sanitizeBoundedError(err.Error(), maxStoredErrorRunes)
 }
 
 func formatAdminOutboundError(err error) string {
+	return formatAdminOutboundErrorCtx(context.Background(), err)
+}
+
+func formatAdminOutboundErrorCtx(ctx context.Context, err error) string {
 	if err == nil {
 		return ""
 	}
-	if msg := ssrfguard.AdminMessage(err); msg != "" {
+	if msg := ssrfguard.AdminMessageForLocale(err, httpx.LocaleFromContext(ctx)); msg != "" {
 		return msg
 	}
 	return sanitizeBoundedError(err.Error(), maxStoredErrorRunes)
 }
 
 func normalizeMCPTransport(t protocol.MCPTransport) (protocol.MCPTransport, error) {
+	return normalizeMCPTransportCtx(context.Background(), t)
+}
+
+func normalizeMCPTransportCtx(ctx context.Context, t protocol.MCPTransport) (protocol.MCPTransport, error) {
 	trimmed := strings.TrimSpace(string(t))
 	if trimmed == "" {
 		return protocol.MCPTransportStreamableHTTP, nil
 	}
 	if strings.EqualFold(trimmed, "sse") {
-		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msgSSERemoved)
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, msgSSERemoved, msgSSERemovedEn))
 	}
 	parsed := protocol.MCPTransport(trimmed)
 	if !parsed.IsValid() {
-		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的 MCP 连接方式，仅支持 Streamable HTTP")
+		return "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, "不支持的 MCP 连接方式，仅支持 Streamable HTTP", "Unsupported MCP transport; only Streamable HTTP is supported"))
 	}
 	return parsed, nil
 }
 
 func validateConnectorIconColor(icon, color string) (string, string, error) {
+	return validateConnectorIconColorCtx(context.Background(), icon, color)
+}
+
+func validateConnectorIconColorCtx(ctx context.Context, icon, color string) (string, string, error) {
 	icon = strings.TrimSpace(icon)
 	if icon == "" {
 		icon = protocol.DefaultSceneIcon
 	} else if !containsStringExact(protocol.ValidSceneIcons, icon) {
-		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的连接器图标")
+		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, "不支持的连接器图标", "Unsupported connector icon"))
 	}
 	color = strings.TrimSpace(color)
 	if color == "" {
 		color = protocol.DefaultBotAvatarColor
 	} else if !containsStringExact(protocol.ValidBotAvatarColors, color) {
-		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "不支持的连接器配色")
+		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, "不支持的连接器配色", "Unsupported connector color"))
 	}
 	return icon, color, nil
 }
@@ -366,7 +385,7 @@ func (s *Service) ListAdminOAuthApps(ctx context.Context) (protocol.AdminOAuthAp
 }
 
 func (s *Service) CreateAdminOAuthApp(ctx context.Context, adminUserID string, req protocol.UpsertAdminOAuthConnectorAppRequest) (protocol.AdminOAuthConnectorAppDTO, error) {
-	app, err := s.validateAndBuildOAuthApp(adminUserID, nil, req)
+	app, err := s.validateAndBuildOAuthApp(ctx, adminUserID, nil, req)
 	if err != nil {
 		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
@@ -381,11 +400,11 @@ func (s *Service) UpdateAdminOAuthApp(ctx context.Context, adminUserID, appID st
 	existing, err := s.store.GetOAuthConnectorAppByID(ctx, appID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return protocol.AdminOAuthConnectorAppDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "连接器应用不存在")
+			return protocol.AdminOAuthConnectorAppDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, httpx.LocaleText(ctx, "连接器应用不存在", "Connector app not found"))
 		}
 		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
-	updated, err := s.validateAndBuildOAuthApp(adminUserID, &existing, req)
+	updated, err := s.validateAndBuildOAuthApp(ctx, adminUserID, &existing, req)
 	if err != nil {
 		return protocol.AdminOAuthConnectorAppDTO{}, err
 	}
@@ -470,14 +489,14 @@ func (s *Service) DeleteAdminOAuthApp(ctx context.Context, appID string) error {
 	return nil
 }
 
-func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.OAuthConnectorApp, req protocol.UpsertAdminOAuthConnectorAppRequest) (store.OAuthConnectorApp, error) {
+func (s *Service) validateAndBuildOAuthApp(ctx context.Context, adminUserID string, existing *store.OAuthConnectorApp, req protocol.UpsertAdminOAuthConnectorAppRequest) (store.OAuthConnectorApp, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" || utf8.RuneCountInString(name) > 40 {
-		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "应用名称长度需在 1–40 字之间")
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, "应用名称长度需在 1–40 字之间", "App name must be between 1 and 40 characters"))
 	}
 	desc := strings.TrimSpace(req.Description)
 	if utf8.RuneCountInString(desc) > 80 {
-		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "应用描述不能超过 80 字")
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, "应用描述不能超过 80 字", "App description cannot exceed 80 characters"))
 	}
 	reqIcon := strings.TrimSpace(req.Icon)
 	reqColor := strings.TrimSpace(req.Color)
@@ -489,7 +508,7 @@ func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.O
 			reqColor = protocol.NormalizeBotAvatarColor(existing.Color)
 		}
 	}
-	icon, color, err := validateConnectorIconColor(reqIcon, reqColor)
+	icon, color, err := validateConnectorIconColorCtx(ctx, reqIcon, reqColor)
 	if err != nil {
 		return store.OAuthConnectorApp{}, err
 	}
@@ -498,13 +517,13 @@ func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.O
 		configMode = protocol.OAuthConfigModeAuto
 	}
 	if configMode != protocol.OAuthConfigModeAuto && configMode != protocol.OAuthConfigModeManual {
-		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的配置模式，仅支持 auto 或 manual")
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, "无效的配置模式，仅支持 auto 或 manual", "Invalid configuration mode; only auto or manual is supported"))
 	}
 
 	opts := s.appSSRFOptions(req.AllowPrivateIP)
 	mcpURL := strings.TrimSpace(req.MCPEndpointURL)
 	if _, err := ssrfguard.ValidateURL(mcpURL, opts); err != nil {
-		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 	}
 
 	manualClientID := strings.TrimSpace(req.ManualClientID)
@@ -514,17 +533,17 @@ func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.O
 
 	if manualAuthEP != "" {
 		if _, err := ssrfguard.ValidateURL(manualAuthEP, opts); err != nil {
-			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 		}
 	}
 	if manualTokenEP != "" {
 		if _, err := ssrfguard.ValidateURL(manualTokenEP, opts); err != nil {
-			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 		}
 	}
 	if configMode == protocol.OAuthConfigModeManual {
 		if manualAuthEP == "" || manualTokenEP == "" || manualClientID == "" {
-			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "手动配置模式需要填写 Client ID、授权地址和 Token 地址")
+			return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, "手动配置模式需要填写 Client ID、授权地址和 Token 地址", "Manual mode requires Client ID, Authorization Endpoint, and Token Endpoint"))
 		}
 	}
 
@@ -695,7 +714,7 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 	mcpURL := strings.TrimSpace(req.MCPEndpointURL)
 	mcpU, err := ssrfguard.ValidateURL(mcpURL, opts)
 	if err != nil {
-		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundError(err)}, nil
+		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundErrorCtx(ctx, err)}, nil
 	}
 
 	configMode := strings.ToLower(strings.TrimSpace(req.ConfigMode))
@@ -712,26 +731,26 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 				OK:                   false,
 				AuthMode:             "manual",
 				RequiresManualClient: manualClientID == "",
-				Error:                "手动配置模式需要填写 Client ID、授权地址和 Token 地址",
+				Error:                httpx.LocaleText(ctx, "手动配置模式需要填写 Client ID、授权地址和 Token 地址", "Manual mode requires Client ID, Authorization Endpoint, and Token Endpoint"),
 			}, nil
 		}
 		authU, err := ssrfguard.ValidateURL(manualAuthEP, opts)
 		if err != nil {
-			return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+			return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundErrorCtx(ctx, err)}, nil
 		}
 		tokU, err := ssrfguard.ValidateURL(manualTokenEP, opts)
 		if err != nil {
-			return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundError(err)}, nil
+			return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatOutboundErrorCtx(ctx, err)}, nil
 		}
 		if s.oauthHTTP == nil && (s.mcpSafetyOverride == nil || s.mcpSafetyOverride.HTTPClient == nil) {
 			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, mcpU.Hostname(), mcpU.Scheme, opts); err != nil {
-				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundError(err)}, nil
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundErrorCtx(ctx, err)}, nil
 			}
 			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, authU.Hostname(), authU.Scheme, opts); err != nil {
-				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundError(err)}, nil
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundErrorCtx(ctx, err)}, nil
 			}
 			if _, err := ssrfguard.ResolveAndCheckHostForScheme(ctx, tokU.Hostname(), tokU.Scheme, opts); err != nil {
-				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundError(err)}, nil
+				return protocol.TestOAuthConnectorAppResponse{OK: false, AuthMode: "manual", Error: formatAdminOutboundErrorCtx(ctx, err)}, nil
 			}
 		}
 		return protocol.TestOAuthConnectorAppResponse{
@@ -740,32 +759,32 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 			AuthorizationEndpoint: manualAuthEP,
 			TokenEndpoint:         manualTokenEP,
 			DiscoveredScopes:      cleanScopes(req.ManualScopes),
-			Message:               "配置检测通过，授权地址校验成功",
+			Message:               httpx.LocaleText(ctx, "配置检测通过，授权地址校验成功", "Configuration check passed; authorization endpoints verified"),
 		}, nil
 	}
 
 	disc, err := s.discoverOAuthMetadata(ctx, mcpURL, req.AllowPrivateIP)
 	if err != nil {
 		if errors.Is(err, errMCPNoOAuthRequired) {
-			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msgMCPNoOAuthRequired}, nil
+			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: httpx.LocaleText(ctx, msgMCPNoOAuthRequired, msgMCPNoOAuthRequiredEn)}, nil
 		}
-		if msg := ssrfguard.AdminMessage(err); msg != "" {
+		if msg := ssrfguard.AdminMessageForLocale(err, httpx.LocaleFromContext(ctx)); msg != "" {
 			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msg}, nil
 		}
-		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: msgOAuthDiscoverFailed}, nil
+		return protocol.TestOAuthConnectorAppResponse{OK: false, Error: httpx.LocaleText(ctx, msgOAuthDiscoverFailed, msgOAuthDiscoverFailedEn)}, nil
 	}
 
 	authEP := disc.AuthEndpoint
 	if manualAuthEP != "" {
 		if _, vErr := ssrfguard.ValidateURL(manualAuthEP, opts); vErr != nil {
-			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundError(vErr)}, &disc
+			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundErrorCtx(ctx, vErr)}, &disc
 		}
 		authEP = manualAuthEP
 	}
 	tokenEP := disc.TokenEndpoint
 	if manualTokenEP != "" {
 		if _, vErr := ssrfguard.ValidateURL(manualTokenEP, opts); vErr != nil {
-			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundError(vErr)}, &disc
+			return protocol.TestOAuthConnectorAppResponse{OK: false, Error: formatOutboundErrorCtx(ctx, vErr)}, &disc
 		}
 		tokenEP = manualTokenEP
 	}
@@ -779,14 +798,14 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 			SupportsDCR:           false,
 			RequiresManualClient:  true,
 			DiscoveredScopes:      disc.Scopes,
-			Error:                 msgOAuthManualClientNeeded,
+			Error:                 httpx.LocaleText(ctx, msgOAuthManualClientNeeded, msgOAuthManualClientNeededEn),
 		}, &disc
 	}
 	authMode := "auto_dcr"
-	msg := "配置检测通过，已自动发现授权地址且支持自动注册"
+	msg := httpx.LocaleText(ctx, "配置检测通过，已自动发现授权地址且支持自动注册", "Configuration check passed; OAuth endpoints discovered with dynamic registration support")
 	if manualClientID != "" {
 		authMode = "hybrid"
-		msg = "配置检测通过，已自动发现授权地址"
+		msg = httpx.LocaleText(ctx, "配置检测通过，已自动发现授权地址", "Configuration check passed; OAuth endpoints discovered")
 	}
 	return protocol.TestOAuthConnectorAppResponse{
 		OK:                    true,
@@ -1020,12 +1039,12 @@ func (s *Service) StartOAuthWithOptions(ctx context.Context, userID, appID strin
 			disc, discErr := s.discoverOAuthMetadata(ctx, app.MCPEndpointURL, app.AllowPrivateIP)
 			if discErr != nil {
 				if errors.Is(discErr, errMCPNoOAuthRequired) {
-					return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msgMCPNoOAuthRequired)
+					return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, httpx.LocaleText(ctx, msgMCPNoOAuthRequired, msgMCPNoOAuthRequiredEn))
 				}
-				if msg := ssrfguard.UserMessage(discErr); msg != "" {
+				if msg := ssrfguard.UserMessageForLocale(discErr, httpx.LocaleFromContext(ctx)); msg != "" {
 					return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, msg)
 				}
-				return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthDiscoverFailed)
+				return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, httpx.LocaleText(ctx, msgOAuthDiscoverFailed, msgOAuthDiscoverFailedEn))
 			}
 			updated, updErr := s.store.UpdateOAuthConnectorAppDiscovery(ctx, app.ID, store.OAuthConnectorAppDiscovery{
 				ResolvedResourceURL:          disc.ResourceURL,
@@ -1062,13 +1081,13 @@ func (s *Service) StartOAuthWithOptions(ctx context.Context, userID, appID strin
 	}
 
 	if authEndpoint == "" || tokenEndpoint == "" {
-		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, msgOAuthDiscoverFailed)
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrOAuthConfigRequired, httpx.LocaleText(ctx, msgOAuthDiscoverFailed, msgOAuthDiscoverFailedEn))
 	}
 	if _, err := ssrfguard.ValidateURL(authEndpoint, opts); err != nil {
-		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 	}
 	if _, err := ssrfguard.ValidateURL(tokenEndpoint, opts); err != nil {
-		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return protocol.StartOAuthResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 	}
 
 	// Step 2: Resolve OAuth client credentials (manual > valid cached DCR > RFC 7591 DCR).
@@ -1478,7 +1497,7 @@ func (s *Service) SyncUserOAuthTools(ctx context.Context, userID, appID string) 
 
 	tools, truncated, syncErr := s.discoverUserOAuthToolsWithRetry(ctx, userID, app)
 	if syncErr != nil {
-		msg := formatOutboundError(syncErr)
+		msg := formatOutboundErrorCtx(ctx, syncErr)
 		latest, _ := s.store.GetUserOAuthConnection(ctx, userID, app.ID)
 		if latest.ID == "" {
 			latest = conn
@@ -1498,9 +1517,9 @@ func (s *Service) SyncUserOAuthTools(ctx context.Context, userID, appID string) 
 	}
 	s.publishConnectionEvent(ctx, userID, protocol.OAuthAppSourceKey(app.ID), protocol.SyncOpUpsert, "oauth", string(updated.Status))
 
-	msg := fmt.Sprintf("已同步 %d 项工具", len(tools))
+	msg := fmt.Sprintf(httpx.LocaleText(ctx, "已同步 %d 项工具", "Synced %d tools"), len(tools))
 	if truncated {
-		msg = msgToolsTruncated
+		msg = httpx.LocaleText(ctx, msgToolsTruncated, msgToolsTruncatedEn)
 	}
 	return protocol.SyncOAuthConnectorToolsResponse{
 		OK:             true,
@@ -1876,15 +1895,15 @@ func (s *Service) callUserOAuthMCPTool(ctx context.Context, userID string, app s
 		}
 	}
 	if callErr != nil {
-		msg := formatOutboundError(callErr)
+		msg := formatOutboundErrorCtx(ctx, callErr)
 		return msg, "", true, errors.New(msg)
 	}
 	summary := truncateRunes(strings.TrimSpace(text), 140)
 	if summary == "" {
 		if isErr {
-			summary = fmt.Sprintf("%s 返回错误", app.Name)
+			summary = fmt.Sprintf(httpx.LocaleText(ctx, "%s 返回错误", "%s returned an error"), app.Name)
 		} else {
-			summary = fmt.Sprintf("已在 %s 完成操作", app.Name)
+			summary = fmt.Sprintf(httpx.LocaleText(ctx, "已在 %s 完成操作", "Completed action in %s"), app.Name)
 		}
 	}
 	return text, summary, isErr, nil
@@ -1960,7 +1979,7 @@ func (s *Service) ListAdminMCPServers(ctx context.Context) (protocol.ListMCPServ
 }
 
 func (s *Service) CreateAdminMCPServer(ctx context.Context, req protocol.CreateMCPServerRequest) (protocol.MCPServerDTO, error) {
-	srv, err := s.buildNewMCPServer(protocol.MCPScopeGlobal, nil, nil, req)
+	srv, err := s.buildNewMCPServer(ctx, protocol.MCPScopeGlobal, nil, nil, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -1982,7 +2001,7 @@ func (s *Service) UpdateAdminMCPServer(ctx context.Context, id string, req proto
 	if existing.Scope != protocol.MCPScopeGlobal {
 		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "shared mcp server not found")
 	}
-	updated, err := s.applyMCPServerUpdate(existing, req)
+	updated, err := s.applyMCPServerUpdate(ctx, existing, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -2106,11 +2125,11 @@ func (s *Service) CreateUserMCPServer(ctx context.Context, userID string, req pr
 		return protocol.MCPServerDTO{}, err
 	}
 	if !policy.AllowPersonalMCP {
-		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, httpx.LocaleText(ctx, "管理员已关闭个人远端 MCP 连接功能", "Personal remote MCP connections are disabled by the administrator"))
 	}
 	req.ForceReadOnly = false // personal MCP can never bypass write confirmation via force_read_only
 	uid := userID
-	srv, err := s.buildNewMCPServer(protocol.MCPScopeUser, &uid, nil, req)
+	srv, err := s.buildNewMCPServer(ctx, protocol.MCPScopeUser, &uid, nil, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -2146,14 +2165,14 @@ func (s *Service) UpdateUserMCPServer(ctx context.Context, userID, id string, re
 		return protocol.MCPServerDTO{}, err
 	}
 	if !policy.AllowPersonalMCP {
-		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, httpx.LocaleText(ctx, "管理员已关闭个人远端 MCP 连接功能", "Personal remote MCP connections are disabled by the administrator"))
 	}
 	existing, err := s.getOwnedUserMCPServer(ctx, userID, id)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
 	req.ForceReadOnly = nil // personal MCP can never set force_read_only
-	updated, err := s.applyMCPServerUpdate(existing, req)
+	updated, err := s.applyMCPServerUpdate(ctx, existing, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -2314,12 +2333,12 @@ func (s *Service) CreateBotMCPServer(ctx context.Context, userID, botID string, 
 		return protocol.MCPServerDTO{}, err
 	}
 	if !policy.AllowPersonalMCP {
-		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, httpx.LocaleText(ctx, "管理员已关闭个人远端 MCP 连接功能", "Personal remote MCP connections are disabled by the administrator"))
 	}
 	req.ForceReadOnly = false // bot-exclusive MCP can never bypass write confirmation via force_read_only
 	uid := userID
 	bid := botID
-	srv, err := s.buildNewMCPServer(protocol.MCPScopeBot, &uid, &bid, req)
+	srv, err := s.buildNewMCPServer(ctx, protocol.MCPScopeBot, &uid, &bid, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -2361,14 +2380,14 @@ func (s *Service) UpdateBotMCPServer(ctx context.Context, userID, botID, serverI
 		return protocol.MCPServerDTO{}, err
 	}
 	if !policy.AllowPersonalMCP {
-		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "管理员已关闭个人远端 MCP 连接功能")
+		return protocol.MCPServerDTO{}, httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, httpx.LocaleText(ctx, "管理员已关闭个人远端 MCP 连接功能", "Personal remote MCP connections are disabled by the administrator"))
 	}
 	existing, err := s.getOwnedBotMCPServer(ctx, userID, botID, serverID)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
 	req.ForceReadOnly = nil // bot-exclusive MCP can never set force_read_only
-	updated, err := s.applyMCPServerUpdate(existing, req)
+	updated, err := s.applyMCPServerUpdate(ctx, existing, req)
 	if err != nil {
 		return protocol.MCPServerDTO{}, err
 	}
@@ -2495,13 +2514,13 @@ func sameURLOrigin(a, b string) bool {
 }
 
 func (s *Service) buildEphemeralTestMCPServer(ctx context.Context, scope protocol.MCPScope, userID, botID string, req protocol.TestMCPServerRequest) (store.MCPServer, error) {
-	transport, err := normalizeMCPTransport(req.Transport)
+	transport, err := normalizeMCPTransportCtx(ctx, req.Transport)
 	if err != nil {
 		return store.MCPServer{}, err
 	}
 	endpointURL := strings.TrimSpace(req.EndpointURL)
 	if _, err := ssrfguard.ValidateURL(endpointURL, s.mcpSSRFOptions(scope, req.AllowPrivateIP)); err != nil {
-		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 	}
 	authType := req.AuthType
 	if authType == "" {
@@ -2607,18 +2626,18 @@ func (s *Service) getOwnedUserMCPServer(ctx context.Context, userID, id string) 
 	return srv, nil
 }
 
-func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string, botID *string, req protocol.CreateMCPServerRequest) (store.MCPServer, error) {
+func (s *Service) buildNewMCPServer(ctx context.Context, scope protocol.MCPScope, ownerUserID *string, botID *string, req protocol.CreateMCPServerRequest) (store.MCPServer, error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "name is required")
 	}
-	transport, err := normalizeMCPTransport(req.Transport)
+	transport, err := normalizeMCPTransportCtx(ctx, req.Transport)
 	if err != nil {
 		return store.MCPServer{}, err
 	}
 	endpointURL := strings.TrimSpace(req.EndpointURL)
 	if _, err := ssrfguard.ValidateURL(endpointURL, s.mcpSSRFOptions(scope, req.AllowPrivateIP)); err != nil {
-		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+		return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 	}
 	authType := req.AuthType
 	if authType == "" {
@@ -2670,7 +2689,7 @@ func (s *Service) buildNewMCPServer(scope protocol.MCPScope, ownerUserID *string
 	}, nil
 }
 
-func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.UpdateMCPServerRequest) (store.MCPServer, error) {
+func (s *Service) applyMCPServerUpdate(ctx context.Context, existing store.MCPServer, req protocol.UpdateMCPServerRequest) (store.MCPServer, error) {
 	out := existing
 	if req.Name != nil {
 		name := strings.TrimSpace(*req.Name)
@@ -2690,11 +2709,11 @@ func (s *Service) applyMCPServerUpdate(existing store.MCPServer, req protocol.Up
 	}
 	if req.EndpointURL != nil || req.AllowPrivateIP != nil {
 		if _, err := ssrfguard.ValidateURL(out.EndpointURL, s.mcpSSRFOptions(existing.Scope, out.AllowPrivateIP)); err != nil {
-			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundError(err))
+			return store.MCPServer{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, formatOutboundErrorCtx(ctx, err))
 		}
 	}
 	if req.Transport != nil {
-		tr, err := normalizeMCPTransport(*req.Transport)
+		tr, err := normalizeMCPTransportCtx(ctx, *req.Transport)
 		if err != nil {
 			return store.MCPServer{}, err
 		}
@@ -2829,9 +2848,9 @@ func countMCPToolClassification(srv store.MCPServer, tools []protocol.MCPToolMet
 }
 
 func (s *Service) runMCPStatelessTest(ctx context.Context, srv store.MCPServer) (protocol.TestMCPServerResponse, error) {
-	errFmt := formatOutboundError
+	errFmt := func(e error) string { return formatOutboundErrorCtx(ctx, e) }
 	if srv.Scope == protocol.MCPScopeGlobal {
-		errFmt = formatAdminOutboundError
+		errFmt = func(e error) string { return formatAdminOutboundErrorCtx(ctx, e) }
 	}
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
@@ -2850,14 +2869,14 @@ func (s *Service) runMCPStatelessTest(ctx context.Context, srv store.MCPServer) 
 		ToolCount:     len(tools),
 		ReadOnlyCount: roCount,
 		WriteCount:    writeCount,
-		Message:       fmt.Sprintf("已发现 %d 项工具：%d 项只读 · %d 项写操作", len(tools), roCount, writeCount),
+		Message:       fmt.Sprintf(httpx.LocaleText(ctx, "已发现 %d 项工具：%d 项只读 · %d 项写操作", "Discovered %d tools: %d read-only · %d write"), len(tools), roCount, writeCount),
 	}, nil
 }
 
 func (s *Service) runMCPTestAndPersist(ctx context.Context, srv store.MCPServer, includeSecretMask bool) (protocol.TestMCPServerResponse, error) {
-	errFmt := formatOutboundError
+	errFmt := func(e error) string { return formatOutboundErrorCtx(ctx, e) }
 	if srv.Scope == protocol.MCPScopeGlobal {
-		errFmt = formatAdminOutboundError
+		errFmt = func(e error) string { return formatAdminOutboundErrorCtx(ctx, e) }
 	}
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
@@ -2892,7 +2911,7 @@ func (s *Service) runMCPTestAndPersist(ctx context.Context, srv store.MCPServer,
 		ToolCount:     saved.ToolCount,
 		ReadOnlyCount: roCount,
 		WriteCount:    writeCount,
-		Message:       fmt.Sprintf("已发现 %d 项工具：%d 项只读 · %d 项写操作", saved.ToolCount, roCount, writeCount),
+		Message:       fmt.Sprintf(httpx.LocaleText(ctx, "已发现 %d 项工具：%d 项只读 · %d 项写操作", "Discovered %d tools: %d read-only · %d write"), saved.ToolCount, roCount, writeCount),
 		Server:        s.toMCPServerDTO(saved, includeSecretMask),
 	}, nil
 }

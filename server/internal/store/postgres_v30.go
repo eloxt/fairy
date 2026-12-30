@@ -7,16 +7,18 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/eloxt/fairy/shared/protocol"
 )
 
-const userPushTokenCols = `id::text, user_id::text, session_id::text, device_id, platform, environment, push_token, bundle_id, quiet_hours_enabled, quiet_start_hour, quiet_end_hour, timezone, created_at, updated_at`
+const userPushTokenCols = `id::text, user_id::text, session_id::text, device_id, platform, environment, push_token, bundle_id, quiet_hours_enabled, quiet_start_hour, quiet_end_hour, timezone, locale, created_at, updated_at`
 
 func scanUserPushToken(row pgx.Row) (UserPushToken, error) {
 	var t UserPushToken
 	err := row.Scan(
 		&t.ID, &t.UserID, &t.SessionID, &t.DeviceID, &t.Platform, &t.Environment,
 		&t.PushToken, &t.BundleID, &t.QuietHoursEnabled, &t.QuietStartHour,
-		&t.QuietEndHour, &t.Timezone, &t.CreatedAt, &t.UpdatedAt,
+		&t.QuietEndHour, &t.Timezone, &t.Locale, &t.CreatedAt, &t.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return UserPushToken{}, ErrNotFound
@@ -40,6 +42,7 @@ func (s *PostgresStore) UpsertPushToken(ctx context.Context, tok UserPushToken) 
 	if strings.TrimSpace(tok.Timezone) == "" {
 		tok.Timezone = "UTC"
 	}
+	tok.Locale = protocol.NormalizeLocale(tok.Locale)
 	var saved UserPushToken
 	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
 		pgTx := tx.(*PostgresStore)
@@ -62,11 +65,11 @@ func (s *PostgresStore) UpsertPushToken(ctx context.Context, tok UserPushToken) 
 			INSERT INTO user_push_tokens (
 				id, user_id, session_id, device_id, platform, environment,
 				push_token, bundle_id, quiet_hours_enabled, quiet_start_hour,
-				quiet_end_hour, timezone
+				quiet_end_hour, timezone, locale
 			)
 			VALUES (
 				$1::uuid, $2::uuid, $3::uuid, $4, $5, $6,
-				$7, $8, $9, $10, $11, $12
+				$7, $8, $9, $10, $11, $12, $13
 			)
 			ON CONFLICT (platform, push_token) DO UPDATE SET
 				user_id = EXCLUDED.user_id,
@@ -78,11 +81,16 @@ func (s *PostgresStore) UpsertPushToken(ctx context.Context, tok UserPushToken) 
 				quiet_start_hour = EXCLUDED.quiet_start_hour,
 				quiet_end_hour = EXCLUDED.quiet_end_hour,
 				timezone = EXCLUDED.timezone,
+				locale = CASE
+					WHEN EXCLUDED.locale <> '' THEN EXCLUDED.locale
+					WHEN user_push_tokens.user_id = EXCLUDED.user_id THEN user_push_tokens.locale
+					ELSE ''
+				END,
 				updated_at = now()
 			RETURNING `+userPushTokenCols,
 			tok.ID, tok.UserID, tok.SessionID, tok.DeviceID, tok.Platform, tok.Environment,
 			tok.PushToken, tok.BundleID, tok.QuietHoursEnabled, tok.QuietStartHour,
-			tok.QuietEndHour, tok.Timezone,
+			tok.QuietEndHour, tok.Timezone, tok.Locale,
 		)
 		var scanErr error
 		saved, scanErr = scanUserPushToken(row)
@@ -121,7 +129,7 @@ func (s *PostgresStore) ListActivePushTokensByUserID(ctx context.Context, userID
 	rows, err := s.db.Query(ctx, `
 		SELECT t.id::text, t.user_id::text, t.session_id::text, t.device_id, t.platform,
 		       t.environment, t.push_token, t.bundle_id, t.quiet_hours_enabled,
-		       t.quiet_start_hour, t.quiet_end_hour, t.timezone, t.created_at, t.updated_at
+		       t.quiet_start_hour, t.quiet_end_hour, t.timezone, t.locale, t.created_at, t.updated_at
 		FROM user_push_tokens t
 		INNER JOIN user_sessions s ON s.id = t.session_id
 		INNER JOIN users u ON u.id = t.user_id

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/config"
@@ -1775,5 +1776,132 @@ func TestR2_P2_1_ManualModePathBasedIssAllowedAndAutoModeStrictPathRejected(t *t
 	cbExact := svc.HandleOAuthCallback(ctx, "code-2", uAuto2.Query().Get("state"), "", "", srv.URL+"/as")
 	if !cbExact.Success {
 		t.Fatalf("R2-P2-1: auto-discovery mode must accept exact matching iss, got %+v", cbExact)
+	}
+}
+
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestV32_HumanizeMCPApprovalAndLocaleAwareProvider(t *testing.T) {
+	tool := protocol.MCPToolMeta{
+		Name:  "create_issue",
+		Title: "Create Issue",
+	}
+	rawArgs := json.RawMessage(`{"title":"Fix login","repo":"fairy","draft":true,"tags":["bug","i18n"]}`)
+
+	// 1. Direct HumanizeMCPApprovalForLocale checks
+	zhTitle, zhFields, zhRisk := HumanizeMCPApprovalForLocale("GitHub", tool, false, rawArgs, protocol.LocaleZhCN)
+	if zhTitle != "在 GitHub 执行「Create Issue」" || zhRisk != protocol.ToolApprovalRiskWrite {
+		t.Fatalf("zh HumanizeMCPApproval = (%q, %v)", zhTitle, zhRisk)
+	}
+	enTitle, enFields, enRisk := HumanizeMCPApprovalForLocale("GitHub", tool, true, rawArgs, protocol.LocaleEn)
+	if enTitle != `Run "Create Issue" in GitHub` || enRisk != protocol.ToolApprovalRiskDestructive {
+		t.Fatalf("en HumanizeMCPApproval = (%q, %v)", enTitle, enRisk)
+	}
+	if containsHanRune(enTitle) {
+		t.Fatalf("en HumanizeMCPApproval title leaked Han runes: %q", enTitle)
+	}
+	enFieldMap := map[string]string{}
+	for _, f := range enFields {
+		if containsHanRune(f.Label) || containsHanRune(f.Value) {
+			t.Fatalf("en field leaked Han runes: %+v", f)
+		}
+		enFieldMap[f.Label] = f.Value
+	}
+	if enFieldMap["Title"] != "Fix login" || enFieldMap["Repository"] != "fairy" || enFieldMap["Draft"] != "Yes" || enFieldMap["Tags"] != "bug, i18n" {
+		t.Fatalf("unexpected en fields: %+v", enFields)
+	}
+	if len(zhFields) != len(enFields) {
+		t.Fatalf("zh/en field count mismatch: %d vs %d", len(zhFields), len(enFields))
+	}
+
+	// Empty args fallback label ("操作" vs "Action")
+	_, emptyZh, _ := HumanizeMCPApprovalForLocale("GitHub", tool, false, nil, protocol.LocaleZhCN)
+	_, emptyEn, _ := HumanizeMCPApprovalForLocale("GitHub", tool, false, nil, protocol.LocaleEn)
+	if len(emptyZh) != 1 || emptyZh[0].Label != "操作" {
+		t.Fatalf("empty zh fields = %+v", emptyZh)
+	}
+	if len(emptyEn) != 1 || emptyEn[0].Label != "Action" {
+		t.Fatalf("empty en fields = %+v", emptyEn)
+	}
+
+	// 2. ExternalToolProvider.InspectTool & validation errors honor ctx locale without changing structured fields or error codes.
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	user, bot := seedActiveUserAndBot(t, st, "v32-i18n@fairy.test")
+	now := time.Now().UTC()
+	uid := user.ID
+	srvRow, err := st.CreateMCPServer(context.Background(), store.MCPServer{
+		ID:          "srv-i18n-1",
+		Scope:       protocol.MCPScopeUser,
+		OwnerUserID: &uid,
+		Name:        "Linear",
+		EndpointURL: "https://mcp.linear.app/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		IsEnabled:   true,
+		DiscoveredTools: []protocol.MCPToolMeta{
+			{
+				Name:  "create_issue",
+				Title: "Create Issue",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"title": map[string]any{"type": "string"}},
+				},
+			},
+		},
+		ToolCount: 1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("CreateMCPServer: %v", err)
+	}
+
+	prov := svc.NewToolProvider()
+	safeToolName := mcpclient.SafeToolName(srvRow.ID, "create_issue")
+	enCtx := httpx.WithLocale(context.Background(), protocol.LocaleEn)
+	zhCtx := httpx.WithLocale(context.Background(), protocol.LocaleZhCN)
+
+	inspEn := prov.InspectTool(enCtx, agent.ExecutionContext{UserID: user.ID, BotID: bot.ID}, llm.ToolCall{
+		ID:        "c1",
+		Name:      safeToolName,
+		Arguments: json.RawMessage(`{"title":"Ship V3.2"}`),
+	})
+	if !inspEn.Found || !inspEn.RequiresApproval {
+		t.Fatalf("expected Found & RequiresApproval, got %+v", inspEn)
+	}
+	if inspEn.SourceKey != protocol.MCPSourceKey(srvRow.ID) || inspEn.ServiceLabel != "Linear" {
+		t.Fatalf("structured identifiers must remain intact: %+v", inspEn)
+	}
+	if inspEn.HumanTitle != `Run "Create Issue" in Linear` || inspEn.DisplayStatus != "Using Linear…" || containsHanRune(inspEn.HumanTitle) || containsHanRune(inspEn.DisplayStatus) {
+		t.Fatalf("expected English approval inspection, got %+v", inspEn)
+	}
+
+	inspZh := prov.InspectTool(zhCtx, agent.ExecutionContext{UserID: user.ID, BotID: bot.ID}, llm.ToolCall{
+		ID:        "c1",
+		Name:      safeToolName,
+		Arguments: json.RawMessage(`{"title":"Ship V3.2"}`),
+	})
+	if inspZh.HumanTitle != "在 Linear 执行「Create Issue」" || inspZh.DisplayStatus != "正在使用 Linear…" {
+		t.Fatalf("expected Chinese approval inspection, got %+v", inspZh)
+	}
+
+	// 3. Validation error under en context returns English message while keeping protocol.ErrValidation code intact.
+	_, sseErr := svc.CreateUserMCPServer(enCtx, user.ID, protocol.CreateMCPServerRequest{
+		Name:        "Bad SSE",
+		EndpointURL: "https://mcp.example.com/sse",
+		Transport:   "sse",
+	})
+	var appErr *httpx.AppError
+	if !errors.As(sseErr, &appErr) || appErr.Code != protocol.ErrValidation {
+		t.Fatalf("expected ErrValidation for SSE, got %v", sseErr)
+	}
+	if appErr.Message != msgSSERemovedEn || containsHanRune(appErr.Message) {
+		t.Fatalf("expected English SSE error message, got %q", appErr.Message)
 	}
 }
