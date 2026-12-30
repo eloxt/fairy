@@ -247,7 +247,7 @@ func parseImageAttachment(filename, mimeType, shaHex string, data []byte) (*Pars
 	}
 
 	wVal, hVal := w, h
-	summary := fmt.Sprintf("[图片: %s (%dx%d)]", filename, w, h)
+	summary := fmt.Sprintf("[Image: %s (%dx%d)]", filename, w, h)
 	return &ParsedAttachment{
 		Kind:               protocol.AttachmentKindImage,
 		Filename:           filename,

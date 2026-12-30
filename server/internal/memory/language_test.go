@@ -218,3 +218,106 @@ func TestV221_AC12_SleepSynthesisInjectsLanguageDirectiveForChineseAndOmitsForEn
 		t.Fatalf("did not expect CJK LANGUAGE directive for English source memories, got:\n%s", enUser)
 	}
 }
+
+func TestV221_R2_P1_1_MajorityLanguageDoesNotLetMinorityChineseHijackEnglish(t *testing.T) {
+	// 5 English + 1 Chinese -> must return "" (strict majority denominator includes non-CJK items).
+	fiveEnOneCn := []string{
+		"User prefers Go with PostgreSQL for backend APIs.",
+		"User deploys production workloads on Linux arm64 containers.",
+		"User dislikes verbose greetings in technical replies.",
+		"User works in Pacific time zone.",
+		"User tracks tasks in Linear.",
+		"用户平时喜欢喝手冲黑咖啡",
+	}
+	if got := DetectMemoriesMajorityLanguage(fiveEnOneCn); got != "" {
+		t.Fatalf("5 English + 1 Chinese must return empty lang, got %q", got)
+	}
+
+	// 5 Chinese + 1 English -> strict Chinese majority -> "Chinese".
+	fiveCnOneEn := []string{
+		"用户目前常驻上海从事后端研发",
+		"用户偏好使用 Go 语言且禁用 CGO",
+		"用户主数据库使用 PostgreSQL 16",
+		"用户习惯在周五下午做周报复盘",
+		"用户喜欢简洁直接的回复风格",
+		"User keeps dotfiles in a private GitHub repository.",
+	}
+	if got := DetectMemoriesMajorityLanguage(fiveCnOneEn); got != "Chinese" {
+		t.Fatalf("5 Chinese + 1 English must return Chinese, got %q", got)
+	}
+
+	// All English + small Chinese quote -> must return "".
+	enWithQuote := []string{
+		"User asked how to pronounce \"你好\" naturally.",
+		"User is preparing a presentation for an international engineering summit.",
+		"User prefers concise bullet summaries.",
+	}
+	if got := DetectMemoriesMajorityLanguage(enWithQuote); got != "" {
+		t.Fatalf("all English + small Chinese quote must return empty lang, got %q", got)
+	}
+}
+
+func TestV221_R2_P1_2_ExtractPureUserTextStripsV221EnglishTimeHeaders(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "v221_sent_on_header",
+			raw:  "[Sent on 2026-12-20; resolved time references: \"next Friday\"=2026-12-25]\n下周五提醒我开会",
+			want: "下周五提醒我开会",
+		},
+		{
+			name: "v221_sent_date_header",
+			raw:  "[sent_date=2026-12-20, time_clues: \"tomorrow\"=2026-12-21]\n明天下午三点见",
+			want: "明天下午三点见",
+		},
+		{
+			name: "legacy_cn_header",
+			raw:  "[消息发送于 2026-12-20，时间线索：明天=2026-12-21]\n记得带充电器",
+			want: "记得带充电器",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ExtractPureUserText(tc.raw)
+			if got != tc.want {
+				t.Fatalf("ExtractPureUserText() = %q, want %q", got, tc.want)
+			}
+			// Stripping the long English header ensures short Chinese messages still detect as Chinese.
+			if lang := DetectPrimaryMemoryLanguage(got); lang != "Chinese" {
+				t.Fatalf("DetectPrimaryMemoryLanguage(%q) = %q, want Chinese", got, lang)
+			}
+		})
+	}
+}
+
+func TestV221_R2_P2_3_IsCodeishTokenBoundaryPrecision(t *testing.T) {
+	// Outer sentence punctuation on short English words must NOT cause them to be ignored as codeish.
+	for _, tok := range []string{"Hi.", "Yes.", "OK.", "Go.", "(optional).", "\"hello\"!"} {
+		if isCodeishToken(tok) {
+			t.Fatalf("natural-language token %q should NOT be classified as codeish", tok)
+		}
+	}
+	// Actual code/path/camelCase/PascalCase tokens MUST be classified as codeish.
+	for _, tok := range []string{".env", "./run.sh", "foo.bar", "foo()", "foo(bar)", "camelCaseVar", "PascalCaseType", "DetectPrimaryMemoryLanguage", "snake_case_id", "[msg:123]"} {
+		if !isCodeishToken(tok) {
+			t.Fatalf("codeish token %q MUST be classified as codeish", tok)
+		}
+	}
+
+	// Short punctuated English with a Chinese quote must NOT be misclassified as Chinese.
+	if got := DetectPrimaryMemoryLanguage(`Yes. OK. Let's check "你好".`); got != "" {
+		t.Fatalf("punctuated English with short Chinese quote misclassified as %q", got)
+	}
+	if got := DetectPrimaryMemoryLanguage(`Yes. OK. Go. Hi. Let's check "你好世界".`); got != "" {
+		t.Fatalf("punctuated English with 4-char Chinese quote misclassified as %q", got)
+	}
+
+	// Chinese technical sentence with unbackticked camelCase / PascalCase identifiers must still detect as Chinese.
+	if got := DetectPrimaryMemoryLanguage("请排查 DetectPrimaryMemoryLanguage 和 buildUserContextPrompt 以及 handleTopicCompact 的逻辑"); got != "Chinese" {
+		t.Fatalf("Chinese technical sentence with camelCase/PascalCase identifiers = %q, want Chinese", got)
+	}
+}

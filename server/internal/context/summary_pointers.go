@@ -494,12 +494,57 @@ func ValidateAndSanitizeSummaryPointers(
 		if body == "-" || body == "*" || body == "•" {
 			continue
 		}
+		// Clean dangling separators on "Refs:" lines after stripping hallucinated pointers,
+		// and drop the entire line if no valid references remain.
+		if len(body) >= 5 && strings.EqualFold(body[:5], "Refs:") {
+			cleanedRefs := cleanRefsLineBody(body[5:])
+			if cleanedRefs == "" {
+				continue
+			}
+			body = cleanedRefs
+		}
 		body = strings.ReplaceAll(body, "- ,", "-")
 		body = strings.ReplaceAll(body, "- ;", "-")
 		body = strings.ReplaceAll(body, "- ；", "-")
 		cleanedLines = append(cleanedLines, prefix+body)
 	}
 	return strings.TrimSpace(strings.Join(cleanedLines, "\n")), stats
+}
+
+func cleanRefsLineBody(rest string) string {
+	var parts []string
+	var cur strings.Builder
+	depth := 0
+	for _, r := range rest {
+		switch r {
+		case '[':
+			depth++
+			cur.WriteRune(r)
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+			cur.WriteRune(r)
+		case ',', ';', '，', '；':
+			if depth == 0 {
+				if p := strings.TrimSpace(cur.String()); p != "" {
+					parts = append(parts, p)
+				}
+				cur.Reset()
+				continue
+			}
+			cur.WriteRune(r)
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if p := strings.TrimSpace(cur.String()); p != "" {
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Refs: " + strings.Join(parts, ", ")
 }
 
 // FormatMessagePointer formats a verified message pointer tag in user-local YYYY-MM-DD HH:MM.
@@ -746,8 +791,9 @@ func ExtractSectionLines(summary, heading string) []string {
 				continue
 			}
 			if inSection {
-				break
+				inSection = false
 			}
+			continue
 		}
 		if inSection && trimmed != "" {
 			out = append(out, trimmed)

@@ -369,3 +369,86 @@ func TestV221_AC09_DualMarkerBackwardCompatForFoldingAndStripImages(t *testing.T
 		t.Fatalf("fresh tool image should be stripped with EN placeholder, got %+v", stripped[2].ToolResult)
 	}
 }
+
+func TestV221_R2_P2_1_ScannedPDFFallbackToLLMIsPureEnglish(t *testing.T) {
+	a := NewAssembler(nil, nil, nil)
+	budget := &multimodalBudget{remainingImages: 0, remainingDocTokens: 4000}
+
+	// Even when att.ParseWarning stores a UI-facing Chinese warning, the LLM-facing
+	// <user_attachment> block must stay 100% pure English.
+	scannedAtt := store.Attachment{
+		ID:           "att-scan-r2",
+		Filename:     "contract.pdf",
+		Kind:         protocol.AttachmentKindDocument,
+		IsScannedPDF: true,
+		ParseWarning: protocol.ScannedPDFUnreadableWarning,
+	}
+	block, parts := a.renderDocumentAttachment(stdctx.Background(), scannedAtt, "review clauses", false, budget)
+	if len(parts) != 0 {
+		t.Fatalf("expected no image parts without vision, got %d", len(parts))
+	}
+	if containsCJK(block) {
+		t.Fatalf("LLM-facing scanned PDF fallback must contain 0 CJK, got:\n%s", block)
+	}
+	if !strings.Contains(block, "scanned or image-only PDF") {
+		t.Fatalf("expected English scanned PDF fallback notice, got:\n%s", block)
+	}
+
+	// Encrypted scanned PDF also emits pure English notice.
+	encAtt := scannedAtt
+	encAtt.IsEncrypted = true
+	encBlock, _ := a.renderDocumentAttachment(stdctx.Background(), encAtt, "review", false, budget)
+	if containsCJK(encBlock) || !strings.Contains(encBlock, "password-protected and encrypted") {
+		t.Fatalf("LLM-facing encrypted PDF fallback must be pure English, got:\n%s", encBlock)
+	}
+}
+
+func TestV221_R2_P2_2_SanitizeSummaryPointersDropsEmptyRefsAndCleansCommas(t *testing.T) {
+	allowedMsg := map[string]struct{}{
+		"11111111-1111-4111-8111-111111111111": {},
+	}
+	allowedAtt := map[string]struct{}{
+		"22222222-2222-4222-8222-222222222222": {},
+	}
+
+	// 1. All refs hallucinated -> entire Refs: line dropped (never leaves "Refs: ,").
+	allFake := "Discussed weekend travel ideas.\nRefs: [msg:99999999-9999-4999-8999-999999999999 | 2026-12-20 10:00], [att:88888888-8888-4888-8888-888888888888 | fake.pdf]"
+	sanitized, stats := ValidateAndSanitizeSummaryPointers(allFake, allowedMsg, allowedAtt, 4)
+	if stats.StrippedHallucinated != 2 || stats.Kept != 0 {
+		t.Fatalf("unexpected sanitize stats: %+v", stats)
+	}
+	if strings.Contains(sanitized, "Refs:") {
+		t.Fatalf("empty Refs: line must be dropped completely, got:\n%s", sanitized)
+	}
+	if sanitized != "Discussed weekend travel ideas." {
+		t.Fatalf("unexpected sanitized brief: %q", sanitized)
+	}
+
+	// 2. Mixed valid + fake refs (including a comma inside a valid attachment filename) -> clean separator, no dangling comma.
+	mixed := "Reviewed Q3/Q4 report.\nRefs: [msg:99999999-9999-4999-8999-999999999999], [msg:11111111-1111-4111-8111-111111111111 | 2026-12-20 10:00], [att:88888888-8888-4888-8888-888888888888], [att:22222222-2222-4222-8222-222222222222 | Q3, Q4.pdf]"
+	sanitizedMixed, statsMixed := ValidateAndSanitizeSummaryPointers(mixed, allowedMsg, allowedAtt, 4)
+	if statsMixed.StrippedHallucinated != 2 || statsMixed.Kept != 2 {
+		t.Fatalf("unexpected mixed sanitize stats: %+v", statsMixed)
+	}
+	wantMixed := "Reviewed Q3/Q4 report.\nRefs: [msg:11111111-1111-4111-8111-111111111111 | 2026-12-20 10:00], [att:22222222-2222-4222-8222-222222222222 | Q3, Q4.pdf]"
+	if sanitizedMixed != wantMixed {
+		t.Fatalf("mixed Refs cleanup mismatch:\ngot:\n%s\nwant:\n%s", sanitizedMixed, wantMixed)
+	}
+}
+
+func TestV221_R2_P2_4_ExtractSectionLinesMergesMixedLegacyAndEnglishDuplicateSections(t *testing.T) {
+	mixedCheckpoint := "## 当前目标\n- 完成首阶段上线\n\n" +
+		"## 已敲定结论与约束\n- 数据库固定 PostgreSQL 16\n\n" +
+		"## Conversation Recap\n- Completed stage 1 rollout and started stage 2.\n\n" +
+		"## Key Facts, Decisions & Constraints\n- CGO must stay disabled in production builds.\n\n" +
+		"## Open Threads\n- Verify canary latency\n"
+
+	decisions := ExtractSectionLines(mixedCheckpoint, SectionHeaderDecisions)
+	joined := strings.Join(decisions, "\n")
+	if !strings.Contains(joined, "数据库固定 PostgreSQL 16") || !strings.Contains(joined, "CGO must stay disabled") {
+		t.Fatalf("expected merged items from both legacy CN and new EN decision sections, got: %v", decisions)
+	}
+	if strings.Contains(joined, "Verify canary latency") || strings.Contains(joined, "Completed stage 1") {
+		t.Fatalf("ExtractSectionLines leaked unrelated sections into decisions: %v", decisions)
+	}
+}

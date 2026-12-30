@@ -16,12 +16,14 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"unicode"
 
 	"golang.org/x/text/encoding/simplifiedchinese"
 	xunicode "golang.org/x/text/encoding/unicode"
 	"golang.org/x/text/transform"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -501,5 +503,61 @@ func TestPrepareImagesForLLMWithMaxSlices_R1_P23_PreservesTailAndBoundsAggregate
 	}
 	if totalBytes > llmMultiSliceAggregateBudgetBytes {
 		t.Fatalf("aggregate multi-slice raw bytes %d exceed %d", totalBytes, llmMultiSliceAggregateBudgetBytes)
+	}
+}
+
+func containsHanAttachment(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestV221_R2_P1_3_And_P2_1_ImagePlaceholderAndPDFParseWarningPureEnglish(t *testing.T) {
+	ctx := context.Background()
+
+	// P1-3: Image attachment SummaryPlaceholder must be pure English "[Image: ... (WxH)]" with 0 CJK.
+	img := image.NewNRGBA(image.Rect(0, 0, 24, 16))
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	parsedImg, err := ParseUpload(ctx, "sample_chart.png", "image/png", pngBuf.Bytes())
+	if err != nil {
+		t.Fatalf("ParseUpload image: %v", err)
+	}
+	wantPlaceholder := "[Image: sample_chart.png (24x16)]"
+	if parsedImg.SummaryPlaceholder != wantPlaceholder {
+		t.Fatalf("image SummaryPlaceholder = %q, want %q", parsedImg.SummaryPlaceholder, wantPlaceholder)
+	}
+	if containsHanAttachment(parsedImg.SummaryPlaceholder) {
+		t.Fatalf("image SummaryPlaceholder contains CJK: %q", parsedImg.SummaryPlaceholder)
+	}
+
+	// P2-1: Malformed PDF warning in doc_reader / attachment_read output must be pure English (0 CJK).
+	corruptPDF := []byte("%PDF-1.7\nnot a valid xref or trailer structure\n%%EOF\n")
+	attRow := &store.Attachment{
+		ID:       "att-corrupt-r2",
+		Filename: "broken.pdf",
+		MIMEType: "application/pdf",
+	}
+	doc, err := parsePDFDocument(ctx, attRow, corruptPDF)
+	if err != nil {
+		t.Fatalf("parsePDFDocument unexpected error: %v", err)
+	}
+	if doc.PDFParseWarning == "" {
+		t.Fatalf("expected non-empty PDFParseWarning for malformed PDF")
+	}
+	if containsHanAttachment(doc.PDFParseWarning) {
+		t.Fatalf("doc.PDFParseWarning contains CJK: %q", doc.PDFParseWarning)
+	}
+	readRes := (&AttachmentToolProvider{}).readPDF(ctx, AttachmentToolContext{}, attRow, doc, corruptPDF, AttachmentReadArgs{Offset: 1, Limit: 5}, true)
+	if containsHanAttachment(readRes.Content) {
+		t.Fatalf("attachment_read output for malformed PDF contains CJK:\n%s", readRes.Content)
+	}
+	if !strings.Contains(readRes.Content, doc.PDFParseWarning) {
+		t.Fatalf("attachment_read output missing English PDFParseWarning:\n%s", readRes.Content)
 	}
 }

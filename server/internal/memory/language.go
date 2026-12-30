@@ -85,23 +85,52 @@ func DetectPrimaryMemoryLanguage(text string) string {
 }
 
 func isCodeishToken(tok string) bool {
-	if strings.Contains(tok, "://") {
+	if strings.Contains(tok, "://") || strings.Contains(tok, "()") {
 		return true
 	}
-	return strings.ContainsAny(tok, `/\._`+"`"+`~=$@{}<>[]|#`)
+	// Strip outer natural-language punctuation (preserving leading '.' so dotfiles like
+	// ".env" / "./run.sh" remain codeish, and preserving brackets so "[msg:id]" remains codeish).
+	trimmed := strings.TrimLeft(tok, "\"'(“‘（")
+	trimmed = strings.TrimRight(trimmed, ".,!?:;\"')”’。，！？：；）")
+	if trimmed == "" {
+		return false
+	}
+	if strings.ContainsAny(trimmed, `/\._`+"`"+`~=$@{}<>[]|#()`) {
+		return true
+	}
+	// Detect unbackticked camelCase / PascalCase identifiers via an internal ASCII
+	// lowercase -> uppercase transition in O(n) time.
+	prevLower := false
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b >= 'A' && b <= 'Z' {
+			if prevLower {
+				return true
+			}
+			prevLower = false
+		} else if b >= 'a' && b <= 'z' {
+			prevLower = true
+		} else {
+			prevLower = false
+		}
+	}
+	return false
 }
 
 // DetectMemoriesMajorityLanguage determines the dominant CJK language across a slice
-// of memory or message texts. It counts per-item detections first and falls back to
-// pooling all texts together so multiple short CJK items still trigger the lock.
+// of memory or message texts. A CJK language wins by vote only when it accounts for a
+// strict majority of all non-empty items (so a single CJK note cannot hijack an English
+// cluster); otherwise it falls back to pooling all items by total natural-language ratio.
 func DetectMemoriesMajorityLanguage(contents []string) string {
 	counts := make(map[string]int, 3)
+	totalNonEmpty := 0
 	var pooled strings.Builder
 	for _, c := range contents {
 		trimmed := strings.TrimSpace(c)
 		if trimmed == "" {
 			continue
 		}
+		totalNonEmpty++
 		if pooled.Len() > 0 {
 			pooled.WriteByte('\n')
 		}
@@ -110,11 +139,8 @@ func DetectMemoriesMajorityLanguage(contents []string) string {
 			counts[lang]++
 		}
 	}
-	if len(counts) == 0 {
-		if pooled.Len() == 0 {
-			return ""
-		}
-		return DetectPrimaryMemoryLanguage(pooled.String())
+	if totalNonEmpty == 0 {
+		return ""
 	}
 	bestLang := ""
 	bestCount := 0
@@ -124,7 +150,10 @@ func DetectMemoriesMajorityLanguage(contents []string) string {
 			bestCount = counts[candidate]
 		}
 	}
-	return bestLang
+	if bestCount*2 > totalNonEmpty {
+		return bestLang
+	}
+	return DetectPrimaryMemoryLanguage(pooled.String())
 }
 
 // MemoryExtractionLanguageDirective returns an explicit LANGUAGE: constraint line to

@@ -234,9 +234,11 @@ func (a *Assembler) renderDocumentAttachment(
 			)
 			return block, pageParts
 		}
-		notice := strings.TrimSpace(att.ParseWarning)
-		if notice == "" {
-			notice = protocol.ScannedPDFUnreadableWarning
+		// Keep LLM-facing scanned/encrypted PDF fallback purely in English; never leak UI-localized
+		// att.ParseWarning / protocol.ScannedPDFUnreadableWarning into the model prompt.
+		notice := "This document is a scanned or image-only PDF with no extractable text, and page images could not be attached for the current model. Inform the user honestly that you cannot read the scanned pages directly."
+		if att.IsEncrypted {
+			notice = "This PDF is password-protected and encrypted; its text cannot be extracted. Inform the user honestly and ask for an unencrypted copy or exported text."
 		}
 		block := fmt.Sprintf(
 			"<user_attachment filename=%q kind=\"document\" scanned_pdf=\"true\">\n%s\n%s\n</user_attachment>",

@@ -55,6 +55,8 @@ var (
 
 	systemNoteLinePrefixes = []string{
 		"[message sent-at:",
+		"[sent on ",
+		"[sent_date=",
 		"[消息发送于",
 		"[this message arrived while you were busy",
 		"[scheduled routine trigger]",
