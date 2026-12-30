@@ -77,7 +77,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 							ui.Column().Style(s.Width(96), s.Align(s.Center), s.Gap(6)).Children(func() {
 								box := ui.Box().Style(s.Size(72))
 								box.Draw(func(p *ui.Painter, r ui.Rect) {
-									pose := staticPoseForMood(item.ID, colorID, dark, 68, 72, BotMoodIdle, 0)
+									pose := staticPoseForMood(item.ID, colorID, dark, 68, 72, BotMoodIdle, 0, RestPoseLookUpRight)
 									vals := botAvatar3DShader.NewValues()
 									drawBot3DLive(p, r, vals, pose)
 								})
@@ -122,7 +122,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 								shID := shapeID
 								box := ui.Box().Style(s.Size(58))
 								box.Draw(func(p *ui.Painter, r ui.Rect) {
-									pose := staticPoseForMood(shID, colPreset.ID, dark, 54, 58, BotMoodIdle, 0)
+									pose := staticPoseForMood(shID, colPreset.ID, dark, 54, 58, BotMoodIdle, 0, RestPoseLookUpRight)
 									vals := botAvatar3DShader.NewValues()
 									drawBot3DLive(p, r, vals, pose)
 								})
@@ -195,7 +195,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 								ui.Column().Style(s.Width(116), s.Align(s.Center), s.Gap(6)).Children(func() {
 									box := ui.Box().Style(s.Size(72))
 									box.Draw(func(p *ui.Painter, r ui.Rect) {
-										pose := staticPoseForMood("clover", item.Col, isDark, 64, 72, item.Mood, 0)
+										pose := staticPoseForMood("clover", item.Col, isDark, 64, 72, item.Mood, 0, RestPoseCenter)
 										vals := botAvatar3DShader.NewValues()
 										drawBot3DLive(p, r, vals, pose)
 									})
@@ -308,7 +308,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 											} else if item.ID == "sparkle" {
 												ring = 1 // show hover ring state
 											}
-											pose := staticPoseForMood(item.ID, selColD.Peek(), true, 36, 46, BotMoodIdle, ring)
+											pose := staticPoseForMood(item.ID, selColD.Peek(), true, 36, 46, BotMoodIdle, ring, RestPoseLookUpRight)
 											vals := botAvatar3DShader.NewValues()
 											drawBot3DLive(p, rect, vals, pose)
 										})
@@ -515,4 +515,122 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 			saveTesterPNG(t, tt, outDir, tc.file)
 		}
 	})
+}
+
+// TestGenerateV2172VisualVerifySheet renders the single V2.17.2 verification sheet (14 shapes 2x7 LookUpRight
+// + large tablet Center vs LookUpRight vs LookUpLeft comparison) when FAIRY_V2172_VERIFY_PATH is set.
+func TestGenerateV2172VisualVerifySheet(t *testing.T) {
+	outPath := os.Getenv("FAIRY_V2172_VERIFY_PATH")
+	if outPath == "" {
+		t.Skip("set FAIRY_V2172_VERIFY_PATH to render V2.17.2 visual verification PNG")
+	}
+	ResetBotAvatar3DCache()
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Padding(20),
+			s.Gap(16),
+			s.Background(s.Hex("#ECECEC")),
+		).Children(func() {
+			// Top Panel: Tablet large comparison (Center vs LookUpRight vs LookUpLeft)
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(18, 22),
+				s.Gap(14),
+				s.Radius(16),
+				s.Background(s.Hex("#FFFFFF")),
+				s.BorderWidth(1),
+				s.BorderColor(s.RGBA(0, 0, 0, 0.08)),
+			).Children(func() {
+				ui.Text("Fairy V2.17.2 — Tablet Large Comparison (Center · LookUpRight · LookUpLeft · Rose #F93498 · 120px @2x)").
+					Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#171717")))
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceAround), s.Align(s.Center)).Children(func() {
+					variants := []struct {
+						title string
+						sub   string
+						pose  bot3DPose
+					}{
+						{
+							title: "Center (RestPoseCenter)",
+							sub:   "RestRoll -15° · Δθ_persp = 0°",
+							pose:  staticPoseForMood("tablet", "rose", false, 112, 120, BotMoodIdle, 0, RestPoseCenter),
+						},
+						{
+							title: "LookUpRight (Sidebar Default)",
+							sub:   "yaw +25°, pitch +25° · eye ≈ -26.2°",
+							pose:  staticPoseForMood("tablet", "rose", false, 112, 120, BotMoodIdle, 0, RestPoseLookUpRight),
+						},
+						{
+							title: "LookUpLeft (Hover Mirror)",
+							sub:   "yaw -25°, pitch +25° · shear flips +11.2°",
+							pose: func() bot3DPose {
+								p := defaultBot3DPose("tablet", "rose", false, 112, 120)
+								p.GazeX = -restLookUpRightGazeX
+								p.GazeY = restLookUpRightGazeY
+								p.YawDeg = -restLookUpRightYawDeg
+								p.PitchDeg = restLookUpRightPitchDeg
+								return p
+							}(),
+						},
+					}
+					for _, v := range variants {
+						item := v
+						ui.Column().Style(s.Width(220), s.Align(s.Center), s.Gap(6)).Children(func() {
+							box := ui.Box().Style(s.Size(120))
+							box.Draw(func(p *ui.Painter, r ui.Rect) {
+								vals := botAvatar3DShader.NewValues()
+								drawBot3DLive(p, r, vals, item.pose)
+							})
+							ui.Text(item.title).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#171717")), s.SingleLine(true))
+							ui.Text(item.sub).Style(s.FontSize(10.5), s.TextColor(s.Hex("#666666")), s.SingleLine(true))
+						})
+					}
+				})
+			})
+
+			// Bottom Panel: All 14 Shapes in 2x7 Grid at LookUpRight
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(18, 22),
+				s.Gap(14),
+				s.Radius(16),
+				s.Background(s.Hex("#FFFFFF")),
+				s.BorderWidth(1),
+				s.BorderColor(s.RGBA(0, 0, 0, 0.08)),
+			).Children(func() {
+				ui.Text("Fairy V2.17.2 — All 14 Shapes 2×7 LookUpRight Grid (Unified CCW RestRoll + Local Eyes + SDF Anti-Clip · 68px @2x)").
+					Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#171717")))
+				for row := 0; row < 2; row++ {
+					rIdx := row
+					ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+						for col := 0; col < 7; col++ {
+							sh := bot3DShapePresets[rIdx*7+col]
+							cID := botColorPresets[(rIdx*7+col+1)%len(botColorPresets)].ID
+							if sh.ID == "clover" {
+								cID = "graphite"
+							} else if sh.ID == "tablet" {
+								cID = "rose"
+							}
+							item := sh
+							colorID := cID
+							ui.Column().Style(s.Width(98), s.Align(s.Center), s.Gap(5)).Children(func() {
+								box := ui.Box().Style(s.Size(72))
+								box.Draw(func(p *ui.Painter, r ui.Rect) {
+									pose := staticPoseForMood(item.ID, colorID, false, 68, 72, BotMoodIdle, 0, RestPoseLookUpRight)
+									vals := botAvatar3DShader.NewValues()
+									drawBot3DLive(p, r, vals, pose)
+								})
+								ui.Text(item.Name+" ("+item.ID+")").Style(s.FontSize(11), s.TextColor(s.Hex("#555555")), s.SingleLine(true))
+							})
+						}
+					})
+				}
+			})
+		})
+	}, 840, 560)
+	tt.SetScale(2)
+	tt.Frame()
+	saveTesterPNG(t, tt, filepath.Dir(outPath), filepath.Base(outPath))
 }

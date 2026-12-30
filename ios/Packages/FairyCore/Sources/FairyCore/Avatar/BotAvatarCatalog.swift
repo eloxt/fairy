@@ -66,27 +66,27 @@ public enum BotAvatarShape: String, CaseIterable, Sendable, Codable, Equatable, 
         }
     }
 
-    /// Resting Z-axis roll angle in degrees (`desktop/bot_avatar_3d.go` `bot3DShapeDefs`).
+    /// Resting CCW Z-axis roll angle in degrees (`desktop/bot_avatar_3d.go` V2.17.2 `bot3DShapePresets`).
     public var restRollDegrees: Double {
         switch self {
-        case .blob: return 4
-        case .cloud: return -4
+        case .blob: return -22
+        case .cloud: return -15
         case .square: return -16
-        case .sparkle: return -10
-        case .clover: return 12
-        case .heart: return -10
-        case .flower: return 10
-        case .teardrop: return -14
-        case .tablet: return -14
-        case .wedge: return 10
-        case .house: return -10
-        case .star: return -8
-        case .hex: return -12
-        case .gem: return 8
+        case .sparkle: return -15
+        case .clover: return -15
+        case .heart: return -15
+        case .flower: return -15
+        case .teardrop: return -15
+        case .tablet: return -15
+        case .wedge: return -15
+        case .house: return -15
+        case .star: return -16
+        case .hex: return -15
+        case .gem: return -20
         }
     }
 
-    /// Normalized eye center X offset (`desktop/bot_avatar_3d.go`).
+    /// Local-space normalized eye center X offset (`desktop/bot_avatar_3d.go`).
     public var eyeOffsetX: Double {
         switch self {
         case .wedge: return -0.02
@@ -94,7 +94,7 @@ public enum BotAvatarShape: String, CaseIterable, Sendable, Codable, Equatable, 
         }
     }
 
-    /// Normalized eye center Y offset (`desktop/bot_avatar_3d.go`).
+    /// Local-space normalized eye center Y offset (`desktop/bot_avatar_3d.go`).
     public var eyeOffsetY: Double {
         switch self {
         case .cloud: return 0.05
@@ -104,6 +104,15 @@ public enum BotAvatarShape: String, CaseIterable, Sendable, Codable, Equatable, 
         case .house: return 0.05
         case .gem: return 0.01
         default: return 0
+        }
+    }
+
+    /// Per-shape multiplier for 3D spherical gaze perspective shear (`desktop/bot_avatar_3d.go` V2.17.2).
+    /// Wedge uses `1.55` to adapt eye orientation to its steeper upper facet.
+    public var eyeShearFactor: Double {
+        switch self {
+        case .wedge: return 1.55
+        default: return 1.0
         }
     }
 

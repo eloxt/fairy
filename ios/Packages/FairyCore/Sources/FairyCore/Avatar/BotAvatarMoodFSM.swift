@@ -39,6 +39,61 @@ public struct BotAvatarMoodSignals: Sendable, Equatable {
     }
 }
 
+/// Resting gaze baseline per UI surface matching `desktop/bot_avatar_3d.go` V2.17.2 `BotAvatarRestProfile`.
+public enum BotAvatarRestPose: String, Sendable, Equatable, Hashable, CaseIterable, Codable {
+    case center
+    case lookUpRight
+
+    /// Normalized horizontal resting gaze in `[-1, 1]`.
+    public var gazeX: Double {
+        switch self {
+        case .center: return 0.0
+        case .lookUpRight: return 0.60
+        }
+    }
+
+    /// Normalized vertical resting gaze in `[-1, 1]` (negative = looking upward).
+    public var gazeY: Double {
+        switch self {
+        case .center: return 0.0
+        case .lookUpRight: return -0.56
+        }
+    }
+
+    /// Resting head yaw in degrees (positive = looking right).
+    public var yawDeg: Double {
+        switch self {
+        case .center: return 0.0
+        case .lookUpRight: return 25.0
+        }
+    }
+
+    /// Resting head upward pitch in degrees (positive = looking upward).
+    public var pitchDeg: Double {
+        switch self {
+        case .center: return 0.0
+        case .lookUpRight: return 25.0
+        }
+    }
+}
+
+/// Computes the 3D spherical gaze perspective shear angle in degrees:
+/// `Δθ_persp = -atan(sin(yaw) * tan(pitchUp))` (in degrees), optionally scaled by `shearFactor`.
+public func perspectiveShearDegrees(
+    yawDeg: Double,
+    pitchDeg: Double,
+    shearFactor: Double = 1.0
+) -> Double {
+    let deg2rad = Double.pi / 180.0
+    let yawRad = yawDeg * deg2rad
+    let pitchRad = pitchDeg * deg2rad
+    let sinYaw = sin(yawRad)
+    let cosPitch = max(cos(pitchRad), 0.25)
+    let tanPitch = sin(pitchRad) / cosPitch
+    let shearRad = -atan2(sinYaw * tanPitch, 1.0)
+    return (shearRad / deg2rad) * shearFactor
+}
+
 /// Eye rendering mode matching `desktop/bot_avatar_3d.go` and Fairy iOS V1.0 spec
 /// (`0 = normal`, `1 = happy arc`, `2 = error half-lid ~50%`).
 public enum BotAvatarEyeMode: Int, Sendable, Equatable, Hashable {
@@ -81,11 +136,19 @@ public struct BotAvatarPose: Sendable, Equatable {
         self.dynRollDeg = dynRollDeg
     }
 
-    /// Exact static resting pose per mood when `ReduceMotion` is enabled (`desktop/bot_avatar_3d.go:539-564`).
-    public static func staticPose(for mood: BotAvatarMood) -> BotAvatarPose {
+    /// Exact static resting pose per mood when idle or `ReduceMotion` is enabled (`desktop/bot_avatar_3d.go` V2.17.2).
+    public static func staticPose(
+        for mood: BotAvatarMood,
+        restPose: BotAvatarRestPose = .center
+    ) -> BotAvatarPose {
         switch mood {
         case .idle:
-            return BotAvatarPose()
+            return BotAvatarPose(
+                gazeX: restPose.gazeX,
+                gazeY: restPose.gazeY,
+                pitchDeg: restPose.pitchDeg,
+                yawDeg: restPose.yawDeg
+            )
         case .thinking:
             return BotAvatarPose(eyeOpen: 0.68, gazeX: 0.28, gazeY: -0.32, pitchDeg: 3.0)
         case .working:
@@ -97,6 +160,15 @@ public struct BotAvatarPose: Sendable, Equatable {
         case .feedback(.error):
             return BotAvatarPose(eyeMode: .errorHalfLid)
         }
+    }
+
+    /// Convenience forwarding to `perspectiveShearDegrees(yawDeg:pitchDeg:shearFactor:)`.
+    public static func perspectiveShearDegrees(
+        yawDeg: Double,
+        pitchDeg: Double,
+        shearFactor: Double = 1.0
+    ) -> Double {
+        FairyCore.perspectiveShearDegrees(yawDeg: yawDeg, pitchDeg: pitchDeg, shearFactor: shearFactor)
     }
 }
 
@@ -183,15 +255,18 @@ public struct BotAvatarMoodFSM: Sendable, Equatable {
     }
 
     /// Returns static pose for `ReduceMotion` accessibility mode.
-    /// Feedback poses automatically decay to `.idle` after `reduceMotionFeedbackMaxDuration` (0.60s).
-    public func reduceMotionPose(at now: TimeInterval) -> BotAvatarPose {
+    /// Feedback poses automatically decay to `.idle` (at `restPose`) after `reduceMotionFeedbackMaxDuration` (0.60s).
+    public func reduceMotionPose(
+        at now: TimeInterval,
+        restPose: BotAvatarRestPose = .center
+    ) -> BotAvatarPose {
         let resolvedMood = mood(at: now)
         if case .feedback = resolvedMood,
            let startedAt = feedbackStartedAt,
            (now - startedAt) + 1e-9 >= Self.reduceMotionFeedbackMaxDuration {
-            return BotAvatarPose.staticPose(for: .idle)
+            return BotAvatarPose.staticPose(for: .idle, restPose: restPose)
         }
-        return BotAvatarPose.staticPose(for: resolvedMood)
+        return BotAvatarPose.staticPose(for: resolvedMood, restPose: restPose)
     }
 
     private mutating func pruneExpiredFeedback(at now: TimeInterval) {

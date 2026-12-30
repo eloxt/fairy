@@ -355,10 +355,12 @@ type bot3DAnimEngine struct {
 	lastFrame time.Time
 	hasFrame  bool
 
-	// Critically damped spring for gaze X/Y and waiting-user tilt roll
-	gazeX, gazeVelX  float32
-	gazeY, gazeVelY  float32
-	tiltDeg, tiltVel float32
+	// Critically damped spring for gaze X/Y, normalized yaw/pitch, and waiting-user tilt roll
+	gazeX, gazeVelX     float32
+	gazeY, gazeVelY     float32
+	yawNorm, yawVel     float32
+	pitchNorm, pitchVel float32
+	tiltDeg, tiltVel    float32
 
 	// Mood clock
 	lastMood    BotAvatarMood
@@ -389,7 +391,7 @@ type bot3DAnimEngine struct {
 
 var bot3DInstanceSeed atomic.Uint64
 
-func newBot3DAnimEngine(seedKey string, entrancePop bool) *bot3DAnimEngine {
+func newBot3DAnimEngine(seedKey string, entrancePop bool, restProfile BotAvatarRestProfile) *bot3DAnimEngine {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(seedKey))
 	seq := bot3DInstanceSeed.Add(1)
@@ -397,8 +399,13 @@ func newBot3DAnimEngine(seedKey string, entrancePop bool) *bot3DAnimEngine {
 	if seed == 0 {
 		seed = 0x517cc1b727220a95
 	}
+	restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(restProfile)
 	eng := &bot3DAnimEngine{
 		rngState:     seed,
+		gazeX:        restGX,
+		gazeY:        restGY,
+		yawNorm:      restYaw / bot3DMaxYawDeg,
+		pitchNorm:    restPitch / bot3DMaxPitchDeg,
 		popFromScale: 0.88,
 		popPeakScale: 1.08,
 	}
@@ -532,9 +539,14 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 		getColor = func() string { return protocol.DefaultBotAvatarColor }
 	}
 
+	restProfile := restProfileForScene(opts.Scene)
+	restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(restProfile)
+	restYawNorm := restYaw / bot3DMaxYawDeg
+	restPitchNorm := restPitch / bot3DMaxPitchDeg
+
 	// Tier 3 (<=24px or explicitly static): pure LRU cached bitmap, zero shader loops, zero timers.
 	if opts.StaticOnly || (opts.GetDipSize == nil && dipSize <= 24.5) {
-		return renderBot3DStaticCanvas(getIcon, getColor, dipSize)
+		return renderBot3DStaticCanvasWithProfile(getIcon, getColor, dipSize, restProfile)
 	}
 
 	maxFPS := opts.MaxFPS
@@ -546,7 +558,7 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 		focusSig = opts.Shell.WindowFocused
 	}
 
-	eng := newBot3DAnimEngine(opts.BotID, opts.EntrancePop)
+	eng := newBot3DAnimEngine(opts.BotID, opts.EntrancePop, restProfile)
 	vals := botAvatar3DShader.NewValues()
 	curIcon := protocol.DefaultBotAvatarIcon
 	curColor := protocol.DefaultBotAvatarColor
@@ -625,14 +637,16 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			eng.blinkActive = false
 			eng.glanceActive = false
 			eng.popActive = false
-			eng.gazeX, eng.gazeVelX = 0, 0
-			eng.gazeY, eng.gazeVelY = 0, 0
+			eng.gazeX, eng.gazeVelX = restGX, 0
+			eng.gazeY, eng.gazeVelY = restGY, 0
+			eng.yawNorm, eng.yawVel = restYawNorm, 0
+			eng.pitchNorm, eng.pitchVel = restPitchNorm, 0
 			eng.lastShape = iconID
 			eng.lastColor = colorID
 			if opts.Gaze != nil {
 				opts.Gaze.resetSilent()
 			}
-			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
+			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0, restProfile)
 			return
 		}
 		if p.ReduceMotion() {
@@ -640,8 +654,10 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			eng.blinkActive = false
 			eng.glanceActive = false
 			eng.popActive = false
-			eng.gazeX, eng.gazeVelX = 0, 0
-			eng.gazeY, eng.gazeVelY = 0, 0
+			eng.gazeX, eng.gazeVelX = restGX, 0
+			eng.gazeY, eng.gazeVelY = restGY, 0
+			eng.yawNorm, eng.yawVel = restYawNorm, 0
+			eng.pitchNorm, eng.pitchVel = restPitchNorm, 0
 			eng.lastShape = iconID
 			eng.lastColor = colorID
 			// V5.10 §五: Under ReduceMotion, transient Completed/Error feedback shows static expression
@@ -673,12 +689,12 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 				if rem <= 0 {
 					mood = BotMoodIdle
 				} else {
-					drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
+					drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0, restProfile)
 					p.RepaintAfter(rem + 16*time.Millisecond)
 					return
 				}
 			}
-			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
+			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0, restProfile)
 			return
 		}
 
@@ -884,9 +900,9 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			needsLiveLoop = true
 		}
 
-		// Step hover gaze (V5.10 §三.2):
+		// Step hover gaze (V2.17.2):
 		// - hovered == true: ultra-snappy 1st-order exponential follower (tau = 20ms, zero overshoot)
-		// - hovered == false: gentle critically damped return (tau = 32ms, ~160-200ms settle to 0)
+		// - hovered == false: gentle critically damped return (tau = 32ms, ~160-200ms settle to scene restGaze)
 		const (
 			gazeHoverTau  float32 = 0.020
 			gazeReturnTau float32 = 0.032
@@ -894,15 +910,27 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 		if hovered {
 			eng.gazeX = stepExpFollow(eng.gazeX, hoverTX, gazeHoverTau, dt)
 			eng.gazeY = stepExpFollow(eng.gazeY, hoverTY, gazeHoverTau, dt)
+			eng.yawNorm = stepExpFollow(eng.yawNorm, hoverTX, gazeHoverTau, dt)
+			eng.pitchNorm = stepExpFollow(eng.pitchNorm, -hoverTY, gazeHoverTau, dt)
 			eng.gazeVelX = 0
 			eng.gazeVelY = 0
-			if float32(math.Abs(float64(eng.gazeX-hoverTX))) >= 0.002 || float32(math.Abs(float64(eng.gazeY-hoverTY))) >= 0.002 {
+			eng.yawVel = 0
+			eng.pitchVel = 0
+			if float32(math.Abs(float64(eng.gazeX-hoverTX))) >= 0.002 ||
+				float32(math.Abs(float64(eng.gazeY-hoverTY))) >= 0.002 ||
+				float32(math.Abs(float64(eng.yawNorm-hoverTX))) >= 0.002 ||
+				float32(math.Abs(float64(eng.pitchNorm-(-hoverTY)))) >= 0.002 {
 				needsLiveLoop = true
 			}
 		} else {
-			eng.gazeX, eng.gazeVelX = stepCritSpring(eng.gazeX, eng.gazeVelX, 0, gazeReturnTau, dt)
-			eng.gazeY, eng.gazeVelY = stepCritSpring(eng.gazeY, eng.gazeVelY, 0, gazeReturnTau, dt)
-			if !springSettled(eng.gazeX, eng.gazeVelX, 0) || !springSettled(eng.gazeY, eng.gazeVelY, 0) {
+			eng.gazeX, eng.gazeVelX = stepCritSpring(eng.gazeX, eng.gazeVelX, restGX, gazeReturnTau, dt)
+			eng.gazeY, eng.gazeVelY = stepCritSpring(eng.gazeY, eng.gazeVelY, restGY, gazeReturnTau, dt)
+			eng.yawNorm, eng.yawVel = stepCritSpring(eng.yawNorm, eng.yawVel, restYawNorm, gazeReturnTau, dt)
+			eng.pitchNorm, eng.pitchVel = stepCritSpring(eng.pitchNorm, eng.pitchVel, restPitchNorm, gazeReturnTau, dt)
+			if !springSettled(eng.gazeX, eng.gazeVelX, restGX) ||
+				!springSettled(eng.gazeY, eng.gazeVelY, restGY) ||
+				!springSettled(eng.yawNorm, eng.yawVel, restYawNorm) ||
+				!springSettled(eng.pitchNorm, eng.pitchVel, restPitchNorm) {
 				needsLiveLoop = true
 			}
 		}
@@ -919,14 +947,17 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			}
 		}
 
-		gazeAtRest := springSettled(eng.gazeX, eng.gazeVelX, 0) && springSettled(eng.gazeY, eng.gazeVelY, 0)
+		gazeAtRest := springSettled(eng.gazeX, eng.gazeVelX, restGX) &&
+			springSettled(eng.gazeY, eng.gazeVelY, restGY) &&
+			springSettled(eng.yawNorm, eng.yawVel, restYawNorm) &&
+			springSettled(eng.pitchNorm, eng.pitchVel, restPitchNorm)
 
 		// Zero-CPU static cache fast path: when resting (Idle or settled WaitingUser), not hovered,
 		// all springs settled, no pop, no active blink/glance -> blit cached ui.Canvas Bitmap!
 		if !needsLiveLoop && !hovered && (mood == BotMoodIdle || mood == BotMoodWaitingUser) &&
 			gazeAtRest && springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
 			eng.hasFrame = false
-			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0)
+			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0, restProfile)
 			if repaintAfter > 0 {
 				if mood == BotMoodIdle {
 					bot3DIdleTimersScheduled.Add(1)
@@ -936,20 +967,16 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			return
 		}
 
-		// Blend hover orientation with mood expression (V5.10 §四.3)
-		if hovered || !gazeAtRest {
-			pose.GazeX = clampF32(eng.gazeX+moodGazeX*0.35, -1, 1)
-			pose.GazeY = clampF32(eng.gazeY+moodGazeY*0.35, -1, 1)
-			pose.YawDeg = eng.gazeX*20.0 + moodYaw*0.5
-			pose.PitchDeg = -eng.gazeY*20.0 + moodPitch*0.5
-			pose.DynRollDeg = eng.tiltDeg + eng.gazeX*4.0 + moodRoll
-		} else {
-			pose.GazeX = clampF32(moodGazeX, -1, 1)
-			pose.GazeY = clampF32(moodGazeY, -1, 1)
-			pose.YawDeg = moodYaw
-			pose.PitchDeg = moodPitch
-			pose.DynRollDeg = eng.tiltDeg + moodRoll
-		}
+		// Blend hover orientation with mood expression (V2.17.2: exact 0-jump handoff to staticPoseForMood at restGaze)
+		pose = composeBot3DLivePose(
+			pose,
+			restProfile,
+			mood,
+			hovered,
+			gazeAtRest,
+			eng.gazeX, eng.gazeY, eng.yawNorm, eng.pitchNorm, eng.tiltDeg,
+			moodGazeX, moodGazeY, moodYaw, moodPitch, moodRoll,
+		)
 		pose.ScaleX = moodSX * popScale
 		pose.ScaleY = moodSY * popScale
 		pose.FloatYDip = moodFloatY
@@ -976,6 +1003,39 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 	})
 
 	return box
+}
+
+func composeBot3DLivePose(
+	base bot3DPose,
+	restProfile BotAvatarRestProfile,
+	mood BotAvatarMood,
+	hovered bool,
+	gazeAtRest bool,
+	engGazeX, engGazeY, engYawNorm, engPitchNorm, engTiltDeg float32,
+	moodGazeX, moodGazeY, moodYaw, moodPitch, moodRoll float32,
+) bot3DPose {
+	restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(restProfile)
+	pose := base
+	if hovered || !gazeAtRest {
+		pose.GazeX = clampF32(engGazeX+moodGazeX*0.35, -1, 1)
+		pose.GazeY = clampF32(engGazeY+moodGazeY*0.35, -1, 1)
+		pose.YawDeg = engYawNorm*bot3DMaxYawDeg + moodYaw*0.5
+		pose.PitchDeg = engPitchNorm*bot3DMaxPitchDeg + moodPitch*0.5
+		pose.DynRollDeg = engTiltDeg + (engGazeX-restGX)*4.0 + moodRoll
+	} else if mood == BotMoodIdle {
+		pose.GazeX = restGX
+		pose.GazeY = restGY
+		pose.YawDeg = restYaw
+		pose.PitchDeg = restPitch
+		pose.DynRollDeg = engTiltDeg + moodRoll
+	} else {
+		pose.GazeX = clampF32(moodGazeX, -1, 1)
+		pose.GazeY = clampF32(moodGazeY, -1, 1)
+		pose.YawDeg = moodYaw
+		pose.PitchDeg = moodPitch
+		pose.DynRollDeg = engTiltDeg + moodRoll
+	}
+	return pose
 }
 
 func clampF32(v, lo, hi float32) float32 {

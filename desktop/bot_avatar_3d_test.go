@@ -1481,3 +1481,499 @@ func TestBotAvatar3D_V2171_All14ShapesAndRealHeroContainersStrictCentering(t *te
 		}
 	}
 }
+
+// --- V2.17.2 Pixel-Level PCA, Anti-Clipping, Continuity & Cache Isolation Tests ---
+
+type eyePCAStats struct {
+	bodyPCADeg  float64
+	pairLineDeg float64
+	eyeLDeg     float64
+	eyeRDeg     float64
+	eyeAvgDeg   float64
+	dxNormD     float64
+	dyNormD     float64
+	bodyW       int
+	bodyH       int
+	eyeCount    int
+}
+
+func computeMajorAxis(pts [][2]float64) (cx, cy, vx, vy float64) {
+	if len(pts) == 0 {
+		return 0, 0, 1, 0
+	}
+	for _, p := range pts {
+		cx += p[0]
+		cy += p[1]
+	}
+	n := float64(len(pts))
+	cx /= n
+	cy /= n
+	var cxx, cyy, cxy float64
+	for _, p := range pts {
+		dx := p[0] - cx
+		dy := p[1] - cy
+		cxx += dx * dx
+		cyy += dy * dy
+		cxy += dx * dy
+	}
+	diff := cxx - cyy
+	disc := math.Sqrt(diff*diff + 4.0*cxy*cxy)
+	lambda1 := 0.5 * (cxx + cyy + disc)
+	if math.Abs(cxy) > 1e-9 {
+		vx = cxy
+		vy = lambda1 - cxx
+	} else if cxx >= cyy {
+		vx, vy = 1, 0
+	} else {
+		vx, vy = 0, 1
+	}
+	norm := math.Hypot(vx, vy)
+	if norm > 1e-9 {
+		vx /= norm
+		vy /= norm
+	}
+	return cx, cy, vx, vy
+}
+
+func analyzeAvatarPCA(t *testing.T, img *image.RGBA, bg s.Color) eyePCAStats {
+	t.Helper()
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	bodyPts := make([][2]float64, 0, w*h/2)
+	isEye := make([]bool, w*h)
+
+	minX, maxX := b.Max.X, b.Min.X-1
+	minY, maxY := b.Max.Y, b.Min.Y-1
+
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			px := img.RGBAAt(x, y)
+			if !colorClose(s.RGBA(px.R, px.G, px.B, 1), bg, 15) {
+				bodyPts = append(bodyPts, [2]float64{float64(x) + 0.5, float64(y) + 0.5})
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+				if px.R > 220 && px.G > 220 && px.B > 220 {
+					isEye[(y-b.Min.Y)*w+(x-b.Min.X)] = true
+				}
+			}
+		}
+	}
+	if len(bodyPts) < 200 {
+		t.Fatalf("analyzeAvatarPCA: too few body pixels (%d)", len(bodyPts))
+	}
+
+	// Connected components on white eye pixels
+	visited := make([]bool, w*h)
+	type comp struct {
+		pts [][2]float64
+		cx  float64
+		cy  float64
+		vx  float64
+		vy  float64
+	}
+	var comps []comp
+	queue := make([]int, 0, 256)
+	for sy := 0; sy < h; sy++ {
+		for sx := 0; sx < w; sx++ {
+			idx := sy*w + sx
+			if !isEye[idx] || visited[idx] {
+				continue
+			}
+			visited[idx] = true
+			queue = append(queue[:0], idx)
+			var pts [][2]float64
+			for len(queue) > 0 {
+				cur := queue[0]
+				queue = queue[1:]
+				cyi := cur / w
+				cxi := cur % w
+				pts = append(pts, [2]float64{float64(b.Min.X+cxi) + 0.5, float64(b.Min.Y+cyi) + 0.5})
+				for _, d := range [4][2]int{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} {
+					nx, ny := cxi+d[0], cyi+d[1]
+					if nx >= 0 && nx < w && ny >= 0 && ny < h {
+						nIdx := ny*w + nx
+						if isEye[nIdx] && !visited[nIdx] {
+							visited[nIdx] = true
+							queue = append(queue, nIdx)
+						}
+					}
+				}
+			}
+			if len(pts) >= 12 {
+				cx, cy, vx, vy := computeMajorAxis(pts)
+				comps = append(comps, comp{pts: pts, cx: cx, cy: cy, vx: vx, vy: vy})
+			}
+		}
+	}
+	if len(comps) < 2 {
+		t.Fatalf("analyzeAvatarPCA: expected 2 eye components, got %d", len(comps))
+	}
+	// Keep 2 largest components and order left-to-right by cx
+	for i := 0; i < len(comps); i++ {
+		for j := i + 1; j < len(comps); j++ {
+			if len(comps[j].pts) > len(comps[i].pts) {
+				comps[i], comps[j] = comps[j], comps[i]
+			}
+		}
+	}
+	eL, eR := comps[0], comps[1]
+	if eL.cx > eR.cx {
+		eL, eR = eR, eL
+	}
+
+	// Body PCA angle relative to +X (CCW negative in Y-down screen coords)
+	_, _, bvx, bvy := computeMajorAxis(bodyPts)
+	if bvx < 0 {
+		bvx, bvy = -bvx, -bvy
+	}
+	bodyPCADeg := math.Atan2(bvy, bvx) * 180.0 / math.Pi
+
+	// Pair baseline angle (eyeL -> eyeR)
+	pairLineDeg := math.Atan2(eR.cy-eL.cy, eR.cx-eL.cx) * 180.0 / math.Pi
+
+	// Individual eye tilt relative to downward vertical (0, +1): CCW (top-left -> bottom-right) is negative
+	eyeAngle := func(vx, vy float64) float64 {
+		if vy < 0 {
+			vx, vy = -vx, -vy
+		}
+		return -math.Atan2(vx, vy) * 180.0 / math.Pi
+	}
+	eyeLDeg := eyeAngle(eL.vx, eL.vy)
+	eyeRDeg := eyeAngle(eR.vx, eR.vy)
+
+	bodyW := maxX - minX + 1
+	bodyH := maxY - minY + 1
+	D := float64(bodyW)
+	if float64(bodyH) > D {
+		D = float64(bodyH)
+	}
+	bodyCX := (float64(minX) + float64(maxX) + 1.0) * 0.5
+	bodyCY := (float64(minY) + float64(maxY) + 1.0) * 0.5
+	eyeMidX := 0.5 * (eL.cx + eR.cx)
+	eyeMidY := 0.5 * (eL.cy + eR.cy)
+
+	return eyePCAStats{
+		bodyPCADeg:  bodyPCADeg,
+		pairLineDeg: pairLineDeg,
+		eyeLDeg:     eyeLDeg,
+		eyeRDeg:     eyeRDeg,
+		eyeAvgDeg:   0.5 * (eyeLDeg + eyeRDeg),
+		dxNormD:     (eyeMidX - bodyCX) / D,
+		dyNormD:     (eyeMidY - bodyCY) / D,
+		bodyW:       bodyW,
+		bodyH:       bodyH,
+		eyeCount:    len(comps),
+	}
+}
+
+func TestBotAvatar3D_V2172_TabletPCAGeometryAndPerspectiveShearSign(t *testing.T) {
+	bg := s.Hex("#141414")
+	renderTablet := func(pose bot3DPose) *image.RGBA {
+		tt := ui.NewTester(func() {
+			box := ui.Box().Style(s.Size(128), s.Background(bg))
+			box.Draw(func(p *ui.Painter, r ui.Rect) {
+				vals := botAvatar3DShader.NewValues()
+				drawBot3DLive(p, r, vals, pose)
+			})
+		}, 128, 128)
+		tt.SetScale(2)
+		tt.Frame()
+		return tt.Image()
+	}
+
+	// 1. Center pose: pairLine & single-eye axis both follow RestRoll (-15°), zero perspective shear
+	centerPose := staticPoseForMood("tablet", "rose", false, 128, 128, BotMoodIdle, 0, RestPoseCenter)
+	stCenter := analyzeAvatarPCA(t, renderTablet(centerPose), bg)
+	t.Logf("tablet Center:      bodyPCA=%+.2f° pairLine=%+.2f° eyeL=%+.2f° eyeR=%+.2f° eyeAvg=%+.2f° dx/D=%+.4f dy/D=%+.4f",
+		stCenter.bodyPCADeg, stCenter.pairLineDeg, stCenter.eyeLDeg, stCenter.eyeRDeg, stCenter.eyeAvgDeg, stCenter.dxNormD, stCenter.dyNormD)
+
+	if math.Abs(stCenter.pairLineDeg-stCenter.bodyPCADeg) > 1.0 {
+		t.Fatalf("tablet Center pairLine (%+.2f°) not parallel to bodyPCA (%+.2f°), diff=%.2f° > 1.0°",
+			stCenter.pairLineDeg, stCenter.bodyPCADeg, math.Abs(stCenter.pairLineDeg-stCenter.bodyPCADeg))
+	}
+	if stCenter.eyeAvgDeg > -13.0 || stCenter.eyeAvgDeg < -17.0 {
+		t.Fatalf("tablet Center eyeAvg should be near RestRoll -15° ([-17°, -13°]), got %+.2f°", stCenter.eyeAvgDeg)
+	}
+
+	// 2. LookUpRight pose: pairLine parallel to bodyPCA (<1.0°), single-eye tilted to -24°..-29° (shear ~ -11°),
+	//    midpoint offset dx/D in [+0.12, +0.17], dy/D in [-0.17, -0.12]
+	upRightPose := staticPoseForMood("tablet", "rose", false, 128, 128, BotMoodIdle, 0, RestPoseLookUpRight)
+	stUR := analyzeAvatarPCA(t, renderTablet(upRightPose), bg)
+	t.Logf("tablet LookUpRight: bodyPCA=%+.2f° pairLine=%+.2f° eyeL=%+.2f° eyeR=%+.2f° eyeAvg=%+.2f° shear=%+.2f° dx/D=%+.4f dy/D=%+.4f",
+		stUR.bodyPCADeg, stUR.pairLineDeg, stUR.eyeLDeg, stUR.eyeRDeg, stUR.eyeAvgDeg, stUR.eyeAvgDeg-stUR.pairLineDeg, stUR.dxNormD, stUR.dyNormD)
+
+	if math.Abs(stUR.pairLineDeg-stUR.bodyPCADeg) > 1.0 {
+		t.Fatalf("tablet LookUpRight pairLine (%+.2f°) not parallel to bodyPCA (%+.2f°), diff=%.2f° > 1.0°",
+			stUR.pairLineDeg, stUR.bodyPCADeg, math.Abs(stUR.pairLineDeg-stUR.bodyPCADeg))
+	}
+	if stUR.eyeAvgDeg < -29.0 || stUR.eyeAvgDeg > -24.0 {
+		t.Fatalf("tablet LookUpRight eyeAvg out of [-29°, -24°]: got %+.2f°", stUR.eyeAvgDeg)
+	}
+	if shearUR := stUR.eyeAvgDeg - stUR.pairLineDeg; shearUR > -9.5 || shearUR < -13.0 {
+		t.Fatalf("tablet LookUpRight perspective shear out of [-13°, -9.5°]: got %+.2f°", shearUR)
+	}
+	if stUR.dxNormD < 0.12 || stUR.dxNormD > 0.17 {
+		t.Fatalf("tablet LookUpRight dx/D out of [+0.12, +0.17]: got %+.4f", stUR.dxNormD)
+	}
+	if stUR.dyNormD < -0.17 || stUR.dyNormD > -0.12 {
+		t.Fatalf("tablet LookUpRight dy/D out of [-0.17, -0.12]: got %+.4f", stUR.dyNormD)
+	}
+
+	// 3. LookUpLeft pose: shear MUST automatically flip sign to POSITIVE (+9.5°..+13°)!
+	upLeftPose := defaultBot3DPose("tablet", "rose", false, 128, 128)
+	upLeftPose.GazeX = -restLookUpRightGazeX
+	upLeftPose.GazeY = restLookUpRightGazeY
+	upLeftPose.YawDeg = -restLookUpRightYawDeg
+	upLeftPose.PitchDeg = restLookUpRightPitchDeg
+	stUL := analyzeAvatarPCA(t, renderTablet(upLeftPose), bg)
+	shearUL := stUL.eyeAvgDeg - stUL.pairLineDeg
+	t.Logf("tablet LookUpLeft:  bodyPCA=%+.2f° pairLine=%+.2f° eyeL=%+.2f° eyeR=%+.2f° eyeAvg=%+.2f° shear=%+.2f° dx/D=%+.4f dy/D=%+.4f",
+		stUL.bodyPCADeg, stUL.pairLineDeg, stUL.eyeLDeg, stUL.eyeRDeg, stUL.eyeAvgDeg, shearUL, stUL.dxNormD, stUL.dyNormD)
+	if shearUL < 9.5 || shearUL > 13.0 {
+		t.Fatalf("tablet LookUpLeft perspective shear MUST flip sign to [+9.5°, +13°], got %+.2f°", shearUL)
+	}
+
+	// 4. All 14 shapes RestRoll unified CCW negative audit
+	for _, sh := range bot3DShapePresets {
+		if sh.RestRoll >= 0 {
+			t.Fatalf("shape %q has non-negative RestRoll=%.1f (V2.17.2 requires unified CCW negative)", sh.ID, sh.RestRoll)
+		}
+		if sh.ID == "blob" || sh.ID == "gem" {
+			if sh.RestRoll < -24 || sh.RestRoll > -16 {
+				t.Fatalf("shape %q RestRoll=%.1f out of [-24°, -16°]", sh.ID, sh.RestRoll)
+			}
+		} else {
+			if sh.RestRoll < -16 || sh.RestRoll > -14 {
+				t.Fatalf("shape %q RestRoll=%.1f out of [-16°, -14°]", sh.ID, sh.RestRoll)
+			}
+		}
+	}
+}
+
+func TestBotAvatar3D_V2172_All14ShapesZeroEyeClippingAcrossAll9Directions(t *testing.T) {
+	bg := s.Hex("#141414")
+	type dirCase struct {
+		name      string
+		gx, gy    float32
+		yaw, pit  float32
+	}
+	dirs := []dirCase{
+		{"LookUpRight", restLookUpRightGazeX, restLookUpRightGazeY, restLookUpRightYawDeg, restLookUpRightPitchDeg},
+		{"Right", 1.0, 0.0, 25.0, 0.0},
+		{"Left", -1.0, 0.0, -25.0, 0.0},
+		{"Up", 0.0, -1.0, 0.0, 25.0},
+		{"Down", 0.0, 1.0, 0.0, -25.0},
+		{"FullUpRight", 1.0, -1.0, 25.0, 25.0},
+		{"FullUpLeft", -1.0, -1.0, -25.0, 25.0},
+		{"FullDownRight", 1.0, 1.0, 25.0, -25.0},
+		{"FullDownLeft", -1.0, 1.0, -25.0, -25.0},
+	}
+
+	for _, sh := range bot3DShapePresets {
+		for _, dc := range dirs {
+			pose := defaultBot3DPose(sh.ID, "sky", false, 56, 56)
+			pose.GazeX = dc.gx
+			pose.GazeY = dc.gy
+			pose.YawDeg = dc.yaw
+			pose.PitchDeg = dc.pit
+			tt := ui.NewTester(func() {
+				box := ui.Box().Style(s.Size(56), s.Background(bg))
+				box.Draw(func(p *ui.Painter, r ui.Rect) {
+					vals := botAvatar3DShader.NewValues()
+					drawBot3DLive(p, r, vals, pose)
+				})
+			}, 56, 56)
+			tt.SetScale(1)
+			tt.Frame()
+			img := tt.Image()
+			b := img.Bounds()
+
+			eyePxCount := 0
+			clippedPxCount := 0
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					px := img.RGBAAt(x, y)
+					if px.R > 220 && px.G > 220 && px.B > 220 {
+						eyePxCount++
+						// Every bright eye pixel must have zero background pixels in its 3x3 neighborhood
+						if x <= b.Min.X || x >= b.Max.X-1 || y <= b.Min.Y || y >= b.Max.Y-1 {
+							clippedPxCount++
+							continue
+						}
+						for dy := -1; dy <= 1; dy++ {
+							for dx := -1; dx <= 1; dx++ {
+								nb := img.RGBAAt(x+dx, y+dy)
+								if colorClose(s.RGBA(nb.R, nb.G, nb.B, 1), bg, 15) {
+									clippedPxCount++
+									dy = 2
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			if eyePxCount < 40 {
+				t.Fatalf("shape %q dir %q: too few rendered eye pixels (%d)", sh.ID, dc.name, eyePxCount)
+			}
+			if clippedPxCount > 0 {
+				t.Errorf("shape %q dir %q: %d eye pixels clipped/touched background (anti-clipping violation)", sh.ID, dc.name, clippedPxCount)
+			}
+		}
+	}
+}
+
+func TestBotAvatar3D_V2172_LiveStaticExactContinuityAndCacheIsolation(t *testing.T) {
+	// 1. Live <-> Static exact continuity (< 1e-6) across both RestPoseCenter and RestPoseLookUpRight
+	for _, profile := range []BotAvatarRestProfile{RestPoseCenter, RestPoseLookUpRight} {
+		restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(profile)
+		base := defaultBot3DPose("tablet", "rose", false, 40, 40)
+		staticPose := staticPoseForMood("tablet", "rose", false, 40, 40, BotMoodIdle, 0, profile)
+
+		// Both Live branches (hovered/settling branch AND idle-settled live branch) MUST equal staticPose within 1e-6
+		for _, tc := range []struct {
+			name       string
+			hovered    bool
+			gazeAtRest bool
+		}{
+			{"settling_final_frame", false, false},
+			{"idle_pop_or_blink_branch", false, true},
+		} {
+			livePose := composeBot3DLivePose(
+				base,
+				profile,
+				BotMoodIdle,
+				tc.hovered,
+				tc.gazeAtRest,
+				restGX, restGY, restYaw/bot3DMaxYawDeg, restPitch/bot3DMaxPitchDeg, 0,
+				0, 0, 0, 0, 0,
+			)
+			checks := [][3]float64{
+				{float64(livePose.GazeX), float64(staticPose.GazeX), 0},
+				{float64(livePose.GazeY), float64(staticPose.GazeY), 1},
+				{float64(livePose.YawDeg), float64(staticPose.YawDeg), 2},
+				{float64(livePose.PitchDeg), float64(staticPose.PitchDeg), 3},
+				{float64(livePose.DynRollDeg), float64(staticPose.DynRollDeg), 4},
+			}
+			names := []string{"GazeX", "GazeY", "YawDeg", "PitchDeg", "DynRollDeg"}
+			for _, ck := range checks {
+				if math.Abs(ck[0]-ck[1]) > 1e-6 {
+					t.Fatalf("profile=%d %s field %s continuity mismatch: live=%.8f static=%.8f",
+						profile, tc.name, names[int(ck[2])], ck[0], ck[1])
+				}
+			}
+		}
+	}
+
+	// 2. Cache key isolation & capacity (256): same shape/color/size with Center vs LookUpRight produce distinct keys & distinct bitmaps
+	if bot3DCacheMaxEntries < 256 {
+		t.Fatalf("expected bot3DCacheMaxEntries >= 256, got %d", bot3DCacheMaxEntries)
+	}
+	poseC := staticPoseForMood("tablet", "rose", false, 48, 48, BotMoodIdle, 0, RestPoseCenter)
+	poseUR := staticPoseForMood("tablet", "rose", false, 48, 48, BotMoodIdle, 0, RestPoseLookUpRight)
+	kC := makeBot3DCacheKey(poseC, BotMoodIdle, 96, RestPoseCenter)
+	kUR := makeBot3DCacheKey(poseUR, BotMoodIdle, 96, RestPoseLookUpRight)
+	if kC == kUR {
+		t.Fatalf("cache key collision between RestPoseCenter and RestPoseLookUpRight: %+v", kC)
+	}
+
+	ResetBotAvatar3DCache()
+	bg := s.Hex("#141414")
+	renderStatic := func(prof BotAvatarRestProfile) *image.RGBA {
+		tt := ui.NewTester(func() {
+			ui.Box().Style(s.Size(48), s.Background(bg)).Children(func() {
+				renderBot3DStaticFixedWithProfile("tablet", "rose", 48, prof)
+			})
+		}, 48, 48)
+		tt.SetScale(2)
+		tt.Frame()
+		return tt.Image()
+	}
+	imgC := renderStatic(RestPoseCenter)
+	imgUR := renderStatic(RestPoseLookUpRight)
+	imgC2 := renderStatic(RestPoseCenter)
+	if diff := diffPixelCount(imgC, imgUR); diff < 120 {
+		t.Fatalf("Center vs LookUpRight cached avatars must be visually distinct (>=120px diff), got %d", diff)
+	}
+	if diff := diffPixelCount(imgC, imgC2); diff != 0 {
+		t.Fatalf("Center cache was polluted by LookUpRight render: diff=%d", diff)
+	}
+	if hits := bot3DCacheHits.Load(); hits < 1 {
+		t.Fatalf("expected Center second render to hit static cache, got hits=%d", hits)
+	}
+
+	// 3. Sidebar hover -> move to lower-left -> leave -> converges back to LookUpRight (NOT Center!) and stops animating
+	ResetBotAvatar3DCache()
+	gz := newBotAvatarGazeHandle(84)
+	tt := ui.NewTester(func() {
+		ui.Box().Style(s.Size(64), s.Background(bg)).Children(func() {
+			renderBotAvatarLive(botAvatarLiveOpts{
+				BotID:    "bot-sidebar-return-ur",
+				Scene:    AvatarSceneSidebarRow,
+				GetIcon:  func() string { return "tablet" },
+				GetColor: func() string { return "rose" },
+				DipSize:  64,
+				Gaze:     gz,
+				MaxFPS:   30,
+			})
+		})
+	}, 64, 64)
+	tt.SetScale(2)
+	tt.Frame()
+	initialURImg := tt.Image()
+	if live := bot3DLiveShaderDraws.Load(); live != 0 {
+		t.Fatalf("initial sidebar LookUpRight frame must hit static cache (0 live draws), got %d", live)
+	}
+
+	// Hover toward bottom-left -> visually diverges from LookUpRight
+	gz.setDirectTarget(true, -0.9, 0.8)
+	tt.Frame()
+	tt.Advance(100 * time.Millisecond)
+	tt.Frame()
+	hoveredImg := tt.Image()
+	if diff := diffPixelCount(initialURImg, hoveredImg); diff < 200 {
+		t.Fatalf("expected strong visual delta when hovering bottom-left vs LookUpRight, got %d", diff)
+	}
+
+	// Leave hover -> returns to LookUpRight within 350ms, matches initial LookUpRight pixel-for-pixel, and stays 0% CPU for 15s
+	gz.setDirectTarget(false, 0, 0)
+	tt.Advance(350 * time.Millisecond)
+	tt.Frame()
+	returnedImg := tt.Image()
+	if diff := diffPixelCount(initialURImg, returnedImg); diff != 0 {
+		t.Fatalf("sidebar avatar after hover leave must return pixel-identically to LookUpRight (diff=%d)", diff)
+	}
+	if tt.Animating() {
+		t.Fatalf("sidebar avatar must stop animating once settled at LookUpRight")
+	}
+	liveSettled := bot3DLiveShaderDraws.Load()
+	bot3DIdleTimersScheduled.Store(0)
+	tt.Advance(15 * time.Second)
+	tt.Frame()
+	if bot3DLiveShaderDraws.Load() != liveSettled || bot3DIdleTimersScheduled.Load() != 0 {
+		t.Fatalf("sidebar avatar after settle must have 0 live draws and 0 timers over 15s (liveDelta=%d timers=%d)",
+			bot3DLiveShaderDraws.Load()-liveSettled, bot3DIdleTimersScheduled.Load())
+	}
+
+	// Scene rest profile matrix verification
+	for _, sc := range []BotAvatarScene{AvatarSceneSidebarRow, AvatarSceneSidebarPinned, AvatarSceneSidebarCompact} {
+		if restProfileForScene(sc) != RestPoseLookUpRight {
+			t.Fatalf("sidebar scene %v must map to RestPoseLookUpRight", sc)
+		}
+	}
+	for _, sc := range []BotAvatarScene{AvatarSceneChatHeader, AvatarSceneChatEmpty, AvatarSceneInspectorHero, AvatarSceneModal} {
+		if restProfileForScene(sc) != RestPoseCenter {
+			t.Fatalf("center scene %v must map to RestPoseCenter", sc)
+		}
+	}
+}

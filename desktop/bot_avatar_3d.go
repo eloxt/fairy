@@ -27,32 +27,66 @@ const (
 	BotMoodError       BotAvatarMood = 5
 )
 
-// bot3DShapePreset defines one of the 14 V2.17 / V5.10 volumetric 3D Bot avatar shapes.
-type bot3DShapePreset struct {
-	Index      int32
-	ID         string
-	Name       string
-	RestRoll   float32 // static resting Z-roll in degrees (eyes stay upright)
-	EyeOffsetX float32 // normalized eye anchor offset X (fraction of D)
-	EyeOffsetY float32 // normalized eye anchor offset Y (fraction of D)
+// BotAvatarRestProfile selects the resting gaze baseline for a 3D Bot avatar surface (V2.17.2).
+type BotAvatarRestProfile uint8
+
+const (
+	RestPoseCenter      BotAvatarRestProfile = 0
+	RestPoseLookUpRight BotAvatarRestProfile = 1
+)
+
+const (
+	bot3DMaxYawDeg          float32 = 25.0
+	bot3DMaxPitchDeg        float32 = 25.0
+	restLookUpRightGazeX    float32 = 0.60
+	restLookUpRightGazeY    float32 = -0.56
+	restLookUpRightYawDeg   float32 = 25.0
+	restLookUpRightPitchDeg float32 = 25.0
+)
+
+func bot3DRestPoseParams(profile BotAvatarRestProfile) (gazeX, gazeY, yawDeg, pitchDeg float32) {
+	if profile == RestPoseLookUpRight {
+		return restLookUpRightGazeX, restLookUpRightGazeY, restLookUpRightYawDeg, restLookUpRightPitchDeg
+	}
+	return 0, 0, 0, 0
 }
 
-// bot3DShapePresets matches protocol.ValidBotAvatarIcons in exact 2x7 picker order (V5.10 §一.3).
+func restProfileForScene(scene BotAvatarScene) BotAvatarRestProfile {
+	switch scene {
+	case AvatarSceneSidebarRow, AvatarSceneSidebarPinned, AvatarSceneSidebarCompact:
+		return RestPoseLookUpRight
+	default:
+		return RestPoseCenter
+	}
+}
+
+// bot3DShapePreset defines one of the 14 V2.17.2 volumetric 3D Bot avatar shapes.
+type bot3DShapePreset struct {
+	Index          int32
+	ID             string
+	Name           string
+	RestRoll       float32 // static resting CCW Z-roll in degrees (local-space eyes follow totalRoll)
+	EyeOffsetX     float32 // local-space normalized eye anchor offset X (fraction of D)
+	EyeOffsetY     float32 // local-space normalized eye anchor offset Y (fraction of D)
+	EyeShearFactor float32 // multiplier for 3D gaze perspective shear (1.0 default; wedge >1 for steep facet)
+}
+
+// bot3DShapePresets matches protocol.ValidBotAvatarIcons in exact 2x7 picker order (V2.17.2 §3.1).
 var bot3DShapePresets = []bot3DShapePreset{
-	{Index: 0, ID: "blob", Name: "柔豆", RestRoll: 4, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 1, ID: "cloud", Name: "云朵", RestRoll: -4, EyeOffsetX: 0, EyeOffsetY: 0.05},
-	{Index: 2, ID: "square", Name: "方块", RestRoll: -16, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 3, ID: "sparkle", Name: "闪星", RestRoll: -10, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 4, ID: "clover", Name: "四叶草", RestRoll: 12, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 5, ID: "heart", Name: "爱心", RestRoll: -10, EyeOffsetX: 0, EyeOffsetY: -0.02},
-	{Index: 6, ID: "flower", Name: "花瓣", RestRoll: 10, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 7, ID: "teardrop", Name: "水滴", RestRoll: -14, EyeOffsetX: 0, EyeOffsetY: 0.06},
-	{Index: 8, ID: "tablet", Name: "胶囊", RestRoll: -14, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 9, ID: "wedge", Name: "饭团", RestRoll: 10, EyeOffsetX: -0.02, EyeOffsetY: 0.05},
-	{Index: 10, ID: "house", Name: "小屋", RestRoll: -10, EyeOffsetX: 0, EyeOffsetY: 0.05},
-	{Index: 11, ID: "star", Name: "六角星", RestRoll: -8, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 12, ID: "hex", Name: "六边形", RestRoll: -12, EyeOffsetX: 0, EyeOffsetY: 0},
-	{Index: 13, ID: "gem", Name: "菱钻", RestRoll: 8, EyeOffsetX: 0, EyeOffsetY: 0.01},
+	{Index: 0, ID: "blob", Name: "柔豆", RestRoll: -22, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 1, ID: "cloud", Name: "云朵", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.05, EyeShearFactor: 1.0},
+	{Index: 2, ID: "square", Name: "方块", RestRoll: -16, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 3, ID: "sparkle", Name: "闪星", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 4, ID: "clover", Name: "四叶草", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 5, ID: "heart", Name: "爱心", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: -0.02, EyeShearFactor: 1.0},
+	{Index: 6, ID: "flower", Name: "花瓣", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 7, ID: "teardrop", Name: "水滴", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.06, EyeShearFactor: 1.0},
+	{Index: 8, ID: "tablet", Name: "胶囊", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 9, ID: "wedge", Name: "饭团", RestRoll: -15, EyeOffsetX: -0.02, EyeOffsetY: 0.05, EyeShearFactor: 1.55},
+	{Index: 10, ID: "house", Name: "小屋", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0.05, EyeShearFactor: 1.0},
+	{Index: 11, ID: "star", Name: "六角星", RestRoll: -16, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 12, ID: "hex", Name: "六边形", RestRoll: -15, EyeOffsetX: 0, EyeOffsetY: 0, EyeShearFactor: 1.0},
+	{Index: 13, ID: "gem", Name: "菱钻", RestRoll: -20, EyeOffsetX: 0, EyeOffsetY: 0.01, EyeShearFactor: 1.0},
 }
 
 var bot3DShapePresetMap = func() map[string]bot3DShapePreset {
@@ -185,6 +219,7 @@ const botAvatar3DKage = `package main
 
 var Shape float
 var RestRoll float
+var EyeShear float  // per-shape multiplier for 3D gaze perspective shear (1.0 default, >1 for wedge facet)
 var BodyPose vec4   // x: yaw(rad), y: pitch(rad), z: dynamicRoll(rad), w: shapeScale
 var BodyXform vec4  // x: scaleX, y: scaleY, z: floatY(uv), w: dipSize
 var EyeAnchor vec4  // x: offsetX(frac D), y: offsetY(frac D), z: gazeX(-1..1), w: gazeY(-1..1)
@@ -266,8 +301,8 @@ func sdRhombus(p, b vec2) float {
 }
 
 func sdHeartUnit(p vec2) float {
-	// Plump marshmallow heart (screen y-down -> IQ heart space y-up), calibrated to rotated bbox center
-	r := p + vec2(-0.032, -0.034)
+	// Plump marshmallow heart (screen y-down -> IQ heart space y-up), calibrated to rotated (-15°) bbox center
+	r := p + vec2(-0.045, -0.057)
 	u := vec2(abs(r.x)*0.84, 0.555-r.y*0.86)
 	if u.y+u.x > 1.0 {
 		return (sqrt(dot(u-vec2(0.25, 0.75), u-vec2(0.25, 0.75))) - 0.3535534) / 0.85 - 0.085
@@ -280,8 +315,8 @@ func sdHeartUnit(p vec2) float {
 }
 
 func sdHouseUnit(p vec2) float {
-	// Symmetric pentagon calibrated to exact rotated (0,0) bbox center
-	r := p + vec2(-0.010, 0.036)
+	// Symmetric pentagon calibrated to exact rotated (-15°) (0,0) bbox center
+	r := p + vec2(0.012, 0.062)
 	q := vec2(abs(r.x), r.y)
 	e1 := sdSegment(q, vec2(0.0, -0.70), vec2(0.72, -0.08))
 	e2 := sdSegment(q, vec2(0.72, -0.08), vec2(0.62, 0.66))
@@ -304,8 +339,8 @@ func evalShapeSDF(p vec2, idx int) float {
 		return (length(q) - 1.0) * 0.85
 	}
 	if idx == 1 {
-		// 1: cloud (fluffy soft cloud, calibrated to exact rotated bbox center)
-		q := p + vec2(0.008, -0.041)
+		// 1: cloud (fluffy soft cloud, calibrated to exact rotated (-15°) bbox center)
+		q := p + vec2(0.032, 0.014)
 		dTop := sdCircle(q-vec2(0.0, -0.18), 0.50)
 		dL := sdCircle(q-vec2(-0.46, 0.14), 0.40)
 		dR := sdCircle(q-vec2(0.46, 0.14), 0.40)
@@ -355,8 +390,8 @@ func evalShapeSDF(p vec2, idx int) float {
 		return sdBox(p, vec2(0.28, 0.0), 0.58)
 	}
 	if idx == 9 {
-		// 9: wedge (plump onigiri rounded triangle, apex up, calibrated to rotated bbox center)
-		q := p + vec2(-0.085, 0.063)
+		// 9: wedge (plump onigiri rounded triangle, apex up, calibrated to rotated (-15°) bbox center)
+		q := p + vec2(0.115, 0.117)
 		return sdEqTriangle(vec2(q.x, -q.y+0.18), 0.62) - 0.24
 	}
 	if idx == 10 {
@@ -392,6 +427,24 @@ func shapeFieldPersp(p vec2, idx int, totalRoll, scale, sx, sy, sinYaw, cosYaw, 
 	q = rot2(q, -totalRoll)
 	invScale := 1.0 / max(scale, 0.01)
 	return evalShapeSDF(q*invScale, idx) * scale * denom
+}
+
+func eyesMaxSignedDist(
+	center vec2,
+	halfGap, totalRoll, eyeAngle, rL, hL, rR, hR, safeMargin float,
+	idx int,
+	scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch float,
+) float {
+	pairDir := rot2(vec2(1.0, 0.0), totalRoll)
+	eyeAxisY := rot2(vec2(0.0, 1.0), eyeAngle)
+	cL := center - pairDir*halfGap
+	cR := center + pairDir*halfGap
+
+	d1 := shapeFieldPersp(cL-eyeAxisY*hL, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rL + safeMargin
+	d2 := shapeFieldPersp(cL+eyeAxisY*hL, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rL + safeMargin
+	d3 := shapeFieldPersp(cR-eyeAxisY*hR, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rR + safeMargin
+	d4 := shapeFieldPersp(cR+eyeAxisY*hR, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + rR + safeMargin
+	return max(max(d1, d2), max(d3, d4))
 }
 
 func evalOneEye(p vec2, halfW, halfH, mode, side float) float {
@@ -450,11 +503,13 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	// Front face under true 3D perspective projection (exact 0 offset at rest)
 	dFront := shapeFieldPersp(uv, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch)
 
-	// Same-color Z-axis rounded volume envelope union (V5.10 §一.2):
-	// Zero offset at yaw=0, pitch=0; smoothly rounds out back volume on head rotation.
-	extrude := vec2(-sinYaw, sinPitch) * (0.18 * scale)
+	// Same-color Z-axis rounded volume envelope union (V2.17.2):
+	// Zero offset at yaw=0, pitch=0; smoothly rounds out rear volume on head rotation without distorting silhouette axis.
+	// Lossless early-out: interior pixels (dFront <= -aa*1.2) already have outerAlpha == 1.0, and far exterior pixels
+	// (when no ring is drawn) cannot reach the AA band even at max extrude offset.
+	extrude := vec2(-sinYaw, sinPitch) * (0.040 * scale)
 	dOuter := dFront
-	if dot(extrude, extrude) > 0.000001 {
+	if dot(extrude, extrude) > 0.000001 && dFront > -aa*1.2 && (RingParams.x > 0.001 || dFront < 0.22*scale+aa*2.0) {
 		for i := 1; i <= 5; i++ {
 			t := float(i) * 0.2
 			// Gentle 2.5% rounded rear bevel taper along Z depth
@@ -468,66 +523,113 @@ func Fragment(dst vec4, pos vec2) vec4 {
 
 	outerAlpha := smoothstep(aa*1.10, -aa*1.10, dOuter)
 
-	// --- Dual upright vertical pill eyes on convex 3D front surface (V5.10 §一.2) ---
-	dUV := 1.84 * scale
-	canvasDip := max(RingParams.w, max(dipSize, 1.0))
+	// --- Dual local-space vertical pill eyes with 3D spherical perspective shear & SDF anti-clip clamp (V2.17.2) ---
+	eyeAlpha := 0.0
+	if outerAlpha > 0.001 {
+		dUV := 1.84 * scale
+		canvasDip := max(RingParams.w, max(dipSize, 1.0))
 
-	eyeW := 0.112 * dUV
-	if dipSize <= 24.5 {
-		minEyeWDip := max(2.0, 0.12*dipSize)
-		eyeW = max(eyeW, (minEyeWDip/canvasDip)*2.0)
+		eyeW := 0.112 * dUV
+		if dipSize <= 24.5 {
+			minEyeWDip := max(2.0, 0.12*dipSize)
+			eyeW = max(eyeW, (minEyeWDip/canvasDip)*2.0)
+		}
+		eyeH := 0.242 * dUV
+		eyeGap := 0.236 * dUV
+
+		gazeX := EyeAnchor.z
+		gazeY := EyeAnchor.w
+
+		halfGap := 0.5 * eyeGap * max(0.78, cosYaw)
+		absGX := abs(gazeX)
+		absGY := abs(gazeY)
+
+		// X-axis near/far perspective foreshortening (near eye opens slightly, far eye compresses toward cheek)
+		nearScaleX := max(0.90, cosYaw*(1.0+0.06*absGX))
+		farScaleX := max(0.78, cosYaw*(1.0-0.14*absGX))
+		leftScaleX := nearScaleX
+		rightScaleX := farScaleX
+		if gazeX < 0.0 {
+			leftScaleX = farScaleX
+			rightScaleX = nearScaleX
+		}
+
+		// Y-axis pitch perspective compression + subtle near/far vertical taper
+		pitchScaleY := max(0.84, cosPitch*(1.0-0.08*absGY))
+		nearScaleY := pitchScaleY * (1.0 + 0.03*absGX)
+		farScaleY := pitchScaleY * (1.0 - 0.04*absGX)
+		leftScaleY := nearScaleY
+		rightScaleY := farScaleY
+		if gazeX < 0.0 {
+			leftScaleY = farScaleY
+			rightScaleY = nearScaleY
+		}
+
+		eyeOpen := max(EyeParams.x, 0.05)
+		eScaleW := EyeParams.y
+		eScaleH := EyeParams.z
+		eMode := EyeParams.w
+
+		leftHalfW := 0.5 * eyeW * eScaleW * leftScaleX
+		rightHalfW := 0.5 * eyeW * eScaleW * rightScaleX
+		leftHalfH := 0.5 * eyeH * eScaleH * eyeOpen * leftScaleY
+		rightHalfH := 0.5 * eyeH * eScaleH * eyeOpen * rightScaleY
+
+		// 3D spherical gaze perspective shear angle: Δθ_persp = -atan(sin(yaw) * tan(pitchUp))
+		// Final screen eye axis angle = totalRoll + Δθ_persp (pairLine stays strictly parallel to totalRoll).
+		tanPitch := sinPitch / max(cosPitch, 0.25)
+		shearFactor := max(EyeShear, 0.01)
+		perspShear := -atan2(sinYaw*tanPitch, 1.0) * shearFactor
+		eyeAngle := totalRoll + perspShear
+
+		// Anchor offset lives in the shape's local coordinate system (rotates with totalRoll).
+		localAnchor := vec2(EyeAnchor.x*sx, EyeAnchor.y*sy) * dUV
+		screenAnchor := rot2(localAnchor, totalRoll)
+
+		// Calibrated spherical front-surface gaze lead (tablet LookUpRight targets dx/D ≈ +0.145, dy/D ≈ -0.141).
+		desiredLead := vec2(gazeX, gazeY) * (0.174 * dUV)
+
+		// Lossless bounding-band early reject: eyePairCenter always lies on [screenAnchor, screenAnchor+desiredLead],
+		// so fragments farther than eyeBoundR from that segment cannot touch either eye and skip the SDF clamp.
+		eyeBoundR := halfGap + max(leftHalfH, rightHalfH) + max(leftHalfW, rightHalfW) + aa*2.5 + 0.02
+		if sdSegment(uv, screenAnchor, screenAnchor+desiredLead) <= eyeBoundR {
+			// Uniform-only SDF inner-contour safety clamp: ensures both eyes stay 100% inside the front body
+			// silhouette across all 14 shapes and all 8 full-deflection gaze directions with zero distortion.
+			safeT := 1.0
+			if dot(desiredLead, desiredLead) > 0.000001 {
+				rL := leftHalfW
+				hL := max(leftHalfH-leftHalfW, 0.0)
+				rR := rightHalfW
+				hR := max(rightHalfH-rightHalfW, 0.0)
+				safeMargin := 0.036 * dUV
+				if eyesMaxSignedDist(screenAnchor+desiredLead, halfGap, totalRoll, eyeAngle, rL, hL, rR, hR, safeMargin, idx, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) > 0.0 {
+					lo := 0.0
+					hi := 1.0
+					for i := 0; i < 6; i++ {
+						mid := 0.5 * (lo + hi)
+						if eyesMaxSignedDist(screenAnchor+desiredLead*mid, halfGap, totalRoll, eyeAngle, rL, hL, rR, hR, safeMargin, idx, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) <= 0.0 {
+							lo = mid
+						} else {
+							hi = mid
+						}
+					}
+					safeT = lo
+				}
+			}
+			eyePairCenter := screenAnchor + desiredLead*safeT
+
+			// Transform fragment UV into pair local frame rotated by totalRoll (pairLine == totalRoll),
+			// then tilt each individual eye's vertical axis by perspShear around its own center.
+			ePair := rot2(uv-eyePairCenter, -totalRoll)
+			pL := rot2(ePair-vec2(-halfGap, 0.0), -perspShear)
+			pR := rot2(ePair-vec2(halfGap, 0.0), -perspShear)
+
+			dEyeL := evalOneEye(pL, leftHalfW, leftHalfH, eMode, -1.0)
+			dEyeR := evalOneEye(pR, rightHalfW, rightHalfH, eMode, 1.0)
+			dEyes := min(dEyeL, dEyeR)
+			eyeAlpha = smoothstep(aa*1.05, -aa*1.05, dEyes) * outerAlpha
+		}
 	}
-	eyeH := 0.242 * dUV
-	eyeGap := 0.236 * dUV
-
-	gazeX := EyeAnchor.z
-	gazeY := EyeAnchor.w
-	// Curved 3D front-surface spherical lead up to 13% of D/2
-	eyeLead := vec2(gazeX, gazeY) * (0.13 * 0.5 * dUV)
-	// Anchor offset (in upright space, gently scaled with body squash)
-	anchor := vec2(EyeAnchor.x*sx, EyeAnchor.y*sy) * dUV
-	// Eyes stay UPRIGHT (not tilted by static RestRoll), only follow dynamic mood/hover roll!
-	ePos := rot2(uv-anchor-eyeLead, -dynRoll)
-
-	halfGap := 0.5 * eyeGap * max(0.78, cosYaw)
-	absGX := abs(gazeX)
-	absGY := abs(gazeY)
-
-	// X-axis near/far perspective foreshortening (near eye opens slightly, far eye compresses toward cheek)
-	nearScaleX := max(0.90, cosYaw*(1.0+0.06*absGX))
-	farScaleX := max(0.78, cosYaw*(1.0-0.14*absGX))
-	leftScaleX := nearScaleX
-	rightScaleX := farScaleX
-	if gazeX < 0.0 {
-		leftScaleX = farScaleX
-		rightScaleX = nearScaleX
-	}
-
-	// Y-axis pitch perspective compression + subtle near/far vertical taper
-	pitchScaleY := max(0.84, cosPitch*(1.0-0.08*absGY))
-	nearScaleY := pitchScaleY * (1.0 + 0.03*absGX)
-	farScaleY := pitchScaleY * (1.0 - 0.04*absGX)
-	leftScaleY := nearScaleY
-	rightScaleY := farScaleY
-	if gazeX < 0.0 {
-		leftScaleY = farScaleY
-		rightScaleY = nearScaleY
-	}
-
-	eyeOpen := max(EyeParams.x, 0.05)
-	eScaleW := EyeParams.y
-	eScaleH := EyeParams.z
-	eMode := EyeParams.w
-
-	leftHalfW := 0.5 * eyeW * eScaleW * leftScaleX
-	rightHalfW := 0.5 * eyeW * eScaleW * rightScaleX
-	leftHalfH := 0.5 * eyeH * eScaleH * eyeOpen * leftScaleY
-	rightHalfH := 0.5 * eyeH * eScaleH * eyeOpen * rightScaleY
-
-	dEyeL := evalOneEye(ePos-vec2(-halfGap, 0.0), leftHalfW, leftHalfH, eMode, -1.0)
-	dEyeR := evalOneEye(ePos-vec2(halfGap, 0.0), rightHalfW, rightHalfH, eMode, 1.0)
-	dEyes := min(dEyeL, dEyeR)
-	eyeAlpha := smoothstep(aa*1.05, -aa*1.05, dEyes) * outerAlpha
 
 	// 100% pure uniform flat FrontCol fill + pure EyeCol eyes (zero lighting/gradient/dark rim)
 	finalRGB := mix(FrontCol.rgb, EyeCol.rgb, eyeAlpha)
@@ -557,6 +659,7 @@ var (
 
 	uBot3DShape      = botAvatar3DShader.Uniform("Shape")
 	uBot3DRestRoll   = botAvatar3DShader.Uniform("RestRoll")
+	uBot3DEyeShear   = botAvatar3DShader.Uniform("EyeShear")
 	uBot3DBodyPose   = botAvatar3DShader.Uniform("BodyPose")
 	uBot3DBodyXform  = botAvatar3DShader.Uniform("BodyXform")
 	uBot3DEyeAnchor  = botAvatar3DShader.Uniform("EyeAnchor")
@@ -608,10 +711,16 @@ func defaultBot3DPose(iconID, colorID string, dark bool, dipSize, canvasDip floa
 }
 
 // staticPoseForMood returns the clean resting / ReduceMotion static pose for each of the 5 states + Idle.
-func staticPoseForMood(iconID, colorID string, dark bool, dipSize, canvasDip float32, mood BotAvatarMood, ringState uint8) bot3DPose {
+func staticPoseForMood(iconID, colorID string, dark bool, dipSize, canvasDip float32, mood BotAvatarMood, ringState uint8, restProfile BotAvatarRestProfile) bot3DPose {
 	pose := defaultBot3DPose(iconID, colorID, dark, dipSize, canvasDip)
 	pose.RingState = ringState
 	switch mood {
+	case BotMoodIdle:
+		gx, gy, yaw, pitch := bot3DRestPoseParams(restProfile)
+		pose.GazeX = gx
+		pose.GazeY = gy
+		pose.YawDeg = yaw
+		pose.PitchDeg = pitch
 	case BotMoodThinking:
 		pose.EyeOpen = 0.68
 		pose.GazeX = 0.28
@@ -708,8 +817,14 @@ func fillBot3DUniforms(vals *shader.Values, pose bot3DPose) {
 		}
 	}
 
+	eyeShear := sh.EyeShearFactor
+	if eyeShear <= 0 {
+		eyeShear = 1.0
+	}
+
 	vals.Float(uBot3DShape, float32(sh.Index)).
 		Float(uBot3DRestRoll, restRollRad).
+		Float(uBot3DEyeShear, eyeShear).
 		Vec4(uBot3DBodyPose, yawRad, pitchRad, dynRollRad, shapeScale).
 		Vec4(uBot3DBodyXform, sx, sy, floatYUV, dipSize).
 		Vec4(uBot3DEyeAnchor, sh.EyeOffsetX, sh.EyeOffsetY, pose.GazeX, pose.GazeY).
@@ -722,7 +837,7 @@ func fillBot3DUniforms(vals *shader.Values, pose bot3DPose) {
 
 // --- Physical-Pixel LRU ui.Canvas Bitmap Cache (Tier 3 <=24px & resting/picker static bitmaps) ---
 
-const bot3DCacheMaxEntries = 128
+const bot3DCacheMaxEntries = 256
 
 type bot3DCacheKey struct {
 	shapeIdx     int32
@@ -733,6 +848,7 @@ type bot3DCacheKey struct {
 	canvasDipX10 int
 	mood         BotAvatarMood
 	ringState    uint8
+	restProfile  BotAvatarRestProfile
 }
 
 type bot3DCacheEntry struct {
@@ -771,12 +887,12 @@ func ResetBotAvatar3DCache() {
 	bot3DLastAnimFPS.Store(0)
 }
 
-func (c *bot3DCanvasLRU) getOrDraw(p *ui.Painter, pose bot3DPose, mood BotAvatarMood, canvasPx int) *ui.Bitmap {
+func makeBot3DCacheKey(pose bot3DPose, mood BotAvatarMood, canvasPx int, restProfile BotAvatarRestProfile) bot3DCacheKey {
 	if canvasPx < 1 {
 		canvasPx = 1
 	}
 	sh := lookupBot3DShape(pose.ShapeID)
-	key := bot3DCacheKey{
+	return bot3DCacheKey{
 		shapeIdx:     sh.Index,
 		colorID:      protocol.NormalizeBotAvatarColor(pose.ColorID),
 		dark:         pose.Dark,
@@ -785,7 +901,15 @@ func (c *bot3DCanvasLRU) getOrDraw(p *ui.Painter, pose bot3DPose, mood BotAvatar
 		canvasDipX10: int(math.Round(float64(pose.CanvasDip * 10))),
 		mood:         mood,
 		ringState:    pose.RingState,
+		restProfile:  restProfile,
 	}
+}
+
+func (c *bot3DCanvasLRU) getOrDraw(p *ui.Painter, pose bot3DPose, mood BotAvatarMood, canvasPx int, restProfile BotAvatarRestProfile) *ui.Bitmap {
+	if canvasPx < 1 {
+		canvasPx = 1
+	}
+	key := makeBot3DCacheKey(pose, mood, canvasPx, restProfile)
 
 	c.mu.Lock()
 	if ent, ok := c.entries[key]; ok {
@@ -834,7 +958,7 @@ func (c *bot3DCanvasLRU) getOrDraw(p *ui.Painter, pose bot3DPose, mood BotAvatar
 }
 
 // drawBot3DStatic draws a static 3D Bot avatar via the physical-pixel LRU ui.Canvas cache (0 live shader cost).
-func drawBot3DStatic(p *ui.Painter, r ui.Rect, iconID, colorID string, dipSize float32, mood BotAvatarMood, ringState uint8) {
+func drawBot3DStatic(p *ui.Painter, r ui.Rect, iconID, colorID string, dipSize float32, mood BotAvatarMood, ringState uint8, restProfile BotAvatarRestProfile) {
 	if r.W <= 0 || r.H <= 0 {
 		return
 	}
@@ -862,8 +986,8 @@ func drawBot3DStatic(p *ui.Painter, r ui.Rect, iconID, colorID string, dipSize f
 		W: side,
 		H: side,
 	}
-	pose := staticPoseForMood(iconID, colorID, dark, dipSize, side, mood, ringState)
-	bmp := globalBot3DCache.getOrDraw(p, pose, mood, canvasPx)
+	pose := staticPoseForMood(iconID, colorID, dark, dipSize, side, mood, ringState, restProfile)
+	bmp := globalBot3DCache.getOrDraw(p, pose, mood, canvasPx, restProfile)
 	if bmp != nil {
 		p.Image(bmp, dst, ui.FillBox)
 	}
@@ -932,6 +1056,10 @@ func bot3DPickerSurfaceBg() s.Color {
 // renderBot3DStaticFixed renders a static-value rim-free 3D Bot avatar without registering a reactive Effect
 // (zero StaticEffects overhead for constant icon/color slots like palette/settings/schedules/quickchat).
 func renderBot3DStaticFixed(iconID, colorID string, boxSize float32) ui.Element {
+	return renderBot3DStaticFixedWithProfile(iconID, colorID, boxSize, RestPoseCenter)
+}
+
+func renderBot3DStaticFixedWithProfile(iconID, colorID string, boxSize float32, restProfile BotAvatarRestProfile) ui.Element {
 	if boxSize <= 0 {
 		boxSize = 24
 	}
@@ -944,7 +1072,7 @@ func renderBot3DStaticFixed(iconID, colorID string, boxSize float32) ui.Element 
 		s.NoShrink(true),
 	)
 	box.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawBot3DStatic(p, r, normIcon, normColor, boxSize, BotMoodIdle, 0)
+		drawBot3DStatic(p, r, normIcon, normColor, boxSize, BotMoodIdle, 0, restProfile)
 	})
 	return box
 }
@@ -952,6 +1080,10 @@ func renderBot3DStaticFixed(iconID, colorID string, boxSize float32) ui.Element 
 // renderBot3DStaticCanvas renders a reactive rim-free static 3D Bot avatar (Tier 3 <=24px & static cells)
 // backed strictly by the physical-pixel LRU ui.Canvas cache.
 func renderBot3DStaticCanvas(getIcon func() string, getColor func() string, boxSize float32) ui.Element {
+	return renderBot3DStaticCanvasWithProfile(getIcon, getColor, boxSize, RestPoseCenter)
+}
+
+func renderBot3DStaticCanvasWithProfile(getIcon func() string, getColor func() string, boxSize float32, restProfile BotAvatarRestProfile) ui.Element {
 	if boxSize <= 0 {
 		boxSize = 24
 	}
@@ -969,7 +1101,7 @@ func renderBot3DStaticCanvas(getIcon func() string, getColor func() string, boxS
 		box.Repaint()
 	})
 	box.Draw(func(p *ui.Painter, r ui.Rect) {
-		drawBot3DStatic(p, r, curIcon, curColor, boxSize, BotMoodIdle, 0)
+		drawBot3DStatic(p, r, curIcon, curColor, boxSize, BotMoodIdle, 0, restProfile)
 	})
 	return box
 }
@@ -1093,7 +1225,7 @@ func renderBot3DAppearancePicker(
 							if maxDip := side - 8; maxDip > 12 && effDip > maxDip {
 								effDip = maxDip
 							}
-							drawBot3DStatic(p, r, item.ID, col, effDip, BotMoodIdle, ring)
+							drawBot3DStatic(p, r, item.ID, col, effDip, BotMoodIdle, ring, RestPoseLookUpRight)
 						})
 					}
 				})
