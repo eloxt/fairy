@@ -23,13 +23,18 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
 
     private let contextProbeService: ContextProbeService
     private let activeScreenVisibleFrameProvider: @MainActor () -> CGRect
+    private let usesCustomScreenProvider: Bool
     private let installSystemEventMonitors: Bool
     private nonisolated let languageCoordinator: LanguageCoordinator
 
     @ObservationIgnored private var hostingController: NSHostingController<QuickChatContentView>?
     @ObservationIgnored private nonisolated(unsafe) var globalMouseMonitor: Any?
+    @ObservationIgnored private nonisolated(unsafe) var localMouseMonitor: Any?
     @ObservationIgnored private nonisolated(unsafe) var resignActiveObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var languageObserverID: UUID?
+    @ObservationIgnored private nonisolated(unsafe) var pendingPresentTask: Task<Void, Never>?
+    @ObservationIgnored private var presentationGeneration: UInt64 = 0
+    @ObservationIgnored private var anchoredVisibleFrame: CGRect?
     @ObservationIgnored private var lastAppliedTier: QuickChatHeightTier?
     @ObservationIgnored private var isObservingSessionState = false
 
@@ -46,6 +51,7 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
         self.contextProbeService = contextProbeService
         self.languageCoordinator = session.languageCoordinator
         self.installSystemEventMonitors = installSystemEventMonitors
+        self.usesCustomScreenProvider = activeScreenVisibleFrameProvider != nil
         self.activeScreenVisibleFrameProvider = activeScreenVisibleFrameProvider ?? Self.mouseScreenVisibleFrame
         self.sessionController = QuickChatSessionController(
             session: session,
@@ -89,8 +95,15 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        pendingPresentTask?.cancel()
         if let monitor = globalMouseMonitor {
             let captured = monitor
+            Task { @MainActor in
+                NSEvent.removeMonitor(captured)
+            }
+        }
+        if let localMonitor = localMouseMonitor {
+            let captured = localMonitor
             Task { @MainActor in
                 NSEvent.removeMonitor(captured)
             }
@@ -109,11 +122,15 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
     // MARK: - Public Presentation Controls
 
     public func toggle() {
+        if let pending = pendingPresentTask {
+            presentationGeneration &+= 1
+            pending.cancel()
+            pendingPresentTask = nil
+            return
+        }
         switch phase {
         case .hidden:
-            Task { @MainActor [weak self] in
-                await self?.present()
-            }
+            _ = startPresentationTask()
         case .presented:
             dismiss()
         case .dismissing:
@@ -128,6 +145,31 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
     /// 3. Orders front without activating the main app window and makes the panel key.
     public func present() async {
         guard phase == .hidden else { return }
+        let task = startPresentationTask()
+        await task.value
+    }
+
+    @discardableResult
+    private func startPresentationTask() -> Task<Void, Never> {
+        presentationGeneration &+= 1
+        let gen = presentationGeneration
+        pendingPresentTask?.cancel()
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.presentationGeneration == gen {
+                    self.pendingPresentTask = nil
+                }
+            }
+            await self.runPresentation(generation: gen)
+        }
+        pendingPresentTask = task
+        return task
+    }
+
+    private func runPresentation(generation gen: UInt64) async {
+        guard !Task.isCancelled, presentationGeneration == gen, phase == .hidden else { return }
 
         let snapshot: EphemeralContextSnapshot
         if sessionController.permissionsStore.config.quickChatAutoContext {
@@ -138,12 +180,13 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
             snapshot = .empty
         }
 
-        guard phase == .hidden else { return }
+        guard !Task.isCancelled, presentationGeneration == gen, phase == .hidden else { return }
 
         sessionController.prepareForPresentation(snapshot: snapshot)
         expandedStreamingResizeCount = 0
 
         let visibleFrame = activeScreenVisibleFrameProvider()
+        anchoredVisibleFrame = visibleFrame
         let initialTier = sessionController.currentHeightTier
         let anchored = QuickChatLayoutCalculator.anchoredFrame(for: initialTier, in: visibleFrame)
         lastAppliedTier = initialTier
@@ -159,6 +202,10 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
     }
 
     public func dismiss(force: Bool = false) {
+        presentationGeneration &+= 1
+        pendingPresentTask?.cancel()
+        pendingPresentTask = nil
+
         guard phase != .hidden else { return }
         if !force && sessionController.holdOpen {
             return
@@ -169,6 +216,7 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
         panel.orderOut(nil)
         sessionController.resetForDismiss()
         lastAppliedTier = nil
+        anchoredVisibleFrame = nil
         phase = .hidden
     }
 
@@ -207,6 +255,22 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
         dismiss()
     }
 
+    /// Evaluates an in-app (`localMouseMonitor`) mouse-down event for outside-click dismissal
+    /// while Fairy is the active application. Ignores clicks targeting the panel itself, its
+    /// child windows (e.g. popup menus), attached sheets, or coordinates inside `panel.frame`.
+    public func handleLocalMouseDown(eventWindow: NSWindow?, screenPoint: NSPoint) {
+        guard case .presented = phase else { return }
+        guard !sessionController.holdOpen else { return }
+        if let eventWindow {
+            if eventWindow === panel { return }
+            if eventWindow.parent === panel { return }
+            if panel.childWindows?.contains(where: { $0 === eventWindow }) == true { return }
+            if eventWindow === panel.attachedSheet { return }
+        }
+        guard !panel.frame.contains(screenPoint) else { return }
+        handleOutsideClick(at: screenPoint)
+    }
+
     public func handleApplicationDidResignActive() {
         guard case .presented = phase else { return }
         guard !sessionController.holdOpen else { return }
@@ -230,7 +294,12 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
         guard targetTier != lastAppliedTier else { return }
         lastAppliedTier = targetTier
 
-        let visibleFrame = activeScreenVisibleFrameProvider()
+        let visibleFrame: CGRect
+        if usesCustomScreenProvider {
+            visibleFrame = anchoredVisibleFrame ?? activeScreenVisibleFrameProvider()
+        } else {
+            visibleFrame = panel.screen?.visibleFrame ?? anchoredVisibleFrame ?? activeScreenVisibleFrameProvider()
+        }
         let nextFrame = QuickChatLayoutCalculator.resizedFramePreservingTopAnchor(
             currentFrame: panel.frame,
             newTier: targetTier,
@@ -276,6 +345,13 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
             }
         }
 
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            let mousePoint = NSEvent.mouseLocation
+            self.handleLocalMouseDown(eventWindow: event.window, screenPoint: mousePoint)
+            return event
+        }
+
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
             object: nil,
@@ -291,6 +367,10 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
         if let monitor = globalMouseMonitor {
             NSEvent.removeMonitor(monitor)
             globalMouseMonitor = nil
+        }
+        if let localMonitor = localMouseMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            localMouseMonitor = nil
         }
         if let observer = resignActiveObserver {
             NotificationCenter.default.removeObserver(observer)

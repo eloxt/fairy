@@ -178,9 +178,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             try hotKeyManager.updateShortcut(rawString, for: slot.hotKeySlot)
             shortcutCoordinator.setSlotErrorKey(nil, for: slot)
         } catch let error as GlobalHotKeyError {
+            let actualCombo = hotKeyManager.shortcut(for: slot.hotKeySlot).map(ShortcutCombo.init(descriptor:))
             shortcutCoordinator.setSlotErrorKey(Self.localizationKey(for: error), for: slot)
+            shortcutCoordinator.revertShortcutPreservingError(actualCombo, for: slot)
+            windowRegistry?.statusBarController?.rebuildMenu()
         } catch {
+            let actualCombo = hotKeyManager.shortcut(for: slot.hotKeySlot).map(ShortcutCombo.init(descriptor:))
             shortcutCoordinator.setSlotErrorKey("settings.shortcuts.error.registration_failed", for: slot)
+            shortcutCoordinator.revertShortcutPreservingError(actualCombo, for: slot)
+            windowRegistry?.statusBarController?.rebuildMenu()
         }
     }
 

@@ -776,4 +776,239 @@ final class AppWiringAndP2Tests: XCTestCase {
         XCTAssertFalse(manager2.isSuspended())
         XCTAssertNotNil(backend2.registered[.quickChat])
     }
+
+    // MARK: - 11. [R2 P1-4] HotKey Registration Failure Rolls Back ShortcutCoordinator, UserDefaults & StatusBar
+
+    @MainActor
+    func testR2_P1_4_HotKeyFailureRollsBackShortcutCoordinatorUserDefaultsAndStatusBarPreservingError() {
+        let suite = "com.eloxt.fairy.tests.r2.hkrollback.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let l10n = LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self))
+        l10n.setPreference(.en)
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: l10n,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        let shortcuts = ShortcutCoordinator(defaults: defaults)
+        let backend = MockHotKeyBackend()
+        let hkManager = GlobalHotKeyManager(backend: backend)
+        let delegate = AppDelegate(
+            session: session,
+            shortcutCoordinator: shortcuts,
+            hotKeyManager: hkManager,
+            defaults: defaults,
+            installSystemStatusItem: false
+        )
+        delegate.wireGlobalHotKeys()
+
+        let originalQuickChat = ShortcutCombo.defaultQuickChat
+        XCTAssertEqual(shortcuts.quickChatShortcut, originalQuickChat)
+
+        // (a) Conflict with slot 2 -> rolls back memory, UserDefaults, and StatusBar suffix to original, keeps error
+        shortcuts.setShortcut(.defaultToggleMainWindow, for: .quickChat)
+        XCTAssertEqual(shortcuts.slotErrorKeys[.quickChat], "settings.shortcuts.error.conflict")
+        XCTAssertEqual(shortcuts.quickChatShortcut, originalQuickChat)
+        XCTAssertEqual(ShortcutCoordinator(defaults: defaults).quickChatShortcut, originalQuickChat)
+        let snapAfterConflict = StatusBarMenuSnapshot.make(
+            l10n: l10n,
+            unreadCount: 0,
+            quickChatShortcut: shortcuts.quickChatShortcut,
+            hasUpdateAvailable: false
+        )
+        XCTAssertTrue(snapAfterConflict.quickChatTitle.contains(originalQuickChat.displayString))
+
+        // (b) Carbon registration failure with successful rollback -> rolls back memory & UserDefaults to original, keeps error
+        backend.failNextRegisterCount = 1
+        let attempted = ShortcutCombo(keyCode: UInt16(kVK_ANSI_K), modifiers: [.command, .option])
+        shortcuts.setShortcut(attempted, for: .quickChat)
+        XCTAssertEqual(shortcuts.slotErrorKeys[.quickChat], "settings.shortcuts.error.registration_failed")
+        XCTAssertEqual(shortcuts.quickChatShortcut, originalQuickChat)
+        XCTAssertEqual(ShortcutCoordinator(defaults: defaults).quickChatShortcut, originalQuickChat)
+
+        // (c) Double failure (new register fails AND rollback re-register fails) -> rolls back to nil cleanly, keeps error
+        backend.failNextRegisterCount = 2
+        shortcuts.setShortcut(attempted, for: .quickChat)
+        XCTAssertEqual(shortcuts.slotErrorKeys[.quickChat], "settings.shortcuts.error.registration_failed")
+        XCTAssertNil(shortcuts.quickChatShortcut)
+        XCTAssertNil(ShortcutCoordinator(defaults: defaults).quickChatShortcut)
+    }
+
+    // MARK: - 12. [R2 P2-3] TarStreamReader Rejects Non-Zero Trailing Bytes After EOF Marker
+
+    func testR2_P2_3_TarAuditRejectsNonZeroTrailingBytesAfterEOFMarker() throws {
+        func makeSimpleHeader(name: String, size: UInt64) -> [UInt8] {
+            var header = [UInt8](repeating: 0, count: 512)
+            for (i, b) in Array(name.utf8.prefix(100)).enumerated() { header[i] = b }
+            for (i, b) in Array("0000755\0".utf8).enumerated() { header[100 + i] = b }
+            for (i, b) in Array("0000000\0".utf8).enumerated() { header[108 + i] = b }
+            for (i, b) in Array("0000000\0".utf8).enumerated() { header[116 + i] = b }
+            let sizeOctal = String(format: "%011llo\0", size)
+            for (i, b) in Array(sizeOctal.utf8).enumerated() { header[124 + i] = b }
+            for (i, b) in Array("00000000000\0".utf8).enumerated() { header[136 + i] = b }
+            for i in 148..<156 { header[i] = 32 }
+            header[156] = 48
+            for (i, b) in Array("ustar\0".utf8).enumerated() { header[257 + i] = b }
+            header[263] = 48; header[264] = 48
+            let checksum = header.reduce(UInt64(0)) { $0 + UInt64($1) }
+            let cksumStr = String(format: "%06llo\0 ", checksum)
+            for (i, b) in Array(cksumStr.utf8).enumerated() { header[148 + i] = b }
+            return header
+        }
+
+        var tarBytes = Data()
+        tarBytes.append(contentsOf: makeSimpleHeader(name: "Fairy.app/Contents/Info.plist", size: 4))
+        var payload = Data("OKAY".utf8)
+        payload.append(Data(repeating: 0, count: 508))
+        tarBytes.append(payload)
+        // Standard two 512-byte zero EOF blocks
+        tarBytes.append(Data(repeating: 0, count: 1024))
+        // Smuggled non-zero byte hidden after EOF marker
+        var smuggledBlock = Data(repeating: 0, count: 512)
+        smuggledBlock[250] = 0x58
+        tarBytes.append(smuggledBlock)
+
+        let tempTar = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-r2-nonzero-eof-\(UUID().uuidString).tar")
+        try tarBytes.write(to: tempTar)
+        defer { try? FileManager.default.removeItem(at: tempTar) }
+
+        let fh = try FileHandle(forReadingFrom: tempTar)
+        defer { try? fh.close() }
+        XCTAssertThrowsError(try AppBundleInstaller.auditBinaryTarStream(from: fh)) { error in
+            XCTAssertTrue(String(describing: error).contains("non-zero"), "Expected non-zero trailing byte error, got \(error)")
+        }
+    }
+
+    // MARK: - 13. [R2 P2-4] Check For Updates Menu Preserves Ready/Manual-DMG Updater State
+
+    @MainActor
+    func testR2_P2_4_PresentCheckForUpdatesAlertDoesNotResetPreparedManualInstallerState() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-r2-upd-preserve-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fakeAppURL = tempRoot.appendingPathComponent("Fairy.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeAppURL, withIntermediateDirectories: true)
+
+        let privateKey = Curve25519.Signing.PrivateKey()
+        let pubKeyHex = privateKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        let dmgData = Data("FAKE-DMG-R2-4.2.0".utf8)
+        let dmgSHA = SHA256.hash(data: dmgData).map { String(format: "%02x", $0) }.joined()
+        let target = UpdaterConfiguration.currentPlatformTarget
+        let dmgSig = try privateKey.signature(
+            for: Ed25519Domain.installerPayload(target: target, version: "4.2.0", sha256Hex: dmgSHA)
+        ).base64EncodedString()
+
+        let base = "https://updates.fairy.test/releases"
+        let targetManifestJSON = try JSONEncoder().encode(
+            TargetUpdateManifest(
+                version: "4.2.0",
+                notes: "Release 4.2.0",
+                url: "\(base)/stable/Fairy-4.2.0-\(target).tar.gz",
+                size: 1024,
+                signature: "legacy",
+                signature2: "unused"
+            )
+        )
+        let latestManifestJSON = try JSONEncoder().encode(
+            LatestManifest(
+                schemaVersion: 1,
+                channel: "stable",
+                version: "4.2.0",
+                releaseNotes: ["R2 polish"],
+                platforms: [
+                    target: LatestPlatformEntry(
+                        mygoManifestURL: "\(base)/stable/update-\(target).json",
+                        installerURL: "\(base)/stable/Fairy-4.2.0.dmg",
+                        installerSize: Int64(dmgData.count),
+                        installerSHA256: dmgSHA,
+                        installerSig: dmgSig
+                    ),
+                ]
+            )
+        )
+        let latestSig = try privateKey.signature(
+            for: Ed25519Domain.latestManifestPayload(latestManifestJSON)
+        ).base64EncodedString()
+
+        let checkRequestCount = LockedBox(0)
+        UpdaterMockURLProtocol.handler = { req in
+            let url = req.url!
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path.hasSuffix("/latest.json") {
+                checkRequestCount.withLock { $0 += 1 }
+                return (resp, latestManifestJSON)
+            }
+            if url.path.hasSuffix("/latest.json.sig") { return (resp, Data(latestSig.utf8)) }
+            if url.path.hasSuffix("/update-\(target).json") { return (resp, targetManifestJSON) }
+            if url.path.hasSuffix(".dmg") { return (resp, dmgData) }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { UpdaterMockURLProtocol.handler = nil }
+
+        let sessionCfg = URLSessionConfiguration.ephemeral
+        sessionCfg.protocolClasses = [UpdaterMockURLProtocol.self]
+
+        let installer = AppBundleInstaller(
+            environmentProbe: InstallationEnvironmentProbe(
+                volumeReadOnlyChecker: { _ in true },
+                parentWritableChecker: { _ in false }
+            ),
+            manualInstallerOpener: { _ in true }
+        )
+        let updater = PlanAUpdater(
+            configuration: UpdaterConfiguration(
+                feedBaseURL: base,
+                channel: "stable",
+                ed25519PublicKey: pubKeyHex,
+                currentVersion: "4.0.0",
+                platformTarget: target
+            ),
+            installer: installer,
+            appBundleURL: fakeAppURL,
+            manualDownloadDirectoryURL: tempRoot.appendingPathComponent("Downloads", isDirectory: true),
+            urlSessionConfiguration: sessionCfg
+        )
+        let coordinator = UpdateCoordinator(updater: updater, currentVersion: "4.0.0", currentBuild: "1")
+
+        _ = await coordinator.checkForUpdates()
+        let downloadedState = await coordinator.downloadAvailableUpdate()
+        guard case .requiresManualInstaller = downloadedState else {
+            return XCTFail("Expected .requiresManualInstaller, got \(downloadedState)")
+        }
+        let countBeforeMenuClick = checkRequestCount.current
+
+        let suite = "com.eloxt.fairy.tests.r2.winreg.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self)),
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        let registry = WindowRegistry(
+            session: session,
+            shortcutCoordinator: ShortcutCoordinator(defaults: defaults),
+            updateCoordinator: coordinator,
+            defaults: defaults
+        )
+        defer { registry.tearDownForLogout() }
+
+        registry.presentCheckForUpdatesAlert()
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(checkRequestCount.current, countBeforeMenuClick, "Check for Updates menu must not re-check and reset prepared installer")
+        guard case .requiresManualInstaller = coordinator.state else {
+            return XCTFail("Updater state must remain .requiresManualInstaller, got \(coordinator.state)")
+        }
+    }
 }

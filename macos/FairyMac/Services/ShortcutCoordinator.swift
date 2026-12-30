@@ -291,6 +291,21 @@ public final class ShortcutCoordinator {
         setShortcut(nil, for: slot)
     }
 
+    /// Synchronously reverts both the in-memory state and persisted `UserDefaults` for `slot`
+    /// to the actual active Carbon binding without clearing `slotErrorKeys[slot]` or re-firing
+    /// `onShortcutUpdated`.
+    public func revertShortcutPreservingError(_ actual: ShortcutCombo?, for slot: GlobalShortcutSlot) {
+        switch slot {
+        case .quickChat:
+            quickChatShortcut = actual
+            persistCombo(actual, key: Self.quickChatKey, clearedKey: Self.quickChatExplicitlyClearedKey)
+        case .toggleMainWindow:
+            toggleMainWindowShortcut = actual
+            persistCombo(actual, key: Self.toggleMainKey, clearedKey: Self.toggleMainExplicitlyClearedKey)
+        }
+        onShortcutsChanged?()
+    }
+
     private func persistCombo(_ combo: ShortcutCombo?, key: String, clearedKey: String) {
         if let combo, let data = try? JSONEncoder().encode(combo) {
             defaults.set(data, forKey: key)

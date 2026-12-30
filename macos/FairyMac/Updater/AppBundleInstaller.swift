@@ -1632,14 +1632,27 @@ private struct TarStreamReader {
 
     /// Drains any trailing zero-filled blocking-factor padding to EOF so `gzip -dc`
     /// never hits EPIPE and always validates the gzip CRC32/ISIZE trailer.
+    /// Rejects any non-zero trailing byte after the two-block EOF marker while enforcing
+    /// the cumulative decompressed byte cap.
     mutating func drainTrailingZeroPaddingToEOF() throws {
         if offset < buffer.count {
+            let remainingSlice = buffer[offset...]
+            guard remainingSlice.allSatisfy({ $0 == 0 }) else {
+                throw AppBundleInstallerError.archiveListingFailed(
+                    detail: "Unexpected non-zero trailing bytes after tar EOF marker"
+                )
+            }
             offset = buffer.count
         }
         while true {
             let chunk = try readMore()
             if chunk.isEmpty {
                 break
+            }
+            guard chunk.allSatisfy({ $0 == 0 }) else {
+                throw AppBundleInstallerError.archiveListingFailed(
+                    detail: "Unexpected non-zero trailing bytes after tar EOF marker"
+                )
             }
         }
     }

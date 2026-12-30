@@ -939,12 +939,19 @@ public final class PlanAUpdater {
             try ensureCurrentOperation(opID)
             var verifiedCandidate: VerifiedCandidateBundle?
             if verifyBundleImmediately {
-                verifiedCandidate = try installer.prepareAndVerifyCandidate(
-                    archiveURL: stagedArchiveURL,
-                    currentAppURL: appBundleURL,
-                    expectedVersion: release.version,
-                    stagingDirectoryURL: stagingDir
-                )
+                let capturedInstaller = installer
+                let capturedArchiveURL = stagedArchiveURL
+                let capturedAppURL = appBundleURL
+                let capturedVersion = release.version
+                let capturedStagingDir = stagingDir
+                verifiedCandidate = try await Task.detached(priority: .userInitiated) {
+                    try capturedInstaller.prepareAndVerifyCandidate(
+                        archiveURL: capturedArchiveURL,
+                        currentAppURL: capturedAppURL,
+                        expectedVersion: capturedVersion,
+                        stagingDirectoryURL: capturedStagingDir
+                    )
+                }.value
             }
 
             try ensureCurrentOperation(opID)

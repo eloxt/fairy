@@ -329,8 +329,14 @@ public final class WindowRegistry {
 
     public func presentCheckForUpdatesAlert() {
         _ = openSettings(initialTab: .general)
-        Task { @MainActor [weak self] in
-            await self?.updateCoordinator.checkForUpdates()
+        switch updateCoordinator.state {
+        case .readyToInstall, .requiresManualInstaller, .downloading, .verifying, .installing, .checking:
+            // Preserve in-flight download/verification or an already prepared update package.
+            return
+        case .idle, .upToDate, .available, .failed:
+            Task { @MainActor [weak self] in
+                await self?.updateCoordinator.checkForUpdates()
+            }
         }
     }
 

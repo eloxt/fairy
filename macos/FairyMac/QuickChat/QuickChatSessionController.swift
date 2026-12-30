@@ -185,15 +185,13 @@ public final class QuickChatSessionController {
     /// Tracks whether the embedded `NSTextView` currently holds active CJK IME marked text.
     public var isComposerComposingMarkedText: Bool = false
 
-    /// Captures the last outbound `QuickChatEphemeralContextDTO` for test assertions (never persisted).
-    internal private(set) var lastTransmittedEphemeralContextForTesting: QuickChatEphemeralContextDTO?
-
     internal func registerSessionRunForTesting(_ runID: String) {
         sessionRunIDs.insert(runID)
     }
 
     private let defaults: UserDefaults
     private let copyFeedbackDurationNanoseconds: UInt64
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
     private var baselineMessageKeys: Set<String> = []
     private var sessionClientMsgIDs: Set<String> = []
     private var sessionServerUserMsgIDs: Set<String> = []
@@ -397,6 +395,7 @@ public final class QuickChatSessionController {
     // MARK: - Lifecycle Helpers
 
     public func prepareForPresentation(snapshot: EphemeralContextSnapshot) {
+        sessionGeneration &+= 1
         if selectedBotID == nil || workspaceStore.bots.first(where: { $0.id == selectedBotID }) == nil {
             selectedBotID = workspaceStore.selectedBot?.id ?? workspaceStore.bots.first?.id
         }
@@ -422,6 +421,7 @@ public final class QuickChatSessionController {
     }
 
     public func resetForDismiss() {
+        sessionGeneration &+= 1
         copyResetTask?.cancel()
         copyResetTask = nil
         clearEphemeralContext()
@@ -456,12 +456,15 @@ public final class QuickChatSessionController {
 
     public func attachCurrentScreen() async {
         guard !isCapturingScreen else { return }
+        let gen = sessionGeneration
         holdOpen = true
         isCapturingScreen = true
         inlineCaptureNotice = nil
         defer {
-            isCapturingScreen = false
-            holdOpen = false
+            if sessionGeneration == gen {
+                isCapturingScreen = false
+                holdOpen = false
+            }
         }
 
         let region: ScreenCaptureRegion = ephemeralSnapshot.windowID != 0
@@ -470,6 +473,7 @@ public final class QuickChatSessionController {
 
         do {
             let result = try await screenCaptureService.capture(region: region)
+            guard !Task.isCancelled, sessionGeneration == gen else { return }
             let thumb = NSImage(data: result.data)
             dismissedChipKinds.remove(.screenshot)
             attachedScreenshot = QuickChatEphemeralScreenshot(
@@ -481,6 +485,7 @@ public final class QuickChatSessionController {
                 thumbnailImage: thumb
             )
         } catch let captureError as ScreenCaptureError {
+            guard !Task.isCancelled, sessionGeneration == gen else { return }
             switch captureError {
             case .permissionRequired:
                 inlineCaptureNotice = QuickChatInlineNotice(
@@ -499,6 +504,7 @@ public final class QuickChatSessionController {
                 )
             }
         } catch {
+            guard !Task.isCancelled, sessionGeneration == gen else { return }
             inlineCaptureNotice = QuickChatInlineNotice(
                 messageKey: "quickchat.capture.failed",
                 showScreenRecordingSettingsAction: false
@@ -547,11 +553,11 @@ public final class QuickChatSessionController {
         let outboundContext = buildOutboundEphemeralContext()
         guard !trimmed.isEmpty || outboundContext?.screenshotBase64 != nil else { return }
 
+        let gen = sessionGeneration
         let savedDraft = draftText
         draftText = ""
         sendError = nil
         isSending = true
-        lastTransmittedEphemeralContextForTesting = outboundContext
 
         let clientInstanceID = defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey)
         let result = await workspaceStore.threadStore.sendQuickChatMessage(
@@ -560,6 +566,8 @@ public final class QuickChatSessionController {
             ephemeralContext: outboundContext,
             clientInstanceID: clientInstanceID
         )
+
+        guard !Task.isCancelled, sessionGeneration == gen else { return }
 
         // Zero-persistence memory wipe immediately after send completes.
         clearEphemeralContext()
@@ -600,8 +608,10 @@ public final class QuickChatSessionController {
             if let runID = item.message.runID, sessionRunIDs.contains(runID) {
                 return true
             }
-            // Any newly appended non-baseline assistant or user message after the session started.
-            return !sessionClientMsgIDs.isEmpty || !sessionRunIDs.isEmpty
+            if let parentID = item.message.parentUserMessageID, sessionServerUserMsgIDs.contains(parentID) {
+                return true
+            }
+            return false
         }
     }
 

@@ -593,4 +593,262 @@ final class QuickChatPanelTests: XCTestCase {
         controller.dismiss()
         XCTAssertNil(controller.sessionController.attachedScreenshot)
     }
+
+    // MARK: - 7. [R2 P1-1] Slow 80ms Probe Cancelled By dismiss(force:) & Second toggle()
+
+    @MainActor
+    func testR2_P1_1_SlowProbeCancelledByDismissAndSecondToggleStaysHidden() async throws {
+        let slowProbe = ContextProbeService(
+            isAXTrusted: { false },
+            identityProvider: {
+                Thread.sleep(forTimeInterval: 0.06)
+                return FrontmostAppIdentity(bundleID: "com.apple.TextEdit", appName: "TextEdit", pid: 7777)
+            },
+            windowInfoProvider: { _ in TopWindowInfo(windowID: 1, fallbackWindowTitle: "Draft") }
+        )
+
+        let (controller, _, _, _, suite) = try await makeFixture(probeService: slowProbe)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        // Scenario A: toggle() starts slow probe -> immediate dismiss(force: true) cancels it
+        controller.toggle()
+        try await Task.sleep(nanoseconds: 10_000_000)
+        controller.dismiss(force: true)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(controller.phase, .hidden, "Panel must stay hidden after dismiss(force: true) cancels in-flight probe")
+
+        // Scenario B: toggle() starts slow probe -> second toggle() mid-probe cancels without showing
+        controller.toggle()
+        try await Task.sleep(nanoseconds: 10_000_000)
+        controller.toggle()
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(controller.phase, .hidden, "Second toggle() during probe must cancel presentation")
+    }
+
+    // MARK: - 8. [R2 P1-2] Local Mouse Monitor Dismisses On External Window Click, Ignores Panel/Child/holdOpen
+
+    @MainActor
+    func testR2_P1_2_LocalMouseDownDismissesOutsideWindowAndProtectsPanelChildAndHoldOpen() async throws {
+        let (controller, _, _, _, suite) = try await makeFixture()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        await controller.present()
+        XCTAssertEqual(controller.phase, .presented(expanded: false))
+
+        let insidePoint = NSPoint(x: controller.panel.frame.midX, y: controller.panel.frame.midY)
+        let outsidePoint = NSPoint(x: 10, y: 10)
+
+        // Click on panel itself -> must NOT dismiss
+        controller.handleLocalMouseDown(eventWindow: controller.panel, screenPoint: insidePoint)
+        XCTAssertEqual(controller.phase, .presented(expanded: false))
+
+        // Click on a child window (e.g. popup Menu attached to panel) -> must NOT dismiss
+        let childWin = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        controller.panel.addChildWindow(childWin, ordered: .above)
+        defer {
+            controller.panel.removeChildWindow(childWin)
+            childWin.orderOut(nil)
+        }
+        controller.handleLocalMouseDown(eventWindow: childWin, screenPoint: outsidePoint)
+        XCTAssertEqual(controller.phase, .presented(expanded: false))
+
+        // Click on an unrelated app window while holdOpen == true -> must NOT dismiss
+        let otherWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        defer { otherWindow.orderOut(nil) }
+
+        controller.sessionController.holdOpen = true
+        controller.handleLocalMouseDown(eventWindow: otherWindow, screenPoint: outsidePoint)
+        XCTAssertEqual(controller.phase, .presented(expanded: false))
+
+        // Click on unrelated app window when holdOpen == false -> dismisses cleanly
+        controller.sessionController.holdOpen = false
+        controller.handleLocalMouseDown(eventWindow: otherWindow, screenPoint: outsidePoint)
+        XCTAssertEqual(controller.phase, .hidden)
+    }
+
+    // MARK: - 9. [R2 P2-1] In-Flight Capture & Send Do Not Pollute Dismissed Or Reopened Session
+
+    @MainActor
+    func testR2_P2_1_InFlightCaptureAndSendDoNotWriteBackAfterDismissOrReopen() async throws {
+        let testCGImage = Self.makeSolidCGImage()
+        let fakeCache = ShareableContentCache(
+            provider: {
+                ShareableContentSnapshot(
+                    displays: [
+                        ShareableDisplayInfo(
+                            displayID: 1,
+                            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                            width: 1440,
+                            height: 900
+                        )
+                    ],
+                    windows: []
+                )
+            }
+        )
+        let slowCapture = ScreenCaptureService(
+            watch: SCKWatch(),
+            cache: fakeCache,
+            preflightPermission: { true },
+            displayCapturer: { _, _ in
+                try await Task.sleep(nanoseconds: 60_000_000)
+                return testCGImage
+            }
+        )
+
+        let (controller, _, _, _, suite) = try await makeFixture(
+            screenCaptureService: slowCapture,
+            transportHandler: { req in
+                if req.url.path == "/v1/bots/bot-qc-1/messages", req.method == "POST" {
+                    Thread.sleep(forTimeInterval: 0.06)
+                    return HTTPResponse(statusCode: 500, body: Data("{\"error\":{\"code\":\"ERR_INTERNAL\",\"message\":\"stale\"}}".utf8))
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"data\":{}}".utf8))
+            }
+        )
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        await controller.present()
+
+        // Start slow capture, then force-dismiss and reopen before capture finishes
+        let captureTask = Task { @MainActor in
+            await controller.sessionController.attachCurrentScreen()
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        controller.dismiss(force: true)
+        await controller.present()
+        await captureTask.value
+
+        XCTAssertNil(controller.sessionController.attachedScreenshot, "Stale capture must not populate reopened session")
+        XCTAssertFalse(controller.sessionController.isCapturingScreen)
+        XCTAssertFalse(controller.sessionController.holdOpen)
+
+        // Start slow failing send, then dismiss & reopen -> stale failure must not restore old draft or sendError
+        controller.sessionController.draftText = "Old session draft"
+        let sendTask = Task { @MainActor in
+            await controller.sessionController.sendCurrentDraft()
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        controller.dismiss(force: true)
+        await controller.present()
+        controller.sessionController.draftText = "Fresh session draft"
+        await sendTask.value
+
+        XCTAssertEqual(controller.sessionController.draftText, "Fresh session draft")
+        XCTAssertNil(controller.sessionController.sendError)
+        controller.dismiss()
+    }
+
+    // MARK: - 10. [R2 P2-2] Historical Messages Never Leak Into Compact Session Stream
+
+    @MainActor
+    func testR2_P2_2_HistoricalMessagesNeverLeakIntoQuickChatSessionMessages() async throws {
+        let (controller, _, workspace, _, suite) = try await makeFixture()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        await controller.present()
+        let botID = "bot-qc-1"
+        let thread = workspace.threadStore.state(for: botID)
+        let now = Date()
+
+        // Register a session run + inject 1 real session assistant message
+        controller.sessionController.registerSessionRunForTesting("run-active-qc")
+        let activeReply = MessageDTO(
+            id: "msg-active-1",
+            botID: botID,
+            userID: "u-qc-1",
+            seq: 200,
+            role: .assistant,
+            content: "Active session reply",
+            status: .completed,
+            runID: "run-active-qc",
+            createdAt: now,
+            updatedAt: now
+        )
+        thread.ledger.applySyncedMessage(activeReply)
+
+        // Now backfill 50 unrelated historical messages into the shared thread ledger
+        for i in 1...50 {
+            let historical = MessageDTO(
+                id: "hist-msg-\(i)",
+                botID: botID,
+                userID: "u-qc-1",
+                seq: Int64(i),
+                role: i % 2 == 0 ? .assistant : .user,
+                content: "Historical message #\(i)",
+                status: .completed,
+                runID: "old-run-\(i)",
+                createdAt: now.addingTimeInterval(Double(-1000 + i)),
+                updatedAt: now.addingTimeInterval(Double(-1000 + i))
+            )
+            thread.ledger.applySyncedMessage(historical)
+        }
+        thread.bumpVersion()
+
+        let visible = controller.sessionController.sessionMessages
+        XCTAssertEqual(visible.count, 1, "50 historical messages must never leak into QuickChat sessionMessages")
+        XCTAssertEqual(visible.first?.message.id, "msg-active-1")
+        controller.dismiss()
+    }
+
+    // MARK: - 11. [R2 P2-4] Expansion Preserves Anchored Screen Without Cross-Monitor Jump
+
+    @MainActor
+    func testR2_P2_4_ExpansionPreservesAnchoredScreenWhenMouseMovesToOtherDisplay() async throws {
+        let primaryScreen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let secondaryScreen = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+        final class ScreenBox: @unchecked Sendable {
+            var frame: CGRect
+            init(_ frame: CGRect) { self.frame = frame }
+        }
+        let mouseScreenBox = ScreenBox(primaryScreen)
+
+        let (controller, _, workspace, _, suite) = try await makeFixture(
+            screenFrame: { mouseScreenBox.frame }
+        )
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        await controller.present()
+        XCTAssertEqual(controller.panel.frame.minX, 420)
+
+        // Mouse moves to secondary display BEFORE first assistant reply arrives
+        mouseScreenBox.frame = secondaryScreen
+
+        let botID = "bot-qc-1"
+        controller.sessionController.registerSessionRunForTesting("run-anchor-1")
+        let thread = workspace.threadStore.state(for: botID)
+        let now = Date()
+        thread.ledger.applySyncedMessage(
+            MessageDTO(
+                id: "msg-anchor-1",
+                botID: botID,
+                userID: "u-qc-1",
+                seq: 1,
+                role: .assistant,
+                content: "Reply on primary screen",
+                status: .completed,
+                runID: "run-anchor-1",
+                createdAt: now,
+                updatedAt: now
+            )
+        )
+        thread.bumpVersion()
+        controller.sessionController.evaluateExpansionLatch()
+        controller.syncHeightTierIfNeeded()
+
+        XCTAssertEqual(controller.phase, .presented(expanded: true))
+        XCTAssertEqual(controller.panel.frame.minX, 420, "Expanding must remain on anchored primary screen without jumping")
+        XCTAssertEqual(controller.panel.frame.height, 500)
+        controller.dismiss()
+    }
 }
