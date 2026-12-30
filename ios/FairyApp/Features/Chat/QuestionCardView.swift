@@ -88,8 +88,14 @@ public struct QuestionCardView: View {
     @ObservedObject public var draftStore: QuestionDraftStore
     public let onSubmit: ([ToolQuestionAnswerDTO]) async -> String?
 
+    @Environment(\.locale) private var environmentLocale
     @State private var isSubmitting = false
     @State private var errorMessage: String?
+
+    private var localeCode: String {
+        let _ = environmentLocale
+        return FairyLanguageStore.shared.resolvedBundleCode
+    }
 
     public init(
         question: QuestionDTO,
@@ -122,7 +128,7 @@ public struct QuestionCardView: View {
                 Image(systemName: "questionmark.circle")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(MonochromeTokens.inkPrimary)
-                Text("需要你的确认")
+                Text(FairyL10n.string("chat.question.title", locale: localeCode))
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(MonochromeTokens.inkPrimary)
             }
@@ -144,7 +150,12 @@ public struct QuestionCardView: View {
                     errorMessage = err
                 }
             } label: {
-                Text(isSubmitting ? "提交中..." : "提交回答")
+                Text(
+                    FairyL10n.string(
+                        isSubmitting ? "chat.question.submitting" : "chat.question.submit",
+                        locale: localeCode
+                    )
+                )
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(ready ? MonochromeTokens.accentText : MonochromeTokens.inkMuted)
                     .frame(maxWidth: .infinity)
@@ -198,12 +209,15 @@ public struct QuestionCardView: View {
                                         .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
                                         .foregroundStyle(MonochromeTokens.inkPrimary)
                                     if opt.recommended == true {
-                                        Text("推荐")
+                                        Text(FairyL10n.string("common.recommended", locale: localeCode))
                                             .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(MonochromeTokens.inkSecondary)
+                                            .lineLimit(1)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
                                             .background(MonochromeTokens.surfaceSecondary, in: Capsule())
+                                            .fixedSize()
+                                            .layoutPriority(1)
                                     }
                                 }
                                 if let desc = opt.description, !desc.isEmpty {
@@ -233,7 +247,7 @@ public struct QuestionCardView: View {
             }
 
             TextField(
-                "补充说明或自定义输入（可选）",
+                FairyL10n.string("common.custom_answer_placeholder", locale: localeCode),
                 text: Binding(
                     get: { draftStore.draft(cardID: question.id, itemID: item.id).otherText },
                     set: { draftStore.setOtherText(cardID: question.id, itemID: item.id, text: $0) }
@@ -309,19 +323,22 @@ public struct QuestionCardView: View {
     private var answeredSummaryText: String {
         switch question.status {
         case .answered, .answeredByMessage:
+            let separator = localeCode == "zh-Hans" ? "、" : ", "
             let parts = (question.answers ?? []).compactMap { ans -> String? in
                 let item = question.questions.first { $0.id == ans.questionID }
                 let optionLabels = (ans.selectedOptionIDs ?? []).compactMap { oid in
                     item?.options.first(where: { $0.id == oid })?.label ?? oid
                 }
                 let all = optionLabels + (ans.otherText.map { [$0] } ?? [])
-                return all.isEmpty ? nil : all.joined(separator: "、")
+                return all.isEmpty ? nil : all.joined(separator: separator)
             }
-            return parts.isEmpty ? "已提交回答" : "已回答：\(parts.joined(separator: " · "))"
+            return parts.isEmpty
+                ? FairyL10n.string("chat.question.answered_empty", locale: localeCode)
+                : FairyL10n.string("chat.question.answered_detail", locale: localeCode, args: ["summary": parts.joined(separator: " · ")])
         case .canceled:
-            return "已取消提问"
+            return FairyL10n.string("chat.question.canceled", locale: localeCode)
         case .expired:
-            return "提问已过期"
+            return FairyL10n.string("chat.question.expired", locale: localeCode)
         default:
             return question.status.rawValue
         }

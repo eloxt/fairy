@@ -112,7 +112,7 @@ struct LedgerTests {
         ledger.applyMessageBubble(SSEMessageBubblePayload(message: b2, runID: "run_mb", bubbleIndex: 1, hasMoreToolWork: false))
         #expect(ledger.orderedMessages.map(\.id) == ["a1", "a2"])
 
-        // V2.16 system_event schedule_changed (P2-7 reminder wording)
+        // V2.16 + V3.2 system_event schedule_changed (bilingual reminder wording)
         let sysMsg = makeMessage(
             id: "sys_1",
             seq: 22,
@@ -121,7 +121,8 @@ struct LedgerTests {
             systemEvent: SystemEventDTO(type: .scheduleChanged, action: .created, scheduleID: "s1", title: "周报提醒")
         )
         ledger.applySyncedMessage(sysMsg)
-        #expect(SystemEventFormatter.displayText(for: sysMsg) == "已创建提醒：周报提醒")
+        #expect(SystemEventFormatter.displayText(for: sysMsg, locale: "zh-CN") == "已创建提醒 🕒 周报提醒")
+        #expect(SystemEventFormatter.displayText(for: sysMsg, locale: "en") == "Created reminder 🕒 周报提醒")
 
         let sysUpdated = makeMessage(
             id: "sys_2",
@@ -130,7 +131,8 @@ struct LedgerTests {
             content: "",
             systemEvent: SystemEventDTO(type: .scheduleChanged, action: .updated, scheduleID: "s1", title: "周报提醒")
         )
-        #expect(SystemEventFormatter.displayText(for: sysUpdated) == "已更新提醒：周报提醒")
+        #expect(SystemEventFormatter.displayText(for: sysUpdated, locale: "zh-CN") == "已更新提醒 🕒 周报提醒")
+        #expect(SystemEventFormatter.displayText(for: sysUpdated, locale: "en") == "Updated reminder 🕒 周报提醒")
 
         let sysDeleted = makeMessage(
             id: "sys_3",
@@ -139,7 +141,8 @@ struct LedgerTests {
             content: "",
             systemEvent: SystemEventDTO(type: .scheduleChanged, action: .deleted, scheduleID: "s1", title: "周报提醒")
         )
-        #expect(SystemEventFormatter.displayText(for: sysDeleted) == "已删除提醒：周报提醒")
+        #expect(SystemEventFormatter.displayText(for: sysDeleted, locale: "zh-CN") == "已删除提醒 🕒 周报提醒")
+        #expect(SystemEventFormatter.displayText(for: sysDeleted, locale: "en") == "Deleted reminder 🕒 周报提醒")
 
         // P2-6: applyMessageBubble ignores stale bubbles from non-active runs
         let staleBubble = makeMessage(id: "stale_b", seq: 25, role: .assistant, content: "stale", runID: "run_other", bubbleIndex: 0)

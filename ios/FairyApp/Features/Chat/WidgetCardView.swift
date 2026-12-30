@@ -38,7 +38,7 @@ public struct WidgetCardView: View {
                     checklistBody(checklist)
                 }
             case .unknown:
-                Text(spec.title ?? "结构化卡片")
+                Text(spec.title ?? FairyL10n.string("chat.widget.default_title", locale: FairyLanguageStore.shared.resolvedBundleCode))
                     .font(.system(size: 13.5))
                     .foregroundStyle(MonochromeTokens.inkSecondary)
             }

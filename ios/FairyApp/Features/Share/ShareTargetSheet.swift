@@ -84,6 +84,8 @@ public struct ShareTargetSheet: View {
         return host
     }
 
+    private var localeCode: String { session.resolvedBundleCode }
+
     public var body: some View {
         NavigationStack {
             List {
@@ -94,7 +96,7 @@ public struct ShareTargetSheet: View {
                 }
 
                 if !pinnedBots.isEmpty {
-                    Section("置顶助手") {
+                    Section(FairyL10n.string("share.section.pinned", locale: localeCode)) {
                         ForEach(pinnedBots) { bot in
                             botRow(bot)
                         }
@@ -102,7 +104,7 @@ public struct ShareTargetSheet: View {
                 }
 
                 if !recentBots.isEmpty {
-                    Section("最近对话") {
+                    Section(FairyL10n.string("share.section.recent", locale: localeCode)) {
                         ForEach(recentBots) { bot in
                             botRow(bot)
                         }
@@ -112,21 +114,21 @@ public struct ShareTargetSheet: View {
                 if pinnedBots.isEmpty && recentBots.isEmpty {
                     Section {
                         ContentUnavailableView(
-                            "未找到匹配助手",
+                            FairyL10n.string("share.empty.title", locale: localeCode),
                             systemImage: "magnifyingglass",
-                            description: Text("请尝试更换关键词")
+                            description: Text(FairyL10n.string("share.empty.description", locale: localeCode))
                         )
                         .listRowBackground(Color.clear)
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("发送给助手")
+            .navigationTitle(FairyL10n.string("share.title", locale: localeCode))
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $searchText, prompt: "搜索助手")
+            .searchable(text: $searchText, prompt: FairyL10n.string("share.search_prompt", locale: localeCode))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
+                    Button(FairyL10n.string("common.cancel", locale: localeCode)) {
                         session.dismissActiveShareBatch(deleteBatch: true)
                     }
                 }
@@ -201,7 +203,7 @@ public struct ShareTargetSheet: View {
                         .font(.system(size: 14))
                         .foregroundStyle(MonochromeTokens.inkSecondary)
 
-                    Text(documentFileItems.compactMap(\.filename).prefix(2).joined(separator: "、"))
+                    Text(documentFileItems.compactMap(\.filename).prefix(2).joined(separator: localeCode == "zh-Hans" ? "、" : ", "))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(MonochromeTokens.inkPrimary)
                         .lineLimit(2)
@@ -209,14 +211,26 @@ public struct ShareTargetSheet: View {
                     Spacer(minLength: 4)
 
                     if documentFileItems.count > 2 {
-                        Text("+\(documentFileItems.count - 2) 个文件")
+                        Text(
+                            FairyL10n.string(
+                                "share.more_files",
+                                locale: localeCode,
+                                args: ["count": "\(documentFileItems.count - 2)"]
+                            )
+                        )
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(MonochromeTokens.inkSecondary)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule().fill(MonochromeTokens.surfaceSecondary))
                     } else if documentFileItems.count == 2 {
-                        Text("共 2 个文件")
+                        Text(
+                            FairyL10n.string(
+                                "share.total_files",
+                                locale: localeCode,
+                                args: ["count": "2"]
+                            )
+                        )
                             .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(MonochromeTokens.inkSecondary)
                             .padding(.horizontal, 8)

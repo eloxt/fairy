@@ -139,7 +139,7 @@ public enum FairyStatusParser {
 
 /// Formatter for V2.16 `role == .systemEvent` messages (e.g. `schedule_changed`).
 public enum SystemEventFormatter {
-    public static func displayText(for message: MessageDTO) -> String {
+    public static func displayText(for message: MessageDTO, locale: String? = nil) -> String {
         guard message.role == .systemEvent, let event = message.systemEvent else {
             return message.content
         }
@@ -148,13 +148,24 @@ public enum SystemEventFormatter {
             let title = (event.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             switch event.action {
             case .created:
-                return title.map { "已创建提醒：\($0)" } ?? "已创建提醒"
+                if let title {
+                    return FairyL10n.string("system_event.schedule.created", locale: locale, args: ["title": title])
+                }
+                return FairyL10n.string("system_event.schedule.created_untitled", locale: locale)
             case .updated:
-                return title.map { "已更新提醒：\($0)" } ?? "已更新提醒"
+                if let title {
+                    return FairyL10n.string("system_event.schedule.updated", locale: locale, args: ["title": title])
+                }
+                return FairyL10n.string("system_event.schedule.updated_untitled", locale: locale)
             case .deleted:
-                return title.map { "已删除提醒：\($0)" } ?? "已删除提醒"
+                if let title {
+                    return FairyL10n.string("system_event.schedule.deleted", locale: locale, args: ["title": title])
+                }
+                return FairyL10n.string("system_event.schedule.deleted_untitled", locale: locale)
             case .unknown, nil:
-                return message.content.isEmpty ? "提醒已变更" : message.content
+                return message.content.isEmpty
+                    ? FairyL10n.string("system_event.schedule.changed_fallback", locale: locale)
+                    : message.content
             }
         case .unknown:
             return message.content

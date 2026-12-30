@@ -10,7 +10,13 @@ public struct ChartCardView: View {
     public let spec: ChartSpecDTO
     public let availableWidth: CGFloat
 
+    @Environment(\.locale) private var environmentLocale
     @State private var selectedLabel: String?
+
+    private var localeCode: String {
+        let _ = environmentLocale
+        return FairyLanguageStore.shared.resolvedBundleCode
+    }
 
     public init(spec: ChartSpecDTO, availableWidth: CGFloat = 340) {
         self.spec = spec
@@ -58,7 +64,7 @@ public struct ChartCardView: View {
             case .pie:
                 pieChartBody
             case .unknown:
-                Text("暂不支持的图表类型：\(spec.chartType.rawValue)")
+                Text(FairyL10n.string("chat.chart.unsupported", locale: localeCode, args: ["type": spec.chartType.rawValue]))
                     .font(.system(size: 13))
                     .foregroundStyle(MonochromeTokens.inkMuted)
             }
@@ -119,18 +125,22 @@ public struct ChartCardView: View {
     }
 
     private var barChartBody: some View {
-        Chart {
+        let catLabel = FairyL10n.string("chat.chart.category", locale: localeCode)
+        let valLabel = FairyL10n.string("chat.chart.value", locale: localeCode)
+        let serLabel = FairyL10n.string("chat.chart.series", locale: localeCode)
+        let selLabel = FairyL10n.string("chat.chart.selected", locale: localeCode)
+        return Chart {
             ForEach(flattenedPoints) { pt in
                 BarMark(
-                    x: .value("分类", pt.label),
-                    y: .value("数值", pt.value)
+                    x: .value(catLabel, pt.label),
+                    y: .value(valLabel, pt.value)
                 )
                 .foregroundStyle(MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex))
                 .cornerRadius(4)
-                .position(by: .value("系列", spec.stacked == true ? "stacked" : pt.seriesName))
+                .position(by: .value(serLabel, spec.stacked == true ? "stacked" : pt.seriesName))
             }
             if let selectedLabel, spec.labels.contains(selectedLabel) {
-                RuleMark(x: .value("选中", selectedLabel))
+                RuleMark(x: .value(selLabel, selectedLabel))
                     .foregroundStyle(MonochromeTokens.inkMuted.opacity(0.45))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
@@ -170,12 +180,16 @@ public struct ChartCardView: View {
     // MARK: - Line Chart (`180pt`)
 
     private var lineChartBody: some View {
-        Chart {
+        let catLabel = FairyL10n.string("chat.chart.category", locale: localeCode)
+        let valLabel = FairyL10n.string("chat.chart.value", locale: localeCode)
+        let serLabel = FairyL10n.string("chat.chart.series", locale: localeCode)
+        let selLabel = FairyL10n.string("chat.chart.selected", locale: localeCode)
+        return Chart {
             ForEach(flattenedPoints) { pt in
                 LineMark(
-                    x: .value("分类", pt.label),
-                    y: .value("数值", pt.value),
-                    series: .value("系列", pt.seriesName)
+                    x: .value(catLabel, pt.label),
+                    y: .value(valLabel, pt.value),
+                    series: .value(serLabel, pt.seriesName)
                 )
                 .foregroundStyle(MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex))
                 .interpolationMethod(.catmullRom)
@@ -183,9 +197,9 @@ public struct ChartCardView: View {
 
                 if spec.showArea == true {
                     AreaMark(
-                        x: .value("分类", pt.label),
-                        y: .value("数值", pt.value),
-                        series: .value("系列", pt.seriesName)
+                        x: .value(catLabel, pt.label),
+                        y: .value(valLabel, pt.value),
+                        series: .value(serLabel, pt.seriesName)
                     )
                     .foregroundStyle(
                         MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex).opacity(0.14)
@@ -194,7 +208,7 @@ public struct ChartCardView: View {
                 }
             }
             if let selectedLabel, spec.labels.contains(selectedLabel) {
-                RuleMark(x: .value("选中", selectedLabel))
+                RuleMark(x: .value(selLabel, selectedLabel))
                     .foregroundStyle(MonochromeTokens.inkMuted.opacity(0.45))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
@@ -267,7 +281,9 @@ public struct ChartCardView: View {
     private var pieSlices: [PieSlice] {
         guard let primary = spec.series.first else { return [] }
         return primary.values.enumerated().map { idx, val in
-            let label = idx < spec.labels.count ? spec.labels[idx] : "项 \(idx + 1)"
+            let label = idx < spec.labels.count
+                ? spec.labels[idx]
+                : FairyL10n.string("chat.chart.item_n", locale: localeCode, args: ["n": "\(idx + 1)"])
             return PieSlice(
                 id: idx,
                 label: label,
@@ -283,7 +299,7 @@ public struct ChartCardView: View {
         let chart = ZStack {
             Chart(pieSlices) { slice in
                 SectorMark(
-                    angle: .value("数值", slice.value),
+                    angle: .value(FairyL10n.string("chat.chart.value", locale: localeCode), slice.value),
                     innerRadius: isDonut ? .ratio(0.58) : .ratio(0),
                     angularInset: 1.5
                 )

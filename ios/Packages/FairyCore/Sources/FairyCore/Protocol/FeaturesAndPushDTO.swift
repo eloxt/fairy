@@ -1083,6 +1083,8 @@ public struct ConnectorAppDTO: Sendable, Codable, Equatable, Identifiable {
     public let description: String
     public let icon: String
     public let color: String
+    public let iconURL: String?
+    public let iconUpdatedAt: String?
     public let allowPrivateIP: Bool
     public let forceReadOnly: Bool
     public let status: OAuthConnectionStatus
@@ -1102,6 +1104,8 @@ public struct ConnectorAppDTO: Sendable, Codable, Equatable, Identifiable {
         case description
         case icon
         case color
+        case iconURL = "icon_url"
+        case iconUpdatedAt = "icon_updated_at"
         case allowPrivateIP = "allow_private_ip"
         case forceReadOnly = "force_read_only"
         case status
@@ -1226,6 +1230,8 @@ public struct BotConnectorItemDTO: Sendable, Codable, Equatable {
     public let description: String?
     public let icon: String?
     public let color: String?
+    public let iconURL: String?
+    public let iconUpdatedAt: String?
     public let accountLabel: String?
     public let allowPrivateIP: Bool?
     public let isEnabled: Bool
@@ -1237,6 +1243,8 @@ public struct BotConnectorItemDTO: Sendable, Codable, Equatable {
         case description
         case icon
         case color
+        case iconURL = "icon_url"
+        case iconUpdatedAt = "icon_updated_at"
         case accountLabel = "account_label"
         case allowPrivateIP = "allow_private_ip"
         case isEnabled = "is_enabled"
@@ -1404,6 +1412,7 @@ public struct RegisterPushTokenRequest: Sendable, Codable, Equatable {
     public let quietStartHour: Int
     public let quietEndHour: Int
     public let timezone: String
+    public let locale: String?
 
     enum CodingKeys: String, CodingKey {
         case platform
@@ -1414,6 +1423,7 @@ public struct RegisterPushTokenRequest: Sendable, Codable, Equatable {
         case quietStartHour = "quiet_start_hour"
         case quietEndHour = "quiet_end_hour"
         case timezone
+        case locale
     }
 
     public init(
@@ -1424,7 +1434,8 @@ public struct RegisterPushTokenRequest: Sendable, Codable, Equatable {
         quietHoursEnabled: Bool = false,
         quietStartHour: Int = 23,
         quietEndHour: Int = 8,
-        timezone: String = "UTC"
+        timezone: String = "UTC",
+        locale: String? = nil
     ) {
         self.platform = platform
         self.environment = environment
@@ -1434,6 +1445,7 @@ public struct RegisterPushTokenRequest: Sendable, Codable, Equatable {
         self.quietStartHour = quietStartHour
         self.quietEndHour = quietEndHour
         self.timezone = timezone
+        self.locale = locale
     }
 }
 
@@ -1460,6 +1472,7 @@ public struct PushTokenStatusResponse: Sendable, Codable, Equatable {
     public let quietStartHour: Int
     public let quietEndHour: Int
     public let timezone: String?
+    public let locale: String?
 
     enum CodingKeys: String, CodingKey {
         case ok
@@ -1469,6 +1482,7 @@ public struct PushTokenStatusResponse: Sendable, Codable, Equatable {
         case quietStartHour = "quiet_start_hour"
         case quietEndHour = "quiet_end_hour"
         case timezone
+        case locale
     }
 }
 

@@ -1,327 +1,498 @@
 import FairyCore
 import SwiftUI
 
-/// Login, Register, and Reset Password view laid directly on `surfaceCanvas` with zero heavy outer card.
-/// Strictly does NOT trigger push notification permission requests on this screen.
+/// Minimalist authentication screen (Sign In / Sign Up / Reset Password) aligned 1:1 with
+/// `fairy-ios-ui-spec-v2-0.md`. Hides server URL completely in Release builds (`#if DEBUG`
+/// 3-second long press on top brand mark opens a debug override sheet).
 public struct AuthView: View {
-    public enum AuthMode: String, CaseIterable, Identifiable {
-        case login = "登录"
-        case register = "注册"
-        case resetPassword = "重置密码"
-        public var id: String { rawValue }
+    public enum Mode: Equatable, Hashable {
+        case login
+        case register
+        case resetPassword
     }
 
-    @ObservedObject public var session: AppSessionController
-
-    @State private var mode: AuthMode = .login
-    @State private var email = ""
-    @State private var password = ""
-    @State private var nickname = ""
-    @State private var signupNote = ""
-    @State private var resetCode = ""
-    @State private var showServerConfig = false
-    @State private var serverURLDraft = ""
+    @ObservedObject var session: AppSessionController
+    @State private var mode: Mode = .login
+    @State private var email: String = ""
+    @State private var nickname: String = ""
+    @State private var password: String = ""
+    @State private var confirmPassword: String = ""
+    @State private var resetCode: String = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
     @State private var infoMessage: String?
+
+    #if DEBUG
+    @State private var showDebugServerSheet = false
+    @State private var debugServerURLDraft: String = ""
+    #endif
 
     public init(session: AppSessionController) {
         self.session = session
     }
 
-    public var body: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                headerBrand
-                    .padding(.top, 44)
-
-                Picker("模式", selection: $mode) {
-                    ForEach(AuthMode.allCases) { m in
-                        Text(m.rawValue).tag(m)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                formFields
-
-                if let errorMessage {
-                    Text(errorMessage)
-                        .font(.system(size: 13))
-                        .foregroundStyle(MonochromeTokens.semanticDanger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                if let infoMessage {
-                    Text(infoMessage)
-                        .font(.system(size: 13))
-                        .foregroundStyle(MonochromeTokens.semanticSuccess)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                Button {
-                    submitAction()
-                } label: {
-                    HStack(spacing: 8) {
-                        if isSubmitting {
-                            ProgressView()
-                                .tint(MonochromeTokens.accentText)
-                                .controlSize(.small)
-                        }
-                        Text(submitTitle)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(MonochromeTokens.accentText)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
-                    .background(
-                        canSubmit ? MonochromeTokens.accentPrimary : MonochromeTokens.inkMuted.opacity(0.4),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                }
-                .buttonStyle(FairyPressableButtonStyle())
-                .disabled(!canSubmit || isSubmitting)
-
-                serverURLDisclosure
-                    .padding(.top, 6)
-            }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 32)
-            .frame(maxWidth: 440)
-            .frame(maxWidth: .infinity)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .background(MonochromeTokens.surfaceCanvas.ignoresSafeArea())
-        .onAppear {
-            serverURLDraft = session.serverURLString
-        }
-        .onChange(of: mode) { _, _ in
-            errorMessage = nil
-            infoMessage = nil
-        }
+    private var localeCode: String {
+        session.resolvedBundleCode
     }
 
-    private var headerBrand: some View {
-        VStack(spacing: 12) {
-            BotAvatarView(
-                shape: .clover,
-                color: .graphite,
-                size: 64,
-                canvasSize: 76,
-                slot: .hero(radius: 100)
-            )
-            Text("Fairy")
-                .font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(MonochromeTokens.inkPrimary)
-            Text("个人 AI 助手工作台")
-                .font(.system(size: 14))
-                .foregroundStyle(MonochromeTokens.inkMuted)
-        }
-    }
-
-    private var formFields: some View {
-        VStack(spacing: 12) {
-            inputField("邮箱", text: $email, keyboard: .emailAddress, isSecure: false)
-
-            if mode == .register {
-                inputField("昵称", text: $nickname, keyboard: .default, isSecure: false)
-            }
-
-            if mode == .resetPassword {
-                inputField("重置验证码", text: $resetCode, keyboard: .asciiCapable, isSecure: false)
-            }
-
-            inputField(
-                mode == .resetPassword ? "新密码" : "密码",
-                text: $password,
-                keyboard: .default,
-                isSecure: true
-            )
-
-            if mode == .register {
-                inputField("申请说明（可选）", text: $signupNote, keyboard: .default, isSecure: false)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func inputField(
-        _ placeholder: String,
-        text: Binding<String>,
-        keyboard: UIKeyboardType,
-        isSecure: Bool
-    ) -> some View {
-        Group {
-            if isSecure {
-                SecureField(placeholder, text: text)
-                    .textContentType(mode == .login ? .password : .newPassword)
-            } else {
-                TextField(placeholder, text: text)
-                    .keyboardType(keyboard)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    .textContentType(keyboard == .emailAddress ? .emailAddress : .none)
-            }
-        }
-        .font(.system(size: 15.5))
-        .foregroundStyle(MonochromeTokens.inkPrimary)
-        .padding(.horizontal, 14)
-        .frame(height: 46)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(MonochromeTokens.surfaceGrouped)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
-        )
-    }
-
-    private var serverURLDisclosure: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button {
-                FairyHaptics.selection()
-                withAnimation(MonochromeTokens.interactiveSpring) {
-                    showServerConfig.toggle()
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "server.rack")
-                        .font(.system(size: 12.5))
-                    Text("服务器地址")
-                        .font(.system(size: 13, weight: .medium))
-                    Spacer()
-                    Text(session.serverURLString)
-                        .font(.system(size: 12))
-                        .foregroundStyle(MonochromeTokens.inkMuted)
-                        .lineLimit(1)
-                    Image(systemName: showServerConfig ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundStyle(MonochromeTokens.inkSecondary)
-                .padding(.vertical, 8)
-            }
-            .buttonStyle(.plain)
-
-            if showServerConfig {
-                VStack(alignment: .leading, spacing: 8) {
-                    TextField("https://your-fairy-server.example.com", text: $serverURLDraft)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .font(.system(size: 14, design: .monospaced))
-                        .padding(.horizontal, 12)
-                        .frame(height: 44)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(MonochromeTokens.surfaceGrouped)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
-                        )
-
-                    HStack {
-                        Text("远程地址必须使用 HTTPS；仅本地开发支持 localhost HTTP")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(MonochromeTokens.inkMuted)
-                        Spacer()
-                        Button("保存") {
-                            applyServerURL()
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                    }
-                }
-            }
-        }
-    }
-
-    private var submitTitle: String {
+    private var contextualTitle: String {
         switch mode {
-        case .login: return "登录"
-        case .register: return "提交注册"
-        case .resetPassword: return "重置密码"
+        case .login:
+            return FairyL10n.string("auth.sign_in.title", locale: localeCode)
+        case .register:
+            return FairyL10n.string("auth.sign_up.title", locale: localeCode)
+        case .resetPassword:
+            return FairyL10n.string("auth.reset_password.title", locale: localeCode)
         }
+    }
+
+    private var primaryButtonTitle: String {
+        switch mode {
+        case .login:
+            return FairyL10n.string("auth.sign_in.action", locale: localeCode)
+        case .register:
+            return FairyL10n.string("auth.sign_up.action", locale: localeCode)
+        case .resetPassword:
+            return FairyL10n.string("auth.reset_password.action", locale: localeCode)
+        }
+    }
+
+    private var isPasswordLengthValid: Bool {
+        (8...128).contains(password.count)
+    }
+
+    private var isConfirmPasswordMatch: Bool {
+        !confirmPassword.isEmpty && confirmPassword == password
+    }
+
+    private var passwordValidationHint: String? {
+        guard mode != .login else { return nil }
+        if !password.isEmpty && !isPasswordLengthValid {
+            return FairyL10n.string("auth.validation.password_length", locale: localeCode)
+        }
+        if !confirmPassword.isEmpty && confirmPassword != password {
+            return FairyL10n.string("auth.validation.password_mismatch", locale: localeCode)
+        }
+        return nil
     }
 
     private var canSubmit: Bool {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty, !password.isEmpty else { return false }
+        guard !trimmedEmail.isEmpty else { return false }
         switch mode {
-        case .login: return true
-        case .register: return !nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .resetPassword: return !resetCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .login:
+            return !password.isEmpty
+        case .register:
+            return !nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && isPasswordLengthValid
+                && isConfirmPasswordMatch
+        case .resetPassword:
+            return !resetCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && isPasswordLengthValid
+                && isConfirmPasswordMatch
         }
     }
 
-    private func applyServerURL() {
-        do {
-            let normalized = try session.updateServerURL(serverURLDraft)
-            serverURLDraft = normalized.absoluteString
+    public var body: some View {
+        ZStack {
+            MonochromeTokens.surfaceCanvas
+                .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                topNavigationRow
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 0) {
+                        brandHeader
+                            .padding(.top, mode == .login ? 48 : 20)
+                            .padding(.bottom, 28)
+
+                        VStack(spacing: 12) {
+                            inputField(
+                                FairyL10n.string("auth.email", locale: localeCode),
+                                text: $email,
+                                keyboard: .emailAddress,
+                                textContentType: .emailAddress
+                            )
+
+                            if mode == .register {
+                                inputField(
+                                    FairyL10n.string("auth.nickname", locale: localeCode),
+                                    text: $nickname,
+                                    keyboard: .default,
+                                    textContentType: .nickname
+                                )
+                            }
+
+                            if mode == .resetPassword {
+                                resetCodeField
+                            }
+
+                            PasswordInputField(
+                                placeholder: FairyL10n.string(
+                                    mode == .resetPassword ? "auth.new_password" : "auth.password",
+                                    locale: localeCode
+                                ),
+                                text: $password,
+                                textContentType: mode == .login ? .password : .newPassword,
+                                localeCode: localeCode
+                            )
+
+                            if mode == .register || mode == .resetPassword {
+                                PasswordInputField(
+                                    placeholder: FairyL10n.string(
+                                        mode == .resetPassword ? "auth.confirm_new_password" : "auth.confirm_password",
+                                        locale: localeCode
+                                    ),
+                                    text: $confirmPassword,
+                                    textContentType: .newPassword,
+                                    localeCode: localeCode
+                                )
+                            }
+                        }
+
+                        if let passwordValidationHint {
+                            Text(passwordValidationHint)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(MonochromeTokens.semanticDanger)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 8)
+                        }
+
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.system(size: 13))
+                                .foregroundStyle(MonochromeTokens.semanticDanger)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 10)
+                        }
+
+                        if let infoMessage {
+                            Text(infoMessage)
+                                .font(.system(size: 13))
+                                .foregroundStyle(MonochromeTokens.semanticSuccess)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.top, 10)
+                        }
+
+                        Button {
+                            Task { await submit() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                if isSubmitting {
+                                    ProgressView()
+                                        .tint(MonochromeTokens.accentText)
+                                }
+                                Text(primaryButtonTitle)
+                                    .font(.system(size: 15.5, weight: .semibold))
+                            }
+                            .foregroundStyle(MonochromeTokens.accentText)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 48)
+                            .background(
+                                MonochromeTokens.accentPrimary.opacity(canSubmit ? 1.0 : 0.42),
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
+                        }
+                        .disabled(isSubmitting || !canSubmit)
+                        .padding(.top, 20)
+
+                        if mode == .login {
+                            VStack(spacing: 12) {
+                                Button {
+                                    switchMode(.register)
+                                } label: {
+                                    Text(FairyL10n.string("auth.link.no_account", locale: localeCode))
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(MonochromeTokens.inkSecondary)
+                                }
+
+                                Button {
+                                    switchMode(.resetPassword)
+                                } label: {
+                                    Text(FairyL10n.string("auth.link.forgot_password", locale: localeCode))
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(MonochromeTokens.inkMuted)
+                                }
+                            }
+                            .padding(.top, 22)
+                        }
+                    }
+                    .frame(maxWidth: 360)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 32)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+        }
+        #if DEBUG
+        .sheet(isPresented: $showDebugServerSheet) {
+            debugServerURLSheet
+        }
+        #endif
+    }
+
+    @ViewBuilder
+    private var topNavigationRow: some View {
+        HStack {
+            if mode != .login {
+                Button {
+                    switchMode(.login)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(FairyL10n.string("auth.back_to_sign_in", locale: localeCode))
+                            .font(.system(size: 15, weight: .medium))
+                    }
+                    .foregroundStyle(MonochromeTokens.inkSecondary)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .frame(height: 44)
+    }
+
+    private var brandHeader: some View {
+        VStack(spacing: 16) {
+            #if DEBUG
+            FairyBrandMarkView(size: 56, cornerRadius: 14)
+                .onLongPressGesture(minimumDuration: 3.0) {
+                    FairyHaptics.medium()
+                    debugServerURLDraft = session.serverURLString
+                    showDebugServerSheet = true
+                }
+            #else
+            FairyBrandMarkView(size: 56, cornerRadius: 14)
+            #endif
+
+            Text(contextualTitle)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(MonochromeTokens.inkPrimary)
+                .multilineTextAlignment(.center)
+        }
+    }
+
+    private func inputField(
+        _ placeholder: String,
+        text: Binding<String>,
+        keyboard: UIKeyboardType,
+        textContentType: UITextContentType?
+    ) -> some View {
+        TextField(placeholder, text: text)
+            .keyboardType(keyboard)
+            .textContentType(textContentType)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled(true)
+            .font(.system(size: 15.5))
+            .foregroundStyle(MonochromeTokens.inkPrimary)
+            .padding(.horizontal, 14)
+            .frame(height: 46)
+            .background(
+                MonochromeTokens.surfaceElevated,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(MonochromeTokens.hairlineDefault, lineWidth: 0.5)
+            )
+    }
+
+    private var resetCodeField: some View {
+        TextField(FairyL10n.string("auth.reset_password.code", locale: localeCode), text: $resetCode)
+            .font(.body.monospaced())
+            .keyboardType(.asciiCapable)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled(true)
+            .foregroundStyle(MonochromeTokens.inkPrimary)
+            .padding(.horizontal, 14)
+            .frame(height: 46)
+            .background(
+                MonochromeTokens.surfaceElevated,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(MonochromeTokens.hairlineDefault, lineWidth: 0.5)
+            )
+    }
+
+    private func switchMode(_ target: Mode) {
+        withAnimation(MonochromeTokens.interactiveSpring) {
+            mode = target
             errorMessage = nil
-            infoMessage = "已更新服务器地址"
-            FairyHaptics.success()
+            infoMessage = nil
+            password = ""
+            confirmPassword = ""
+            resetCode = ""
+        }
+    }
+
+    private func submit() async {
+        errorMessage = nil
+        infoMessage = nil
+        isSubmitting = true
+        defer { isSubmitting = false }
+
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            switch mode {
+            case .login:
+                try await session.login(email: trimmedEmail, password: password)
+                FairyHaptics.success()
+
+            case .register:
+                let resp = try await session.register(
+                    email: trimmedEmail,
+                    password: password,
+                    nickname: nickname.trimmingCharacters(in: .whitespacesAndNewlines),
+                    signupNote: nil
+                )
+                FairyHaptics.success()
+                password = ""
+                confirmPassword = ""
+                if resp.user.status != .pending {
+                    mode = .login
+                    infoMessage = FairyL10n.string("auth.register.success_info", locale: localeCode)
+                }
+
+            case .resetPassword:
+                try await session.resetPassword(
+                    email: trimmedEmail,
+                    code: resetCode.trimmingCharacters(in: .whitespacesAndNewlines),
+                    newPassword: password
+                )
+                FairyHaptics.success()
+                password = ""
+                confirmPassword = ""
+                resetCode = ""
+                mode = .login
+                infoMessage = FairyL10n.string("auth.reset.success_info", locale: localeCode)
+            }
         } catch {
-            errorMessage = "服务器地址无效：\(error.localizedDescription)"
+            errorMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
             FairyHaptics.error()
         }
     }
 
-    private func submitAction() {
-        errorMessage = nil
-        infoMessage = nil
-        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedURL = serverURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedURL.isEmpty && trimmedURL != session.serverURLString {
-            do {
-                _ = try session.updateServerURL(trimmedURL)
-            } catch {
-                errorMessage = "服务器地址无效：\(error.localizedDescription)"
-                return
-            }
-        }
-
-        isSubmitting = true
-        Task {
-            defer { isSubmitting = false }
-            do {
-                switch mode {
-                case .login:
-                    try await session.login(email: trimmedEmail, password: password)
-                    FairyHaptics.success()
-
-                case .register:
-                    let trimmedNote = signupNote.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let resp = try await session.register(
-                        email: trimmedEmail,
-                        password: password,
-                        nickname: nickname.trimmingCharacters(in: .whitespacesAndNewlines),
-                        signupNote: trimmedNote.isEmpty ? nil : trimmedNote
-                    )
-                    FairyHaptics.success()
-                    if resp.user.status == .pending {
-                        infoMessage = "注册已提交，等待审核通过后即可登录。"
-                    } else {
-                        infoMessage = "注册成功，请登录。"
-                        mode = .login
-                    }
-
-                case .resetPassword:
-                    try await session.resetPassword(
-                        email: trimmedEmail,
-                        code: resetCode.trimmingCharacters(in: .whitespacesAndNewlines),
-                        newPassword: password
-                    )
-                    FairyHaptics.success()
-                    infoMessage = "密码已重置，请使用新密码登录。"
-                    password = ""
-                    resetCode = ""
-                    mode = .login
+    #if DEBUG
+    private var debugServerURLSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField(AppSessionController.defaultServerURLString, text: $debugServerURLDraft)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                } footer: {
+                    Text(FairyL10n.string("auth.debug.server_hint", locale: localeCode))
                 }
-            } catch {
-                FairyHaptics.error()
-                errorMessage = error.localizedDescription
+            }
+            .navigationTitle(FairyL10n.string("auth.debug.server_title", locale: localeCode))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(FairyL10n.string("common.cancel", locale: localeCode)) {
+                        showDebugServerSheet = false
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(FairyL10n.string("common.save", locale: localeCode)) {
+                        do {
+                            _ = try session.updateServerURL(debugServerURLDraft)
+                            infoMessage = FairyL10n.string("auth.debug.server_updated", locale: localeCode)
+                            errorMessage = nil
+                            showDebugServerSheet = false
+                            FairyHaptics.success()
+                        } catch {
+                            errorMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
+                            showDebugServerSheet = false
+                            FairyHaptics.error()
+                        }
+                    }
+                }
             }
         }
+        .presentationDetents([.medium])
+    }
+    #endif
+}
+
+/// Reusable `46pt` height password field with an embedded `44 × 44pt` `eye` / `eye.slash`
+/// reveal toggle that preserves focus smoothly across visibility switches.
+struct PasswordInputField: View {
+    let placeholder: String
+    @Binding var text: String
+    let textContentType: UITextContentType?
+    let localeCode: String
+
+    @State private var isRevealed = false
+    @FocusState private var activeField: FieldKind?
+
+    private enum FieldKind: Hashable {
+        case secure
+        case plain
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ZStack {
+                if isRevealed {
+                    TextField(placeholder, text: $text)
+                        .textContentType(textContentType)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .font(.system(size: 15.5))
+                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                        .focused($activeField, equals: .plain)
+                } else {
+                    SecureField(placeholder, text: $text)
+                        .textContentType(textContentType)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .font(.system(size: 15.5))
+                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                        .focused($activeField, equals: .secure)
+                }
+            }
+            .padding(.leading, 14)
+
+            Button {
+                let wasFocused = activeField != nil
+                isRevealed.toggle()
+                if wasFocused {
+                    let target: FieldKind = isRevealed ? .plain : .secure
+                    DispatchQueue.main.async {
+                        activeField = target
+                    }
+                }
+            } label: {
+                Image(systemName: isRevealed ? "eye.slash" : "eye")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(MonochromeTokens.inkMuted)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                FairyL10n.string(
+                    isRevealed ? "auth.password.hide" : "auth.password.show",
+                    locale: localeCode
+                )
+            )
+        }
+        .frame(height: 46)
+        .background(
+            MonochromeTokens.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(MonochromeTokens.hairlineDefault, lineWidth: 0.5)
+        )
     }
 }

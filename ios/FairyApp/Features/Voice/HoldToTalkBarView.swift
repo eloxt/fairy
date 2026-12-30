@@ -9,11 +9,20 @@ import UIKit
 /// top-level overlay `UIWindow` appears and never conflicts with list scrolling or edge swipe-back.
 /// Automatically falls back to single-tap dictation controls when VoiceOver is running (AC-14).
 public struct HoldToTalkBarView: View {
+    /// Unified 28pt left-edge exclusion zone aligned 1:1 with `DrawerRootView` edge pan (`P2-4`).
+    public static let leftEdgeExclusionWidth: CGFloat = 28
+
     @ObservedObject public var controller: HoldToTalkController
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+    @Environment(\.locale) private var environmentLocale
 
     public init(controller: HoldToTalkController) {
         self.controller = controller
+    }
+
+    private var localeCode: String {
+        let _ = environmentLocale
+        return FairyLanguageStore.shared.resolvedBundleCode
     }
 
     private var isVoiceOverActive: Bool {
@@ -32,7 +41,12 @@ public struct HoldToTalkBarView: View {
                             .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: 0.5)
                     )
 
-                Text(controller.isOverlayPresented ? "松开 结束" : "按住 说话")
+                Text(
+                    FairyL10n.string(
+                        controller.isOverlayPresented ? "voice.release_to_finish" : "voice.hold_to_talk",
+                        locale: localeCode
+                    )
+                )
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(MonochromeTokens.inkPrimary)
 
@@ -46,8 +60,8 @@ public struct HoldToTalkBarView: View {
             .frame(height: 40)
             .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("按住说话")
-            .accessibilityHint("长按开始语音输入，松开发送，上滑取消或转文字编辑")
+            .accessibilityLabel(FairyL10n.string("voice.hold_to_talk", locale: localeCode))
+            .accessibilityHint(FairyL10n.string("voice.accessibility.hold_hint", locale: localeCode))
         }
     }
 
@@ -59,8 +73,15 @@ public struct HoldToTalkBarView: View {
                 HStack(spacing: 6) {
                     Image(systemName: controller.isVoiceOverRecording ? "stop.circle.fill" : "mic.fill")
                         .font(.system(size: 15, weight: .semibold))
-                    Text(controller.isVoiceOverRecording ? "完成听写并发送" : "开始听写")
+                    Text(
+                        FairyL10n.string(
+                            controller.isVoiceOverRecording ? "voice.finish_and_send" : "voice.start_dictation",
+                            locale: localeCode
+                        )
+                    )
                         .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .foregroundStyle(controller.isVoiceOverRecording ? MonochromeTokens.accentText : MonochromeTokens.inkPrimary)
                 .frame(maxWidth: .infinity)
@@ -71,13 +92,18 @@ public struct HoldToTalkBarView: View {
                 )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(controller.isVoiceOverRecording ? "完成听写并发送" : "开始听写")
+            .accessibilityLabel(
+                FairyL10n.string(
+                    controller.isVoiceOverRecording ? "voice.finish_and_send" : "voice.start_dictation",
+                    locale: localeCode
+                )
+            )
 
             if controller.isVoiceOverRecording {
                 Button {
                     controller.cancelVoiceOverDictation()
                 } label: {
-                    Text("取消")
+                    Text(FairyL10n.string("voice.cancel", locale: localeCode))
                         .font(.system(size: 14, weight: .medium))
                         .foregroundStyle(MonochromeTokens.semanticDanger)
                         .padding(.horizontal, 12)
@@ -88,7 +114,7 @@ public struct HoldToTalkBarView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("取消听写")
+                .accessibilityLabel(FairyL10n.string("voice.cancel_dictation", locale: localeCode))
             }
         }
         .frame(height: 40)
@@ -171,10 +197,10 @@ private struct HoldToTalkGestureSurface: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            // Preserve the left-edge interactive pop gesture and avoid stray touches outside bounds.
+            // Preserve the 28pt left-edge drawer pan zone (`P2-4`) and avoid stray edge touches.
             if let window = gestureRecognizer.view?.window {
                 let pt = touch.location(in: window)
-                if pt.x < 22 {
+                if pt.x < HoldToTalkBarView.leftEdgeExclusionWidth {
                     return false
                 }
             }

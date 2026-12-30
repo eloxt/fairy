@@ -118,7 +118,8 @@ final class ShareExtensionAndInboxTests: XCTestCase {
         session.selectShareTargetBot(botID: "bot-target")
 
         XCTAssertNil(session.activeShareBatch)
-        XCTAssertEqual(session.navigationPath, ["bot-target"])
+        XCTAssertEqual(session.activeBotID, "bot-target")
+        XCTAssertFalse(session.isDrawerOpen)
         XCTAssertNil(session.ledgersByBotID["bot-target"], "ShareTargetSheet MUST NOT auto-send messages")
 
         let prefill = try XCTUnwrap(session.pendingSharePrefillByBotID["bot-target"])

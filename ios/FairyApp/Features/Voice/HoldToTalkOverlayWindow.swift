@@ -29,7 +29,10 @@ public final class HoldToTalkOverlayWindowManager {
             return
         }
 
+        let resolvedStyle = Self.resolveOverrideStyle(hostWindow: hostWindow, in: windowScene)
+
         if let existing = overlayWindow {
+            existing.overrideUserInterfaceStyle = resolvedStyle
             existing.isHidden = false
             return
         }
@@ -39,6 +42,7 @@ public final class HoldToTalkOverlayWindowManager {
         window.windowLevel = UIWindow.Level(rawValue: baseLevel.rawValue + 1)
         window.backgroundColor = .clear
         window.isUserInteractionEnabled = false
+        window.overrideUserInterfaceStyle = resolvedStyle
 
         let host = UIHostingController(rootView: HoldToTalkOverlayView(controller: controller))
         host.view.backgroundColor = .clear
@@ -47,6 +51,20 @@ public final class HoldToTalkOverlayWindowManager {
 
         self.overlayWindow = window
         self.hostingController = host
+    }
+
+    public static func resolveOverrideStyle(
+        hostWindow: UIWindow?,
+        in windowScene: UIWindowScene?
+    ) -> UIUserInterfaceStyle {
+        if let hostWindow, hostWindow.overrideUserInterfaceStyle != .unspecified {
+            return hostWindow.overrideUserInterfaceStyle
+        }
+        if let keyWindow = windowScene?.windows.first(where: \.isKeyWindow),
+           keyWindow.overrideUserInterfaceStyle != .unspecified {
+            return keyWindow.overrideUserInterfaceStyle
+        }
+        return WindowAppearanceController.currentStyle
     }
 
     public func dismiss() {
@@ -96,19 +114,42 @@ public struct HoldToTalkOverlayWindowHost: UIViewRepresentable {
 
 // MARK: - Recording Overlay SwiftUI View
 
-/// Full-screen Hold-to-Talk overlay following `fairy-ios-ui-spec-v1-0.md` §三.3:
+/// Full-screen Hold-to-Talk overlay following `fairy-ios-ui-spec-v1-0.md` §三.3 & V3.2 I-2:
 /// - `black@0.50` translucent backdrop (strictly NO Gaussian blur so chat context stays legible)
 /// - Real-time transcript bubble (`Radius 16`, Light `#FFFFFF` / Dark `#3A3A3C`)
 /// - Dual `64×64pt` circular gesture targets (`xmark` Cancel red / `character.cursor.ibeam` Edit Text monochrome)
-///   with staggered `0.28s` entrance and `1.12×` armed scale
+///   locked inside fixed-width `112pt` columns (I-2) so `isArmed` label flips cause **0pt horizontal drift**
 /// - Bottom `Ellipse` dome (Light `white@0.94` / Dark `#48484A`) with 4-bar monochrome `VoiceLevelMeterView`
 public struct HoldToTalkOverlayView: View {
+    /// Fixed column width (`112pt`) for both circular target stacks preventing English/Chinese
+    /// label length changes from shifting `cancelRect` / `editTextRect` while dragging (V3.2 I-2).
+    public static let targetColumnWidth: CGFloat = 112
+
     @ObservedObject public var controller: HoldToTalkController
     @Environment(\.colorScheme) private var colorScheme
     @State private var targetsVisible = false
 
     public init(controller: HoldToTalkController) {
         self.controller = controller
+    }
+
+    public static func cancelLabel(isArmed: Bool, locale: String? = nil) -> String {
+        FairyL10n.string(isArmed ? "voice.release_to_cancel_short" : "voice.cancel", locale: locale)
+    }
+
+    public static func editTextLabel(isArmed: Bool, locale: String? = nil) -> String {
+        FairyL10n.string(isArmed ? "voice.edit_text" : "voice.to_text", locale: locale)
+    }
+
+    public static func bottomHint(for zone: VoiceHitZone, locale: String? = nil) -> String {
+        switch zone {
+        case .send:
+            return FairyL10n.string("voice.release_to_send", locale: locale)
+        case .cancel:
+            return FairyL10n.string("voice.release_to_cancel", locale: locale)
+        case .editText:
+            return FairyL10n.string("voice.release_to_edit", locale: locale)
+        }
     }
 
     private var domeFillColor: Color {
@@ -124,14 +165,7 @@ public struct HoldToTalkOverlayView: View {
     }
 
     private var bottomHintText: String {
-        switch controller.activeZone {
-        case .send:
-            return "松开发送"
-        case .cancel:
-            return "松开取消"
-        case .editText:
-            return "松开转文字编辑"
-        }
+        Self.bottomHint(for: controller.activeZone)
     }
 
     public var body: some View {
@@ -218,10 +252,13 @@ public struct HoldToTalkOverlayView: View {
                 }
             )
 
-            Text(isArmed ? "松开取消" : "取消")
+            Text(Self.cancelLabel(isArmed: isArmed))
                 .font(.system(size: 12, weight: isArmed ? .semibold : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .foregroundStyle(isArmed ? Color.white : Color.white.opacity(0.75))
         }
+        .frame(width: Self.targetColumnWidth)
     }
 
     private var editTextTargetButton: some View {
@@ -252,10 +289,13 @@ public struct HoldToTalkOverlayView: View {
                 }
             )
 
-            Text(isArmed ? "转文字编辑" : "转文字")
+            Text(Self.editTextLabel(isArmed: isArmed))
                 .font(.system(size: 12, weight: isArmed ? .semibold : .regular))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .foregroundStyle(isArmed ? Color.white : Color.white.opacity(0.75))
         }
+        .frame(width: Self.targetColumnWidth)
     }
 
     private var speakingDome: some View {

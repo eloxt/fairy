@@ -2,22 +2,29 @@ import FairyCore
 import PhotosUI
 import SwiftUI
 
-/// Primary single-Bot conversation screen (`fairy-ios-ui-spec-v1-0.md` §三.2 & §三.3).
+/// Full-screen direct-chat conversation screen (`fairy-ios-ui-spec-v2-0.md`).
+/// - Top fade mask (`safeAreaTop + 84pt`, `allowsHitTesting(false)`) with floating 3-column controls:
+///   left `=` drawer trigger (with unread dot for other bots), center `50×50pt` 3D Hero + `-8pt` overlapped
+///   `BotName` capsule, right conditional `I-3` online desktop switcher + fixed `42×42pt` in-chat find `🔍`.
+/// - Centered back-to-bottom `⌄` button (`36×36pt`, `12pt` above floating composer capsule).
+/// - All external sheets (`BotDetailSheet`, etc.) are delegated to `DrawerRootView` (`PM-726`).
 public struct ChatView: View {
     @ObservedObject public var session: AppSessionController
     public let botID: String
+    public let safeAreaTop: CGFloat
+    public let safeAreaBottom: CGFloat
+    public let onOpenDrawer: () -> Void
+    public let onOpenBotDetail: (String) -> Void
 
-    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var draftStore = QuestionDraftStore()
     @StateObject private var scrollController = ChatScrollController()
     @StateObject private var holdToTalk = HoldToTalkController()
     @StateObject private var attachmentUploader: AttachmentUploader
 
-    @State private var draftText = ""
     @State private var isVoiceMode = false
     @State private var quotePreview: QuoteReplyPreviewDTO?
-    @State private var showBotDetail = false
     @State private var showPhotosPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showCameraPicker = false
@@ -26,15 +33,52 @@ public struct ChatView: View {
     @State private var unseenWhileAway = 0
     @State private var toastNotice: String?
 
-    public init(session: AppSessionController, botID: String) {
+    // In-chat find bar state
+    @State private var isFindBarOpen = false
+    @State private var findQuery = ""
+    @State private var findMatchMessageIDs: [String] = []
+    @State private var findCurrentIndex = 0
+    @FocusState private var isFindFieldFocused: Bool
+
+    public init(
+        session: AppSessionController,
+        botID: String,
+        safeAreaTop: CGFloat = 0,
+        safeAreaBottom: CGFloat = 0,
+        onOpenDrawer: @escaping () -> Void = {},
+        onOpenBotDetail: @escaping (String) -> Void = { _ in }
+    ) {
         self.session = session
         self.botID = botID
+        self.safeAreaTop = safeAreaTop
+        self.safeAreaBottom = safeAreaBottom
+        self.onOpenDrawer = onOpenDrawer
+        self.onOpenBotDetail = onOpenBotDetail
         _attachmentUploader = StateObject(wrappedValue: AttachmentUploader(botID: botID, session: session))
+    }
+
+    private var localeCode: String {
+        session.resolvedBundleCode
     }
 
     private var bot: BotDTO {
         session.bots.first(where: { $0.id == botID })
             ?? BotDTO(id: botID, userID: session.currentUser?.id ?? "", name: "Fairy")
+    }
+
+    private var draftTextBinding: Binding<String> {
+        Binding(
+            get: { session.draftsByBotID[botID] ?? "" },
+            set: { session.draftsByBotID[botID] = $0 }
+        )
+    }
+
+    private var draftText: String {
+        get { session.draftsByBotID[botID] ?? "" }
+    }
+
+    private func setDraftText(_ newValue: String) {
+        session.draftsByBotID[botID] = newValue
     }
 
     private var ledger: ThreadLedger {
@@ -61,15 +105,72 @@ public struct ChatView: View {
         session.desktopRouting.headerBadgeState(onlineDevices: session.onlineDesktopDevices)
     }
 
+    private var floatingChromeFill: Color {
+        colorScheme == .dark
+            ? Color(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 42.0 / 255.0).opacity(0.86)
+            : Color.white.opacity(0.86)
+    }
+
+    private var heroPillFill: Color {
+        colorScheme == .dark
+            ? Color(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 42.0 / 255.0).opacity(0.84)
+            : Color.white.opacity(0.80)
+    }
+
+    private var backToBottomFill: Color {
+        colorScheme == .dark
+            ? Color(red: 0x2C / 255.0, green: 0x2C / 255.0, blue: 0x2E / 255.0).opacity(0.95)
+            : Color.white.opacity(0.95)
+    }
+
+    /// Computes the bottom `contentInset` applied to `BottomAnchoredChatList`.
+    /// When `usesBottomSafeAreaInset` is `true`, SwiftUI's `.safeAreaInset(edge: .bottom, spacing: 0)`
+    /// already shrinks `UICollectionView.frame` above the floating `ComposerBarView` (including
+    /// quote/attachment strips and `safeAreaBottom`), so only a lightweight `12pt` breathing margin
+    /// is applied — never duplicating composer height or `safeAreaBottom` (`R3-P1-2`).
+    public nonisolated static func listBottomContentInset(
+        usesBottomSafeAreaInset: Bool = true,
+        hasQuotePreview: Bool = false,
+        hasAttachments: Bool = false,
+        safeAreaBottom: CGFloat = 0
+    ) -> CGFloat {
+        if usesBottomSafeAreaInset {
+            return 12
+        }
+        return (hasQuotePreview ? 42 : 0) + (hasAttachments ? 72 : 0) + 92 + safeAreaBottom
+    }
+
+    /// Computes bottom padding for `emptyConversationHero`.
+    /// Inside `.safeAreaInset(edge: .bottom, spacing: 0)`, the hero container is already inset above
+    /// the composer and bottom safe area, so only a lightweight `12pt` breathing margin is applied.
+    public nonisolated static func emptyHeroBottomPadding(
+        usesBottomSafeAreaInset: Bool = true,
+        safeAreaBottom: CGFloat = 0
+    ) -> CGFloat {
+        usesBottomSafeAreaInset ? 12 : (84 + safeAreaBottom)
+    }
+
     public var body: some View {
         GeometryReader { geo in
+            let resolvedTop = safeAreaTop > 0 ? safeAreaTop : geo.safeAreaInsets.top
+            let headerTopInset = resolvedTop + 88
+                + (isFindBarOpen ? 48 : 0)
+                + (session.connectionBanner != .hidden ? 28 : 0)
+
             ZStack(alignment: .top) {
-                MonochromeTokens.surfaceCanvas.ignoresSafeArea()
+                MonochromeTokens.surfaceCanvas
 
                 if keyedMessages.isEmpty && !isRunning {
                     emptyConversationHero
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.bottom, 84)
+                        .padding(.top, resolvedTop + 84)
+                        .padding(
+                            .bottom,
+                            Self.emptyHeroBottomPadding(
+                                usesBottomSafeAreaInset: true,
+                                safeAreaBottom: safeAreaBottom
+                            )
+                        )
                 } else {
                     BottomAnchoredChatList(
                         bot: bot,
@@ -81,8 +182,13 @@ public struct ChatView: View {
                         draftStore: draftStore,
                         scrollController: scrollController,
                         apiClient: session.apiClient,
-                        bottomInset: (quotePreview == nil ? 0 : 42) + (attachmentUploader.items.isEmpty ? 0 : 72) + 86,
-                        topInset: session.connectionBanner == .hidden ? 56 : 86,
+                        bottomInset: Self.listBottomContentInset(
+                            usesBottomSafeAreaInset: true,
+                            hasQuotePreview: quotePreview != nil,
+                            hasAttachments: !attachmentUploader.items.isEmpty,
+                            safeAreaBottom: safeAreaBottom
+                        ),
+                        topInset: headerTopInset,
                         onLoadOlder: {
                             await session.loadOlderMessages(for: botID)
                         },
@@ -127,9 +233,9 @@ public struct ChatView: View {
                         onSummaryAction: { action in
                             if action.type == "copy" {
                                 UIPasteboard.general.string = action.payload
-                                showTemporaryNotice("已复制到剪贴板")
+                                showTemporaryNotice(FairyL10n.string("chat.toast.copied_clipboard", locale: localeCode))
                             } else if action.type == "prompt" {
-                                draftText = action.payload
+                                setDraftText(action.payload)
                             }
                         },
                         onOpenImageLightbox: { images, index in
@@ -140,17 +246,45 @@ public struct ChatView: View {
                             )
                         },
                         onAwayFromBottomChanged: { away, unseen in
-                            isAwayFromBottom = away
-                            unseenWhileAway = unseen
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                                isAwayFromBottom = away
+                                unseenWhileAway = unseen
+                            }
                         }
                     )
+                    .ignoresSafeArea(edges: .top)
                 }
 
-                VStack(spacing: 0) {
-                    chatTopBar(paneWidth: geo.size.width)
+                // Top fade mask (`safeAreaTop + 84pt`, strictly `allowsHitTesting(false)`)
+                LinearGradient(
+                    stops: [
+                        .init(color: MonochromeTokens.surfaceCanvas.opacity(0.96), location: 0.0),
+                        .init(color: MonochromeTokens.surfaceCanvas.opacity(0.88), location: 0.54),
+                        .init(color: MonochromeTokens.surfaceCanvas.opacity(0.48), location: 0.78),
+                        .init(color: MonochromeTokens.surfaceCanvas.opacity(0.0), location: 1.0),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: resolvedTop + 84)
+                .frame(maxWidth: .infinity)
+                .allowsHitTesting(false)
+
+                // Floating 3-column header + optional find bar + sync banner + toast
+                VStack(spacing: 6) {
+                    floatingTopHeader(paneWidth: geo.size.width)
+                        .padding(.top, resolvedTop + 6)
+
+                    if isFindBarOpen {
+                        inChatFindBar
+                            .padding(.horizontal, 14)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
                     if session.connectionBanner != .hidden {
                         connectionBannerView
                     }
+
                     if let activeToast = toastNotice ?? holdToTalk.toastMessage ?? attachmentUploader.validationError {
                         Text(activeToast)
                             .font(.system(size: 12.5, weight: .medium))
@@ -158,29 +292,30 @@ public struct ChatView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
                             .background(MonochromeTokens.accentPrimary, in: Capsule())
-                            .padding(.top, 6)
                             .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
             }
+            .ignoresSafeArea(edges: .top)
             .background(
                 HoldToTalkOverlayWindowHost(controller: holdToTalk)
                     .frame(width: 0, height: 0)
                     .allowsHitTesting(false)
             )
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(alignment: .trailing, spacing: 8) {
+                VStack(spacing: 12) {
                     if isAwayFromBottom {
                         backToBottomButton
-                            .padding(.trailing, 14)
-                            .transition(.scale.combined(with: .opacity))
+                            .transition(.scale(scale: 0.85).combined(with: .opacity))
                     }
 
                     ComposerBarView(
-                        text: $draftText,
+                        text: draftTextBinding,
                         isVoiceMode: $isVoiceMode,
                         holdToTalk: holdToTalk,
                         attachmentUploader: attachmentUploader,
+                        botName: bot.name,
+                        localeCode: localeCode,
                         replyPreview: quotePreview,
                         isRunning: isRunning,
                         onClearReply: { quotePreview = nil },
@@ -191,13 +326,11 @@ public struct ChatView: View {
                         onSelectAttachmentSource: handleAttachmentSource
                     )
                 }
+                .padding(.bottom, safeAreaBottom)
+                .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isAwayFromBottom)
             }
         }
-        .navigationBarBackButtonHidden(true)
-        .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showBotDetail) {
-            BotDetailSheet(session: session, botID: botID)
-        }
+        .background(MonochromeTokens.surfaceCanvas)
         .photosPicker(
             isPresented: $showPhotosPicker,
             selection: $selectedPhotoItems,
@@ -238,7 +371,7 @@ public struct ChatView: View {
             .ignoresSafeArea()
         }
         .alert(
-            "需要访问权限",
+            FairyL10n.string("chat.permission.alert_title", locale: localeCode),
             isPresented: Binding(
                 get: { holdToTalk.permissionDeniedMessage != nil || attachmentUploader.cameraPermissionDenied },
                 set: { shown in
@@ -249,19 +382,19 @@ public struct ChatView: View {
                 }
             )
         ) {
-            Button("前往设置") {
+            Button(FairyL10n.string("chat.permission.open_settings", locale: localeCode)) {
                 holdToTalk.permissionDeniedMessage = nil
                 attachmentUploader.cameraPermissionDenied = false
                 VoicePermissionBridge.openAppSettings()
             }
-            Button("取消", role: .cancel) {
+            Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {
                 holdToTalk.permissionDeniedMessage = nil
                 attachmentUploader.cameraPermissionDenied = false
             }
         } message: {
             Text(
                 holdToTalk.permissionDeniedMessage
-                    ?? "请在「系统设置 → Fairy」中开启相机权限，以拍摄照片作为附件发送。"
+                    ?? FairyL10n.string("chat.permission.camera_body", locale: localeCode)
             )
         }
         .onAppear {
@@ -272,7 +405,7 @@ public struct ChatView: View {
             Task {
                 await holdToTalk.handleSystemInterruption()
             }
-            if !showPhotosPicker && !showCameraPicker && !showDocumentPicker && !showBotDetail {
+            if !showPhotosPicker && !showCameraPicker && !showDocumentPicker {
                 attachmentUploader.cleanupPendingStagedFiles()
             }
         }
@@ -286,16 +419,37 @@ public struct ChatView: View {
         .onChange(of: session.pendingSharePrefillByBotID[botID]?.id) { _, _ in
             consumePendingSharePrefillIfAny()
         }
+        .onChange(of: session.pendingTargetAroundSeq[botID]) { _, newSeq in
+            guard let seq = newSeq else { return }
+            _ = session.consumePendingTargetSeq(for: botID)
+            Task {
+                await session.loadInitialMessages(for: botID, aroundSeq: seq)
+                scrollController.scrollToMessage(seq: seq)
+            }
+        }
+        .onChange(of: session.targetScrollRequestToken) { _, _ in
+            if let seq = session.consumePendingTargetSeq(for: botID) {
+                Task {
+                    await session.loadInitialMessages(for: botID, aroundSeq: seq)
+                    scrollController.scrollToMessage(seq: seq)
+                }
+            } else if let messageID = session.pendingTargetMessageIDByBotID.removeValue(forKey: botID) {
+                scrollController.scrollToMessage(id: messageID)
+            }
+        }
         .onChange(of: session.pendingTargetMessageIDByBotID[botID]) { _, newMessageID in
             if let messageID = newMessageID {
                 session.pendingTargetMessageIDByBotID.removeValue(forKey: botID)
                 scrollController.scrollToMessage(id: messageID)
             }
         }
+        .onChange(of: findQuery) { _, newValue in
+            recomputeFindMatches(query: newValue)
+        }
         .task(id: botID) {
             wireHoldToTalkCallbacks()
             consumePendingSharePrefillIfAny()
-            let targetSeq = session.pendingTargetAroundSeq.removeValue(forKey: botID)
+            let targetSeq = session.consumePendingTargetSeq(for: botID)
             let targetMessageID = session.pendingTargetMessageIDByBotID.removeValue(forKey: botID)
             await session.loadInitialMessages(for: botID, aroundSeq: targetSeq)
             if let targetSeq {
@@ -306,98 +460,269 @@ public struct ChatView: View {
         }
     }
 
-    // MARK: - Top Navigation Bar (Centered Glass Capsule + Responsive Desktop Menu)
+    // MARK: - Floating 3-Column Header (`=`, Hero Avatar + Pill, Desktop + Find `🔍`)
 
-    private func chatTopBar(paneWidth: CGFloat) -> some View {
+    private func floatingTopHeader(paneWidth: CGFloat) -> some View {
         let isCompact = ChatTopBarLayoutBudget.isCompactWidth(paneWidth)
-        let leftWidth: CGFloat = otherUnreadCount > 0 ? 74 : 44
-        let rightWidth: CGFloat = desktopSlotWidth(isCompact: isCompact)
-        let centerMax = ChatTopBarLayoutBudget.centerBotCapsuleMaxWidth(
-            paneWidth: paneWidth,
-            leftSlotWidth: leftWidth,
-            rightSlotWidth: rightWidth
-        )
+        let maxPillWidth = min(184.0, max(56.0, paneWidth - 156.0))
 
-        return ZStack {
-            HStack(spacing: 8) {
-                backButton
+        return ZStack(alignment: .top) {
+            HStack(alignment: .center, spacing: 8) {
+                drawerToggleButton
                 Spacer(minLength: 0)
-                desktopRoutingMenu(isCompact: isCompact)
+                HStack(spacing: 8) {
+                    if !session.onlineDesktopDevices.isEmpty {
+                        desktopRoutingMenu(isCompact: isCompact)
+                    }
+                    inChatFindButton
+                }
+            }
+            .padding(.horizontal, 14)
+
+            // Center Hero: 50×50pt frameless 3D BotAvatarView + -8pt overlapped BotName capsule
+            Button {
+                FairyHaptics.selection()
+                onOpenBotDetail(botID)
+            } label: {
+                VStack(spacing: -8) {
+                    BotAvatarView(
+                        bot: bot,
+                        size: 50,
+                        canvasSize: 58,
+                        slot: .shimmerTail,
+                        restPose: .center,
+                        signals: moodSignals
+                    )
+
+                    Text(bot.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .tracking(-0.1)
+                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .padding(.horizontal, 11)
+                        .frame(minWidth: 56, maxWidth: maxPillWidth)
+                        .frame(height: 24)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .background(heroPillFill, in: Capsule())
+                        .overlay(
+                            Capsule().stroke(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
+                        )
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.07), radius: 6, x: 0, y: 2)
+                }
+                .frame(minWidth: 68, minHeight: 66)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(FairyPressableButtonStyle())
+            .accessibilityLabel(
+                FairyL10n.string("chat.view_bot_detail", locale: localeCode, args: ["name": bot.name])
+            )
+        }
+    }
+
+    private var drawerToggleButton: some View {
+        Button {
+            onOpenDrawer()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                VStack(spacing: 5.5) {
+                    Capsule()
+                        .fill(MonochromeTokens.inkPrimary)
+                        .frame(width: 16, height: 1.8)
+                    Capsule()
+                        .fill(MonochromeTokens.inkPrimary)
+                        .frame(width: 16, height: 1.8)
+                }
+                .frame(width: 42, height: 42)
+                .background(.ultraThinMaterial, in: Circle())
+                .background(floatingChromeFill, in: Circle())
+                .overlay(
+                    Circle().stroke(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
+                )
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.08), radius: 8, x: 0, y: 2)
+
+                if otherUnreadCount > 0 {
+                    Circle()
+                        .fill(MonochromeTokens.accentPrimary)
+                        .frame(width: 7, height: 7)
+                        .overlay(
+                            Circle()
+                                .stroke(MonochromeTokens.surfaceCanvas, lineWidth: 1.5)
+                        )
+                        .offset(x: -1, y: 1)
+                }
+            }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(FairyPressableButtonStyle())
+        .accessibilityLabel(FairyL10n.string("drawer.open", locale: localeCode))
+    }
+
+    private var inChatFindButton: some View {
+        Button {
+            FairyHaptics.selection()
+            withAnimation(MonochromeTokens.interactiveSpring) {
+                isFindBarOpen.toggle()
+                if isFindBarOpen {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        isFindFieldFocused = true
+                    }
+                } else {
+                    clearFindBar()
+                }
+            }
+        } label: {
+            Image(systemName: isFindBarOpen ? "xmark" : "magnifyingglass")
+                .font(.system(size: 15.5, weight: .medium))
+                .foregroundStyle(MonochromeTokens.inkPrimary)
+                .frame(width: 42, height: 42)
+                .background(.ultraThinMaterial, in: Circle())
+                .background(floatingChromeFill, in: Circle())
+                .overlay(
+                    Circle().stroke(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
+                )
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.08), radius: 8, x: 0, y: 2)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(FairyPressableButtonStyle())
+        .accessibilityLabel(
+            FairyL10n.string(isFindBarOpen ? "common.close" : "chat.find.open", locale: localeCode)
+        )
+    }
+
+    // MARK: - In-Chat Find Bar (`38pt r19`)
+
+    private var inChatFindBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(MonochromeTokens.inkMuted)
+
+            TextField(
+                FairyL10n.string("chat.find.placeholder", locale: localeCode),
+                text: $findQuery
+            )
+            .font(.system(size: 14.5))
+            .foregroundStyle(MonochromeTokens.inkPrimary)
+            .focused($isFindFieldFocused)
+            .submitLabel(.search)
+            .onSubmit {
+                navigateFindMatch(step: 1)
+            }
+
+            if !findQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let total = findMatchMessageIDs.count
+                let current = total == 0 ? 0 : (findCurrentIndex + 1)
+                Text("\(current)/\(total)")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(MonochromeTokens.inkMuted)
+                    .fixedSize()
+
+                Button {
+                    navigateFindMatch(step: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(total > 0 ? MonochromeTokens.inkPrimary : MonochromeTokens.inkMuted)
+                        .frame(width: 26, height: 26)
+                }
+                .disabled(total == 0)
+                .accessibilityLabel(FairyL10n.string("chat.find.prev", locale: localeCode))
+
+                Button {
+                    navigateFindMatch(step: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(total > 0 ? MonochromeTokens.inkPrimary : MonochromeTokens.inkMuted)
+                        .frame(width: 26, height: 26)
+                }
+                .disabled(total == 0)
+                .accessibilityLabel(FairyL10n.string("chat.find.next", locale: localeCode))
             }
 
             Button {
                 FairyHaptics.selection()
-                showBotDetail = true
-            } label: {
-                HStack(spacing: 7) {
-                    BotAvatarView(
-                        bot: bot,
-                        size: 22,
-                        canvasSize: 24,
-                        slot: .staticOnly
-                    )
-                    Text(bot.name)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                withAnimation(MonochromeTokens.interactiveSpring) {
+                    isFindBarOpen = false
+                    clearFindBar()
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .frame(maxWidth: centerMax)
-                .fairyGlassSurface(Capsule(), weight: .ultraThin, shadow: true)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(MonochromeTokens.inkMuted)
+                    .frame(width: 26, height: 26)
             }
-            .buttonStyle(FairyPressableButtonStyle())
-            .accessibilityLabel("查看 \(bot.name) 详情")
+            .accessibilityLabel(FairyL10n.string("common.close", locale: localeCode))
         }
         .padding(.horizontal, 12)
-        .frame(height: 46)
+        .frame(height: 38)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+        .background(floatingChromeFill, in: RoundedRectangle(cornerRadius: 19, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 19, style: .continuous)
+                .stroke(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.06), radius: 8, x: 0, y: 2)
     }
 
-    private var backButton: some View {
-        Button {
-            FairyHaptics.selection()
-            dismiss()
-        } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                if otherUnreadCount > 0 {
-                    Text(otherUnreadCount > 99 ? "99+" : "\(otherUnreadCount)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(MonochromeTokens.accentText)
-                        .padding(.horizontal, 6)
-                        .frame(height: 18)
-                        .background(MonochromeTokens.accentPrimary, in: Capsule())
+    private func clearFindBar() {
+        findQuery = ""
+        findMatchMessageIDs = []
+        findCurrentIndex = 0
+        isFindFieldFocused = false
+    }
+
+    private func recomputeFindMatches(query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            findMatchMessageIDs = []
+            findCurrentIndex = 0
+            return
+        }
+        let matches = keyedMessages.compactMap { item -> String? in
+            let text = FairyStatusParser.parse(item.message.content).displayContent
+            return text.localizedCaseInsensitiveContains(trimmed) ? item.message.id : nil
+        }
+        findMatchMessageIDs = matches
+        if !matches.isEmpty {
+            findCurrentIndex = matches.count - 1
+            scrollController.scrollToMessage(id: matches[findCurrentIndex])
+        } else {
+            findCurrentIndex = 0
+            Task {
+                guard let client = session.apiClient,
+                      let resp = try? await client.searchMessages(query: trimmed, botID: botID, limit: 20),
+                      let first = resp.hits.first else {
+                    return
+                }
+                if findQuery.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+                   findMatchMessageIDs.isEmpty {
+                    await session.loadInitialMessages(for: botID, aroundSeq: first.message.seq)
+                    scrollController.scrollToMessage(seq: first.message.seq)
                 }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 34)
-            .fairyGlassSurface(Capsule(), weight: .ultraThin)
-        }
-        .buttonStyle(FairyPressableButtonStyle())
-        .accessibilityLabel("返回")
-    }
-
-    private func desktopSlotWidth(isCompact: Bool) -> CGFloat {
-        switch desktopBadgeState {
-        case .hidden:
-            return 34
-        case .connected, .cloudOnly, .selectedOffline:
-            return isCompact ? ChatTopBarLayoutBudget.compactDesktopCapsuleWidth : ChatTopBarLayoutBudget.expandedDesktopDeviceMaxWidth
-        case .needsSelection:
-            return isCompact ? ChatTopBarLayoutBudget.compactDesktopCapsuleWidth : ChatTopBarLayoutBudget.expandedDesktopSelectMaxWidth
         }
     }
 
-    /// Online desktop indicator + native SwiftUI `Menu` strictly using `Toggle` + flat 2-line `Text` (NO `Label`).
+    private func navigateFindMatch(step: Int) {
+        guard !findMatchMessageIDs.isEmpty else { return }
+        FairyHaptics.selection()
+        let count = findMatchMessageIDs.count
+        findCurrentIndex = (findCurrentIndex + step + count) % count
+        scrollController.scrollToMessage(id: findMatchMessageIDs[findCurrentIndex])
+    }
+
+    // MARK: - Conditional Online Desktop Switcher (`I-3`)
+
     @ViewBuilder
     private func desktopRoutingMenu(isCompact: Bool) -> some View {
         switch desktopBadgeState {
         case .hidden:
-            Color.clear.frame(width: 34, height: 34)
+            EmptyView()
         default:
             Menu {
                 ForEach(session.onlineDesktopDevices) { device in
@@ -430,7 +755,7 @@ public struct ChatView: View {
                         }
                     )
                 ) {
-                    Text("仅云端\n不调用电脑本地工具")
+                    Text(FairyL10n.string("chat.desktop.cloud_only_desc", locale: localeCode))
                 }
 
                 if session.onlineDesktopDevices.count == 1 {
@@ -445,13 +770,13 @@ public struct ChatView: View {
                             }
                         )
                     ) {
-                        Text("自动桥接\n单台电脑在线时自动连接")
+                        Text(FairyL10n.string("chat.desktop.auto_bridge_desc", locale: localeCode))
                     }
                 }
             } label: {
-                desktopIndicatorPill(isCompact: isCompact)
+                desktopIndicatorControl(isCompact: isCompact)
             }
-            .accessibilityLabel("选择目标电脑")
+            .accessibilityLabel(FairyL10n.string("chat.desktop.select", locale: localeCode))
         }
     }
 
@@ -466,82 +791,94 @@ public struct ChatView: View {
 
     private func deviceSubtitle(_ device: ClientDeviceDTO) -> String {
         let os = (device.platform ?? "desktop").uppercased()
-        let mode = device.permissionMode == .allowAll ? "全部允许" : "分级审批"
+        let mode = FairyL10n.string(
+            device.permissionMode == .allowAll
+                ? "chat.desktop.permission.allow_all"
+                : "chat.desktop.permission.tiered",
+            locale: localeCode
+        )
         return "\(os) · \(mode)"
     }
 
-    private func desktopIndicatorPill(isCompact: Bool) -> some View {
-        let dotColor: Color?
-        let iconName: String
-        let title: String
-        let showChevron: Bool
-
+    private var desktopIndicatorStyle: (dotColor: Color, iconName: String, title: String) {
         switch desktopBadgeState {
         case .connected(let device, _):
-            dotColor = MonochromeTokens.semanticSuccess
-            iconName = "desktopcomputer"
-            title = device.deviceName
-            showChevron = false
+            return (MonochromeTokens.semanticSuccess, "desktopcomputer", device.deviceName)
         case .cloudOnly:
-            dotColor = MonochromeTokens.inkMuted
-            iconName = "cloud"
-            title = "仅云端"
-            showChevron = false
+            return (MonochromeTokens.inkMuted, "cloud", FairyL10n.string("chat.desktop.cloud", locale: localeCode))
         case .needsSelection:
-            // Narrow screen shows `desktopcomputer` + `chevron.down` without orange dot (P2-2).
-            dotColor = isCompact ? nil : MonochromeTokens.semanticWarning
-            iconName = "desktopcomputer"
-            title = "选择电脑"
-            showChevron = true
-        case .selectedOffline(_, let name, _):
-            // Offline desktop uses muted gray dot rather than red danger dot (P2-2).
-            dotColor = MonochromeTokens.inkMuted
-            iconName = "desktopcomputer.trianglebadge.exclamationmark"
-            title = "\(name)离线"
-            showChevron = false
+            return (MonochromeTokens.semanticWarning, "desktopcomputer", FairyL10n.string("chat.desktop.desktop", locale: localeCode))
+        case .selectedOffline:
+            return (MonochromeTokens.inkMuted, "desktopcomputer.trianglebadge.exclamationmark", FairyL10n.string("chat.desktop.offline", locale: localeCode))
         case .hidden:
-            dotColor = nil
-            iconName = "desktopcomputer"
-            title = ""
-            showChevron = false
+            return (.clear, "desktopcomputer", "")
         }
+    }
 
-        return HStack(spacing: 4) {
-            if let dotColor {
+    /// `I-3` guardrail: `screenW <= 402pt` renders a `34×34pt` icon + `6pt` status dot circle;
+    /// `screenW > 402pt` renders a `28pt` capsule with `maxWidth: 84pt` concise text.
+    @ViewBuilder
+    private func desktopIndicatorControl(isCompact: Bool) -> some View {
+        let style = desktopIndicatorStyle
+
+        if isCompact {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: style.iconName)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(MonochromeTokens.inkPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .background(floatingChromeFill, in: Circle())
+                    .overlay(
+                        Circle().stroke(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
+                    )
+
                 Circle()
-                    .fill(dotColor)
+                    .fill(style.dotColor)
                     .frame(width: 6, height: 6)
+                    .overlay(
+                        Circle().stroke(MonochromeTokens.surfaceCanvas, lineWidth: 1)
+                    )
+                    .offset(x: -1, y: 1)
             }
-            Image(systemName: iconName)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(MonochromeTokens.inkPrimary)
-            if !isCompact {
-                Text(title)
+        } else {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(style.dotColor)
+                    .frame(width: 6, height: 6)
+                Image(systemName: style.iconName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MonochromeTokens.inkPrimary)
+                Text(style.title)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(MonochromeTokens.inkPrimary)
                     .lineLimit(1)
-                    .frame(maxWidth: 68, alignment: .leading)
+                    .frame(maxWidth: 84, alignment: .leading)
             }
-            if showChevron {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(MonochromeTokens.inkSecondary)
-            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(.ultraThinMaterial, in: Capsule())
+            .background(floatingChromeFill, in: Capsule())
+            .overlay(
+                Capsule().stroke(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
+            )
         }
-        .padding(.horizontal, isCompact ? 9 : 10)
-        .frame(height: 28)
-        .fairyGlassSurface(Capsule(), weight: .ultraThin)
     }
 
-    // MARK: - Reconnect / Sync Banner & Empty Hero
+    // MARK: - Reconnect / Sync Banner, Empty Hero & Centered Back-to-Bottom `⌄`
 
     private var connectionBannerView: some View {
         HStack(spacing: 6) {
             ProgressView()
                 .controlSize(.mini)
-            Text(session.connectionBanner == .reconnecting ? "连接已断开，正在重连..." : "正在同步最新消息...")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(MonochromeTokens.inkSecondary)
+            Text(
+                FairyL10n.string(
+                    session.connectionBanner == .reconnecting ? "chat.banner.reconnecting" : "chat.banner.syncing",
+                    locale: localeCode
+                )
+            )
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(MonochromeTokens.inkSecondary)
         }
         .frame(maxWidth: .infinity)
         .frame(height: 26)
@@ -560,14 +897,16 @@ public struct ChatView: View {
                 size: 64,
                 canvasSize: 78,
                 slot: .hero(radius: 120),
+                restPose: .center,
                 signals: moodSignals
             )
             Text(bot.name)
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(MonochromeTokens.inkPrimary)
-            Text("发送消息开始与 \(bot.name) 对话")
+            Text(FairyL10n.string("chat.empty.prompt", locale: localeCode, args: ["name": bot.name]))
                 .font(.system(size: 14))
                 .foregroundStyle(MonochromeTokens.inkMuted)
+                .multilineTextAlignment(.center)
         }
         .padding(.horizontal, 28)
     }
@@ -578,27 +917,33 @@ public struct ChatView: View {
             scrollController.scrollToBottom(animated: true)
         } label: {
             ZStack(alignment: .topTrailing) {
-                Image(systemName: "arrow.down")
+                Image(systemName: "chevron.down")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(MonochromeTokens.inkPrimary)
                     .frame(width: 36, height: 36)
-                    .fairyGlassSurface(Circle(), weight: .regular, shadow: true)
+                    .background(backToBottomFill, in: Circle())
+                    .overlay(
+                        Circle().stroke(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
+                    )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.08), radius: 8, x: 0, y: 2)
 
                 if unseenWhileAway > 0 {
                     Text(unseenWhileAway > 99 ? "99+" : "\(unseenWhileAway)")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(MonochromeTokens.accentText)
                         .padding(.horizontal, 5)
                         .frame(minWidth: 16)
                         .frame(height: 16)
                         .background(MonochromeTokens.accentPrimary, in: Capsule())
-                        .offset(x: 4, y: -5)
+                        .offset(x: 4, y: -4)
                 }
             }
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(FairyPressableButtonStyle())
-        .accessibilityLabel("回到底部")
+        .accessibilityLabel(FairyL10n.string("chat.scroll_to_bottom", locale: localeCode))
     }
 
     // MARK: - Actions
@@ -611,10 +956,12 @@ public struct ChatView: View {
             withAnimation(MonochromeTokens.interactiveSpring) {
                 isVoiceMode = false
             }
-            if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                draftText = transcript
+            let current = draftText
+            if current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                setDraftText(transcript)
             } else {
-                draftText += (draftText.hasSuffix(" ") || draftText.hasSuffix("\n") ? "" : " ") + transcript
+                let sep = (current.hasSuffix(" ") || current.hasSuffix("\n")) ? "" : " "
+                setDraftText(current + sep + transcript)
             }
         }
     }
@@ -623,10 +970,11 @@ public struct ChatView: View {
         guard let prefill = session.pendingSharePrefillByBotID.removeValue(forKey: botID) else { return }
         isVoiceMode = false
         if !prefill.text.isEmpty {
-            if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                draftText = prefill.text
+            let current = draftText
+            if current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                setDraftText(prefill.text)
             } else {
-                draftText += "\n" + prefill.text
+                setDraftText(current + "\n" + prefill.text)
             }
         }
         if !prefill.files.isEmpty {
@@ -636,7 +984,13 @@ public struct ChatView: View {
 
     private func handleAttachmentSource(_ source: ComposerAttachmentSource) {
         guard attachmentUploader.remainingSlots > 0 else {
-            showTemporaryNotice("单条消息最多附加 \(AttachmentPolicy.maxAttachmentsPerMessage) 个文件")
+            showTemporaryNotice(
+                FairyL10n.string(
+                    "chat.composer.max_attachments",
+                    locale: localeCode,
+                    args: ["count": "\(AttachmentPolicy.maxAttachmentsPerMessage)"]
+                )
+            )
             return
         }
         switch source {
@@ -646,7 +1000,7 @@ public struct ChatView: View {
             showDocumentPicker = true
         case .camera:
             guard CameraPickerSheet.isCameraAvailable else {
-                showTemporaryNotice("当前设备不支持相机拍摄")
+                showTemporaryNotice(FairyL10n.string("chat.composer.camera_unavailable", locale: localeCode))
                 return
             }
             let status = CameraPermissionBridge.authorizationStatus()
@@ -675,7 +1029,7 @@ public struct ChatView: View {
         guard !content.isEmpty else { return }
 
         if session.desktopRouting.requiresExplicitSelection(onlineDevices: session.onlineDesktopDevices) {
-            showTemporaryNotice("多台电脑在线，已默认云端回复 · 可在右上角指定电脑")
+            showTemporaryNotice(FairyL10n.string("chat.desktop.multi_online_notice", locale: localeCode))
         }
 
         let capturedReply = quotePreview
@@ -694,11 +1048,11 @@ public struct ChatView: View {
 
     private func handleSend() {
         if attachmentUploader.hasUploadingItems {
-            showTemporaryNotice("附件仍在上传中，请稍候")
+            showTemporaryNotice(FairyL10n.string("chat.composer.uploading_notice", locale: localeCode))
             return
         }
         if attachmentUploader.hasFailedItems {
-            showTemporaryNotice("存在上传失败的附件，请点按重试或移除")
+            showTemporaryNotice(FairyL10n.string("chat.composer.upload_failed_notice", locale: localeCode))
             return
         }
 
@@ -706,15 +1060,13 @@ public struct ChatView: View {
         let uploadedAttachments = attachmentUploader.uploadedAttachments
         guard !content.isEmpty || !uploadedAttachments.isEmpty else { return }
 
-        // S5 non-blocking fallback: when >=2 desktops are online and none is selected,
-        // send immediately (nil target -> server cloud fallback) and show a gentle guidance toast (P1-4).
         if session.desktopRouting.requiresExplicitSelection(onlineDevices: session.onlineDesktopDevices) {
-            showTemporaryNotice("多台电脑在线，已默认云端回复 · 可在右上角指定电脑")
+            showTemporaryNotice(FairyL10n.string("chat.desktop.multi_online_notice", locale: localeCode))
         }
 
         let capturedReply = quotePreview
         let consumedAttachments = attachmentUploader.consumeUploadedAttachmentsForSend()
-        draftText = ""
+        setDraftText("")
         quotePreview = nil
         scrollController.scrollToBottom(animated: true)
 

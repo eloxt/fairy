@@ -1,27 +1,69 @@
 import FairyCore
 import SwiftUI
 
-/// Tool approval card (`fairy-ios-ui-spec-v1-0.md` §三.2):
+/// Tool approval card (`fairy-ios-ui-spec-v2-0.md` §三.2 & `I-1`):
 /// - `r16`, `14pt` padding, single `0.5pt` hairline border, `surfaceElevated`
-/// - Target device banner: `将在「<target_device_name>」上执行`
-/// - Expandable 6-line monospace diff/fields preview
-/// - Bottom buttons strictly: left `取消` / optional middle `本轮同类不再询问` / right `允许`
-///   (`semanticDanger` for `.destructive`, `accentPrimary`/`accentText` for `.write`)
-/// - Terminal states collapse cleanly into a compact monochrome receipt row.
+/// - `18×18pt r5` `ConnectorIconBadge` for OAuth/external connectors with `connector_icon_url`
+/// - Target device banner: localized `chat.approval.target_device`
+/// - Expandable 6-line monospace diff/fields preview via `FairyToolLocalizer`
+/// - Bottom buttons: Cancel / optional `Allow for Turn` (`tool.approval.allow_for_turn`) / Allow (or destructive confirm)
+///   with `12pt` side padding and stacked full-width middle button at `dynamicTypeSize >= .accessibility1` (`I-1`)
+/// - Terminal states collapse cleanly into a compact monochrome receipt row with `.lineLimit(1).fixedSize()` status badge.
 public struct ApprovalCardView: View {
     public let approval: ToolApprovalDTO
+    public let apiClient: FairyAPIClient?
     public let onDecide: (_ approve: Bool, _ rememberForTurn: Bool) async -> String?
 
+    @Environment(\.locale) private var environmentLocale
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var isExpanded = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
     public init(
         approval: ToolApprovalDTO,
+        apiClient: FairyAPIClient? = nil,
         onDecide: @escaping (_ approve: Bool, _ rememberForTurn: Bool) async -> String?
     ) {
         self.approval = approval
+        self.apiClient = apiClient
         self.onDecide = onDecide
+    }
+
+    private var localeCode: String {
+        let _ = environmentLocale
+        return FairyLanguageStore.shared.resolvedBundleCode
+    }
+
+    private var localizedTitle: String {
+        FairyToolLocalizer.title(for: approval, locale: localeCode)
+    }
+
+    private var localizedSourceBadge: String {
+        FairyToolLocalizer.sourceBadge(for: approval, locale: localeCode)
+    }
+
+    /// Resolves the connector icon URL using `resolvedConnectorIconURL` (`connector_icon_url`
+    /// with fallback to `ui_meta["connector_icon_url"]`, `P1-4`).
+    public static func connectorIconURL(for approval: ToolApprovalDTO) -> String? {
+        approval.resolvedConnectorIconURL
+    }
+
+    public static func shouldShowConnectorIcon(for approval: ToolApprovalDTO) -> Bool {
+        if let url = connectorIconURL(for: approval), !url.isEmpty {
+            return true
+        }
+        return approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("oauth")
+    }
+
+    private var showsConnectorIcon: Bool {
+        Self.shouldShowConnectorIcon(for: approval)
+    }
+
+    /// Pure layout helper for `I-1`: returns true when the 3-button approval bar must stack
+    /// `"Allow for Turn"` full-width above the Cancel/Allow row under Accessibility Dynamic Type.
+    public static func shouldStackThreeButtonLayout(for size: DynamicTypeSize) -> Bool {
+        size >= .accessibility1
     }
 
     public var body: some View {
@@ -42,15 +84,25 @@ public struct ApprovalCardView: View {
     private var activeApprovalCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 8) {
-                Image(systemName: approval.riskLevel == .destructive ? "exclamationmark.triangle.fill" : "checkmark.shield")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(approval.riskLevel == .destructive ? MonochromeTokens.semanticDanger : MonochromeTokens.inkPrimary)
+                if showsConnectorIcon {
+                    ConnectorIconBadge(
+                        iconURL: Self.connectorIconURL(for: approval),
+                        displayName: localizedSourceBadge,
+                        size: 18,
+                        cornerRadius: 5,
+                        client: apiClient
+                    )
+                } else {
+                    Image(systemName: approval.riskLevel == .destructive ? "exclamationmark.triangle.fill" : "checkmark.shield")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(approval.riskLevel == .destructive ? MonochromeTokens.semanticDanger : MonochromeTokens.inkPrimary)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(approval.humanTitle)
+                    Text(localizedTitle)
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(MonochromeTokens.inkPrimary)
-                    Text(approval.serviceLabel)
+                    Text(localizedSourceBadge)
                         .font(.system(size: 12, weight: .regular))
                         .foregroundStyle(MonochromeTokens.inkMuted)
                 }
@@ -69,7 +121,7 @@ public struct ApprovalCardView: View {
                     Image(systemName: "desktopcomputer")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(MonochromeTokens.inkSecondary)
-                    Text("将在「\(targetDevice)」上执行")
+                    Text(FairyL10n.string("chat.approval.target_device", locale: localeCode, args: ["device": targetDevice]))
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(MonochromeTokens.inkSecondary)
                 }
@@ -82,7 +134,7 @@ public struct ApprovalCardView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { _, field in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(field.label)
+                            Text(FairyToolLocalizer.fieldLabel(for: field.label, locale: localeCode))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(MonochromeTokens.inkMuted)
                             Text(field.value)
@@ -110,7 +162,12 @@ public struct ApprovalCardView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if diff.components(separatedBy: "\n").count > 6 || diff.count > 260 {
-                        Button(isExpanded ? "收起详情" : "展开完整内容") {
+                        Button(
+                            FairyL10n.string(
+                                isExpanded ? "chat.approval.collapse" : "chat.approval.expand",
+                                locale: localeCode
+                            )
+                        ) {
                             withAnimation(MonochromeTokens.interactiveSpring) {
                                 isExpanded.toggle()
                             }
@@ -140,59 +197,89 @@ public struct ApprovalCardView: View {
         .fairyCardSurface(cornerRadius: 16)
     }
 
+    @ViewBuilder
     private var actionButtonsBar: some View {
-        let isDestructive = approval.riskLevel == .destructive
-        return HStack(spacing: 8) {
-            Button {
-                submit(approve: false, remember: false)
-            } label: {
-                Text("取消")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                    .frame(maxWidth: approval.allowRememberForTurn == true ? nil : .infinity)
-                    .padding(.horizontal, 14)
-                    .frame(height: 38)
-                    .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .buttonStyle(FairyPressableButtonStyle())
-            .disabled(isSubmitting)
+        let showMiddle = approval.allowRememberForTurn == true
+        let stacked = showMiddle && Self.shouldStackThreeButtonLayout(for: dynamicTypeSize)
 
-            if approval.allowRememberForTurn == true {
-                Button {
-                    submit(approve: true, remember: true)
-                } label: {
-                    Text("本轮同类不再询问")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 8)
-                        .frame(height: 38)
-                        .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        if stacked {
+            VStack(spacing: 8) {
+                allowForTurnButton(fullWidth: true)
+                HStack(spacing: 8) {
+                    cancelButton(expand: true)
+                    confirmButton(expand: true)
                 }
-                .buttonStyle(FairyPressableButtonStyle())
-                .disabled(isSubmitting)
             }
-
-            Button {
-                submit(approve: true, remember: false)
-            } label: {
-                Text("允许")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(isDestructive ? Color.white : MonochromeTokens.accentText)
-                    .frame(maxWidth: approval.allowRememberForTurn == true ? nil : .infinity)
-                    .padding(.horizontal, 18)
-                    .frame(height: 38)
-                    .background(
-                        isDestructive ? MonochromeTokens.semanticDanger : MonochromeTokens.accentPrimary,
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
+            .padding(.top, 2)
+        } else {
+            HStack(spacing: 8) {
+                cancelButton(expand: !showMiddle)
+                if showMiddle {
+                    allowForTurnButton(fullWidth: true)
+                }
+                confirmButton(expand: !showMiddle)
             }
-            .buttonStyle(FairyPressableButtonStyle())
-            .disabled(isSubmitting)
+            .padding(.top, 2)
         }
-        .padding(.top, 2)
+    }
+
+    private func cancelButton(expand: Bool) -> some View {
+        Button {
+            submit(approve: false, remember: false)
+        } label: {
+            Text(FairyL10n.string("tool.approval.cancel", locale: localeCode))
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(MonochromeTokens.inkPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: expand ? .infinity : nil)
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(FairyPressableButtonStyle())
+        .disabled(isSubmitting)
+    }
+
+    private func allowForTurnButton(fullWidth: Bool) -> some View {
+        Button {
+            submit(approve: true, remember: true)
+        } label: {
+            Text(FairyL10n.string("tool.approval.allow_for_turn", locale: localeCode))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(MonochromeTokens.inkPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+                .padding(.horizontal, 8)
+                .frame(height: 38)
+                .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(FairyPressableButtonStyle())
+        .disabled(isSubmitting)
+    }
+
+    private func confirmButton(expand: Bool) -> some View {
+        let isDestructive = approval.riskLevel == .destructive
+        let title = FairyToolLocalizer.confirmButtonTitle(for: approval, locale: localeCode)
+        return Button {
+            submit(approve: true, remember: false)
+        } label: {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(isDestructive ? Color.white : MonochromeTokens.accentText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: expand ? .infinity : nil)
+                .padding(.horizontal, 12)
+                .frame(height: 38)
+                .background(
+                    isDestructive ? MonochromeTokens.semanticDanger : MonochromeTokens.accentPrimary,
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+        }
+        .buttonStyle(FairyPressableButtonStyle())
+        .disabled(isSubmitting)
     }
 
     private var terminalReceiptRow: some View {
@@ -201,7 +288,7 @@ public struct ApprovalCardView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(receiptIconColor)
 
-            Text(approval.humanTitle)
+            Text(localizedTitle)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(MonochromeTokens.inkSecondary)
                 .lineLimit(1)
@@ -211,6 +298,8 @@ public struct ApprovalCardView: View {
             Text(receiptStatusText)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(MonochromeTokens.inkMuted)
+                .lineLimit(1)
+                .fixedSize()
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -244,11 +333,11 @@ public struct ApprovalCardView: View {
 
     private var receiptStatusText: String {
         switch approval.status {
-        case .succeeded: return "已执行"
-        case .failed: return "执行失败"
-        case .canceled: return "已取消"
-        case .stopped: return "已停止"
-        case .expired: return "已过期"
+        case .succeeded: return FairyL10n.string("chat.approval.status.succeeded", locale: localeCode)
+        case .failed: return FairyL10n.string("chat.approval.status.failed", locale: localeCode)
+        case .canceled: return FairyL10n.string("chat.approval.status.canceled", locale: localeCode)
+        case .stopped: return FairyL10n.string("chat.approval.status.stopped", locale: localeCode)
+        case .expired: return FairyL10n.string("chat.approval.status.expired", locale: localeCode)
         default: return approval.status.rawValue
         }
     }

@@ -196,7 +196,13 @@ private struct MarkdownCodeBlockView: View {
     let code: String
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var environmentLocale
     @State private var copied = false
+
+    private var localeCode: String {
+        let _ = environmentLocale
+        return FairyLanguageStore.shared.resolvedBundleCode
+    }
 
     private var normalizedLanguage: HighlightLanguage {
         HighlightLanguage.normalize(language)
@@ -230,7 +236,7 @@ private struct MarkdownCodeBlockView: View {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 11.5, weight: .semibold))
-                        Text(copied ? "已复制" : "复制")
+                        Text(FairyL10n.string(copied ? "common.copied" : "common.copy", locale: localeCode))
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundStyle(copied ? MonochromeTokens.semanticSuccess : MonochromeTokens.inkSecondary)
@@ -312,7 +318,13 @@ private struct MarkdownInlineTableView: View {
     let payload: MarkdownTablePayload
     let maxWidth: CGFloat
 
+    @Environment(\.locale) private var environmentLocale
     private let minColWidth: CGFloat = 72
+
+    private var localeCode: String {
+        let _ = environmentLocale
+        return FairyLanguageStore.shared.resolvedBundleCode
+    }
 
     var body: some View {
         let colCount = max(1, payload.columnCount)
@@ -320,7 +332,13 @@ private struct MarkdownInlineTableView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Text("表格 · \(payload.rows.count) 行")
+                Text(
+                    FairyL10n.string(
+                        "chat.markdown.table_rows",
+                        locale: localeCode,
+                        args: ["rows": "\(payload.rows.count)"]
+                    )
+                )
                     .font(.system(size: 12, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(MonochromeTokens.inkMuted)
@@ -336,7 +354,7 @@ private struct MarkdownInlineTableView: View {
                         .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("全屏查看表格")
+                .accessibilityLabel(FairyL10n.string("chat.markdown.table_fullscreen", locale: localeCode))
             }
             .padding(.horizontal, 10)
             .frame(height: 32)

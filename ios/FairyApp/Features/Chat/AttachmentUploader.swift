@@ -397,7 +397,11 @@ public final class AttachmentUploader: ObservableObject {
     public func stagePhotoPickerItems(_ pickerItems: [PhotosPickerItem]) async {
         for pickerItem in pickerItems {
             guard items.count < AttachmentPolicy.maxAttachmentsPerMessage else {
-                validationError = "单条消息最多附加 \(AttachmentPolicy.maxAttachmentsPerMessage) 个文件"
+                validationError = FairyL10n.string(
+                    "chat.composer.max_attachments",
+                    locale: FairyLanguageStore.shared.resolvedBundleCode,
+                    args: ["count": "\(AttachmentPolicy.maxAttachmentsPerMessage)"]
+                )
                 break
             }
             do {
@@ -410,7 +414,12 @@ public final class AttachmentUploader: ObservableObject {
                     )
                 }
             } catch {
-                validationError = "图片读取失败：\(error.localizedDescription)"
+                let locale = FairyLanguageStore.shared.resolvedBundleCode
+                validationError = FairyL10n.string(
+                    "chat.attachment.image_read_failed",
+                    locale: locale,
+                    args: ["error": FairyErrorLocalizer.localize(error, locale: locale)]
+                )
             }
         }
     }
@@ -422,7 +431,11 @@ public final class AttachmentUploader: ObservableObject {
     public func stageDocumentURLs(_ urls: [URL]) {
         for url in urls {
             guard items.count < AttachmentPolicy.maxAttachmentsPerMessage else {
-                validationError = "单条消息最多附加 \(AttachmentPolicy.maxAttachmentsPerMessage) 个文件"
+                validationError = FairyL10n.string(
+                    "chat.composer.max_attachments",
+                    locale: FairyLanguageStore.shared.resolvedBundleCode,
+                    args: ["count": "\(AttachmentPolicy.maxAttachmentsPerMessage)"]
+                )
                 break
             }
             let accessed = url.startAccessingSecurityScopedResource()
@@ -443,7 +456,11 @@ public final class AttachmentUploader: ObservableObject {
     public func stagePendingShareFiles(_ files: [PendingShareFile]) {
         for file in files {
             guard items.count < AttachmentPolicy.maxAttachmentsPerMessage else {
-                validationError = "单条消息最多附加 \(AttachmentPolicy.maxAttachmentsPerMessage) 个文件"
+                validationError = FairyL10n.string(
+                    "chat.composer.max_attachments",
+                    locale: FairyLanguageStore.shared.resolvedBundleCode,
+                    args: ["count": "\(AttachmentPolicy.maxAttachmentsPerMessage)"]
+                )
                 break
             }
             stageAndUpload(
@@ -463,7 +480,11 @@ public final class AttachmentUploader: ObservableObject {
         copyIntoStaging: Bool = true
     ) -> UUID? {
         guard items.count < AttachmentPolicy.maxAttachmentsPerMessage else {
-            validationError = "单条消息最多附加 \(AttachmentPolicy.maxAttachmentsPerMessage) 个文件"
+            validationError = FairyL10n.string(
+                "chat.composer.max_attachments",
+                locale: FairyLanguageStore.shared.resolvedBundleCode,
+                args: ["count": "\(AttachmentPolicy.maxAttachmentsPerMessage)"]
+            )
             return nil
         }
 
@@ -472,7 +493,12 @@ public final class AttachmentUploader: ObservableObject {
             do {
                 stagedURL = try AttachmentStagingStore.stageCopy(from: sourceURL, preferredFilename: filename)
             } catch {
-                validationError = "附件准备失败：\(error.localizedDescription)"
+                let locale = FairyLanguageStore.shared.resolvedBundleCode
+                validationError = FairyL10n.string(
+                    "chat.attachment.prepare_failed",
+                    locale: locale,
+                    args: ["error": FairyErrorLocalizer.localize(error, locale: locale)]
+                )
                 return nil
             }
         } else {
@@ -705,7 +731,9 @@ public final class AttachmentUploader: ObservableObject {
                         onProgress: progressHandler
                     )
                 } else {
-                    throw FairyAPIError.transportError("未连接服务器")
+                    throw FairyAPIError.transportError(
+                        FairyL10n.string("session.error.not_connected", locale: FairyLanguageStore.shared.resolvedBundleCode)
+                    )
                 }
 
                 guard !Task.isCancelled,
@@ -714,7 +742,9 @@ public final class AttachmentUploader: ObservableObject {
             } catch {
                 guard !Task.isCancelled,
                       let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
-                self.items[idx].state = .failed(error.localizedDescription)
+                self.items[idx].state = .failed(
+                    FairyErrorLocalizer.localize(error, locale: FairyLanguageStore.shared.resolvedBundleCode)
+                )
             }
         }
     }
@@ -724,8 +754,9 @@ public final class AttachmentUploader: ObservableObject {
     }
 
     private static func validateAttachment(mimeType: String, byteSize: Int64) -> String? {
+        let locale = FairyLanguageStore.shared.resolvedBundleCode
         guard byteSize > 0 else {
-            return "无法上传空文件"
+            return FairyL10n.string("chat.attachment.empty_file", locale: locale)
         }
         let isImg = isImageMIME(mimeType)
         let maxBytes = isImg
@@ -733,9 +764,11 @@ public final class AttachmentUploader: ObservableObject {
             : AttachmentPolicy.maxDocumentBytes
         if byteSize > maxBytes {
             let mb = maxBytes / (1024 * 1024)
-            return isImg
-                ? "单张图片不能超过 \(mb) MB"
-                : "单个文件不能超过 \(mb) MB"
+            return FairyL10n.string(
+                isImg ? "chat.attachment.image_too_large" : "chat.attachment.file_too_large",
+                locale: locale,
+                args: ["mb": "\(mb)"]
+            )
         }
         return nil
     }

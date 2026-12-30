@@ -10,10 +10,11 @@ public enum OAuthSessionError: Error, LocalizedError, Sendable {
     case failed(String)
 
     public var errorDescription: String? {
+        let locale = FairyLanguageStore.shared.resolvedBundleCode
         switch self {
-        case .invalidAuthorizeURL: return "授权地址无效（远程地址必须使用 HTTPS）"
-        case .userCancelled: return "已取消授权"
-        case .invalidCallbackURL: return "授权回调地址无效"
+        case .invalidAuthorizeURL: return FairyL10n.string("oauth.error.invalid_url", locale: locale)
+        case .userCancelled: return FairyL10n.string("oauth.error.cancelled", locale: locale)
+        case .invalidCallbackURL: return FairyL10n.string("oauth.error.invalid_callback", locale: locale)
         case .failed(let message): return message
         }
     }
@@ -94,7 +95,9 @@ public final class OAuthSessionPresenter: NSObject, ASWebAuthenticationPresentat
                 self.activeSession = nil
                 if let cont = self.pendingContinuation {
                     self.pendingContinuation = nil
-                    cont.resume(throwing: OAuthSessionError.failed("无法启动系统授权窗口"))
+                    cont.resume(throwing: OAuthSessionError.failed(
+                        FairyL10n.string("oauth.error.cannot_start", locale: FairyLanguageStore.shared.resolvedBundleCode)
+                    ))
                 }
             }
         }

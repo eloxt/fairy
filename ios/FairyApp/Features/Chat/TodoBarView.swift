@@ -81,10 +81,11 @@ public struct TodoBarView: View {
         if let activeItem {
             return activeItem.activeForm ?? activeItem.title
         }
+        let locale = FairyLanguageStore.shared.resolvedBundleCode
         if completedCount == items.count {
-            return "已完成全部任务"
+            return FairyL10n.string("chat.todo.all_done", locale: locale)
         }
-        return "任务进度"
+        return FairyL10n.string("chat.todo.progress", locale: locale)
     }
 
     @ViewBuilder
