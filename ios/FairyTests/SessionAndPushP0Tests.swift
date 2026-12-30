@@ -715,13 +715,14 @@ final class SessionAndPushP0Tests: XCTestCase {
 
         let deepRoute = DeepLinkRoute.botApproval(botID: "bot-deep", approvalID: "ap-9", messageID: "m-9")
         session.handleDeepLinkRoute(deepRoute)
-        XCTAssertTrue(session.navigationPath.isEmpty)
+        XCTAssertNil(session.activeBotID)
         XCTAssertEqual(session.pendingDeepLinkRoute, deepRoute)
 
         await session.restoreSessionIfPossible()
 
         XCTAssertNil(session.pendingDeepLinkRoute)
-        XCTAssertEqual(session.navigationPath, ["bot-deep"])
+        XCTAssertEqual(session.activeBotID, "bot-deep")
+        XCTAssertFalse(session.isDrawerOpen)
         await session.logout()
 
         // R2-P2-5(a): Unauthenticated cold launch clears pendingDeepLinkRoute to prevent cross-account jump.
@@ -939,13 +940,14 @@ final class SessionAndPushP0Tests: XCTestCase {
         // Cold launch: push arrives before authentication completes
         let expectedRoute = DeepLinkRoute.botApproval(botID: "bot-push", approvalID: "ap-9", messageID: "msg-9")
         session.handleDeepLinkRoute(expectedRoute)
-        XCTAssertTrue(session.navigationPath.isEmpty)
+        XCTAssertNil(session.activeBotID)
         XCTAssertEqual(session.pendingDeepLinkRoute, expectedRoute)
 
         await session.restoreSessionIfPossible()
         try? await Task.sleep(nanoseconds: 50_000_000)
 
-        XCTAssertEqual(session.navigationPath, ["bot-push"])
+        XCTAssertEqual(session.activeBotID, "bot-push")
+        XCTAssertFalse(session.isDrawerOpen)
         XCTAssertEqual(session.pendingTargetMessageIDByBotID["bot-push"], "msg-9")
         XCTAssertGreaterThanOrEqual(recordedBadges.current, 1, "Badge count must sync with total unread count (3)")
     }

@@ -65,10 +65,12 @@ public struct ShareFileInput: Sendable, Equatable {
     }
 }
 
-public struct ResolvedShareBatch: Sendable, Equatable {
+public struct ResolvedShareBatch: Sendable, Equatable, Identifiable {
     public let manifest: ShareBatchManifest
     public let batchDirectoryURL: URL
     public let fileURLsByRelativePath: [String: URL]
+
+    public var id: String { manifest.batchID }
 
     public init(manifest: ShareBatchManifest, batchDirectoryURL: URL, fileURLsByRelativePath: [String: URL]) {
         self.manifest = manifest

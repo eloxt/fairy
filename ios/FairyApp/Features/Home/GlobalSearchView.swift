@@ -22,21 +22,23 @@ public struct GlobalSearchView: View {
         self.onSelectHit = onSelectHit
     }
 
+    private var localeCode: String { session.resolvedBundleCode }
+
     public var body: some View {
         NavigationStack {
             Group {
                 if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ContentUnavailableView(
-                        "搜索全部对话",
+                        FairyL10n.string("search.empty.title", locale: localeCode),
                         systemImage: "magnifyingglass",
-                        description: Text("输入关键词快速定位历史消息并跳转上下文")
+                        description: Text(FairyL10n.string("search.empty.description", locale: localeCode))
                     )
                 } else if isSearching && hits.isEmpty {
-                    ProgressView("搜索中...")
+                    ProgressView(FairyL10n.string("search.loading", locale: localeCode))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let errorMessage {
                     ContentUnavailableView(
-                        "搜索失败",
+                        FairyL10n.string("search.failed", locale: localeCode),
                         systemImage: "exclamationmark.triangle",
                         description: Text(errorMessage)
                     )
@@ -57,12 +59,16 @@ public struct GlobalSearchView: View {
                 }
             }
             .background(MonochromeTokens.surfaceGrouped.ignoresSafeArea())
-            .navigationTitle("搜索消息")
+            .navigationTitle(FairyL10n.string("search.title", locale: localeCode))
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索对话内容...")
+            .searchable(
+                text: $query,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: FairyL10n.string("search.prompt", locale: localeCode)
+            )
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
+                    Button(FairyL10n.string("common.close", locale: localeCode)) { dismiss() }
                         .foregroundStyle(MonochromeTokens.inkPrimary)
                 }
             }
@@ -130,7 +136,7 @@ public struct GlobalSearchView: View {
                 }
             } catch {
                 if !Task.isCancelled {
-                    errorMessage = error.localizedDescription
+                    errorMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
                 }
             }
             isSearching = false

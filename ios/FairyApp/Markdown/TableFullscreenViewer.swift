@@ -8,9 +8,15 @@ public struct TableFullscreenViewer: View {
     public let table: MarkdownTablePayload
     public let onClose: () -> Void
 
+    @Environment(\.locale) private var environmentLocale
     @State private var zoomScale: CGFloat = 1.0
     @State private var gestureScale: CGFloat = 1.0
     @State private var copiedLabel: String?
+
+    private var localeCode: String {
+        let _ = environmentLocale
+        return FairyLanguageStore.shared.resolvedBundleCode
+    }
 
     private var effectiveScale: CGFloat {
         min(2.5, max(1.0, zoomScale * gestureScale))
@@ -35,7 +41,13 @@ public struct TableFullscreenViewer: View {
 
     private var topToolbar: some View {
         HStack(spacing: 10) {
-            Text("表格 · \(table.rows.count) 行 × \(table.columnCount) 列")
+            Text(
+                FairyL10n.string(
+                    "chat.markdown.table_dimensions",
+                    locale: localeCode,
+                    args: ["rows": "\(table.rows.count)", "cols": "\(table.columnCount)"]
+                )
+            )
                 .font(.system(size: 14, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(MonochromeTokens.inkPrimary)
@@ -52,15 +64,15 @@ public struct TableFullscreenViewer: View {
             Menu {
                 Button {
                     UIPasteboard.general.string = table.markdownString
-                    flashCopied("已复制 Markdown")
+                    flashCopied(FairyL10n.string("chat.markdown.copied_markdown", locale: localeCode))
                 } label: {
-                    Label("复制 Markdown", systemImage: "doc.on.doc")
+                    Label(FairyL10n.string("chat.markdown.copy_markdown", locale: localeCode), systemImage: "doc.on.doc")
                 }
                 Button {
                     UIPasteboard.general.string = table.tsvString
-                    flashCopied("已复制 TSV")
+                    flashCopied(FairyL10n.string("chat.markdown.copied_tsv", locale: localeCode))
                 } label: {
-                    Label("复制 TSV（表格软件）", systemImage: "tablecells")
+                    Label(FairyL10n.string("chat.markdown.copy_tsv", locale: localeCode), systemImage: "tablecells")
                 }
             } label: {
                 Image(systemName: "doc.on.doc")
@@ -80,7 +92,7 @@ public struct TableFullscreenViewer: View {
                     .frame(width: 34, height: 30)
                     .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
-            .accessibilityLabel("关闭表格")
+            .accessibilityLabel(FairyL10n.string("chat.markdown.close_table", locale: localeCode))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

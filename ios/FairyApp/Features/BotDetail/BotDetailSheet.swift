@@ -1,19 +1,28 @@
 import FairyCore
 import SwiftUI
 
-/// Per-Bot detail sheet (`fairy-ios-ui-spec-v1-0.md` §三.4):
+/// Per-Bot detail sheet (`fairy-ios-ui-spec-v2-0.md` §三.7):
 /// - `64pt` Hero 3D avatar + `20×20` pencil badge -> `2×7` + 11-color picker (FIFO `enqueueBotUpdate`)
 /// - Inline-editable `17pt Semibold` name (FIFO `enqueueBotUpdate`)
-/// - Segmented picker: `记忆 | 提醒 | 设置`
-///   - `记忆`: zero capacity bar; hot memories + collapsible older/cold memories; Revisions/Blocklist/+ add
-///   - `提醒`: locked to current bot (NO "all bots" toggle, NO "+ new schedule" button); Toggle pause/resume; minimal detail editor; completed collapsed
-///   - `设置`: bot-specific Streamable HTTP MCP list (CRUD + test) + Delete Bot (hidden for `bot.isDefault`).
+/// - Language-neutral `DetailTab` (`I-4`) segmented picker: `Memory | Reminders | Settings`
+///   - `Memory`: zero capacity bar; NO manual `+` add button; hot memories + collapsible cold memories with one-tap `Restore`; Revisions & Don't Remember blocklist
+///   - `Reminders`: locked to current bot (NO "all bots" toggle, NO "+ new schedule" button); Toggle pause/resume; minimal detail editor; completed collapsed
+///   - `Settings`: bot-specific Streamable HTTP MCP list (CRUD + test with `custom_headers` & `allow_private_ip`) + Delete Bot (hidden for `bot.isDefault`).
 public struct BotDetailSheet: View {
-    public enum DetailTab: String, CaseIterable, Identifiable {
-        case memory = "记忆"
-        case reminder = "提醒"
-        case settings = "设置"
+    public enum DetailTab: String, CaseIterable, Identifiable, Sendable {
+        case memory
+        case reminder
+        case settings
+
         public var id: String { rawValue }
+
+        public func localizedTitle(locale: String? = nil) -> String {
+            switch self {
+            case .memory: return FairyL10n.string("bot_detail.tab.memory", locale: locale)
+            case .reminder: return FairyL10n.string("bot_detail.tab.reminders", locale: locale)
+            case .settings: return FairyL10n.string("bot_detail.tab.settings", locale: locale)
+            }
+        }
     }
 
     @ObservedObject public var session: AppSessionController
@@ -28,13 +37,12 @@ public struct BotDetailSheet: View {
     @State private var popTrigger = 0
     @State private var showAppearanceEditor = false
 
-    // Memory state (strictly zero capacity progress bar)
+    // Memory state (strictly zero capacity bar, zero manual add)
     @State private var memories: [MemoryDTO] = []
     @State private var isColdExpanded = false
     @State private var showRevisionsSheet = false
     @State private var showBlocklistSheet = false
     @State private var editingMemory: MemoryDTO?
-    @State private var showAddMemory = false
 
     // Schedule state (strictly locked to current bot, no "+ new" button)
     @State private var activeSchedules: [ScheduleDTO] = []
@@ -60,6 +68,10 @@ public struct BotDetailSheet: View {
         self.botID = botID
     }
 
+    private var localeCode: String {
+        session.resolvedBundleCode
+    }
+
     private var bot: BotDTO? {
         session.bots.first(where: { $0.id == botID })
     }
@@ -76,9 +88,9 @@ public struct BotDetailSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 headerIdentity
-                Picker("详情标签", selection: $selectedTab) {
+                Picker(FairyL10n.string("bot_detail.picker_label", locale: localeCode), selection: $selectedTab) {
                     ForEach(DetailTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        Text(tab.localizedTitle(locale: localeCode)).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
@@ -108,7 +120,7 @@ public struct BotDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("完成") {
+                    Button(FairyL10n.string("common.done", locale: localeCode)) {
                         commitNameChange()
                         dismiss()
                     }
@@ -122,47 +134,32 @@ public struct BotDetailSheet: View {
                         } label: {
                             Image(systemName: "clock.arrow.circlepath")
                         }
-                        .accessibilityLabel("记忆变更记录")
+                        .accessibilityLabel(FairyL10n.string("memory.revision_history", locale: localeCode))
 
                         Button {
                             showBlocklistSheet = true
                         } label: {
                             Image(systemName: "hand.raised")
                         }
-                        .accessibilityLabel("遗忘屏蔽列表")
-
-                        Button {
-                            showAddMemory = true
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                        .accessibilityLabel("新增记忆")
+                        .accessibilityLabel(FairyL10n.string("memory.dont_remember", locale: localeCode))
                     }
                 }
             }
             .sheet(isPresented: $showAppearanceEditor) {
                 appearanceEditorSheet
             }
-            .sheet(isPresented: $showAddMemory) {
-                MemoryEditorSheet(
-                    title: "新增助手记忆",
-                    initialContent: "",
-                    initialPinned: false
-                ) { content, isPinned in
-                    await createBotMemory(content: content, isPinned: isPinned)
-                }
-            }
             .sheet(item: $editingMemory) { mem in
                 MemoryEditorSheet(
-                    title: "编辑记忆",
+                    title: FairyL10n.string("memory.edit.title", locale: localeCode),
                     initialContent: mem.content,
-                    initialPinned: mem.isPinned
+                    initialPinned: mem.isPinned,
+                    localeCode: localeCode
                 ) { content, isPinned in
                     await updateBotMemory(mem, content: content, isPinned: isPinned)
                 }
             }
             .sheet(isPresented: $showRevisionsSheet) {
-                MemoryRevisionsSheet(session: session, botID: botID) {
+                MemoryRevisionsSheet(session: session, scope: .bot, botID: botID) {
                     Task { await loadMemories() }
                 }
             }
@@ -172,6 +169,7 @@ public struct BotDetailSheet: View {
             .sheet(item: $editingSchedule) { schedule in
                 ScheduleMinimalDetailSheet(
                     schedule: schedule,
+                    localeCode: localeCode,
                     onSaveInstruction: { newInstruction in
                         await updateScheduleInstruction(schedule, instruction: newInstruction)
                     },
@@ -181,21 +179,33 @@ public struct BotDetailSheet: View {
                 )
             }
             .sheet(isPresented: $showAddMCP) {
-                MCPServerFormSheet(title: "添加助手 MCP", existing: nil) { req in
+                MCPServerFormSheet(
+                    title: FairyL10n.string("bot_detail.mcp.add_title", locale: localeCode),
+                    existing: nil,
+                    localeCode: localeCode
+                ) { req in
                     await createBotMCP(req)
                 }
             }
             .sheet(item: $editingMCPServer) { server in
-                MCPServerFormSheet(title: "编辑 MCP", existing: server) { req in
+                MCPServerFormSheet(
+                    title: FairyL10n.string("connections.custom.edit_title", locale: localeCode),
+                    existing: server,
+                    localeCode: localeCode
+                ) { req in
                     await updateBotMCP(serverID: server.id, request: req)
                 }
             }
             .confirmationDialog(
-                "删除助手「\(bot?.name ?? "")」？",
+                FairyL10n.string(
+                    "drawer.delete_bot.title",
+                    locale: localeCode,
+                    args: ["name": bot?.name ?? ""]
+                ),
                 isPresented: $showDeleteBotConfirm,
                 titleVisibility: .visible
             ) {
-                Button("删除助手及全部消息", role: .destructive) {
+                Button(FairyL10n.string("drawer.delete_bot.confirm", locale: localeCode), role: .destructive) {
                     Task {
                         do {
                             try await session.deleteBot(id: botID)
@@ -203,13 +213,20 @@ public struct BotDetailSheet: View {
                             dismiss()
                         } catch {
                             FairyHaptics.error()
-                            setStatusBanner("删除失败：\(error.localizedDescription)", isError: true)
+                            setStatusBanner(
+                                FairyL10n.string(
+                                    "bot_detail.delete_failed",
+                                    locale: localeCode,
+                                    args: ["error": FairyErrorLocalizer.localize(error, locale: localeCode)]
+                                ),
+                                isError: true
+                            )
                         }
                     }
                 }
-                Button("取消", role: .cancel) {}
+                Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {}
             } message: {
-                Text("删除后无法恢复该助手的对话记录与配置。")
+                Text(FairyL10n.string("drawer.delete_bot.message", locale: localeCode))
             }
             .onAppear {
                 if let bot {
@@ -255,9 +272,9 @@ public struct BotDetailSheet: View {
                 }
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("修改助手外观")
+            .accessibilityLabel(FairyL10n.string("bot_detail.edit_appearance", locale: localeCode))
 
-            TextField("助手名称", text: $editableName)
+            TextField(FairyL10n.string("bot_detail.name_placeholder", locale: localeCode), text: $editableName)
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(MonochromeTokens.inkPrimary)
                 .multilineTextAlignment(.center)
@@ -295,7 +312,7 @@ public struct BotDetailSheet: View {
                     .listRowBackground(Color.clear)
                 }
 
-                Section("造型与配色") {
+                Section(FairyL10n.string("bot_detail.appearance.section", locale: localeCode)) {
                     BotAppearancePickerCard(
                         selectedShape: $selectedShape,
                         selectedColor: $selectedColor,
@@ -308,43 +325,50 @@ public struct BotDetailSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("助手外观")
+            .navigationTitle(FairyL10n.string("bot_detail.appearance.title", locale: localeCode))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showAppearanceEditor = false }
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                    Button(FairyL10n.string("common.done", locale: localeCode)) {
+                        showAppearanceEditor = false
+                    }
+                    .foregroundStyle(MonochromeTokens.inkPrimary)
                 }
             }
         }
         .presentationDetents([.medium, .large])
     }
 
-    // MARK: - Tab 1: 记忆 (Zero Capacity Bar)
+    // MARK: - Tab 1: Memory (Zero Capacity Bar, Zero Manual Add, One-Tap Cold Restore)
 
     private var memoryTabContent: some View {
         List {
             if hotMemories.isEmpty && coldMemories.isEmpty {
                 Section {
                     ContentUnavailableView(
-                        "暂无专属记忆",
+                        FairyL10n.string("memory.empty.bot_title", locale: localeCode),
                         systemImage: "brain",
-                        description: Text("对话中助手会自动记住重要偏好，或点击右上角 + 手动添加")
+                        description: Text(FairyL10n.string("memory.empty.bot_desc", locale: localeCode))
                     )
                     .listRowBackground(Color.clear)
                 }
             } else {
-                Section("活跃记忆") {
-                    ForEach(hotMemories) { mem in
-                        memoryRow(mem)
+                if !hotMemories.isEmpty {
+                    Section(FairyL10n.string("memory.active_section", locale: localeCode)) {
+                        ForEach(hotMemories) { mem in
+                            memoryRow(mem, isCold: false)
+                        }
                     }
                 }
 
                 if !coldMemories.isEmpty {
                     Section {
-                        DisclosureGroup("更早的归档记忆（\(coldMemories.count)）", isExpanded: $isColdExpanded) {
+                        DisclosureGroup(
+                            FairyL10n.string("memory.older_count", locale: localeCode, args: ["count": "\(coldMemories.count)"]),
+                            isExpanded: $isColdExpanded
+                        ) {
                             ForEach(coldMemories) { mem in
-                                memoryRow(mem)
+                                memoryRow(mem, isCold: true)
                             }
                         }
                         .font(.system(size: 13.5, weight: .medium))
@@ -357,49 +381,67 @@ public struct BotDetailSheet: View {
         .refreshable { await loadMemories() }
     }
 
-    private func memoryRow(_ mem: MemoryDTO) -> some View {
-        Button {
-            editingMemory = mem
-        } label: {
-            HStack(alignment: .top, spacing: 8) {
-                if mem.isPinned {
-                    Image(systemName: "pin.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(MonochromeTokens.inkSecondary)
-                        .padding(.top, 4)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(mem.content)
-                        .font(.system(size: 14.5))
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                    Text(ChatTimelineHelper.formattedTimestamp(mem.updatedAt))
-                        .font(.system(size: 11.5))
-                        .monospacedDigit()
-                        .foregroundStyle(MonochromeTokens.inkMuted)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.vertical, 2)
-        }
-        .buttonStyle(.plain)
-        .swipeActions(edge: .leading) {
+    private func memoryRow(_ mem: MemoryDTO, isCold: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
             Button {
-                Task { await togglePinMemory(mem) }
+                editingMemory = mem
             } label: {
-                Label(mem.isPinned ? "取消置顶" : "置顶", systemImage: mem.isPinned ? "pin.slash" : "pin")
+                HStack(alignment: .top, spacing: 8) {
+                    if mem.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(MonochromeTokens.inkSecondary)
+                            .padding(.top, 4)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(mem.content)
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(isCold ? MonochromeTokens.inkSecondary : MonochromeTokens.inkPrimary)
+                        Text(ChatTimelineHelper.formattedTimestamp(mem.updatedAt))
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(MonochromeTokens.inkMuted)
+                    }
+                    Spacer(minLength: 0)
+                }
             }
-            .tint(MonochromeTokens.accentPrimary)
+            .buttonStyle(.plain)
+
+            if isCold {
+                Button(FairyL10n.string("memory.restore", locale: localeCode)) {
+                    Task { await restoreColdMemory(mem) }
+                }
+                .font(.system(size: 12.5, weight: .medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(session.isRestoringMemory(id: mem.id))
+            }
+        }
+        .padding(.vertical, 2)
+        .swipeActions(edge: .leading) {
+            if !isCold {
+                Button {
+                    Task { await togglePinMemory(mem) }
+                } label: {
+                    Label(
+                        FairyL10n.string(mem.isPinned ? "drawer.unpin" : "drawer.pin", locale: localeCode),
+                        systemImage: mem.isPinned ? "pin.slash" : "pin"
+                    )
+                }
+                .tint(MonochromeTokens.accentPrimary)
+            }
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             Button(role: .destructive) {
                 Task { await deleteMemory(mem) }
             } label: {
-                Label("删除", systemImage: "trash")
+                Label(FairyL10n.string("common.delete", locale: localeCode), systemImage: "trash")
             }
         }
     }
 
-    // MARK: - Tab 2: 提醒 (Strictly Locked to Current Bot, NO "+ New" Button)
+    // MARK: - Tab 2: Reminders (Strictly Locked to Current Bot, NO "+ New" Button)
 
     private var reminderTabContent: some View {
         let openSchedules = activeSchedules + pausedSchedules
@@ -407,15 +449,15 @@ public struct BotDetailSheet: View {
             if openSchedules.isEmpty && completedSchedules.isEmpty {
                 Section {
                     ContentUnavailableView(
-                        "暂无定时提醒",
+                        FairyL10n.string("bot_detail.reminders.empty_title", locale: localeCode),
                         systemImage: "clock",
-                        description: Text("在对话中直接告诉助手需要提醒的时间与事项即可创建")
+                        description: Text(FairyL10n.string("bot_detail.reminders.empty_desc", locale: localeCode))
                     )
                     .listRowBackground(Color.clear)
                 }
             } else {
                 if !openSchedules.isEmpty {
-                    Section("当前助手的提醒") {
+                    Section(FairyL10n.string("bot_detail.reminders.active_section", locale: localeCode)) {
                         ForEach(openSchedules) { schedule in
                             scheduleRow(schedule)
                         }
@@ -424,7 +466,14 @@ public struct BotDetailSheet: View {
 
                 if !completedSchedules.isEmpty {
                     Section {
-                        DisclosureGroup("已完成的一次性提醒（\(completedSchedules.count)）", isExpanded: $isCompletedSchedulesExpanded) {
+                        DisclosureGroup(
+                            FairyL10n.string(
+                                "bot_detail.reminders.completed_section",
+                                locale: localeCode,
+                                args: ["count": "\(completedSchedules.count)"]
+                            ),
+                            isExpanded: $isCompletedSchedulesExpanded
+                        ) {
                             ForEach(completedSchedules) { schedule in
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(schedule.title)
@@ -482,13 +531,13 @@ public struct BotDetailSheet: View {
         .padding(.vertical, 2)
     }
 
-    // MARK: - Tab 3: 设置 (Bot Streamable HTTP MCP + Danger Delete Non-Default)
+    // MARK: - Tab 3: Settings (Bot Streamable HTTP MCP + Danger Delete Non-Default)
 
     private var settingsTabContent: some View {
         List {
             Section {
                 if botMCPServers.isEmpty {
-                    Text("尚未为该助手配置专属 MCP 服务")
+                    Text(FairyL10n.string("bot_detail.mcp.empty", locale: localeCode))
                         .font(.system(size: 13.5))
                         .foregroundStyle(MonochromeTokens.inkMuted)
                 } else {
@@ -498,10 +547,24 @@ public struct BotDetailSheet: View {
                                 editingMCPServer = server
                             } label: {
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(server.name)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                                    Text("\(server.endpointURL) · \(server.toolCount) 工具")
+                                    HStack(spacing: 6) {
+                                        Text(server.name)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(MonochromeTokens.inkPrimary)
+                                            .lineLimit(1)
+                                        if server.forceReadOnly {
+                                            mcpPill(FairyL10n.string("connections.read_only", locale: localeCode))
+                                        }
+                                        if server.allowPrivateIP {
+                                            mcpPill(FairyL10n.string("connections.local", locale: localeCode))
+                                        }
+                                    }
+                                    let tools = FairyL10n.string(
+                                        "connections.custom.tools_count",
+                                        locale: localeCode,
+                                        args: ["count": "\(server.toolCount)"]
+                                    )
+                                    Text("\(server.endpointURL) · \(tools)")
                                         .font(.system(size: 12))
                                         .monospacedDigit()
                                         .foregroundStyle(MonochromeTokens.inkMuted)
@@ -512,18 +575,20 @@ public struct BotDetailSheet: View {
 
                             Spacer()
 
-                            Button("测试") {
+                            Button(FairyL10n.string("connections.custom.test", locale: localeCode)) {
                                 Task { await testBotMCP(server) }
                             }
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(MonochromeTokens.inkPrimary)
                             .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
                         }
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
                                 Task { await deleteBotMCP(server) }
                             } label: {
-                                Label("删除", systemImage: "trash")
+                                Label(FairyL10n.string("common.delete", locale: localeCode), systemImage: "trash")
                             }
                         }
                     }
@@ -533,12 +598,12 @@ public struct BotDetailSheet: View {
                     Button {
                         showAddMCP = true
                     } label: {
-                        Label("添加 Streamable HTTP MCP", systemImage: "plus.circle")
+                        Label(FairyL10n.string("bot_detail.mcp.add", locale: localeCode), systemImage: "plus.circle")
                             .foregroundStyle(MonochromeTokens.inkPrimary)
                     }
                 }
             } header: {
-                Text("助手专属 MCP")
+                Text(FairyL10n.string("bot_detail.mcp.section", locale: localeCode))
             } footer: {
                 if let mcpTestFeedback {
                     Text(mcpTestFeedback)
@@ -550,7 +615,7 @@ public struct BotDetailSheet: View {
                     Button(role: .destructive) {
                         showDeleteBotConfirm = true
                     } label: {
-                        Text("删除助手")
+                        Text(FairyL10n.string("drawer.delete_bot", locale: localeCode))
                             .font(.system(size: 15.5, weight: .medium))
                             .foregroundStyle(MonochromeTokens.semanticDanger)
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -560,6 +625,16 @@ public struct BotDetailSheet: View {
         }
         .listStyle(.insetGrouped)
         .refreshable { await loadBotMCPServers() }
+    }
+
+    private func mcpPill(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(MonochromeTokens.inkSecondary)
+            .padding(.vertical, 2)
+            .padding(.horizontal, 6)
+            .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .fixedSize()
     }
 
     // MARK: - Data Actions
@@ -576,10 +651,10 @@ public struct BotDetailSheet: View {
         session.enqueueBotUpdate(botID: botID, request: UpdateBotRequest(name: trimmed)) { updated in
             if updated != nil {
                 FairyHaptics.success()
-                setStatusBanner("名称已保存", isError: false)
+                setStatusBanner(FairyL10n.string("bot_detail.name_saved", locale: localeCode), isError: false)
             } else {
                 FairyHaptics.error()
-                setStatusBanner("名称保存失败，请重试", isError: true)
+                setStatusBanner(FairyL10n.string("bot_detail.name_save_failed", locale: localeCode), isError: true)
             }
         }
     }
@@ -594,7 +669,7 @@ public struct BotDetailSheet: View {
         ) { updated in
             if updated == nil {
                 FairyHaptics.error()
-                setStatusBanner("外观保存失败，请重试", isError: true)
+                setStatusBanner(FairyL10n.string("bot_detail.appearance_save_failed", locale: localeCode), isError: true)
             }
         }
     }
@@ -606,26 +681,9 @@ public struct BotDetailSheet: View {
         }
     }
 
-    private func createBotMemory(content: String, isPinned: Bool) async -> Bool {
-        guard let client = session.apiClient else {
-            setStatusBanner("未连接服务器，无法新增记忆", isError: true)
-            return false
-        }
-        do {
-            _ = try await client.createMemory(
-                CreateMemoryRequest(scope: .bot, botID: botID, content: content, isPinned: isPinned)
-            )
-            await loadMemories()
-            return true
-        } catch {
-            setStatusBanner("新增记忆失败：\(error.localizedDescription)", isError: true)
-            return false
-        }
-    }
-
     private func updateBotMemory(_ mem: MemoryDTO, content: String, isPinned: Bool) async -> Bool {
         guard let client = session.apiClient else {
-            setStatusBanner("未连接服务器，无法更新记忆", isError: true)
+            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
             return false
         }
         do {
@@ -636,7 +694,7 @@ public struct BotDetailSheet: View {
             await loadMemories()
             return true
         } catch {
-            setStatusBanner("更新记忆失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
             return false
         }
     }
@@ -651,7 +709,20 @@ public struct BotDetailSheet: View {
             await loadMemories()
         } catch {
             FairyHaptics.error()
-            setStatusBanner("置顶状态更新失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
+        }
+    }
+
+    private func restoreColdMemory(_ mem: MemoryDTO) async {
+        do {
+            if let _ = try await session.restoreMemory(id: mem.id, version: mem.version) {
+                FairyHaptics.success()
+                setStatusBanner(FairyL10n.string("memory.restored", locale: localeCode), isError: false)
+                await loadMemories()
+            }
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
         }
     }
 
@@ -662,7 +733,7 @@ public struct BotDetailSheet: View {
             await loadMemories()
         } catch {
             FairyHaptics.error()
-            setStatusBanner("删除记忆失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
         }
     }
 
@@ -685,13 +756,13 @@ public struct BotDetailSheet: View {
             await loadSchedules()
         } catch {
             FairyHaptics.error()
-            setStatusBanner("提醒状态更新失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
         }
     }
 
     private func updateScheduleInstruction(_ schedule: ScheduleDTO, instruction: String) async -> Bool {
         guard let client = session.apiClient else {
-            setStatusBanner("未连接服务器，无法保存提醒", isError: true)
+            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
             return false
         }
         do {
@@ -702,14 +773,14 @@ public struct BotDetailSheet: View {
             await loadSchedules()
             return true
         } catch {
-            setStatusBanner("提醒保存失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
             return false
         }
     }
 
     private func deleteSchedule(_ schedule: ScheduleDTO) async -> Bool {
         guard let client = session.apiClient else {
-            setStatusBanner("未连接服务器，无法删除提醒", isError: true)
+            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
             return false
         }
         do {
@@ -717,7 +788,7 @@ public struct BotDetailSheet: View {
             await loadSchedules()
             return true
         } catch {
-            setStatusBanner("删除提醒失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
             return false
         }
     }
@@ -732,7 +803,7 @@ public struct BotDetailSheet: View {
 
     private func createBotMCP(_ req: CreateMCPServerRequest) async -> Bool {
         guard let client = session.apiClient else {
-            setStatusBanner("未连接服务器，无法添加 MCP", isError: true)
+            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
             return false
         }
         do {
@@ -740,14 +811,14 @@ public struct BotDetailSheet: View {
             await loadBotMCPServers()
             return true
         } catch {
-            setStatusBanner("添加 MCP 失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
             return false
         }
     }
 
     private func updateBotMCP(serverID: String, request: CreateMCPServerRequest) async -> Bool {
         guard let client = session.apiClient else {
-            setStatusBanner("未连接服务器，无法更新 MCP", isError: true)
+            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
             return false
         }
         do {
@@ -759,16 +830,18 @@ public struct BotDetailSheet: View {
                     description: request.description,
                     endpointURL: request.endpointURL,
                     transport: .streamableHTTP,
+                    allowPrivateIP: request.allowPrivateIP,
                     authType: request.authType,
                     authHeaderName: request.authHeaderName,
                     authSecret: request.authSecret,
+                    customHeaders: request.customHeaders,
                     forceReadOnly: request.forceReadOnly
                 )
             )
             await loadBotMCPServers()
             return true
         } catch {
-            setStatusBanner("更新 MCP 失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
             return false
         }
     }
@@ -780,7 +853,7 @@ public struct BotDetailSheet: View {
             await loadBotMCPServers()
         } catch {
             FairyHaptics.error()
-            setStatusBanner("删除 MCP 失败：\(error.localizedDescription)", isError: true)
+            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
         }
     }
 
@@ -788,28 +861,65 @@ public struct BotDetailSheet: View {
         guard let client = session.apiClient else { return }
         do {
             let res = try await client.testBotMCPServer(botID: botID, serverID: server.id)
-            mcpTestFeedback = res.ok ? "连接成功（发现 \(res.toolCount) 个工具）" : (res.message ?? "测试失败")
-            FairyHaptics.success()
+            if res.ok {
+                mcpTestFeedback = FairyL10n.string(
+                    "connections.custom.test_ok",
+                    locale: localeCode,
+                    args: ["count": "\(res.toolCount)"]
+                )
+                FairyHaptics.success()
+            } else {
+                mcpTestFeedback = res.message ?? FairyL10n.string("connections.custom.test_failed", locale: localeCode)
+                FairyHaptics.error()
+            }
             await loadBotMCPServers()
         } catch {
-            mcpTestFeedback = "测试失败：\(error.localizedDescription)"
+            mcpTestFeedback = FairyErrorLocalizer.localize(error, locale: localeCode)
             FairyHaptics.error()
         }
     }
 
     private func scheduleTimeDescription(_ s: ScheduleDTO) -> String {
+        let timeStr = s.timeOfDay ?? ""
         let kindText: String = switch s.kind {
-        case .once: "单次"
-        case .daily: "每天 \(s.timeOfDay ?? "")"
-        case .weekdays: "工作日 \(s.timeOfDay ?? "")"
-        case .weekly: "每周 \(s.timeOfDay ?? "")"
-        case .monthly: "每月 \(s.timeOfDay ?? "")"
-        case .unknown(let raw): raw
+        case .once:
+            FairyL10n.string("bot_detail.reminders.one_time", locale: localeCode)
+        case .daily:
+            FairyL10n.string("bot_detail.reminders.daily", locale: localeCode, args: ["time": timeStr])
+        case .weekdays:
+            FairyL10n.string("bot_detail.reminders.weekdays", locale: localeCode, args: ["time": timeStr])
+        case .weekly:
+            FairyL10n.string(
+                "bot_detail.reminders.weekly",
+                locale: localeCode,
+                args: ["days": localizedWeekdays(s.weekdays), "time": timeStr]
+            )
+        case .monthly:
+            FairyL10n.string(
+                "bot_detail.reminders.monthly",
+                locale: localeCode,
+                args: ["day": "\(s.dayOfMonth ?? 1)", "time": timeStr]
+            )
+        case .unknown(let raw):
+            raw
         }
         if let next = s.nextRunAt {
-            return "\(kindText) · 下次 \(ChatTimelineHelper.formattedTimestamp(next))"
+            let nextText = FairyL10n.string(
+                "bot_detail.reminders.next_run",
+                locale: localeCode,
+                args: ["time": ChatTimelineHelper.formattedTimestamp(next)]
+            )
+            return "\(kindText) · \(nextText)"
         }
         return kindText
+    }
+
+    private func localizedWeekdays(_ days: [Int]?) -> String {
+        guard let days, !days.isEmpty else { return "" }
+        return days.compactMap { day in
+            guard (0...6).contains(day) else { return nil }
+            return FairyL10n.string("bot_detail.reminders.weekday.\(day)", locale: localeCode)
+        }.joined(separator: " ")
     }
 }
 
@@ -819,6 +929,7 @@ struct MemoryEditorSheet: View {
     let title: String
     let initialContent: String
     let initialPinned: Bool
+    let localeCode: String
     let onSave: (String, Bool) async -> Bool
 
     @Environment(\.dismiss) private var dismiss
@@ -831,11 +942,13 @@ struct MemoryEditorSheet: View {
         title: String,
         initialContent: String,
         initialPinned: Bool,
+        localeCode: String = FairyLanguageStore.shared.resolvedBundleCode,
         onSave: @escaping (String, Bool) async -> Bool
     ) {
         self.title = title
         self.initialContent = initialContent
         self.initialPinned = initialPinned
+        self.localeCode = localeCode
         self.onSave = onSave
         self._content = State(initialValue: initialContent)
         self._isPinned = State(initialValue: initialPinned)
@@ -851,23 +964,23 @@ struct MemoryEditorSheet: View {
                             .foregroundStyle(MonochromeTokens.semanticDanger)
                     }
                 }
-                Section("记忆内容") {
+                Section(FairyL10n.string("memory.edit.content", locale: localeCode)) {
                     TextEditor(text: $content)
                         .frame(minHeight: 110)
                         .font(.system(size: 15))
                 }
                 Section {
-                    Toggle("置顶此记忆", isOn: $isPinned)
+                    Toggle(FairyL10n.string("memory.edit.pinned", locale: localeCode), isOn: $isPinned)
                 }
             }
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(FairyL10n.string("common.cancel", locale: localeCode)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
+                    Button(FairyL10n.string("common.save", locale: localeCode)) {
                         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty, !isSaving else { return }
                         isSaving = true
@@ -880,7 +993,7 @@ struct MemoryEditorSheet: View {
                                 dismiss()
                             } else {
                                 FairyHaptics.error()
-                                saveErrorMessage = "保存失败，请检查网络后重试"
+                                saveErrorMessage = FairyL10n.string("memory.save_failed", locale: localeCode)
                             }
                         }
                     }
@@ -894,58 +1007,88 @@ struct MemoryEditorSheet: View {
 
 struct MemoryRevisionsSheet: View {
     @ObservedObject var session: AppSessionController
-    let botID: String
+    let scope: MemoryScope
+    let botID: String?
     let onReverted: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var revisions: [MemoryRevisionDTO] = []
 
+    private var localeCode: String { session.resolvedBundleCode }
+
     var body: some View {
         NavigationStack {
-            List(revisions) { rev in
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(rev.action.rawValue)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(MonochromeTokens.inkPrimary)
-                        Text(ChatTimelineHelper.formattedTimestamp(rev.createdAt))
-                            .font(.system(size: 12))
-                            .monospacedDigit()
-                            .foregroundStyle(MonochromeTokens.inkMuted)
-                    }
-                    Spacer()
-                    if rev.revertedByRevisionID == nil {
-                        Button("撤销") {
-                            Task {
-                                _ = try? await session.apiClient?.revertMemoryRevision(id: rev.id)
-                                FairyHaptics.success()
-                                onReverted()
-                                await loadRevisions()
+            List {
+                if revisions.isEmpty {
+                    ContentUnavailableView(
+                        FairyL10n.string("memory.revisions.empty_title", locale: localeCode),
+                        systemImage: "clock.arrow.circlepath",
+                        description: Text(FairyL10n.string("memory.revisions.empty_desc", locale: localeCode))
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    ForEach(revisions) { rev in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(localizedAction(rev.action))
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundStyle(MonochromeTokens.inkPrimary)
+                                Text(ChatTimelineHelper.formattedTimestamp(rev.createdAt))
+                                    .font(.system(size: 12))
+                                    .monospacedDigit()
+                                    .foregroundStyle(MonochromeTokens.inkMuted)
+                            }
+                            Spacer()
+                            if rev.revertedByRevisionID == nil {
+                                Button(FairyL10n.string("memory.revisions.revert", locale: localeCode)) {
+                                    Task {
+                                        _ = try? await session.apiClient?.revertMemoryRevision(id: rev.id)
+                                        FairyHaptics.success()
+                                        onReverted()
+                                        await loadRevisions()
+                                    }
+                                }
+                                .font(.system(size: 13, weight: .medium))
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .fixedSize()
+                            } else {
+                                Text(FairyL10n.string("memory.revisions.reverted_badge", locale: localeCode))
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(MonochromeTokens.inkMuted)
+                                    .fixedSize()
                             }
                         }
-                        .font(.system(size: 13, weight: .medium))
-                        .buttonStyle(.bordered)
-                    } else {
-                        Text("已撤销")
-                            .font(.system(size: 12))
-                            .foregroundStyle(MonochromeTokens.inkMuted)
                     }
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("变更记录")
+            .navigationTitle(FairyL10n.string("memory.revision_history", locale: localeCode))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
+                    Button(FairyL10n.string("common.close", locale: localeCode)) { dismiss() }
                 }
             }
             .task { await loadRevisions() }
         }
     }
 
+    private func localizedAction(_ action: MemoryRevisionAction) -> String {
+        switch action {
+        case .create: return FairyL10n.string("memory.revisions.op.create", locale: localeCode)
+        case .update, .sleepMerge: return FairyL10n.string("memory.revisions.op.update", locale: localeCode)
+        case .delete: return FairyL10n.string("memory.revisions.op.delete", locale: localeCode)
+        case .archive, .sleepArchive: return FairyL10n.string("memory.revisions.op.archive", locale: localeCode)
+        case .restore: return FairyL10n.string("memory.revisions.op.restore", locale: localeCode)
+        case .forget: return FairyL10n.string("memory.revisions.op.forget", locale: localeCode)
+        case .revert: return FairyL10n.string("memory.revisions.op.revert", locale: localeCode)
+        case .unknown(let raw): return raw
+        }
+    }
+
     private func loadRevisions() async {
-        if let resp = try? await session.apiClient?.listMemoryRevisions(botID: botID, scope: .bot, limit: 50) {
+        if let resp = try? await session.apiClient?.listMemoryRevisions(botID: botID, scope: scope, limit: 50) {
             revisions = resp.revisions
         }
     }
@@ -960,6 +1103,8 @@ struct MemoryBlocklistContentView: View {
     @State private var items: [MemoryBlocklistDTO] = []
     @State private var errorMessage: String?
 
+    private var localeCode: String { session.resolvedBundleCode }
+
     var body: some View {
         List {
             if let errorMessage {
@@ -970,17 +1115,23 @@ struct MemoryBlocklistContentView: View {
                 }
             }
             if items.isEmpty {
-                ContentUnavailableView("暂无遗忘屏蔽项", systemImage: "hand.raised")
-                    .listRowBackground(Color.clear)
+                ContentUnavailableView(
+                    FairyL10n.string("memory.blocklist.empty_title", locale: localeCode),
+                    systemImage: "hand.raised",
+                    description: Text(FairyL10n.string("memory.blocklist.empty_desc", locale: localeCode))
+                )
+                .listRowBackground(Color.clear)
             } else {
                 ForEach(items) { item in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.intentText)
                             .font(.system(size: 14.5))
                             .foregroundStyle(MonochromeTokens.inkPrimary)
-                        Text(item.normalizedKeywords.joined(separator: " · "))
-                            .font(.system(size: 12))
-                            .foregroundStyle(MonochromeTokens.inkMuted)
+                        if !item.normalizedKeywords.isEmpty {
+                            Text(item.normalizedKeywords.joined(separator: " · "))
+                                .font(.system(size: 12))
+                                .foregroundStyle(MonochromeTokens.inkMuted)
+                        }
                     }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
@@ -991,18 +1142,18 @@ struct MemoryBlocklistContentView: View {
                                     await loadItems()
                                 } catch {
                                     FairyHaptics.error()
-                                    errorMessage = "移除失败：\(error.localizedDescription)"
+                                    errorMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
                                 }
                             }
                         } label: {
-                            Label("移除", systemImage: "trash")
+                            Label(FairyL10n.string("common.remove", locale: localeCode), systemImage: "trash")
                         }
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("遗忘屏蔽列表")
+        .navigationTitle(FairyL10n.string("memory.dont_remember", locale: localeCode))
         .navigationBarTitleDisplayMode(.inline)
         .task { await loadItems() }
     }
@@ -1027,7 +1178,9 @@ struct MemoryBlocklistSheet: View {
             MemoryBlocklistContentView(session: session, botID: botID, scope: scope)
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("关闭") { dismiss() }
+                        Button(FairyL10n.string("common.close", locale: session.resolvedBundleCode)) {
+                            dismiss()
+                        }
                     }
                 }
         }
@@ -1036,6 +1189,7 @@ struct MemoryBlocklistSheet: View {
 
 private struct ScheduleMinimalDetailSheet: View {
     let schedule: ScheduleDTO
+    let localeCode: String
     let onSaveInstruction: (String) async -> Bool
     let onDelete: () async -> Bool
 
@@ -1046,13 +1200,27 @@ private struct ScheduleMinimalDetailSheet: View {
 
     init(
         schedule: ScheduleDTO,
+        localeCode: String,
         onSaveInstruction: @escaping (String) async -> Bool,
         onDelete: @escaping () async -> Bool
     ) {
         self.schedule = schedule
+        self.localeCode = localeCode
         self.onSaveInstruction = onSaveInstruction
         self.onDelete = onDelete
         self._instruction = State(initialValue: schedule.instruction)
+    }
+
+    private var frequencyLabel: String {
+        let timeStr = schedule.timeOfDay ?? ""
+        switch schedule.kind {
+        case .once: return FairyL10n.string("bot_detail.reminders.one_time", locale: localeCode)
+        case .daily: return FairyL10n.string("bot_detail.reminders.daily", locale: localeCode, args: ["time": timeStr])
+        case .weekdays: return FairyL10n.string("bot_detail.reminders.weekdays", locale: localeCode, args: ["time": timeStr])
+        case .weekly: return FairyL10n.string("bot_detail.reminders.weekly", locale: localeCode, args: ["days": "", "time": timeStr]).trimmingCharacters(in: .whitespaces)
+        case .monthly: return FairyL10n.string("bot_detail.reminders.monthly", locale: localeCode, args: ["day": "\(schedule.dayOfMonth ?? 1)", "time": timeStr])
+        case .unknown(let raw): return raw
+        }
     }
 
     var body: some View {
@@ -1065,17 +1233,20 @@ private struct ScheduleMinimalDetailSheet: View {
                             .foregroundStyle(MonochromeTokens.semanticDanger)
                     }
                 }
-                Section("执行时间（只读）") {
-                    LabeledContent("标题", value: schedule.title)
-                    LabeledContent("频率", value: schedule.kind.rawValue)
+                Section(FairyL10n.string("bot_detail.reminders.time_section", locale: localeCode)) {
+                    LabeledContent(FairyL10n.string("bot_detail.reminders.title_label", locale: localeCode), value: schedule.title)
+                    LabeledContent(FairyL10n.string("bot_detail.reminders.frequency_label", locale: localeCode), value: frequencyLabel)
                     if let next = schedule.nextRunAt {
-                        LabeledContent("下次触发", value: ChatTimelineHelper.formattedTimestamp(next))
-                            .monospacedDigit()
+                        LabeledContent(
+                            FairyL10n.string("bot_detail.reminders.next_trigger", locale: localeCode),
+                            value: ChatTimelineHelper.formattedTimestamp(next)
+                        )
+                        .monospacedDigit()
                     }
-                    LabeledContent("时区", value: schedule.timezone)
+                    LabeledContent(FairyL10n.string("bot_detail.reminders.timezone", locale: localeCode), value: schedule.timezone)
                 }
 
-                Section("提醒内容") {
+                Section(FairyL10n.string("bot_detail.reminders.content_section", locale: localeCode)) {
                     TextEditor(text: $instruction)
                         .frame(minHeight: 96)
                         .font(.system(size: 14.5))
@@ -1093,25 +1264,25 @@ private struct ScheduleMinimalDetailSheet: View {
                                 dismiss()
                             } else {
                                 FairyHaptics.error()
-                                errorMessage = "删除失败，请检查网络后重试"
+                                errorMessage = FairyL10n.string("memory.save_failed", locale: localeCode)
                             }
                         }
                     } label: {
-                        Text("删除此提醒")
+                        Text(FairyL10n.string("bot_detail.reminders.delete_button", locale: localeCode))
                             .foregroundStyle(MonochromeTokens.semanticDanger)
                             .frame(maxWidth: .infinity, alignment: .center)
                     }
                     .disabled(isBusy)
                 }
             }
-            .navigationTitle("提醒详情")
+            .navigationTitle(FairyL10n.string("bot_detail.reminders.detail_title", locale: localeCode))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(FairyL10n.string("common.cancel", locale: localeCode)) { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
+                    Button(FairyL10n.string("common.save", locale: localeCode)) {
                         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty, !isBusy else { return }
                         isBusy = true
@@ -1124,7 +1295,7 @@ private struct ScheduleMinimalDetailSheet: View {
                                 dismiss()
                             } else {
                                 FairyHaptics.error()
-                                errorMessage = "保存失败，请检查网络后重试"
+                                errorMessage = FairyL10n.string("memory.save_failed", locale: localeCode)
                             }
                         }
                     }
@@ -1133,113 +1304,5 @@ private struct ScheduleMinimalDetailSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
-    }
-}
-
-struct MCPServerFormSheet: View {
-    let title: String
-    let existing: UserMCPServerDTO?
-    let onSave: (CreateMCPServerRequest) async -> Bool
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var name: String
-    @State private var endpointURL: String
-    @State private var descriptionText: String
-    @State private var authType: MCPAuthType
-    @State private var authHeaderName: String
-    @State private var authSecret: String
-    @State private var forceReadOnly: Bool
-    @State private var isSaving = false
-    @State private var saveErrorMessage: String?
-
-    init(title: String, existing: UserMCPServerDTO?, onSave: @escaping (CreateMCPServerRequest) async -> Bool) {
-        self.title = title
-        self.existing = existing
-        self.onSave = onSave
-        self._name = State(initialValue: existing?.name ?? "")
-        self._endpointURL = State(initialValue: existing?.endpointURL ?? "")
-        self._descriptionText = State(initialValue: existing?.description ?? "")
-        self._authType = State(initialValue: existing?.authType ?? .none)
-        self._authHeaderName = State(initialValue: existing?.authHeaderName ?? "")
-        self._authSecret = State(initialValue: "")
-        self._forceReadOnly = State(initialValue: existing?.forceReadOnly ?? false)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if let saveErrorMessage {
-                    Section {
-                        Text(saveErrorMessage)
-                            .font(.system(size: 13))
-                            .foregroundStyle(MonochromeTokens.semanticDanger)
-                    }
-                }
-                Section("基本信息") {
-                    TextField("名称", text: $name)
-                    TextField("Streamable HTTP URL (https://...)", text: $endpointURL)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                    TextField("简介（可选）", text: $descriptionText)
-                }
-
-                Section("鉴权") {
-                    Picker("方式", selection: $authType) {
-                        Text("无").tag(MCPAuthType.none)
-                        Text("Bearer Token").tag(MCPAuthType.bearer)
-                        Text("API Key Header").tag(MCPAuthType.apiKey)
-                    }
-                    if authType == .apiKey {
-                        TextField("Header 名称（如 X-API-Key）", text: $authHeaderName)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled(true)
-                    }
-                    if authType == .bearer || authType == .apiKey {
-                        SecureField(existing?.hasAuthSecret == true ? "留空保持原密钥" : "密钥 / Token", text: $authSecret)
-                    }
-                    Toggle("强制只读模式", isOn: $forceReadOnly)
-                }
-            }
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        let req = CreateMCPServerRequest(
-                            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                            description: descriptionText.isEmpty ? nil : descriptionText,
-                            endpointURL: endpointURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                            transport: .streamableHTTP,
-                            authType: authType,
-                            authHeaderName: authHeaderName.isEmpty ? nil : authHeaderName,
-                            authSecret: authSecret.isEmpty ? nil : authSecret,
-                            forceReadOnly: forceReadOnly
-                        )
-                        isSaving = true
-                        saveErrorMessage = nil
-                        Task {
-                            let ok = await onSave(req)
-                            isSaving = false
-                            if ok {
-                                FairyHaptics.success()
-                                dismiss()
-                            } else {
-                                FairyHaptics.error()
-                                saveErrorMessage = "保存失败，请检查配置与网络后重试"
-                            }
-                        }
-                    }
-                    .disabled(
-                        name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            || isSaving
-                    )
-                }
-            }
-        }
     }
 }

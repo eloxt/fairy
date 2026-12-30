@@ -33,14 +33,17 @@ private struct RootContainerView: View {
 
     var body: some View {
         Group {
-            if session.isAuthenticated {
-                HomeView(session: session)
-            } else {
+            switch session.rootRoute {
+            case .auth:
                 AuthView(session: session)
+            case .accountGate:
+                AuthGateView(session: session)
+            case .main:
+                DrawerRootView(session: session)
             }
         }
         .environment(\.locale, session.effectiveLocale)
         .background(WindowAppearanceAnchor(preference: session.appearancePreference))
-        .animation(MonochromeTokens.interactiveSpring, value: session.isAuthenticated)
+        .animation(MonochromeTokens.interactiveSpring, value: session.rootRoute)
     }
 }

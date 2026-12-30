@@ -129,6 +129,8 @@ public struct NewBotSheet: View {
         self._color = State(initialValue: initial.color)
     }
 
+    private var localeCode: String { session.resolvedBundleCode }
+
     private var trimmedName: String {
         String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(50))
     }
@@ -148,7 +150,7 @@ public struct NewBotSheet: View {
                             popTrigger: popTrigger
                         )
 
-                        Text("\(shape.displayName) · \(color.displayName)")
+                        Text("\(shape.displayName(locale: localeCode)) · \(color.displayName(locale: localeCode))")
                             .font(.system(size: 12.5))
                             .foregroundStyle(MonochromeTokens.inkMuted)
                     }
@@ -157,8 +159,8 @@ public struct NewBotSheet: View {
                     .listRowBackground(Color.clear)
                 }
 
-                Section("名称") {
-                    TextField("给助手起个名字（最多 50 字）", text: $name)
+                Section(FairyL10n.string("new_bot.section.name", locale: localeCode)) {
+                    TextField(FairyL10n.string("new_bot.name_placeholder", locale: localeCode), text: $name)
                         .font(.system(size: 15.5))
                         .onChange(of: name) { _, newValue in
                             if newValue.count > 50 {
@@ -167,7 +169,7 @@ public struct NewBotSheet: View {
                         }
                 }
 
-                Section("外观") {
+                Section(FairyL10n.string("new_bot.section.appearance", locale: localeCode)) {
                     BotAppearancePickerCard(
                         selectedShape: $shape,
                         selectedColor: $color,
@@ -185,11 +187,11 @@ public struct NewBotSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("新建助手")
+            .navigationTitle(FairyL10n.string("new_bot.title", locale: localeCode))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(FairyL10n.string("common.cancel", locale: localeCode)) { dismiss() }
                         .foregroundStyle(MonochromeTokens.inkPrimary)
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -199,7 +201,7 @@ public struct NewBotSheet: View {
                         if isCreating {
                             ProgressView().controlSize(.small)
                         } else {
-                            Text("创建")
+                            Text(FairyL10n.string("new_bot.create", locale: localeCode))
                                 .fontWeight(.semibold)
                         }
                     }
@@ -223,7 +225,7 @@ public struct NewBotSheet: View {
                 onCreated(created)
             } catch {
                 FairyHaptics.error()
-                errorMessage = error.localizedDescription
+                errorMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
             }
         }
     }

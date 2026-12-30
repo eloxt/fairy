@@ -8,11 +8,12 @@ public enum AppleSpeechProviderError: Error, LocalizedError, Sendable {
     case audioInputUnavailable
 
     public var errorDescription: String? {
+        let locale = FairyLanguageStore.shared.resolvedBundleCode
         switch self {
         case .recognizerUnavailable:
-            return "语音识别服务暂不可用"
+            return FairyL10n.string("voice.speech_unavailable", locale: locale)
         case .audioInputUnavailable:
-            return "未检测到可用麦克风输入"
+            return FairyL10n.string("voice.no_mic_input", locale: locale)
         }
     }
 }

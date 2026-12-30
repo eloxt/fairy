@@ -295,12 +295,13 @@ public final class HoldToTalkController: ObservableObject {
     }
 
     private func presentPermissionDeniedGuidance(for snapshot: VoicePermissionSnapshot) {
+        let locale = FairyLanguageStore.shared.resolvedBundleCode
         if snapshot.microphone == .denied && snapshot.speech == .denied {
-            permissionDeniedMessage = "请在「系统设置 → Fairy」中开启麦克风和语音识别权限，以使用按住说话功能。"
+            permissionDeniedMessage = FairyL10n.string("voice.permission.mic_and_speech", locale: locale)
         } else if snapshot.microphone == .denied {
-            permissionDeniedMessage = "请在「系统设置 → Fairy」中开启麦克风权限，以使用按住说话功能。"
+            permissionDeniedMessage = FairyL10n.string("voice.permission.mic", locale: locale)
         } else {
-            permissionDeniedMessage = "请在「系统设置 → Fairy」中开启语音识别权限，以使用按住说话功能。"
+            permissionDeniedMessage = FairyL10n.string("voice.permission.speech", locale: locale)
         }
     }
 
@@ -350,7 +351,7 @@ public final class HoldToTalkController: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled && self.captureSessionID == sessionID && !transcriptBox.isFlushing {
-                    self.showToast("语音识别启动失败")
+                    self.showToast(FairyL10n.string("voice.start_failed", locale: FairyLanguageStore.shared.resolvedBundleCode))
                     await self.handleSystemInterruption()
                 }
             }
@@ -373,7 +374,7 @@ public final class HoldToTalkController: ObservableObject {
             if outcome == .cancel {
                 FairyHaptics.warning()
             } else if outcome == .discardTooShort {
-                showToast("说话时间太短")
+                showToast(FairyL10n.string("voice.too_short", locale: FairyLanguageStore.shared.resolvedBundleCode))
             }
             return
 
@@ -445,7 +446,7 @@ public final class HoldToTalkController: ObservableObject {
                     self.onCommitEditText?(finalText)
                 }
             } else if self.captureSessionID == sessionID {
-                self.showToast("说话时间太短")
+                self.showToast(FairyL10n.string("voice.too_short", locale: FairyLanguageStore.shared.resolvedBundleCode))
             }
         }
     }

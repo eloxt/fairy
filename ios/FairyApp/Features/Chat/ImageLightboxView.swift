@@ -135,7 +135,7 @@ public struct ImageLightboxView: View {
                             .background(Circle().fill(Color.white.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("关闭大图预览")
+                    .accessibilityLabel(FairyL10n.string("chat.lightbox.close", locale: FairyLanguageStore.shared.resolvedBundleCode))
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -196,7 +196,7 @@ private struct ZoomableLightboxPage: View {
                     Image(systemName: "photo.badge.exclamationmark")
                         .font(.system(size: 28))
                         .foregroundStyle(Color.white.opacity(0.6))
-                    Text("图片加载失败")
+                    Text(FairyL10n.string("chat.lightbox.load_failed", locale: FairyLanguageStore.shared.resolvedBundleCode))
                         .font(.system(size: 13))
                         .foregroundStyle(Color.white.opacity(0.6))
                 }

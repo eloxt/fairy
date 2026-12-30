@@ -120,6 +120,13 @@ public extension Notification.Name {
     static let fairyUILanguageDidChange = Notification.Name("com.fairy.app.uiLanguageDidChange")
 }
 
+/// Three-state top-level navigation route replacing the legacy `Auth -> Home -> Chat` stack.
+public enum FairyRootRoute: Equatable, Sendable {
+    case auth
+    case accountGate(UserStatus)
+    case main
+}
+
 /// Central `@MainActor` session controller driving `AuthTokenActor`, `FairyAPIClient`,
 /// `ThreadCache`, `SendOutbox`, `DesktopRoutingSelector`, `DeepLinkRouter`, and live SSE sync.
 @MainActor
@@ -133,6 +140,8 @@ public final class AppSessionController: ObservableObject {
     private static let quietEndDefaultsKey = "com.fairy.app.quietEndHour"
     private static let notificationPromptedDefaultsKey = "com.fairy.app.notificationPrompted"
     private static let appearanceDefaultsKey = "com.fairy.app.appearance"
+    private static let hapticsEnabledDefaultsKey = "com.fairy.app.hapticsEnabled"
+    private static let lastSelectedBotKeyPrefix = "fairy.lastSelectedBotID."
 
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var isBootstrapping: Bool = false
@@ -144,9 +153,15 @@ public final class AppSessionController: ObservableObject {
     @Published public private(set) var bots: [BotDTO] = []
     @Published public private(set) var sections: [BotSectionDTO] = []
     @Published public private(set) var onlineDesktopDevices: [ClientDeviceDTO] = []
+    @Published public private(set) var connectedOAuthApps: [ConnectorAppDTO] = []
     @Published public var desktopRouting = DesktopRoutingSelector()
     @Published public private(set) var connectionBanner: SyncConnectionBannerState = .hidden
-    @Published public var navigationPath: [String] = []
+    /// Currently displayed direct-chat bot ID (converged via `resolveActiveBotID()`).
+    @Published public var activeBotID: String?
+    /// Slide-over drawer presentation state managed by `DrawerRootView`.
+    @Published public var isDrawerOpen: Bool = false
+    /// Unsent composer drafts isolated per bot ID (`PM-645`).
+    @Published public var draftsByBotID: [String: String] = [:]
     @Published public var pendingTargetAroundSeq: [String: Int64] = [:]
     @Published public var pendingTargetMessageIDByBotID: [String: String] = [:]
     @Published public var activeShareBatch: ResolvedShareBatch?
@@ -154,6 +169,29 @@ public final class AppSessionController: ObservableObject {
     @Published public private(set) var pendingDeepLinkRoute: DeepLinkRoute?
     @Published public var serverURLString: String
     @Published public private(set) var latestChangeSeq: Int64 = 0
+
+    /// Three-state root route: `.auth` → `.accountGate` (`pending`/`rejected`/`disabled`) → `.main` (`DrawerRootView`).
+    public var rootRoute: FairyRootRoute {
+        guard isAuthenticated else { return .auth }
+        if let status = currentUser?.status, status != .active {
+            return .accountGate(status)
+        }
+        return .main
+    }
+
+    public var requiresAccountGate: Bool {
+        if case .accountGate = rootRoute { return true }
+        return false
+    }
+
+    /// Global haptic feedback toggle persisted per device.
+    @Published public var hapticsEnabled: Bool {
+        didSet {
+            guard oldValue != hapticsEnabled else { return }
+            defaults.set(hapticsEnabled, forKey: Self.hapticsEnabledDefaultsKey)
+            FairyHaptics.isEnabled = hapticsEnabled
+        }
+    }
 
     // UI Language & Appearance preferences (local per device, zero-restart hot switch)
     @Published public var uiLanguage: FairyLanguagePreference {
@@ -214,6 +252,8 @@ public final class AppSessionController: ObservableObject {
     /// Per-bot FIFO cache-merge serialization queues preventing concurrent `.messageCreated` overwrites (R2-P1-1).
     private var botCacheMergeTails: [String: Task<Void, Never>] = [:]
     private var botCacheMergeTailIDs: [String: UUID] = [:]
+    /// Per-memory-ID in-flight deduplication for cold memory restore operations.
+    private var restoringMemoryIDs: Set<String> = []
 
     public let languageStore: FairyLanguageStore
     public private(set) var tokenStore: any SecureTokenStore
@@ -283,11 +323,17 @@ public final class AppSessionController: ObservableObject {
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         bindAppDelegateHooks: Bool = true
     ) {
-        let initialURL = defaults.string(forKey: Self.serverURLDefaultsKey) ?? Self.defaultServerURLString
+        let envOverride = Self.resolveEnvironmentServerURL()
+        let initialURL = envOverride
+            ?? defaults.string(forKey: Self.serverURLDefaultsKey)
+            ?? Self.defaultServerURLString
         self.serverURLString = initialURL
         self.defaults = defaults
         self.languageStore = languageStore
         self.uiLanguage = languageStore.preference
+        let initialHaptics = defaults.object(forKey: Self.hapticsEnabledDefaultsKey) as? Bool ?? true
+        self.hapticsEnabled = initialHaptics
+        FairyHaptics.isEnabled = initialHaptics
         if let rawAppearance = defaults.string(forKey: Self.appearanceDefaultsKey),
            let parsedAppearance = FairyAppearancePreference(rawValue: rawAppearance) {
             self.appearancePreference = parsedAppearance
@@ -377,9 +423,101 @@ public final class AppSessionController: ObservableObject {
         }
     }
 
-    // MARK: - Unread Computation
+    private static func resolveEnvironmentServerURL() -> String? {
+        if let envValue = ProcessInfo.processInfo.environment["FAIRY_SERVER_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envValue.isEmpty,
+           let normalized = try? ServerURLValidator.validateAndNormalize(envValue) {
+            return normalized.absoluteString
+        }
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "-FAIRY_SERVER_URL"), idx + 1 < args.count {
+            let candidate = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty,
+               let normalized = try? ServerURLValidator.validateAndNormalize(candidate) {
+                return normalized.absoluteString
+            }
+        }
+        return nil
+    }
 
-    /// Total unread count across all bots EXCEPT `excludingBotID` (for chat back badge `< N`).
+    // MARK: - Unread Computation & Active Bot Resolution
+
+    public static func lastSelectedBotDefaultsKey(forUserID userID: String) -> String {
+        "\(lastSelectedBotKeyPrefix)\(userID)"
+    }
+
+    /// Zero-blank-screen convergence chain:
+    /// `valid activeBotID → persisted fairy.lastSelectedBotID.<userID> → default Fairy (isDefault) → bots.first`.
+    @discardableResult
+    public func resolveActiveBotID() -> String? {
+        guard !bots.isEmpty else {
+            activeBotID = nil
+            return nil
+        }
+        let validIDs = Set(bots.map(\.id))
+        if let current = activeBotID, validIDs.contains(current) {
+            persistLastSelectedBotID(current)
+            return current
+        }
+        if let uid = effectiveUserID,
+           let persisted = defaults.string(forKey: Self.lastSelectedBotDefaultsKey(forUserID: uid)),
+           validIDs.contains(persisted) {
+            activeBotID = persisted
+            return persisted
+        }
+        if let defaultBot = bots.first(where: { $0.isDefault }) {
+            activeBotID = defaultBot.id
+            persistLastSelectedBotID(defaultBot.id)
+            return defaultBot.id
+        }
+        if let first = bots.first {
+            activeBotID = first.id
+            persistLastSelectedBotID(first.id)
+            return first.id
+        }
+        return nil
+    }
+
+    /// Single unified entry point for selecting a bot from the drawer, APNs deep link,
+    /// Share Extension target sheet, or global search.
+    public func selectBot(
+        id: String,
+        targetSeq: Int64? = nil,
+        targetMessageID: String? = nil,
+        closeDrawer: Bool = true
+    ) {
+        let alreadyViewing = (activeBotID == id)
+        activeBotID = id
+        persistLastSelectedBotID(id)
+        if let targetSeq {
+            pendingTargetAroundSeq[id] = targetSeq
+        }
+        if let targetMessageID, !targetMessageID.isEmpty {
+            pendingTargetMessageIDByBotID[id] = targetMessageID
+        }
+        if closeDrawer {
+            isDrawerOpen = false
+        }
+        if let bot = bots.first(where: { $0.id == id }),
+           let activeRunID = bot.activeRunID, !activeRunID.isEmpty {
+            attachRunStream(botID: id, runID: activeRunID)
+        }
+        if alreadyViewing && (targetSeq != nil || targetMessageID != nil) {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.loadInitialMessages(for: id, aroundSeq: targetSeq)
+                await self.refreshBotsAndSections()
+            }
+        }
+    }
+
+    private func persistLastSelectedBotID(_ botID: String) {
+        guard let uid = effectiveUserID, !uid.isEmpty else { return }
+        defaults.set(botID, forKey: Self.lastSelectedBotDefaultsKey(forUserID: uid))
+    }
+
+    /// Total unread count across all bots EXCEPT `excludingBotID` (for drawer toggle unread dot).
     public func otherBotsUnreadCount(excluding excludingBotID: String) -> Int64 {
         bots.reduce(0) { acc, bot in
             bot.id == excludingBotID ? acc : acc + max(0, bot.unreadCount)
@@ -500,8 +638,32 @@ public final class AppSessionController: ObservableObject {
         )
         currentUser = resp.user
         authenticatedUserID = resp.user.id
+        if resp.user.status != .active {
+            isAuthenticated = true
+            return
+        }
         try await bootstrapAuthenticatedSession(userID: resp.user.id, client: client)
         promptNotificationPermissionIfNeededAfterLogin()
+    }
+
+    /// Refreshes the signed-in user's account status via `GET /v1/auth/me` (used by `AuthGateView`).
+    /// When the account transitions from `.pending` to `.active`, transparently runs full session bootstrap.
+    @discardableResult
+    public func refreshAccountStatus() async throws -> UserStatus {
+        let client = try ensureAPIClient()
+        await client.installDefaultRefreshHandler()
+        let expectedGen = sessionGeneration
+        let me = try await client.getMe()
+        guard sessionGeneration == expectedGen else { return me.user.status }
+        currentUser = me.user
+        authenticatedUserID = me.user.id
+        activeModelSupportsVision = me.activeModelSupportsVision
+        isAuthenticated = true
+        if me.user.status == .active && bots.isEmpty {
+            try await bootstrapAuthenticatedSession(userID: me.user.id, client: client)
+            promptNotificationPermissionIfNeededAfterLogin()
+        }
+        return me.user.status
     }
 
     public func register(email: String, password: String, nickname: String, signupNote: String?) async throws -> RegisterResponse {
@@ -579,10 +741,13 @@ public final class AppSessionController: ObservableObject {
         bots = []
         sections = []
         onlineDesktopDevices = []
+        connectedOAuthApps = []
         desktopRouting = DesktopRoutingSelector()
         ledgersByBotID = [:]
         moodSignalsByBotID = [:]
-        navigationPath = []
+        activeBotID = nil
+        isDrawerOpen = false
+        draftsByBotID = [:]
         pendingTargetAroundSeq = [:]
         pendingTargetMessageIDByBotID = [:]
         activeShareBatch = nil
@@ -592,6 +757,7 @@ public final class AppSessionController: ObservableObject {
         lastSyncEventID = nil
         connectionBanner = .hidden
         pushSyncError = nil
+        restoringMemoryIDs.removeAll()
 
         if let userID, !userID.isEmpty {
             await threadCache.clearUser(userID: userID)
@@ -603,6 +769,8 @@ public final class AppSessionController: ObservableObject {
         BotAvatarStaticCache.shared.clearAll()
         ProseLayoutCache.shared.clearAll()
         AttachmentImageCache.shared.clearAll()
+        UserAvatarCache.shared.clearAll()
+        ConnectorIconCache.shared.clearAll()
         AttachmentStagingStore.purgeAllStagedFiles()
         try? shareInbox.deleteAllBatches()
         URLCache.shared.removeAllCachedResponses()
@@ -616,7 +784,24 @@ public final class AppSessionController: ObservableObject {
         let expectedGen = sessionGeneration
         authenticatedUserID = userID
         setupOutbox(for: userID)
-        let bootstrap = try await client.syncBootstrap()
+
+        let bootstrap: SyncBootstrapResponse
+        do {
+            bootstrap = try await client.syncBootstrap()
+        } catch let apiError as FairyAPIError {
+            if let code = apiError.apiErrorCode,
+               code == .accountPending || code == .accountRejected || code == .accountDisabled {
+                if let me = try? await client.getMe() {
+                    guard sessionGeneration == expectedGen else { return }
+                    currentUser = me.user
+                    authenticatedUserID = me.user.id
+                    activeModelSupportsVision = me.activeModelSupportsVision
+                }
+                isAuthenticated = true
+                return
+            }
+            throw apiError
+        }
         guard sessionGeneration == expectedGen else { return }
         currentUser = bootstrap.user
         authenticatedUserID = bootstrap.user.id
@@ -624,6 +809,12 @@ public final class AppSessionController: ObservableObject {
         sections = bootstrap.botSections
         latestChangeSeq = bootstrap.changeSeq
         isAuthenticated = true
+
+        if bootstrap.user.status != .active {
+            return
+        }
+
+        _ = resolveActiveBotID()
 
         if let me = try? await client.getMe() {
             guard sessionGeneration == expectedGen else { return }
@@ -639,6 +830,13 @@ public final class AppSessionController: ObservableObject {
         syncAppBadgeCount()
         ensurePushRegistrationIfAlreadyAuthorized()
 
+        // Hydrate user avatar & connected OAuth apps asynchronously for the drawer bottom dock.
+        Task { @MainActor [weak self] in
+            guard let self, self.sessionGeneration == expectedGen else { return }
+            await UserAvatarCache.shared.loadIfNeeded(user: self.currentUser, client: client)
+            await self.refreshConnectedOAuthApps()
+        }
+
         if let pending = pendingDeepLinkRoute {
             pendingDeepLinkRoute = nil
             handleDeepLinkRoute(pending)
@@ -647,16 +845,16 @@ public final class AppSessionController: ObservableObject {
         // Scan App Group ShareInbox for pending batches and clean up >24h orphans.
         scanPendingShareBatches()
 
-        if let activeBotID = navigationPath.last,
-           let bot = bots.first(where: { $0.id == activeBotID }),
+        if let currentBotID = activeBotID,
+           let bot = bots.first(where: { $0.id == currentBotID }),
            let activeRunID = bot.activeRunID, !activeRunID.isEmpty {
-            attachRunStream(botID: activeBotID, runID: activeRunID)
+            attachRunStream(botID: currentBotID, runID: activeRunID)
         }
     }
 
     /// Invoked by `ScenePhaseCoordinator` when entering `.active` or on `NWPathMonitor` network change.
     public func handleForegroundOrNetworkRecovery() async {
-        guard isAuthenticated, let client = apiClient else { return }
+        guard isAuthenticated, !requiresAccountGate, let client = apiClient else { return }
         let expectedGen = sessionGeneration
         connectionBanner = .syncing
 
@@ -675,7 +873,8 @@ public final class AppSessionController: ObservableObject {
                 bots = bootstrap.bots
                 sections = bootstrap.botSections
                 latestChangeSeq = bootstrap.changeSeq
-                if let openBotID = navigationPath.last {
+                _ = resolveActiveBotID()
+                if let openBotID = activeBotID {
                     await loadInitialMessages(for: openBotID)
                     guard sessionGeneration == expectedGen else { return }
                 }
@@ -700,7 +899,7 @@ public final class AppSessionController: ObservableObject {
             connectionBanner = .hidden
 
             // Reconnect active run stream for currently open bot if running (using saved Last-Event-ID).
-            if let openBotID = navigationPath.last,
+            if let openBotID = activeBotID,
                let bot = bots.first(where: { $0.id == openBotID }),
                let activeRunID = bot.activeRunID, !activeRunID.isEmpty {
                 attachRunStream(botID: openBotID, runID: activeRunID)
@@ -1021,6 +1220,7 @@ public final class AppSessionController: ObservableObject {
             guard sessionGeneration == expectedGen else { return }
             bots = b.bots
             sections = s.sections
+            _ = resolveActiveBotID()
             syncAppBadgeCount()
         } catch FairyAPIError.unauthorized {
             guard sessionGeneration == expectedGen else { return }
@@ -1028,6 +1228,51 @@ public final class AppSessionController: ObservableObject {
         } catch {
             // Retain last known list when offline.
         }
+    }
+
+    public func refreshConnectedOAuthApps() async {
+        guard let client = apiClient else { return }
+        let expectedGen = sessionGeneration
+        if let overview = try? await client.getConnectionsOverview() {
+            guard sessionGeneration == expectedGen else { return }
+            let connected = overview.oauthConnectors.filter { $0.status == .connected }
+            connectedOAuthApps = connected
+            for app in connected.prefix(3) {
+                if let iconURL = app.iconURL, !iconURL.isEmpty {
+                    _ = await ConnectorIconCache.shared.loadIcon(urlPath: iconURL, client: client)
+                }
+            }
+        }
+    }
+
+    public func createBotSection(name: String) async throws -> BotSectionDTO {
+        let client = try ensureAPIClient()
+        let expectedGen = sessionGeneration
+        let created = try await client.createBotSection(name: name)
+        guard sessionGeneration == expectedGen else { return created }
+        await refreshBotsAndSections()
+        return created
+    }
+
+    public func markAllBotsRead() async {
+        let unreadBots = bots.filter { $0.unreadCount > 0 || $0.lastMessageSeq > $0.lastReadSeq }
+        for bot in unreadBots {
+            await markBotRead(bot)
+        }
+    }
+
+    /// Restores a cold/archived memory with per-ID in-flight deduplication.
+    @discardableResult
+    public func restoreMemory(id: String, version: Int) async throws -> MemoryDTO? {
+        guard !restoringMemoryIDs.contains(id) else { return nil }
+        let client = try ensureAPIClient()
+        restoringMemoryIDs.insert(id)
+        defer { restoringMemoryIDs.remove(id) }
+        return try await client.restoreMemory(id: id, version: version)
+    }
+
+    public func isRestoringMemory(id: String) -> Bool {
+        restoringMemoryIDs.contains(id)
     }
 
     public func refreshOnlineDesktopDevices() async {
@@ -1096,7 +1341,11 @@ public final class AppSessionController: ObservableObject {
         loadedBotIDs.remove(id)
         bots.removeAll { $0.id == id }
         ledgersByBotID.removeValue(forKey: id)
-        navigationPath.removeAll { $0 == id }
+        draftsByBotID.removeValue(forKey: id)
+        if activeBotID == id {
+            activeBotID = nil
+            _ = resolveActiveBotID()
+        }
         if let uid = effectiveUserID {
             await threadCache.remove(userID: uid, botID: id)
         }
@@ -1278,7 +1527,11 @@ public final class AppSessionController: ObservableObject {
         }
 
         guard let client = apiClient else {
-            markLocalMessageFailed(botID: botID, clientMsgID: clientMsgID, error: "未连接服务器")
+            markLocalMessageFailed(
+                botID: botID,
+                clientMsgID: clientMsgID,
+                error: FairyL10n.string("session.error.not_connected", locale: resolvedBundleCode)
+            )
             return false
         }
 
@@ -1603,7 +1856,9 @@ public final class AppSessionController: ObservableObject {
         approve: Bool,
         rememberForTurn: Bool = false
     ) async -> String? {
-        guard let client = apiClient else { return "未连接服务器" }
+        guard let client = apiClient else {
+            return FairyL10n.string("session.error.not_connected", locale: resolvedBundleCode)
+        }
         let expectedGen = sessionGeneration
         do {
             let resp: ApprovalDecisionResponse
@@ -1628,12 +1883,12 @@ public final class AppSessionController: ObservableObject {
             guard sessionGeneration == expectedGen else { return nil }
             if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
                 await loadInitialMessages(for: botID)
-                return "审批状态已更新，已同步最新结果"
+                return FairyL10n.string("session.approval.synced", locale: resolvedBundleCode)
             }
-            return Self.friendlyErrorMessage(apiErr)
+            return Self.friendlyErrorMessage(apiErr, locale: resolvedBundleCode)
         } catch {
             guard sessionGeneration == expectedGen else { return nil }
-            return error.localizedDescription
+            return FairyErrorLocalizer.localize(error, locale: resolvedBundleCode)
         }
     }
 
@@ -1645,7 +1900,9 @@ public final class AppSessionController: ObservableObject {
         questionID: String,
         answers: [ToolQuestionAnswerDTO]
     ) async -> String? {
-        guard let client = apiClient else { return "未连接服务器" }
+        guard let client = apiClient else {
+            return FairyL10n.string("session.error.not_connected", locale: resolvedBundleCode)
+        }
         let expectedGen = sessionGeneration
         do {
             let resp = try await client.answerToolQuestion(
@@ -1665,12 +1922,12 @@ public final class AppSessionController: ObservableObject {
             guard sessionGeneration == expectedGen else { return nil }
             if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
                 await loadInitialMessages(for: botID)
-                return "问题已处理，已同步最新状态"
+                return FairyL10n.string("session.question.synced", locale: resolvedBundleCode)
             }
-            return Self.friendlyErrorMessage(apiErr)
+            return Self.friendlyErrorMessage(apiErr, locale: resolvedBundleCode)
         } catch {
             guard sessionGeneration == expectedGen else { return nil }
-            return error.localizedDescription
+            return FairyErrorLocalizer.localize(error, locale: resolvedBundleCode)
         }
     }
 
@@ -1689,8 +1946,8 @@ public final class AppSessionController: ObservableObject {
             guard let self else { return }
             guard let client = try? self.ensureAPIClient() else {
                 await self.scheduleApprovalReminderNotification(
-                    title: "审批操作待确认",
-                    body: "请打开 Fairy 应用完成工具审批。",
+                    title: FairyL10n.string("session.approval.reminder_title", locale: self.resolvedBundleCode),
+                    body: FairyL10n.string("session.approval.reminder_body", locale: self.resolvedBundleCode),
                     botID: botID,
                     approvalID: approvalID
                 )
@@ -1721,7 +1978,7 @@ public final class AppSessionController: ObservableObject {
             let resolvedBotID = botID ?? findLoadedBotID(containingMessageID: resp.approval.messageID)
             if let targetBotID = resolvedBotID {
                 applyIncomingApprovalUpdate(resp.approval, botID: targetBotID)
-                if let runID = resp.runID, !runID.isEmpty, navigationPath.last == targetBotID {
+                if let runID = resp.runID, !runID.isEmpty, activeBotID == targetBotID {
                     attachRunStream(botID: targetBotID, runID: runID)
                 }
             }
@@ -1827,7 +2084,7 @@ public final class AppSessionController: ObservableObject {
     @discardableResult
     public func syncPushPreferences() async -> Bool {
         if quietHoursEnabled && quietStartHour == quietEndHour {
-            pushSyncError = "免打扰开始与结束时间不能相同"
+            pushSyncError = FairyL10n.string("session.push.quiet_hours_equal", locale: resolvedBundleCode)
             return false
         }
         pushSyncError = nil
@@ -1860,7 +2117,11 @@ public final class AppSessionController: ObservableObject {
             return true
         } catch {
             guard sessionGeneration == expectedGen else { return false }
-            pushSyncError = "推送偏好同步失败：\(error.localizedDescription)"
+            pushSyncError = FairyL10n.string(
+                "session.push.sync_failed",
+                locale: resolvedBundleCode,
+                args: ["error": FairyErrorLocalizer.localize(error, locale: resolvedBundleCode)]
+            )
             return false
         }
     }
@@ -1878,28 +2139,17 @@ public final class AppSessionController: ObservableObject {
         case .botChat(let botID, let messageID),
              .botApproval(let botID, _, let messageID),
              .botQuestion(let botID, _, let messageID):
-            guard isAuthenticated else {
+            guard isAuthenticated, !requiresAccountGate else {
                 // Buffer cold-launch deep links until authentication bootstrap completes (P0-4).
                 pendingDeepLinkRoute = route
                 return
             }
-            if let messageID, !messageID.isEmpty {
-                pendingTargetMessageIDByBotID[botID] = messageID
-            }
-            let alreadyViewingBot = (navigationPath.last == botID)
-            navigationPath = [botID]
-            if alreadyViewingBot {
-                Task { [weak self] in
-                    guard let self else { return }
-                    await self.loadInitialMessages(for: botID)
-                    await self.refreshBotsAndSections()
-                }
-            }
+            selectBot(id: botID, targetMessageID: messageID, closeDrawer: true)
         case .oauthCallback:
             // OAuth ASWebAuthenticationSession handles callback directly; refresh connections if needed.
             break
         case .shareBatch(let batchID):
-            guard isAuthenticated else {
+            guard isAuthenticated, !requiresAccountGate else {
                 pendingDeepLinkRoute = route
                 return
             }
@@ -1975,7 +2225,7 @@ public final class AppSessionController: ObservableObject {
 
         try? shareInbox.deleteBatch(batchID: batch.manifest.batchID)
         activeShareBatch = nil
-        navigationPath = [botID]
+        selectBot(id: botID, closeDrawer: true)
     }
 
     public func dismissActiveShareBatch(deleteBatch: Bool = true) {
@@ -1993,6 +2243,8 @@ public final class AppSessionController: ObservableObject {
         BotAvatarStaticCache.shared.clearAll()
         ProseLayoutCache.shared.clearAll()
         AttachmentImageCache.shared.clearAll()
+        UserAvatarCache.shared.clearAll()
+        ConnectorIconCache.shared.clearAll()
         AttachmentStagingStore.purgeAllStagedFiles()
         URLCache.shared.removeAllCachedResponses()
     }
@@ -2047,7 +2299,7 @@ public final class AppSessionController: ObservableObject {
         }
     }
 
-    private static func friendlyErrorMessage(_ error: FairyAPIError) -> String {
-        FairyErrorLocalizer.localize(error)
+    private static func friendlyErrorMessage(_ error: FairyAPIError, locale: String? = nil) -> String {
+        FairyErrorLocalizer.localize(error, locale: locale)
     }
 }

@@ -4,6 +4,9 @@ import UIKit
 /// Immediately re-prepares each generator after firing (`fairy-ios-ui-spec-v1-0.md` §一.3).
 @MainActor
 public enum FairyHaptics {
+    /// Global user preference controlling haptic feedback (persisted by `AppSessionController`).
+    public static var isEnabled: Bool = true
+
     private static let selectionGenerator: UISelectionFeedbackGenerator = {
         let gen = UISelectionFeedbackGenerator()
         gen.prepare()
@@ -19,6 +22,7 @@ public enum FairyHaptics {
     }()
 
     public static func warmUp() {
+        guard isEnabled else { return }
         selectionGenerator.prepare()
         notificationGenerator.prepare()
         for style: UIImpactFeedbackGenerator.FeedbackStyle in [.light, .medium, .rigid] {
@@ -27,11 +31,13 @@ public enum FairyHaptics {
     }
 
     public static func selection() {
+        guard isEnabled else { return }
         selectionGenerator.selectionChanged()
         selectionGenerator.prepare()
     }
 
     public static func impact(_ style: UIImpactFeedbackGenerator.FeedbackStyle = .medium) {
+        guard isEnabled else { return }
         let generator = impactGenerator(for: style)
         generator.impactOccurred()
         generator.prepare()
@@ -58,6 +64,7 @@ public enum FairyHaptics {
     }
 
     public static func notify(_ type: UINotificationFeedbackGenerator.FeedbackType) {
+        guard isEnabled else { return }
         notificationGenerator.notificationOccurred(type)
         notificationGenerator.prepare()
     }

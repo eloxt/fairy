@@ -34,15 +34,16 @@ public enum ChatTimelineHelper {
 
             let yesterday = DateFormatter()
             yesterday.locale = loc
-            yesterday.dateFormat = localeCode == "zh-Hans" ? "'昨天' HH:mm" : "'Yesterday' HH:mm"
+            let yesterdayWord = FairyL10n.string("chat.timeline.yesterday", locale: localeCode)
+            yesterday.dateFormat = "'\(yesterdayWord)' HH:mm"
 
             let sameYear = DateFormatter()
             sameYear.locale = loc
-            sameYear.dateFormat = localeCode == "zh-Hans" ? "M月d日 HH:mm" : "MMM d, HH:mm"
+            sameYear.dateFormat = FairyL10n.string("chat.timeline.format.same_year", locale: localeCode)
 
             let otherYear = DateFormatter()
             otherYear.locale = loc
-            otherYear.dateFormat = localeCode == "zh-Hans" ? "yyyy年M月d日 HH:mm" : "MMM d, yyyy HH:mm"
+            otherYear.dateFormat = FairyL10n.string("chat.timeline.format.other_year", locale: localeCode)
 
             let built = Bundle(
                 localeCode: localeCode,
@@ -880,18 +881,18 @@ private struct ChatMessageRowView: View {
                         UIPasteboard.general.string = keyed.displayContent
                         FairyHaptics.selection()
                     } label: {
-                        Label("复制", systemImage: "doc.on.doc")
+                        Label(FairyL10n.string("common.copy", locale: FairyLanguageStore.shared.resolvedBundleCode), systemImage: "doc.on.doc")
                     }
                     Button {
                         onQuoteReply()
                     } label: {
-                        Label("引用回复", systemImage: "arrowshape.turn.up.left")
+                        Label(FairyL10n.string("chat.action.quote", locale: FairyLanguageStore.shared.resolvedBundleCode), systemImage: "arrowshape.turn.up.left")
                     }
                     if message.status == .failed {
                         Button {
                             onRetryFailed()
                         } label: {
-                            Label("重新发送", systemImage: "arrow.clockwise")
+                            Label(FairyL10n.string("chat.message.resend", locale: FairyLanguageStore.shared.resolvedBundleCode), systemImage: "arrow.clockwise")
                         }
                     }
                 }
@@ -904,7 +905,7 @@ private struct ChatMessageRowView: View {
                         HStack(spacing: 4) {
                             Image(systemName: "exclamationmark.circle.fill")
                                 .font(.system(size: 12))
-                            Text("发送失败 · 点按重发")
+                            Text(FairyL10n.string("chat.message.send_failed_tap_retry", locale: FairyLanguageStore.shared.resolvedBundleCode))
                                 .font(.system(size: 12, weight: .medium))
                         }
                         .foregroundStyle(MonochromeTokens.semanticDanger)
@@ -981,12 +982,12 @@ private struct ChatMessageRowView: View {
                             UIPasteboard.general.string = keyed.displayContent
                             FairyHaptics.selection()
                         } label: {
-                            Label("复制", systemImage: "doc.on.doc")
+                            Label(FairyL10n.string("common.copy", locale: FairyLanguageStore.shared.resolvedBundleCode), systemImage: "doc.on.doc")
                         }
                         Button {
                             onQuoteReply()
                         } label: {
-                            Label("引用回复", systemImage: "arrowshape.turn.up.left")
+                            Label(FairyL10n.string("chat.action.quote", locale: FairyLanguageStore.shared.resolvedBundleCode), systemImage: "arrowshape.turn.up.left")
                         }
                     }
                     Spacer(minLength: 16)
@@ -1012,7 +1013,7 @@ private struct ChatMessageRowView: View {
 
             if let approvals = message.approvals, !approvals.isEmpty {
                 ForEach(approvals) { approval in
-                    ApprovalCardView(approval: approval) { approve, remember in
+                    ApprovalCardView(approval: approval, apiClient: apiClient) { approve, remember in
                         await onDecideApproval(approval.id, approve, remember)
                     }
                     .frame(maxWidth: cardWidth, alignment: .leading)

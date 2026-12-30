@@ -213,21 +213,3 @@ public enum ChatTopBarLayoutBudget {
         return max(minCenterCapsuleWidth, min(maxCenterCapsuleWidth, available))
     }
 }
-
-public extension BotAvatarColorID {
-    var displayName: String {
-        switch self {
-        case .graphite: return "石墨黑"
-        case .caramel: return "焦糖棕"
-        case .coral: return "珊瑚红"
-        case .orange: return "活力橙"
-        case .amber: return "琥珀黄"
-        case .emerald: return "翠绿"
-        case .teal: return "青碧"
-        case .sky: return "晴空蓝"
-        case .violet: return "紫罗兰"
-        case .rose: return "玫红"
-        case .slate: return "岩灰"
-        }
-    }
-}

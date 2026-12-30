@@ -279,8 +279,9 @@ final class HoldToTalkTests: XCTestCase {
         clock.advance(by: 0.13)
         controller.handleLongPressEnded(windowPoint: CGPoint(x: 200, y: 700))
 
+        let expectedTooShort = FairyL10n.string("voice.too_short", locale: FairyLanguageStore.shared.resolvedBundleCode)
         XCTAssertEqual(sentCount, 0)
-        XCTAssertEqual(controller.toastMessage, "说话时间太短")
+        XCTAssertEqual(controller.toastMessage, expectedTooShort)
 
         // Held 0.80s but empty transcript
         controller.toastMessage = nil
@@ -293,7 +294,7 @@ final class HoldToTalkTests: XCTestCase {
         }
 
         XCTAssertEqual(sentCount, 0)
-        XCTAssertEqual(controller.toastMessage, "说话时间太短")
+        XCTAssertEqual(controller.toastMessage, expectedTooShort)
     }
 
     func testVoiceOverSingleTapToggleStartAndSend() async {
@@ -363,8 +364,10 @@ final class HoldToTalkTests: XCTestCase {
 
         controller.handleLongPressBegan()
         XCTAssertFalse(controller.isOverlayPresented)
-        XCTAssertNotNil(controller.permissionDeniedMessage)
-        XCTAssertTrue(controller.permissionDeniedMessage?.contains("系统设置") == true)
+        XCTAssertEqual(
+            controller.permissionDeniedMessage,
+            FairyL10n.string("voice.permission.mic", locale: FairyLanguageStore.shared.resolvedBundleCode)
+        )
     }
 
     func testVoiceLevelMeterBarWeightsMatchSpec() {

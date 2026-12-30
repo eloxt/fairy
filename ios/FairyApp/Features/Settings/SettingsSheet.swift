@@ -4,21 +4,21 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// Personal Settings Sheet (`fairy-ios-ui-spec-v1-0.md` §三.3):
-/// Strictly `InsetGrouped` 5 sections and **ZERO Admin Console or `/v1/admin/*` entry**:
-/// 1. 个人账号 (Avatar upload/delete, nickname/email/role read-only, change password, logout / logout all)
-/// 2. 记忆与全局画像 (Global memories with zero capacity bar + blocklist)
-/// 3. 外部服务与连接 (OAuth via `ASWebAuthenticationSession` + Personal MCP CRUD/test + Shared MCP toggles)
-/// 4. 电脑与通知 (Read-only online desktops + Push toggle + cross-midnight quiet hours `23:00–08:00`)
-/// 5. 用量与关于 (This month / Today / All-time `$USD` + by-bot breakdown + Clear Local Caches + About Fairy).
+/// Personal Settings Sheet (`fairy-ios-ui-spec-v2-0.md` §三.5):
+/// Strictly `InsetGrouped` 4 sections and **ZERO Connections, Online Desktops, Permissions, or Admin entries**:
+/// 1. General (`Appearance` via `UIWindow.overrideUserInterfaceStyle`, `Language` with Endonyms, Notifications + Quiet Hours, Haptics, Clear Local Cache, About Fairy)
+/// 2. Account (Real `54×54` avatar via `UserAvatarCache` + upload/remove, nickname/email/unified role, Change Password with eye toggles, Sign Out This Device + Sign Out All Devices with confirmations)
+/// 3. Memory (Global Memory with search, edit/pin/delete, cold memory one-tap Restore, Revisions, and zero manual `+` add; Don't Remember blocklist)
+/// 4. Usage (Today / This Month / All Time segmented picker, `$USD` total + period-synced per-bot breakdown with 3D avatars and progress bars; ZERO `requestCount` or `cacheHitRate`).
 public struct SettingsSheet: View {
     @ObservedObject public var session: AppSessionController
     public let onAvatarUpdated: (UIImage?) -> Void
 
+    @ObservedObject private var avatarCache = UserAvatarCache.shared
     @Environment(\.dismiss) private var dismiss
+
     @State private var selectedPhotoItem: PhotosPickerItem?
-    @State private var avatarImage: UIImage?
-    @State private var showChangePassword = false
+    @State private var showLogoutDeviceConfirm = false
     @State private var showLogoutAllConfirm = false
     @State private var showClearCacheConfirm = false
     @State private var feedbackMessage: String?
@@ -28,134 +28,34 @@ public struct SettingsSheet: View {
         self.onAvatarUpdated = onAvatarUpdated
     }
 
+    private var localeCode: String {
+        session.resolvedBundleCode
+    }
+
+    private var appVersionLabel: String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.2.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return FairyL10n.string(
+            "settings.about.version",
+            locale: localeCode,
+            args: ["version": short, "build": build]
+        )
+    }
+
     public var body: some View {
         NavigationStack {
             List {
-                // Section 1: 个人账号
-                Section("个人账号") {
-                    accountHeaderRow
-                    NavigationLink("修改密码") {
-                        ChangePasswordView(session: session)
-                    }
-                    Button {
-                        Task {
-                            await session.logout(allDevices: false)
-                            dismiss()
-                        }
-                    } label: {
-                        Text("退出当前设备")
-                            .foregroundStyle(MonochromeTokens.semanticDanger)
-                    }
-                    Button {
-                        showLogoutAllConfirm = true
-                    } label: {
-                        Text("退出全部设备")
-                            .foregroundStyle(MonochromeTokens.semanticDanger)
-                    }
-                }
+                // Section 1: General
+                generalSection
 
-                // Section 2: 记忆与全局画像 (strictly zero capacity progress bar)
-                Section("记忆与全局画像") {
-                    NavigationLink("全局记忆") {
-                        GlobalMemoryManagementView(session: session)
-                    }
-                    NavigationLink("遗忘屏蔽列表") {
-                        MemoryBlocklistContentView(session: session, botID: nil, scope: .global)
-                    }
-                }
+                // Section 2: Account
+                accountSection
 
-                // Section 3: 外部服务与连接
-                Section("外部服务与连接") {
-                    NavigationLink("OAuth 连接器与个人 MCP") {
-                        ConnectionsSettingsView(session: session)
-                    }
-                }
+                // Section 3: Memory
+                memorySection
 
-                // Section 4: 电脑与通知
-                Section {
-                    NavigationLink {
-                        OnlineDesktopsDetailView(session: session)
-                    } label: {
-                        HStack {
-                            Text("在线电脑")
-                            Spacer()
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(session.onlineDesktopDevices.isEmpty ? MonochromeTokens.inkMuted : MonochromeTokens.semanticSuccess)
-                                    .frame(width: 7, height: 7)
-                                Text(session.onlineDesktopDevices.isEmpty ? "无在线" : "\(session.onlineDesktopDevices.count) 台在线")
-                                    .font(.system(size: 14))
-                                    .monospacedDigit()
-                                    .foregroundStyle(MonochromeTokens.inkMuted)
-                            }
-                        }
-                    }
-
-                    Toggle("接收消息与审批推送", isOn: $session.pushNotificationsEnabled)
-                        .onChange(of: session.pushNotificationsEnabled) { _, _ in
-                            Task { await session.syncPushPreferences() }
-                        }
-
-                    if session.pushNotificationsEnabled {
-                        Toggle("免打扰时段", isOn: $session.quietHoursEnabled)
-                            .onChange(of: session.quietHoursEnabled) { _, _ in
-                                Task { await session.syncPushPreferences() }
-                            }
-
-                        if session.quietHoursEnabled {
-                            Picker("开始时间", selection: $session.quietStartHour) {
-                                ForEach(0..<24, id: \.self) { hour in
-                                    Text(String(format: "%02d:00", hour)).monospacedDigit().tag(hour)
-                                }
-                            }
-                            .onChange(of: session.quietStartHour) { _, _ in
-                                Task { await session.syncPushPreferences() }
-                            }
-
-                            Picker("结束时间", selection: $session.quietEndHour) {
-                                ForEach(0..<24, id: \.self) { hour in
-                                    Text(String(format: "%02d:00", hour)).monospacedDigit().tag(hour)
-                                }
-                            }
-                            .onChange(of: session.quietEndHour) { _, _ in
-                                Task { await session.syncPushPreferences() }
-                            }
-                        }
-                    }
-                } header: {
-                    Text("电脑与通知")
-                } footer: {
-                    if let pushError = session.pushSyncError {
-                        Text(pushError)
-                            .foregroundStyle(MonochromeTokens.semanticDanger)
-                    }
-                }
-
-                // Section 5: 用量与关于
-                Section("用量与关于") {
-                    NavigationLink("我的用量统计") {
-                        UsageSummaryView(session: session)
-                    }
-
-                    Button("清除本地缓存") {
-                        showClearCacheConfirm = true
-                    }
-                    .foregroundStyle(MonochromeTokens.inkPrimary)
-
-                    HStack(spacing: 12) {
-                        BotAvatarView(shape: .clover, color: .graphite, size: 34, canvasSize: 38, slot: .staticOnly)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Fairy")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(MonochromeTokens.inkPrimary)
-                            Text("版本 3.0.0 · \(session.serverURLString)")
-                                .font(.system(size: 12))
-                                .foregroundStyle(MonochromeTokens.inkMuted)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
+                // Section 4: Usage
+                usageSection
 
                 if let feedbackMessage {
                     Section {
@@ -166,48 +66,221 @@ public struct SettingsSheet: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("设置")
+            .navigationTitle(FairyL10n.string("settings.title", locale: localeCode))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                    Button(FairyL10n.string("common.done", locale: localeCode)) {
+                        dismiss()
+                    }
+                    .foregroundStyle(MonochromeTokens.inkPrimary)
                 }
             }
-            .confirmationDialog("退出全部设备？", isPresented: $showLogoutAllConfirm, titleVisibility: .visible) {
-                Button("退出全部设备", role: .destructive) {
+            .confirmationDialog(
+                FairyL10n.string("settings.account.sign_out_device.title", locale: localeCode),
+                isPresented: $showLogoutDeviceConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(FairyL10n.string("settings.account.sign_out_device", locale: localeCode), role: .destructive) {
+                    Task {
+                        await session.logout(allDevices: false)
+                        dismiss()
+                    }
+                }
+                Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {}
+            } message: {
+                Text(FairyL10n.string("settings.account.sign_out_device.message", locale: localeCode))
+            }
+            .confirmationDialog(
+                FairyL10n.string("settings.account.sign_out_all.title", locale: localeCode),
+                isPresented: $showLogoutAllConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(FairyL10n.string("settings.account.sign_out_all", locale: localeCode), role: .destructive) {
                     Task {
                         await session.logout(allDevices: true)
                         dismiss()
                     }
                 }
-                Button("取消", role: .cancel) {}
+                Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {}
             } message: {
-                Text("将撤销当前账号在所有设备上的登录态。")
+                Text(FairyL10n.string("settings.account.sign_out_all.message", locale: localeCode))
             }
-            .confirmationDialog("清除本地缓存？", isPresented: $showClearCacheConfirm, titleVisibility: .visible) {
-                Button("清除本地对话与头像缓存", role: .destructive) {
+            .confirmationDialog(
+                FairyL10n.string("settings.clear_cache.title", locale: localeCode),
+                isPresented: $showClearCacheConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(FairyL10n.string("settings.clear_cache.confirm", locale: localeCode), role: .destructive) {
                     Task {
                         await session.clearLocalCaches()
                         FairyHaptics.success()
-                        feedbackMessage = "已清除本地缓存"
+                        feedbackMessage = FairyL10n.string("settings.clear_cache.done", locale: localeCode)
                     }
                 }
-                Button("取消", role: .cancel) {}
+                Button(FairyL10n.string("common.cancel", locale: localeCode), role: .cancel) {}
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
                 Task { await uploadSelectedAvatar(newItem) }
             }
             .task {
-                await loadAvatar()
-                await session.refreshOnlineDesktopDevices()
+                await avatarCache.loadIfNeeded(user: session.currentUser, client: session.apiClient)
+            }
+        }
+    }
+
+    // MARK: - Section 1: General
+
+    private var generalSection: some View {
+        Section {
+            Picker(
+                FairyL10n.string("appearance.title", locale: localeCode),
+                selection: $session.appearancePreference
+            ) {
+                ForEach(FairyAppearancePreference.allCases) { option in
+                    Text(option.displayTitle(locale: localeCode)).tag(option)
+                }
+            }
+
+            Picker(
+                FairyL10n.string("language.title", locale: localeCode),
+                selection: Binding(
+                    get: { session.uiLanguage },
+                    set: { session.setUILanguage($0) }
+                )
+            ) {
+                ForEach(FairyLanguagePreference.allCases) { option in
+                    Text(option.displayTitle(currentResolvedBundleCode: localeCode)).tag(option)
+                }
+            }
+
+            Toggle(
+                FairyL10n.string("settings.notifications.toggle", locale: localeCode),
+                isOn: $session.pushNotificationsEnabled
+            )
+            .onChange(of: session.pushNotificationsEnabled) { _, _ in
+                Task { await session.syncPushPreferences() }
+            }
+
+            if session.pushNotificationsEnabled {
+                Toggle(
+                    FairyL10n.string("settings.quiet_hours.toggle", locale: localeCode),
+                    isOn: $session.quietHoursEnabled
+                )
+                .onChange(of: session.quietHoursEnabled) { _, _ in
+                    Task { await session.syncPushPreferences() }
+                }
+
+                if session.quietHoursEnabled {
+                    Picker(
+                        FairyL10n.string("settings.quiet_hours.start", locale: localeCode),
+                        selection: $session.quietStartHour
+                    ) {
+                        ForEach(0..<24, id: \.self) { hour in
+                            Text(String(format: "%02d:00", hour))
+                                .monospacedDigit()
+                                .tag(hour)
+                        }
+                    }
+                    .onChange(of: session.quietStartHour) { _, _ in
+                        Task { await session.syncPushPreferences() }
+                    }
+
+                    Picker(
+                        FairyL10n.string("settings.quiet_hours.end", locale: localeCode),
+                        selection: $session.quietEndHour
+                    ) {
+                        ForEach(0..<24, id: \.self) { hour in
+                            Text(formattedQuietEndHour(hour))
+                                .monospacedDigit()
+                                .tag(hour)
+                        }
+                    }
+                    .onChange(of: session.quietEndHour) { _, _ in
+                        Task { await session.syncPushPreferences() }
+                    }
+                }
+            }
+
+            Toggle(
+                FairyL10n.string("settings.haptics.toggle", locale: localeCode),
+                isOn: $session.hapticsEnabled
+            )
+
+            Button(FairyL10n.string("settings.clear_cache", locale: localeCode)) {
+                showClearCacheConfirm = true
+            }
+            .foregroundStyle(MonochromeTokens.inkPrimary)
+
+            HStack(spacing: 12) {
+                FairyBrandMarkView(size: 36, cornerRadius: 9)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Fairy")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                    Text(appVersionLabel)
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(MonochromeTokens.inkMuted)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text(FairyL10n.string("settings.tab.general", locale: localeCode))
+        } footer: {
+            if let pushError = session.pushSyncError {
+                Text(pushError)
+                    .foregroundStyle(MonochromeTokens.semanticDanger)
+            }
+        }
+    }
+
+    private func formattedQuietEndHour(_ hour: Int) -> String {
+        let base = String(format: "%02d:00", hour)
+        if hour <= session.quietStartHour {
+            return "\(base) (\(FairyL10n.string("common.next_day", locale: localeCode)))"
+        }
+        return base
+    }
+
+    // MARK: - Section 2: Account
+
+    private var accountSection: some View {
+        Section(FairyL10n.string("settings.tab.account", locale: localeCode)) {
+            accountHeaderRow
+
+            NavigationLink(FairyL10n.string("settings.account.change_password", locale: localeCode)) {
+                ChangePasswordView(session: session)
+            }
+
+            Button {
+                showLogoutDeviceConfirm = true
+            } label: {
+                Text(FairyL10n.string("settings.account.sign_out_device", locale: localeCode))
+                    .foregroundStyle(MonochromeTokens.semanticDanger)
+            }
+
+            Button {
+                showLogoutAllConfirm = true
+            } label: {
+                Text(FairyL10n.string("settings.account.sign_out_all", locale: localeCode))
+                    .foregroundStyle(MonochromeTokens.semanticDanger)
             }
         }
     }
 
     private var accountHeaderRow: some View {
-        let currentAvatar = avatarImage
+        let _ = avatarCache.revision
+        let currentAvatar = avatarCache.image
+        let displayName: String = {
+            if let nickname = session.currentUser?.nickname.trimmingCharacters(in: .whitespacesAndNewlines),
+               !nickname.isEmpty {
+                return nickname
+            }
+            return FairyL10n.string("drawer.default_user", locale: localeCode)
+        }()
         let initial = String((session.currentUser?.nickname.isEmpty == false
             ? session.currentUser!.nickname
             : (session.currentUser?.email ?? "F")).prefix(1)).uppercased()
@@ -234,74 +307,103 @@ public struct SettingsSheet: View {
             .buttonStyle(.plain)
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(session.currentUser?.nickname.isEmpty == false ? session.currentUser!.nickname : "Fairy 用户")
+                Text(displayName)
                     .font(.system(size: 16.5, weight: .semibold))
                     .foregroundStyle(MonochromeTokens.inkPrimary)
-                Text(session.currentUser?.email ?? "")
-                    .font(.system(size: 13))
-                    .foregroundStyle(MonochromeTokens.inkSecondary)
+                    .lineLimit(1)
+                if let email = session.currentUser?.email, !email.isEmpty {
+                    Text(email)
+                        .font(.system(size: 13))
+                        .foregroundStyle(MonochromeTokens.inkSecondary)
+                        .lineLimit(1)
+                }
                 if let role = session.currentUser?.role {
-                    Text(roleDisplayLabel(role))
+                    Text(Self.roleDisplayLabel(role, locale: localeCode))
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(MonochromeTokens.inkMuted)
+                        .lineLimit(1)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
-            if avatarImage != nil {
-                Button("移除头像") {
+            if currentAvatar != nil {
+                Button(FairyL10n.string("common.remove", locale: localeCode)) {
                     Task { await deleteAvatar() }
                 }
                 .font(.system(size: 12.5))
                 .foregroundStyle(MonochromeTokens.inkMuted)
                 .buttonStyle(.plain)
+                .fixedSize()
             }
         }
         .padding(.vertical, 4)
     }
 
-    private func roleDisplayLabel(_ role: UserRole) -> String {
+    /// Unified bilingual role label (`role.user` / `role.admin` / `role.owner`).
+    public static func roleDisplayLabel(_ role: UserRole, locale: String? = nil) -> String {
         switch role {
-        case .owner: return "所有者"
-        case .admin: return "管理员"
-        case .user: return "成员"
+        case .owner: return FairyL10n.string("role.owner", locale: locale)
+        case .admin: return FairyL10n.string("role.admin", locale: locale)
+        case .user: return FairyL10n.string("role.user", locale: locale)
         case .unknown(let raw): return raw
         }
     }
 
-    private func loadAvatar() async {
-        guard session.currentUser?.avatarURL != nil, let client = session.apiClient else { return }
-        if let payload = try? await client.getMyAvatar(),
-           let img = UIImage(data: payload.data) {
-            avatarImage = img
+    // MARK: - Section 3: Memory
+
+    private var memorySection: some View {
+        Section(FairyL10n.string("settings.tab.memory", locale: localeCode)) {
+            NavigationLink(FairyL10n.string("memory.global.title", locale: localeCode)) {
+                GlobalMemoryManagementView(session: session)
+            }
+            NavigationLink(FairyL10n.string("memory.dont_remember", locale: localeCode)) {
+                MemoryBlocklistContentView(session: session, botID: nil, scope: .global)
+            }
         }
     }
+
+    // MARK: - Section 4: Usage
+
+    private var usageSection: some View {
+        Section(FairyL10n.string("settings.tab.usage", locale: localeCode)) {
+            NavigationLink(FairyL10n.string("usage.title", locale: localeCode)) {
+                UsageSummaryView(session: session)
+            }
+        }
+    }
+
+    // MARK: - Avatar Actions
 
     private func uploadSelectedAvatar(_ item: PhotosPickerItem) async {
         guard let client = session.apiClient,
               let rawData = try? await item.loadTransferable(type: Data.self) else {
             return
         }
-        // Downsample off the main thread via CGImageSourceCreateThumbnailAtIndex (<=512px) to prevent RAM spikes (P1-10).
         let processed: (jpegData: Data, previewImage: UIImage)? = await Task.detached(priority: .userInitiated) {
             Self.downsampleAvatarToJPEG(rawData, maxPixelSize: 512)
         }.value
 
         guard let processed else {
             FairyHaptics.error()
-            feedbackMessage = "无法解析所选图片，请选择其他图片"
+            feedbackMessage = FairyL10n.string("settings.account.avatar_invalid", locale: localeCode)
             return
         }
         do {
-            _ = try await client.uploadMyAvatar(imageData: processed.jpegData, contentType: "image/jpeg")
-            avatarImage = processed.previewImage
+            let updatedUser = try await client.uploadMyAvatar(imageData: processed.jpegData, contentType: "image/jpeg")
+            if let uid = session.currentUser?.id ?? session.authenticatedUserID {
+                avatarCache.storeUploadedAvatar(processed.jpegData, for: uid, updatedAt: updatedUser.avatarUpdatedAt ?? Date())
+            }
             onAvatarUpdated(processed.previewImage)
             FairyHaptics.success()
-            feedbackMessage = "头像已更新"
+            feedbackMessage = FairyL10n.string("settings.account.avatar_updated", locale: localeCode)
         } catch {
             FairyHaptics.error()
-            feedbackMessage = "头像上传失败：\(error.localizedDescription)"
+            feedbackMessage = FairyL10n.string(
+                "settings.account.avatar_upload_failed",
+                locale: localeCode,
+                args: ["error": FairyErrorLocalizer.localize(error, locale: localeCode)]
+            )
         }
     }
 
@@ -333,17 +435,24 @@ public struct SettingsSheet: View {
         guard let client = session.apiClient else { return }
         do {
             _ = try await client.deleteMyAvatar()
-            avatarImage = nil
+            if let uid = session.currentUser?.id ?? session.authenticatedUserID {
+                avatarCache.removeAvatar(for: uid)
+            }
             onAvatarUpdated(nil)
             FairyHaptics.success()
-            feedbackMessage = "已移除头像"
+            feedbackMessage = FairyL10n.string("settings.account.avatar_removed", locale: localeCode)
         } catch {
-            feedbackMessage = "移除头像失败：\(error.localizedDescription)"
+            FairyHaptics.error()
+            feedbackMessage = FairyL10n.string(
+                "settings.account.avatar_remove_failed",
+                locale: localeCode,
+                args: ["error": FairyErrorLocalizer.localize(error, locale: localeCode)]
+            )
         }
     }
 }
 
-// MARK: - Sub-views (Change Password, Global Memory, Connections, Desktops, Usage)
+// MARK: - Change Password View
 
 private struct ChangePasswordView: View {
     @ObservedObject var session: AppSessionController
@@ -355,28 +464,106 @@ private struct ChangePasswordView: View {
     @State private var errorMessage: String?
     @State private var isSubmitting = false
 
+    private var localeCode: String { session.resolvedBundleCode }
+
+    private var passwordLengthError: String? {
+        guard !newPassword.isEmpty else { return nil }
+        if newPassword.count < 8 || newPassword.count > 128 {
+            return FairyL10n.string("auth.validation.password_length", locale: localeCode)
+        }
+        return nil
+    }
+
+    private var passwordMismatchError: String? {
+        guard !confirmPassword.isEmpty else { return nil }
+        if newPassword != confirmPassword {
+            return FairyL10n.string("auth.validation.password_mismatch", locale: localeCode)
+        }
+        return nil
+    }
+
+    private var canSubmit: Bool {
+        !isSubmitting
+            && !currentPassword.isEmpty
+            && newPassword.count >= 8
+            && newPassword.count <= 128
+            && newPassword == confirmPassword
+    }
+
     var body: some View {
-        Form {
-            Section {
-                SecureField("当前密码", text: $currentPassword)
-                SecureField("新密码", text: $newPassword)
-                SecureField("确认新密码", text: $confirmPassword)
-            }
-            if let errorMessage {
-                Section {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                PasswordInputField(
+                    placeholder: FairyL10n.string("settings.account.current_password", locale: localeCode),
+                    text: $currentPassword,
+                    textContentType: .password,
+                    localeCode: localeCode
+                )
+
+                PasswordInputField(
+                    placeholder: FairyL10n.string("auth.new_password", locale: localeCode),
+                    text: $newPassword,
+                    textContentType: .newPassword,
+                    localeCode: localeCode
+                )
+
+                if let passwordLengthError {
+                    Text(passwordLengthError)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MonochromeTokens.semanticDanger)
+                        .padding(.horizontal, 4)
+                }
+
+                PasswordInputField(
+                    placeholder: FairyL10n.string("auth.confirm_new_password", locale: localeCode),
+                    text: $confirmPassword,
+                    textContentType: .newPassword,
+                    localeCode: localeCode
+                )
+
+                if let passwordMismatchError {
+                    Text(passwordMismatchError)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(MonochromeTokens.semanticDanger)
+                        .padding(.horizontal, 4)
+                }
+
+                if let errorMessage {
                     Text(errorMessage)
                         .font(.system(size: 13))
                         .foregroundStyle(MonochromeTokens.semanticDanger)
+                        .padding(.horizontal, 4)
                 }
-            }
-            Section {
-                Button("更新密码") {
+
+                Button {
                     submit()
+                } label: {
+                    Group {
+                        if isSubmitting {
+                            ProgressView()
+                                .tint(MonochromeTokens.accentText)
+                        } else {
+                            Text(FairyL10n.string("common.save", locale: localeCode))
+                                .font(.system(size: 15.5, weight: .semibold))
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 46)
+                    .foregroundStyle(MonochromeTokens.accentText)
+                    .background(
+                        canSubmit ? MonochromeTokens.accentPrimary : MonochromeTokens.inkMuted.opacity(0.35),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
                 }
-                .disabled(currentPassword.isEmpty || newPassword.isEmpty || newPassword != confirmPassword || isSubmitting)
+                .buttonStyle(.plain)
+                .disabled(!canSubmit)
+                .padding(.top, 6)
             }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
         }
-        .navigationTitle("修改密码")
+        .background(MonochromeTokens.surfaceGrouped.ignoresSafeArea())
+        .navigationTitle(FairyL10n.string("settings.account.change_password", locale: localeCode))
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -394,137 +581,39 @@ private struct ChangePasswordView: View {
                 dismiss()
             } catch {
                 FairyHaptics.error()
-                errorMessage = error.localizedDescription
+                errorMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
             }
         }
     }
 }
+
+// MARK: - Global Memory Management (Zero Manual Add Button, Cold Restore, Search, Revisions)
 
 private struct GlobalMemoryManagementView: View {
     @ObservedObject var session: AppSessionController
     @State private var memories: [MemoryDTO] = []
-    @State private var showAdd = false
+    @State private var searchText = ""
+    @State private var isColdExpanded = false
     @State private var editing: MemoryDTO?
-    @State private var errorMessage: String?
-
-    var body: some View {
-        List {
-            if let errorMessage {
-                Section {
-                    Text(errorMessage)
-                        .font(.system(size: 13))
-                        .foregroundStyle(MonochromeTokens.semanticDanger)
-                }
-            }
-            if memories.isEmpty {
-                ContentUnavailableView("暂无全局记忆", systemImage: "brain")
-                    .listRowBackground(Color.clear)
-            } else {
-                ForEach(memories) { mem in
-                    Button {
-                        editing = mem
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(mem.content)
-                                .font(.system(size: 14.5))
-                                .foregroundStyle(MonochromeTokens.inkPrimary)
-                            Text(ChatTimelineHelper.formattedTimestamp(mem.updatedAt))
-                                .font(.system(size: 11.5))
-                                .monospacedDigit()
-                                .foregroundStyle(MonochromeTokens.inkMuted)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            Task {
-                                do {
-                                    _ = try await session.apiClient?.deleteMemory(id: mem.id)
-                                    errorMessage = nil
-                                    await load()
-                                } catch {
-                                    FairyHaptics.error()
-                                    errorMessage = "删除失败：\(error.localizedDescription)"
-                                }
-                            }
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("全局记忆")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showAdd = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-            }
-        }
-        .sheet(isPresented: $showAdd) {
-            MemoryEditorSheet(title: "新增全局记忆", initialContent: "", initialPinned: false) { content, isPinned in
-                guard let client = session.apiClient else {
-                    errorMessage = "未连接服务器，无法新增记忆"
-                    return false
-                }
-                do {
-                    _ = try await client.createMemory(
-                        CreateMemoryRequest(scope: .global, botID: nil, content: content, isPinned: isPinned)
-                    )
-                    errorMessage = nil
-                    await load()
-                    return true
-                } catch {
-                    errorMessage = "新增失败：\(error.localizedDescription)"
-                    return false
-                }
-            }
-        }
-        .sheet(item: $editing) { mem in
-            MemoryEditorSheet(title: "编辑全局记忆", initialContent: mem.content, initialPinned: mem.isPinned) { content, isPinned in
-                guard let client = session.apiClient else {
-                    errorMessage = "未连接服务器，无法更新记忆"
-                    return false
-                }
-                do {
-                    _ = try await client.updateMemory(
-                        id: mem.id,
-                        UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
-                    )
-                    errorMessage = nil
-                    await load()
-                    return true
-                } catch {
-                    errorMessage = "更新失败：\(error.localizedDescription)"
-                    return false
-                }
-            }
-        }
-        .task { await load() }
-    }
-
-    private func load() async {
-        if let resp = try? await session.apiClient?.listMemories(scope: .global) {
-            memories = resp.memories
-        }
-    }
-}
-
-private struct ConnectionsSettingsView: View {
-    @ObservedObject var session: AppSessionController
-    @State private var oauthConnectors: [ConnectorAppDTO] = []
-    @State private var sharedMCP: [UserMCPServerDTO] = []
-    @State private var personalMCP: [UserMCPServerDTO] = []
-    @State private var allowPersonalMCP = true
-    @State private var showAddMCP = false
-    @State private var editingMCP: UserMCPServerDTO?
-    @State private var oauthPresenter = OAuthSessionPresenter()
+    @State private var showRevisionsSheet = false
     @State private var statusMessage: String?
+    @State private var statusIsError = false
+
+    private var localeCode: String { session.resolvedBundleCode }
+
+    private var filteredMemories: [MemoryDTO] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return memories }
+        return memories.filter { $0.content.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var hotMemories: [MemoryDTO] {
+        filteredMemories.filter { $0.tier != .cold }
+    }
+
+    private var coldMemories: [MemoryDTO] {
+        filteredMemories.filter { $0.tier == .cold }
+    }
 
     var body: some View {
         List {
@@ -532,385 +621,354 @@ private struct ConnectionsSettingsView: View {
                 Section {
                     Text(statusMessage)
                         .font(.system(size: 13))
-                        .foregroundStyle(MonochromeTokens.inkSecondary)
+                        .foregroundStyle(statusIsError ? MonochromeTokens.semanticDanger : MonochromeTokens.inkSecondary)
                 }
             }
 
-            Section("OAuth 外部应用") {
-                if oauthConnectors.isEmpty {
-                    Text("暂无可用 OAuth 连接器")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(MonochromeTokens.inkMuted)
-                } else {
-                    ForEach(oauthConnectors) { app in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(app.name)
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                                Text(oauthSubtitle(app))
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(MonochromeTokens.inkMuted)
-                            }
-                            Spacer()
-                            if app.status == .connected {
-                                Menu("已连接") {
-                                    Button("同步工具") {
-                                        Task { await syncOAuth(app) }
-                                    }
-                                    Button("断开连接", role: .destructive) {
-                                        Task { await disconnectOAuth(app) }
-                                    }
-                                }
-                                .font(.system(size: 13, weight: .medium))
-                            } else {
-                                Button(app.status == .needsReauth ? "重新授权" : "连接") {
-                                    Task { await connectOAuth(app) }
-                                }
-                                .font(.system(size: 13, weight: .semibold))
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !sharedMCP.isEmpty {
-                Section("共享 MCP 服务") {
-                    ForEach(sharedMCP) { server in
-                        Toggle(
-                            isOn: Binding(
-                                get: { server.userEnabled ?? server.isEnabled },
-                                set: { enabled in
-                                    Task {
-                                        do {
-                                            _ = try await session.apiClient?.updateSharedMCPPreference(id: server.id, isEnabled: enabled)
-                                            await load()
-                                        } catch {
-                                            FairyHaptics.error()
-                                            statusMessage = "更新共享 MCP 状态失败：\(error.localizedDescription)"
-                                        }
-                                    }
-                                }
-                            )
-                        ) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(server.name)
-                                    .font(.system(size: 15, weight: .medium))
-                                Text("\(server.toolCount) 工具")
-                                    .font(.system(size: 12))
-                                    .monospacedDigit()
-                                    .foregroundStyle(MonochromeTokens.inkMuted)
-                            }
-                        }
-                    }
-                }
-            }
-
-            Section("个人 MCP 服务") {
-                ForEach(personalMCP) { server in
-                    HStack {
-                        Button {
-                            editingMCP = server
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(server.name)
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                                Text("\(server.endpointURL) · \(server.toolCount) 工具")
-                                    .font(.system(size: 12))
-                                    .monospacedDigit()
-                                    .foregroundStyle(MonochromeTokens.inkMuted)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .buttonStyle(.plain)
-
-                        Spacer()
-
-                        Button("测试") {
-                            Task { await testPersonalMCP(server) }
-                        }
-                        .font(.system(size: 12.5))
-                        .buttonStyle(.bordered)
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button(role: .destructive) {
-                            Task {
-                                do {
-                                    _ = try await session.apiClient?.deletePersonalMCPServer(id: server.id)
-                                    await load()
-                                } catch {
-                                    FairyHaptics.error()
-                                    statusMessage = "删除 MCP 失败：\(error.localizedDescription)"
-                                }
-                            }
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
-                    }
-                }
-
-                if allowPersonalMCP {
-                    Button {
-                        showAddMCP = true
-                    } label: {
-                        Label("添加个人 MCP 服务", systemImage: "plus.circle")
-                            .foregroundStyle(MonochromeTokens.inkPrimary)
-                    }
-                }
-            }
-        }
-        .listStyle(.insetGrouped)
-        .navigationTitle("外部服务与连接")
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showAddMCP) {
-            MCPServerFormSheet(title: "添加个人 MCP", existing: nil) { req in
-                guard let client = session.apiClient else {
-                    statusMessage = "未连接服务器，无法添加 MCP"
-                    return false
-                }
-                do {
-                    _ = try await client.createPersonalMCPServer(req)
-                    await load()
-                    return true
-                } catch {
-                    statusMessage = "添加 MCP 失败：\(error.localizedDescription)"
-                    return false
-                }
-            }
-        }
-        .sheet(item: $editingMCP) { server in
-            MCPServerFormSheet(title: "编辑个人 MCP", existing: server) { req in
-                guard let client = session.apiClient else {
-                    statusMessage = "未连接服务器，无法更新 MCP"
-                    return false
-                }
-                do {
-                    _ = try await client.updatePersonalMCPServer(
-                        id: server.id,
-                        UpdateMCPServerRequest(
-                            name: req.name,
-                            description: req.description,
-                            endpointURL: req.endpointURL,
-                            transport: .streamableHTTP,
-                            authType: req.authType,
-                            authHeaderName: req.authHeaderName,
-                            authSecret: req.authSecret,
-                            forceReadOnly: req.forceReadOnly
-                        )
+            if hotMemories.isEmpty && coldMemories.isEmpty {
+                Section {
+                    ContentUnavailableView(
+                        FairyL10n.string("memory.empty.global_title", locale: localeCode),
+                        systemImage: "brain",
+                        description: Text(FairyL10n.string("memory.empty.global_desc", locale: localeCode))
                     )
-                    await load()
-                    return true
-                } catch {
-                    statusMessage = "更新 MCP 失败：\(error.localizedDescription)"
-                    return false
+                    .listRowBackground(Color.clear)
                 }
-            }
-        }
-        .refreshable { await load() }
-        .task { await load() }
-        .onDisappear { oauthPresenter.cancel() }
-    }
-
-    private func oauthSubtitle(_ app: ConnectorAppDTO) -> String {
-        switch app.status {
-        case .connected:
-            let acct = app.accountLabel ?? "已授权"
-            return "\(acct) · \(app.toolCount) 工具"
-        case .needsReauth:
-            return "授权已过期，需重新连接"
-        case .error:
-            return app.lastError ?? "连接异常"
-        case .notConnected, .unknown:
-            return app.description.isEmpty ? "未连接" : app.description
-        }
-    }
-
-    private func load() async {
-        guard let client = session.apiClient else { return }
-        if let overview = try? await client.getConnectionsOverview() {
-            oauthConnectors = overview.oauthConnectors
-            sharedMCP = overview.sharedMCPServers
-            personalMCP = overview.personalMCPServers
-            allowPersonalMCP = overview.personalPolicy.allowPersonalMCP
-        }
-    }
-
-    private func connectOAuth(_ app: ConnectorAppDTO) async {
-        guard let client = session.apiClient else { return }
-        do {
-            let startResp = try await client.startOAuth(
-                appID: app.appID,
-                request: StartOAuthRequest(clientPlatform: "ios", returnScheme: OAuthCallbackParser.canonicalReturnScheme)
-            )
-            let result = try await oauthPresenter.authenticate(authorizeURLString: startResp.authorizeURL)
-            if result.status == .success {
-                FairyHaptics.success()
-                statusMessage = "已完成「\(app.name)」授权"
-                await load()
             } else {
-                FairyHaptics.error()
-                statusMessage = "授权未完成：\(result.errorCode ?? "未知错误")"
-            }
-        } catch {
-            statusMessage = error.localizedDescription
-        }
-    }
-
-    private func syncOAuth(_ app: ConnectorAppDTO) async {
-        guard let client = session.apiClient else { return }
-        do {
-            let res = try await client.syncOAuthTools(appID: app.appID)
-            statusMessage = res.ok ? "已同步 \(res.toolCount) 个工具" : (res.message ?? "同步失败")
-            await load()
-        } catch {
-            FairyHaptics.error()
-            statusMessage = "同步失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func disconnectOAuth(_ app: ConnectorAppDTO) async {
-        guard let client = session.apiClient else { return }
-        do {
-            _ = try await client.disconnectOAuth(appID: app.appID)
-            statusMessage = "已断开「\(app.name)」连接"
-            await load()
-        } catch {
-            FairyHaptics.error()
-            statusMessage = "断开失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func testPersonalMCP(_ server: UserMCPServerDTO) async {
-        guard let client = session.apiClient else { return }
-        do {
-            let res = try await client.testPersonalMCPServer(id: server.id)
-            statusMessage = res.ok ? "「\(server.name)」连接正常（\(res.toolCount) 工具）" : (res.message ?? "测试失败")
-            await load()
-        } catch {
-            statusMessage = "测试失败：\(error.localizedDescription)"
-        }
-    }
-}
-
-private struct OnlineDesktopsDetailView: View {
-    @ObservedObject var session: AppSessionController
-
-    var body: some View {
-        List {
-            if session.onlineDesktopDevices.isEmpty {
-                ContentUnavailableView(
-                    "暂无在线电脑",
-                    systemImage: "desktopcomputer",
-                    description: Text("在 Mac / Windows / Linux 桌面端登录同一账号后即可远程联动")
-                )
-                .listRowBackground(Color.clear)
-            } else {
-                ForEach(session.onlineDesktopDevices) { device in
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(MonochromeTokens.semanticSuccess)
-                            .frame(width: 8, height: 8)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(device.deviceName)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(MonochromeTokens.inkPrimary)
-                            Text("\((device.platform ?? "desktop").uppercased()) · \(device.permissionMode == .allowAll ? "全部允许" : "分级审批")")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(MonochromeTokens.inkMuted)
-                        }
-                        Spacer()
-                        if let dirs = device.authorizedDirCount {
-                            Text("\(dirs) 目录")
-                                .font(.system(size: 12))
-                                .monospacedDigit()
-                                .foregroundStyle(MonochromeTokens.inkMuted)
+                if !hotMemories.isEmpty {
+                    Section(FairyL10n.string("memory.active_section", locale: localeCode)) {
+                        ForEach(hotMemories) { mem in
+                            memoryRow(mem, isCold: false)
                         }
                     }
-                    .padding(.vertical, 2)
+                }
+
+                if !coldMemories.isEmpty {
+                    Section {
+                        DisclosureGroup(
+                            FairyL10n.string("memory.older_count", locale: localeCode, args: ["count": "\(coldMemories.count)"]),
+                            isExpanded: $isColdExpanded
+                        ) {
+                            ForEach(coldMemories) { mem in
+                                memoryRow(mem, isCold: true)
+                            }
+                        }
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(MonochromeTokens.inkSecondary)
+                    }
                 }
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("在线电脑")
+        .searchable(text: $searchText, prompt: Text(FairyL10n.string("memory.search_prompt", locale: localeCode)))
+        .navigationTitle(FairyL10n.string("memory.global.title", locale: localeCode))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    Task { await session.refreshOnlineDesktopDevices() }
+                    showRevisionsSheet = true
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Image(systemName: "clock.arrow.circlepath")
+                }
+                .accessibilityLabel(FairyL10n.string("memory.revision_history", locale: localeCode))
+            }
+        }
+        .sheet(item: $editing) { mem in
+            MemoryEditorSheet(
+                title: FairyL10n.string("memory.edit.title", locale: localeCode),
+                initialContent: mem.content,
+                initialPinned: mem.isPinned,
+                localeCode: localeCode
+            ) { content, isPinned in
+                guard let client = session.apiClient else {
+                    statusMessage = FairyL10n.string("session.error.not_connected", locale: localeCode)
+                    statusIsError = true
+                    return false
+                }
+                do {
+                    _ = try await client.updateMemory(
+                        id: mem.id,
+                        UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
+                    )
+                    statusMessage = nil
+                    await load()
+                    return true
+                } catch {
+                    statusMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
+                    statusIsError = true
+                    return false
                 }
             }
         }
-        .refreshable { await session.refreshOnlineDesktopDevices() }
-        .task { await session.refreshOnlineDesktopDevices() }
+        .sheet(isPresented: $showRevisionsSheet) {
+            MemoryRevisionsSheet(session: session, scope: .global, botID: nil) {
+                Task { await load() }
+            }
+        }
+        .refreshable { await load() }
+        .task { await load() }
+    }
+
+    private func memoryRow(_ mem: MemoryDTO, isCold: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Button {
+                editing = mem
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    if mem.isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(MonochromeTokens.inkSecondary)
+                            .padding(.top, 4)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(mem.content)
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(isCold ? MonochromeTokens.inkSecondary : MonochromeTokens.inkPrimary)
+                        Text(ChatTimelineHelper.formattedTimestamp(mem.updatedAt))
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(MonochromeTokens.inkMuted)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isCold {
+                Button(FairyL10n.string("memory.restore", locale: localeCode)) {
+                    Task { await restoreColdMemory(mem) }
+                }
+                .font(.system(size: 12.5, weight: .medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(session.isRestoringMemory(id: mem.id))
+            }
+        }
+        .padding(.vertical, 2)
+        .swipeActions(edge: .leading) {
+            if !isCold {
+                Button {
+                    Task { await togglePin(mem) }
+                } label: {
+                    Label(
+                        FairyL10n.string(mem.isPinned ? "drawer.unpin" : "drawer.pin", locale: localeCode),
+                        systemImage: mem.isPinned ? "pin.slash" : "pin"
+                    )
+                }
+                .tint(MonochromeTokens.accentPrimary)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive) {
+                Task { await deleteMemory(mem) }
+            } label: {
+                Label(FairyL10n.string("common.delete", locale: localeCode), systemImage: "trash")
+            }
+        }
+    }
+
+    private func load() async {
+        if let resp = try? await session.apiClient?.listMemories(scope: .global) {
+            memories = resp.memories
+        }
+    }
+
+    private func togglePin(_ mem: MemoryDTO) async {
+        guard let client = session.apiClient else { return }
+        do {
+            _ = try await client.updateMemory(
+                id: mem.id,
+                UpdateMemoryRequest(isPinned: !mem.isPinned, version: mem.version)
+            )
+            statusMessage = nil
+            await load()
+        } catch {
+            FairyHaptics.error()
+            statusMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
+            statusIsError = true
+        }
+    }
+
+    private func restoreColdMemory(_ mem: MemoryDTO) async {
+        do {
+            if let _ = try await session.restoreMemory(id: mem.id, version: mem.version) {
+                FairyHaptics.success()
+                statusMessage = FairyL10n.string("memory.restored", locale: localeCode)
+                statusIsError = false
+                await load()
+            }
+        } catch {
+            FairyHaptics.error()
+            statusMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
+            statusIsError = true
+        }
+    }
+
+    private func deleteMemory(_ mem: MemoryDTO) async {
+        do {
+            _ = try await session.apiClient?.deleteMemory(id: mem.id)
+            statusMessage = nil
+            await load()
+        } catch {
+            FairyHaptics.error()
+            statusMessage = FairyErrorLocalizer.localize(error, locale: localeCode)
+            statusIsError = true
+        }
     }
 }
 
-private struct UsageSummaryView: View {
+// MARK: - Usage Summary View (Period-Synced, 3D Bot Avatars, Zero requestCount / cacheHitRate)
+
+public enum UsagePeriod: String, CaseIterable, Identifiable, Sendable {
+    case today
+    case thisMonth
+    case allTime
+
+    public var id: String { rawValue }
+
+    public func localizedTitle(locale: String? = nil) -> String {
+        switch self {
+        case .today: return FairyL10n.string("usage.period.today", locale: locale)
+        case .thisMonth: return FairyL10n.string("usage.period.month", locale: locale)
+        case .allTime: return FairyL10n.string("usage.period.all", locale: locale)
+        }
+    }
+
+    public func extract(from usage: UsageSummaryDTO) -> UsagePeriodSummaryDTO {
+        switch self {
+        case .today: return usage.today
+        case .thisMonth: return usage.thisMonth
+        case .allTime: return usage.allTime
+        }
+    }
+}
+
+struct UsageSummaryView: View {
     @ObservedObject var session: AppSessionController
     @State private var usage: UsageSummaryDTO?
+    @State private var selectedPeriod: UsagePeriod = .thisMonth
     @State private var isLoading = true
+
+    private var localeCode: String { session.resolvedBundleCode }
 
     var body: some View {
         List {
+            Section {
+                Picker(FairyL10n.string("usage.title", locale: localeCode), selection: $selectedPeriod) {
+                    ForEach(UsagePeriod.allCases) { period in
+                        Text(period.localizedTitle(locale: localeCode)).tag(period)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+            }
+
             if let usage {
-                Section("费用概览") {
-                    usageRow("本月", summary: usage.thisMonth.total)
-                    usageRow("今日", summary: usage.today.total)
-                    usageRow("累计", summary: usage.allTime.total)
+                let periodData = selectedPeriod.extract(from: usage)
+                let totalMicros = max(0, periodData.total.costUSDMicros)
+
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(FairyL10n.string("usage.total_cost", locale: localeCode))
+                            .font(.system(size: 13))
+                            .foregroundStyle(MonochromeTokens.inkMuted)
+                        Text(periodData.total.formattedUSD)
+                            .font(.system(size: 28, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(MonochromeTokens.inkPrimary)
+                    }
+                    .padding(.vertical, 6)
                 }
 
-                if !usage.thisMonth.byBot.isEmpty {
-                    Section("本月按助手明细") {
-                        ForEach(Array(usage.thisMonth.byBot.enumerated()), id: \.offset) { _, item in
-                            HStack {
-                                Text(item.botName)
-                                    .font(.system(size: 14.5))
-                                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                                Spacer()
-                                Text(item.summary.formattedUSD)
-                                    .font(.system(size: 14.5, weight: .semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                            }
+                if periodData.byBot.isEmpty {
+                    Section(FairyL10n.string("usage.by_assistant", locale: localeCode)) {
+                        Text(FairyL10n.string("usage.empty", locale: localeCode))
+                            .font(.system(size: 14))
+                            .foregroundStyle(MonochromeTokens.inkMuted)
+                    }
+                } else {
+                    Section(FairyL10n.string("usage.by_assistant", locale: localeCode)) {
+                        ForEach(Array(periodData.byBot.enumerated()), id: \.offset) { _, item in
+                            botUsageRow(item, totalMicros: totalMicros)
                         }
                     }
                 }
             } else if isLoading {
-                ProgressView("加载用量统计...")
+                HStack {
+                    Spacer()
+                    ProgressView(FairyL10n.string("common.loading", locale: localeCode))
+                    Spacer()
+                }
+                .listRowBackground(Color.clear)
             } else {
-                ContentUnavailableView("暂无用量数据", systemImage: "chart.bar")
-                    .listRowBackground(Color.clear)
+                ContentUnavailableView(
+                    FairyL10n.string("usage.empty", locale: localeCode),
+                    systemImage: "chart.bar"
+                )
+                .listRowBackground(Color.clear)
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("我的用量")
+        .navigationTitle(FairyL10n.string("usage.title", locale: localeCode))
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await load() }
         .task { await load() }
     }
 
-    private func usageRow(_ title: String, summary: TokenUsageSummaryDTO) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 15, weight: .medium))
+    private func botUsageRow(_ item: BotUsageSummaryDTO, totalMicros: Int64) -> some View {
+        let matchedBot = item.botID.flatMap { id in session.bots.first(where: { $0.id == id }) }
+        let ratio = Self.costShareRatio(botMicros: item.summary.costUSDMicros, totalMicros: totalMicros)
+        let pct = Int((ratio * 100.0).rounded())
+
+        return HStack(spacing: 12) {
+            BotAvatarView(
+                shape: matchedBot?.normalizedShape ?? .clover,
+                color: matchedBot?.normalizedColor ?? .graphite,
+                size: 34,
+                canvasSize: 38,
+                slot: .staticOnly,
+                restPose: .center
+            )
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.botName)
+                    .font(.system(size: 14.5, weight: .medium))
                     .foregroundStyle(MonochromeTokens.inkPrimary)
-                Text("\(summary.requestCount) 次请求 · 缓存命中 \(Int((summary.cacheHitRate * 100).rounded()))%")
-                    .font(.system(size: 12))
+                    .lineLimit(1)
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(MonochromeTokens.surfaceSecondary)
+                        Capsule()
+                            .fill(MonochromeTokens.accentPrimary)
+                            .frame(width: max(ratio > 0 ? 4 : 0, geo.size.width * ratio))
+                    }
+                }
+                .frame(height: 4)
+            }
+
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(item.summary.formattedUSD)
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(MonochromeTokens.inkPrimary)
+                Text("\(pct)%")
+                    .font(.system(size: 11.5))
                     .monospacedDigit()
                     .foregroundStyle(MonochromeTokens.inkMuted)
             }
-            Spacer()
-            Text(summary.formattedUSD)
-                .font(.system(size: 16, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(MonochromeTokens.inkPrimary)
+            .fixedSize()
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
+    }
+
+    static func costShareRatio(botMicros: Int64, totalMicros: Int64) -> Double {
+        guard totalMicros > 0, botMicros > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(botMicros) / Double(totalMicros)))
     }
 
     private func load() async {
