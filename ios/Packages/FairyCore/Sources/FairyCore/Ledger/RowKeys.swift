@@ -1,0 +1,161 @@
+import Foundation
+
+/// Deterministic row identity for chat messages so optimistic local messages and their
+/// server-confirmed replacements share the exact same stable identity without UI flicker.
+public enum RowKeys {
+    /// Returns the canonical stable key for a message:
+    /// non-empty trimmed `clientMsgID` if present, otherwise `id`.
+    public static func key(for message: MessageDTO) -> String {
+        if let clientMsgID = message.clientMsgID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !clientMsgID.isEmpty {
+            return "c:\(clientMsgID)"
+        }
+        return "s:\(message.id)"
+    }
+
+    /// Returns the canonical stable key for a raw `clientMsgID`.
+    public static func clientKey(_ clientMsgID: String) -> String {
+        "c:\(clientMsgID.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    /// Returns the canonical stable key for a raw server message `id`.
+    public static func serverKey(_ messageID: String) -> String {
+        "s:\(messageID)"
+    }
+
+    /// Wraps messages with guaranteed-unique stable `rowKey` values and stripped `<fairy_status>` display content.
+    public static func keyed(_ messages: [MessageDTO]) -> [KeyedMessage] {
+        var seen: [String: Int] = [:]
+        var result: [KeyedMessage] = []
+        result.reserveCapacity(messages.count)
+
+        for message in messages {
+            let baseKey = key(for: message)
+            let count = seen[baseKey, default: 0]
+            seen[baseKey] = count + 1
+            let uniqueKey = count == 0 ? baseKey : "\(baseKey)#\(count)"
+            let parsed = FairyStatusParser.parse(message.content)
+            result.append(
+                KeyedMessage(
+                    id: uniqueKey,
+                    message: message,
+                    displayContent: parsed.displayContent,
+                    statusText: parsed.statusText
+                )
+            )
+        }
+        return result
+    }
+}
+
+/// Render-ready message wrapper with stable `Identifiable.id` and parsed status text.
+public struct KeyedMessage: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let message: MessageDTO
+    public let displayContent: String
+    public let statusText: String?
+
+    public init(
+        id: String,
+        message: MessageDTO,
+        displayContent: String,
+        statusText: String? = nil
+    ) {
+        self.id = id
+        self.message = message
+        self.displayContent = displayContent
+        self.statusText = statusText
+    }
+}
+
+/// Extracts and strips `<fairy_status>...</fairy_status>` tags from assistant messages,
+/// including partial/unclosed tags during SSE streaming so raw XML markers never leak to the UI.
+public enum FairyStatusParser {
+    public struct Result: Sendable, Equatable {
+        public let displayContent: String
+        public let statusText: String?
+
+        public init(displayContent: String, statusText: String?) {
+            self.displayContent = displayContent
+            self.statusText = statusText
+        }
+    }
+
+    private static let openTag = "<fairy_status>"
+    private static let closeTag = "</fairy_status>"
+
+    public static func parse(_ raw: String) -> Result {
+        guard raw.contains("<") else {
+            return Result(displayContent: raw, statusText: nil)
+        }
+
+        var output = ""
+        var latestStatus: String?
+        var cursor = raw.startIndex
+
+        while cursor < raw.endIndex {
+            if let openRange = raw.range(of: openTag, range: cursor..<raw.endIndex) {
+                output.append(contentsOf: raw[cursor..<openRange.lowerBound])
+                if let closeRange = raw.range(of: closeTag, range: openRange.upperBound..<raw.endIndex) {
+                    let inner = raw[openRange.upperBound..<closeRange.lowerBound]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !inner.isEmpty {
+                        latestStatus = inner
+                    }
+                    cursor = closeRange.upperBound
+                    // Collapse a single trailing newline left behind right after the status tag.
+                    if cursor < raw.endIndex, raw[cursor] == "\n", output.isEmpty {
+                        cursor = raw.index(after: cursor)
+                    }
+                } else {
+                    // Unclosed streaming `<fairy_status>...` tag: treat remainder as live status and hide tag.
+                    let partial = raw[openRange.upperBound..<raw.endIndex]
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !partial.isEmpty {
+                        latestStatus = partial
+                    }
+                    cursor = raw.endIndex
+                }
+            } else {
+                // Check for partial trailing `<fairy_status` prefix cut mid-tag during streaming.
+                let tail = raw[cursor..<raw.endIndex]
+                if let ltIndex = tail.lastIndex(of: "<") {
+                    let candidate = String(tail[ltIndex..<tail.endIndex])
+                    if openTag.hasPrefix(candidate) {
+                        output.append(contentsOf: tail[tail.startIndex..<ltIndex])
+                        cursor = raw.endIndex
+                        break
+                    }
+                }
+                output.append(contentsOf: tail)
+                cursor = raw.endIndex
+            }
+        }
+
+        let cleaned = output.trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
+        return Result(displayContent: cleaned, statusText: latestStatus)
+    }
+}
+
+/// Formatter for V2.16 `role == .systemEvent` messages (e.g. `schedule_changed`).
+public enum SystemEventFormatter {
+    public static func displayText(for message: MessageDTO) -> String {
+        guard message.role == .systemEvent, let event = message.systemEvent else {
+            return message.content
+        }
+        switch event.type {
+        case .scheduleChanged:
+            let title = (event.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            switch event.action {
+            case .created:
+                return title.map { "已创建定时任务：\($0)" } ?? "已创建定时任务"
+            case .updated:
+                return title.map { "已更新定时任务：\($0)" } ?? "已更新定时任务"
+            case .deleted:
+                return title.map { "已删除定时任务：\($0)" } ?? "已删除定时任务"
+            case nil:
+                return message.content.isEmpty ? "定时任务已变更" : message.content
+            }
+        }
+    }
+}

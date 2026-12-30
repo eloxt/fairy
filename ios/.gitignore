@@ -1,0 +1,17 @@
+# SwiftPM & Xcode build artifacts
+.build/
+.swiftpm/
+Packages/**/.build/
+Packages/**/.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+*.xcuserstate
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+Local.xcconfig
+.DS_Store
