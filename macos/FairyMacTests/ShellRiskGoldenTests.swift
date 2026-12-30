@@ -387,4 +387,47 @@ final class ShellRiskGoldenTests: XCTestCase {
         XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: grandchildPID))
         XCTAssertFalse(ProcessGroupRunner.isProcessGroupAlive(pid: spawned.pgid))
     }
+
+    func testConcurrentWaitReapLeaderAndTerminateProcessGroupDoesNotDeadlock() async throws {
+        // Spawn a child that ignores SIGTERM so terminateProcessGroup MUST escalate to SIGKILL.
+        let spawned = try ProcessGroupRunner.spawnShell(
+            command: "trap '' TERM; sleep 30",
+            shellPath: "/bin/sh",
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+        XCTAssertTrue(ProcessGroupRunner.isProcessAlive(pid: spawned.pid))
+
+        let enteredWait = DispatchSemaphore(value: 0)
+        let finishedWait = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            enteredWait.signal()
+            spawned.waitReapLeader()
+            finishedWait.signal()
+        }
+
+        XCTAssertEqual(enteredWait.wait(timeout: .now() + 1.0), .success)
+        // Give the background thread a moment to enter waitReapLeader() before concurrent termination.
+        try await Task.sleep(nanoseconds: 30_000_000)
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        await ProcessGroupRunner.terminateProcessGroup(spawned, gracePeriodNanoseconds: 120_000_000)
+        let elapsedNs = DispatchTime.now().uptimeNanoseconds &- start
+
+        XCTAssertLessThan(
+            elapsedNs,
+            500_000_000,
+            "Concurrent waitReapLeader() must never deadlock terminateProcessGroup() SIGKILL escalation"
+        )
+        XCTAssertEqual(finishedWait.wait(timeout: .now() + 0.5), .success)
+        XCTAssertTrue(spawned.isLeaderReaped)
+        XCTAssertTrue(spawned.isGroupTerminated)
+        XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: spawned.pid))
+        XCTAssertFalse(ProcessGroupRunner.isProcessGroupAlive(pid: spawned.pgid))
+
+        // Second terminateProcessGroup call must immediately short-circuit on groupTerminated.
+        let secondStart = DispatchTime.now().uptimeNanoseconds
+        await ProcessGroupRunner.terminateProcessGroup(spawned, gracePeriodNanoseconds: 500_000_000)
+        let secondElapsedNs = DispatchTime.now().uptimeNanoseconds &- secondStart
+        XCTAssertLessThan(secondElapsedNs, 50_000_000, "Repeated terminateProcessGroup must return immediately")
+    }
 }

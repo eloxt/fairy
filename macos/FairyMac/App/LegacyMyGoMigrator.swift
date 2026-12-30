@@ -344,10 +344,9 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
         if resolvedDeviceID.isEmpty {
             resolvedDeviceID = defaults.string(forKey: Self.cachedLegacyDeviceIDKey) ?? ""
         }
-        var sourceDBPath: String?
-        var status: LegacyMigrationReport.Status = .noLegacyDatabaseFound
-
         let sqliteAlreadyDone = defaults.bool(forKey: Self.sqliteMigrationMarkerKey)
+        var sourceDBPath: String?
+        var status: LegacyMigrationReport.Status = sqliteAlreadyDone ? .alreadyMigrated : .noLegacyDatabaseFound
         if !sqliteAlreadyDone {
             if let dbURL = firstExistingDatabaseURL() {
                 sourceDBPath = dbURL.path
@@ -441,7 +440,7 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
             }
         }
 
-        if status == .noLegacyDatabaseFound && migratedKeychain {
+        if (status == .noLegacyDatabaseFound || status == .alreadyMigrated) && migratedKeychain {
             status = .migrated
         }
 
@@ -475,9 +474,22 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
         }
     }
 
+    private static let maxSnapshotFileBytes: Int64 = 512 * 1024 * 1024
+    private static let snapshotCopyChunkBytes = 64 * 1024
+
+    private enum SnapshotCopyError: Error {
+        case openFailed(Int32)
+        case statFailed(Int32)
+        case notRegularFile
+        case fileTooLarge
+        case readFailed(Int32)
+        case writeFailed(Int32)
+    }
+
     /// Copies the legacy SQLite database plus any sibling `-wal` and `-shm` files into a private
-    /// disposable temporary directory (`0o700`) so `sqlite3_open_v2(..., SQLITE_OPEN_READONLY, nil)`
-    /// can read uncheckpointed WAL data without writing a single byte to the legacy directory
+    /// disposable temporary directory (`0o700`) using `O_RDONLY | O_NOFOLLOW` + `fstat(S_IFREG)`
+    /// + 64 KiB streaming copy into `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), so
+    /// symlinks/FIFOs/devices are rejected and zero bytes are written to the legacy directory
     /// (even when the legacy directory is `chmod 0555` read-only).
     private func createReadOnlySQLiteSnapshot(from sourceURL: URL) -> SQLiteSnapshot? {
         let fm = FileManager.default
@@ -493,14 +505,16 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
             )
             let dbName = sourceURL.lastPathComponent
             let destDB = tempRoot.appendingPathComponent(dbName, isDirectory: false)
-            try copyReadableFile(from: sourceURL, to: destDB)
+            try copyRegularFileStreamingNoFollow(from: sourceURL, to: destDB)
 
             for suffix in ["-wal", "-shm"] {
-                let siblingSrc = URL(fileURLWithPath: sourceURL.path + suffix)
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: siblingSrc.path, isDirectory: &isDir), !isDir.boolValue {
+                let siblingPath = sourceURL.path + suffix
+                var lst = stat()
+                // Use lstat so even a symlink (live or dangling) at -wal/-shm is detected and rejected.
+                if Darwin.lstat(siblingPath, &lst) == 0 {
+                    let siblingSrc = URL(fileURLWithPath: siblingPath)
                     let siblingDest = URL(fileURLWithPath: destDB.path + suffix)
-                    try copyReadableFile(from: siblingSrc, to: siblingDest)
+                    try copyRegularFileStreamingNoFollow(from: siblingSrc, to: siblingDest)
                 }
             }
             return SQLiteSnapshot(directoryURL: tempRoot, databaseURL: destDB)
@@ -510,17 +524,79 @@ public final class LegacyMyGoMigrator: @unchecked Sendable {
         }
     }
 
-    private func copyReadableFile(from src: URL, to dst: URL) throws {
-        let data = try Data(contentsOf: src)
-        try data.write(to: dst, options: .atomic)
-        _ = Darwin.chmod(dst.path, 0o600)
+    private func copyRegularFileStreamingNoFollow(from src: URL, to dst: URL) throws {
+        let srcFD = Darwin.open(src.path, O_RDONLY | O_NOFOLLOW)
+        guard srcFD >= 0 else {
+            throw SnapshotCopyError.openFailed(errno)
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        var st = stat()
+        guard Darwin.fstat(srcFD, &st) == 0 else {
+            throw SnapshotCopyError.statFailed(errno)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw SnapshotCopyError.notRegularFile
+        }
+        guard st.st_size >= 0 && Int64(st.st_size) <= Self.maxSnapshotFileBytes else {
+            throw SnapshotCopyError.fileTooLarge
+        }
+
+        let dstFD = Darwin.open(dst.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard dstFD >= 0 else {
+            throw SnapshotCopyError.openFailed(errno)
+        }
+        defer { _ = Darwin.close(dstFD) }
+
+        var buffer = [UInt8](repeating: 0, count: Self.snapshotCopyChunkBytes)
+        var totalCopied: Int64 = 0
+
+        while true {
+            let bytesRead: Int = buffer.withUnsafeMutableBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                while true {
+                    let n = Darwin.read(srcFD, base, rawBuf.count)
+                    if n < 0 && errno == EINTR {
+                        continue
+                    }
+                    return n
+                }
+            }
+            if bytesRead < 0 {
+                throw SnapshotCopyError.readFailed(errno)
+            }
+            if bytesRead == 0 {
+                break
+            }
+            totalCopied += Int64(bytesRead)
+            if totalCopied > Self.maxSnapshotFileBytes {
+                throw SnapshotCopyError.fileTooLarge
+            }
+
+            try buffer.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return }
+                var offset = 0
+                while offset < bytesRead {
+                    let written = Darwin.write(dstFD, base.advanced(by: offset), bytesRead - offset)
+                    if written < 0 {
+                        if errno == EINTR {
+                            continue
+                        }
+                        throw SnapshotCopyError.writeFailed(errno)
+                    }
+                    if written == 0 {
+                        throw SnapshotCopyError.writeFailed(EIO)
+                    }
+                    offset += written
+                }
+            }
+        }
     }
 
     private func firstExistingDatabaseURL() -> URL? {
-        let fm = FileManager.default
         for url in candidateDatabasePaths {
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+            var lst = stat()
+            if Darwin.lstat(url.path, &lst) == 0 && (lst.st_mode & S_IFMT) != S_IFDIR {
                 return url
             }
         }

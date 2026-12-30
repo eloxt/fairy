@@ -347,11 +347,11 @@ public enum FileSecurity {
             if blockedExactFiles.contains(lowerLeaf) {
                 return (true, "sensitive file \"\(leaf)\" is blocked")
             }
-            if lowerLeaf.hasPrefix(".env.") {
+            if utf8HasPrefix(lowerLeaf, ".env.") {
                 return (true, "environment file \"\(leaf)\" is blocked")
             }
             for ext in blockedFileExtensions {
-                if lowerLeaf.hasSuffix(ext) {
+                if utf8HasSuffix(lowerLeaf, ext) {
                     return (true, "sensitive key/certificate extension \"\(ext)\" is blocked")
                 }
             }
@@ -362,8 +362,8 @@ public enum FileSecurity {
             {
                 return (true, "SSH private key file \"\(leaf)\" is blocked")
             }
-            if lowerLeaf.hasSuffix(".json") {
-                if lowerLeaf.hasPrefix("service-account")
+            if utf8HasSuffix(lowerLeaf, ".json") {
+                if utf8HasPrefix(lowerLeaf, "service-account")
                     || lowerLeaf.contains("service_account")
                     || lowerLeaf.contains("secret")
                     || lowerLeaf.contains("credential")
@@ -1009,13 +1009,13 @@ public enum FileSecurity {
         }
         let stripped = trimTrailingSpacesAndDots(lower)
         add(stripped)
-        if let colonIdx = lower.firstIndex(of: ":") {
-            let offset = lower.distance(from: lower.startIndex, to: colonIdx)
-            if offset > 0 {
+        let lowerBytes = Array(lower.utf8)
+        if let colonIdx = lowerBytes.firstIndex(of: UInt8(ascii: ":")) {
+            if colonIdx > 0 {
                 // Skip Windows drive letter like "c:" (length 2, idx == 1).
-                let isWinDrive = offset == 1 && lower.count == 2 && isASCIILowerLetter(lower.utf8.first)
+                let isWinDrive = colonIdx == 1 && lowerBytes.count == 2 && isASCIILowerLetter(lowerBytes.first)
                 if !isWinDrive {
-                    let beforeColon = String(lower[..<colonIdx])
+                    let beforeColon = String(decoding: lowerBytes[..<colonIdx], as: UTF8.self)
                     add(beforeColon)
                     add(trimTrailingSpacesAndDots(beforeColon))
                 }

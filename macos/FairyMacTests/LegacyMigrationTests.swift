@@ -659,5 +659,92 @@ final class LegacyMigrationTests: XCTestCase {
         // Third launch is a pure idempotent no-op.
         let third = migrator.migrateIfNeeded()
         XCTAssertEqual(third.status, .alreadyMigrated)
+
+        // Verify R2-P2-2: when SQLite already completed and Keychain retry finds no legacy credentials,
+        // status reports .alreadyMigrated rather than .noLegacyDatabaseFound.
+        let (defaultsNoCred, suiteNoCred) = makeIsolatedDefaults()
+        defer { defaultsNoCred.removePersistentDomain(forName: suiteNoCred) }
+        let emptyBackend = InMemoryKeychainBackend()
+        emptyBackend.setForcedError(KeychainTokenStore.KeychainError.interactionNotAllowed)
+        let migratorNoCred = LegacyMyGoMigrator(
+            defaults: defaultsNoCred,
+            candidateDatabasePaths: [dbURL],
+            keychainBackend: emptyBackend,
+            keychainAccount: account
+        )
+        let firstNoCred = migratorNoCred.migrateIfNeeded()
+        XCTAssertEqual(firstNoCred.status, .migrated)
+        XCTAssertTrue(firstNoCred.keychainMigrationDeferred)
+        emptyBackend.setForcedError(nil)
+        let retryNoCred = migratorNoCred.migrateIfNeeded()
+        XCTAssertEqual(retryNoCred.status, .alreadyMigrated)
+        XCTAssertFalse(retryNoCred.keychainMigrationDeferred)
+        XCTAssertTrue(defaultsNoCred.bool(forKey: LegacyMyGoMigrator.migrationMarkerKey))
+    }
+
+    func testSymlinkLegacyDatabaseAndWALSymlinkAreRejectedWithoutTempLeftovers() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("fairy-mig-symlink-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let targetDB = tempDir.appendingPathComponent("secret_target.db")
+        try createLegacySQLiteDB(
+            at: targetDB,
+            meta: ["client_instance_id": "should_never_be_read"],
+            localToolSettings: [:]
+        )
+
+        let beforeTempSnapshots = Set(
+            (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path))?
+                .filter { $0.hasPrefix("fairy-legacy-mig-") } ?? []
+        )
+
+        // Case A: fairy_cache.db itself is a symlink -> must be rejected via O_NOFOLLOW.
+        let symlinkDB = tempDir.appendingPathComponent("fairy_cache.db")
+        try fm.createSymbolicLink(atPath: symlinkDB.path, withDestinationPath: targetDB.path)
+
+        let (defaultsA, suiteA) = makeIsolatedDefaults()
+        defer { defaultsA.removePersistentDomain(forName: suiteA) }
+
+        let migratorA = LegacyMyGoMigrator(
+            defaults: defaultsA,
+            candidateDatabasePaths: [symlinkDB],
+            keychainBackend: InMemoryKeychainBackend()
+        )
+        let reportA = migratorA.migrateIfNeeded()
+        XCTAssertEqual(reportA.status, .degradedOnCorruptDatabase)
+        XCTAssertNil(defaultsA.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey))
+
+        // Case B: regular fairy_cache.db with a symlink sibling fairy_cache.db-wal -> must be rejected via O_NOFOLLOW.
+        let regularDir = tempDir.appendingPathComponent("wal_symlink_case", isDirectory: true)
+        try fm.createDirectory(at: regularDir, withIntermediateDirectories: true)
+        let regularDB = regularDir.appendingPathComponent("fairy_cache.db")
+        try createLegacySQLiteDB(
+            at: regularDB,
+            meta: ["client_instance_id": "should_not_migrate_when_wal_is_symlink"],
+            localToolSettings: [:]
+        )
+        let walSymlink = regularDir.appendingPathComponent("fairy_cache.db-wal")
+        try fm.createSymbolicLink(atPath: walSymlink.path, withDestinationPath: "/etc/hosts")
+
+        let (defaultsB, suiteB) = makeIsolatedDefaults()
+        defer { defaultsB.removePersistentDomain(forName: suiteB) }
+
+        let migratorB = LegacyMyGoMigrator(
+            defaults: defaultsB,
+            candidateDatabasePaths: [regularDB],
+            keychainBackend: InMemoryKeychainBackend()
+        )
+        let reportB = migratorB.migrateIfNeeded()
+        XCTAssertEqual(reportB.status, .degradedOnCorruptDatabase)
+        XCTAssertNil(defaultsB.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey))
+
+        // Verify zero leaked temporary snapshot directories.
+        let afterTempSnapshots = Set(
+            (try? fm.contentsOfDirectory(atPath: fm.temporaryDirectory.path))?
+                .filter { $0.hasPrefix("fairy-legacy-mig-") } ?? []
+        )
+        XCTAssertEqual(afterTempSnapshots, beforeTempSnapshots, "No temporary snapshot dirs may leak after symlink rejection")
     }
 }

@@ -119,6 +119,7 @@ public final class SpawnedProcessGroup: Sendable, Equatable {
 
     private struct ReapState: Sendable {
         var leaderReaped: Bool = false
+        var groupTerminated: Bool = false
         var exitStatus: Int32?
     }
 
@@ -137,7 +138,16 @@ public final class SpawnedProcessGroup: Sendable, Equatable {
         state.withLock { $0.leaderReaped }
     }
 
+    public var isGroupTerminated: Bool {
+        state.withLock { $0.groupTerminated }
+    }
+
+    internal func markGroupTerminated() {
+        state.withLock { $0.groupTerminated = true }
+    }
+
     /// Non-blocking `waitpid(pid, &status, WNOHANG)` guarded by `OSAllocatedUnfairLock`.
+    /// Never blocks while holding the lock.
     @discardableResult
     public func pollReapLeader() -> Bool {
         state.withLock { st in
@@ -167,29 +177,31 @@ public final class SpawnedProcessGroup: Sendable, Equatable {
         }
     }
 
-    /// Reaps `pid` synchronously if not yet reaped (invoked after `SIGKILL` escalation).
+    /// Waits for `pid` to exit and reaps it without ever holding `OSAllocatedUnfairLock`
+    /// during blocking waits (observes exit outside the lock via `kqueue` `EVFILT_PROC`/`NOTE_EXIT`
+    /// with a short bounded timeout, and reaps solely via non-blocking `pollReapLeader()`).
     public func waitReapLeader() {
-        while true {
-            let result: (done: Bool, eintr: Bool) = state.withLock { st in
-                if st.leaderReaped {
-                    return (true, false)
+        while !pollReapLeader() {
+            let kq = Darwin.kqueue()
+            if kq >= 0 {
+                defer { _ = Darwin.close(kq) }
+                var change = kevent64_s(
+                    ident: UInt64(pid),
+                    filter: Int16(EVFILT_PROC),
+                    flags: UInt16(EV_ADD | EV_ONESHOT),
+                    fflags: UInt32(NOTE_EXIT),
+                    data: 0,
+                    udata: 0,
+                    ext: (0, 0)
+                )
+                var event = kevent64_s()
+                var timeout = timespec(tv_sec: 0, tv_nsec: 25_000_000)
+                let rc = Darwin.kevent64(kq, &change, 1, &event, 1, 0, &timeout)
+                if rc < 0 && errno == ESRCH {
+                    continue
                 }
-                var status: Int32 = 0
-                let waited = Darwin.waitpid(pid, &status, 0)
-                if waited == pid {
-                    st.leaderReaped = true
-                    st.exitStatus = status
-                    return (true, false)
-                }
-                if waited == -1 && errno == EINTR {
-                    return (false, true)
-                }
-                // ECHILD or unrecoverable waitpid error -> mark reaped so PID is never signalled again.
-                st.leaderReaped = true
-                return (true, false)
-            }
-            if result.done || !result.eintr {
-                return
+            } else {
+                Darwin.usleep(5_000)
             }
         }
     }
@@ -369,6 +381,9 @@ public enum ProcessGroupRunner {
     ) async {
         let pgid = group.pgid
         guard group.pid > 0, pgid > 0 else { return }
+        if group.isGroupTerminated {
+            return
+        }
 
         _ = Darwin.kill(-pgid, SIGTERM)
 
@@ -378,6 +393,7 @@ public enum ProcessGroupRunner {
         while true {
             let leaderReaped = group.pollReapLeader()
             if leaderReaped && !isProcessGroupAlive(pid: pgid) {
+                group.markGroupTerminated()
                 return
             }
             let now = DispatchTime.now().uptimeNanoseconds
@@ -406,6 +422,9 @@ public enum ProcessGroupRunner {
                 break
             }
             await uncancellableSleep(nanoseconds: min(10_000_000, killDeadline - now))
+        }
+        if group.isLeaderReaped && !isProcessGroupAlive(pid: pgid) {
+            group.markGroupTerminated()
         }
     }
 
