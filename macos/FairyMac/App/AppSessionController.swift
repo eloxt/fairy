@@ -15,9 +15,14 @@ public protocol NetworkPathMonitoring: AnyObject {
 @MainActor
 public final class SystemNetworkPathMonitor: NetworkPathMonitoring {
     private let queue = DispatchQueue(label: "com.eloxt.fairy.network.path-monitor", qos: .utility)
-    private var monitor: NWPathMonitor?
+    private nonisolated(unsafe) var monitor: NWPathMonitor?
 
     public init() {}
+
+    deinit {
+        monitor?.pathUpdateHandler = nil
+        monitor?.cancel()
+    }
 
     public func start(onPathUpdate: @escaping @MainActor (Bool) -> Void) {
         stop()
@@ -117,6 +122,7 @@ public final class AppSessionController {
     private let networkMonitor: (any NetworkPathMonitoring)?
     private var lastKnownNetworkSatisfied: Bool?
     private var isMonitoringNetwork: Bool = false
+    private var isRecoveringForeground: Bool = false
     private var sessionGeneration: UInt64 = 0
     private var cachedDeviceID: String?
 
@@ -289,6 +295,11 @@ public final class AppSessionController {
         FairyErrorLocalizer.localize(error, locale: languageCoordinator.resolvedBundleCode)
     }
 
+    /// Returns the active `FairyAPIClient`, constructing one lazily if not yet initialized.
+    public func activeAPIClient() throws -> FairyAPIClient {
+        try ensureAPIClient()
+    }
+
     // MARK: - Network Reachability Recovery (`NWPathMonitor`)
 
     public func startNetworkMonitoring() {
@@ -379,6 +390,10 @@ public final class AppSessionController {
 
     /// Invoked when the app returns to foreground or network connectivity recovers.
     public func handleForegroundRecovery() async {
+        guard !isRecoveringForeground else { return }
+        isRecoveringForeground = true
+        defer { isRecoveringForeground = false }
+
         guard isAuthenticated || requiresAccountGate else {
             if !isBootstrapping,
                let creds = try? await authActor.currentCredentials(),
@@ -389,13 +404,19 @@ public final class AppSessionController {
         }
         guard blockedAccountGateStatus == nil else { return }
 
+        let expectedGen = sessionGeneration
         do {
             _ = try await refreshAccountStatus()
         } catch FairyAPIError.unauthorized {
-            await performLocalCleanupOnAuthFailure()
+            // `refreshAccountStatus()` already invoked `performLocalCleanupOnAuthFailure()`
+            // and incremented `sessionGeneration` when matching `expectedGen`.
+            // Guard against redundant teardown or tearing down a freshly authenticated session.
+            if sessionGeneration == expectedGen {
+                await performLocalCleanupOnAuthFailure()
+            }
         } catch {
             // Keep existing session state on transient network failure.
-            if isAuthenticated {
+            if sessionGeneration == expectedGen, isAuthenticated {
                 isOfflineSession = true
             }
         }
@@ -573,13 +594,11 @@ public final class AppSessionController {
     }
 
     private func performLocalCleanupOnAuthFailure() async {
-        let uid: String?
-        if let id = effectiveUserID {
-            uid = id
-        } else {
-            uid = (try? await authActor.currentCredentials())?.userID
+        let existingCreds = try? await authActor.currentCredentials()
+        let uid = effectiveUserID ?? existingCreds?.userID
+        if existingCreds != nil {
+            await authActor.clearCredentials()
         }
-        await authActor.clearCredentials()
         await performFullLocalTeardown(userID: uid)
     }
 

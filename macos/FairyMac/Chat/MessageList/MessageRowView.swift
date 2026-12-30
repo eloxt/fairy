@@ -1,0 +1,724 @@
+import AppKit
+import FairyCore
+import Foundation
+import QuartzCore
+import SwiftUI
+
+/// Single retained row inside `MessageScrollController`'s flipped document view.
+/// Supports:
+/// - Assistant light bubbles (`AssistantBubbleRowView`, `maxWidth 560pt`, Light `#F3F3F5` / Dark `#202023`)
+/// - 11-color WCAG AA User bubbles (`UserBubblePaletteV55`) with quote preview chip
+/// - V2.16 `system_event` centered frameless clock line
+/// - V2.11 single-turn multi-bubble failure retry button
+/// - Native Rich Cards (`ui_chart`, `ui_widget`, `todo_write`, `ask_user_question`, `approval_required`)
+/// - UI&UX Q4 external Hover action bar (`Quote / Copy`, ZERO hover timestamp, `1.2s` green check,
+///   clamped to `bubbleFrame ∩ visibleRect` visible bottom edge outside tall bubbles).
+@MainActor
+public final class MessageRowView: NSView {
+    private struct RowRenderSignature: Equatable {
+        let message: MessageDTO
+        let displayContent: String
+        let botColor: BotAvatarColorID
+        let showGroupRetry: Bool
+        let languageRevision: UInt64
+    }
+
+    public let rowKey: String
+    public let session: AppSessionController
+    public let threadStore: ThreadStore?
+    public let callbacks: MessageRowCallbacks
+    public var onRowHeightChanged: ((String) -> Void)?
+
+    public private(set) var measuredHeight: CGFloat = 44
+    /// Counter tracking how many times content subviews were actually reconfigured (used by P0-2 regression tests).
+    public private(set) var contentConfigureCount: Int = 0
+
+    private var keyedMessage: KeyedMessage?
+    private var lastRenderedSignature: RowRenderSignature?
+    private var botColor: BotAvatarColorID = .graphite
+    private var showGroupRetry: Bool = false
+    public private(set) var isHighlighted: Bool = false
+    private var highlightPulseGeneration: UInt64 = 0
+    private var containerWidth: CGFloat = 0
+    private var isHovered: Bool = false
+    private var lastVisibleRectInDocument: CGRect = .zero
+
+    private var assistantBubbleView: AssistantBubbleRowView?
+    private var userBubbleView: UserBubbleMacView?
+    private var systemEventHost: NSHostingView<SystemEventRowSwiftUIView>?
+    private var cardsStackHost: NSHostingView<MessageRichCardsStackView>?
+    private var retryButton: NSButton?
+    private var hoverActionBar: HoverActionBarView?
+    private var trackingArea: NSTrackingArea?
+    private var bubbleFrameInRow: CGRect = .zero
+
+    public override var isFlipped: Bool { true }
+
+    public init(
+        rowKey: String,
+        session: AppSessionController,
+        threadStore: ThreadStore? = nil,
+        callbacks: MessageRowCallbacks
+    ) {
+        self.rowKey = rowKey
+        self.session = session
+        self.threadStore = threadStore
+        self.callbacks = callbacks
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        updateHoverBarVisibilityAndPosition()
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        updateHoverBarVisibilityAndPosition()
+    }
+
+    /// Configures the row only when message content/state or container width actually changed.
+    /// Returns `true` if content or layout changed, `false` on a zero-work equality short-circuit.
+    @discardableResult
+    public func configure(
+        keyedMessage: KeyedMessage,
+        botColor: BotAvatarColorID,
+        showGroupRetry: Bool,
+        isHighlighted: Bool,
+        containerWidth: CGFloat
+    ) -> Bool {
+        let clampedWidth = max(320, containerWidth)
+        let signature = RowRenderSignature(
+            message: keyedMessage.message,
+            displayContent: keyedMessage.displayContent,
+            botColor: botColor,
+            showGroupRetry: showGroupRetry,
+            languageRevision: session.languageCoordinator.revision
+        )
+        let contentUnchanged = (lastRenderedSignature == signature)
+        let widthUnchanged = abs(clampedWidth - self.containerWidth) <= 0.5
+
+        if contentUnchanged && widthUnchanged {
+            if self.isHighlighted != isHighlighted {
+                setHighlighted(isHighlighted)
+            }
+            return false
+        }
+
+        self.keyedMessage = keyedMessage
+        self.botColor = botColor
+        self.showGroupRetry = showGroupRetry
+        self.containerWidth = clampedWidth
+
+        if !contentUnchanged {
+            self.lastRenderedSignature = signature
+            self.contentConfigureCount += 1
+            rebuildContentViews()
+        }
+
+        relayoutForWidth(clampedWidth)
+        if self.isHighlighted != isHighlighted {
+            setHighlighted(isHighlighted)
+        }
+        return true
+    }
+
+    public func relayoutForWidth(_ width: CGFloat) {
+        containerWidth = max(320, width)
+        guard let km = keyedMessage else { return }
+        let msg = km.message
+
+        let columnWidth = min(MessageScrollController.readingColumnMaxWidth, max(280, containerWidth - 40))
+        let columnOriginX = floor((containerWidth - columnWidth) * 0.5)
+        var cursorY: CGFloat = 0
+
+        if msg.role == .systemEvent {
+            if let host = systemEventHost {
+                let fit = host.fittingSize
+                let h = max(24, ceil(fit.height))
+                host.frame = NSRect(x: columnOriginX, y: 0, width: columnWidth, height: h)
+                measuredHeight = h
+                bubbleFrameInRow = .zero
+            }
+            return
+        }
+
+        if msg.role == .user {
+            if let ub = userBubbleView {
+                let maxBubbleW = min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
+                ub.relayout(maxWidth: maxBubbleW)
+                let size = ub.measuredSize
+                let bx = columnOriginX + columnWidth - size.width
+                ub.frame = NSRect(x: bx, y: cursorY, width: size.width, height: size.height)
+                bubbleFrameInRow = ub.frame
+                cursorY += size.height
+            }
+        } else {
+            let maxBubbleW = min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
+            if let ab = assistantBubbleView {
+                ab.relayout(maxWidth: maxBubbleW)
+                let size = ab.measuredSize
+                ab.frame = NSRect(x: columnOriginX, y: cursorY, width: size.width, height: size.height)
+                bubbleFrameInRow = ab.frame
+                cursorY += size.height
+            } else {
+                bubbleFrameInRow = .zero
+            }
+
+            if let cardsHost = cardsStackHost {
+                if cursorY > 0 { cursorY += 8 }
+                let cardsWidth = min(AssistantBubbleRowView.maxBubbleWidth, columnWidth)
+                cardsHost.frame = NSRect(x: columnOriginX, y: cursorY, width: cardsWidth, height: 10)
+                let fit = cardsHost.fittingSize
+                let h = max(36, ceil(fit.height))
+                cardsHost.frame = NSRect(x: columnOriginX, y: cursorY, width: cardsWidth, height: h)
+                if bubbleFrameInRow == .zero {
+                    bubbleFrameInRow = cardsHost.frame
+                }
+                cursorY += h
+            }
+
+            if let retryBtn = retryButton {
+                cursorY += 6
+                retryBtn.sizeToFit()
+                let btnW = max(92, retryBtn.frame.width + 16)
+                retryBtn.frame = NSRect(x: columnOriginX, y: cursorY, width: btnW, height: 26)
+                cursorY += 26
+            }
+        }
+
+        measuredHeight = max(28, ceil(cursorY))
+        updateHoverBarVisibilityAndPosition()
+    }
+
+    public func updateVisibleViewport(visibleRectInDocument: CGRect) {
+        lastVisibleRectInDocument = visibleRectInDocument
+        updateHoverBarVisibilityAndPosition()
+    }
+
+    public func setHighlighted(_ highlighted: Bool) {
+        if !highlighted {
+            highlightPulseGeneration &+= 1
+        }
+        isHighlighted = highlighted
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = highlighted ? FairyTheme.semanticWarningSoftNS.cgColor : NSColor.clear.cgColor
+            layer?.cornerRadius = highlighted ? 10 : 0
+        }
+    }
+
+    public func pulseHighlight(
+        durationNanoseconds: UInt64 = 1_200_000_000,
+        onCompleted: (@MainActor () -> Void)? = nil
+    ) {
+        highlightPulseGeneration &+= 1
+        let gen = highlightPulseGeneration
+        setHighlighted(true)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: durationNanoseconds)
+            guard let self, self.highlightPulseGeneration == gen, self.isHighlighted else { return }
+            self.setHighlighted(false)
+            onCompleted?()
+        }
+    }
+
+    // MARK: - Private View Assembly
+
+    private func rebuildContentViews() {
+        guard let km = keyedMessage else { return }
+        let msg = km.message
+
+        if msg.role == .systemEvent {
+            removeBubbleAndCardViews()
+            let text = SystemEventFormatter.displayText(
+                for: msg,
+                locale: session.languageCoordinator.resolvedBundleCode
+            )
+            let root = SystemEventRowSwiftUIView(text: text)
+            if let existing = systemEventHost {
+                existing.rootView = root
+            } else {
+                let host = NSHostingView(rootView: root)
+                addSubview(host)
+                systemEventHost = host
+            }
+            return
+        }
+
+        systemEventHost?.removeFromSuperview()
+        systemEventHost = nil
+
+        if msg.role == .user {
+            assistantBubbleView?.removeFromSuperview()
+            assistantBubbleView = nil
+            cardsStackHost?.removeFromSuperview()
+            cardsStackHost = nil
+            retryButton?.removeFromSuperview()
+            retryButton = nil
+
+            let ub: UserBubbleMacView
+            if let existing = userBubbleView {
+                ub = existing
+            } else {
+                ub = UserBubbleMacView(l10n: session.languageCoordinator)
+                addSubview(ub)
+                userBubbleView = ub
+            }
+            ub.configure(message: msg, colorID: botColor)
+        } else {
+            userBubbleView?.removeFromSuperview()
+            userBubbleView = nil
+
+            let hasText = !km.displayContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasText {
+                let ab: AssistantBubbleRowView
+                if let existing = assistantBubbleView {
+                    ab = existing
+                } else {
+                    ab = AssistantBubbleRowView(session: session)
+                    addSubview(ab)
+                    assistantBubbleView = ab
+                }
+                let columnWidth = min(MessageScrollController.readingColumnMaxWidth, max(280, containerWidth - 40))
+                ab.configure(
+                    messageID: msg.id,
+                    markdown: km.displayContent,
+                    isStreaming: msg.status == .streaming,
+                    maxWidth: min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
+                ) { [weak self] in
+                    guard let self else { return }
+                    let oldHeight = self.measuredHeight
+                    self.relayoutForWidth(self.containerWidth)
+                    if abs(self.measuredHeight - oldHeight) > 0.5 {
+                        self.onRowHeightChanged?(self.rowKey)
+                    }
+                }
+            } else {
+                assistantBubbleView?.removeFromSuperview()
+                assistantBubbleView = nil
+            }
+
+            let hasRichCards = !(msg.uiBlocks?.isEmpty ?? true)
+                || !(msg.todoItems?.isEmpty ?? true)
+                || !(msg.questions?.isEmpty ?? true)
+                || !(msg.approvals?.isEmpty ?? true)
+
+            if hasRichCards {
+                let root = MessageRichCardsStackView(
+                    session: session,
+                    threadStore: threadStore,
+                    message: msg,
+                    onSubmitQuestion: callbacks.onSubmitQuestion,
+                    onSkipQuestion: callbacks.onSkipQuestion,
+                    onApproveTool: callbacks.onApproveTool,
+                    onCancelTool: callbacks.onCancelTool,
+                    onStopTool: callbacks.onStopTool
+                )
+                if let existing = cardsStackHost {
+                    existing.rootView = root
+                } else {
+                    let host = NSHostingView(rootView: root)
+                    addSubview(host)
+                    cardsStackHost = host
+                }
+            } else {
+                cardsStackHost?.removeFromSuperview()
+                cardsStackHost = nil
+            }
+
+            if showGroupRetry {
+                if retryButton == nil {
+                    let btn = NSButton(
+                        title: session.languageCoordinator.localized("chat.action.retry_turn"),
+                        target: self,
+                        action: #selector(handleRetryTapped)
+                    )
+                    btn.bezelStyle = .rounded
+                    btn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+                    addSubview(btn)
+                    retryButton = btn
+                }
+                retryButton?.title = session.languageCoordinator.localized("chat.action.retry_turn")
+            } else {
+                retryButton?.removeFromSuperview()
+                retryButton = nil
+            }
+        }
+
+        ensureHoverActionBar()
+    }
+
+    private func removeBubbleAndCardViews() {
+        assistantBubbleView?.removeFromSuperview()
+        assistantBubbleView = nil
+        userBubbleView?.removeFromSuperview()
+        userBubbleView = nil
+        cardsStackHost?.removeFromSuperview()
+        cardsStackHost = nil
+        retryButton?.removeFromSuperview()
+        retryButton = nil
+        hoverActionBar?.removeFromSuperview()
+        hoverActionBar = nil
+    }
+
+    private func ensureHoverActionBar() {
+        guard hoverActionBar == nil else { return }
+        let bar = HoverActionBarView(
+            l10n: session.languageCoordinator,
+            onQuote: { [weak self] in
+                guard let msg = self?.keyedMessage?.message else { return }
+                self?.callbacks.onQuoteMessage(msg)
+            },
+            onCopy: { [weak self] in
+                guard let text = self?.keyedMessage?.displayContent else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        )
+        bar.isHidden = true
+        addSubview(bar)
+        hoverActionBar = bar
+    }
+
+    private func updateHoverBarVisibilityAndPosition() {
+        guard let bar = hoverActionBar,
+              let km = keyedMessage,
+              km.message.role != .systemEvent,
+              bubbleFrameInRow.width > 0 else {
+            hoverActionBar?.isHidden = true
+            return
+        }
+
+        guard isHovered else {
+            bar.isHidden = true
+            return
+        }
+
+        let visibleInRow: CGRect
+        if lastVisibleRectInDocument.height > 0 {
+            visibleInRow = CGRect(
+                x: lastVisibleRectInDocument.minX - frame.minX,
+                y: lastVisibleRectInDocument.minY - frame.minY,
+                width: lastVisibleRectInDocument.width,
+                height: lastVisibleRectInDocument.height
+            )
+        } else {
+            visibleInRow = bounds
+        }
+
+        let barSize = HoverActionBarView.fixedSize
+        if let layout = HoverActionBarLayout.calculate(
+            bubbleFrame: bubbleFrameInRow,
+            visibleRect: visibleInRow,
+            barSize: barSize,
+            isUserMessage: km.message.role == .user,
+            containerWidth: containerWidth
+        ) {
+            bar.frame = NSRect(origin: layout.origin, size: barSize)
+            bar.isHidden = false
+        } else {
+            bar.isHidden = true
+        }
+    }
+
+    @objc private func handleRetryTapped() {
+        guard let id = keyedMessage?.message.id else { return }
+        callbacks.onRetryTurnGroup(id)
+    }
+}
+
+/// 11-color WCAG AA User message bubble with optional quote preview strip and attachment badges.
+@MainActor
+private final class UserBubbleMacView: NSView {
+    private let l10n: LanguageCoordinator
+    private let container = NSView()
+    private var textView: StaticSelectableTextView?
+    private var quoteLabel: NSTextField?
+    private var currentMessage: MessageDTO?
+    private var colorID: BotAvatarColorID = .graphite
+    private var lastLayoutMessage: MessageDTO?
+    private var lastLayoutColorID: BotAvatarColorID?
+    private var lastLayoutMaxWidth: CGFloat = 0
+    private(set) var measuredSize: NSSize = NSSize(width: 80, height: 36)
+
+    override var isFlipped: Bool { true }
+
+    init(l10n: LanguageCoordinator) {
+        self.l10n = l10n
+        super.init(frame: .zero)
+        wantsLayer = true
+        container.wantsLayer = true
+        container.layer?.cornerRadius = AssistantBubbleRowView.bubbleCornerRadius
+        container.layer?.cornerCurve = .continuous
+        addSubview(container)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    func configure(message: MessageDTO, colorID: BotAvatarColorID) {
+        self.currentMessage = message
+        self.colorID = colorID
+        applyColors()
+    }
+
+    func relayout(maxWidth: CGFloat) {
+        guard let message = currentMessage else { return }
+        applyColors()
+
+        if lastLayoutMessage == message,
+           lastLayoutColorID == colorID,
+           abs(lastLayoutMaxWidth - maxWidth) <= 0.5,
+           textView != nil {
+            return
+        }
+        lastLayoutMessage = message
+        lastLayoutColorID = colorID
+        lastLayoutMaxWidth = maxWidth
+
+        textView?.removeFromSuperview()
+        quoteLabel?.removeFromSuperview()
+
+        let padH: CGFloat = 14
+        let padV: CGFloat = 10
+        let innerMax = max(80, maxWidth - padH * 2)
+        var cursorY = padV
+        var usedW: CGFloat = 40
+
+        let fg = FairyTheme.userBubbleForegroundNS(for: colorID)
+
+        if let quote = message.replyToPreview, !quote.snippet.isEmpty {
+            let ql = NSTextField(labelWithString: "“\(quote.snippet)”")
+            ql.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+            ql.textColor = fg.withAlphaComponent(0.78)
+            ql.lineBreakMode = .byTruncatingTail
+            ql.maximumNumberOfLines = 1
+            ql.frame = NSRect(x: padH, y: cursorY, width: innerMax, height: 16)
+            ql.sizeToFit()
+            let qw = min(innerMax, ceil(ql.frame.width))
+            ql.frame = NSRect(x: padH, y: cursorY, width: qw, height: 16)
+            container.addSubview(ql)
+            quoteLabel = ql
+            usedW = max(usedW, qw)
+            cursorY += 20
+        }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3
+        let bodyText = message.content.isEmpty && !(message.attachments?.isEmpty ?? true)
+            ? l10n.localized("chat.attachment.placeholder")
+            : message.content
+        let attr = NSAttributedString(
+            string: bodyText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13.5, weight: .regular),
+                .foregroundColor: fg,
+                .paragraphStyle: paragraph,
+            ]
+        )
+        let tv = StaticSelectableTextView(attributedString: attr, maxWidth: innerMax)
+        tv.frame = NSRect(x: padH, y: cursorY, width: tv.intrinsicSize.width, height: tv.intrinsicSize.height)
+        container.addSubview(tv)
+        textView = tv
+        usedW = max(usedW, tv.intrinsicSize.width)
+        cursorY += tv.intrinsicSize.height + padV
+
+        let finalW = min(maxWidth, ceil(usedW) + padH * 2)
+        let finalH = max(36, ceil(cursorY))
+        container.frame = NSRect(x: 0, y: 0, width: finalW, height: finalH)
+        measuredSize = NSSize(width: finalW, height: finalH)
+    }
+
+    private func applyColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            container.layer?.backgroundColor = FairyTheme.userBubbleBackgroundNS(for: colorID).cgColor
+        }
+    }
+}
+
+/// UI&UX Q4 external hover action bar (`Quote / Copy`, ZERO hover timestamp, `1.2s` semantic green check on copy).
+@MainActor
+private final class HoverActionBarView: NSView {
+    static let fixedSize = CGSize(width: 56, height: 26)
+
+    private let quoteButton = NSButton()
+    private let copyButton = NSButton()
+    private let onQuote: () -> Void
+    private let onCopy: () -> Void
+    private var copyFeedbackTask: Task<Void, Never>?
+
+    init(
+        l10n: LanguageCoordinator,
+        onQuote: @escaping () -> Void,
+        onCopy: @escaping () -> Void
+    ) {
+        self.onQuote = onQuote
+        self.onCopy = onCopy
+        super.init(frame: NSRect(origin: .zero, size: Self.fixedSize))
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+
+        quoteButton.isBordered = false
+        quoteButton.image = NSImage(systemSymbolName: "arrowshape.turn.up.left", accessibilityDescription: l10n.localized("chat.action.quote"))
+        quoteButton.contentTintColor = FairyTheme.inkSecondaryNS
+        quoteButton.toolTip = l10n.localized("chat.action.quote")
+        quoteButton.target = self
+        quoteButton.action = #selector(handleQuote)
+        quoteButton.frame = NSRect(x: 2, y: 1, width: 24, height: 24)
+        addSubview(quoteButton)
+
+        copyButton.isBordered = false
+        copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: l10n.localized("chat.action.copy"))
+        copyButton.contentTintColor = FairyTheme.inkSecondaryNS
+        copyButton.toolTip = l10n.localized("chat.action.copy")
+        copyButton.target = self
+        copyButton.action = #selector(handleCopy)
+        copyButton.frame = NSRect(x: 28, y: 1, width: 24, height: 24)
+        addSubview(copyButton)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleQuote() {
+        onQuote()
+    }
+
+    @objc private func handleCopy() {
+        onCopy()
+        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+        copyButton.contentTintColor = FairyTheme.semanticSuccessNS
+
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+            self.copyButton.contentTintColor = FairyTheme.inkSecondaryNS
+        }
+    }
+}
+
+/// Bottom independent `<fairy_status>` Shimmer tail row (`28pt` 3D avatar `.shimmerTail` + Core Animation shimmer).
+@MainActor
+final class ShimmerStatusTailView: NSView {
+    private let session: AppSessionController
+    private var hosting: NSHostingView<ShimmerTailSwiftUIView>?
+
+    override var isFlipped: Bool { true }
+
+    init(session: AppSessionController) {
+        self.session = session
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(shape: BotAvatarShape, color: BotAvatarColorID, statusText: String?) {
+        let display = (statusText?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? session.languageCoordinator.localized("chat.status.thinking")
+        let root = ShimmerTailSwiftUIView(shape: shape, color: color, text: display)
+        if let hosting {
+            hosting.rootView = root
+        } else {
+            let host = NSHostingView(rootView: root)
+            host.autoresizingMask = [.width, .height]
+            host.frame = bounds
+            addSubview(host)
+            self.hosting = host
+        }
+    }
+}
+
+private struct ShimmerTailSwiftUIView: View {
+    let shape: BotAvatarShape
+    let color: BotAvatarColorID
+    let text: String
+
+    @State private var shimmerPhase: CGFloat = -0.6
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack {
+            HStack(spacing: 8) {
+                BotAvatarMacView(
+                    shape: shape,
+                    color: color,
+                    slot: .shimmerTail,
+                    mood: .thinking
+                )
+
+                Text(text)
+                    .font(FairyTheme.Typography.body13Medium)
+                    .foregroundStyle(FairyTheme.inkSecondary)
+                    .overlay(shimmerOverlay)
+                    .mask(
+                        Text(text)
+                            .font(FairyTheme.Typography.body13Medium)
+                    )
+
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: MessageScrollController.readingColumnMaxWidth)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20)
+        .onAppear {
+            guard !reduceMotion && !FairyAccessibility.shouldReduceMotion else { return }
+            withAnimation(.linear(duration: 1.4).repeatForever(autoreverses: false)) {
+                shimmerPhase = 1.6
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var shimmerOverlay: some View {
+        if reduceMotion || FairyAccessibility.shouldReduceMotion {
+            Color.clear
+        } else {
+            GeometryReader { geo in
+                LinearGradient(
+                    colors: [.clear, FairyTheme.inkPrimary.opacity(0.65), .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: max(40, geo.size.width * 0.45))
+                .offset(x: shimmerPhase * geo.size.width)
+            }
+        }
+    }
+}
