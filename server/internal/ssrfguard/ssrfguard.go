@@ -34,10 +34,16 @@ const (
 	DefaultFakeIPCIDRs = protocol.DefaultOutboundSSRFFakeIPCIDRs
 	MaxFakeIPCIDRCount = 16
 
-	MsgBlockedSecurity   = "出于安全限制，不允许访问该地址或端口"
-	MsgPrivateNotAllowed = "未勾选「允许访问本地或内网地址」时，仅支持公网 https:// 地址"
-	MsgPublicMustHTTPS   = "公网地址请使用 https://"
-	MsgInvalidURL        = "连接地址格式无效，请检查后重试"
+	MsgBlockedSecurity      = "出于安全限制，不允许访问该地址或端口"
+	MsgPrivateNotAllowed    = "未勾选「允许访问本地或内网地址」时，仅支持公网 https:// 地址"
+	MsgPublicMustHTTPS      = "公网地址请使用 https://"
+	MsgInvalidURL           = "连接地址格式无效，请检查后重试"
+	MsgRedirectDisallowed   = "出于安全限制，不允许跟随地址重定向"
+	MsgBlockedSecurityEn    = "Access to this address or port is blocked for security reasons"
+	MsgPrivateNotAllowedEn  = "Only public https:// addresses are allowed unless local/private network access is enabled"
+	MsgPublicMustHTTPSEn    = "Public addresses must use https://"
+	MsgInvalidURLEn         = "Invalid URL format; please check and try again"
+	MsgRedirectDisallowedEn = "Following URL redirects is disallowed for security reasons"
 )
 
 var (
@@ -253,9 +259,10 @@ func ParseAndValidateFakeIPCIDRs(raw string) ([]netip.Prefix, string, error) {
 }
 
 type blockedError struct {
-	userMsg  string
-	adminMsg string
-	detail   string
+	userMsg    string
+	adminMsg   string
+	adminMsgEn string
+	detail     string
 }
 
 func (e *blockedError) Error() string {
@@ -281,20 +288,60 @@ func fakeIPStrictAdminMessage(ip netip.Addr) string {
 	return fmt.Sprintf("目标域名解析到了代理保留地址（%s）。如部署了透明代理（Fake-IP，如 sing-box / Clash / Mihomo），可前往「管理后台 → 系统 → 出站网络防护」切换为「兼容透明代理（Fake-IP）」", addrHint)
 }
 
+func fakeIPStrictAdminMessageEn(ip netip.Addr) string {
+	addrHint := "198.18.x.x"
+	if ip.Unmap().Is6() {
+		addrHint = "fc00::/18"
+	}
+	return fmt.Sprintf("The target domain resolved to a proxy reserved address (%s). If you are running a transparent proxy (Fake-IP such as sing-box / Clash / Mihomo), switch to \"Transparent Proxy (Fake-IP)\" under Admin -> System -> Outbound Network Protection.", addrHint)
+}
+
+func translateUserMsgEn(zh string) string {
+	switch zh {
+	case MsgBlockedSecurity:
+		return MsgBlockedSecurityEn
+	case MsgPrivateNotAllowed:
+		return MsgPrivateNotAllowedEn
+	case MsgPublicMustHTTPS:
+		return MsgPublicMustHTTPSEn
+	case MsgInvalidURL:
+		return MsgInvalidURLEn
+	case MsgRedirectDisallowed:
+		return MsgRedirectDisallowedEn
+	default:
+		return MsgBlockedSecurityEn
+	}
+}
+
 // UserMessage returns a sanitized, user-facing Chinese message for an SSRF block error
 // without exposing internal IPs, ports, or technical jargon such as "SSRF"/"RFC1918"/"169.254".
 func UserMessage(err error) string {
+	return UserMessageForLocale(err, protocol.DefaultLocale)
+}
+
+// UserMessageForLocale returns a sanitized, user-facing SSRF block message localized for locale ("zh-CN" or "en").
+func UserMessageForLocale(err error, locale string) string {
 	if err == nil {
 		return ""
 	}
+	isEn := protocol.IsEnglishLocale(locale)
 	var be *blockedError
 	if errors.As(err, &be) && strings.TrimSpace(be.userMsg) != "" {
+		if isEn {
+			return translateUserMsgEn(be.userMsg)
+		}
 		return be.userMsg
 	}
 	if errors.Is(err, ErrRedirectDisallowed) {
-		return "出于安全限制，不允许跟随地址重定向"
+		if isEn {
+			return MsgRedirectDisallowedEn
+		}
+		return MsgRedirectDisallowed
 	}
 	if errors.Is(err, ErrSSRFBlocked) {
+		if isEn {
+			return MsgBlockedSecurityEn
+		}
 		return MsgBlockedSecurity
 	}
 	return ""
@@ -304,14 +351,24 @@ func UserMessage(err error) string {
 // When a strict-mode DNS lookup hits a transparent proxy Fake-IP range, this includes explicit
 // guidance to switch to transparent_proxy mode; for all other blocks it falls back to UserMessage.
 func AdminMessage(err error) string {
+	return AdminMessageForLocale(err, protocol.DefaultLocale)
+}
+
+// AdminMessageForLocale returns an admin-facing diagnostic SSRF block message localized for locale ("zh-CN" or "en").
+func AdminMessageForLocale(err error, locale string) string {
 	if err == nil {
 		return ""
 	}
 	var be *blockedError
-	if errors.As(err, &be) && strings.TrimSpace(be.adminMsg) != "" {
-		return be.adminMsg
+	if errors.As(err, &be) {
+		if protocol.IsEnglishLocale(locale) && strings.TrimSpace(be.adminMsgEn) != "" {
+			return be.adminMsgEn
+		}
+		if !protocol.IsEnglishLocale(locale) && strings.TrimSpace(be.adminMsg) != "" {
+			return be.adminMsg
+		}
 	}
-	return UserMessage(err)
+	return UserMessageForLocale(err, locale)
 }
 
 type LookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
@@ -740,9 +797,10 @@ func checkResolvedIP(rawIP netip.Addr, host, scheme string, isLiteral bool, opts
 				slog.Warn("ssrfguard blocked DNS-resolved Fake-IP in strict mode; if transparent proxy (sing-box/Clash/Mihomo) is enabled, switch to transparent_proxy in Admin -> System -> Outbound Network Protection",
 					"host", host, "ip", ip.String(), "mode", policy.Mode)
 				return netip.Addr{}, &blockedError{
-					userMsg:  MsgPrivateNotAllowed,
-					adminMsg: fakeIPStrictAdminMessage(ip),
-					detail:   "fake-ip blocked in strict mode",
+					userMsg:    MsgPrivateNotAllowed,
+					adminMsg:   fakeIPStrictAdminMessage(ip),
+					adminMsgEn: fakeIPStrictAdminMessageEn(ip),
+					detail:     "fake-ip blocked in strict mode",
 				}
 			}
 			return netip.Addr{}, newBlockedError(MsgPrivateNotAllowed, "private ip blocked")

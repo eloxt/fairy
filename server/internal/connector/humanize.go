@@ -13,21 +13,43 @@ import (
 // HumanizeMCPApproval generates a consumer-friendly Chinese title, up to 6 key-value fields,
 // and risk level for a write/destructive MCP tool approval card.
 func HumanizeMCPApproval(serviceName string, tool protocol.MCPToolMeta, isDestructive bool, rawArgs json.RawMessage) (string, []protocol.ToolApprovalFieldDTO, protocol.ToolApprovalRiskLevel) {
+	return HumanizeMCPApprovalForLocale(serviceName, tool, isDestructive, rawArgs, protocol.DefaultLocale)
+}
+
+// HumanizeMCPApprovalForLocale generates a locale-aware title, up to 6 key-value fields,
+// and risk level for a write/destructive MCP tool approval card while leaving structured
+// tool/source identifiers untouched.
+func HumanizeMCPApprovalForLocale(serviceName string, tool protocol.MCPToolMeta, isDestructive bool, rawArgs json.RawMessage, locale string) (string, []protocol.ToolApprovalFieldDTO, protocol.ToolApprovalRiskLevel) {
+	isEn := protocol.IsEnglishLocale(locale)
 	toolLabel := strings.TrimSpace(tool.Title)
 	if toolLabel == "" && tool.Annotations != nil {
 		toolLabel = strings.TrimSpace(tool.Annotations.Title)
 	}
 	if toolLabel == "" {
-		toolLabel = humanizeIdentifier(tool.Name)
+		toolLabel = humanizeIdentifierForLocale(tool.Name, isEn)
 	}
-	title := fmt.Sprintf("在 %s 执行「%s」", strings.TrimSpace(serviceName), toolLabel)
+	svc := strings.TrimSpace(serviceName)
+	var title string
+	if isEn {
+		if svc != "" {
+			title = fmt.Sprintf("Run \"%s\" in %s", toolLabel, svc)
+		} else {
+			title = fmt.Sprintf("Run \"%s\"", toolLabel)
+		}
+	} else {
+		title = fmt.Sprintf("在 %s 执行「%s」", svc, toolLabel)
+	}
 	risk := protocol.ToolApprovalRiskWrite
 	if isDestructive {
 		risk = protocol.ToolApprovalRiskDestructive
 	}
-	fields := genericHumanFields(parseArgsMap(rawArgs))
+	fields := genericHumanFieldsForLocale(parseArgsMap(rawArgs), isEn)
 	if len(fields) == 0 {
-		fields = []protocol.ToolApprovalFieldDTO{{Label: "操作", Value: toolLabel}}
+		actionLabel := "操作"
+		if isEn {
+			actionLabel = "Action"
+		}
+		fields = []protocol.ToolApprovalFieldDTO{{Label: actionLabel, Value: toolLabel}}
 	}
 	if len(fields) > 6 {
 		fields = fields[:6]
@@ -36,6 +58,10 @@ func HumanizeMCPApproval(serviceName string, tool protocol.MCPToolMeta, isDestru
 }
 
 func genericHumanFields(args map[string]any) []protocol.ToolApprovalFieldDTO {
+	return genericHumanFieldsForLocale(args, false)
+}
+
+func genericHumanFieldsForLocale(args map[string]any, isEn bool) []protocol.ToolApprovalFieldDTO {
 	if len(args) == 0 {
 		return nil
 	}
@@ -49,7 +75,7 @@ func genericHumanFields(args map[string]any) []protocol.ToolApprovalFieldDTO {
 		if len(out) >= 6 {
 			break
 		}
-		valStr := formatHumanValue(args[k])
+		valStr := formatHumanValueForLocale(args[k], isEn)
 		if valStr == "" {
 			continue
 		}
@@ -58,7 +84,7 @@ func genericHumanFields(args map[string]any) []protocol.ToolApprovalFieldDTO {
 			valStr = truncateRunes(valStr, 280)
 		}
 		out = append(out, protocol.ToolApprovalFieldDTO{
-			Label:      humanizeIdentifier(k),
+			Label:      humanizeIdentifierForLocale(k, isEn),
 			Value:      valStr,
 			Expandable: expandable,
 		})
@@ -86,13 +112,46 @@ var commonFieldLabels = map[string]string{
 	"query":       "查询",
 }
 
+var commonFieldLabelsEn = map[string]string{
+	"title":       "Title",
+	"name":        "Name",
+	"summary":     "Summary",
+	"description": "Description",
+	"content":     "Content",
+	"body":        "Body",
+	"message":     "Message",
+	"text":        "Text",
+	"to":          "Recipient",
+	"subject":     "Subject",
+	"url":         "URL",
+	"path":        "Path",
+	"id":          "ID",
+	"target":      "Target",
+	"repo":        "Repository",
+	"owner":       "Owner",
+	"query":       "Query",
+}
+
 func humanizeIdentifier(raw string) string {
+	return humanizeIdentifierForLocale(raw, false)
+}
+
+func humanizeIdentifierForLocale(raw string, isEn bool) string {
 	lower := strings.ToLower(strings.TrimSpace(raw))
-	if label, ok := commonFieldLabels[lower]; ok {
-		return label
+	if isEn {
+		if label, ok := commonFieldLabelsEn[lower]; ok {
+			return label
+		}
+	} else {
+		if label, ok := commonFieldLabels[lower]; ok {
+			return label
+		}
 	}
 	cleaned := strings.NewReplacer("_", " ", "-", " ").Replace(strings.TrimSpace(raw))
 	if cleaned == "" {
+		if isEn {
+			return "Parameter"
+		}
 		return "参数"
 	}
 	parts := strings.Fields(cleaned)
@@ -105,12 +164,22 @@ func humanizeIdentifier(raw string) string {
 }
 
 func formatHumanValue(v any) string {
+	return formatHumanValueForLocale(v, false)
+}
+
+func formatHumanValueForLocale(v any, isEn bool) string {
 	switch val := v.(type) {
 	case nil:
 		return ""
 	case string:
 		return strings.TrimSpace(val)
 	case bool:
+		if isEn {
+			if val {
+				return "Yes"
+			}
+			return "No"
+		}
 		if val {
 			return "是"
 		}
@@ -123,9 +192,12 @@ func formatHumanValue(v any) string {
 	case []any:
 		parts := make([]string, 0, len(val))
 		for _, item := range val {
-			if s := formatHumanValue(item); s != "" {
+			if s := formatHumanValueForLocale(item, isEn); s != "" {
 				parts = append(parts, s)
 			}
+		}
+		if isEn {
+			return strings.Join(parts, ", ")
 		}
 		return strings.Join(parts, "、")
 	default:

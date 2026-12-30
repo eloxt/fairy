@@ -10,7 +10,17 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-const MaxPushBodyRunes = 40
+const (
+	MaxPushBodyRunes   = 40
+	MaxPushBodyRunesEn = 80
+)
+
+func maxPushBodyRunesForLocale(locale string) int {
+	if protocol.IsEnglishLocale(locale) {
+		return MaxPushBodyRunesEn
+	}
+	return MaxPushBodyRunes
+}
 
 var (
 	reFairyXMLBlock  = regexp.MustCompile(`(?is)<fairy_[a-z0-9_:-]*[^>]*>.*?</fairy_[a-z0-9_:-]*>`)
@@ -37,20 +47,31 @@ var (
 
 // SanitizePushBody removes internal XML tags, Markdown syntax, and suspected secret tokens,
 // collapses whitespace, and truncates to at most maxRunes runes (with trailing ellipsis).
+// Uses DefaultLocale ("zh-CN") for redaction placeholders; call SanitizePushBodyForLocale for device-specific localization.
 func SanitizePushBody(raw string, maxRunes int) string {
+	return SanitizePushBodyForLocale(raw, maxRunes, protocol.DefaultLocale)
+}
+
+// SanitizePushBodyForLocale removes internal XML tags, Markdown syntax, and suspected secret tokens,
+// using locale-appropriate redaction placeholders ("[Redacted]" for "en", "[已隐藏]" for "zh-CN").
+func SanitizePushBodyForLocale(raw string, maxRunes int, locale string) string {
 	if maxRunes <= 0 {
-		maxRunes = MaxPushBodyRunes
+		maxRunes = maxPushBodyRunesForLocale(locale)
+	}
+	redacted := "[已隐藏]"
+	if protocol.IsEnglishLocale(locale) {
+		redacted = "[Redacted]"
 	}
 	s := reFairyXMLBlock.ReplaceAllString(raw, " ")
 	s = reFairyXMLTag.ReplaceAllString(s, " ")
 	s = reMarkdownImage.ReplaceAllString(s, "$1")
 	s = reMarkdownLink.ReplaceAllString(s, "$1")
 	for _, pat := range reSecretPatterns {
-		s = pat.ReplaceAllString(s, "[已隐藏]")
+		s = pat.ReplaceAllString(s, redacted)
 	}
-	s = rePOSIXPathDelimited.ReplaceAllString(s, "${1}[已隐藏]")
-	s = rePOSIXPathAfterHan.ReplaceAllString(s, "${1}[已隐藏]")
-	s = reHomePathDelimited.ReplaceAllString(s, "${1}[已隐藏]")
+	s = rePOSIXPathDelimited.ReplaceAllString(s, "${1}"+redacted)
+	s = rePOSIXPathAfterHan.ReplaceAllString(s, "${1}"+redacted)
+	s = reHomePathDelimited.ReplaceAllString(s, "${1}"+redacted)
 
 	// Strip common Markdown syntax characters without altering normal punctuation.
 	var b strings.Builder
@@ -81,30 +102,114 @@ func SanitizePushBody(raw string, maxRunes int) string {
 	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
 }
 
-// FormatApprovalPushBody builds a lock-screen-safe summary for a pending write-tool approval.
-// It uses only the sanitized target device name and human title—never arguments, diffs, paths, or UUIDs.
+// FormatApprovalPushBody builds a lock-screen-safe summary for a pending write-tool approval
+// using DefaultLocale ("zh-CN").
 func FormatApprovalPushBody(approval protocol.ToolApprovalDTO) string {
-	title := strings.TrimSpace(approval.HumanTitle)
-	if title == "" {
-		title = "执行操作"
-	}
-	dev := strings.TrimSpace(approval.TargetDeviceName)
-	var raw string
-	if dev != "" {
-		raw = "等待确认（" + dev + "）：" + title
-	} else {
-		raw = "等待确认：" + title
-	}
-	return SanitizePushBody(raw, MaxPushBodyRunes)
+	return FormatApprovalPushBodyForLocale(approval, protocol.DefaultLocale)
 }
 
-// FormatQuestionPushBody builds a lock-screen-safe summary for an ask_user_question prompt.
+// FormatApprovalPushBodyForLocale builds a lock-screen-safe localized summary for a pending write-tool approval.
+// It uses only the sanitized target device name and human title—never arguments, diffs, paths, or UUIDs.
+func FormatApprovalPushBodyForLocale(approval protocol.ToolApprovalDTO, locale string) string {
+	isEn := protocol.IsEnglishLocale(locale)
+	title := strings.TrimSpace(approval.HumanTitle)
+	if title == "" {
+		if isEn {
+			title = "Action"
+		} else {
+			title = "执行操作"
+		}
+	}
+	dev := localizeFallbackDeviceName(strings.TrimSpace(approval.TargetDeviceName), locale)
+	var raw string
+	if isEn {
+		if dev != "" {
+			raw = "Approval needed (" + dev + "): " + title
+		} else {
+			raw = "Approval needed: " + title
+		}
+	} else {
+		if dev != "" {
+			raw = "等待确认（" + dev + "）：" + title
+		} else {
+			raw = "等待确认：" + title
+		}
+	}
+	return SanitizePushBodyForLocale(raw, maxPushBodyRunesForLocale(locale), locale)
+}
+
+// FormatQuestionPushBody builds a lock-screen-safe summary for an ask_user_question prompt
+// using DefaultLocale ("zh-CN").
 func FormatQuestionPushBody(firstPrompt string) string {
+	return FormatQuestionPushBodyForLocale(firstPrompt, protocol.DefaultLocale)
+}
+
+// FormatQuestionPushBodyForLocale builds a lock-screen-safe localized summary for an ask_user_question prompt.
+func FormatQuestionPushBodyForLocale(firstPrompt string, locale string) string {
+	isEn := protocol.IsEnglishLocale(locale)
 	prompt := strings.TrimSpace(firstPrompt)
 	if prompt == "" {
+		if isEn {
+			return "Your choice is needed"
+		}
 		return "需要你做出选择"
 	}
-	return SanitizePushBody("需要你选择："+prompt, MaxPushBodyRunes)
+	if isEn {
+		return SanitizePushBodyForLocale("Selection needed: "+prompt, maxPushBodyRunesForLocale(locale), locale)
+	}
+	return SanitizePushBodyForLocale("需要你选择："+prompt, maxPushBodyRunesForLocale(locale), locale)
+}
+
+func formatSchedulePushBody(preview string, locale string) string {
+	body := SanitizePushBodyForLocale(preview, maxPushBodyRunesForLocale(locale), locale)
+	if body != "" {
+		return body
+	}
+	if protocol.IsEnglishLocale(locale) {
+		return "You have a scheduled reminder"
+	}
+	return "收到一条定时提醒"
+}
+
+func formatRunFinishedPushBody(summary string, locale string) string {
+	body := SanitizePushBodyForLocale(summary, maxPushBodyRunesForLocale(locale), locale)
+	if body != "" {
+		return body
+	}
+	if protocol.IsEnglishLocale(locale) {
+		return "Reply finished"
+	}
+	return "回复已完成"
+}
+
+func localizeFallbackDeviceName(dev string, locale string) string {
+	if dev == "" {
+		return ""
+	}
+	if protocol.IsEnglishLocale(locale) {
+		switch dev {
+		case "macOS 电脑":
+			return "macOS Desktop"
+		case "Windows 电脑":
+			return "Windows Desktop"
+		case "Linux 电脑":
+			return "Linux Desktop"
+		case "桌面电脑":
+			return "Desktop"
+		}
+		return dev
+	}
+	switch dev {
+	case "macOS Desktop":
+		return "macOS 电脑"
+	case "Windows Desktop":
+		return "Windows 电脑"
+	case "Linux Desktop":
+		return "Linux 电脑"
+	case "Desktop":
+		return "桌面电脑"
+	}
+	return dev
 }
 
 // IsQuietHour reports whether now falls inside the token's configured quiet window in its IANA timezone.

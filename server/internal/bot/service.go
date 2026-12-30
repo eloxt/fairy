@@ -539,7 +539,7 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 			return err
 		}
 		if existing.IsDefault {
-			return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, "默认 Fairy 助手不可删除")
+			return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, httpx.LocaleText(ctx, "默认 Fairy 助手不可删除", "The default Fairy assistant cannot be deleted"))
 		}
 		botMCPs, mcpErr := tx.ListBotMCPServers(ctx, userID, botID)
 		if mcpErr != nil {
@@ -548,7 +548,7 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 		hadBotMCP = len(botMCPs) > 0
 		if err := tx.DeleteBotIsolated(ctx, userID, botID); err != nil {
 			if errors.Is(err, store.ErrDefaultBotProtected) {
-				return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, "默认 Fairy 助手不可删除")
+				return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, httpx.LocaleText(ctx, "默认 Fairy 助手不可删除", "The default Fairy assistant cannot be deleted"))
 			}
 			if errors.Is(err, store.ErrNotFound) {
 				return httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")

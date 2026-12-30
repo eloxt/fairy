@@ -50,6 +50,7 @@ type questionContinuation struct {
 	PersistedCitationCount  int                       `json:"persisted_citation_count,omitempty"`
 	PersistedUIBlockCount   int                       `json:"persisted_ui_block_count,omitempty"`
 	PersistedTodoItemCount  int                       `json:"persisted_todo_item_count,omitempty"`
+	RequestLocale           string                    `json:"request_locale,omitempty"`
 }
 
 func (s *Service) finalizeAwaitingQuestion(
@@ -108,6 +109,7 @@ func (s *Service) finalizeAwaitingQuestion(
 		PersistedToolTraceCount: len(result.ToolTraces),
 		PersistedUIBlockCount:   len(result.UIBlocks),
 		PersistedTodoItemCount:  len(result.TodoItems),
+		RequestLocale:           httpx.LocaleFromContext(ctx),
 	})
 	if err != nil {
 		s.finalizeFailed(ctx, rs, bot, tracker, result, recallMeta, allMemEvents, fmt.Errorf("marshal question continuation: %w", err), nil, releaseLock, publishEvent)
@@ -174,7 +176,7 @@ func (s *Service) finalizeAwaitingQuestion(
 
 		preview = previewSnippet(assistantMsg.Content)
 		if preview == "" {
-			preview = previewSnippet(fmt.Sprintf("[待回答] %s", pending.Questions[0].Prompt))
+			preview = previewSnippet(fmt.Sprintf(httpx.LocaleText(ctx, "[待回答] %s", "[Pending question] %s"), pending.Questions[0].Prompt))
 		}
 		at := assistantMsg.UpdatedAt
 		if txErr = tx.UpdateBotLastMessage(ctx, bot.UserID, bot.ID, assistantMsg.Seq, &at, preview); txErr != nil {
@@ -295,14 +297,14 @@ func (s *Service) AnswerToolQuestion(ctx context.Context, userID, questionID str
 			return protocol.QuestionDecisionResponse{}, httpx.NewErrorWithDetails(
 				http.StatusConflict,
 				protocol.ErrConflict,
-				"该提问卡片已过期",
+				httpx.LocaleText(ctx, "该提问卡片已过期", "This question card has expired"),
 				map[string]any{"question": dto},
 			)
 		}
 		return protocol.QuestionDecisionResponse{}, httpx.NewErrorWithDetails(
 			http.StatusConflict,
 			protocol.ErrConflict,
-			fmt.Sprintf("该提问卡片已处于 %s 状态，无法重复提交", answeredRow.Status),
+			fmt.Sprintf(httpx.LocaleText(ctx, "该提问卡片已处于 %s 状态，无法重复提交", "This question card is already in %s status and cannot be submitted again"), answeredRow.Status),
 			map[string]any{"question": dto},
 		)
 	}
@@ -339,14 +341,14 @@ func (s *Service) CancelToolQuestion(ctx context.Context, userID, questionID str
 			return protocol.QuestionDecisionResponse{}, httpx.NewErrorWithDetails(
 				http.StatusConflict,
 				protocol.ErrConflict,
-				"该提问卡片已过期",
+				httpx.LocaleText(ctx, "该提问卡片已过期", "This question card has expired"),
 				map[string]any{"question": dto},
 			)
 		}
 		return protocol.QuestionDecisionResponse{}, httpx.NewErrorWithDetails(
 			http.StatusConflict,
 			protocol.ErrConflict,
-			fmt.Sprintf("该提问卡片已处于 %s 状态，无法取消", row.Status),
+			fmt.Sprintf(httpx.LocaleText(ctx, "该提问卡片已处于 %s 状态，无法取消", "This question card is already in %s status and cannot be canceled"), row.Status),
 			map[string]any{"question": dto},
 		)
 	}
@@ -601,7 +603,13 @@ func (s *Service) maybeLaunchQuestionResume(
 		clientInstanceID = strings.TrimSpace(cont.ClientInstanceID)
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	resumeLocale := protocol.DefaultLocale
+	if httpx.HasLocaleInContext(ctx) {
+		resumeLocale = httpx.LocaleFromContext(ctx)
+	} else if strings.TrimSpace(cont.RequestLocale) != "" {
+		resumeLocale = protocol.ResolveLocale(cont.RequestLocale)
+	}
+	runCtx, cancel := context.WithCancel(httpx.WithLocale(context.Background(), resumeLocale))
 	rs := newRunState(resumeRunID, bot.UserID, bot.ID, runStartedAsstID, cancel)
 	s.runsMu.Lock()
 	s.pruneExpiredRunsLocked()
@@ -633,7 +641,7 @@ func (s *Service) executeQuestionResumeRun(
 	resumedMsgs []llm.ChatMessage,
 	clientInstanceID string,
 ) {
-	bgCtx := context.Background()
+	bgCtx := httpx.WithLocale(context.Background(), httpx.LocaleFromContext(runCtx))
 	priorBubbleCount := cont.SentBubbleCount
 	if priorBubbleCount == 0 && cont.Pending.SentBubbleCount > 0 {
 		priorBubbleCount = cont.Pending.SentBubbleCount

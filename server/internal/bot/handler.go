@@ -19,7 +19,7 @@ func NewHandler(svc *Service, authSvc *auth.Service) *Handler {
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	active := func(fn http.HandlerFunc) http.Handler {
-		return h.authSvc.Authenticate(false, fn)
+		return httpx.LocaleMiddleware(h.authSvc.Authenticate(false, fn))
 	}
 	mux.Handle("GET /v1/models", active(h.handleListModels))
 	mux.Handle("GET /v1/bots", active(h.handleListBots))

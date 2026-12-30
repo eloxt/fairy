@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 )
@@ -44,11 +45,11 @@ func (p *ToolProvider) Descriptors(ctx context.Context, _ agent.ExecutionContext
 			RiskLevel:      agent.RiskL1Read,
 			AlwaysLoaded:   true,
 			CompanionTools: []string{"web_fetch"},
-			DisplayLabel:   "联网搜索",
-			RunningLabel:   "正在联网搜索…",
-			ActionLabel:    "联网搜索",
+			DisplayLabel:   httpx.LocaleText(ctx, "联网搜索", "Web search"),
+			RunningLabel:   httpx.LocaleText(ctx, "正在联网搜索…", "Searching the web…"),
+			ActionLabel:    httpx.LocaleText(ctx, "联网搜索", "Web search"),
 			CapsuleMode:    agent.CapsuleModeHidden,
-			DomainGroup:    "联网搜索",
+			DomainGroup:    httpx.LocaleText(ctx, "联网搜索", "Web Search"),
 			SearchKeywords: []string{"搜索", "联网", "网页", "新闻", "最新", "search", "web", "google"},
 			Definition:     webSearchDef(),
 		})
@@ -60,33 +61,33 @@ func (p *ToolProvider) Descriptors(ctx context.Context, _ agent.ExecutionContext
 		Target:         agent.ExecutionTargetServer,
 		RiskLevel:      agent.RiskL1Read,
 		AlwaysLoaded:   false,
-		DisplayLabel:   "抓取网页正文",
-		RunningLabel:   "正在读取网页…",
-		ActionLabel:    "读取了网页",
+		DisplayLabel:   httpx.LocaleText(ctx, "抓取网页正文", "Fetch webpage"),
+		RunningLabel:   httpx.LocaleText(ctx, "正在读取网页…", "Reading webpage…"),
+		ActionLabel:    httpx.LocaleText(ctx, "读取了网页", "Read webpage"),
 		CapsuleMode:    agent.CapsuleModeHidden,
-		DomainGroup:    "联网浏览",
+		DomainGroup:    httpx.LocaleText(ctx, "联网浏览", "Web Browsing"),
 		SearchKeywords: []string{"网页", "链接", "抓取", "打开", "阅读", "正文", "url", "http", "https", "webpage", "article", "fetch"},
 		Definition:     webFetchDef(),
 	})
 	return out
 }
 
-func (p *ToolProvider) InspectTool(_ context.Context, _ agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
+func (p *ToolProvider) InspectTool(ctx context.Context, _ agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
 	switch call.Name {
 	case "web_search":
 		return agent.ToolCallInspection{
 			Found:            true,
 			SourceKey:        "internal:web_search",
-			ServiceLabel:     "联网搜索",
-			DisplayStatus:    "正在联网搜索…",
+			ServiceLabel:     httpx.LocaleText(ctx, "联网搜索", "Web search"),
+			DisplayStatus:    httpx.LocaleText(ctx, "正在联网搜索…", "Searching the web…"),
 			RequiresApproval: false,
 		}
 	case "web_fetch":
 		return agent.ToolCallInspection{
 			Found:            true,
 			SourceKey:        "internal:web_fetch",
-			ServiceLabel:     "网页读取",
-			DisplayStatus:    "正在读取网页…",
+			ServiceLabel:     httpx.LocaleText(ctx, "网页读取", "Webpage reader"),
+			DisplayStatus:    httpx.LocaleText(ctx, "正在读取网页…", "Reading webpage…"),
 			RequiresApproval: false,
 		}
 	default:
@@ -120,14 +121,15 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 			UserID:         execCtx.UserID,
 		})
 		if err != nil {
-			return agent.ToolExecutionResult{Content: sanitizeWebToolError(err), IsError: true}, err
+			return agent.ToolExecutionResult{Content: sanitizeWebToolErrorCtx(ctx, err), IsError: true}, err
 		}
+		query := strings.TrimSpace(args.Query)
 		return agent.ToolExecutionResult{
 			Content:      out.Formatted,
-			Summary:      fmt.Sprintf("已联网搜索「%s」，返回 %d 条结果", strings.TrimSpace(args.Query), len(out.Results)),
+			Summary:      fmt.Sprintf(httpx.LocaleText(ctx, "已联网搜索「%s」，返回 %d 条结果", "Searched the web for \"%s\", returned %d results"), query, len(out.Results)),
 			CapsuleMode:  agent.CapsuleModeHidden,
-			RunningLabel: fmt.Sprintf("正在搜索「%s」…", strings.TrimSpace(args.Query)),
-			ActionLabel:  fmt.Sprintf("联网搜索「%s」", strings.TrimSpace(args.Query)),
+			RunningLabel: fmt.Sprintf(httpx.LocaleText(ctx, "正在搜索「%s」…", "Searching \"%s\"…"), query),
+			ActionLabel:  fmt.Sprintf(httpx.LocaleText(ctx, "联网搜索「%s」", "Searched \"%s\""), query),
 		}, nil
 
 	case "web_fetch":
@@ -140,7 +142,7 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 		}
 		out, err := p.svc.Fetch(ctx, args.URL, args.Focus, execCtx.Model)
 		if err != nil {
-			return agent.ToolExecutionResult{Content: sanitizeWebToolError(err), IsError: true}, err
+			return agent.ToolExecutionResult{Content: sanitizeWebToolErrorCtx(ctx, err), IsError: true}, err
 		}
 		domain := extractDomain(out.FinalURL)
 		label := domain
@@ -149,11 +151,11 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 		}
 		return agent.ToolExecutionResult{
 			Content:         out.Content,
-			Summary:         fmt.Sprintf("已读取网页 %s", label),
+			Summary:         fmt.Sprintf(httpx.LocaleText(ctx, "已读取网页 %s", "Read webpage %s"), label),
 			OutputTruncated: out.Truncated,
 			CapsuleMode:     agent.CapsuleModeHidden,
-			RunningLabel:    fmt.Sprintf("正在读取 %s…", label),
-			ActionLabel:     fmt.Sprintf("读取了 %s", label),
+			RunningLabel:    fmt.Sprintf(httpx.LocaleText(ctx, "正在读取 %s…", "Reading %s…"), label),
+			ActionLabel:     fmt.Sprintf(httpx.LocaleText(ctx, "读取了 %s", "Read %s"), label),
 		}, nil
 
 	default:
@@ -162,23 +164,29 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 }
 
 func sanitizeWebToolError(err error) string {
+	return sanitizeWebToolErrorCtx(context.Background(), err)
+}
+
+func sanitizeWebToolErrorCtx(ctx context.Context, err error) string {
 	if err == nil {
 		return ""
 	}
+	loc := httpx.LocaleFromContext(ctx)
+	blockedMsg := ssrfguard.UserMessageForLocale(ssrfguard.ErrSSRFBlocked, loc)
 	if errors.Is(err, ssrfguard.ErrSSRFBlocked) {
-		msg := ssrfguard.UserMessage(err)
+		msg := ssrfguard.UserMessageForLocale(err, loc)
 		switch msg {
-		case "", ssrfguard.MsgPrivateNotAllowed:
-			return ssrfguard.MsgBlockedSecurity
+		case "", ssrfguard.MsgPrivateNotAllowed, ssrfguard.MsgPrivateNotAllowedEn:
+			return blockedMsg
 		default:
 			return msg
 		}
 	}
 	if errors.Is(err, ssrfguard.ErrRedirectDisallowed) {
-		if msg := ssrfguard.UserMessage(err); msg != "" {
+		if msg := ssrfguard.UserMessageForLocale(err, loc); msg != "" {
 			return msg
 		}
-		return ssrfguard.MsgBlockedSecurity
+		return blockedMsg
 	}
 	return err.Error()
 }

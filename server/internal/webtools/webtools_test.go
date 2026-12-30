@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -408,5 +409,121 @@ func TestV218_Exa_SecurityGuards_LegacyFallback_SameOrigin_SSRF_AndRedirectBlock
 	svcRedir := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(redirClient))
 	if _, err := svcRedir.Search(ctx, "redirect test", 1); !errors.Is(err, ssrfguard.ErrRedirectDisallowed) {
 		t.Fatalf("expected ErrRedirectDisallowed on 3xx response, got %v", err)
+	}
+}
+
+func containsHanWebTools(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestV32_R2_P1_4_WebToolsProvider_BilingualAndZeroHanErrors(t *testing.T) {
+	zhCtx := httpx.WithLocale(context.Background(), protocol.LocaleZhCN)
+	enCtx := httpx.WithLocale(context.Background(), protocol.LocaleEn)
+
+	exaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"title":"Go Blog","url":"https://go.dev/blog","highlights":["Hello Go"]}]}`))
+	}))
+	defer exaSrv.Close()
+
+	st := store.NewMemoryStore()
+	svc := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(newMockExaClient(exaSrv)))
+	if _, err := svc.UpdateConfig(zhCtx, protocol.UpdateWebSearchConfigRequest{
+		Enabled: true,
+		APIKey:  "exa-bilingual-test-key",
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+	prov := svc.NewToolProvider()
+
+	// 1. Descriptors: zh-CN vs en (zero Han for en).
+	zhDescs := prov.Descriptors(zhCtx, agent.ExecutionContext{})
+	enDescs := prov.Descriptors(enCtx, agent.ExecutionContext{})
+	if len(zhDescs) != 2 || len(enDescs) != 2 {
+		t.Fatalf("expected 2 descriptors, got zh=%d en=%d", len(zhDescs), len(enDescs))
+	}
+	if zhDescs[0].RunningLabel != "正在联网搜索…" || zhDescs[1].RunningLabel != "正在读取网页…" {
+		t.Fatalf("unexpected zh descriptors: %+v", zhDescs)
+	}
+	for _, d := range enDescs {
+		for _, field := range []string{d.DisplayLabel, d.RunningLabel, d.ActionLabel, d.DomainGroup} {
+			if field == "" || containsHanWebTools(field) {
+				t.Fatalf("en descriptor %s has empty or Han label: %q", d.ID, field)
+			}
+		}
+	}
+
+	// 2. InspectTool: zh-CN vs en (zero Han for en).
+	for _, toolName := range []string{"web_search", "web_fetch"} {
+		zhInsp := prov.InspectTool(zhCtx, agent.ExecutionContext{}, llm.ToolCall{Name: toolName})
+		enInsp := prov.InspectTool(enCtx, agent.ExecutionContext{}, llm.ToolCall{Name: toolName})
+		if !zhInsp.Found || !enInsp.Found {
+			t.Fatalf("InspectTool(%s) not found", toolName)
+		}
+		if !containsHanWebTools(zhInsp.DisplayStatus) {
+			t.Fatalf("expected Chinese DisplayStatus for %s, got %q", toolName, zhInsp.DisplayStatus)
+		}
+		if containsHanWebTools(enInsp.ServiceLabel) || containsHanWebTools(enInsp.DisplayStatus) {
+			t.Fatalf("en InspectTool(%s) leaked Han: %+v", toolName, enInsp)
+		}
+	}
+
+	// 3. Execute web_search success: zh-CN vs en.
+	argsJSON, _ := json.Marshal(map[string]any{"query": "golang 1.25"})
+	zhRes, err := prov.Execute(zhCtx, agent.ExecutionContext{}, llm.ToolCall{ID: "tc-zh", Name: "web_search", Arguments: argsJSON})
+	if err != nil {
+		t.Fatalf("zh web_search Execute: %v", err)
+	}
+	if !strings.Contains(zhRes.Summary, "已联网搜索") || !strings.Contains(zhRes.RunningLabel, "正在搜索") {
+		t.Fatalf("unexpected zh web_search result labels: %+v", zhRes)
+	}
+	enRes, err := prov.Execute(enCtx, agent.ExecutionContext{}, llm.ToolCall{ID: "tc-en", Name: "web_search", Arguments: argsJSON})
+	if err != nil {
+		t.Fatalf("en web_search Execute: %v", err)
+	}
+	for _, field := range []string{enRes.Summary, enRes.RunningLabel, enRes.ActionLabel} {
+		if field == "" || containsHanWebTools(field) {
+			t.Fatalf("en web_search leaked Han or empty label: %q", field)
+		}
+	}
+
+	// 4. Execute web_search 3xx redirect error under en -> zero Han (sanitizeWebToolErrorCtx).
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://attacker.example.com/steal", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+	redirClient := newMockExaClient(redirectSrv)
+	redirClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	svcRedir := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(redirClient))
+	provRedir := svcRedir.NewToolProvider()
+	errRes, execErr := provRedir.Execute(enCtx, agent.ExecutionContext{}, llm.ToolCall{ID: "tc-redir", Name: "web_search", Arguments: argsJSON})
+	if execErr == nil || !errRes.IsError {
+		t.Fatalf("expected web_search redirect error, got res=%+v err=%v", errRes, execErr)
+	}
+	if containsHanWebTools(errRes.Content) {
+		t.Fatalf("en web_search redirect error leaked Han: %q", errRes.Content)
+	}
+	if errRes.Content != ssrfguard.MsgRedirectDisallowedEn {
+		t.Fatalf("en web_search redirect error = %q, want %q", errRes.Content, ssrfguard.MsgRedirectDisallowedEn)
+	}
+
+	// 5. Execute web_fetch SSRF private IP error under en -> zero Han.
+	fetchArgs, _ := json.Marshal(map[string]any{"url": "http://127.0.0.1/internal"})
+	fetchErrRes, fetchErr := prov.Execute(enCtx, agent.ExecutionContext{}, llm.ToolCall{ID: "tc-ssrf", Name: "web_fetch", Arguments: fetchArgs})
+	if fetchErr == nil || !fetchErrRes.IsError {
+		t.Fatalf("expected web_fetch SSRF error, got res=%+v err=%v", fetchErrRes, fetchErr)
+	}
+	if containsHanWebTools(fetchErrRes.Content) {
+		t.Fatalf("en web_fetch SSRF error leaked Han: %q", fetchErrRes.Content)
+	}
+	if fetchErrRes.Content != ssrfguard.MsgBlockedSecurityEn {
+		t.Fatalf("en web_fetch SSRF error = %q, want %q", fetchErrRes.Content, ssrfguard.MsgBlockedSecurityEn)
 	}
 }

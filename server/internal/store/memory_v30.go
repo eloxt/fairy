@@ -21,6 +21,7 @@ func (m *MemoryStore) UpsertPushToken(_ context.Context, tok UserPushToken) (Use
 	if strings.TrimSpace(tok.Timezone) == "" {
 		tok.Timezone = "UTC"
 	}
+	tok.Locale = protocol.NormalizeLocale(tok.Locale)
 
 	// Remove stale tokens previously bound to the same session (token rotation cleanup).
 	for id, existing := range m.state.pushTokens {
@@ -33,6 +34,7 @@ func (m *MemoryStore) UpsertPushToken(_ context.Context, tok UserPushToken) (Use
 	// atomically transfers ownership away from the previous account.
 	for id, existing := range m.state.pushTokens {
 		if existing.Platform == tok.Platform && existing.PushToken == tok.PushToken {
+			prevUserID := existing.UserID
 			existing.UserID = tok.UserID
 			existing.SessionID = tok.SessionID
 			existing.DeviceID = tok.DeviceID
@@ -42,6 +44,11 @@ func (m *MemoryStore) UpsertPushToken(_ context.Context, tok UserPushToken) (Use
 			existing.QuietStartHour = tok.QuietStartHour
 			existing.QuietEndHour = tok.QuietEndHour
 			existing.Timezone = tok.Timezone
+			if tok.Locale != "" {
+				existing.Locale = tok.Locale
+			} else if prevUserID != tok.UserID {
+				existing.Locale = ""
+			}
 			existing.UpdatedAt = now
 			m.state.pushTokens[id] = existing
 			return existing, nil

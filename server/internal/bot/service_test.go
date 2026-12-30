@@ -93,6 +93,11 @@ func TestBotService_LegacyFallbackAndDefaultProtection(t *testing.T) {
 	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusForbidden || appErr.Code != protocol.ErrDefaultBotProtected || appErr.Message != "默认 Fairy 助手不可删除" {
 		t.Fatalf("expected 403 ERR_DEFAULT_BOT_PROTECTED when deleting default bot, got %v", err)
 	}
+	errEn := svc.DeleteBot(httpx.WithLocale(ctx, protocol.LocaleEn), userID, defBot.ID)
+	var appErrEn *httpx.AppError
+	if !errors.As(errEn, &appErrEn) || appErrEn.HTTPStatus != http.StatusForbidden || appErrEn.Code != protocol.ErrDefaultBotProtected || appErrEn.Message != "The default Fairy assistant cannot be deleted" {
+		t.Fatalf("expected localized English ERR_DEFAULT_BOT_PROTECTED, got %v", errEn)
+	}
 
 	// Legacy bot with emoji avatar, empty avatar_color, old model_id, auto_memory_enabled=false, old system_prompt/bio.
 	oldModelID := "old-model-id"

@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 28 {
-		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 29 {
+		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -1008,8 +1008,8 @@ func TestEmbeddedMigration0025V218ExaWebSearch(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 28 {
-		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 29 {
+		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0025_v218_exa_web_search.sql")
@@ -1056,8 +1056,8 @@ func TestEmbeddedMigration0026V30MobileFoundation(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 28 {
-		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 29 {
+		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0026_v30_mobile_foundation.sql")
@@ -1129,8 +1129,8 @@ func TestEmbeddedMigration0028V220OAuthConnectorIcons(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 28 {
-		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 29 {
+		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0028_v220_oauth_connector_icons.sql")
@@ -1159,6 +1159,43 @@ func TestEmbeddedMigration0028V220OAuthConnectorIcons(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0028_v220_oauth_connector_icons.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0029V32PushTokenLocale(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlFiles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlFiles = append(sqlFiles, e.Name())
+		}
+	}
+	if len(sqlFiles) != 29 {
+		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
+	}
+
+	raw, err := Files.ReadFile("0029_v32_push_token_locale.sql")
+	if err != nil {
+		t.Fatalf("read 0029_v32_push_token_locale.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY", "DROP COLUMN", "DROP TABLE", "TABLE_SCHEMA = 'PUBLIC'", "NSPNAME = 'PUBLIC'"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0029_v32_push_token_locale.sql must not contain %q", forbidden)
+		}
+	}
+	required := []string{
+		"ALTER TABLE user_push_tokens",
+		"ADD COLUMN IF NOT EXISTS locale TEXT NOT NULL DEFAULT ''",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0029_v32_push_token_locale.sql missing expected fragment: %s", needle)
 		}
 	}
 }

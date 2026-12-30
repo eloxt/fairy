@@ -363,7 +363,7 @@ func (s *Service) resolveClientPresenceForTurn(ctx context.Context, bot store.Bo
 			InstanceID:   target,
 			Online:       true,
 			Platform:     caps.Platform,
-			DeviceName:   rec.EffectiveDeviceName(),
+			DeviceName:   rec.EffectiveDeviceNameForLocale(httpx.LocaleFromContext(ctx)),
 			Capabilities: &caps,
 		}
 	}
@@ -379,7 +379,7 @@ func (s *Service) resolveClientPresenceForTurn(ctx context.Context, bot store.Bo
 			InstanceID:   caller,
 			Online:       true,
 			Platform:     caps.Platform,
-			DeviceName:   rec.EffectiveDeviceName(),
+			DeviceName:   rec.EffectiveDeviceNameForLocale(httpx.LocaleFromContext(ctx)),
 			Capabilities: &caps,
 		}
 	}
@@ -399,7 +399,7 @@ func (s *Service) resolveClientPresenceForTurn(ctx context.Context, bot store.Bo
 			InstanceID:         devices[0].InstanceID,
 			Online:             true,
 			Platform:           caps.Platform,
-			DeviceName:         rec.EffectiveDeviceName(),
+			DeviceName:         rec.EffectiveDeviceNameForLocale(httpx.LocaleFromContext(ctx)),
 			Capabilities:       &caps,
 			OnlineDesktopCount: 1,
 		}
@@ -763,7 +763,7 @@ func (s *Service) sendMessageWithOptions(ctx context.Context, userID, botID stri
 	} else {
 		routing = s.resolveClientPresenceForTurn(ctx, bot, clientInstanceID, req.TargetClientInstanceID)
 	}
-	s.launchRun(bot, model, userMsg, runID, false, effectiveTZ, ClientTimezoneFromContext(ctx), routing, convergedQuestions, ephemeralCtx, unattended)
+	s.launchRun(bot, model, userMsg, runID, false, effectiveTZ, ClientTimezoneFromContext(ctx), httpx.LocaleFromContext(ctx), routing, convergedQuestions, ephemeralCtx, unattended)
 
 	return protocol.SendMessageResponse{
 		UserMessage:              userDTO,
@@ -1128,7 +1128,7 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 	}
 	releaseLockOnErr = false
 	retryRouting := s.resolveClientPresenceForTurn(ctx, bot, ClientInstanceIDFromContext(ctx), "")
-	s.launchRun(bot, model, userMsg, runID, true, effectiveTZ, ClientTimezoneFromContext(ctx), retryRouting, nil, nil, false)
+	s.launchRun(bot, model, userMsg, runID, true, effectiveTZ, ClientTimezoneFromContext(ctx), httpx.LocaleFromContext(ctx), retryRouting, nil, nil, false)
 
 	return protocol.SendMessageResponse{
 		UserMessage:              s.enrichMessageDTO(ctx, userMsg),
@@ -1404,8 +1404,8 @@ func (s *Service) releaseSingleFlight(ctx context.Context, userID, botID, runID 
 	}
 }
 
-func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, runID string, isRetry bool, effectiveTZ string, clientTZ string, routing resolvedClientRouting, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
-	runCtx, cancel := context.WithCancel(context.Background())
+func (s *Service) launchRun(bot store.Bot, model store.Model, userMsg store.Message, runID string, isRetry bool, effectiveTZ string, clientTZ string, reqLocale string, routing resolvedClientRouting, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
+	runCtx, cancel := context.WithCancel(httpx.WithLocale(context.Background(), reqLocale))
 	rs := newRunState(runID, bot.UserID, bot.ID, "", cancel)
 
 	s.runsMu.Lock()
@@ -1440,7 +1440,7 @@ func (s *Service) pruneExpiredRunsLocked() {
 }
 
 func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot, model store.Model, userMsg store.Message, isRetry bool, effectiveTZ string, clientTZ string, routing resolvedClientRouting, convergedQuestions []store.ToolQuestion, ephemeralCtx *chatctx.EphemeralContext, unattended bool) {
-	bgCtx := context.Background()
+	bgCtx := httpx.WithLocale(context.Background(), httpx.LocaleFromContext(runCtx))
 	tracker := newTurnBubbleTracker(s, turnBubbleTrackerConfig{
 		UserID:              bot.UserID,
 		BotID:               bot.ID,

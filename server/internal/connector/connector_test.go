@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/config"
@@ -1776,4 +1777,317 @@ func TestR2_P2_1_ManualModePathBasedIssAllowedAndAutoModeStrictPathRejected(t *t
 	if !cbExact.Success {
 		t.Fatalf("R2-P2-1: auto-discovery mode must accept exact matching iss, got %+v", cbExact)
 	}
+}
+
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestV32_HumanizeMCPApprovalAndLocaleAwareProvider(t *testing.T) {
+	tool := protocol.MCPToolMeta{
+		Name:  "create_issue",
+		Title: "Create Issue",
+	}
+	rawArgs := json.RawMessage(`{"title":"Fix login","repo":"fairy","draft":true,"tags":["bug","i18n"]}`)
+
+	// 1. Direct HumanizeMCPApprovalForLocale checks
+	zhTitle, zhFields, zhRisk := HumanizeMCPApprovalForLocale("GitHub", tool, false, rawArgs, protocol.LocaleZhCN)
+	if zhTitle != "在 GitHub 执行「Create Issue」" || zhRisk != protocol.ToolApprovalRiskWrite {
+		t.Fatalf("zh HumanizeMCPApproval = (%q, %v)", zhTitle, zhRisk)
+	}
+	enTitle, enFields, enRisk := HumanizeMCPApprovalForLocale("GitHub", tool, true, rawArgs, protocol.LocaleEn)
+	if enTitle != `Run "Create Issue" in GitHub` || enRisk != protocol.ToolApprovalRiskDestructive {
+		t.Fatalf("en HumanizeMCPApproval = (%q, %v)", enTitle, enRisk)
+	}
+	if containsHanRune(enTitle) {
+		t.Fatalf("en HumanizeMCPApproval title leaked Han runes: %q", enTitle)
+	}
+	enFieldMap := map[string]string{}
+	for _, f := range enFields {
+		if containsHanRune(f.Label) || containsHanRune(f.Value) {
+			t.Fatalf("en field leaked Han runes: %+v", f)
+		}
+		enFieldMap[f.Label] = f.Value
+	}
+	if enFieldMap["Title"] != "Fix login" || enFieldMap["Repository"] != "fairy" || enFieldMap["Draft"] != "Yes" || enFieldMap["Tags"] != "bug, i18n" {
+		t.Fatalf("unexpected en fields: %+v", enFields)
+	}
+	if len(zhFields) != len(enFields) {
+		t.Fatalf("zh/en field count mismatch: %d vs %d", len(zhFields), len(enFields))
+	}
+
+	// Empty args fallback label ("操作" vs "Action")
+	_, emptyZh, _ := HumanizeMCPApprovalForLocale("GitHub", tool, false, nil, protocol.LocaleZhCN)
+	_, emptyEn, _ := HumanizeMCPApprovalForLocale("GitHub", tool, false, nil, protocol.LocaleEn)
+	if len(emptyZh) != 1 || emptyZh[0].Label != "操作" {
+		t.Fatalf("empty zh fields = %+v", emptyZh)
+	}
+	if len(emptyEn) != 1 || emptyEn[0].Label != "Action" {
+		t.Fatalf("empty en fields = %+v", emptyEn)
+	}
+
+	// 2. ExternalToolProvider.InspectTool & validation errors honor ctx locale without changing structured fields or error codes.
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	user, bot := seedActiveUserAndBot(t, st, "v32-i18n@fairy.test")
+	now := time.Now().UTC()
+	uid := user.ID
+	srvRow, err := st.CreateMCPServer(context.Background(), store.MCPServer{
+		ID:          "srv-i18n-1",
+		Scope:       protocol.MCPScopeUser,
+		OwnerUserID: &uid,
+		Name:        "Linear",
+		EndpointURL: "https://mcp.linear.app/mcp",
+		Transport:   protocol.MCPTransportStreamableHTTP,
+		IsEnabled:   true,
+		DiscoveredTools: []protocol.MCPToolMeta{
+			{
+				Name:  "create_issue",
+				Title: "Create Issue",
+				InputSchema: map[string]any{
+					"type":       "object",
+					"properties": map[string]any{"title": map[string]any{"type": "string"}},
+				},
+			},
+		},
+		ToolCount: 1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("CreateMCPServer: %v", err)
+	}
+
+	prov := svc.NewToolProvider()
+	safeToolName := mcpclient.SafeToolName(srvRow.ID, "create_issue")
+	enCtx := httpx.WithLocale(context.Background(), protocol.LocaleEn)
+	zhCtx := httpx.WithLocale(context.Background(), protocol.LocaleZhCN)
+
+	inspEn := prov.InspectTool(enCtx, agent.ExecutionContext{UserID: user.ID, BotID: bot.ID}, llm.ToolCall{
+		ID:        "c1",
+		Name:      safeToolName,
+		Arguments: json.RawMessage(`{"title":"Ship V3.2"}`),
+	})
+	if !inspEn.Found || !inspEn.RequiresApproval {
+		t.Fatalf("expected Found & RequiresApproval, got %+v", inspEn)
+	}
+	if inspEn.SourceKey != protocol.MCPSourceKey(srvRow.ID) || inspEn.ServiceLabel != "Linear" {
+		t.Fatalf("structured identifiers must remain intact: %+v", inspEn)
+	}
+	if inspEn.HumanTitle != `Run "Create Issue" in Linear` || inspEn.DisplayStatus != "Using Linear…" || containsHanRune(inspEn.HumanTitle) || containsHanRune(inspEn.DisplayStatus) {
+		t.Fatalf("expected English approval inspection, got %+v", inspEn)
+	}
+
+	inspZh := prov.InspectTool(zhCtx, agent.ExecutionContext{UserID: user.ID, BotID: bot.ID}, llm.ToolCall{
+		ID:        "c1",
+		Name:      safeToolName,
+		Arguments: json.RawMessage(`{"title":"Ship V3.2"}`),
+	})
+	if inspZh.HumanTitle != "在 Linear 执行「Create Issue」" || inspZh.DisplayStatus != "正在使用 Linear…" {
+		t.Fatalf("expected Chinese approval inspection, got %+v", inspZh)
+	}
+
+	// 3. Validation error under en context returns English message while keeping protocol.ErrValidation code intact.
+	_, sseErr := svc.CreateUserMCPServer(enCtx, user.ID, protocol.CreateMCPServerRequest{
+		Name:        "Bad SSE",
+		EndpointURL: "https://mcp.example.com/sse",
+		Transport:   "sse",
+	})
+	var appErr *httpx.AppError
+	if !errors.As(sseErr, &appErr) || appErr.Code != protocol.ErrValidation {
+		t.Fatalf("expected ErrValidation for SSE, got %v", sseErr)
+	}
+	if appErr.Message != msgSSERemovedEn || containsHanRune(appErr.Message) {
+		t.Fatalf("expected English SSE error message, got %q", appErr.Message)
+	}
+}
+
+func TestV32_R2_P1_3_And_P2_2_OAuthCallbackHTMLEnglishZeroHanAndSecondaryErrors(t *testing.T) {
+	ctx := context.Background()
+	enCtx := httpx.WithLocale(ctx, protocol.LocaleEn)
+
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "r2-en-admin@fairy.test")
+	user, _ := seedActiveUserAndBot(t, st, "r2-en-user@fairy.test")
+
+	var failToken bool
+	var failTools bool
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			if failToken {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "en-tok", "expires_in": 3600})
+		case "/mcp":
+			if failTools {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	appDTO, err := svc.CreateAdminOAuthApp(enCtx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Notion Workspace",
+		MCPEndpointURL:      mockSrv.URL + "/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "en-cid",
+		ManualAuthEndpoint:  mockSrv.URL + "/auth",
+		ManualTokenEndpoint: mockSrv.URL + "/token",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp: %v", err)
+	}
+
+	h := NewHandler(svc, nil)
+	callCallback := func(query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v1/oauth/callback?"+query, nil)
+		req.Header.Set(protocol.HeaderAcceptLanguage, "en-US,en;q=0.9")
+		rr := httptest.NewRecorder()
+		h.handleOAuthCallback(rr, req)
+		return rr
+	}
+	assertEnglishHTML := func(t *testing.T, label string, rr *httptest.ResponseRecorder, wantStatus int) {
+		t.Helper()
+		if rr.Code != wantStatus {
+			t.Fatalf("%s: status = %d, want %d; body=%s", label, rr.Code, wantStatus, rr.Body.String())
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, `<html lang="en">`) {
+			t.Fatalf("%s: expected <html lang=\"en\">, got: %s", label, body)
+		}
+		if containsHanRune(body) {
+			t.Fatalf("%s: English OAuth callback HTML leaked Han characters: %s", label, body)
+		}
+	}
+
+	// 1. Success callback HTML + replay
+	startOK, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth: %v", err)
+	}
+	uOK, _ := url.Parse(startOK.AuthorizeURL)
+	stateOK := uOK.Query().Get("state")
+	rrOK := callCallback("code=good-code&state=" + url.QueryEscape(stateOK))
+	assertEnglishHTML(t, "success", rrOK, http.StatusOK)
+	if !strings.Contains(rrOK.Body.String(), "Connected to Fairy") || !strings.Contains(rrOK.Body.String(), "Connected successfully") {
+		t.Fatalf("unexpected success HTML: %s", rrOK.Body.String())
+	}
+	rrReplay := callCallback("code=good-code&state=" + url.QueryEscape(stateOK))
+	assertEnglishHTML(t, "replay", rrReplay, http.StatusOK)
+
+	// 2. OAuth denied error
+	rrDenied := callCallback("error=access_denied&error_description=nope")
+	assertEnglishHTML(t, "denied", rrDenied, http.StatusBadRequest)
+
+	// 3. Missing params
+	rrMissing := callCallback("state=only-state")
+	assertEnglishHTML(t, "missing_params", rrMissing, http.StatusBadRequest)
+
+	// 4. Expired / invalid state
+	rrBadState := callCallback("code=abc&state=nonexistent-state")
+	assertEnglishHTML(t, "bad_state", rrBadState, http.StatusBadRequest)
+
+	// 5. RFC 9207 issuer mismatch
+	startIss, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth iss: %v", err)
+	}
+	uIss, _ := url.Parse(startIss.AuthorizeURL)
+	rrBadIss := callCallback("code=abc&state=" + url.QueryEscape(uIss.Query().Get("state")) + "&iss=" + url.QueryEscape("https://evil.example.com"))
+	assertEnglishHTML(t, "bad_iss", rrBadIss, http.StatusBadRequest)
+
+	// 6. Token exchange failure
+	failToken = true
+	startTokFail, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth tokFail: %v", err)
+	}
+	uTokFail, _ := url.Parse(startTokFail.AuthorizeURL)
+	rrTokFail := callCallback("code=bad-code&state=" + url.QueryEscape(uTokFail.Query().Get("state")))
+	assertEnglishHTML(t, "token_exchange_failed", rrTokFail, http.StatusBadRequest)
+	failToken = false
+
+	// 7. Tools/list sync failure during English callback -> stores English LastError
+	failTools = true
+	startSyncFail, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth syncFail: %v", err)
+	}
+	uSyncFail, _ := url.Parse(startSyncFail.AuthorizeURL)
+	rrSyncFail := callCallback("code=sync-code&state=" + url.QueryEscape(uSyncFail.Query().Get("state")))
+	assertEnglishHTML(t, "sync_retry_success_html", rrSyncFail, http.StatusOK)
+	connSync, err := st.GetUserOAuthConnection(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("GetUserOAuthConnection: %v", err)
+	}
+	if connSync.LastError != msgCallbackSyncRetryEn || containsHanRune(connSync.LastError) {
+		t.Fatalf("expected English callback sync retry LastError, got %q", connSync.LastError)
+	}
+	failTools = false
+
+	// 8. Disabled app callback
+	startDisabled, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth disabled: %v", err)
+	}
+	uDis, _ := url.Parse(startDisabled.AuthorizeURL)
+	isEnabledFalse := false
+	if _, err := svc.UpdateAdminOAuthApp(enCtx, admin.ID, appDTO.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Notion Workspace",
+		MCPEndpointURL:      mockSrv.URL + "/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "en-cid",
+		ManualAuthEndpoint:  mockSrv.URL + "/auth",
+		ManualTokenEndpoint: mockSrv.URL + "/token",
+		IsEnabled:           &isEnabledFalse,
+	}); err != nil {
+		t.Fatalf("disable app: %v", err)
+	}
+	rrDisabled := callCallback("code=abc&state=" + url.QueryEscape(uDis.Query().Get("state")))
+	assertEnglishHTML(t, "app_disabled", rrDisabled, http.StatusBadRequest)
+
+	// 9. Secondary error localization checks (preserving exact protocol.ErrorCode, zero Han).
+	assertEnAppErr := func(label string, err error, wantCode protocol.ErrorCode) {
+		t.Helper()
+		var ae *httpx.AppError
+		if !errors.As(err, &ae) {
+			t.Fatalf("%s: expected *httpx.AppError, got %v", label, err)
+		}
+		if ae.Code != wantCode {
+			t.Fatalf("%s: code = %q, want %q", label, ae.Code, wantCode)
+		}
+		if ae.Message == "" || containsHanRune(ae.Message) {
+			t.Fatalf("%s: English error message leaked Han or empty: %q", label, ae.Message)
+		}
+	}
+
+	_, err = svc.StartOAuth(enCtx, user.ID, "nonexistent-app")
+	assertEnAppErr("StartOAuth not found", err, protocol.ErrNotFound)
+	_, err = svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	assertEnAppErr("StartOAuth disabled", err, protocol.ErrValidation)
+
+	_, err = svc.SyncUserOAuthTools(enCtx, user.ID, "nonexistent-app")
+	assertEnAppErr("SyncUserOAuthTools not found", err, protocol.ErrNotFound)
+	_, err = svc.SyncUserOAuthTools(enCtx, user.ID, appDTO.ID)
+	assertEnAppErr("SyncUserOAuthTools disabled", err, protocol.ErrValidation)
+
+	err = svc.DisconnectOAuth(enCtx, user.ID, "")
+	assertEnAppErr("DisconnectOAuth empty appID", err, protocol.ErrValidation)
+	err = svc.DisconnectOAuth(enCtx, user.ID, "nonexistent-app")
+	assertEnAppErr("DisconnectOAuth not found", err, protocol.ErrNotFound)
 }

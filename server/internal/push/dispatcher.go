@@ -218,7 +218,13 @@ func (d *Dispatcher) deliver(ctx context.Context, n Notification) {
 			continue
 		}
 
-		res := sender.Send(ctx, tok, n, badge)
+		perDevice := n
+		if n.renderForLocale != nil {
+			loc := protocol.ResolveLocale(tok.Locale)
+			perDevice.Title, perDevice.Body = n.renderForLocale(loc)
+		}
+
+		res := sender.Send(ctx, tok, perDevice, badge)
 		if res.PermanentInvalid {
 			if _, delErr := d.store.DeletePushTokenByValue(ctx, tok.Platform, tok.PushToken); delErr != nil {
 				slog.Warn("push: delete permanently invalid token failed", "token_id", tok.ID, "error", delErr)
@@ -240,21 +246,17 @@ func (d *Dispatcher) deliver(ctx context.Context, n Notification) {
 	}
 }
 
-func resolvePushTitle(botName string) string {
+func resolvePushTitleForLocale(botName, locale string) string {
 	title := strings.TrimSpace(botName)
 	if title == "" {
 		return "Fairy"
 	}
-	return SanitizePushBody(title, 40)
+	return SanitizePushBodyForLocale(title, 40, locale)
 }
 
 func (d *Dispatcher) NotifyScheduleTriggered(userID, botID, botName, scheduleRunID, messageID, preview string) {
 	if d == nil || !d.active {
 		return
-	}
-	body := SanitizePushBody(preview, MaxPushBodyRunes)
-	if body == "" {
-		body = "收到一条定时提醒"
 	}
 	collapseID := ""
 	if strings.TrimSpace(scheduleRunID) != "" {
@@ -266,19 +268,18 @@ func (d *Dispatcher) NotifyScheduleTriggered(userID, botID, botName, scheduleRun
 		BotID:      botID,
 		BotName:    botName,
 		MessageID:  messageID,
-		Title:      resolvePushTitle(botName),
-		Body:       body,
+		Title:      resolvePushTitleForLocale(botName, protocol.DefaultLocale),
+		Body:       formatSchedulePushBody(preview, protocol.DefaultLocale),
 		CollapseID: collapseID,
+		renderForLocale: func(locale string) (string, string) {
+			return resolvePushTitleForLocale(botName, locale), formatSchedulePushBody(preview, locale)
+		},
 	})
 }
 
 func (d *Dispatcher) NotifyRunFinished(userID, botID, botName, runID, messageID, summary string) {
 	if d == nil || !d.active {
 		return
-	}
-	body := SanitizePushBody(summary, MaxPushBodyRunes)
-	if body == "" {
-		body = "回复已完成"
 	}
 	collapseID := ""
 	if strings.TrimSpace(runID) != "" {
@@ -290,9 +291,12 @@ func (d *Dispatcher) NotifyRunFinished(userID, botID, botName, runID, messageID,
 		BotID:      botID,
 		BotName:    botName,
 		MessageID:  messageID,
-		Title:      resolvePushTitle(botName),
-		Body:       body,
+		Title:      resolvePushTitleForLocale(botName, protocol.DefaultLocale),
+		Body:       formatRunFinishedPushBody(summary, protocol.DefaultLocale),
 		CollapseID: collapseID,
+		renderForLocale: func(locale string) (string, string) {
+			return resolvePushTitleForLocale(botName, locale), formatRunFinishedPushBody(summary, locale)
+		},
 	})
 }
 
@@ -312,11 +316,14 @@ func (d *Dispatcher) NotifyApprovalRequired(userID, botID, botName string, appro
 		BotName:    botName,
 		MessageID:  approval.MessageID,
 		ApprovalID: approval.ID,
-		Title:      resolvePushTitle(botName),
-		Body:       FormatApprovalPushBody(approval),
+		Title:      resolvePushTitleForLocale(botName, protocol.DefaultLocale),
+		Body:       FormatApprovalPushBodyForLocale(approval, protocol.DefaultLocale),
 		Category:   CategoryApproval,
 		CollapseID: "approval:" + approval.ID,
 		Expiration: exp,
+		renderForLocale: func(locale string) (string, string) {
+			return resolvePushTitleForLocale(botName, locale), FormatApprovalPushBodyForLocale(approval, locale)
+		},
 	})
 }
 
@@ -340,9 +347,12 @@ func (d *Dispatcher) NotifyQuestionRequired(userID, botID, botName string, quest
 		BotName:    botName,
 		MessageID:  question.MessageID,
 		QuestionID: question.ID,
-		Title:      resolvePushTitle(botName),
-		Body:       FormatQuestionPushBody(firstPrompt),
+		Title:      resolvePushTitleForLocale(botName, protocol.DefaultLocale),
+		Body:       FormatQuestionPushBodyForLocale(firstPrompt, protocol.DefaultLocale),
 		CollapseID: "question:" + question.ID,
 		Expiration: exp,
+		renderForLocale: func(locale string) (string, string) {
+			return resolvePushTitleForLocale(botName, locale), FormatQuestionPushBodyForLocale(firstPrompt, locale)
+		},
 	})
 }

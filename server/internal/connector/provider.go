@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/mcpclient"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -78,7 +79,7 @@ func (p *ExternalToolProvider) Descriptors(ctx context.Context, execCtx agent.Ex
 		}
 		domain := rt.ServiceLabel
 		if domain == "" {
-			domain = "外部扩展"
+			domain = httpx.LocaleText(ctx, "外部扩展", "External Extension")
 		}
 		out = append(out, agent.ToolDescriptor{
 			ID:             rt.LLMName,
@@ -143,7 +144,7 @@ func (p *ExternalToolProvider) InspectTool(ctx context.Context, execCtx agent.Ex
 			insp.UIMeta = meta
 		}
 		if reqApproval {
-			title, fields, risk := HumanizeMCPApproval(rt.ServiceLabel, rt.mcpTool, rt.mcpDestr, call.Arguments)
+			title, fields, risk := HumanizeMCPApprovalForLocale(rt.ServiceLabel, rt.mcpTool, rt.mcpDestr, call.Arguments, httpx.LocaleFromContext(ctx))
 			insp.HumanTitle = title
 			insp.HumanFields = fields
 			insp.RiskLevel = risk
@@ -214,33 +215,44 @@ func isMCPServerAllowedForBot(
 	policy protocol.PersonalMCPPolicyDTO,
 	sharedPrefs map[string]bool,
 ) error {
+	return isMCPServerAllowedForBotCtx(context.Background(), srv, userID, botID, policy, sharedPrefs)
+}
+
+func isMCPServerAllowedForBotCtx(
+	ctx context.Context,
+	srv store.MCPServer,
+	userID string,
+	botID string,
+	policy protocol.PersonalMCPPolicyDTO,
+	sharedPrefs map[string]bool,
+) error {
 	if !srv.IsEnabled {
-		return errors.New("该远端 MCP 服务已被停用")
+		return errors.New(httpx.LocaleText(ctx, "该远端 MCP 服务已被停用", "This remote MCP server is disabled"))
 	}
 	switch srv.Scope {
 	case protocol.MCPScopeGlobal:
 		if pref, ok := sharedPrefs[srv.ID]; ok && !pref {
-			return errors.New("您已关闭此共享服务，无法执行写入操作")
+			return errors.New(httpx.LocaleText(ctx, "您已关闭此共享服务，无法执行写入操作", "You have disabled this shared service and cannot run write actions"))
 		}
 		return nil
 	case protocol.MCPScopeUser:
 		if srv.OwnerUserID == nil || *srv.OwnerUserID != userID {
-			return errors.New("无权访问该远端 MCP 服务")
+			return errors.New(httpx.LocaleText(ctx, "无权访问该远端 MCP 服务", "You do not have access to this remote MCP server"))
 		}
 		if !policy.AllowPersonalMCP {
-			return errors.New("管理员已关闭个人远端 MCP 连接功能，无法执行写入操作")
+			return errors.New(httpx.LocaleText(ctx, "管理员已关闭个人远端 MCP 连接功能，无法执行写入操作", "Personal remote MCP connections are disabled by the administrator"))
 		}
 		return nil
 	case protocol.MCPScopeBot:
 		if srv.OwnerUserID == nil || *srv.OwnerUserID != userID || srv.BotID == nil || *srv.BotID != botID {
-			return errors.New("无权访问该助手专属外部连接")
+			return errors.New(httpx.LocaleText(ctx, "无权访问该助手专属外部连接", "You do not have access to this assistant-exclusive external connection"))
 		}
 		if !policy.AllowPersonalMCP {
-			return errors.New("管理员已关闭个人远端 MCP 连接功能，无法执行写入操作")
+			return errors.New(httpx.LocaleText(ctx, "管理员已关闭个人远端 MCP 连接功能，无法执行写入操作", "Personal remote MCP connections are disabled by the administrator"))
 		}
 		return nil
 	default:
-		return errors.New("不支持的服务作用域")
+		return errors.New(httpx.LocaleText(ctx, "不支持的服务作用域", "Unsupported service scope"))
 	}
 }
 
@@ -260,11 +272,11 @@ func (s *Service) ExecuteApprovedTool(
 		appID := strings.TrimSpace(strings.TrimPrefix(sourceKey, "oauth:"))
 		app, err := s.store.GetOAuthConnectorAppByID(ctx, appID)
 		if err != nil || !app.IsEnabled {
-			return "", "", true, errors.New("该外部服务已被管理员停用，无法执行写入操作")
+			return "", "", true, errors.New(httpx.LocaleText(ctx, "该外部服务已被管理员停用，无法执行写入操作", "This external service has been disabled by the administrator"))
 		}
 		conn, err := s.store.GetUserOAuthConnection(ctx, userID, app.ID)
 		if err != nil || conn.Status != protocol.OAuthStatusConnected {
-			return "", "", true, errors.New("该外部服务未连接或授权已失效，请前往「设置 → 连接」重新连接")
+			return "", "", true, errors.New(httpx.LocaleText(ctx, "该外部服务未连接或授权已失效，请前往「设置 → 连接」重新连接", "This external service is disconnected or its authorization expired; please reconnect in Settings → Connections"))
 		}
 		var targetTool *protocol.MCPToolMeta
 		for i := range conn.DiscoveredTools {
@@ -294,20 +306,20 @@ func (s *Service) ExecuteApprovedTool(
 		if srv.Scope == protocol.MCPScopeUser || srv.Scope == protocol.MCPScopeBot {
 			p, pErr := s.GetPersonalMCPPolicy(ctx)
 			if pErr != nil {
-				return "", "", true, errors.New("管理员已关闭个人远端 MCP 连接功能，无法执行写入操作")
+				return "", "", true, errors.New(httpx.LocaleText(ctx, "管理员已关闭个人远端 MCP 连接功能，无法执行写入操作", "Personal remote MCP connections are disabled by the administrator"))
 			}
 			policy = p
 		} else if srv.Scope == protocol.MCPScopeGlobal {
 			prefs, pErr := s.store.ListUserMCPPreferences(ctx, userID)
 			if pErr != nil {
-				return "", "", true, fmt.Errorf("检查共享服务偏好失败: %w", pErr)
+				return "", "", true, fmt.Errorf("check shared service preferences: %w", pErr)
 			}
 			sharedPrefs = make(map[string]bool, len(prefs))
 			for _, p := range prefs {
 				sharedPrefs[p.MCPServerID] = p.IsEnabled
 			}
 		}
-		if err := isMCPServerAllowedForBot(srv, userID, botID, policy, sharedPrefs); err != nil {
+		if err := isMCPServerAllowedForBotCtx(ctx, srv, userID, botID, policy, sharedPrefs); err != nil {
 			return "", "", true, err
 		}
 		var targetTool *protocol.MCPToolMeta
@@ -331,20 +343,20 @@ func (s *Service) ExecuteApprovedTool(
 func (s *Service) executeMCPTool(ctx context.Context, srv store.MCPServer, tool protocol.MCPToolMeta, rawArgs json.RawMessage) (string, string, bool, error) {
 	client, err := s.newMCPClientForServer(srv)
 	if err != nil {
-		msg := formatOutboundError(err)
+		msg := formatOutboundErrorCtx(ctx, err)
 		return msg, "", true, errors.New(msg)
 	}
 	text, isErr, err := client.CallTool(ctx, tool.Name, rawArgs)
 	if err != nil {
-		msg := formatOutboundError(err)
+		msg := formatOutboundErrorCtx(ctx, err)
 		return msg, "", true, errors.New(msg)
 	}
 	summary := truncateRunes(strings.TrimSpace(text), 140)
 	if summary == "" {
 		if isErr {
-			summary = fmt.Sprintf("%s 返回错误", srv.Name)
+			summary = fmt.Sprintf(httpx.LocaleText(ctx, "%s 返回错误", "%s returned an error"), srv.Name)
 		} else {
-			summary = fmt.Sprintf("已在 %s 完成操作", srv.Name)
+			summary = fmt.Sprintf(httpx.LocaleText(ctx, "已在 %s 完成操作", "Completed action in %s"), srv.Name)
 		}
 	}
 	return text, summary, isErr, nil
@@ -358,6 +370,7 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 	}
 
 	var out []resolvedTool
+	isEn := httpx.IsEnglish(ctx)
 
 	// 1. Dynamic OAuth 2.1 MCP apps (admin enabled + user connected + per-user tools discovered; always on for all bots).
 	if apps, err := s.store.ListOAuthConnectorApps(ctx, true); err == nil && len(apps) > 0 {
@@ -374,7 +387,7 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 					continue
 				}
 				sk := protocol.OAuthAppSourceKey(app.ID)
-				out = append(out, buildResolvedOAuthMCPTools(app, conn.DiscoveredTools, sk)...)
+				out = append(out, buildResolvedOAuthMCPTools(app, conn.DiscoveredTools, sk, isEn)...)
 			}
 		}
 	}
@@ -394,7 +407,7 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 				continue
 			}
 			sk := protocol.MCPSourceKey(srv.ID)
-			out = append(out, buildResolvedMCPTools(srv, sk)...)
+			out = append(out, buildResolvedMCPTools(srv, sk, isEn)...)
 		}
 	}
 
@@ -410,7 +423,7 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 					continue
 				}
 				sk := protocol.MCPSourceKey(srv.ID)
-				out = append(out, buildResolvedMCPTools(srv, sk)...)
+				out = append(out, buildResolvedMCPTools(srv, sk, isEn)...)
 			}
 		}
 		if botServers, err := s.store.ListBotMCPServers(ctx, userID, botID); err == nil {
@@ -422,7 +435,7 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 					continue
 				}
 				sk := protocol.MCPSourceKey(srv.ID)
-				out = append(out, buildResolvedMCPTools(srv, sk)...)
+				out = append(out, buildResolvedMCPTools(srv, sk, isEn)...)
 			}
 		}
 	}
@@ -437,11 +450,15 @@ func (s *Service) resolveActiveTools(ctx context.Context, userID, botID string) 
 	return out
 }
 
-func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MCPToolMeta, sourceKey string) []resolvedTool {
+func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MCPToolMeta, sourceKey string, isEn bool) []resolvedTool {
 	out := make([]resolvedTool, 0, len(tools))
 	icon := protocol.NormalizeSceneIcon(app.Icon)
 	color := protocol.NormalizeBotAvatarColor(app.Color)
 	iconURL := protocol.OAuthAppIconURL(app.ID, app.IconUpdatedAt)
+	displayStatus := fmt.Sprintf("正在使用 %s…", app.Name)
+	if isEn {
+		displayStatus = fmt.Sprintf("Using %s…", app.Name)
+	}
 	for _, tool := range tools {
 		safeName := mcpclient.SafeOAuthToolName(app.ID, tool.Name)
 		reqApproval, isDestr := mcpclient.ClassifyMCPToolWriteFlags(true, app.ForceReadOnly, tool)
@@ -470,7 +487,7 @@ func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MC
 				Description: desc,
 				InputSchema: params,
 			},
-			DisplayStatus:    fmt.Sprintf("正在使用 %s…", app.Name),
+			DisplayStatus:    displayStatus,
 			RequiresApproval: reqApproval,
 			RiskLevel:        risk,
 			isOAuth:          true,
@@ -482,8 +499,12 @@ func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MC
 	return out
 }
 
-func buildResolvedMCPTools(srv store.MCPServer, sourceKey string) []resolvedTool {
+func buildResolvedMCPTools(srv store.MCPServer, sourceKey string, isEn bool) []resolvedTool {
 	out := make([]resolvedTool, 0, len(srv.DiscoveredTools))
+	displayStatus := fmt.Sprintf("正在使用 %s…", srv.Name)
+	if isEn {
+		displayStatus = fmt.Sprintf("Using %s…", srv.Name)
+	}
 	for _, tool := range srv.DiscoveredTools {
 		safeName := mcpclient.SafeToolName(srv.ID, tool.Name)
 		reqApproval, isDestr := mcpclient.ClassifyMCPToolWrite(srv, tool)
@@ -508,7 +529,7 @@ func buildResolvedMCPTools(srv store.MCPServer, sourceKey string) []resolvedTool
 				Description: desc,
 				InputSchema: params,
 			},
-			DisplayStatus:    fmt.Sprintf("正在使用 %s…", srv.Name),
+			DisplayStatus:    displayStatus,
 			RequiresApproval: reqApproval,
 			RiskLevel:        risk,
 			isOAuth:          false,
