@@ -41,11 +41,11 @@ func mcpAuthTypeLabel(a protocol.MCPAuthType) string {
 	case protocol.MCPAuthAPIKey:
 		return "API Key"
 	case protocol.MCPAuthCustomHeaders:
-		return "自定义请求头"
+		return tUI("conn.auth.custom_headers")
 	case protocol.MCPAuthOAuth:
 		return "MCP OAuth"
 	default:
-		return "无需认证"
+		return tUI("conn.auth.none")
 	}
 }
 
@@ -62,12 +62,12 @@ func parseCustomHeadersInput(raw string) (map[string]string, error) {
 		}
 		idx := strings.Index(line, ":")
 		if idx <= 0 {
-			return nil, fmt.Errorf("请求头格式不正确，请按每行「Header: Value」填写")
+			return nil, fmt.Errorf("%s", tUI("conn.err.header_format"))
 		}
 		k := strings.TrimSpace(line[:idx])
 		v := strings.TrimSpace(line[idx+1:])
 		if k == "" || v == "" {
-			return nil, fmt.Errorf("请求头名称与值均不能为空")
+			return nil, fmt.Errorf("%s", tUI("conn.err.header_empty"))
 		}
 		out[k] = v
 	}
@@ -247,7 +247,7 @@ func renderConnectionsModal(sh *ShellUI) {
 				found = true
 				if item.Status == protocol.OAuthStatusConnected {
 					pendingOAuthAppID.Set("")
-					pageNotice.Set(item.Name + " 已连接")
+					pageNotice.Set(trfPeek(sh, "conn.oauth_connected_notice", item.Name))
 				}
 				return
 			}
@@ -261,7 +261,7 @@ func renderConnectionsModal(sh *ShellUI) {
 
 	startOAuth := func(conn protocol.UserOAuthConnectorItemDTO) {
 		if sh.App.OfflineMode.Peek() {
-			pageErr.Set("当前处于离线状态，无法连接外部服务")
+			pageErr.Set(trPeek(sh, "conn.err.offline"))
 			return
 		}
 		if pendingOAuthAppID.Peek() == conn.AppID {
@@ -292,10 +292,10 @@ func renderConnectionsModal(sh *ShellUI) {
 				openErr := sh.openExternalOAuthURL(resp.AuthorizeURL, resp.AllowPrivateIP)
 				if openErr != nil {
 					pendingOAuthAppID.Set("")
-					pageErr.Set("无法打开系统浏览器：" + openErr.Error())
+					pageErr.Set(trfPeek(sh, "conn.err.open_browser", openErr.Error()))
 					return
 				}
-				pageNotice.Set("已在系统浏览器中打开授权页面，完成授权后将自动刷新状态")
+				pageNotice.Set(trPeek(sh, "conn.oauth_browser_opened"))
 			})
 		}(conn.AppID)
 	}
@@ -328,13 +328,13 @@ func renderConnectionsModal(sh *ShellUI) {
 					pageNotice.Set("")
 					msg := strings.TrimSpace(resp.Message)
 					if msg == "" {
-						msg = "刷新 " + appName + " 能力失败，请检查授权状态后重试"
+						msg = trfPeek(sh, "conn.oauth_sync_failed", appName)
 					}
 					pageErr.Set(msg)
 					return
 				}
 				pageErr.Set("")
-				pageNotice.Set("已同步 " + appName + " 的最新能力")
+				pageNotice.Set(trfPeek(sh, "conn.oauth_synced", appName))
 			})
 		}(conn.AppID, conn.Name)
 	}
@@ -363,13 +363,13 @@ func renderConnectionsModal(sh *ShellUI) {
 					pageNotice.Set("")
 					msg := strings.TrimSpace(resp.Message)
 					if msg == "" {
-						msg = "无法连接到该地址，请检查服务地址与凭据"
+						msg = trPeek(sh, "conn.mcp_test_failed_default")
 					}
 					pageErr.Set(msg)
 					return
 				}
 				pageErr.Set("")
-				pageNotice.Set(fmt.Sprintf("「%s」测试通过，已发现 %d 项能力", serverName, resp.ToolCount))
+				pageNotice.Set(trfPeek(sh, "conn.mcp_test_ok", serverName, resp.ToolCount))
 			})
 		}(srv.ID, srv.Name)
 	}
@@ -401,7 +401,7 @@ func renderConnectionsModal(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:          sh.ConnectionsModalOpen,
 		Size:          ModalSizeWide,
-		A11yLabel:     "连接",
+		A11yLabel:     tr(sh, "conn.title"),
 		NoHeader:      true,
 		NoBodyPadding: true,
 		Body: func(panel ui.Element) {
@@ -431,7 +431,7 @@ func renderConnectionsModal(sh *ShellUI) {
 				s.NoShrink(true),
 			).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-					ui.Text("连接").Style(
+					ui.Text(tr(sh, "conn.title")).Style(
 						s.FontSize(16),
 						s.FontWeight(s.Semibold),
 						s.LetterSpacing(-0.18),
@@ -439,11 +439,11 @@ func renderConnectionsModal(sh *ShellUI) {
 					)
 					ui.Show(func() bool { return connectedCountMemo.Get() > 0 }, func() {
 						ui.Text(func() string {
-							return fmt.Sprintf("已连接 %d 项", connectedCountMemo.Get())
+							return trf(sh, "conn.connected_count", connectedCountMemo.Get())
 						}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
 					})
 				})
-				renderIconButton(sh, "关闭弹窗", "关闭", "xmark", svgClose, 13, false, func() {
+				renderIconButton(sh, tr(sh, "modal.close_dialog"), tr(sh, "common.close"), "xmark", svgClose, 13, false, func() {
 					sh.ConnectionsModalOpen.Set(false)
 				})
 			})
@@ -482,6 +482,7 @@ func renderConnectionsModal(sh *ShellUI) {
 			).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Padding(18, 20, 22, 20), s.Gap(20)).Children(func() {
 					ui.Dynamic(func() {
+			_ = activeUILang(sh)
 			ov := sh.App.ConnectionsOverview.Get()
 			if ov == nil {
 				loadErr := ""
@@ -496,12 +497,12 @@ func renderConnectionsModal(sh *ShellUI) {
 							s.Align(s.Center),
 							s.Gap(10),
 						).Children(func() {
-							ui.Text("加载连接状态失败：" + loadErr).Style(
+							ui.Text(trf(sh, "conn.load_failed", loadErr)).Style(
 								s.FontSize(12.5),
 								s.TextColor(s.Palette.Danger),
 								s.LineHeight(1.5),
 							)
-							ghostActionBtn(sh, "重试", func() {
+							ghostActionBtn(sh, tr(sh, "common.retry"), func() {
 								sh.ReloadConnectionsOverview()
 							})
 						})
@@ -510,7 +511,7 @@ func renderConnectionsModal(sh *ShellUI) {
 				}
 				insetGroup(func() {
 					ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
-						ui.Text("正在加载连接状态…").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+						ui.Text(tr(sh, "conn.loading")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 					})
 				})
 				return
@@ -520,7 +521,7 @@ func renderConnectionsModal(sh *ShellUI) {
 			if len(ov.OAuthConnectors) == 0 && len(ov.SharedMCPServers) == 0 && !ov.PersonalPolicy.AllowPersonalMCP {
 				insetGroup(func() {
 					ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
-						ui.Text("暂未开启任何外部连接服务，如需接入常用外部应用请联系管理员").Style(
+						ui.Text(tr(sh, "conn.empty_all")).Style(
 							s.FontSize(12.5),
 							s.TextColor(s.Palette.TextMuted),
 							s.LineHeight(1.5),
@@ -534,7 +535,7 @@ func renderConnectionsModal(sh *ShellUI) {
 				// Group 1: 常用服务（动态 OAuth 连接器；0 启用应用时整组隐藏）
 				if len(ov.OAuthConnectors) > 0 {
 					ui.Column().Style(s.Width(s.Fill)).Children(func() {
-						sectionHeader("常用服务", nil)
+						sectionHeader(tr(sh, "conn.sec_apps"), nil)
 						insetGroup(func() {
 							for i, item := range ov.OAuthConnectors {
 								if i > 0 {
@@ -543,7 +544,7 @@ func renderConnectionsModal(sh *ShellUI) {
 								conn := item
 								desc := strings.TrimSpace(conn.Description)
 								if desc == "" {
-									desc = "连接外部服务供助手安全调用"
+									desc = tr(sh, "conn.oauth_default_desc")
 								}
 								statusMeta := model.FormatUserOAuthStatusMeta(conn)
 								needsReauth := conn.Status == protocol.OAuthStatusNeedsReauth || conn.Status == protocol.OAuthStatusError
@@ -567,7 +568,7 @@ func renderConnectionsModal(sh *ShellUI) {
 													ui.Text(statusMeta).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true), tnumAttr())
 												}
 												if needsReauth {
-													statusPill("需要重新连接", reauthBadgeTextColor(), reauthBadgeBgColor())
+													statusPill(tr(sh, "conn.badge_needs_reauth"), reauthBadgeTextColor(), reauthBadgeBgColor())
 												}
 											})
 											ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
@@ -575,10 +576,11 @@ func renderConnectionsModal(sh *ShellUI) {
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 										ui.Dynamic(func() {
+											_ = activeUILang(sh)
 											if pendingOAuthAppID.Get() == conn.AppID {
 												ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-													ui.Text("授权中…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-													ghostActionBtn(sh, "取消", func() {
+													ui.Text(tr(sh, "conn.authorizing")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+													ghostActionBtn(sh, tr(sh, "common.cancel"), func() {
 														cancelPendingOAuth()
 														pendingOAuthAppID.Set("")
 													})
@@ -589,13 +591,13 @@ func renderConnectionsModal(sh *ShellUI) {
 											case protocol.OAuthStatusConnected:
 												// Lightweight borderless ghost refresh button immediately left of 断开 (connected state only).
 												isSyncing := syncingOAuthApps.Get()[conn.AppID]
-												refreshLabel := "刷新"
+												refreshLabel := tr(sh, "common.refresh")
 												if isSyncing {
-													refreshLabel = "刷新中…"
+													refreshLabel = tr(sh, "common.refreshing")
 												}
 												refreshBtn := ui.ButtonBase().
-													Label("刷新 "+conn.Name).
-													Tooltip("同步远端最新能力").
+													Label(trf(sh, "conn.refresh_app_a11y", conn.Name)).
+													Tooltip(tr(sh, "conn.refresh_app_tip")).
 													Style(
 														s.Padding(5, 8),
 														s.Radius(7),
@@ -621,17 +623,17 @@ func renderConnectionsModal(sh *ShellUI) {
 													})
 												_ = refreshBtn
 
-												ghostActionBtn(sh, "断开", func() {
+												ghostActionBtn(sh, tr(sh, "conn.btn_disconnect"), func() {
 													cp := conn
 													disconnectTarget.Set(&cp)
 													disconnectOpen.Set(true)
 												})
 											case protocol.OAuthStatusNeedsReauth, protocol.OAuthStatusError:
-												primaryActionBtn(sh, "重新连接", sh.App.OfflineMode, func() {
+												primaryActionBtn(sh, tr(sh, "conn.btn_reconnect"), sh.App.OfflineMode, func() {
 													startOAuth(conn)
 												})
 											default:
-												primaryActionBtn(sh, "连接", sh.App.OfflineMode, func() {
+												primaryActionBtn(sh, tr(sh, "conn.btn_connect"), sh.App.OfflineMode, func() {
 													startOAuth(conn)
 												})
 											}
@@ -646,7 +648,7 @@ func renderConnectionsModal(sh *ShellUI) {
 				// Group 2: 平台共享能力（例外显露：管理员未启用全站共享 MCP 时整组隐藏）
 				if len(ov.SharedMCPServers) > 0 {
 					ui.Column().Style(s.Width(s.Fill)).Children(func() {
-						sectionHeader("平台共享能力", nil)
+						sectionHeader(tr(sh, "conn.sec_shared"), nil)
 						insetGroup(func() {
 							for i, item := range ov.SharedMCPServers {
 								if i > 0 {
@@ -690,7 +692,7 @@ func renderConnectionsModal(sh *ShellUI) {
 
 								desc := strings.TrimSpace(srv.Description)
 								if desc == "" {
-									desc = "平台共享服务"
+									desc = tr(sh, "conn.shared_default_desc")
 								}
 								dotCol := s.Palette.Success
 								if strings.TrimSpace(srv.LastError) != "" {
@@ -711,16 +713,16 @@ func renderConnectionsModal(sh *ShellUI) {
 												statusDot(dotCol)
 												ui.Text(srv.Name).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 												if srv.ForceReadOnly {
-													statusPill("仅只读", mutedBadgeTextColor(), mutedBadgeBgColor())
+													statusPill(tr(sh, "conn.badge_readonly"), mutedBadgeTextColor(), mutedBadgeBgColor())
 												}
 												if srv.AllowPrivateIP {
-													statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+													statusPill(tr(sh, "conn.badge_local"), mutedBadgeTextColor(), mutedBadgeBgColor())
 												}
 											})
 											ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 										})
 									})
-									fairySwitch(rowToggle, "").Label("启用 " + srv.Name)
+									fairySwitch(rowToggle, "").Label(trf(sh, "conn.enable_srv_a11y", srv.Name))
 								})
 							}
 						})
@@ -738,13 +740,13 @@ func renderConnectionsModal(sh *ShellUI) {
 						curCount = len(ov.PersonalMCPServers)
 					}
 					atLimit := curCount >= maxCount
-					headerTitle := "自定义连接"
+					headerTitle := tr(sh, "conn.sec_custom")
 					if curCount > 0 {
-						headerTitle = fmt.Sprintf("自定义连接 %d / %d", curCount, maxCount)
+						headerTitle = trf(sh, "conn.sec_custom_count", curCount, maxCount)
 					}
 					ui.Column().Style(s.Width(s.Fill)).Children(func() {
 						trailing := func() {
-							btn := primaryActionBtn(sh, "+ 添加连接", func() bool {
+							btn := primaryActionBtn(sh, tr(sh, "conn.btn_add"), func() bool {
 								return sh.App.OfflineMode.Get() || atLimit
 							}, func() {
 								if openCreateModal != nil {
@@ -752,14 +754,14 @@ func renderConnectionsModal(sh *ShellUI) {
 								}
 							})
 							if atLimit {
-								btn.Tooltip(fmt.Sprintf("已达个人连接上限（%d 个）", maxCount))
+								btn.Tooltip(trf(sh, "conn.personal_limit_tip", maxCount))
 							}
 						}
 						sectionHeader(headerTitle, trailing)
 						insetGroup(func() {
 							if len(ov.PersonalMCPServers) == 0 {
 								ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
-									ui.Text("可添加通用外部服务连接，对所有助手生效").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+									ui.Text(tr(sh, "conn.custom_empty")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 								})
 								return
 							}
@@ -803,20 +805,20 @@ func renderConnectionsModal(sh *ShellUI) {
 
 								legacySSEDisabled := !srv.IsEnabled && model.IsLegacySSEMigrationNotice(srv.LastError)
 								dotCol := s.Palette.Success
-								statusText := fmt.Sprintf("%d 项能力", srv.ToolCount)
+								statusText := trf(sh, "conn.tool_count", srv.ToolCount)
 								statusTextCol := s.Palette.TextMuted
 								if legacySSEDisabled {
 									dotCol = s.Palette.Warning
-									statusText = model.LegacySSEMigrationDefaultNotice
+									statusText = model.LegacySSEMigrationDefaultNoticeText()
 									statusTextCol = reauthBadgeTextColor()
 								} else if !srv.IsEnabled {
 									dotCol = textTertiaryColor()
-									statusText = "已停用"
+									statusText = tr(sh, "common.disabled")
 								} else if strings.TrimSpace(srv.LastError) != "" {
 									dotCol = s.Palette.Warning
-									statusText = "连接异常"
+									statusText = tr(sh, "conn.status_error")
 								} else if srv.ToolCount == 0 {
-									statusText = "已添加 · 待测试"
+									statusText = tr(sh, "conn.status_pending_test")
 								}
 
 								ui.Row().Style(
@@ -834,16 +836,16 @@ func renderConnectionsModal(sh *ShellUI) {
 												statusDot(dotCol)
 												ui.Text(srv.Name).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 												if srv.AllowPrivateIP {
-													statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+													statusPill(tr(sh, "conn.badge_local"), mutedBadgeTextColor(), mutedBadgeBgColor())
 												}
 											})
 											ui.Text(statusText).Style(s.FontSize(12), s.TextColor(statusTextCol), s.LineHeight(1.4), tnumAttr())
 										})
 									})
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-										fairySwitch(rowToggle, "").Label("启用 " + srv.Name)
+										fairySwitch(rowToggle, "").Label(trf(sh, "conn.enable_srv_a11y", srv.Name))
 										ui.ButtonBase().
-											Label("测试 "+srv.Name).
+											Label(trf(sh, "conn.test_srv_a11y", srv.Name)).
 											Style(
 												s.Padding(5, 8),
 												s.Radius(7),
@@ -863,17 +865,17 @@ func renderConnectionsModal(sh *ShellUI) {
 											Children(func() {
 												ui.Text(func() string {
 													if testingPersonalMCPs.Get()[srv.ID] {
-														return "测试中…"
+														return tr(sh, "common.testing")
 													}
-													return "测试"
+													return tr(sh, "common.test")
 												}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 											})
-										ghostActionBtn(sh, "编辑", func() {
+										ghostActionBtn(sh, tr(sh, "common.edit"), func() {
 											if openEditModal != nil {
 												openEditModal(srv)
 											}
 										})
-										textLinkBtn("删除", s.Palette.Danger, func() {
+										textLinkBtn(tr(sh, "common.delete"), s.Palette.Danger, func() {
 											cp := srv
 											deleteMCPTarget.Set(&cp)
 											deleteMCPOpen.Set(true)
@@ -916,13 +918,13 @@ func renderConnectionsModal(sh *ShellUI) {
 		IsNested: true,
 		Title: func() string {
 			if t := disconnectTarget.Get(); t != nil {
-				return "断开与「" + t.Name + "」的连接？"
+				return trf(sh, "conn.disconnect_title_named", t.Name)
 			}
-			return "断开外部连接？"
+			return tr(sh, "conn.disconnect_title")
 		},
-		Message:      "断开后，您的所有助手将不再访问该服务，已保存的授权凭证将立即撤销。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "断开连接",
+		Message:      tr(sh, "conn.disconnect_msg"),
+		CancelLabel:  tr(sh, "common.cancel"),
+		PrimaryLabel: tr(sh, "conn.disconnect_confirm"),
 		OnPrimary: func() {
 			t := disconnectTarget.Peek()
 			if t == nil {
@@ -941,7 +943,7 @@ func renderConnectionsModal(sh *ShellUI) {
 						return
 					}
 					pageErr.Set("")
-					pageNotice.Set("已断开与 " + label + " 的连接")
+					pageNotice.Set(trfPeek(sh, "conn.disconnected_notice", label))
 				})
 			}(t.AppID, t.Name)
 		},
@@ -955,13 +957,13 @@ func renderConnectionsModal(sh *ShellUI) {
 		IsNested: true,
 		Title: func() string {
 			if t := deleteMCPTarget.Get(); t != nil {
-				return "删除自定义连接「" + t.Name + "」？"
+				return trf(sh, "conn.delete_custom_title_named", t.Name)
 			}
-			return "删除自定义连接？"
+			return tr(sh, "conn.delete_custom_title")
 		},
-		Message:      "删除后将清除该连接配置及认证凭据，且助手无法再使用其能力。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "删除连接",
+		Message:      tr(sh, "conn.delete_custom_msg"),
+		CancelLabel:  tr(sh, "common.cancel"),
+		PrimaryLabel: tr(sh, "conn.delete_custom_confirm"),
 		OnPrimary: func() {
 			t := deleteMCPTarget.Peek()
 			if t == nil {
@@ -980,7 +982,7 @@ func renderConnectionsModal(sh *ShellUI) {
 						return
 					}
 					pageErr.Set("")
-					pageNotice.Set("已删除自定义连接「" + name + "」")
+					pageNotice.Set(trfPeek(sh, "conn.deleted_custom_notice", name))
 				})
 			}(t.ID, t.Name)
 		},

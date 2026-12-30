@@ -17,11 +17,11 @@ import (
 
 func defaultPickAvatarFile() (string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "选择头像图片",
-		ButtonLabel: "选择",
+		Title:       tUI("avatar.pick_title"),
+		ButtonLabel: tUI("avatar.pick_btn"),
 		Filters: []mygo.FileFilter{
 			{
-				Name:       "图片 (PNG / JPEG / WebP)",
+				Name:       tUI("avatar.filter_images"),
 				Extensions: []string{"png", "jpg", "jpeg", "webp"},
 				MIMETypes:  []string{"image/png", "image/jpeg", "image/webp"},
 			},
@@ -44,23 +44,23 @@ func readAndValidateAvatarFile(path string) ([]byte, error) {
 	}
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, errors.New("无法读取所选图片文件")
+		return nil, errors.New(tUI("avatar.err_read_file"))
 	}
 	if info.IsDir() {
-		return nil, errors.New("请选择有效的图片文件")
+		return nil, errors.New(tUI("avatar.err_invalid_file"))
 	}
 	if info.Size() > int64(protocol.MaxUserAvatarBytes) {
-		return nil, errors.New("头像文件大小不能超过 2 MB")
+		return nil, errors.New(model.T("avatar.too_large"))
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, errors.New("无法打开所选图片文件")
+		return nil, errors.New(tUI("avatar.err_open_file"))
 	}
 	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, int64(protocol.MaxUserAvatarBytes)+1))
 	if err != nil {
-		return nil, errors.New("读取图片文件失败")
+		return nil, errors.New(tUI("avatar.err_read_failed"))
 	}
 	if _, err := model.ValidateAvatarBytes(data); err != nil {
 		return nil, err

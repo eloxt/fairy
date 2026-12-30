@@ -211,6 +211,7 @@ func renderRootView(sh *ShellUI) {
 
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				if sh.App.Gate.Get() != model.GateReady {
 					renderAuthGateView(sh)
 					return
@@ -254,13 +255,16 @@ func renderRootView(sh *ShellUI) {
 	})
 
 	// Global dialogs & overlays: Search Modal, Connections Modal, New Bot Dialog, Section/Delete Dialogs, 409 Memory Conflict Modal, V2.1 Lightbox
-	renderCommandPalette(sh)
-	renderConnectionsModal(sh)
-	renderNewBotDialog(sh)
-	renderSectionDialogs(sh)
-	renderDeleteBotDialog(sh, "")
-	renderMemoryConflictDialog(sh, "")
-	renderLightboxOverlay(sh, sh.MainLightbox)
+	ui.Dynamic(func() {
+		_ = activeUILang(sh)
+		renderCommandPalette(sh)
+		renderConnectionsModal(sh)
+		renderNewBotDialog(sh)
+		renderSectionDialogs(sh)
+		renderDeleteBotDialog(sh, "")
+		renderMemoryConflictDialog(sh, "")
+		renderLightboxOverlay(sh, sh.MainLightbox)
+	})
 }
 
 // renderWindowsTitleBar draws the 36px draggable Win11 title strip while leaving native

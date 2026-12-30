@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"sync/atomic"
 	"unicode/utf8"
@@ -85,8 +84,8 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 	).Children(func() {
 		// 8px centered invisible hit area (-4px left, +4px right of the 0.5dip hairline)
 		grip := ui.Box().
-			Label("调整右侧栏宽度").
-			Tooltip("拖拽调整宽度（248–420px · 双击复位 282px）").
+			Label(tr(sh, "inspector.resize_a11y")).
+			Tooltip(tr(sh, "inspector.resize_tip")).
 			Style(
 				s.Position(s.Absolute),
 				s.Top(0),
@@ -196,7 +195,7 @@ func renderInspectorForBot(
 
 	// V4.5 Right Inspector: dynamic width (default 282px, range 248..420px, dynamically clamped by window width),
 	// disables Width transition while dragging for 1:1 pointer tracking, smooth 240ms glide otherwise.
-	col := ui.Column().Label("右侧详情栏").Style(
+	col := ui.Column().Label(tr(sh, "inspector.panel_a11y")).Style(
 		s.Width(widthMemo),
 		s.NoShrink(true),
 		s.Height(s.Fill),
@@ -238,7 +237,7 @@ func renderInspectorForBot(
 			topBar.DragWindow()
 		}
 		topBar.Children(func() {
-			renderBorderlessIconBtn(sh, "收起右侧栏", "收起右侧栏 ("+sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")+")", "xmark", svgClose, 26, 6, 13.5, false, func() {
+			renderBorderlessIconBtn(sh, tr(sh, "inspector.collapse"), trf(sh, "inspector.collapse_tip", sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")), "xmark", svgClose, 26, 6, 13.5, false, func() {
 				bindings.InspectorOpen.Set(false)
 			})
 		})
@@ -249,7 +248,7 @@ func renderInspectorForBot(
 				bot := sh.App.BotByID(botID)
 				if bot == nil {
 					ui.Box().Style(s.Padding(16)).Children(func() {
-						ui.Text("未选择助手").Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
+						ui.Text(tr(sh, "inspector.no_bot")).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
 					})
 					return
 				}
@@ -328,7 +327,7 @@ func renderInspectorForBot(
 
 				submitHeroPatch := func(req protocol.UpdateBotRequest, optimisticMutate func(*protocol.BotDTO)) {
 					if sh.App.OfflineMode.Peek() {
-						hero.heroErr.Set("当前处于离线只读模式")
+						hero.heroErr.Set(model.T("err.offline_readonly"))
 						rollbackHeroToLastSaved(false)
 						return
 					}
@@ -358,7 +357,7 @@ func renderInspectorForBot(
 								return
 							}
 							if err != nil {
-								hero.heroErr.Set("保存失败：" + err.Error())
+								hero.heroErr.Set(trfPeek(sh, "inspector.save_failed", formatAdminAPIError(err)))
 								rollbackHeroToLastSaved(true)
 								return
 							}
@@ -410,7 +409,7 @@ func renderInspectorForBot(
 						return
 					}
 					if utf8.RuneCountInString(trimmed) > 50 {
-						hero.heroErr.Set("助手名称不能超过 50 个字符")
+						hero.heroErr.Set(trPeek(sh, "inspector.bot_name_too_long"))
 						sh.App.ApplyBotLocalPreview(b.ID, func(item *protocol.BotDTO) {
 							item.Name = hero.lastSaved.Name
 						})
@@ -483,7 +482,7 @@ func renderInspectorForBot(
 						return
 					}
 					if utf8.RuneCountInString(trimmed) > 50 {
-						hero.heroErr.Set("助手名称不能超过 50 个字符")
+						hero.heroErr.Set(trPeek(sh, "inspector.bot_name_too_long"))
 						return
 					}
 					hero.heroErr.Set("")
@@ -530,8 +529,8 @@ func renderInspectorForBot(
 				heroGaze.AttachHotzone(heroCol)
 				heroCol.Children(func() {
 					avatarBtn := ui.ButtonBase().Group().
-						Label("更换头像与颜色").
-						Tooltip("点击更换头像与颜色").
+						Label(tr(sh, "inspector.change_avatar_a11y")).
+						Tooltip(tr(sh, "inspector.change_avatar_tip")).
 						Style(
 							s.Position(s.Relative),
 							s.Size(64),
@@ -549,7 +548,7 @@ func renderInspectorForBot(
 						).
 						OnClick(func() {
 							if sh.App.OfflineMode.Peek() {
-								hero.heroErr.Set("当前处于离线只读模式")
+								hero.heroErr.Set(model.T("err.offline_readonly"))
 								return
 							}
 							hero.heroErr.Set("")
@@ -569,7 +568,7 @@ func renderInspectorForBot(
 								WindowFocused: bindings.WindowFocused,
 							})
 							// V6.0 AC-05: 20x20 bottom-right edit pencil badge fades in on hover (Opacity 0 at rest, PassThrough)
-							ui.Box().Label("编辑头像徽标").Style(
+							ui.Box().Label(tr(sh, "inspector.edit_avatar_badge")).Style(
 								s.Position(s.Absolute),
 								s.Bottom(-2),
 								s.Right(-2),
@@ -590,7 +589,7 @@ func renderInspectorForBot(
 						})
 
 					ui.PopoverBase(avatarBtn, hero.pickerOpen, func(panel ui.Element) {
-						panel.Label("选择头像与颜色").Style(
+						panel.Label(tr(sh, "inspector.pick_avatar_panel")).Style(
 							s.Direction(s.Vertical),
 							s.Width(332),
 							s.Padding(14),
@@ -623,7 +622,7 @@ func renderInspectorForBot(
 					// Inline Rename: view button <-> centered compact TextInput
 					ui.Show(hero.editingName, func() {
 						inp := ui.TextInput(hero.nameSig).
-							Placeholder("输入助手名称").
+							Placeholder(tr(sh, "inspector.bot_name_placeholder")).
 							OnSubmit(commitInlineName).
 							OnTextKey(func(k ui.TextKey) bool {
 								if k.Key == ui.KeyEscape {
@@ -632,7 +631,7 @@ func renderInspectorForBot(
 								}
 								return false
 							})
-						inp.Label("编辑助手名称输入框").
+						inp.Label(tr(sh, "inspector.bot_name_input_a11y")).
 							Style(
 								s.Width(208),
 								s.Height(32),
@@ -665,8 +664,8 @@ func renderInspectorForBot(
 						}
 					}, func() {
 						ui.ButtonBase().
-							Label("编辑助手名称").
-							Tooltip("点击修改名称").
+							Label(tr(sh, "inspector.edit_bot_name_a11y")).
+							Tooltip(tr(sh, "inspector.edit_bot_name_tip")).
 							Style(
 								s.MaxWidth(220),
 								s.Padding(3, 10),
@@ -680,7 +679,7 @@ func renderInspectorForBot(
 							).
 							OnClick(func() {
 								if sh.App.OfflineMode.Peek() {
-									hero.heroErr.Set("当前处于离线只读模式")
+									hero.heroErr.Set(model.T("err.offline_readonly"))
 									return
 								}
 								hero.heroErr.Set("")
@@ -714,7 +713,7 @@ func renderInspectorForBot(
 				// V6.0 AC-05 Native macOS Recessed Segmented Control (记忆 | 提醒 | 设置)
 				// Outer 28px r8 recessed track + 2px padding + sliding r6 elevated thumb (#FFFFFF Light / #2C2C2F Dark)
 				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
-					ui.Box().Label("右侧栏视图").Style(
+					ui.Box().Label(tr(sh, "inspector.tabs_a11y")).Style(
 						s.Width(s.Fill),
 						s.Height(28),
 						s.Radius(8),
@@ -726,7 +725,7 @@ func renderInspectorForBot(
 							s.Width(s.Fill),
 							s.Height(s.Fill),
 						).Children(func() {
-							ui.Box().Label("分段控件激活滑块").Style(
+							ui.Box().Label(tr(sh, "inspector.tab_thumb_a11y")).Style(
 								s.Position(s.Absolute),
 								s.Top(0),
 								s.Bottom(0),
@@ -751,13 +750,13 @@ func renderInspectorForBot(
 							)
 
 							ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-								renderInspectorTabBtn(bindings.InspectorTab, "记忆", InspectorTabMemory, nil)
-								renderInspectorTabBtn(bindings.InspectorTab, "提醒", InspectorTabSchedules, func() {
+								renderInspectorTabBtn(sh, bindings.InspectorTab, tr(sh, "inspector.tab.memory"), InspectorTabMemory, nil)
+								renderInspectorTabBtn(sh, bindings.InspectorTab, tr(sh, "inspector.tab.reminders"), InspectorTabSchedules, func() {
 									if sh.App != nil && !sh.App.OfflineMode.Peek() && !sh.App.SchedulesLoading.Peek() {
 										go func() { _, _ = sh.App.LoadSchedules(context.Background()) }()
 									}
 								})
-								renderInspectorTabBtn(bindings.InspectorTab, "设置", InspectorTabConfig, func() {
+								renderInspectorTabBtn(sh, bindings.InspectorTab, tr(sh, "inspector.tab.settings"), InspectorTabConfig, func() {
 									if sh.App != nil && !sh.App.OfflineMode.Peek() {
 										bs := sh.App.BotState(b.ID)
 										if bs == nil || bs.BotMCPLoading == nil || !bs.BotMCPLoading.Peek() {
@@ -809,13 +808,14 @@ func renderInspectorForBot(
 	})
 }
 
-func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int, onActivate func()) {
+func renderInspectorTabBtn(sh *ShellUI, tabSig *ui.Signal[int], title string, tabIdx int, onActivate func()) {
 	ui.ButtonBase().
-		Label("助手"+title).
+		Label(trf(sh, "inspector.tab_a11y", title)).
 		Style(
 			s.Grow(1),
 			s.MinWidth(0),
 			s.Height(s.Fill),
+			s.Padding(0, 4),
 			s.Radius(6),
 			s.Align(s.Center),
 			s.Justify(s.Center),
@@ -830,10 +830,14 @@ func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int, onA
 		}).
 		Children(func() {
 			ui.Text(title).Style(s.Dynamic(func() s.Attr {
-				if tabSig.Get() == tabIdx {
-					return s.Of(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+				fs := float32(12.5)
+				if isEnglishUI(sh) {
+					fs = 12
 				}
-				return s.Of(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+				if tabSig.Get() == tabIdx {
+					return s.Of(s.FontSize(fs), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true))
+				}
+				return s.Of(s.FontSize(fs), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 			}))
 		})
 }
@@ -871,9 +875,9 @@ func renderInspectorConfigTab(
 		OnDeleted: func(serverName string) {
 			tabErr.Set("")
 			if serverName != "" {
-				tabNotice.Set("已删除专属外部连接「" + serverName + "」")
+				tabNotice.Set(trfPeek(sh, "inspector.mcp_deleted_named", serverName))
 			} else {
-				tabNotice.Set("已删除专属外部连接")
+				tabNotice.Set(trPeek(sh, "inspector.mcp_deleted"))
 			}
 		},
 		OnPageErr: func(errMsg string) {
@@ -929,7 +933,7 @@ func renderInspectorConfigTab(
 				if policy.AllowPersonalMCP {
 					addBtn = func() {
 						btn := ui.ButtonBase().
-							Label("添加专属外部连接").
+							Label(tr(sh, "inspector.mcp_add_a11y")).
 							Style(
 								s.Height(26),
 								s.Padding(0, 10),
@@ -955,22 +959,22 @@ func renderInspectorConfigTab(
 								mcpModal.OpenCreate()
 							}).
 							Children(func() {
-								ui.Text("+ 添加连接").Style(
+								ui.Text(tr(sh, "inspector.mcp_add_btn")).Style(
 									s.FontSize(11.5),
 									s.FontWeight(s.Medium),
 									s.TextColor(s.Palette.Text),
 								)
 							})
 						if sh.App.OfflineMode.Get() {
-							btn.Tooltip("离线状态下暂无法添加")
+							btn.Tooltip(tr(sh, "inspector.mcp_offline_tip"))
 						} else if atLimit {
-							btn.Tooltip(fmt.Sprintf("已达个人连接上限（%d 个）", maxCount))
+							btn.Tooltip(trf(sh, "inspector.mcp_limit_tip", maxCount))
 						}
 					}
 				}
-				sectionHeader("专属外部连接", addBtn)
+				sectionHeader(tr(sh, "inspector.mcp_section_title"), addBtn)
 
-				ui.Text("仅对当前助手生效；全局配置的外部连接已默认开启。").Style(
+				ui.Text(tr(sh, "inspector.mcp_section_desc")).Style(
 					s.FontSize(11.5),
 					s.TextColor(s.Palette.TextMuted),
 					s.Padding(0, 6),
@@ -981,7 +985,7 @@ func renderInspectorConfigTab(
 				insetGroup(func() {
 					if !policy.AllowPersonalMCP {
 						ui.Box().Style(s.Width(s.Fill), s.Padding(18, 14), s.Align(s.Center)).Children(func() {
-							ui.Text("管理员暂未开启自定义外部连接功能").Style(
+							ui.Text(tr(sh, "inspector.mcp_admin_disabled")).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.TextAlign(s.Center),
@@ -992,7 +996,7 @@ func renderInspectorConfigTab(
 					}
 					if len(servers) == 0 {
 						ui.Box().Style(s.Width(s.Fill), s.Padding(20, 14), s.Align(s.Center)).Children(func() {
-							ui.Text("暂无当前助手专属连接").Style(
+							ui.Text(tr(sh, "inspector.mcp_empty")).Style(
 								s.FontSize(12),
 								s.TextColor(textTertiaryColor()),
 								s.TextAlign(s.Center),
@@ -1018,7 +1022,7 @@ func renderInspectorConfigTab(
 							}
 							if sh.App.OfflineMode.Peek() {
 								rowToggle.Set(lastConfirmed)
-								tabErr.Set("当前处于离线只读模式")
+								tabErr.Set(model.T("err.offline_readonly"))
 								return
 							}
 							swInFlight.Set(true)
@@ -1045,15 +1049,15 @@ func renderInspectorConfigTab(
 						})
 
 						dotCol := s.Palette.Success
-						statusText := fmt.Sprintf("已启用 · %d 项能力", srv.ToolCount)
+						statusText := trf(sh, "inspector.mcp_status_tools", srv.ToolCount)
 						if !srv.IsEnabled {
 							dotCol = textTertiaryColor()
-							statusText = "已停用"
+							statusText = tr(sh, "common.disabled")
 						} else if strings.TrimSpace(srv.LastError) != "" {
 							dotCol = s.Palette.Warning
-							statusText = "连接异常"
+							statusText = tr(sh, "inspector.mcp_status_error")
 						} else if srv.ToolCount == 0 {
-							statusText = "已添加 · 待测试"
+							statusText = tr(sh, "inspector.mcp_status_pending")
 						}
 
 						// Strictly isolated left clickable detail button + right fairySwitch hotzone.
@@ -1062,7 +1066,7 @@ func renderInspectorConfigTab(
 							s.Align(s.Center),
 						).Children(func() {
 							ui.ButtonBase().
-								Label("编辑专属外部连接 "+srv.Name).
+								Label(trf(sh, "inspector.mcp_edit_a11y", srv.Name)).
 								Style(
 									s.Grow(1),
 									s.MinWidth(0),
@@ -1091,7 +1095,7 @@ func renderInspectorConfigTab(
 												s.MinWidth(0),
 											)
 											if srv.AllowPrivateIP {
-												statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+												statusPill(tr(sh, "inspector.mcp_local_badge"), mutedBadgeTextColor(), mutedBadgeBgColor())
 											}
 										})
 										ui.Text(statusText).Style(
@@ -1108,7 +1112,7 @@ func renderInspectorConfigTab(
 								s.NoShrink(true),
 							).Children(func() {
 								fairySwitch(rowToggle, "").
-									Label("启用 " + srv.Name).
+									Label(trf(sh, "inspector.mcp_enable_a11y", srv.Name)).
 									Disabled(func() bool {
 										return sh.App.OfflineMode.Get() || swInFlight.Get()
 									})
@@ -1131,7 +1135,7 @@ func renderInspectorConfigTab(
 				s.BorderWidth(0.5, 0, 0, 0),
 				s.BorderColor(hairlineSubtleColor()),
 			).Children(func() {
-				textLinkBtn("删除助手", s.Palette.Danger, func() {
+				textLinkBtn(tr(sh, "inspector.delete_bot"), s.Palette.Danger, func() {
 					curBot := b
 					if latest := sh.App.BotByID(b.ID); latest != nil {
 						curBot = *latest

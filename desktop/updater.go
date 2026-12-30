@@ -40,17 +40,19 @@ const (
 
 	updateCheckInitialDelay = 10 * time.Second
 	updateCheckInterval     = 6 * time.Hour
+)
 
-	msgUpdateUnconfigured      = "暂未配置更新通道"
-	msgUpdateUpToDate          = "已是最新版本"
-	msgUpdateChecking          = "正在检查更新…"
-	msgUpdateVerifyFailed      = "安装包校验未通过，请稍后重试"
-	msgUpdateCheckFailed       = "暂时无法获取更新信息，请稍后重试"
-	msgUpdateDownloadFailed    = "下载更新失败，请检查网络后重试"
-	msgUpdateSyncDefer         = "更新信息正在同步，请稍后重试"
-	msgUpdateReadyToRelaunch   = "新版本已准备就绪，重启后生效"
-	msgUpdateFallbackReadOnly  = "当前目录暂无法自动替换应用，已为你打开安装包所在文件夹，请手动拖入覆盖后重启"
-	msgUpdateMandatorySubtitle = "当前版本需要更新后继续使用"
+var (
+	msgUpdateUnconfigured      = trLang(model.LangZhHans, "updater.unconfigured")
+	msgUpdateUpToDate          = trLang(model.LangZhHans, "updater.up_to_date")
+	msgUpdateChecking          = trLang(model.LangZhHans, "updater.checking")
+	msgUpdateVerifyFailed      = trLang(model.LangZhHans, "updater.verify_failed")
+	msgUpdateCheckFailed       = trLang(model.LangZhHans, "updater.check_failed")
+	msgUpdateDownloadFailed    = trLang(model.LangZhHans, "updater.download_failed")
+	msgUpdateSyncDefer         = trLang(model.LangZhHans, "updater.sync_defer")
+	msgUpdateReadyToRelaunch   = trLang(model.LangZhHans, "updater.ready_to_relaunch")
+	msgUpdateFallbackReadOnly  = trLang(model.LangZhHans, "updater.fallback_readonly")
+	msgUpdateMandatorySubtitle = trLang(model.LangZhHans, "updater.mandatory_subtitle")
 )
 
 // LatestManifest is the Plan A+ channel-level metadata document (signed as latest.json.sig).
@@ -468,7 +470,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 		if manual {
 			m.setState(UpdateSnapshot{
 				Status:      UpdateStatusUnconfigured,
-				Message:     msgUpdateUnconfigured,
+				Message:     tUI("updater.unconfigured"),
 				Configured:  false,
 				ManualCheck: true,
 			})
@@ -498,7 +500,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 		if manual {
 			m.setState(UpdateSnapshot{
 				Status:      UpdateStatusCheckFailed,
-				Message:     msgUpdateCheckFailed,
+				Message:     tUI("updater.check_failed"),
 				Configured:  true,
 				ManualCheck: true,
 			})
@@ -510,7 +512,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 	if manual {
 		m.setState(UpdateSnapshot{
 			Status:      UpdateStatusChecking,
-			Message:     msgUpdateChecking,
+			Message:     tUI("updater.checking"),
 			Configured:  true,
 			ManualCheck: true,
 		})
@@ -535,7 +537,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 		if manual {
 			m.setState(UpdateSnapshot{
 				Status:      UpdateStatusVerifyFailed,
-				Message:     msgUpdateVerifyFailed,
+				Message:     tUI("updater.verify_failed"),
 				Configured:  true,
 				ManualCheck: true,
 			})
@@ -568,7 +570,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 		if manual {
 			m.setState(UpdateSnapshot{
 				Status:      UpdateStatusUpToDate,
-				Message:     msgUpdateUpToDate,
+				Message:     tUI("updater.up_to_date"),
 				Configured:  true,
 				ManualCheck: true,
 			})
@@ -611,7 +613,7 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 			if manual {
 				m.setState(UpdateSnapshot{
 					Status:      UpdateStatusCheckFailed,
-					Message:     msgUpdateSyncDefer,
+					Message:     tUI("updater.sync_defer"),
 					Configured:  true,
 					ManualCheck: true,
 				})
@@ -643,10 +645,10 @@ func (m *UpdateManager) CheckSync(ctx context.Context, manual bool) error {
 	m.mu.Unlock()
 
 	status := UpdateStatusAvailable
-	msg := fmt.Sprintf("发现新版本 Fairy %s", latestVer)
+	msg := tUIf("updater.available_ver", latestVer)
 	if mandatory {
 		status = UpdateStatusMandatoryRequired
-		msg = msgUpdateMandatorySubtitle
+		msg = tUI("updater.mandatory_subtitle")
 	}
 	m.recordRearview(rearview.OutcomeOK)
 	m.setState(UpdateSnapshot{
@@ -735,7 +737,7 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 		}
 		m.setState(UpdateSnapshot{
 			Status:           UpdateStatusDownloading,
-			Message:          fmt.Sprintf("正在下载更新… %d%%", pct),
+			Message:          tUIf("updater.downloading_pct", pct),
 			AvailableVersion: latestVer,
 			ReleasedAt:       releasedAt,
 			ReleaseNotes:     notes,
@@ -754,7 +756,7 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 			m.recordRearview(rearview.OutcomeOK)
 			m.setState(UpdateSnapshot{
 				Status:           UpdateStatusReadyToRelaunch,
-				Message:          msgUpdateReadyToRelaunch,
+				Message:          tUI("updater.ready_to_relaunch"),
 				AvailableVersion: latestVer,
 				ReleasedAt:       releasedAt,
 				ReleaseNotes:     notes,
@@ -769,7 +771,7 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 			m.recordRearview(rearview.OutcomeError)
 			m.setState(UpdateSnapshot{
 				Status:           UpdateStatusVerifyFailed,
-				Message:          msgUpdateVerifyFailed,
+				Message:          tUI("updater.verify_failed"),
 				AvailableVersion: latestVer,
 				ReleasedAt:       releasedAt,
 				ReleaseNotes:     notes,
@@ -786,7 +788,7 @@ func (m *UpdateManager) InstallPendingSync(ctx context.Context) error {
 		m.recordRearview(rearview.OutcomeError)
 		m.setState(UpdateSnapshot{
 			Status:           UpdateStatusError,
-			Message:          msgUpdateDownloadFailed,
+			Message:          tUI("updater.download_failed"),
 			AvailableVersion: latestVer,
 			ReleasedAt:       releasedAt,
 			ReleaseNotes:     notes,
@@ -815,7 +817,7 @@ func (m *UpdateManager) runInstallerFallback(
 		m.recordRearview(rearview.OutcomeError)
 		m.setState(UpdateSnapshot{
 			Status:           UpdateStatusError,
-			Message:          msgUpdateDownloadFailed,
+			Message:          tUI("updater.download_failed"),
 			AvailableVersion: latestVer,
 			ReleasedAt:       releasedAt,
 			ReleaseNotes:     notes,
@@ -928,7 +930,7 @@ func (m *UpdateManager) runInstallerFallback(
 
 	m.setState(UpdateSnapshot{
 		Status:           UpdateStatusVerifying,
-		Message:          "正在校验安装包…",
+		Message:          tUI("updater.verifying"),
 		AvailableVersion: latestVer,
 		ReleasedAt:       releasedAt,
 		ReleaseNotes:     notes,
@@ -962,7 +964,7 @@ func (m *UpdateManager) runInstallerFallback(
 	m.recordRearview(rearview.OutcomeOK)
 	m.setState(UpdateSnapshot{
 		Status:           UpdateStatusFallbackFolderOpened,
-		Message:          msgUpdateFallbackReadOnly,
+		Message:          tUI("updater.fallback_readonly"),
 		AvailableVersion: latestVer,
 		ReleasedAt:       releasedAt,
 		ReleaseNotes:     notes,
@@ -1349,7 +1351,7 @@ func isPermissionError(err error) bool {
 func updaterMenuItem(sh *ShellUI) *mygo.MenuItem {
 	return &mygo.MenuItem{
 		ID:    "menu-check-updates",
-		Label: "检查更新…",
+		Label: trPeek(sh, "menu.check_updates"),
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			if sh == nil {
 				return

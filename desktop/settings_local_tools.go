@@ -19,8 +19,8 @@ var onLocalToolsAuthorizedDirsRenderHook func()
 
 func defaultPickAuthorizedDirs() ([]string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "选择授权文件夹",
-		ButtonLabel: "添加",
+		Title:       tUI("local_tools.pick_dir_title"),
+		ButtonLabel: tUI("local_tools.pick_dir_btn"),
 		Directory:   true,
 		Multiple:    true,
 	})
@@ -155,7 +155,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 	saveConfig := func(mutate func(*model.LocalToolsConfig)) {
 		if err := sh.App.UpdateLocalToolsConfig(mutate); err != nil {
-			pageErr.Set("保存权限设置失败：" + err.Error())
+			pageErr.Set(trfPeek(sh, "local_tools.save_failed", err.Error()))
 			return
 		}
 		pageErr.Set("")
@@ -241,7 +241,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 					return
 				}
 				if addErr := sh.App.AddAuthorizedDirs(dirs); addErr != nil {
-					pageErr.Set("添加授权文件夹失败：" + addErr.Error())
+					pageErr.Set(trfPeek(sh, "local_tools.add_dir_failed", addErr.Error()))
 					return
 				}
 				pageErr.Set("")
@@ -249,8 +249,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		}()
 	}
 
-	ui.Column().Label("权限设置页").Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text("权限").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+	ui.Column().Label(tr(sh, "local_tools.page_a11y")).Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+		ui.Text(tr(sh, "settings.tab.permissions")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return pageErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pageErr)
@@ -258,13 +258,13 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 1: 授权模式 (0 internal dividers)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("授权模式", nil)
+			sectionHeader(tr(sh, "local_tools.sec_mode"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(10)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(10)).Children(func() {
 						renderPermissionModeOption(
-							"分级授权（推荐）",
-							"只读操作静默执行；修改文件、写剪贴板或打开外部资源前先向你确认",
+							tr(sh, "local_tools.mode_tiered_title"),
+							tr(sh, "local_tools.mode_tiered_desc"),
 							func() bool { return permModeMemo.Get() == protocol.ClientPermissionTiered },
 							func() {
 								if sh.App.LocalTools.Peek().PermissionMode.Normalize() != protocol.ClientPermissionTiered {
@@ -275,8 +275,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 							},
 						)
 						renderPermissionModeOption(
-							"全部允许（信任模式）",
-							"已开启的本机能力免确认自动执行，并在消息流留下可折叠回执",
+							tr(sh, "local_tools.mode_allow_all_title"),
+							tr(sh, "local_tools.mode_allow_all_desc"),
 							func() bool { return permModeMemo.Get() == protocol.ClientPermissionAllowAll },
 							func() {
 								if sh.App.LocalTools.Peek().PermissionMode.Normalize() != protocol.ClientPermissionAllowAll {
@@ -298,17 +298,17 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 							s.Gap(12),
 						).Children(func() {
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-								ui.Text("高危删除或系统级命令仍需确认").Style(
+								ui.Text(tr(sh, "local_tools.high_risk_title")).Style(
 									s.FontSize(13),
 									s.FontWeight(s.Medium),
 									s.TextColor(s.Palette.Text),
 								)
-								ui.Text("保持开启可防止误删文件或误执行高风险系统命令").Style(
+								ui.Text(tr(sh, "local_tools.high_risk_sub")).Style(
 									s.FontSize(11.5),
 									s.TextColor(s.Palette.TextMuted),
 								)
 							})
-							fairySwitch(confirmHighRiskSig, "").Label("高危删除或系统级命令仍需确认")
+							fairySwitch(confirmHighRiskSig, "").Label(tr(sh, "local_tools.high_risk_title"))
 						})
 					})
 				})
@@ -317,7 +317,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 1.5: 瞬时悬浮问感知 (V2.5-B)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("瞬时悬浮问感知", nil)
+			sectionHeader(tr(sh, "local_tools.sec_quickchat"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					ui.Row().Style(
@@ -329,12 +329,12 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Gap(14),
 					).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-							ui.Text("呼出瞬时悬浮问时自动感知当前上下文").Style(
+							ui.Text(tr(sh, "local_tools.qc_auto_title")).Style(
 								s.FontSize(13.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Text),
 							)
-							ui.Text("自动感知当前应用、窗口标题与选中文字（最多 4,000 字），发送前可一键移除，且不会写入聊天记录或记忆").Style(
+							ui.Text(tr(sh, "local_tools.qc_auto_sub")).Style(
 								s.FontSize(11.5),
 								s.TextColor(s.Palette.TextMuted),
 								s.LineHeight(1.45),
@@ -347,8 +347,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											return
 										}
 										ui.Row().Style(s.Padding(2, 0, 0, 0), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-											statusPill("尚未开启辅助功能权限（当前仅感知应用名）", reauthBadgeTextColor(), reauthBadgeBgColor())
-											ghostActionBtn(sh, "前往系统设置", func() {
+											statusPill(tr(sh, "local_tools.ax_not_granted"), reauthBadgeTextColor(), reauthBadgeBgColor())
+											ghostActionBtn(sh, tr(sh, "quickchat.open_sys_settings"), func() {
 												opener := sh.OpenAccessibilitySettings
 												if opener == nil {
 													opener = quickchat.NewNativeProber().OpenAccessibilitySettings
@@ -361,7 +361,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							}
 						})
-						fairySwitch(quickChatAutoCtxSig, "").Label("呼出瞬时悬浮问时自动感知当前上下文")
+						fairySwitch(quickChatAutoCtxSig, "").Label(tr(sh, "local_tools.qc_auto_title"))
 					})
 				})
 			})
@@ -369,7 +369,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 2: 屏幕与剪贴板
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("屏幕与剪贴板", nil)
+			sectionHeader(tr(sh, "local_tools.sec_screen_clip"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					ui.Row().Style(
@@ -381,7 +381,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Gap(14),
 					).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-							ui.Text("允许截屏查看当前画面").Style(
+							ui.Text(tr(sh, "local_tools.allow_screen_title")).Style(
 								s.FontSize(13.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Text),
@@ -396,10 +396,10 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									ui.Column().Style(s.Gap(4)).Children(func() {
 										ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
 											if st.Granted {
-												statusPill("已授权", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+												statusPill(tr(sh, "local_tools.screen_granted"), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 											} else {
-												statusPill("未开启屏幕录制权限", reauthBadgeTextColor(), reauthBadgeBgColor())
-												ghostActionBtn(sh, "前往系统设置", func() {
+												statusPill(tr(sh, "local_tools.screen_not_granted"), reauthBadgeTextColor(), reauthBadgeBgColor())
+												ghostActionBtn(sh, tr(sh, "quickchat.open_sys_settings"), func() {
 													openedScreenSettings.Set(true)
 													opener := sh.OpenScreenRecordingSettings
 													if opener == nil {
@@ -411,7 +411,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											}
 										})
 										if !st.Granted || opened {
-											ui.Text(clienttools.MacOSScreenPermissionRestartHint).Style(
+											ui.Text(tr(sh, "local_tools.screen_restart_hint")).Style(
 												s.FontSize(11.5),
 												s.TextColor(textTertiaryColor()),
 												s.LineHeight(1.4),
@@ -421,13 +421,13 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							}
 						})
-						fairySwitch(allowScreenSig, "").Label("允许截屏查看当前画面")
+						fairySwitch(allowScreenSig, "").Label(tr(sh, "local_tools.allow_screen_title"))
 					})
 
 					insetGroupDivider()
 
-					insetRow("允许读写剪贴板", "允许助手读取剪贴板内容或将结果复制到剪贴板", false, func() {
-						fairySwitch(allowClipboardSig, "").Label("允许读写剪贴板")
+					insetRow(tr(sh, "local_tools.allow_clip_title"), tr(sh, "local_tools.allow_clip_sub"), false, func() {
+						fairySwitch(allowClipboardSig, "").Label(tr(sh, "local_tools.allow_clip_title"))
 					})
 				})
 			})
@@ -435,7 +435,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 4: 操作 (V6.2 unified "打开文件和运行任务" + 授权文件夹 in a single insetGroup)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("操作", nil)
+			sectionHeader(tr(sh, "local_tools.sec_actions"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					// Top row: unified master switch
@@ -448,12 +448,12 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Gap(14),
 					).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-							ui.Text("打开文件和运行任务").Style(
+							ui.Text(tr(sh, "local_tools.actions_title")).Style(
 								s.FontSize(13.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Text),
 							)
-							ui.Text("允许读写授权文件夹、打开网页与本地应用，以及在授权文件夹内运行本机任务；敏感操作仍受上方授权模式与高危保护约束").Style(
+							ui.Text(tr(sh, "local_tools.actions_sub")).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.LineHeight(1.45),
@@ -465,14 +465,14 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									s.Wrap(true),
 									s.Gap(8),
 								).Children(func() {
-									ui.Text("当前保留升级前的部分本地权限，开启后将统一启用文件读写、打开应用与本机任务").Style(
+									ui.Text(tr(sh, "local_tools.legacy_partial_note")).Style(
 										s.FontSize(11.5),
 										s.TextColor(textTertiaryColor()),
 										s.LineHeight(1.4),
 									)
-									ghostActionBtn(sh, "关闭全部遗留权限", func() {
+									ghostActionBtn(sh, tr(sh, "local_tools.legacy_disable_btn"), func() {
 										if err := sh.App.DisableAllActions(); err != nil {
-											pageErr.Set("保存权限设置失败：" + err.Error())
+											pageErr.Set(trfPeek(sh, "local_tools.save_failed", err.Error()))
 											return
 										}
 										pageErr.Set("")
@@ -480,7 +480,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							})
 						})
-						fairySwitch(actionsUnifiedSig, "").Label("打开文件和运行任务")
+						fairySwitch(actionsUnifiedSig, "").Label(tr(sh, "local_tools.actions_title"))
 					})
 
 					insetGroupDivider()
@@ -493,12 +493,12 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Justify(s.SpaceBetween),
 						s.Gap(12),
 					).Children(func() {
-						ui.Text("授权文件夹").Style(
+						ui.Text(tr(sh, "local_tools.auth_dirs_header")).Style(
 							s.FontSize(12.5),
 							s.FontWeight(s.Semibold),
 							s.TextColor(s.Palette.TextMuted),
 						)
-						ghostActionBtn(sh, "+ 添加文件夹", doPickDirs)
+						ghostActionBtn(sh, tr(sh, "local_tools.add_dir_btn"), doPickDirs)
 					})
 
 					ui.Dynamic(func() {
@@ -518,7 +518,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											s.Radius(8),
 											s.Padding(10, 12),
 										).Children(func() {
-											ui.Text("添加授权文件夹后即可读写本地文件与运行任务；打开网页与应用可直接生效").Style(
+											ui.Text(tr(sh, "local_tools.dirs_empty_enabled")).Style(
 												s.FontSize(12),
 												s.TextColor(s.Palette.TextMuted),
 												s.LineHeight(1.5),
@@ -528,7 +528,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									return
 								}
 								ui.Box().Style(s.Width(s.Fill), s.Padding(12, 16, 16, 16), s.Align(s.Center)).Children(func() {
-									ui.Text("尚未添加授权文件夹，添加后助手仅可访问这些目录内的文件").Style(
+									ui.Text(tr(sh, "local_tools.dirs_empty_disabled")).Style(
 										s.FontSize(12),
 										s.TextColor(textTertiaryColor()),
 										s.LineHeight(1.5),
@@ -566,9 +566,9 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											s.SingleLine(true),
 										)
 									})
-									textLinkBtn("移除", s.Palette.Danger, func() {
+									textLinkBtn(tr(sh, "common.remove"), s.Palette.Danger, func() {
 										if err := sh.App.RemoveAuthorizedDir(d); err != nil {
-											pageErr.Set("移除授权文件夹失败：" + err.Error())
+											pageErr.Set(trfPeek(sh, "local_tools.remove_dir_failed", err.Error()))
 										}
 									})
 								})
@@ -585,11 +585,11 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		Open:         allowAllConfirmOpen,
 		Severity:     AlertConfirm,
 		Icon:         svgShield,
-		A11yLabel:    "开启全部允许模式确认弹窗",
-		Title:        "开启「全部允许」模式？",
-		Message:      "开启后，已启用的本机能力（如读写授权目录文件、剪贴板和打开应用）将直接执行，不再逐次弹窗确认，但会在对话中保留清晰操作回执。授权目录边界与敏感密钥拦截仍持续生效。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "确认开启",
+		A11yLabel:    tr(sh, "local_tools.allow_all_modal_a11y"),
+		Title:        tr(sh, "local_tools.allow_all_title"),
+		Message:      tr(sh, "local_tools.allow_all_msg"),
+		CancelLabel:  tr(sh, "common.cancel"),
+		PrimaryLabel: tr(sh, "local_tools.confirm_enable"),
 		OnPrimary: func() {
 			saveConfig(func(cfg *model.LocalToolsConfig) {
 				cfg.PermissionMode = protocol.ClientPermissionAllowAll
@@ -607,11 +607,11 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		Open:         actionsConfirmOpen,
 		Severity:     AlertWarning,
 		Icon:         svgAlert,
-		A11yLabel:    "开启操作权限确认弹窗",
-		Title:        "开启「打开文件和运行任务」？",
-		Message:      "开启后，助手可读写授权文件夹内的文件、打开网页与本地应用，并在授权文件夹内运行本机命令或脚本。敏感写入与命令仍受上方授权模式及高危拦截保护，你可随时在对话中停止或在此关闭。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "确认开启",
+		A11yLabel:    tr(sh, "local_tools.actions_modal_a11y"),
+		Title:        tr(sh, "local_tools.actions_modal_title"),
+		Message:      tr(sh, "local_tools.actions_modal_msg"),
+		CancelLabel:  tr(sh, "common.cancel"),
+		PrimaryLabel: tr(sh, "local_tools.confirm_enable"),
 		OnCancel:     resetActionsSwitch,
 		OnDismiss:    resetActionsSwitch,
 		OnPrimary: func() {

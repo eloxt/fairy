@@ -31,7 +31,7 @@ type hugeMessageModalState struct {
 func newHugeMessageModalState() *hugeMessageModalState {
 	return &hugeMessageModalState{
 		Open:     ui.NewSignal(false),
-		Title:    ui.NewSignal("完整消息"),
+		Title:    ui.NewSignal(tUI("huge.title")),
 		FullText: ui.NewSignal(""),
 	}
 }
@@ -41,7 +41,7 @@ func (m *hugeMessageModalState) Show(title, content string) {
 		return
 	}
 	if strings.TrimSpace(title) == "" {
-		title = "完整消息"
+		title = tUI("huge.title")
 	}
 	m.Title.Set(title)
 	m.FullText.Set(content)
@@ -314,7 +314,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 		btnTextCol = s.Hex("#FFFFFF")
 	}
 	ui.Row().
-		Label("超长消息折叠提示").
+		Label(tr(sh, "huge.folded_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MarginTop(4),
@@ -328,7 +328,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 			s.Gap(8),
 		).
 		Children(func() {
-			ui.Textf("内容较长，已折叠后续 %s（共 %s）", formatByteSizeHuman(omittedBytes), formatByteSizeHuman(len(fullContent))).Style(
+			ui.Text(trf(sh, "huge.folded_summary", formatByteSizeHuman(omittedBytes), formatByteSizeHuman(len(fullContent)))).Style(
 				s.Grow(1),
 				s.MinWidth(0),
 				s.FontSize(12),
@@ -336,7 +336,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 				tnumAttr(),
 			)
 			ui.ButtonBase().
-				Label("查看全文").
+				Label(tr(sh, "huge.view_full")).
 				Style(
 					s.MinHeight(26),
 					s.Padding(4, 10),
@@ -353,11 +353,11 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 				).
 				OnClick(func() {
 					if modal != nil {
-						modal.Show("完整消息内容", fullContent)
+						modal.Show(trPeek(sh, "huge.full_content_title"), fullContent)
 					}
 				}).
 				Children(func() {
-					ui.Text("查看全文").Style(
+					ui.Text(tr(sh, "huge.view_full")).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.TextColor(btnTextCol),
@@ -397,11 +397,11 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 		Open:          m.Open,
 		Size:          ModalSizeXL,
 		Title:         m.Title,
-		A11yLabel:     "完整消息全文弹窗",
+		A11yLabel:     trPeek(sh, "huge.modal_a11y"),
 		NoBodyPadding: true,
 		Subtitle: func() string {
 			full := m.FullText.Get()
-			return fmt.Sprintf("%s · %d 段", formatByteSizeHuman(len(full)), len(chunksMemo.Get()))
+			return trf(sh, "huge.subtitle", formatByteSizeHuman(len(full)), len(chunksMemo.Get()))
 		},
 		OnClose: func() {
 			m.Close()
@@ -445,10 +445,10 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 		CustomFooter: func() {
 			fairyModalFooter(sh, true,
 				func() {
-					modalCopyButton(sh, "复制全文", func() string { return m.FullText.Peek() }, false)
+					modalCopyButton(sh, tr(sh, "huge.copy_full"), func() string { return m.FullText.Peek() }, false)
 				},
 				func() {
-					ghostActionBtn(sh, "关闭", func() { m.Close() })
+					ghostActionBtn(sh, tr(sh, "common.close"), func() { m.Close() })
 				},
 				nil,
 			)

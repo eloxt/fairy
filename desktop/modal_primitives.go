@@ -468,7 +468,7 @@ func modalCopyButton(sh *ShellUI, idleLabel string, getText func() string, disab
 		Children(func() {
 			ui.Text(func() string {
 				if copied.Get() {
-					return "✓ 已复制"
+					return tr(sh, "modal.copied_check")
 				}
 				return idleLabel
 			}).Style(
@@ -507,7 +507,7 @@ func fairyModalFooter(sh *ShellUI, scrollable bool, left, secondary, primary fun
 		s.NoShrink(true),
 	).Children(func() {
 		if left != nil {
-			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(left)
+			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.MinWidth(0)).Children(left)
 		} else {
 			ui.Box().Style(s.Grow(1))
 		}
@@ -660,7 +660,7 @@ func fairyModal(sh *ShellUI, spec ModalSpec) {
 							spec.HeaderTrailing()
 						}
 						if !spec.HideClose {
-							closeBtn := renderIconButton(sh, "关闭弹窗", "关闭", "xmark", svgClose, 13, false, func() {
+							closeBtn := renderIconButton(sh, tr(sh, "modal.close_dialog"), tr(sh, "common.close"), "xmark", svgClose, 13, false, func() {
 								if spec.Saving != nil && spec.Saving.Peek() {
 									return
 								}
@@ -762,17 +762,20 @@ type AlertSpec struct {
 	Icon              *ui.SVG // optional override; defaults by Severity
 	Title             any     // string, *ui.Signal[string], *ui.Memo[string], or func() string
 	Message           any     // optional: string, *ui.Signal[string], *ui.Memo[string], or func() string
-	CancelLabel       string  // defaults to "取消" unless SingleButton is active
-	OnCancel          func()
-	PrimaryLabel      string
-	PrimaryLabelFn    func() string
-	PrimaryDisabled   any
-	OnPrimary         func()
-	SingleButton      bool
-	SingleButtonFn    func() bool
-	SingleButtonLabel string // defaults to "知道了"
-	LeftActionLabel   string // optional left-slot ghost button (e.g. C-17 "先测试连接")
-	OnLeftAction      func()
+	CancelLabel         string  // defaults to tr("common.cancel") unless SingleButton is active
+	CancelLabelFn       func() string
+	OnCancel            func()
+	PrimaryLabel        string
+	PrimaryLabelFn      func() string
+	PrimaryDisabled     any
+	OnPrimary           func()
+	SingleButton        bool
+	SingleButtonFn      func() bool
+	SingleButtonLabel   string // defaults to tr("common.got_it")
+	SingleButtonLabelFn func() string
+	LeftActionLabel     string // optional left-slot ghost button (e.g. C-17)
+	LeftActionLabelFn   func() string
+	OnLeftAction        func()
 	Saving            *ui.Signal[bool]
 	IsNested          bool
 	A11yLabel         string
@@ -945,8 +948,11 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 				if isSingle {
 					ui.Box().Style(s.Grow(1))
 					lbl := spec.SingleButtonLabel
+					if spec.SingleButtonLabelFn != nil {
+						lbl = spec.SingleButtonLabelFn()
+					}
 					if lbl == "" {
-						lbl = "知道了"
+						lbl = tr(sh, "common.got_it")
 					}
 					okBtn := primaryActionBtn(sh, lbl, false, func() {
 						handledByButton.Store(true)
@@ -960,8 +966,12 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 					return
 				}
 
-				if spec.LeftActionLabel != "" {
-					leftBtn := ghostActionBtnDisabled(sh, spec.LeftActionLabel, nil, spec.Saving, func() {
+				leftLabel := spec.LeftActionLabel
+				if spec.LeftActionLabelFn != nil {
+					leftLabel = spec.LeftActionLabelFn()
+				}
+				if leftLabel != "" {
+					leftBtn := ghostActionBtnDisabled(sh, leftLabel, nil, spec.Saving, func() {
 						if spec.Saving != nil && spec.Saving.Peek() {
 							return
 						}
@@ -977,12 +987,18 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 				}
 
 				cancelLabel := spec.CancelLabel
+				if spec.CancelLabelFn != nil {
+					cancelLabel = spec.CancelLabelFn()
+				}
 				if cancelLabel == "" {
-					cancelLabel = "取消"
+					cancelLabel = tr(sh, "common.cancel")
 				}
 				primaryLabel := spec.PrimaryLabel
+				if spec.PrimaryLabelFn != nil {
+					primaryLabel = spec.PrimaryLabelFn()
+				}
 				if primaryLabel == "" {
-					primaryLabel = "确认"
+					primaryLabel = tr(sh, "common.confirm")
 				}
 
 				var cancelBtn, primaryBtn ui.Element
@@ -1042,13 +1058,14 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 			})
 		}
 
-		if spec.SingleButtonFn != nil {
-			ui.Dynamic(func() {
-				renderAlertActionRow(spec.SingleButtonFn())
-			})
-		} else {
-			renderAlertActionRow(spec.SingleButton)
-		}
+		ui.Dynamic(func() {
+			_ = activeUILang(sh)
+			isSingle := spec.SingleButton
+			if spec.SingleButtonFn != nil {
+				isSingle = spec.SingleButtonFn()
+			}
+			renderAlertActionRow(isSingle)
+		})
 	})
 }
 

@@ -686,6 +686,7 @@ type AppState struct {
 	OnScheduleTriggeredNotify func(ev protocol.ScheduleTriggeredEventData)
 	OnUnreadChanged           func(totalUnread int64)
 	OnBotDeleted              func(botID string)
+	OnLocaleChanged           func(resolvedLang string)
 	HasOpenWindowForBot       func(botID string) bool
 	OnVanishGuarded           func(botID string, preservedIDs []string)
 
@@ -695,6 +696,8 @@ type AppState struct {
 	QuickChatShortcut   *ui.Signal[string]
 	AutoUpdate          *ui.Signal[bool]
 	Appearance          *ui.Signal[string]
+	UILanguagePref      *ui.Signal[string]
+	ResolvedLang        *ui.Signal[string]
 	SidebarWidth        *ui.Signal[float32]
 	SidebarCompact      *ui.Signal[bool]
 	InspectorWidth      *ui.Signal[float32]
@@ -779,6 +782,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		QuickChatShortcut: quickchat.DefaultShortcutForPlatform(""),
 		AutoUpdate:        true,
 		Appearance:        "auto",
+		UILanguage:        UILanguageSystem,
 		SidebarWidth:      DefaultSidebarWidth,
 		SidebarCompact:    false,
 		InspectorWidth:    DefaultInspectorWidth,
@@ -816,6 +820,10 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	}
 	client.SetClientInstanceID(clientInstanceID)
 	defaultLocalTools := DefaultLocalToolsConfig()
+
+	prefs.UILanguage = NormalizeUILanguagePref(prefs.UILanguage)
+	resolvedLang := ResolveUILanguage(prefs.UILanguage, DetectOSLocale())
+	SetActiveLang(resolvedLang)
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	sessionCtx, sessionCancel := context.WithCancel(bgCtx)
@@ -874,6 +882,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		QuickChatShortcut:         ui.NewSignal(prefs.QuickChatShortcut),
 		AutoUpdate:                ui.NewSignal(prefs.AutoUpdate),
 		Appearance:                ui.NewSignal(normalizeAppearance(prefs.Appearance)),
+		UILanguagePref:            ui.NewSignal(prefs.UILanguage),
+		ResolvedLang:              ui.NewSignal(resolvedLang),
 		SidebarWidth:              ui.NewSignal(prefs.SidebarWidth),
 		SidebarCompact:            ui.NewSignal(prefs.SidebarCompact),
 		InspectorWidth:            ui.NewSignal(prefs.InspectorWidth),
@@ -950,6 +960,10 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	client.SetOnAuthRevoked(func(code protocol.ErrorCode, message string) {
 		st.HandleAccountRevoked(code, message)
 	})
+	client.SetAcceptLanguageProvider(func() string {
+		return AcceptLanguageHeader(ActiveLang())
+	})
+	client.SetAcceptLanguage(AcceptLanguageHeader(resolvedLang))
 	st.ledger.SetOnVanishGuarded(func(botID string, preservedIDs []string) {
 		if st.OnVanishGuarded != nil {
 			st.OnVanishGuarded(botID, preservedIDs)
@@ -1830,6 +1844,72 @@ func (s *AppState) SetAppearance(mode string) error {
 	return nil
 }
 
+// SetUILanguage updates and persists the user's preferred UI language ("system", "zh-CN", or "en"),
+// resolves the effective locale ("zh-Hans" or "en"), immediately updates Client Accept-Language and
+// reactive signals, and notifies OnLocaleChanged for zero-restart 5-surface refresh.
+func (s *AppState) SetUILanguage(pref string) error {
+	norm := NormalizeUILanguagePref(pref)
+	resolved := ResolveUILanguage(norm, DetectOSLocale())
+	s.mu.Lock()
+	s.prefs.UILanguage = norm
+	p := s.prefs
+	cb := s.OnLocaleChanged
+	s.mu.Unlock()
+
+	SetActiveLang(resolved)
+	if s.Client != nil {
+		s.Client.SetAcceptLanguage(AcceptLanguageHeader(resolved))
+	}
+	s.dispatch(func() {
+		if s.UILanguagePref != nil {
+			s.UILanguagePref.Set(norm)
+		}
+		if s.ResolvedLang != nil {
+			s.ResolvedLang.Set(resolved)
+		}
+	})
+	var saveErr error
+	if s.Store != nil {
+		saveErr = s.Store.SavePrefs(p)
+	}
+	if cb != nil {
+		cb(resolved)
+	}
+	return saveErr
+}
+
+// SyncSystemLocale re-evaluates ResolvedLang when UILanguagePref is "system"
+// (for example when mygo reports an OS locale change).
+func (s *AppState) SyncSystemLocale(osLocale string) string {
+	s.mu.RLock()
+	pref := NormalizeUILanguagePref(s.prefs.UILanguage)
+	cb := s.OnLocaleChanged
+	s.mu.RUnlock()
+	if strings.TrimSpace(osLocale) == "" {
+		osLocale = DetectOSLocale()
+	}
+	resolved := ResolveUILanguage(pref, osLocale)
+	SetActiveLang(resolved)
+	if s.Client != nil {
+		s.Client.SetAcceptLanguage(AcceptLanguageHeader(resolved))
+	}
+	prev := ""
+	if s.ResolvedLang != nil {
+		prev = s.ResolvedLang.Peek()
+	}
+	if prev != resolved {
+		s.dispatch(func() {
+			if s.ResolvedLang != nil {
+				s.ResolvedLang.Set(resolved)
+			}
+		})
+		if cb != nil {
+			cb(resolved)
+		}
+	}
+	return resolved
+}
+
 // QuietHoursPrefs returns the thread-safe local quiet hours configuration.
 func (s *AppState) QuietHoursPrefs() (enabled bool, startHour int, endHour int) {
 	if s == nil {
@@ -2402,10 +2482,10 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 		}
 		var apiErr *APIError
 		if errors.As(err, &apiErr) && apiErr.Code == protocol.ErrEmailExists {
-			s.dispatch(func() { s.AuthError.Set("该邮箱已注册，请直接登录查看状态或联系管理员") })
+			s.dispatch(func() { s.AuthError.Set(T("auth.email_exists_hint")) })
 			return protocol.UserDTO{}, err
 		}
-		s.dispatch(func() { s.AuthError.Set(err.Error()) })
+		s.dispatch(func() { s.AuthError.Set(LocalizeError(s.ResolvedLang.Peek(), err)) })
 		return protocol.UserDTO{}, err
 	}
 
@@ -2428,10 +2508,10 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 			s.CurrentUser.Set(&u)
 			if u.Status == protocol.UserStatusPending {
 				s.Gate.Set(GatePending)
-				s.AuthInfo.Set("注册成功，账号正在等待管理员审核。")
-				s.AuthError.Set("自动获取审核会话失败，请尝试重新登录：" + loginErr.Error())
+				s.AuthInfo.Set(T("auth.register_pending"))
+				s.AuthError.Set(Tf("auth.register_autologin_fail", LocalizeError(s.ResolvedLang.Peek(), loginErr)))
 			} else {
-				s.AuthError.Set(loginErr.Error())
+				s.AuthError.Set(LocalizeError(s.ResolvedLang.Peek(), loginErr))
 			}
 		})
 		return resp.User, loginErr
@@ -2441,7 +2521,7 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 	}
 
 	if tokResp.User.Status == protocol.UserStatusPending {
-		s.dispatch(func() { s.AuthInfo.Set("注册成功，账号正在等待管理员审核。") })
+		s.dispatch(func() { s.AuthInfo.Set(T("auth.register_pending")) })
 	}
 	if err := s.applyAuthenticatedUser(ctx, tokResp.User, gen); err != nil {
 		return tokResp.User, err
@@ -2472,13 +2552,13 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 				s.setCachedGate(GateDisabled)
 				s.dispatch(func() {
 					s.Gate.Set(GateDisabled)
-					s.AuthError.Set(apiErr.Message)
+					s.AuthError.Set(LocalizeAPIError(s.ResolvedLang.Peek(), apiErr.Code, apiErr.StatusCode, apiErr.Message))
 				})
 				return err
 			case protocol.ErrAccountRejected:
-				msg := apiErr.Message
+				msg := LocalizeAPIError(s.ResolvedLang.Peek(), apiErr.Code, apiErr.StatusCode, apiErr.Message)
 				if strings.TrimSpace(msg) == "" {
-					msg = "您的注册申请未通过审核，如需开通请联系管理员。"
+					msg = T("auth.account_rejected")
 				}
 				s.setCachedGate(GateRejected)
 				s.dispatch(func() {
@@ -2488,7 +2568,7 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 				return err
 			}
 		}
-		s.dispatch(func() { s.AuthError.Set(err.Error()) })
+		s.dispatch(func() { s.AuthError.Set(LocalizeError(s.ResolvedLang.Peek(), err)) })
 		return err
 	}
 	if s.currentAuthGen() != gen {
@@ -2594,10 +2674,10 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 		})
 		return nil
 	case protocol.UserStatusDisabled:
-		s.HandleAccountRevoked(protocol.ErrAccountDisabled, "账号已被管理员禁用。")
+		s.HandleAccountRevoked(protocol.ErrAccountDisabled, T("auth.account_disabled"))
 		return nil
 	case protocol.UserStatusRejected:
-		s.HandleAccountRevoked(protocol.ErrAccountRejected, "您的注册申请未通过审核，如需开通请联系管理员。")
+		s.HandleAccountRevoked(protocol.ErrAccountRejected, T("auth.account_rejected"))
 		return nil
 	}
 
@@ -2621,7 +2701,7 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 				return
 			}
 			s.CurrentUser.Set(nil)
-			s.AuthError.Set("加载助手列表失败，请重试：" + err.Error())
+			s.AuthError.Set(Tf("auth.load_bots_failed", LocalizeError(s.ResolvedLang.Peek(), err)))
 		})
 		return err
 	}
@@ -2677,7 +2757,7 @@ func (s *AppState) ResetPassword(ctx context.Context, req protocol.ResetPassword
 		return ctx.Err()
 	}
 	s.dispatch(func() {
-		s.AuthInfo.Set("密码重置成功，请使用新密码登录。")
+		s.AuthInfo.Set(T("auth.password_reset_ok"))
 	})
 	return nil
 }
@@ -3886,8 +3966,8 @@ func (s *AppState) enqueueBotOrganize(
 	onDone func(seq uint64, resp protocol.OrganizeBotResponse, latest bool, err error),
 ) (uint64, <-chan botOrganizeResult, error) {
 	if s.isOffline() {
-		err := errors.New("当前处于离线只读模式")
-		s.toast("整理未保存", err.Error(), "error")
+		err := errors.New(T("err.offline_readonly"))
+		s.toast(T("chat.organize_unsaved_title"), err.Error(), "error")
 		if onDone != nil {
 			onDone(0, protocol.OrganizeBotResponse{}, true, err)
 		}
@@ -4144,7 +4224,7 @@ func (s *AppState) executeBotOrganizeTask(reqCtx context.Context, q *botMutation
 				s.Bots.Set(uiSnap)
 			})
 		}
-		s.toast("整理未保存", "请稍后重试："+err.Error(), "error")
+		s.toast(T("chat.organize_unsaved_title"), Tf("chat.organize_retry_later", LocalizeError(s.ResolvedLang.Peek(), err)), "error")
 		if task.onOrganize != nil {
 			task.onOrganize(task.orgSeq, protocol.OrganizeBotResponse{}, latest, err)
 		}
@@ -4379,7 +4459,7 @@ func (s *AppState) DeleteBot(ctx context.Context, botID string) error {
 		return &APIError{
 			StatusCode: 403,
 			Code:       protocol.ErrDefaultBotProtected,
-			Message:    "默认 Fairy 助手不可删除",
+			Message:    T("chat.default_bot_protected"),
 		}
 	}
 	authGen := s.currentAuthGen()
@@ -4548,16 +4628,16 @@ func (s *AppState) SendMessage(ctx context.Context, botID, content string, reply
 func (s *AppState) SendMessageWithAttachments(ctx context.Context, botID, content string, replyToID *string, attachmentIDs []string) (protocol.SendMessageResponse, error) {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" && len(attachmentIDs) == 0 {
-		return protocol.SendMessageResponse{}, errors.New("消息不能为空")
+		return protocol.SendMessageResponse{}, errors.New(T("chat.message_empty"))
 	}
 	if len(attachmentIDs) > protocol.MaxAttachmentsPerMessage {
-		return protocol.SendMessageResponse{}, errors.New(MaxAttachmentsExceededMessage)
+		return protocol.SendMessageResponse{}, errors.New(MaxAttachmentsExceededText())
 	}
 	if s.ActiveRunForBot(botID) != nil {
 		return protocol.SendMessageResponse{}, &APIError{
 			StatusCode: 409,
 			Code:       protocol.ErrBotBusy,
-			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
+			Message:    T("chat.bot_busy_detail"),
 		}
 	}
 
@@ -4640,13 +4720,13 @@ func (s *AppState) SendMessageWithEphemeralContext(ctx context.Context, botID, c
 	trimmed := strings.TrimSpace(content)
 	hasScreenshot := ephemeral != nil && strings.TrimSpace(ephemeral.ScreenshotBase64) != ""
 	if trimmed == "" && !hasScreenshot {
-		return protocol.SendMessageResponse{}, errors.New("消息不能为空")
+		return protocol.SendMessageResponse{}, errors.New(T("chat.message_empty"))
 	}
 	if s.ActiveRunForBot(botID) != nil {
 		return protocol.SendMessageResponse{}, &APIError{
 			StatusCode: 409,
 			Code:       protocol.ErrBotBusy,
-			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
+			Message:    T("chat.bot_busy_detail"),
 		}
 	}
 
@@ -4762,7 +4842,7 @@ func (s *AppState) RetryUserMessage(ctx context.Context, botID string, userMsg p
 		return protocol.SendMessageResponse{}, &APIError{
 			StatusCode: 409,
 			Code:       protocol.ErrBotBusy,
-			Message:    "当前 Bot 正在生成回复，请等待完成或先停止。",
+			Message:    T("chat.bot_busy_detail"),
 		}
 	}
 	authGen := s.currentAuthGen()
@@ -5531,7 +5611,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 								UserMsgID:            uID,
 								RunID:                run.RunID,
 								Kind:                 TurnFailureStopped,
-								Message:              "已停止生成，可重新生成本轮回复",
+								Message:              T("chat.stopped_can_regenerate"),
 								PreservedBubbleCount: delivered,
 								Retryable:            true,
 								RecordedAt:           time.Now().UTC(),
@@ -5557,7 +5637,9 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 							s.setRetryable(uID, false)
 							errMsg := strings.TrimSpace(p.Message)
 							if errMsg == "" {
-								errMsg = "后续回复生成中断，请重试"
+								errMsg = T("chat.followup_interrupted")
+							} else if p.Code != "" {
+								errMsg = LocalizeAPIError(s.ResolvedLang.Peek(), p.Code, 0, errMsg)
 							}
 							s.setTurnFailure(TurnFailureInfo{
 								BotID:                run.BotID,
@@ -5595,7 +5677,11 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 							RecordedAt:   time.Now().UTC(),
 						})
 					}
-					s.toast("生成失败", p.Message, "error")
+					toastMsg := p.Message
+					if p.Code != "" {
+						toastMsg = LocalizeAPIError(s.ResolvedLang.Peek(), p.Code, 0, p.Message)
+					}
+					s.toast(T("chat.generate_failed_title"), toastMsg, "error")
 					s.TriggerBotFeedback(run.BotID, BotFeedbackError)
 				}
 			}
@@ -5981,7 +6067,7 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 	if err != nil {
 		msg := friendlyMemoryError(err)
 		if s.isOffline() {
-			msg = "当前处于离线状态，已展示本地缓存的记忆内容"
+			msg = T("mem.offline_cached_notice")
 		}
 		s.dispatch(func() {
 			for _, panel := range s.resolveMemoryPanelsOnUI(scope, bID, bs) {
@@ -6018,22 +6104,7 @@ func (s *AppState) LoadMemoryScope(ctx context.Context, scope protocol.MemorySco
 }
 
 func friendlyMemoryError(err error) string {
-	if err == nil {
-		return ""
-	}
-	var apiErr *APIError
-	if errors.As(err, &apiErr) {
-		lower := strings.ToLower(apiErr.Message + " " + string(apiErr.Code))
-		if apiErr.Code == protocol.ErrMemoryBudgetExceeded ||
-			(apiErr.StatusCode == 422 && (strings.Contains(lower, "budget") || strings.Contains(lower, "buffer") || strings.Contains(lower, "token") || strings.Contains(lower, "full") || strings.Contains(lower, "limit"))) {
-			return "记忆已满，请先清理几条后再添加"
-		}
-	}
-	lower := strings.ToLower(err.Error())
-	if strings.Contains(lower, "soft buffer") || strings.Contains(lower, "memory_budget_exceeded") || strings.Contains(lower, "hot memory full") || strings.Contains(lower, "token limit") {
-		return "记忆已满，请先清理几条后再添加"
-	}
-	return err.Error()
+	return FormatMemoryActionError(err)
 }
 
 func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRequest) (CreateMemoryResponse, error) {
@@ -6051,12 +6122,16 @@ func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRe
 
 	var warns []string
 	if res.RedactedSecrets {
-		warns = append(warns, "已自动隐藏疑似密码或密钥内容")
+		warns = append(warns, T("mem.warn_redacted_secrets"))
 	}
 	if res.SoftLengthWarn {
-		warns = append(warns, "内容较长，建议拆成几条")
+		warns = append(warns, T("mem.warn_too_long"))
 	}
-	warnText := strings.Join(warns, "；")
+	sep := "；"
+	if IsEnglish() {
+		sep = "; "
+	}
+	warnText := strings.Join(warns, sep)
 	toastWarnText := warnText
 
 	// Write the real MemoryDTO into state immediately before/alongside authoritative scope refresh.
@@ -6109,9 +6184,9 @@ func (s *AppState) CreateMemory(ctx context.Context, req protocol.CreateMemoryRe
 	}
 
 	if toastWarnText != "" {
-		s.toast("记忆已保存", toastWarnText, "warning")
+		s.toast(T("mem.saved_title"), toastWarnText, "warning")
 	} else {
-		s.toast("记忆已保存", res.Memory.Content, "info")
+		s.toast(T("mem.saved_title"), res.Memory.Content, "info")
 	}
 	return res, nil
 }
@@ -6166,7 +6241,7 @@ func (s *AppState) UpdateMemoryFromWindow(ctx context.Context, sourceWindowID st
 		return protocol.MemoryDTO{}, err
 	}
 	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
-	s.toast("记忆已更新", updated.Content, "info")
+	s.toast(T("mem.updated_title"), updated.Content, "info")
 	return updated, nil
 }
 
@@ -6202,13 +6277,13 @@ func (s *AppState) ResolveMemoryConflictUseLatest(ctx context.Context) {
 
 func (s *AppState) DeleteMemory(ctx context.Context, mem protocol.MemoryDTO) error {
 	if s.isOffline() {
-		return errors.New("当前处于离线只读模式，暂无法删除记忆")
+		return errors.New(T("mem.offline_cannot_delete"))
 	}
 	if err := s.Client.DeleteMemory(ctx, mem.ID); err != nil {
 		return err
 	}
 	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
-	s.toast("记忆已删除", "", "info")
+	s.toast(T("mem.deleted_title"), "", "info")
 	return nil
 }
 
@@ -6313,8 +6388,8 @@ func (s *AppState) releaseMemoryRevertInFlight(uid string, gen uint64, revisionI
 // RestoreMemory promotes an archived cold memory back to active hot memory.
 func (s *AppState) RestoreMemory(ctx context.Context, mem protocol.MemoryDTO) (protocol.MemoryDTO, error) {
 	if s.isOffline() {
-		err := errors.New("当前处于离线只读模式，暂无法恢复记忆")
-		s.toast("无法恢复记忆", err.Error(), "warning")
+		err := errors.New(T("mem.offline_cannot_restore"))
+		s.toast(T("mem.cannot_restore_title"), err.Error(), "warning")
 		return protocol.MemoryDTO{}, err
 	}
 	uid, authGen, ok := s.claimMemoryRestoreInFlight(mem.ID)
@@ -6342,20 +6417,20 @@ func (s *AppState) RestoreMemory(ctx context.Context, mem protocol.MemoryDTO) (p
 				panel.Error.Set(msg)
 			}
 		})
-		s.toast("恢复记忆失败", msg, "error")
+		s.toast(T("mem.restore_failed_title"), msg, "error")
 		return protocol.MemoryDTO{}, err
 	}
 	_ = s.LoadMemoryScope(ctx, mem.Scope, mem.BotID)
 	if s.isCurrentAuthGen(authGen) && (uid == "" || s.currentUserID() == uid) {
-		s.toast("记忆已恢复", updated.Content, "info")
+		s.toast(T("mem.restored_title"), updated.Content, "info")
 	}
 	return updated, nil
 }
 
 func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope protocol.MemoryScope, botID *string) error {
 	if s.isOffline() {
-		err := errors.New("当前处于离线只读模式，暂无法撤销记忆变更")
-		s.toast("撤销失败", err.Error(), "warning")
+		err := errors.New(T("mem.offline_cannot_revert"))
+		s.toast(T("mem.revert_failed_title"), err.Error(), "warning")
 		return err
 	}
 	uid, authGen, ok := s.claimMemoryRevertInFlight(revisionID)
@@ -6368,7 +6443,7 @@ func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope 
 		if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
 			return nil
 		}
-		s.toast("撤销失败", FormatMemoryActionError(err), "error")
+		s.toast(T("mem.revert_failed_title"), FormatMemoryActionError(err), "error")
 		return err
 	}
 	if !s.isCurrentAuthGen(authGen) || (uid != "" && s.currentUserID() != uid) {
@@ -6382,7 +6457,7 @@ func (s *AppState) RevertRevision(ctx context.Context, revisionID string, scope 
 		_ = s.LoadMemoryScope(ctx, protocol.MemoryScopeBot, &b)
 	}
 	if s.isCurrentAuthGen(authGen) && (uid == "" || s.currentUserID() == uid) {
-		s.toast("已撤销记忆变更", "已恢复到变更前状态", "info")
+		s.toast(T("mem.reverted_title"), T("mem.reverted_desc"), "info")
 	}
 	return nil
 }
@@ -6392,7 +6467,7 @@ func (s *AppState) DeleteBlocklistItem(ctx context.Context, item protocol.Memory
 		return err
 	}
 	_ = s.LoadMemoryScope(ctx, item.Scope, item.BotID)
-	s.toast("已恢复允许记录", item.IntentText, "info")
+	s.toast(T("mem.allow_restored_title"), item.IntentText, "info")
 	return nil
 }
 
@@ -6684,7 +6759,7 @@ func (s *AppState) UpdateAdminMemorySleep(ctx context.Context, cfg MemorySleepPo
 // applying changes immediately on the server and refreshing AdminSettings on the UI thread.
 func (s *AppState) UpdateAdminOutboundSSRF(ctx context.Context, mode protocol.OutboundSSRFMode, fakeIPCIDRs *string) (protocol.SystemSettingsDTO, error) {
 	if s.Client == nil {
-		return protocol.SystemSettingsDTO{}, errors.New("未连接到服务器")
+		return protocol.SystemSettingsDTO{}, errors.New(T("err.not_connected"))
 	}
 	authGen := s.currentAuthGen()
 	uid := s.currentUserID()

@@ -18,6 +18,7 @@ import (
 // renderEndpointWithPrivateIPField renders the shared V5.3 URL input + per-record allow_private_ip
 // checkbox with reactive label, placeholder, and fade-in helper text (without rebuilding the input).
 func renderEndpointWithPrivateIPField(
+	sh *ShellUI,
 	endpointSig *ui.Signal[string],
 	allowPrivSig *ui.Signal[bool],
 	inputLabel string,
@@ -27,9 +28,9 @@ func renderEndpointWithPrivateIPField(
 		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 			ui.Text(func() string {
 				if allowPrivSig.Get() {
-					return "服务地址（支持本地或内网 HTTP）"
+					return tr(sh, "admin_conn.endpoint_priv_label")
 				}
-				return "服务地址（HTTPS）"
+				return tr(sh, "admin_conn.endpoint_https_label")
 			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 
 			inp := fairyTextInput(endpointSig).
@@ -37,8 +38,9 @@ func renderEndpointWithPrivateIPField(
 				Label(inputLabel)
 			inp.Style(s.Width(s.Fill))
 			ui.Effect(func() {
+				_ = activeUILang(sh)
 				if allowPrivSig.Get() {
-					inp.Placeholder("http://127.0.0.1:8080/mcp 或 https://...")
+					inp.Placeholder(tr(sh, "admin_conn.endpoint_priv_ph"))
 				} else {
 					inp.Placeholder("https://mcp.example.com/mcp")
 				}
@@ -54,9 +56,9 @@ func renderEndpointWithPrivateIPField(
 				s.Padding(2, 0),
 			).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-					ui.Text("允许访问本地或内网地址").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					ui.Text(func() string { return tr(sh, "admin_conn.allow_priv_title") }).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 					ui.Show(allowPrivSig, func() {
-						ui.Text("允许连接本机、局域网或 Docker 内网中的 MCP 服务，且支持使用 http:// 地址").Style(
+						ui.Text(func() string { return tr(sh, "admin_conn.allow_priv_desc") }).Style(
 							s.FontSize(11.5),
 							s.TextColor(s.Palette.TextMuted),
 							s.LineHeight(1.45),
@@ -379,14 +381,14 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 		if requireName {
 			if name == "" {
-				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请输入应用名称"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, tr(sh, "admin_conn.err_app_name_req")
 			}
 			if utf8.RuneCountInString(name) > 40 {
-				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "应用名称不能超过 40 个字"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, tr(sh, "admin_conn.err_app_name_max")
 			}
 		}
 		if utf8.RuneCountInString(desc) > 80 {
-			return protocol.UpsertAdminOAuthConnectorAppRequest{}, "一句话用途说明不能超过 80 个字"
+			return protocol.UpsertAdminOAuthConnectorAppRequest{}, tr(sh, "admin_conn.err_desc_max")
 		}
 		if errMsg := model.ValidateMCPEndpointInput(endpoint, allowPriv); errMsg != "" {
 			return protocol.UpsertAdminOAuthConnectorAppRequest{}, errMsg
@@ -400,19 +402,19 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 		if isManual {
 			if manualAuth == "" {
-				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请填写授权地址"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, tr(sh, "admin_conn.err_auth_url_req")
 			}
 			if errMsg := model.ValidateMCPEndpointInput(manualAuth, allowPriv); errMsg != "" {
-				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "授权地址无效：" + errMsg
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, trf(sh, "admin_conn.err_auth_url_invalid", errMsg)
 			}
 			if manualToken == "" {
-				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "请填写令牌地址"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, tr(sh, "admin_conn.err_token_url_req")
 			}
 			if errMsg := model.ValidateMCPEndpointInput(manualToken, allowPriv); errMsg != "" {
-				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "令牌地址无效：" + errMsg
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, trf(sh, "admin_conn.err_token_url_invalid", errMsg)
 			}
 			if clientID == "" {
-				return protocol.UpsertAdminOAuthConnectorAppRequest{}, "手动配置模式请填写 Client ID"
+				return protocol.UpsertAdminOAuthConnectorAppRequest{}, tr(sh, "admin_conn.err_client_id_req")
 			}
 		} else {
 			manualAuth = ""
@@ -506,7 +508,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						msg = strings.TrimSpace(resp.Error)
 					}
 					if msg == "" {
-						msg = "已自动发现授权服务，但该服务要求填写预先申请的 Client ID"
+						msg = tr(sh, "admin_conn.oauth_needs_client_id")
 					}
 					oauthErrSig.Set(msg)
 					oauthTestOKSig.Set("")
@@ -518,18 +520,18 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						msg = strings.TrimSpace(resp.Message)
 					}
 					if msg == "" {
-						msg = "无法自动发现授权配置，请检查服务地址或改用「手动配置」"
+						msg = tr(sh, "admin_conn.oauth_discover_failed")
 					}
 					oauthErrSig.Set(msg)
 					oauthTestOKSig.Set("")
 					return
 				}
 				msg := strings.TrimSpace(resp.Message)
-				if msg == "" || strings.Contains(msg, "OAuth 2.1") || strings.Contains(msg, "手动 OAuth") {
+				if msg == "" || strings.Contains(msg, "OAuth") {
 					if resp.SupportsDCR {
-						msg = "配置检测通过，已自动发现授权地址且支持自动注册"
+						msg = tr(sh, "admin_conn.oauth_test_ok_dcr")
 					} else {
-						msg = "配置检测通过，授权地址校验成功"
+						msg = tr(sh, "admin_conn.oauth_test_ok")
 					}
 				}
 				oauthErrSig.Set("")
@@ -555,7 +557,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					if !tabAlive.Load() || oauthModalGen != gen || currentAccountID() != startUID {
 						return
 					}
-					oauthIconErrSig.Set("无法打开文件选择器：" + err.Error())
+					oauthIconErrSig.Set(trf(sh, "admin_conn.err_picker_open", err.Error()))
 				})
 				return
 			}
@@ -568,7 +570,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				var decErr error
 				bmp, decErr = ui.DecodeBitmapScaled(data, 192)
 				if decErr != nil {
-					valErr = fmt.Errorf("无法解析该图片文件，请选择有效的 PNG、JPEG 或 WebP 图片")
+					valErr = fmt.Errorf("%s", tUI("admin_conn.err_icon_decode"))
 				}
 			}
 			sh.App.RunOnUI(func() {
@@ -653,11 +655,11 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					oauthEditID.Set(saved.ID)
 					oauthExistingIconURLSig.Set(strings.TrimSpace(saved.IconURL))
 					if !isEdit {
-						oauthErrSig.Set("应用已创建，图标上传失败，请重试保存或稍后重新编辑上传：" + formatAdminAPIError(iconErr))
+						oauthErrSig.Set(trf(sh, "admin_conn.err_created_icon_fail", formatAdminAPIError(iconErr)))
 					} else if stagedRemove {
-						oauthErrSig.Set("应用配置已保存，但清除图标失败：" + formatAdminAPIError(iconErr))
+						oauthErrSig.Set(trf(sh, "admin_conn.err_saved_icon_rm_fail", formatAdminAPIError(iconErr)))
 					} else {
-						oauthErrSig.Set("应用配置已保存，但图标上传失败：" + formatAdminAPIError(iconErr))
+						oauthErrSig.Set(trf(sh, "admin_conn.err_saved_icon_up_fail", formatAdminAPIError(iconErr)))
 					}
 					return
 				}
@@ -666,9 +668,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				oauthModalOpen.Set(false)
 				pageErr.Set("")
 				if isEdit {
-					pageNotice.Set("连接器应用「" + req.Name + "」已更新")
+					pageNotice.Set(trf(sh, "admin_conn.oauth_updated", req.Name))
 				} else {
-					pageNotice.Set("连接器应用「" + req.Name + "」已添加")
+					pageNotice.Set(trf(sh, "admin_conn.oauth_created", req.Name))
 				}
 			})
 		}()
@@ -741,7 +743,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		endpoint = strings.TrimSpace(mcpEndpointSig.Peek())
 		allowPrivateIP = mcpAllowPrivSig.Peek()
 		if name == "" {
-			return "", "", "", false, "", "", "", nil, false, "请输入显示名称"
+			return "", "", "", false, "", "", "", nil, false, tr(sh, "admin_conn.err_display_name_req")
 		}
 		if errMsg := model.ValidateMCPEndpointInput(endpoint, allowPrivateIP); errMsg != "" {
 			return "", "", "", false, "", "", "", nil, false, errMsg
@@ -851,13 +853,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					pageNotice.Set("")
 					msg := strings.TrimSpace(resp.Message)
 					if msg == "" {
-						msg = "连接测试失败，请检查地址与认证配置"
+						msg = tr(sh, "admin_conn.mcp_test_failed_default")
 					}
 					pageErr.Set(msg)
 					return
 				}
 				pageErr.Set("")
-				pageNotice.Set(fmt.Sprintf("「%s」测试通过，已发现 %d 项工具", serverName, resp.ToolCount))
+				pageNotice.Set(trf(sh, "admin_conn.mcp_test_ok_named", serverName, resp.ToolCount))
 			})
 		}(srv.ID, srv.Name)
 	}
@@ -900,21 +902,21 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				}
 				mcpModalOpen.Set(false)
 				if testErr != nil {
-					pageNotice.Set("全站共享远端 MCP 服务已保存")
-					pageErr.Set("连接测试未完成：" + formatAdminAPIError(testErr))
+					pageNotice.Set(tr(sh, "admin_conn.shared_saved"))
+					pageErr.Set(trf(sh, "admin_conn.shared_test_incomplete", formatAdminAPIError(testErr)))
 					return
 				}
 				if !testResp.OK {
-					pageNotice.Set("全站共享远端 MCP 服务已保存")
+					pageNotice.Set(tr(sh, "admin_conn.shared_saved"))
 					msg := strings.TrimSpace(testResp.Message)
 					if msg == "" {
-						msg = "连接测试未通过，请检查地址与认证配置"
+						msg = tr(sh, "admin_conn.shared_test_failed")
 					}
 					pageErr.Set(msg)
 					return
 				}
 				pageErr.Set("")
-				pageNotice.Set(fmt.Sprintf("全站共享远端 MCP 服务已保存，已发现 %d 项工具", testResp.ToolCount))
+				pageNotice.Set(trf(sh, "admin_conn.shared_saved_tools", testResp.ToolCount))
 			})
 		}()
 	}
@@ -975,19 +977,19 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				if !resp.OK {
 					msg := strings.TrimSpace(resp.Message)
 					if msg == "" {
-						msg = "连接测试失败，请检查地址与认证配置"
+						msg = tr(sh, "admin_conn.mcp_test_failed_default")
 					}
 					mcpErrSig.Set(msg)
 					return
 				}
 				mcpErrSig.Set("")
-				mcpTestOKSig.Set(fmt.Sprintf("已发现 %d 项工具：%d 项只读 · %d 项写操作", resp.ToolCount, resp.ReadOnlyCount, resp.WriteCount))
+				mcpTestOKSig.Set(trf(sh, "admin_conn.mcp_test_summary", resp.ToolCount, resp.ReadOnlyCount, resp.WriteCount))
 			})
 		}()
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text("连接").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(func() string { return tr(sh, "admin_conn.page_title") }).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return pageErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pageErr)
@@ -998,15 +1000,19 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 		// Group 1: OAuth 连接器
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("OAuth 连接器", func() {
-				primaryActionBtn(sh, "+ 添加连接器应用", nil, openCreateOAuthApp)
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				sectionHeader(tr(sh, "admin_conn.sec_oauth"), func() {
+					primaryActionBtn(sh, tr(sh, "admin_conn.add_oauth_btn"), nil, openCreateOAuthApp)
+				})
 			})
 			insetGroup(func() {
 				ui.Dynamic(func() {
+					_ = activeUILang(sh)
 					apps := sh.App.AdminOAuthApps.Get()
 					if len(apps) == 0 {
 						ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
-							ui.Text("暂未添加连接器应用，点击右上角添加支持用户账号授权的远端 MCP 应用").Style(
+							ui.Text(tr(sh, "admin_conn.oauth_empty")).Style(
 								s.FontSize(12.5),
 								s.TextColor(s.Palette.TextMuted),
 								s.LineHeight(1.5),
@@ -1080,9 +1086,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						}
 						if app.ConnectedUserCount > 0 {
 							if subText != "" {
-								subText = fmt.Sprintf("%s · 已授权 %d 人", subText, app.ConnectedUserCount)
+								subText = trf(sh, "admin_conn.authorized_users_sub", subText, app.ConnectedUserCount)
 							} else {
-								subText = fmt.Sprintf("已授权 %d 人", app.ConnectedUserCount)
+								subText = trf(sh, "admin_conn.authorized_users", app.ConnectedUserCount)
 							}
 						}
 
@@ -1105,10 +1111,10 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 											s.SingleLine(true),
 										)
 										if app.ForceReadOnly {
-											statusPill("仅只读", mutedBadgeTextColor(), mutedBadgeBgColor())
+											statusPill(tr(sh, "admin_conn.badge_readonly"), mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
 										if app.AllowPrivateIP {
-											statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+											statusPill(tr(sh, "admin_conn.badge_private"), mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
 									})
 									if subText != "" {
@@ -1122,9 +1128,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 								})
 							})
 							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-								fairySwitch(rowSwitch, "").Label("启用 " + app.Name)
-								ghostActionBtn(sh, "编辑", func() { openEditOAuthApp(app) })
-								textLinkBtn("删除", s.Palette.Danger, func() {
+								fairySwitch(rowSwitch, "").Label(trf(sh, "admin_conn.enable_a11y", app.Name))
+								ghostActionBtn(sh, tr(sh, "common.edit"), func() { openEditOAuthApp(app) })
+								textLinkBtn(tr(sh, "common.delete"), s.Palette.Danger, func() {
 									cp := app
 									deleteOAuthTarget.Set(&cp)
 									deleteOAuthOpen.Set(true)
@@ -1138,15 +1144,19 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 
 		// Group 2: 共享 MCP
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("共享 MCP", func() {
-				primaryActionBtn(sh, "+ 添加共享服务", nil, openCreateSharedMCP)
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				sectionHeader(tr(sh, "admin_conn.sec_shared"), func() {
+					primaryActionBtn(sh, tr(sh, "admin_conn.add_shared_btn"), nil, openCreateSharedMCP)
+				})
 			})
 			insetGroup(func() {
 				ui.Dynamic(func() {
+					_ = activeUILang(sh)
 					servers := sh.App.AdminMCPServers.Get()
 					if len(servers) == 0 {
 						ui.Box().Style(s.Width(s.Fill), s.Padding(20, 16), s.Align(s.Center)).Children(func() {
-							ui.Text("暂无全站共享远端 MCP 服务").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+							ui.Text(tr(sh, "admin_conn.shared_empty")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 						})
 						return
 					}
@@ -1206,11 +1216,11 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						} else if strings.TrimSpace(srv.LastError) != "" {
 							dotCol = s.Palette.Warning
 						}
-						syncLabel := "尚未同步"
+						syncLabel := tr(sh, "admin_conn.sync_never")
 						if srv.LastSyncedAt != nil && !srv.LastSyncedAt.IsZero() {
-							syncLabel = "上次同步 " + formatRelativeTime(*srv.LastSyncedAt)
+							syncLabel = trf(sh, "admin_conn.sync_last", formatRelativeTime(*srv.LastSyncedAt))
 						}
-						metaLine := fmt.Sprintf("%d 项工具 · %s", srv.ToolCount, syncLabel)
+						metaLine := trf(sh, "admin_conn.shared_meta", srv.ToolCount, syncLabel)
 
 						ui.Row().Style(
 							s.Width(s.Fill),
@@ -1227,15 +1237,15 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										statusDot(dotCol)
 										ui.Text(srv.Name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 										if srv.ForceReadOnly {
-											statusPill("仅只读", mutedBadgeTextColor(), mutedBadgeBgColor())
+											statusPill(tr(sh, "admin_conn.badge_readonly"), mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
 										if srv.AllowPrivateIP {
-											statusPill("内网", mutedBadgeTextColor(), mutedBadgeBgColor())
+											statusPill(tr(sh, "admin_conn.badge_private"), mutedBadgeTextColor(), mutedBadgeBgColor())
 										}
 									})
 									ui.Text(metaLine).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
 									if legacySSEDisabled {
-										ui.Text(model.LegacySSEMigrationDefaultNotice).Style(
+										ui.Text(model.LegacySSEMigrationDefaultNoticeText()).Style(
 											s.FontSize(11.5),
 											s.TextColor(reauthBadgeTextColor()),
 											s.LineHeight(1.4),
@@ -1244,9 +1254,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 								})
 							})
 							ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-								fairySwitch(rowSwitch, "").Label("启用 " + srv.Name)
+								fairySwitch(rowSwitch, "").Label(trf(sh, "admin_conn.enable_a11y", srv.Name))
 								ui.ButtonBase().
-									Label("测试 "+srv.Name).
+									Label(trf(sh, "admin_conn.test_a11y", srv.Name)).
 									Style(
 										s.Padding(5, 8),
 										s.Radius(7),
@@ -1266,13 +1276,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 									Children(func() {
 										ui.Text(func() string {
 											if testingAdminMCPs.Get()[srv.ID] {
-												return "测试中…"
+												return tr(sh, "common.testing")
 											}
-											return "测试"
+											return tr(sh, "common.test")
 										}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 									})
-								ghostActionBtn(sh, "编辑", func() { openEditSharedMCP(srv) })
-								textLinkBtn("删除", s.Palette.Danger, func() {
+								ghostActionBtn(sh, tr(sh, "common.edit"), func() { openEditSharedMCP(srv) })
+								textLinkBtn(tr(sh, "common.delete"), s.Palette.Danger, func() {
 									cp := srv
 									deleteSharedTarget.Set(&cp)
 									deleteSharedOpen.Set(true)
@@ -1285,68 +1295,71 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		})
 
 		// Group 3: 个人连接策略（组内 0 分割线）
-		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("个人连接策略", nil)
-			insetGroup(func() {
-				insetRow("允许用户添加自定义连接", "", false, func() {
-					fairySwitch(policyAllowSig, "").Label("允许用户添加自定义连接")
+		ui.Dynamic(func() {
+			_ = activeUILang(sh)
+			ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				sectionHeader(tr(sh, "admin_conn.sec_policy"), nil)
+				insetGroup(func() {
+					insetRow(tr(sh, "admin_conn.policy_allow"), "", false, func() {
+						fairySwitch(policyAllowSig, "").Label(tr(sh, "admin_conn.policy_allow"))
+					})
+					insetRow(tr(sh, "admin_conn.policy_max"), "", false, func() {
+						inp := fairyTextInput(policyMaxSig).Placeholder("1–50").Label(tr(sh, "admin_conn.policy_max")).Style(s.Width(100), tnumAttr())
+						inp.Disabled(func() bool { return !policyAllowSig.Get() })
+					})
 				})
-				insetRow("单用户数量上限", "", false, func() {
-					inp := fairyTextInput(policyMaxSig).Placeholder("1–50").Label("单用户数量上限").Style(s.Width(100), tnumAttr())
-					inp.Disabled(func() bool { return !policyAllowSig.Get() })
-				})
-			})
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Justify(s.SpaceBetween),
-				s.PaddingTop(12),
-			).Children(func() {
-				ui.Dynamic(func() {
-					if e := policyErrSig.Get(); e != "" {
-						ui.Text(e).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-						return
-					}
-					if ok := policySavedSig.Get(); ok != "" {
-						ui.Text(ok).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
-						return
-					}
-					ui.Box()
-				})
-				primaryActionBtn(sh, "保存策略", policySavingSig, func() {
-					if policySavingSig.Peek() {
-						return
-					}
-					policyErrSig.Set("")
-					policySavedSig.Set("")
-					maxPerUser, err := strconv.Atoi(strings.TrimSpace(policyMaxSig.Peek()))
-					if err != nil || maxPerUser < 1 || maxPerUser > 50 {
-						policyErrSig.Set("请输入 1 到 50 之间的整数上限")
-						return
-					}
-					req := protocol.PersonalMCPPolicyDTO{
-						AllowPersonalMCP: policyAllowSig.Peek(),
-						MaxPerUser:       maxPerUser,
-					}
-					policyGen++
-					gen := policyGen
-					startUID := currentAccountID()
-					sessCtx := sh.App.SessionContext()
-					policySavingSig.Set(true)
-					go func() {
-						_, err := sh.App.AdminUpdatePersonalMCPPolicy(sessCtx, req)
-						sh.App.RunOnUI(func() {
-							if !tabAlive.Load() || policyGen != gen || currentAccountID() != startUID {
-								return
-							}
-							policySavingSig.Set(false)
-							if err != nil {
-								policyErrSig.Set("保存失败：" + formatAdminAPIError(err))
-								return
-							}
-							policySavedSig.Set("个人连接策略已更新")
-						})
-					}()
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.SpaceBetween),
+					s.PaddingTop(12),
+				).Children(func() {
+					ui.Dynamic(func() {
+						if e := policyErrSig.Get(); e != "" {
+							ui.Text(e).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
+							return
+						}
+						if ok := policySavedSig.Get(); ok != "" {
+							ui.Text(ok).Style(s.FontSize(12), s.TextColor(s.Palette.Success))
+							return
+						}
+						ui.Box()
+					})
+					primaryActionBtn(sh, tr(sh, "admin_conn.policy_save_btn"), policySavingSig, func() {
+						if policySavingSig.Peek() {
+							return
+						}
+						policyErrSig.Set("")
+						policySavedSig.Set("")
+						maxPerUser, err := strconv.Atoi(strings.TrimSpace(policyMaxSig.Peek()))
+						if err != nil || maxPerUser < 1 || maxPerUser > 50 {
+							policyErrSig.Set(tr(sh, "admin_conn.policy_err_range"))
+							return
+						}
+						req := protocol.PersonalMCPPolicyDTO{
+							AllowPersonalMCP: policyAllowSig.Peek(),
+							MaxPerUser:       maxPerUser,
+						}
+						policyGen++
+						gen := policyGen
+						startUID := currentAccountID()
+						sessCtx := sh.App.SessionContext()
+						policySavingSig.Set(true)
+						go func() {
+							_, err := sh.App.AdminUpdatePersonalMCPPolicy(sessCtx, req)
+							sh.App.RunOnUI(func() {
+								if !tabAlive.Load() || policyGen != gen || currentAccountID() != startUID {
+									return
+								}
+								policySavingSig.Set(false)
+								if err != nil {
+									policyErrSig.Set(trf(sh, "admin_conn.policy_save_failed", formatAdminAPIError(err)))
+									return
+								}
+								policySavedSig.Set(tr(sh, "admin_conn.policy_saved"))
+							})
+						}()
+					})
 				})
 			})
 		})
@@ -1361,239 +1374,249 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Size:       ModalSizeLG,
 		Scrollable: true,
 		Saving:     oauthSavingSig,
-		A11yLabel:  "连接器应用配置",
+		A11yLabel:  tr(sh, "admin_conn.oauth_modal_a11y"),
 		Title: func() string {
 			if oauthModalMode.Get() == "edit" {
-				return "编辑连接器应用"
+				return tr(sh, "admin_conn.oauth_modal_edit")
 			}
-			return "添加连接器应用"
+			return tr(sh, "admin_conn.oauth_modal_create")
 		},
 		Body: func(_ ui.Element) {
-			// Block 1: Basic Info
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				modalSectionCaption("基本信息")
-				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-					// V6.2 App Icon Upload Row (48x48 r11 live preview + choose/replace + clear, zero dirty writes on Cancel)
-					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-						ui.Text("应用图标").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(14), s.Padding(4, 0)).Children(func() {
-							ui.Dynamic(func() {
-								_ = oauthPendingIconVer.Get()
-								appID := oauthEditID.Get()
-								appName := oauthNameSig.Get()
-								existingURL := oauthExistingIconURLSig.Get()
-								rem := oauthPendingIconRemove.Get()
-								renderConnectorAppIconPreview(sh, appID, appName, existingURL, pendingIconBmp, rem, 48, 11)
-							})
-							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
+			focusedOnce := false
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				// Block 1: Basic Info
+				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					modalSectionCaption(tr(sh, "admin_conn.sec_basic_info"))
+					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						// V6.2 App Icon Upload Row (48x48 r11 live preview + choose/replace + clear, zero dirty writes on Cancel)
+						ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+							ui.Text(tr(sh, "admin_conn.field_app_icon")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(14), s.Padding(4, 0)).Children(func() {
 								ui.Dynamic(func() {
 									_ = oauthPendingIconVer.Get()
-									hasIcon := (len(pendingIconBytes) > 0 && !oauthPendingIconRemove.Get()) ||
-										(strings.TrimSpace(oauthExistingIconURLSig.Get()) != "" && !oauthPendingIconRemove.Get())
-									pickLabel := "选择图片"
-									if hasIcon {
-										pickLabel = "更换图片"
-									}
-									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-										ghostActionBtnDisabled(sh, pickLabel, nil, oauthSavingSig, pickOAuthAppIcon)
+									appID := oauthEditID.Get()
+									appName := oauthNameSig.Get()
+									existingURL := oauthExistingIconURLSig.Get()
+									rem := oauthPendingIconRemove.Get()
+									renderConnectorAppIconPreview(sh, appID, appName, existingURL, pendingIconBmp, rem, 48, 11)
+								})
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
+									ui.Dynamic(func() {
+										_ = activeUILang(sh)
+										_ = oauthPendingIconVer.Get()
+										hasIcon := (len(pendingIconBytes) > 0 && !oauthPendingIconRemove.Get()) ||
+											(strings.TrimSpace(oauthExistingIconURLSig.Get()) != "" && !oauthPendingIconRemove.Get())
+										pickLabel := tr(sh, "admin_conn.btn_pick_image")
 										if hasIcon {
-											ghostActionBtnDisabled(sh, "清除", nil, oauthSavingSig, func() {
-												pendingIconBytes = nil
-												pendingIconContentType = ""
-												pendingIconBmp = nil
-												oauthPendingIconRemove.Set(true)
-												oauthIconErrSig.Set("")
-												oauthPendingIconVer.Set(oauthPendingIconVer.Peek() + 1)
-											})
+											pickLabel = tr(sh, "admin_conn.btn_replace_image")
 										}
-									})
-								})
-								ui.Text("支持 PNG、JPEG、WebP，大小不超过 2 MB").Style(
-									s.FontSize(11.5),
-									s.TextColor(textTertiaryColor()),
-								)
-								ui.Show(func() bool { return oauthIconErrSig.Get() != "" }, func() {
-									ui.Text(oauthIconErrSig).Style(
-										s.FontSize(12),
-										s.TextColor(s.Palette.Danger),
-										s.LineHeight(1.4),
-									)
-								})
-							})
-						})
-					})
-
-					ui.Field("名称", func() {
-						inp := fairyTextInput(oauthNameSig).
-							Placeholder("例如：Notion、GitHub、企业知识库").
-							Label("连接器应用名称").
-							Style(s.Width(s.Fill))
-						inp.Focus()
-					})
-					ui.Field("一句话用途说明", func() {
-						fairyTextInput(oauthDescSig).
-							Placeholder("例如：搜索与阅读页面，经确认后新建或追加内容").
-							Label("连接器应用用途说明").
-							Style(s.Width(s.Fill))
-					})
-				})
-			})
-
-			// Block 2: Service Endpoint & Redirect URI
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-				modalSectionCaption("服务端点")
-				modalWell(func() {
-					renderEndpointWithPrivateIPField(
-						oauthEndpointSig,
-						oauthAllowPrivSig,
-						"连接器服务地址",
-						"允许连接器访问本地或内网地址",
-					)
-
-					// Unified fixed Redirect URI copy box (0.5dip well, monospace URL, in-place green copy button)
-					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
-						ui.Text("统一回调地址（Redirect URI）").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
-						ui.Row().Style(
-							s.Width(s.Fill),
-							s.Padding(8, 10),
-							s.Radius(8),
-							s.Background(elevatedSurfaceColor()),
-							s.BorderWidth(0.5),
-							s.BorderColor(modalWellBorderColor()),
-							s.Align(s.Center),
-							s.Justify(s.SpaceBetween),
-							s.Gap(8),
-						).Children(func() {
-							ui.Text(oauthCallbackSig).Selectable().Style(
-								s.Grow(1),
-								s.MinWidth(0),
-								s.Font("monospace"),
-								s.FontSize(11.5),
-								s.TextColor(s.Palette.Text),
-							)
-							modalCopyButton(sh, "一键复制", func() string {
-								return oauthCallbackSig.Peek()
-							}, false)
-						})
-					})
-				})
-			})
-
-			// Block 3: OAuth Authorization Config
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				modalSectionCaption("授权配置")
-				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-					ui.Segmented(oauthModeIdxSig, "自动发现（推荐）", "手动配置").
-						Label("授权配置模式").
-						Style(s.Width(s.Fill))
-
-					ui.Dynamic(func() {
-						hasSec := oauthHasSecretSig.Get()
-						secPlaceholder := "输入 Client Secret（可选）"
-						if hasSec {
-							secPlaceholder = "已加密保存（留空保持不变）"
-						}
-						if oauthModeIdxSig.Get() == 0 {
-							// Auto discovery mode + collapsible pre-registered Client ID / Secret
-							ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-								ui.ButtonBase().
-									Label("展开预先申请的凭据").
-									Style(
-										s.Padding(2, 0),
-										s.Align(s.Center),
-										s.Justify(s.Start),
-									).
-									OnClick(func() {
-										oauthAutoPreRegOpen.Set(!oauthAutoPreRegOpen.Peek())
-									}).
-									Children(func() {
-										ui.Text(func() string {
-											if oauthAutoPreRegOpen.Get() {
-												return "▾ 收起预先申请的 Client ID / Secret"
+										ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+											ghostActionBtnDisabled(sh, pickLabel, nil, oauthSavingSig, pickOAuthAppIcon)
+											if hasIcon {
+												ghostActionBtnDisabled(sh, tr(sh, "common.clear"), nil, oauthSavingSig, func() {
+													pendingIconBytes = nil
+													pendingIconContentType = ""
+													pendingIconBmp = nil
+													oauthPendingIconRemove.Set(true)
+													oauthIconErrSig.Set("")
+													oauthPendingIconVer.Set(oauthPendingIconVer.Peek() + 1)
+												})
 											}
-											return "▸ 填写预先申请的 Client ID / Secret（可选）"
-										}).Style(
+										})
+									})
+									ui.Text(tr(sh, "admin_conn.icon_hint")).Style(
+										s.FontSize(11.5),
+										s.TextColor(textTertiaryColor()),
+									)
+									ui.Show(func() bool { return oauthIconErrSig.Get() != "" }, func() {
+										ui.Text(oauthIconErrSig).Style(
 											s.FontSize(12),
-											s.FontWeight(s.Medium),
-											s.TextColor(s.Palette.Accent),
+											s.TextColor(s.Palette.Danger),
+											s.LineHeight(1.4),
 										)
 									})
-
-								ui.Show(oauthAutoPreRegOpen, func() {
-									modalWell(func() {
-										ui.Field("Client ID（可选）", func() {
-											fairyTextInput(oauthClientIDSig).
-												Placeholder("仅当目标服务要求预先申请时填写").
-												Label("预申请 Client ID").
-												Style(s.Width(s.Fill))
-										})
-										ui.Field("Client Secret（可选）", func() {
-											fairyTextInput(oauthSecretSig).
-												Password(true).
-												Placeholder(secPlaceholder).
-												Label("预申请 Client Secret").
-												Style(s.Width(s.Fill))
-										})
-									})
 								})
 							})
-							return
-						}
+						})
 
-						// Manual mode (5 fields)
-						modalWell(func() {
-							ui.Field("授权地址（Authorization URL）", func() {
-								fairyTextInput(oauthManualAuthSig).
-									Placeholder("https://provider.example.com/oauth/authorize").
-									Label("授权地址").
-									Style(s.Width(s.Fill))
-							})
-							ui.Field("令牌地址（Token URL）", func() {
-								fairyTextInput(oauthManualTokenSig).
-									Placeholder("https://provider.example.com/oauth/token").
-									Label("令牌地址").
-									Style(s.Width(s.Fill))
-							})
-							ui.Field("Client ID", func() {
-								fairyTextInput(oauthClientIDSig).
-									Placeholder("输入预先申请的 Client ID").
-									Label("手动 Client ID").
-									Style(s.Width(s.Fill))
-							})
-							ui.Field("Client Secret", func() {
-								fairyTextInput(oauthSecretSig).
-									Password(true).
-									Placeholder(secPlaceholder).
-									Label("手动 Client Secret").
-									Style(s.Width(s.Fill))
-							})
-							ui.Field("权限范围（Scopes，空格分隔，可选）", func() {
-								fairyTextInput(oauthManualScopesSig).
-									Placeholder("例如：read:pages write:pages").
-									Label("权限范围").
-									Style(s.Width(s.Fill))
+						ui.Field(tr(sh, "admin_conn.field_name"), func() {
+							inp := fairyTextInput(oauthNameSig).
+								Placeholder(tr(sh, "admin_conn.field_name_ph")).
+								Label(tr(sh, "admin_conn.field_name_a11y")).
+								Style(s.Width(s.Fill))
+							if !focusedOnce {
+								focusedOnce = true
+								inp.Focus()
+							}
+						})
+						ui.Field(tr(sh, "admin_conn.field_desc"), func() {
+							fairyTextInput(oauthDescSig).
+								Placeholder(tr(sh, "admin_conn.field_desc_ph")).
+								Label(tr(sh, "admin_conn.field_desc_a11y")).
+								Style(s.Width(s.Fill))
+						})
+					})
+				})
+
+				// Block 2: Service Endpoint & Redirect URI
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					modalSectionCaption(tr(sh, "admin_conn.sec_endpoint"))
+					modalWell(func() {
+						renderEndpointWithPrivateIPField(
+							sh,
+							oauthEndpointSig,
+							oauthAllowPrivSig,
+							tr(sh, "admin_conn.oauth_endpoint_a11y"),
+							tr(sh, "admin_conn.oauth_allow_priv_a11y"),
+						)
+
+						// Unified fixed Redirect URI copy box (0.5dip well, monospace URL, in-place green copy button)
+						ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+							ui.Text(tr(sh, "admin_conn.field_redirect_uri")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
+							ui.Row().Style(
+								s.Width(s.Fill),
+								s.Padding(8, 10),
+								s.Radius(8),
+								s.Background(elevatedSurfaceColor()),
+								s.BorderWidth(0.5),
+								s.BorderColor(modalWellBorderColor()),
+								s.Align(s.Center),
+								s.Justify(s.SpaceBetween),
+								s.Gap(8),
+							).Children(func() {
+								ui.Text(oauthCallbackSig).Selectable().Style(
+									s.Grow(1),
+									s.MinWidth(0),
+									s.Font("monospace"),
+									s.FontSize(11.5),
+									s.TextColor(s.Palette.Text),
+								)
+								modalCopyButton(sh, tr(sh, "admin_conn.btn_copy_once"), func() string {
+									return oauthCallbackSig.Peek()
+								}, false)
 							})
 						})
 					})
 				})
-			})
 
-			// Block 4: Switches
-			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-				modalSectionCaption("访问控制")
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12), s.Padding(2, 0)).Children(func() {
-					ui.Text("将此应用标记为仅只读（免确认）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-					fairySwitch(oauthForceReadOnlySig, "").Label("将此应用标记为仅只读（免确认）")
+				// Block 3: OAuth Authorization Config
+				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					modalSectionCaption(tr(sh, "admin_conn.sec_auth_cfg"))
+					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+						ui.Segmented(oauthModeIdxSig, tr(sh, "admin_conn.mode_auto"), tr(sh, "admin_conn.mode_manual")).
+							Label(tr(sh, "admin_conn.mode_a11y")).
+							Style(s.Width(s.Fill))
+
+						ui.Dynamic(func() {
+							_ = activeUILang(sh)
+							hasSec := oauthHasSecretSig.Get()
+							secPlaceholder := tr(sh, "admin_conn.secret_opt_ph")
+							if hasSec {
+								secPlaceholder = tr(sh, "admin_conn.secret_saved_ph")
+							}
+							if oauthModeIdxSig.Get() == 0 {
+								// Auto discovery mode + collapsible pre-registered Client ID / Secret
+								ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+									ui.ButtonBase().
+										Label(tr(sh, "admin_conn.prereg_toggle_a11y")).
+										Style(
+											s.Padding(2, 0),
+											s.Align(s.Center),
+											s.Justify(s.Start),
+										).
+										OnClick(func() {
+											oauthAutoPreRegOpen.Set(!oauthAutoPreRegOpen.Peek())
+										}).
+										Children(func() {
+											ui.Text(func() string {
+												if oauthAutoPreRegOpen.Get() {
+													return tr(sh, "admin_conn.prereg_collapse")
+												}
+												return tr(sh, "admin_conn.prereg_expand")
+											}).Style(
+												s.FontSize(12),
+												s.FontWeight(s.Medium),
+												s.TextColor(s.Palette.Accent),
+											)
+										})
+
+									ui.Show(oauthAutoPreRegOpen, func() {
+										modalWell(func() {
+											ui.Field(tr(sh, "admin_conn.field_client_id_opt"), func() {
+												fairyTextInput(oauthClientIDSig).
+													Placeholder(tr(sh, "admin_conn.field_client_id_opt_ph")).
+													Label(tr(sh, "admin_conn.field_client_id_pre")).
+													Style(s.Width(s.Fill))
+											})
+											ui.Field(tr(sh, "admin_conn.field_secret_opt"), func() {
+												fairyTextInput(oauthSecretSig).
+													Password(true).
+													Placeholder(secPlaceholder).
+													Label(tr(sh, "admin_conn.field_secret_pre")).
+													Style(s.Width(s.Fill))
+											})
+										})
+									})
+								})
+								return
+							}
+
+							// Manual mode (5 fields)
+							modalWell(func() {
+								ui.Field(tr(sh, "admin_conn.field_auth_url"), func() {
+									fairyTextInput(oauthManualAuthSig).
+										Placeholder("https://provider.example.com/oauth/authorize").
+										Label(tr(sh, "admin_conn.field_auth_url_a11y")).
+										Style(s.Width(s.Fill))
+								})
+								ui.Field(tr(sh, "admin_conn.field_token_url"), func() {
+									fairyTextInput(oauthManualTokenSig).
+										Placeholder("https://provider.example.com/oauth/token").
+										Label(tr(sh, "admin_conn.field_token_url_a11y")).
+										Style(s.Width(s.Fill))
+								})
+								ui.Field("Client ID", func() {
+									fairyTextInput(oauthClientIDSig).
+										Placeholder(tr(sh, "admin_conn.field_client_id_man_ph")).
+										Label(tr(sh, "admin_conn.field_client_id_man")).
+										Style(s.Width(s.Fill))
+								})
+								ui.Field("Client Secret", func() {
+									fairyTextInput(oauthSecretSig).
+										Password(true).
+										Placeholder(secPlaceholder).
+										Label(tr(sh, "admin_conn.field_secret_man")).
+										Style(s.Width(s.Fill))
+								})
+								ui.Field(tr(sh, "admin_conn.field_scopes"), func() {
+									fairyTextInput(oauthManualScopesSig).
+										Placeholder(tr(sh, "admin_conn.field_scopes_ph")).
+										Label(tr(sh, "admin_conn.field_scopes_a11y")).
+										Style(s.Width(s.Fill))
+								})
+							})
+						})
+					})
 				})
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12), s.Padding(2, 0)).Children(func() {
-					ui.Text("全站启用此连接器").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-					fairySwitch(oauthEnabledSig, "").Label("全站启用此连接器")
+
+				// Block 4: Switches
+				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					modalSectionCaption(tr(sh, "admin_conn.sec_access"))
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12), s.Padding(2, 0)).Children(func() {
+						ui.Text(tr(sh, "admin_conn.mark_readonly_app")).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+						fairySwitch(oauthForceReadOnlySig, "").Label(tr(sh, "admin_conn.mark_readonly_app"))
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12), s.Padding(2, 0)).Children(func() {
+						ui.Text(tr(sh, "admin_conn.enable_sitewide")).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+						fairySwitch(oauthEnabledSig, "").Label(tr(sh, "admin_conn.enable_sitewide"))
+					})
 				})
 			})
 		},
 		Banners: func() {
 			ui.Show(oauthTestingSig, func() {
-				ui.Text("正在测试连接与授权配置…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return tr(sh, "admin_conn.testing_auth_cfg") }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 			ui.Show(func() bool { return oauthTestOKSig.Get() != "" }, func() {
 				flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), oauthTestOKSig)
@@ -1603,22 +1626,22 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			})
 		},
 		FooterLeft: func() {
-			ghostActionBtnDisabled(sh, "测试配置", func() string {
+			ghostActionBtnDisabled(sh, tr(sh, "admin_conn.btn_test_cfg"), func() string {
 				if oauthTestingSig.Get() {
-					return "测试中…"
+					return tr(sh, "common.testing")
 				}
-				return "测试配置"
+				return tr(sh, "admin_conn.btn_test_cfg")
 			}, oauthActionBusy, testOAuthApp)
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, oauthSavingSig, func() { oauthModalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, oauthSavingSig, func() { oauthModalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "保存", func() string {
+			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if oauthSavingSig.Get() {
-					return "保存中…"
+					return tr(sh, "common.saving")
 				}
-				return "保存"
+				return tr(sh, "common.save")
 			}, oauthActionBusy, submitOAuthApp)
 		},
 	})
@@ -1630,13 +1653,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Icon:     svgTrash,
 		Title: func() string {
 			if t := deleteOAuthTarget.Get(); t != nil {
-				return "删除连接器应用「" + t.Name + "」？"
+				return trf(sh, "admin_conn.del_oauth_title_named", t.Name)
 			}
-			return "删除连接器应用？"
+			return tr(sh, "admin_conn.del_oauth_title")
 		},
-		Message:      "删除后，所有已授权该应用的用户的连接将同步断开，且无法恢复。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "删除应用",
+		Message:        func() string { return tr(sh, "admin_conn.del_oauth_msg") },
+		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return tr(sh, "admin_conn.del_oauth_btn") },
 		OnPrimary: func() {
 			t := deleteOAuthTarget.Peek()
 			if t == nil {
@@ -1655,7 +1678,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						return
 					}
 					pageErr.Set("")
-					pageNotice.Set("已删除连接器应用「" + name + "」")
+					pageNotice.Set(trf(sh, "admin_conn.del_oauth_done", name))
 				})
 			}(t.ID, t.Name)
 		},
@@ -1670,75 +1693,84 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Size:       ModalSizeMD,
 		Scrollable: true,
 		Saving:     mcpSavingSig,
-		A11yLabel:  "全站共享远端 MCP",
+		A11yLabel:  tr(sh, "admin_conn.shared_modal_a11y"),
 		Title: func() string {
 			if mcpModalMode.Get() == "edit" {
-				return "编辑全站共享远端 MCP"
+				return tr(sh, "admin_conn.shared_modal_edit")
 			}
-			return "添加全站共享远端 MCP"
+			return tr(sh, "admin_conn.shared_modal_create")
 		},
 		Body: func(_ ui.Element) {
-			ui.Field("显示名称", func() {
-				inp := fairyTextInput(mcpNameSig).Placeholder("例如：公司知识库").Label("显示名称").Style(s.Width(s.Fill))
-				inp.Focus()
-			})
-			ui.Field("一句话用途说明", func() {
-				fairyTextInput(mcpDescSig).Placeholder("展示给普通用户的通俗用途说明").Label("一句话用途说明").Style(s.Width(s.Fill))
-			})
-
-			renderEndpointWithPrivateIPField(
-				mcpEndpointSig,
-				mcpAllowPrivSig,
-				"共享服务地址",
-				"允许共享服务访问本地或内网地址",
-			)
-
-			ui.Field("认证方式", func() {
-				ui.SelectNamed(mcpAuthTypeSig, []string{
-					string(protocol.MCPAuthNone),
-					string(protocol.MCPAuthBearer),
-					string(protocol.MCPAuthAPIKey),
-					string(protocol.MCPAuthCustomHeaders),
-				}, func(v string) string {
-					return mcpAuthTypeLabel(protocol.MCPAuthType(v))
-				}).Label("共享认证方式").Style(s.Width(s.Fill))
-			})
-
+			focusedOnce := false
 			ui.Dynamic(func() {
-				at := protocol.MCPAuthType(mcpAuthTypeSig.Get())
-				hasSec := mcpEditHasSecret.Get()
-				ph := "输入认证凭据"
-				if hasSec {
-					ph = "已加密保存（留空保持不变）"
-				}
-				switch at {
-				case protocol.MCPAuthBearer:
-					ui.Field("Bearer Token", func() {
-						fairyTextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label("共享 Bearer Token").Style(s.Width(s.Fill))
-					})
-				case protocol.MCPAuthAPIKey:
-					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Field("Header 名称", func() {
-							fairyTextInput(mcpAuthHeaderSig).Placeholder("X-API-Key").Label("共享 Header 名称").Style(s.Width(s.Fill))
-						})
-						ui.Field("API Key", func() {
-							fairyTextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label("共享 API Key").Style(s.Width(s.Fill))
-						})
-					})
-				case protocol.MCPAuthCustomHeaders:
-					ui.Field("自定义请求头（每行 Header: Value）", func() {
-						hph := "X-Team-ID: core"
-						if hasSec {
-							hph = "已加密保存（留空保持不变）"
-						}
-						fairyTextArea(mcpCustomHeadersSig).Placeholder(hph).Label("共享自定义请求头").Style(s.Width(s.Fill), s.Height(72))
-					})
-				}
-			})
+				_ = activeUILang(sh)
+				ui.Field(tr(sh, "admin_conn.field_display_name"), func() {
+					inp := fairyTextInput(mcpNameSig).Placeholder(tr(sh, "mcp.field_name_ph")).Label(tr(sh, "admin_conn.field_display_name")).Style(s.Width(s.Fill))
+					if !focusedOnce {
+						focusedOnce = true
+						inp.Focus()
+					}
+				})
+				ui.Field(tr(sh, "admin_conn.field_desc"), func() {
+					fairyTextInput(mcpDescSig).Placeholder(tr(sh, "admin_conn.field_shared_desc_ph")).Label(tr(sh, "admin_conn.field_desc")).Style(s.Width(s.Fill))
+				})
 
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12), s.Padding(2, 0)).Children(func() {
-				ui.Text("将此服务标记为仅只读（免确认）").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-				fairySwitch(mcpForceReadOnlySig, "").Label("将此服务标记为仅只读（免确认）")
+				renderEndpointWithPrivateIPField(
+					sh,
+					mcpEndpointSig,
+					mcpAllowPrivSig,
+					tr(sh, "admin_conn.shared_endpoint_a11y"),
+					tr(sh, "admin_conn.shared_allow_priv_a11y"),
+				)
+
+				ui.Field(tr(sh, "mcp.field_auth_type"), func() {
+					ui.SelectNamed(mcpAuthTypeSig, []string{
+						string(protocol.MCPAuthNone),
+						string(protocol.MCPAuthBearer),
+						string(protocol.MCPAuthAPIKey),
+						string(protocol.MCPAuthCustomHeaders),
+					}, func(v string) string {
+						return mcpAuthTypeLabel(protocol.MCPAuthType(v))
+					}).Label(tr(sh, "admin_conn.shared_auth_a11y")).Style(s.Width(s.Fill))
+				})
+
+				ui.Dynamic(func() {
+					_ = activeUILang(sh)
+					at := protocol.MCPAuthType(mcpAuthTypeSig.Get())
+					hasSec := mcpEditHasSecret.Get()
+					ph := tr(sh, "admin_conn.shared_cred_ph")
+					if hasSec {
+						ph = tr(sh, "admin_conn.secret_saved_ph")
+					}
+					switch at {
+					case protocol.MCPAuthBearer:
+						ui.Field("Bearer Token", func() {
+							fairyTextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label(tr(sh, "admin_conn.shared_bearer_a11y")).Style(s.Width(s.Fill))
+						})
+					case protocol.MCPAuthAPIKey:
+						ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+							ui.Field(tr(sh, "mcp.field_header_name"), func() {
+								fairyTextInput(mcpAuthHeaderSig).Placeholder("X-API-Key").Label(tr(sh, "admin_conn.shared_header_a11y")).Style(s.Width(s.Fill))
+							})
+							ui.Field("API Key", func() {
+								fairyTextInput(mcpAuthSecretSig).Password(true).Placeholder(ph).Label(tr(sh, "admin_conn.shared_apikey_a11y")).Style(s.Width(s.Fill))
+							})
+						})
+					case protocol.MCPAuthCustomHeaders:
+						ui.Field(tr(sh, "mcp.field_custom_headers"), func() {
+							hph := "X-Team-ID: core"
+							if hasSec {
+								hph = tr(sh, "admin_conn.secret_saved_ph")
+							}
+							fairyTextArea(mcpCustomHeadersSig).Placeholder(hph).Label(tr(sh, "admin_conn.shared_custom_hdr_a11y")).Style(s.Width(s.Fill), s.Height(72))
+						})
+					}
+				})
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12), s.Padding(2, 0)).Children(func() {
+					ui.Text(tr(sh, "admin_conn.mark_readonly_srv")).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					fairySwitch(mcpForceReadOnlySig, "").Label(tr(sh, "admin_conn.mark_readonly_srv"))
+				})
 			})
 		},
 		Banners: func() {
@@ -1750,22 +1782,22 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			})
 		},
 		FooterLeft: func() {
-			ghostActionBtnDisabled(sh, "测试连接", func() string {
+			ghostActionBtnDisabled(sh, tr(sh, "mcp.test_btn"), func() string {
 				if mcpTestingSig.Get() {
-					return "测试中…"
+					return tr(sh, "common.testing")
 				}
-				return "测试连接"
+				return tr(sh, "mcp.test_btn")
 			}, mcpActionBusy, testSharedMCP)
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, mcpSavingSig, func() { mcpModalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, mcpSavingSig, func() { mcpModalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "保存", func() string {
+			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if mcpSavingSig.Get() {
-					return "保存中…"
+					return tr(sh, "common.saving")
 				}
-				return "保存"
+				return tr(sh, "common.save")
 			}, mcpActionBusy, submitSharedMCP)
 		},
 	})
@@ -1777,13 +1809,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Icon:     svgTrash,
 		Title: func() string {
 			if t := deleteSharedTarget.Get(); t != nil {
-				return "删除全站共享服务「" + t.Name + "」？"
+				return trf(sh, "admin_conn.del_shared_title_named", t.Name)
 			}
-			return "删除全站共享服务？"
+			return tr(sh, "admin_conn.del_shared_title")
 		},
-		Message:      "删除后全站所有用户的助手都将不再使用该共享服务。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "删除连接",
+		Message:        func() string { return tr(sh, "admin_conn.del_shared_msg") },
+		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return tr(sh, "admin_conn.del_shared_btn") },
 		OnPrimary: func() {
 			t := deleteSharedTarget.Peek()
 			if t == nil {
@@ -1802,7 +1834,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						return
 					}
 					pageErr.Set("")
-					pageNotice.Set("已删除共享服务「" + name + "」")
+					pageNotice.Set(trf(sh, "admin_conn.del_shared_done", name))
 				})
 			}(t.ID, t.Name)
 		},

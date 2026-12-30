@@ -32,10 +32,10 @@ var avatarPNGMagic = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 // <= 16M total pixels, real PNG/JPEG/WebP header & frame structure) before uploading to the server.
 func ValidateAvatarBytes(data []byte) (string, error) {
 	if len(data) == 0 {
-		return "", errors.New("请选择有效的头像图片文件")
+		return "", errors.New(T("avatar.select_valid_image"))
 	}
 	if len(data) > protocol.MaxUserAvatarBytes {
-		return "", errors.New("头像文件大小不能超过 2 MB")
+		return "", errors.New(T("avatar.too_large"))
 	}
 	detected := http.DetectContentType(data)
 	var (
@@ -55,10 +55,10 @@ func ValidateAvatarBytes(data []byte) (string, error) {
 		contentType = "image/webp"
 	}
 	if !ok {
-		return "", errors.New("仅支持 PNG、JPEG 或 WebP 格式的有效图片")
+		return "", errors.New(T("avatar.invalid_format"))
 	}
 	if !isWithinAvatarDimensions(w, h) {
-		return "", errors.New("头像图片分辨率不能超过 4096×4096")
+		return "", errors.New(T("avatar.too_wide"))
 	}
 	return contentType, nil
 }
@@ -466,13 +466,13 @@ func (s *AppState) DeleteMyAvatar(ctx context.Context) (protocol.UserDTO, error)
 // ChangePassword invokes POST /v1/auth/change-password, revoking other devices while keeping the current session.
 func (s *AppState) ChangePassword(ctx context.Context, currentPassword, newPassword string) (protocol.ChangePasswordResponse, error) {
 	if strings.TrimSpace(currentPassword) == "" {
-		return protocol.ChangePasswordResponse{}, errors.New("请输入当前密码")
+		return protocol.ChangePasswordResponse{}, errors.New(T("auth.current_password_empty"))
 	}
 	if len(newPassword) < 8 {
-		return protocol.ChangePasswordResponse{}, errors.New("新密码长度至少 8 位")
+		return protocol.ChangePasswordResponse{}, errors.New(T("auth.new_password_too_short"))
 	}
 	if len(newPassword) > 128 {
-		return protocol.ChangePasswordResponse{}, errors.New("新密码长度不能超过 128 位")
+		return protocol.ChangePasswordResponse{}, errors.New(T("auth.new_password_too_long"))
 	}
 	return s.Client.ChangePassword(ctx, protocol.ChangePasswordRequest{
 		CurrentPassword: currentPassword,

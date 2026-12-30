@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -48,9 +47,9 @@ func highRiskShellBorderColor() s.Color {
 
 func revealActionLabel(sh *ShellUI) string {
 	if sh != nil && sh.IsMacOS() {
-		return "在访达中查看"
+		return tr(sh, "approval.reveal_finder")
 	}
-	return "在文件夹中查看"
+	return tr(sh, "approval.reveal_folder")
 }
 
 func triggerRevealAuthorizedFile(sh *ShellUI, rawPath string) {
@@ -61,7 +60,7 @@ func triggerRevealAuthorizedFile(sh *ShellUI, rawPath string) {
 		err := sh.RevealAuthorizedFile(rawPath)
 		if err != nil && sh.App != nil && sh.App.OnToast != nil {
 			sh.App.RunOnUI(func() {
-				sh.App.OnToast("无法定位文件", err.Error(), "warning")
+				sh.App.OnToast(trPeek(sh, "approval.reveal_failed_title"), err.Error(), "warning")
 			})
 		}
 	}()
@@ -177,6 +176,7 @@ func isVisibleWriteReceiptTrace(tr protocol.ToolTraceDTO) bool {
 // write/edit/exec tool traces with capsule_mode == "receipt". Read-only / hidden / schedule traces are never rendered.
 func renderWriteToolReceiptsList(sh *ShellUI, tracesMemo *ui.Memo[[]protocol.ToolTraceDTO]) {
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		items := tracesMemo.Get()
 		if len(items) == 0 {
 			return
@@ -192,31 +192,31 @@ func renderWriteToolReceiptsList(sh *ShellUI, tracesMemo *ui.Memo[[]protocol.Too
 	})
 }
 
-func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
-	hasDiff := strings.TrimSpace(tr.DiffPreview) != ""
-	hasOutput := strings.TrimSpace(tr.OutputPreview) != ""
+func renderWriteToolReceiptRow(sh *ShellUI, trace protocol.ToolTraceDTO) {
+	hasDiff := strings.TrimSpace(trace.DiffPreview) != ""
+	hasOutput := strings.TrimSpace(trace.OutputPreview) != ""
 	hasDetails := hasDiff || hasOutput
-	revealPath := strings.TrimSpace(tr.RevealPath)
+	revealPath := strings.TrimSpace(trace.RevealPath)
 	expanded := ui.NewSignal(false)
 
-	labelText := strings.TrimSpace(tr.Summary)
+	labelText := strings.TrimSpace(trace.Summary)
 	if labelText == "" {
-		if tr.ToolName == "shell_exec" {
-			labelText = "已执行本机命令"
+		if trace.ToolName == "shell_exec" {
+			labelText = tr(sh, "approval.receipt_shell_default")
 		} else {
-			labelText = strings.TrimSpace(tr.ActionLabel)
+			labelText = strings.TrimSpace(trace.ActionLabel)
 		}
 	}
 	if labelText == "" {
-		labelText = "已完成操作"
+		labelText = tr(sh, "approval.receipt_default")
 	}
 	statsText := ""
-	if (tr.LinesAdded > 0 || tr.LinesRemoved > 0) && !strings.Contains(labelText, "+") {
-		statsText = fmt.Sprintf("（+%d / -%d 行）", tr.LinesAdded, tr.LinesRemoved)
+	if (trace.LinesAdded > 0 || trace.LinesRemoved > 0) && !strings.Contains(labelText, "+") {
+		statsText = trf(sh, "approval.receipt_lines_stats", trace.LinesAdded, trace.LinesRemoved)
 	}
 
 	ui.Column().
-		Label("写操作透明回执").
+		Label(tr(sh, "approval.receipt_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(520),
@@ -237,7 +237,7 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 				s.Gap(8),
 			).Children(func() {
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
-					if tr.Succeeded {
+					if trace.Succeeded {
 						ui.Icon(svgCheck).Style(
 							s.Size(13),
 							s.TextColor(emeraldBadgeTextColor()),
@@ -284,9 +284,9 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 					}
 
 					if hasDetails {
-						toggleName := "查看详情"
+						toggleName := tr(sh, "approval.view_details")
 						if !hasDiff && hasOutput {
-							toggleName = "查看输出"
+							toggleName = tr(sh, "approval.view_output")
 						}
 						ui.ButtonBase().
 							Label(toggleName).
@@ -302,7 +302,7 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 							Children(func() {
 								ui.Text(func() string {
 									if expanded.Get() {
-										return "收起 ⌃"
+										return tr(sh, "approval.collapse_up")
 									}
 									return toggleName + " ⌄"
 								}).Style(
@@ -324,7 +324,7 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 						s.BorderWidth(1, 0, 0, 0),
 						s.BorderColor(insetDividerColor()),
 					).Children(func() {
-						if diff := strings.TrimSpace(tr.DiffPreview); diff != "" {
+						if diff := strings.TrimSpace(trace.DiffPreview); diff != "" {
 							ui.ScrollView().Style(
 								s.Width(s.Fill),
 								s.MaxHeight(340),
@@ -339,7 +339,7 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 								})
 							})
 						}
-						if out := strings.TrimSpace(tr.OutputPreview); out != "" {
+						if out := strings.TrimSpace(trace.OutputPreview); out != "" {
 							ui.Column().Style(
 								s.Width(s.Fill),
 								s.Radius(8),
@@ -352,8 +352,8 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 								ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(220)).Children(func() {
 									renderShellTerminalOutput(out)
 								})
-								if tr.OutputTruncated {
-									ui.Text("输出较长，已保留首尾关键内容").Style(
+								if trace.OutputTruncated {
+									ui.Text(tr(sh, "approval.output_truncated")).Style(
 										s.FontSize(11),
 										s.TextColor(textTertiaryColor()),
 									)
@@ -366,16 +366,8 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 		})
 }
 
-func destructiveActionVerb(title string) string {
-	t := strings.TrimSpace(title)
-	switch {
-	case strings.Contains(t, "删除"), strings.Contains(t, "移除"), strings.Contains(t, "清空"):
-		return "确认删除"
-	case strings.Contains(t, "发送"):
-		return "确认发送"
-	default:
-		return "确认执行"
-	}
+func destructiveActionVerb(sh *ShellUI, title string) string {
+	return tr(sh, approvalDestructiveVerbKey(title))
 }
 
 func shouldCollapseApprovalField(f protocol.ToolApprovalFieldDTO) bool {
@@ -400,24 +392,24 @@ func collapsedApprovalFieldPreview(val string) string {
 	return val
 }
 
-func renderApprovalStatusPill(status protocol.ToolApprovalStatus, isDestructive bool) {
+func renderApprovalStatusPill(sh *ShellUI, status protocol.ToolApprovalStatus, isDestructive bool) {
 	switch status {
 	case protocol.ToolApprovalPending:
 		if isDestructive {
-			statusPill("请仔细确认", s.Palette.Danger, dangerSoftColor())
+			statusPill(tr(sh, "approval.pill_destructive"), s.Palette.Danger, dangerSoftColor())
 		}
 	case protocol.ToolApprovalExecuting:
-		statusPill("执行中", mutedBadgeTextColor(), mutedBadgeBgColor())
+		statusPill(tr(sh, "approval.pill_executing"), mutedBadgeTextColor(), mutedBadgeBgColor())
 	case protocol.ToolApprovalSucceeded:
-		statusPill("已完成", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+		statusPill(tr(sh, "approval.pill_succeeded"), emeraldBadgeTextColor(), emeraldBadgeBgColor())
 	case protocol.ToolApprovalFailed:
-		statusPill("执行失败", s.Palette.Danger, dangerSoftColor())
+		statusPill(tr(sh, "approval.pill_failed"), s.Palette.Danger, dangerSoftColor())
 	case protocol.ToolApprovalCanceled:
-		statusPill("已取消", mutedBadgeTextColor(), mutedBadgeBgColor())
+		statusPill(tr(sh, "approval.pill_canceled"), mutedBadgeTextColor(), mutedBadgeBgColor())
 	case protocol.ToolApprovalStopped:
-		statusPill("已停止", mutedBadgeTextColor(), mutedBadgeBgColor())
+		statusPill(tr(sh, "approval.pill_stopped"), mutedBadgeTextColor(), mutedBadgeBgColor())
 	case protocol.ToolApprovalExpired:
-		statusPill("已过期未执行", reauthBadgeTextColor(), reauthBadgeBgColor())
+		statusPill(tr(sh, "approval.pill_expired"), reauthBadgeTextColor(), reauthBadgeBgColor())
 	}
 }
 
@@ -448,7 +440,7 @@ func makeApprovalHandlers(sh *ShellUI, ap protocol.ToolApprovalDTO, canRemember 
 					if curUID != startUID {
 						return
 					}
-					sh.App.OnToast("操作未能执行", formatAdminAPIError(err), "warning")
+					sh.App.OnToast(trPeek(sh, "approval.toast_exec_failed"), formatAdminAPIError(err), "warning")
 				})
 			}
 		}()
@@ -479,7 +471,7 @@ func makeApprovalHandlers(sh *ShellUI, ap protocol.ToolApprovalDTO, canRemember 
 					if curUID != startUID {
 						return
 					}
-					sh.App.OnToast("取消操作提示", formatAdminAPIError(err), "warning")
+					sh.App.OnToast(trPeek(sh, "approval.toast_cancel_failed"), formatAdminAPIError(err), "warning")
 				})
 			}
 		}()
@@ -491,6 +483,7 @@ func makeApprovalHandlers(sh *ShellUI, ap protocol.ToolApprovalDTO, canRemember 
 // assistant message (shared between Main Window and Standalone Single-Bot Window).
 func renderToolApprovalsList(sh *ShellUI, approvalsMemo *ui.Memo[[]protocol.ToolApprovalDTO], highlightedApprovalID *ui.Signal[string]) {
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		items := approvalsMemo.Get()
 		if len(items) == 0 {
 			return
@@ -532,7 +525,11 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 	}
 	relPath := approvalMetaString(ap.UIMeta, "target_rel_path")
 	if relPath == "" {
-		relPath = findApprovalFieldValue(ap.HumanFields, "目标文件")
+		relPath = findApprovalFieldValue(
+			ap.HumanFields,
+			trLang(model.LangZhHans, "approval.field_target_file"),
+			trLang(model.LangEn, "approval.field_target_file"),
+		)
 	}
 	if relPath == "" {
 		relPath = strings.TrimSpace(ap.RevealPath)
@@ -564,7 +561,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 	rememberForTurn := ui.NewSignal(false)
 
 	borderCol := hairlineDefaultColor()
-	card := ui.Column().Label("本地文件变更确认卡片").Style(
+	card := ui.Column().Label(tr(sh, "approval.file_card_a11y")).Style(
 		s.Width(s.Fill),
 		s.MaxWidth(480),
 		s.Radius(12),
@@ -608,11 +605,11 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 				if title == "" {
 					switch opKind {
 					case "create":
-						title = "新建本地文件"
+						title = tr(sh, "approval.file_create_title")
 					case "overwrite":
-						title = "覆写本地文件"
+						title = tr(sh, "approval.file_overwrite_title")
 					default:
-						title = "修改本地文件"
+						title = tr(sh, "approval.file_edit_title")
 					}
 				}
 				titleCol := s.Palette.Text
@@ -628,16 +625,16 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 
 				switch opKind {
 				case "create":
-					statusPill("新建", emeraldBadgeTextColor(), emeraldBadgeBgColor())
+					statusPill(tr(sh, "approval.badge_create"), emeraldBadgeTextColor(), emeraldBadgeBgColor())
 				case "overwrite":
-					statusPill("将覆盖原文件", reauthBadgeTextColor(), reauthBadgeBgColor())
+					statusPill(tr(sh, "approval.badge_overwrite"), reauthBadgeTextColor(), reauthBadgeBgColor())
 				default:
-					statusPill("修改", mutedBadgeTextColor(), mutedBadgeBgColor())
+					statusPill(tr(sh, "approval.badge_edit"), mutedBadgeTextColor(), mutedBadgeBgColor())
 				}
 			})
 
 			if ap.Status != protocol.ToolApprovalPending {
-				renderApprovalStatusPill(ap.Status, false)
+				renderApprovalStatusPill(sh, ap.Status, false)
 			}
 		})
 
@@ -669,7 +666,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 						tnumAttr(),
 					)
 					ui.Text("/").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
-					ui.Textf("-%d 行", linesRemoved).Style(
+					ui.Text(trf(sh, "approval.lines_removed", linesRemoved)).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.TextColor(s.Palette.Danger),
@@ -709,9 +706,9 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 				if canExpandDiff {
 					ui.Box().Style(s.PaddingTop(4)).Children(func() {
 						ui.Dynamic(func() {
-							lbl := fmt.Sprintf("展开完整变更（共 %d 行）", diffTotalLines)
+							lbl := trf(sh, "approval.expand_full_diff", diffTotalLines)
 							if diffExpanded.Get() {
-								lbl = "收起"
+								lbl = tr(sh, "approval.collapse")
 							}
 							textLinkBtn(lbl, s.Palette.Accent, func() {
 								diffExpanded.Set(!diffExpanded.Peek())
@@ -738,19 +735,22 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 				s.Justify(s.SpaceBetween),
 				s.Gap(8),
 			).Children(func() {
-				if canRemember {
-					ui.Checkbox(rememberForTurn, "本轮同类不再询问").
-						Disabled(actionDisabled)
-				} else {
-					ui.Text("等待确认").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
-				}
+				// D-2: left slot uses Grow(1)+MinWidth(0) so "Allow similar this turn" never crowds action buttons.
+				ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					if canRemember {
+						ui.Checkbox(rememberForTurn, tr(sh, "approval.remember_for_turn")).
+							Disabled(actionDisabled)
+					} else {
+						ui.Text(tr(sh, "approval.waiting")).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), s.SingleLine(true))
+					}
+				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 					renderApprove := func() {
-						primaryActionBtn(sh, "允许", actionDisabled, onApprove)
+						primaryActionBtn(sh, tr(sh, "approval.allow"), actionDisabled, onApprove)
 					}
 					renderCancel := func() {
-						btn := ghostActionBtn(sh, "取消", onCancel)
+						btn := ghostActionBtn(sh, tr(sh, "common.cancel"), onCancel)
 						btn.Disabled(actionDisabled)
 					}
 					if sh != nil && !sh.IsMacOS() {
@@ -766,13 +766,13 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 		case protocol.ToolApprovalExecuting:
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(7)).Children(func() {
 				statusDot(s.Palette.Accent)
-				ui.Text("正在写入文件…").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+				ui.Text(tr(sh, "approval.writing_file")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 			})
 
 		case protocol.ToolApprovalSucceeded:
 			summary := strings.TrimSpace(ap.ResultSummary)
 			if summary == "" {
-				summary = "文件已更新"
+				summary = tr(sh, "approval.file_updated")
 			}
 			ui.Row().Style(
 				s.Width(s.Fill),
@@ -799,7 +799,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 		case protocol.ToolApprovalFailed:
 			errText := strings.TrimSpace(ap.ErrorMessage)
 			if errText == "" {
-				errText = "本地文件写入失败，请检查授权目录与文件权限"
+				errText = tr(sh, "approval.file_write_failed")
 			}
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(errText).Style(s.FontSize(12.5), s.TextColor(s.Palette.Danger), s.LineHeight(1.45))
@@ -808,7 +808,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 		case protocol.ToolApprovalCanceled:
 			if strings.EqualFold(strings.TrimSpace(ap.CancelReason), "superseded_by_verbal_edit") {
 				ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text("已取消 · 已按新要求重新发起").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+					ui.Text(tr(sh, "approval.superseded_canceled")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
 				})
 			}
 		}
@@ -832,14 +832,23 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 
 	command := approvalMetaString(ap.UIMeta, "command")
 	if command == "" {
-		command = findApprovalFieldValue(ap.HumanFields, "执行命令")
+		command = findApprovalFieldValue(
+			ap.HumanFields,
+			trLang(model.LangZhHans, "approval.field_command"),
+			trLang(model.LangEn, "approval.field_command"),
+		)
 	}
 	cwd := approvalMetaString(ap.UIMeta, "cwd")
 	if cwd == "" {
-		cwd = findApprovalFieldValue(ap.HumanFields, "工作目录")
+		cwd = findApprovalFieldValue(
+			ap.HumanFields,
+			trLang(model.LangZhHans, "approval.field_cwd"),
+			trLang(model.LangEn, "approval.field_cwd"),
+			"Working dir",
+		)
 	}
 	if cwd == "" {
-		cwd = "默认授权目录"
+		cwd = tr(sh, "approval.default_cwd")
 	}
 	outputPreview := approvalMetaString(ap.UIMeta, "output_preview")
 	outputTruncated := approvalMetaBool(ap.UIMeta, "output_truncated")
@@ -853,7 +862,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 		borderCol = highRiskShellBorderColor()
 	}
 
-	card := ui.Column().Label("本机命令执行确认卡片").Style(
+	card := ui.Column().Label(tr(sh, "approval.shell_card_a11y")).Style(
 		s.Width(s.Fill),
 		s.MaxWidth(480),
 		s.Radius(12),
@@ -906,7 +915,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				if desaturated {
 					titleCol = s.Palette.TextMuted
 				}
-				ui.Text("执行本机命令").Style(
+				ui.Text(tr(sh, "approval.shell_title")).Style(
 					s.FontSize(13.5),
 					s.FontWeight(s.Semibold),
 					s.TextColor(titleCol),
@@ -915,22 +924,23 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 
 				switch riskTier {
 				case "read":
-					statusPill("普通只读命令", mutedBadgeTextColor(), mutedBadgeBgColor())
+					statusPill(tr(sh, "approval.shell_risk_read"), mutedBadgeTextColor(), mutedBadgeBgColor())
 				case "write":
-					statusPill("写文件命令", reauthBadgeTextColor(), reauthBadgeBgColor())
+					statusPill(tr(sh, "approval.shell_risk_write"), reauthBadgeTextColor(), reauthBadgeBgColor())
 				default:
-					statusPill("高危命令", s.Palette.Danger, dangerSoftColor())
+					statusPill(tr(sh, "approval.shell_risk_high"), s.Palette.Danger, dangerSoftColor())
 				}
 			})
 
 			if ap.Status != protocol.ToolApprovalPending {
-				renderApprovalStatusPill(ap.Status, false)
+				renderApprovalStatusPill(sh, ap.Status, false)
 			}
 		})
 
 		// 2. Working directory row
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text("工作目录").Style(
+			ui.Text(tr(sh, "approval.field_cwd")).Style(
+				s.MaxWidth(120),
 				s.FontSize(12),
 				s.TextColor(s.Palette.TextMuted),
 				s.NoShrink(true),
@@ -958,7 +968,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				cmdCol = s.Palette.TextMuted
 			}
 			ui.Box().
-				Label("完整待执行命令").
+				Label(tr(sh, "approval.shell_cmd_a11y")).
 				Style(
 					s.Width(s.Fill),
 					s.Radius(8),
@@ -989,7 +999,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				s.Gap(6),
 			).Children(func() {
 				ui.Icon(svgAlert).Style(s.Size(14), s.TextColor(s.Palette.Danger), s.NoShrink(true))
-				ui.Text("包含删除或系统级高危操作，执行后可能无法撤销，请仔细核对").Style(
+				ui.Text(tr(sh, "approval.shell_high_risk_warn")).Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.FontSize(12),
@@ -1002,7 +1012,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 		// 5. State-specific interactive footer & live/final output view
 		switch ap.Status {
 		case protocol.ToolApprovalPending:
-			// Hard Red Line #2: shell_exec NEVER renders "本轮同类不再询问".
+			// Hard Red Line #2: shell_exec NEVER renders the remember-for-turn checkbox.
 			actionDisabled := func() bool {
 				return sh.App.OfflineMode.Get() || sh.App.ApprovalBusyIDs.Get()[ap.ID]
 			}
@@ -1016,26 +1026,26 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				s.Gap(8),
 			).Children(func() {
 				if isHighRisk {
-					ui.Text("高危命令请直接点击「确认执行」按钮").Style(
+					ui.Text(tr(sh, "approval.shell_high_risk_hint")).Style(
 						s.Grow(1),
 						s.MinWidth(0),
 						s.FontSize(11.5),
 						s.TextColor(s.Palette.Danger),
 					)
 				} else {
-					ui.Text("等待确认").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
+					ui.Text(tr(sh, "approval.waiting")).Style(s.Grow(1), s.MinWidth(0), s.FontSize(11.5), s.TextColor(textTertiaryColor()), s.SingleLine(true))
 				}
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 					renderApprove := func() {
 						if isHighRisk {
-							dangerSolidBtn(sh, "确认执行", actionDisabled, onApprove)
+							dangerSolidBtn(sh, tr(sh, "approval.verb_confirm"), actionDisabled, onApprove)
 							return
 						}
-						primaryActionBtn(sh, "允许执行", actionDisabled, onApprove)
+						primaryActionBtn(sh, tr(sh, "approval.shell_allow_exec"), actionDisabled, onApprove)
 					}
 					renderCancel := func() {
-						btn := ghostActionBtn(sh, "取消", onCancel)
+						btn := ghostActionBtn(sh, tr(sh, "common.cancel"), onCancel)
 						btn.Disabled(actionDisabled)
 					}
 					if sh != nil && !sh.IsMacOS() {
@@ -1060,7 +1070,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 			// P0-5: Live streaming tail ScrollView with FollowEnd() + ANSI strip + red stderr tint (max-height: 140px)
 			ui.ScrollView().
 				FollowEnd().
-				Label("命令实时输出").
+				Label(tr(sh, "approval.shell_live_out_a11y")).
 				Style(
 					s.Width(s.Fill),
 					s.MaxHeight(140),
@@ -1076,7 +1086,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 						}
 						tail := clienttools.StripANSI(snap.OutputTail)
 						if strings.TrimSpace(tail) == "" {
-							ui.Text("等待命令输出…").Style(
+							ui.Text(tr(sh, "approval.shell_waiting_out")).Style(
 								s.Font("monospace"),
 								s.FontSize(11.5),
 								s.LineHeight(1.45),
@@ -1113,7 +1123,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 							if curUID != startUID {
 								return
 							}
-							sh.App.OnToast("停止命令提示", formatAdminAPIError(err), "warning")
+							sh.App.OnToast(trPeek(sh, "approval.toast_stop_failed"), formatAdminAPIError(err), "warning")
 						})
 					}
 				}()
@@ -1130,13 +1140,13 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 					statusDot(s.Palette.Accent)
 					ui.Text(func() string {
 						if snap := progressMemo.Get(); snap.ElapsedMs > 0 {
-							return fmt.Sprintf("正在执行命令… %.1fs", float64(snap.ElapsedMs)/1000.0)
+							return trf(sh, "approval.shell_running_elapsed", float64(snap.ElapsedMs)/1000.0)
 						}
-						return "正在执行命令…"
+						return tr(sh, "approval.shell_running")
 					}).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), tnumAttr())
 				})
 
-				dangerSolidBtn(sh, "立即停止", stopDisabled, onStop)
+				dangerSolidBtn(sh, tr(sh, "approval.shell_stop_now"), stopDisabled, onStop)
 			})
 
 		case protocol.ToolApprovalSucceeded, protocol.ToolApprovalStopped, protocol.ToolApprovalFailed:
@@ -1145,24 +1155,24 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 			switch ap.Status {
 			case protocol.ToolApprovalStopped:
 				if summaryText == "" {
-					summaryText = "已手动停止"
+					summaryText = tr(sh, "approval.shell_stopped_manual")
 				}
 				summaryCol = reauthBadgeTextColor()
 			case protocol.ToolApprovalFailed:
 				if strings.TrimSpace(ap.ErrorMessage) != "" {
 					summaryText = strings.TrimSpace(ap.ErrorMessage)
 				} else if summaryText == "" {
-					summaryText = "本机命令执行失败"
+					summaryText = tr(sh, "approval.shell_failed_default")
 				}
 				summaryCol = s.Palette.Danger
 			default:
 				if summaryText == "" {
 					if hasExitCode && durationMs > 0 {
-						summaryText = fmt.Sprintf("命令执行成功（退出码 %d，耗时 %dms）", *exitCode, durationMs)
+						summaryText = trf(sh, "approval.shell_ok_exit_dur", *exitCode, durationMs)
 					} else if hasExitCode {
-						summaryText = fmt.Sprintf("命令执行成功（退出码 %d）", *exitCode)
+						summaryText = trf(sh, "approval.shell_ok_exit", *exitCode)
 					} else {
-						summaryText = "命令执行完成"
+						summaryText = tr(sh, "approval.shell_ok_default")
 					}
 				}
 			}
@@ -1185,7 +1195,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 
 				if strings.TrimSpace(outputPreview) != "" {
 					ui.ButtonBase().
-						Label("查看输出").
+						Label(tr(sh, "approval.view_output")).
 						Style(
 							s.Padding(2, 6),
 							s.Radius(6),
@@ -1198,9 +1208,9 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 						Children(func() {
 							ui.Text(func() string {
 								if outputExpanded.Get() {
-									return "收起输出 ⌃"
+									return tr(sh, "approval.shell_collapse_out")
 								}
-								return "查看输出 ⌄"
+								return tr(sh, "approval.shell_expand_out")
 							}).Style(
 								s.FontSize(11.5),
 								s.FontWeight(s.Medium),
@@ -1223,7 +1233,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 							renderShellTerminalOutput(outputPreview)
 						})
 						if outputTruncated {
-							ui.Text("输出较长，已保留首尾关键内容").Style(
+							ui.Text(tr(sh, "approval.output_truncated")).Style(
 								s.FontSize(11),
 								s.TextColor(textTertiaryColor()),
 							)
@@ -1235,7 +1245,7 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 		case protocol.ToolApprovalCanceled:
 			if strings.EqualFold(strings.TrimSpace(ap.CancelReason), "superseded_by_verbal_edit") {
 				ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text("已取消 · 已按新要求重新发起").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+					ui.Text(tr(sh, "approval.superseded_canceled")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
 				})
 			}
 		}
@@ -1366,7 +1376,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 
 	rememberForTurn := ui.NewSignal(false)
 
-	card := ui.Column().Label("写操作确认卡片").Style(
+	card := ui.Column().Label(tr(sh, "approval.generic_card_a11y")).Style(
 		s.Width(s.Fill),
 		s.MaxWidth(440),
 		s.Radius(12),
@@ -1403,7 +1413,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 				}
 				title := strings.TrimSpace(ap.HumanTitle)
 				if title == "" {
-					title = "确认外部写操作"
+					title = tr(sh, "approval.generic_title")
 				}
 				titleCol := s.Palette.Text
 				if desaturated {
@@ -1418,7 +1428,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 				)
 			})
 
-			renderApprovalStatusPill(ap.Status, isDestructive)
+			renderApprovalStatusPill(sh, ap.Status, isDestructive)
 		})
 
 		// 2. Body: 2-column human-readable key-value summary fields (ZERO raw JSON / Schema)
@@ -1433,9 +1443,10 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 					collapsible := shouldCollapseApprovalField(f)
 					expanded := ui.NewSignal(false)
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10)).Children(func() {
+						// D-2: widen field label MaxWidth from 96px to 120px to fit "Working directory" on one line.
 						ui.Text(f.Label).Style(
 							s.MinWidth(68),
-							s.MaxWidth(96),
+							s.MaxWidth(120),
 							s.NoShrink(true),
 							s.FontSize(12),
 							s.TextColor(s.Palette.TextMuted),
@@ -1461,9 +1472,9 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 								s.LineHeight(1.45),
 							)
 							ui.Dynamic(func() {
-								lbl := "展开全文"
+								lbl := tr(sh, "approval.expand_full_text")
 								if expanded.Get() {
-									lbl = "收起"
+									lbl = tr(sh, "approval.collapse")
 								}
 								textLinkBtn(lbl, s.Palette.Accent, func() {
 									expanded.Set(!expanded.Peek())
@@ -1491,27 +1502,30 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 				s.Justify(s.SpaceBetween),
 				s.Gap(8),
 			).Children(func() {
-				if canRemember {
-					ui.Checkbox(rememberForTurn, "本轮同类不再询问").
-						Disabled(actionDisabled)
-				} else {
-					hint := "等待确认"
-					if ap.Source == protocol.ToolApprovalSourceScheduled {
-						hint = "来自定时提醒 · 2 小时内有效"
+				// D-2: left slot Grow(1)+MinWidth(0) prevents "Allow similar this turn" from crowding buttons.
+				ui.Box().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+					if canRemember {
+						ui.Checkbox(rememberForTurn, tr(sh, "approval.remember_for_turn")).
+							Disabled(actionDisabled)
+					} else {
+						hint := tr(sh, "approval.waiting")
+						if ap.Source == protocol.ToolApprovalSourceScheduled {
+							hint = tr(sh, "approval.scheduled_hint")
+						}
+						ui.Text(hint).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()), s.SingleLine(true))
 					}
-					ui.Text(hint).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
-				}
+				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 					renderApprove := func() {
 						if isDestructive {
-							dangerSolidBtn(sh, destructiveActionVerb(ap.HumanTitle), actionDisabled, onApprove)
+							dangerSolidBtn(sh, destructiveActionVerb(sh, ap.HumanTitle), actionDisabled, onApprove)
 							return
 						}
-						primaryActionBtn(sh, "允许", actionDisabled, onApprove)
+						primaryActionBtn(sh, tr(sh, "approval.allow"), actionDisabled, onApprove)
 					}
 					renderCancel := func() {
-						btn := ghostActionBtn(sh, "取消", onCancel)
+						btn := ghostActionBtn(sh, tr(sh, "common.cancel"), onCancel)
 						btn.Disabled(actionDisabled)
 					}
 					if sh != nil && !sh.IsMacOS() {
@@ -1539,7 +1553,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 				}
 				statusText := strings.TrimSpace(prog.Message)
 				if statusText == "" {
-					statusText = "正在执行…"
+					statusText = tr(sh, "approval.executing_default")
 				}
 				outputTail := strings.TrimSpace(clienttools.StripANSI(prog.OutputTail))
 				ui.Column().Style(s.Width(s.Fill), s.PaddingTop(2), s.Gap(6)).Children(func() {
@@ -1571,7 +1585,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 		case protocol.ToolApprovalSucceeded:
 			summary := strings.TrimSpace(ap.ResultSummary)
 			if summary == "" {
-				summary = "操作已完成"
+				summary = tr(sh, "approval.succeeded_default")
 			}
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(summary).Style(s.FontSize(12.5), s.TextColor(emeraldBadgeTextColor()), s.LineHeight(1.45))
@@ -1580,7 +1594,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 		case protocol.ToolApprovalFailed:
 			errText := strings.TrimSpace(ap.ErrorMessage)
 			if errText == "" {
-				errText = "外部服务执行失败，请稍后重试或检查连接状态"
+				errText = tr(sh, "approval.failed_default")
 			}
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(errText).Style(s.FontSize(12.5), s.TextColor(s.Palette.Danger), s.LineHeight(1.45))
@@ -1589,7 +1603,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 		case protocol.ToolApprovalCanceled:
 			if strings.EqualFold(strings.TrimSpace(ap.CancelReason), "superseded_by_verbal_edit") {
 				ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text("已取消 · 已按新要求重新发起").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
+					ui.Text(tr(sh, "approval.superseded_canceled")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.45))
 				})
 			}
 		}

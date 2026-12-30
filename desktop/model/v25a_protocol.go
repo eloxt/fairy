@@ -73,13 +73,13 @@ func FormatScheduleLastCheckLine(meta ScheduleV25Meta, tzName string, now time.T
 	var statusLabel string
 	switch meta.LastCheckStatus {
 	case ScheduleCheckStatusAlerted:
-		statusLabel = "已提醒"
+		statusLabel = T("sched.check_status.reminded")
 	case ScheduleCheckStatusFailed:
-		statusLabel = "检查异常"
+		statusLabel = T("sched.check_status.error")
 	default:
-		statusLabel = "正常/无事"
+		statusLabel = T("sched.check_status.idle")
 	}
-	return fmt.Sprintf("最近一次检查：%s · %s", statusLabel, ts)
+	return Tf("sched.last_check", statusLabel, ts)
 }
 
 // ScheduledSendStatus mirrors docs/arch/v2.5.md §3.3 scheduled_sends lifecycle.
@@ -182,13 +182,13 @@ func FormatScheduledSendStripText(ss ScheduledSendDTO, loc *time.Location, now t
 	}
 	preview := strings.Join(strings.Fields(strings.TrimSpace(ss.Content)), " ")
 	if preview == "" {
-		preview = "继续"
+		preview = T("sched.autosend_default_msg")
 	}
 	preview = truncateRunes(preview, 24)
 	if timeStr == "" {
-		return fmt.Sprintf("即将自动发送「%s」", preview)
+		return Tf("sched.autosend_soon", preview)
 	}
-	return fmt.Sprintf("将在 %s 自动发送「%s」", timeStr, preview)
+	return Tf("sched.autosend_at", timeStr, preview)
 }
 
 // RateLimitFailureInfo tracks a rate-limited user message so the chat timeline can offer
@@ -233,11 +233,11 @@ func FormatRateLimitResumeButtonLabel(info RateLimitFailureInfo, loc *time.Locat
 		lt := target.In(loc)
 		ln := now.In(loc)
 		if lt.Year() == ln.Year() && lt.YearDay() == ln.YearDay() {
-			return lt.Format("15:04") + " 自动续发", target
+			return Tf("sched.autosend_chip_time", lt.Format("15:04")), target
 		}
-		return FormatLocalTriggerTime(target, loc, now) + " 自动续发", target
+		return Tf("sched.autosend_chip_time", FormatLocalTriggerTime(target, loc, now)), target
 	}
-	return "10 分钟后自动继续", now.Add(10 * time.Minute).UTC()
+	return T("sched.autosend_chip_10m"), now.Add(10 * time.Minute).UTC()
 }
 
 // RunFinishedV25Meta extracts V2.5-A notification_summary from SSE UserEventRunFinished.
@@ -271,15 +271,15 @@ func FormatArchivedReasonLabel(reason string) string {
 	case "":
 		return ""
 	case "exact_dup":
-		return "已去重归档"
+		return T("mem.archived.deduped")
 	case "expired", "ttl_expired", "sleep_expired":
-		return "已过期归档"
+		return T("mem.archived.expired")
 	case "similarity_merge", "llm_synthesis", "sleep_merge", "sleep_merged", "merged", "deduplicated":
-		return "已自动整合"
+		return T("mem.archived.merged")
 	case "sleep_archive", "sleep_archived", "stale", "sleep_stale", "inactive":
-		return "夜间自动归档"
+		return T("mem.archived.nightly")
 	case "budget_evict", "budget_evicted", "capacity", "overflow":
-		return "容量自动移出"
+		return T("mem.archived.evicted")
 	default:
 		// Never surface raw ASCII internal reason codes (single-word or snake_case).
 		hasNonASCII := false
@@ -290,7 +290,7 @@ func FormatArchivedReasonLabel(reason string) string {
 			}
 		}
 		if !hasNonASCII {
-			return "已自动整理"
+			return T("mem.archived.default")
 		}
 		return strings.TrimSpace(reason)
 	}
@@ -410,24 +410,24 @@ func CloneSystemSettingsV25Meta(src SystemSettingsV25Meta) SystemSettingsV25Meta
 // FormatMemorySleepOverview formats the V5.2 admin status line (e.g. "最近运行：今天 03:00 · 正常").
 func FormatMemorySleepOverview(ov *MemorySleepOverviewDTO, loc *time.Location, now time.Time) string {
 	if ov == nil || ov.LastRunAt == nil || ov.LastRunAt.IsZero() {
-		return "尚未运行"
+		return T("admin.maintenance.never_run")
 	}
 	if loc == nil {
 		loc = time.Local
 	}
 	ts := FormatLocalTriggerTime(*ov.LastRunAt, loc, now)
-	statusLabel := "正常"
+	statusLabel := T("admin.maintenance.status_ok")
 	switch strings.ToLower(strings.TrimSpace(ov.LastStatus)) {
 	case "degraded":
-		statusLabel = "部分异常"
+		statusLabel = T("admin.maintenance.status_partial")
 	case "idle":
-		statusLabel = "空闲"
+		statusLabel = T("admin.maintenance.status_idle")
 	case "healthy", "":
-		statusLabel = "正常"
+		statusLabel = T("admin.maintenance.status_ok")
 	default:
-		statusLabel = "正常"
+		statusLabel = T("admin.maintenance.status_ok")
 	}
-	return fmt.Sprintf("最近运行：%s · %s", ts, statusLabel)
+	return Tf("admin.maintenance.last_run", ts, statusLabel)
 }
 
 // --- Local Quiet Hours (PM Locked Option A: Local SQLite) ---

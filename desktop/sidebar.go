@@ -61,7 +61,7 @@ func renderSidebar(sh *ShellUI) {
 		}()
 	}
 
-	col := ui.Column().Label("左侧边栏").Style(
+	col := ui.Column().Label(tr(sh, "sidebar.panel_a11y")).Style(
 		s.Width(effectiveWidth),
 		s.NoShrink(true),
 		s.Height(s.Fill),
@@ -134,7 +134,7 @@ func renderSidebar(sh *ShellUI) {
 		// Exception state: Offline banner only when offline & expanded
 		ui.Show(func() bool { return !compactMemo.Get() && sh.App.OfflineMode.Get() }, func() {
 			ui.Box().Style(s.Padding(0, 10, 8, 10), s.NoShrink(true)).Children(func() {
-				flatInlineNotice(s.Palette.Warning, warnSoftColor(), "离线只读模式")
+				flatInlineNotice(s.Palette.Warning, warnSoftColor(), tr(sh, "sidebar.offline_readonly"))
 			})
 		})
 
@@ -176,7 +176,7 @@ func renderSidebar(sh *ShellUI) {
 					ui.Show(func() bool {
 						return len(layoutMemo.Get().PinnedIDs) == 0 && dnd.State.Get().Active
 					}, func() {
-						dz := ui.Box().Label("置顶落区").Tooltip("拖到此处置顶").Style(
+						dz := ui.Box().Label(tr(sh, "sidebar.pin_drop_a11y")).Tooltip(tr(sh, "sidebar.pin_drop_tip")).Style(
 							s.Size(56, 48),
 							s.Radius(16),
 							s.BorderWidth(1.5),
@@ -203,7 +203,7 @@ func renderSidebar(sh *ShellUI) {
 						dnd.setEmptyPinEl(dz)
 						ui.OnCleanup(func() { dnd.setEmptyPinEl(ui.Element{}) })
 						dz.Children(func() {
-							ui.Text("置顶").Style(
+							ui.Text(tr(sh, "sidebar.pinned")).Style(
 								s.FontSize(11),
 								s.FontWeight(s.Medium),
 								s.Dynamic(func() s.Attr {
@@ -249,13 +249,13 @@ func renderSidebar(sh *ShellUI) {
 				s.Gap(4),
 				s.NoShrink(true),
 			).Children(func() {
-				renderRailIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 16, func() {
+				renderRailIconBtn(sh, tr(sh, "sidebar.new_bot"), trf(sh, "sidebar.new_bot_tip", sh.ShortcutLabel("⌘N", "Ctrl+N")), "plus", svgPlus, 16, func() {
 					sh.NewBotDialogOpen.Set(true)
 				})
-				renderRailIconBtn(sh, "搜索", "搜索 ("+sh.ShortcutLabel("⌘K", "Ctrl+K")+")", "magnifyingglass", svgSearch, 15, func() {
+				renderRailIconBtn(sh, tr(sh, "common.search"), trf(sh, "sidebar.search_tip", sh.ShortcutLabel("⌘K", "Ctrl+K")), "magnifyingglass", svgSearch, 15, func() {
 					sh.PaletteState.Open.Set(true)
 				})
-				renderRailIconBtn(sh, "连接", "连接", "square.grid.2x2", svgLayoutGrid, 15, func() {
+				renderRailIconBtn(sh, tr(sh, "sidebar.connections"), tr(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 15, func() {
 					sh.OpenConnectionsModal()
 				})
 				ui.Dynamic(func() {
@@ -265,7 +265,7 @@ func renderSidebar(sh *ShellUI) {
 					}
 					pending := pendingUserCount(sh.App.AdminUsers.Get())
 					ui.Box().Style(s.NoShrink(true)).Children(func() {
-						renderRailIconBtn(sh, "管理后台", "管理后台", "shield", svgShield, 15, func() {
+						renderRailIconBtn(sh, tr(sh, "sidebar.admin"), tr(sh, "sidebar.admin"), "shield", svgShield, 15, func() {
 							sh.ActiveRoute.Set(RouteAdmin)
 							sessCtx := sh.App.SessionContext()
 							go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
@@ -286,8 +286,8 @@ func renderSidebar(sh *ShellUI) {
 				})
 				ui.Box().Style(s.NoShrink(true)).Children(func() {
 					ui.ButtonBase().
-						Label("设置").
-						Tooltip("打开设置 ("+sh.ShortcutLabel("⌘,", "Ctrl+,")+")").
+						Label(tr(sh, "sidebar.settings")).
+						Tooltip(trf(sh, "sidebar.open_settings_tip", sh.ShortcutLabel("⌘,", "Ctrl+,"))).
 						Style(
 							s.Size(36),
 							s.Radius(999),
@@ -299,12 +299,12 @@ func renderSidebar(sh *ShellUI) {
 						).
 						OnClick(openSettings).
 						Children(func() {
-							renderUserAvatarCircle(sh, 32, 13, "侧栏用户头像")
+							renderUserAvatarCircle(sh, 32, 13, tr(sh, "sidebar.user_avatar_a11y"))
 						})
 					ui.Show(func() bool {
 						return sh.Updater != nil && sh.Updater.State.Get().HasUpdateBadge
 					}, func() {
-						ui.Box().Label("有新版本可用").Style(
+						ui.Box().Label(tr(sh, "sidebar.update_badge_a11y")).Style(
 							s.Position(s.Absolute),
 							s.Top(2),
 							s.Right(2),
@@ -329,8 +329,8 @@ func renderSidebar(sh *ShellUI) {
 			).Children(func() {
 				// Left: User avatar + nickname trigger -> opens Settings
 				ui.ButtonBase().
-					Label("设置").
-					Tooltip("打开设置 ("+sh.ShortcutLabel("⌘,", "Ctrl+,")+")").
+					Label(tr(sh, "sidebar.settings")).
+					Tooltip(trf(sh, "sidebar.open_settings_tip", sh.ShortcutLabel("⌘,", "Ctrl+,"))).
 					Style(
 						s.Grow(1),
 						s.MinWidth(0),
@@ -346,11 +346,11 @@ func renderSidebar(sh *ShellUI) {
 					OnClick(openSettings).
 					Children(func() {
 						ui.Box().Style(s.NoShrink(true)).Children(func() {
-							renderUserAvatarCircle(sh, 30, 12, "侧栏用户头像")
+							renderUserAvatarCircle(sh, 30, 12, tr(sh, "sidebar.user_avatar_a11y"))
 							ui.Show(func() bool {
 								return sh.Updater != nil && sh.Updater.State.Get().HasUpdateBadge
 							}, func() {
-								ui.Box().Label("有新版本可用").Style(
+								ui.Box().Label(tr(sh, "sidebar.update_badge_a11y")).Style(
 									s.Position(s.Absolute),
 									s.Top(-1),
 									s.Right(-1),
@@ -363,7 +363,7 @@ func renderSidebar(sh *ShellUI) {
 							})
 						})
 						ui.Dynamic(func() {
-							nick := "设置"
+							nick := tr(sh, "sidebar.settings")
 							if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.Nickname) != "" {
 								nick = u.Nickname
 							}
@@ -386,7 +386,7 @@ func renderSidebar(sh *ShellUI) {
 						pending := pendingUserCount(sh.App.AdminUsers.Get())
 						ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
 							ui.Box().Style(s.NoShrink(true)).Children(func() {
-								renderSquareIconBtn(sh, "管理后台", "管理后台", "shield", svgShield, 14, func() {
+								renderSquareIconBtn(sh, tr(sh, "sidebar.admin"), tr(sh, "sidebar.admin"), "shield", svgShield, 14, func() {
 									sh.ActiveRoute.Set(RouteAdmin)
 									sessCtx := sh.App.SessionContext()
 									go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
@@ -404,13 +404,13 @@ func renderSidebar(sh *ShellUI) {
 									).PassThrough(true)
 								}
 							})
-							renderSquareIconBtn(sh, "连接", "连接", "square.grid.2x2", svgLayoutGrid, 14, func() {
+							renderSquareIconBtn(sh, tr(sh, "sidebar.connections"), tr(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 14, func() {
 								sh.OpenConnectionsModal()
 							})
 						})
 						return
 					}
-					renderSquareIconBtn(sh, "连接", "连接", "square.grid.2x2", svgLayoutGrid, 14, func() {
+					renderSquareIconBtn(sh, tr(sh, "sidebar.connections"), tr(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 14, func() {
 						sh.OpenConnectionsModal()
 					})
 				})
@@ -464,7 +464,7 @@ func renderExpandedSidebarBody(
 				s.Exit(s.Collapse(true), s.Opacity(0)),
 			)
 			dzWrap.Children(func() {
-				dz := ui.Box().Label("置顶落区").Style(
+				dz := ui.Box().Label(tr(sh, "sidebar.pin_drop_a11y")).Style(
 					s.Width(s.Fill),
 					s.Height(64),
 					s.Radius(15),
@@ -489,7 +489,7 @@ func renderExpandedSidebarBody(
 				dnd.setEmptyPinEl(dz)
 				ui.OnCleanup(func() { dnd.setEmptyPinEl(ui.Element{}) })
 				dz.Children(func() {
-					ui.Text("拖到此处置顶").Style(
+					ui.Text(tr(sh, "sidebar.pin_drop_tip")).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.Dynamic(func() s.Attr {
@@ -514,7 +514,7 @@ func renderExpandedSidebarBody(
 		})
 
 		// 4. Ungrouped Bots Area (NO redundant title; subtle 1px inset hairline only when custom sections exist)
-		ungroupedContainer := ui.Column().Label("未分组区域").Style(
+		ungroupedContainer := ui.Column().Label(tr(sh, "sidebar.ungrouped_a11y")).Style(
 			s.Width(s.Fill),
 			s.Radius(10),
 			s.Dynamic(func() s.Attr {
@@ -561,7 +561,7 @@ func renderExpandedSidebarBody(
 
 		// Empty state only when zero bots exist at all
 		ui.Show(func() bool { return len(sh.App.Bots.Get()) == 0 }, func() {
-			ui.Text("暂无助手").Style(
+			ui.Text(tr(sh, "sidebar.no_bots")).Style(
 				s.FontSize(12),
 				s.TextColor(textTertiaryColor()),
 				s.Padding(20, 10),
@@ -588,7 +588,7 @@ func renderPinnedIconGrid(
 		return pinnedGridTileWidth(effectiveWidth.Get(), gridMeta.Get())
 	})
 
-	ui.Box().Label("置顶助手网格").Style(
+	ui.Box().Label(tr(sh, "sidebar.pinned_grid_a11y")).Style(
 		s.Width(s.Fill),
 		s.Padding(2, pinnedGridHorizontalPadPx, 14, pinnedGridHorizontalPadPx),
 		s.Radius(15),
@@ -644,7 +644,7 @@ func renderPinnedBotTile(
 	})
 
 	tile := ui.Column().Group().
-		Label(func() string { return "置顶助手 " + metaMemo.Get().Name }).
+		Label(func() string { return trf(sh, "sidebar.pinned_bot_a11y", metaMemo.Get().Name) }).
 		Style(
 			s.NoShrink(true),
 			s.Radius(11),
@@ -740,7 +740,7 @@ func renderPinnedBotTile(
 			ui.Show(func() bool {
 				return metaMemo.Get().UnreadCount > 0
 			}, func() {
-				ui.Box().Label("未读").Style(
+				ui.Box().Label(tr(sh, "sidebar.unread_a11y")).Style(
 					s.Position(s.Absolute),
 					s.Top(-1),
 					s.Right(-1),
@@ -823,7 +823,7 @@ func renderSidebarSectionGroup(
 	secContainer.Children(func() {
 		// Minimalist Section Header (30px height, 14px h-pad, 10px chevron + 6px gap + 12px Medium name, NO count/+/edit buttons)
 		hdr := ui.Row().Group().
-			Label(func() string { return "分组 " + secMemo.Get().Name }).
+			Label(func() string { return trf(sh, "sidebar.section_a11y", secMemo.Get().Name) }).
 			Style(
 				s.Width(s.Fill),
 				s.Height(30),
@@ -840,10 +840,10 @@ func renderSidebarSectionGroup(
 			_ = sh.App.ToggleSectionCollapsed(secID)
 		}).ContextMenu(func(m *ui.Menu) {
 			snap := secMemo.Peek()
-			m.Item("重命名分组…").OnClick(func() {
+			m.Item(trPeek(sh, "sidebar.rename_section_menu")).OnClick(func() {
 				sh.OpenRenameSectionDialog(snap)
 			})
-			m.Item("删除分组").Danger().OnClick(func() {
+			m.Item(trPeek(sh, "sidebar.delete_section")).Danger().OnClick(func() {
 				sh.OpenDeleteSectionDialog(snap)
 			})
 		}).Children(func() {
@@ -1006,7 +1006,7 @@ func renderSidebarBotRow(
 						s.Radius(999),
 						s.NoShrink(true),
 						s.Background(s.Palette.Accent),
-					).Label("未读")
+					).Label(tr(sh, "sidebar.unread_a11y"))
 				})
 			})
 			ui.Show(func() bool { return textutil.StripMarkdownForPreview(metaMemo.Get().LastMessagePreview) != "" }, func() {
@@ -1141,7 +1141,7 @@ func renderCompactRailBotItem(
 			ui.Show(func() bool {
 				return metaMemo.Get().UnreadCount > 0
 			}, func() {
-				ui.Box().Label("未读").Style(
+				ui.Box().Label(tr(sh, "sidebar.unread_a11y")).Style(
 					s.Position(s.Absolute),
 					s.Top(0),
 					s.Right(0),
@@ -1178,9 +1178,9 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 	}
 
 	// 1. 置顶 / 取消置顶 (preserves section_id on both pin & unpin!)
-	pinLabel := "置顶"
+	pinLabel := trPeek(sh, "sidebar.pinned")
 	if b.IsPinned {
-		pinLabel = "取消置顶"
+		pinLabel = trPeek(sh, "sidebar.unpin")
 	}
 	m.Item(pinLabel).OnClick(func() {
 		next := !b.IsPinned
@@ -1190,7 +1190,7 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 	})
 
 	// 2. 标记为已读 (disabled when unread == 0; NEVER switches SelectedBotID)
-	m.Item("标记为已读").Disabled(b.UnreadCount == 0).OnClick(func() {
+	m.Item(trPeek(sh, "sidebar.mark_read")).Disabled(b.UnreadCount == 0).OnClick(func() {
 		go func() {
 			_, _ = sh.App.MarkBotRead(context.Background(), b.ID)
 		}()
@@ -1198,7 +1198,7 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 
 	// 3. 移动到分组 ▸ (preserves IsPinned when updating section_id!)
 	sections := sh.App.BotSections.Peek()
-	m.Submenu("移动到分组", func(sub *ui.Menu) {
+	m.Submenu(trPeek(sh, "sidebar.move_to_section"), func(sub *ui.Menu) {
 		for _, sec := range sections {
 			secCopy := sec
 			sub.Item(secCopy.Name).Checked(curSecID == secCopy.ID).OnClick(func() {
@@ -1212,7 +1212,7 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 			if len(sections) > 0 {
 				sub.Separator()
 			}
-			sub.Item("移出分组").OnClick(func() {
+			sub.Item(trPeek(sh, "sidebar.remove_from_section")).OnClick(func() {
 				clearSec := true
 				_, _ = sh.App.EnqueueOrganizeBot(context.Background(), b.ID, protocol.OrganizeBotRequest{
 					ClearSection: &clearSec,
@@ -1222,21 +1222,21 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 		if len(sections) > 0 || curSecID != "" {
 			sub.Separator()
 		}
-		sub.Item("新建分组…").OnClick(func() {
+		sub.Item(trPeek(sh, "sidebar.new_section_menu")).OnClick(func() {
 			sh.OpenCreateSectionDialog(b.ID)
 		})
 	})
 
 	// 4. 在新窗口打开
 	m.Separator()
-	m.Item("在新窗口打开").OnClick(func() {
+	m.Item(trPeek(sh, "sidebar.open_in_new_window")).OnClick(func() {
 		sh.OpenStandaloneBotWindow(b.ID)
 	})
 
 	// 5. 删除 (strictly hidden along with its separator for default Fairy)
 	if !b.IsDefault {
 		m.Separator()
-		m.Item("删除").Danger().OnClick(func() {
+		m.Item(trPeek(sh, "common.delete")).Danger().OnClick(func() {
 			sh.OpenDeleteBotDialog(b)
 		})
 	}
@@ -1245,11 +1245,11 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 func renderSidebarTopActions(sh *ShellUI) {
 	ui.Dynamic(func() {
 		searchOpen := sh.PaletteState.Open.Get()
-		renderCircleIconBtn(sh, "搜索", "搜索 ("+sh.ShortcutLabel("⌘K", "Ctrl+K")+")", "magnifyingglass", svgSearch, 14, searchOpen, false, func() {
+		renderCircleIconBtn(sh, tr(sh, "common.search"), trf(sh, "sidebar.search_tip", sh.ShortcutLabel("⌘K", "Ctrl+K")), "magnifyingglass", svgSearch, 14, searchOpen, false, func() {
 			sh.PaletteState.Open.Set(true)
 		})
 	})
-	renderCircleIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 14, false, false, func() {
+	renderCircleIconBtn(sh, tr(sh, "sidebar.new_bot"), trf(sh, "sidebar.new_bot_tip", sh.ShortcutLabel("⌘N", "Ctrl+N")), "plus", svgPlus, 14, false, false, func() {
 		sh.NewBotDialogOpen.Set(true)
 	})
 }
@@ -1294,8 +1294,8 @@ func renderSidebarResizer(sh *ShellUI) {
 	).Children(func() {
 		// 8px centered invisible hit area (-4px left, +4px right of the 0.5dip hairline)
 		grip := ui.Box().
-			Label("调整侧边栏宽度").
-			Tooltip("拖拽调整宽度（<156px 切仅图标 · 双击复位 260px）").
+			Label(tr(sh, "sidebar.resize_a11y")).
+			Tooltip(tr(sh, "sidebar.resize_tip")).
 			Style(
 				s.Position(s.Absolute),
 				s.Top(0),
@@ -1474,11 +1474,11 @@ func renderSectionDialogs(sh *ShellUI) {
 		}
 		trimmed := strings.TrimSpace(sh.SectionDialogName.Peek())
 		if trimmed == "" {
-			errMsg.Set("请输入分组名称")
+			errMsg.Set(trPeek(sh, "sidebar.err_section_empty"))
 			return
 		}
 		if utf8.RuneCountInString(trimmed) > protocol.MaxBotSectionNameRunes {
-			errMsg.Set("分组名称不能超过 30 个字符")
+			errMsg.Set(trPeek(sh, "sidebar.err_section_too_long"))
 			return
 		}
 		errMsg.Set("")
@@ -1515,27 +1515,27 @@ func renderSectionDialogs(sh *ShellUI) {
 		Open:      sh.SectionDialogOpen,
 		Size:      ModalSizeSM,
 		Saving:    saving,
-		A11yLabel: "分组编辑弹窗",
+		A11yLabel: tr(sh, "sidebar.section_modal_a11y"),
 		Title: func() string {
 			if sh.SectionDialogMode.Get() == "rename" {
-				return "重命名分组"
+				return tr(sh, "sidebar.rename_section_title")
 			}
-			return "新建分组"
+			return tr(sh, "sidebar.new_section_title")
 		},
 		Subtitle: func() string {
 			if sh.SectionDialogMode.Get() != "rename" {
 				if moveID := sh.SectionDialogMoveBotID.Get(); moveID != "" {
-					return "创建后将自动移入助手「" + botSyncedName(sh, moveID, "所选助手") + "」"
+					return trf(sh, "sidebar.section_move_sub", botSyncedName(sh, moveID, tr(sh, "sidebar.selected_bot")))
 				}
 			}
 			return ""
 		},
 		Body: func(_ ui.Element) {
-			modalField("分组名称", func() {
+			modalField(tr(sh, "sidebar.section_name_label"), func() {
 				inp := ui.TextInput(sh.SectionDialogName).
-					Placeholder("例如：工作、学习").
+					Placeholder(tr(sh, "sidebar.section_name_ph")).
 					OnSubmit(submit)
-				inp.Label("分组名称").Style(modalInputStyle())
+				inp.Label(tr(sh, "sidebar.section_name_label")).Style(modalInputStyle())
 				inp.Focus()
 				nameInput = inp
 			})
@@ -1546,7 +1546,7 @@ func renderSectionDialogs(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, saving, func() {
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), nil, saving, func() {
 				if saving.Peek() {
 					return
 				}
@@ -1557,11 +1557,11 @@ func renderSectionDialogs(sh *ShellUI) {
 		FooterPrimary: func() {
 			ui.Dynamic(func() {
 				isRename := sh.SectionDialogMode.Get() == "rename"
-				idleLbl := "创建"
-				busyLbl := "创建中…"
+				idleLbl := tr(sh, "common.create")
+				busyLbl := tr(sh, "common.creating")
 				if isRename {
-					idleLbl = "保存"
-					busyLbl = "保存中…"
+					idleLbl = tr(sh, "common.save")
+					busyLbl = tr(sh, "common.saving")
 				}
 				primaryActionBtnDyn(sh, idleLbl, func() string {
 					if saving.Get() {
@@ -1580,19 +1580,19 @@ func renderSectionDialogs(sh *ShellUI) {
 		Icon:     svgTrash,
 		Title: func() string {
 			if target := sh.DeleteSectionTarget.Get(); target != nil {
-				return "删除分组「" + target.Name + "」？"
+				return trf(sh, "sidebar.del_sec_title_named", target.Name)
 			}
-			return "删除分组？"
+			return tr(sh, "sidebar.del_sec_title")
 		},
 		Message: func() string {
 			name := ""
 			if target := sh.DeleteSectionTarget.Get(); target != nil {
 				name = target.Name
 			}
-			return "删除分组「" + name + "」不会删除其中的助手，组内所有助手将自动移回未分组列表。"
+			return trf(sh, "sidebar.del_sec_msg", name)
 		},
-		CancelLabel:  "取消",
-		PrimaryLabel: "删除分组",
+		CancelLabel:  tr(sh, "common.cancel"),
+		PrimaryLabel: tr(sh, "sidebar.delete_section"),
 		OnPrimary: func() {
 			target := sh.DeleteSectionTarget.Peek()
 			sh.DeleteSectionTarget.Set(nil)
@@ -1647,16 +1647,16 @@ func renderDeleteBotDialog(sh *ShellUI, sourceWindowID string) {
 		Open:      winOpen,
 		Severity:  AlertDestructive,
 		Icon:      svgTrash,
-		A11yLabel: "删除助手确认弹窗",
+		A11yLabel: tr(sh, "sidebar.del_bot_modal_a11y"),
 		Title: func() string {
 			if target := sh.DeleteBotTarget.Get(); target != nil {
-				return "删除助手「" + botSyncedName(sh, target.ID, target.Name) + "」？"
+				return trf(sh, "sidebar.del_bot_title_named", botSyncedName(sh, target.ID, target.Name))
 			}
-			return "删除助手？"
+			return tr(sh, "sidebar.del_bot_title")
 		},
-		Message:      "删除该助手将同时永久清空其所有聊天记录、该助手专属记忆与该助手专属外部连接（不影响您的全局个人画像、通用外部连接与其他助手）。此操作不可撤销。",
-		CancelLabel:  "取消",
-		PrimaryLabel: "删除助手",
+		Message:      tr(sh, "sidebar.del_bot_msg"),
+		CancelLabel:  tr(sh, "common.cancel"),
+		PrimaryLabel: tr(sh, "inspector.delete_bot"),
 		OnPrimary: func() {
 			target := sh.DeleteBotTarget.Peek()
 			sh.ClearDeleteBotDialogForWindow(sourceWindowID)
@@ -1734,11 +1734,11 @@ func renderNewBotDialog(sh *ShellUI) {
 		}
 		trimmed := strings.TrimSpace(name.Peek())
 		if trimmed == "" {
-			errMsg.Set("请输入助手名称")
+			errMsg.Set(trPeek(sh, "sidebar.err_bot_name_empty"))
 			return
 		}
 		if utf8.RuneCountInString(trimmed) > 50 {
-			errMsg.Set("助手名称不能超过 50 个字符")
+			errMsg.Set(trPeek(sh, "inspector.bot_name_too_long"))
 			return
 		}
 		errMsg.Set("")
@@ -1766,8 +1766,8 @@ func renderNewBotDialog(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:       sh.NewBotDialogOpen,
 		Size:       ModalSizeMD,
-		Title:      "新建助手",
-		A11yLabel:  "新建助手弹窗",
+		Title:      tr(sh, "sidebar.new_bot"),
+		A11yLabel:  tr(sh, "sidebar.new_bot_modal_a11y"),
 		Scrollable: true,
 		Saving:     saving,
 		OnClose: func() {
@@ -1792,11 +1792,11 @@ func renderNewBotDialog(sh *ShellUI) {
 			})
 
 			// 2. Name (max 50 chars, auto-focus)
-			modalField("名称", func() {
+			modalField(tr(sh, "sidebar.bot_name_label"), func() {
 				inp := ui.TextInput(name).
-					Placeholder("例如：代码助手").
+					Placeholder(tr(sh, "sidebar.bot_name_ph")).
 					OnSubmit(submitCreate)
-				inp.Label("名称").Style(modalInputStyle())
+				inp.Label(tr(sh, "sidebar.bot_name_label")).Style(modalInputStyle())
 				inp.Focus()
 				nameInputEl = inp.Element
 			})
@@ -1817,7 +1817,7 @@ func renderNewBotDialog(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, saving, func() {
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), nil, saving, func() {
 				if saving.Peek() {
 					return
 				}
@@ -1826,11 +1826,11 @@ func renderNewBotDialog(sh *ShellUI) {
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "创建", func() string {
+			primaryActionBtnDyn(sh, tr(sh, "common.create"), func() string {
 				if saving.Get() {
-					return "创建中…"
+					return tr(sh, "common.creating")
 				}
-				return "创建"
+				return tr(sh, "common.create")
 			}, createDisabled, submitCreate)
 		},
 	})

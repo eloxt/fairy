@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,28 +14,28 @@ import (
 
 const maxScheduleInstructionRunes = 2000
 
-func scheduleCardDisplayText(sc protocol.ScheduleDTO) string {
+func scheduleCardDisplayText(sh *ShellUI, sc protocol.ScheduleDTO) string {
 	if inst := strings.TrimSpace(sc.Instruction); inst != "" {
 		return inst
 	}
 	if t := strings.TrimSpace(sc.Title); t != "" {
 		return t
 	}
-	return "定时提醒"
+	return tr(sh, "sched.default_title")
 }
 
-func formatScheduleNextRunField(sc protocol.ScheduleDTO, now time.Time) (string, bool) {
+func formatScheduleNextRunField(sh *ShellUI, sc protocol.ScheduleDTO, now time.Time) (string, bool) {
 	switch sc.Status {
 	case protocol.ScheduleStatusPaused:
-		return "已暂停", true
+		return tr(sh, "sched.status_paused"), true
 	case protocol.ScheduleStatusCompleted:
-		return "已结束", true
+		return tr(sh, "sched.status_completed"), true
 	default:
 		if sc.NextRunAt != nil && !sc.NextRunAt.IsZero() {
 			loc := model.LoadLocationOrLocal(sc.Timezone)
 			return model.FormatLocalTriggerTime(*sc.NextRunAt, loc, now), false
 		}
-		return "待计算", true
+		return tr(sh, "sched.status_pending_calc"), true
 	}
 }
 
@@ -118,7 +117,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		resetModal()
 		cp := sc
 		detailSchedule.Set(&cp)
-		txt := scheduleCardDisplayText(sc)
+		txt := scheduleCardDisplayText(sh, sc)
 		instructionSig.Set(txt)
 		baselineInstruction.Set(strings.TrimSpace(txt))
 		modalErr.Set("")
@@ -144,7 +143,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 			if revertSwitch != nil {
 				revertSwitch()
 			}
-			actionErr.Set("当前处于离线只读模式")
+			actionErr.Set(tr(sh, "sched.err_offline_readonly"))
 			return
 		}
 		if togglingIDs.Peek()[sc.ID] {
@@ -179,16 +178,16 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 			return
 		}
 		if sh.App.OfflineMode.Peek() {
-			modalErr.Set("当前处于离线只读模式，无法保存提醒")
+			modalErr.Set(tr(sh, "sched.err_offline_save"))
 			return
 		}
 		inst := strings.TrimSpace(instructionSig.Peek())
 		if inst == "" {
-			modalErr.Set("请输入提醒指令")
+			modalErr.Set(tr(sh, "sched.err_inst_required"))
 			return
 		}
 		if utf8.RuneCountInString(inst) > maxScheduleInstructionRunes {
-			modalErr.Set("提醒指令不能超过 2,000 个字符")
+			modalErr.Set(tr(sh, "sched.err_inst_too_long"))
 			return
 		}
 		if inst == baselineInstruction.Peek() {
@@ -230,6 +229,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 
 		// Active & Paused Cards (fixed strictly to current bot.ID) + Collapsible Completed Section
 		ui.Dynamic(func() {
+			_ = activeUILang(sh)
 			all := sh.App.Schedules.Get()
 			schedMeta := sh.App.ScheduleMeta.Get()
 
@@ -257,7 +257,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 					s.Align(s.Center),
 					s.Justify(s.Center),
 				).Children(func() {
-					ui.Text("暂无提醒 · 在聊天里直接告诉我「每天早上 8 点提醒我…」即可创建").Style(
+					ui.Text(tr(sh, "sched.empty_hint")).Style(
 						s.FontSize(12),
 						s.TextColor(textTertiaryColor()),
 						s.TextAlign(s.Center),
@@ -280,11 +280,11 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 				})
 			}
 
-			// Bottom Collapsible "已完成提醒（N 条）"
+			// Bottom Collapsible Completed Reminders
 			if len(completedList) > 0 {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.PaddingTop(6)).Children(func() {
 					ui.ButtonBase().
-						Label("切换已完成提醒").
+						Label(tr(sh, "sched.toggle_completed_a11y")).
 						Style(
 							s.Width(s.Fill),
 							s.Padding(7, 10),
@@ -305,7 +305,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 								if completedExpanded.Get() {
 									prefix = "▾ "
 								}
-								return fmt.Sprintf("%s已完成提醒（%d 条）", prefix, len(completedList))
+								return trf(sh, "sched.completed_group", prefix, len(completedList))
 							}).Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
@@ -319,6 +319,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 							for _, item := range completedList {
 								sc := item
 								renderCompletedScheduleCard(
+									sh,
 									sc,
 									func() { openDetailModal(sc) },
 								)
@@ -330,31 +331,31 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		})
 	})
 
-	// A-07: V6.1 SM 400px "提醒详情" Modal (fixes double-padding bug, modalWell time card, scroll fallback)
+	// A-07: V6.1 SM 400px Reminder Detail Modal
 	fairyModal(sh, ModalSpec{
 		Open:       modalOpen,
 		Size:       ModalSizeSM,
-		Title:      "提醒详情",
-		A11yLabel:  "提醒详情弹窗",
+		Title:      func() string { return tr(sh, "sched.detail_title") },
 		Scrollable: true,
 		Saving:     modalSaving,
 		Body: func(_ ui.Element) {
 			didFocusInstruction := false
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				sc := detailSchedule.Get()
 				if sc == nil {
 					return
 				}
 				isCompleted := sc.Status == protocol.ScheduleStatusCompleted
 				freqSummary := model.ScheduleFrequencySummary(*sc)
-				nextRunText, nextMuted := formatScheduleNextRunField(*sc, time.Now())
+				nextRunText, nextMuted := formatScheduleNextRunField(sh, *sc, time.Now())
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(13)).Children(func() {
-					// 1. 指令 section
-					modalField("指令", func() {
+					// 1. Instruction section
+					modalField(tr(sh, "sched.field_instruction"), func() {
 						if isCompleted {
 							modalWell(func() {
-								ui.Text(scheduleCardDisplayText(*sc)).Style(
+								ui.Text(scheduleCardDisplayText(sh, *sc)).Style(
 									s.FontSize(13),
 									s.TextColor(s.Palette.Text),
 									s.LineHeight(1.5),
@@ -362,8 +363,8 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 							})
 						} else {
 							ta := fairyTextArea(instructionSig).
-								Placeholder("输入提醒指令…")
-							ta.Label("指令").
+								Placeholder(tr(sh, "sched.field_instruction_ph"))
+							ta.Label(tr(sh, "sched.field_instruction")).
 								Style(
 									s.Width(s.Fill),
 									s.MinHeight(96),
@@ -381,7 +382,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 					// 2. Read-only schedule time info well (single 12/14 padding, zero double-padding)
 					modalWell(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-							ui.Text("运行时间").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							ui.Text(tr(sh, "sched.field_run_time")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 							ui.Text(freqSummary).Style(
 								s.FontSize(12.5),
 								s.FontWeight(s.Medium),
@@ -394,7 +395,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 						hairlineDivider()
 
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-							ui.Text("下次运行时间").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							ui.Text(tr(sh, "sched.field_next_run")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 							valCol := s.Palette.Text
 							if nextMuted {
 								valCol = s.Palette.TextMuted
@@ -418,13 +419,14 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		},
 		CustomFooter: func() {
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				sc := detailSchedule.Get()
 				if sc == nil {
 					return
 				}
 				isCompleted := sc.Status == protocol.ScheduleStatusCompleted
 				leftFn := func() {
-					delBtn := textLinkBtn("删除", s.Palette.Danger, func() {
+					delBtn := textLinkBtn(tr(sh, "common.delete"), s.Palette.Danger, func() {
 						if sh.App.OfflineMode.Peek() || modalSaving.Peek() {
 							return
 						}
@@ -432,12 +434,12 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 						deleteTarget.Set(&cp)
 						deleteConfirmOpen.Set(true)
 					})
-					delBtn.Label("删除提醒").Disabled(func() bool {
+					delBtn.Label(tr(sh, "sched.delete_a11y")).Disabled(func() bool {
 						return sh.App.OfflineMode.Get() || modalSaving.Get()
 					})
 				}
 				if isCompleted {
-					// Completed state: Header × is sole close entry; Footer keeps only left red 删除 link.
+					// Completed state: Header × is sole close entry; Footer keeps only left red delete link.
 					fairyModalFooter(sh, true, leftFn, nil, nil)
 					return
 				}
@@ -453,7 +455,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 				}
 				fairyModalFooter(sh, true, leftFn,
 					func() {
-						ghostActionBtnDisabled(sh, "取消", nil, modalSaving, func() {
+						ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), nil, modalSaving, func() {
 							if modalSaving.Peek() {
 								return
 							}
@@ -461,11 +463,11 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 						})
 					},
 					func() {
-						primaryActionBtnDyn(sh, "保存", func() string {
+						primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 							if modalSaving.Get() {
-								return "保存中…"
+								return tr(sh, "common.saving")
 							}
-							return "保存"
+							return tr(sh, "common.save")
 						}, saveDisabled, submitDetailEdit)
 					},
 				)
@@ -479,15 +481,15 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		Severity: AlertDestructive,
 		Icon:     svgTrash,
 		IsNested: true,
-		Title:    "删除这条提醒？",
+		Title:    func() string { return tr(sh, "sched.delete_title") },
 		Message: func() string {
 			if t := deleteTarget.Get(); t != nil {
-				return fmt.Sprintf("删除后「%s」将不再触发，但已发送到聊天时间线的历史消息会保留。", truncateText(scheduleCardDisplayText(*t), 28))
+				return trf(sh, "sched.delete_msg_named", truncateText(scheduleCardDisplayText(sh, *t), 28))
 			}
-			return "删除后该提醒将不再触发，已发送的历史消息会保留。"
+			return tr(sh, "sched.delete_msg_default")
 		},
-		CancelLabel:  "取消",
-		PrimaryLabel: "删除提醒",
+		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return tr(sh, "sched.delete_btn") },
 		OnPrimary: func() {
 			target := deleteTarget.Peek()
 			if target == nil {
@@ -543,20 +545,23 @@ func renderScheduleCard(
 	freqText := model.ScheduleFrequencySummary(sc)
 	var subLine string
 	if isPaused {
-		subLine = "已暂停 · " + freqText
+		subLine = trf(sh, "sched.sub_paused", freqText)
 	} else if sc.NextRunAt != nil && !sc.NextRunAt.IsZero() {
 		loc := model.LoadLocationOrLocal(sc.Timezone)
-		subLine = fmt.Sprintf("%s · 下次：%s", freqText, model.FormatLocalTriggerTime(*sc.NextRunAt, loc, time.Now()))
+		subLine = trf(sh, "sched.sub_next", freqText, model.FormatLocalTriggerTime(*sc.NextRunAt, loc, time.Now()))
 	} else {
 		subLine = freqText
 	}
 
 	autoPausedNotice := ""
 	reason := model.FormatScheduleNote(sc.PauseReason)
-	if isPaused && (sc.ConsecutiveFailures > 0 || (reason != "" && reason != "已手动暂停")) {
+	isManualPause := strings.EqualFold(strings.TrimSpace(sc.PauseReason), "manual") ||
+		reason == trLang(model.LangZhHans, "sched.pause_manual") ||
+		reason == trLang(model.LangEn, "sched.pause_manual")
+	if isPaused && (sc.ConsecutiveFailures > 0 || (reason != "" && !isManualPause)) {
 		autoPausedNotice = reason
 		if autoPausedNotice == "" {
-			autoPausedNotice = fmt.Sprintf("连续 %d 次失败已自动暂停", protocol.DefaultMaxConsecutiveFailures)
+			autoPausedNotice = trf(sh, "sched.auto_paused_failures", protocol.DefaultMaxConsecutiveFailures)
 		}
 	}
 	lastCheckLine := ""
@@ -569,7 +574,7 @@ func renderScheduleCard(
 		titleCol = s.Palette.TextMuted
 	}
 
-	ui.Column().Label("提醒卡片").Style(
+	ui.Column().Label(tr(sh, "sched.card_a11y")).Style(
 		s.Width(s.Fill),
 		s.Radius(10),
 		s.Background(insetGroupBgColor()),
@@ -584,7 +589,7 @@ func renderScheduleCard(
 			s.Align(s.Center),
 		).Children(func() {
 			ui.ButtonBase().
-				Label("查看提醒详情 "+truncateText(scheduleCardDisplayText(sc), 16)).
+				Label(trf(sh, "sched.view_detail_a11y", truncateText(scheduleCardDisplayText(sh, sc), 16))).
 				Style(
 					s.Grow(1),
 					s.MinWidth(0),
@@ -598,7 +603,7 @@ func renderScheduleCard(
 				OnClick(onOpenDetail).
 				Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(4)).Children(func() {
-						ui.Text(truncateText(scheduleCardDisplayText(sc), 48)).Style(
+						ui.Text(truncateText(scheduleCardDisplayText(sh, sc), 48)).Style(
 							s.FontSize(13),
 							s.FontWeight(s.Medium),
 							s.TextColor(titleCol),
@@ -622,7 +627,7 @@ func renderScheduleCard(
 				})
 
 			ui.Box().Style(s.Padding(0, 12, 0, 4), s.NoShrink(true)).Children(func() {
-				sw := fairySwitch(swSig, "").Label("启停提醒 " + truncateText(scheduleCardDisplayText(sc), 12))
+				sw := fairySwitch(swSig, "").Label(trf(sh, "sched.toggle_a11y", truncateText(scheduleCardDisplayText(sh, sc), 12)))
 				sw.Disabled(func() bool {
 					return sh.App.OfflineMode.Get() || togglingIDs.Get()[sc.ID]
 				})
@@ -653,6 +658,7 @@ func renderScheduleCard(
 }
 
 func renderCompletedScheduleCard(
+	sh *ShellUI,
 	sc protocol.ScheduleDTO,
 	onOpenDetail func(),
 ) {
@@ -661,7 +667,7 @@ func renderCompletedScheduleCard(
 	if sc.LastRunAt != nil && !sc.LastRunAt.IsZero() {
 		doneTime = *sc.LastRunAt
 	}
-	sub := "已完成 · " + model.FormatLocalTriggerTime(doneTime, loc, time.Now())
+	sub := trf(sh, "sched.completed_sub", model.FormatLocalTriggerTime(doneTime, loc, time.Now()))
 	if note := model.FormatScheduleNote(sc.LastError); note != "" {
 		sub = sub + " · " + note
 	} else if note := model.FormatScheduleNote(sc.PauseReason); note != "" {
@@ -669,7 +675,7 @@ func renderCompletedScheduleCard(
 	}
 
 	ui.ButtonBase().
-		Label("已完成提醒卡片 "+truncateText(scheduleCardDisplayText(sc), 16)).
+		Label(trf(sh, "sched.completed_card_a11y", truncateText(scheduleCardDisplayText(sh, sc), 16))).
 		Style(
 			s.Width(s.Fill),
 			s.Radius(10),
@@ -688,7 +694,7 @@ func renderCompletedScheduleCard(
 		OnClick(onOpenDetail).
 		Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.MinWidth(0), s.Gap(4)).Children(func() {
-				ui.Text(truncateText(scheduleCardDisplayText(sc), 48)).Style(
+				ui.Text(truncateText(scheduleCardDisplayText(sh, sc), 48)).Style(
 					s.FontSize(12.5),
 					s.TextColor(s.Palette.TextMuted),
 					s.LineHeight(1.4),

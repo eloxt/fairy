@@ -60,10 +60,10 @@ var (
 func sanitizeRawURLInput(rawURL string) (string, error) {
 	for _, r := range rawURL {
 		if r < 0x20 || r == 0x7f {
-			return "", errors.New("地址包含非法控制字符")
+			return "", errors.New(T("conn.url_ctrl_char"))
 		}
 		if unicode.IsSpace(r) && r != ' ' {
-			return "", errors.New("地址包含非法空白字符")
+			return "", errors.New(T("conn.url_bad_space"))
 		}
 	}
 	trimmed := strings.TrimSpace(rawURL)
@@ -72,7 +72,7 @@ func sanitizeRawURLInput(rawURL string) (string, error) {
 	}
 	for _, r := range trimmed {
 		if unicode.IsSpace(r) {
-			return "", errors.New("地址不能包含空白字符")
+			return "", errors.New(T("conn.url_no_space"))
 		}
 	}
 	return trimmed, nil
@@ -142,10 +142,10 @@ func validateURLPort(u *url.URL, allowPrivateIP, allowPort80 bool) error {
 	}
 	port, err := strconv.Atoi(rawPort)
 	if err != nil || port < 1 || port > 65535 {
-		return errors.New("连接地址端口无效，请检查后重试")
+		return errors.New(T("conn.url_invalid_port"))
 	}
 	if _, blocked := sensitiveBlockedPorts[port]; blocked {
-		return errors.New("出于安全限制，不允许访问该地址或端口")
+		return errors.New(T("conn.url_blocked"))
 	}
 	if port == 443 {
 		return nil
@@ -154,7 +154,7 @@ func validateURLPort(u *url.URL, allowPrivateIP, allowPort80 bool) error {
 		return nil
 	}
 	if port < 1024 {
-		return errors.New("出于安全限制，不允许访问该地址或端口")
+		return errors.New(T("conn.url_blocked"))
 	}
 	return nil
 }
@@ -266,34 +266,34 @@ func NormalizeAndValidateOAuthAuthorizeURL(authURL, serverBaseURL string, allowP
 		return "", sErr
 	}
 	if raw == "" {
-		return "", errors.New("授权链接为空")
+		return "", errors.New(T("conn.auth_url_empty"))
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("无效的授权链接: %w", err)
+		return "", fmt.Errorf(TrLang(ActiveLang(), "conn.auth_url_invalid"), err)
 	}
 	if u.User != nil {
-		return "", errors.New("授权链接包含非法用户信息")
+		return "", errors.New(T("conn.auth_url_userinfo"))
 	}
 	host := normalizeURLHost(u.Hostname())
 	if host == "" {
-		return "", errors.New("授权链接缺少主机地址")
+		return "", errors.New(T("conn.auth_url_no_host"))
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	if scheme != "https" && scheme != "http" {
-		return "", fmt.Errorf("不允许的授权链接协议: %s", scheme)
+		return "", errors.New(Tf("conn.auth_url_bad_scheme", scheme))
 	}
 	localDevLoopback := scheme == "http" && isLocalHTTPServer(serverBaseURL) && isLoopbackHost(host)
 	if err := validateURLPort(u, allowPrivateIP, localDevLoopback); err != nil {
 		return "", err
 	}
 	if isAlwaysBlockedHostname(host) {
-		return "", errors.New("出于安全限制，不允许访问该授权地址")
+		return "", errors.New(T("conn.auth_url_blocked"))
 	}
 	addr, isIP := parseHostAddr(host)
 	if isIP {
 		if addr.Zone() != "" || isAlwaysBlockedAddr(addr.Unmap()) {
-			return "", errors.New("出于安全限制，不允许访问该授权地址")
+			return "", errors.New(T("conn.auth_url_blocked"))
 		}
 	}
 	if scheme == "https" {
@@ -305,17 +305,17 @@ func NormalizeAndValidateOAuthAuthorizeURL(authURL, serverBaseURL string, allowP
 			if isAllowedPrivateAddr(addr.Unmap()) {
 				return raw, nil
 			}
-			return "", errors.New("公网地址请使用 https://")
+			return "", errors.New(T("conn.url_https_public"))
 		}
 		if isAllowedPrivateHostname(host) {
 			return raw, nil
 		}
-		return "", errors.New("公网地址请使用 https://")
+		return "", errors.New(T("conn.url_https_public"))
 	}
 	if localDevLoopback {
 		return raw, nil
 	}
-	return "", errors.New("仅允许通过 HTTPS 打开外部授权链接")
+	return "", errors.New(T("conn.auth_url_https_only"))
 }
 
 func parseHostAddr(host string) (netip.Addr, bool) {
@@ -350,23 +350,23 @@ func isLocalHTTPServer(serverBaseURL string) bool {
 func ValidateExternalCitationURL(rawURL string) error {
 	raw := strings.TrimSpace(rawURL)
 	if raw == "" {
-		return errors.New("链接地址为空")
+		return errors.New(T("conn.web_url_empty"))
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("无效的网页链接: %w", err)
+		return fmt.Errorf(TrLang(ActiveLang(), "conn.web_url_invalid"), err)
 	}
 	if u.User != nil {
-		return errors.New("链接包含非法用户信息")
+		return errors.New(T("conn.web_url_userinfo"))
 	}
 	if strings.TrimSpace(u.Hostname()) == "" {
-		return errors.New("链接缺少有效域名")
+		return errors.New(T("conn.web_url_no_host"))
 	}
 	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
 	case "https", "http":
 		return nil
 	default:
-		return fmt.Errorf("仅支持打开 http/https 网页链接")
+		return errors.New(T("conn.web_url_http_only"))
 	}
 }
 
@@ -822,7 +822,7 @@ func (s *AppState) LoadConnectionsOverview(ctx context.Context) (protocol.Connec
 				return cp, nil
 			}
 		}
-		return protocol.ConnectionsOverviewResponse{}, errors.New("当前处于离线状态")
+		return protocol.ConnectionsOverviewResponse{}, errors.New(T("err.offline"))
 	}
 
 	reqCtx, cancelReq, ok := s.deriveSessionRequestContext(ctx, authGen)
@@ -1385,7 +1385,7 @@ func (s *AppState) LoadBotConnectors(ctx context.Context, botID string) ([]proto
 
 func (s *AppState) UpdateBotConnector(ctx context.Context, botID, sourceKey string, isEnabled bool) ([]protocol.BotConnectorItemDTO, error) {
 	if strings.TrimSpace(botID) == "" || strings.TrimSpace(sourceKey) == "" {
-		return nil, errors.New("botID 和 sourceKey 不能为空")
+		return nil, errors.New(T("conn.missing_bot_or_source"))
 	}
 	authGen := s.currentAuthGen()
 	uid, gen := s.currentConnGen()
@@ -1810,7 +1810,7 @@ func (s *AppState) ApproveToolApproval(ctx context.Context, approval protocol.To
 // and non-blocking resume handling (never interrupting any active stream on a newer message).
 func (s *AppState) ApproveToolApprovalWithRemember(ctx context.Context, approval protocol.ToolApprovalDTO, rememberForTurn bool) (protocol.ApprovalDecisionResponse, error) {
 	if approval.ID == "" {
-		return protocol.ApprovalDecisionResponse{}, errors.New("缺少确认卡片 ID")
+		return protocol.ApprovalDecisionResponse{}, errors.New(T("conn.missing_approval_id"))
 	}
 	if approval.Status != protocol.ToolApprovalPending {
 		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
@@ -1863,7 +1863,7 @@ func (s *AppState) ApproveToolApprovalWithRemember(ctx context.Context, approval
 // CancelToolApproval cancels a pending write-tool card without interrupting any active stream.
 func (s *AppState) CancelToolApproval(ctx context.Context, approval protocol.ToolApprovalDTO) (protocol.ApprovalDecisionResponse, error) {
 	if approval.ID == "" {
-		return protocol.ApprovalDecisionResponse{}, errors.New("缺少确认卡片 ID")
+		return protocol.ApprovalDecisionResponse{}, errors.New(T("conn.missing_approval_id"))
 	}
 	if approval.Status != protocol.ToolApprovalPending {
 		return protocol.ApprovalDecisionResponse{Approval: approval}, nil
@@ -2004,7 +2004,7 @@ func (s *AppState) isApprovalStoppedLocally(botID, messageID, approvalID string)
 // WS tool_cancel, then ensures any local shell process tree is killed and progress cleared.
 func (s *AppState) StopToolApproval(ctx context.Context, approval protocol.ToolApprovalDTO) (protocol.ApprovalDecisionResponse, error) {
 	if approval.ID == "" {
-		return protocol.ApprovalDecisionResponse{}, errors.New("缺少确认卡片 ID")
+		return protocol.ApprovalDecisionResponse{}, errors.New(T("conn.missing_approval_id"))
 	}
 	if approval.Status == protocol.ToolApprovalStopped {
 		return protocol.ApprovalDecisionResponse{Approval: approval}, nil

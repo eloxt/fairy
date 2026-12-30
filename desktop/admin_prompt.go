@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -115,28 +114,72 @@ func mapPromptHighlightsToTextRanges(raw string, spans []prompttmpl.HighlightSpa
 	return out
 }
 
-func formatPromptMetaSummary(dto *protocol.AdminSystemPromptDTO) string {
+func localizedPromptPlaceholder(sh *ShellUI, sp prompttmpl.PlaceholderSpec) (string, string) {
+	switch sp.Key {
+	case prompttmpl.PlaceholderBotName:
+		return tr(sh, "admin_prompt.ph.bot_name.label"), tr(sh, "admin_prompt.ph.bot_name.desc")
+	case prompttmpl.PlaceholderLocalDate:
+		return tr(sh, "admin_prompt.ph.local_date.label"), tr(sh, "admin_prompt.ph.local_date.desc")
+	case prompttmpl.PlaceholderDate:
+		return tr(sh, "admin_prompt.ph.date.label"), tr(sh, "admin_prompt.ph.date.desc")
+	case prompttmpl.PlaceholderWeekday:
+		return tr(sh, "admin_prompt.ph.weekday.label"), tr(sh, "admin_prompt.ph.weekday.desc")
+	case prompttmpl.PlaceholderTimezone:
+		return tr(sh, "admin_prompt.ph.timezone.label"), tr(sh, "admin_prompt.ph.timezone.desc")
+	case prompttmpl.PlaceholderProceduralPreferences:
+		return tr(sh, "admin_prompt.ph.procedural.label"), tr(sh, "admin_prompt.ph.procedural.desc")
+	default:
+		return sp.Label, sp.Description
+	}
+}
+
+func localizedPromptIssueMessage(sh *ShellUI, issue prompttmpl.ValidationIssue) string {
+	switch issue.Code {
+	case prompttmpl.CodeEmptyTemplate:
+		return tr(sh, "admin_prompt.issue.empty")
+	case prompttmpl.CodeTooLong:
+		return tr(sh, "admin_prompt.issue.too_long")
+	case prompttmpl.CodeFullwidthBrace:
+		return tr(sh, "admin_prompt.issue.fullwidth")
+	case prompttmpl.CodeUnclosedBrace:
+		return tr(sh, "admin_prompt.issue.unclosed")
+	case prompttmpl.CodeUnknownPlaceholder:
+		return trf(sh, "admin_prompt.issue.unknown_ph", issue.Placeholder)
+	case prompttmpl.CodeMissingSendMessage:
+		return tr(sh, "admin_prompt.issue.missing_send")
+	case prompttmpl.CodeMissingFairyStatus:
+		return tr(sh, "admin_prompt.issue.missing_status")
+	case prompttmpl.CodeMissingRetrievedContext:
+		return tr(sh, "admin_prompt.issue.missing_ctx")
+	case prompttmpl.CodeMissingProceduralPlaceholder:
+		return tr(sh, "admin_prompt.issue.missing_proc")
+	default:
+		return issue.Message
+	}
+}
+
+func formatPromptMetaSummary(sh *ShellUI, dto *protocol.AdminSystemPromptDTO) string {
 	if dto == nil {
-		return "内置默认模板（未自定义）"
+		return tr(sh, "admin_prompt.meta_default_full")
 	}
 	parts := make([]string, 0, 3)
 	if dto.Version > 0 {
 		if dto.IsDefault {
-			parts = append(parts, fmt.Sprintf("v%d（已恢复默认）", dto.Version))
+			parts = append(parts, trf(sh, "admin_prompt.meta_ver_default", dto.Version))
 		} else {
-			parts = append(parts, fmt.Sprintf("v%d", dto.Version))
+			parts = append(parts, "v"+strconv.FormatInt(dto.Version, 10))
 		}
 	} else {
-		parts = append(parts, "内置默认（未自定义）")
+		parts = append(parts, tr(sh, "admin_prompt.meta_ver_none"))
 	}
 	if dto.UpdatedAt != nil && !dto.UpdatedAt.IsZero() {
-		parts = append(parts, "更新于 "+dto.UpdatedAt.Local().Format("2006-01-02 15:04"))
+		parts = append(parts, trf(sh, "admin_prompt.meta_updated_at", dto.UpdatedAt.Local().Format("2006-01-02 15:04")))
 	}
 	if name := strings.TrimSpace(dto.UpdatedByName); name != "" {
-		parts = append(parts, "操作人："+name)
+		parts = append(parts, trf(sh, "admin_prompt.meta_updated_by", name))
 	}
 	if len(parts) == 0 {
-		return "内置默认模板"
+		return tr(sh, "admin_prompt.meta_default_short")
 	}
 	return strings.Join(parts, " · ")
 }
@@ -466,9 +509,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					var conflictErr *model.AdminSystemPromptConflictError
 					if errors.As(err, &conflictErr) && conflictErr != nil {
 						if conflictErr.CurrentVersion > 0 {
-							conflictMsgSig.Set(fmt.Sprintf("版本冲突：系统提示词已被其他管理员更新为 v%d，当前编辑草稿已保留。", conflictErr.CurrentVersion))
+							conflictMsgSig.Set(trf(sh, "admin_prompt.conflict_ver", conflictErr.CurrentVersion))
 						} else {
-							conflictMsgSig.Set("版本冲突：系统提示词已被其他管理员更新，当前编辑草稿已保留。")
+							conflictMsgSig.Set(tr(sh, "admin_prompt.conflict_generic"))
 						}
 						return
 					}
@@ -478,7 +521,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						errNoteSig.Set(valErr.Error())
 						return
 					}
-					errNoteSig.Set("保存失败：" + formatAdminAPIError(err))
+					errNoteSig.Set(trf(sh, "admin_prompt.save_failed", formatAdminAPIError(err)))
 					return
 				}
 				wasApplyNow := req.ApplyImmediately
@@ -491,9 +534,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				serverBlockersSig.Set(nil)
 				errNoteSig.Set("")
 				if wasApplyNow {
-					savedNoteSig.Set(fmt.Sprintf("已保存（v%d），所有活跃会话将在下一轮生效", updated.Version))
+					savedNoteSig.Set(trf(sh, "admin_prompt.saved_apply_now", updated.Version))
 				} else {
-					savedNoteSig.Set(fmt.Sprintf("已保存（v%d），新话题将自动应用", updated.Version))
+					savedNoteSig.Set(trf(sh, "admin_prompt.saved_new_topic", updated.Version))
 				}
 			})
 		}()
@@ -524,7 +567,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				}
 				resettingSig.Set(false)
 				if err != nil {
-					errNoteSig.Set("恢复默认失败：" + formatAdminAPIError(err))
+					errNoteSig.Set(trf(sh, "admin_prompt.reset_failed", formatAdminAPIError(err)))
 					return
 				}
 				tpl := resetDTO.Template
@@ -542,9 +585,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				serverBlockersSig.Set(nil)
 				errNoteSig.Set("")
 				if wasApplyNow {
-					savedNoteSig.Set(fmt.Sprintf("已恢复默认（v%d），所有活跃会话将在下一轮生效", resetDTO.Version))
+					savedNoteSig.Set(trf(sh, "admin_prompt.reset_apply_now", resetDTO.Version))
 				} else {
-					savedNoteSig.Set(fmt.Sprintf("已恢复默认（v%d）", resetDTO.Version))
+					savedNoteSig.Set(trf(sh, "admin_prompt.reset_done", resetDTO.Version))
 				}
 			})
 		}()
@@ -567,7 +610,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				}
 				loadingLatestSig.Set(false)
 				if err != nil {
-					errNoteSig.Set("加载最新版本失败：" + formatAdminAPIError(err))
+					errNoteSig.Set(trf(sh, "admin_prompt.load_latest_failed", formatAdminAPIError(err)))
 					return
 				}
 				// Preserve the user's current draft while updating the optimistic lock base version.
@@ -575,7 +618,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				savedTemplateSig.Set(latest.Template)
 				conflictMsgSig.Set("")
 				errNoteSig.Set("")
-				savedNoteSig.Set(fmt.Sprintf("已同步最新版本 v%d（当前编辑草稿已保留）", latest.Version))
+				savedNoteSig.Set(trf(sh, "admin_prompt.synced_latest", latest.Version))
 			})
 		}()
 	}
@@ -584,7 +627,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	var promptEditorEl *ui.TextAreaElement
 
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		sectionHeader("系统提示词", nil)
+		sectionHeader(tr(sh, "admin_prompt.section_title"), nil)
 
 		insetGroup(func() {
 			// Section A: Meta info + dirty dot + Preview / Reset buttons
@@ -598,11 +641,12 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						var dto *protocol.AdminSystemPromptDTO
 						if sh != nil && sh.App != nil && sh.App.AdminSystemPrompt != nil {
 							dto = sh.App.AdminSystemPrompt.Get()
 						}
-						ui.Text(formatPromptMetaSummary(dto)).Style(
+						ui.Text(formatPromptMetaSummary(sh, dto)).Style(
 							s.FontSize(12),
 							s.TextColor(s.Palette.TextMuted),
 							tnumAttr(),
@@ -616,7 +660,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 								s.Background(s.Palette.Warning),
 								s.NoShrink(true),
 							)
-							ui.Text("未保存更改").Style(
+							ui.Text(func() string { return tr(sh, "admin_prompt.unsaved_changes") }).Style(
 								s.FontSize(11.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Warning),
@@ -626,12 +670,12 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-					ghostActionBtn(sh, "预览渲染效果", func() {
+					ghostActionBtn(sh, tr(sh, "admin_prompt.preview_btn"), func() {
 						previewModalOpen.Set(true)
 						refreshPreview()
 					})
 					resetBtn := ui.ButtonBase().
-						Label("恢复默认").
+						Label(tr(sh, "admin_prompt.reset_default_btn")).
 						Style(
 							s.MinHeight(28),
 							s.Padding(5, 12),
@@ -654,7 +698,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 							resetModalOpen.Set(true)
 						}).
 						Children(func() {
-							ui.Text("恢复默认").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+							ui.Text(func() string { return tr(sh, "admin_prompt.reset_default_btn") }).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 						})
 					resetBtn.Disabled(resetDisabledMemo)
 				})
@@ -671,14 +715,14 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 16), s.Gap(7)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-					ui.Text("可用占位符").Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+					ui.Text(func() string { return tr(sh, "admin_prompt.available_ph") }).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 					for _, sp := range specs {
 						sp := sp
 						ui.ButtonBase().
-							Label("插入占位符 "+sp.Token).
+							Label(trf(sh, "admin_prompt.insert_ph_a11y", sp.Token)).
 							Style(
 								s.Padding(4, 9),
 								s.Radius(6),
@@ -716,9 +760,11 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				})
 
 				ui.Dynamic(func() {
+					_ = activeUILang(sh)
 					if key := hoveredPlaceholderKey.Get(); key != "" {
 						if sp, ok := specMap[key]; ok {
-							ui.Textf("%s · %s：%s", sp.Token, sp.Label, sp.Description).Style(
+							lbl, desc := localizedPromptPlaceholder(sh, sp)
+							ui.Text(trf(sh, "admin_prompt.ph_hover_fmt", sp.Token, lbl, desc)).Style(
 								s.FontSize(11.5),
 								s.TextColor(s.Palette.TextMuted),
 								s.LineHeight(1.4),
@@ -734,9 +780,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			// Section C: Monospace Full-Width Editor (NO MaxLength — preserves >32,000 paste with danger validation)
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() {
 				promptEditorEl = ui.TextArea(draftSig).
-					Placeholder("输入全局系统提示词模板…").
+					Placeholder(tr(sh, "admin_prompt.editor_ph")).
 					TextRanges(highlightRangesMemo)
-				promptEditorEl.Label("全局系统提示词模板")
+				promptEditorEl.Label(tr(sh, "admin_prompt.editor_a11y"))
 				promptEditorEl.Style(
 					s.Width(s.Fill),
 					s.Height(320),
@@ -765,9 +811,10 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					s.Gap(12),
 				).Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						val := validationMemo.Get()
 						if len(val.Blockers) > 0 {
-							ui.Textf("发现 %d 项校验错误，修复后可保存", len(val.Blockers)).Style(
+							ui.Text(trf(sh, "admin_prompt.status_blockers", len(val.Blockers))).Style(
 								s.FontSize(11.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Danger),
@@ -776,14 +823,14 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 							return
 						}
 						if len(val.Warnings) > 0 {
-							ui.Textf("语法校验通过 · %d 项协议建议提示", len(val.Warnings)).Style(
+							ui.Text(trf(sh, "admin_prompt.status_warnings", len(val.Warnings))).Style(
 								s.FontSize(11.5),
 								s.TextColor(s.Palette.Warning),
 								tnumAttr(),
 							)
 							return
 						}
-						ui.Textf("语法校验通过 · 已使用 %d 个占位符", len(val.UsedPlaceholders)).Style(
+						ui.Text(trf(sh, "admin_prompt.status_ok", len(val.UsedPlaceholders))).Style(
 							s.FontSize(11.5),
 							s.TextColor(textTertiaryColor()),
 							tnumAttr(),
@@ -815,11 +862,11 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 			// Section D: Rollout Strategy Switch (strictly fairySwitch, ZERO ui.Switch)
 			insetRow(
-				"立即对活跃会话生效",
+				tr(sh, "admin_prompt.apply_now_label"),
 				"",
 				false,
 				func() {
-					fairySwitch(applyNowSig, "").Label("立即对活跃会话生效")
+					fairySwitch(applyNowSig, "").Label(tr(sh, "admin_prompt.apply_now_label"))
 				},
 			)
 		})
@@ -847,13 +894,14 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.Grow(1),
 						s.MinWidth(0),
 					)
-					ghostActionBtn(sh, "加载最新版本", loadLatestPreserveDraft)
+					ghostActionBtn(sh, tr(sh, "admin_prompt.load_latest_btn"), loadLatestPreserveDraft)
 				})
 			})
 		})
 
 		// External Blocker / Soft-Warning Validation Banner
 		ui.Dynamic(func() {
+			_ = activeUILang(sh)
 			val := validationMemo.Get()
 			blockers := val.Blockers
 			if len(blockers) == 0 {
@@ -869,7 +917,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.Gap(4),
 					).Children(func() {
 						for _, issue := range blockers {
-							ui.Text("• "+issue.Message).Style(
+							ui.Text("• "+localizedPromptIssueMessage(sh, issue)).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.Danger),
 								s.LineHeight(1.45),
@@ -889,13 +937,13 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.Gap(4),
 					).Children(func() {
 						for _, issue := range val.Warnings {
-							ui.Text("• "+issue.Message).Style(
+							ui.Text("• "+localizedPromptIssueMessage(sh, issue)).Style(
 								s.FontSize(12),
 								s.TextColor(reauthBadgeTextColor()),
 								s.LineHeight(1.45),
 							)
 						}
-						ui.Text("以上为协议建议提醒，不会阻断保存；点击保存前将进行二次确认。").Style(
+						ui.Text(tr(sh, "admin_prompt.warnings_hint")).Style(
 							s.FontSize(11.5),
 							s.TextColor(s.Palette.TextMuted),
 							s.MarginTop(2),
@@ -930,7 +978,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 
 			saveBtn := ui.ButtonBase().
-				Label("保存系统提示词").
+				Label(tr(sh, "admin_prompt.save_btn")).
 				Style(
 					s.MinHeight(28),
 					s.Padding(5, 13),
@@ -962,9 +1010,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				Children(func() {
 					ui.Text(func() string {
 						if savingSig.Get() {
-							return "保存中…"
+							return tr(sh, "common.saving")
 						}
-						return "保存系统提示词"
+						return tr(sh, "admin_prompt.save_btn")
 					}).Style(
 						s.FontSize(12.5),
 						s.FontWeight(s.Medium),
@@ -977,13 +1025,11 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 	// Modal 1: Live Render Preview (C-14: V6.1 XL 680px)
 	fairyModal(sh, ModalSpec{
-		Open:      previewModalOpen,
-		Size:      ModalSizeXL,
-		Title:     "实时渲染预览",
-		A11yLabel: "实时渲染预览弹窗",
+		Open:  previewModalOpen,
+		Size:  ModalSizeXL,
+		Title: func() string { return tr(sh, "admin_prompt.preview_title") },
 		Subtitle: func() string {
-			return fmt.Sprintf(
-				"示例上下文：助手「%s」 · 时区 %s · 日期 %s",
+			return trf(sh, "admin_prompt.preview_sub",
 				sampleBotName(),
 				sampleTimezone(),
 				time.Now().Format("2006-01-02"),
@@ -991,13 +1037,14 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		},
 		HeaderTrailing: func() {
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				rc := previewRuneCountSig.Get()
 				tk := previewEstTokensSig.Get()
 				suffix := ""
 				if previewLoadingSig.Get() {
-					suffix = " · 同步中…"
+					suffix = tr(sh, "admin_prompt.preview_syncing")
 				}
-				ui.Textf("%s 字符 · 约 %s Tokens%s", formatPromptCommaInt(rc), formatPromptCommaInt(tk), suffix).Style(
+				ui.Text(trf(sh, "admin_prompt.preview_stats", formatPromptCommaInt(rc), formatPromptCommaInt(tk), suffix)).Style(
 					s.FontSize(12),
 					s.TextColor(s.Palette.TextMuted),
 					tnumAttr(),
@@ -1005,59 +1052,66 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 		},
 		Body: func(_ ui.Element) {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
-				ui.Checkbox(previewEmptyProcSig, "模拟无长期偏好")
-				ui.Text("使用示例变量替换全部 6 个白名单占位符").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
-			})
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+					ui.Checkbox(previewEmptyProcSig, tr(sh, "admin_prompt.preview_empty_proc"))
+					ui.Text(tr(sh, "admin_prompt.preview_sample_hint")).Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
+				})
 
-			previewTextArea := ui.TextArea(previewRenderedSig).ReadOnly(true)
-			previewTextArea.Label("渲染预览正文")
-			previewTextArea.Style(
-				s.Width(s.Fill),
-				s.Grow(1),
-				s.MinHeight(260),
-				s.MaxHeight(390),
-				s.Font("monospace"),
-				s.FontSize(12),
-				s.LineHeight(1.55),
-				s.TextColor(s.Palette.Text),
-				s.Background(modalWellBgColor()),
-				s.BorderWidth(0.5),
-				s.BorderColor(modalWellBorderColor()),
-				s.Radius(10),
-				s.Padding(12, 14),
-				fairyHairlineInputFocusAttr(),
-			)
+				previewTextArea := ui.TextArea(previewRenderedSig).ReadOnly(true)
+				previewTextArea.Label(tr(sh, "admin_prompt.preview_body_a11y"))
+				previewTextArea.Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(260),
+					s.MaxHeight(390),
+					s.Font("monospace"),
+					s.FontSize(12),
+					s.LineHeight(1.55),
+					s.TextColor(s.Palette.Text),
+					s.Background(modalWellBgColor()),
+					s.BorderWidth(0.5),
+					s.BorderColor(modalWellBorderColor()),
+					s.Radius(10),
+					s.Padding(12, 14),
+					fairyHairlineInputFocusAttr(),
+				)
+			})
 		},
 		FooterLeft: func() {
-			modalCopyButton(sh, "复制预览文本", func() string {
-				return previewRenderedSig.Peek()
-			}, false)
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				modalCopyButton(sh, tr(sh, "admin_prompt.preview_copy_btn"), func() string {
+					return previewRenderedSig.Peek()
+				}, false)
+			})
 		},
 		FooterPrimary: func() {
-			ghostActionBtn(sh, "关闭", func() {
+			ghostActionBtnDisabled(sh, tr(sh, "common.close"), func() string { return tr(sh, "common.close") }, false, func() {
 				previewModalOpen.Set(false)
 			})
 		},
 	})
 
-	// Modal 2: Soft-Warning Confirmation Alert (C-15: V6.1 AlertWarning, safe focus on "返回修改")
+	// Modal 2: Soft-Warning Confirmation Alert (C-15: V6.1 AlertWarning)
 	warningMsgMemo := ui.NewMemo(func() string {
+		_ = activeUILang(sh)
 		ws := validationMemo.Get().Warnings
 		lines := make([]string, 0, len(ws)+1)
 		for _, issue := range ws {
-			lines = append(lines, "• "+issue.Message)
+			lines = append(lines, "• "+localizedPromptIssueMessage(sh, issue))
 		}
-		lines = append(lines, "以上为非阻塞协议提醒，确认仍然保存当前系统提示词吗？")
+		lines = append(lines, tr(sh, "admin_prompt.warn_confirm_tail"))
 		return strings.Join(lines, "\n")
 	})
 	fairyAlert(sh, AlertSpec{
-		Open:         warningConfirmOpen,
-		Severity:     AlertWarning,
-		Title:        "缺少关键协议标记，确认继续保存吗？",
-		Message:      warningMsgMemo,
-		CancelLabel:  "返回修改",
-		PrimaryLabel: "仍然保存",
+		Open:           warningConfirmOpen,
+		Severity:       AlertWarning,
+		Title:          func() string { return tr(sh, "admin_prompt.warn_confirm_title") },
+		Message:        warningMsgMemo,
+		CancelLabelFn:  func() string { return tr(sh, "admin_prompt.warn_confirm_cancel") },
+		PrimaryLabelFn: func() string { return tr(sh, "admin_prompt.warn_confirm_primary") },
 		OnPrimary: func() {
 			executeSave()
 		},
@@ -1065,27 +1119,31 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 	// Modal 3: Reset Default Modal (C-16: V6.1 SM 400px, dual action: fill draft vs reset & save immediately)
 	fairyModal(sh, ModalSpec{
-		Open:      resetModalOpen,
-		Size:      ModalSizeSM,
-		Title:     "恢复默认系统提示词",
-		A11yLabel: "恢复默认系统提示词弹窗",
-		Saving:    resettingSig,
+		Open:   resetModalOpen,
+		Size:   ModalSizeSM,
+		Title:  func() string { return tr(sh, "admin_prompt.reset_modal_title") },
+		Saving: resettingSig,
 		Body: func(_ ui.Element) {
-			ui.Text("将使用 Fairy V2.11 内置默认模板（包含 send_message 多气泡规范、<fairy_status> 进度引导与防注入护栏）。你可以先填入编辑区预览修改，或直接恢复并保存（版本号将递增）。").Style(
+			ui.Text(func() string { return tr(sh, "admin_prompt.reset_modal_desc") }).Style(
 				s.FontSize(12.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.LineHeight(1.5),
 			)
 			ui.Show(applyNowSig.Get, func() {
-				flatInlineNotice(
-					reauthBadgeTextColor(),
-					warnSoftColor(),
-					"当前已开启「立即对所有活跃会话生效」：恢复并保存后，所有活跃会话将在下一轮强制重锚定默认系统提示词并重建 Prompt Cache。",
-				)
+				ui.Dynamic(func() {
+					_ = activeUILang(sh)
+					flatInlineNotice(
+						reauthBadgeTextColor(),
+						warnSoftColor(),
+						tr(sh, "admin_prompt.reset_apply_now_warn"),
+					)
+				})
 			})
 		},
 		FooterLeft: func() {
-			ghostActionBtnDisabled(sh, "填入编辑区预览", nil, resettingSig, func() {
+			ghostActionBtnDisabled(sh, tr(sh, "admin_prompt.reset_fill_draft"), func() string {
+				return tr(sh, "admin_prompt.reset_fill_draft")
+			}, resettingSig, func() {
 				draftSig.Set(defaultTemplateText())
 				conflictMsgSig.Set("")
 				serverBlockersSig.Set(nil)
@@ -1095,17 +1153,19 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			cancelBtn := ghostActionBtnDisabled(sh, "取消", nil, resettingSig, func() {
+			cancelBtn := ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string {
+				return tr(sh, "common.cancel")
+			}, resettingSig, func() {
 				resetModalOpen.Set(false)
 			})
 			cancelBtn.Focus()
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, "恢复并保存", func() string {
+			primaryActionBtnDyn(sh, tr(sh, "admin_prompt.reset_and_save"), func() string {
 				if resettingSig.Get() {
-					return "恢复中…"
+					return tr(sh, "admin_prompt.resetting")
 				}
-				return "恢复并保存"
+				return tr(sh, "admin_prompt.reset_and_save")
 			}, resettingSig, func() {
 				executeReset()
 			})

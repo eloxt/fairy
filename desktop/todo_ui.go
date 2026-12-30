@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -71,11 +70,11 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 
 		// Collapsed compact summary pill (both when all steps complete OR manually collapsed while running)
 		if collapsedSig.Get() {
-			pillLabel := fmt.Sprintf("任务进度 %d / %d ⌄", doneCount, len(items))
-			btnAccessLabel := "展开任务进度清单"
+			pillLabel := trf(sh, "todo.progress_collapsed", doneCount, len(items))
+			btnAccessLabel := tr(sh, "todo.expand_list")
 			if allDone {
-				pillLabel = fmt.Sprintf("已完成全部 %d 个步骤 ⌄", len(items))
-				btnAccessLabel = "展开已完成任务步骤"
+				pillLabel = trf(sh, "todo.all_done_collapsed", len(items))
+				btnAccessLabel = tr(sh, "todo.expand_done")
 			}
 			ui.ButtonBase().
 				Label(btnAccessLabel).
@@ -122,7 +121,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 		// Expanded / Active progress card
 		pct := float32(doneCount) / float32(len(items)) * 100
 		ui.Column().
-			Label("任务进度清单").
+			Label(tr(sh, "todo.list_a11y")).
 			Style(
 				s.Width(s.Fill),
 				s.MaxWidth(520),
@@ -138,7 +137,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 			Children(func() {
 				// Top header: title + fraction + manual collapse link (available both running and done)
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-					ui.Text("任务进度").Style(
+					ui.Text(tr(sh, "todo.title")).Style(
 						s.FontSize(12.5),
 						s.FontWeight(s.Semibold),
 						s.TextColor(s.Palette.Text),
@@ -150,7 +149,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 							s.TextColor(s.Palette.TextMuted),
 							tnumAttr(),
 						)
-						textLinkBtn("收起 ⌃", s.Palette.TextMuted, func() {
+						textLinkBtn(tr(sh, "todo.collapse"), s.Palette.TextMuted, func() {
 							collapsedSig.Set(true)
 						})
 					})

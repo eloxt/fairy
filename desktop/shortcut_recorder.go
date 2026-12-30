@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -9,16 +8,17 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/desktop/quickchat"
 )
 
-const (
-	shortcutUnassignedLabel   = "未设置"
-	shortcutRecordingLabel    = "请按下快捷键…"
-	shortcutRecordingHintText = "Esc 取消 · 退格键清除"
-	shortcutClearedNotice     = "快捷键已清除"
-	shortcutUpdatedNotice     = "快捷键已更新"
-	shortcutConflictNotice    = "该快捷键与系统或其他操作冲突，请点击重新录入"
+var (
+	shortcutUnassignedLabel   = trLang(model.LangZhHans, "shortcut.unassigned")
+	shortcutRecordingLabel    = trLang(model.LangZhHans, "shortcut.recording")
+	shortcutRecordingHintText = trLang(model.LangZhHans, "shortcut.recording_hint")
+	shortcutClearedNotice     = trLang(model.LangZhHans, "shortcut.cleared_notice")
+	shortcutUpdatedNotice     = trLang(model.LangZhHans, "shortcut.updated_notice")
+	shortcutConflictNotice    = trLang(model.LangZhHans, "shortcut.conflict_notice")
 )
 
 var (
@@ -108,35 +108,35 @@ func shortcutsEqualForPlatform(a, b, platformOS string) bool {
 
 type appMenuShortcutEntry struct {
 	accelerator string
-	label       string
+	labelKey    string
 	macOnly     bool
 	nonMacOnly  bool
 }
 
 var builtInAppMenuShortcuts = []appMenuShortcutEntry{
-	{accelerator: "CmdOrCtrl+,", label: "设置"},
-	{accelerator: "CmdOrCtrl+N", label: "新建助手"},
-	{accelerator: "CmdOrCtrl+K", label: "命令面板"},
-	{accelerator: "CmdOrCtrl+F", label: "在当前对话中查找"},
-	{accelerator: "CmdOrCtrl+\\", label: "切换左栏图标模式"},
-	{accelerator: "CmdOrCtrl+Shift+\\", label: "切换右侧栏"},
-	{accelerator: "CmdOrCtrl+W", label: "关闭窗口"},
-	{accelerator: "CmdOrCtrl+Q", label: "退出 Fairy", macOnly: true},
-	{accelerator: "CmdOrCtrl+H", label: "隐藏 Fairy", macOnly: true},
-	{accelerator: "CmdOrCtrl+Alt+H", label: "隐藏其他", macOnly: true},
-	{accelerator: "CmdOrCtrl+M", label: "最小化", macOnly: true},
-	{accelerator: "Ctrl+Super+F", label: "进入全屏", macOnly: true},
-	{accelerator: "F11", label: "进入全屏", nonMacOnly: true},
-	{accelerator: "CmdOrCtrl+Z", label: "撤销"},
-	{accelerator: "CmdOrCtrl+Shift+Z", label: "重做"},
-	{accelerator: "Ctrl+Y", label: "重做", nonMacOnly: true},
-	{accelerator: "CmdOrCtrl+X", label: "剪切"},
-	{accelerator: "CmdOrCtrl+C", label: "复制"},
-	{accelerator: "CmdOrCtrl+V", label: "粘贴"},
-	{accelerator: "CmdOrCtrl+A", label: "全选"},
+	{accelerator: "CmdOrCtrl+,", labelKey: "shortcut.menu.settings"},
+	{accelerator: "CmdOrCtrl+N", labelKey: "shortcut.menu.new_bot"},
+	{accelerator: "CmdOrCtrl+K", labelKey: "shortcut.menu.palette"},
+	{accelerator: "CmdOrCtrl+F", labelKey: "shortcut.menu.find_in_chat"},
+	{accelerator: "CmdOrCtrl+\\", labelKey: "shortcut.menu.toggle_side"},
+	{accelerator: "CmdOrCtrl+Shift+\\", labelKey: "shortcut.menu.toggle_insp"},
+	{accelerator: "CmdOrCtrl+W", labelKey: "shortcut.menu.close_win"},
+	{accelerator: "CmdOrCtrl+Q", labelKey: "shortcut.menu.quit", macOnly: true},
+	{accelerator: "CmdOrCtrl+H", labelKey: "shortcut.menu.hide", macOnly: true},
+	{accelerator: "CmdOrCtrl+Alt+H", labelKey: "shortcut.menu.hide_others", macOnly: true},
+	{accelerator: "CmdOrCtrl+M", labelKey: "shortcut.menu.minimize", macOnly: true},
+	{accelerator: "Ctrl+Super+F", labelKey: "shortcut.menu.fullscreen", macOnly: true},
+	{accelerator: "F11", labelKey: "shortcut.menu.fullscreen", nonMacOnly: true},
+	{accelerator: "CmdOrCtrl+Z", labelKey: "shortcut.menu.undo"},
+	{accelerator: "CmdOrCtrl+Shift+Z", labelKey: "shortcut.menu.redo"},
+	{accelerator: "Ctrl+Y", labelKey: "shortcut.menu.redo", nonMacOnly: true},
+	{accelerator: "CmdOrCtrl+X", labelKey: "shortcut.menu.cut"},
+	{accelerator: "CmdOrCtrl+C", labelKey: "shortcut.menu.copy"},
+	{accelerator: "CmdOrCtrl+V", labelKey: "shortcut.menu.paste"},
+	{accelerator: "CmdOrCtrl+A", labelKey: "shortcut.menu.select_all"},
 }
 
-// appMenuShortcutName returns the Chinese menu item label if acc collides with a built-in
+// appMenuShortcutName returns the localized menu item label if acc collides with a built-in
 // in-app menu accelerator on platformOS.
 func appMenuShortcutName(acc, platformOS string) (string, bool) {
 	if strings.TrimSpace(acc) == "" {
@@ -151,14 +151,14 @@ func appMenuShortcutName(acc, platformOS string) (string, bool) {
 			continue
 		}
 		if quickchat.ShortcutsConflict(acc, entry.accelerator, platformOS) {
-			return entry.label, true
+			return tUI(entry.labelKey), true
 		}
 	}
 	return "", false
 }
 
 func formatAppMenuConflictNotice(menuLabel string) string {
-	return fmt.Sprintf("该快捷键已被应用内「%s」占用，请重新录入", menuLabel)
+	return tUIf("shortcut.app_menu_conflict", menuLabel)
 }
 
 func isRecordableShortcut(ks ui.KeyShortcut) bool {
@@ -372,6 +372,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 		return !isRecording.Get() && !opts.sig.Get().IsZero()
 	})
 	shownText := ui.NewMemo(func() string {
+		_ = activeUILang(opts.sh)
 		if isRecording.Get() {
 			mods := heldMods.Get()
 			if ctx != nil {
@@ -380,11 +381,11 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 			if m := formatModifiersHeldForPlatform(mods, opts.platformName); m != "" {
 				return m
 			}
-			return shortcutRecordingLabel
+			return tr(opts.sh, "shortcut.recording")
 		}
 		ks := opts.sig.Get()
 		if ks.IsZero() {
-			return shortcutUnassignedLabel
+			return tr(opts.sh, "shortcut.unassigned")
 		}
 		return formatKeyShortcutForPlatform(ks, opts.platformName)
 	})
@@ -414,7 +415,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 			capsuleEl.Focus()
 		}
 		if ctx != nil {
-			ctx.Announce(shortcutRecordingLabel)
+			ctx.Announce(trPeek(opts.sh, "shortcut.recording"))
 		}
 	}
 	stopRecording := func() {
@@ -443,10 +444,10 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 			})
 
 			ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(6), s.NoShrink(true)).Children(func() {
-				// 1. On-demand "重置" button: rendered ONLY when current value != platform default (including unassigned).
+				// 1. On-demand "重置"/"Reset" button: rendered ONLY when current value != platform default (including unassigned).
 				ui.Show(isCustom, func() {
 					ui.ButtonBase().
-						Label("重置" + opts.title).
+						Label(trf(opts.sh, "shortcut.reset_a11y", opts.title)).
 						Style(
 							s.Padding(3, 6),
 							s.Radius(6),
@@ -460,7 +461,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 							opts.sig.Set(opts.defaultShortcut)
 						}).
 						Children(func() {
-							ui.Text("重置").Style(
+							ui.Text(tr(opts.sh, "shortcut.reset")).Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.TextMuted),
@@ -474,8 +475,8 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 					ui.Box().
 						Group().
 						Role(ui.RoleButton).
-						Label("取消录制" + opts.title).
-						Tooltip("取消录制").
+						Label(trf(opts.sh, "shortcut.cancel_rec_a11y", opts.title)).
+						Tooltip(tr(opts.sh, "shortcut.cancel_rec_tip")).
 						Style(
 							s.Size(24),
 							s.Radius(6),
@@ -498,13 +499,13 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 				})
 
 				// 2b. Assigned-state × clear button: Opacity 0 at rest, 120ms fade-in on row hover or focus.
-				// Hidden completely when unassigned ("未设置").
+				// Hidden completely when unassigned ("未设置"/"Not set").
 				ui.Show(showClear, func() {
 					ui.Box().
 						Group().
 						Role(ui.RoleButton).
-						Label("清除" + opts.title).
-						Tooltip("清除快捷键").
+						Label(trf(opts.sh, "shortcut.clear_a11y", opts.title)).
+						Tooltip(tr(opts.sh, "shortcut.clear_tip")).
 						Style(
 							s.Size(24),
 							s.Radius(6),
@@ -533,16 +534,16 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 						})
 				})
 
-				// 3. Localized V6.0 shortcut recorder capsule (pinned to right edge, zero horizontal jitter).
+				// 3. Localized V6.0 + V3.2 D-4 shortcut recorder capsule (pinned to right edge, MinWidth 136, zero horizontal jitter).
 				capsule := ui.Box().
 					Ref(&capsuleEl).
 					Focusable().
 					Role(ui.RoleButton).
-					Label(opts.title + "快捷键").
+					Label(trf(opts.sh, "shortcut.capsule_a11y", opts.title)).
 					Value(shownText).
 					Style(
 						s.Height(28),
-						s.MinWidth(112),
+						s.MinWidth(136),
 						s.Padding(0, 10),
 						s.Radius(7),
 						s.Align(s.Center),

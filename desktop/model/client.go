@@ -40,37 +40,37 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("http %d: %s", e.StatusCode, e.Message)
 }
 
-// FormatMemoryActionError converts memory mutation/revert API errors into consumer-grade Chinese
+// FormatMemoryActionError converts memory mutation/revert API errors into localized user-facing
 // messages without technical error codes such as "ERR_CONFLICT:".
 func FormatMemoryActionError(err error) string {
+	return FormatMemoryActionErrorLang(ActiveLang(), err)
+}
+
+// FormatMemoryActionErrorLang formats a memory mutation/revert error for lang ("zh-Hans" or "en").
+func FormatMemoryActionErrorLang(lang string, err error) string {
 	if err == nil {
 		return ""
 	}
-	stripCodePrefix := func(s string) string {
-		s = strings.TrimSpace(s)
-		if strings.HasPrefix(s, "ERR_") {
-			if idx := strings.IndexByte(s, ':'); idx > 0 && idx < 48 {
-				return strings.TrimSpace(s[idx+1:])
-			}
-		}
-		return s
-	}
-	mapKnownEnglish := func(msg string, isConflict bool) string {
-		clean := stripCodePrefix(msg)
+	norm := NormalizeResolvedLang(lang)
+	mapKnown := func(msg string, isConflict bool) string {
+		clean := stripErrCodePrefix(msg)
 		low := strings.ToLower(clean)
 		switch {
 		case strings.Contains(low, "already been reverted") || strings.Contains(low, "already reverted"):
-			return "该整理记录此前已撤销"
+			return TrLang(norm, "mem.already_reverted")
 		case strings.Contains(low, "cannot revert") || strings.Contains(low, "not revertible") || strings.Contains(low, "cannot be reverted"):
-			return "该整理记录暂不支持撤销"
+			return TrLang(norm, "mem.not_revertible")
 		case strings.Contains(low, "soft buffer") || strings.Contains(low, "memory_budget_exceeded") || strings.Contains(low, "hot memory full") || strings.Contains(low, "token limit"):
-			return "记忆已满，请先清理几条后再添加"
+			return TrLang(norm, "mem.full")
 		case isConflict && clean == "":
-			return "记忆状态已变化，请刷新后重试"
-		case isConflict && !containsCJK(clean) && (strings.Contains(low, "conflict") || strings.Contains(low, "version") || strings.Contains(low, "modified")):
-			return "记忆已被其他端更新，请刷新后重试"
+			return TrLang(norm, "mem.state_changed")
+		case isConflict && (strings.Contains(low, "conflict") || strings.Contains(low, "version") || strings.Contains(low, "modified")):
+			return TrLang(norm, "mem.updated_elsewhere")
 		default:
-			return clean
+			if messageMatchesLanguage(norm, clean) {
+				return clean
+			}
+			return ""
 		}
 	}
 
@@ -80,17 +80,21 @@ func FormatMemoryActionError(err error) string {
 		if apiErr.Code == protocol.ErrMemoryBudgetExceeded ||
 			(apiErr.StatusCode == http.StatusUnprocessableEntity &&
 				(strings.Contains(lower, "budget") || strings.Contains(lower, "buffer") || strings.Contains(lower, "token") || strings.Contains(lower, "full") || strings.Contains(lower, "limit"))) {
-			return "记忆已满，请先清理几条后再添加"
+			return TrLang(norm, "mem.full")
 		}
 		isConflict := apiErr.StatusCode == http.StatusConflict || apiErr.Code == protocol.ErrConflict
-		if mapped := mapKnownEnglish(apiErr.Message, isConflict); mapped != "" {
+		if mapped := mapKnown(apiErr.Message, isConflict); mapped != "" {
 			return mapped
 		}
 		if isConflict {
-			return "记忆状态已变化，请刷新后重试"
+			return TrLang(norm, "mem.state_changed")
 		}
+		return LocalizeAPIError(norm, apiErr.Code, apiErr.StatusCode, apiErr.Message)
 	}
-	return mapKnownEnglish(err.Error(), false)
+	if mapped := mapKnown(err.Error(), false); mapped != "" {
+		return mapped
+	}
+	return LocalizeError(norm, err)
 }
 
 func containsCJK(s string) bool {
@@ -162,10 +166,12 @@ type Client struct {
 	secrets      SecretStore
 	deviceID     string
 
-	mu               sync.RWMutex
-	baseURL          string
-	timezone         string
-	clientInstanceID string
+	mu                     sync.RWMutex
+	baseURL                string
+	timezone               string
+	acceptLanguage         string
+	acceptLanguageProvider func() string
+	clientInstanceID       string
 	accessToken      string
 	accessExpires    time.Time
 	tokenGen         uint64
@@ -202,6 +208,47 @@ func NewClient(baseURL, deviceID string, secrets SecretStore, httpClient *http.C
 		deviceID:     deviceID,
 		baseURL:      strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		timezone:     DetectLocalTimezone(),
+	}
+}
+
+func (c *Client) SetAcceptLanguage(lang string) {
+	c.mu.Lock()
+	if strings.TrimSpace(lang) == "" {
+		c.acceptLanguage = ""
+	} else {
+		c.acceptLanguage = AcceptLanguageHeader(lang)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) SetAcceptLanguageProvider(fn func() string) {
+	c.mu.Lock()
+	c.acceptLanguageProvider = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) AcceptLanguage() string {
+	c.mu.RLock()
+	fn := c.acceptLanguageProvider
+	explicit := c.acceptLanguage
+	c.mu.RUnlock()
+	if explicit != "" {
+		return explicit
+	}
+	if fn != nil {
+		if v := strings.TrimSpace(fn()); v != "" {
+			return AcceptLanguageHeader(v)
+		}
+	}
+	return AcceptLanguageHeader(ActiveLang())
+}
+
+func (c *Client) applyAcceptLanguage(req *http.Request) {
+	if req == nil {
+		return
+	}
+	if lang := c.AcceptLanguage(); lang != "" {
+		req.Header.Set(protocol.HeaderAcceptLanguage, lang)
 	}
 }
 
@@ -436,6 +483,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, auth
 		if instID := c.ClientInstanceID(); instID != "" {
 			req.Header.Set(protocol.HeaderFairyClientInstanceID, instID)
 		}
+		c.applyAcceptLanguage(req)
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			return nil, nil, err
@@ -680,6 +728,7 @@ func (c *Client) UploadAttachment(ctx context.Context, botID, filename string, d
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
+		c.applyAcceptLanguage(req)
 		resp, doErr := c.uploadClient.Do(req)
 		if doErr != nil {
 			return nil, nil, doErr
@@ -750,6 +799,7 @@ func (c *Client) fetchAttachmentBinary(ctx context.Context, path, ifNoneMatch st
 		if strings.TrimSpace(ifNoneMatch) != "" {
 			req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
 		}
+		c.applyAcceptLanguage(req)
 		resp, doErr := c.uploadClient.Do(req)
 		if doErr != nil {
 			return nil, nil, doErr
@@ -789,7 +839,7 @@ func (c *Client) fetchAttachmentBinary(ctx context.Context, path, ifNoneMatch st
 		return nil, "", "", false, &APIError{
 			StatusCode: http.StatusRequestEntityTooLarge,
 			Code:       protocol.ErrValidation,
-			Message:    "附件体积超出允许上限",
+			Message:    T("att.size_limit_exceeded"),
 		}
 	}
 	return raw, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"), false, nil
@@ -832,6 +882,7 @@ func (c *Client) UploadMyAvatar(ctx context.Context, data []byte) (protocol.User
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
+		c.applyAcceptLanguage(req)
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			return nil, nil, err
@@ -898,6 +949,7 @@ func (c *Client) GetMyAvatar(ctx context.Context, ifNoneMatch string) (data []by
 		if strings.TrimSpace(ifNoneMatch) != "" {
 			req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
 		}
+		c.applyAcceptLanguage(req)
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
 			return nil, nil, doErr
@@ -937,7 +989,7 @@ func (c *Client) GetMyAvatar(ctx context.Context, ifNoneMatch string) (data []by
 		return nil, "", "", false, &APIError{
 			StatusCode: http.StatusRequestEntityTooLarge,
 			Code:       protocol.ErrValidation,
-			Message:    "头像文件大小不能超过 2 MB",
+			Message:    T("avatar.too_large"),
 		}
 	}
 	return raw, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"), false, nil
@@ -1112,6 +1164,7 @@ func (c *Client) StreamRun(ctx context.Context, runID, lastEventID string, onEve
 	if strings.TrimSpace(lastEventID) != "" {
 		req.Header.Set("Last-Event-ID", strings.TrimSpace(lastEventID))
 	}
+	c.applyAcceptLanguage(req)
 
 	resp, err := c.streamClient.Do(req)
 	if err != nil {
@@ -1415,6 +1468,7 @@ func (c *Client) StreamUserEvents(ctx context.Context, onEvent func(protocol.Use
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "text/event-stream")
+	c.applyAcceptLanguage(req)
 
 	resp, err := c.streamClient.Do(req)
 	if err != nil {

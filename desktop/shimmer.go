@@ -105,7 +105,7 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 	)
 
 	ui.Row().
-		Label("助手实时状态").
+		Label(func() string { return tr(sh, "a11y.bot_live_status") }).
 		Style(
 			s.Width(s.Fill),
 			s.Height(30),
@@ -139,15 +139,18 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 			})
 
 			// Right: 13.5px native Kage shader Shimmer text (reactive Label exposes text for a11y & Headless Tester.HasText)
+			resolvedTextFn := func() string {
+				return localizeThinkingStatus(sh, textFn())
+			}
 			shimmerBox := ui.Box().
-				Label(func() string { return strings.TrimSpace(textFn()) }).
+				Label(resolvedTextFn).
 				Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Height(22),
 				)
 			ui.Effect(func() {
-				_ = textFn()
+				_ = resolvedTextFn()
 				if focusSig != nil {
 					_ = focusSig.Get()
 				}
@@ -157,7 +160,7 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 				if r.W <= 0 || r.H <= 0 {
 					return
 				}
-				txt := strings.TrimSpace(textFn())
+				txt := strings.TrimSpace(resolvedTextFn())
 				if txt == "" {
 					return
 				}

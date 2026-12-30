@@ -1,7 +1,6 @@
 package model
 
 import (
-	"fmt"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -12,6 +11,11 @@ import (
 // LegacySSEMigrationDefaultNotice is the canonical V2.6 / V5.3 recovery guidance shown
 // when an existing SSE MCP server was automatically disabled during migration.
 const LegacySSEMigrationDefaultNotice = "已移除 SSE 连接方式，请确认服务端支持 Streamable HTTP 后重新测试并启用"
+
+// LegacySSEMigrationDefaultNoticeText returns the localized recovery guidance for migrated SSE MCP servers.
+func LegacySSEMigrationDefaultNoticeText() string {
+	return T("conn.legacy_sse_notice")
+}
 
 // DefaultOAuthCallbackURL builds the unified fixed OAuth callback URL when server metadata is not yet loaded.
 func DefaultOAuthCallbackURL(serverBaseURL string) string {
@@ -47,18 +51,18 @@ func FormatUserOAuthStatusMeta(conn protocol.UserOAuthConnectorItemDTO) string {
 	case protocol.OAuthStatusConnected:
 		if label != "" {
 			if conn.ToolsTruncated {
-				return label + " · 已加载前 64 项能力"
+				return Tf("conn.cap_first_64_suffix", label)
 			}
 			return label
 		}
 		if conn.ToolsTruncated {
-			return "已连接 · 已加载前 64 项能力"
+			return T("conn.cap_connected_64")
 		}
 		count := conn.ToolCount
 		if count < 0 {
 			count = 0
 		}
-		return fmt.Sprintf("已连接 · %d 项能力", count)
+		return Tf("conn.cap_connected_count", count)
 	case protocol.OAuthStatusNeedsReauth, protocol.OAuthStatusError:
 		return label
 	default:
@@ -107,48 +111,48 @@ func ValidateMCPEndpointInput(rawURL string, allowPrivateIP bool) string {
 	}
 	if raw == "" {
 		if allowPrivateIP {
-			return "请输入服务地址"
+			return T("conn.mcp_url_empty")
 		}
-		return "请输入服务地址（HTTPS）"
+		return T("conn.mcp_url_empty_https")
 	}
 	u, err := url.Parse(raw)
 	if err != nil || strings.TrimSpace(u.Hostname()) == "" {
 		if allowPrivateIP {
-			return "请填写有效的地址（以 https:// 或内网 http:// 开头）"
+			return T("conn.mcp_url_invalid_private")
 		}
-		return "请填写有效的 HTTPS 服务地址"
+		return T("conn.mcp_url_invalid_https")
 	}
 	if u.User != nil {
-		return "出于安全限制，不允许访问该地址或端口"
+		return T("conn.url_blocked")
 	}
 	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
 	host := normalizeURLHost(u.Hostname())
 	if scheme != "https" && scheme != "http" {
 		if allowPrivateIP {
-			return "请填写有效的地址（以 https:// 或内网 http:// 开头）"
+			return T("conn.mcp_url_invalid_private")
 		}
-		return "请填写有效的 HTTPS 服务地址"
+		return T("conn.mcp_url_invalid_https")
 	}
 	if portErr := validateURLPort(u, allowPrivateIP, false); portErr != nil {
 		return portErr.Error()
 	}
 	if isAlwaysBlockedHostname(host) {
-		return "出于安全限制，不允许访问该地址或端口"
+		return T("conn.url_blocked")
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if addr.Zone() != "" || isAlwaysBlockedAddr(addr.Unmap()) {
-			return "出于安全限制，不允许访问该地址或端口"
+			return T("conn.url_blocked")
 		}
 		unmapped := addr.Unmap()
 		if !allowPrivateIP && isAllowedPrivateAddr(unmapped) {
-			return "未勾选「允许访问本地或内网地址」时，仅支持公网 https:// 地址"
+			return T("conn.mcp_url_private_unchecked")
 		}
 		if scheme == "http" {
 			if !allowPrivateIP {
-				return "未勾选「允许访问本地或内网地址」时，仅支持公网 https:// 地址"
+				return T("conn.mcp_url_private_unchecked")
 			}
 			if !isAllowedPrivateAddr(unmapped) {
-				return "公网地址请使用 https://"
+				return T("conn.url_https_public")
 			}
 		}
 		return ""
@@ -157,12 +161,12 @@ func ValidateMCPEndpointInput(rawURL string, allowPrivateIP bool) string {
 	// Hostname (non-IP literal)
 	if !allowPrivateIP {
 		if scheme == "http" || isAllowedPrivateHostname(host) {
-			return "未勾选「允许访问本地或内网地址」时，仅支持公网 https:// 地址"
+			return T("conn.mcp_url_private_unchecked")
 		}
 		return ""
 	}
 	if scheme == "http" && !isAllowedPrivateHostname(host) {
-		return "公网地址请使用 https://"
+		return T("conn.url_https_public")
 	}
 	return ""
 }

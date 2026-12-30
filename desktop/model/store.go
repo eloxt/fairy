@@ -79,7 +79,7 @@ const (
 	SidebarCompactExpandThreshold   float32 = 138
 
 	DefaultInspectorWidth float32 = 282
-	MinInspectorWidth     float32 = 248
+	MinInspectorWidth     float32 = 264
 	MaxInspectorWidth     float32 = 420
 	MinChatCanvasWidth    float32 = 420
 )
@@ -151,6 +151,7 @@ type LocalPrefs struct {
 	QuickChatShortcut   string
 	AutoUpdate          bool
 	Appearance          string   // "auto" | "light" | "dark"
+	UILanguage          string   // "system" | "zh-CN" | "en"
 	SidebarWidth        float32  // 180..340, default 240 (expanded width)
 	SidebarCompact      bool     // 88px icon-only rail mode, default false
 	InspectorWidth      float32  // 248..420, default 282
@@ -644,6 +645,7 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		QuickChatShortcut: quickchat.DefaultShortcutForPlatform(""),
 		AutoUpdate:        true,
 		Appearance:        "auto",
+		UILanguage:        UILanguageSystem,
 		SidebarWidth:      DefaultSidebarWidth,
 		SidebarCompact:    false,
 		InspectorWidth:    DefaultInspectorWidth,
@@ -686,6 +688,9 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		case "light", "dark", "auto":
 			p.Appearance = strings.ToLower(strings.TrimSpace(v))
 		}
+	}
+	if v, _, ok := readMeta("ui_language"); ok && strings.TrimSpace(v) != "" {
+		p.UILanguage = NormalizeUILanguagePref(v)
 	}
 	if v, _, ok := readMeta("sidebar_width"); ok && strings.TrimSpace(v) != "" {
 		if f, parseErr := strconv.ParseFloat(strings.TrimSpace(v), 32); parseErr == nil {
@@ -782,6 +787,9 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 		appMode = "auto"
 	}
 	if err := s.setMeta("appearance", appMode); err != nil {
+		return err
+	}
+	if err := s.setMeta("ui_language", NormalizeUILanguagePref(p.UILanguage)); err != nil {
 		return err
 	}
 	sw := ClampSidebarWidth(p.SidebarWidth)

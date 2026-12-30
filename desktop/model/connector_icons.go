@@ -19,10 +19,10 @@ import (
 // (explicitly rejecting SVG, spoofed extensions, and malformed files).
 func ValidateConnectorIconBytes(data []byte) (string, error) {
 	if len(data) == 0 {
-		return "", errors.New("请选择有效的图标图片文件")
+		return "", errors.New(T("conn_icon.select_valid"))
 	}
 	if len(data) > protocol.MaxConnectorIconBytes {
-		return "", errors.New("图标文件大小不能超过 2 MB")
+		return "", errors.New(T("conn_icon.too_large"))
 	}
 	detected := http.DetectContentType(data)
 	var (
@@ -42,10 +42,10 @@ func ValidateConnectorIconBytes(data []byte) (string, error) {
 		contentType = "image/webp"
 	}
 	if !ok {
-		return "", errors.New("仅支持 PNG、JPEG 或 WebP 格式的有效图片")
+		return "", errors.New(T("conn_icon.invalid_format"))
 	}
 	if !isWithinConnectorIconDimensions(w, h) {
-		return "", errors.New("图标图片分辨率不能超过 4096×4096")
+		return "", errors.New(T("conn_icon.too_wide"))
 	}
 	return contentType, nil
 }
@@ -93,6 +93,7 @@ func (c *Client) UploadAdminOAuthAppIcon(ctx context.Context, appID, contentType
 		if tok != "" {
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
+		c.applyAcceptLanguage(req)
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
 			return nil, nil, err
@@ -300,6 +301,7 @@ func (c *Client) FetchConnectorIcon(ctx context.Context, appID, iconURL, ifNoneM
 		if strings.TrimSpace(ifNoneMatch) != "" {
 			req.Header.Set("If-None-Match", strings.TrimSpace(ifNoneMatch))
 		}
+		c.applyAcceptLanguage(req)
 		resp, doErr := c.httpClient.Do(req)
 		if doErr != nil {
 			return nil, nil, doErr
@@ -339,7 +341,7 @@ func (c *Client) FetchConnectorIcon(ctx context.Context, appID, iconURL, ifNoneM
 		return nil, "", "", false, &APIError{
 			StatusCode: http.StatusRequestEntityTooLarge,
 			Code:       protocol.ErrValidation,
-			Message:    "图标文件大小不能超过 2 MB",
+			Message:    T("conn_icon.too_large"),
 		}
 	}
 	return raw, resp.Header.Get("Content-Type"), resp.Header.Get("ETag"), false, nil

@@ -526,7 +526,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 		}
 		msg := data.Reason
 		if msg == "" {
-			msg = "当前会话已被管理员吊销，请重新登录。"
+			msg = T("auth.session_revoked")
 		}
 		s.HandleAccountRevoked(code, msg)
 

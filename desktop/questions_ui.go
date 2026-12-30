@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -64,6 +63,7 @@ func (sh *ShellUI) getOrCreateQuestionDraft(q protocol.ToolQuestionDTO) *questio
 // (shared by Main Window and Standalone Single-Bot Window).
 func renderToolQuestionsList(sh *ShellUI, bot protocol.BotDTO, questionsMemo *ui.Memo[[]protocol.ToolQuestionDTO]) {
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		items := questionsMemo.Get()
 		if len(items) == 0 {
 			return
@@ -86,7 +86,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 		if sh != nil {
 			sh.deleteQuestionDraft(q.ID)
 		}
-		renderToolQuestionSummaryCard(q)
+		renderToolQuestionSummaryCard(sh, q)
 		return
 	}
 	if len(q.Questions) == 0 {
@@ -185,7 +185,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 			_, err := sh.App.AnswerToolQuestion(context.Background(), snap, answers)
 			if err != nil && sh.App.OnToast != nil {
 				sh.App.RunOnUI(func() {
-					sh.App.OnToast("提交回答失败", formatAdminAPIError(err), "warning")
+					sh.App.OnToast(trPeek(sh, "question.toast_submit_failed"), formatAdminAPIError(err), "warning")
 				})
 			}
 		}()
@@ -200,7 +200,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 			_, err := sh.App.CancelToolQuestion(context.Background(), snap)
 			if err != nil && sh.App.OnToast != nil {
 				sh.App.RunOnUI(func() {
-					sh.App.OnToast("取消提问失败", formatAdminAPIError(err), "warning")
+					sh.App.OnToast(trPeek(sh, "question.toast_cancel_failed"), formatAdminAPIError(err), "warning")
 				})
 			}
 		}()
@@ -301,9 +301,9 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 
 	renderQuestionItem := func(qi int, item protocol.ToolQuestionItemDTO) {
 		d := drafts[qi]
-		modeLabel := "单选"
+		modeLabel := tr(sh, "question.mode_single")
 		if item.MultiSelect {
-			modeLabel = "可多选"
+			modeLabel = tr(sh, "question.mode_multi")
 		}
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -368,7 +368,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 											s.TextColor(s.Palette.Text),
 										)
 										if o.Recommended {
-											statusPill("推荐", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+											statusPill(tr(sh, "common.recommended"), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 										}
 									})
 									if desc := strings.TrimSpace(o.Description); desc != "" {
@@ -385,7 +385,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 							})
 					}
 
-					// Always-present "其他（自定义输入）" option with AutoFocus + IME-safe Enter (P1-5)
+					// Always-present "Other (custom)" option with AutoFocus + IME-safe Enter (P1-5)
 					ui.Column().Style(
 						s.Width(s.Fill),
 						s.Radius(8),
@@ -407,7 +407,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 						}),
 					).Children(func() {
 						ui.ButtonBase().
-							Label("其他（自定义输入）").
+							Label(tr(sh, "question.other_option")).
 							Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).
 							OnClick(func() {
 								toggleOther(qi, item.MultiSelect)
@@ -415,7 +415,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 							Children(func() {
 								ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
 									renderQuestionOptionIndicator(item.MultiSelect, d.otherSelected.Get)
-									ui.Text("其他（自定义输入）").Style(
+									ui.Text(tr(sh, "question.other_option")).Style(
 										s.FontSize(13),
 										s.FontWeight(s.Medium),
 										s.TextColor(s.Palette.Text),
@@ -429,7 +429,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 						ui.Show(d.otherSelected, func() {
 							var inp *ui.TextInputElement
 							inp = fairyTextInput(d.otherText).
-								Placeholder("输入你的补充说明…").
+								Placeholder(tr(sh, "question.other_placeholder")).
 								OnSubmit(func() {
 									if inp != nil && inp.Composing() {
 										return
@@ -443,7 +443,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 									onSubmit()
 								})
 							inp.AutoFocus()
-							inp.Label("其他自定义输入").Style(s.Width(s.Fill))
+							inp.Label(tr(sh, "question.other_input_a11y")).Style(s.Width(s.Fill))
 						})
 					})
 				})
@@ -452,10 +452,11 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 	}
 
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		if collapsed.Get() {
 			// Folded one-line summary bar preserving in-progress draft in ShellUI (P1-5)
 			ui.ButtonBase().
-				Label("展开待回答提问").
+				Label(tr(sh, "question.expand_pending_a11y")).
 				Style(
 					s.Width(s.Fill),
 					s.MaxWidth(480),
@@ -475,10 +476,10 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 				}).
 				Children(func() {
 					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).Children(func() {
-						statusPill("待回答", activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+						statusPill(tr(sh, "question.pill_pending"), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 						title := strings.TrimSpace(q.Questions[0].Prompt)
 						if title == "" {
-							title = "补充信息确认"
+							title = tr(sh, "question.default_title")
 						}
 						ui.Text(title).Style(
 							s.Grow(1),
@@ -490,7 +491,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 						)
 					})
 					ui.Text(func() string {
-						return fmt.Sprintf("已选 %d/%d · 展开 ⌄", answeredCountMemo.Get(), len(q.Questions))
+						return trf(sh, "question.selected_expand", answeredCountMemo.Get(), len(q.Questions))
 					}).Style(
 						s.FontSize(11.5),
 						s.TextColor(s.Palette.Accent),
@@ -502,7 +503,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 		}
 
 		ui.Column().
-			Label("结构化提问卡片").
+			Label(tr(sh, "question.card_a11y")).
 			Style(
 				s.Width(s.Fill),
 				s.MaxWidth(480),
@@ -515,12 +516,12 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 				s.Gap(12),
 			).
 			Children(func() {
-				// Top header bar: step nav (when paginated) or title + right "收起" fold button
+				// Top header bar: step nav (when paginated) or title + right collapse button
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 					if paginated {
 						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 							ui.Text(func() string {
-								return fmt.Sprintf("问题 %d / %d", pageIdx.Get()+1, len(q.Questions))
+								return trf(sh, "question.page_header", pageIdx.Get()+1, len(q.Questions))
 							}).Style(
 								s.FontSize(11.5),
 								s.FontWeight(s.Semibold),
@@ -528,7 +529,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 								tnumAttr(),
 							)
 							ui.Text(func() string {
-								return fmt.Sprintf("已答 %d/%d", answeredCountMemo.Get(), len(q.Questions))
+								return trf(sh, "question.answered_count", answeredCountMemo.Get(), len(q.Questions))
 							}).Style(
 								s.FontSize(11),
 								s.TextColor(textTertiaryColor()),
@@ -538,9 +539,9 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 					} else {
 						ui.Text(func() string {
 							if len(q.Questions) > 1 {
-								return fmt.Sprintf("需要确认 %d 项（已答 %d/%d）", len(q.Questions), answeredCountMemo.Get(), len(q.Questions))
+								return trf(sh, "question.multi_header", len(q.Questions), answeredCountMemo.Get(), len(q.Questions))
 							}
-							return "需要确认信息"
+							return tr(sh, "question.single_header")
 						}).Style(
 							s.FontSize(11.5),
 							s.FontWeight(s.Medium),
@@ -551,14 +552,14 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 
 					ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 						if paginated {
-							prevBtn := textLinkBtn("上一题", s.Palette.TextMuted, func() {
+							prevBtn := textLinkBtn(tr(sh, "question.prev"), s.Palette.TextMuted, func() {
 								if cur := pageIdx.Peek(); cur > 0 {
 									pageIdx.Set(cur - 1)
 								}
 							})
 							prevBtn.Disabled(func() bool { return pageIdx.Get() <= 0 })
 
-							nextBtn := textLinkBtn("下一题", s.Palette.Accent, func() {
+							nextBtn := textLinkBtn(tr(sh, "question.next"), s.Palette.Accent, func() {
 								cur := pageIdx.Peek()
 								if cur < len(q.Questions)-1 {
 									pageIdx.Set(cur + 1)
@@ -572,7 +573,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 								return pageIdx.Get() >= len(q.Questions)-1 && answeredCountMemo.Get() >= len(q.Questions)
 							})
 						}
-						textLinkBtn("收起", s.Palette.TextMuted, func() {
+						textLinkBtn(tr(sh, "approval.collapse"), s.Palette.TextMuted, func() {
 							collapsed.Set(true)
 						})
 					})
@@ -594,7 +595,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 					})
 				}
 
-				// Footer: bottom-left cancel/skip + hint + right unanswered jump / submit button (P1-5)
+				// Footer (D-3): compact verbs Skip / Next (1/3) / Submit + Grow(1)+MinWidth(0) left hint slot
 				ui.Row().Style(
 					s.Width(s.Fill),
 					s.PaddingTop(4),
@@ -602,10 +603,12 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 					s.Justify(s.SpaceBetween),
 					s.Gap(8),
 				).Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(10), s.MinWidth(0)).Children(func() {
-						cancelBtn := ghostActionBtn(sh, "跳过/取消", onCancel)
+					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(10)).Children(func() {
+						cancelBtn := ghostActionBtn(sh, tr(sh, "question.skip_cancel"), onCancel)
 						cancelBtn.Disabled(isBusyOrOffline)
-						ui.Text("也可直接输入框回复").Style(
+						ui.Text(tr(sh, "question.reply_in_chat_hint")).Style(
+							s.Grow(1),
+							s.MinWidth(0),
 							s.FontSize(11),
 							s.TextColor(textTertiaryColor()),
 							s.SingleLine(true),
@@ -619,7 +622,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 								return ans > 0 && ans < len(q.Questions)
 							}, func() {
 								ui.ButtonBase().
-									Label("跳至下一未答题").
+									Label(tr(sh, "question.jump_next_a11y")).
 									Style(
 										s.MinHeight(28),
 										s.Padding(5, 11),
@@ -640,7 +643,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 									}).
 									Children(func() {
 										ui.Text(func() string {
-											return fmt.Sprintf("下一题 (%d/%d)", answeredCountMemo.Get(), len(q.Questions))
+											return trf(sh, "question.next_progress", answeredCountMemo.Get(), len(q.Questions))
 										}).Style(
 											s.FontSize(12),
 											s.FontWeight(s.Medium),
@@ -650,7 +653,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 									})
 							})
 						}
-						primaryActionBtn(sh, "提交回答", submitDisabled, onSubmit)
+						primaryActionBtn(sh, tr(sh, "question.submit"), submitDisabled, onSubmit)
 					})
 				})
 			})
@@ -686,21 +689,21 @@ func renderQuestionOptionIndicator(multi bool, isSelected func() bool) {
 	})
 }
 
-func renderToolQuestionSummaryCard(q protocol.ToolQuestionDTO) {
-	pillLabel := "已回答"
+func renderToolQuestionSummaryCard(sh *ShellUI, q protocol.ToolQuestionDTO) {
+	pillLabel := tr(sh, "question.pill_answered")
 	pillFg := activeNeutralBadgeTextColor()
 	pillBg := activeNeutralBadgeBgColor()
 	desaturated := false
 	switch q.Status {
 	case protocol.ToolQuestionAnsweredByMessage:
-		pillLabel = "已通过对话回复"
+		pillLabel = tr(sh, "question.pill_answered_msg")
 	case protocol.ToolQuestionCanceled:
-		pillLabel = "已取消"
+		pillLabel = tr(sh, "approval.pill_canceled")
 		pillFg = mutedBadgeTextColor()
 		pillBg = mutedBadgeBgColor()
 		desaturated = true
 	case protocol.ToolQuestionExpired:
-		pillLabel = "已过期"
+		pillLabel = tr(sh, "question.pill_expired")
 		pillFg = reauthBadgeTextColor()
 		pillBg = reauthBadgeBgColor()
 		desaturated = true
@@ -712,7 +715,7 @@ func renderToolQuestionSummaryCard(q protocol.ToolQuestionDTO) {
 	}
 
 	card := ui.Column().
-		Label("提问已收敛摘要卡片").
+		Label(tr(sh, "question.summary_card_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(480),
@@ -730,7 +733,7 @@ func renderToolQuestionSummaryCard(q protocol.ToolQuestionDTO) {
 
 	card.Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-			title := "已确认补充信息"
+			title := tr(sh, "question.summary_title")
 			if len(q.Questions) == 1 && strings.TrimSpace(q.Questions[0].Prompt) != "" {
 				title = q.Questions[0].Prompt
 			}
@@ -772,13 +775,13 @@ func renderToolQuestionSummaryCard(q protocol.ToolQuestionDTO) {
 					}
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
 						if len(q.Questions) > 1 {
-							ui.Text(item.Prompt+"：").Style(
+							ui.Text(trf(sh, "question.prompt_colon", item.Prompt)).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.NoShrink(true),
 							)
 						}
-						ui.Text(strings.Join(chosen, "、")).Style(
+						ui.Text(strings.Join(chosen, tr(sh, "question.list_sep"))).Style(
 							s.Grow(1),
 							s.MinWidth(0),
 							s.FontSize(12),

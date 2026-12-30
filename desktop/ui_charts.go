@@ -94,7 +94,7 @@ func chartHasValidData(spec *protocol.UIChartSpec) bool {
 
 func renderChartEmptyState() {
 	ui.Box().
-		Label("图表空状态").
+		Label(tUI("chart.empty_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.Height(140),
@@ -107,7 +107,7 @@ func renderChartEmptyState() {
 			s.Padding(16),
 		).
 		Children(func() {
-			ui.Text("暂无可展示的数据").Style(
+			ui.Text(tUI("chart.empty_text")).Style(
 				s.FontSize(12.5),
 				s.TextColor(s.Palette.TextMuted),
 			)
@@ -227,11 +227,11 @@ func renderUIChartBlock(_ *ShellUI, block protocol.UIBlockDTO) {
 		title = strings.TrimSpace(block.Title)
 	}
 	if title == "" {
-		title = "数据图表"
+		title = tUI("chart.default_title")
 	}
 	var metaParts []string
 	if u := strings.TrimSpace(spec.Unit); u != "" {
-		metaParts = append(metaParts, "单位："+u)
+		metaParts = append(metaParts, tUIf("chart.unit_prefix", u))
 	}
 	if sub := strings.TrimSpace(spec.Subtitle); sub != "" {
 		metaParts = append(metaParts, sub)
@@ -239,7 +239,7 @@ func renderUIChartBlock(_ *ShellUI, block protocol.UIBlockDTO) {
 	metaLine := strings.Join(metaParts, " · ")
 
 	ui.Column().
-		Label("原生图表卡片").
+		Label(tUI("chart.card_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(560),
@@ -347,7 +347,7 @@ func chartDataBounds(spec *protocol.UIChartSpec) (float64, float64) {
 func renderChartTooltipCard(title string, rows []chartTooltipRow) {
 	displayTitle := truncateChartAxisLabel(title, chartTooltipMaxTitleRunes)
 	ui.Column().
-		Label("图表悬浮提示").
+		Label(tUI("chart.tooltip_a11y")).
 		Style(
 			s.MaxWidth(chartTooltipMaxWidth),
 			s.Radius(10),
@@ -434,7 +434,7 @@ func renderBarChartBody(spec *protocol.UIChartSpec) {
 
 	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
 		chart.Plot(axes, func(area ui.Element) {
-			area.Label("柱状图绘图区")
+			area.Label(tUI("chart.bar_area_a11y"))
 			area.Draw(func(p *ui.Painter, r ui.Rect) {
 				gridCol := chartGridlineColor()
 				for _, tk := range yTicks {
@@ -623,7 +623,7 @@ func renderLineChartBody(spec *protocol.UIChartSpec) {
 
 	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
 		chart.Plot(axes, func(area ui.Element) {
-			area.Label("折线图绘图区")
+			area.Label(tUI("chart.line_area_a11y"))
 			area.Draw(func(p *ui.Painter, r ui.Rect) {
 				gridCol := chartGridlineColor()
 				for _, tk := range yTicks {
@@ -749,7 +749,7 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
 		var lastRect ui.Rect
 		ring := ui.Box().
-			Label("饼图绘图区").
+			Label(tUI("chart.pie_area_a11y")).
 			Style(
 				s.Width(s.Fill),
 				s.Height(216),
@@ -817,7 +817,7 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 		centerLabel := strings.TrimSpace(spec.CenterLabel)
 		centerValue := strings.TrimSpace(spec.CenterValue)
 		if isDonut && centerLabel == "" && centerValue == "" && total > 0 {
-			centerLabel = "合计"
+			centerLabel = tUI("chart.total")
 			centerValue = formatChartValueWithUnit(total, spec.Unit)
 		}
 		if isDonut && (centerLabel != "" || centerValue != "") {
@@ -889,7 +889,7 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 
 func renderChartLegendRow(items []protocol.UIChartSeries, suffixes []string, _ string) {
 	ui.Row().
-		Label("图表图例").
+		Label(tUI("chart.legend_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.Wrap(true),

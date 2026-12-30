@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -209,17 +208,17 @@ func renderChatCanvas(sh *ShellUI, activeBotID *ui.Memo[string], bindings chatVi
 					s.Gap(12),
 				).Children(func() {
 					if bindings.IsStandalone {
-						ui.Text("该助手已不可用").Style(
+						ui.Text(tr(sh, "chat.bot_unavailable")).Style(
 							s.FontSize(14),
 							s.TextColor(s.Palette.TextMuted),
 						)
 						return
 					}
-					ui.Text("选择或新建一个助手开始对话").Style(
+					ui.Text(tr(sh, "chat.empty_pick_bot")).Style(
 						s.FontSize(14),
 						s.TextColor(s.Palette.TextMuted),
 					)
-					primaryActionBtn(sh, "新建助手", nil, func() {
+					primaryActionBtn(sh, tr(sh, "sidebar.new_bot"), nil, func() {
 						sh.NewBotDialogOpen.Set(true)
 					})
 				})
@@ -230,7 +229,7 @@ func renderChatCanvas(sh *ShellUI, activeBotID *ui.Memo[string], bindings chatVi
 			fileDragOver := ui.NewSignal(false)
 
 			ui.Box().
-				Label("聊天主画布").
+				Label(tr(sh, "chat.canvas_a11y")).
 				Style(s.Width(s.Fill), s.Height(s.Fill)).
 				OnFileDragOver(func(over bool) {
 					fileDragOver.Set(over)
@@ -444,8 +443,8 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 		}),
 	).PassThrough(true).Children(func() {
 		ui.ButtonBase().
-			Label("切换右侧详情").
-			Tooltip("点击切换右侧详情栏").
+			Label(tr(sh, "chat.toggle_inspector_a11y")).
+			Tooltip(tr(sh, "chat.toggle_inspector_tip")).
 			Style(
 				s.Position(s.Relative),
 				s.Height(capsuleHeight),
@@ -518,7 +517,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 							s.Radius(999),
 							s.NoShrink(true),
 							s.Background(s.Palette.Accent),
-						).Tooltip("生成中")
+						).Tooltip(tr(sh, "chat.generating_tip"))
 					})
 				})
 			})
@@ -540,7 +539,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				s.MaxWidth(540),
 				s.Gap(6),
 			).Children(func() {
-				ui.Row().Label("聊天搜索胶囊").Style(
+				ui.Row().Label(tr(sh, "chat.search_pill_a11y")).Style(
 					s.Width(s.Fill),
 					s.Height(34),
 					s.Padding(0, 8, 0, 12),
@@ -555,7 +554,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				).Children(func() {
 					// Single leading 1.6-stroke magnifying glass + borderless ui.TextInput + conditional 20x20 clear button
 					// inside the single 34px optical capsule — zero double border, zero duplicate magnifier.
-					ui.Box().Label("搜索放大镜").Style(
+					ui.Box().Label(tr(sh, "chat.search_icon_a11y")).Style(
 						s.Size(16),
 						s.Align(s.Center),
 						s.Justify(s.Center),
@@ -563,7 +562,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					).Children(func() {
 						renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
 					})
-					ti := ui.TextInput(searchQuery).Placeholder("查找消息…").OnSubmit(runLocalSearch).OnTextKey(func(ev ui.TextKey) bool {
+					ti := ui.TextInput(searchQuery).Placeholder(tr(sh, "chat.find_placeholder")).OnSubmit(runLocalSearch).OnTextKey(func(ev ui.TextKey) bool {
 						if ev.Key == ui.KeyEscape {
 							if searchQuery.Peek() != "" {
 								searchQuery.Set("")
@@ -577,7 +576,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 						return false
 					})
 					ti.FocusRing(false)
-					ti.Label("查找消息").Style(
+					ti.Label(tr(sh, "chat.find_input_a11y")).Style(
 						s.Grow(1),
 						s.MinWidth(0),
 						s.Height(s.Fill),
@@ -593,8 +592,8 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					chatSearchInputEl = ti.Element
 					ui.Show(func() bool { return searchQuery.Get() != "" }, func() {
 						ui.ButtonBase().
-							Label("清空搜索").
-							Tooltip("清空搜索").
+							Label(tr(sh, "chat.clear_search")).
+							Tooltip(tr(sh, "chat.clear_search")).
 							Style(
 								s.Size(20),
 								s.Radius(999),
@@ -620,16 +619,16 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					ui.Dynamic(func() {
 						hits := searchHits.Get()
 						if n := len(hits); n > 0 {
-							ui.Textf("%d 条", n).Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
+							ui.Text(trf(sh, "chat.match_count", n)).Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
 							return
 						}
 						q := strings.TrimSpace(searchQuery.Get())
 						if q != "" && searchDoneQuery.Get() == q {
-							ui.Text("无匹配").Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
+							ui.Text(tr(sh, "chat.no_matches")).Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
 						}
 					})
-					textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
-					renderBorderlessIconBtn(sh, "关闭查找", "关闭", "xmark", svgClose, 24, 6, 12, false, func() {
+					textLinkBtn(tr(sh, "chat.find_btn"), s.Palette.Accent, runLocalSearch)
+					renderBorderlessIconBtn(sh, tr(sh, "chat.close_find"), tr(sh, "common.close"), "xmark", svgClose, 24, 6, 12, false, func() {
 						bindings.ChatSearchOpen.Set(false)
 						resetSearchState()
 					})
@@ -652,7 +651,7 @@ func renderSearchHitsOverlay(
 		if len(hits) == 0 {
 			q := strings.TrimSpace(searchQuery.Get())
 			if q != "" && searchDoneQuery.Get() == q {
-				ui.Box().Label("无匹配消息提示").Style(
+				ui.Box().Label(tr(sh, "chat.no_match_notice_a11y")).Style(
 					s.Width(s.Fill),
 					s.Radius(12),
 					s.Padding(12, 14),
@@ -663,7 +662,7 @@ func renderSearchHitsOverlay(
 					s.Align(s.Center),
 					s.Justify(s.Center),
 				).Children(func() {
-					ui.Text("未找到与「" + truncateText(q, 32) + "」相关的消息").Style(
+					ui.Text(trf(sh, "chat.no_match_for", truncateText(q, 32))).Style(
 						s.FontSize(12),
 						s.TextColor(s.Palette.TextMuted),
 					)
@@ -948,7 +947,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 							return s.Padding(pad, 0, 4, 0)
 						}),
 					).Children(func() {
-						textLinkBtn("加载更早消息", s.Palette.TextMuted, func() {
+						textLinkBtn(tr(sh, "chat.load_older"), s.Palette.TextMuted, func() {
 							go func() { _ = sh.App.LoadOlderMessages(context.Background(), bot.ID) }()
 						})
 					})
@@ -957,7 +956,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				listRef = ui.List(rowsMemo, func(r timelineRow) string { return r.Key }, func(r timelineRow, _ ui.ListRow) {
 					renderSafeTimelineRow(sh, r, msgMapMemo, func() {
 						if r.IsDate {
-							ui.Row().Label("消息日期分隔").Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
+							ui.Row().Label(tr(sh, "chat.date_sep_a11y")).Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
 								ui.Text(r.DateLabel).Style(
 									s.FontSize(11.5),
 									s.TextColor(s.Palette.TextMuted),
@@ -1019,7 +1018,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 					s.Enter(s.Opacity(0), s.Scale(0.84)),
 					s.Exit(s.Opacity(0), s.Scale(0.84)),
 				).PassThrough(true).Children(func() {
-					renderCircleIconBtn(sh, "回到底部", "回到底部", "arrow.down", svgArrowDown, 14.5, false, true, func() {
+					renderCircleIconBtn(sh, tr(sh, "chat.scroll_to_bottom"), tr(sh, "chat.scroll_to_bottom"), "arrow.down", svgArrowDown, 14.5, false, true, func() {
 						if listRef != nil {
 							listRef.ScrollToEnd()
 						}
@@ -1048,13 +1047,13 @@ func equalUIBlockSlices(a, b []protocol.UIBlockDTO) bool {
 func formatSystemEventActionLabel(action protocol.ScheduleEventAction) string {
 	switch action {
 	case protocol.ScheduleEventCreated:
-		return "已创建提醒"
+		return tUI("chat.sys_reminder_created")
 	case protocol.ScheduleEventDeleted:
-		return "已删除提醒"
+		return tUI("chat.sys_reminder_deleted")
 	case protocol.ScheduleEventUpdated:
-		return "已更新提醒"
+		return tUI("chat.sys_reminder_updated")
 	default:
-		return "已更新提醒"
+		return tUI("chat.sys_reminder_updated")
 	}
 }
 
@@ -1089,7 +1088,7 @@ func renderSystemEventTimelineRow(msgID string, afterDate bool, msgMapMemo *ui.M
 			Action string
 			Title  string
 		}{
-			Action: "已更新提醒",
+			Action: tUI("chat.sys_reminder_updated"),
 			Title:  strings.TrimSpace(m.Content),
 		}
 	})
@@ -1100,7 +1099,7 @@ func renderSystemEventTimelineRow(msgID string, afterDate bool, msgMapMemo *ui.M
 	}
 
 	ui.Row().
-		Label("系统事件提示").
+		Label(tUI("chat.sys_event_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(680),
@@ -1176,7 +1175,7 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 		s.Padding(6, 0),
 	).Children(func() {
 		ui.Row().
-			Label("消息渲染异常保护卡片").
+			Label(tr(sh, "chat.render_guard_a11y")).
 			Style(
 				s.Width(s.Fill),
 				s.MaxWidth(520),
@@ -1192,7 +1191,7 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 			Children(func() {
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(7)).Children(func() {
 					ui.Icon(svgAlert).Style(s.Size(14), s.TextColor(reauthBadgeTextColor()), s.NoShrink(true))
-					ui.Text("该消息渲染异常，已自动保护界面").Style(
+					ui.Text(tr(sh, "chat.render_guard_msg")).Style(
 						s.Grow(1),
 						s.MinWidth(0),
 						s.FontSize(12.5),
@@ -1200,7 +1199,7 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 					)
 				})
 				if rawContent != "" {
-					ghostActionBtn(sh, "复制原始内容", func() {
+					ghostActionBtn(sh, tr(sh, "chat.copy_raw"), func() {
 						if sh != nil && sh.WriteClipboard != nil {
 							sh.WriteClipboard(rawContent)
 						} else if ctx := ui.Current(); ctx != nil {
@@ -1209,7 +1208,7 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 							mygo.Clipboard.WriteText(rawContent)
 						}
 						if sh != nil && sh.App != nil && sh.App.OnToast != nil {
-							sh.App.OnToast("已复制", "已复制消息原始内容", "info")
+							sh.App.OnToast(trPeek(sh, "common.copied"), trPeek(sh, "chat.copy_raw_desc"), "info")
 						}
 					})
 				}
@@ -1270,9 +1269,9 @@ func renderTurnFailureBar(
 		msgText := strings.TrimSpace(info.Message)
 		if msgText == "" {
 			if isStopped {
-				msgText = "已停止生成，可重新生成本轮回复"
+				msgText = tr(sh, "chat.turn_stopped")
 			} else {
-				msgText = "后续回复生成中断，请重试"
+				msgText = tr(sh, "chat.turn_interrupted")
 			}
 		}
 
@@ -1306,7 +1305,7 @@ func renderTurnFailureBar(
 			s.Padding(topGap, 0, 0, 0),
 		).Children(func() {
 			ui.Row().
-				Label("本轮回复中断提示栏").
+				Label(tr(sh, "chat.turn_failed_bar_a11y")).
 				Style(barStyle).
 				Children(func() {
 					ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(7)).Children(func() {
@@ -1356,7 +1355,7 @@ func renderTurnFailureBar(
 									_, sendAt := model.FormatRateLimitResumeButtonLabel(curInfo, clickLoc, time.Now())
 									go func(bID string, target time.Time) {
 										_, _ = sh.App.UpsertScheduledSend(sh.App.SessionContext(), bID, model.UpsertScheduledSendRequest{
-											Content: "继续",
+											Content: model.T("sched.autosend_default_msg"),
 											SendAt:  target,
 											Source:  "rate_limit_resume",
 										})
@@ -1375,8 +1374,8 @@ func renderTurnFailureBar(
 
 						if info.Retryable {
 							ui.ButtonBase().
-								Label("重试").
-								Tooltip("重新生成本轮回复").
+								Label(tr(sh, "common.retry")).
+								Tooltip(tr(sh, "chat.regenerate_tip")).
 								Style(
 									s.Height(26),
 									s.Padding(0, 10),
@@ -1398,7 +1397,7 @@ func renderTurnFailureBar(
 									go func() { _, _ = sh.App.RetryUserMessage(sh.App.SessionContext(), bot.ID, userMsg) }()
 								}).
 								Children(func() {
-									ui.Text("重试").Style(
+									ui.Text(tr(sh, "common.retry")).Style(
 										s.FontSize(11.5),
 										s.FontWeight(s.Medium),
 										s.TextColor(s.Palette.Text),
@@ -1549,11 +1548,11 @@ func renderMessageRow(
 				s.Gap(4),
 			).ContextMenu(func(menu *ui.Menu) {
 				snap := msgMemo.Peek()
-				menu.Item("引用").OnClick(func() {
+				menu.Item(trPeek(sh, "chat.quote")).OnClick(func() {
 					cp := snap
 					bindings.QuoteTarget.Set(&cp)
 				})
-				menu.Item("复制").OnClick(func() {
+				menu.Item(trPeek(sh, "common.copy")).OnClick(func() {
 					copyMessageToClipboard(sh, snap, peekLiveRun())
 				})
 			}).Children(func() {
@@ -1631,10 +1630,10 @@ func renderMessageRow(
 							})
 						})
 						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-							ui.Text("发送失败").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.90)))
+							ui.Text(tr(sh, "chat.send_failed")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.90)))
 						})
 						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-							ui.Text("已停止").Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.80)))
+							ui.Text(tr(sh, "chat.stopped")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.80)))
 						})
 					})
 				})
@@ -1716,11 +1715,11 @@ func renderMessageRow(
 				s.Gap(8),
 			).ContextMenu(func(menu *ui.Menu) {
 				snap := msgMemo.Peek()
-				menu.Item("引用").OnClick(func() {
+				menu.Item(trPeek(sh, "chat.quote")).OnClick(func() {
 					cp := snap
 					bindings.QuoteTarget.Set(&cp)
 				})
-				menu.Item("复制").OnClick(func() {
+				menu.Item(trPeek(sh, "common.copy")).OnClick(func() {
 					copyMessageToClipboard(sh, snap, peekLiveRun())
 				})
 			}).Children(func() {
@@ -1752,7 +1751,7 @@ func renderMessageRow(
 							asstBL = 6
 						}
 						bubbleEl := ui.Column().
-							Label("助手消息气泡").
+							Label(tr(sh, "chat.asst_bubble_a11y")).
 							Style(
 								s.MaxWidth(560),
 								s.Shrink(1),
@@ -1811,7 +1810,7 @@ func renderMessageRow(
 									return true
 								},
 								Menu: func(menu *ui.Menu, _ string) {
-									menu.Item("引用").OnClick(func() {
+									menu.Item(trPeek(sh, "chat.quote")).OnClick(func() {
 										cp := msgMemo.Peek()
 										bindings.QuoteTarget.Set(&cp)
 									})
@@ -1849,10 +1848,10 @@ func renderMessageRow(
 							})
 
 							ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-								ui.Text("已停止").Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+								ui.Text(tr(sh, "chat.stopped")).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
 							})
 							ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-								ui.Text("生成失败").Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+								ui.Text(tr(sh, "chat.gen_failed")).Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
 							})
 						})
 
@@ -2000,11 +1999,11 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 		}()
 	}).Children(func() {
 		ui.Text(func() string {
-			qRole := "我"
+			qRole := tr(sh, "composer.me")
 			if qp.Role != protocol.MessageRoleUser {
 				qRole = botSyncedName(sh, bot.ID, bot.Name)
 			}
-			return fmt.Sprintf("引用 %s (#%d)：%s", qRole, qp.Seq, snippet)
+			return trf(sh, "chat.quote_preview", qRole, qp.Seq, snippet)
 		}).Style(
 			s.FontSize(11.5),
 			s.TextColor(textCol),
@@ -2070,8 +2069,8 @@ func renderSideMessageActions(
 				}, func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 						ui.ButtonBase().
-							Label("重试").
-							Tooltip("重新发送").
+							Label(tr(sh, "common.retry")).
+							Tooltip(tr(sh, "chat.resend_tip")).
 							Style(
 								s.Height(26),
 								s.Padding(0, 7),
@@ -2087,7 +2086,7 @@ func renderSideMessageActions(
 								go func() { _, _ = sh.App.RetryUserMessage(sh.App.SessionContext(), bot.ID, snap) }()
 							}).
 							Children(func() {
-								ui.Text("重试").Style(
+								ui.Text(tr(sh, "common.retry")).Style(
 									s.FontSize(11.5),
 									s.FontWeight(s.Medium),
 									s.TextColor(s.Palette.Accent),
@@ -2103,11 +2102,11 @@ func renderSideMessageActions(
 							busy := sh.App.ScheduledSendBusyIDs.Get()[bot.ID]
 							loc := model.LoadLocationOrLocal(sh.App.LocalTimezone())
 							btnLabel, _ := model.FormatRateLimitResumeButtonLabel(rlInfo, loc, time.Now())
-							tip := "到点自动向当前助手发送「继续」"
+							tip := tr(sh, "chat.autosend_continue_tip")
 							if offline {
-								tip = "离线状态下暂无法设置自动发送计划"
+								tip = tr(sh, "chat.autosend_offline_tip")
 							} else if busy {
-								tip = "正在设置自动发送计划…"
+								tip = tr(sh, "chat.autosend_setting_tip")
 							}
 							ui.ButtonBase().
 								Label(btnLabel).
@@ -2136,7 +2135,7 @@ func renderSideMessageActions(
 									_, sendAt := model.FormatRateLimitResumeButtonLabel(curInfo, clickLoc, time.Now())
 									go func(bID string, target time.Time) {
 										_, _ = sh.App.UpsertScheduledSend(sh.App.SessionContext(), bID, model.UpsertScheduledSendRequest{
-											Content: "继续",
+											Content: model.T("sched.autosend_default_msg"),
 											SendAt:  target,
 											Source:  "rate_limit_resume",
 										})
@@ -2166,8 +2165,8 @@ func renderSideMessageActions(
 			).Children(func() {
 				// Quote icon button
 				ui.ButtonBase().
-					Label("引用").
-					Tooltip("引用").
+					Label(tr(sh, "chat.quote")).
+					Tooltip(tr(sh, "chat.quote")).
 					Style(
 						s.Size(26),
 						s.Radius(7),
@@ -2189,8 +2188,8 @@ func renderSideMessageActions(
 
 				// Copy icon button (switches to semantic green checkmark for 1.2s on click)
 				ui.ButtonBase().
-					Label("复制").
-					Tooltip("复制").
+					Label(tr(sh, "common.copy")).
+					Tooltip(tr(sh, "common.copy")).
 					Style(
 						s.Size(26),
 						s.Radius(7),
@@ -2245,22 +2244,22 @@ func copyMessageToClipboard(sh *ShellUI, m protocol.MessageDTO, liveRun *model.A
 		ctx.Clipboard().SetText(content)
 		if sh.App.OnToast == nil {
 			ctx.AddToast(ui.Toast{
-				Title:       "已复制",
-				Description: "消息内容已复制到剪贴板",
+				Title:       trPeek(sh, "common.copied"),
+				Description: trPeek(sh, "chat.copied_msg_desc"),
 				Type:        "info",
 				Timeout:     3 * time.Second,
 			})
 		}
 	}
 	if sh.App.OnToast != nil {
-		sh.App.OnToast("已复制", "消息内容已复制到剪贴板", "info")
+		sh.App.OnToast(trPeek(sh, "common.copied"), trPeek(sh, "chat.copied_msg_desc"), "info")
 	}
 }
 
 func openExternalMarkdownLink(sh *ShellUI, rawURL string) {
 	if err := model.ValidateExternalCitationURL(rawURL); err != nil {
 		if sh != nil && sh.App != nil && sh.App.OnToast != nil {
-			sh.App.OnToast("无法打开链接", err.Error(), "warning")
+			sh.App.OnToast(trPeek(sh, "chat.cannot_open_link"), err.Error(), "warning")
 		}
 		return
 	}
@@ -2269,7 +2268,7 @@ func openExternalMarkdownLink(sh *ShellUI, rawURL string) {
 		opener = sh.OpenExternalURL
 	}
 	if err := opener(rawURL); err != nil && sh != nil && sh.App != nil && sh.App.OnToast != nil {
-		sh.App.OnToast("打开链接失败", err.Error(), "warning")
+		sh.App.OnToast(trPeek(sh, "widget.open_link_failed"), err.Error(), "warning")
 	}
 }
 

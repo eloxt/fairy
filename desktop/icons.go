@@ -125,22 +125,22 @@ var (
 	// 16 pure-path flat scene-symbol SVGs for non-Bot UI (OAuth connectors, summary_card, approval badges).
 	// Strictly decoupled from the 14 V2.17 3D Bot avatar shapes (bot3DShapePresets).
 	sceneSymbolPresets = []sceneSymbolPreset{
-		{ID: "spark", Name: "综合", SVG: mustLoadEmbeddedSVG("assets/avatars/spark.svg")},
-		{ID: "terminal", Name: "编程", SVG: mustLoadEmbeddedSVG("assets/avatars/terminal.svg")},
-		{ID: "feather", Name: "写作", SVG: mustLoadEmbeddedSVG("assets/avatars/feather.svg")},
-		{ID: "book", Name: "阅读", SVG: mustLoadEmbeddedSVG("assets/avatars/book.svg")},
-		{ID: "compass", Name: "探索", SVG: mustLoadEmbeddedSVG("assets/avatars/compass.svg")},
-		{ID: "bolt", Name: "速答", SVG: mustLoadEmbeddedSVG("assets/avatars/bolt.svg")},
-		{ID: "coffee", Name: "日常", SVG: mustLoadEmbeddedSVG("assets/avatars/coffee.svg")},
-		{ID: "bulb", Name: "灵感", SVG: mustLoadEmbeddedSVG("assets/avatars/bulb.svg")},
-		{ID: "globe", Name: "翻译", SVG: mustLoadEmbeddedSVG("assets/avatars/globe.svg")},
-		{ID: "calendar", Name: "日程", SVG: mustLoadEmbeddedSVG("assets/avatars/calendar.svg")},
-		{ID: "chart", Name: "数据", SVG: mustLoadEmbeddedSVG("assets/avatars/chart.svg")},
-		{ID: "wallet", Name: "财务", SVG: mustLoadEmbeddedSVG("assets/avatars/wallet.svg")},
-		{ID: "plane", Name: "旅行", SVG: mustLoadEmbeddedSVG("assets/avatars/plane.svg")},
-		{ID: "heart", Name: "健康", SVG: mustLoadEmbeddedSVG("assets/avatars/heart.svg")},
-		{ID: "music", Name: "创意", SVG: mustLoadEmbeddedSVG("assets/avatars/music.svg")},
-		{ID: "briefcase", Name: "工作", SVG: mustLoadEmbeddedSVG("assets/avatars/briefcase.svg")},
+		{ID: "spark", Name: "General", SVG: mustLoadEmbeddedSVG("assets/avatars/spark.svg")},
+		{ID: "terminal", Name: "Code", SVG: mustLoadEmbeddedSVG("assets/avatars/terminal.svg")},
+		{ID: "feather", Name: "Writing", SVG: mustLoadEmbeddedSVG("assets/avatars/feather.svg")},
+		{ID: "book", Name: "Reading", SVG: mustLoadEmbeddedSVG("assets/avatars/book.svg")},
+		{ID: "compass", Name: "Explore", SVG: mustLoadEmbeddedSVG("assets/avatars/compass.svg")},
+		{ID: "bolt", Name: "Quick", SVG: mustLoadEmbeddedSVG("assets/avatars/bolt.svg")},
+		{ID: "coffee", Name: "Daily", SVG: mustLoadEmbeddedSVG("assets/avatars/coffee.svg")},
+		{ID: "bulb", Name: "Ideas", SVG: mustLoadEmbeddedSVG("assets/avatars/bulb.svg")},
+		{ID: "globe", Name: "Translate", SVG: mustLoadEmbeddedSVG("assets/avatars/globe.svg")},
+		{ID: "calendar", Name: "Schedule", SVG: mustLoadEmbeddedSVG("assets/avatars/calendar.svg")},
+		{ID: "chart", Name: "Data", SVG: mustLoadEmbeddedSVG("assets/avatars/chart.svg")},
+		{ID: "wallet", Name: "Finance", SVG: mustLoadEmbeddedSVG("assets/avatars/wallet.svg")},
+		{ID: "plane", Name: "Travel", SVG: mustLoadEmbeddedSVG("assets/avatars/plane.svg")},
+		{ID: "heart", Name: "Health", SVG: mustLoadEmbeddedSVG("assets/avatars/heart.svg")},
+		{ID: "music", Name: "Creative", SVG: mustLoadEmbeddedSVG("assets/avatars/music.svg")},
+		{ID: "briefcase", Name: "Work", SVG: mustLoadEmbeddedSVG("assets/avatars/briefcase.svg")},
 	}
 
 	sceneSymbolMap = func() map[string]*ui.SVG {
@@ -364,7 +364,7 @@ func renderObsidianCloverMark(boxSize float32) ui.Element {
 	imgSize := boxSize / 0.805
 	radius := boxSize * 0.225
 	bmp := appBrandBitmap()
-	return ui.Box().Label("Fairy 品牌标识").Style(
+	return ui.Box().Label(tUI("a11y.brand_mark")).Style(
 		s.Size(boxSize),
 		s.Radius(radius),
 		s.Overflow(s.Clip),
