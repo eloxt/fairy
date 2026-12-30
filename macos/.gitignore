@@ -1,0 +1,16 @@
+# XcodeGen / Xcode build artifacts (never commit generated .xcodeproj)
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+build/
+.build/
+.swiftpm/
+*.xcuserstate
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+Local.xcconfig
+.DS_Store
