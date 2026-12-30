@@ -643,7 +643,8 @@ func renderInspectorForBot(
 								s.Padding(0, 8),
 								s.Background(elevatedSurfaceColor()),
 								s.BorderWidth(1),
-								s.BorderColor(s.Palette.Accent),
+								s.BorderColor(s.Palette.Border),
+								fairyInputFocusAttr(),
 							).
 							OnFocus(func(focused bool) {
 								hero.nameFocused = focused

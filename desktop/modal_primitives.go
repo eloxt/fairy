@@ -211,7 +211,7 @@ func modalLabelColor() s.Color {
 	return s.LightDark(s.Hex("#525252"), s.Hex("#B3B3B3"))
 }
 
-// modalInputStyle gives standard V6.1 32px r8 0.5dip text inputs inside modals.
+// modalInputStyle gives standard V6.1/V6.3 32px r8 0.5dip text inputs inside modals.
 func modalInputStyle() s.Attr {
 	return s.Of(
 		s.Width(s.Fill),
@@ -222,7 +222,7 @@ func modalInputStyle() s.Attr {
 		s.Background(elevatedSurfaceColor()),
 		s.BorderWidth(0.5),
 		s.BorderColor(hairlineDefaultColor()),
-		s.Focused(s.BorderColor(hairlineStrongColor())),
+		fairyHairlineInputFocusAttr(),
 	)
 }
 

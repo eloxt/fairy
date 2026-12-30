@@ -428,7 +428,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 
 						ui.Show(d.otherSelected, func() {
 							var inp *ui.TextInputElement
-							inp = ui.TextInput(d.otherText).
+							inp = fairyTextInput(d.otherText).
 								Placeholder("输入你的补充说明…").
 								OnSubmit(func() {
 									if inp != nil && inp.Composing() {

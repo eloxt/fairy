@@ -265,7 +265,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				})
 		})
 
-		// V6.0 Optical Floating Composer Dock (r16, 0.5dip hairline, Elevation 2 + restrained FocusWithin neutral halo)
+		// V6.3 Optical Floating Composer Dock (r16, 0.5dip hairline, Elevation 2 + 1.5dip zero-jitter FocusWithin ring)
 		ui.Column().Label("消息输入框容器").Style(
 			s.Width(s.Fill),
 			s.Radius(16),
@@ -273,33 +273,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 			s.BorderWidth(0.5),
 			s.BorderColor(hairlineDefaultColor()),
 			elevation2Shadow(),
-			s.FocusWithin(
-				s.BorderColor(hairlineStrongColor()),
-				s.Shadow(
-					s.BoxShadow{
-						Spread: 3,
-						Color:  s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.05)),
-					},
-					s.BoxShadow{
-						Y:     10,
-						Blur:  24,
-						Color: s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(0, 0, 0, 0.46)),
-					},
-					s.BoxShadow{
-						Y:     2,
-						Blur:  6,
-						Color: s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(0, 0, 0, 0.28)),
-					},
-					s.BoxShadow{
-						Y:     0.5,
-						Blur:  0,
-						Color: s.LightDark(s.RGBA(255, 255, 255, 0.85), s.RGBA(255, 255, 255, 0.07)),
-						Inset: true,
-					},
-				),
-			),
+			fairyFloatingCapsuleFocusAttr(),
 			s.Overflow(s.Clip),
-			ui.Animate(&ui.Transition{Colors: true, Shadow: true, Animation: animHover150}),
 		).Children(func() {
 			// Single-item Quote Preview Strip (#8: smooth 180ms vertical collapse/expand)
 			ui.Show(func() bool { return bindings.QuoteTarget.Get() != nil }, func() {

@@ -749,14 +749,11 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					s.Padding(10, 12),
 					s.Dynamic(func() s.Attr {
 						if len(validationMemo.Get().Blockers) > 0 || len(serverBlockersSig.Get()) > 0 {
-							return s.Of(
-								s.BorderColor(s.Palette.Danger),
-								s.Focused(s.BorderColor(s.Palette.Danger)),
-							)
+							return fairyInputErrorFocusAttr(false)
 						}
 						return s.Of(
 							s.BorderColor(promptEditorBorderColor()),
-							s.Focused(s.BorderColor(promptEditorFocusBorderColor())),
+							fairyInputFocusAttr(),
 						)
 					}),
 				)
@@ -1029,6 +1026,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				s.BorderColor(modalWellBorderColor()),
 				s.Radius(10),
 				s.Padding(12, 14),
+				fairyHairlineInputFocusAttr(),
 			)
 		},
 		FooterLeft: func() {

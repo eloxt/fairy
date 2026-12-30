@@ -548,11 +548,10 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					s.Background(elevatedSurfaceColor()),
 					s.BorderWidth(0.5),
 					s.BorderColor(hairlineDefaultColor()),
-					s.FocusWithin(s.BorderColor(hairlineStrongColor())),
 					elevation2Shadow(),
+					fairyFloatingCapsuleFocusAttr(),
 					s.Align(s.Center),
 					s.Gap(6),
-					ui.Animate(&ui.Transition{Colors: true, Animation: animHover140}),
 				).Children(func() {
 					// Single leading 1.6-stroke magnifying glass + borderless ui.TextInput + conditional 20x20 clear button
 					// inside the single 34px optical capsule — zero double border, zero duplicate magnifier.
@@ -589,7 +588,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 						s.FontSize(12.5),
 						s.SingleLine(true),
 						s.Hover(s.Background(s.Transparent)),
-						s.Focused(s.BorderWidth(0), s.Background(s.Transparent)),
+						s.Focused(s.BorderWidth(0), s.Background(s.Transparent), s.Shadow(s.BoxShadow{})),
 					)
 					chatSearchInputEl = ti.Element
 					ui.Show(func() bool { return searchQuery.Get() != "" }, func() {
