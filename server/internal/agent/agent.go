@@ -885,7 +885,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	// it stops immediately and returns a non-nil PendingApproval or PendingQuestion snapshot.
 	// In V2.11 SendMessageMode, send_message calls execute synchronously first (zero-latency bubble
 	// delivery) before business tools, while RoleTool messages are appended in strict original order.
-	executeToolBatch := func(stepNum int, assistantText string, calls []llm.ToolCall, appendToLastStep bool, rejectNonSendMessage bool) (*PendingApproval, *PendingQuestion, bool) {
+	// V2.11.1: Returns shortCircuitFinal=true when all safety guards pass for a final=true send_message batch.
+	executeToolBatch := func(stepNum int, assistantText string, calls []llm.ToolCall, appendToLastStep bool, rejectNonSendMessage bool) (*PendingApproval, *PendingQuestion, bool, bool) {
 		normCalls := append([]llm.ToolCall(nil), calls...)
 		var stepRec *store.MessageToolStep
 		if appendToLastStep && len(toolSteps) > 0 {
@@ -1043,36 +1044,82 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				otherIndices = append(otherIndices, i)
 			}
 		}
+		sendSchema := SendMessageToolDefinition().InputSchema
+		allOthersSilentHousekeeping := true
+		for _, idx := range otherIndices {
+			if !isSilentHousekeepingTool(normCalls[idx].Name) {
+				allOthersSilentHousekeeping = false
+				break
+			}
+		}
+		// Pre-repair and pre-parse send_message calls once so both the Phase 1 HasMoreToolWork
+		// candidate check and Phase 1 delivery reuse the exact same parsed result.
+		type parsedSendCall struct {
+			repaired json.RawMessage
+			repErr   error
+			args     SendMessageArgs
+			unmErr   error
+		}
+		parsedSends := make([]parsedSendCall, len(sendIndices))
+		for i, idx := range sendIndices {
+			repaired, _, repErr := RepairToolCallArguments(normCalls[idx].Arguments, sendSchema)
+			if repErr != nil {
+				parsedSends[i] = parsedSendCall{repErr: repErr}
+				continue
+			}
+			var args SendMessageArgs
+			unmErr := json.Unmarshal(repaired, &args)
+			parsedSends[i] = parsedSendCall{
+				repaired: repaired,
+				args:     args,
+				unmErr:   unmErr,
+			}
+		}
+		lastSendProbedFinal := false
+		if n := len(parsedSends); n > 0 {
+			last := parsedSends[n-1]
+			lastSendProbedFinal = last.repErr == nil && last.unmErr == nil && last.args.Final != nil && *last.args.Final
+		}
+		candidateShortCircuit := sendMessageMode &&
+			!appendToLastStep &&
+			!rejectNonSendMessage &&
+			len(sendIndices) > 0 &&
+			allOthersSilentHousekeeping &&
+			lastSendProbedFinal
 		hasMoreToolWork := len(otherIndices) > 0 && !rejectNonSendMessage
+		if candidateShortCircuit {
+			hasMoreToolWork = false
+		}
 
 		// Phase 1 (V2.11): Execute all send_message calls synchronously first (zero-latency delivery,
 		// 100% invisible to tool SSE/ToolTraces/status/approval).
-		sendSchema := SendMessageToolDefinition().InputSchema
-		for _, idx := range sendIndices {
+		sendSuccessCount := 0
+		lastSendFinal := false
+		for si, idx := range sendIndices {
 			if ctx.Err() != nil {
 				flushReadyOutcomes()
-				return nil, nil, true
+				return nil, nil, true, false
 			}
 			tc := normCalls[idx]
 			usedInTurn[ToolNameSendMessage] = true
+			parsed := parsedSends[si]
 
-			repaired, _, repErr := RepairToolCallArguments(tc.Arguments, sendSchema)
-			if repErr != nil {
+			if parsed.repErr != nil {
 				errPayload, _ := json.Marshal(map[string]any{
 					"ok":      false,
 					"error":   "invalid_arguments",
-					"message": fmt.Sprintf("%s 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", ToolNameSendMessage, repErr),
+					"message": fmt.Sprintf("%s 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", ToolNameSendMessage, parsed.repErr),
 				})
 				setOutcome(idx, tc.ID, tc.Name, string(errPayload), true, nil)
 				continue
 			}
-			tc.Arguments = repaired
+			tc.Arguments = parsed.repaired
 
-			var args SendMessageArgs
-			if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			if parsed.unmErr != nil {
 				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"invalid_arguments","message":"%s 参数必须是包含 content 字符串的合法 JSON 对象。"}`, ToolNameSendMessage), true, nil)
 				continue
 			}
+			args := parsed.args
 
 			cleanedContent := StripHiddenProtocolTags(args.Content)
 			if strings.TrimSpace(cleanedContent) == "" {
@@ -1099,7 +1146,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if sendErr != nil {
 					if ctx.Err() != nil {
 						flushReadyOutcomes()
-						return nil, nil, true
+						return nil, nil, true, false
 					}
 					errPayload, _ := json.Marshal(map[string]any{
 						"ok":      false,
@@ -1114,6 +1161,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			sentBubbleCount++
 			sentInCurrentSegment++
+			sendSuccessCount++
+			lastSendFinal = args.Final != nil && *args.Final
 			if strings.TrimSpace(out.MessageID) != "" {
 				lastBubbleMessageID = strings.TrimSpace(out.MessageID)
 			}
@@ -1131,10 +1180,11 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		}
 
 		// Phase 2: Execute remaining business tools in original relative order.
+		otherExecutedSuccessCount := 0
 		for _, idx := range otherIndices {
 			if ctx.Err() != nil {
 				flushReadyOutcomesBefore(idx)
-				return nil, nil, true
+				return nil, nil, true, false
 			}
 			tc := normCalls[idx]
 
@@ -1279,7 +1329,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						SentBubbleCount:           sentBubbleCount,
 						LastBubbleMessageID:       lastBubbleMessageID,
 						LastNotificationSummary:   lastSendNotificationSummary,
-					}, nil, false
+					}, nil, false, false
 				}
 			}
 
@@ -1386,7 +1436,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					SentBubbleCount:           sentBubbleCount,
 					LastBubbleMessageID:       lastBubbleMessageID,
 					LastNotificationSummary:   lastSendNotificationSummary,
-				}, false
+				}, false, false
 			}
 
 			if len(res.UIBlocks) > 0 {
@@ -1465,6 +1515,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			succeeded := !res.IsError && execErr == nil
+			if succeeded {
+				otherExecutedSuccessCount++
+			}
 			if !suppressToolSSE {
 				emit(protocol.SSEEventToolEnd, protocol.SSEToolEndPayload{
 					CallID:          tc.ID,
@@ -1527,14 +1580,22 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 		// Phase 3: Append all RoleTool messages in strict original assistant.ToolCalls order.
 		flushReadyOutcomes()
-		return nil, nil, false
+		shortCircuitFinal := sendMessageMode &&
+			!appendToLastStep &&
+			!rejectNonSendMessage &&
+			len(sendIndices) > 0 &&
+			sendSuccessCount == len(sendIndices) &&
+			lastSendFinal &&
+			allOthersSilentHousekeeping &&
+			otherExecutedSuccessCount == len(otherIndices)
+		return nil, nil, false, shortCircuitFinal
 	}
 
 	stepsRun := startStep - 1
 
 	// If resuming from a paused approval/question step that had trailing tool calls, drain them first.
 	if len(req.PendingToolCalls) > 0 && (e.registry != nil || sendMessageMode) {
-		pending, pendingQ, canceled := executeToolBatch(stepsRun, "", req.PendingToolCalls, true, false)
+		pending, pendingQ, canceled, _ := executeToolBatch(stepsRun, "", req.PendingToolCalls, true, false)
 		if canceled {
 			return stoppedResult(stepsRun), nil
 		}
@@ -2092,7 +2153,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			wasForceFinal := forceFinalStep
 			rejectOthers := forceFinalStep || step == maxSteps
-			pending, pendingQ, canceled := executeToolBatch(step, stepText.String(), toolCalls, false, rejectOthers)
+			pending, pendingQ, canceled, shortCircuitFinal := executeToolBatch(step, stepText.String(), toolCalls, false, rejectOthers)
 			if canceled {
 				return stoppedResult(stepsRun), nil
 			}
@@ -2148,7 +2209,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					PendingQuestion:           pendingQ,
 				}, nil
 			}
-			if step == maxSteps || (forceFinalStep && (sentInCurrentSegment > 0 || (wasForceFinal && sentBubbleCount > 0))) {
+			if shortCircuitFinal || step == maxSteps || (forceFinalStep && (sentInCurrentSegment > 0 || (wasForceFinal && sentBubbleCount > 0))) {
 				break
 			}
 			continue
@@ -2166,7 +2227,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			ReasoningItems: stepReasoningItems,
 		})
 
-		pending, pendingQ, canceled := executeToolBatch(step, stepText.String(), toolCalls, false, false)
+		pending, pendingQ, canceled, _ := executeToolBatch(step, stepText.String(), toolCalls, false, false)
 		if canceled {
 			return stoppedResult(stepsRun), nil
 		}
@@ -2304,6 +2365,19 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		TotalCost:                 totalCost,
 		Steps:                     stepsRun,
 	}, nil
+}
+
+// isSilentHousekeepingTool reports whether a normalized tool name belongs to the
+// V2.11.1 strict silent housekeeping write-state allowlist that may co-execute
+// with send_message(final=true) and still permit terminal short-circuit when successful.
+// Read/search/external/client/approval/question/rich-UI tools MUST NEVER be added here.
+func isSilentHousekeepingTool(name string) bool {
+	switch name {
+	case "memory_upsert", "memory_forget", "todo_write":
+		return true
+	default:
+		return false
+	}
 }
 
 func buildSSEErrorPayload(err error) any {

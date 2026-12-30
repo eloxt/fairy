@@ -21,6 +21,9 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 	if len(res.SHA256Prefix) != 16 {
 		t.Fatalf("expected 16-char sha256 prefix, got %q", res.SHA256Prefix)
 	}
+	if res.SHA256Prefix != "bf5d9e792b61b265" {
+		t.Fatalf("DefaultSystemPromptTemplate SHA256 prefix mismatch: got %q want %q", res.SHA256Prefix, "bf5d9e792b61b265")
+	}
 	if res.RuneCount != utf8.RuneCountInString(DefaultSystemPromptTemplate) {
 		t.Fatalf("rune count mismatch: got %d want %d", res.RuneCount, utf8.RuneCountInString(DefaultSystemPromptTemplate))
 	}
@@ -30,6 +33,7 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 		"## 1. Communication Style & Core Principles",
 		"do NOT include `[1]`/`[2]` citation markers or list reference websites/URLs",
 		"## 2. Visible Output (`send_message`) & Live Status (`<fairy_status>`)",
+		"**Always set `final` on `send_message`**",
 		"## 3. Context, Attachments, Conversation Search & Memory",
 		"Proactive Conversation Search (`search_conversations`)",
 		"Lossless Summary Pointer Recall",
