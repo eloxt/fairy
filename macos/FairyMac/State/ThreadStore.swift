@@ -97,6 +97,8 @@ public final class ThreadStore {
 
     public let session: AppSessionController
     public private(set) var threadsByBotID: [String: BotThreadState] = [:]
+    public private(set) var inFlightQuestionIDs: Set<String> = []
+    public private(set) var inFlightApprovalIDs: Set<String> = []
 
     private var runStreamTasks: [String: Task<Void, Never>] = [:]
     private var activeRunIDByBot: [String: String] = [:]
@@ -422,8 +424,15 @@ public final class ThreadStore {
         questionID: String,
         answers: [ToolQuestionAnswerDTO]
     ) async {
-        guard let client = try? session.activeAPIClient() else { return }
         let thread = state(for: botID)
+        guard !inFlightQuestionIDs.contains(questionID) else { return }
+        inFlightQuestionIDs.insert(questionID)
+        thread.bumpVersion()
+        defer {
+            inFlightQuestionIDs.remove(questionID)
+            thread.bumpVersion()
+        }
+        guard let client = try? session.activeAPIClient() else { return }
         do {
             let resp = try await client.answerToolQuestion(
                 id: questionID,
@@ -440,8 +449,15 @@ public final class ThreadStore {
     }
 
     public func skipQuestion(botID: String, questionID: String) async {
-        guard let client = try? session.activeAPIClient() else { return }
         let thread = state(for: botID)
+        guard !inFlightQuestionIDs.contains(questionID) else { return }
+        inFlightQuestionIDs.insert(questionID)
+        thread.bumpVersion()
+        defer {
+            inFlightQuestionIDs.remove(questionID)
+            thread.bumpVersion()
+        }
+        guard let client = try? session.activeAPIClient() else { return }
         do {
             let resp = try await client.cancelToolQuestion(id: questionID)
             thread.ledger.applyQuestionUpdate(resp.question)
@@ -459,8 +475,15 @@ public final class ThreadStore {
         approvalID: String,
         rememberForTurn: Bool
     ) async {
-        guard let client = try? session.activeAPIClient() else { return }
         let thread = state(for: botID)
+        guard !inFlightApprovalIDs.contains(approvalID) else { return }
+        inFlightApprovalIDs.insert(approvalID)
+        thread.bumpVersion()
+        defer {
+            inFlightApprovalIDs.remove(approvalID)
+            thread.bumpVersion()
+        }
+        guard let client = try? session.activeAPIClient() else { return }
         do {
             let resp = try await client.approveToolApproval(
                 id: approvalID,
@@ -480,8 +503,15 @@ public final class ThreadStore {
     }
 
     public func cancelToolApproval(botID: String, approvalID: String) async {
-        guard let client = try? session.activeAPIClient() else { return }
         let thread = state(for: botID)
+        guard !inFlightApprovalIDs.contains(approvalID) else { return }
+        inFlightApprovalIDs.insert(approvalID)
+        thread.bumpVersion()
+        defer {
+            inFlightApprovalIDs.remove(approvalID)
+            thread.bumpVersion()
+        }
+        guard let client = try? session.activeAPIClient() else { return }
         do {
             let resp = try await client.cancelToolApproval(id: approvalID)
             thread.ledger.applyApprovalUpdate(resp.approval)
@@ -495,8 +525,15 @@ public final class ThreadStore {
     }
 
     public func stopToolApproval(botID: String, approvalID: String) async {
-        guard let client = try? session.activeAPIClient() else { return }
         let thread = state(for: botID)
+        guard !inFlightApprovalIDs.contains(approvalID) else { return }
+        inFlightApprovalIDs.insert(approvalID)
+        thread.bumpVersion()
+        defer {
+            inFlightApprovalIDs.remove(approvalID)
+            thread.bumpVersion()
+        }
+        guard let client = try? session.activeAPIClient() else { return }
         do {
             let resp = try await client.stopToolApproval(id: approvalID)
             thread.ledger.applyApprovalUpdate(resp.approval)
@@ -763,9 +800,16 @@ public final class ThreadStore {
                 guard !Task.isCancelled else { return }
             } catch FairyAPIError.unauthorized {
                 flushAllPending()
-                runLastEventIDByKey.removeValue(forKey: streamKey)
                 await session.handleForegroundRecovery()
-                return
+                guard !Task.isCancelled else { return }
+                if !session.isAuthenticated {
+                    thread.ledger.applyRunError(runID: runID)
+                    thread.activeStreamingMessageID = nil
+                    runLastEventIDByKey.removeValue(forKey: streamKey)
+                    thread.bumpVersion()
+                    terminatedCleanly = true
+                    return
+                }
             } catch {
                 if Task.isCancelled { return }
                 flushAllPending()

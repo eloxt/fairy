@@ -317,6 +317,39 @@ final class SidebarAndShellTests: XCTestCase {
             )
         )
 
+        // Blocked when host view is hidden or inside a hidden ancestor (R2-P2-3).
+        XCTAssertFalse(
+            QuestionHotkeyGuard.shouldIntercept(
+                modifierFlags: [],
+                hostWindow: mainWindow,
+                keyWindow: mainWindow,
+                modalWindow: nil,
+                isActiveCardOwner: true,
+                isHostHidden: true
+            )
+        )
+
+        // R2-P2-3: Historical before_seq question mounted AFTER bottom latest pending card must NOT steal hotkeys.
+        ActiveQuestionHotkeyRegistry.shared.resetForTesting()
+        let latestCard = UUID()
+        let olderHistoryCard = UUID()
+        let liveStreamingCard = UUID()
+        let tOld = Date(timeIntervalSince1970: 1_700_000_000)
+        let tNew = Date(timeIntervalSince1970: 1_700_000_500)
+        let tLive = Date(timeIntervalSince1970: 1_700_001_000)
+
+        ActiveQuestionHotkeyRegistry.shared.register(token: latestCard, window: mainWindow, messageSeq: 42, timestamp: tNew)
+        ActiveQuestionHotkeyRegistry.shared.register(token: olderHistoryCard, window: mainWindow, messageSeq: 10, timestamp: tOld)
+        XCTAssertTrue(ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: latestCard, in: mainWindow))
+        XCTAssertFalse(ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: olderHistoryCard, in: mainWindow))
+
+        // Live streaming card (seq == 0, newer timestamp) also beats older persisted history card mounted after it.
+        ActiveQuestionHotkeyRegistry.shared.resetForTesting()
+        ActiveQuestionHotkeyRegistry.shared.register(token: liveStreamingCard, window: mainWindow, messageSeq: 0, timestamp: tLive)
+        ActiveQuestionHotkeyRegistry.shared.register(token: olderHistoryCard, window: mainWindow, messageSeq: 10, timestamp: tOld)
+        XCTAssertTrue(ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: liveStreamingCard, in: mainWindow))
+        XCTAssertFalse(ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: olderHistoryCard, in: mainWindow))
+
         // Blocked when firstResponder is an NSTextView (e.g., Composer or Find field).
         let editor = FairyComposerTextView()
         mainWindow.contentView?.addSubview(editor)

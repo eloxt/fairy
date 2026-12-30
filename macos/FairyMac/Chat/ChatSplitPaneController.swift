@@ -35,7 +35,10 @@ public final class ChatSplitPaneController: NSViewController {
     public init(session: AppSessionController, workspaceStore: WorkspaceStore) {
         self.session = session
         self.workspaceStore = workspaceStore
-        self.messageScrollController = MessageScrollController(session: session)
+        self.messageScrollController = MessageScrollController(
+            session: session,
+            threadStore: workspaceStore.threadStore
+        )
         self.findBarController = InChatFindBarController(session: session)
         self.composerView = ComposerContainerView(session: session)
         super.init(nibName: nil, bundle: nil)

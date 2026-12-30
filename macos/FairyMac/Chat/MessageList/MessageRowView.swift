@@ -25,6 +25,7 @@ public final class MessageRowView: NSView {
 
     public let rowKey: String
     public let session: AppSessionController
+    public let threadStore: ThreadStore?
     public let callbacks: MessageRowCallbacks
     public var onRowHeightChanged: ((String) -> Void)?
 
@@ -53,9 +54,15 @@ public final class MessageRowView: NSView {
 
     public override var isFlipped: Bool { true }
 
-    public init(rowKey: String, session: AppSessionController, callbacks: MessageRowCallbacks) {
+    public init(
+        rowKey: String,
+        session: AppSessionController,
+        threadStore: ThreadStore? = nil,
+        callbacks: MessageRowCallbacks
+    ) {
         self.rowKey = rowKey
         self.session = session
+        self.threadStore = threadStore
         self.callbacks = callbacks
         super.init(frame: .zero)
         wantsLayer = true
@@ -221,7 +228,10 @@ public final class MessageRowView: NSView {
         }
     }
 
-    public func pulseHighlight(durationNanoseconds: UInt64 = 1_200_000_000) {
+    public func pulseHighlight(
+        durationNanoseconds: UInt64 = 1_200_000_000,
+        onCompleted: (@MainActor () -> Void)? = nil
+    ) {
         highlightPulseGeneration &+= 1
         let gen = highlightPulseGeneration
         setHighlighted(true)
@@ -229,6 +239,7 @@ public final class MessageRowView: NSView {
             try? await Task.sleep(nanoseconds: durationNanoseconds)
             guard let self, self.highlightPulseGeneration == gen, self.isHighlighted else { return }
             self.setHighlighted(false)
+            onCompleted?()
         }
     }
 
@@ -316,6 +327,7 @@ public final class MessageRowView: NSView {
             if hasRichCards {
                 let root = MessageRichCardsStackView(
                     session: session,
+                    threadStore: threadStore,
                     message: msg,
                     onSubmitQuestion: callbacks.onSubmitQuestion,
                     onSkipQuestion: callbacks.onSkipQuestion,

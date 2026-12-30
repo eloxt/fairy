@@ -346,6 +346,7 @@ public final class MessageScrollController: NSViewController {
     public static let offscreenReflowFrameBudgetSeconds: TimeInterval = 0.004
 
     public let session: AppSessionController
+    public let threadStore: ThreadStore?
     public var callbacks: MessageRowCallbacks
 
     public private(set) var anchorStateMachine = ScrollAnchorStateMachine()
@@ -369,15 +370,21 @@ public final class MessageScrollController: NSViewController {
     private var offscreenReflowQueue: [String] = []
     private var offscreenReflowTask: Task<Void, Never>?
     private var pendingLoadOlderTriggered: Bool = false
-    private var highlightedRowKey: String?
+    public private(set) var highlightedRowKey: String?
+    private var highlightGeneration: UInt64 = 0
 
     private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
     private nonisolated(unsafe) var willLiveScrollObserver: NSObjectProtocol?
     private nonisolated(unsafe) var didLiveScrollObserver: NSObjectProtocol?
     private nonisolated(unsafe) var frameObserver: NSObjectProtocol?
 
-    public init(session: AppSessionController, callbacks: MessageRowCallbacks = MessageRowCallbacks()) {
+    public init(
+        session: AppSessionController,
+        threadStore: ThreadStore? = nil,
+        callbacks: MessageRowCallbacks = MessageRowCallbacks()
+    ) {
         self.session = session
+        self.threadStore = threadStore
         self.callbacks = callbacks
         super.init(nibName: nil, bundle: nil)
     }
@@ -534,6 +541,7 @@ public final class MessageScrollController: NSViewController {
                 row = MessageRowView(
                     rowKey: keyed.id,
                     session: session,
+                    threadStore: threadStore,
                     callbacks: callbacks
                 )
                 row.onRowHeightChanged = { [weak self] _ in
@@ -611,8 +619,10 @@ public final class MessageScrollController: NSViewController {
     }
 
     /// Jumps to a matching message row (used by `Cmd+F` In-Chat Find Bar) and triggers highlight pulse.
-    public func jumpToMessage(rowKey: String) {
+    public func jumpToMessage(rowKey: String, highlightDurationNanoseconds: UInt64 = 1_200_000_000) {
         guard let row = retainedRows[rowKey] else { return }
+        highlightGeneration &+= 1
+        let gen = highlightGeneration
         if let previousKey = highlightedRowKey, previousKey != rowKey {
             retainedRows[previousKey]?.setHighlighted(false)
         }
@@ -631,7 +641,12 @@ public final class MessageScrollController: NSViewController {
         }
         CATransaction.commit()
 
-        row.pulseHighlight()
+        row.pulseHighlight(durationNanoseconds: highlightDurationNanoseconds) { [weak self] in
+            guard let self,
+                  self.highlightGeneration == gen,
+                  self.highlightedRowKey == rowKey else { return }
+            self.highlightedRowKey = nil
+        }
         let dist = currentDistanceFromBottom()
         anchorStateMachine.completeJumpToMessage(distanceFromBottom: dist)
         updateHoverClampingForVisibleRows()
@@ -639,6 +654,7 @@ public final class MessageScrollController: NSViewController {
     }
 
     public func clearFindHighlight() {
+        highlightGeneration &+= 1
         guard let key = highlightedRowKey else { return }
         highlightedRowKey = nil
         retainedRows[key]?.setHighlighted(false)

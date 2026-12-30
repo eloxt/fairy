@@ -781,14 +781,27 @@ final class StreamingScrollAnchorTests: XCTestCase {
 
         scroll.jumpToMessage(rowKey: "s:m1")
         XCTAssertTrue(row1.isHighlighted)
-        scroll.jumpToMessage(rowKey: "s:m2")
+        scroll.jumpToMessage(rowKey: "s:m2", highlightDurationNanoseconds: 40_000_000)
         XCTAssertFalse(row1.isHighlighted, "Switching Cmd+F match must immediately clear previous row highlight")
         XCTAssertTrue(row2.isHighlighted)
+        XCTAssertEqual(scroll.highlightedRowKey, "s:m2")
 
-        row2.pulseHighlight(durationNanoseconds: 40_000_000)
-        XCTAssertTrue(row2.isHighlighted)
-        try await Task.sleep(nanoseconds: 80_000_000)
+        // R2-P1-2: After 1.2s (40ms in test) fade-out completes, highlightedRowKey resets to nil
+        // and subsequent applySnapshot while Find Bar stays open must NEVER re-light the faded row.
+        try await Task.sleep(nanoseconds: 90_000_000)
         XCTAssertFalse(row2.isHighlighted, "pulseHighlight must auto-fade after duration")
+        XCTAssertNil(scroll.highlightedRowKey, "highlightedRowKey must clear when pulse fade-out completes")
+        scroll.applySnapshot(
+            bot: nil,
+            messages: [
+                KeyedMessage(id: "s:m1", message: m1, displayContent: m1.content),
+                KeyedMessage(id: "s:m2", message: m2, displayContent: m2.content)
+            ],
+            isStreaming: false,
+            statusText: nil,
+            hasMoreBefore: false
+        )
+        XCTAssertFalse(row2.isHighlighted, "Subsequent applySnapshot after pulse fade-out must keep row unhighlighted")
 
         // 3. P1-11: Background bot .runFinished marks needsRefresh = true.
         let ws = WorkspaceStore(session: session, threadStore: threadStore, defaults: defaults)
@@ -798,5 +811,329 @@ final class StreamingScrollAnchorTests: XCTestCase {
         let finishedJSON = #"{"event":"run_finished","user_id":"u-fast","change_seq":10,"timestamp":"2026-12-30T10:03:00Z","data":{"bot_id":"bot-B","run_id":"r-bg","status":"completed","preview":"Done!"}}"#
         await ws.handleRawSyncSSEEvent(SSEEvent(id: "10", event: "run_finished", data: finishedJSON))
         XCTAssertTrue(threadStore.state(for: "bot-B").needsRefresh)
+    }
+
+    // MARK: - 10. R2-P1-1 Question & Approval Failure Releases In-Flight Lock + R2-P2-1 Unauthorized Stream Cleanup/Resume
+
+    @MainActor
+    func testQuestionAndApprovalFailureReleasesInFlightLockAndAllowsRetry() async throws {
+        struct MockQuestionDecisionPayload: Codable {
+            let question: QuestionDTO
+            let runID: String?
+            enum CodingKeys: String, CodingKey {
+                case question
+                case runID = "run_id"
+            }
+        }
+
+        final class FlakyCardTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private let loginData: Data
+            private let questionSuccessData: Data
+            private let approvalSuccessData: Data
+            private var questionAttempts = 0
+            private var approvalAttempts = 0
+
+            init(loginData: Data, questionSuccessData: Data, approvalSuccessData: Data) {
+                self.loginData = loginData
+                self.questionSuccessData = questionSuccessData
+                self.approvalSuccessData = approvalSuccessData
+            }
+
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                switch request.url.path {
+                case "/v1/auth/login":
+                    return HTTPResponse(statusCode: 200, body: loginData)
+                case "/v1/questions/q-1/answer":
+                    let attempt = lock.withLock {
+                        questionAttempts += 1
+                        return questionAttempts
+                    }
+                    if attempt == 1 {
+                        return HTTPResponse(statusCode: 500, body: Data(#"{"error":{"code":"ERR_INTERNAL","message":"server error"}}"#.utf8))
+                    }
+                    return HTTPResponse(statusCode: 200, body: questionSuccessData)
+                case "/v1/approvals/a-1/approve":
+                    let attempt = lock.withLock {
+                        approvalAttempts += 1
+                        return approvalAttempts
+                    }
+                    if attempt == 1 {
+                        throw FairyAPIError.transportError("network offline")
+                    }
+                    return HTTPResponse(statusCode: 200, body: approvalSuccessData)
+                default:
+                    return HTTPResponse(statusCode: 404)
+                }
+            }
+
+            func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+                try await send(request)
+            }
+
+            func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+                HTTPStreamResponse(statusCode: 200, headers: [:], chunks: AsyncThrowingStream { $0.finish() })
+            }
+        }
+
+        let suite = "com.eloxt.fairy.tests.cards.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let user = UserDTO(
+            id: "u-card",
+            email: "card@fairy.test",
+            nickname: "Card",
+            role: .user,
+            status: .active,
+            tokenVersion: 1,
+            createdAt: now,
+            updatedAt: now
+        )
+        let loginData = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: AuthResponse(
+                    accessToken: "acc-card",
+                    accessExpiresAt: now.addingTimeInterval(3600),
+                    refreshToken: "ref-card",
+                    refreshExpiresAt: now.addingTimeInterval(86400),
+                    user: user
+                ),
+                error: nil
+            )
+        )
+
+        let pendingQuestion = QuestionDTO(id: "q-1", botID: "bot-1", messageID: "m-card", status: .pending, createdAt: now, updatedAt: now)
+        let answeredQuestion = QuestionDTO(id: "q-1", botID: "bot-1", messageID: "m-card", status: .answered, createdAt: now, updatedAt: now)
+        let pendingApproval = ToolApprovalDTO(
+            id: "a-1",
+            botID: "bot-1",
+            messageID: "m-card",
+            toolName: "run_cmd",
+            humanTitle: "Run command",
+            riskLevel: .write,
+            status: .pending,
+            createdAt: now,
+            updatedAt: now
+        )
+        let approvedApproval = ToolApprovalDTO(
+            id: "a-1",
+            botID: "bot-1",
+            messageID: "m-card",
+            toolName: "run_cmd",
+            humanTitle: "Run command",
+            riskLevel: .write,
+            status: .succeeded,
+            createdAt: now,
+            updatedAt: now
+        )
+
+        let questionSuccessData = try FairyJSON.encoder.encode(
+            APIResponse(data: MockQuestionDecisionPayload(question: answeredQuestion, runID: nil), error: nil)
+        )
+        let approvalSuccessData = try FairyJSON.encoder.encode(
+            APIResponse(data: ApprovalDecisionResponse(approval: approvedApproval, runID: nil), error: nil)
+        )
+
+        let transport = FlakyCardTransport(
+            loginData: loginData,
+            questionSuccessData: questionSuccessData,
+            approvalSuccessData: approvalSuccessData
+        )
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults),
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await session.login(email: "card@fairy.test", password: "password123")
+
+        let threadStore = ThreadStore(session: session)
+        let initialMsg = MessageDTO(
+            id: "m-card",
+            botID: "bot-1",
+            userID: "u-card",
+            seq: 1,
+            role: .assistant,
+            content: "Need input",
+            status: .completed,
+            approvals: [pendingApproval],
+            questions: [pendingQuestion],
+            createdAt: now,
+            updatedAt: now
+        )
+        threadStore.applySyncedMessage(initialMsg)
+
+        // 1. Question submit: attempt 1 fails with 500 -> inFlightQuestionIDs clears immediately; attempt 2 succeeds.
+        await threadStore.submitQuestionAnswer(botID: "bot-1", questionID: "q-1", answers: [])
+        XCTAssertFalse(threadStore.inFlightQuestionIDs.contains("q-1"), "Failed question submit must clear inFlightQuestionIDs immediately")
+        XCTAssertEqual(threadStore.state(for: "bot-1").ledger.orderedMessages.first?.questions?.first?.status, ToolQuestionStatus.pending)
+
+        await threadStore.submitQuestionAnswer(botID: "bot-1", questionID: "q-1", answers: [])
+        XCTAssertFalse(threadStore.inFlightQuestionIDs.contains("q-1"))
+        XCTAssertEqual(threadStore.state(for: "bot-1").ledger.orderedMessages.first?.questions?.first?.status, ToolQuestionStatus.answered)
+
+        // 2. Approval decision: attempt 1 fails with transport error -> inFlightApprovalIDs clears immediately; attempt 2 succeeds.
+        await threadStore.approveToolApproval(botID: "bot-1", approvalID: "a-1", rememberForTurn: false)
+        XCTAssertFalse(threadStore.inFlightApprovalIDs.contains("a-1"), "Failed approval decision must clear inFlightApprovalIDs immediately")
+        XCTAssertEqual(threadStore.state(for: "bot-1").ledger.orderedMessages.first?.approvals?.first?.status, ToolApprovalStatus.pending)
+
+        await threadStore.approveToolApproval(botID: "bot-1", approvalID: "a-1", rememberForTurn: false)
+        XCTAssertFalse(threadStore.inFlightApprovalIDs.contains("a-1"))
+        XCTAssertEqual(threadStore.state(for: "bot-1").ledger.orderedMessages.first?.approvals?.first?.status, ToolApprovalStatus.succeeded)
+    }
+
+    @MainActor
+    func testConsumeRunStreamUnauthorizedRecoversOrClearsStreamingState() async throws {
+        final class UnauthStreamTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _send: @Sendable (HTTPRequest) async throws -> HTTPResponse
+            private var _stream: @Sendable (HTTPRequest, Int) async throws -> HTTPStreamResponse
+            private var streamCount = 0
+
+            init(
+                send: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse,
+                stream: @escaping @Sendable (HTTPRequest, Int) async throws -> HTTPStreamResponse
+            ) {
+                self._send = send
+                self._stream = stream
+            }
+
+            func reset(
+                send: @escaping @Sendable (HTTPRequest) async throws -> HTTPResponse,
+                stream: @escaping @Sendable (HTTPRequest, Int) async throws -> HTTPStreamResponse
+            ) {
+                lock.withLock {
+                    _send = send
+                    _stream = stream
+                    streamCount = 0
+                }
+            }
+
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                let h = lock.withLock { _send }
+                return try await h(request)
+            }
+
+            func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+                try await send(request)
+            }
+
+            func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+                let (h, idx) = lock.withLock { () -> (@Sendable (HTTPRequest, Int) async throws -> HTTPStreamResponse, Int) in
+                    streamCount += 1
+                    return (_stream, streamCount)
+                }
+                return try await h(request, idx)
+            }
+        }
+
+        let suite = "com.eloxt.fairy.tests.unauthstream.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let user = UserDTO(
+            id: "u-unauth",
+            email: "unauth@fairy.test",
+            nickname: "Unauth",
+            role: .user,
+            status: .active,
+            tokenVersion: 1,
+            createdAt: now,
+            updatedAt: now
+        )
+        let loginData = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: AuthResponse(
+                    accessToken: "acc-u",
+                    accessExpiresAt: now.addingTimeInterval(3600),
+                    refreshToken: "ref-u",
+                    refreshExpiresAt: now.addingTimeInterval(86400),
+                    user: user
+                ),
+                error: nil
+            )
+        )
+        let meData = try FairyJSON.encoder.encode(
+            APIResponse(data: MeResponse(user: user, activeModelSupportsVision: true), error: nil)
+        )
+
+        // Case A: stream throws .unauthorized once, foreground recovery keeps session authenticated -> reconnects & completes cleanly.
+        let transport = UnauthStreamTransport(
+            send: { req in
+                switch req.url.path {
+                case "/v1/auth/login": return HTTPResponse(statusCode: 200, body: loginData)
+                case "/v1/auth/me": return HTTPResponse(statusCode: 200, body: meData)
+                default: return HTTPResponse(statusCode: 200, body: Data(#"{"data":{"messages":[],"has_more_before":false}}"#.utf8))
+                }
+            },
+            stream: { _, attempt in
+                if attempt == 1 {
+                    throw FairyAPIError.unauthorized
+                }
+                let sse = """
+                id: u-1
+                event: status
+                data: {"event":"status","run_id":"run-recover","timestamp":"2026-12-30T10:10:00Z","data":{"bot_id":"bot-u","message_id":"m-rec","text":"Resumed"}}
+
+                id: u-2
+                event: delta
+                data: {"event":"delta","run_id":"run-recover","timestamp":"2026-12-30T10:10:01Z","data":{"text":"Recovered!"}}
+
+                id: u-3
+                event: done
+                data: {"event":"done","run_id":"run-recover","timestamp":"2026-12-30T10:10:02Z","data":{}}
+                """ + "\n\n"
+                return HTTPStreamResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    chunks: AsyncThrowingStream { cont in
+                        cont.yield(Data(sse.utf8))
+                        cont.finish()
+                    }
+                )
+            }
+        )
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults),
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await session.login(email: "unauth@fairy.test", password: "password123")
+
+        let threadStore = ThreadStore(
+            session: session,
+            maxStreamReconnectAttempts: 3,
+            streamReconnectBaseBackoffNanoseconds: 5_000_000
+        )
+        threadStore.attachToActiveRunIfNeeded(botID: "bot-u", runID: "run-recover")
+        for _ in 0..<60 where threadStore.state(for: "bot-u").isStreaming {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(session.isAuthenticated)
+        XCTAssertFalse(threadStore.state(for: "bot-u").isStreaming)
+        XCTAssertEqual(threadStore.state(for: "bot-u").ledger.orderedMessages.first(where: { $0.id == "m-rec" })?.content, "Recovered!")
+
+        // Case B: stream throws .unauthorized and session is revoked (401 on /auth/me & /auth/refresh) -> clears activeRunID & activeStreamingMessageID.
+        transport.reset(
+            send: { _ in HTTPResponse(statusCode: 401) },
+            stream: { _, _ in throw FairyAPIError.unauthorized }
+        )
+        threadStore.state(for: "bot-u").activeStreamingMessageID = "m-zombie"
+        threadStore.attachToActiveRunIfNeeded(botID: "bot-u", runID: "run-revoked")
+        for _ in 0..<60 where threadStore.state(for: "bot-u").isStreaming {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(session.isAuthenticated)
+        XCTAssertFalse(threadStore.state(for: "bot-u").isStreaming, "Logged-out unauthorized stream must clear activeRunID")
+        XCTAssertNil(threadStore.state(for: "bot-u").activeStreamingMessageID, "Logged-out unauthorized stream must clear activeStreamingMessageID")
     }
 }

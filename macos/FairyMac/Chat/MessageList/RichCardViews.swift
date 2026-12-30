@@ -32,6 +32,7 @@ public struct SystemEventRowSwiftUIView: View {
 /// Composite SwiftUI leaf view hosted inside `NSHostingView` for rich message attachments/cards.
 public struct MessageRichCardsStackView: View {
     public let session: AppSessionController
+    public let threadStore: ThreadStore?
     public let message: MessageDTO
     public let onSubmitQuestion: (String, [ToolQuestionAnswerDTO]) -> Void
     public let onSkipQuestion: (String) -> Void
@@ -41,6 +42,7 @@ public struct MessageRichCardsStackView: View {
 
     public init(
         session: AppSessionController,
+        threadStore: ThreadStore? = nil,
         message: MessageDTO,
         onSubmitQuestion: @escaping (String, [ToolQuestionAnswerDTO]) -> Void,
         onSkipQuestion: @escaping (String) -> Void,
@@ -49,6 +51,7 @@ public struct MessageRichCardsStackView: View {
         onStopTool: @escaping (String) -> Void
     ) {
         self.session = session
+        self.threadStore = threadStore
         self.message = message
         self.onSubmitQuestion = onSubmitQuestion
         self.onSkipQuestion = onSkipQuestion
@@ -84,6 +87,8 @@ public struct MessageRichCardsStackView: View {
                 ForEach(questions) { question in
                     AskUserQuestionCardView(
                         question: question,
+                        messageSeq: message.seq,
+                        threadStore: threadStore,
                         l10n: session.languageCoordinator,
                         onSubmit: { answers in onSubmitQuestion(question.id, answers) },
                         onSkip: { onSkipQuestion(question.id) }
@@ -96,6 +101,7 @@ public struct MessageRichCardsStackView: View {
                     ToolApprovalCardView(
                         approval: approval,
                         session: session,
+                        threadStore: threadStore,
                         l10n: session.languageCoordinator,
                         onApprove: { remember in onApproveTool(approval.id, remember) },
                         onCancel: { onCancelTool(approval.id) },
@@ -573,6 +579,8 @@ public struct TodoWriteCardView: View {
 
 public struct AskUserQuestionCardView: View {
     public let question: QuestionDTO
+    public let messageSeq: Int64
+    public let threadStore: ThreadStore?
     public let l10n: LanguageCoordinator
     public let onSubmit: @MainActor ([ToolQuestionAnswerDTO]) -> Void
     public let onSkip: @MainActor () -> Void
@@ -580,19 +588,26 @@ public struct AskUserQuestionCardView: View {
     @State private var currentIndex: Int = 0
     @State private var selectedByQuestionID: [String: Set<String>] = [:]
     @State private var customTextByQuestionID: [String: String] = [:]
-    @State private var isSubmitting: Bool = false
     @FocusState private var isCustomInputFocused: Bool
 
     public init(
         question: QuestionDTO,
+        messageSeq: Int64 = 0,
+        threadStore: ThreadStore? = nil,
         l10n: LanguageCoordinator,
         onSubmit: @escaping @MainActor ([ToolQuestionAnswerDTO]) -> Void,
         onSkip: @escaping @MainActor () -> Void
     ) {
         self.question = question
+        self.messageSeq = messageSeq
+        self.threadStore = threadStore
         self.l10n = l10n
         self.onSubmit = onSubmit
         self.onSkip = onSkip
+    }
+
+    private var isSubmitting: Bool {
+        threadStore?.inFlightQuestionIDs.contains(question.id) ?? false
     }
 
     private var activeItem: ToolQuestionItemDTO? {
@@ -657,6 +672,8 @@ public struct AskUserQuestionCardView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .disabled(isSubmitting)
+                        .opacity(isSubmitting ? 0.65 : 1.0)
                     }
                 }
 
@@ -725,12 +742,11 @@ public struct AskUserQuestionCardView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
-        .onChange(of: question.status) { _, _ in
-            isSubmitting = false
-        }
         .background(
             QuestionSafeHotkeyMonitor(
                 isEnabled: question.status == .pending && !isSubmitting,
+                messageSeq: messageSeq,
+                timestamp: question.createdAt,
                 onDigit: handleDigitHotkey,
                 onEscape: handleSkip
             )
@@ -787,7 +803,6 @@ public struct AskUserQuestionCardView: View {
 
     private func handleSkip() {
         guard !isSubmitting else { return }
-        isSubmitting = true
         onSkip()
     }
 
@@ -797,7 +812,6 @@ public struct AskUserQuestionCardView: View {
             currentIndex += 1
             return
         }
-        isSubmitting = true
         let answers: [ToolQuestionAnswerDTO] = question.questions.map { item in
             let ids = Array(selectedByQuestionID[item.id] ?? [])
             let other = customTextByQuestionID[item.id]?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -811,7 +825,9 @@ public struct AskUserQuestionCardView: View {
     }
 }
 
-/// Ensures only the latest active pending `AskUserQuestionCardView` in a window handles quick keys.
+/// Ensures only the latest active pending `AskUserQuestionCardView` in a window handles quick keys,
+/// ordered by message `seq` / `timestamp` (with later registration as tiebreaker) so historical
+/// `before_seq` mounts never steal hotkeys from the bottom latest pending card.
 @MainActor
 public final class ActiveQuestionHotkeyRegistry {
     public static let shared = ActiveQuestionHotkeyRegistry()
@@ -819,13 +835,31 @@ public final class ActiveQuestionHotkeyRegistry {
     private struct Entry {
         let token: UUID
         weak var window: NSWindow?
+        let messageSeq: Int64
+        let timestamp: Date
+        let registrationOrder: UInt64
     }
 
     private var entries: [Entry] = []
+    private var nextRegistrationOrder: UInt64 = 0
 
-    public func register(token: UUID, window: NSWindow?) {
+    public func register(
+        token: UUID,
+        window: NSWindow?,
+        messageSeq: Int64 = 0,
+        timestamp: Date = .distantPast
+    ) {
         entries.removeAll { $0.token == token || $0.window == nil }
-        entries.append(Entry(token: token, window: window))
+        nextRegistrationOrder &+= 1
+        entries.append(
+            Entry(
+                token: token,
+                window: window,
+                messageSeq: messageSeq,
+                timestamp: timestamp,
+                registrationOrder: nextRegistrationOrder
+            )
+        )
     }
 
     public func unregister(token: UUID) {
@@ -834,17 +868,29 @@ public final class ActiveQuestionHotkeyRegistry {
 
     public func isActiveOwner(token: UUID, in window: NSWindow) -> Bool {
         entries.removeAll { $0.window == nil }
-        return entries.last(where: { $0.window === window })?.token == token
+        let owner = entries
+            .filter { $0.window === window }
+            .max { lhs, rhs in
+                if lhs.messageSeq > 0, rhs.messageSeq > 0, lhs.messageSeq != rhs.messageSeq {
+                    return lhs.messageSeq < rhs.messageSeq
+                }
+                if lhs.timestamp != rhs.timestamp {
+                    return lhs.timestamp < rhs.timestamp
+                }
+                return lhs.registrationOrder < rhs.registrationOrder
+            }
+        return owner?.token == token
     }
 
     public func resetForTesting() {
         entries.removeAll()
+        nextRegistrationOrder = 0
     }
 }
 
 /// Pure, testable guard evaluating whether `1..9` / `Esc` quick hotkeys may be intercepted
 /// by an `AskUserQuestionCardView` without hijacking modal sheets, background windows,
-/// text editors, or active CJK IME compositions.
+/// hidden views, text editors, or active CJK IME compositions.
 @MainActor
 public enum QuestionHotkeyGuard {
     public static func shouldIntercept(
@@ -852,8 +898,12 @@ public enum QuestionHotkeyGuard {
         hostWindow: NSWindow?,
         keyWindow: NSWindow?,
         modalWindow: NSWindow?,
-        isActiveCardOwner: Bool
+        isActiveCardOwner: Bool,
+        isHostHidden: Bool = false
     ) -> Bool {
+        guard !isHostHidden else {
+            return false
+        }
         guard modifierFlags.intersection([.command, .control, .option]).isEmpty else {
             return false
         }
@@ -883,6 +933,7 @@ public enum QuestionHotkeyGuard {
 
 /// Safe local keyDown monitor for `ask_user_question` (`1..9` & `Esc`).
 /// Strictly fires ONLY when:
+/// - Host view is visible (`!isHiddenOrHasHiddenAncestor`)
 /// - Host view's window is the active `NSApp.keyWindow`
 /// - `NSApp.modalWindow == nil` and no modal sheet is attached
 /// - First responder is NOT an `NSTextView` / `NSTextField` / `NSText`
@@ -899,6 +950,8 @@ private final class QuestionHotkeyHostView: NSView {
 
 private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
     let isEnabled: Bool
+    let messageSeq: Int64
+    let timestamp: Date
     let onDigit: @MainActor (Int) -> Void
     let onEscape: @MainActor () -> Void
 
@@ -912,13 +965,25 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
         view.onWindowChanged = { [weak coordinator = context.coordinator] window in
             coordinator?.handleWindowChanged(window)
         }
-        context.coordinator.update(isEnabled: isEnabled, onDigit: onDigit, onEscape: onEscape)
+        context.coordinator.update(
+            isEnabled: isEnabled,
+            messageSeq: messageSeq,
+            timestamp: timestamp,
+            onDigit: onDigit,
+            onEscape: onEscape
+        )
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.hostView = nsView
-        context.coordinator.update(isEnabled: isEnabled, onDigit: onDigit, onEscape: onEscape)
+        context.coordinator.update(
+            isEnabled: isEnabled,
+            messageSeq: messageSeq,
+            timestamp: timestamp,
+            onDigit: onDigit,
+            onEscape: onEscape
+        )
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
@@ -930,6 +995,8 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
         weak var hostView: NSView?
         private let ownershipToken = UUID()
         private var isEnabled: Bool = false
+        private var messageSeq: Int64 = 0
+        private var timestamp: Date = .distantPast
         private var monitor: Any?
         private var onDigit: (@MainActor (Int) -> Void)?
         private var onEscape: (@MainActor () -> Void)?
@@ -937,7 +1004,12 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
         func handleWindowChanged(_ window: NSWindow?) {
             guard isEnabled else { return }
             if let window {
-                ActiveQuestionHotkeyRegistry.shared.register(token: ownershipToken, window: window)
+                ActiveQuestionHotkeyRegistry.shared.register(
+                    token: ownershipToken,
+                    window: window,
+                    messageSeq: messageSeq,
+                    timestamp: timestamp
+                )
             } else {
                 ActiveQuestionHotkeyRegistry.shared.unregister(token: ownershipToken)
             }
@@ -945,15 +1017,24 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
 
         func update(
             isEnabled: Bool,
+            messageSeq: Int64,
+            timestamp: Date,
             onDigit: @escaping @MainActor (Int) -> Void,
             onEscape: @escaping @MainActor () -> Void
         ) {
             self.isEnabled = isEnabled
+            self.messageSeq = messageSeq
+            self.timestamp = timestamp
             self.onDigit = onDigit
             self.onEscape = onEscape
             if isEnabled {
                 if let window = hostView?.window {
-                    ActiveQuestionHotkeyRegistry.shared.register(token: ownershipToken, window: window)
+                    ActiveQuestionHotkeyRegistry.shared.register(
+                        token: ownershipToken,
+                        window: window,
+                        messageSeq: messageSeq,
+                        timestamp: timestamp
+                    )
                 }
                 installIfNeeded()
             } else {
@@ -964,14 +1045,8 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
         private func installIfNeeded() {
             guard monitor == nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self else { return event }
-                let hostWindow = self.hostView?.window
-                if let hostWindow {
-                    // Refresh ownership entry once the hosting NSView is attached to a window.
-                    if !ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: self.ownershipToken, in: hostWindow) {
-                        return event
-                    }
-                }
+                guard let self, let hostView = self.hostView else { return event }
+                let hostWindow = hostView.window
                 let isOwner = hostWindow.map {
                     ActiveQuestionHotkeyRegistry.shared.isActiveOwner(token: self.ownershipToken, in: $0)
                 } ?? false
@@ -980,7 +1055,8 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
                     hostWindow: hostWindow,
                     keyWindow: NSApp.keyWindow,
                     modalWindow: NSApp.modalWindow,
-                    isActiveCardOwner: isOwner
+                    isActiveCardOwner: isOwner,
+                    isHostHidden: hostView.isHiddenOrHasHiddenAncestor
                 ) else {
                     return event
                 }
@@ -1014,18 +1090,19 @@ private struct QuestionSafeHotkeyMonitor: NSViewRepresentable {
 public struct ToolApprovalCardView: View {
     public let approval: ToolApprovalDTO
     public let session: AppSessionController?
+    public let threadStore: ThreadStore?
     public let l10n: LanguageCoordinator
     public let onApprove: (Bool) -> Void
     public let onCancel: () -> Void
     public let onStop: () -> Void
 
     @State private var rememberForTurn: Bool = false
-    @State private var isSubmittingDecision: Bool = false
     @State private var connectorIconImage: NSImage?
 
     public init(
         approval: ToolApprovalDTO,
         session: AppSessionController? = nil,
+        threadStore: ThreadStore? = nil,
         l10n: LanguageCoordinator,
         onApprove: @escaping (Bool) -> Void,
         onCancel: @escaping () -> Void,
@@ -1033,10 +1110,15 @@ public struct ToolApprovalCardView: View {
     ) {
         self.approval = approval
         self.session = session
+        self.threadStore = threadStore
         self.l10n = l10n
         self.onApprove = onApprove
         self.onCancel = onCancel
         self.onStop = onStop
+    }
+
+    private var isSubmittingDecision: Bool {
+        threadStore?.inFlightApprovalIDs.contains(approval.id) ?? false
     }
 
     private var localeCode: String {
@@ -1123,7 +1205,6 @@ public struct ToolApprovalCardView: View {
 
                     Button {
                         guard !isSubmittingDecision else { return }
-                        isSubmittingDecision = true
                         onCancel()
                     } label: {
                         Text(l10n.localized("chat.approval.reject"))
@@ -1143,7 +1224,6 @@ public struct ToolApprovalCardView: View {
 
                     Button {
                         guard !isSubmittingDecision else { return }
-                        isSubmittingDecision = true
                         onApprove(!isDestructive && rememberForTurn)
                     } label: {
                         Text(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: localeCode))
@@ -1170,7 +1250,6 @@ public struct ToolApprovalCardView: View {
                     Spacer()
                     Button(l10n.localized("chat.approval.stop")) {
                         guard !isSubmittingDecision else { return }
-                        isSubmittingDecision = true
                         onStop()
                     }
                     .buttonStyle(.plain)
@@ -1189,9 +1268,6 @@ public struct ToolApprovalCardView: View {
                     lineWidth: FairyTheme.hairlineWidth
                 )
         )
-        .onChange(of: approval.status) { _, _ in
-            isSubmittingDecision = false
-        }
         .task(id: approval.resolvedConnectorIconURL) {
             await loadAuthenticatedConnectorIcon()
         }
