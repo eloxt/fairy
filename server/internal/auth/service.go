@@ -227,6 +227,17 @@ func (s *Service) Login(ctx context.Context, req protocol.LoginRequest, rateKey 
 // Refresh atomically rotates a valid refresh token inside a single serialized transaction
 // and mints a fresh Access JWT + Refresh Token pair, eliminating concurrent replay / TOCTOU races.
 func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (protocol.AuthTokenResponse, error) {
+	return s.refresh(ctx, req, false)
+}
+
+// RefreshAdminCookie rotates an HttpOnly admin web refresh cookie while re-validating that the
+// account is still active and holds an admin/owner role. If the user has been demoted or is no
+// longer active, the consumed refresh session is permanently revoked and 403 is returned.
+func (s *Service) RefreshAdminCookie(ctx context.Context, req protocol.RefreshRequest) (protocol.AuthTokenResponse, error) {
+	return s.refresh(ctx, req, true)
+}
+
+func (s *Service) refresh(ctx context.Context, req protocol.RefreshRequest, requireActiveAdmin bool) (protocol.AuthTokenResponse, error) {
 	rawToken := strings.TrimSpace(req.RefreshToken)
 	if rawToken == "" {
 		return protocol.AuthTokenResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "refresh_token is required")
@@ -235,8 +246,9 @@ func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (pro
 	now := s.now()
 
 	var (
-		resp protocol.AuthTokenResponse
-		user store.User
+		resp    protocol.AuthTokenResponse
+		user    store.User
+		denyErr error
 	)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		peek, err := tx.GetSessionByRefreshHash(ctx, hash)
@@ -264,8 +276,32 @@ func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (pro
 			}
 			return err
 		}
-		if err := checkLoginStatus(u.Status); err != nil {
-			return err
+		user = u
+		if statusErr := checkLoginStatus(u.Status); statusErr != nil {
+			if requireActiveAdmin {
+				if _, delErr := tx.DeletePushTokensBySessionID(ctx, sess.ID); delErr != nil {
+					return delErr
+				}
+				denyErr = statusErr
+				return nil
+			}
+			return statusErr
+		}
+		if requireActiveAdmin {
+			if u.Status != protocol.UserStatusActive {
+				if _, delErr := tx.DeletePushTokensBySessionID(ctx, sess.ID); delErr != nil {
+					return delErr
+				}
+				denyErr = httpx.NewError(http.StatusForbidden, protocol.ErrAccountPending, "active administrator account required")
+				return nil
+			}
+			if !u.Role.IsAdmin() {
+				if _, delErr := tx.DeletePushTokensBySessionID(ctx, sess.ID); delErr != nil {
+					return delErr
+				}
+				denyErr = httpx.NewError(http.StatusForbidden, protocol.ErrForbidden, "administrator access required")
+				return nil
+			}
 		}
 
 		deviceID := req.DeviceID
@@ -287,11 +323,14 @@ func (s *Service) Refresh(ctx context.Context, req protocol.RefreshRequest) (pro
 		if rebindErr := tx.RebindPushTokensSession(ctx, sess.ID, newSessID); rebindErr != nil {
 			return rebindErr
 		}
-		user = u
 		return nil
 	})
 	if err != nil {
 		return protocol.AuthTokenResponse{}, err
+	}
+	if denyErr != nil {
+		_ = s.SyncAuthStateCache(ctx, user)
+		return protocol.AuthTokenResponse{}, denyErr
 	}
 	_ = s.SyncAuthStateCache(ctx, user)
 	return resp, nil

@@ -123,3 +123,22 @@ type MeResponse struct {
 	User                      UserDTO `json:"user"`
 	ActiveModelSupportsVision bool    `json:"active_model_supports_vision"`
 }
+
+// AdminHandoffResponse returns a short-lived one-time SSO code for launching /admin.
+type AdminHandoffResponse struct {
+	Code      string `json:"code"`
+	ExpiresIn int    `json:"expires_in"`
+}
+
+// AdminExchangeRequest exchanges a one-time SSO code for a web admin session.
+type AdminExchangeRequest struct {
+	Code string `json:"code"`
+}
+
+// AdminExchangeResponse returns a memory-only Access JWT and user profile;
+// the Refresh Token is issued exclusively via an HttpOnly SameSite=Strict cookie.
+type AdminExchangeResponse struct {
+	AccessToken     string    `json:"access_token"`
+	AccessExpiresAt time.Time `json:"access_expires_at"`
+	User            UserDTO   `json:"user"`
+}

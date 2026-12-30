@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -21,11 +22,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/auth/register", h.handleRegister)
 	mux.HandleFunc("POST /v1/auth/login", h.handleLogin)
 	mux.HandleFunc("POST /v1/auth/refresh", h.handleRefresh)
-	mux.Handle("POST /v1/auth/logout", h.svc.Authenticate(true, http.HandlerFunc(h.handleLogout)))
+	mux.HandleFunc("POST /v1/auth/logout", h.handleLogout)
 	mux.Handle("POST /v1/auth/logout-all", h.svc.Authenticate(true, http.HandlerFunc(h.handleLogoutAll)))
 	mux.Handle("POST /v1/auth/change-password", h.svc.Authenticate(false, http.HandlerFunc(h.handleChangePassword)))
 	mux.Handle("GET /v1/auth/me", h.svc.Authenticate(true, http.HandlerFunc(h.handleMe)))
 	mux.HandleFunc("POST /v1/auth/reset-password", h.handleResetPassword)
+	mux.Handle("POST /v1/auth/admin-handoff", h.svc.Authenticate(false, RequireAdmin(http.HandlerFunc(h.handleAdminHandoff))))
+	mux.HandleFunc("POST /v1/auth/admin-exchange", h.handleAdminExchange)
 
 	// Personal avatar endpoints (PRD v1.8 / V4.7; active accounts only)
 	mux.Handle("PUT /v1/me/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleUploadAvatar)))
@@ -33,6 +36,51 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/me/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleGetMyAvatar)))
 	mux.Handle("DELETE /v1/me/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleDeleteAvatar)))
 	mux.Handle("GET /v1/users/{id}/avatar", h.svc.Authenticate(false, http.HandlerFunc(h.handleGetUserAvatar)))
+}
+
+func writeAuthError(w http.ResponseWriter, err error) {
+	var appErr *httpx.AppError
+	if errors.As(err, &appErr) && appErr.HTTPStatus == http.StatusTooManyRequests {
+		w.Header().Set("Retry-After", "60")
+	}
+	httpx.WriteError(w, err)
+}
+
+func shouldClearAdminCookieOnRefreshError(err error) bool {
+	var appErr *httpx.AppError
+	if errors.As(err, &appErr) {
+		return appErr.HTTPStatus == http.StatusUnauthorized || appErr.HTTPStatus == http.StatusForbidden
+	}
+	return false
+}
+
+func (h *Handler) handleAdminHandoff(w http.ResponseWriter, r *http.Request) {
+	p, _ := PrincipalFromContext(r.Context())
+	resp, err := h.svc.AdminHandoff(r.Context(), p)
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminExchange(w http.ResponseWriter, r *http.Request) {
+	var req protocol.AdminExchangeRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.AdminExchange(r.Context(), req, clientIP(r, h.svc.TrustProxy()))
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+	setAdminRefreshCookie(w, r, h.svc.TrustProxy(), resp.RefreshToken, h.svc.RefreshTokenTTL())
+	httpx.WriteOK(w, http.StatusOK, protocol.AdminExchangeResponse{
+		AccessToken:     resp.AccessToken,
+		AccessExpiresAt: resp.AccessExpiresAt,
+		User:            resp.User,
+	})
 }
 
 func (h *Handler) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -60,25 +108,98 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
+	if protocol.NormalizePlatform(req.Platform) == protocol.PlatformWeb && resp.User.Role.IsAdmin() {
+		setAdminRefreshCookie(w, r, h.svc.TrustProxy(), resp.RefreshToken, h.svc.RefreshTokenTTL())
+		httpx.WriteOK(w, http.StatusOK, protocol.AdminExchangeResponse{
+			AccessToken:     resp.AccessToken,
+			AccessExpiresAt: resp.AccessExpiresAt,
+			User:            resp.User,
+		})
+		return
+	}
 	httpx.WriteOK(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	var req protocol.RefreshRequest
-	if err := httpx.DecodeJSON(r, &req); err != nil {
+	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	resp, err := h.svc.Refresh(r.Context(), req)
+	fromCookie := false
+	if strings.TrimSpace(req.RefreshToken) == "" {
+		if c, err := r.Cookie(AdminRefreshCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+			if csrfErr := validateSameOriginForCookieAuth(r); csrfErr != nil {
+				httpx.WriteError(w, csrfErr)
+				return
+			}
+			req.RefreshToken = strings.TrimSpace(c.Value)
+			fromCookie = true
+		} else {
+			httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing refresh token"))
+			return
+		}
+	}
+	var (
+		resp protocol.AuthTokenResponse
+		err  error
+	)
+	if fromCookie {
+		resp, err = h.svc.RefreshAdminCookie(r.Context(), req)
+	} else {
+		resp, err = h.svc.Refresh(r.Context(), req)
+	}
 	if err != nil {
+		if fromCookie && shouldClearAdminCookieOnRefreshError(err) {
+			clearAdminRefreshCookie(w, r, h.svc.TrustProxy())
+		}
 		httpx.WriteError(w, err)
+		return
+	}
+	if fromCookie {
+		setAdminRefreshCookie(w, r, h.svc.TrustProxy(), resp.RefreshToken, h.svc.RefreshTokenTTL())
+		httpx.WriteOK(w, http.StatusOK, protocol.AdminExchangeResponse{
+			AccessToken:     resp.AccessToken,
+			AccessExpiresAt: resp.AccessExpiresAt,
+			User:            resp.User,
+		})
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
-	p, _ := PrincipalFromContext(r.Context())
+	var cookieToken string
+	if c, err := r.Cookie(AdminRefreshCookieName); err == nil {
+		cookieToken = strings.TrimSpace(c.Value)
+	}
+	if cookieToken != "" {
+		if csrfErr := validateSameOriginForCookieAuth(r); csrfErr != nil {
+			httpx.WriteError(w, csrfErr)
+			return
+		}
+	}
+
+	p, authErr := h.svc.authenticateRequest(r, true)
+	if authErr != nil {
+		if cookieToken == "" {
+			httpx.WriteError(w, authErr)
+			return
+		}
+		var req protocol.LogoutRequest
+		if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
+			httpx.WriteError(w, err)
+			return
+		}
+		if err := h.svc.LogoutByRefreshCookie(r.Context(), cookieToken, req.AllDevices); err != nil {
+			httpx.WriteError(w, err)
+			return
+		}
+		clearAdminRefreshCookie(w, r, h.svc.TrustProxy())
+		httpx.WriteOK(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
 	var req protocol.LogoutRequest
 	if err := httpx.DecodeOptionalJSON(r, &req); err != nil {
 		httpx.WriteError(w, err)
@@ -88,6 +209,15 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
+	if cookieToken != "" {
+		if !req.AllDevices && cookieToken != strings.TrimSpace(req.RefreshToken) {
+			if err := h.svc.LogoutWithSession(r.Context(), p.UserID, "", protocol.LogoutRequest{RefreshToken: cookieToken}); err != nil {
+				httpx.WriteError(w, err)
+				return
+			}
+		}
+		clearAdminRefreshCookie(w, r, h.svc.TrustProxy())
+	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -96,6 +226,9 @@ func (h *Handler) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
 	if err := h.svc.LogoutAll(r.Context(), p.UserID); err != nil {
 		httpx.WriteError(w, err)
 		return
+	}
+	if c, err := r.Cookie(AdminRefreshCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
+		clearAdminRefreshCookie(w, r, h.svc.TrustProxy())
 	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -197,9 +330,21 @@ func (h *Handler) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			// Scan from right to left so client-supplied leftmost spoofed entries cannot bypass rate limiting;
+			// the rightmost valid IP is the one appended by the trusted reverse proxy.
 			parts := strings.Split(xff, ",")
-			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
-				return strings.TrimSpace(parts[0])
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				if cand == "" {
+					continue
+				}
+				if h, _, err := net.SplitHostPort(cand); err == nil {
+					cand = h
+				}
+				cand = strings.Trim(cand, "[]")
+				if ip := net.ParseIP(cand); ip != nil {
+					return ip.String()
+				}
 			}
 		}
 	}

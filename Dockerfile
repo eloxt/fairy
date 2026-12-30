@@ -1,3 +1,15 @@
+FROM --platform=$BUILDPLATFORM node:22-alpine AS admin-web-builder
+
+WORKDIR /src/web/admin
+
+COPY web/admin/package.json web/admin/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY web/admin/index.html web/admin/tsconfig.json web/admin/vite.config.ts ./
+COPY web/admin/src ./src
+
+RUN npm run build
+
 FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS builder
 
 ARG TARGETOS=linux
@@ -15,6 +27,8 @@ RUN GOWORK=off go mod download
 
 COPY shared /src/shared
 COPY server /src/server
+RUN rm -rf /src/server/internal/adminweb/dist
+COPY --from=admin-web-builder /src/server/internal/adminweb/dist /src/server/internal/adminweb/dist
 
 RUN GOWORK=off CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -trimpath -ldflags="-s -w" -o /out/fairy-server ./cmd/fairy-server
