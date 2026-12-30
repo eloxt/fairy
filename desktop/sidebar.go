@@ -88,7 +88,7 @@ func renderSidebar(sh *ShellUI) {
 		s.Width(effectiveWidth),
 		s.NoShrink(true),
 		s.Height(s.Fill),
-		sidebarSurfaceAttr(ctx),
+		sidebarSurfaceAttr(),
 		s.Overflow(s.Clip),
 		// Disable Width transition during pointer drag for 1:1 tracking; keep smooth glide on snap/reset/Cmd+\.
 		s.Dynamic(func() s.Attr {
@@ -343,14 +343,14 @@ func renderSidebar(sh *ShellUI) {
 				ui.Box().Style(s.NoShrink(true)).Children(func() {
 					ui.ButtonBase().
 						Label("设置").
-						Tooltip("打开设置 (" + sh.ShortcutLabel("⌘,", "Ctrl+,") + ")").
+						Tooltip("打开设置 ("+sh.ShortcutLabel("⌘,", "Ctrl+,")+")").
 						Style(
 							s.Size(36),
 							s.Radius(999),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.Hover(s.Background(sidebarHoverColor())),
-							pressScaleAttr(ctx),
+							pressScaleAttr(),
 							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 						).
 						OnClick(openSettings).
@@ -386,7 +386,7 @@ func renderSidebar(sh *ShellUI) {
 				// Left: User avatar + nickname trigger -> opens Settings
 				ui.ButtonBase().
 					Label("设置").
-					Tooltip("打开设置 (" + sh.ShortcutLabel("⌘,", "Ctrl+,") + ")").
+					Tooltip("打开设置 ("+sh.ShortcutLabel("⌘,", "Ctrl+,")+")").
 					Style(
 						s.Grow(1),
 						s.MinWidth(0),
@@ -396,7 +396,7 @@ func renderSidebar(sh *ShellUI) {
 						s.Justify(s.Start),
 						s.Gap(9),
 						s.Hover(s.Background(sidebarHoverColor())),
-						pressScaleAttr(ctx),
+						pressScaleAttr(),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(openSettings).
@@ -722,7 +722,6 @@ func renderPinnedBotTile(
 	pinnedIDsMemo *ui.Memo[[]string],
 	tileWidthMemo *ui.Memo[float32],
 ) {
-	ctx := ui.Current()
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
 		return sh.ActiveRoute.Get() == RouteChat && sh.App.SelectedBotID.Get() == botID
@@ -738,7 +737,7 @@ func renderPinnedBotTile(
 			s.Justify(s.Center),
 			s.Gap(6),
 			s.BorderWidth(0),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
 				w := tileWidthMemo.Get()
@@ -975,7 +974,6 @@ func renderSidebarBotRow(
 	dnd *sidebarDragTracker,
 	compactMemo *ui.Memo[bool],
 ) {
-	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
@@ -991,7 +989,7 @@ func renderSidebarBotRow(
 			s.Align(s.Center),
 			s.Justify(s.Start),
 			s.BorderWidth(0),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
 				dragSt := dnd.State.Get()
@@ -1118,7 +1116,6 @@ func renderCompactRailBotItem(
 	dnd *sidebarDragTracker,
 	compactMemo *ui.Memo[bool],
 ) {
-	ctx := ui.Current()
 	isMac := sh.IsMacOS()
 	metaMemo := newSidebarBotRowMetaMemo(botID, botMapMemo)
 	selectedMemo := ui.NewMemo(func() bool {
@@ -1142,7 +1139,7 @@ func renderCompactRailBotItem(
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.BorderWidth(0),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Opacity: true, Animation: animBotSwitch180}),
 			s.Dynamic(func() s.Attr {
 				dragSt := dnd.State.Get()

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -47,7 +46,7 @@ func renderSettingsView(sh *ShellUI) {
 			s.Width(208),
 			s.NoShrink(true),
 			s.Height(s.Fill),
-			sidebarSurfaceAttr(ctx),
+			sidebarSurfaceAttr(),
 		).Children(func() {
 			if isMac {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
@@ -489,7 +488,7 @@ func renderAccountTab(sh *ShellUI) {
 								s.BorderColor(btnBorderColor()),
 								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								pressScaleAttr(ctx),
+								pressScaleAttr(),
 								s.Disabled(s.Opacity(0.45)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).
@@ -514,7 +513,7 @@ func renderAccountTab(sh *ShellUI) {
 									s.Padding(5, 9),
 									s.Radius(7),
 									s.Hover(s.Background(hoverSurfaceColor())),
-									pressScaleAttr(ctx),
+									pressScaleAttr(),
 									s.Disabled(s.Opacity(0.45)),
 									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 								).
@@ -623,22 +622,6 @@ func renderAccountTab(sh *ShellUI) {
 	)
 }
 
-func quietHourOptionValues() []string {
-	out := make([]string, 24)
-	for h := 0; h < 24; h++ {
-		out[h] = strconv.Itoa(h)
-	}
-	return out
-}
-
-func formatQuietHourOptionStr(raw string) string {
-	h, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil {
-		return "00:00"
-	}
-	return model.FormatQuietHourOption(h)
-}
-
 // renderPersonalPrefsTab implements "设置 → 通用" with 4 Inset Groups (V5.2):
 // 1. 外观
 // 2. 通知 (V2.5-A 本地安静时段)
@@ -646,13 +629,13 @@ func formatQuietHourOptionStr(raw string) string {
 // 4. 关于与更新 (V2.5-C 方案 A+ 内嵌更新卡片)
 // Plus a subtle bottom row for privacy-first local diagnostic log export.
 func renderPersonalPrefsTab(sh *ShellUI) {
-	ctx := ui.Current()
 	appearanceIdx := ui.NewSignal(appearanceModeToIndex(sh.App.Appearance.Peek()))
 	autoUpdate := ui.NewSignal(sh.App.AutoUpdate.Peek())
 	initQHEnabled, initQHStart, initQHEnd := sh.App.QuietHoursPrefs()
 	quietEnabled := ui.NewSignal(initQHEnabled)
-	quietStartSig := ui.NewSignal(strconv.Itoa(initQHStart))
-	quietEndSig := ui.NewSignal(strconv.Itoa(initQHEnd))
+	quietClockDate := time.Date(2000, time.January, 1, 0, 0, 0, 0, time.Local)
+	quietStartSig := ui.NewSignal(quietClockDate.Add(time.Duration(initQHStart) * time.Hour))
+	quietEndSig := ui.NewSignal(quietClockDate.Add(time.Duration(initQHEnd) * time.Hour))
 	platformName := strings.TrimSpace(sh.PlatformOS)
 	if platformName == "" {
 		if sh.IsMacOS() {
@@ -759,15 +742,9 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		}()
 	}
 
-	persistQuietHours := func(enabled bool, startRaw, endRaw string) {
-		startH, err1 := strconv.Atoi(strings.TrimSpace(startRaw))
-		if err1 != nil {
-			startH = model.DefaultQuietHoursStart
-		}
-		endH, err2 := strconv.Atoi(strings.TrimSpace(endRaw))
-		if err2 != nil {
-			endH = model.DefaultQuietHoursEnd
-		}
+	persistQuietHours := func(enabled bool, start, end time.Time) {
+		startH := model.NormalizeQuietHour(start.Hour(), model.DefaultQuietHoursStart)
+		endH := model.NormalizeQuietHour(end.Hour(), model.DefaultQuietHoursEnd)
 		errMsg.Set("")
 		if err := sh.App.SetQuietHours(enabled, startH, endH); err != nil {
 			errMsg.Set("保存安静时段失败：" + err.Error())
@@ -800,7 +777,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		persistQuietHours(on, quietStartSig.Peek(), quietEndSig.Peek())
 	})
 	quietStartInit := false
-	ui.Watch(quietStartSig.Get, func(val, prev string) {
+	ui.Watch(quietStartSig.Get, func(val, prev time.Time) {
 		if !quietStartInit {
 			quietStartInit = true
 			return
@@ -808,15 +785,23 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		if syncingQuietFromApp || val == prev {
 			return
 		}
+		if val.Minute() != 0 || val.Second() != 0 || val.Nanosecond() != 0 {
+			quietStartSig.Set(time.Date(quietClockDate.Year(), quietClockDate.Month(), quietClockDate.Day(), val.Hour(), 0, 0, 0, quietClockDate.Location()))
+			return
+		}
 		persistQuietHours(quietEnabled.Peek(), val, quietEndSig.Peek())
 	})
 	quietEndInit := false
-	ui.Watch(quietEndSig.Get, func(val, prev string) {
+	ui.Watch(quietEndSig.Get, func(val, prev time.Time) {
 		if !quietEndInit {
 			quietEndInit = true
 			return
 		}
 		if syncingQuietFromApp || val == prev {
+			return
+		}
+		if val.Minute() != 0 || val.Second() != 0 || val.Nanosecond() != 0 {
+			quietEndSig.Set(time.Date(quietClockDate.Year(), quietClockDate.Month(), quietClockDate.Day(), val.Hour(), 0, 0, 0, quietClockDate.Location()))
 			return
 		}
 		persistQuietHours(quietEnabled.Peek(), quietStartSig.Peek(), val)
@@ -831,21 +816,23 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		syncingQuietFromApp = false
 	})
 	ui.Watch(sh.App.QuietHoursStart.Get, func(h, _ int) {
-		sVal := strconv.Itoa(model.NormalizeQuietHour(h, model.DefaultQuietHoursStart))
-		if syncingQuietFromApp || quietStartSig.Peek() == sVal {
+		h = model.NormalizeQuietHour(h, model.DefaultQuietHoursStart)
+		next := quietClockDate.Add(time.Duration(h) * time.Hour)
+		if syncingQuietFromApp || quietStartSig.Peek().Hour() == h {
 			return
 		}
 		syncingQuietFromApp = true
-		quietStartSig.Set(sVal)
+		quietStartSig.Set(next)
 		syncingQuietFromApp = false
 	})
 	ui.Watch(sh.App.QuietHoursEnd.Get, func(h, _ int) {
-		eVal := strconv.Itoa(model.NormalizeQuietHour(h, model.DefaultQuietHoursEnd))
-		if syncingQuietFromApp || quietEndSig.Peek() == eVal {
+		h = model.NormalizeQuietHour(h, model.DefaultQuietHoursEnd)
+		next := quietClockDate.Add(time.Duration(h) * time.Hour)
+		if syncingQuietFromApp || quietEndSig.Peek().Hour() == h {
 			return
 		}
 		syncingQuietFromApp = true
-		quietEndSig.Set(eVal)
+		quietEndSig.Set(next)
 		syncingQuietFromApp = false
 	})
 	// Persist AutoUpdate immediately when Switch changes (skip initial mount callback)
@@ -925,20 +912,20 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 					insetGroupDivider()
 					insetRow("安静时段", "", false, func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-							ui.SelectNamed(quietStartSig, quietHourOptionValues(), formatQuietHourOptionStr).
+							ui.TimeInput(quietStartSig).
 								Label("安静时段开始").
-								Style(s.Width(96), tnumAttr())
+								Style(s.Width(112), tnumAttr())
 							ui.Text("至").Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 							ui.Show(func() bool {
-								shVal, _ := strconv.Atoi(strings.TrimSpace(quietStartSig.Get()))
-								ehVal, _ := strconv.Atoi(strings.TrimSpace(quietEndSig.Get()))
+								shVal := quietStartSig.Get().Hour()
+								ehVal := quietEndSig.Get().Hour()
 								return model.QuietHoursCrossesMidnight(shVal, ehVal)
 							}, func() {
 								ui.Text("次日").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 							})
-							ui.SelectNamed(quietEndSig, quietHourOptionValues(), formatQuietHourOptionStr).
+							ui.TimeInput(quietEndSig).
 								Label("安静时段结束").
-								Style(s.Width(96), tnumAttr())
+								Style(s.Width(112), tnumAttr())
 						})
 					})
 				})
@@ -1005,7 +992,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 								s.BorderColor(btnBorderColor()),
 								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								pressScaleAttr(ctx),
+								pressScaleAttr(),
 								s.Disabled(s.Opacity(0.45)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).
@@ -1153,7 +1140,6 @@ func shouldShowEmbeddedUpdateCard(st UpdateStatus) bool {
 }
 
 func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
-	ctx := ui.Current()
 	getSnap := func() UpdateSnapshot {
 		if sh.Updater == nil {
 			return UpdateSnapshot{Status: UpdateStatusIdle}
@@ -1217,7 +1203,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 							s.BorderColor(btnBorderColor()),
 							elevation1Shadow(),
 							s.Hover(s.Background(hoverSurfaceColor())),
-							pressScaleAttr(ctx),
+							pressScaleAttr(),
 							s.Disabled(s.Opacity(0.45)),
 							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 						).

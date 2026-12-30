@@ -23,11 +23,11 @@ const (
 
 // mcpModalConfig configures the shared 440x580 Streamable HTTP external connection modal.
 type mcpModalConfig struct {
-	Scope      mcpModalScope
-	BotID      string // required when Scope == mcpModalScopeBot
-	OnSaved    func(notice string, testWarn string)
-	OnDeleted  func(serverName string)
-	OnPageErr  func(errMsg string)
+	Scope     mcpModalScope
+	BotID     string // required when Scope == mcpModalScopeBot
+	OnSaved   func(notice string, testWarn string)
+	OnDeleted func(serverName string)
+	OnPageErr func(errMsg string)
 }
 
 // mcpModalController exposes openCreate / openEdit handles for the mounted modal.

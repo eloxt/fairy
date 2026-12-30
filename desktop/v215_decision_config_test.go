@@ -48,10 +48,10 @@ func TestV215_DecisionProviderLabelsAndClone(t *testing.T) {
 
 func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 	var (
-		mu       sync.Mutex
-		putReqs  []protocol.UpdateDecisionConfigRequest
-		testReqs []protocol.TestDecisionConfigRequest
-		testMode = "ok"
+		mu        sync.Mutex
+		putReqs   []protocol.UpdateDecisionConfigRequest
+		testReqs  []protocol.TestDecisionConfigRequest
+		testMode  = "ok"
 		serverCfg = protocol.DecisionConfigDTO{
 			Enabled:          false,
 			Protocol:         protocol.DecisionProtocolOpenAI,
@@ -434,9 +434,9 @@ func TestHeadlessV215_AdminDecisionConfigFullFlowAndVisualShots(t *testing.T) {
 
 func TestHeadlessV215_CustomBaseURLHydrationPriceValidationAndCrossTargetError(t *testing.T) {
 	var (
-		mu       sync.Mutex
-		putReqs  []protocol.UpdateDecisionConfigRequest
-		testReqs []protocol.TestDecisionConfigRequest
+		mu        sync.Mutex
+		putReqs   []protocol.UpdateDecisionConfigRequest
+		testReqs  []protocol.TestDecisionConfigRequest
 		serverCfg = protocol.DecisionConfigDTO{
 			Enabled:          true,
 			Protocol:         protocol.DecisionProtocolSystemOne,

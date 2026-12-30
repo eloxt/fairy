@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	chartMaxXAxisLabelRunes  = 10
-	chartMaxBottomTicks      = 12
-	chartTooltipMaxWidth     = 260
+	chartMaxXAxisLabelRunes   = 10
+	chartMaxBottomTicks       = 12
+	chartTooltipMaxWidth      = 260
 	chartTooltipMaxTitleRunes = 28
 	chartTooltipMaxLabelRunes = 20
 )
@@ -115,9 +115,9 @@ func renderChartEmptyState() {
 }
 
 type chartSemanticPaletteEntry struct {
-	Tone      string
-	Color     s.Color
-	AreaFill  s.Color
+	Tone     string
+	Color    s.Color
+	AreaFill s.Color
 }
 
 var chartSemanticPalette = []chartSemanticPaletteEntry{

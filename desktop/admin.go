@@ -262,7 +262,7 @@ func renderAdminViewBody(sh *ShellUI) {
 			s.Width(208),
 			s.NoShrink(true),
 			s.Height(s.Fill),
-			sidebarSurfaceAttr(ctx),
+			sidebarSurfaceAttr(),
 		).Children(func() {
 			if isMac {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
@@ -1107,8 +1107,8 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	syncedDecProtocol := string(protocol.DecisionProtocolOpenAI)
 	lastDecDraftSnap := decisionDraftSnapshot{
-		Protocol:     string(protocol.DecisionProtocolOpenAI),
-		PriceUSD:     "0.10",
+		Protocol: string(protocol.DecisionProtocolOpenAI),
+		PriceUSD: "0.10",
 	}
 
 	hydrateDecModal := func(cfg *protocol.DecisionConfigDTO) {
@@ -1749,7 +1749,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 								// Left: Radio indicator + DisplayName + neutral "使用中" pill + metadata line
 								ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Grow(1), s.MinWidth(0)).Children(func() {
 									radioBtn := ui.ButtonBase().
-										Label("切换主对话模型 " + m.DisplayName).
+										Label("切换主对话模型 "+m.DisplayName).
 										Style(
 											s.Size(18),
 											s.Radius(999),
@@ -3294,7 +3294,6 @@ func fingerprintAttachmentStorage(cfg *protocol.AttachmentStorageConfigDTO) attS
 }
 
 func renderAdminSettingsTab(sh *ShellUI) {
-	ctx := ui.Current()
 	tabAlive := true
 	var settingsTabAlive atomic.Bool
 	settingsTabAlive.Store(true)
@@ -4245,7 +4244,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							insetGroupDivider()
 						}
 						ui.ButtonBase().
-							Label("附件存储：" + opt.title).
+							Label("附件存储："+opt.title).
 							Style(
 								s.Width(s.Fill),
 								s.Padding(12, 16),
@@ -4537,7 +4536,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 									s.BorderColor(btnBorderColor()),
 									elevation1Shadow(),
 									s.Hover(s.Background(hoverSurfaceColor())),
-									pressScaleAttr(ctx),
+									pressScaleAttr(),
 									s.Disabled(s.Opacity(0.45)),
 									ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 								).
@@ -4567,7 +4566,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								elevation1Shadow(),
 								s.Hover(s.Background(s.Palette.AccentHover)),
 								s.Pressed(s.Background(s.Palette.AccentPressed)),
-								pressScaleAttr(ctx),
+								pressScaleAttr(),
 								s.Disabled(s.Opacity(0.35)),
 								ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 							).
@@ -4641,7 +4640,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							insetGroupDivider()
 						}
 						ui.ButtonBase().
-							Label("出站网络防护：" + opt.title).
+							Label("出站网络防护："+opt.title).
 							Style(
 								s.Width(s.Fill),
 								s.Padding(12, 16),

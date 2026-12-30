@@ -142,7 +142,6 @@ func formatPromptMetaSummary(dto *protocol.AdminSystemPromptDTO) string {
 }
 
 func renderAdminSystemPromptSection(sh *ShellUI) {
-	ctx := ui.Current()
 	var sectionAlive atomic.Bool
 	sectionAlive.Store(true)
 	var loadGen uint64
@@ -654,7 +653,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 							s.BorderColor(btnBorderColor()),
 							elevation1Shadow(),
 							s.Hover(s.Background(hoverSurfaceColor())),
-							pressScaleAttr(ctx),
+							pressScaleAttr(),
 							s.Disabled(s.Opacity(0.35)),
 							ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 						).
@@ -689,7 +688,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					for _, sp := range specs {
 						sp := sp
 						ui.ButtonBase().
-							Label("插入占位符 " + sp.Token).
+							Label("插入占位符 "+sp.Token).
 							Style(
 								s.Padding(4, 9),
 								s.Radius(6),
@@ -697,7 +696,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 								s.BorderWidth(1),
 								s.BorderColor(promptChipBorderColor()),
 								s.Hover(s.Background(promptChipHoverBgColor())),
-								pressScaleAttr(ctx),
+								pressScaleAttr(),
 								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 							).
 							OnHover(func(in bool) {
@@ -729,7 +728,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				ui.Dynamic(func() {
 					if key := hoveredPlaceholderKey.Get(); key != "" {
 						if sp, ok := specMap[key]; ok {
-							ui.Text(fmt.Sprintf("%s · %s：%s", sp.Token, sp.Label, sp.Description)).Style(
+							ui.Textf("%s · %s：%s", sp.Token, sp.Label, sp.Description).Style(
 								s.FontSize(11.5),
 								s.TextColor(s.Palette.TextMuted),
 								s.LineHeight(1.4),
@@ -883,7 +882,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.Gap(4),
 					).Children(func() {
 						for _, issue := range blockers {
-							ui.Text("• " + issue.Message).Style(
+							ui.Text("• "+issue.Message).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.Danger),
 								s.LineHeight(1.45),
@@ -903,7 +902,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.Gap(4),
 					).Children(func() {
 						for _, issue := range val.Warnings {
-							ui.Text("• " + issue.Message).Style(
+							ui.Text("• "+issue.Message).Style(
 								s.FontSize(12),
 								s.TextColor(reauthBadgeTextColor()),
 								s.LineHeight(1.45),
@@ -955,7 +954,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					elevation1Shadow(),
 					s.Hover(s.Background(s.Palette.AccentHover)),
 					s.Pressed(s.Background(s.Palette.AccentPressed)),
-					pressScaleAttr(ctx),
+					pressScaleAttr(),
 					s.Disabled(s.Opacity(0.35)),
 					ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 				).
@@ -1060,7 +1059,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.BorderColor(btnBorderColor()),
 						elevation1Shadow(),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						pressScaleAttr(ctx),
+						pressScaleAttr(),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(func() {

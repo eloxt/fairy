@@ -356,8 +356,8 @@ type bot3DAnimEngine struct {
 	hasFrame  bool
 
 	// Critically damped spring for gaze X/Y and waiting-user tilt roll
-	gazeX, gazeVelX float32
-	gazeY, gazeVelY float32
+	gazeX, gazeVelX  float32
+	gazeY, gazeVelY  float32
 	tiltDeg, tiltVel float32
 
 	// Mood clock
@@ -370,21 +370,21 @@ type bot3DAnimEngine struct {
 	fbStartNow time.Time
 
 	// Pop Q-bounce on shape/color change or entrance (260ms, scale 0.88->1.08->1.0)
-	lastShape     string
-	lastColor     string
-	popStart      time.Time
-	popActive     bool
-	popFromScale  float32
-	popPeakScale  float32
+	lastShape    string
+	lastColor    string
+	popStart     time.Time
+	popActive    bool
+	popFromScale float32
+	popPeakScale float32
 
 	// Idle/WaitingUser organic blink & subtle glance scheduler
-	nextEventAt   time.Time
-	blinkStart    time.Time
-	blinkActive   bool
-	blinkDouble   bool
-	glanceStart   time.Time
-	glanceActive  bool
-	glanceDir     float32
+	nextEventAt  time.Time
+	blinkStart   time.Time
+	blinkActive  bool
+	blinkDouble  bool
+	glanceStart  time.Time
+	glanceActive bool
+	glanceDir    float32
 }
 
 var bot3DInstanceSeed atomic.Uint64
@@ -510,10 +510,10 @@ type botAvatarLiveOpts struct {
 }
 
 // renderBotAvatarLive renders a rim-free volumetric 3D Bot avatar with:
-// - Tier 3 (<=24px or StaticOnly): strictly static ui.Canvas LRU cache (0 live shader, 0 CPU)
-// - Tier 1/2 (>24px): automatic zero-CPU static cache when resting, waking smoothly on hover gaze,
-//   organic blink/glance, shape/color Q-bounce, or active FSM mood (Thinking/Working/WaitingUser/Feedback)
-// - Window focus gating (0 frames when unfocused/hidden) and ReduceMotion static 5-state compliance
+//   - Tier 3 (<=24px or StaticOnly): strictly static ui.Canvas LRU cache (0 live shader, 0 CPU)
+//   - Tier 1/2 (>24px): automatic zero-CPU static cache when resting, waking smoothly on hover gaze,
+//     organic blink/glance, shape/color Q-bounce, or active FSM mood (Thinking/Working/WaitingUser/Feedback)
+//   - Window focus gating (0 frames when unfocused/hidden) and ReduceMotion static 5-state compliance
 func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 	dipSize := opts.DipSize
 	if dipSize <= 0 {

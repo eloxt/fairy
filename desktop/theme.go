@@ -271,26 +271,26 @@ func NewShellUI(app *model.AppState) *ShellUI {
 	pal.Height = 340
 
 	sh := &ShellUI{
-		App:                      app,
-		ActiveRoute:              ui.NewSignal(RouteChat),
-		SettingsTab:              ui.NewSignal(SettingsTabAccount),
-		AdminTab:                 ui.NewSignal(AdminTabModels),
-		InspectorOpen:            ui.NewSignal(false),
-		InspectorTab:             ui.NewSignal(InspectorTabMemory),
-		ChatSearchOpen:           ui.NewSignal(false),
-		SidebarSearchOpen:        ui.NewSignal(false),
-		SidebarDragging:          ui.NewSignal(false),
-		PaletteState:             pal,
-		GlobalSearchHits:         ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
-		NewBotDialogOpen:         ui.NewSignal(false),
-		SectionDialogOpen:        ui.NewSignal(false),
-		SectionDialogMode:        ui.NewSignal("create"),
-		SectionDialogTargetID:    ui.NewSignal(""),
-		SectionDialogMoveBotID:   ui.NewSignal(""),
-		SectionDialogName:        ui.NewSignal(""),
-		DeleteSectionConfirmOpen: ui.NewSignal(false),
-		DeleteSectionTarget:      ui.NewSignal[*protocol.BotSectionDTO](nil),
-		DeleteBotConfirmOpen:     ui.NewSignal(false),
+		App:                         app,
+		ActiveRoute:                 ui.NewSignal(RouteChat),
+		SettingsTab:                 ui.NewSignal(SettingsTabAccount),
+		AdminTab:                    ui.NewSignal(AdminTabModels),
+		InspectorOpen:               ui.NewSignal(false),
+		InspectorTab:                ui.NewSignal(InspectorTabMemory),
+		ChatSearchOpen:              ui.NewSignal(false),
+		SidebarSearchOpen:           ui.NewSignal(false),
+		SidebarDragging:             ui.NewSignal(false),
+		PaletteState:                pal,
+		GlobalSearchHits:            ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil),
+		NewBotDialogOpen:            ui.NewSignal(false),
+		SectionDialogOpen:           ui.NewSignal(false),
+		SectionDialogMode:           ui.NewSignal("create"),
+		SectionDialogTargetID:       ui.NewSignal(""),
+		SectionDialogMoveBotID:      ui.NewSignal(""),
+		SectionDialogName:           ui.NewSignal(""),
+		DeleteSectionConfirmOpen:    ui.NewSignal(false),
+		DeleteSectionTarget:         ui.NewSignal[*protocol.BotSectionDTO](nil),
+		DeleteBotConfirmOpen:        ui.NewSignal(false),
 		DeleteBotTarget:             ui.NewSignal[*protocol.BotDTO](nil),
 		WindowFocused:               ui.NewSignal(true),
 		HugeMsgModal:                newHugeMessageModalState(),
@@ -310,10 +310,10 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		MainLightbox:                newLightboxState(),
 		questionDrafts:              make(map[string]*questionCardDraft),
 		todoCollapsed:               make(map[string]*ui.Signal[bool]),
-		attThumbBitmaps:          make(map[string]*ui.Bitmap),
-		attThumbBotIDs:           make(map[string]string),
-		draftThumbBitmaps:        make(map[string]*ui.Bitmap),
-		draftThumbBotIDs:         make(map[string]string),
+		attThumbBitmaps:             make(map[string]*ui.Bitmap),
+		attThumbBotIDs:              make(map[string]string),
+		draftThumbBitmaps:           make(map[string]*ui.Bitmap),
+		draftThumbBotIDs:            make(map[string]string),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
 	sh.QuickChat = NewQuickChatManager(sh)
@@ -584,7 +584,8 @@ func buildMacDarkTheme(prefs ui.Preferences) *ui.Theme  { return buildV4DarkThem
 func buildWinLightTheme(prefs ui.Preferences) *ui.Theme { return buildV4LightTheme(prefs, false) }
 func buildWinDarkTheme(prefs ui.Preferences) *ui.Theme  { return buildV4DarkTheme(prefs, false) }
 
-func applyAppearanceTheme(c *ui.Context, sh *ShellUI) {
+func applyAppearanceTheme(sh *ShellUI) {
+	c := ui.Current()
 	if c == nil || sh == nil {
 		return
 	}
@@ -610,7 +611,8 @@ func applyAppearanceTheme(c *ui.Context, sh *ShellUI) {
 
 // sidebarVibrancyActive reports whether the window is showing an OS-native vibrancy/Mica backdrop
 // AND system ReduceTransparency is off (macOS ShowsMaterial alone does not gate ReduceTransparency).
-func sidebarVibrancyActive(ctx *ui.Context) bool {
+func sidebarVibrancyActive() bool {
+	ctx := ui.Current()
 	if ctx == nil {
 		return false
 	}
@@ -619,9 +621,9 @@ func sidebarVibrancyActive(ctx *ui.Context) bool {
 
 // sidebarSurfaceAttr returns a reactive background attribute: Transparent when OS sidebar vibrancy
 // is active and ReduceTransparency is off, or the calibrated V6.0 Layer 1 opaque fallback (#F3F3F5 / #0F0F10).
-func sidebarSurfaceAttr(ctx *ui.Context) s.Attr {
+func sidebarSurfaceAttr() s.Attr {
 	return s.Background(func() s.Color {
-		if sidebarVibrancyActive(ctx) {
+		if sidebarVibrancyActive() {
 			return s.Transparent
 		}
 		return sidebarSurfaceColor()
@@ -787,7 +789,8 @@ var (
 )
 
 // pressScaleAttr applies V6.0 unified Scale(0.98) press feedback and reacts live to ReduceMotion changes.
-func pressScaleAttr(ctx *ui.Context) s.Attr {
+func pressScaleAttr() s.Attr {
+	ctx := ui.Current()
 	if ctx == nil {
 		ctx = ui.Current()
 	}
@@ -800,7 +803,8 @@ func pressScaleAttr(ctx *ui.Context) s.Attr {
 }
 
 // heroHoverScaleAttr applies the 1.05x Inspector Hero hover lift and reacts live to ReduceMotion changes.
-func heroHoverScaleAttr(ctx *ui.Context) s.Attr {
+func heroHoverScaleAttr() s.Attr {
+	ctx := ui.Current()
 	if ctx == nil {
 		ctx = ui.Current()
 	}
@@ -1419,14 +1423,13 @@ func flatInlineNoticeSig(col, bg s.Color, textSig *ui.Signal[string]) {
 }
 
 func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
-	ctx := ui.Current()
 	return ui.ButtonBase().
 		Label(label).
 		Style(
 			s.Padding(3, 6),
 			s.Radius(6),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
@@ -1436,7 +1439,6 @@ func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
 }
 
 func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
-	ctx := ui.Current()
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1450,7 +1452,7 @@ func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 			s.BorderColor(btnBorderColor()),
 			elevation1Shadow(),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
@@ -1460,7 +1462,6 @@ func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 }
 
 func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, disabled any, onClick func()) ui.Element {
-	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1474,7 +1475,7 @@ func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, dis
 			s.BorderColor(btnBorderColor()),
 			elevation1Shadow(),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			s.Disabled(s.Opacity(0.5)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
@@ -1506,7 +1507,6 @@ func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, dis
 }
 
 func primaryActionBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
-	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1519,7 +1519,7 @@ func primaryActionBtn(_ *ShellUI, label string, disabled any, onClick func()) ui
 			elevation1Shadow(),
 			s.Hover(s.Background(s.Palette.AccentHover)),
 			s.Pressed(s.Background(s.Palette.AccentPressed)),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			s.Disabled(s.Opacity(0.38)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
@@ -1662,7 +1662,6 @@ func fairySwitch(on *ui.Signal[bool], label string) ui.Element {
 }
 
 func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
-	ctx := ui.Current()
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1674,7 +1673,7 @@ func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 			s.Background(dangerSoftColor()),
 			s.TextColor(s.Palette.Danger),
 			s.Hover(s.Background(s.Palette.Danger), s.TextColor(s.Hex("#FFFFFF"))),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
@@ -1684,7 +1683,6 @@ func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 }
 
 func dangerSolidBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
-	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1696,7 +1694,7 @@ func dangerSolidBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.E
 			s.Background(s.LightDark(s.Hex("#E53945"), s.Hex("#DC2626"))),
 			elevation1Shadow(),
 			s.Hover(s.Opacity(0.88)),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			s.Disabled(s.Opacity(0.38)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
@@ -1775,7 +1773,6 @@ func renderMainSurface(_ *ShellUI, children func()) {
 // renderNavSidebarItem renders a V6.0 Settings / Admin left nav item over the vibrant/fallback rail
 // with a borderless soft-mist selected fill (no white sticker border).
 func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount int, onClick func()) {
-	ctx := ui.Current()
 	fg := s.Palette.TextMuted
 	weight := s.Medium
 	if active {
@@ -1794,7 +1791,7 @@ func renderNavSidebarItem(sh *ShellUI, label string, active bool, trailingCount 
 			s.Justify(s.SpaceBetween),
 			s.Gap(8),
 			s.Hover(s.Background(sidebarHoverColor())),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick)

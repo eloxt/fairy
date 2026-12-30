@@ -144,7 +144,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 						s.TextColor(s.Palette.Text),
 					)
 					ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text(fmt.Sprintf("%d / %d", doneCount, len(items))).Style(
+						ui.Textf("%d / %d", doneCount, len(items)).Style(
 							s.FontSize(12),
 							s.FontWeight(s.Medium),
 							s.TextColor(s.Palette.TextMuted),

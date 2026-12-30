@@ -352,7 +352,7 @@ func renderSummaryCardWidget(sh *ShellUI, spec *protocol.UIWidgetSpec, fallbackT
 								s.BorderColor(btnBorderColor()),
 								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								pressScaleAttr(ctx),
+								pressScaleAttr(),
 								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 							).
 							OnClick(func() {
@@ -479,7 +479,7 @@ func renderChecklistWidget(sh *ShellUI, bot protocol.BotDTO, msgID, blockID stri
 			for _, item := range ck.Items {
 				it := item
 				ui.ButtonBase().
-					Label("勾选清单项：" + it.Text).
+					Label("勾选清单项："+it.Text).
 					Style(
 						s.Width(s.Fill),
 						s.Padding(6, 8),

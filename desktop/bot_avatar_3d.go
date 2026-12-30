@@ -172,13 +172,14 @@ func bot3DBodyColorForID(colorID string) s.Color {
 }
 
 // botAvatar3DKage renders all 14 V2.17.1 / V5.10 flat-solid 3D Bot shapes with:
-// - 100% uniform flat FrontCol fill inside the body (zero Half-Lambert lighting, zero highlights,
-//   zero darkened side walls, zero crease AO, zero static resting offset)
-// - True 3D pinhole perspective foreshortening (near-larger / far-smaller trapezoidal warp, k_persp = 0.26)
-// - Same-color Z-axis rounded volume envelope union (5-tap sweep along (-sin(yaw), sin(pitch)), 0 at rest)
-// - Convex front-surface dual vertical pill eyes with curved 3D gaze lead, X/Y perspective foreshortening,
-//   <=24px legibility guard, and 5-state expression modes (neutral/blink, ^ ^ smile, half-lid)
-// - Optional SDF-following outer contour ring for picker hover/selected states
+//   - 100% uniform flat FrontCol fill inside the body (zero Half-Lambert lighting, zero highlights,
+//     zero darkened side walls, zero crease AO, zero static resting offset)
+//   - True 3D pinhole perspective foreshortening (near-larger / far-smaller trapezoidal warp, k_persp = 0.26)
+//   - Same-color Z-axis rounded volume envelope union (5-tap sweep along (-sin(yaw), sin(pitch)), 0 at rest)
+//   - Convex front-surface dual vertical pill eyes with curved 3D gaze lead, X/Y perspective foreshortening,
+//     <=24px legibility guard, and 5-state expression modes (neutral/blink, ^ ^ smile, half-lid)
+//   - Optional SDF-following outer contour ring for picker hover/selected states
+//
 // Output is premultiplied RGBA as required by MyGo Kage shaders.
 const botAvatar3DKage = `package main
 
@@ -568,24 +569,24 @@ var (
 
 // bot3DPose holds all instantaneous per-frame parameters passed into the 3D Kage shader.
 type bot3DPose struct {
-	ShapeID     string
-	ColorID     string
-	Dark        bool
-	DipSize     float32 // logical avatar visual slot DIP size (e.g. 20, 28, 32, 40, 64, 96)
-	CanvasDip   float32 // logical canvas DIP size (== DipSize normally, > DipSize for picker ring or 116px hero overflow)
-	YawDeg      float32 // head yaw in degrees (±20)
-	PitchDeg    float32 // head pitch in degrees (±20)
-	DynRollDeg  float32 // dynamic Z-roll in degrees (mood tilt + hover roll)
-	ScaleX      float32 // horizontal squash/stretch (default 1)
-	ScaleY      float32 // vertical squash/stretch (default 1)
-	FloatYDip   float32 // vertical floating offset in DIPs
-	GazeX       float32 // eye gaze X (-1..1)
-	GazeY       float32 // eye gaze Y (-1..1)
-	EyeOpen     float32 // vertical eye openness (1.0 normal, 0.08 blink, 0.68 squint)
-	EyeScaleW   float32 // eye width multiplier (1.0 normal, 1.12 waiting)
-	EyeScaleH   float32 // eye height multiplier (1.0 normal, 1.05 working)
-	EyeMode     float32 // 0=pill, 1=smile '^ ^', 2=half-lid
-	RingState   uint8   // 0=none, 1=hover, 2=selected
+	ShapeID    string
+	ColorID    string
+	Dark       bool
+	DipSize    float32 // logical avatar visual slot DIP size (e.g. 20, 28, 32, 40, 64, 96)
+	CanvasDip  float32 // logical canvas DIP size (== DipSize normally, > DipSize for picker ring or 116px hero overflow)
+	YawDeg     float32 // head yaw in degrees (±20)
+	PitchDeg   float32 // head pitch in degrees (±20)
+	DynRollDeg float32 // dynamic Z-roll in degrees (mood tilt + hover roll)
+	ScaleX     float32 // horizontal squash/stretch (default 1)
+	ScaleY     float32 // vertical squash/stretch (default 1)
+	FloatYDip  float32 // vertical floating offset in DIPs
+	GazeX      float32 // eye gaze X (-1..1)
+	GazeY      float32 // eye gaze Y (-1..1)
+	EyeOpen    float32 // vertical eye openness (1.0 normal, 0.08 blink, 0.68 squint)
+	EyeScaleW  float32 // eye width multiplier (1.0 normal, 1.12 waiting)
+	EyeScaleH  float32 // eye height multiplier (1.0 normal, 1.05 working)
+	EyeMode    float32 // 0=pill, 1=smile '^ ^', 2=half-lid
+	RingState  uint8   // 0=none, 1=hover, 2=selected
 }
 
 func defaultBot3DPose(iconID, colorID string, dark bool, dipSize, canvasDip float32) bot3DPose {

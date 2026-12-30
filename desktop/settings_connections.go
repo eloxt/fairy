@@ -90,7 +90,6 @@ func cloneStringBoolMap(src map[string]bool) map[string]bool {
 //   - Group 3: 自定义连接（个人全局连接，受统一个人连接配额限制，复用共享 440×580 弹窗）
 //   - All 3 unavailable: single-line gentle empty state
 func renderConnectionsSettingsTab(sh *ShellUI) {
-	ctx := ui.Current()
 	pageNotice := ui.NewSignal("")
 	pageErr := ui.NewSignal("")
 	pendingOAuthAppID := ui.NewSignal("")
@@ -425,14 +424,14 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 													refreshLabel = "刷新中…"
 												}
 												refreshBtn := ui.ButtonBase().
-													Label("刷新 " + conn.Name).
+													Label("刷新 "+conn.Name).
 													Tooltip("同步远端最新能力").
 													Style(
 														s.Padding(5, 8),
 														s.Radius(7),
 														s.Background(s.Transparent),
 														s.Hover(s.Background(insetRowHoverColor())),
-														pressScaleAttr(ctx),
+														pressScaleAttr(),
 														s.Disabled(s.Opacity(0.4)),
 														s.NoShrink(true),
 														ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
@@ -670,13 +669,13 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 										fairySwitch(rowToggle, "").Label("启用 " + srv.Name)
 										ui.ButtonBase().
-											Label("测试 " + srv.Name).
+											Label("测试 "+srv.Name).
 											Style(
 												s.Padding(5, 8),
 												s.Radius(7),
 												s.Background(s.Transparent),
 												s.Hover(s.Background(insetRowHoverColor())),
-												pressScaleAttr(ctx),
+												pressScaleAttr(),
 												s.Disabled(s.Opacity(0.4)),
 												s.NoShrink(true),
 												ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),

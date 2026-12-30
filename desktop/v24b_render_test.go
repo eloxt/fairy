@@ -508,9 +508,9 @@ func TestHeadlessV24B_AskUserQuestionTodoStoppedApprovalAndStandaloneParity(t *t
 	sh.App.SetSelectedBotID("bot-q")
 
 	var (
-		mu             sync.Mutex
-		gotAnswerReq   protocol.AnswerToolQuestionRequest
-		answerCalls    atomic.Int32
+		mu           sync.Mutex
+		gotAnswerReq protocol.AnswerToolQuestionRequest
+		answerCalls  atomic.Int32
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/questions/q-multi/answer" {

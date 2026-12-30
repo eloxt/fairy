@@ -432,7 +432,7 @@ func renderHighlightedDiffLines(filePath string, lines []string, desaturated boo
 					s.BreakAll(true),
 				)
 			} else {
-				ui.Text(pl.prefix + pl.body).Style(
+				ui.Text(pl.prefix+pl.body).Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Font("monospace"),

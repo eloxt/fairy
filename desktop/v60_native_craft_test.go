@@ -568,7 +568,6 @@ func TestHeadlessV60_ReduceMotionLiveToggle(t *testing.T) {
 
 	// 1. Live ReduceMotion toggle on pressScaleAttr + heroHoverScaleAttr without remounting.
 	tt := ui.NewTester(func() {
-		ctx := ui.Current()
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
@@ -583,7 +582,7 @@ func TestHeadlessV60_ReduceMotionLiveToggle(t *testing.T) {
 					s.Height(40),
 					s.Radius(8),
 					s.Background(s.Hex("#171717")),
-					pressScaleAttr(ctx),
+					pressScaleAttr(),
 				)
 			ui.ButtonBase().
 				Label("动效测试头像").
@@ -592,7 +591,7 @@ func TestHeadlessV60_ReduceMotionLiveToggle(t *testing.T) {
 					s.Height(80),
 					s.Radius(16),
 					s.Background(s.Hex("#171717")),
-					heroHoverScaleAttr(ctx),
+					heroHoverScaleAttr(),
 				)
 		})
 	}, 420, 220)

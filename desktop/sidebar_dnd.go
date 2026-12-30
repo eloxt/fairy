@@ -69,12 +69,12 @@ type sidebarSectionBucket struct {
 }
 
 type sidebarLayoutData struct {
-	Searching      bool
-	PinnedIDs      []string
-	Sections       []sidebarSectionBucket
-	UngroupedIDs   []string
-	SearchMatchIDs []string
-	BotByID        map[string]protocol.BotDTO
+	Searching       bool
+	PinnedIDs       []string
+	Sections        []sidebarSectionBucket
+	UngroupedIDs    []string
+	SearchMatchIDs  []string
+	BotByID         map[string]protocol.BotDTO
 	SectionNameByID map[string]string
 }
 
@@ -293,7 +293,8 @@ func (d *sidebarDragTracker) stopAutoScroll() {
 	}
 }
 
-func (d *sidebarDragTracker) updateAutoScroll(ctx *ui.Context, py float32) {
+func (d *sidebarDragTracker) updateAutoScroll(py float32) {
+	ctx := ui.Current()
 	d.mu.Lock()
 	el := d.scrollEl
 	st := d.scrollState
@@ -488,7 +489,8 @@ func pointInRect(x, y float32, r ui.Rect) bool {
 	return r.W > 0 && r.H > 0 && x >= r.X && x <= r.X+r.W && y >= r.Y && y <= r.Y+r.H
 }
 
-func (d *sidebarDragTracker) scheduleCollapsedSectionHover(ctx *ui.Context, sh *ShellUI, secID string) {
+func (d *sidebarDragTracker) scheduleCollapsedSectionHover(sh *ShellUI, secID string) {
+	ctx := ui.Current()
 	if secID == "" || !sh.App.IsSectionCollapsed(secID) {
 		d.cancelHoverExpand()
 		return
@@ -524,7 +526,7 @@ func (d *sidebarDragTracker) scheduleCollapsedSectionHover(ctx *ui.Context, sh *
 }
 
 // hitTest computes the drop target for window coordinates (px, py) given current sidebar layout.
-func (d *sidebarDragTracker) hitTest(ctx *ui.Context, sh *ShellUI, px, py float32, draggedID string, compact bool) sidebarDropTarget {
+func (d *sidebarDragTracker) hitTest(sh *ShellUI, px, py float32, draggedID string, compact bool) sidebarDropTarget {
 	d.mu.Lock()
 	sbEl := d.sidebarEl
 	emptyEl := d.emptyPinEl
@@ -644,7 +646,7 @@ func (d *sidebarDragTracker) hitTest(ctx *ui.Context, sh *ShellUI, px, py float3
 		if !compact {
 			if hdr, ok := hdrCopy[secID]; ok && hdr.Valid() {
 				if pointInRect(px, py, hdr.Bounds()) {
-					d.scheduleCollapsedSectionHover(ctx, sh, secID)
+					d.scheduleCollapsedSectionHover(sh, secID)
 					return sidebarDropTarget{
 						Kind:        dropZoneSection,
 						SectionID:   secID,
@@ -1022,7 +1024,7 @@ func attachSidebarDragPointer(
 				}
 			}
 			meta := getMeta()
-			target := dnd.hitTest(ctx, sh, ev.Window.X, ev.Window.Y, botID, compactMemo.Peek())
+			target := dnd.hitTest(sh, ev.Window.X, ev.Window.Y, botID, compactMemo.Peek())
 			dnd.State.Set(sidebarDragState{
 				Active:    true,
 				BotID:     botID,
@@ -1034,7 +1036,7 @@ func attachSidebarDragPointer(
 				PointerY:  ev.Window.Y,
 				Target:    target,
 			})
-			dnd.updateAutoScroll(ctx, ev.Window.Y)
+			dnd.updateAutoScroll(ev.Window.Y)
 		case ui.PointerRelease:
 			wasPressed := pressed
 			wasDragging := dragging

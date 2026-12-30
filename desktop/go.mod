@@ -3,9 +3,10 @@ module github.com/eloxt/fairy/desktop
 go 1.27.5
 
 require (
+	github.com/coder/websocket v1.8.17
 	github.com/dslipak/pdf v0.0.2
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v1.0.0-beta.15
+	github.com/egoist/mygo v1.0.0-beta.19
 	github.com/eloxt/fairy/shared v0.0.0
 	github.com/google/uuid v1.6.0
 	golang.org/x/image v0.46.0
@@ -15,7 +16,6 @@ require (
 
 require (
 	github.com/cloudflare/circl v1.6.2 // indirect
-	github.com/coder/websocket v1.8.17 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect

@@ -540,14 +540,14 @@ func newMemoryPanelState() *MemoryPanelState {
 // BotChatState holds reactive conversation & memory state scoped to a single bot_id,
 // shared across the main window and any focused standalone window open for that bot.
 type BotChatState struct {
-	BotID                 string
-	Messages              *ui.Signal[[]protocol.MessageDTO]
-	HasMoreBefore         *ui.Signal[bool]
-	HasMoreAfter          *ui.Signal[bool]
-	HighlightedSeq        *ui.Signal[int64]
-	HighlightedApprovalID *ui.Signal[string]
-	QuoteTarget           *ui.Signal[*protocol.MessageDTO]
-	ComposerText          *ui.Signal[string]
+	BotID                    string
+	Messages                 *ui.Signal[[]protocol.MessageDTO]
+	HasMoreBefore            *ui.Signal[bool]
+	HasMoreAfter             *ui.Signal[bool]
+	HighlightedSeq           *ui.Signal[int64]
+	HighlightedApprovalID    *ui.Signal[string]
+	QuoteTarget              *ui.Signal[*protocol.MessageDTO]
+	ComposerText             *ui.Signal[string]
 	DraftAttachments         *ui.Signal[[]DraftAttachment]
 	AttachmentNotice         *ui.Signal[string]
 	Connectors               *ui.Signal[[]protocol.BotConnectorItemDTO]
@@ -585,51 +585,51 @@ type AppState struct {
 	Client  *Client
 	Secrets SecretStore
 
-	mu                  sync.RWMutex
-	uiMu                sync.Mutex
-	dispatchFn          func(func())
-	activeRuns          map[string]*ActiveRunStream // botID -> active run
-	botStates           map[string]*BotChatState    // botID -> shared per-bot timeline & memory signals
-	botUpdateSeq        map[string]uint64           // botID -> single authoritative monotonic bot mutation sequence
-	botLoadSeq          map[string]uint64           // botID -> monotonic conversation load/send sequence dropping stale ListMessages snapshots
-	sseRetryDelays      []time.Duration             // optional override for consumeRunStream backoff delays (tests)
-	organizeSeq         uint64                      // monotonic global OrganizeBot sequence
-	botMutQueue         *botMutationQueue           // single-user strictly FIFO serialized queue for UpdateBot + OrganizeBot
-	deletedBots         map[string]bool             // tombstones preventing stale SSE/in-flight responses/rollbacks from resurrecting deleted bots
-	deletedSections     map[string]bool             // tombstones preventing stale SSE/in-flight responses/rollbacks from resurrecting deleted sections or section_id refs
-	syncCancel          context.CancelFunc
-	syncUserID          string
-	syncGen             uint64
-	authGen             uint64
-	sessionCtx          context.Context
-	sessionCancel       context.CancelFunc
-	stopWaitTimeout     time.Duration
-	bgCtx               context.Context
-	bgCancel            context.CancelFunc
-	cachedUserID        string
-	cachedGate          AuthGate
-	cachedOfflineMode   bool
-	cachedBots          []protocol.BotDTO
-	botsCacheSynced     bool
-	cachedBotSections   []protocol.BotSectionDTO
-	cachedSelectedBotID string
-	cachedMessagesBotID string
-	cachedMessages      []protocol.MessageDTO
-	cachedBotMessages   map[string][]protocol.MessageDTO
-	ledger              *MessageLedger
-	cachedConflict      *MemoryConflictDraft
-	avatarSeq             uint64
-	avatarCacheKey        string
-	avatarCacheETag       string
-	avatarCacheBytes      []byte
-	cachedVisionSupported bool
-	attachmentCacheDir    string
-	thumbCacheUserID      string
-	thumbBytes            map[string][]byte
-	thumbETags            map[string]string
-	thumbBotIDs           map[string]string
-	thumbInFlight         map[string]bool
-	attCacheGen           uint64
+	mu                        sync.RWMutex
+	uiMu                      sync.Mutex
+	dispatchFn                func(func())
+	activeRuns                map[string]*ActiveRunStream // botID -> active run
+	botStates                 map[string]*BotChatState    // botID -> shared per-bot timeline & memory signals
+	botUpdateSeq              map[string]uint64           // botID -> single authoritative monotonic bot mutation sequence
+	botLoadSeq                map[string]uint64           // botID -> monotonic conversation load/send sequence dropping stale ListMessages snapshots
+	sseRetryDelays            []time.Duration             // optional override for consumeRunStream backoff delays (tests)
+	organizeSeq               uint64                      // monotonic global OrganizeBot sequence
+	botMutQueue               *botMutationQueue           // single-user strictly FIFO serialized queue for UpdateBot + OrganizeBot
+	deletedBots               map[string]bool             // tombstones preventing stale SSE/in-flight responses/rollbacks from resurrecting deleted bots
+	deletedSections           map[string]bool             // tombstones preventing stale SSE/in-flight responses/rollbacks from resurrecting deleted sections or section_id refs
+	syncCancel                context.CancelFunc
+	syncUserID                string
+	syncGen                   uint64
+	authGen                   uint64
+	sessionCtx                context.Context
+	sessionCancel             context.CancelFunc
+	stopWaitTimeout           time.Duration
+	bgCtx                     context.Context
+	bgCancel                  context.CancelFunc
+	cachedUserID              string
+	cachedGate                AuthGate
+	cachedOfflineMode         bool
+	cachedBots                []protocol.BotDTO
+	botsCacheSynced           bool
+	cachedBotSections         []protocol.BotSectionDTO
+	cachedSelectedBotID       string
+	cachedMessagesBotID       string
+	cachedMessages            []protocol.MessageDTO
+	cachedBotMessages         map[string][]protocol.MessageDTO
+	ledger                    *MessageLedger
+	cachedConflict            *MemoryConflictDraft
+	avatarSeq                 uint64
+	avatarCacheKey            string
+	avatarCacheETag           string
+	avatarCacheBytes          []byte
+	cachedVisionSupported     bool
+	attachmentCacheDir        string
+	thumbCacheUserID          string
+	thumbBytes                map[string][]byte
+	thumbETags                map[string]string
+	thumbBotIDs               map[string]string
+	thumbInFlight             map[string]bool
+	attCacheGen               uint64
 	draftAttachments          map[string][]DraftAttachment
 	draftGen                  map[string]uint64
 	cachedConnectionsOverview *protocol.ConnectionsOverviewResponse
@@ -719,7 +719,7 @@ type AppState struct {
 	StreamingBotIDs       *ui.Signal[map[string]bool]                 // botIDs currently generating (drives sidebar Spinner & composer Stop)
 	BotWaitingUserIDs     *ui.Signal[map[string]bool]                 // V2.17: botIDs with pending approval/question cards (drives 3D WaitingUser mood)
 	BotFeedback           *ui.Signal[map[string]BotFeedbackPulse]     // V2.17: transient 850ms/1000ms post-turn feedback pulses per botID
-	ActiveRunVersion      *ui.Signal[int]             // bumped when activeRuns map changes so chat re-reads current bot's stream
+	ActiveRunVersion      *ui.Signal[int]                             // bumped when activeRuns map changes so chat re-reads current bot's stream
 
 	GlobalMemory   *MemoryPanelState
 	BotMemory      *MemoryPanelState
@@ -807,14 +807,14 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	sessionCtx, sessionCancel := context.WithCancel(bgCtx)
 	st := &AppState{
-		Store:                localStore,
-		Client:               client,
-		Secrets:              secrets,
-		activeRuns:           make(map[string]*ActiveRunStream),
-		botStates:            make(map[string]*BotChatState),
-		botUpdateSeq:         make(map[string]uint64),
-		botLoadSeq:           make(map[string]uint64),
-		botMutQueue:          &botMutationQueue{},
+		Store:                     localStore,
+		Client:                    client,
+		Secrets:                   secrets,
+		activeRuns:                make(map[string]*ActiveRunStream),
+		botStates:                 make(map[string]*BotChatState),
+		botUpdateSeq:              make(map[string]uint64),
+		botLoadSeq:                make(map[string]uint64),
+		botMutQueue:               &botMutationQueue{},
 		deletedBots:               make(map[string]bool),
 		deletedSections:           make(map[string]bool),
 		cachedBotMessages:         make(map[string][]protocol.MessageDTO),
@@ -875,53 +875,53 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		ActiveModelSupportsVision: ui.NewSignal(false),
 		AttachmentThumbVersion:    ui.NewSignal[uint64](0),
 		SelectedBotID:             ui.NewSignal(""),
-		BotSearchQuery:       ui.NewSignal(""),
-		Messages:              ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
-		HasMoreBefore:         ui.NewSignal(false),
-		HasMoreAfter:          ui.NewSignal(false),
-		HighlightedSeq:        ui.NewSignal[int64](0),
-		HighlightedApprovalID: ui.NewSignal(""),
-		QuoteTarget:           ui.NewSignal[*protocol.MessageDTO](nil),
-		ComposerText:          ui.NewSignal(""),
-		RetryableMsgIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
-		RateLimitFailures:     ui.NewSignalFunc(map[string]RateLimitFailureInfo{}, nil),
-		TurnFailures:          ui.NewSignalFunc(map[string]TurnFailureInfo{}, nil),
-		StreamingBotIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
-		BotWaitingUserIDs:     ui.NewSignalFunc(map[string]bool{}, nil),
-		BotFeedback:           ui.NewSignalFunc(map[string]BotFeedbackPulse{}, nil),
-		ActiveRunVersion:      ui.NewSignal(0),
-		GlobalMemory:          newMemoryPanelState(),
-		BotMemory:             newMemoryPanelState(),
-		MemoryConflict:        ui.NewSignal[*MemoryConflictDraft](nil),
-		Schedules:             ui.NewSignalFunc(protocol.ListSchedulesResponse{}, nil),
-		ScheduleMeta:          ui.NewSignalFunc(map[string]ScheduleV25Meta{}, nil),
-		BotScheduledSends:     ui.NewSignalFunc(map[string]ScheduledSendDTO{}, nil),
-		ScheduledSendBusyIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
-		MemoryRestoreBusyIDs:  ui.NewSignalFunc(map[string]bool{}, nil),
-		MemoryRevertBusyIDs:   ui.NewSignalFunc(map[string]bool{}, nil),
-		SchedulesLoading:      ui.NewSignal(false),
-		SchedulesError:        ui.NewSignal(""),
-		ConnectionsOverview:    ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
-		ApprovalBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
-		ApprovalStopBusyIDs:    ui.NewSignalFunc(map[string]bool{}, nil),
-		ApprovalProgress:       ui.NewSignalFunc(map[string]protocol.ApprovalProgressEventData{}, nil),
-		QuestionBusyIDs:        ui.NewSignalFunc(map[string]bool{}, nil),
-		LocalTools:             ui.NewSignalFunc(defaultLocalTools.Clone(), nil),
-		ClientToolsConnected:   ui.NewSignal(false),
-		MyUsage:                ui.NewSignal[*protocol.UserUsageResponse](nil),
-		AdminUsers:             ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
-		AdminModels:            ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
-		AdminEmbeddingConfig:   ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
-		AdminDecisionConfig:    ui.NewSignal[*protocol.DecisionConfigDTO](nil),
-		AdminWebSearchConfig:   ui.NewSignal[*protocol.WebSearchConfigDTO](nil),
-		AdminSettings:          ui.NewSignal[*protocol.SystemSettingsDTO](nil),
-		AdminSystemPrompt:      ui.NewSignal[*protocol.AdminSystemPromptDTO](nil),
-		AdminMemorySleep:       ui.NewSignal[*SystemSettingsV25Meta](nil),
-		AdminUsage:             ui.NewSignal[*protocol.AdminUsageResponse](nil),
-		AdminOAuthApps:         ui.NewSignalFunc([]protocol.AdminOAuthConnectorAppDTO(nil), nil),
-		AdminOAuthCallbackURL:  ui.NewSignal(""),
-		AdminMCPServers:        ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
-		AdminPersonalMCPPolicy: ui.NewSignal[*protocol.PersonalMCPPolicyDTO](nil),
+		BotSearchQuery:            ui.NewSignal(""),
+		Messages:                  ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
+		HasMoreBefore:             ui.NewSignal(false),
+		HasMoreAfter:              ui.NewSignal(false),
+		HighlightedSeq:            ui.NewSignal[int64](0),
+		HighlightedApprovalID:     ui.NewSignal(""),
+		QuoteTarget:               ui.NewSignal[*protocol.MessageDTO](nil),
+		ComposerText:              ui.NewSignal(""),
+		RetryableMsgIDs:           ui.NewSignalFunc(map[string]bool{}, nil),
+		RateLimitFailures:         ui.NewSignalFunc(map[string]RateLimitFailureInfo{}, nil),
+		TurnFailures:              ui.NewSignalFunc(map[string]TurnFailureInfo{}, nil),
+		StreamingBotIDs:           ui.NewSignalFunc(map[string]bool{}, nil),
+		BotWaitingUserIDs:         ui.NewSignalFunc(map[string]bool{}, nil),
+		BotFeedback:               ui.NewSignalFunc(map[string]BotFeedbackPulse{}, nil),
+		ActiveRunVersion:          ui.NewSignal(0),
+		GlobalMemory:              newMemoryPanelState(),
+		BotMemory:                 newMemoryPanelState(),
+		MemoryConflict:            ui.NewSignal[*MemoryConflictDraft](nil),
+		Schedules:                 ui.NewSignalFunc(protocol.ListSchedulesResponse{}, nil),
+		ScheduleMeta:              ui.NewSignalFunc(map[string]ScheduleV25Meta{}, nil),
+		BotScheduledSends:         ui.NewSignalFunc(map[string]ScheduledSendDTO{}, nil),
+		ScheduledSendBusyIDs:      ui.NewSignalFunc(map[string]bool{}, nil),
+		MemoryRestoreBusyIDs:      ui.NewSignalFunc(map[string]bool{}, nil),
+		MemoryRevertBusyIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
+		SchedulesLoading:          ui.NewSignal(false),
+		SchedulesError:            ui.NewSignal(""),
+		ConnectionsOverview:       ui.NewSignal[*protocol.ConnectionsOverviewResponse](nil),
+		ApprovalBusyIDs:           ui.NewSignalFunc(map[string]bool{}, nil),
+		ApprovalStopBusyIDs:       ui.NewSignalFunc(map[string]bool{}, nil),
+		ApprovalProgress:          ui.NewSignalFunc(map[string]protocol.ApprovalProgressEventData{}, nil),
+		QuestionBusyIDs:           ui.NewSignalFunc(map[string]bool{}, nil),
+		LocalTools:                ui.NewSignalFunc(defaultLocalTools.Clone(), nil),
+		ClientToolsConnected:      ui.NewSignal(false),
+		MyUsage:                   ui.NewSignal[*protocol.UserUsageResponse](nil),
+		AdminUsers:                ui.NewSignalFunc([]protocol.UserDTO(nil), nil),
+		AdminModels:               ui.NewSignalFunc([]protocol.AdminModelDTO(nil), nil),
+		AdminEmbeddingConfig:      ui.NewSignal[*AdminEmbeddingConfigDTO](nil),
+		AdminDecisionConfig:       ui.NewSignal[*protocol.DecisionConfigDTO](nil),
+		AdminWebSearchConfig:      ui.NewSignal[*protocol.WebSearchConfigDTO](nil),
+		AdminSettings:             ui.NewSignal[*protocol.SystemSettingsDTO](nil),
+		AdminSystemPrompt:         ui.NewSignal[*protocol.AdminSystemPromptDTO](nil),
+		AdminMemorySleep:          ui.NewSignal[*SystemSettingsV25Meta](nil),
+		AdminUsage:                ui.NewSignal[*protocol.AdminUsageResponse](nil),
+		AdminOAuthApps:            ui.NewSignalFunc([]protocol.AdminOAuthConnectorAppDTO(nil), nil),
+		AdminOAuthCallbackURL:     ui.NewSignal(""),
+		AdminMCPServers:           ui.NewSignalFunc([]protocol.MCPServerDTO(nil), nil),
+		AdminPersonalMCPPolicy:    ui.NewSignal[*protocol.PersonalMCPPolicyDTO](nil),
 	}
 
 	st.dispatchFn = func(fn func()) {
@@ -3744,7 +3744,7 @@ func (s *AppState) enqueueBotUpdate(
 	s.mu.Lock()
 	if s.botUpdateSeq == nil {
 		s.botUpdateSeq = make(map[string]uint64)
-	s.botLoadSeq = make(map[string]uint64)
+		s.botLoadSeq = make(map[string]uint64)
 	}
 	if s.botMutQueue == nil {
 		s.botMutQueue = &botMutationQueue{}
@@ -3798,7 +3798,7 @@ func (s *AppState) enqueueBotOrganize(
 	s.mu.Lock()
 	if s.botUpdateSeq == nil {
 		s.botUpdateSeq = make(map[string]uint64)
-	s.botLoadSeq = make(map[string]uint64)
+		s.botLoadSeq = make(map[string]uint64)
 	}
 	if s.botMutQueue == nil {
 		s.botMutQueue = &botMutationQueue{}

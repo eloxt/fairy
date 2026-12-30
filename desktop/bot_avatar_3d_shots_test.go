@@ -81,7 +81,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 									vals := botAvatar3DShader.NewValues()
 									drawBot3DLive(p, r, vals, pose)
 								})
-								ui.Text(item.Name + " (" + item.ID + ")").Style(s.FontSize(11), s.TextColor(sub), s.SingleLine(true))
+								ui.Text(item.Name+" ("+item.ID+")").Style(s.FontSize(11), s.TextColor(sub), s.SingleLine(true))
 							})
 						}
 					})

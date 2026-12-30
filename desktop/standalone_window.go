@@ -393,7 +393,7 @@ func renderStandaloneBotViewWithFocus(
 
 	ui.Effect(func() {
 		if ctx != nil {
-			applyAppearanceTheme(ctx, sh)
+			applyAppearanceTheme(sh)
 		}
 	})
 

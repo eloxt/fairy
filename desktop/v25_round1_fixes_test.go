@@ -180,9 +180,9 @@ func TestUpdaterConcurrentCheckAndInstallRaceSafe(t *testing.T) {
 }
 
 // TestUpdaterClientTimeoutsAndFallbackErrorStateTransitions validates [P1-8]:
-// - metaHTTPClient has 30s timeout while downloadHTTPClient has Timeout==0.
-// - Interrupted download, disk write failure, and hash/sig mismatch all exit UpdateStatusDownloading
-//   and accurately distinguish UpdateStatusError (network/IO) from UpdateStatusVerifyFailed (verify).
+//   - metaHTTPClient has 30s timeout while downloadHTTPClient has Timeout==0.
+//   - Interrupted download, disk write failure, and hash/sig mismatch all exit UpdateStatusDownloading
+//     and accurately distinguish UpdateStatusError (network/IO) from UpdateStatusVerifyFailed (verify).
 func TestUpdaterClientTimeoutsAndFallbackErrorStateTransitions(t *testing.T) {
 	app := newTestAppForUpdater(t)
 	mgr := NewUpdateManager(app, nil)

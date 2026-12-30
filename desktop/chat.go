@@ -21,8 +21,8 @@ import (
 
 // Test hooks (nil in production) for deterministic regression testing of P0-1 and P1-4.
 var (
-	renderMessageRowPanicHook        func(msgID string)
-	onNonInlinedUIBlocksRebuildHook  func(msgID string)
+	renderMessageRowPanicHook       func(msgID string)
+	onNonInlinedUIBlocksRebuildHook func(msgID string)
 )
 
 // Package-level vertical fade gradients for floating top Bot pill & bottom Composer capsule.
@@ -424,7 +424,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				s.BorderWidth(0.5),
 				s.BorderColor(hairlineDefaultColor()),
 				elevation2Shadow(),
-				pressScaleAttr(ctx),
+				pressScaleAttr(),
 				ui.Animate(&ui.Transition{Opacity: true, Pose: true, Colors: true, Animation: animBotSwitch180}),
 				s.Enter(s.Opacity(0.45), s.Scale(0.95)),
 			).
@@ -572,7 +572,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 								s.NoShrink(true),
 								s.Background(subtleFillColor()),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								pressScaleAttr(ctx),
+								pressScaleAttr(),
 								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 							).
 							OnClick(func() {

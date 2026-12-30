@@ -651,7 +651,7 @@ func TestHeadlessV216_VisualShotsLightAndDark(t *testing.T) {
 				{
 					ID: "sc-1", BotID: botID, UserID: "u1",
 					Instruction: "每天早上汇总待评审 PR 与 CI 失败记录，按优先级列出链接",
-					Kind: protocol.ScheduleKindDaily, TimeOfDay: "08:30", Timezone: "Asia/Shanghai",
+					Kind:        protocol.ScheduleKindDaily, TimeOfDay: "08:30", Timezone: "Asia/Shanghai",
 					Status: protocol.ScheduleStatusActive, NextRunAt: &nextRun, CreatedAt: now, UpdatedAt: now,
 				},
 			},
@@ -659,7 +659,7 @@ func TestHeadlessV216_VisualShotsLightAndDark(t *testing.T) {
 				{
 					ID: "sc-2", BotID: botID, UserID: "u1",
 					Instruction: "每周五下午整理本周线上告警复盘清单",
-					Kind: protocol.ScheduleKindWeekly, TimeOfDay: "17:00", Timezone: "Asia/Shanghai",
+					Kind:        protocol.ScheduleKindWeekly, TimeOfDay: "17:00", Timezone: "Asia/Shanghai",
 					Status: protocol.ScheduleStatusPaused, CreatedAt: now, UpdatedAt: now,
 				},
 			},
@@ -667,7 +667,7 @@ func TestHeadlessV216_VisualShotsLightAndDark(t *testing.T) {
 				{
 					ID: "sc-3", BotID: botID, UserID: "u1",
 					Instruction: "提醒核对发版迁移脚本与灰度名单",
-					Kind: protocol.ScheduleKindOnce, Status: protocol.ScheduleStatusCompleted,
+					Kind:        protocol.ScheduleKindOnce, Status: protocol.ScheduleStatusCompleted,
 					CreatedAt: now, UpdatedAt: now,
 				},
 			},

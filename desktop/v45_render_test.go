@@ -28,13 +28,13 @@ func absF(v float32) float32 {
 }
 
 type fakeStandaloneWin struct {
-	mu        sync.Mutex
-	opts      mygo.WindowOptions
-	onClosed  func()
-	title     string
-	showCalls int
+	mu         sync.Mutex
+	opts       mygo.WindowOptions
+	onClosed   func()
+	title      string
+	showCalls  int
 	focusCalls int
-	destroyed bool
+	destroyed  bool
 }
 
 func (f *fakeStandaloneWin) Show() {

@@ -1008,7 +1008,8 @@ func quickChatCardBg() s.Color {
 	return s.LightDark(s.Hex("#FFFFFF"), s.Hex("#1F1F21"))
 }
 
-func quickChatSurfaceAttr(ctx *ui.Context) s.Attr {
+func quickChatSurfaceAttr() s.Attr {
+	ctx := ui.Current()
 	return s.Background(func() s.Color {
 		if ctx != nil && ctx.Vibrancy().Get() && !ctx.Preferences().ReduceTransparency {
 			return s.LightDark(s.RGBA(255, 255, 255, 0.82), s.RGBA(31, 31, 33, 0.82))
@@ -1088,7 +1089,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 	ctx := ui.Current()
 	ui.Effect(func() {
 		if ctx != nil {
-			applyAppearanceTheme(ctx, sh)
+			applyAppearanceTheme(sh)
 		}
 	})
 
@@ -1170,7 +1171,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 	ui.Box().Label("QuickChat 瞬时悬浮问").Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
-		quickChatSurfaceAttr(ctx),
+		quickChatSurfaceAttr(),
 		s.BorderWidth(0.5),
 		s.BorderColor(hairlineStrongColor()),
 		s.Radius(14),
@@ -1310,7 +1311,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 										if selected {
 											rowBg = quickChatChipBg()
 										}
-										ui.Box().Label("选择助手 " + bot.Name).Style(
+										ui.Box().Label("选择助手 "+bot.Name).Style(
 											s.Width(s.Fill),
 											s.Height(32),
 											s.Padding(0, 8),
@@ -1325,13 +1326,13 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 											ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 												ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Grow(1), s.MinWidth(0)).Children(func() {
 													renderBotAvatarView(BotAvatarProps{
-								BotID:    bot.ID,
-								IconID:   bot.AvatarIcon,
-								ColorID:  bot.AvatarColor,
-								BoxSize:  20,
-								IconSize: 11,
-								Scene:    AvatarSceneQuickChat,
-							})
+														BotID:    bot.ID,
+														IconID:   bot.AvatarIcon,
+														ColorID:  bot.AvatarColor,
+														BoxSize:  20,
+														IconSize: 11,
+														Scene:    AvatarSceneQuickChat,
+													})
 													ui.Text(bot.Name).Style(
 														s.FontSize(13),
 														s.FontWeight(s.Medium),
@@ -1430,21 +1431,21 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 							s.Gap(4),
 						).Children(func() {
 							if appOK {
-								ui.Text("当前应用：" + fc.AppName).Style(
+								ui.Text("当前应用："+fc.AppName).Style(
 									s.FontSize(12),
 									s.FontWeight(s.Medium),
 									s.TextColor(s.Palette.Text),
 									s.MaxLines(1),
 								)
 								if fc.WindowTitle != "" {
-									ui.Text("窗口标题：" + fc.WindowTitle).Style(
+									ui.Text("窗口标题："+fc.WindowTitle).Style(
 										s.FontSize(11.5),
 										s.TextColor(s.Palette.TextMuted),
 										s.MaxLines(2),
 									)
 								}
 								if fc.BrowserURL != "" {
-									ui.Text("网页地址：" + fc.BrowserURL).Style(
+									ui.Text("网页地址："+fc.BrowserURL).Style(
 										s.FontSize(11),
 										s.TextColor(textTertiaryColor()),
 										s.MaxLines(1),
@@ -1452,7 +1453,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 								}
 							}
 							if selOK {
-								ui.Text("选中文字：" + truncateQuickChatRunes(fc.SelectedText, 140)).Style(
+								ui.Text("选中文字："+truncateQuickChatRunes(fc.SelectedText, 140)).Style(
 									s.FontSize(11.5),
 									s.TextColor(s.Palette.TextMuted),
 									s.LineHeight(1.4),
@@ -1644,7 +1645,7 @@ func renderQuickChatChip(sh *ShellUI, label string, thumb *ui.Bitmap, onPreview 
 		s.Align(s.Center),
 		s.Gap(5),
 	).Children(func() {
-		ui.Box().Label("查看上下文 " + label).Style(
+		ui.Box().Label("查看上下文 "+label).Style(
 			s.Align(s.Center),
 			s.Cursor(s.CursorPointer),
 		).OnClick(func() {
@@ -1664,7 +1665,7 @@ func renderQuickChatChip(sh *ShellUI, label string, thumb *ui.Bitmap, onPreview 
 			})
 		})
 
-		ui.Box().Label("移除 " + label).Style(
+		ui.Box().Label("移除 "+label).Style(
 			s.Size(16),
 			s.Radius(8),
 			s.Align(s.Center),
@@ -1703,7 +1704,6 @@ func renderQuickChatAttachScreenBtn(sh *ShellUI, m *QuickChatManager) {
 }
 
 func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo *ui.Memo[protocol.BotDTO]) {
-	ctx := ui.Current()
 	turnMessagesMemo := ui.NewMemoFunc(func() []protocol.MessageDTO {
 		botID := m.BotID.Get()
 		if botID == "" {
@@ -1964,7 +1964,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 									s.Align(s.Center),
 									s.Gap(4),
 									s.Hover(s.Background(hoverSurfaceColor())),
-									pressScaleAttr(ctx),
+									pressScaleAttr(),
 									ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 								).
 								OnClick(func() {
@@ -2010,7 +2010,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 							s.Align(s.Center),
 							s.Gap(5),
 							s.Hover(s.Background(hoverSurfaceColor())),
-							pressScaleAttr(ctx),
+							pressScaleAttr(),
 							ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 						).
 						OnClick(func() {
@@ -2030,7 +2030,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 						s.Align(s.Center),
 						s.Gap(5),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						pressScaleAttr(ctx),
+						pressScaleAttr(),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(func() {
@@ -2050,7 +2050,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 					s.Align(s.Center),
 					s.Gap(5),
 					s.Hover(s.Background(hoverSurfaceColor())),
-					pressScaleAttr(ctx),
+					pressScaleAttr(),
 					ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 				).
 				OnClick(func() {

@@ -1040,14 +1040,14 @@ func TestR2_P0_1_OpenExternalOAuthURL_TrimsAndBlocksUnsafe(t *testing.T) {
 
 func TestR2_P1_6_P1_7_P2_10_SettingsOAuthCancelSyncFailureOverviewClearAndSwitchSingleFlight(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		openedURLs     []string
-		startStarted   = make(chan struct{}, 2)
-		releaseStart   = make(chan struct{})
-		prefStarted    = make(chan struct{}, 2)
-		releasePref    = make(chan struct{})
-		prefCalls      atomic.Int32
-		syncCalls      atomic.Int32
+		mu           sync.Mutex
+		openedURLs   []string
+		startStarted = make(chan struct{}, 2)
+		releaseStart = make(chan struct{})
+		prefStarted  = make(chan struct{}, 2)
+		releasePref  = make(chan struct{})
+		prefCalls    atomic.Int32
+		syncCalls    atomic.Int32
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

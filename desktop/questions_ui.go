@@ -772,7 +772,7 @@ func renderToolQuestionSummaryCard(q protocol.ToolQuestionDTO) {
 					}
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(6)).Children(func() {
 						if len(q.Questions) > 1 {
-							ui.Text(item.Prompt + "：").Style(
+							ui.Text(item.Prompt+"：").Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.NoShrink(true),

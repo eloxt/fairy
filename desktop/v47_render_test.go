@@ -71,10 +71,14 @@ type fakeV47StandaloneWin struct {
 	onClosed  func()
 }
 
-func (w *fakeV47StandaloneWin) Show()             {}
-func (w *fakeV47StandaloneWin) Focus()            {}
-func (w *fakeV47StandaloneWin) SetTitle(string)   {}
-func (w *fakeV47StandaloneWin) IsDestroyed() bool { w.mu.Lock(); defer w.mu.Unlock(); return w.destroyed }
+func (w *fakeV47StandaloneWin) Show()           {}
+func (w *fakeV47StandaloneWin) Focus()          {}
+func (w *fakeV47StandaloneWin) SetTitle(string) {}
+func (w *fakeV47StandaloneWin) IsDestroyed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.destroyed
+}
 func (w *fakeV47StandaloneWin) Close() {
 	w.mu.Lock()
 	already := w.destroyed

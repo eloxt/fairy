@@ -170,7 +170,6 @@ func renderIcon(_ *ShellUI, _ string, fallback *ui.SVG, size float32, color s.Co
 // renderBorderlessIconBtn creates a V6.0 native borderless toolbar icon button
 // (transparent at rest, translucent hover ink wash, Scale(0.98) press, HitSlop(3)).
 func renderBorderlessIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, boxSize, radius, iconSize float32, active bool, onClick func()) ui.Element {
-	ctx := ui.Current()
 	fg := s.Palette.TextMuted
 	bg := s.Transparent
 	if active {
@@ -190,7 +189,7 @@ func renderBorderlessIconBtn(sh *ShellUI, label, tooltip, sfName string, fallbac
 			s.NoShrink(true),
 			s.HitSlop(3),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).
@@ -210,7 +209,7 @@ func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 	if !floatingShadow {
 		return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 28, 7, iconSize, active, onClick)
 	}
-	ctx := ui.Current()
+
 	return ui.ButtonBase().
 		Label(label).
 		Tooltip(tooltip).
@@ -226,7 +225,7 @@ func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 			s.NoShrink(true),
 			s.HitSlop(3),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).

@@ -48,7 +48,7 @@ func platformMainWindowVibrancy(goos string) mygo.Vibrancy {
 	}
 }
 
-func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.WindowOptions {
+func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func()) mygo.WindowOptions {
 	opts := mygo.WindowOptions{
 		Title:           "Fairy",
 		Width:           1280,
@@ -60,7 +60,7 @@ func buildPlatformWindowOptions(shellUI *ShellUI, onCtx func(*ui.Context)) mygo.
 		BackgroundColor: "light-dark(#ffffff, #141414)",
 		Content: ui.View(func() {
 			if onCtx != nil {
-				onCtx(ui.Current())
+				onCtx()
 			}
 			renderRootView(shellUI)
 		}),
@@ -191,6 +191,9 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 func main() {
 	mygo.App.SetName("Fairy")
 	mygo.App.SetVersion(buildinfo.Version)
+	// Judge the updated start before opening local state so a failed database
+	// or settings initialization can still roll back to the previous build.
+	mygo.Updater.JudgeStart()
 
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
@@ -306,7 +309,8 @@ func main() {
 		_ = desktopShell.RegisterGlobalShortcut(appState.GlobalShortcut.Peek())
 		_ = desktopShell.RegisterQuickChatShortcut(appState.QuickChatShortcut.Peek())
 
-		win := mygo.NewWindow(buildPlatformWindowOptions(shellUI, func(c *ui.Context) {
+		win := mygo.NewWindow(buildPlatformWindowOptions(shellUI, func() {
+			c := ui.Current()
 			uiCtx = c
 		}))
 		desktopShell.AttachWindow(win)

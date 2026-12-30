@@ -589,7 +589,7 @@ func renderScheduleCard(
 			s.Align(s.Center),
 		).Children(func() {
 			ui.ButtonBase().
-				Label("查看提醒详情 " + truncateText(scheduleCardDisplayText(sc), 16)).
+				Label("查看提醒详情 "+truncateText(scheduleCardDisplayText(sc), 16)).
 				Style(
 					s.Grow(1),
 					s.MinWidth(0),
@@ -674,7 +674,7 @@ func renderCompletedScheduleCard(
 	}
 
 	ui.ButtonBase().
-		Label("已完成提醒卡片 " + truncateText(scheduleCardDisplayText(sc), 16)).
+		Label("已完成提醒卡片 "+truncateText(scheduleCardDisplayText(sc), 16)).
 		Style(
 			s.Width(s.Fill),
 			s.Radius(10),

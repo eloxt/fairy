@@ -921,7 +921,6 @@ func TestHeadlessAdminEmbeddingSectionModelEditSettingsHydrationRejectedAndUsage
 	}
 }
 
-
 func TestHeadlessV3FullWidthNavigationRBACAndNaming(t *testing.T) {
 	sh := newTestShell(t)
 	sh.App.CurrentUser.Set(&protocol.UserDTO{
@@ -1189,7 +1188,6 @@ func TestHeadlessV3InspectorAutoCollapseAndAdminSystemModelSelects(t *testing.T)
 		t.Fatalf("expected MemoryBudget submitted cleanly, got %+v", gotReq)
 	}
 }
-
 
 func TestHeadlessV3P1_ReactiveMessageRowRetryHighlightAndStreaming(t *testing.T) {
 	now := time.Now().UTC()
@@ -1623,7 +1621,6 @@ func TestHeadlessV3P2_SettingsMountNoCallbackAndGateLeaveResetsOverlays(t *testi
 		t.Fatalf("P2-1: expected all transient overlays closed on leaving GateReady")
 	}
 }
-
 
 func TestHeadlessV4MacOSPureFlatThreeColumnAvatarComposerAndZeroGlass(t *testing.T) {
 	// 0. V6.0 OS-native vibrancy mapping check (macOS Sidebar, Windows Mica, Linux None)

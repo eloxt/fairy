@@ -586,8 +586,8 @@ func TestHeadless_PinnedGridMultiRowCenteredWhitespaceHitTest(t *testing.T) {
 				}
 				w.WriteHeader(http.StatusOK)
 				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.OrganizeBotResponse{
-					Bot:   bots[4],
-					Bots:  bots,
+					Bot:  bots[4],
+					Bots: bots,
 				}))
 				return
 			}

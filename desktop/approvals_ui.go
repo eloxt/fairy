@@ -250,7 +250,7 @@ func renderWriteToolReceiptRow(sh *ShellUI, tr protocol.ToolTraceDTO) {
 							s.NoShrink(true),
 						)
 					}
-					ui.Text(labelText + statsText).Style(
+					ui.Text(labelText+statsText).Style(
 						s.Grow(1),
 						s.MinWidth(0),
 						s.FontSize(12.5),
@@ -662,14 +662,14 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 					s.BreakAll(true),
 				)
 				ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
-					ui.Text(fmt.Sprintf("+%d", linesAdded)).Style(
+					ui.Textf("+%d", linesAdded).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.TextColor(emeraldBadgeTextColor()),
 						tnumAttr(),
 					)
 					ui.Text("/").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
-					ui.Text(fmt.Sprintf("-%d 行", linesRemoved)).Style(
+					ui.Textf("-%d 行", linesRemoved).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.TextColor(s.Palette.Danger),

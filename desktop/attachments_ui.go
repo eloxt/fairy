@@ -857,7 +857,7 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 
 func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment) {
 	bmp := sh.decodedDraftThumbBitmap(item)
-	ui.Box().Label("待发图片 " + item.Filename).Style(
+	ui.Box().Label("待发图片 "+item.Filename).Style(
 		s.Size(56),
 		s.Radius(10),
 		s.Background(hoverSurfaceColor()),
@@ -886,7 +886,7 @@ func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment)
 			})
 		} else if item.Status == model.DraftAttachmentFailed {
 			ui.ButtonBase().
-				Label("重试上传 " + item.Filename).
+				Label("重试上传 "+item.Filename).
 				Tooltip("上传失败，点击重试").
 				Style(
 					s.Position(s.Absolute),
@@ -906,7 +906,7 @@ func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment)
 		}
 
 		ui.ButtonBase().
-			Label("移除附件 " + item.Filename).
+			Label("移除附件 "+item.Filename).
 			Tooltip("移除").
 			Style(
 				s.Position(s.Absolute),
@@ -930,7 +930,7 @@ func renderDraftImageTile(sh *ShellUI, botID string, item model.DraftAttachment)
 
 func renderDraftDocCapsule(sh *ShellUI, botID string, item model.DraftAttachment) {
 	badge, badgeCol := attachmentFileBadge(item.Filename)
-	ui.Row().Label("待发文档 " + item.Filename).Style(
+	ui.Row().Label("待发文档 "+item.Filename).Style(
 		s.Height(56),
 		s.MaxWidth(220),
 		s.Padding(6, 8, 6, 10),
@@ -984,7 +984,7 @@ func renderDraftDocCapsule(sh *ShellUI, botID string, item model.DraftAttachment
 		})
 
 		ui.ButtonBase().
-			Label("移除附件 " + item.Filename).
+			Label("移除附件 "+item.Filename).
 			Tooltip("移除").
 			Style(
 				s.Size(20),
@@ -1042,7 +1042,6 @@ func renderMessageAttachments(
 }
 
 func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.AttachmentDTO, bindings chatViewBindings) {
-	ctx := ui.Current()
 	n := len(images)
 	var tileW, tileH, radius float32
 	switch {
@@ -1065,7 +1064,7 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 			sh.App.EnsureThumbnailLoaded(botID, a)
 
 			ui.ButtonBase().
-				Label("查看大图 " + a.Filename).
+				Label("查看大图 "+a.Filename).
 				Tooltip("点击查看大图").
 				Style(
 					s.Width(tileW),
@@ -1074,7 +1073,7 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 					s.Background(s.RGBA(0, 0, 0, 0.14)),
 					s.Overflow(s.Clip),
 					s.Hover(s.Opacity(0.92)),
-					pressScaleAttr(ctx),
+					pressScaleAttr(),
 					ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPress120}),
 				).
 				OnClick(func() {
@@ -1126,7 +1125,7 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 		badgeBg = s.RGBA(255, 255, 255, 0.92)
 	}
 
-	ui.Column().Label("文档附件 " + doc.Filename).Style(
+	ui.Column().Label("文档附件 "+doc.Filename).Style(
 		s.MaxWidth(340),
 		s.Padding(8, 10),
 		s.Radius(10),
@@ -1137,7 +1136,7 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.ButtonBase().
-				Label("打开文档 " + doc.Filename).
+				Label("打开文档 "+doc.Filename).
 				Tooltip("使用系统默认应用打开").
 				Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).
 				OnClick(func() {
@@ -1172,7 +1171,7 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 				})
 
 			ui.ButtonBase().
-				Label("保存文档 " + doc.Filename).
+				Label("保存文档 "+doc.Filename).
 				Tooltip("另存为").
 				Style(
 					s.Padding(4, 8),

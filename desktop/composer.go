@@ -17,7 +17,6 @@ func renderComposer(sh *ShellUI, bot protocol.BotDTO) {
 }
 
 func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindings) {
-	ctx := ui.Current()
 	sendErr := ui.NewSignal("")
 	botState := sh.App.BotState(bot.ID)
 
@@ -371,7 +370,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						s.Radius(7),
 						s.Background(s.Transparent),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						pressScaleAttr(ctx),
+						pressScaleAttr(),
 						s.Disabled(s.Opacity(0.4)),
 						s.Align(s.Center),
 						s.Justify(s.Center),
@@ -502,7 +501,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 							s.Background(s.Palette.Accent),
 							s.Hover(s.Background(s.Palette.AccentHover)),
 							s.Pressed(s.Background(s.Palette.AccentPressed)),
-							pressScaleAttr(ctx),
+							pressScaleAttr(),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),
@@ -532,7 +531,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 								}
 								return s.Background(idleSendBgColor())
 							}),
-							pressScaleAttr(ctx),
+							pressScaleAttr(),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.NoShrink(true),

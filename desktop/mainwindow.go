@@ -18,7 +18,7 @@ func renderRootView(sh *ShellUI) {
 	// Synchronize platform native Light/Dark theme + user Appearance preference ("auto" | "light" | "dark").
 	ui.Effect(func() {
 		if ctx != nil {
-			applyAppearanceTheme(ctx, sh)
+			applyAppearanceTheme(sh)
 		}
 	})
 
@@ -156,7 +156,7 @@ func renderRootView(sh *ShellUI) {
 	// (#F3F3F5 / #0F0F10) otherwise. Chat canvas, Inspector, Settings/Admin, and Auth stay 100% opaque.
 	if ctx != nil {
 		ctx.Root().Style(s.Dynamic(func() s.Attr {
-			return sidebarSurfaceAttr(ctx)
+			return sidebarSurfaceAttr()
 		}))
 	}
 
@@ -185,12 +185,12 @@ func renderRootView(sh *ShellUI) {
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Dynamic(func() s.Attr {
-			return sidebarSurfaceAttr(ctx)
+			return sidebarSurfaceAttr()
 		}),
 	).Children(func() {
 		// Windows 11 integrated draggable title bar (reserves native caption controls on right).
 		if !sh.IsMacOS() {
-			renderWindowsTitleBar(sh, ctx)
+			renderWindowsTitleBar(sh)
 		}
 
 		ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
@@ -248,7 +248,8 @@ func renderRootView(sh *ShellUI) {
 
 // renderWindowsTitleBar draws the 36px draggable Win11 title strip while leaving native
 // minimize/maximize/close controls clear via ui.Context.TitleBar().
-func renderWindowsTitleBar(sh *ShellUI, ctx *ui.Context) {
+func renderWindowsTitleBar(sh *ShellUI) {
+	ctx := ui.Current()
 	ui.Row().Style(s.Dynamic(func() s.Attr {
 		h := float32(36)
 		padRight := float32(136)
@@ -265,7 +266,7 @@ func renderWindowsTitleBar(sh *ShellUI, ctx *ui.Context) {
 			s.Width(s.Fill),
 			s.Height(h),
 			s.NoShrink(true),
-			sidebarSurfaceAttr(ctx),
+			sidebarSurfaceAttr(),
 			s.BorderWidth(0, 0, 0.5, 0),
 			s.BorderColor(hairlineSubtleColor()),
 			s.Padding(0, padRight, 0, 14),

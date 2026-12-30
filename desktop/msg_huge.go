@@ -297,7 +297,6 @@ func renderHugeMessageTruncatedBar(sh *ShellUI, fullContent string, omittedBytes
 }
 
 func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModalState, fullContent string, omittedBytes int, onDarkBubble bool) {
-	ctx := ui.Current()
 	if modal == nil && sh != nil {
 		modal = sh.HugeMsgModal
 	}
@@ -332,7 +331,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 			s.Gap(8),
 		).
 		Children(func() {
-			ui.Text(fmt.Sprintf("内容较长，已折叠后续 %s（共 %s）", formatByteSizeHuman(omittedBytes), formatByteSizeHuman(len(fullContent)))).Style(
+			ui.Textf("内容较长，已折叠后续 %s（共 %s）", formatByteSizeHuman(omittedBytes), formatByteSizeHuman(len(fullContent))).Style(
 				s.Grow(1),
 				s.MinWidth(0),
 				s.FontSize(12),
@@ -351,7 +350,7 @@ func renderHugeMessageTruncatedBarWithModal(sh *ShellUI, modal *hugeMessageModal
 					s.BorderWidth(0.5),
 					s.BorderColor(btnBorder),
 					s.Hover(s.Background(btnHover)),
-					pressScaleAttr(ctx),
+					pressScaleAttr(),
 					s.NoShrink(true),
 					ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 				).
@@ -449,7 +448,7 @@ func renderHugeMessageModalWithState(sh *ShellUI, m *hugeMessageModalState) {
 						s.BorderColor(btnBorderColor()),
 						elevation1Shadow(),
 						s.Hover(s.Background(hoverSurfaceColor())),
-						pressScaleAttr(ctx),
+						pressScaleAttr(),
 						ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 					).
 					OnClick(func() {

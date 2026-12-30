@@ -89,10 +89,10 @@ func waitForModelLookupAndExpandTuning(t *testing.T, tt *ui.Tester) {
 //   - Selecting OpenAI 兼容 inside tuningExpanded reveals 接口协议 (auto / openai_chat / openai_responses) + Chinese helper text
 //   - Switching provider back to Anthropic/Gemini hides 接口协议 and forces APIFormat="auto" on create
 //   - Create payload transmits APIFormat and SupportsCaching (*bool):
-//       * untouched & unmatched -> nil (server infers default; UI switch reflects InferDefaultSupportsCaching)
-//       * user toggled off on known cache-capable gpt-5 -> explicit &false (never lost/overwritten)
-//       * catalog match with SupportsCaching=false -> explicit &false (never overwritten by model-family inference)
-//       * catalog match with SupportsCaching=true -> explicit &true
+//   - untouched & unmatched -> nil (server infers default; UI switch reflects InferDefaultSupportsCaching)
+//   - user toggled off on known cache-capable gpt-5 -> explicit &false (never lost/overwritten)
+//   - catalog match with SupportsCaching=false -> explicit &false (never overwritten by model-family inference)
+//   - catalog match with SupportsCaching=true -> explicit &true
 //   - Edit modal accurately echoes APIFormat (empty -> "auto", "openai_responses" -> "Responses API"),
 //     hides 接口协议 for non-openai_compat and sends "auto", preserves SupportsCaching=false without clobbering,
 //     and updates both APIFormat and SupportsCaching on PATCH
@@ -110,7 +110,7 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 				{
 					ModelDTO: protocol.ModelDTO{
 						ID: "m-oai-resp", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-5",
-						APIFormat: string(protocol.ModelAPIFormatOpenAIResponses),
+						APIFormat:   string(protocol.ModelAPIFormatOpenAIResponses),
 						DisplayName: "GPT-5 Responses", SupportsTools: true, SupportsCaching: false,
 						ContextWindow: 200000, MaxOutputTokens: 16384,
 						PriceInputMicros: 2000000, PriceOutputMicros: 8000000,
@@ -121,7 +121,7 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 				{
 					ModelDTO: protocol.ModelDTO{
 						ID: "m-oai-empty", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o",
-						APIFormat: "", // empty backend value must normalize to "auto"
+						APIFormat:   "", // empty backend value must normalize to "auto"
 						DisplayName: "GPT-4o Legacy", SupportsTools: true, SupportsCaching: false,
 						ContextWindow: 128000, MaxOutputTokens: 16384,
 						PriceInputMicros: 2500000, PriceOutputMicros: 10000000,
@@ -132,7 +132,7 @@ func TestHeadlessV27_AdminModelModalAPIFormatAndSupportsCaching(t *testing.T) {
 				{
 					ModelDTO: protocol.ModelDTO{
 						ID: "m-anthropic", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet-4",
-						APIFormat: string(protocol.ModelAPIFormatOpenAIResponses), // stale dirty value must hide & send "auto"
+						APIFormat:   string(protocol.ModelAPIFormatOpenAIResponses), // stale dirty value must hide & send "auto"
 						DisplayName: "Claude Sonnet 4", SupportsTools: true, SupportsCaching: true,
 						ContextWindow: 200000, MaxOutputTokens: 16384,
 						PriceInputMicros: 3000000, PriceOutputMicros: 15000000,

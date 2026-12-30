@@ -77,7 +77,6 @@ func authInputStyle() s.Attr {
 }
 
 func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()) ui.Element {
-	ctx := ui.Current()
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
@@ -90,7 +89,7 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 			elevation1Shadow(),
 			s.Hover(s.Background(s.Palette.AccentHover)),
 			s.Pressed(s.Background(s.Palette.AccentPressed)),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			s.Disabled(s.Opacity(0.42)),
 			ui.Animate(&ui.Transition{Colors: true, Opacity: true, Pose: true, Animation: animPress120}),
 		).
@@ -115,7 +114,6 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 }
 
 func renderAuthBackLink(sh *ShellUI, onClick func()) {
-	ctx := ui.Current()
 	ui.ButtonBase().
 		Label("返回登录").
 		Style(
@@ -126,7 +124,7 @@ func renderAuthBackLink(sh *ShellUI, onClick func()) {
 			s.Align(s.Center),
 			s.Gap(5),
 			s.Hover(s.Background(hoverSurfaceColor())),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(onClick).

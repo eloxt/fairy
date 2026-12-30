@@ -543,8 +543,8 @@ func renderInspectorForBot(
 							s.Background(s.Transparent),
 							s.BorderWidth(0),
 							s.Cursor(s.CursorPointer),
-							heroHoverScaleAttr(ctx),
-							pressScaleAttr(ctx),
+							heroHoverScaleAttr(),
+							pressScaleAttr(),
 							ui.Animate(&ui.Transition{Opacity: true, Pose: true, Animation: animPop220}),
 							s.Enter(s.Opacity(0.35), s.Scale(0.86), s.Rotate(-6)),
 						).
@@ -823,7 +823,6 @@ func renderInspectorForBot(
 }
 
 func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int, onActivate func()) {
-	ctx := ui.Current()
 	ui.ButtonBase().
 		Label("助手"+title).
 		Style(
@@ -833,7 +832,7 @@ func renderInspectorTabBtn(tabSig *ui.Signal[int], title string, tabIdx int, onA
 			s.Radius(6),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			pressScaleAttr(ctx),
+			pressScaleAttr(),
 			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
 		).
 		OnClick(func() {
@@ -942,7 +941,6 @@ func renderInspectorConfigTab(
 				var addBtn func()
 				if policy.AllowPersonalMCP {
 					addBtn = func() {
-						ctx := ui.Current()
 						btn := ui.ButtonBase().
 							Label("添加专属外部连接").
 							Style(
@@ -954,7 +952,7 @@ func renderInspectorConfigTab(
 								s.BorderColor(hairlineDefaultColor()),
 								elevation1Shadow(),
 								s.Hover(s.Background(hoverSurfaceColor())),
-								pressScaleAttr(ctx),
+								pressScaleAttr(),
 								s.Disabled(s.Opacity(0.45)),
 								s.NoShrink(true),
 								s.Align(s.Center),
@@ -1077,7 +1075,7 @@ func renderInspectorConfigTab(
 							s.Align(s.Center),
 						).Children(func() {
 							ui.ButtonBase().
-								Label("编辑专属外部连接 " + srv.Name).
+								Label("编辑专属外部连接 "+srv.Name).
 								Style(
 									s.Grow(1),
 									s.MinWidth(0),

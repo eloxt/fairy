@@ -240,14 +240,14 @@ func TestDesktopNeutralTokens_ZeroChromaAndExactF4F4F4(t *testing.T) {
 		"promptChipBg":              promptChipBgColor(),
 		"promptChipBorder":          promptChipBorderColor(),
 		"promptChipHoverBg":         promptChipHoverBgColor(),
-		"promptRangeValidBg":            promptRangeValidBgColor(),
-		"promptRangeValidText":          promptRangeValidTextColor(),
-		"hairlineSubtleColor":           hairlineSubtleColor(),
-		"hairlineDefaultColor":          hairlineDefaultColor(),
-		"hairlineStrongColor":           hairlineStrongColor(),
-		"pressedSurfaceColor":           pressedSurfaceColor(),
-		"inspectorSegmentedTrackBg":     inspectorSegmentedTrackBgColor(),
-		"inspectorSegmentedThumbBg":     inspectorSegmentedThumbBgColor(),
+		"promptRangeValidBg":        promptRangeValidBgColor(),
+		"promptRangeValidText":      promptRangeValidTextColor(),
+		"hairlineSubtleColor":       hairlineSubtleColor(),
+		"hairlineDefaultColor":      hairlineDefaultColor(),
+		"hairlineStrongColor":       hairlineStrongColor(),
+		"pressedSurfaceColor":       pressedSurfaceColor(),
+		"inspectorSegmentedTrackBg": inspectorSegmentedTrackBgColor(),
+		"inspectorSegmentedThumbBg": inspectorSegmentedThumbBgColor(),
 	}
 	for name, col := range allNeutralPairs {
 		assertAppleNeutralColor(t, name, col)
@@ -339,10 +339,10 @@ func TestDesktopNeutralTheme_IgnoresSystemAccentPreservesAccessibilityPrefs(t *t
 	}
 
 	for _, tc := range []struct {
-		name              string
-		buildLight        func(ui.Preferences) *ui.Theme
-		buildDark         func(ui.Preferences) *ui.Theme
-		baseFontSize      float32
+		name         string
+		buildLight   func(ui.Preferences) *ui.Theme
+		buildDark    func(ui.Preferences) *ui.Theme
+		baseFontSize float32
 	}{
 		{"macOS", buildMacLightTheme, buildMacDarkTheme, 13},
 		{"Windows", buildWinLightTheme, buildWinDarkTheme, 13.5},
@@ -868,10 +868,10 @@ func hexToRGBA(hex string) color.RGBA {
 }
 
 // TestV55BotBubblePresets_All11WCAGAAAndDualChannel locks all 11 dual-channel Bot presets:
-// 1. Exact LightHex/DarkIconHex (avatar icons) & LightBubbleHex/DarkBubbleHex/DarkBubbleFg (user bubbles).
-// 2. Mathematical WCAG AA lock: every preset satisfies >= 4.5:1 in both Light and Dark themes
-//    (graphite >= 17.9:1 / >= 11.7:1).
-// 3. Search-highlight border/halo rules: Light graphite=#8E8E8E, Light colored=#171717, Dark all=#FFFFFF.
+//  1. Exact LightHex/DarkIconHex (avatar icons) & LightBubbleHex/DarkBubbleHex/DarkBubbleFg (user bubbles).
+//  2. Mathematical WCAG AA lock: every preset satisfies >= 4.5:1 in both Light and Dark themes
+//     (graphite >= 17.9:1 / >= 11.7:1).
+//  3. Search-highlight border/halo rules: Light graphite=#8E8E8E, Light colored=#171717, Dark all=#FFFFFF.
 func TestV55BotBubblePresets_All11WCAGAAAndDualChannel(t *testing.T) {
 	wantTable := []botColorPreset{
 		{ID: "graphite", Name: "石墨黑", LightHex: "#171717", DarkIconHex: "#E5E5E5", LightBubbleHex: "#171717", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
@@ -943,14 +943,14 @@ func TestV55BotBubblePresets_All11WCAGAAAndDualChannel(t *testing.T) {
 }
 
 // TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor verifies V5.5 Item 141 behavior:
-// 1. Default protected Fairy (graphite) renders pure monochrome user bubbles (#171717/#FFFFFF Light, #303030/#F2F2F2 Dark).
-// 2. Custom colored Bots (coral, amber, sky, emerald) dynamically color ONLY user bubbles using calibrated
-//    LightBubbleHex / DarkBubbleHex (including live in-place updates when AvatarColor changes), while
-//    assistant bubbles (#F4F4F4/#222222), send buttons (#171717/#F2F2F2), and sidebar unread dots stay pure monochrome.
-// 3. Search highlight borders distinguish Light graphite (#8E8E8E) vs Light colored (#171717) and Dark (#FFFFFF).
-// 4. Hovering messages renders zero hover timestamps / exact-time tooltips (Item 129).
-// 5. When FAIRY_V55_BUBBLE_SHOTS_DIR is set, exports all 4 verification screenshots:
-//    01-fairy-graphite-light.png, 02-colored-bot-light.png, 03-colored-bot-dark.png, 04-11-presets-bubble-grid.png.
+//  1. Default protected Fairy (graphite) renders pure monochrome user bubbles (#171717/#FFFFFF Light, #303030/#F2F2F2 Dark).
+//  2. Custom colored Bots (coral, amber, sky, emerald) dynamically color ONLY user bubbles using calibrated
+//     LightBubbleHex / DarkBubbleHex (including live in-place updates when AvatarColor changes), while
+//     assistant bubbles (#F4F4F4/#222222), send buttons (#171717/#F2F2F2), and sidebar unread dots stay pure monochrome.
+//  3. Search highlight borders distinguish Light graphite (#8E8E8E) vs Light colored (#171717) and Dark (#FFFFFF).
+//  4. Hovering messages renders zero hover timestamps / exact-time tooltips (Item 129).
+//  5. When FAIRY_V55_BUBBLE_SHOTS_DIR is set, exports all 4 verification screenshots:
+//     01-fairy-graphite-light.png, 02-colored-bot-light.png, 03-colored-bot-dark.png, 04-11-presets-bubble-grid.png.
 func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 	sh := newTestShell(t)
 	sh.PlatformOS = "darwin"
@@ -1316,13 +1316,13 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 					).Children(func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 							ui.Box().Style(s.Size(12), s.Radius(999), s.Background(s.Hex(iconHex)), s.NoShrink(true))
-							ui.Text(fmt.Sprintf("%s (%s)", preset.Name, preset.ID)).Style(
+							ui.Textf("%s (%s)", preset.Name, preset.ID).Style(
 								s.Width(135),
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
 								s.TextColor(titleCol),
 							)
-							ui.Text(fmt.Sprintf("%s · %.2f:1", bgHex, cr)).Style(
+							ui.Textf("%s · %.2f:1", bgHex, cr).Style(
 								s.Width(122),
 								s.FontSize(11.5),
 								s.TextColor(metaCol),
@@ -1336,7 +1336,7 @@ func TestV55MonochromeUserBubbleAndSendBtn_DecoupledFromBotColor(t *testing.T) {
 							s.Background(s.Hex(bgHex)),
 							s.Padding(8, 14),
 						).Children(func() {
-							ui.Text(fmt.Sprintf("%s · 用户消息气泡白字对比度达标", preset.Name)).Style(
+							ui.Textf("%s · 用户消息气泡白字对比度达标", preset.Name).Style(
 								s.FontSize(12.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Hex(fgHex)),
@@ -1381,13 +1381,13 @@ func alphaCompositeOver(fg, bg s.Color) s.Color {
 }
 
 // TestV55UserBubbleDocCapsuleBadges_All8TypesWCAGAAAndHeadlessPixels enforces [P1-1]:
-// 1. Mathematical lock: all 8 document badge classes x all 11 Bot presets x Light/Dark
-//    (compositing RGBA(255,255,255,0.92) over each bubble hex) satisfy WCAG 2.1 >= 4.5:1
-//    and never return a Dark-mode LightDark pastel.
-// 2. Headless pixel verification: renders Light & Dark colored (sky/coral) and graphite user bubbles
-//    containing JSON/GO/XLSX/PDF/DOCX/PPTX/MD/TXT doc capsules, asserting near-white badge background,
-//    dark high-contrast badge foreground pixels, and ZERO dark-pastel (#FBBF24/#2DD4BF/#34D399/#F87171) leakage.
-// 3. When FAIRY_V55_BUBBLE_SHOTS_DIR is set, exports 05-doc-capsule-badges-light-dark.png.
+//  1. Mathematical lock: all 8 document badge classes x all 11 Bot presets x Light/Dark
+//     (compositing RGBA(255,255,255,0.92) over each bubble hex) satisfy WCAG 2.1 >= 4.5:1
+//     and never return a Dark-mode LightDark pastel.
+//  2. Headless pixel verification: renders Light & Dark colored (sky/coral) and graphite user bubbles
+//     containing JSON/GO/XLSX/PDF/DOCX/PPTX/MD/TXT doc capsules, asserting near-white badge background,
+//     dark high-contrast badge foreground pixels, and ZERO dark-pastel (#FBBF24/#2DD4BF/#34D399/#F87171) leakage.
+//  3. When FAIRY_V55_BUBBLE_SHOTS_DIR is set, exports 05-doc-capsule-badges-light-dark.png.
 func TestV55UserBubbleDocCapsuleBadges_All8TypesWCAGAAAndHeadlessPixels(t *testing.T) {
 	samples := []struct {
 		filename   string
@@ -1764,11 +1764,11 @@ func TestV55MarkdownTaskListCheckbox_DarkModeContrastAndPixels(t *testing.T) {
 	const gfmTask = "- [x] 已完成任务\n- [ ] 待办任务"
 
 	for _, tc := range []struct {
-		name      string
-		dark      bool
-		themeFn   func(ui.Preferences) *ui.Theme
-		boxColor  color.RGBA
-		forbidBg  color.RGBA
+		name     string
+		dark     bool
+		themeFn  func(ui.Preferences) *ui.Theme
+		boxColor color.RGBA
+		forbidBg color.RGBA
 	}{
 		{
 			name:     "Dark",
