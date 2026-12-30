@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -69,6 +70,9 @@ func runCLI(args []string) error {
 	toVersionFlag := fs.String("to-version", "", "Target version for --rollback")
 
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 
@@ -83,6 +87,14 @@ func runCLI(args []string) error {
 	if err != nil {
 		return err
 	}
+
+	noUpload := *dryRunFlag || *skipUploadFlag
+	if !noUpload && (*skipBuildFlag || *skipSignAppFlag || *skipNotarizeFlag) {
+		return fmt.Errorf("--skip-build, --skip-sign-app, and --skip-notarize are only permitted in local non-upload mode (--dry-run or --skip-upload)")
+	}
+	if client != clientMacOS && (*skipSignAppFlag || *skipNotarizeFlag || *keepXcodeProjFlag) {
+		return fmt.Errorf("--skip-sign-app, --skip-notarize, and --keep-xcodeproj are only supported with --client macos")
+	}
 	if strings.TrimSpace(*prebuiltAppFlag) != "" && client != clientMacOS {
 		return fmt.Errorf("--prebuilt-app is only supported with --client macos")
 	}
@@ -92,11 +104,18 @@ func runCLI(args []string) error {
 		return fmt.Errorf("invalid --channel %q (must be beta or stable)", channel)
 	}
 
-	noUpload := *dryRunFlag || *skipUploadFlag
+	notaryProfile := strings.TrimSpace(os.Getenv("APPLE_NOTARY_PROFILE"))
+	if err := ValidateCLIArgSafety(*signIdentityFlag, notaryProfile); err != nil {
+		return err
+	}
 
 	repoRoot := strings.TrimSpace(*repoRootFlag)
 	if repoRoot == "" {
 		repoRoot = detectRepoRoot()
+	}
+	repoRoot, err = filepath.Abs(repoRoot)
+	if err != nil {
+		return fmt.Errorf("resolve --repo-root: %w", err)
 	}
 
 	ak, sk := resolveQiniuCredentials()
@@ -159,7 +178,6 @@ func runCLI(args []string) error {
 	}
 
 	// Validate Apple notarization policy fail-closed BEFORE building anything.
-	notaryProfile := strings.TrimSpace(os.Getenv("APPLE_NOTARY_PROFILE"))
 	if !*skipSignAppFlag && !*skipNotarizeFlag {
 		if err := ValidateSigningPolicy(*signIdentityFlag, notaryProfile); err != nil {
 			return err
@@ -233,6 +251,10 @@ func runCLI(args []string) error {
 	if outDir == "" {
 		outDir = filepath.Join(repoRoot, "dist", "v"+version)
 	}
+	outDir, err = filepath.Abs(outDir)
+	if err != nil {
+		return fmt.Errorf("resolve --out-dir: %w", err)
+	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
@@ -258,7 +280,8 @@ func runCLI(args []string) error {
 				SignIdentity:  *signIdentityFlag,
 				NotaryProfile: notaryProfile,
 				Keys:          keys,
-				DryRun:        noUpload,
+				DryRun:        *dryRunFlag,
+				SkipUpload:    *skipUploadFlag,
 				SkipBuild:     *skipBuildFlag,
 				SkipSignApp:   *skipSignAppFlag,
 				SkipNotarize:  *skipNotarizeFlag,

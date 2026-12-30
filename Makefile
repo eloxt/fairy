@@ -184,4 +184,4 @@ macos-build-universal:
 	cd macos && xcodegen generate && xcodebuild build -project FairyMac.xcodeproj -scheme FairyMac -configuration Release -destination 'generic/platform=macOS' ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
 
 macos-release-dryrun:
-	./scripts/release-macos.sh --version $(VERSION) --channel $${CHANNEL:-beta} --dry-run
+	./scripts/release-macos.sh --version "$(VERSION)" --channel "$${CHANNEL:-beta}" --dry-run

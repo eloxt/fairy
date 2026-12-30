@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"image"
@@ -47,6 +48,9 @@ func run(args []string) error {
 	sourceFlag := fs.String("source", "", "optional source PNG path for -target macos (defaults to analytical SDF renderer)")
 	menubarFlag := fs.Bool("menubar", true, "include MenubarTemplateIcon.imageset for -target macos")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
 

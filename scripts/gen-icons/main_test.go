@@ -191,6 +191,9 @@ func TestMacOSAppIconSetFromSourcePNGAndFlagValidation(t *testing.T) {
 	}
 
 	// Flag validation tests.
+	if err := run([]string{"--help"}); err != nil {
+		t.Fatalf("expected --help to return nil (exit 0), got: %v", err)
+	}
 	if err := run([]string{"-target", "invalid"}); err == nil {
 		t.Fatal("expected invalid -target to fail")
 	}
