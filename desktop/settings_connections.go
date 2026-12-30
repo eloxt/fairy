@@ -922,9 +922,9 @@ func renderConnectionsModal(sh *ShellUI) {
 			}
 			return trLive(sh, "conn.disconnect_title")
 		},
-		Message:      tr(sh, "conn.disconnect_msg"),
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "conn.disconnect_confirm"),
+		Message:        trFn(sh, "conn.disconnect_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "conn.disconnect_confirm"),
 		OnPrimary: func() {
 			t := disconnectTarget.Peek()
 			if t == nil {
@@ -961,9 +961,9 @@ func renderConnectionsModal(sh *ShellUI) {
 			}
 			return trLive(sh, "conn.delete_custom_title")
 		},
-		Message:      tr(sh, "conn.delete_custom_msg"),
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "conn.delete_custom_confirm"),
+		Message:        trFn(sh, "conn.delete_custom_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "conn.delete_custom_confirm"),
 		OnPrimary: func() {
 			t := deleteMCPTarget.Peek()
 			if t == nil {

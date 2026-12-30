@@ -241,6 +241,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	savedNoteSig := ui.NewSignal("")
 	errNoteSig := ui.NewSignal("")
 	conflictMsgSig := ui.NewSignal("")
+	conflictVerSig := ui.NewSignal(int64(0))
 	serverBlockersSig := ui.NewSignalFunc([]prompttmpl.ValidationIssue(nil), nil)
 
 	// 3 Blocking Modals (auto BindBlockingModal via fairyModal/fairyAlert)
@@ -508,6 +509,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				if err != nil {
 					var conflictErr *model.AdminSystemPromptConflictError
 					if errors.As(err, &conflictErr) && conflictErr != nil {
+						conflictVerSig.Set(conflictErr.CurrentVersion)
 						if conflictErr.CurrentVersion > 0 {
 							conflictMsgSig.Set(trf(sh, "admin_prompt.conflict_ver", conflictErr.CurrentVersion))
 						} else {
@@ -627,7 +629,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	var promptEditorEl *ui.TextAreaElement
 
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		sectionHeader(tr(sh, "admin_prompt.section_title"), nil)
+		sectionHeader(trFn(sh, "admin_prompt.section_title"), nil)
 
 		insetGroup(func() {
 			// Section A: Meta info + dirty dot + Preview / Reset buttons
@@ -670,12 +672,12 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				})
 
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
-					ghostActionBtn(sh, tr(sh, "admin_prompt.preview_btn"), func() {
+					ghostActionBtn(sh, trFn(sh, "admin_prompt.preview_btn"), func() {
 						previewModalOpen.Set(true)
 						refreshPreview()
 					})
 					resetBtn := ui.ButtonBase().
-						Label(tr(sh, "admin_prompt.reset_default_btn")).
+						Label(trFn(sh, "admin_prompt.reset_default_btn")).
 						Style(
 							s.MinHeight(28),
 							s.Padding(5, 12),
@@ -722,7 +724,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					for _, sp := range specs {
 						sp := sp
 						ui.ButtonBase().
-							Label(trf(sh, "admin_prompt.insert_ph_a11y", sp.Token)).
+							Label(trfFn(sh, "admin_prompt.insert_ph_a11y", sp.Token)).
 							Style(
 								s.Padding(4, 9),
 								s.Radius(6),
@@ -780,9 +782,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			// Section C: Monospace Full-Width Editor (NO MaxLength — preserves >32,000 paste with danger validation)
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 16), s.Gap(8)).Children(func() {
 				promptEditorEl = ui.TextArea(draftSig).
-					Placeholder(tr(sh, "admin_prompt.editor_ph")).
+					Placeholder(trFn(sh, "admin_prompt.editor_ph")).
 					TextRanges(highlightRangesMemo)
-				promptEditorEl.Label(tr(sh, "admin_prompt.editor_a11y"))
+				promptEditorEl.Label(trFn(sh, "admin_prompt.editor_a11y"))
 				promptEditorEl.Style(
 					s.Width(s.Fill),
 					s.Height(320),
@@ -862,11 +864,11 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 			// Section D: Rollout Strategy Switch (strictly fairySwitch, ZERO ui.Switch)
 			insetRow(
-				tr(sh, "admin_prompt.apply_now_label"),
+				trFn(sh, "admin_prompt.apply_now_label"),
 				"",
 				false,
 				func() {
-					fairySwitch(applyNowSig, "").Label(tr(sh, "admin_prompt.apply_now_label"))
+					fairySwitch(applyNowSig, "").Label(trFn(sh, "admin_prompt.apply_now_label"))
 				},
 			)
 		})
@@ -886,7 +888,15 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 					s.Wrap(true),
 					s.Gap(10),
 				).Children(func() {
-					ui.Text(conflictMsgSig).Style(
+					ui.Text(func() string {
+						if conflictMsgSig.Get() == "" {
+							return ""
+						}
+						if v := conflictVerSig.Get(); v > 0 {
+							return trfLive(sh, "admin_prompt.conflict_ver", v)
+						}
+						return trLive(sh, "admin_prompt.conflict_generic")
+					}).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.TextColor(reauthBadgeTextColor()),
@@ -894,7 +904,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 						s.Grow(1),
 						s.MinWidth(0),
 					)
-					ghostActionBtn(sh, tr(sh, "admin_prompt.load_latest_btn"), loadLatestPreserveDraft)
+					ghostActionBtn(sh, trFn(sh, "admin_prompt.load_latest_btn"), loadLatestPreserveDraft)
 				})
 			})
 		})
@@ -978,7 +988,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 
 			saveBtn := ui.ButtonBase().
-				Label(tr(sh, "admin_prompt.save_btn")).
+				Label(trFn(sh, "admin_prompt.save_btn")).
 				Style(
 					s.MinHeight(28),
 					s.Padding(5, 13),
@@ -1088,7 +1098,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 		},
 		FooterPrimary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.close"), func() string { return trLive(sh, "common.close") }, false, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "common.close"), func() string { return trLive(sh, "common.close") }, false, func() {
 				previewModalOpen.Set(false)
 			})
 		},
@@ -1141,7 +1151,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 		},
 		FooterLeft: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "admin_prompt.reset_fill_draft"), func() string {
+			ghostActionBtnDisabled(sh, trFn(sh, "admin_prompt.reset_fill_draft"), func() string {
 				return trLive(sh, "admin_prompt.reset_fill_draft")
 			}, resettingSig, func() {
 				draftSig.Set(defaultTemplateText())
@@ -1153,7 +1163,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			cancelBtn := ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string {
+			cancelBtn := ghostActionBtnDisabled(sh, trFn(sh, "common.cancel"), func() string {
 				return trLive(sh, "common.cancel")
 			}, resettingSig, func() {
 				resetModalOpen.Set(false)
@@ -1161,7 +1171,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			cancelBtn.Focus()
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, tr(sh, "admin_prompt.reset_and_save"), func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "admin_prompt.reset_and_save"), func() string {
 				if resettingSig.Get() {
 					return trLive(sh, "admin_prompt.resetting")
 				}

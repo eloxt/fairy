@@ -328,7 +328,7 @@ func localizeAuthErrorMessage(lang, raw string) string {
 	if reloc != raw {
 		return reloc
 	}
-	return friendlyAuthError(raw)
+	return friendlyAuthErrorLang(raw, lang)
 }
 
 func localizeAuthInfoMessage(lang, raw string) string {

@@ -1401,7 +1401,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 									return
 								}
 								if errText != "" {
-									ui.Text(relocalizeCatalogString(activeUILang(sh), errText)).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
+									ui.Text(relocalizeCatalogString(activeUILang(sh), errText, "att.err_load_original", "att.err_decode_image")).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
 									return
 								}
 								if loading {

@@ -377,7 +377,6 @@ func primaryActionBtnDyn[V ui.StringValue](_ *ShellUI, a11yLabel V, labelFn func
 // dangerSolidBtnDyn renders a V6.1 28px r7 solid semantic-red button with reactive label.
 func dangerSolidBtnDyn(_ *ShellUI, a11yLabel string, labelFn func() string, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
-		Label(a11yLabel).
 		Style(
 			s.MinHeight(28),
 			s.Padding(5, 13),
@@ -399,6 +398,11 @@ func dangerSolidBtnDyn(_ *ShellUI, a11yLabel string, labelFn func() string, disa
 				ui.Text(a11yLabel).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Hex("#FFFFFF")))
 			}
 		})
+	if labelFn != nil {
+		btn.Label(labelFn)
+	} else {
+		btn.Label(a11yLabel)
+	}
 	bindDisabledAny(btn, disabled)
 	return btn
 }

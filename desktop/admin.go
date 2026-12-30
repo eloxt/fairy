@@ -1676,7 +1676,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 					s.Gap(8),
 				).Children(func() {
 					ui.Text(errMsg).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.Grow(1), s.LineHeight(1.45))
-					renderIconButton(sh, tr(sh, "admin.models.dismiss_err_a11y"), tr(sh, "common.close"), "xmark", svgClose, 11, false, func() {
+					renderIconButton(sh, trFn(sh, "admin.models.dismiss_err_a11y"), trFn(sh, "common.close"), "xmark", svgClose, 11, false, func() {
 						errMsg.Set("")
 					})
 				})
@@ -2187,7 +2187,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		Size:       ModalSizeLG,
 		Scrollable: true,
 		Saving:     modalSaving,
-		A11yLabel:  tr(sh, "admin.models.chat_modal_a11y"),
+		A11yLabel:  trFn(sh, "admin.models.chat_modal_a11y"),
 		Title: func() string {
 			if modalMode.Get() == "edit" {
 				return trLive(sh, "admin.models.chat_modal_edit")
@@ -2651,7 +2651,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		Size:       ModalSizeMD,
 		Scrollable: true,
 		Saving:     decSaving,
-		A11yLabel:  tr(sh, "admin.models.dec_modal_a11y"),
+		A11yLabel:  trFn(sh, "admin.models.dec_modal_a11y"),
 		Title: func() string {
 			if decModalWasConfigured.Get() {
 				return trLive(sh, "admin.models.dec_modal_edit")
@@ -2776,7 +2776,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		Size:       ModalSizeLG,
 		Scrollable: true,
 		Saving:     embSaving,
-		A11yLabel:  tr(sh, "admin.models.emb_modal_a11y"),
+		A11yLabel:  trFn(sh, "admin.models.emb_modal_a11y"),
 		Title: func() string {
 			if embModalWasConfigured.Get() {
 				return trLive(sh, "admin.models.emb_modal_edit")
@@ -3150,7 +3150,7 @@ func renderAdminUsersTab(sh *ShellUI) {
 		Open:      resetModalOpen,
 		Size:      ModalSizeSM,
 		Title:     func() string { return trLive(sh, "admin.users.reset_title") },
-		A11yLabel: tr(sh, "admin.users.reset_a11y"),
+		A11yLabel: trFn(sh, "admin.users.reset_a11y"),
 		Subtitle: func() string {
 			if u := resetModalUser.Get(); u != nil {
 				return trfLive(sh, "admin.users.reset_target", u.Nickname, u.Email)
@@ -4676,7 +4676,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 				fairyAlert(sh, AlertSpec{
 					Open:              attConfirmUnverified,
 					Severity:          AlertWarning,
-					A11yLabel:         tr(sh, "admin.sys.att_unverified_a11y"),
+					A11yLabel:         trFn(sh, "admin.sys.att_unverified_a11y"),
 					Title:             func() string { return trLive(sh, "admin.sys.att_unverified_ttl") },
 					Message:           func() string { return trLive(sh, "admin.sys.att_unverified_msg") },
 					LeftActionLabelFn: func() string { return trLive(sh, "admin.sys.att_test_first") },
@@ -5038,7 +5038,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		Size:       ModalSizeMD,
 		Scrollable: true,
 		Saving:     wsSaving,
-		A11yLabel:  tr(sh, "admin.sys.ws_modal_a11y"),
+		A11yLabel:  trFn(sh, "admin.sys.ws_modal_a11y"),
 		Title: func() string {
 			if wsModalWasConfigured.Get() {
 				return trLive(sh, "admin.sys.ws_modal_edit")
@@ -5260,7 +5260,7 @@ func renderMemoryExtractHealthRow(sh *ShellUI) {
 				return p.State == model.MemoryExtractHealthStateDegraded && p.Reason != ""
 			}, func() {
 				ui.Box().
-					Label(tr(sh, "admin.sys.extract_err_a11y")).
+					Label(trFn(sh, "admin.sys.extract_err_a11y")).
 					Tooltip(func() string {
 						return healthMemo.Get().Reason
 					}).

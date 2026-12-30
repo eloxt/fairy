@@ -1374,7 +1374,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Size:       ModalSizeLG,
 		Scrollable: true,
 		Saving:     oauthSavingSig,
-		A11yLabel:  tr(sh, "admin_conn.oauth_modal_a11y"),
+		A11yLabel:  trFn(sh, "admin_conn.oauth_modal_a11y"),
 		Title: func() string {
 			if oauthModalMode.Get() == "edit" {
 				return trLive(sh, "admin_conn.oauth_modal_edit")
@@ -1693,7 +1693,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Size:       ModalSizeMD,
 		Scrollable: true,
 		Saving:     mcpSavingSig,
-		A11yLabel:  tr(sh, "admin_conn.shared_modal_a11y"),
+		A11yLabel:  trFn(sh, "admin_conn.shared_modal_a11y"),
 		Title: func() string {
 			if mcpModalMode.Get() == "edit" {
 				return trLive(sh, "admin_conn.shared_modal_edit")

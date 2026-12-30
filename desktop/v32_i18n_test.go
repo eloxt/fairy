@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -23,6 +24,7 @@ import (
 	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/desktop/quickchat"
+	"github.com/eloxt/fairy/shared/prompttmpl"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -1355,4 +1357,331 @@ func TestV32_R2_P2_4_TerminologyAndSingularPlural(t *testing.T) {
 	if got := trCountLang(model.LangEn, 3, "memory.count_one", "memory.count", 3); got != "3 memories" {
 		t.Fatalf("plural memory.count = %q, want '3 memories'", got)
 	}
+}
+
+// -----------------------------------------------------------------------------
+// Wave 3 R3 Behavioral Regression Tests (R2-P1-1, R2-P1-2, R2-P2-1, R2-P2-3)
+// -----------------------------------------------------------------------------
+
+func TestV32_R3_P1_1_ConnectionsDestructiveAlertsHotSwitch(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+	sh.App.ConnectionsOverview.Set(&protocol.ConnectionsOverviewResponse{
+		OAuthConnectors: []protocol.UserOAuthConnectorItemDTO{
+			{
+				AppID:       "app-linear",
+				Name:        "Linear",
+				Description: "Issue tracking",
+				Status:      protocol.OAuthStatusConnected,
+			},
+		},
+		PersonalMCPServers: []protocol.MCPServerDTO{
+			{
+				ID:        "mcp-local-git",
+				Name:      "LocalGit",
+				IsEnabled: true,
+				ToolCount: 3,
+			},
+		},
+		TotalPersonalMCPCount: 1,
+		PersonalPolicy: protocol.PersonalMCPPolicyDTO{
+			AllowPersonalMCP: true,
+			MaxPerUser:       5,
+		},
+	})
+	sh.ConnectionsModalOpen.Set(true)
+
+	// 1. Mount renderConnectionsModal in Chinese first.
+	tt := ui.NewTester(func() {
+		renderConnectionsModal(sh)
+	}, 1040, 760)
+	tt.Frame()
+	if !tt.HasText("连接") || !tt.HasText("断开") || !tt.HasText("删除") {
+		t.Fatalf("expected Chinese Connections modal before hot-switch, texts=%v", tt.Texts())
+	}
+
+	// 2. Hot-switch to English while modal remains mounted.
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+	tt.Frame()
+	assertNoLeakedHanInEnglishTexts(t, "ConnectionsModal/En", tt.Texts())
+
+	// 3. Open disconnectOpen alert and verify title, body, cancel, and confirm button are strictly English.
+	if err := tt.Click("Disconnect"); err != nil {
+		t.Fatalf("click Disconnect: %v (texts=%v)", err, tt.Texts())
+	}
+	tt.Frame()
+	assertNoLeakedHanInEnglishTexts(t, "ConnectionsModal/DisconnectAlertEn", tt.Texts())
+	for _, want := range []string{
+		trfLang(model.LangEn, "conn.disconnect_title_named", "Linear"),
+		trLang(model.LangEn, "conn.disconnect_msg"),
+		trLang(model.LangEn, "common.cancel"),
+		trLang(model.LangEn, "conn.disconnect_confirm"),
+	} {
+		if !tt.HasText(want) {
+			t.Errorf("disconnect alert missing English text %q; texts=%v", want, tt.Texts())
+		}
+	}
+	if err := tt.Click(trLang(model.LangEn, "common.cancel")); err != nil {
+		t.Fatalf("close disconnect alert via Cancel: %v", err)
+	}
+	tt.Frame()
+
+	// 4. Open deleteMCPOpen alert and verify title, body, cancel, and confirm button are strictly English.
+	if err := tt.Click("Delete"); err != nil {
+		t.Fatalf("click Delete personal MCP: %v (texts=%v)", err, tt.Texts())
+	}
+	tt.Frame()
+	assertNoLeakedHanInEnglishTexts(t, "ConnectionsModal/DeleteMCPAlertEn", tt.Texts())
+	for _, want := range []string{
+		trfLang(model.LangEn, "conn.delete_custom_title_named", "LocalGit"),
+		trLang(model.LangEn, "conn.delete_custom_msg"),
+		trLang(model.LangEn, "common.cancel"),
+		trLang(model.LangEn, "conn.delete_custom_confirm"),
+	} {
+		if !tt.HasText(want) {
+			t.Errorf("delete MCP alert missing English text %q; texts=%v", want, tt.Texts())
+		}
+	}
+	assertReactiveClean(t, tt, "ConnectionsModal/DestructiveAlertsHotSwitch")
+}
+
+func TestV32_R3_P1_2_AdminSystemPromptHotSwitchPreservesDraft(t *testing.T) {
+	now := time.Now().UTC()
+	sh, _, _ := newV32TestShell(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/admin/system-prompt" && r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"code":    "ERR_CONFLICT",
+					"message": "version mismatch",
+					"details": map[string]any{"current_version": 4},
+				},
+			})
+			return
+		}
+		if r.URL.Path == "/v1/admin/system-prompt" && r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(protocol.AdminSystemPromptDTO{
+				Template:        prompttmpl.DefaultSystemPromptTemplate,
+				DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+				IsDefault:       true,
+				Version:         4,
+				UpdatedByName:   "Owner",
+				UpdatedAt:       &now,
+				Placeholders:    prompttmpl.SupportedPlaceholders(),
+				Validation:      prompttmpl.ValidateTemplate(prompttmpl.DefaultSystemPromptTemplate),
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+	sh.App.AdminSystemPrompt.Set(&protocol.AdminSystemPromptDTO{
+		Template:        prompttmpl.DefaultSystemPromptTemplate,
+		DefaultTemplate: prompttmpl.DefaultSystemPromptTemplate,
+		IsDefault:       true,
+		Version:         3,
+		UpdatedByName:   "Owner",
+		UpdatedAt:       &now,
+		Placeholders:    prompttmpl.SupportedPlaceholders(),
+		Validation:      prompttmpl.ValidateTemplate(prompttmpl.DefaultSystemPromptTemplate),
+	})
+	sh.ActiveRoute.Set(RouteAdmin)
+	sh.AdminTab.Set(AdminTabSystem)
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			sh.App.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderAdminSystemPromptSection(sh)
+	}, 960, 1200)
+	tt.Frame()
+
+	// 1. Verify initial Chinese controls, capture editor AccessInfo ID/Placeholder, and enter a draft into persistent promptEditorEl.
+	for _, want := range []string{"系统提示词", "预览渲染效果", "立即对活跃会话生效"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected Chinese AdminSystemPrompt control %q before switch, texts=%v", want, tt.Texts())
+		}
+	}
+	editorBefore, ok := tt.AccessNamed(trLang(model.LangZhHans, "admin_prompt.editor_a11y"))
+	if !ok {
+		t.Fatalf("missing Chinese promptEditorEl AccessInfo before switch")
+	}
+	if editorBefore.Placeholder != trLang(model.LangZhHans, "admin_prompt.editor_ph") {
+		t.Fatalf("Chinese promptEditorEl placeholder = %q, want %q", editorBefore.Placeholder, trLang(model.LangZhHans, "admin_prompt.editor_ph"))
+	}
+	if err := tt.Click(trLang(model.LangZhHans, "admin_prompt.editor_a11y")); err != nil {
+		t.Fatalf("focus prompt editor: %v", err)
+	}
+	const draftMarker = "R3_PRESERVED_DRAFT_TOKEN"
+	tt.Type(draftMarker)
+	tt.Frame()
+	if !tt.HasText("未保存更改") {
+		t.Fatalf("expected dirty indicator after typing draft, texts=%v", tt.Texts())
+	}
+
+	// Trigger 409 conflict banner so the conflict Load Latest button is also mounted.
+	if err := tt.Click(trLang(model.LangZhHans, "admin_prompt.save_btn")); err != nil {
+		t.Fatalf("click Save to trigger 409: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText(trLang(model.LangZhHans, "admin_prompt.load_latest_btn")) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tt.HasText(trLang(model.LangZhHans, "admin_prompt.load_latest_btn")) {
+		t.Fatalf("expected Chinese 409 Load Latest button before switch, texts=%v", tt.Texts())
+	}
+
+	// 2. Hot-switch to English while staying on AdminTabSystem with draft active.
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+	tt.Frame()
+
+	assertNoLeakedHanInEnglishTexts(t, "AdminSystemPrompt/En", tt.Texts())
+
+	// Verify visible controls updated live to English.
+	for _, want := range []string{
+		trLang(model.LangEn, "admin_prompt.section_title"),
+		trLang(model.LangEn, "admin_prompt.preview_btn"),
+		trLang(model.LangEn, "admin_prompt.apply_now_label"),
+		trLang(model.LangEn, "admin_prompt.load_latest_btn"),
+		trLang(model.LangEn, "admin_prompt.unsaved_changes"),
+	} {
+		if !tt.HasText(want) {
+			t.Errorf("AdminSystemPrompt missing hot-switched English control %q; texts=%v", want, tt.Texts())
+		}
+	}
+
+	// Verify all 5 A11y labels updated live to English.
+	for _, a11yWant := range []string{
+		trLang(model.LangEn, "admin_prompt.reset_default_btn"),
+		trfLang(model.LangEn, "admin_prompt.insert_ph_a11y", "{{timezone}}"),
+		trLang(model.LangEn, "admin_prompt.editor_a11y"),
+		trLang(model.LangEn, "admin_prompt.apply_now_label"),
+		trLang(model.LangEn, "admin_prompt.save_btn"),
+	} {
+		if _, ok := tt.Find(a11yWant); !ok {
+			t.Errorf("AdminSystemPrompt missing hot-switched English A11y label %q", a11yWant)
+		}
+	}
+
+	// Verify persistent promptEditorEl was NEVER unmounted (same node ID), updated its Placeholder live,
+	// and preserved the user's draft 100% intact.
+	editorAfter, ok := tt.AccessNamed(trLang(model.LangEn, "admin_prompt.editor_a11y"))
+	if !ok {
+		t.Fatalf("missing English promptEditorEl AccessInfo after switch")
+	}
+	if editorAfter.ID != editorBefore.ID {
+		t.Fatalf("promptEditorEl was unmounted/recreated on language switch: before ID=%d, after ID=%d", editorBefore.ID, editorAfter.ID)
+	}
+	if editorAfter.Placeholder != trLang(model.LangEn, "admin_prompt.editor_ph") {
+		t.Fatalf("English promptEditorEl placeholder = %q, want %q", editorAfter.Placeholder, trLang(model.LangEn, "admin_prompt.editor_ph"))
+	}
+	if !strings.Contains(editorAfter.Value, draftMarker) {
+		t.Fatalf("promptEditorEl draft %q was lost after language hot-switch; value=%q", draftMarker, editorAfter.Value)
+	}
+	assertReactiveClean(t, tt, "AdminSystemPrompt/HotSwitchWithDraft")
+}
+
+func TestV32_R3_P2_1_LightboxErrorRelocalizesOnHotSwitch(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+	sh.MainLightbox.open.Set(true)
+	sh.MainLightbox.items.Set([]protocol.AttachmentDTO{{ID: "att-1", Filename: "photo.png"}})
+	sh.MainLightbox.errMsg.Set(trPeek(sh, "att.err_load_original"))
+
+	tt := ui.NewTester(func() {
+		renderLightboxOverlay(sh, sh.MainLightbox)
+	}, 960, 680)
+	tt.Frame()
+	if !tt.HasText(trLang(model.LangZhHans, "att.err_load_original")) {
+		t.Fatalf("expected Chinese lightbox load error before switch, texts=%v", tt.Texts())
+	}
+
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+	tt.Frame()
+	assertNoLeakedHanInEnglishTexts(t, "Lightbox/LoadErrEn", tt.Texts())
+	if !tt.HasText(trLang(model.LangEn, "att.err_load_original")) {
+		t.Fatalf("expected English lightbox load error after switch, texts=%v", tt.Texts())
+	}
+
+	// Switch error to decode error in English, then hot-switch back to Chinese.
+	sh.MainLightbox.errMsg.Set(trPeek(sh, "att.err_decode_image"))
+	tt.Frame()
+	if !tt.HasText(trLang(model.LangEn, "att.err_decode_image")) {
+		t.Fatalf("expected English lightbox decode error, texts=%v", tt.Texts())
+	}
+	if err := sh.App.SetUILanguage(model.UILanguageZhCN); err != nil {
+		t.Fatalf("SetUILanguage(zh-CN): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText(trLang(model.LangZhHans, "att.err_decode_image")) {
+		t.Fatalf("expected Chinese lightbox decode error after en->zh switch, texts=%v", tt.Texts())
+	}
+	assertReactiveClean(t, tt, "Lightbox/ErrorRelocalize")
+}
+
+func TestV32_R3_P2_3_ApprovalFailedAndFriendlyAuthErrorLang(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+
+	failedCards := []protocol.ToolApprovalDTO{
+		{
+			ID:           "ap-fail-fw",
+			ToolName:     "file_write",
+			Status:       protocol.ToolApprovalFailed,
+			HumanTitle:   "Write file",
+			ErrorMessage: "写入文件失败：权限不足",
+		},
+		{
+			ID:           "ap-fail-sh",
+			ToolName:     "shell_exec",
+			Status:       protocol.ToolApprovalFailed,
+			HumanTitle:   "Run command",
+			ErrorMessage: "命令执行失败：超时",
+		},
+		{
+			ID:           "ap-fail-cb",
+			ToolName:     "clipboard_write",
+			Status:       protocol.ToolApprovalFailed,
+			HumanTitle:   "Write clipboard",
+			ErrorMessage: "剪贴板写入失败",
+		},
+	}
+	for _, ap := range failedCards {
+		a := ap
+		tt := ui.NewTester(func() {
+			renderToolApprovalCard(sh, a, nil)
+		}, 520, 260)
+		tt.Frame()
+		assertNoLeakedHanInEnglishTexts(t, "ApprovalFailed/"+a.ToolName, tt.Texts())
+		assertReactiveClean(t, tt, "ApprovalFailed/"+a.ToolName)
+	}
+
+	// Explicit lang parameter on friendlyAuthErrorLang must ignore process-global ActiveLang.
+	model.SetActiveLang(model.LangZhHans)
+	if got := friendlyAuthErrorLang("invalid email or password", model.LangEn); got != trLang(model.LangEn, "auth.err_bad_credentials") {
+		t.Fatalf("friendlyAuthErrorLang(en) = %q, want %q", got, trLang(model.LangEn, "auth.err_bad_credentials"))
+	}
+	if got := friendlyAuthErrorLang("服务处理异常", model.LangEn); got != model.TrLang(model.LangEn, "err.request_failed") {
+		t.Fatalf("friendlyAuthErrorLang(han, en) = %q, want %q", got, model.TrLang(model.LangEn, "err.request_failed"))
+	}
+	if got := localizeAuthErrorMessage(model.LangEn, "invalid credentials"); got != trLang(model.LangEn, "auth.err_bad_credentials") {
+		t.Fatalf("localizeAuthErrorMessage(en) = %q, want %q", got, trLang(model.LangEn, "auth.err_bad_credentials"))
+	}
+	model.SetActiveLang(model.LangEn)
+	if got := friendlyAuthErrorLang("invalid email or password", model.LangZhHans); got != trLang(model.LangZhHans, "auth.err_bad_credentials") {
+		t.Fatalf("friendlyAuthErrorLang(zh) = %q, want %q", got, trLang(model.LangZhHans, "auth.err_bad_credentials"))
+	}
+	model.SetActiveLang(model.LangZhHans)
 }

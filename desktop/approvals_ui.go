@@ -849,7 +849,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 
 		case protocol.ToolApprovalFailed:
 			errText := strings.TrimSpace(ap.ErrorMessage)
-			if errText == "" {
+			if errText == "" || (isEnglishPeek(sh) && containsHanRune(errText)) {
 				errText = tr(sh, "approval.file_write_failed")
 			}
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -1210,9 +1210,10 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 				}
 				summaryCol = reauthBadgeTextColor()
 			case protocol.ToolApprovalFailed:
-				if strings.TrimSpace(ap.ErrorMessage) != "" {
-					summaryText = strings.TrimSpace(ap.ErrorMessage)
-				} else if summaryText == "" || (isEnglishPeek(sh) && containsHanRune(summaryText)) {
+				if msg := strings.TrimSpace(ap.ErrorMessage); msg != "" {
+					summaryText = msg
+				}
+				if summaryText == "" || (isEnglishPeek(sh) && containsHanRune(summaryText)) {
 					summaryText = tr(sh, "approval.shell_failed_default")
 				}
 				summaryCol = s.Palette.Danger
@@ -1730,7 +1731,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 
 		case protocol.ToolApprovalFailed:
 			errText := strings.TrimSpace(ap.ErrorMessage)
-			if errText == "" {
+			if errText == "" || (isEnglishPeek(sh) && containsHanRune(errText)) {
 				errText = tr(sh, "approval.failed_default")
 			}
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {

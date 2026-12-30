@@ -2417,6 +2417,12 @@ func formatAdminAPIError(err error) string {
 // friendlyAuthError translates backend/network auth errors into clean localized copy
 // without leaking raw HTTP status codes, protocol error codes, or technical stack traces.
 func friendlyAuthError(raw string) string {
+	return friendlyAuthErrorLang(raw, model.ActiveLang())
+}
+
+// friendlyAuthErrorLang translates backend/network auth errors for an explicit resolved language.
+func friendlyAuthErrorLang(raw, lang string) string {
+	lang = model.NormalizeResolvedLang(lang)
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -2437,19 +2443,19 @@ func friendlyAuthError(raw string) string {
 	case strings.Contains(low, "invalid email or password"),
 		strings.Contains(low, "invalid credentials"),
 		strings.Contains(low, "unauthorized") && !strings.Contains(low, "password"):
-		return tUI("auth.err_bad_credentials")
+		return trLang(lang, "auth.err_bad_credentials")
 	case strings.Contains(low, "current password") && strings.Contains(low, "incorrect"):
-		return tUI("auth.err_bad_current_password")
+		return trLang(lang, "auth.err_bad_current_password")
 	case strings.Contains(low, "connection refused"),
 		strings.Contains(low, "no such host"),
 		strings.Contains(low, "context deadline exceeded"),
 		strings.Contains(low, "eof"):
-		return tUI("auth.err_network")
+		return trLang(lang, "auth.err_network")
 	default:
 		if errCode != "" {
-			return model.LocalizeAPIError(model.ActiveLang(), errCode, 0, trimmed)
+			return model.LocalizeAPIError(lang, errCode, 0, trimmed)
 		}
-		if isEnglishActive() && hasHanRunes(trimmed) {
+		if lang == model.LangEn && hasHanRunes(trimmed) {
 			return model.TrLang(model.LangEn, "err.request_failed")
 		}
 		return trimmed

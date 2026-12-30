@@ -450,7 +450,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 			default:
 				// View A: Standalone Login View (default entry; zero card, zero tabs, zero server URL)
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.MarginBottom(28)).Children(func() {
-					renderObsidianCloverMark(48)
+					renderObsidianCloverMark(48, sh)
 					ui.Text(trFn(sh, "auth.login_title")).Style(
 						typoDisplay(),
 						s.TextColor(s.Palette.Text),
@@ -548,7 +548,7 @@ func renderPendingGateView(sh *ShellUI) {
 
 	renderAuthCanvas(sh, 340, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-			renderObsidianCloverMark(48)
+			renderObsidianCloverMark(48, sh)
 			ui.Text(trFn(sh, "auth.pending_title")).Style(
 				typoDisplay(),
 				s.TextColor(s.Palette.Text),

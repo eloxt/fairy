@@ -343,7 +343,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 				ui.Text(func() string {
 					return localizeMemoryPanelWarning(activeUILang(sh), panel.Warning.Get())
 				}).Style(s.FontSize(11.5), s.TextColor(memoryWarnColor()), s.Grow(1))
-				renderIconButton(sh, trPeek(sh, "memory.dismiss_tip_a11y"), trPeek(sh, "common.close"), "xmark", svgClose, 11, false, func() {
+				renderIconButton(sh, trFn(sh, "memory.dismiss_tip_a11y"), trFn(sh, "common.close"), "xmark", svgClose, 11, false, func() {
 					panel.Warning.Set("")
 				})
 			})
@@ -673,7 +673,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, trPeek(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, editSaving, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, editSaving, func() {
 				if editSaving.Peek() {
 					return
 				}
@@ -682,7 +682,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, trPeek(sh, "common.save"), func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "common.save"), func() string {
 				if editSaving.Get() {
 					return trLive(sh, "common.saving")
 				}
@@ -1038,7 +1038,7 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, trPeek(sh, "memory.conflict_discard"), func() string { return trLive(sh, "memory.conflict_discard") }, submitting, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "memory.conflict_discard"), func() string { return trLive(sh, "memory.conflict_discard") }, submitting, func() {
 				if submitting.Peek() {
 					return
 				}
@@ -1047,7 +1047,7 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, trPeek(sh, "memory.conflict_overwrite"), func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "memory.conflict_overwrite"), func() string {
 				if submitting.Get() {
 					return trLive(sh, "common.saving")
 				}

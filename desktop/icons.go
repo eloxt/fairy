@@ -357,14 +357,18 @@ func renderConnectorServiceIcon(icon, colorID string, boxSize float32) ui.Elemen
 // renderObsidianCloverMark renders the unified V6.0 Scheme A "Obsidian Clover"
 // brand mark (pixel-identical to the OS application icon) across Login (48px),
 // Settings -> About & Updates (40px), and Windows custom titlebar (20px).
-func renderObsidianCloverMark(boxSize float32) ui.Element {
+func renderObsidianCloverMark(boxSize float32, shOpt ...*ShellUI) ui.Element {
+	var sh *ShellUI
+	if len(shOpt) > 0 {
+		sh = shOpt[0]
+	}
 	// The 1024px master includes 9.8% macOS HIG margin; scaling the image slightly
 	// inside an overflow-clipped squircle frame makes small in-app marks (20/40/48px)
 	// align tightly to the exact requested visual boxSize without extra outer dead space.
 	imgSize := boxSize / 0.805
 	radius := boxSize * 0.225
 	bmp := appBrandBitmap()
-	return ui.Box().Label(tUI("a11y.brand_mark")).Style(
+	return ui.Box().Label(trFn(sh, "a11y.brand_mark")).Style(
 		s.Size(boxSize),
 		s.Radius(radius),
 		s.Overflow(s.Clip),
@@ -388,6 +392,6 @@ func renderObsidianCloverMark(boxSize float32) ui.Element {
 }
 
 // renderBrandBadge renders the unified V6.0 Obsidian Clover brand emblem.
-func renderBrandBadge(_ *ShellUI, boxSize float32) {
-	renderObsidianCloverMark(boxSize)
+func renderBrandBadge(sh *ShellUI, boxSize float32) {
+	renderObsidianCloverMark(boxSize, sh)
 }

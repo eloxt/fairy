@@ -276,7 +276,7 @@ func renderAccountTab(sh *ShellUI) {
 						return
 					}
 					avatarBusy.Set(false)
-					errMsg.Set(trfPeek(sh, "settings.account.pick_avatar_failed", friendlyAuthError(pickErr.Error())))
+					errMsg.Set(trfPeek(sh, "settings.account.pick_avatar_failed", friendlyAuthErrorLang(pickErr.Error(), peekUILang(sh))))
 				})
 				return
 			}
@@ -307,7 +307,7 @@ func renderAccountTab(sh *ShellUI) {
 				}
 				avatarBusy.Set(false)
 				if upErr != nil {
-					errMsg.Set(friendlyAuthError(upErr.Error()))
+					errMsg.Set(friendlyAuthErrorLang(upErr.Error(), peekUILang(sh)))
 					return
 				}
 				setTransientStatus(trPeek(sh, "settings.account.avatar_updated"), 0)
@@ -333,7 +333,7 @@ func renderAccountTab(sh *ShellUI) {
 				}
 				avatarBusy.Set(false)
 				if delErr != nil {
-					errMsg.Set(friendlyAuthError(delErr.Error()))
+					errMsg.Set(friendlyAuthErrorLang(delErr.Error(), peekUILang(sh)))
 					return
 				}
 				setTransientStatus(trPeek(sh, "settings.account.avatar_removed"), 0)
@@ -377,7 +377,7 @@ func renderAccountTab(sh *ShellUI) {
 				}
 				pwdSaving.Set(false)
 				if err != nil {
-					pwdErr.Set(friendlyAuthError(err.Error()))
+					pwdErr.Set(friendlyAuthErrorLang(err.Error(), peekUILang(sh)))
 					return
 				}
 				clearPwdForm()
@@ -1344,7 +1344,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 				s.Gap(16),
 			).Children(func() {
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
-					renderObsidianCloverMark(40)
+					renderObsidianCloverMark(40, sh)
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 						ui.Text("Fairy "+buildinfo.DisplayVersion()).Style(
 							s.FontSize(13.5),
