@@ -381,28 +381,85 @@ public struct Ed25519Verifier: Sendable {
     }
 
     private static func decodeStrictBase64OrRawURL(_ text: String) -> Data? {
-        if let standard = Data(base64Encoded: text) {
-            return standard
-        }
+        let utf8 = Array(text.utf8)
+        guard !utf8.isEmpty else { return nil }
 
-        // Reject mixed Standard ('+', '/') and URL-safe ('-', '_') alphabets.
-        let hasStandardSpecials = text.contains("+") || text.contains("/")
-        let hasURLSpecials = text.contains("-") || text.contains("_")
+        let hasStandardSpecials = utf8.contains(43) || utf8.contains(47) // '+' or '/'
+        let hasURLSpecials = utf8.contains(45) || utf8.contains(95)      // '-' or '_'
         if hasStandardSpecials && hasURLSpecials {
             return nil
         }
 
-        var normalized = text
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
+        // Validate every byte belongs strictly to the Base64 / URL-safe Base64 alphabet + '='.
+        var firstPadIndex: Int?
+        for (idx, byte) in utf8.enumerated() {
+            let isAlphaNum =
+                (byte >= 65 && byte <= 90) ||  // 'A'...'Z'
+                (byte >= 97 && byte <= 122) || // 'a'...'z'
+                (byte >= 48 && byte <= 57)     // '0'...'9'
+            let isSpecial = byte == 43 || byte == 47 || byte == 45 || byte == 95
+            if byte == 61 { // '='
+                if firstPadIndex == nil {
+                    firstPadIndex = idx
+                }
+                continue
+            }
+            // No non-'=' character may appear after padding begins.
+            if firstPadIndex != nil {
+                return nil
+            }
+            if !isAlphaNum && !isSpecial {
+                return nil
+            }
+        }
 
-        let remainder = normalized.count % 4
-        if remainder == 1 {
+        let hasPadding = firstPadIndex != nil
+        if let padStart = firstPadIndex {
+            let padCount = utf8.count - padStart
+            guard padCount == 1 || padCount == 2 else { return nil }
+            guard utf8.count % 4 == 0 else { return nil }
+        } else {
+            // Unpadded inputs are strictly RawURL Base64 (no '+' or '/').
+            guard !hasStandardSpecials else { return nil }
+            guard utf8.count % 4 != 1 else { return nil }
+        }
+
+        var normalized = text
+        if hasURLSpecials {
+            normalized = normalized
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+        }
+        if !hasPadding {
+            let remainder = normalized.count % 4
+            if remainder > 0 {
+                normalized.append(String(repeating: "=", count: 4 - remainder))
+            }
+        }
+
+        guard let decoded = Data(base64Encoded: normalized) else {
             return nil
         }
-        if remainder > 0 {
-            normalized.append(String(repeating: "=", count: 4 - remainder))
+
+        // Enforce strict canonical re-encoding equality (rejects non-zero trailing bits & excess '=').
+        let canonicalStandard = decoded.base64EncodedString()
+        if hasPadding {
+            if hasURLSpecials {
+                let canonicalPaddedURL = canonicalStandard
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                guard canonicalPaddedURL == text else { return nil }
+            } else {
+                guard canonicalStandard == text else { return nil }
+            }
+        } else {
+            let canonicalRawURL = canonicalStandard
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "="))
+            guard canonicalRawURL == text else { return nil }
         }
-        return Data(base64Encoded: normalized)
+
+        return decoded
     }
 }

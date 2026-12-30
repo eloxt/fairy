@@ -209,7 +209,6 @@ public struct UpdaterSemVer: Comparable, Sendable, Equatable, Hashable, CustomSt
                 let id = String(idSub)
                 guard !id.isEmpty, Self.isValidIdentifier(id) else { return nil }
                 if id.allSatisfy(\.isASCII) && id.allSatisfy(\.isNumber) {
-                    // Reject leading zeros on numeric prerelease identifiers except "0".
                     if id.count > 1 && id.hasPrefix("0") {
                         return nil
                     }
@@ -251,7 +250,6 @@ public struct UpdaterSemVer: Comparable, Sendable, Equatable, Hashable, CustomSt
         case (true, true):
             return false
         case (false, true):
-            // Prerelease has lower precedence than normal release.
             return true
         case (true, false):
             return false
@@ -452,11 +450,18 @@ public struct DMGInstallerInfo: Sendable, Equatable {
 /// Structured error surface for `PlanAUpdater`.
 public enum UpdaterError: Error, LocalizedError, Sendable, Equatable {
     case notConfigured
+    case operationInProgress
+    case cancelled
+    case invalidChannel(String)
     case invalidFeedURL(String)
     case insecureURLRejected(String)
+    case insecureRedirectDowngrade(from: String, to: String)
+    case tooManyRedirects(limit: Int)
+    case invalidHTTPResponse
     case networkError(detail: String)
     case httpStatusError(statusCode: Int, url: String)
     case responseTooLarge(limitBytes: Int64)
+    case invalidArtifactSize(Int64)
     case invalidManifestFormat(detail: String)
     case unsupportedSchemaVersion(Int)
     case channelMismatch(expected: String, actual: String)
@@ -476,16 +481,30 @@ public enum UpdaterError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .notConfigured:
             return "Update feed is not configured."
+        case .operationInProgress:
+            return "Another update operation is already in progress."
+        case .cancelled:
+            return "Update operation was cancelled."
+        case .invalidChannel(let channel):
+            return "Invalid update channel name: \(channel)"
         case .invalidFeedURL(let url):
             return "Invalid update URL: \(url)"
         case .insecureURLRejected(let url):
             return "Disallowed non-HTTPS update URL: \(url)"
+        case .insecureRedirectDowngrade(let from, let to):
+            return "Blocked HTTPS downgrade redirect from \(from) to \(to)."
+        case .tooManyRedirects(let limit):
+            return "Update request exceeded maximum redirect limit of \(limit)."
+        case .invalidHTTPResponse:
+            return "Received non-HTTP response for update request."
         case .networkError(let detail):
             return "Update network request failed: \(detail)"
         case .httpStatusError(let statusCode, let url):
             return "Unexpected HTTP \(statusCode) from \(url)"
         case .responseTooLarge(let limitBytes):
             return "Update response exceeded size limit of \(limitBytes) bytes."
+        case .invalidArtifactSize(let size):
+            return "Invalid expected artifact size in manifest: \(size)"
         case .invalidManifestFormat(let detail):
             return "Failed to decode update manifest: \(detail)"
         case .unsupportedSchemaVersion(let version):
@@ -509,7 +528,7 @@ public enum UpdaterError: Error, LocalizedError, Sendable, Equatable {
         case .sha256Mismatch(let expected, let actual):
             return "Downloaded artifact SHA-256 mismatch: expected \(expected), got \(actual)."
         case .manualInstallerMetadataMissing:
-            return "Read-only environment requires installer_url, installer_sha256, and installer_sig."
+            return "Read-only environment requires installer_url, installer_size, installer_sha256, and installer_sig."
         case .installerError(let err):
             return err.localizedDescription
         case .fileIOError(let detail):
@@ -530,6 +549,15 @@ public enum UpdaterState: Sendable, Equatable {
     case requiresManualInstaller(DMGInstallerInfo)
     case installing
     case failed(UpdaterError)
+
+    public var isBusy: Bool {
+        switch self {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        case .idle, .upToDate, .available, .readyToInstall, .requiresManualInstaller, .failed:
+            return false
+        }
+    }
 }
 
 // MARK: - PlanAUpdater State Machine
@@ -541,6 +569,7 @@ public final class PlanAUpdater {
     public static let latestSigMaxBytes: Int64 = 4 * 1024
     public static let targetManifestMaxBytes: Int64 = 1 * 1024 * 1024
     public static let artifactMaxBytes: Int64 = 512 * 1024 * 1024
+    public static let maxRedirects = 10
 
     public private(set) var state: UpdaterState = .idle
 
@@ -551,6 +580,11 @@ public final class PlanAUpdater {
 
     private let urlSessionConfiguration: URLSessionConfiguration
     private let nowProvider: @Sendable () -> Date
+
+    /// Monotonically increasing operation token preventing stale async callbacks from overwriting state.
+    private var activeOperationID: UInt64 = 0
+    private var isOperationActive: Bool = false
+    private var activeCancelAction: (@Sendable () -> Void)?
 
     public init(
         configuration: UpdaterConfiguration = .fromBundle(),
@@ -585,7 +619,17 @@ public final class PlanAUpdater {
 
     // MARK: - Public Operations
 
-    /// Removes stale `.Fairy.update-*` directories older than 24 hours next to `appBundleURL`.
+    /// Cancels any active check/download operation immediately and resets state to `.idle`.
+    public func cancel() {
+        activeOperationID &+= 1
+        let cancelAction = activeCancelAction
+        activeCancelAction = nil
+        isOperationActive = false
+        cancelAction?()
+        state = .idle
+    }
+
+    /// Removes stale `.Fairy.update-*` and `.Fairy.backup-*.app` directories older than 24h next to `appBundleURL`.
     @discardableResult
     public func cleanupStaleStagingDirectories() -> Int {
         AppBundleInstaller.cleanupStaleStagingDirectories(
@@ -597,17 +641,23 @@ public final class PlanAUpdater {
 
     /// Checks the Plan A+ feed (`latest.json`, `latest.json.sig`, and `update-<target>.json`),
     /// verifies Domain 1 Ed25519 signature before parsing JSON, enforces SemVer anti-downgrade,
-    /// and updates `state`.
+    /// and updates `state`. Rejects concurrent re-entry with `.operationInProgress`.
     @discardableResult
     public func checkForUpdates() async throws -> UpdaterState {
+        guard !isOperationActive && !state.isBusy else {
+            throw UpdaterError.operationInProgress
+        }
         guard configuration.isConfigured else {
             let err = UpdaterError.notConfigured
             state = .failed(err)
             throw err
         }
 
-        state = .checking
+        let opID = beginOperation(initialState: .checking)
+        defer { finishOperationIfCurrent(opID) }
+
         do {
+            try Self.validateChannel(configuration.channel)
             let verifier = try makeVerifier()
             let baseURL = try Self.validateURL(
                 configuration.feedBaseURL,
@@ -619,27 +669,30 @@ public final class PlanAUpdater {
             }
 
             let trimmedBase = baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let escapedChannel = configuration.channel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-                ?? configuration.channel
             let latestURL = try Self.validateURL(
-                "\(trimmedBase)/\(escapedChannel)/latest.json",
+                "\(trimmedBase)/\(configuration.channel)/latest.json",
                 allowLoopbackHTTP: configuration.allowLoopbackHTTP
             )
             let latestSigURL = try Self.validateURL(
-                "\(trimmedBase)/\(escapedChannel)/latest.json.sig",
+                "\(trimmedBase)/\(configuration.channel)/latest.json.sig",
                 allowLoopbackHTTP: configuration.allowLoopbackHTTP
             )
 
             let rawLatestJSON = try await fetchBoundedData(
                 from: latestURL,
                 maxBytes: Self.latestManifestMaxBytes,
-                cacheBust: true
+                cacheBust: true,
+                opID: opID
             )
+            try ensureCurrentOperation(opID)
+
             let rawLatestSig = try await fetchBoundedData(
                 from: latestSigURL,
                 maxBytes: Self.latestSigMaxBytes,
-                cacheBust: true
+                cacheBust: true,
+                opID: opID
             )
+            try ensureCurrentOperation(opID)
 
             guard let sigText = String(data: rawLatestSig, encoding: .utf8) else {
                 throw UpdaterError.verificationFailed(.invalidSignatureFormat)
@@ -662,7 +715,9 @@ public final class PlanAUpdater {
             guard latestManifest.schemaVersion == 1 else {
                 throw UpdaterError.unsupportedSchemaVersion(latestManifest.schemaVersion)
             }
-            guard latestManifest.channel.trimmingCharacters(in: .whitespacesAndNewlines) == configuration.channel else {
+            let manifestChannel = latestManifest.channel.trimmingCharacters(in: .whitespacesAndNewlines)
+            try Self.validateChannel(manifestChannel)
+            guard manifestChannel == configuration.channel else {
                 throw UpdaterError.channelMismatch(
                     expected: configuration.channel,
                     actual: latestManifest.channel
@@ -680,7 +735,7 @@ public final class PlanAUpdater {
                 )
             }
             if latestSemVer == currentSemVer {
-                state = .upToDate(currentVersion: currentSemVer.normalizedString)
+                try transitionState(.upToDate(currentVersion: currentSemVer.normalizedString), opID: opID)
                 return state
             }
 
@@ -717,8 +772,11 @@ public final class PlanAUpdater {
             let rawTargetManifest = try await fetchBoundedData(
                 from: targetManifestURL,
                 maxBytes: Self.targetManifestMaxBytes,
-                cacheBust: true
+                cacheBust: true,
+                opID: opID
             )
+            try ensureCurrentOperation(opID)
+
             let targetManifest: TargetUpdateManifest
             do {
                 targetManifest = try JSONDecoder().decode(TargetUpdateManifest.self, from: rawTargetManifest)
@@ -758,33 +816,28 @@ public final class PlanAUpdater {
                 platformEntry: platformEntry,
                 targetManifest: targetManifest
             )
-            state = .available(release)
+            try transitionState(.available(release), opID: opID)
             return state
-        } catch let updaterError as UpdaterError {
-            state = .failed(updaterError)
-            throw updaterError
-        } catch let installerError as AppBundleInstallerError {
-            let wrapped = UpdaterError.installerError(installerError)
-            state = .failed(wrapped)
-            throw wrapped
         } catch {
-            let wrapped = UpdaterError.networkError(detail: error.localizedDescription)
-            state = .failed(wrapped)
-            throw wrapped
+            throw handleFailure(error, opID: opID)
         }
     }
 
     /// Downloads and cryptographically verifies `release`.
-    /// - On read-only / unwritable / App Translocation volumes, automatically switches to the
-    ///   DMG fallback path, verifies SHA-256 + Domain 3 `installer_sig`, and enters `.requiresManualInstaller`.
-    /// - On writable volumes, streams the `.tar.gz` archive to a same-volume staging directory while
-    ///   computing `CryptoKit.SHA256`, verifies Domain 5 `signature2` (+ Domain 4 `signature` if present),
-    ///   and enters `.readyToInstall`.
+    /// Rejects concurrent re-entry with `.operationInProgress`.
+    /// Cleans up any staged directory on every error/cancellation path via `defer`.
     @discardableResult
     public func downloadAndVerify(
         release: UpdateRelease,
         verifyBundleImmediately: Bool = false
     ) async throws -> UpdaterState {
+        guard !isOperationActive && !state.isBusy else {
+            throw UpdaterError.operationInProgress
+        }
+
+        let opID = beginOperation(initialState: .downloading(progress: 0.0))
+        defer { finishOperationIfCurrent(opID) }
+
         do {
             let verifier = try makeVerifier()
             guard let currentSemVer = UpdaterSemVer(configuration.currentVersion) else {
@@ -805,7 +858,8 @@ public final class PlanAUpdater {
                 return try await downloadAndVerifyManualInstaller(
                     release: release,
                     reason: reason,
-                    verifier: verifier
+                    verifier: verifier,
+                    opID: opID
                 )
             }
 
@@ -815,6 +869,9 @@ public final class PlanAUpdater {
             guard let sig2 = targetManifest.signature2?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !sig2.isEmpty else {
                 throw UpdaterError.missingArchiveSignature2
+            }
+            guard targetManifest.size > 0 && targetManifest.size <= Self.artifactMaxBytes else {
+                throw UpdaterError.invalidArtifactSize(targetManifest.size)
             }
 
             let archiveDownloadURL = try Self.validateURL(
@@ -826,24 +883,32 @@ public final class PlanAUpdater {
                 nextTo: appBundleURL,
                 now: nowProvider()
             )
+            var shouldKeepStagingDir = false
+            defer {
+                if !shouldKeepStagingDir {
+                    try? FileManager.default.removeItem(at: stagingDir)
+                }
+            }
+
             let fileName = Self.safeFilename(
                 from: archiveDownloadURL,
                 fallback: "Fairy-\(release.version)-\(release.target).tar.gz"
             )
             let stagedArchiveURL = stagingDir.appendingPathComponent(fileName, isDirectory: false)
 
-            state = .downloading(progress: 0.0)
-            let expectedSize = targetManifest.size > 0 ? targetManifest.size : nil
+            try transitionState(.downloading(progress: 0.0), opID: opID)
+            let tightMaxBytes = min(targetManifest.size, Self.artifactMaxBytes)
             let downloadResult = try await streamDownloadToDisk(
                 from: archiveDownloadURL,
                 destinationURL: stagedArchiveURL,
-                expectedBytes: expectedSize,
-                maxBytes: Self.artifactMaxBytes
+                expectedBytes: targetManifest.size,
+                maxBytes: tightMaxBytes,
+                opID: opID
             )
+            try ensureCurrentOperation(opID)
 
-            state = .verifying
-            if targetManifest.size > 0 && downloadResult.bytesWritten != targetManifest.size {
-                try? FileManager.default.removeItem(at: stagingDir)
+            try transitionState(.verifying, opID: opID)
+            guard downloadResult.bytesWritten == targetManifest.size else {
                 throw UpdaterError.downloadedSizeMismatch(
                     expected: targetManifest.size,
                     actual: downloadResult.bytesWritten
@@ -868,10 +933,10 @@ public final class PlanAUpdater {
                     )
                 }
             } catch let vErr as UpdaterVerificationError {
-                try? FileManager.default.removeItem(at: stagingDir)
                 throw UpdaterError.verificationFailed(vErr)
             }
 
+            try ensureCurrentOperation(opID)
             var verifiedCandidate: VerifiedCandidateBundle?
             if verifyBundleImmediately {
                 verifiedCandidate = try installer.prepareAndVerifyCandidate(
@@ -882,6 +947,7 @@ public final class PlanAUpdater {
                 )
             }
 
+            try ensureCurrentOperation(opID)
             let prepared = PreparedUpdate(
                 version: release.version,
                 target: release.target,
@@ -890,19 +956,11 @@ public final class PlanAUpdater {
                 stagingDirectoryURL: stagingDir,
                 candidateBundle: verifiedCandidate
             )
-            state = .readyToInstall(prepared)
+            try transitionState(.readyToInstall(prepared), opID: opID)
+            shouldKeepStagingDir = true
             return state
-        } catch let updaterError as UpdaterError {
-            state = .failed(updaterError)
-            throw updaterError
-        } catch let installerError as AppBundleInstallerError {
-            let wrapped = UpdaterError.installerError(installerError)
-            state = .failed(wrapped)
-            throw wrapped
         } catch {
-            let wrapped = UpdaterError.networkError(detail: error.localizedDescription)
-            state = .failed(wrapped)
-            throw wrapped
+            throw handleFailure(error, opID: opID)
         }
     }
 
@@ -913,9 +971,16 @@ public final class PlanAUpdater {
         _ prepared: PreparedUpdate,
         oldPID: Int32 = ProcessInfo.processInfo.processIdentifier,
         skipRelaunch: Bool = false,
+        relaunchExecutablePath: String = "/usr/bin/open",
         statusFileURL: URL? = nil
     ) throws -> pid_t {
-        state = .installing
+        guard !isOperationActive && !state.isBusy else {
+            throw UpdaterError.operationInProgress
+        }
+
+        let opID = beginOperation(initialState: .installing)
+        defer { finishOperationIfCurrent(opID) }
+
         do {
             let candidate: VerifiedCandidateBundle
             if let alreadyVerified = prepared.candidateBundle {
@@ -934,17 +999,12 @@ public final class PlanAUpdater {
                 currentAppURL: appBundleURL,
                 oldPID: oldPID,
                 skipRelaunch: skipRelaunch,
+                relaunchExecutablePath: relaunchExecutablePath,
                 statusFileURL: statusFileURL
             )
             return try installer.launchDetachedReplacement(plan)
-        } catch let installerError as AppBundleInstallerError {
-            let wrapped = UpdaterError.installerError(installerError)
-            state = .failed(wrapped)
-            throw wrapped
         } catch {
-            let wrapped = UpdaterError.fileIOError(detail: error.localizedDescription)
-            state = .failed(wrapped)
-            throw wrapped
+            throw handleFailure(error, opID: opID)
         }
     }
 
@@ -959,21 +1019,80 @@ public final class PlanAUpdater {
         }
     }
 
+    // MARK: - Operation Concurrency Guard Helpers
+
+    private func beginOperation(initialState: UpdaterState) -> UInt64 {
+        activeOperationID &+= 1
+        let opID = activeOperationID
+        isOperationActive = true
+        activeCancelAction = nil
+        state = initialState
+        return opID
+    }
+
+    private func finishOperationIfCurrent(_ opID: UInt64) {
+        if activeOperationID == opID {
+            isOperationActive = false
+            activeCancelAction = nil
+        }
+    }
+
+    private func ensureCurrentOperation(_ opID: UInt64) throws {
+        if Task.isCancelled || activeOperationID != opID {
+            throw UpdaterError.cancelled
+        }
+    }
+
+    private func transitionState(_ next: UpdaterState, opID: UInt64) throws {
+        try ensureCurrentOperation(opID)
+        state = next
+    }
+
+    private func handleFailure(_ error: Error, opID: UInt64) -> UpdaterError {
+        let mapped: UpdaterError
+        if error is CancellationError {
+            mapped = .cancelled
+        } else if let updaterErr = error as? UpdaterError {
+            mapped = updaterErr
+        } else if let installerErr = error as? AppBundleInstallerError {
+            mapped = .installerError(installerErr)
+        } else if let verifyErr = error as? UpdaterVerificationError {
+            mapped = .verificationFailed(verifyErr)
+        } else {
+            mapped = .networkError(detail: error.localizedDescription)
+        }
+
+        if activeOperationID == opID {
+            if mapped == .cancelled {
+                state = .idle
+            } else {
+                state = .failed(mapped)
+            }
+        }
+        return mapped
+    }
+
     // MARK: - Private Read-Only DMG Fallback
 
     private func downloadAndVerifyManualInstaller(
         release: UpdateRelease,
         reason: ReadOnlyInstallReason,
-        verifier: Ed25519Verifier
+        verifier: Ed25519Verifier,
+        opID: UInt64
     ) async throws -> UpdaterState {
         let plat = release.platformEntry
         guard let rawInstallerURL = plat.installerURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawInstallerURL.isEmpty,
+              let expectedSize = plat.installerSize,
               let expectedSHA = plat.installerSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
               !expectedSHA.isEmpty,
               let installerSig = plat.installerSig?.trimmingCharacters(in: .whitespacesAndNewlines),
               !installerSig.isEmpty else {
             throw UpdaterError.manualInstallerMetadataMissing
+        }
+
+        guard expectedSize > 0 && expectedSize <= Self.artifactMaxBytes else {
+            throw UpdaterError.invalidArtifactSize(expectedSize)
         }
 
         let installerURL = try Self.validateURL(
@@ -998,17 +1117,19 @@ public final class PlanAUpdater {
             }
         }
 
-        state = .downloading(progress: 0.0)
-        let expectedSize = (plat.installerSize ?? 0) > 0 ? plat.installerSize : nil
+        try transitionState(.downloading(progress: 0.0), opID: opID)
+        let tightMaxBytes = min(expectedSize, Self.artifactMaxBytes)
         let downloadResult = try await streamDownloadToDisk(
             from: installerURL,
             destinationURL: tempFileURL,
             expectedBytes: expectedSize,
-            maxBytes: Self.artifactMaxBytes
+            maxBytes: tightMaxBytes,
+            opID: opID
         )
+        try ensureCurrentOperation(opID)
 
-        state = .verifying
-        if let expectedSize, downloadResult.bytesWritten != expectedSize {
+        try transitionState(.verifying, opID: opID)
+        guard downloadResult.bytesWritten == expectedSize else {
             throw UpdaterError.downloadedSizeMismatch(
                 expected: expectedSize,
                 actual: downloadResult.bytesWritten
@@ -1033,7 +1154,8 @@ public final class PlanAUpdater {
             throw UpdaterError.verificationFailed(vErr)
         }
 
-        let finalName = Self.safeFilename(
+        try ensureCurrentOperation(opID)
+        let finalName = Self.safeDMGFilename(
             from: installerURL,
             fallback: "Fairy-\(release.version)-\(release.target).dmg"
         )
@@ -1054,7 +1176,7 @@ public final class PlanAUpdater {
             sha256Hex: downloadResult.sha256Hex,
             reason: reason
         )
-        state = .requiresManualInstaller(info)
+        try transitionState(.requiresManualInstaller(info), opID: opID)
         return state
     }
 
@@ -1065,6 +1187,22 @@ public final class PlanAUpdater {
             return try Ed25519Verifier(publicKeyString: configuration.ed25519PublicKey)
         } catch let vErr as UpdaterVerificationError {
             throw UpdaterError.verificationFailed(vErr)
+        }
+    }
+
+    /// Validates that `channel` strictly matches `^[A-Za-z0-9._-]+$` and contains no `..` traversal.
+    nonisolated public static func validateChannel(_ channel: String) throws {
+        guard !channel.isEmpty, channel != ".", channel != "..", !channel.contains("..") else {
+            throw UpdaterError.invalidChannel(channel)
+        }
+        let valid = channel.utf8.allSatisfy { b in
+            (b >= 65 && b <= 90) ||  // A-Z
+            (b >= 97 && b <= 122) || // a-z
+            (b >= 48 && b <= 57) ||  // 0-9
+            b == 46 || b == 95 || b == 45 // '.', '_', '-'
+        }
+        guard valid else {
+            throw UpdaterError.invalidChannel(channel)
         }
     }
 
@@ -1102,6 +1240,14 @@ public final class PlanAUpdater {
         return candidate
     }
 
+    private static func safeDMGFilename(from url: URL, fallback: String) -> String {
+        let name = safeFilename(from: url, fallback: fallback)
+        if name.lowercased().hasSuffix(".dmg") {
+            return name
+        }
+        return fallback
+    }
+
     private func makeNoCacheRequest(url: URL, cacheBust: Bool) -> URLRequest {
         var finalURL = url
         if cacheBust, var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
@@ -1126,41 +1272,102 @@ public final class PlanAUpdater {
     private func fetchBoundedData(
         from url: URL,
         maxBytes: Int64,
-        cacheBust: Bool
+        cacheBust: Bool,
+        opID: UInt64
     ) async throws -> Data {
         let request = makeNoCacheRequest(url: url, cacheBust: cacheBust)
         let delegate = BoundedMemoryFetchDelegate(
             maxBytes: maxBytes,
+            maxRedirects: Self.maxRedirects,
             allowLoopbackHTTP: configuration.allowLoopbackHTTP
         )
         let session = URLSession(configuration: urlSessionConfiguration, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        activeCancelAction = { [weak delegate] in
+            delegate?.cancelActiveRequest()
+        }
+        defer {
+            if activeOperationID == opID {
+                activeCancelAction = nil
+            }
+            session.finishTasksAndInvalidate()
+        }
         return try await delegate.run(request: request, on: session)
     }
 
     private func streamDownloadToDisk(
         from url: URL,
         destinationURL: URL,
-        expectedBytes: Int64?,
-        maxBytes: Int64
+        expectedBytes: Int64,
+        maxBytes: Int64,
+        opID: UInt64
     ) async throws -> StreamingDownloadResult {
         let request = makeNoCacheRequest(url: url, cacheBust: false)
         let delegate = StreamingFileDownloadDelegate(
             destinationURL: destinationURL,
             expectedBytes: expectedBytes,
             maxBytes: maxBytes,
+            maxRedirects: Self.maxRedirects,
             allowLoopbackHTTP: configuration.allowLoopbackHTTP
         ) { [weak self] progress in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if case .downloading = self.state {
-                    self.state = .downloading(progress: progress)
-                }
+                guard self.activeOperationID == opID, case .downloading = self.state else { return }
+                self.state = .downloading(progress: progress)
             }
         }
         let session = URLSession(configuration: urlSessionConfiguration, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        activeCancelAction = { [weak delegate] in
+            delegate?.cancelActiveRequest()
+        }
+        defer {
+            if activeOperationID == opID {
+                activeCancelAction = nil
+            }
+            session.finishTasksAndInvalidate()
+        }
         return try await delegate.run(request: request, on: session)
+    }
+}
+
+// MARK: - Redirect Validation Helper
+
+private enum RedirectPolicy {
+    static func validateHop(
+        redirectCount: Int,
+        maxRedirects: Int,
+        startedHTTPS: Bool,
+        response: HTTPURLResponse,
+        nextRequest: URLRequest,
+        allowLoopbackHTTP: Bool
+    ) throws -> URLRequest {
+        guard redirectCount <= maxRedirects else {
+            throw UpdaterError.tooManyRedirects(limit: maxRedirects)
+        }
+        guard let nextURL = nextRequest.url else {
+            throw UpdaterError.invalidFeedURL("")
+        }
+        _ = try PlanAUpdater.validateURL(nextURL.absoluteString, allowLoopbackHTTP: allowLoopbackHTTP)
+
+        let prevScheme = response.url?.scheme?.lowercased()
+        let nextScheme = nextURL.scheme?.lowercased()
+        if (startedHTTPS || prevScheme == "https") && nextScheme != "https" {
+            throw UpdaterError.insecureRedirectDowngrade(
+                from: response.url?.absoluteString ?? "https",
+                to: nextURL.absoluteString
+            )
+        }
+
+        // Scrub sensitive headers when crossing origins.
+        var sanitized = nextRequest
+        if let prevURL = response.url,
+           prevURL.scheme?.lowercased() != nextScheme ||
+           prevURL.host?.lowercased() != nextURL.host?.lowercased() ||
+           prevURL.port != nextURL.port {
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
+        }
+        return sanitized
     }
 }
 
@@ -1174,27 +1381,65 @@ private struct StreamingDownloadResult: Sendable {
 
 private final class BoundedMemoryFetchDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let maxBytes: Int64
+    private let maxRedirects: Int
     private let allowLoopbackHTTP: Bool
+
     private let lock = NSLock()
     private var buffer = Data()
     private var continuation: CheckedContinuation<Data, Error>?
     private var terminalError: Error?
-    private var statusCode: Int = 0
     private var requestURLString: String = ""
+    private var startedHTTPS: Bool = false
+    private var redirectCount: Int = 0
+    private weak var activeTask: URLSessionDataTask?
+    private weak var activeSession: URLSession?
+    private var cancelled: Bool = false
 
-    init(maxBytes: Int64, allowLoopbackHTTP: Bool) {
+    init(maxBytes: Int64, maxRedirects: Int, allowLoopbackHTTP: Bool) {
         self.maxBytes = maxBytes
+        self.maxRedirects = maxRedirects
         self.allowLoopbackHTTP = allowLoopbackHTTP
     }
 
+    func cancelActiveRequest() {
+        lock.lock()
+        cancelled = true
+        if terminalError == nil {
+            terminalError = UpdaterError.cancelled
+        }
+        let task = activeTask
+        let session = activeSession
+        lock.unlock()
+
+        task?.cancel()
+        session?.invalidateAndCancel()
+    }
+
     func run(request: URLRequest, on session: URLSession) async throws -> Data {
-        requestURLString = request.url?.absoluteString ?? ""
-        return try await withCheckedThrowingContinuation { cont in
-            lock.lock()
-            self.continuation = cont
-            lock.unlock()
-            let task = session.dataTask(with: request)
-            task.resume()
+        lock.withLock {
+            requestURLString = request.url?.absoluteString ?? ""
+            startedHTTPS = request.url?.scheme?.lowercased() == "https"
+            activeSession = session
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if cancelled || Task.isCancelled {
+                    cancelled = true
+                    lock.unlock()
+                    session.invalidateAndCancel()
+                    cont.resume(throwing: UpdaterError.cancelled)
+                    return
+                }
+                self.continuation = cont
+                let task = session.dataTask(with: request)
+                self.activeTask = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.cancelActiveRequest()
         }
     }
 
@@ -1205,14 +1450,22 @@ private final class BoundedMemoryFetchDelegate: NSObject, URLSessionDataDelegate
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let nextURL = request.url else {
-            recordErrorAndCancel(UpdaterError.invalidFeedURL(""), task: task)
-            completionHandler(nil)
-            return
-        }
+        lock.lock()
+        redirectCount += 1
+        let count = redirectCount
+        let isHTTPS = startedHTTPS
+        lock.unlock()
+
         do {
-            _ = try PlanAUpdater.validateURL(nextURL.absoluteString, allowLoopbackHTTP: allowLoopbackHTTP)
-            completionHandler(request)
+            let sanitized = try RedirectPolicy.validateHop(
+                redirectCount: count,
+                maxRedirects: maxRedirects,
+                startedHTTPS: isHTTPS,
+                response: response,
+                nextRequest: request,
+                allowLoopbackHTTP: allowLoopbackHTTP
+            )
+            completionHandler(sanitized)
         } catch {
             recordErrorAndCancel(error, task: task)
             completionHandler(nil)
@@ -1225,21 +1478,23 @@ private final class BoundedMemoryFetchDelegate: NSObject, URLSessionDataDelegate
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        if let http = response as? HTTPURLResponse {
-            statusCode = http.statusCode
-            if http.statusCode != 200 {
-                recordErrorAndCancel(
-                    UpdaterError.httpStatusError(statusCode: http.statusCode, url: requestURLString),
-                    task: dataTask
-                )
-                completionHandler(.cancel)
-                return
-            }
-            if http.expectedContentLength > maxBytes {
-                recordErrorAndCancel(UpdaterError.responseTooLarge(limitBytes: maxBytes), task: dataTask)
-                completionHandler(.cancel)
-                return
-            }
+        guard let http = response as? HTTPURLResponse else {
+            recordErrorAndCancel(UpdaterError.invalidHTTPResponse, task: dataTask)
+            completionHandler(.cancel)
+            return
+        }
+        if http.statusCode != 200 {
+            recordErrorAndCancel(
+                UpdaterError.httpStatusError(statusCode: http.statusCode, url: requestURLString),
+                task: dataTask
+            )
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > maxBytes {
+            recordErrorAndCancel(UpdaterError.responseTooLarge(limitBytes: maxBytes), task: dataTask)
+            completionHandler(.cancel)
+            return
         }
         completionHandler(.allow)
     }
@@ -1261,14 +1516,21 @@ private final class BoundedMemoryFetchDelegate: NSObject, URLSessionDataDelegate
         let cont = continuation
         continuation = nil
         let recordedErr = terminalError
+        let wasCancelled = cancelled
         let resultData = buffer
         lock.unlock()
 
         guard let cont else { return }
         if let recordedErr {
             cont.resume(throwing: recordedErr)
+        } else if wasCancelled {
+            cont.resume(throwing: UpdaterError.cancelled)
         } else if let error {
-            cont.resume(throwing: UpdaterError.networkError(detail: error.localizedDescription))
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                cont.resume(throwing: UpdaterError.cancelled)
+            } else {
+                cont.resume(throwing: UpdaterError.networkError(detail: error.localizedDescription))
+            }
         } else {
             cont.resume(returning: resultData)
         }
@@ -1286,8 +1548,9 @@ private final class BoundedMemoryFetchDelegate: NSObject, URLSessionDataDelegate
 
 private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let destinationURL: URL
-    private let expectedBytesFromManifest: Int64?
+    private let expectedBytesFromManifest: Int64
     private let maxBytes: Int64
+    private let maxRedirects: Int
     private let allowLoopbackHTTP: Bool
     private let progressHandler: @Sendable (Double) -> Void
 
@@ -1299,23 +1562,43 @@ private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDeleg
     private var continuation: CheckedContinuation<StreamingDownloadResult, Error>?
     private var terminalError: Error?
     private var requestURLString: String = ""
+    private var startedHTTPS: Bool = false
+    private var redirectCount: Int = 0
+    private weak var activeTask: URLSessionDataTask?
+    private weak var activeSession: URLSession?
+    private var cancelled: Bool = false
 
     init(
         destinationURL: URL,
-        expectedBytes: Int64?,
+        expectedBytes: Int64,
         maxBytes: Int64,
+        maxRedirects: Int,
         allowLoopbackHTTP: Bool,
         progressHandler: @escaping @Sendable (Double) -> Void
     ) {
         self.destinationURL = destinationURL
         self.expectedBytesFromManifest = expectedBytes
         self.maxBytes = maxBytes
+        self.maxRedirects = maxRedirects
         self.allowLoopbackHTTP = allowLoopbackHTTP
         self.progressHandler = progressHandler
     }
 
+    func cancelActiveRequest() {
+        lock.lock()
+        cancelled = true
+        if terminalError == nil {
+            terminalError = UpdaterError.cancelled
+        }
+        let task = activeTask
+        let session = activeSession
+        lock.unlock()
+
+        task?.cancel()
+        session?.invalidateAndCancel()
+    }
+
     func run(request: URLRequest, on session: URLSession) async throws -> StreamingDownloadResult {
-        requestURLString = request.url?.absoluteString ?? ""
         let fm = FileManager.default
         if fm.fileExists(atPath: destinationURL.path) {
             try fm.removeItem(at: destinationURL)
@@ -1323,18 +1606,44 @@ private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDeleg
         guard fm.createFile(atPath: destinationURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
             throw UpdaterError.fileIOError(detail: "Unable to create download file at \(destinationURL.path)")
         }
+        let handle: FileHandle
         do {
-            self.fileHandle = try FileHandle(forWritingTo: destinationURL)
+            handle = try FileHandle(forWritingTo: destinationURL)
         } catch {
+            try? fm.removeItem(at: destinationURL)
             throw UpdaterError.fileIOError(detail: error.localizedDescription)
         }
 
-        return try await withCheckedThrowingContinuation { cont in
-            lock.lock()
-            self.continuation = cont
-            lock.unlock()
-            let task = session.dataTask(with: request)
-            task.resume()
+        lock.withLock {
+            requestURLString = request.url?.absoluteString ?? ""
+            startedHTTPS = request.url?.scheme?.lowercased() == "https"
+            fileHandle = handle
+            effectiveExpectedBytes = expectedBytesFromManifest
+            activeSession = session
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if cancelled || Task.isCancelled {
+                    cancelled = true
+                    let h = fileHandle
+                    fileHandle = nil
+                    lock.unlock()
+                    try? h?.close()
+                    try? FileManager.default.removeItem(at: destinationURL)
+                    session.invalidateAndCancel()
+                    cont.resume(throwing: UpdaterError.cancelled)
+                    return
+                }
+                self.continuation = cont
+                let task = session.dataTask(with: request)
+                self.activeTask = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.cancelActiveRequest()
         }
     }
 
@@ -1345,14 +1654,22 @@ private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDeleg
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let nextURL = request.url else {
-            recordErrorAndCancel(UpdaterError.invalidFeedURL(""), task: task)
-            completionHandler(nil)
-            return
-        }
+        lock.lock()
+        redirectCount += 1
+        let count = redirectCount
+        let isHTTPS = startedHTTPS
+        lock.unlock()
+
         do {
-            _ = try PlanAUpdater.validateURL(nextURL.absoluteString, allowLoopbackHTTP: allowLoopbackHTTP)
-            completionHandler(request)
+            let sanitized = try RedirectPolicy.validateHop(
+                redirectCount: count,
+                maxRedirects: maxRedirects,
+                startedHTTPS: isHTTPS,
+                response: response,
+                nextRequest: request,
+                allowLoopbackHTTP: allowLoopbackHTTP
+            )
+            completionHandler(sanitized)
         } catch {
             recordErrorAndCancel(error, task: task)
             completionHandler(nil)
@@ -1365,24 +1682,23 @@ private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDeleg
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        if let http = response as? HTTPURLResponse {
-            if http.statusCode != 200 {
-                recordErrorAndCancel(
-                    UpdaterError.httpStatusError(statusCode: http.statusCode, url: requestURLString),
-                    task: dataTask
-                )
-                completionHandler(.cancel)
-                return
-            }
-            let reportedExpected = expectedBytesFromManifest ?? (http.expectedContentLength > 0 ? http.expectedContentLength : 0)
-            if reportedExpected > maxBytes {
-                recordErrorAndCancel(UpdaterError.responseTooLarge(limitBytes: maxBytes), task: dataTask)
-                completionHandler(.cancel)
-                return
-            }
-            lock.lock()
-            effectiveExpectedBytes = reportedExpected
-            lock.unlock()
+        guard let http = response as? HTTPURLResponse else {
+            recordErrorAndCancel(UpdaterError.invalidHTTPResponse, task: dataTask)
+            completionHandler(.cancel)
+            return
+        }
+        if http.statusCode != 200 {
+            recordErrorAndCancel(
+                UpdaterError.httpStatusError(statusCode: http.statusCode, url: requestURLString),
+                task: dataTask
+            )
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > maxBytes {
+            recordErrorAndCancel(UpdaterError.responseTooLarge(limitBytes: maxBytes), task: dataTask)
+            completionHandler(.cancel)
+            return
         }
         completionHandler(.allow)
     }
@@ -1390,7 +1706,7 @@ private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDeleg
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         var progressToEmit: Double?
         lock.lock()
-        if terminalError == nil {
+        if terminalError == nil && !cancelled {
             let nextTotal = bytesWritten + Int64(data.count)
             if nextTotal > maxBytes {
                 terminalError = UpdaterError.responseTooLarge(limitBytes: maxBytes)
@@ -1423,6 +1739,7 @@ private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDeleg
         let handle = fileHandle
         fileHandle = nil
         let recordedErr = terminalError
+        let wasCancelled = cancelled
         let totalWritten = bytesWritten
         let digestData = Data(hasher.finalize())
         lock.unlock()
@@ -1435,9 +1752,18 @@ private final class StreamingFileDownloadDelegate: NSObject, URLSessionDataDeleg
             cont.resume(throwing: recordedErr)
             return
         }
+        if wasCancelled {
+            try? FileManager.default.removeItem(at: destinationURL)
+            cont.resume(throwing: UpdaterError.cancelled)
+            return
+        }
         if let error {
             try? FileManager.default.removeItem(at: destinationURL)
-            cont.resume(throwing: UpdaterError.networkError(detail: error.localizedDescription))
+            if let urlErr = error as? URLError, urlErr.code == .cancelled {
+                cont.resume(throwing: UpdaterError.cancelled)
+            } else {
+                cont.resume(throwing: UpdaterError.networkError(detail: error.localizedDescription))
+            }
             return
         }
 

@@ -106,14 +106,21 @@ private struct UpdaterGoldenBundle: Decodable {
 
 // MARK: - Mock URLProtocol for PlanAUpdater Tests
 
+private enum MockURLAction: Sendable {
+    case respond(HTTPURLResponse, Data)
+    case redirect(location: URL, statusCode: Int)
+    case holdUntilCancelled(HTTPURLResponse, initialChunk: Data, onStarted: @Sendable () -> Void)
+}
+
 private final class MockUpdaterURLProtocol: URLProtocol, @unchecked Sendable {
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    typealias ActionHandler = @Sendable (URLRequest) throws -> MockURLAction
 
     private final class HandlerRegistry: @unchecked Sendable {
         private let lock = NSLock()
-        private var handlers: [String: Handler] = [:]
+        private var handlers: [String: ActionHandler] = [:]
 
-        func register(host: String, handler: @escaping Handler) {
+        func register(host: String, handler: @escaping ActionHandler) {
             lock.lock()
             handlers[host] = handler
             lock.unlock()
@@ -125,7 +132,7 @@ private final class MockUpdaterURLProtocol: URLProtocol, @unchecked Sendable {
             lock.unlock()
         }
 
-        func handler(for host: String) -> Handler? {
+        func handler(for host: String) -> ActionHandler? {
             lock.lock()
             let h = handlers[host]
             lock.unlock()
@@ -134,8 +141,17 @@ private final class MockUpdaterURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     private static let registry = HandlerRegistry()
+    private let cancelLock = NSLock()
+    private var cancelled = false
 
     static func register(host: String, handler: @escaping Handler) {
+        registry.register(host: host) { req in
+            let (resp, data) = try handler(req)
+            return .respond(resp, data)
+        }
+    }
+
+    static func registerAction(host: String, handler: @escaping ActionHandler) {
         registry.register(host: host, handler: handler)
     }
 
@@ -143,7 +159,7 @@ private final class MockUpdaterURLProtocol: URLProtocol, @unchecked Sendable {
         registry.unregister(host: host)
     }
 
-    private static func handler(for host: String) -> Handler? {
+    private static func handler(for host: String) -> ActionHandler? {
         registry.handler(for: host)
     }
 
@@ -162,23 +178,48 @@ private final class MockUpdaterURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         do {
-            let (response, data) = try handler(request)
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            // Deliver in multiple chunks to verify streaming progress & incremental SHA-256.
-            let chunkSize = max(1, data.count / 4)
-            var offset = 0
-            while offset < data.count {
-                let end = min(data.count, offset + chunkSize)
-                client?.urlProtocol(self, didLoad: data[offset..<end])
-                offset = end
+            let action = try handler(request)
+            switch action {
+            case .respond(let response, let data):
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                let chunkSize = max(1, data.count / 4)
+                var offset = 0
+                while offset < data.count {
+                    let end = min(data.count, offset + chunkSize)
+                    client?.urlProtocol(self, didLoad: data[offset..<end])
+                    offset = end
+                }
+                client?.urlProtocolDidFinishLoading(self)
+
+            case .redirect(let location, let statusCode):
+                let sourceURL = request.url ?? location
+                let redirectResponse = HTTPURLResponse(
+                    url: sourceURL,
+                    statusCode: statusCode,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Location": location.absoluteString]
+                )!
+                var nextRequest = request
+                nextRequest.url = location
+                client?.urlProtocol(self, wasRedirectedTo: nextRequest, redirectResponse: redirectResponse)
+
+            case .holdUntilCancelled(let response, let initialChunk, let onStarted):
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                if !initialChunk.isEmpty {
+                    client?.urlProtocol(self, didLoad: initialChunk)
+                }
+                onStarted()
             }
-            client?.urlProtocolDidFinishLoading(self)
         } catch {
             client?.urlProtocol(self, didFailWithError: error)
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        cancelLock.lock()
+        cancelled = true
+        cancelLock.unlock()
+    }
 }
 
 // MARK: - Mock CodesignRunner
@@ -257,11 +298,21 @@ final class UpdaterVerifierTests: XCTestCase {
         return mutated.base64EncodedString()
     }
 
-    private func runProcess(_ executable: String, args: [String], cwd: URL? = nil) throws {
+    private func runProcess(
+        _ executable: String,
+        args: [String],
+        cwd: URL? = nil,
+        environment: [String: String]? = nil
+    ) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
         if let cwd { p.currentDirectoryURL = cwd }
+        if let environment {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in environment { env[k] = v }
+            p.environment = env
+        }
         let errPipe = Pipe()
         p.standardError = errPipe
         try p.run()
@@ -305,7 +356,8 @@ final class UpdaterVerifierTests: XCTestCase {
     private func packTarGz(sourceDir: URL, entries: [String], outputArchiveURL: URL) throws {
         try runProcess(
             "/usr/bin/tar",
-            args: ["-czf", outputArchiveURL.path, "-C", sourceDir.path] + entries
+            args: ["--no-xattrs", "--no-mac-metadata", "-czf", outputArchiveURL.path, "-C", sourceDir.path] + entries,
+            environment: ["COPYFILE_DISABLE": "1"]
         )
     }
 
@@ -1253,5 +1305,812 @@ final class UpdaterVerifierTests: XCTestCase {
         let restoredMarker = try String(contentsOf: oldApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8)
         XCTAssertEqual(restoredMarker, "intact-old-4.0.0")
         XCTAssertFalse(FileManager.default.fileExists(atPath: backupApp.path), "Backup path should have been moved back to oldApp")
+    }
+
+    // MARK: - 6. R2 Security Hardening Red-Team Regression Tests
+
+    func testTarAuditRejectsChainedRelativeSymlinkEscapeAndOnDiskEscapingSymlink() throws {
+        let tempDir = try makeTempDirectory()
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+
+        // Case A: Chained relative symlink escape inside tar:
+        // Fairy.app/Contents/up1 -> .. (resolves to Fairy.app)
+        // Fairy.app/Contents/up2 -> up1/.. (resolves OUTSIDE Fairy.app)
+        let chainedTar = tempDir.appendingPathComponent("chained-symlink-escape.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import io, tarfile, sys
+            with tarfile.open(sys.argv[1], "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                d = tarfile.TarInfo("Fairy.app")
+                d.type = tarfile.DIRTYPE
+                d.mode = 0o755
+                tf.addfile(d)
+
+                c = tarfile.TarInfo("Fairy.app/Contents")
+                c.type = tarfile.DIRTYPE
+                c.mode = 0o755
+                tf.addfile(c)
+
+                s1 = tarfile.TarInfo("Fairy.app/Contents/up1")
+                s1.type = tarfile.SYMTYPE
+                s1.linkname = ".."
+                tf.addfile(s1)
+
+                s2 = tarfile.TarInfo("Fairy.app/Contents/up2")
+                s2.type = tarfile.SYMTYPE
+                s2.linkname = "up1/.."
+                tf.addfile(s2)
+            """,
+            chainedTar.path
+        ])
+        XCTAssertThrowsError(try installer.auditTarArchive(at: chainedTar)) { err in
+            guard case .unsafeArchiveSymlink = err as? AppBundleInstallerError else {
+                return XCTFail("Expected unsafeArchiveSymlink for chained relative symlink escape, got \(err)")
+            }
+        }
+
+        // Case B: Symlink cycle inside tar (a -> b, b -> a) rejected.
+        let cyclicTar = tempDir.appendingPathComponent("cyclic-symlink.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import tarfile, sys
+            with tarfile.open(sys.argv[1], "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                for path in ("Fairy.app", "Fairy.app/Contents"):
+                    d = tarfile.TarInfo(path)
+                    d.type = tarfile.DIRTYPE
+                    d.mode = 0o755
+                    tf.addfile(d)
+                a = tarfile.TarInfo("Fairy.app/Contents/a")
+                a.type = tarfile.SYMTYPE
+                a.linkname = "b"
+                tf.addfile(a)
+                b = tarfile.TarInfo("Fairy.app/Contents/b")
+                b.type = tarfile.SYMTYPE
+                b.linkname = "a"
+                tf.addfile(b)
+            """,
+            cyclicTar.path
+        ])
+        XCTAssertThrowsError(try installer.auditTarArchive(at: cyclicTar)) { err in
+            guard case .unsafeArchiveSymlink = err as? AppBundleInstallerError else {
+                return XCTFail("Expected unsafeArchiveSymlink for cyclic symlink, got \(err)")
+            }
+        }
+
+        // Case C: Directly planted on-disk chained escape inside an extracted root is caught by verifyExtractedBundleTree.
+        let extractedRoot = tempDir.appendingPathComponent("on-disk-chain", isDirectory: true)
+        let bundleContents = extractedRoot.appendingPathComponent("Fairy.app/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: bundleContents, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: bundleContents.appendingPathComponent("up1").path,
+            withDestinationPath: ".."
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: bundleContents.appendingPathComponent("up2").path,
+            withDestinationPath: "up1/.."
+        )
+        XCTAssertThrowsError(
+            try AppBundleInstaller.verifyNoEscapingSymlinksOnDisk(
+                rootURL: extractedRoot.appendingPathComponent("Fairy.app", isDirectory: true)
+            )
+        ) { err in
+            guard case .unsafeArchiveSymlink = err as? AppBundleInstallerError else {
+                return XCTFail("Expected on-disk unsafeArchiveSymlink, got \(err)")
+            }
+        }
+    }
+
+    func testTarAuditRejectsForgedUnameArrowSymlinkSpoof() throws {
+        let tempDir = try makeTempDirectory()
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+
+        // Spoofs uname with " -> safe" while real symlink linkname points to /etc/passwd.
+        let spoofTar = tempDir.appendingPathComponent("uname-spoof.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import tarfile, sys
+            with tarfile.open(sys.argv[1], "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                d = tarfile.TarInfo("Fairy.app")
+                d.type = tarfile.DIRTYPE
+                d.mode = 0o755
+                tf.addfile(d)
+
+                s = tarfile.TarInfo("Fairy.app/evil")
+                s.type = tarfile.SYMTYPE
+                s.uname = "x -> safe"
+                s.gname = "staff"
+                s.linkname = "/etc/passwd"
+                tf.addfile(s)
+            """,
+            spoofTar.path
+        ])
+        XCTAssertThrowsError(try installer.auditTarArchive(at: spoofTar)) { err in
+            guard case .unsafeArchiveSymlink(let entry, let target) = err as? AppBundleInstallerError else {
+                return XCTFail("Expected unsafeArchiveSymlink for forged uname spoof, got \(err)")
+            }
+            XCTAssertEqual(entry, "Fairy.app/evil")
+            XCTAssertEqual(target, "/etc/passwd")
+        }
+    }
+
+    func testTarAuditRejectsHardlinkAndSetuidSetgidStickyModes() throws {
+        let tempDir = try makeTempDirectory()
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+
+        // Case 1: Hardlink (typeflag '1') rejected.
+        let hardlinkTar = tempDir.appendingPathComponent("hardlink.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import io, tarfile, sys
+            with tarfile.open(sys.argv[1], "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                d = tarfile.TarInfo("Fairy.app")
+                d.type = tarfile.DIRTYPE
+                d.mode = 0o755
+                tf.addfile(d)
+
+                f = tarfile.TarInfo("Fairy.app/orig")
+                payload = b"hello"
+                f.size = len(payload)
+                f.mode = 0o644
+                tf.addfile(f, io.BytesIO(payload))
+
+                h = tarfile.TarInfo("Fairy.app/link")
+                h.type = tarfile.LNKTYPE
+                h.linkname = "Fairy.app/orig"
+                tf.addfile(h)
+            """,
+            hardlinkTar.path
+        ])
+        XCTAssertThrowsError(try installer.auditTarArchive(at: hardlinkTar)) { err in
+            guard case .unsafeArchiveEntryType(let entry) = err as? AppBundleInstallerError else {
+                return XCTFail("Expected unsafeArchiveEntryType for hardlink, got \(err)")
+            }
+            XCTAssertEqual(entry, "Fairy.app/link")
+        }
+
+        // Case 2: Setuid mode (0o4755) rejected.
+        let setuidTar = tempDir.appendingPathComponent("setuid.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import io, tarfile, sys
+            with tarfile.open(sys.argv[1], "w:gz", format=tarfile.USTAR_FORMAT) as tf:
+                d = tarfile.TarInfo("Fairy.app")
+                d.type = tarfile.DIRTYPE
+                d.mode = 0o755
+                tf.addfile(d)
+
+                f = tarfile.TarInfo("Fairy.app/suid-bin")
+                payload = b"#!/bin/sh\\n"
+                f.size = len(payload)
+                f.mode = 0o4755
+                tf.addfile(f, io.BytesIO(payload))
+            """,
+            setuidTar.path
+        ])
+        XCTAssertThrowsError(try installer.auditTarArchive(at: setuidTar)) { err in
+            guard case .unsafeArchivePermissions(let entry, let mode) = err as? AppBundleInstallerError else {
+                return XCTFail("Expected unsafeArchivePermissions for setuid entry, got \(err)")
+            }
+            XCTAssertEqual(entry, "Fairy.app/suid-bin")
+            XCTAssertEqual(mode & 0o4000, 0o4000)
+        }
+    }
+
+    func testTarAuditAndExtractAllowLegitimateInternalFrameworkSymlinks() throws {
+        let tempDir = try makeTempDirectory()
+        let srcDir = tempDir.appendingPathComponent("fw-src", isDirectory: true)
+        let appDir = srcDir.appendingPathComponent("Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: appDir, shortVersion: "4.0.1")
+
+        let frameworkRoot = appDir.appendingPathComponent("Contents/Frameworks/Demo.framework", isDirectory: true)
+        let versionADir = frameworkRoot.appendingPathComponent("Versions/A", isDirectory: true)
+        let resourcesA = versionADir.appendingPathComponent("Resources", isDirectory: true)
+        try FileManager.default.createDirectory(at: resourcesA, withIntermediateDirectories: true)
+        try Data("demo-binary".utf8).write(to: versionADir.appendingPathComponent("Demo"))
+        try Data("demo-info".utf8).write(to: resourcesA.appendingPathComponent("Info.plist"))
+
+        let versionsDir = frameworkRoot.appendingPathComponent("Versions", isDirectory: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: versionsDir.appendingPathComponent("Current").path,
+            withDestinationPath: "A"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: frameworkRoot.appendingPathComponent("Demo").path,
+            withDestinationPath: "Versions/Current/Demo"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: frameworkRoot.appendingPathComponent("Resources").path,
+            withDestinationPath: "Versions/Current/Resources"
+        )
+
+        let archiveURL = tempDir.appendingPathComponent("Fairy-framework.tar.gz")
+        try packTarGz(sourceDir: srcDir, entries: ["Fairy.app"], outputArchiveURL: archiveURL)
+
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+        try installer.auditTarArchive(at: archiveURL)
+
+        let stagingDir = tempDir.appendingPathComponent(".Fairy.update-fw", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        let extractedApp = try installer.extractArchiveSafely(at: archiveURL, into: stagingDir)
+        XCTAssertEqual(extractedApp.lastPathComponent, "Fairy.app")
+        let linkTarget = try FileManager.default.destinationOfSymbolicLink(
+            atPath: extractedApp.appendingPathComponent("Contents/Frameworks/Demo.framework/Versions/Current").path
+        )
+        XCTAssertEqual(linkTarget, "A")
+    }
+
+    func testVerifyCandidateBundleRejectsSymlinkedInfoPlist() throws {
+        let tempDir = try makeTempDirectory()
+        let currentApp = tempDir.appendingPathComponent("Current/Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: currentApp, bundleIdentifier: "com.eloxt.fairy", shortVersion: "4.0.0")
+
+        let candidateApp = tempDir.appendingPathComponent("Candidate/Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: candidateApp, bundleIdentifier: "com.eloxt.fairy", shortVersion: "4.0.1")
+
+        // Replace Contents/Info.plist with a symlink pointing to an external plist.
+        let externalPlist = tempDir.appendingPathComponent("external-Info.plist")
+        let candidateInfoPlist = candidateApp.appendingPathComponent("Contents/Info.plist")
+        try FileManager.default.moveItem(at: candidateInfoPlist, to: externalPlist)
+        try FileManager.default.createSymbolicLink(atPath: candidateInfoPlist.path, withDestinationPath: externalPlist.path)
+
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+        XCTAssertThrowsError(
+            try installer.verifyCandidateBundle(
+                at: candidateApp,
+                againstCurrentApp: currentApp,
+                expectedVersion: "4.0.1"
+            )
+        ) { err in
+            guard case .invalidBundleComponentType(let path) = err as? AppBundleInstallerError else {
+                return XCTFail("Expected invalidBundleComponentType for symlinked Info.plist, got \(err)")
+            }
+            XCTAssertTrue(path.hasSuffix("Contents/Info.plist"))
+        }
+    }
+
+    func testDetachedAtomicReplacementAbortsWhenOldPIDStaysAlivePastTimeoutAndValidatesPlan() throws {
+        let tempDir = try makeTempDirectory()
+        let appsDir = tempDir.appendingPathComponent("Timeout Apps", isDirectory: true)
+        try FileManager.default.createDirectory(at: appsDir, withIntermediateDirectories: true)
+
+        let oldApp = appsDir.appendingPathComponent("Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: oldApp, shortVersion: "4.0.0", markerContent: "original-4.0.0")
+
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+        let workDir = try installer.createSameVolumeStagingDirectory(nextTo: oldApp)
+        let newApp = workDir.appendingPathComponent("extracted/Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: newApp, shortVersion: "4.0.1", markerContent: "new-4.0.1")
+
+        let backupApp = appsDir.appendingPathComponent(".Fairy.backup-timeout.app", isDirectory: true)
+        let statusFile = tempDir.appendingPathComponent("replace-timeout.status")
+
+        // Plan validation rejects invalid PID (<= 1) and invalid backup/workDir names.
+        XCTAssertThrowsError(
+            try AppBundleInstaller.validateReplacementPlan(
+                AtomicReplacementPlan(
+                    oldPID: 1,
+                    oldAppURL: oldApp,
+                    newAppURL: newApp,
+                    backupAppURL: backupApp,
+                    workDirectoryURL: workDir,
+                    waitTimeoutSeconds: 1,
+                    skipRelaunch: true,
+                    statusFileURL: statusFile
+                )
+            )
+        ) { err in
+            guard case .invalidReplacementPlan = err as? AppBundleInstallerError else {
+                return XCTFail("Expected invalidReplacementPlan for oldPID=1, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(
+            try AppBundleInstaller.validateReplacementPlan(
+                AtomicReplacementPlan(
+                    oldPID: 99999,
+                    oldAppURL: oldApp,
+                    newAppURL: newApp,
+                    backupAppURL: appsDir.appendingPathComponent("not-a-backup.app"),
+                    workDirectoryURL: workDir,
+                    waitTimeoutSeconds: 1,
+                    skipRelaunch: true,
+                    statusFileURL: statusFile
+                )
+            )
+        ) { err in
+            guard case .invalidReplacementPlan = err as? AppBundleInstallerError else {
+                return XCTFail("Expected invalidReplacementPlan for invalid backupAppURL, got \(err)")
+            }
+        }
+
+        // Spawn a sleeper that outlives waitTimeoutSeconds = 1.
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["10"]
+        try sleeper.run()
+        defer {
+            if sleeper.isRunning {
+                sleeper.terminate()
+                sleeper.waitUntilExit()
+            }
+        }
+
+        let plan = AtomicReplacementPlan(
+            oldPID: sleeper.processIdentifier,
+            oldAppURL: oldApp,
+            newAppURL: newApp,
+            backupAppURL: backupApp,
+            workDirectoryURL: workDir,
+            waitTimeoutSeconds: 1,
+            skipRelaunch: true,
+            statusFileURL: statusFile
+        )
+        let helperPID = try installer.launchDetachedReplacement(plan)
+        XCTAssertGreaterThan(helperPID, 0)
+
+        let status = try waitForStatusFile(statusFile, timeout: 6.0)
+        XCTAssertEqual(status, "timeout_old_pid_alive")
+
+        // Original Fairy.app must be completely untouched and no backup created.
+        let marker = try String(contentsOf: oldApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8)
+        XCTAssertEqual(marker, "original-4.0.0")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupApp.path))
+    }
+
+    func testDetachedAtomicReplacementRollsBackWhenRelaunchFails() throws {
+        let tempDir = try makeTempDirectory()
+        let appsDir = tempDir.appendingPathComponent("Relaunch Failure Dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: appsDir, withIntermediateDirectories: true)
+
+        let oldApp = appsDir.appendingPathComponent("Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: oldApp, shortVersion: "4.0.0", markerContent: "stable-4.0.0")
+
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+        let workDir = try installer.createSameVolumeStagingDirectory(nextTo: oldApp)
+        let newApp = workDir.appendingPathComponent("extracted/Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: newApp, shortVersion: "4.0.1", markerContent: "broken-new-4.0.1")
+
+        let backupApp = appsDir.appendingPathComponent(".Fairy.backup-relaunch.app", isDirectory: true)
+        let statusFile = tempDir.appendingPathComponent("replace-relaunch-fail.status")
+
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["0.1"]
+        try sleeper.run()
+
+        let plan = AtomicReplacementPlan(
+            oldPID: sleeper.processIdentifier,
+            oldAppURL: oldApp,
+            newAppURL: newApp,
+            backupAppURL: backupApp,
+            workDirectoryURL: workDir,
+            waitTimeoutSeconds: 5,
+            skipRelaunch: false,
+            relaunchExecutablePath: "/usr/bin/false",
+            statusFileURL: statusFile
+        )
+        let helperPID = try installer.launchDetachedReplacement(plan)
+        XCTAssertGreaterThan(helperPID, 0)
+
+        sleeper.waitUntilExit()
+
+        let status = try waitForStatusFile(statusFile)
+        XCTAssertEqual(status, "rolled_back")
+
+        let restoredMarker = try String(contentsOf: oldApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8)
+        XCTAssertEqual(restoredMarker, "stable-4.0.0")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: backupApp.path))
+
+        let failedNewApp = workDir.appendingPathComponent("failed-new.app", isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: failedNewApp.path), "Failed new app should be preserved in workDir/failed-new.app before rollback")
+        let failedMarker = try String(contentsOf: failedNewApp.appendingPathComponent("Contents/Resources/marker.txt"), encoding: .utf8)
+        XCTAssertEqual(failedMarker, "broken-new-4.0.1")
+    }
+
+    @MainActor
+    func testPlanAUpdaterRejectsExcessiveRedirectsAndHTTPSDowngradeEvenWithLoopbackAllowed() async throws {
+        let tempDir = try makeTempDirectory()
+        let appURL = tempDir.appendingPathComponent("Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: appURL, shortVersion: "4.0.0")
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubKeyB64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+
+        // Case 1: Redirect loop (> 10 hops) rejected with .tooManyRedirects(limit: 10).
+        let loopHost = "mock-loop-\(UUID().uuidString.lowercased()).fairy.test"
+        MockUpdaterURLProtocol.registerAction(host: loopHost) { request in
+            let url = try XCTUnwrap(request.url)
+            let hop: Int
+            if let q = url.query, let range = q.range(of: "hop=") {
+                let digits = q[range.upperBound...].prefix { $0.isNumber }
+                hop = Int(digits) ?? 0
+            } else {
+                hop = 0
+            }
+            let nextURL = URL(string: "https://\(loopHost)/fairy/releases/stable/latest.json?hop=\(hop + 1)")!
+            return .redirect(location: nextURL, statusCode: 302)
+        }
+        defer { MockUpdaterURLProtocol.unregister(host: loopHost) }
+
+        let loopUpdater = PlanAUpdater(
+            configuration: UpdaterConfiguration(
+                feedBaseURL: "https://\(loopHost)/fairy/releases",
+                channel: "stable",
+                ed25519PublicKey: pubKeyB64,
+                currentVersion: "4.0.0",
+                platformTarget: "darwin-arm64"
+            ),
+            appBundleURL: appURL,
+            urlSessionConfiguration: makeMockSessionConfig()
+        )
+        do {
+            _ = try await loopUpdater.checkForUpdates()
+            XCTFail("Expected tooManyRedirects error")
+        } catch let err as UpdaterError {
+            XCTAssertEqual(err, .tooManyRedirects(limit: PlanAUpdater.maxRedirects))
+        }
+
+        // Case 2: HTTPS -> http://127.0.0.1 downgrade redirect MUST be rejected even when allowLoopbackHTTP == true.
+        let downgradeHost = "mock-downgrade-\(UUID().uuidString.lowercased()).fairy.test"
+        MockUpdaterURLProtocol.registerAction(host: downgradeHost) { _ in
+            return .redirect(location: URL(string: "http://127.0.0.1:8080/evil/latest.json")!, statusCode: 302)
+        }
+        defer { MockUpdaterURLProtocol.unregister(host: downgradeHost) }
+
+        let downgradeUpdater = PlanAUpdater(
+            configuration: UpdaterConfiguration(
+                feedBaseURL: "https://\(downgradeHost)/fairy/releases",
+                channel: "stable",
+                ed25519PublicKey: pubKeyB64,
+                currentVersion: "4.0.0",
+                platformTarget: "darwin-arm64",
+                allowLoopbackHTTP: true
+            ),
+            appBundleURL: appURL,
+            urlSessionConfiguration: makeMockSessionConfig()
+        )
+        do {
+            _ = try await downgradeUpdater.checkForUpdates()
+            XCTFail("Expected insecureRedirectDowngrade error")
+        } catch let err as UpdaterError {
+            guard case .insecureRedirectDowngrade(let from, let to) = err else {
+                return XCTFail("Expected insecureRedirectDowngrade, got \(err)")
+            }
+            XCTAssertTrue(from.hasPrefix("https://"))
+            XCTAssertTrue(to.hasPrefix("http://127.0.0.1"))
+        }
+    }
+
+    @MainActor
+    func testPlanAUpdaterTaskCancellationAbortsDownloadAndCleansStagingDirectory() async throws {
+        let tempDir = try makeTempDirectory()
+        let appURL = tempDir.appendingPathComponent("Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: appURL, shortVersion: "4.0.0")
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubKeyB64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let host = "mock-cancel-\(UUID().uuidString.lowercased()).fairy.test"
+        let baseURL = "https://\(host)/fairy/releases"
+        let target = "darwin-arm64"
+
+        let dummyDigest = Data(SHA256.hash(data: Data("placeholder".utf8)))
+        let sig1 = try signingKey.signature(for: dummyDigest).base64EncodedString()
+        let sig2 = try signingKey.signature(
+            for: Ed25519Domain.archiveV2Payload(kind: "archive", target: target, version: "4.0.1", from: "", sha256Digest32: dummyDigest)
+        ).base64EncodedString()
+
+        let targetManifest = TargetUpdateManifest(
+            version: "4.0.1",
+            url: "\(baseURL)/v4.0.1/Fairy-4.0.1-\(target).tar.gz",
+            size: 4096,
+            signature: sig1,
+            signature2: sig2
+        )
+        let latestManifest = LatestManifest(
+            schemaVersion: 1,
+            channel: "stable",
+            version: "4.0.1",
+            platforms: [target: LatestPlatformEntry(mygoManifestURL: "\(baseURL)/stable/update-\(target).json")]
+        )
+        let release = UpdateRelease(
+            version: "4.0.1",
+            channel: "stable",
+            target: target,
+            releasedAt: nil,
+            releaseNotes: [],
+            mandatory: false,
+            downloadPageURL: nil,
+            manifest: latestManifest,
+            platformEntry: latestManifest.platforms[target]!,
+            targetManifest: targetManifest
+        )
+
+        let startedExpectation = expectation(description: "Streaming download started")
+        MockUpdaterURLProtocol.registerAction(host: host) { request in
+            let url = try XCTUnwrap(request.url)
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "4096"]
+            )!
+            return .holdUntilCancelled(resp, initialChunk: Data(repeating: 0xAB, count: 64)) {
+                startedExpectation.fulfill()
+            }
+        }
+        defer { MockUpdaterURLProtocol.unregister(host: host) }
+
+        let updater = PlanAUpdater(
+            configuration: UpdaterConfiguration(
+                feedBaseURL: baseURL,
+                channel: "stable",
+                ed25519PublicKey: pubKeyB64,
+                currentVersion: "4.0.0",
+                platformTarget: target
+            ),
+            installer: AppBundleInstaller(codesignRunner: StubCodesignRunner()),
+            appBundleURL: appURL,
+            urlSessionConfiguration: makeMockSessionConfig()
+        )
+
+        let downloadTask = Task { @MainActor in
+            try await updater.downloadAndVerify(release: release, verifyBundleImmediately: false)
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 5.0)
+        downloadTask.cancel()
+
+        do {
+            _ = try await downloadTask.value
+            XCTFail("Expected download task to fail with .cancelled")
+        } catch let err as UpdaterError {
+            XCTAssertEqual(err, .cancelled)
+        }
+
+        // Verify staging directory (.Fairy.update-*) was immediately cleaned up on cancellation.
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: tempDir.path)
+            .filter { $0.hasPrefix(AppBundleInstaller.stagingDirectoryPrefix) }
+        XCTAssertTrue(remaining.isEmpty, "Expected .Fairy.update-* staging dir to be cleaned after cancellation, found: \(remaining)")
+    }
+
+    @MainActor
+    func testPlanAUpdaterRejectsConcurrentReentryWithoutCorruptingActiveOperation() async throws {
+        let tempDir = try makeTempDirectory()
+        let appURL = tempDir.appendingPathComponent("Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: appURL, shortVersion: "4.0.0")
+
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let pubKeyB64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let host = "mock-reentry-\(UUID().uuidString.lowercased()).fairy.test"
+        let baseURL = "https://\(host)/fairy/releases"
+        let target = "darwin-arm64"
+
+        let startedExpectation = expectation(description: "First checkForUpdates request entered network")
+        MockUpdaterURLProtocol.registerAction(host: host) { request in
+            let url = try XCTUnwrap(request.url)
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "1024"]
+            )!
+            return .holdUntilCancelled(resp, initialChunk: Data()) {
+                startedExpectation.fulfill()
+            }
+        }
+        defer { MockUpdaterURLProtocol.unregister(host: host) }
+
+        let updater = PlanAUpdater(
+            configuration: UpdaterConfiguration(
+                feedBaseURL: baseURL,
+                channel: "stable",
+                ed25519PublicKey: pubKeyB64,
+                currentVersion: "4.0.0",
+                platformTarget: target
+            ),
+            appBundleURL: appURL,
+            urlSessionConfiguration: makeMockSessionConfig()
+        )
+
+        let firstTask = Task { @MainActor in
+            try await updater.checkForUpdates()
+        }
+
+        await fulfillment(of: [startedExpectation], timeout: 5.0)
+        XCTAssertEqual(updater.state, .checking)
+
+        // Concurrent re-entry must fail fast with .operationInProgress without overwriting .checking.
+        do {
+            _ = try await updater.checkForUpdates()
+            XCTFail("Expected operationInProgress error on concurrent re-entry")
+        } catch let err as UpdaterError {
+            XCTAssertEqual(err, .operationInProgress)
+        }
+        XCTAssertEqual(updater.state, .checking, "Rejected re-entry must not mutate active operation state")
+
+        // Explicit cancel() should cancel the in-flight operation cleanly and reset state to .idle,
+        // while monotonic activeOperationID prevents the cancelled task from overwriting .idle.
+        updater.cancel()
+        do {
+            _ = try await firstTask.value
+            XCTFail("Expected first operation to finish with .cancelled")
+        } catch let err as UpdaterError {
+            XCTAssertEqual(err, .cancelled)
+        }
+        XCTAssertEqual(updater.state, .idle)
+    }
+
+    @MainActor
+    func testEd25519StrictBase64AndUpdaterBoundaryHardening() async throws {
+        // 1. Non-canonical Base64 rejection in Ed25519Verifier.
+        let key = Curve25519.Signing.PrivateKey()
+        let validStdKey = key.publicKey.rawRepresentation.base64EncodedString()
+        XCTAssertTrue(validStdKey.hasSuffix("="))
+        let unpaddedStdKey = String(validStdKey.dropLast())
+
+        // 1a. Excess '=' padding rejected.
+        XCTAssertThrowsError(try Ed25519Verifier(publicKeyString: validStdKey + "=")) { err in
+            XCTAssertEqual(err as? UpdaterVerificationError, .invalidPublicKeyFormat)
+        }
+
+        // 1b. Non-zero trailing padding bits rejected.
+        // For a 32-byte key (43 base64 chars + 1 '='), the 43rd character holds 4 data bits + 2 padding bits (bits 0..1 must be 0).
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        let lastChar = unpaddedStdKey.last!
+        let lastIndex = try XCTUnwrap(alphabet.firstIndex(of: lastChar))
+        let nonZeroPadChar = alphabet[lastIndex | 0x01]
+        let nonCanonicalPadKey = String(unpaddedStdKey.dropLast()) + String(nonZeroPadChar) + "="
+        XCTAssertNotEqual(nonCanonicalPadKey, validStdKey)
+        XCTAssertThrowsError(try Ed25519Verifier(publicKeyString: nonCanonicalPadKey)) { err in
+            XCTAssertEqual(err as? UpdaterVerificationError, .invalidPublicKeyFormat)
+        }
+
+        // 1c. Unpadded Standard Base64 containing '+' or '/' rejected (RawURL must use '-'/'_').
+        var keyWithPlusOrSlash = Data(repeating: 0xFB, count: 32) // 0xFB produces '+' / '/' in Std Base64
+        keyWithPlusOrSlash[0] = 0xFF
+        let stdWithSlash = keyWithPlusOrSlash.base64EncodedString()
+        XCTAssertTrue(stdWithSlash.contains("/") || stdWithSlash.contains("+"))
+        let unpaddedWithSlash = stdWithSlash.replacingOccurrences(of: "=", with: "")
+        XCTAssertThrowsError(try Ed25519Verifier(publicKeyString: unpaddedWithSlash)) { err in
+            XCTAssertEqual(err as? UpdaterVerificationError, .invalidPublicKeyFormat)
+        }
+
+        // 1d. Valid Std Base64 and RawURL Base64 still succeed.
+        let validVerifier = try Ed25519Verifier(publicKeyString: validStdKey)
+        let rawURLKey = validStdKey
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        _ = try Ed25519Verifier(publicKeyString: rawURLKey)
+        XCTAssertEqual(validVerifier.rawPublicKey, key.publicKey.rawRepresentation)
+
+        // 2. Invalid channel (path traversal / slash) rejected before network.
+        let tempDir = try makeTempDirectory()
+        let appURL = tempDir.appendingPathComponent("Fairy.app", isDirectory: true)
+        try createFakeAppBundle(at: appURL, shortVersion: "4.0.0")
+
+        for badChannel in ["../evil", "stable/canary", "bad..channel", "with space"] {
+            let badChanUpdater = PlanAUpdater(
+                configuration: UpdaterConfiguration(
+                    feedBaseURL: "https://example.fairy.test/releases",
+                    channel: badChannel,
+                    ed25519PublicKey: validStdKey,
+                    currentVersion: "4.0.0"
+                ),
+                appBundleURL: appURL,
+                urlSessionConfiguration: makeMockSessionConfig()
+            )
+            do {
+                _ = try await badChanUpdater.checkForUpdates()
+                XCTFail("Expected invalidChannel for \(badChannel)")
+            } catch let err as UpdaterError {
+                XCTAssertEqual(err, .invalidChannel(badChannel))
+            }
+        }
+
+        // 3. Missing signature2 and invalid size (<= 0) rejected in downloadAndVerify.
+        let target = "darwin-arm64"
+        let baseURL = "https://example.fairy.test/releases"
+        let latest = LatestManifest(
+            schemaVersion: 1,
+            channel: "stable",
+            version: "4.0.1",
+            platforms: [target: LatestPlatformEntry(mygoManifestURL: "\(baseURL)/stable/update-\(target).json")]
+        )
+        let updater = PlanAUpdater(
+            configuration: UpdaterConfiguration(
+                feedBaseURL: baseURL,
+                channel: "stable",
+                ed25519PublicKey: validStdKey,
+                currentVersion: "4.0.0",
+                platformTarget: target
+            ),
+            appBundleURL: appURL,
+            urlSessionConfiguration: makeMockSessionConfig()
+        )
+
+        let zeroSizeRelease = UpdateRelease(
+            version: "4.0.1",
+            channel: "stable",
+            target: target,
+            releasedAt: nil,
+            releaseNotes: [],
+            mandatory: false,
+            downloadPageURL: nil,
+            manifest: latest,
+            platformEntry: latest.platforms[target]!,
+            targetManifest: TargetUpdateManifest(
+                version: "4.0.1",
+                url: "\(baseURL)/v4.0.1/Fairy.tar.gz",
+                size: 0,
+                signature: Data(repeating: 1, count: 64).base64EncodedString(),
+                signature2: Data(repeating: 2, count: 64).base64EncodedString()
+            )
+        )
+        do {
+            _ = try await updater.downloadAndVerify(release: zeroSizeRelease)
+            XCTFail("Expected invalidArtifactSize for size=0")
+        } catch let err as UpdaterError {
+            XCTAssertEqual(err, .invalidArtifactSize(0))
+        }
+
+        let missingSig2Release = UpdateRelease(
+            version: "4.0.1",
+            channel: "stable",
+            target: target,
+            releasedAt: nil,
+            releaseNotes: [],
+            mandatory: false,
+            downloadPageURL: nil,
+            manifest: latest,
+            platformEntry: latest.platforms[target]!,
+            targetManifest: TargetUpdateManifest(
+                version: "4.0.1",
+                url: "\(baseURL)/v4.0.1/Fairy.tar.gz",
+                size: 128,
+                signature: Data(repeating: 1, count: 64).base64EncodedString(),
+                signature2: nil
+            )
+        )
+        do {
+            _ = try await updater.downloadAndVerify(release: missingSig2Release)
+            XCTFail("Expected missingArchiveSignature2")
+        } catch let err as UpdaterError {
+            XCTAssertEqual(err, .missingArchiveSignature2)
+        }
+
+        // 4. cleanupStaleStagingDirectories skips symlinks and cleans stale (>24h) .Fairy.backup-*.app + .Fairy.update-*.
+        let cleanupDir = tempDir.appendingPathComponent("cleanup-test", isDirectory: true)
+        try FileManager.default.createDirectory(at: cleanupDir, withIntermediateDirectories: true)
+
+        let staleStaging = cleanupDir.appendingPathComponent(".Fairy.update-old", isDirectory: true)
+        let staleBackup = cleanupDir.appendingPathComponent(".Fairy.backup-old.app", isDirectory: true)
+        let freshBackup = cleanupDir.appendingPathComponent(".Fairy.backup-fresh.app", isDirectory: true)
+        let victimDir = tempDir.appendingPathComponent("victim-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleStaging, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: staleBackup, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: freshBackup, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: victimDir, withIntermediateDirectories: true)
+
+        let symlinkStaging = cleanupDir.appendingPathComponent(".Fairy.update-symlink")
+        try FileManager.default.createSymbolicLink(atPath: symlinkStaging.path, withDestinationPath: victimDir.path)
+
+        let oldDate = Date().addingTimeInterval(-(25 * 3600))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleStaging.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: staleBackup.path)
+
+        let removedCount = AppBundleInstaller.cleanupStaleStagingDirectories(in: cleanupDir)
+        XCTAssertEqual(removedCount, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleStaging.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleBackup.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshBackup.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: victimDir.path), "Symlink target must never be deleted")
+        // Verify the symlink itself was not followed or removed.
+        var lst = stat()
+        XCTAssertEqual(Darwin.lstat(symlinkStaging.path, &lst), 0)
     }
 }
