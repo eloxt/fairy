@@ -105,7 +105,7 @@ func renderBotShimmerStatusRowDynamic(sh *ShellUI, bot protocol.BotDTO, textFn f
 	)
 
 	ui.Row().
-		Label(func() string { return tr(sh, "a11y.bot_live_status") }).
+		Label(func() string { return trLive(sh, "a11y.bot_live_status") }).
 		Style(
 			s.Width(s.Fill),
 			s.Height(30),

@@ -804,7 +804,7 @@ func renderComposerAttachmentQueue(sh *ShellUI, botID string, bs *model.BotChatS
 		return
 	}
 	ui.Show(func() bool { return len(bs.DraftAttachments.Get()) > 0 }, func() {
-		ui.Column().Label(trPeek(sh, "att.queue_a11y")).Style(
+		ui.Column().Label(trFn(sh, "att.queue_a11y")).Style(
 			s.Width(s.Fill),
 			s.Padding(10, 12, 4, 12),
 			s.Gap(6),
@@ -1069,7 +1069,7 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 		tileW, tileH, radius = 96, 96, 10
 	}
 
-	ui.Row().Label(tr(sh, "att.image_grid_a11y")).Style(
+	ui.Row().Label(trFn(sh, "att.image_grid_a11y")).Style(
 		s.Wrap(true),
 		s.Gap(6),
 		s.MaxWidth(310),
@@ -1080,8 +1080,8 @@ func renderTimelineImageGrid(sh *ShellUI, botID string, images []protocol.Attach
 			sh.App.EnsureThumbnailLoaded(botID, a)
 
 			ui.ButtonBase().
-				Label(trf(sh, "att.view_image_a11y", a.Filename)).
-				Tooltip(tr(sh, "att.view_image_tip")).
+				Label(trfFn(sh, "att.view_image_a11y", a.Filename)).
+				Tooltip(trFn(sh, "att.view_image_tip")).
 				Style(
 					s.Width(tileW),
 					s.Height(tileH),
@@ -1142,7 +1142,7 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 		badgeBg = s.RGBA(255, 255, 255, 0.92)
 	}
 
-	ui.Column().Label(trf(sh, "att.doc_att_a11y", doc.Filename)).Style(
+	ui.Column().Label(trfFn(sh, "att.doc_att_a11y", doc.Filename)).Style(
 		s.MaxWidth(340),
 		s.Padding(8, 10),
 		s.Radius(10),
@@ -1153,8 +1153,8 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.ButtonBase().
-				Label(trf(sh, "att.open_doc_a11y", doc.Filename)).
-				Tooltip(tr(sh, "att.open_doc_tip")).
+				Label(trfFn(sh, "att.open_doc_a11y", doc.Filename)).
+				Tooltip(trFn(sh, "att.open_doc_tip")).
 				Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8)).
 				OnClick(func() {
 					openAttachmentInDefaultApp(sh, doc)
@@ -1188,8 +1188,8 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 				})
 
 			ui.ButtonBase().
-				Label(trf(sh, "att.save_doc_a11y", doc.Filename)).
-				Tooltip(tr(sh, "att.save_as")).
+				Label(trfFn(sh, "att.save_doc_a11y", doc.Filename)).
+				Tooltip(trFn(sh, "att.save_as")).
 				Style(
 					s.Padding(4, 8),
 					s.Radius(7),
@@ -1200,19 +1200,22 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 					saveAttachmentToUserPath(sh, doc)
 				}).
 				Children(func() {
-					ui.Text(func() string { return tr(sh, "common.save") }).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(actionCol))
+					ui.Text(func() string { return trLive(sh, "common.save") }).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(actionCol))
 				})
 		})
 
-		if w := localizeAttachmentWarning(sh, doc.ParseWarning); w != "" {
-			ui.Text(w).Style(
+		if strings.TrimSpace(doc.ParseWarning) != "" {
+			ui.Text(func() string {
+				_ = activeUILang(sh)
+				return localizeAttachmentWarning(sh, doc.ParseWarning)
+			}).Style(
 				s.FontSize(11),
 				s.TextColor(metaCol),
 				s.LineHeight(1.35),
 			)
 		} else if doc.IsScannedPDF {
 			ui.Show(func() bool { return !sh.App.ActiveModelSupportsVision.Get() }, func() {
-				ui.Text(func() string { return tr(sh, "att.scanned_pdf_unreadable") }).Style(
+				ui.Text(func() string { return trLive(sh, "att.scanned_pdf_unreadable") }).Style(
 					s.FontSize(11),
 					s.TextColor(metaCol),
 					s.LineHeight(1.35),
@@ -1220,7 +1223,7 @@ func renderTimelineDocCapsule(sh *ShellUI, doc protocol.AttachmentDTO, onAccentB
 			})
 		}
 		if doc.ExtractedTruncated {
-			ui.Text(func() string { return tr(sh, "att.doc_truncated") }).Style(
+			ui.Text(func() string { return trLive(sh, "att.doc_truncated") }).Style(
 				s.FontSize(11),
 				s.TextColor(metaCol),
 				s.LineHeight(1.35),
@@ -1238,7 +1241,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 	ui.Show(lb.open, func() {
 		ui.Overlay(func() {
 			ui.Box().
-				Label(trPeek(sh, "att.lightbox_a11y")).
+				Label(trFn(sh, "att.lightbox_a11y")).
 				Modal().
 				OverlayShortcut(0, ui.KeyEscape, func() { lb.Close() }).
 				OverlayShortcut(0, ui.KeyLeft, func() { lb.Step(sh, -1) }).
@@ -1336,7 +1339,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					var dragging bool
 					var dragLastX, dragLastY float32
 					ui.Box().
-						Label(trPeek(sh, "att.stage_a11y")).
+						Label(trFn(sh, "att.stage_a11y")).
 						Style(
 							s.Align(s.Center),
 							s.Justify(s.Center),
@@ -1398,7 +1401,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 									return
 								}
 								if errText != "" {
-									ui.Text(errText).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
+									ui.Text(relocalizeCatalogString(activeUILang(sh), errText)).Style(s.FontSize(13.5), s.TextColor(s.RGBA(255, 255, 255, 0.85)))
 									return
 								}
 								if loading {
@@ -1410,8 +1413,8 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					// Multi-image left/right navigation buttons
 					ui.Show(func() bool { return len(lb.items.Get()) > 1 }, func() {
 						ui.ButtonBase().
-							Label(trPeek(sh, "att.prev_image")).
-							Tooltip(trPeek(sh, "att.prev_image_tip")).
+							Label(trFn(sh, "att.prev_image")).
+							Tooltip(trFn(sh, "att.prev_image_tip")).
 							Style(
 								s.Position(s.Absolute),
 								s.Left(18),
@@ -1429,8 +1432,8 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 							})
 
 						ui.ButtonBase().
-							Label(trPeek(sh, "att.next_image")).
-							Tooltip(trPeek(sh, "att.next_image_tip")).
+							Label(trFn(sh, "att.next_image")).
+							Tooltip(trFn(sh, "att.next_image_tip")).
 							Style(
 								s.Position(s.Absolute),
 								s.Right(18),
@@ -1494,7 +1497,7 @@ func lightboxToolbarIconBtn(sh *ShellUI, label, sfName string, icon *ui.SVG, onC
 
 func renderFileDropzoneOverlay(sh *ShellUI, dragOver *ui.Signal[bool]) {
 	ui.Show(dragOver, func() {
-		ui.Box().Label(trPeek(sh, "att.dropzone_a11y")).Style(
+		ui.Box().Label(trFn(sh, "att.dropzone_a11y")).Style(
 			s.Position(s.Absolute),
 			s.Top(12), s.Left(12), s.Right(12), s.Bottom(12),
 			s.ZIndex(40),
@@ -1511,12 +1514,12 @@ func renderFileDropzoneOverlay(sh *ShellUI, dragOver *ui.Signal[bool]) {
 		).PassThrough(true).Children(func() {
 			ui.Column().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				renderIcon(sh, "doc.badge.plus", svgFileDoc, 28, s.Palette.TextMuted)
-				ui.Text(func() string { return tr(sh, "att.dropzone_title") }).Style(
+				ui.Text(func() string { return trLive(sh, "att.dropzone_title") }).Style(
 					s.FontSize(15),
 					s.FontWeight(s.Semibold),
 					s.TextColor(s.Palette.Text),
 				)
-				ui.Text(func() string { return tr(sh, "att.dropzone_sub") }).Style(
+				ui.Text(func() string { return trLive(sh, "att.dropzone_sub") }).Style(
 					s.FontSize(12),
 					s.TextColor(s.Palette.TextMuted),
 				)

@@ -414,10 +414,7 @@ func matchAndReplaceFileEdit(oldContent, oldText, newText string) (string, strin
 	// Level 1: Exact substring match.
 	if spans := findExactSpans(oldContent, oldText); len(spans) > 0 {
 		if len(spans) > 1 {
-			return "", "old_text_ambiguous", fmt.Sprintf(
-				"old_text 在文件中命中了 %d 处（位于第 %s 行），请补充更多上下文确保唯一匹配。",
-				len(spans), formatLineNumbers(spans),
-			)
+			return "", "old_text_ambiguous", ctTf("ct.edit.ambiguous_exact", len(spans), formatLineNumbers(spans))
 		}
 		return buildReplacement(spans[0], true), "", ""
 	}
@@ -425,10 +422,7 @@ func matchAndReplaceFileEdit(oldContent, oldText, newText string) (string, strin
 	// Level 2: LF/CRLF normalized match.
 	if spans := findEOLNormalizedSpans(oldContent, oldText); len(spans) > 0 {
 		if len(spans) > 1 {
-			return "", "old_text_ambiguous", fmt.Sprintf(
-				"old_text（忽略换行符差异）在文件中命中了 %d 处（位于第 %s 行），请补充更多上下文确保唯一匹配。",
-				len(spans), formatLineNumbers(spans),
-			)
+			return "", "old_text_ambiguous", ctTf("ct.edit.ambiguous_eol", len(spans), formatLineNumbers(spans))
 		}
 		return buildReplacement(spans[0], false), "", ""
 	}
@@ -436,10 +430,7 @@ func matchAndReplaceFileEdit(oldContent, oldText, newText string) (string, strin
 	// Level 3: Line-wise trailing whitespace trimmed match.
 	if spans := findTrimmedTrailingSpaceSpans(oldContent, oldText); len(spans) > 0 {
 		if len(spans) > 1 {
-			return "", "old_text_ambiguous", fmt.Sprintf(
-				"old_text（忽略行尾空白）在文件中命中了 %d 处（位于第 %s 行），请补充更多上下文确保唯一匹配。",
-				len(spans), formatLineNumbers(spans),
-			)
+			return "", "old_text_ambiguous", ctTf("ct.edit.ambiguous_ws", len(spans), formatLineNumbers(spans))
 		}
 		return buildReplacement(spans[0], false), "", ""
 	}
@@ -447,13 +438,13 @@ func matchAndReplaceFileEdit(oldContent, oldText, newText string) (string, strin
 	// Zero matches: include 1-3 closest candidate line numbers & snippets.
 	cands := findClosestEditCandidates(oldContent, oldText, 3)
 	if len(cands) == 0 {
-		return "", "old_text_not_found", "未在文件中找到匹配的 old_text，请重新读取文件并提供精确上下文。"
+		return "", "old_text_not_found", ctT("ct.edit.not_found")
 	}
 	var sb strings.Builder
-	sb.WriteString("未在文件中找到匹配的 old_text。最接近的候选行：")
+	sb.WriteString(ctT("ct.edit.not_found_cands"))
 	for _, c := range cands {
 		fmt.Fprintf(&sb, "\n- L%d: %s", c.lineNo, c.snippet)
 	}
-	sb.WriteString("\n请对照上述上下文重试。")
+	sb.WriteString(ctT("ct.edit.not_found_retry"))
 	return "", "old_text_not_found", sb.String()
 }

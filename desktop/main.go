@@ -287,9 +287,9 @@ func main() {
 	appState.OnScheduleTriggeredNotify = func(ev protocol.ScheduleTriggeredEventData) {
 		desktopShell.NotifyScheduleTriggered(ev)
 	}
-	appState.OnLocaleChanged = func(resolved string) {
+	appState.OnLocaleChanged = func(_ string) {
 		mygo.RunOnMain(func() {
-			mygo.App.SetLocale(resolved)
+			applyMyGoLocale(appState, mygo.App.SetLocale)
 			desktopShell.InstallNativeAppMenu()
 			desktopShell.RebuildTrayMenu()
 		})
@@ -350,8 +350,8 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		// Re-resolve OS preferred language now that MyGo App is ready (first-frame zero flicker).
-		resolved := appState.SyncSystemLocale(model.DetectOSLocale())
-		mygo.App.SetLocale(resolved)
+		_ = appState.SyncSystemLocale(model.DetectOSLocale())
+		applyMyGoLocale(appState, mygo.App.SetLocale)
 		desktopShell.InstallNativeAppMenu()
 
 		desktopShell.InitTrayAndNotifications()
@@ -379,4 +379,14 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatalf("mygo run: %v", err)
 	}
+}
+
+// applyMyGoLocale applies the app's effective MyGo locale override.
+// When UILanguagePref is "system", it passes "" so MyGo clears any explicit override
+// and continues delivering OS locale change events.
+func applyMyGoLocale(appState *model.AppState, setLocale func(string)) {
+	if appState == nil || setLocale == nil {
+		return
+	}
+	setLocale(appState.MyGoLocaleOverride())
 }

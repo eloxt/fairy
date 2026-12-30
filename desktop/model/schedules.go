@@ -900,7 +900,7 @@ func (s *AppState) UpsertScheduledSend(ctx context.Context, botID string, req Up
 	created, err := s.Client.UpsertScheduledSend(ctx, botID, req)
 	if err != nil {
 		if s.isSchedGenCurrent(uid, gen) {
-			s.toast(T("sched.autosend_set_fail"), LocalizeError(s.ResolvedLang.Peek(), err), "error")
+			s.toast(T("sched.autosend_set_fail"), LocalizeError(ActiveLang(), err), "error")
 		}
 		return ScheduledSendDTO{}, err
 	}
@@ -958,7 +958,7 @@ func (s *AppState) CancelScheduledSend(ctx context.Context, botID string) error 
 
 	if err := s.Client.DeleteScheduledSend(ctx, botID); err != nil {
 		if s.isSchedGenCurrent(uid, gen) {
-			s.toast(T("sched.autosend_cancel_fail"), LocalizeError(s.ResolvedLang.Peek(), err), "error")
+			s.toast(T("sched.autosend_cancel_fail"), LocalizeError(ActiveLang(), err), "error")
 		}
 		return err
 	}

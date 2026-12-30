@@ -84,8 +84,8 @@ func renderInspectorResizer(sh *ShellUI, winWidthMemo, leftWidthMemo *ui.Memo[fl
 	).Children(func() {
 		// 8px centered invisible hit area (-4px left, +4px right of the 0.5dip hairline)
 		grip := ui.Box().
-			Label(tr(sh, "inspector.resize_a11y")).
-			Tooltip(tr(sh, "inspector.resize_tip")).
+			Label(trFn(sh, "inspector.resize_a11y")).
+			Tooltip(trFn(sh, "inspector.resize_tip")).
 			Style(
 				s.Position(s.Absolute),
 				s.Top(0),
@@ -195,7 +195,7 @@ func renderInspectorForBot(
 
 	// V4.5 Right Inspector: dynamic width (default 282px, range 248..420px, dynamically clamped by window width),
 	// disables Width transition while dragging for 1:1 pointer tracking, smooth 240ms glide otherwise.
-	col := ui.Column().Label(tr(sh, "inspector.panel_a11y")).Style(
+	col := ui.Column().Label(trFn(sh, "inspector.panel_a11y")).Style(
 		s.Width(widthMemo),
 		s.NoShrink(true),
 		s.Height(s.Fill),
@@ -237,7 +237,7 @@ func renderInspectorForBot(
 			topBar.DragWindow()
 		}
 		topBar.Children(func() {
-			renderBorderlessIconBtn(sh, tr(sh, "inspector.collapse"), trf(sh, "inspector.collapse_tip", sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")), "xmark", svgClose, 26, 6, 13.5, false, func() {
+			renderBorderlessIconBtn(sh, trFn(sh, "inspector.collapse"), trfFn(sh, "inspector.collapse_tip", sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\")), "xmark", svgClose, 26, 6, 13.5, false, func() {
 				bindings.InspectorOpen.Set(false)
 			})
 		})
@@ -248,7 +248,7 @@ func renderInspectorForBot(
 				bot := sh.App.BotByID(botID)
 				if bot == nil {
 					ui.Box().Style(s.Padding(16)).Children(func() {
-						ui.Text(tr(sh, "inspector.no_bot")).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
+						ui.Text(trFn(sh, "inspector.no_bot")).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
 					})
 					return
 				}
@@ -529,8 +529,8 @@ func renderInspectorForBot(
 				heroGaze.AttachHotzone(heroCol)
 				heroCol.Children(func() {
 					avatarBtn := ui.ButtonBase().Group().
-						Label(tr(sh, "inspector.change_avatar_a11y")).
-						Tooltip(tr(sh, "inspector.change_avatar_tip")).
+						Label(trFn(sh, "inspector.change_avatar_a11y")).
+						Tooltip(trFn(sh, "inspector.change_avatar_tip")).
 						Style(
 							s.Position(s.Relative),
 							s.Size(64),
@@ -568,7 +568,7 @@ func renderInspectorForBot(
 								WindowFocused: bindings.WindowFocused,
 							})
 							// V6.0 AC-05: 20x20 bottom-right edit pencil badge fades in on hover (Opacity 0 at rest, PassThrough)
-							ui.Box().Label(tr(sh, "inspector.edit_avatar_badge")).Style(
+							ui.Box().Label(trFn(sh, "inspector.edit_avatar_badge")).Style(
 								s.Position(s.Absolute),
 								s.Bottom(-2),
 								s.Right(-2),
@@ -589,7 +589,7 @@ func renderInspectorForBot(
 						})
 
 					ui.PopoverBase(avatarBtn, hero.pickerOpen, func(panel ui.Element) {
-						panel.Label(tr(sh, "inspector.pick_avatar_panel")).Style(
+						panel.Label(trFn(sh, "inspector.pick_avatar_panel")).Style(
 							s.Direction(s.Vertical),
 							s.Width(332),
 							s.Padding(14),
@@ -601,14 +601,17 @@ func renderInspectorForBot(
 							elevation3Shadow(),
 							popoverMotionAttr(),
 						)
-						renderBot3DAppearancePicker(
-							hero.iconSig,
-							hero.colorSig,
-							true,
-							nil,
-							elevatedSurfaceColor(),
-							func(_, _ string) { commitAvatarFields() },
-						)
+						ui.Dynamic(func() {
+							_ = activeUILang(sh)
+							renderBot3DAppearancePicker(
+								hero.iconSig,
+								hero.colorSig,
+								true,
+								nil,
+								elevatedSurfaceColor(),
+								func(_, _ string) { commitAvatarFields() },
+							)
+						})
 						ui.Show(func() bool { return hero.heroErr.Get() != "" }, func() {
 							flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), hero.heroErr)
 						})
@@ -622,7 +625,7 @@ func renderInspectorForBot(
 					// Inline Rename: view button <-> centered compact TextInput
 					ui.Show(hero.editingName, func() {
 						inp := ui.TextInput(hero.nameSig).
-							Placeholder(tr(sh, "inspector.bot_name_placeholder")).
+							Placeholder(trFn(sh, "inspector.bot_name_placeholder")).
 							OnSubmit(commitInlineName).
 							OnTextKey(func(k ui.TextKey) bool {
 								if k.Key == ui.KeyEscape {
@@ -631,7 +634,7 @@ func renderInspectorForBot(
 								}
 								return false
 							})
-						inp.Label(tr(sh, "inspector.bot_name_input_a11y")).
+						inp.Label(trFn(sh, "inspector.bot_name_input_a11y")).
 							Style(
 								s.Width(208),
 								s.Height(32),
@@ -664,8 +667,8 @@ func renderInspectorForBot(
 						}
 					}, func() {
 						ui.ButtonBase().
-							Label(tr(sh, "inspector.edit_bot_name_a11y")).
-							Tooltip(tr(sh, "inspector.edit_bot_name_tip")).
+							Label(trFn(sh, "inspector.edit_bot_name_a11y")).
+							Tooltip(trFn(sh, "inspector.edit_bot_name_tip")).
 							Style(
 								s.MaxWidth(220),
 								s.Padding(3, 10),
@@ -713,7 +716,7 @@ func renderInspectorForBot(
 				// V6.0 AC-05 Native macOS Recessed Segmented Control (记忆 | 提醒 | 设置)
 				// Outer 28px r8 recessed track + 2px padding + sliding r6 elevated thumb (#FFFFFF Light / #2C2C2F Dark)
 				ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 10, 14)).Children(func() {
-					ui.Box().Label(tr(sh, "inspector.tabs_a11y")).Style(
+					ui.Box().Label(trFn(sh, "inspector.tabs_a11y")).Style(
 						s.Width(s.Fill),
 						s.Height(28),
 						s.Radius(8),
@@ -725,7 +728,7 @@ func renderInspectorForBot(
 							s.Width(s.Fill),
 							s.Height(s.Fill),
 						).Children(func() {
-							ui.Box().Label(tr(sh, "inspector.tab_thumb_a11y")).Style(
+							ui.Box().Label(trFn(sh, "inspector.tab_thumb_a11y")).Style(
 								s.Position(s.Absolute),
 								s.Top(0),
 								s.Bottom(0),
@@ -750,13 +753,13 @@ func renderInspectorForBot(
 							)
 
 							ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-								renderInspectorTabBtn(sh, bindings.InspectorTab, tr(sh, "inspector.tab.memory"), InspectorTabMemory, nil)
-								renderInspectorTabBtn(sh, bindings.InspectorTab, tr(sh, "inspector.tab.reminders"), InspectorTabSchedules, func() {
+								renderInspectorTabBtn(sh, bindings.InspectorTab, "inspector.tab.memory", InspectorTabMemory, nil)
+								renderInspectorTabBtn(sh, bindings.InspectorTab, "inspector.tab.reminders", InspectorTabSchedules, func() {
 									if sh.App != nil && !sh.App.OfflineMode.Peek() && !sh.App.SchedulesLoading.Peek() {
 										go func() { _, _ = sh.App.LoadSchedules(context.Background()) }()
 									}
 								})
-								renderInspectorTabBtn(sh, bindings.InspectorTab, tr(sh, "inspector.tab.settings"), InspectorTabConfig, func() {
+								renderInspectorTabBtn(sh, bindings.InspectorTab, "inspector.tab.settings", InspectorTabConfig, func() {
 									if sh.App != nil && !sh.App.OfflineMode.Peek() {
 										bs := sh.App.BotState(b.ID)
 										if bs == nil || bs.BotMCPLoading == nil || !bs.BotMCPLoading.Peek() {
@@ -808,9 +811,9 @@ func renderInspectorForBot(
 	})
 }
 
-func renderInspectorTabBtn(sh *ShellUI, tabSig *ui.Signal[int], title string, tabIdx int, onActivate func()) {
+func renderInspectorTabBtn(sh *ShellUI, tabSig *ui.Signal[int], titleKey string, tabIdx int, onActivate func()) {
 	ui.ButtonBase().
-		Label(trf(sh, "inspector.tab_a11y", title)).
+		Label(func() string { return trfLive(sh, "inspector.tab_a11y", trLive(sh, titleKey)) }).
 		Style(
 			s.Grow(1),
 			s.MinWidth(0),
@@ -829,7 +832,7 @@ func renderInspectorTabBtn(sh *ShellUI, tabSig *ui.Signal[int], title string, ta
 			}
 		}).
 		Children(func() {
-			ui.Text(title).Style(s.Dynamic(func() s.Attr {
+			ui.Text(trFn(sh, titleKey)).Style(s.Dynamic(func() s.Attr {
 				fs := float32(12.5)
 				if isEnglishUI(sh) {
 					fs = 12
@@ -895,6 +898,7 @@ func renderInspectorConfigTab(
 
 		// Block 1: 专属外部连接
 		ui.Dynamic(func() {
+			_ = activeUILang(sh)
 			var servers []protocol.MCPServerDTO
 			var policy protocol.PersonalMCPPolicyDTO
 			var hasPolicy bool
@@ -1049,7 +1053,7 @@ func renderInspectorConfigTab(
 						})
 
 						dotCol := s.Palette.Success
-						statusText := trf(sh, "inspector.mcp_status_tools", srv.ToolCount)
+						statusText := trCount(sh, srv.ToolCount, "inspector.mcp_status_tools_one", "inspector.mcp_status_tools", srv.ToolCount)
 						if !srv.IsEnabled {
 							dotCol = textTertiaryColor()
 							statusText = tr(sh, "common.disabled")
@@ -1135,7 +1139,7 @@ func renderInspectorConfigTab(
 				s.BorderWidth(0.5, 0, 0, 0),
 				s.BorderColor(hairlineSubtleColor()),
 			).Children(func() {
-				textLinkBtn(tr(sh, "inspector.delete_bot"), s.Palette.Danger, func() {
+				textLinkBtn(trFn(sh, "inspector.delete_bot"), s.Palette.Danger, func() {
 					curBot := b
 					if latest := sh.App.BotByID(b.ID); latest != nil {
 						curBot = *latest

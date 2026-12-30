@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -188,6 +189,7 @@ func SetActiveLang(lang string) {
 	l10nMu.Lock()
 	activeLang = norm
 	l10nMu.Unlock()
+	clienttools.SetActiveLang(norm)
 }
 
 // IsEnglish reports whether the active language is English.
@@ -239,6 +241,14 @@ func T(key string) string {
 // Tf formats key in the model catalog for ActiveLang().
 func Tf(key string, args ...any) string {
 	return TrfLang(ActiveLang(), key, args...)
+}
+
+// TCount formats oneKey when n == 1 and otherKey otherwise using ActiveLang().
+func TCount(n int, oneKey, otherKey string, args ...any) string {
+	if n == 1 {
+		return Tf(oneKey, args...)
+	}
+	return Tf(otherKey, args...)
 }
 
 // LookupModelL10n returns the localized string and whether the key exists in the model catalog.
@@ -381,15 +391,10 @@ func LocalizeAPIError(lang string, code protocol.ErrorCode, httpStatus int, rawM
 	clean := stripErrCodePrefix(rawMessage)
 
 	switch code {
-	case protocol.ErrInternal:
-		if !IsEnglishLang(norm) && clean != "" && !strings.EqualFold(clean, "internal error") && !strings.EqualFold(clean, "internal server error") {
-			return clean
-		}
-		if key, ok := errorCodeCatalogKey(code); ok {
-			return TrLang(norm, key)
-		}
-	// 15 codes strictly mapped via client bilingual catalog
-	case protocol.ErrUnauthorized,
+	// 16 codes (including ERR_INTERNAL) strictly mapped via client bilingual catalog so raw
+	// backend technical errors (e.g. "pq: deadlock detected") never leak into user-facing UI.
+	case protocol.ErrInternal,
+		protocol.ErrUnauthorized,
 		protocol.ErrAccountPending,
 		protocol.ErrAccountDisabled,
 		protocol.ErrAccountRejected,

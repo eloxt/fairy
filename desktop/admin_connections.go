@@ -28,9 +28,9 @@ func renderEndpointWithPrivateIPField(
 		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 			ui.Text(func() string {
 				if allowPrivSig.Get() {
-					return tr(sh, "admin_conn.endpoint_priv_label")
+					return trLive(sh, "admin_conn.endpoint_priv_label")
 				}
-				return tr(sh, "admin_conn.endpoint_https_label")
+				return trLive(sh, "admin_conn.endpoint_https_label")
 			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 
 			inp := fairyTextInput(endpointSig).
@@ -56,9 +56,9 @@ func renderEndpointWithPrivateIPField(
 				s.Padding(2, 0),
 			).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-					ui.Text(func() string { return tr(sh, "admin_conn.allow_priv_title") }).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					ui.Text(func() string { return trLive(sh, "admin_conn.allow_priv_title") }).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 					ui.Show(allowPrivSig, func() {
-						ui.Text(func() string { return tr(sh, "admin_conn.allow_priv_desc") }).Style(
+						ui.Text(func() string { return trLive(sh, "admin_conn.allow_priv_desc") }).Style(
 							s.FontSize(11.5),
 							s.TextColor(s.Palette.TextMuted),
 							s.LineHeight(1.45),
@@ -989,7 +989,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text(func() string { return tr(sh, "admin_conn.page_title") }).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(func() string { return trLive(sh, "admin_conn.page_title") }).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return pageErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pageErr)
@@ -1220,7 +1220,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 						if srv.LastSyncedAt != nil && !srv.LastSyncedAt.IsZero() {
 							syncLabel = trf(sh, "admin_conn.sync_last", formatRelativeTime(*srv.LastSyncedAt))
 						}
-						metaLine := trf(sh, "admin_conn.shared_meta", srv.ToolCount, syncLabel)
+						metaLine := trCount(sh, srv.ToolCount, "admin_conn.shared_meta_one", "admin_conn.shared_meta", srv.ToolCount, syncLabel)
 
 						ui.Row().Style(
 							s.Width(s.Fill),
@@ -1276,9 +1276,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 									Children(func() {
 										ui.Text(func() string {
 											if testingAdminMCPs.Get()[srv.ID] {
-												return tr(sh, "common.testing")
+												return trLive(sh, "common.testing")
 											}
-											return tr(sh, "common.test")
+											return trLive(sh, "common.test")
 										}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 									})
 								ghostActionBtn(sh, tr(sh, "common.edit"), func() { openEditSharedMCP(srv) })
@@ -1377,9 +1377,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		A11yLabel:  tr(sh, "admin_conn.oauth_modal_a11y"),
 		Title: func() string {
 			if oauthModalMode.Get() == "edit" {
-				return tr(sh, "admin_conn.oauth_modal_edit")
+				return trLive(sh, "admin_conn.oauth_modal_edit")
 			}
-			return tr(sh, "admin_conn.oauth_modal_create")
+			return trLive(sh, "admin_conn.oauth_modal_create")
 		},
 		Body: func(_ ui.Element) {
 			focusedOnce := false
@@ -1531,9 +1531,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 										Children(func() {
 											ui.Text(func() string {
 												if oauthAutoPreRegOpen.Get() {
-													return tr(sh, "admin_conn.prereg_collapse")
+													return trLive(sh, "admin_conn.prereg_collapse")
 												}
-												return tr(sh, "admin_conn.prereg_expand")
+												return trLive(sh, "admin_conn.prereg_expand")
 											}).Style(
 												s.FontSize(12),
 												s.FontWeight(s.Medium),
@@ -1616,7 +1616,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		},
 		Banners: func() {
 			ui.Show(oauthTestingSig, func() {
-				ui.Text(func() string { return tr(sh, "admin_conn.testing_auth_cfg") }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(func() string { return trLive(sh, "admin_conn.testing_auth_cfg") }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 			ui.Show(func() bool { return oauthTestOKSig.Get() != "" }, func() {
 				flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), oauthTestOKSig)
@@ -1628,20 +1628,20 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		FooterLeft: func() {
 			ghostActionBtnDisabled(sh, tr(sh, "admin_conn.btn_test_cfg"), func() string {
 				if oauthTestingSig.Get() {
-					return tr(sh, "common.testing")
+					return trLive(sh, "common.testing")
 				}
-				return tr(sh, "admin_conn.btn_test_cfg")
+				return trLive(sh, "admin_conn.btn_test_cfg")
 			}, oauthActionBusy, testOAuthApp)
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, oauthSavingSig, func() { oauthModalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, oauthSavingSig, func() { oauthModalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if oauthSavingSig.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, oauthActionBusy, submitOAuthApp)
 		},
 	})
@@ -1653,13 +1653,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Icon:     svgTrash,
 		Title: func() string {
 			if t := deleteOAuthTarget.Get(); t != nil {
-				return trf(sh, "admin_conn.del_oauth_title_named", t.Name)
+				return trfLive(sh, "admin_conn.del_oauth_title_named", t.Name)
 			}
-			return tr(sh, "admin_conn.del_oauth_title")
+			return trLive(sh, "admin_conn.del_oauth_title")
 		},
-		Message:        func() string { return tr(sh, "admin_conn.del_oauth_msg") },
-		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-		PrimaryLabelFn: func() string { return tr(sh, "admin_conn.del_oauth_btn") },
+		Message:        func() string { return trLive(sh, "admin_conn.del_oauth_msg") },
+		CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return trLive(sh, "admin_conn.del_oauth_btn") },
 		OnPrimary: func() {
 			t := deleteOAuthTarget.Peek()
 			if t == nil {
@@ -1696,9 +1696,9 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		A11yLabel:  tr(sh, "admin_conn.shared_modal_a11y"),
 		Title: func() string {
 			if mcpModalMode.Get() == "edit" {
-				return tr(sh, "admin_conn.shared_modal_edit")
+				return trLive(sh, "admin_conn.shared_modal_edit")
 			}
-			return tr(sh, "admin_conn.shared_modal_create")
+			return trLive(sh, "admin_conn.shared_modal_create")
 		},
 		Body: func(_ ui.Element) {
 			focusedOnce := false
@@ -1784,20 +1784,20 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		FooterLeft: func() {
 			ghostActionBtnDisabled(sh, tr(sh, "mcp.test_btn"), func() string {
 				if mcpTestingSig.Get() {
-					return tr(sh, "common.testing")
+					return trLive(sh, "common.testing")
 				}
-				return tr(sh, "mcp.test_btn")
+				return trLive(sh, "mcp.test_btn")
 			}, mcpActionBusy, testSharedMCP)
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, mcpSavingSig, func() { mcpModalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, mcpSavingSig, func() { mcpModalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if mcpSavingSig.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, mcpActionBusy, submitSharedMCP)
 		},
 	})
@@ -1809,13 +1809,13 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		Icon:     svgTrash,
 		Title: func() string {
 			if t := deleteSharedTarget.Get(); t != nil {
-				return trf(sh, "admin_conn.del_shared_title_named", t.Name)
+				return trfLive(sh, "admin_conn.del_shared_title_named", t.Name)
 			}
-			return tr(sh, "admin_conn.del_shared_title")
+			return trLive(sh, "admin_conn.del_shared_title")
 		},
-		Message:        func() string { return tr(sh, "admin_conn.del_shared_msg") },
-		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-		PrimaryLabelFn: func() string { return tr(sh, "admin_conn.del_shared_btn") },
+		Message:        func() string { return trLive(sh, "admin_conn.del_shared_msg") },
+		CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return trLive(sh, "admin_conn.del_shared_btn") },
 		OnPrimary: func() {
 			t := deleteSharedTarget.Peek()
 			if t == nil {

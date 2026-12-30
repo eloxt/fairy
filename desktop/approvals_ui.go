@@ -199,17 +199,7 @@ func renderWriteToolReceiptRow(sh *ShellUI, trace protocol.ToolTraceDTO) {
 	revealPath := strings.TrimSpace(trace.RevealPath)
 	expanded := ui.NewSignal(false)
 
-	labelText := strings.TrimSpace(trace.Summary)
-	if labelText == "" {
-		if trace.ToolName == "shell_exec" {
-			labelText = tr(sh, "approval.receipt_shell_default")
-		} else {
-			labelText = strings.TrimSpace(trace.ActionLabel)
-		}
-	}
-	if labelText == "" {
-		labelText = tr(sh, "approval.receipt_default")
-	}
+	labelText := localizeWriteToolReceiptLabel(sh, trace, revealPath)
 	statsText := ""
 	if (trace.LinesAdded > 0 || trace.LinesRemoved > 0) && !strings.Contains(labelText, "+") {
 		statsText = trf(sh, "approval.receipt_lines_stats", trace.LinesAdded, trace.LinesRemoved)
@@ -302,7 +292,7 @@ func renderWriteToolReceiptRow(sh *ShellUI, trace protocol.ToolTraceDTO) {
 							Children(func() {
 								ui.Text(func() string {
 									if expanded.Get() {
-										return tr(sh, "approval.collapse_up")
+										return trLive(sh, "approval.collapse_up")
 									}
 									return toggleName + " ⌄"
 								}).Style(
@@ -366,8 +356,60 @@ func renderWriteToolReceiptRow(sh *ShellUI, trace protocol.ToolTraceDTO) {
 		})
 }
 
-func destructiveActionVerb(sh *ShellUI, title string) string {
-	return tr(sh, approvalDestructiveVerbKey(title))
+func localizeWriteToolReceiptLabel(sh *ShellUI, trace protocol.ToolTraceDTO, revealPath string) string {
+	summary := strings.TrimSpace(trace.Summary)
+	isEn := isEnglishPeek(sh)
+	shouldLocalizeBuiltIn := summary == "" || (isEn && containsHanRune(summary))
+	switch strings.TrimSpace(trace.ToolName) {
+	case "file_write", "file_edit":
+		if shouldLocalizeBuiltIn {
+			if trace.Succeeded {
+				if revealPath != "" {
+					return trf(sh, "approval.receipt_file_updated_path", revealPath)
+				}
+				return tr(sh, "approval.receipt_file_updated")
+			}
+			if revealPath != "" {
+				return trf(sh, "approval.receipt_file_failed_path", revealPath)
+			}
+			return tr(sh, "approval.receipt_file_failed")
+		}
+	case "shell_exec":
+		if shouldLocalizeBuiltIn {
+			if trace.Succeeded {
+				return tr(sh, "approval.receipt_shell_default")
+			}
+			return tr(sh, "approval.receipt_shell_failed")
+		}
+	case "clipboard_write":
+		if shouldLocalizeBuiltIn {
+			if trace.Succeeded {
+				return tr(sh, "approval.receipt_clipboard_ok")
+			}
+			return tr(sh, "approval.receipt_clipboard_failed")
+		}
+	case "open_resource":
+		if shouldLocalizeBuiltIn {
+			if trace.Succeeded {
+				if revealPath != "" {
+					return trf(sh, "approval.receipt_open_path", revealPath)
+				}
+				return tr(sh, "approval.receipt_open_ok")
+			}
+			return tr(sh, "approval.receipt_open_failed")
+		}
+	}
+	if summary != "" {
+		return summary
+	}
+	if action := strings.TrimSpace(trace.ActionLabel); action != "" && !(isEn && containsHanRune(action)) {
+		return action
+	}
+	return tr(sh, "approval.receipt_default")
+}
+
+func destructiveActionVerb(sh *ShellUI, ap protocol.ToolApprovalDTO) string {
+	return tr(sh, approvalDestructiveVerbKey(ap.ToolName, ap.UIMeta, ap.HumanTitle))
 }
 
 func shouldCollapseApprovalField(f protocol.ToolApprovalFieldDTO) bool {
@@ -601,16 +643,14 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 					ui.Icon(svgFileDoc).Style(s.Size(13), s.TextColor(mutedBadgeTextColor()))
 				})
 
-				title := strings.TrimSpace(ap.HumanTitle)
-				if title == "" {
-					switch opKind {
-					case "create":
-						title = tr(sh, "approval.file_create_title")
-					case "overwrite":
-						title = tr(sh, "approval.file_overwrite_title")
-					default:
-						title = tr(sh, "approval.file_edit_title")
-					}
+				var title string
+				switch opKind {
+				case "create":
+					title = tr(sh, "approval.file_create_title")
+				case "overwrite":
+					title = tr(sh, "approval.file_overwrite_title")
+				default:
+					title = tr(sh, "approval.file_edit_title")
 				}
 				titleCol := s.Palette.Text
 				if desaturated {
@@ -666,7 +706,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 						tnumAttr(),
 					)
 					ui.Text("/").Style(s.FontSize(11.5), s.TextColor(textTertiaryColor()))
-					ui.Text(trf(sh, "approval.lines_removed", linesRemoved)).Style(
+					ui.Text(trCount(sh, linesRemoved, "approval.lines_removed_one", "approval.lines_removed", linesRemoved)).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.TextColor(s.Palette.Danger),
@@ -706,7 +746,7 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 				if canExpandDiff {
 					ui.Box().Style(s.PaddingTop(4)).Children(func() {
 						ui.Dynamic(func() {
-							lbl := trf(sh, "approval.expand_full_diff", diffTotalLines)
+							lbl := trCount(sh, diffTotalLines, "approval.expand_full_diff_one", "approval.expand_full_diff", diffTotalLines)
 							if diffExpanded.Get() {
 								lbl = tr(sh, "approval.collapse")
 							}
@@ -771,8 +811,19 @@ func renderFileDiffApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highli
 
 		case protocol.ToolApprovalSucceeded:
 			summary := strings.TrimSpace(ap.ResultSummary)
-			if summary == "" {
-				summary = tr(sh, "approval.file_updated")
+			if summary == "" || (isEnglishPeek(sh) && containsHanRune(summary)) {
+				if relPath != "" {
+					switch opKind {
+					case "create":
+						summary = trf(sh, "approval.file_created_path", relPath)
+					case "overwrite":
+						summary = trf(sh, "approval.file_overwritten_path", relPath)
+					default:
+						summary = trf(sh, "approval.file_updated_path", relPath)
+					}
+				} else {
+					summary = tr(sh, "approval.file_updated")
+				}
 			}
 			ui.Row().Style(
 				s.Width(s.Fill),
@@ -1140,9 +1191,9 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 					statusDot(s.Palette.Accent)
 					ui.Text(func() string {
 						if snap := progressMemo.Get(); snap.ElapsedMs > 0 {
-							return trf(sh, "approval.shell_running_elapsed", float64(snap.ElapsedMs)/1000.0)
+							return trfLive(sh, "approval.shell_running_elapsed", float64(snap.ElapsedMs)/1000.0)
 						}
-						return tr(sh, "approval.shell_running")
+						return trLive(sh, "approval.shell_running")
 					}).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted), tnumAttr())
 				})
 
@@ -1154,19 +1205,19 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 			summaryCol := emeraldBadgeTextColor()
 			switch ap.Status {
 			case protocol.ToolApprovalStopped:
-				if summaryText == "" {
+				if summaryText == "" || (isEnglishPeek(sh) && containsHanRune(summaryText)) {
 					summaryText = tr(sh, "approval.shell_stopped_manual")
 				}
 				summaryCol = reauthBadgeTextColor()
 			case protocol.ToolApprovalFailed:
 				if strings.TrimSpace(ap.ErrorMessage) != "" {
 					summaryText = strings.TrimSpace(ap.ErrorMessage)
-				} else if summaryText == "" {
+				} else if summaryText == "" || (isEnglishPeek(sh) && containsHanRune(summaryText)) {
 					summaryText = tr(sh, "approval.shell_failed_default")
 				}
 				summaryCol = s.Palette.Danger
 			default:
-				if summaryText == "" {
+				if summaryText == "" || (isEnglishPeek(sh) && containsHanRune(summaryText)) {
 					if hasExitCode && durationMs > 0 {
 						summaryText = trf(sh, "approval.shell_ok_exit_dur", *exitCode, durationMs)
 					} else if hasExitCode {
@@ -1208,9 +1259,9 @@ func renderShellExecApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highl
 						Children(func() {
 							ui.Text(func() string {
 								if outputExpanded.Get() {
-									return tr(sh, "approval.shell_collapse_out")
+									return trLive(sh, "approval.shell_collapse_out")
 								}
-								return tr(sh, "approval.shell_expand_out")
+								return trLive(sh, "approval.shell_expand_out")
 							}).Style(
 								s.FontSize(11.5),
 								s.FontWeight(s.Medium),
@@ -1365,9 +1416,80 @@ func resolveApprovalConnectorIconColor(sh *ShellUI, ap protocol.ToolApprovalDTO)
 	return "", ""
 }
 
+func localizeOpenResourceApproval(sh *ShellUI, action string) (title, actionLabel string) {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "url":
+		return tr(sh, "approval.open_url_title"), tr(sh, "approval.open_url_action")
+	case "app":
+		return tr(sh, "approval.open_app_title"), tr(sh, "approval.open_app_action")
+	case "reveal":
+		if sh != nil && sh.IsMacOS() {
+			return tr(sh, "approval.open_reveal_title_mac"), tr(sh, "approval.open_reveal_action_mac")
+		}
+		return tr(sh, "approval.open_reveal_title_win"), tr(sh, "approval.open_reveal_action_win")
+	case "file":
+		return tr(sh, "approval.open_file_title"), tr(sh, "approval.open_file_action")
+	default:
+		return tr(sh, "approval.open_resource_title"), tr(sh, "approval.open_resource_title")
+	}
+}
+
+func localizedGenericApprovalHeaderAndFields(sh *ShellUI, ap protocol.ToolApprovalDTO) (string, []protocol.ToolApprovalFieldDTO) {
+	toolName := strings.TrimSpace(ap.ToolName)
+	switch toolName {
+	case "clipboard_write":
+		title := tr(sh, "approval.clipboard_write_title")
+		zhCharLbl := trLang(model.LangZhHans, "approval.field_char_count")
+		enCharLbl := trLang(model.LangEn, "approval.field_char_count")
+		zhPreviewLbl := trLang(model.LangZhHans, "approval.field_content_preview")
+		enPreviewLbl := trLang(model.LangEn, "approval.field_content_preview")
+		fields := make([]protocol.ToolApprovalFieldDTO, 0, len(ap.HumanFields))
+		for _, f := range ap.HumanFields {
+			cp := f
+			lbl := strings.TrimSpace(f.Label)
+			switch lbl {
+			case zhCharLbl, enCharLbl:
+				cp.Label = tr(sh, "approval.field_char_count")
+			case zhPreviewLbl, enPreviewLbl:
+				cp.Label = tr(sh, "approval.field_content_preview")
+			}
+			fields = append(fields, cp)
+		}
+		return title, fields
+	case "open_resource":
+		action := approvalMetaString(ap.UIMeta, "action")
+		target := approvalMetaString(ap.UIMeta, "target")
+		title, actionLabel := localizeOpenResourceApproval(sh, action)
+		if action != "" || target != "" {
+			fields := make([]protocol.ToolApprovalFieldDTO, 0, 2)
+			if action != "" {
+				fields = append(fields, protocol.ToolApprovalFieldDTO{
+					Label: tr(sh, "approval.field_action"),
+					Value: actionLabel,
+				})
+			}
+			if target != "" {
+				fields = append(fields, protocol.ToolApprovalFieldDTO{
+					Label: tr(sh, "approval.field_target"),
+					Value: target,
+				})
+			}
+			return title, fields
+		}
+		return title, ap.HumanFields
+	default:
+		title := strings.TrimSpace(ap.HumanTitle)
+		if title == "" {
+			title = tr(sh, "approval.generic_title")
+		}
+		return title, ap.HumanFields
+	}
+}
+
 func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, highlightedApprovalID *ui.Signal[string]) {
 	desaturated := ap.Status == protocol.ToolApprovalCanceled || ap.Status == protocol.ToolApprovalExpired || ap.Status == protocol.ToolApprovalStopped
 	isDestructive := ap.RiskLevel == protocol.ToolApprovalRiskDestructive
+	localizedTitle, displayFields := localizedGenericApprovalHeaderAndFields(sh, ap)
 
 	borderCol := hairlineDefaultColor()
 	if ap.Status == protocol.ToolApprovalPending && isDestructive {
@@ -1411,10 +1533,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 					connIcon, connColor := resolveApprovalConnectorIconColor(sh, ap)
 					renderConnectorServiceIcon(connIcon, connColor, 18)
 				}
-				title := strings.TrimSpace(ap.HumanTitle)
-				if title == "" {
-					title = tr(sh, "approval.generic_title")
-				}
+				title := localizedTitle
 				titleCol := s.Palette.Text
 				if desaturated {
 					titleCol = s.Palette.TextMuted
@@ -1432,13 +1551,13 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 		})
 
 		// 2. Body: 2-column human-readable key-value summary fields (ZERO raw JSON / Schema)
-		if len(ap.HumanFields) > 0 {
+		if len(displayFields) > 0 {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 				valCol := s.Palette.Text
 				if desaturated {
 					valCol = s.Palette.TextMuted
 				}
-				for _, field := range ap.HumanFields {
+				for _, field := range displayFields {
 					f := field
 					collapsible := shouldCollapseApprovalField(f)
 					expanded := ui.NewSignal(false)
@@ -1519,7 +1638,7 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
 					renderApprove := func() {
 						if isDestructive {
-							dangerSolidBtn(sh, destructiveActionVerb(sh, ap.HumanTitle), actionDisabled, onApprove)
+							dangerSolidBtn(sh, destructiveActionVerb(sh, ap), actionDisabled, onApprove)
 							return
 						}
 						primaryActionBtn(sh, tr(sh, "approval.allow"), actionDisabled, onApprove)
@@ -1584,8 +1703,26 @@ func renderGenericToolApprovalCard(sh *ShellUI, ap protocol.ToolApprovalDTO, hig
 
 		case protocol.ToolApprovalSucceeded:
 			summary := strings.TrimSpace(ap.ResultSummary)
-			if summary == "" {
-				summary = tr(sh, "approval.succeeded_default")
+			if summary == "" || (isEnglishPeek(sh) && containsHanRune(summary)) {
+				switch strings.TrimSpace(ap.ToolName) {
+				case "clipboard_write":
+					if n := approvalMetaInt(ap.UIMeta, "char_count"); n > 0 {
+						summary = trCount(sh, n, "approval.clipboard_write_ok_chars_one", "approval.clipboard_write_ok_chars", n)
+					} else {
+						summary = tr(sh, "approval.clipboard_write_ok")
+					}
+				case "open_resource":
+					target := approvalMetaString(ap.UIMeta, "target")
+					if target != "" {
+						summary = trf(sh, "approval.open_resource_ok", localizedTitle, target)
+					} else {
+						summary = tr(sh, "approval.succeeded_default")
+					}
+				default:
+					if summary == "" {
+						summary = tr(sh, "approval.succeeded_default")
+					}
+				}
 			}
 			ui.Row().Style(s.Width(s.Fill), s.PaddingTop(2), s.Align(s.Center), s.Gap(6)).Children(func() {
 				ui.Text(summary).Style(s.FontSize(12.5), s.TextColor(emeraldBadgeTextColor()), s.LineHeight(1.45))

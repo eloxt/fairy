@@ -48,15 +48,15 @@ func renderDeJargonizedEndpointField(
 		ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 			ui.Text(func() string {
 				if allowPrivSig.Get() {
-					return tr(sh, "mcp.endpoint_priv_label")
+					return trLive(sh, "mcp.endpoint_priv_label")
 				}
-				return tr(sh, "mcp.endpoint_https_label")
+				return trLive(sh, "mcp.endpoint_https_label")
 			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
 
 			inp := ui.TextInput(endpointSig).
 				Placeholder(func() string {
 					if allowPrivSig.Get() {
-						return tr(sh, "mcp.endpoint_priv_ph")
+						return trLive(sh, "mcp.endpoint_priv_ph")
 					}
 					return "https://example.com/service"
 				}).
@@ -73,9 +73,9 @@ func renderDeJargonizedEndpointField(
 				s.Padding(2, 0),
 			).Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-					ui.Text(func() string { return tr(sh, "mcp.allow_priv_label") }).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					ui.Text(func() string { return trLive(sh, "mcp.allow_priv_label") }).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 					ui.Show(allowPrivSig, func() {
-						ui.Text(func() string { return tr(sh, "mcp.allow_priv_desc") }).Style(
+						ui.Text(func() string { return trLive(sh, "mcp.allow_priv_desc") }).Style(
 							s.FontSize(11.5),
 							s.TextColor(s.Palette.TextMuted),
 							s.LineHeight(1.45),
@@ -134,21 +134,21 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 	isBotScope := cfg.Scope == mcpModalScopeBot
 	nounLabel := func() string {
 		if isBotScope {
-			return tr(sh, "mcp.noun_bot")
+			return trLive(sh, "mcp.noun_bot")
 		}
-		return tr(sh, "mcp.noun_custom")
+		return trLive(sh, "mcp.noun_custom")
 	}
 	createTitle := func() string {
 		if isBotScope {
-			return tr(sh, "mcp.title_create_bot")
+			return trLive(sh, "mcp.title_create_bot")
 		}
-		return tr(sh, "mcp.title_create_custom")
+		return trLive(sh, "mcp.title_create_custom")
 	}
 	editTitle := func() string {
 		if isBotScope {
-			return tr(sh, "mcp.title_edit_bot")
+			return trLive(sh, "mcp.title_edit_bot")
 		}
-		return tr(sh, "mcp.title_edit_custom")
+		return trLive(sh, "mcp.title_edit_custom")
 	}
 
 	currentAccountID := func() string {
@@ -614,16 +614,16 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 					}
 					ghostActionBtnDisabled(sh, tr(sh, "mcp.test_btn"), func() string {
 						if modalTesting.Get() {
-							return tr(sh, "common.testing")
+							return trLive(sh, "common.testing")
 						}
-						return tr(sh, "mcp.test_btn")
+						return trLive(sh, "mcp.test_btn")
 					}, actionBusy, testConnection)
 				})
 			})
 		},
 		FooterSecondary: func() {
 			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string {
-				return tr(sh, "common.cancel")
+				return trLive(sh, "common.cancel")
 			}, func() bool {
 				return modalSaving.Get() || modalDeleting.Get()
 			}, func() {
@@ -636,9 +636,9 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if modalSaving.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, actionBusy, submitForm)
 		},
 	})
@@ -652,13 +652,13 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 			IsNested: true,
 			Title: func() string {
 				if n := strings.TrimSpace(nameSig.Get()); n != "" {
-					return trf(sh, "mcp.delete_bot_title_named", n)
+					return trfLive(sh, "mcp.delete_bot_title_named", n)
 				}
-				return tr(sh, "mcp.delete_bot_title")
+				return trLive(sh, "mcp.delete_bot_title")
 			},
-			Message:        func() string { return tr(sh, "mcp.delete_bot_msg") },
-			CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-			PrimaryLabelFn: func() string { return tr(sh, "mcp.delete_btn") },
+			Message:        func() string { return trLive(sh, "mcp.delete_bot_msg") },
+			CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+			PrimaryLabelFn: func() string { return trLive(sh, "mcp.delete_btn") },
 			OnPrimary: func() {
 				id := editingID.Peek()
 				name := strings.TrimSpace(nameSig.Peek())

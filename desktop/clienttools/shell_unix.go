@@ -15,7 +15,7 @@ import (
 func buildPlatformShellCommand(shellPref, command string) (*exec.Cmd, string, error) {
 	shellPath, shellName := resolveUnixShell(shellPref)
 	if shellPath == "" {
-		return nil, "", errors.New("未找到可用的系统 Shell（zsh/bash/sh）")
+		return nil, "", errors.New(ctT("ct.shell.unix_unavailable"))
 	}
 	cmd := exec.Command(shellPath, "-c", command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{

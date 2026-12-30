@@ -515,59 +515,53 @@ func renderStandaloneBotViewWithFocus(
 		return model.DefaultInspectorWidth
 	})
 
-	ui.Dynamic(func() {
-		_ = activeUILang(sh)
-		ui.Box().Label(tr(sh, "a11y.standalone_window")).Style(
+	ui.Box().Label(trFn(sh, "a11y.standalone_window")).Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Background(canvasSurfaceColor()),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		// Main horizontal layout: pure single-bot chat canvas + optional docked right Inspector (when >= 1080px).
+		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
-			s.Background(canvasSurfaceColor()),
-			s.Overflow(s.Clip),
 		).Children(func() {
-			// Main horizontal layout: pure single-bot chat canvas + optional docked right Inspector (when >= 1080px).
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Height(s.Fill),
-			).Children(func() {
-				renderChatCanvas(sh, botIDMemo, bindings)
+			renderChatCanvas(sh, botIDMemo, bindings)
 
-				ui.Show(func() bool {
-					return inspectorOpen.Get() && dockedModeMemo.Get()
-				}, func() {
-					renderInspectorResizer(sh, winWidthMemo, zeroLeftMemo, inspectorDragging)
-					renderInspectorForBot(sh, botIDMemo, bindings, dockedWidthMemo, true, false, inspectorDragging)
-				})
+			ui.Show(func() bool {
+				return inspectorOpen.Get() && dockedModeMemo.Get()
+			}, func() {
+				renderInspectorResizer(sh, winWidthMemo, zeroLeftMemo, inspectorDragging)
+				renderInspectorForBot(sh, botIDMemo, bindings, dockedWidthMemo, true, false, inspectorDragging)
+			})
+		})
+
+		// Overlay right-docked drawer when window width < 1080px (does NOT squeeze chat timeline!).
+		ui.Show(func() bool {
+			return inspectorOpen.Get() && !dockedModeMemo.Get()
+		}, func() {
+			ui.Box().Label(trFn(sh, "a11y.drawer_backdrop")).Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
+				s.ZIndex(30),
+				s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.24))),
+			).OnClick(func() {
+				inspectorOpen.Set(false)
 			})
 
-			// Overlay right-docked drawer when window width < 1080px (does NOT squeeze chat timeline!).
-			ui.Show(func() bool {
-				return inspectorOpen.Get() && !dockedModeMemo.Get()
-			}, func() {
-				ui.Box().Label(tr(sh, "a11y.drawer_backdrop")).Style(
-					s.Position(s.Absolute),
-					s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
-					s.ZIndex(30),
-					s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.24))),
-				).OnClick(func() {
-					inspectorOpen.Set(false)
-				})
-
-				ui.Box().Label(tr(sh, "a11y.drawer_container")).Style(
-					s.Position(s.Absolute),
-					s.Top(0), s.Right(0), s.Bottom(0),
-					s.ZIndex(31),
-				).Children(func() {
-					renderInspectorForBot(sh, botIDMemo, bindings, drawerWidthMemo, true, true, inspectorDragging)
-				})
+			ui.Box().Label(trFn(sh, "a11y.drawer_container")).Style(
+				s.Position(s.Absolute),
+				s.Top(0), s.Right(0), s.Bottom(0),
+				s.ZIndex(31),
+			).Children(func() {
+				renderInspectorForBot(sh, botIDMemo, bindings, drawerWidthMemo, true, true, inspectorDragging)
 			})
 		})
 	})
 
 	// P1-2: Standalone 409 Memory Conflict modal, unified Delete Bot alert, V2.1 Lightbox & P1-3 Huge Message modal scoped strictly to this standalone window.
-	ui.Dynamic(func() {
-		_ = activeUILang(sh)
-		renderDeleteBotDialog(sh, bindings.SourceWindowID)
-		renderMemoryConflictDialog(sh, bindings.SourceWindowID)
-		renderLightboxOverlay(sh, lightbox)
-		renderHugeMessageModalWithState(sh, standaloneHugeModal)
-	})
+	renderDeleteBotDialog(sh, bindings.SourceWindowID)
+	renderMemoryConflictDialog(sh, bindings.SourceWindowID)
+	renderLightboxOverlay(sh, lightbox)
+	renderHugeMessageModalWithState(sh, standaloneHugeModal)
 }

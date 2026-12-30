@@ -671,6 +671,7 @@ type AppState struct {
 	schedCacheGen             uint64
 	prefsSaveMu               sync.Mutex
 	prefs                     LocalPrefs
+	resolvedLang              string
 	clientInstanceID          string
 	cachedLocalTools          LocalToolsConfig
 	wsClient                  *clienttools.WSClient
@@ -877,6 +878,7 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		sessionCancel:             sessionCancel,
 		cachedGate:                GateLogin,
 		prefs:                     prefs,
+		resolvedLang:              resolvedLang,
 		ServerURL:                 ui.NewSignal(prefs.ServerURL),
 		GlobalShortcut:            ui.NewSignal(prefs.GlobalShortcut),
 		QuickChatShortcut:         ui.NewSignal(prefs.QuickChatShortcut),
@@ -1844,14 +1846,43 @@ func (s *AppState) SetAppearance(mode string) error {
 	return nil
 }
 
+// MyGoLocaleOverride returns "" when pref is "system" so MyGo clears any explicit
+// locale override and continues delivering OS locale change callbacks; otherwise it
+// returns the normalized resolved locale ("zh-Hans" or "en").
+func MyGoLocaleOverride(pref, resolved string) string {
+	if NormalizeUILanguagePref(pref) == UILanguageSystem {
+		return ""
+	}
+	return NormalizeResolvedLang(resolved)
+}
+
+// MyGoLocaleOverride returns the locale argument to pass to mygo.App.SetLocale:
+// "" in "system" mode (clearing any override), or "zh-Hans"/"en" for explicit user selection.
+func (s *AppState) MyGoLocaleOverride() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	pref := NormalizeUILanguagePref(s.prefs.UILanguage)
+	resolved := s.resolvedLang
+	s.mu.RUnlock()
+	if resolved == "" {
+		resolved = ActiveLang()
+	}
+	return MyGoLocaleOverride(pref, resolved)
+}
+
 // SetUILanguage updates and persists the user's preferred UI language ("system", "zh-CN", or "en"),
 // resolves the effective locale ("zh-Hans" or "en"), immediately updates Client Accept-Language and
 // reactive signals, and notifies OnLocaleChanged for zero-restart 5-surface refresh.
+// Note: OnLocaleChanged is always invoked even when resolved == prev so switching from an explicit
+// locale back to "system" still clears the MyGo locale override via SetLocale("").
 func (s *AppState) SetUILanguage(pref string) error {
 	norm := NormalizeUILanguagePref(pref)
 	resolved := ResolveUILanguage(norm, DetectOSLocale())
 	s.mu.Lock()
 	s.prefs.UILanguage = norm
+	s.resolvedLang = resolved
 	p := s.prefs
 	cb := s.OnLocaleChanged
 	s.mu.Unlock()
@@ -1881,21 +1912,20 @@ func (s *AppState) SetUILanguage(pref string) error {
 // SyncSystemLocale re-evaluates ResolvedLang when UILanguagePref is "system"
 // (for example when mygo reports an OS locale change).
 func (s *AppState) SyncSystemLocale(osLocale string) string {
-	s.mu.RLock()
-	pref := NormalizeUILanguagePref(s.prefs.UILanguage)
-	cb := s.OnLocaleChanged
-	s.mu.RUnlock()
 	if strings.TrimSpace(osLocale) == "" {
 		osLocale = DetectOSLocale()
 	}
+	s.mu.Lock()
+	pref := NormalizeUILanguagePref(s.prefs.UILanguage)
+	prev := s.resolvedLang
 	resolved := ResolveUILanguage(pref, osLocale)
+	s.resolvedLang = resolved
+	cb := s.OnLocaleChanged
+	s.mu.Unlock()
+
 	SetActiveLang(resolved)
 	if s.Client != nil {
 		s.Client.SetAcceptLanguage(AcceptLanguageHeader(resolved))
-	}
-	prev := ""
-	if s.ResolvedLang != nil {
-		prev = s.ResolvedLang.Peek()
 	}
 	if prev != resolved {
 		s.dispatch(func() {
@@ -2485,7 +2515,7 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 			s.dispatch(func() { s.AuthError.Set(T("auth.email_exists_hint")) })
 			return protocol.UserDTO{}, err
 		}
-		s.dispatch(func() { s.AuthError.Set(LocalizeError(s.ResolvedLang.Peek(), err)) })
+		s.dispatch(func() { s.AuthError.Set(LocalizeError(ActiveLang(), err)) })
 		return protocol.UserDTO{}, err
 	}
 
@@ -2509,9 +2539,9 @@ func (s *AppState) Register(ctx context.Context, req protocol.RegisterRequest) (
 			if u.Status == protocol.UserStatusPending {
 				s.Gate.Set(GatePending)
 				s.AuthInfo.Set(T("auth.register_pending"))
-				s.AuthError.Set(Tf("auth.register_autologin_fail", LocalizeError(s.ResolvedLang.Peek(), loginErr)))
+				s.AuthError.Set(Tf("auth.register_autologin_fail", LocalizeError(ActiveLang(), loginErr)))
 			} else {
-				s.AuthError.Set(LocalizeError(s.ResolvedLang.Peek(), loginErr))
+				s.AuthError.Set(LocalizeError(ActiveLang(), loginErr))
 			}
 		})
 		return resp.User, loginErr
@@ -2552,11 +2582,11 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 				s.setCachedGate(GateDisabled)
 				s.dispatch(func() {
 					s.Gate.Set(GateDisabled)
-					s.AuthError.Set(LocalizeAPIError(s.ResolvedLang.Peek(), apiErr.Code, apiErr.StatusCode, apiErr.Message))
+					s.AuthError.Set(LocalizeAPIError(ActiveLang(), apiErr.Code, apiErr.StatusCode, apiErr.Message))
 				})
 				return err
 			case protocol.ErrAccountRejected:
-				msg := LocalizeAPIError(s.ResolvedLang.Peek(), apiErr.Code, apiErr.StatusCode, apiErr.Message)
+				msg := LocalizeAPIError(ActiveLang(), apiErr.Code, apiErr.StatusCode, apiErr.Message)
 				if strings.TrimSpace(msg) == "" {
 					msg = T("auth.account_rejected")
 				}
@@ -2568,7 +2598,7 @@ func (s *AppState) Login(ctx context.Context, email, password string) error {
 				return err
 			}
 		}
-		s.dispatch(func() { s.AuthError.Set(LocalizeError(s.ResolvedLang.Peek(), err)) })
+		s.dispatch(func() { s.AuthError.Set(LocalizeError(ActiveLang(), err)) })
 		return err
 	}
 	if s.currentAuthGen() != gen {
@@ -2701,7 +2731,7 @@ func (s *AppState) applyAuthenticatedUser(_ context.Context, user protocol.UserD
 				return
 			}
 			s.CurrentUser.Set(nil)
-			s.AuthError.Set(Tf("auth.load_bots_failed", LocalizeError(s.ResolvedLang.Peek(), err)))
+			s.AuthError.Set(Tf("auth.load_bots_failed", LocalizeError(ActiveLang(), err)))
 		})
 		return err
 	}
@@ -4224,7 +4254,7 @@ func (s *AppState) executeBotOrganizeTask(reqCtx context.Context, q *botMutation
 				s.Bots.Set(uiSnap)
 			})
 		}
-		s.toast(T("chat.organize_unsaved_title"), Tf("chat.organize_retry_later", LocalizeError(s.ResolvedLang.Peek(), err)), "error")
+		s.toast(T("chat.organize_unsaved_title"), Tf("chat.organize_retry_later", LocalizeError(ActiveLang(), err)), "error")
 		if task.onOrganize != nil {
 			task.onOrganize(task.orgSeq, protocol.OrganizeBotResponse{}, latest, err)
 		}
@@ -5639,7 +5669,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 							if errMsg == "" {
 								errMsg = T("chat.followup_interrupted")
 							} else if p.Code != "" {
-								errMsg = LocalizeAPIError(s.ResolvedLang.Peek(), p.Code, 0, errMsg)
+								errMsg = LocalizeAPIError(ActiveLang(), p.Code, 0, errMsg)
 							}
 							s.setTurnFailure(TurnFailureInfo{
 								BotID:                run.BotID,
@@ -5679,7 +5709,7 @@ func (s *AppState) consumeRunStream(ctx context.Context, run *ActiveRunStream) {
 					}
 					toastMsg := p.Message
 					if p.Code != "" {
-						toastMsg = LocalizeAPIError(s.ResolvedLang.Peek(), p.Code, 0, p.Message)
+						toastMsg = LocalizeAPIError(ActiveLang(), p.Code, 0, p.Message)
 					}
 					s.toast(T("chat.generate_failed_title"), toastMsg, "error")
 					s.TriggerBotFeedback(run.BotID, BotFeedbackError)

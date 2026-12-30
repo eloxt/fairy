@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	_ "image/jpeg"
 	_ "image/png"
 	"strings"
@@ -45,7 +44,7 @@ func truncateClipboardText3070(s string, maxRunes int) string {
 	head := int(float64(maxRunes) * 0.3)
 	tail := maxRunes - head
 	omitted := len(r) - head - tail
-	return string(r[:head]) + fmt.Sprintf("\n\n...[已省略 %d 字符]...\n\n", omitted) + string(r[len(r)-tail:])
+	return string(r[:head]) + ctTf("ct.clip.omitted", omitted) + string(r[len(r)-tail:])
 }
 
 func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
@@ -55,7 +54,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "clipboard_read",
 			OK:           false,
 			ErrorCode:    "canceled",
-			ErrorMessage: "读取剪贴板已取消。",
+			ErrorMessage: ctT("ct.clip.read_canceled"),
 		}
 	}
 	if !cfg.AllowClipboard {
@@ -64,7 +63,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 			ToolName:     "clipboard_read",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "尚未开启剪贴板权限，请在「设置 → 权限 → 屏幕与剪贴板」中开启「允许读写剪贴板」。",
+			ErrorMessage: ctT("ct.clip.perm_disabled"),
 		}
 	}
 
@@ -73,7 +72,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 			CallID:   req.CallID,
 			ToolName: "clipboard_read",
 			OK:       true,
-			Summary:  "已读取剪贴板文本",
+			Summary:  ctT("ct.clip.read_text_ok"),
 			Content:  truncateClipboardText3070(text, MaxClipboardReadRunes),
 		}
 	}
@@ -86,7 +85,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 				ToolName:     "clipboard_read",
 				OK:           false,
 				ErrorCode:    "invalid_image",
-				ErrorMessage: fmt.Sprintf("剪贴板图片解码失败：%v", err),
+				ErrorMessage: ctTf("ct.clip.img_decode_fail", err),
 			}
 		}
 		jpegBytes, encErr := EncodeLocalImageJPEG(img, MaxCapturedImageWidth, MaxLocalImageBytes)
@@ -96,14 +95,14 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 				ToolName:     "clipboard_read",
 				OK:           false,
 				ErrorCode:    "encode_failed",
-				ErrorMessage: fmt.Sprintf("剪贴板图片压缩失败：%v", encErr),
+				ErrorMessage: ctTf("ct.clip.img_encode_fail", encErr),
 			}
 		}
 		return protocol.WSToolResultPayload{
 			CallID:      req.CallID,
 			ToolName:    "clipboard_read",
 			OK:          true,
-			Summary:     "已读取剪贴板图片",
+			Summary:     ctT("ct.clip.read_img_ok"),
 			MediaType:   "image/jpeg",
 			ImageBase64: base64.StdEncoding.EncodeToString(jpegBytes),
 		}
@@ -113,7 +112,7 @@ func (e *Executor) execClipboardRead(ctx context.Context, cfg ConfigSnapshot, re
 		CallID:   req.CallID,
 		ToolName: "clipboard_read",
 		OK:       true,
-		Summary:  "剪贴板当前为空",
+		Summary:  ctT("ct.clip.empty"),
 		Content:  "",
 	}
 }
@@ -126,7 +125,7 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 			ToolName:     "clipboard_write",
 			OK:           false,
 			ErrorCode:    "canceled",
-			ErrorMessage: "写入剪贴板已取消。",
+			ErrorMessage: ctT("ct.clip.write_canceled"),
 		}
 	}
 	if !cfg.AllowClipboard {
@@ -136,7 +135,7 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 			ToolName:     "clipboard_write",
 			OK:           false,
 			ErrorCode:    "disabled",
-			ErrorMessage: "尚未开启剪贴板权限，请在「设置 → 权限 → 屏幕与剪贴板」中开启「允许读写剪贴板」。",
+			ErrorMessage: ctT("ct.clip.perm_disabled"),
 		}
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id.
@@ -147,7 +146,7 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 			ToolName:     "clipboard_write",
 			OK:           false,
 			ErrorCode:    "approval_required",
-			ErrorMessage: "当前处于分级授权模式，写入剪贴板前需要先确认。",
+			ErrorMessage: ctT("ct.clip.write_approval"),
 		}
 	}
 
@@ -161,7 +160,7 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 			ToolName:     "clipboard_write",
 			OK:           false,
 			ErrorCode:    "invalid_arguments",
-			ErrorMessage: "写入剪贴板的文本内容不能为空。",
+			ErrorMessage: ctT("ct.clip.write_empty"),
 		}
 	}
 	if utf8.RuneCountInString(args.Text) > MaxClipboardWriteRunes {
@@ -171,7 +170,7 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 			ToolName:     "clipboard_write",
 			OK:           false,
 			ErrorCode:    "too_large",
-			ErrorMessage: fmt.Sprintf("写入剪贴板的文本超过上限（%d 字）。", MaxClipboardWriteRunes),
+			ErrorMessage: ctTf("ct.clip.write_too_large", MaxClipboardWriteRunes),
 		}
 	}
 
@@ -181,6 +180,6 @@ func (e *Executor) execClipboardWrite(ctx context.Context, cfg ConfigSnapshot, r
 		ApprovalID: req.ApprovalID,
 		ToolName:   "clipboard_write",
 		OK:         true,
-		Summary:    "已复制到剪贴板",
+		Summary:    ctT("ct.clip.write_ok"),
 	}
 }

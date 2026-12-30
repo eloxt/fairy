@@ -488,13 +488,19 @@ func renderCommandPalette(sh *ShellUI) {
 		}
 	}
 
-	label := sh.PaletteState.Label
-	if label == "" || label == trLang(model.LangZhHans, "palette.label") || label == trLang(model.LangEn, "palette.label") {
-		label = tr(sh, "palette.label")
+	labelFn := func() string {
+		label := sh.PaletteState.Label
+		if label == "" || label == trLang(model.LangZhHans, "palette.label") || label == trLang(model.LangEn, "palette.label") {
+			return trLive(sh, "palette.label")
+		}
+		return label
 	}
-	placeholder := sh.PaletteState.Placeholder
-	if placeholder == "" || placeholder == trLang(model.LangZhHans, "palette.placeholder") || placeholder == trLang(model.LangEn, "palette.placeholder") {
-		placeholder = tr(sh, "palette.placeholder")
+	placeholderFn := func() string {
+		placeholder := sh.PaletteState.Placeholder
+		if placeholder == "" || placeholder == trLang(model.LangZhHans, "palette.placeholder") || placeholder == trLang(model.LangEn, "palette.placeholder") {
+			return trLive(sh, "palette.placeholder")
+		}
+		return placeholder
 	}
 	baseListHeight := sh.PaletteState.Height
 	if baseListHeight <= 0 {
@@ -505,7 +511,7 @@ func renderCommandPalette(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:          sh.PaletteState.Open,
 		Size:          ModalSizeSearch,
-		A11yLabel:     label,
+		A11yLabel:     labelFn,
 		NoHeader:      true,
 		HideClose:     true,
 		NoBodyPadding: true,
@@ -656,14 +662,14 @@ func renderCommandPalette(sh *ShellUI) {
 			field.Children(func() {
 				renderIcon(sh, "magnifyingglass", svgSearch, 16, s.Palette.TextMuted)
 				in := ui.TextInput(sh.PaletteState.Query).
-					Placeholder(placeholder).
+					Placeholder(placeholderFn).
 					OnSubmit(func() {
 						if id := activeIDMemo.Peek(); id != "" {
 							chooseItem(id)
 						}
 					})
 				in.FocusRing(false)
-				in.Label(label).Style(
+				in.Label(labelFn).Style(
 					s.Grow(1),
 					s.MinWidth(0),
 					s.Height(s.Fill),
@@ -680,7 +686,7 @@ func renderCommandPalette(sh *ShellUI) {
 				// Right dynamic slot: searching indicator OR 20x20 clear button
 				ui.Dynamic(func() {
 					if searching.Get() {
-						ui.Text(tr(sh, "palette.searching")).Style(
+						ui.Text(trFn(sh, "palette.searching")).Style(
 							s.FontSize(12),
 							s.TextColor(s.Palette.TextMuted),
 							s.NoShrink(true),
@@ -689,8 +695,8 @@ func renderCommandPalette(sh *ShellUI) {
 					}
 					if sh.PaletteState.Query.Get() != "" {
 						ui.ButtonBase().
-							Label(tr(sh, "palette.clear_search")).
-							Tooltip(tr(sh, "palette.clear_search")).
+							Label(trFn(sh, "palette.clear_search")).
+							Tooltip(trFn(sh, "palette.clear_search")).
 							Style(
 								s.Size(20),
 								s.Radius(999),
@@ -758,7 +764,7 @@ func renderCommandPalette(sh *ShellUI) {
 
 			// Empty / async loading stage centered cleanly (zero 340px hole)
 			ui.Show(func() bool { return len(filteredItems.Get()) == 0 }, func() {
-				ui.Column().Label(tr(sh, "palette.empty_a11y")).Style(
+				ui.Column().Label(trFn(sh, "palette.empty_a11y")).Style(
 					s.Width(s.Fill),
 					s.Height(180),
 					s.Align(s.Center),
@@ -767,6 +773,7 @@ func renderCommandPalette(sh *ShellUI) {
 					s.Padding(16),
 				).Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						if searching.Get() {
 							ui.Text(tr(sh, "palette.searching_messages")).Role(ui.RoleStatus).Style(
 								s.TextColor(s.Palette.TextMuted),
@@ -788,7 +795,7 @@ func renderCommandPalette(sh *ShellUI) {
 					})
 				})
 			}, func() {
-				sv := ui.ScrollView().TrackScroll(scrollState).Label(tr(sh, "palette.list_a11y")).Style(
+				sv := ui.ScrollView().TrackScroll(scrollState).Label(trFn(sh, "palette.list_a11y")).Style(
 					s.Width(s.Fill),
 					s.Grow(1),
 					s.MinHeight(0),
@@ -1009,7 +1016,7 @@ func renderCommandPalette(sh *ShellUI) {
 				s.BorderColor(hairlineSubtleColor()),
 				s.NoShrink(true),
 			).Children(func() {
-				ui.Text(tr(sh, "palette.footer_hint")).Style(
+				ui.Text(trFn(sh, "palette.footer_hint")).Style(
 					s.FontSize(11),
 					s.TextColor(s.Palette.TextMuted),
 				)

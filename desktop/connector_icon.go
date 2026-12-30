@@ -52,7 +52,7 @@ func readAndValidateConnectorIconFile(path string) ([]byte, string, error) {
 		return nil, "", errors.New(tUI("conn_icon.err_invalid_file"))
 	}
 	if info.Size() > int64(protocol.MaxConnectorIconBytes) {
-		return nil, "", errors.New(model.T("conn_icon.err_too_large"))
+		return nil, "", errors.New(model.T("conn_icon.too_large"))
 	}
 	f, err := os.Open(path)
 	if err != nil {

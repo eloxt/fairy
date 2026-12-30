@@ -81,7 +81,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 									vals := botAvatar3DShader.NewValues()
 									drawBot3DLive(p, r, vals, pose)
 								})
-								ui.Text(item.Name+" ("+item.ID+")").Style(s.FontSize(11), s.TextColor(sub), s.SingleLine(true))
+								ui.Text(item.DisplayName()+" ("+item.ID+")").Style(s.FontSize(11), s.TextColor(sub), s.SingleLine(true))
 							})
 						}
 					})
@@ -127,7 +127,7 @@ func TestGenerateV217BotAvatar3DVerificationShots(t *testing.T) {
 									drawBot3DLive(p, r, vals, pose)
 								})
 							}
-							ui.Text(colPreset.Name).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
+							ui.Text(colPreset.DisplayName()).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
 							ui.Text(colPreset.ID).Style(s.FontSize(10), s.TextColor(sub), s.SingleLine(true))
 						})
 					}
@@ -622,7 +622,7 @@ func TestGenerateV2172VisualVerifySheet(t *testing.T) {
 									vals := botAvatar3DShader.NewValues()
 									drawBot3DLive(p, r, vals, pose)
 								})
-								ui.Text(item.Name+" ("+item.ID+")").Style(s.FontSize(11), s.TextColor(s.Hex("#555555")), s.SingleLine(true))
+								ui.Text(item.DisplayName()+" ("+item.ID+")").Style(s.FontSize(11), s.TextColor(s.Hex("#555555")), s.SingleLine(true))
 							})
 						}
 					})

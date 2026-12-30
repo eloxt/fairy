@@ -227,7 +227,7 @@ func modalInputStyle() s.Attr {
 }
 
 // modalField renders a top-aligned 12px Medium label above an input control.
-func modalField(label string, control func()) {
+func modalField[V ui.StringValue](label V, control func()) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
 		ui.Text(label).Style(
 			s.FontSize(12),
@@ -341,9 +341,8 @@ func peekTextAny(val any) string {
 }
 
 // primaryActionBtnDyn renders a V6.1 28px r7 primary action button with reactive label (e.g. "保存" / "保存中…").
-func primaryActionBtnDyn(_ *ShellUI, a11yLabel string, labelFn func() string, disabled any, onClick func()) ui.Element {
+func primaryActionBtnDyn[V ui.StringValue](_ *ShellUI, a11yLabel V, labelFn func() string, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
-		Label(a11yLabel).
 		Style(
 			s.MinHeight(28),
 			s.Padding(5, 13),
@@ -366,6 +365,11 @@ func primaryActionBtnDyn(_ *ShellUI, a11yLabel string, labelFn func() string, di
 				ui.Text(a11yLabel).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
 			}
 		})
+	if labelFn != nil {
+		btn.Label(labelFn)
+	} else {
+		btn.Label(a11yLabel)
+	}
 	bindDisabledAny(btn, disabled)
 	return btn
 }
@@ -468,7 +472,7 @@ func modalCopyButton(sh *ShellUI, idleLabel string, getText func() string, disab
 		Children(func() {
 			ui.Text(func() string {
 				if copied.Get() {
-					return tr(sh, "modal.copied_check")
+					return trLive(sh, "modal.copied_check")
 				}
 				return idleLabel
 			}).Style(
@@ -545,7 +549,7 @@ type ModalSpec struct {
 	Saving          *ui.Signal[bool]
 	OnClose         func() // overrides default close action on xmark click
 	IsNested        bool
-	A11yLabel       string
+	A11yLabel       any // optional: string, *ui.Signal[string], *ui.Memo[string], or func() string
 	NoHeader        bool // true for Spotlight (A-14)
 	NoBodyPadding   bool // true for Spotlight (A-14) / custom body layout
 	BackdropStyle   []s.Attr
@@ -593,8 +597,16 @@ func fairyModal(sh *ShellUI, spec ModalSpec) {
 		}
 		backdrop.Style(backdropAttrs...)
 
-		if spec.A11yLabel != "" {
-			panel.Label(spec.A11yLabel)
+		if spec.A11yLabel != nil {
+			if sVal, ok := spec.A11yLabel.(string); ok {
+				if sVal != "" {
+					panel.Label(sVal)
+				} else {
+					bindLabelAny(panel, spec.Title)
+				}
+			} else {
+				bindLabelAny(panel, spec.A11yLabel)
+			}
 		} else {
 			bindLabelAny(panel, spec.Title)
 		}
@@ -660,21 +672,24 @@ func fairyModal(sh *ShellUI, spec ModalSpec) {
 							spec.HeaderTrailing()
 						}
 						if !spec.HideClose {
-							closeBtn := renderIconButton(sh, tr(sh, "modal.close_dialog"), tr(sh, "common.close"), "xmark", svgClose, 13, false, func() {
-								if spec.Saving != nil && spec.Saving.Peek() {
-									return
-								}
-								if spec.OnClose != nil {
-									spec.OnClose()
-								} else {
-									spec.Open.Set(false)
+							ui.Dynamic(func() {
+								_ = activeUILang(sh)
+								closeBtn := renderIconButton(sh, tr(sh, "modal.close_dialog"), tr(sh, "common.close"), "xmark", svgClose, 13, false, func() {
+									if spec.Saving != nil && spec.Saving.Peek() {
+										return
+									}
+									if spec.OnClose != nil {
+										spec.OnClose()
+									} else {
+										spec.Open.Set(false)
+									}
+								})
+								// Keep close button keyboard-accessible (default TabStop); form modals explicitly
+								// call .Focus() on their first editable control so initial focus never lands on ×.
+								if spec.Saving != nil {
+									closeBtn.Disabled(spec.Saving)
 								}
 							})
-							// Keep close button keyboard-accessible (default TabStop); form modals explicitly
-							// call .Focus() on their first editable control so initial focus never lands on ×.
-							if spec.Saving != nil {
-								closeBtn.Disabled(spec.Saving)
-							}
 						}
 					})
 				}
@@ -778,7 +793,7 @@ type AlertSpec struct {
 	OnLeftAction        func()
 	Saving            *ui.Signal[bool]
 	IsNested          bool
-	A11yLabel         string
+	A11yLabel         any
 	OnDismiss         func() // invoked if closed via Esc (not button click)
 }
 
@@ -850,8 +865,16 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 		})
 
 		panel.Role(ui.RoleAlertDialog)
-		if spec.A11yLabel != "" {
-			panel.Label(spec.A11yLabel)
+		if spec.A11yLabel != nil {
+			if sVal, ok := spec.A11yLabel.(string); ok {
+				if sVal != "" {
+					panel.Label(sVal)
+				} else {
+					bindLabelAny(panel, spec.Title)
+				}
+			} else {
+				bindLabelAny(panel, spec.A11yLabel)
+			}
 		} else {
 			bindLabelAny(panel, spec.Title)
 		}

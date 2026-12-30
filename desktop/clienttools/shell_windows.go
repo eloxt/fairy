@@ -157,7 +157,7 @@ func buildPlatformShellCommand(shellPref, command string) (*exec.Cmd, string, er
 			cmd = exec.Command(cmdPath, "/C", command)
 			name = "cmd"
 		} else {
-			return nil, "", errors.New("未找到可用的 Windows Shell（powershell.exe / cmd.exe）")
+			return nil, "", errors.New(ctT("ct.shell.win_unavailable"))
 		}
 	}
 

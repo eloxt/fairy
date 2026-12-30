@@ -172,7 +172,7 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 
 	ui.Box().
 		Group().
-		Label(tr(sh, "table.container_a11y")).
+		Label(trFn(sh, "table.container_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.Position(s.Relative),
@@ -181,7 +181,7 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 			markdown.View(rawTableMD, innerOpts)
 
 			ui.Row().
-				Label(tr(sh, "table.toolbar_a11y")).
+				Label(trFn(sh, "table.toolbar_a11y")).
 				Style(
 					s.Position(s.Absolute),
 					s.Top(5),
@@ -206,8 +206,8 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 				).
 				Children(func() {
 					ui.ButtonBase().
-						Label(tr(sh, "table.copy_markdown")).
-						Tooltip(tr(sh, "table.copy_markdown")).
+						Label(trFn(sh, "table.copy_markdown")).
+						Tooltip(trFn(sh, "table.copy_markdown")).
 						Style(
 							s.Size(24),
 							s.Radius(6),
@@ -246,8 +246,8 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 						})
 
 					ui.ButtonBase().
-						Label(tr(sh, "table.export_csv")).
-						Tooltip(tr(sh, "table.export_csv")).
+						Label(trFn(sh, "table.export_csv")).
+						Tooltip(trFn(sh, "table.export_csv")).
 						Style(
 							s.Size(24),
 							s.Radius(6),

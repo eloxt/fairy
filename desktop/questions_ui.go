@@ -491,7 +491,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 						)
 					})
 					ui.Text(func() string {
-						return trf(sh, "question.selected_expand", answeredCountMemo.Get(), len(q.Questions))
+						return trfLive(sh, "question.selected_expand", answeredCountMemo.Get(), len(q.Questions))
 					}).Style(
 						s.FontSize(11.5),
 						s.TextColor(s.Palette.Accent),
@@ -521,7 +521,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 					if paginated {
 						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 							ui.Text(func() string {
-								return trf(sh, "question.page_header", pageIdx.Get()+1, len(q.Questions))
+								return trfLive(sh, "question.page_header", pageIdx.Get()+1, len(q.Questions))
 							}).Style(
 								s.FontSize(11.5),
 								s.FontWeight(s.Semibold),
@@ -529,7 +529,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 								tnumAttr(),
 							)
 							ui.Text(func() string {
-								return trf(sh, "question.answered_count", answeredCountMemo.Get(), len(q.Questions))
+								return trfLive(sh, "question.answered_count", answeredCountMemo.Get(), len(q.Questions))
 							}).Style(
 								s.FontSize(11),
 								s.TextColor(textTertiaryColor()),
@@ -539,9 +539,9 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 					} else {
 						ui.Text(func() string {
 							if len(q.Questions) > 1 {
-								return trf(sh, "question.multi_header", len(q.Questions), answeredCountMemo.Get(), len(q.Questions))
+								return trfLive(sh, "question.multi_header", len(q.Questions), answeredCountMemo.Get(), len(q.Questions))
 							}
-							return tr(sh, "question.single_header")
+							return trLive(sh, "question.single_header")
 						}).Style(
 							s.FontSize(11.5),
 							s.FontWeight(s.Medium),
@@ -643,7 +643,7 @@ func renderToolQuestionCard(sh *ShellUI, _ protocol.BotDTO, q protocol.ToolQuest
 									}).
 									Children(func() {
 										ui.Text(func() string {
-											return trf(sh, "question.next_progress", answeredCountMemo.Get(), len(q.Questions))
+											return trfLive(sh, "question.next_progress", answeredCountMemo.Get(), len(q.Questions))
 										}).Style(
 											s.FontSize(12),
 											s.FontWeight(s.Medium),

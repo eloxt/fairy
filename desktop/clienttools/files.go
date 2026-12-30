@@ -73,19 +73,19 @@ func buildAuthorizedDirs(rawDirs []string) []filesecurity.AuthorizedDir {
 func mapFileSecurityError(err error) (code string, msg string) {
 	switch {
 	case errors.Is(err, filesecurity.ErrNoAuthorizedDirs):
-		return "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法访问本地文件。"
+		return "no_authorized_dirs", ctT("ct.files.no_auth_dirs")
 	case errors.Is(err, filesecurity.ErrSensitiveFileBlocked):
-		return "sensitive_file_blocked", filesecurity.SensitiveBlockUserMessage
+		return "sensitive_file_blocked", ctT("ct.files.sensitive_blocked")
 	case errors.Is(err, filesecurity.ErrPathOutsideAuthorizedDirs):
-		return "path_denied", "目标路径不在已授权文件夹范围内，已拒绝访问。"
+		return "path_denied", ctT("ct.files.path_denied")
 	case errors.Is(err, filesecurity.ErrDirectoryRequired):
-		return "directory_required", "目标路径必须为已授权目录内的有效文件夹。"
+		return "directory_required", ctT("ct.files.dir_required")
 	case errors.Is(err, filesecurity.ErrInvalidPath):
-		return "invalid_path", "目标路径格式无效。"
+		return "invalid_path", ctT("ct.files.invalid_path")
 	case errors.Is(err, os.ErrNotExist):
-		return "not_found", "目标文件或目录不存在。"
+		return "not_found", ctT("ct.files.not_found")
 	default:
-		return "io_error", sanitizeFSError("访问本地文件", err)
+		return "io_error", sanitizeFSError(ctT("ct.fs.action_access"), err)
 	}
 }
 
@@ -112,7 +112,7 @@ type globHit struct {
 func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
 	dirs := buildAuthorizedDirs(cfg.AuthorizedDirs)
 	if len(dirs) == 0 {
-		return fileErrResult(req, "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法查找本地文件。")
+		return fileErrResult(req, "no_authorized_dirs", ctT("ct.files.glob_no_auth_dirs"))
 	}
 
 	var args struct {
@@ -122,7 +122,7 @@ func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 	if len(req.Arguments) > 0 {
 		if err := json.Unmarshal(req.Arguments, &args); err != nil {
-			return fileErrResult(req, "invalid_arguments", fmt.Sprintf("file_glob 参数格式无效：%v", err))
+			return fileErrResult(req, "invalid_arguments", ctTf("ct.files.glob_invalid_args", err))
 		}
 	}
 	pattern := strings.TrimSpace(args.Pattern)
@@ -180,7 +180,7 @@ func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req pro
 
 	for _, wr := range roots {
 		if ctx.Err() != nil {
-			return fileErrResult(req, "canceled", "查找本地文件已取消或超时。")
+			return fileErrResult(req, "canceled", ctT("ct.files.glob_canceled"))
 		}
 		info, statErr := os.Stat(wr.realPath)
 		if statErr != nil {
@@ -277,7 +277,7 @@ func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 
 	if ctx.Err() != nil {
-		return fileErrResult(req, "canceled", "查找本地文件已取消或超时。")
+		return fileErrResult(req, "canceled", ctT("ct.files.glob_canceled"))
 	}
 
 	sort.Slice(hits, func(i, j int) bool {
@@ -297,8 +297,8 @@ func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req pro
 			CallID:   req.CallID,
 			ToolName: "file_glob",
 			OK:       true,
-			Summary:  "未匹配到符合条件的本地文件",
-			Content:  "(未匹配到文件)",
+			Summary:  ctT("ct.files.glob_none_summary"),
+			Content:  ctT("ct.files.glob_none_content"),
 		}
 	}
 
@@ -307,10 +307,10 @@ func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req pro
 		fmt.Fprintf(&sb, "%s (%d B, %s)\n", h.displayPath, h.size, h.modTime.Format("2006-01-02 15:04"))
 	}
 	if totalMatched > len(hits) {
-		fmt.Fprintf(&sb, "...共匹配 %d 个文件，已按修改时间倒序展示前 %d 条。\n", totalMatched, len(hits))
+		sb.WriteString(ctTf("ct.files.glob_more", totalMatched, len(hits)))
 	}
 	if cappedScan {
-		sb.WriteString("（目录条目较多，已按安全扫描上限提前收敛结果）\n")
+		sb.WriteString(ctT("ct.files.glob_capped"))
 	}
 
 	out, _ := TruncateUTF83070(strings.TrimSpace(sb.String()), MaxLocalOutputRunes)
@@ -318,7 +318,7 @@ func (e *Executor) execFileGlob(ctx context.Context, cfg ConfigSnapshot, req pro
 		CallID:   req.CallID,
 		ToolName: "file_glob",
 		OK:       true,
-		Summary:  fmt.Sprintf("已找到 %d 个本地文件", len(hits)),
+		Summary:  ctPlural("ct.files.glob_found_one", "ct.files.glob_found_many", len(hits)),
 		Content:  out,
 	}
 }
@@ -339,7 +339,7 @@ type grepMatch struct {
 func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
 	dirs := buildAuthorizedDirs(cfg.AuthorizedDirs)
 	if len(dirs) == 0 {
-		return fileErrResult(req, "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法搜索本地文件。")
+		return fileErrResult(req, "no_authorized_dirs", ctT("ct.files.grep_no_auth_dirs"))
 	}
 
 	var args struct {
@@ -351,11 +351,11 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 		Limit         int    `json:"limit,omitempty"`
 	}
 	if err := json.Unmarshal(req.Arguments, &args); err != nil {
-		return fileErrResult(req, "invalid_arguments", fmt.Sprintf("file_grep 参数格式无效：%v", err))
+		return fileErrResult(req, "invalid_arguments", ctTf("ct.files.grep_invalid_args", err))
 	}
 	query := strings.TrimSpace(args.Query)
 	if query == "" {
-		return fileErrResult(req, "invalid_arguments", "file_grep 缺少必填参数 query。")
+		return fileErrResult(req, "invalid_arguments", ctT("ct.files.grep_missing_query"))
 	}
 	limit := args.Limit
 	if limit <= 0 || limit > maxGrepResults {
@@ -371,7 +371,7 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 	re, err := regexp.Compile(expr)
 	if err != nil {
-		return fileErrResult(req, "invalid_regex", fmt.Sprintf("无效的正则表达式：%v", err))
+		return fileErrResult(req, "invalid_regex", ctTf("ct.files.grep_invalid_regex", err))
 	}
 
 	type walkRoot struct {
@@ -407,7 +407,7 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 	scanned := 0
 	for _, wr := range roots {
 		if ctx.Err() != nil {
-			return fileErrResult(req, "canceled", "搜索本地文件已取消或超时。")
+			return fileErrResult(req, "canceled", ctT("ct.files.grep_canceled"))
 		}
 		info, statErr := os.Stat(wr.realPath)
 		if statErr != nil {
@@ -482,7 +482,7 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 
 	if ctx.Err() != nil {
-		return fileErrResult(req, "canceled", "搜索本地文件已取消或超时。")
+		return fileErrResult(req, "canceled", ctT("ct.files.grep_canceled"))
 	}
 
 	sort.Slice(candidates, func(i, j int) bool {
@@ -545,7 +545,7 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 	wg.Wait()
 
 	if ctx.Err() != nil {
-		return fileErrResult(req, "canceled", "搜索本地文件已取消或超时。")
+		return fileErrResult(req, "canceled", ctT("ct.files.grep_canceled"))
 	}
 
 	sort.Slice(matches, func(i, j int) bool {
@@ -560,8 +560,8 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 			CallID:   req.CallID,
 			ToolName: "file_grep",
 			OK:       true,
-			Summary:  "未检索到匹配内容",
-			Content:  "(未检索到匹配项)",
+			Summary:  ctT("ct.files.grep_none_summary"),
+			Content:  ctT("ct.files.grep_none_content"),
 		}
 	}
 
@@ -574,7 +574,7 @@ func (e *Executor) execFileGrep(ctx context.Context, cfg ConfigSnapshot, req pro
 		CallID:   req.CallID,
 		ToolName: "file_grep",
 		OK:       true,
-		Summary:  fmt.Sprintf("已检索到 %d 处匹配", len(matches)),
+		Summary:  ctPlural("ct.files.grep_found_one", "ct.files.grep_found_many", len(matches)),
 		Content:  out,
 	}
 }
@@ -632,7 +632,7 @@ func trimGrepLine(s string) string {
 func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
 	dirs := buildAuthorizedDirs(cfg.AuthorizedDirs)
 	if len(dirs) == 0 {
-		return fileErrResult(req, "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法读取本地文件。")
+		return fileErrResult(req, "no_authorized_dirs", ctT("ct.files.read_no_auth_dirs"))
 	}
 
 	var args struct {
@@ -643,11 +643,11 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 		PageEnd   int    `json:"page_end,omitempty"`
 	}
 	if err := json.Unmarshal(req.Arguments, &args); err != nil {
-		return fileErrResult(req, "invalid_arguments", fmt.Sprintf("file_read 参数格式无效：%v", err))
+		return fileErrResult(req, "invalid_arguments", ctTf("ct.files.read_invalid_args", err))
 	}
 	args.Path = strings.TrimSpace(args.Path)
 	if args.Path == "" {
-		return fileErrResult(req, "invalid_arguments", "file_read 缺少必填参数 path。")
+		return fileErrResult(req, "invalid_arguments", ctT("ct.files.read_missing_path"))
 	}
 
 	resolved, err := filesecurity.ResolveAndValidateFS(dirs, args.Path, filesecurity.ResolveOptions{AllowNonExistent: false})
@@ -663,13 +663,13 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 	raw, info, err := readRegularFileBounded(resolved.RealPath, localDocMaxBytes)
 	if err != nil {
 		if errors.Is(err, errLocalIsDir) {
-			return fileErrResult(req, "is_directory", "目标路径是一个文件夹，请使用 file_glob 列出其中文件。")
+			return fileErrResult(req, "is_directory", ctT("ct.files.read_is_dir"))
 		}
 		if errors.Is(err, errLocalNotRegular) {
-			return fileErrResult(req, "invalid_file", "目标路径不是普通文件，无法读取。")
+			return fileErrResult(req, "invalid_file", ctT("ct.files.read_not_regular"))
 		}
 		if errors.Is(err, errLocalFileTooLarge) {
-			return fileErrResult(req, "file_too_large", "目标文件超过 20 MiB 读取上限。")
+			return fileErrResult(req, "file_too_large", ctT("ct.files.read_too_large_20m"))
 		}
 		code, msg := mapFileSecurityError(err)
 		return fileErrResult(req, code, msg)
@@ -687,7 +687,7 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 			CallID:        req.CallID,
 			ToolName:      "file_read",
 			OK:            true,
-			Summary:       fmt.Sprintf("已读取图片 %s（%dx%d）", resolved.DisplayPath, w, h),
+			Summary:       ctTf("ct.files.read_img_summary", resolved.DisplayPath, w, h),
 			MediaType:     "image/jpeg",
 			ImageBase64:   base64.StdEncoding.EncodeToString(jpegBytes),
 			TargetRelPath: resolved.DisplayPath,
@@ -701,14 +701,14 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 			return fileErrResult(req, "pdf_parse_failed", pdfErr.Error())
 		}
 		if text == "" {
-			text = "(该 PDF 未提取到可选中文本，可能是纯扫描件或受加密保护)"
+			text = ctT("ct.files.read_pdf_empty")
 		}
 		out, trunc2 := TruncateUTF83070(text, MaxLocalRawOutputRunes)
 		return protocol.WSToolResultPayload{
 			CallID:          req.CallID,
 			ToolName:        "file_read",
 			OK:              true,
-			Summary:         fmt.Sprintf("已读取 PDF %s（共 %d 页）", resolved.DisplayPath, totalPages),
+			Summary:         ctTf("ct.files.read_pdf_summary", resolved.DisplayPath, totalPages),
 			Content:         out,
 			TargetRelPath:   resolved.DisplayPath,
 			OutputTruncated: truncated || trunc2,
@@ -722,14 +722,14 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 			return fileErrResult(req, "docx_parse_failed", docxErr.Error())
 		}
 		if text == "" {
-			text = "(Word 文档内容为空)"
+			text = ctT("ct.files.read_docx_empty")
 		}
 		out, trunc2 := TruncateUTF83070(text, MaxLocalRawOutputRunes)
 		return protocol.WSToolResultPayload{
 			CallID:          req.CallID,
 			ToolName:        "file_read",
 			OK:              true,
-			Summary:         fmt.Sprintf("已读取 Word 文档 %s", resolved.DisplayPath),
+			Summary:         ctTf("ct.files.read_docx_summary", resolved.DisplayPath),
 			Content:         out,
 			TargetRelPath:   resolved.DisplayPath,
 			OutputTruncated: truncated || trunc2,
@@ -738,14 +738,14 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 
 	// 4. Text / code / structured file branch
 	if int64(len(raw)) > maxTextReadBytes || info.Size() > maxTextReadBytes {
-		return fileErrResult(req, "file_too_large", "文本文件超过 10 MiB 读取上限。")
+		return fileErrResult(req, "file_too_large", ctT("ct.files.read_text_too_large"))
 	}
 	sniff := raw
 	if len(sniff) > textSniffBytes {
 		sniff = sniff[:textSniffBytes]
 	}
 	if bytes.IndexByte(sniff, 0) >= 0 {
-		return fileErrResult(req, "binary_file", "该文件为二进制格式，无法按文本直接读取。")
+		return fileErrResult(req, "binary_file", ctT("ct.files.read_binary"))
 	}
 
 	offset := args.Offset
@@ -771,8 +771,8 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 			CallID:        req.CallID,
 			ToolName:      "file_read",
 			OK:            true,
-			Summary:       fmt.Sprintf("已读取文件 %s（空文件）", resolved.DisplayPath),
-			Content:       "(文件为空)",
+			Summary:       ctTf("ct.files.read_empty_summary", resolved.DisplayPath),
+			Content:       ctT("ct.files.read_empty_content"),
 			TargetRelPath: resolved.DisplayPath,
 		}
 	}
@@ -783,8 +783,8 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 			CallID:        req.CallID,
 			ToolName:      "file_read",
 			OK:            true,
-			Summary:       fmt.Sprintf("文件 %s 共 %d 行", resolved.DisplayPath, totalLines),
-			Content:       fmt.Sprintf("起始行 %d 超出文件总行数（共 %d 行）。", offset, totalLines),
+			Summary:       ctTf("ct.files.read_lines_summary", resolved.DisplayPath, totalLines),
+			Content:       ctTf("ct.files.read_offset_oob", offset, totalLines),
 			TargetRelPath: resolved.DisplayPath,
 		}
 	}
@@ -794,12 +794,12 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 	}
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "# %s (行 %d-%d / 共 %d 行)\n", resolved.DisplayPath, startIdx+1, endIdx, totalLines)
+	sb.WriteString(ctTf("ct.files.read_header", resolved.DisplayPath, startIdx+1, endIdx, totalLines))
 	for i := startIdx; i < endIdx; i++ {
 		fmt.Fprintf(&sb, "L%04d: %s\n", i+1, lines[i])
 	}
 	if endIdx < totalLines {
-		fmt.Fprintf(&sb, "...（后续还有 %d 行，可传 offset=%d 继续读取）\n", totalLines-endIdx, endIdx+1)
+		sb.WriteString(ctTf("ct.files.read_more_lines", totalLines-endIdx, endIdx+1))
 	}
 
 	out, trunc := TruncateUTF83070(strings.TrimRight(sb.String(), "\n"), MaxLocalRawOutputRunes)
@@ -807,7 +807,7 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 		CallID:          req.CallID,
 		ToolName:        "file_read",
 		OK:              true,
-		Summary:         fmt.Sprintf("已读取 %s（第 %d-%d 行）", resolved.DisplayPath, startIdx+1, endIdx),
+		Summary:         ctTf("ct.files.read_range_summary", resolved.DisplayPath, startIdx+1, endIdx),
 		Content:         out,
 		TargetRelPath:   resolved.DisplayPath,
 		OutputTruncated: trunc,
@@ -818,14 +818,14 @@ func (e *Executor) execFileRead(ctx context.Context, cfg ConfigSnapshot, req pro
 
 func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
 	if ctx.Err() != nil {
-		return fileErrResult(req, "canceled", "文件写入已取消。")
+		return fileErrResult(req, "canceled", ctT("ct.files.write_canceled"))
 	}
 	dirs := buildAuthorizedDirs(cfg.AuthorizedDirs)
 	if len(dirs) == 0 {
-		return fileErrResult(req, "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法写入本地文件。")
+		return fileErrResult(req, "no_authorized_dirs", ctT("ct.files.write_no_auth_dirs"))
 	}
 	if !cfg.AllowFileWrite {
-		return fileErrResult(req, "disabled", "尚未开启文件写入权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。")
+		return fileErrResult(req, "disabled", ctT("ct.files.write_disabled"))
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id
 	// on actual file commits (never trust remote WS frame permission_mode to bypass local tiered mode).
@@ -833,7 +833,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 	if req.Mode != protocol.WSToolInvokeModeDryRunDiff &&
 		cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered &&
 		strings.TrimSpace(req.ApprovalID) == "" {
-		return fileErrResult(req, "approval_required", "当前处于分级授权模式，写入本地文件前需要先确认。")
+		return fileErrResult(req, "approval_required", ctT("ct.files.write_approval"))
 	}
 
 	var args struct {
@@ -842,14 +842,14 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		ExpectedHash string `json:"expected_hash,omitempty"`
 	}
 	if err := json.Unmarshal(req.Arguments, &args); err != nil {
-		return fileErrResult(req, "invalid_arguments", fmt.Sprintf("file_write 参数格式无效：%v", err))
+		return fileErrResult(req, "invalid_arguments", ctTf("ct.files.write_invalid_args", err))
 	}
 	args.Path = strings.TrimSpace(args.Path)
 	if args.Path == "" {
-		return fileErrResult(req, "invalid_arguments", "file_write 缺少必填参数 path。")
+		return fileErrResult(req, "invalid_arguments", ctT("ct.files.write_missing_path"))
 	}
 	if len(args.Content) > maxFileWriteBytes {
-		return fileErrResult(req, "content_too_large", "文件内容超过单次写入上限（最大 2 MiB）。")
+		return fileErrResult(req, "content_too_large", ctT("ct.files.write_too_large"))
 	}
 
 	resolved, err := filesecurity.ResolveAndValidateFS(dirs, args.Path, filesecurity.ResolveOptions{AllowNonExistent: true})
@@ -883,7 +883,7 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 
 	if st, statErr := os.Lstat(resolved.RealPath); statErr == nil {
 		if st.IsDir() {
-			return fileErrResult(req, "is_directory", "目标路径是一个文件夹，无法作为文件覆写。")
+			return fileErrResult(req, "is_directory", ctT("ct.files.write_is_dir"))
 		}
 		if st.Mode()&os.ModeSymlink != 0 {
 			// Verify symlink target is strictly inside authorized roots & not sensitive.
@@ -895,12 +895,12 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		rawOld, _, rErr := readRegularFileBounded(resolved.RealPath, maxTextReadBytes)
 		if rErr != nil {
 			if errors.Is(rErr, errLocalFileTooLarge) {
-				return fileErrResult(req, "file_too_large", "已有目标文件超过 10 MiB 覆写预检上限。")
+				return fileErrResult(req, "file_too_large", ctT("ct.files.write_existing_large"))
 			}
 			if errors.Is(rErr, errLocalNotRegular) {
-				return fileErrResult(req, "invalid_file", "目标路径不是普通文件，无法覆写。")
+				return fileErrResult(req, "invalid_file", ctT("ct.files.write_not_regular"))
 			}
-			return fileErrResult(req, "io_error", sanitizeFSError("读取已有文件", rErr))
+			return fileErrResult(req, "io_error", sanitizeFSError(ctT("ct.fs.action_read_existing"), rErr))
 		}
 		actualHash = sha256HexBytes(rawOld)
 		existingContent = string(rawOld)
@@ -910,11 +910,11 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		}
 		opKind = "overwrite"
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fileErrResult(req, "io_error", sanitizeFSError("检查目标文件", statErr))
+		return fileErrResult(req, "io_error", sanitizeFSError(ctT("ct.fs.action_check_target"), statErr))
 	}
 
 	if expectedHash != "" && actualHash != expectedHash {
-		return fileErrResult(req, "hash_mismatch", "目标文件在等待确认期间已被外部修改，已中止覆写以保护数据安全，请重新读取后再试。")
+		return fileErrResult(req, "hash_mismatch", ctT("ct.files.write_hash_mismatch"))
 	}
 
 	diff := ComputeUnifiedDiff(resolved.DisplayPath, existingContent, args.Content)
@@ -943,13 +943,13 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 			ExpectedHash:   actualHash,
 			RevealPath:     resolved.DisplayPath,
 			UIMeta:         uiMeta,
-			Summary:        fmt.Sprintf("预检通过：%s（+%d / -%d 行）", resolved.DisplayPath, diff.LinesAdded, diff.LinesRemoved),
+			Summary:        ctTf("ct.files.dry_run_summary", resolved.DisplayPath, diff.LinesAdded, diff.LinesRemoved),
 		}
 	}
 
 	// Commit: create parent directories inside authorized root, re-verify TOCTOU, then atomic write in same dir.
 	if err := os.MkdirAll(filepath.Dir(resolved.RealPath), 0o755); err != nil {
-		return fileErrResult(req, "io_error", sanitizeFSError("创建父目录", err))
+		return fileErrResult(req, "io_error", sanitizeFSError(ctT("ct.fs.action_mkdir"), err))
 	}
 	reResolved, err := filesecurity.ResolveAndValidateFS(dirs, args.Path, filesecurity.ResolveOptions{AllowNonExistent: true})
 	if err != nil {
@@ -961,11 +961,10 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 		return fileErrResult(req, code, msg)
 	}
 
-	verb := "新建"
+	summary := ctTf("ct.files.write_created_summary", reResolved.DisplayPath)
 	if opKind == "overwrite" {
-		verb = "覆写"
+		summary = ctTf("ct.files.write_overwrote_summary", reResolved.DisplayPath)
 	}
-	summary := fmt.Sprintf("已%s %s", verb, reResolved.DisplayPath)
 	uiMeta["target_rel_path"] = reResolved.DisplayPath
 	uiMeta["reveal_path"] = reResolved.DisplayPath
 	return protocol.WSToolResultPayload{
@@ -987,14 +986,14 @@ func (e *Executor) execFileWrite(ctx context.Context, cfg ConfigSnapshot, req pr
 
 func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req protocol.WSToolInvokePayload) protocol.WSToolResultPayload {
 	if ctx.Err() != nil {
-		return fileErrResult(req, "canceled", "文件编辑已取消。")
+		return fileErrResult(req, "canceled", ctT("ct.files.edit_canceled"))
 	}
 	dirs := buildAuthorizedDirs(cfg.AuthorizedDirs)
 	if len(dirs) == 0 {
-		return fileErrResult(req, "no_authorized_dirs", "尚未在设置中添加授权文件夹，无法编辑本地文件。")
+		return fileErrResult(req, "no_authorized_dirs", ctT("ct.files.edit_no_auth_dirs"))
 	}
 	if !cfg.AllowFileWrite {
-		return fileErrResult(req, "disabled", "尚未开启文件写入权限，请在「设置 → 权限 → 打开文件和运行任务」中开启。")
+		return fileErrResult(req, "disabled", ctT("ct.files.write_disabled"))
 	}
 	// Defense-in-depth (P1-1): in local tiered mode, unconditionally require a non-empty approval_id
 	// on actual file commits (never trust remote WS frame permission_mode to bypass local tiered mode).
@@ -1002,7 +1001,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 	if req.Mode != protocol.WSToolInvokeModeDryRunDiff &&
 		cfg.PermissionMode.Normalize() == protocol.ClientPermissionTiered &&
 		strings.TrimSpace(req.ApprovalID) == "" {
-		return fileErrResult(req, "approval_required", "当前处于分级授权模式，编辑本地文件前需要先确认。")
+		return fileErrResult(req, "approval_required", ctT("ct.files.edit_approval"))
 	}
 
 	var args struct {
@@ -1012,20 +1011,20 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		ExpectedHash string `json:"expected_hash,omitempty"`
 	}
 	if err := json.Unmarshal(req.Arguments, &args); err != nil {
-		return fileErrResult(req, "invalid_arguments", fmt.Sprintf("file_edit 参数格式无效：%v", err))
+		return fileErrResult(req, "invalid_arguments", ctTf("ct.files.edit_invalid_args", err))
 	}
 	args.Path = strings.TrimSpace(args.Path)
 	if args.Path == "" {
-		return fileErrResult(req, "invalid_arguments", "file_edit 缺少必填参数 path。")
+		return fileErrResult(req, "invalid_arguments", ctT("ct.files.edit_missing_path"))
 	}
 	if args.OldText == "" {
-		return fileErrResult(req, "invalid_arguments", "old_text 不能为空。")
+		return fileErrResult(req, "invalid_arguments", ctT("ct.files.edit_empty_old"))
 	}
 	if args.OldText == args.NewText {
-		return fileErrResult(req, "invalid_arguments", "old_text 与 new_text 完全一致，无需修改。")
+		return fileErrResult(req, "invalid_arguments", ctT("ct.files.edit_identical"))
 	}
 	if len(args.NewText) > maxFileWriteBytes {
-		return fileErrResult(req, "content_too_large", "替换内容超过单次写入上限（最大 2 MiB）。")
+		return fileErrResult(req, "content_too_large", ctT("ct.files.edit_repl_too_large"))
 	}
 
 	resolved, err := filesecurity.ResolveAndValidateFS(dirs, args.Path, filesecurity.ResolveOptions{AllowNonExistent: false})
@@ -1040,13 +1039,13 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 	rawOld, st, err := readRegularFileBounded(resolved.RealPath, maxFileWriteBytes)
 	if err != nil {
 		if errors.Is(err, errLocalIsDir) {
-			return fileErrResult(req, "is_directory", "目标路径是一个文件夹，无法编辑。")
+			return fileErrResult(req, "is_directory", ctT("ct.files.edit_is_dir"))
 		}
 		if errors.Is(err, errLocalNotRegular) {
-			return fileErrResult(req, "invalid_file", "目标路径不是普通文件，无法编辑。")
+			return fileErrResult(req, "invalid_file", ctT("ct.files.edit_not_regular"))
 		}
 		if errors.Is(err, errLocalFileTooLarge) {
-			return fileErrResult(req, "file_too_large", "目标文件超过 2 MiB 编辑上限。")
+			return fileErrResult(req, "file_too_large", ctT("ct.files.edit_file_too_large"))
 		}
 		code, msg := mapFileSecurityError(err)
 		return fileErrResult(req, code, msg)
@@ -1056,7 +1055,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		sniff = sniff[:textSniffBytes]
 	}
 	if bytes.IndexByte(sniff, 0) >= 0 {
-		return fileErrResult(req, "binary_file", "目标文件为二进制文件，不支持文本编辑。")
+		return fileErrResult(req, "binary_file", ctT("ct.files.edit_binary"))
 	}
 
 	actualHash := sha256HexBytes(rawOld)
@@ -1065,7 +1064,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		expectedHash = strings.TrimSpace(args.ExpectedHash)
 	}
 	if expectedHash != "" && actualHash != expectedHash {
-		return fileErrResult(req, "hash_mismatch", "目标文件在等待确认期间已被外部修改，已中止编辑以保护数据安全，请重新读取后再试。")
+		return fileErrResult(req, "hash_mismatch", ctT("ct.files.edit_hash_mismatch"))
 	}
 
 	oldContent := string(rawOld)
@@ -1074,7 +1073,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		return fileErrResult(req, matchErrCode, matchErrMsg)
 	}
 	if len(newContent) > maxFileWriteBytes {
-		return fileErrResult(req, "content_too_large", "编辑后文件体积超过 2 MiB 上限。")
+		return fileErrResult(req, "content_too_large", ctT("ct.files.edit_result_too_large"))
 	}
 
 	diff := ComputeUnifiedDiff(resolved.DisplayPath, oldContent, newContent)
@@ -1103,7 +1102,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 			ExpectedHash:   actualHash,
 			RevealPath:     resolved.DisplayPath,
 			UIMeta:         uiMeta,
-			Summary:        fmt.Sprintf("预检通过：%s（+%d / -%d 行）", resolved.DisplayPath, diff.LinesAdded, diff.LinesRemoved),
+			Summary:        ctTf("ct.files.dry_run_summary", resolved.DisplayPath, diff.LinesAdded, diff.LinesRemoved),
 		}
 	}
 
@@ -1136,7 +1135,7 @@ func (e *Executor) execFileEdit(ctx context.Context, cfg ConfigSnapshot, req pro
 		DiffPreview:    diff.DiffPreview,
 		RevealPath:     reResolved.DisplayPath,
 		UIMeta:         uiMeta,
-		Summary:        fmt.Sprintf("已修改 %s", reResolved.DisplayPath),
+		Summary:        ctTf("ct.files.edit_summary", reResolved.DisplayPath),
 	}
 }
 

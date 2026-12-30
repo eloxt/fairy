@@ -170,7 +170,7 @@ func renderIcon(_ *ShellUI, _ string, fallback *ui.SVG, size float32, color s.Co
 
 // renderBorderlessIconBtn creates a V6.0 native borderless toolbar icon button
 // (transparent at rest, translucent hover ink wash, Scale(0.98) press, HitSlop(3)).
-func renderBorderlessIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, boxSize, radius, iconSize float32, active bool, onClick func()) ui.Element {
+func renderBorderlessIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, boxSize, radius, iconSize float32, active bool, onClick func()) ui.Element {
 	fg := s.Palette.TextMuted
 	bg := s.Transparent
 	if active {
@@ -200,13 +200,13 @@ func renderBorderlessIconBtn(sh *ShellUI, label, tooltip, sfName string, fallbac
 }
 
 // renderIconButton creates a compact 26x26 r6 borderless micro icon button.
-func renderIconButton(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, size float32, active bool, onClick func()) ui.Element {
+func renderIconButton[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, size float32, active bool, onClick func()) ui.Element {
 	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 26, 6, size, active, onClick)
 }
 
 // renderCircleIconBtn creates a V6.0 borderless 28x28 r7 toolbar icon button (or subtle
 // floating optical pill when floatingShadow is requested).
-func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, active bool, floatingShadow bool, onClick func()) ui.Element {
+func renderCircleIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, iconSize float32, active bool, floatingShadow bool, onClick func()) ui.Element {
 	if !floatingShadow {
 		return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 28, 7, iconSize, active, onClick)
 	}
@@ -236,12 +236,12 @@ func renderCircleIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 }
 
 // renderSquareIconBtn creates a V6.0 borderless 26x26 r7 footer icon button.
-func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
+func renderSquareIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
 	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 26, 7, iconSize, false, onClick)
 }
 
 // renderRailIconBtn creates a V6.2 borderless 32x32 r8 minimalist icon button for the compact rail footer.
-func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
+func renderRailIconBtn[V1, V2 ui.StringValue](sh *ShellUI, label V1, tooltip V2, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Tooltip(tooltip).

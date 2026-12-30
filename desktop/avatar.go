@@ -103,7 +103,7 @@ func (sh *ShellUI) decodedAvatarBitmap(snap model.UserAvatarSnapshot) *ui.Bitmap
 // renderUserAvatarCircle renders the current user's circular avatar across Settings -> Account (64px)
 // and Sidebar expanded (30px) / compact 88px rail (32px) footers, staying synchronously reactive to
 // local uploads, removals, and multi-device UserEventUserUpdated SSE updates without blocking UI render.
-func renderUserAvatarCircle(sh *ShellUI, size float32, fontSize float32, label string) {
+func renderUserAvatarCircle[V ui.StringValue](sh *ShellUI, size float32, fontSize float32, label V) {
 	borderCol := s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.09))
 	fallbackBg := s.LightDark(s.Hex("#525252"), s.Hex("#3D3D3D"))
 
@@ -122,7 +122,12 @@ func renderUserAvatarCircle(sh *ShellUI, size float32, fontSize float32, label s
 			s.Justify(s.Center),
 			s.NoShrink(true),
 		)
-		if label != "" {
+		switch v := any(label).(type) {
+		case string:
+			if v != "" {
+				box.Label(v)
+			}
+		default:
 			box.Label(label)
 		}
 		if bmp != nil {

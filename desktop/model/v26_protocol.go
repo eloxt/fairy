@@ -62,7 +62,7 @@ func FormatUserOAuthStatusMeta(conn protocol.UserOAuthConnectorItemDTO) string {
 		if count < 0 {
 			count = 0
 		}
-		return Tf("conn.cap_connected_count", count)
+		return TCount(count, "conn.cap_connected_count_one", "conn.cap_connected_count", count)
 	case protocol.OAuthStatusNeedsReauth, protocol.OAuthStatusError:
 		return label
 	default:

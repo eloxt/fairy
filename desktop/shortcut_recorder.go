@@ -345,7 +345,9 @@ type shortcutSettingRowOpts struct {
 	sh              *ShellUI
 	id              string
 	title           string
+	titleKey        string
 	sub             string
+	subKey          string
 	sig             *ui.Signal[ui.KeyShortcut]
 	defaultShortcut ui.KeyShortcut
 	defaultAcc      string
@@ -381,11 +383,11 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 			if m := formatModifiersHeldForPlatform(mods, opts.platformName); m != "" {
 				return m
 			}
-			return tr(opts.sh, "shortcut.recording")
+			return trLive(opts.sh, "shortcut.recording")
 		}
 		ks := opts.sig.Get()
 		if ks.IsZero() {
-			return tr(opts.sh, "shortcut.unassigned")
+			return trLive(opts.sh, "shortcut.unassigned")
 		}
 		return formatKeyShortcutForPlatform(ks, opts.platformName)
 	})
@@ -425,6 +427,20 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 		}
 	}
 
+	titleFn := func() string {
+		if opts.titleKey != "" {
+			return trLive(opts.sh, opts.titleKey)
+		}
+		return opts.title
+	}
+	subFn := func() string {
+		if opts.subKey != "" {
+			return trLive(opts.sh, opts.subKey)
+		}
+		return opts.sub
+	}
+	hasSub := opts.subKey != "" || strings.TrimSpace(opts.sub) != ""
+
 	ui.Row().
 		Group().
 		Style(
@@ -437,9 +453,9 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 		).
 		Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				ui.Text(opts.title).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-				if strings.TrimSpace(opts.sub) != "" {
-					ui.Text(opts.sub).Style(typoCaption(), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+				ui.Text(titleFn).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+				if hasSub {
+					ui.Text(subFn).Style(typoCaption(), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 				}
 			})
 
@@ -447,7 +463,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 				// 1. On-demand "重置"/"Reset" button: rendered ONLY when current value != platform default (including unassigned).
 				ui.Show(isCustom, func() {
 					ui.ButtonBase().
-						Label(trf(opts.sh, "shortcut.reset_a11y", opts.title)).
+						Label(func() string { return trfLive(opts.sh, "shortcut.reset_a11y", titleFn()) }).
 						Style(
 							s.Padding(3, 6),
 							s.Radius(6),
@@ -461,7 +477,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 							opts.sig.Set(opts.defaultShortcut)
 						}).
 						Children(func() {
-							ui.Text(tr(opts.sh, "shortcut.reset")).Style(
+							ui.Text(trFn(opts.sh, "shortcut.reset")).Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.TextMuted),
@@ -475,8 +491,8 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 					ui.Box().
 						Group().
 						Role(ui.RoleButton).
-						Label(trf(opts.sh, "shortcut.cancel_rec_a11y", opts.title)).
-						Tooltip(tr(opts.sh, "shortcut.cancel_rec_tip")).
+						Label(func() string { return trfLive(opts.sh, "shortcut.cancel_rec_a11y", titleFn()) }).
+						Tooltip(trFn(opts.sh, "shortcut.cancel_rec_tip")).
 						Style(
 							s.Size(24),
 							s.Radius(6),
@@ -504,8 +520,8 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 					ui.Box().
 						Group().
 						Role(ui.RoleButton).
-						Label(trf(opts.sh, "shortcut.clear_a11y", opts.title)).
-						Tooltip(tr(opts.sh, "shortcut.clear_tip")).
+						Label(func() string { return trfLive(opts.sh, "shortcut.clear_a11y", titleFn()) }).
+						Tooltip(trFn(opts.sh, "shortcut.clear_tip")).
 						Style(
 							s.Size(24),
 							s.Radius(6),
@@ -539,7 +555,7 @@ func renderShortcutSettingRow(opts shortcutSettingRowOpts) {
 					Ref(&capsuleEl).
 					Focusable().
 					Role(ui.RoleButton).
-					Label(trf(opts.sh, "shortcut.capsule_a11y", opts.title)).
+					Label(func() string { return trfLive(opts.sh, "shortcut.capsule_a11y", titleFn()) }).
 					Value(shownText).
 					Style(
 						s.Height(28),

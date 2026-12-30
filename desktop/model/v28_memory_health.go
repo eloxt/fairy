@@ -149,7 +149,7 @@ func FormatMemoryExtractHealth(h *protocol.MemoryExtractHealthDTO, loc *time.Loc
 	case MemoryExtractHealthStateDegraded:
 		return MemoryExtractHealthPresentation{
 			State:               MemoryExtractHealthStateDegraded,
-			StatusText:          Tf("admin.memory_health.consecutive_failures", h.ConsecutiveFailures),
+			StatusText:          TCount(h.ConsecutiveFailures, "admin.memory_health.consecutive_failures_one", "admin.memory_health.consecutive_failures", h.ConsecutiveFailures),
 			Reason:              normalizeHealthReason(h.LastErrorSummary),
 			ConsecutiveFailures: h.ConsecutiveFailures,
 		}

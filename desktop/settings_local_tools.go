@@ -2,7 +2,6 @@ package main
 
 import (
 	"slices"
-	"strings"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -249,8 +248,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		}()
 	}
 
-	ui.Column().Label(tr(sh, "local_tools.page_a11y")).Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text(tr(sh, "settings.tab.permissions")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+	ui.Column().Label(trFn(sh, "local_tools.page_a11y")).Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+		ui.Text(trFn(sh, "settings.tab.permissions")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return pageErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pageErr)
@@ -258,13 +257,13 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 1: 授权模式 (0 internal dividers)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "local_tools.sec_mode"), nil)
+			sectionHeader(trFn(sh, "local_tools.sec_mode"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Padding(12), s.Gap(10)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(10)).Children(func() {
 						renderPermissionModeOption(
-							tr(sh, "local_tools.mode_tiered_title"),
-							tr(sh, "local_tools.mode_tiered_desc"),
+							trFn(sh, "local_tools.mode_tiered_title"),
+							trFn(sh, "local_tools.mode_tiered_desc"),
 							func() bool { return permModeMemo.Get() == protocol.ClientPermissionTiered },
 							func() {
 								if sh.App.LocalTools.Peek().PermissionMode.Normalize() != protocol.ClientPermissionTiered {
@@ -275,8 +274,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 							},
 						)
 						renderPermissionModeOption(
-							tr(sh, "local_tools.mode_allow_all_title"),
-							tr(sh, "local_tools.mode_allow_all_desc"),
+							trFn(sh, "local_tools.mode_allow_all_title"),
+							trFn(sh, "local_tools.mode_allow_all_desc"),
 							func() bool { return permModeMemo.Get() == protocol.ClientPermissionAllowAll },
 							func() {
 								if sh.App.LocalTools.Peek().PermissionMode.Normalize() != protocol.ClientPermissionAllowAll {
@@ -298,17 +297,17 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 							s.Gap(12),
 						).Children(func() {
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-								ui.Text(tr(sh, "local_tools.high_risk_title")).Style(
+								ui.Text(trFn(sh, "local_tools.high_risk_title")).Style(
 									s.FontSize(13),
 									s.FontWeight(s.Medium),
 									s.TextColor(s.Palette.Text),
 								)
-								ui.Text(tr(sh, "local_tools.high_risk_sub")).Style(
+								ui.Text(trFn(sh, "local_tools.high_risk_sub")).Style(
 									s.FontSize(11.5),
 									s.TextColor(s.Palette.TextMuted),
 								)
 							})
-							fairySwitch(confirmHighRiskSig, "").Label(tr(sh, "local_tools.high_risk_title"))
+							fairySwitch(confirmHighRiskSig, "").Label(trFn(sh, "local_tools.high_risk_title"))
 						})
 					})
 				})
@@ -317,7 +316,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 1.5: 瞬时悬浮问感知 (V2.5-B)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "local_tools.sec_quickchat"), nil)
+			sectionHeader(trFn(sh, "local_tools.sec_quickchat"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					ui.Row().Style(
@@ -329,12 +328,12 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Gap(14),
 					).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-							ui.Text(tr(sh, "local_tools.qc_auto_title")).Style(
+							ui.Text(trFn(sh, "local_tools.qc_auto_title")).Style(
 								s.FontSize(13.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Text),
 							)
-							ui.Text(tr(sh, "local_tools.qc_auto_sub")).Style(
+							ui.Text(trFn(sh, "local_tools.qc_auto_sub")).Style(
 								s.FontSize(11.5),
 								s.TextColor(s.Palette.TextMuted),
 								s.LineHeight(1.45),
@@ -347,8 +346,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											return
 										}
 										ui.Row().Style(s.Padding(2, 0, 0, 0), s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
-											statusPill(tr(sh, "local_tools.ax_not_granted"), reauthBadgeTextColor(), reauthBadgeBgColor())
-											ghostActionBtn(sh, tr(sh, "quickchat.open_sys_settings"), func() {
+											statusPill(trFn(sh, "local_tools.ax_not_granted"), reauthBadgeTextColor(), reauthBadgeBgColor())
+											ghostActionBtn(sh, trFn(sh, "quickchat.open_sys_settings"), func() {
 												opener := sh.OpenAccessibilitySettings
 												if opener == nil {
 													opener = quickchat.NewNativeProber().OpenAccessibilitySettings
@@ -361,7 +360,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							}
 						})
-						fairySwitch(quickChatAutoCtxSig, "").Label(tr(sh, "local_tools.qc_auto_title"))
+						fairySwitch(quickChatAutoCtxSig, "").Label(trFn(sh, "local_tools.qc_auto_title"))
 					})
 				})
 			})
@@ -369,7 +368,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 2: 屏幕与剪贴板
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "local_tools.sec_screen_clip"), nil)
+			sectionHeader(trFn(sh, "local_tools.sec_screen_clip"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					ui.Row().Style(
@@ -381,7 +380,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Gap(14),
 					).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
-							ui.Text(tr(sh, "local_tools.allow_screen_title")).Style(
+							ui.Text(trFn(sh, "local_tools.allow_screen_title")).Style(
 								s.FontSize(13.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Text),
@@ -396,10 +395,10 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									ui.Column().Style(s.Gap(4)).Children(func() {
 										ui.Row().Style(s.Align(s.Center), s.Wrap(true), s.Gap(8)).Children(func() {
 											if st.Granted {
-												statusPill(tr(sh, "local_tools.screen_granted"), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
+												statusPill(trFn(sh, "local_tools.screen_granted"), activeNeutralBadgeTextColor(), activeNeutralBadgeBgColor())
 											} else {
-												statusPill(tr(sh, "local_tools.screen_not_granted"), reauthBadgeTextColor(), reauthBadgeBgColor())
-												ghostActionBtn(sh, tr(sh, "quickchat.open_sys_settings"), func() {
+												statusPill(trFn(sh, "local_tools.screen_not_granted"), reauthBadgeTextColor(), reauthBadgeBgColor())
+												ghostActionBtn(sh, trFn(sh, "quickchat.open_sys_settings"), func() {
 													openedScreenSettings.Set(true)
 													opener := sh.OpenScreenRecordingSettings
 													if opener == nil {
@@ -411,7 +410,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											}
 										})
 										if !st.Granted || opened {
-											ui.Text(tr(sh, "local_tools.screen_restart_hint")).Style(
+											ui.Text(trFn(sh, "local_tools.screen_restart_hint")).Style(
 												s.FontSize(11.5),
 												s.TextColor(textTertiaryColor()),
 												s.LineHeight(1.4),
@@ -421,13 +420,13 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							}
 						})
-						fairySwitch(allowScreenSig, "").Label(tr(sh, "local_tools.allow_screen_title"))
+						fairySwitch(allowScreenSig, "").Label(trFn(sh, "local_tools.allow_screen_title"))
 					})
 
 					insetGroupDivider()
 
-					insetRow(tr(sh, "local_tools.allow_clip_title"), tr(sh, "local_tools.allow_clip_sub"), false, func() {
-						fairySwitch(allowClipboardSig, "").Label(tr(sh, "local_tools.allow_clip_title"))
+					insetRow(trFn(sh, "local_tools.allow_clip_title"), trFn(sh, "local_tools.allow_clip_sub"), false, func() {
+						fairySwitch(allowClipboardSig, "").Label(trFn(sh, "local_tools.allow_clip_title"))
 					})
 				})
 			})
@@ -435,7 +434,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 		// Section 4: 操作 (V6.2 unified "打开文件和运行任务" + 授权文件夹 in a single insetGroup)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "local_tools.sec_actions"), nil)
+			sectionHeader(trFn(sh, "local_tools.sec_actions"), nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
 					// Top row: unified master switch
@@ -448,12 +447,12 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Gap(14),
 					).Children(func() {
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-							ui.Text(tr(sh, "local_tools.actions_title")).Style(
+							ui.Text(trFn(sh, "local_tools.actions_title")).Style(
 								s.FontSize(13.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Text),
 							)
-							ui.Text(tr(sh, "local_tools.actions_sub")).Style(
+							ui.Text(trFn(sh, "local_tools.actions_sub")).Style(
 								s.FontSize(12),
 								s.TextColor(s.Palette.TextMuted),
 								s.LineHeight(1.45),
@@ -465,12 +464,12 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									s.Wrap(true),
 									s.Gap(8),
 								).Children(func() {
-									ui.Text(tr(sh, "local_tools.legacy_partial_note")).Style(
+									ui.Text(trFn(sh, "local_tools.legacy_partial_note")).Style(
 										s.FontSize(11.5),
 										s.TextColor(textTertiaryColor()),
 										s.LineHeight(1.4),
 									)
-									ghostActionBtn(sh, tr(sh, "local_tools.legacy_disable_btn"), func() {
+									ghostActionBtn(sh, trFn(sh, "local_tools.legacy_disable_btn"), func() {
 										if err := sh.App.DisableAllActions(); err != nil {
 											pageErr.Set(trfPeek(sh, "local_tools.save_failed", err.Error()))
 											return
@@ -480,7 +479,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								})
 							})
 						})
-						fairySwitch(actionsUnifiedSig, "").Label(tr(sh, "local_tools.actions_title"))
+						fairySwitch(actionsUnifiedSig, "").Label(trFn(sh, "local_tools.actions_title"))
 					})
 
 					insetGroupDivider()
@@ -493,12 +492,12 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 						s.Justify(s.SpaceBetween),
 						s.Gap(12),
 					).Children(func() {
-						ui.Text(tr(sh, "local_tools.auth_dirs_header")).Style(
+						ui.Text(trFn(sh, "local_tools.auth_dirs_header")).Style(
 							s.FontSize(12.5),
 							s.FontWeight(s.Semibold),
 							s.TextColor(s.Palette.TextMuted),
 						)
-						ghostActionBtn(sh, tr(sh, "local_tools.add_dir_btn"), doPickDirs)
+						ghostActionBtn(sh, trFn(sh, "local_tools.add_dir_btn"), doPickDirs)
 					})
 
 					ui.Dynamic(func() {
@@ -518,7 +517,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											s.Radius(8),
 											s.Padding(10, 12),
 										).Children(func() {
-											ui.Text(tr(sh, "local_tools.dirs_empty_enabled")).Style(
+											ui.Text(trFn(sh, "local_tools.dirs_empty_enabled")).Style(
 												s.FontSize(12),
 												s.TextColor(s.Palette.TextMuted),
 												s.LineHeight(1.5),
@@ -528,7 +527,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 									return
 								}
 								ui.Box().Style(s.Width(s.Fill), s.Padding(12, 16, 16, 16), s.Align(s.Center)).Children(func() {
-									ui.Text(tr(sh, "local_tools.dirs_empty_disabled")).Style(
+									ui.Text(trFn(sh, "local_tools.dirs_empty_disabled")).Style(
 										s.FontSize(12),
 										s.TextColor(textTertiaryColor()),
 										s.LineHeight(1.5),
@@ -566,7 +565,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 											s.SingleLine(true),
 										)
 									})
-									textLinkBtn(tr(sh, "common.remove"), s.Palette.Danger, func() {
+									textLinkBtn(trFn(sh, "common.remove"), s.Palette.Danger, func() {
 										if err := sh.App.RemoveAuthorizedDir(d); err != nil {
 											pageErr.Set(trfPeek(sh, "local_tools.remove_dir_failed", err.Error()))
 										}
@@ -582,14 +581,14 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 
 	// Modal 1: First-time "全部允许" risk confirmation alert (B-08, auto BindBlockingModal)
 	fairyAlert(sh, AlertSpec{
-		Open:         allowAllConfirmOpen,
-		Severity:     AlertConfirm,
-		Icon:         svgShield,
-		A11yLabel:    tr(sh, "local_tools.allow_all_modal_a11y"),
-		Title:        tr(sh, "local_tools.allow_all_title"),
-		Message:      tr(sh, "local_tools.allow_all_msg"),
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "local_tools.confirm_enable"),
+		Open:           allowAllConfirmOpen,
+		Severity:       AlertConfirm,
+		Icon:           svgShield,
+		A11yLabel:      trFn(sh, "local_tools.allow_all_modal_a11y"),
+		Title:          trFn(sh, "local_tools.allow_all_title"),
+		Message:        trFn(sh, "local_tools.allow_all_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "local_tools.confirm_enable"),
 		OnPrimary: func() {
 			saveConfig(func(cfg *model.LocalToolsConfig) {
 				cfg.PermissionMode = protocol.ClientPermissionAllowAll
@@ -604,16 +603,16 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		}
 	}
 	fairyAlert(sh, AlertSpec{
-		Open:         actionsConfirmOpen,
-		Severity:     AlertWarning,
-		Icon:         svgAlert,
-		A11yLabel:    tr(sh, "local_tools.actions_modal_a11y"),
-		Title:        tr(sh, "local_tools.actions_modal_title"),
-		Message:      tr(sh, "local_tools.actions_modal_msg"),
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "local_tools.confirm_enable"),
-		OnCancel:     resetActionsSwitch,
-		OnDismiss:    resetActionsSwitch,
+		Open:           actionsConfirmOpen,
+		Severity:       AlertWarning,
+		Icon:           svgAlert,
+		A11yLabel:      trFn(sh, "local_tools.actions_modal_a11y"),
+		Title:          trFn(sh, "local_tools.actions_modal_title"),
+		Message:        trFn(sh, "local_tools.actions_modal_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "local_tools.confirm_enable"),
+		OnCancel:       resetActionsSwitch,
+		OnDismiss:      resetActionsSwitch,
 		OnPrimary: func() {
 			saveConfig(func(cfg *model.LocalToolsConfig) {
 				cfg.AllowFileWrite = true
@@ -625,7 +624,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	})
 }
 
-func renderPermissionModeOption(title, desc string, selected func() bool, onSelect func()) {
+func renderPermissionModeOption[V ui.StringValue](title, desc V, selected func() bool, onSelect func()) {
 	ui.ButtonBase().
 		Label(title).
 		Style(
@@ -672,12 +671,12 @@ func renderPermissionModeOption(title, desc string, selected func() bool, onSele
 				})
 			})
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-				ui.Text(strings.TrimSpace(title)).Style(
+				ui.Text(title).Style(
 					s.FontSize(13.5),
 					s.FontWeight(s.Semibold),
 					s.TextColor(s.Palette.Text),
 				)
-				ui.Text(strings.TrimSpace(desc)).Style(
+				ui.Text(desc).Style(
 					s.FontSize(12),
 					s.TextColor(s.Palette.TextMuted),
 					s.LineHeight(1.45),

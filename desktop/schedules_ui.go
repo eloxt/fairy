@@ -305,7 +305,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 								if completedExpanded.Get() {
 									prefix = "▾ "
 								}
-								return trf(sh, "sched.completed_group", prefix, len(completedList))
+								return trfLive(sh, "sched.completed_group", prefix, len(completedList))
 							}).Style(
 								s.FontSize(12),
 								s.FontWeight(s.Medium),
@@ -335,7 +335,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 	fairyModal(sh, ModalSpec{
 		Open:       modalOpen,
 		Size:       ModalSizeSM,
-		Title:      func() string { return tr(sh, "sched.detail_title") },
+		Title:      func() string { return trLive(sh, "sched.detail_title") },
 		Scrollable: true,
 		Saving:     modalSaving,
 		Body: func(_ ui.Element) {
@@ -465,9 +465,9 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 					func() {
 						primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 							if modalSaving.Get() {
-								return tr(sh, "common.saving")
+								return trLive(sh, "common.saving")
 							}
-							return tr(sh, "common.save")
+							return trLive(sh, "common.save")
 						}, saveDisabled, submitDetailEdit)
 					},
 				)
@@ -481,15 +481,15 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		Severity: AlertDestructive,
 		Icon:     svgTrash,
 		IsNested: true,
-		Title:    func() string { return tr(sh, "sched.delete_title") },
+		Title:    func() string { return trLive(sh, "sched.delete_title") },
 		Message: func() string {
 			if t := deleteTarget.Get(); t != nil {
-				return trf(sh, "sched.delete_msg_named", truncateText(scheduleCardDisplayText(sh, *t), 28))
+				return trfLive(sh, "sched.delete_msg_named", truncateText(scheduleCardDisplayText(sh, *t), 28))
 			}
-			return tr(sh, "sched.delete_msg_default")
+			return trLive(sh, "sched.delete_msg_default")
 		},
-		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-		PrimaryLabelFn: func() string { return tr(sh, "sched.delete_btn") },
+		CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return trLive(sh, "sched.delete_btn") },
 		OnPrimary: func() {
 			target := deleteTarget.Peek()
 			if target == nil {

@@ -170,13 +170,13 @@ func ApplyExifOrientation(img image.Image, orient int) image.Image {
 func DecodeImageUpright(data []byte) (image.Image, string, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, "", fmt.Errorf("图片元数据解析失败：%w", err)
+		return nil, "", ctWrapErr("ct.doc.img_meta_fail", err)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, "", errors.New("图片尺寸无效")
+		return nil, "", errors.New(ctT("ct.doc.img_invalid_size"))
 	}
 	if cfg.Width > localImageMaxDim || cfg.Height > localImageMaxDim || int64(cfg.Width)*int64(cfg.Height) > localImageMaxPixels {
-		return nil, "", fmt.Errorf("图片分辨率过大（%dx%d），已拒绝解码以防止内存溢出", cfg.Width, cfg.Height)
+		return nil, "", errors.New(ctTf("ct.doc.img_too_large", cfg.Width, cfg.Height))
 	}
 	img, format, err := image.Decode(bytes.NewReader(data))
 	if err != nil {

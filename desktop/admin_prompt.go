@@ -660,7 +660,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 								s.Background(s.Palette.Warning),
 								s.NoShrink(true),
 							)
-							ui.Text(func() string { return tr(sh, "admin_prompt.unsaved_changes") }).Style(
+							ui.Text(func() string { return trLive(sh, "admin_prompt.unsaved_changes") }).Style(
 								s.FontSize(11.5),
 								s.FontWeight(s.Medium),
 								s.TextColor(s.Palette.Warning),
@@ -698,7 +698,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 							resetModalOpen.Set(true)
 						}).
 						Children(func() {
-							ui.Text(func() string { return tr(sh, "admin_prompt.reset_default_btn") }).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+							ui.Text(func() string { return trLive(sh, "admin_prompt.reset_default_btn") }).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 						})
 					resetBtn.Disabled(resetDisabledMemo)
 				})
@@ -715,7 +715,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 
 			ui.Column().Style(s.Width(s.Fill), s.Padding(10, 16), s.Gap(7)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-					ui.Text(func() string { return tr(sh, "admin_prompt.available_ph") }).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+					ui.Text(func() string { return trLive(sh, "admin_prompt.available_ph") }).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
@@ -1010,9 +1010,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 				Children(func() {
 					ui.Text(func() string {
 						if savingSig.Get() {
-							return tr(sh, "common.saving")
+							return trLive(sh, "common.saving")
 						}
-						return tr(sh, "admin_prompt.save_btn")
+						return trLive(sh, "admin_prompt.save_btn")
 					}).Style(
 						s.FontSize(12.5),
 						s.FontWeight(s.Medium),
@@ -1027,9 +1027,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:  previewModalOpen,
 		Size:  ModalSizeXL,
-		Title: func() string { return tr(sh, "admin_prompt.preview_title") },
+		Title: func() string { return trLive(sh, "admin_prompt.preview_title") },
 		Subtitle: func() string {
-			return trf(sh, "admin_prompt.preview_sub",
+			return trfLive(sh, "admin_prompt.preview_sub",
 				sampleBotName(),
 				sampleTimezone(),
 				time.Now().Format("2006-01-02"),
@@ -1088,7 +1088,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 		},
 		FooterPrimary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.close"), func() string { return tr(sh, "common.close") }, false, func() {
+			ghostActionBtnDisabled(sh, tr(sh, "common.close"), func() string { return trLive(sh, "common.close") }, false, func() {
 				previewModalOpen.Set(false)
 			})
 		},
@@ -1102,16 +1102,16 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		for _, issue := range ws {
 			lines = append(lines, "• "+localizedPromptIssueMessage(sh, issue))
 		}
-		lines = append(lines, tr(sh, "admin_prompt.warn_confirm_tail"))
+		lines = append(lines, trLive(sh, "admin_prompt.warn_confirm_tail"))
 		return strings.Join(lines, "\n")
 	})
 	fairyAlert(sh, AlertSpec{
 		Open:           warningConfirmOpen,
 		Severity:       AlertWarning,
-		Title:          func() string { return tr(sh, "admin_prompt.warn_confirm_title") },
+		Title:          func() string { return trLive(sh, "admin_prompt.warn_confirm_title") },
 		Message:        warningMsgMemo,
-		CancelLabelFn:  func() string { return tr(sh, "admin_prompt.warn_confirm_cancel") },
-		PrimaryLabelFn: func() string { return tr(sh, "admin_prompt.warn_confirm_primary") },
+		CancelLabelFn:  func() string { return trLive(sh, "admin_prompt.warn_confirm_cancel") },
+		PrimaryLabelFn: func() string { return trLive(sh, "admin_prompt.warn_confirm_primary") },
 		OnPrimary: func() {
 			executeSave()
 		},
@@ -1121,10 +1121,10 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:   resetModalOpen,
 		Size:   ModalSizeSM,
-		Title:  func() string { return tr(sh, "admin_prompt.reset_modal_title") },
+		Title:  func() string { return trLive(sh, "admin_prompt.reset_modal_title") },
 		Saving: resettingSig,
 		Body: func(_ ui.Element) {
-			ui.Text(func() string { return tr(sh, "admin_prompt.reset_modal_desc") }).Style(
+			ui.Text(func() string { return trLive(sh, "admin_prompt.reset_modal_desc") }).Style(
 				s.FontSize(12.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.LineHeight(1.5),
@@ -1142,7 +1142,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		},
 		FooterLeft: func() {
 			ghostActionBtnDisabled(sh, tr(sh, "admin_prompt.reset_fill_draft"), func() string {
-				return tr(sh, "admin_prompt.reset_fill_draft")
+				return trLive(sh, "admin_prompt.reset_fill_draft")
 			}, resettingSig, func() {
 				draftSig.Set(defaultTemplateText())
 				conflictMsgSig.Set("")
@@ -1154,7 +1154,7 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		},
 		FooterSecondary: func() {
 			cancelBtn := ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string {
-				return tr(sh, "common.cancel")
+				return trLive(sh, "common.cancel")
 			}, resettingSig, func() {
 				resetModalOpen.Set(false)
 			})
@@ -1163,9 +1163,9 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "admin_prompt.reset_and_save"), func() string {
 				if resettingSig.Get() {
-					return tr(sh, "admin_prompt.resetting")
+					return trLive(sh, "admin_prompt.resetting")
 				}
-				return tr(sh, "admin_prompt.reset_and_save")
+				return trLive(sh, "admin_prompt.reset_and_save")
 			}, resettingSig, func() {
 				executeReset()
 			})

@@ -61,7 +61,7 @@ func renderSidebar(sh *ShellUI) {
 		}()
 	}
 
-	col := ui.Column().Label(tr(sh, "sidebar.panel_a11y")).Style(
+	col := ui.Column().Label(trFn(sh, "sidebar.panel_a11y")).Style(
 		s.Width(effectiveWidth),
 		s.NoShrink(true),
 		s.Height(s.Fill),
@@ -134,7 +134,7 @@ func renderSidebar(sh *ShellUI) {
 		// Exception state: Offline banner only when offline & expanded
 		ui.Show(func() bool { return !compactMemo.Get() && sh.App.OfflineMode.Get() }, func() {
 			ui.Box().Style(s.Padding(0, 10, 8, 10), s.NoShrink(true)).Children(func() {
-				flatInlineNotice(s.Palette.Warning, warnSoftColor(), tr(sh, "sidebar.offline_readonly"))
+				flatInlineNotice(s.Palette.Warning, warnSoftColor(), trFn(sh, "sidebar.offline_readonly"))
 			})
 		})
 
@@ -176,7 +176,7 @@ func renderSidebar(sh *ShellUI) {
 					ui.Show(func() bool {
 						return len(layoutMemo.Get().PinnedIDs) == 0 && dnd.State.Get().Active
 					}, func() {
-						dz := ui.Box().Label(tr(sh, "sidebar.pin_drop_a11y")).Tooltip(tr(sh, "sidebar.pin_drop_tip")).Style(
+						dz := ui.Box().Label(trFn(sh, "sidebar.pin_drop_a11y")).Tooltip(trFn(sh, "sidebar.pin_drop_tip")).Style(
 							s.Size(56, 48),
 							s.Radius(16),
 							s.BorderWidth(1.5),
@@ -203,7 +203,7 @@ func renderSidebar(sh *ShellUI) {
 						dnd.setEmptyPinEl(dz)
 						ui.OnCleanup(func() { dnd.setEmptyPinEl(ui.Element{}) })
 						dz.Children(func() {
-							ui.Text(tr(sh, "sidebar.pinned")).Style(
+							ui.Text(trFn(sh, "sidebar.pinned")).Style(
 								s.FontSize(11),
 								s.FontWeight(s.Medium),
 								s.Dynamic(func() s.Attr {
@@ -249,13 +249,13 @@ func renderSidebar(sh *ShellUI) {
 				s.Gap(4),
 				s.NoShrink(true),
 			).Children(func() {
-				renderRailIconBtn(sh, tr(sh, "sidebar.new_bot"), trf(sh, "sidebar.new_bot_tip", sh.ShortcutLabel("⌘N", "Ctrl+N")), "plus", svgPlus, 16, func() {
+				renderRailIconBtn(sh, trFn(sh, "sidebar.new_bot"), trfFn(sh, "sidebar.new_bot_tip", sh.ShortcutLabel("⌘N", "Ctrl+N")), "plus", svgPlus, 16, func() {
 					sh.NewBotDialogOpen.Set(true)
 				})
-				renderRailIconBtn(sh, tr(sh, "common.search"), trf(sh, "sidebar.search_tip", sh.ShortcutLabel("⌘K", "Ctrl+K")), "magnifyingglass", svgSearch, 15, func() {
+				renderRailIconBtn(sh, trFn(sh, "common.search"), trfFn(sh, "sidebar.search_tip", sh.ShortcutLabel("⌘K", "Ctrl+K")), "magnifyingglass", svgSearch, 15, func() {
 					sh.PaletteState.Open.Set(true)
 				})
-				renderRailIconBtn(sh, tr(sh, "sidebar.connections"), tr(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 15, func() {
+				renderRailIconBtn(sh, trFn(sh, "sidebar.connections"), trFn(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 15, func() {
 					sh.OpenConnectionsModal()
 				})
 				ui.Dynamic(func() {
@@ -265,7 +265,7 @@ func renderSidebar(sh *ShellUI) {
 					}
 					pending := pendingUserCount(sh.App.AdminUsers.Get())
 					ui.Box().Style(s.NoShrink(true)).Children(func() {
-						renderRailIconBtn(sh, tr(sh, "sidebar.admin"), tr(sh, "sidebar.admin"), "shield", svgShield, 15, func() {
+						renderRailIconBtn(sh, trFn(sh, "sidebar.admin"), trFn(sh, "sidebar.admin"), "shield", svgShield, 15, func() {
 							sh.ActiveRoute.Set(RouteAdmin)
 							sessCtx := sh.App.SessionContext()
 							go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
@@ -286,8 +286,8 @@ func renderSidebar(sh *ShellUI) {
 				})
 				ui.Box().Style(s.NoShrink(true)).Children(func() {
 					ui.ButtonBase().
-						Label(tr(sh, "sidebar.settings")).
-						Tooltip(trf(sh, "sidebar.open_settings_tip", sh.ShortcutLabel("⌘,", "Ctrl+,"))).
+						Label(trFn(sh, "sidebar.settings")).
+						Tooltip(trfFn(sh, "sidebar.open_settings_tip", sh.ShortcutLabel("⌘,", "Ctrl+,"))).
 						Style(
 							s.Size(36),
 							s.Radius(999),
@@ -299,12 +299,12 @@ func renderSidebar(sh *ShellUI) {
 						).
 						OnClick(openSettings).
 						Children(func() {
-							renderUserAvatarCircle(sh, 32, 13, tr(sh, "sidebar.user_avatar_a11y"))
+							renderUserAvatarCircle(sh, 32, 13, trFn(sh, "sidebar.user_avatar_a11y"))
 						})
 					ui.Show(func() bool {
 						return sh.Updater != nil && sh.Updater.State.Get().HasUpdateBadge
 					}, func() {
-						ui.Box().Label(tr(sh, "sidebar.update_badge_a11y")).Style(
+						ui.Box().Label(trFn(sh, "sidebar.update_badge_a11y")).Style(
 							s.Position(s.Absolute),
 							s.Top(2),
 							s.Right(2),
@@ -329,8 +329,8 @@ func renderSidebar(sh *ShellUI) {
 			).Children(func() {
 				// Left: User avatar + nickname trigger -> opens Settings
 				ui.ButtonBase().
-					Label(tr(sh, "sidebar.settings")).
-					Tooltip(trf(sh, "sidebar.open_settings_tip", sh.ShortcutLabel("⌘,", "Ctrl+,"))).
+					Label(trFn(sh, "sidebar.settings")).
+					Tooltip(trfFn(sh, "sidebar.open_settings_tip", sh.ShortcutLabel("⌘,", "Ctrl+,"))).
 					Style(
 						s.Grow(1),
 						s.MinWidth(0),
@@ -346,11 +346,11 @@ func renderSidebar(sh *ShellUI) {
 					OnClick(openSettings).
 					Children(func() {
 						ui.Box().Style(s.NoShrink(true)).Children(func() {
-							renderUserAvatarCircle(sh, 30, 12, tr(sh, "sidebar.user_avatar_a11y"))
+							renderUserAvatarCircle(sh, 30, 12, trFn(sh, "sidebar.user_avatar_a11y"))
 							ui.Show(func() bool {
 								return sh.Updater != nil && sh.Updater.State.Get().HasUpdateBadge
 							}, func() {
-								ui.Box().Label(tr(sh, "sidebar.update_badge_a11y")).Style(
+								ui.Box().Label(trFn(sh, "sidebar.update_badge_a11y")).Style(
 									s.Position(s.Absolute),
 									s.Top(-1),
 									s.Right(-1),
@@ -363,6 +363,7 @@ func renderSidebar(sh *ShellUI) {
 							})
 						})
 						ui.Dynamic(func() {
+							_ = activeUILang(sh)
 							nick := tr(sh, "sidebar.settings")
 							if u := sh.App.CurrentUser.Get(); u != nil && strings.TrimSpace(u.Nickname) != "" {
 								nick = u.Nickname
@@ -386,7 +387,7 @@ func renderSidebar(sh *ShellUI) {
 						pending := pendingUserCount(sh.App.AdminUsers.Get())
 						ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
 							ui.Box().Style(s.NoShrink(true)).Children(func() {
-								renderSquareIconBtn(sh, tr(sh, "sidebar.admin"), tr(sh, "sidebar.admin"), "shield", svgShield, 14, func() {
+								renderSquareIconBtn(sh, trFn(sh, "sidebar.admin"), trFn(sh, "sidebar.admin"), "shield", svgShield, 14, func() {
 									sh.ActiveRoute.Set(RouteAdmin)
 									sessCtx := sh.App.SessionContext()
 									go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
@@ -404,13 +405,13 @@ func renderSidebar(sh *ShellUI) {
 									).PassThrough(true)
 								}
 							})
-							renderSquareIconBtn(sh, tr(sh, "sidebar.connections"), tr(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 14, func() {
+							renderSquareIconBtn(sh, trFn(sh, "sidebar.connections"), trFn(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 14, func() {
 								sh.OpenConnectionsModal()
 							})
 						})
 						return
 					}
-					renderSquareIconBtn(sh, tr(sh, "sidebar.connections"), tr(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 14, func() {
+					renderSquareIconBtn(sh, trFn(sh, "sidebar.connections"), trFn(sh, "sidebar.connections"), "square.grid.2x2", svgLayoutGrid, 14, func() {
 						sh.OpenConnectionsModal()
 					})
 				})
@@ -464,7 +465,7 @@ func renderExpandedSidebarBody(
 				s.Exit(s.Collapse(true), s.Opacity(0)),
 			)
 			dzWrap.Children(func() {
-				dz := ui.Box().Label(tr(sh, "sidebar.pin_drop_a11y")).Style(
+				dz := ui.Box().Label(trFn(sh, "sidebar.pin_drop_a11y")).Style(
 					s.Width(s.Fill),
 					s.Height(64),
 					s.Radius(15),
@@ -489,7 +490,7 @@ func renderExpandedSidebarBody(
 				dnd.setEmptyPinEl(dz)
 				ui.OnCleanup(func() { dnd.setEmptyPinEl(ui.Element{}) })
 				dz.Children(func() {
-					ui.Text(tr(sh, "sidebar.pin_drop_tip")).Style(
+					ui.Text(trFn(sh, "sidebar.pin_drop_tip")).Style(
 						s.FontSize(12),
 						s.FontWeight(s.Medium),
 						s.Dynamic(func() s.Attr {
@@ -514,7 +515,7 @@ func renderExpandedSidebarBody(
 		})
 
 		// 4. Ungrouped Bots Area (NO redundant title; subtle 1px inset hairline only when custom sections exist)
-		ungroupedContainer := ui.Column().Label(tr(sh, "sidebar.ungrouped_a11y")).Style(
+		ungroupedContainer := ui.Column().Label(trFn(sh, "sidebar.ungrouped_a11y")).Style(
 			s.Width(s.Fill),
 			s.Radius(10),
 			s.Dynamic(func() s.Attr {
@@ -561,7 +562,7 @@ func renderExpandedSidebarBody(
 
 		// Empty state only when zero bots exist at all
 		ui.Show(func() bool { return len(sh.App.Bots.Get()) == 0 }, func() {
-			ui.Text(tr(sh, "sidebar.no_bots")).Style(
+			ui.Text(trFn(sh, "sidebar.no_bots")).Style(
 				s.FontSize(12),
 				s.TextColor(textTertiaryColor()),
 				s.Padding(20, 10),
@@ -588,7 +589,7 @@ func renderPinnedIconGrid(
 		return pinnedGridTileWidth(effectiveWidth.Get(), gridMeta.Get())
 	})
 
-	ui.Box().Label(tr(sh, "sidebar.pinned_grid_a11y")).Style(
+	ui.Box().Label(trFn(sh, "sidebar.pinned_grid_a11y")).Style(
 		s.Width(s.Fill),
 		s.Padding(2, pinnedGridHorizontalPadPx, 14, pinnedGridHorizontalPadPx),
 		s.Radius(15),
@@ -644,7 +645,7 @@ func renderPinnedBotTile(
 	})
 
 	tile := ui.Column().Group().
-		Label(func() string { return trf(sh, "sidebar.pinned_bot_a11y", metaMemo.Get().Name) }).
+		Label(func() string { return trfLive(sh, "sidebar.pinned_bot_a11y", metaMemo.Get().Name) }).
 		Style(
 			s.NoShrink(true),
 			s.Radius(11),
@@ -740,7 +741,7 @@ func renderPinnedBotTile(
 			ui.Show(func() bool {
 				return metaMemo.Get().UnreadCount > 0
 			}, func() {
-				ui.Box().Label(tr(sh, "sidebar.unread_a11y")).Style(
+				ui.Box().Label(trFn(sh, "sidebar.unread_a11y")).Style(
 					s.Position(s.Absolute),
 					s.Top(-1),
 					s.Right(-1),
@@ -823,7 +824,7 @@ func renderSidebarSectionGroup(
 	secContainer.Children(func() {
 		// Minimalist Section Header (30px height, 14px h-pad, 10px chevron + 6px gap + 12px Medium name, NO count/+/edit buttons)
 		hdr := ui.Row().Group().
-			Label(func() string { return trf(sh, "sidebar.section_a11y", secMemo.Get().Name) }).
+			Label(func() string { return trfLive(sh, "sidebar.section_a11y", secMemo.Get().Name) }).
 			Style(
 				s.Width(s.Fill),
 				s.Height(30),
@@ -1006,13 +1007,13 @@ func renderSidebarBotRow(
 						s.Radius(999),
 						s.NoShrink(true),
 						s.Background(s.Palette.Accent),
-					).Label(tr(sh, "sidebar.unread_a11y"))
+					).Label(trFn(sh, "sidebar.unread_a11y"))
 				})
 			})
 			ui.Show(func() bool { return textutil.StripMarkdownForPreview(metaMemo.Get().LastMessagePreview) != "" }, func() {
 				// V6.2: Pure-text preview via StripMarkdownForPreview; native SingleLine ellipsis adapts to sidebar width.
 				ui.Text(func() string {
-					return textutil.StripMarkdownForPreview(metaMemo.Get().LastMessagePreview)
+					return localizeSidebarPreview(activeUILang(sh), textutil.StripMarkdownForPreview(metaMemo.Get().LastMessagePreview))
 				}).Style(
 					s.FontSize(12.5),
 					s.TextColor(s.Palette.TextMuted),
@@ -1141,7 +1142,7 @@ func renderCompactRailBotItem(
 			ui.Show(func() bool {
 				return metaMemo.Get().UnreadCount > 0
 			}, func() {
-				ui.Box().Label(tr(sh, "sidebar.unread_a11y")).Style(
+				ui.Box().Label(trFn(sh, "sidebar.unread_a11y")).Style(
 					s.Position(s.Absolute),
 					s.Top(0),
 					s.Right(0),
@@ -1245,11 +1246,11 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 func renderSidebarTopActions(sh *ShellUI) {
 	ui.Dynamic(func() {
 		searchOpen := sh.PaletteState.Open.Get()
-		renderCircleIconBtn(sh, tr(sh, "common.search"), trf(sh, "sidebar.search_tip", sh.ShortcutLabel("⌘K", "Ctrl+K")), "magnifyingglass", svgSearch, 14, searchOpen, false, func() {
+		renderCircleIconBtn(sh, trFn(sh, "common.search"), trfFn(sh, "sidebar.search_tip", sh.ShortcutLabel("⌘K", "Ctrl+K")), "magnifyingglass", svgSearch, 14, searchOpen, false, func() {
 			sh.PaletteState.Open.Set(true)
 		})
 	})
-	renderCircleIconBtn(sh, tr(sh, "sidebar.new_bot"), trf(sh, "sidebar.new_bot_tip", sh.ShortcutLabel("⌘N", "Ctrl+N")), "plus", svgPlus, 14, false, false, func() {
+	renderCircleIconBtn(sh, trFn(sh, "sidebar.new_bot"), trfFn(sh, "sidebar.new_bot_tip", sh.ShortcutLabel("⌘N", "Ctrl+N")), "plus", svgPlus, 14, false, false, func() {
 		sh.NewBotDialogOpen.Set(true)
 	})
 }
@@ -1294,8 +1295,8 @@ func renderSidebarResizer(sh *ShellUI) {
 	).Children(func() {
 		// 8px centered invisible hit area (-4px left, +4px right of the 0.5dip hairline)
 		grip := ui.Box().
-			Label(tr(sh, "sidebar.resize_a11y")).
-			Tooltip(tr(sh, "sidebar.resize_tip")).
+			Label(trFn(sh, "sidebar.resize_a11y")).
+			Tooltip(trFn(sh, "sidebar.resize_tip")).
 			Style(
 				s.Position(s.Absolute),
 				s.Top(0),
@@ -1515,27 +1516,27 @@ func renderSectionDialogs(sh *ShellUI) {
 		Open:      sh.SectionDialogOpen,
 		Size:      ModalSizeSM,
 		Saving:    saving,
-		A11yLabel: tr(sh, "sidebar.section_modal_a11y"),
+		A11yLabel: trFn(sh, "sidebar.section_modal_a11y"),
 		Title: func() string {
 			if sh.SectionDialogMode.Get() == "rename" {
-				return tr(sh, "sidebar.rename_section_title")
+				return trLive(sh, "sidebar.rename_section_title")
 			}
-			return tr(sh, "sidebar.new_section_title")
+			return trLive(sh, "sidebar.new_section_title")
 		},
 		Subtitle: func() string {
 			if sh.SectionDialogMode.Get() != "rename" {
 				if moveID := sh.SectionDialogMoveBotID.Get(); moveID != "" {
-					return trf(sh, "sidebar.section_move_sub", botSyncedName(sh, moveID, tr(sh, "sidebar.selected_bot")))
+					return trfLive(sh, "sidebar.section_move_sub", botSyncedName(sh, moveID, trLive(sh, "sidebar.selected_bot")))
 				}
 			}
 			return ""
 		},
 		Body: func(_ ui.Element) {
-			modalField(tr(sh, "sidebar.section_name_label"), func() {
+			modalField(trFn(sh, "sidebar.section_name_label"), func() {
 				inp := ui.TextInput(sh.SectionDialogName).
-					Placeholder(tr(sh, "sidebar.section_name_ph")).
+					Placeholder(trFn(sh, "sidebar.section_name_ph")).
 					OnSubmit(submit)
-				inp.Label(tr(sh, "sidebar.section_name_label")).Style(modalInputStyle())
+				inp.Label(trFn(sh, "sidebar.section_name_label")).Style(modalInputStyle())
 				inp.Focus()
 				nameInput = inp
 			})
@@ -1546,7 +1547,7 @@ func renderSectionDialogs(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), nil, saving, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "common.cancel"), nil, saving, func() {
 				if saving.Peek() {
 					return
 				}
@@ -1556,6 +1557,7 @@ func renderSectionDialogs(sh *ShellUI) {
 		},
 		FooterPrimary: func() {
 			ui.Dynamic(func() {
+				_ = activeUILang(sh)
 				isRename := sh.SectionDialogMode.Get() == "rename"
 				idleLbl := tr(sh, "common.create")
 				busyLbl := tr(sh, "common.creating")
@@ -1580,19 +1582,19 @@ func renderSectionDialogs(sh *ShellUI) {
 		Icon:     svgTrash,
 		Title: func() string {
 			if target := sh.DeleteSectionTarget.Get(); target != nil {
-				return trf(sh, "sidebar.del_sec_title_named", target.Name)
+				return trfLive(sh, "sidebar.del_sec_title_named", target.Name)
 			}
-			return tr(sh, "sidebar.del_sec_title")
+			return trLive(sh, "sidebar.del_sec_title")
 		},
 		Message: func() string {
 			name := ""
 			if target := sh.DeleteSectionTarget.Get(); target != nil {
 				name = target.Name
 			}
-			return trf(sh, "sidebar.del_sec_msg", name)
+			return trfLive(sh, "sidebar.del_sec_msg", name)
 		},
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "sidebar.delete_section"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "sidebar.delete_section"),
 		OnPrimary: func() {
 			target := sh.DeleteSectionTarget.Peek()
 			sh.DeleteSectionTarget.Set(nil)
@@ -1647,16 +1649,16 @@ func renderDeleteBotDialog(sh *ShellUI, sourceWindowID string) {
 		Open:      winOpen,
 		Severity:  AlertDestructive,
 		Icon:      svgTrash,
-		A11yLabel: tr(sh, "sidebar.del_bot_modal_a11y"),
+		A11yLabel: trFn(sh, "sidebar.del_bot_modal_a11y"),
 		Title: func() string {
 			if target := sh.DeleteBotTarget.Get(); target != nil {
-				return trf(sh, "sidebar.del_bot_title_named", botSyncedName(sh, target.ID, target.Name))
+				return trfLive(sh, "sidebar.del_bot_title_named", botSyncedName(sh, target.ID, target.Name))
 			}
-			return tr(sh, "sidebar.del_bot_title")
+			return trLive(sh, "sidebar.del_bot_title")
 		},
-		Message:      tr(sh, "sidebar.del_bot_msg"),
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "inspector.delete_bot"),
+		Message:        trFn(sh, "sidebar.del_bot_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "inspector.delete_bot"),
 		OnPrimary: func() {
 			target := sh.DeleteBotTarget.Peek()
 			sh.ClearDeleteBotDialogForWindow(sourceWindowID)
@@ -1766,8 +1768,8 @@ func renderNewBotDialog(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:       sh.NewBotDialogOpen,
 		Size:       ModalSizeMD,
-		Title:      tr(sh, "sidebar.new_bot"),
-		A11yLabel:  tr(sh, "sidebar.new_bot_modal_a11y"),
+		Title:      trFn(sh, "sidebar.new_bot"),
+		A11yLabel:  trFn(sh, "sidebar.new_bot_modal_a11y"),
 		Scrollable: true,
 		Saving:     saving,
 		OnClose: func() {
@@ -1792,24 +1794,27 @@ func renderNewBotDialog(sh *ShellUI) {
 			})
 
 			// 2. Name (max 50 chars, auto-focus)
-			modalField(tr(sh, "sidebar.bot_name_label"), func() {
+			modalField(trFn(sh, "sidebar.bot_name_label"), func() {
 				inp := ui.TextInput(name).
-					Placeholder(tr(sh, "sidebar.bot_name_ph")).
+					Placeholder(trFn(sh, "sidebar.bot_name_ph")).
 					OnSubmit(submitCreate)
-				inp.Label(tr(sh, "sidebar.bot_name_label")).Style(modalInputStyle())
+				inp.Label(trFn(sh, "sidebar.bot_name_label")).Style(modalInputStyle())
 				inp.Focus()
 				nameInputEl = inp.Element
 			})
 
 			// 3. Unified V5.10 3D Appearance Picker (0.5dip outer border & divider)
-			renderBot3DAppearancePicker(
-				avatarIcon,
-				avatarColor,
-				false,
-				nil,
-				bot3DPickerSurfaceBg(),
-				nil,
-			)
+			ui.Dynamic(func() {
+				_ = activeUILang(sh)
+				renderBot3DAppearancePicker(
+					avatarIcon,
+					avatarColor,
+					false,
+					nil,
+					bot3DPickerSurfaceBg(),
+					nil,
+				)
+			})
 		},
 		Banners: func() {
 			ui.Show(func() bool { return errMsg.Get() != "" }, func() {
@@ -1817,7 +1822,7 @@ func renderNewBotDialog(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), nil, saving, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "common.cancel"), nil, saving, func() {
 				if saving.Peek() {
 					return
 				}
@@ -1826,11 +1831,11 @@ func renderNewBotDialog(sh *ShellUI) {
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, tr(sh, "common.create"), func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "common.create"), func() string {
 				if saving.Get() {
-					return tr(sh, "common.creating")
+					return trLive(sh, "common.creating")
 				}
-				return tr(sh, "common.create")
+				return trLive(sh, "common.create")
 			}, createDisabled, submitCreate)
 		},
 	})

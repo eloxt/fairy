@@ -670,7 +670,7 @@ func (m *UpdateManager) failCheck(manual bool, err error) error {
 	if manual {
 		m.setState(UpdateSnapshot{
 			Status:      UpdateStatusCheckFailed,
-			Message:     msgUpdateCheckFailed,
+			Message:     tUI("updater.check_failed"),
 			Configured:  true,
 			ManualCheck: true,
 		})
@@ -831,7 +831,7 @@ func (m *UpdateManager) runInstallerFallback(
 		m.recordRearview(rearview.OutcomeError)
 		m.setState(UpdateSnapshot{
 			Status:           UpdateStatusVerifyFailed,
-			Message:          msgUpdateVerifyFailed,
+			Message:          tUI("updater.verify_failed"),
 			AvailableVersion: latestVer,
 			ReleasedAt:       releasedAt,
 			ReleaseNotes:     notes,

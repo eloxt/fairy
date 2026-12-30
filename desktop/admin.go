@@ -937,8 +937,8 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ptr   *string
 		}
 		refs := []slotRef{
-			{label: tr(sh, "admin.models.slot_extract"), ptr: cfg.ExtractModelID},
-			{label: tr(sh, "admin.models.slot_compact"), ptr: cfg.ContextCompactModelID},
+			{label: trLive(sh, "admin.models.slot_extract"), ptr: cfg.ExtractModelID},
+			{label: trLive(sh, "admin.models.slot_compact"), ptr: cfg.ContextCompactModelID},
 		}
 		var invalid []string
 		for _, r := range refs {
@@ -953,7 +953,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 		if len(invalid) == 0 {
 			return ""
 		}
-		return trf(sh, "admin.models.invalid_aux_warn", strings.Join(invalid, tr(sh, "admin.models.slot_sep")))
+		return trfLive(sh, "admin.models.invalid_aux_warn", strings.Join(invalid, trLive(sh, "admin.models.slot_sep")))
 	})
 
 	// Build auxiliary model select without reading sig.Get() inside Dynamic (MyGo reactive hygiene)
@@ -1654,7 +1654,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	// === Main Models Page Layout: 4 Independent Inset Groups (24px spacing, 0 full-width dividers) ===
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text(func() string { return tr(sh, "admin.tab.models") }).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(func() string { return trLive(sh, "admin.tab.models") }).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		// ===== Group 1: Chat Models (Multi-Saved, Single-Active) =====
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -1935,33 +1935,33 @@ func renderAdminModelsTab(sh *ShellUI) {
 		m := pendingDeleteModel.Get()
 		if m != nil && strings.TrimSpace(m.DisplayName) != "" {
 			if isDeleteBlocked() {
-				return trf(sh, "admin.models.del_blocked_title", m.DisplayName)
+				return trfLive(sh, "admin.models.del_blocked_title", m.DisplayName)
 			}
-			return trf(sh, "admin.models.del_title_named", m.DisplayName)
+			return trfLive(sh, "admin.models.del_title_named", m.DisplayName)
 		}
-		return tr(sh, "admin.models.del_title")
+		return trLive(sh, "admin.models.del_title")
 	}
 	deleteMsg := func() string {
 		m := pendingDeleteModel.Get()
 		if m == nil {
-			return tr(sh, "admin.models.del_msg_default")
+			return trLive(sh, "admin.models.del_msg_default")
 		}
 		if m.IsEnabled {
-			return tr(sh, "admin.models.del_msg_active")
+			return trLive(sh, "admin.models.del_msg_active")
 		}
 		if cfg := sh.App.AdminSettings.Get(); cfg != nil {
 			var hits []string
 			if cfg.ExtractModelID != nil && strings.TrimSpace(*cfg.ExtractModelID) == m.ID {
-				hits = append(hits, tr(sh, "admin.models.slot_extract"))
+				hits = append(hits, trLive(sh, "admin.models.slot_extract"))
 			}
 			if cfg.ContextCompactModelID != nil && strings.TrimSpace(*cfg.ContextCompactModelID) == m.ID {
-				hits = append(hits, tr(sh, "admin.models.slot_compact"))
+				hits = append(hits, trLive(sh, "admin.models.slot_compact"))
 			}
 			if len(hits) > 0 {
-				return trf(sh, "admin.models.del_msg_aux_ref", strings.Join(hits, tr(sh, "admin.models.slot_sep")))
+				return trfLive(sh, "admin.models.del_msg_aux_ref", strings.Join(hits, trLive(sh, "admin.models.slot_sep")))
 			}
 		}
-		return trf(sh, "admin.models.del_msg_named", m.DisplayName)
+		return trfLive(sh, "admin.models.del_msg_named", m.DisplayName)
 	}
 	fairyAlert(sh, AlertSpec{
 		Open:                deleteConfirmOpen,
@@ -1970,9 +1970,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 		Title:               deleteTitle,
 		Message:             deleteMsg,
 		SingleButtonFn:      isDeleteBlocked,
-		SingleButtonLabelFn: func() string { return tr(sh, "common.got_it") },
-		CancelLabelFn:       func() string { return tr(sh, "common.cancel") },
-		PrimaryLabelFn:      func() string { return tr(sh, "admin.models.del_btn") },
+		SingleButtonLabelFn: func() string { return trLive(sh, "common.got_it") },
+		CancelLabelFn:       func() string { return trLive(sh, "common.cancel") },
+		PrimaryLabelFn:      func() string { return trLive(sh, "admin.models.del_btn") },
 		OnPrimary: func() {
 			m := pendingDeleteModel.Peek()
 			if m == nil {
@@ -2190,9 +2190,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 		A11yLabel:  tr(sh, "admin.models.chat_modal_a11y"),
 		Title: func() string {
 			if modalMode.Get() == "edit" {
-				return tr(sh, "admin.models.chat_modal_edit")
+				return trLive(sh, "admin.models.chat_modal_edit")
 			}
-			return tr(sh, "admin.models.chat_modal_create")
+			return trLive(sh, "admin.models.chat_modal_create")
 		},
 		Body: func(_ ui.Element) {
 			didFocusBaseURL := false
@@ -2224,7 +2224,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 								ui.Text("Base URL").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
 								ui.Text(func() string {
-									return trf(sh, "admin.models.default_prefix", providerDefaultBaseURL(modelProviderFromIndex(providerIdx.Get())))
+									return trfLive(sh, "admin.models.default_prefix", providerDefaultBaseURL(modelProviderFromIndex(providerIdx.Get())))
 								}).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), s.SingleLine(true))
 							})
 							baseURLInput := fairyTextInput(baseURL).
@@ -2279,9 +2279,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 									Children(func() {
 										ui.Text(func() string {
 											if discoverLoading.Get() {
-												return tr(sh, "admin.models.discovering")
+												return trLive(sh, "admin.models.discovering")
 											}
-											return tr(sh, "admin.models.discover_btn")
+											return trLive(sh, "admin.models.discover_btn")
 										}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 									})
 								_ = discoverBtn
@@ -2375,9 +2375,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 								Children(func() {
 									ui.Text(func() string {
 										if tuningExpanded.Get() {
-											return tr(sh, "admin.models.collapse_tuning")
+											return trLive(sh, "admin.models.collapse_tuning")
 										}
-										return tr(sh, "admin.models.expand_tuning")
+										return trLive(sh, "admin.models.expand_tuning")
 									}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
 								})
 						})
@@ -2385,15 +2385,15 @@ func renderAdminModelsTab(sh *ShellUI) {
 						ui.Text(func() string {
 							cwVal, _ := strconv.Atoi(strings.TrimSpace(ctxWindow.Get()))
 							moVal, _ := strconv.Atoi(strings.TrimSpace(maxOut.Get()))
-							toolTxt := tr(sh, "admin.models.no_tools")
+							toolTxt := trLive(sh, "admin.models.no_tools")
 							if supportsTools.Get() {
-								toolTxt = tr(sh, "admin.models.has_tools")
+								toolTxt = trLive(sh, "admin.models.has_tools")
 							}
-							visionTxt := tr(sh, "admin.models.no_vision")
+							visionTxt := trLive(sh, "admin.models.no_vision")
 							if supportsVision.Get() {
-								visionTxt = tr(sh, "admin.models.has_vision")
+								visionTxt = trLive(sh, "admin.models.has_vision")
 							}
-							return trf(
+							return trfLive(
 								sh,
 								"admin.models.summary_fmt",
 								formatContextTokens(cwVal),
@@ -2518,14 +2518,14 @@ func renderAdminModelsTab(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, modalSaving, func() { modalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, modalSaving, func() { modalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if modalSaving.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, saveDisabled, onSaveChatModel)
 		},
 	})
@@ -2654,9 +2654,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 		A11yLabel:  tr(sh, "admin.models.dec_modal_a11y"),
 		Title: func() string {
 			if decModalWasConfigured.Get() {
-				return tr(sh, "admin.models.dec_modal_edit")
+				return trLive(sh, "admin.models.dec_modal_edit")
 			}
-			return tr(sh, "admin.models.dec_modal_create")
+			return trLive(sh, "admin.models.dec_modal_create")
 		},
 		Body: func(_ ui.Element) {
 			didFocusDec := false
@@ -2749,20 +2749,20 @@ func renderAdminModelsTab(sh *ShellUI) {
 		FooterLeft: func() {
 			ghostActionBtnDisabled(sh, tr(sh, "mcp.test_btn"), func() string {
 				if decTesting.Get() {
-					return tr(sh, "common.testing")
+					return trLive(sh, "common.testing")
 				}
-				return tr(sh, "mcp.test_btn")
+				return trLive(sh, "mcp.test_btn")
 			}, decActionBusy, onTestDec)
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, decSaving, func() { decModalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, decSaving, func() { decModalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if decSaving.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, decActionBusy, onSaveDec)
 		},
 	})
@@ -2779,9 +2779,9 @@ func renderAdminModelsTab(sh *ShellUI) {
 		A11yLabel:  tr(sh, "admin.models.emb_modal_a11y"),
 		Title: func() string {
 			if embModalWasConfigured.Get() {
-				return tr(sh, "admin.models.emb_modal_edit")
+				return trLive(sh, "admin.models.emb_modal_edit")
 			}
-			return tr(sh, "admin.models.emb_modal_create")
+			return trLive(sh, "admin.models.emb_modal_create")
 		},
 		Body: func(_ ui.Element) {
 			didFocusEmb := false
@@ -2866,20 +2866,20 @@ func renderAdminModelsTab(sh *ShellUI) {
 		FooterLeft: func() {
 			ghostActionBtnDisabled(sh, tr(sh, "mcp.test_btn"), func() string {
 				if embTesting.Get() {
-					return tr(sh, "common.testing")
+					return trLive(sh, "common.testing")
 				}
-				return tr(sh, "mcp.test_btn")
+				return trLive(sh, "mcp.test_btn")
 			}, embActionBusy, testEmbeddingDraft)
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, embSaving, func() { embModalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, embSaving, func() { embModalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if embSaving.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, embActionBusy, func() {
 				if isEmbeddingSwitched(false) {
 					embSwitchConfirmOpen.Set(true)
@@ -2895,10 +2895,10 @@ func renderAdminModelsTab(sh *ShellUI) {
 		Open:           embSwitchConfirmOpen,
 		Severity:       AlertWarning,
 		IsNested:       true,
-		Title:          func() string { return tr(sh, "admin.models.emb_switch_title") },
-		Message:        func() string { return trf(sh, "admin.models.emb_switch_msg", embeddingSwitchWarningText()) },
-		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-		PrimaryLabelFn: func() string { return tr(sh, "admin.models.confirm_save") },
+		Title:          func() string { return trLive(sh, "admin.models.emb_switch_title") },
+		Message:        func() string { return trfLive(sh, "admin.models.emb_switch_msg", embeddingSwitchWarningText()) },
+		CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return trLive(sh, "admin.models.confirm_save") },
 		OnPrimary: func() {
 			commitEmbeddingSave(true)
 		},
@@ -3149,11 +3149,11 @@ func renderAdminUsersTab(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:      resetModalOpen,
 		Size:      ModalSizeSM,
-		Title:     func() string { return tr(sh, "admin.users.reset_title") },
+		Title:     func() string { return trLive(sh, "admin.users.reset_title") },
 		A11yLabel: tr(sh, "admin.users.reset_a11y"),
 		Subtitle: func() string {
 			if u := resetModalUser.Get(); u != nil {
-				return trf(sh, "admin.users.reset_target", u.Nickname, u.Email)
+				return trfLive(sh, "admin.users.reset_target", u.Nickname, u.Email)
 			}
 			return ""
 		},
@@ -3205,7 +3205,7 @@ func renderAdminUsersTab(sh *ShellUI) {
 			})
 		},
 		FooterPrimary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.close"), func() string { return tr(sh, "common.close") }, false, func() {
+			ghostActionBtnDisabled(sh, tr(sh, "common.close"), func() string { return trLive(sh, "common.close") }, false, func() {
 				resetModalOpen.Set(false)
 			})
 		},
@@ -3223,19 +3223,19 @@ func renderAdminUsersTab(sh *ShellUI) {
 					label = strings.TrimSpace(u.Email)
 				}
 				if label != "" {
-					return trf(sh, "admin.users.reject_named", label)
+					return trfLive(sh, "admin.users.reject_named", label)
 				}
 			}
-			return tr(sh, "admin.users.reject_default")
+			return trLive(sh, "admin.users.reject_default")
 		},
 		Message: func() string {
 			if u := targetUser.Get(); u != nil && strings.TrimSpace(u.Email) != "" {
-				return trf(sh, "admin.users.reject_msg_email", u.Email)
+				return trfLive(sh, "admin.users.reject_msg_email", u.Email)
 			}
-			return tr(sh, "admin.users.reject_msg")
+			return trLive(sh, "admin.users.reject_msg")
 		},
-		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-		PrimaryLabelFn: func() string { return tr(sh, "admin.users.reject_confirm") },
+		CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return trLive(sh, "admin.users.reject_confirm") },
 		OnPrimary: func() {
 			u := targetUser.Peek()
 			if u == nil {
@@ -3263,19 +3263,19 @@ func renderAdminUsersTab(sh *ShellUI) {
 					label = strings.TrimSpace(u.Email)
 				}
 				if label != "" {
-					return trf(sh, "admin.users.disable_named", label)
+					return trfLive(sh, "admin.users.disable_named", label)
 				}
 			}
-			return tr(sh, "admin.users.disable_default")
+			return trLive(sh, "admin.users.disable_default")
 		},
 		Message: func() string {
 			if u := targetUser.Get(); u != nil && strings.TrimSpace(u.Email) != "" {
-				return trf(sh, "admin.users.disable_msg_mail", u.Email)
+				return trfLive(sh, "admin.users.disable_msg_mail", u.Email)
 			}
-			return tr(sh, "admin.users.disable_msg")
+			return trLive(sh, "admin.users.disable_msg")
 		},
-		CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-		PrimaryLabelFn: func() string { return tr(sh, "admin.users.disable_confirm") },
+		CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+		PrimaryLabelFn: func() string { return trLive(sh, "admin.users.disable_confirm") },
 		OnPrimary: func() {
 			u := targetUser.Peek()
 			if u == nil {
@@ -3976,7 +3976,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 
 	// Pure system technical parameters ONLY (background models live in Models tab; exchange rate removed)
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text(func() string { return tr(sh, "admin.tab.system") }).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(func() string { return trLive(sh, "admin.tab.system") }).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
 			// --- V2.11 Global System Prompt Editor (V5.6 Native Monochrome, Top of System Tab) ---
@@ -4008,7 +4008,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					if numRes <= 0 {
 						numRes = 5
 					}
-					return true, "Exa", trf(sh, "admin.sys.ws_summary_fmt", st, cm, numRes)
+					return true, "Exa", trCount(sh, numRes, "admin.sys.ws_summary_fmt_one", "admin.sys.ws_summary_fmt", st, cm, numRes)
 				},
 			)
 
@@ -4613,9 +4613,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 								Children(func() {
 									ui.Text(func() string {
 										if attTesting.Get() {
-											return tr(sh, "common.testing")
+											return trLive(sh, "common.testing")
 										}
-										return tr(sh, "mcp.test_btn")
+										return trLive(sh, "mcp.test_btn")
 									}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 								})
 							testBtn.Disabled(func() bool { return attTesting.Get() || attSaving.Get() })
@@ -4659,9 +4659,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 							Children(func() {
 								ui.Text(func() string {
 									if attSaving.Get() {
-										return tr(sh, "common.saving")
+										return trLive(sh, "common.saving")
 									}
-									return tr(sh, "admin.sys.att_save_btn")
+									return trLive(sh, "admin.sys.att_save_btn")
 								}).Style(
 									s.FontSize(12.5),
 									s.FontWeight(s.Medium),
@@ -4677,14 +4677,14 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					Open:              attConfirmUnverified,
 					Severity:          AlertWarning,
 					A11yLabel:         tr(sh, "admin.sys.att_unverified_a11y"),
-					Title:             func() string { return tr(sh, "admin.sys.att_unverified_ttl") },
-					Message:           func() string { return tr(sh, "admin.sys.att_unverified_msg") },
-					LeftActionLabelFn: func() string { return tr(sh, "admin.sys.att_test_first") },
+					Title:             func() string { return trLive(sh, "admin.sys.att_unverified_ttl") },
+					Message:           func() string { return trLive(sh, "admin.sys.att_unverified_msg") },
+					LeftActionLabelFn: func() string { return trLive(sh, "admin.sys.att_test_first") },
 					OnLeftAction: func() {
 						runAttachmentStorageTest()
 					},
-					CancelLabelFn:  func() string { return tr(sh, "common.cancel") },
-					PrimaryLabelFn: func() string { return tr(sh, "admin.sys.att_save_anyway") },
+					CancelLabelFn:  func() string { return trLive(sh, "common.cancel") },
+					PrimaryLabelFn: func() string { return trLive(sh, "admin.sys.att_save_anyway") },
 					PrimaryDisabled: func() bool {
 						return attSaving.Get() || attTesting.Get()
 					},
@@ -5041,9 +5041,9 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		A11yLabel:  tr(sh, "admin.sys.ws_modal_a11y"),
 		Title: func() string {
 			if wsModalWasConfigured.Get() {
-				return tr(sh, "admin.sys.ws_modal_edit")
+				return trLive(sh, "admin.sys.ws_modal_edit")
 			}
-			return tr(sh, "admin.sys.ws_modal_create")
+			return trLive(sh, "admin.sys.ws_modal_create")
 		},
 		Body: func(_ ui.Element) {
 			didFocusWS := false
@@ -5166,20 +5166,20 @@ func renderAdminSettingsTab(sh *ShellUI) {
 		FooterLeft: func() {
 			ghostActionBtnDisabled(sh, tr(sh, "admin.sys.ws_test_btn"), func() string {
 				if wsTesting.Get() {
-					return tr(sh, "common.testing")
+					return trLive(sh, "common.testing")
 				}
-				return tr(sh, "admin.sys.ws_test_btn")
+				return trLive(sh, "admin.sys.ws_test_btn")
 			}, wsActionBusy, onTestWS)
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, wsSaving, func() { wsModalOpen.Set(false) })
+			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, wsSaving, func() { wsModalOpen.Set(false) })
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
 				if wsSaving.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, wsActionBusy, onSaveWS)
 		},
 	})
@@ -5250,7 +5250,7 @@ func renderMemoryExtractHealthRow(sh *ShellUI) {
 		s.Gap(14),
 	).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-			ui.Text(func() string { return tr(sh, "admin.sys.field_extract_state") }).Style(
+			ui.Text(func() string { return trLive(sh, "admin.sys.field_extract_state") }).Style(
 				s.FontSize(13.5),
 				s.FontWeight(s.Medium),
 				s.TextColor(s.Palette.Text),
@@ -5461,7 +5461,7 @@ func renderAdminUsageTab(sh *ShellUI) {
 						renderAdminKPICell(tr(sh, "admin.usage.kpi_cost"), formatUSDMicros(au.Total.CostUSDMicros), tr(sh, "admin.usage.kpi_cost_sub"))
 						renderAdminKPICell(tr(sh, "admin.usage.kpi_tokens"), formatTokenCount(totalTok), trf(sh, "admin.usage.kpi_read_sub", formatTokenCount(au.Total.CacheReadTokens)))
 						renderAdminKPICell(tr(sh, "admin.usage.kpi_cache_hit"), formatPercent(au.Total.CacheHitRate), "Prompt Cache")
-						renderAdminKPICell(tr(sh, "admin.usage.kpi_requests"), fmt.Sprintf("%d", au.Total.RequestCount), trf(sh, "admin.usage.kpi_users_sub", len(au.ByUser)))
+						renderAdminKPICell(tr(sh, "admin.usage.kpi_requests"), fmt.Sprintf("%d", au.Total.RequestCount), trCount(sh, len(au.ByUser), "admin.usage.kpi_users_sub_one", "admin.usage.kpi_users_sub", len(au.ByUser)))
 					})
 				})
 			})
@@ -5525,7 +5525,7 @@ func renderAdminUsageTab(sh *ShellUI) {
 										pct,
 										col,
 										formatUSDMicros(ct.Summary.CostUSDMicros),
-										trf(sh, "admin.usage.call_count", ct.Summary.RequestCount),
+										trCount(sh, int(ct.Summary.RequestCount), "admin.usage.call_count_one", "admin.usage.call_count", ct.Summary.RequestCount),
 									)
 								}
 								return

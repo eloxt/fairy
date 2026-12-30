@@ -165,7 +165,7 @@ func truncateDiffPreviewLine(line string, maxRunes int) string {
 }
 
 func buildBoundedDiffPreview(lines []string, lineCountTruncated bool) string {
-	const truncNotice = "\n...（变更预览内容较长，已截断）"
+	truncNotice := ctT("ct.diff.preview_trunc")
 	maxBytes := MaxDiffPreviewBytes
 	var sb strings.Builder
 	byteTruncated := false
@@ -335,6 +335,6 @@ func TruncateUTF83070(s string, maxRunes int) (string, bool) {
 		tailLen = 1
 	}
 	omitted := len(runes) - headLen - tailLen
-	marker := fmt.Sprintf("\n\n...[已省略中间 %d 字符，保留首 30%% 与尾 70%% 关键内容]...\n\n", omitted)
+	marker := ctTf("ct.diff.omitted_3070", omitted)
 	return string(runes[:headLen]) + marker + string(runes[len(runes)-tailLen:]), true
 }

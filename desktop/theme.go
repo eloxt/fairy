@@ -1385,7 +1385,7 @@ func tnumAttr() s.Attr {
 
 type botColorPreset struct {
 	ID             string
-	Name           string
+	NameKey        string
 	LightHex       string // Light mode bot avatar icon & swatch dot
 	DarkIconHex    string // Dark mode bot avatar icon & swatch dot
 	LightBubbleHex string // Light mode WCAG AA calibrated user message bubble fill (white #FFFFFF text)
@@ -1393,18 +1393,22 @@ type botColorPreset struct {
 	DarkBubbleFg   string // Dark mode foreground over DarkBubbleHex (#F2F2F2 for graphite, #FFFFFF for others)
 }
 
+func (p botColorPreset) DisplayName() string {
+	return tUI(p.NameKey)
+}
+
 var botColorPresets = []botColorPreset{
-	{ID: "graphite", Name: uiCatalogZh["color.graphite"], LightHex: "#171717", DarkIconHex: "#E5E5E5", LightBubbleHex: "#171717", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
-	{ID: "caramel", Name: uiCatalogZh["color.caramel"], LightHex: "#9A6537", DarkIconHex: "#C88B57", LightBubbleHex: "#9A6537", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
-	{ID: "coral", Name: uiCatalogZh["color.coral"], LightHex: "#E53945", DarkIconHex: "#FF5C66", LightBubbleHex: "#D9303C", DarkBubbleHex: "#C62834", DarkBubbleFg: "#FFFFFF"},
-	{ID: "orange", Name: uiCatalogZh["color.orange"], LightHex: "#E86412", DarkIconHex: "#FF8438", LightBubbleHex: "#C94F08", DarkBubbleHex: "#B84706", DarkBubbleFg: "#FFFFFF"},
-	{ID: "amber", Name: uiCatalogZh["color.amber"], LightHex: "#D9840B", DarkIconHex: "#F5AD31", LightBubbleHex: "#A96300", DarkBubbleHex: "#9C5B00", DarkBubbleFg: "#FFFFFF"},
-	{ID: "emerald", Name: uiCatalogZh["color.emerald"], LightHex: "#169A56", DarkIconHex: "#2AC774", LightBubbleHex: "#12854A", DarkBubbleHex: "#0F7641", DarkBubbleFg: "#FFFFFF"},
-	{ID: "teal", Name: uiCatalogZh["color.teal"], LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", LightBubbleHex: "#0B8277", DarkBubbleHex: "#097268", DarkBubbleFg: "#FFFFFF"},
-	{ID: "sky", Name: uiCatalogZh["color.sky"], LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", LightBubbleHex: "#1472E6", DarkBubbleHex: "#1266D0", DarkBubbleFg: "#FFFFFF"},
-	{ID: "violet", Name: uiCatalogZh["color.violet"], LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", LightBubbleHex: "#7B5CE8", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
-	{ID: "rose", Name: uiCatalogZh["color.rose"], LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", LightBubbleHex: "#D4267E", DarkBubbleHex: "#BE1F6E", DarkBubbleFg: "#FFFFFF"},
-	{ID: "slate", Name: uiCatalogZh["color.slate"], LightHex: "#737373", DarkIconHex: "#A3A3A3", LightBubbleHex: "#737373", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
+	{ID: "graphite", NameKey: "color.graphite", LightHex: "#171717", DarkIconHex: "#E5E5E5", LightBubbleHex: "#171717", DarkBubbleHex: "#303030", DarkBubbleFg: "#F2F2F2"},
+	{ID: "caramel", NameKey: "color.caramel", LightHex: "#9A6537", DarkIconHex: "#C88B57", LightBubbleHex: "#9A6537", DarkBubbleHex: "#8F5D32", DarkBubbleFg: "#FFFFFF"},
+	{ID: "coral", NameKey: "color.coral", LightHex: "#E53945", DarkIconHex: "#FF5C66", LightBubbleHex: "#D9303C", DarkBubbleHex: "#C62834", DarkBubbleFg: "#FFFFFF"},
+	{ID: "orange", NameKey: "color.orange", LightHex: "#E86412", DarkIconHex: "#FF8438", LightBubbleHex: "#C94F08", DarkBubbleHex: "#B84706", DarkBubbleFg: "#FFFFFF"},
+	{ID: "amber", NameKey: "color.amber", LightHex: "#D9840B", DarkIconHex: "#F5AD31", LightBubbleHex: "#A96300", DarkBubbleHex: "#9C5B00", DarkBubbleFg: "#FFFFFF"},
+	{ID: "emerald", NameKey: "color.emerald", LightHex: "#169A56", DarkIconHex: "#2AC774", LightBubbleHex: "#12854A", DarkBubbleHex: "#0F7641", DarkBubbleFg: "#FFFFFF"},
+	{ID: "teal", NameKey: "color.teal", LightHex: "#0F9B8E", DarkIconHex: "#25C4B5", LightBubbleHex: "#0B8277", DarkBubbleHex: "#097268", DarkBubbleFg: "#FFFFFF"},
+	{ID: "sky", NameKey: "color.sky", LightHex: "#1D84FF", DarkIconHex: "#4DA3FF", LightBubbleHex: "#1472E6", DarkBubbleHex: "#1266D0", DarkBubbleFg: "#FFFFFF"},
+	{ID: "violet", NameKey: "color.violet", LightHex: "#7B5CE8", DarkIconHex: "#9E82FF", LightBubbleHex: "#7B5CE8", DarkBubbleHex: "#6D4ED9", DarkBubbleFg: "#FFFFFF"},
+	{ID: "rose", NameKey: "color.rose", LightHex: "#DF2E88", DarkIconHex: "#FF5CA8", LightBubbleHex: "#D4267E", DarkBubbleHex: "#BE1F6E", DarkBubbleFg: "#FFFFFF"},
+	{ID: "slate", NameKey: "color.slate", LightHex: "#737373", DarkIconHex: "#A3A3A3", LightBubbleHex: "#737373", DarkBubbleHex: "#525252", DarkBubbleFg: "#FFFFFF"},
 }
 
 var botColorPresetMap = func() map[string]botColorPreset {
@@ -1539,7 +1543,7 @@ func flatSectionHead(title string, trailing func()) {
 
 // --- V4.6 Reusable macOS Inset Grouped Primitives ---
 
-func sectionHeader(title string, trailing func()) {
+func sectionHeader[V ui.StringValue](title V, trailing func()) {
 	ui.Row().Style(
 		s.Width(s.Fill),
 		s.Align(s.Center),
@@ -1596,7 +1600,7 @@ func insetGroupDivider() ui.Element {
 	})
 }
 
-func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
+func insetRow[V1, V2 ui.StringValue](label V1, sub V2, hoverable bool, control func()) ui.Element {
 	row := ui.Row().Style(
 		s.Width(s.Fill),
 		s.MinHeight(48),
@@ -1614,7 +1618,11 @@ func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
 	return row.Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
-			if strings.TrimSpace(sub) != "" {
+			showSub := true
+			if sVal, ok := any(sub).(string); ok && strings.TrimSpace(sVal) == "" {
+				showSub = false
+			}
+			if showSub {
 				ui.Text(sub).Style(typoCaption(), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 			}
 		})
@@ -1624,7 +1632,7 @@ func insetRow(label, sub string, hoverable bool, control func()) ui.Element {
 	})
 }
 
-func statusPill(label string, fg, bg s.Color) ui.Element {
+func statusPill[V ui.StringValue](label V, fg, bg s.Color) ui.Element {
 	return ui.Box().Style(
 		s.Padding(2, 8),
 		s.Radius(999),
@@ -1652,7 +1660,7 @@ func kvRow(label string, control func()) {
 	})
 }
 
-func flatInlineNotice(col, bg s.Color, text string) {
+func flatInlineNotice[V ui.StringValue](col, bg s.Color, text V) {
 	ui.Box().Style(
 		s.Width(s.Fill),
 		s.Background(bg),
@@ -1674,7 +1682,7 @@ func flatInlineNoticeSig(col, bg s.Color, textSig *ui.Signal[string]) {
 	})
 }
 
-func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
+func textLinkBtn[V ui.StringValue](label V, col s.Color, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1690,7 +1698,7 @@ func textLinkBtn(label string, col s.Color, onClick func()) ui.Element {
 		})
 }
 
-func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
+func ghostActionBtn[V ui.StringValue](_ *ShellUI, label V, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1713,9 +1721,8 @@ func ghostActionBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 		})
 }
 
-func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, disabled any, onClick func()) ui.Element {
+func ghostActionBtnDisabled[V ui.StringValue](_ *ShellUI, label V, labelFn func() string, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
-		Label(label).
 		Style(
 			s.MinHeight(28),
 			s.Padding(5, 12),
@@ -1739,6 +1746,11 @@ func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, dis
 				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 			}
 		})
+	if labelFn != nil {
+		btn.Label(labelFn)
+	} else {
+		btn.Label(label)
+	}
 	switch d := disabled.(type) {
 	case *ui.Signal[bool]:
 		if d != nil {
@@ -1758,7 +1770,7 @@ func ghostActionBtnDisabled(_ *ShellUI, label string, labelFn func() string, dis
 	return btn
 }
 
-func primaryActionBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
+func primaryActionBtn[V ui.StringValue](_ *ShellUI, label V, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1913,7 +1925,7 @@ func fairySwitch(on *ui.Signal[bool], label string) ui.Element {
 	return el
 }
 
-func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
+func dangerSoftBtn[V ui.StringValue](_ *ShellUI, label V, onClick func()) ui.Element {
 	return ui.ButtonBase().
 		Label(label).
 		Style(
@@ -1934,7 +1946,7 @@ func dangerSoftBtn(_ *ShellUI, label string, onClick func()) ui.Element {
 		})
 }
 
-func dangerSolidBtn(_ *ShellUI, label string, disabled any, onClick func()) ui.Element {
+func dangerSolidBtn[V ui.StringValue](_ *ShellUI, label V, disabled any, onClick func()) ui.Element {
 	btn := ui.ButtonBase().
 		Label(label).
 		Style(

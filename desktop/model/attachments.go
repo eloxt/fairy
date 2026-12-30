@@ -1036,7 +1036,7 @@ func (s *AppState) SendComposerMessage(ctx context.Context, botID, content strin
 		return protocol.SendMessageResponse{}, errors.New(MaxAttachmentsExceededText())
 	}
 	if !s.ActiveVisionSupported() && DraftNeedsVision(drafts) {
-		msg := LocalizeAPIError(s.ResolvedLang.Peek(), protocol.ErrVisionNotSupported, http.StatusBadRequest, "")
+		msg := LocalizeAPIError(ActiveLang(), protocol.ErrVisionNotSupported, http.StatusBadRequest, "")
 		s.setBotAttachmentNotice(botID, msg)
 		return protocol.SendMessageResponse{}, &APIError{
 			StatusCode: http.StatusBadRequest,

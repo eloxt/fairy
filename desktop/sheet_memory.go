@@ -364,7 +364,8 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 						ui.Text(tr(sh, "memory.title")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 						ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
 							ui.Text(func() string {
-								return trf(sh, "memory.count", hotCountMemo.Get())
+								cnt := hotCountMemo.Get()
+								return trCountLive(sh, cnt, "memory.count_one", "memory.count", cnt)
 							}).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()), tnumAttr())
 						})
 					})
@@ -505,7 +506,8 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 					ui.Box().Style(s.Align(s.Center)).Children(func() {
 						ui.Show(func() bool { return hotCountMemo.Get() > 0 }, func() {
 							ui.Text(func() string {
-								return trf(sh, "memory.count", hotCountMemo.Get())
+								cnt := hotCountMemo.Get()
+								return trCountLive(sh, cnt, "memory.count_one", "memory.count", cnt)
 							}).Style(
 								s.FontSize(11.5),
 								s.TextColor(textTertiaryColor()),
@@ -638,7 +640,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	fairyModal(sh, ModalSpec{
 		Open:       editOpen,
 		Size:       ModalSizeMD,
-		Title:      func() string { return tr(sh, "memory.edit_title") },
+		Title:      func() string { return trLive(sh, "memory.edit_title") },
 		Scrollable: true,
 		Saving:     editSaving,
 		Body: func(_ ui.Element) {
@@ -671,7 +673,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, trPeek(sh, "common.cancel"), func() string { return tr(sh, "common.cancel") }, editSaving, func() {
+			ghostActionBtnDisabled(sh, trPeek(sh, "common.cancel"), func() string { return trLive(sh, "common.cancel") }, editSaving, func() {
 				if editSaving.Peek() {
 					return
 				}
@@ -682,9 +684,9 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, trPeek(sh, "common.save"), func() string {
 				if editSaving.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, editSaveDisabled, func() {
 				if editSaving.Peek() {
 					return
@@ -734,7 +736,7 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	fairyModal(sh, ModalSpec{
 		Open:       revisionsOpen,
 		Size:       ModalSizeMD,
-		Title:      func() string { return tr(sh, "memory.revisions") },
+		Title:      func() string { return trLive(sh, "memory.revisions") },
 		Scrollable: true,
 		Body: func(_ ui.Element) {
 			ui.Dynamic(func() {
@@ -849,8 +851,8 @@ func renderMemoryPanel(sh *ShellUI, scope protocol.MemoryScope, botID *string, p
 	fairyModal(sh, ModalSpec{
 		Open:       blocklistOpen,
 		Size:       ModalSizeMD,
-		Title:      func() string { return tr(sh, "memory.blocklist") },
-		Subtitle:   func() string { return tr(sh, "memory.blocklist_sub") },
+		Title:      func() string { return trLive(sh, "memory.blocklist") },
+		Subtitle:   func() string { return trLive(sh, "memory.blocklist_sub") },
 		Scrollable: true,
 		Body: func(_ ui.Element) {
 			ui.Dynamic(func() {
@@ -978,8 +980,8 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 	fairyModal(sh, ModalSpec{
 		Open:       open,
 		Size:       ModalSizeXL,
-		Title:      func() string { return tr(sh, "memory.conflict_title") },
-		Subtitle:   func() string { return tr(sh, "memory.conflict_sub") },
+		Title:      func() string { return trLive(sh, "memory.conflict_title") },
+		Subtitle:   func() string { return trLive(sh, "memory.conflict_sub") },
 		Scrollable: true,
 		Saving:     submitting,
 		Body: func(_ ui.Element) {
@@ -1036,7 +1038,7 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, trPeek(sh, "memory.conflict_discard"), func() string { return tr(sh, "memory.conflict_discard") }, submitting, func() {
+			ghostActionBtnDisabled(sh, trPeek(sh, "memory.conflict_discard"), func() string { return trLive(sh, "memory.conflict_discard") }, submitting, func() {
 				if submitting.Peek() {
 					return
 				}
@@ -1047,9 +1049,9 @@ func renderMemoryConflictDialog(sh *ShellUI, windowID string) {
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, trPeek(sh, "memory.conflict_overwrite"), func() string {
 				if submitting.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "memory.conflict_overwrite")
+				return trLive(sh, "memory.conflict_overwrite")
 			}, conflictSaveDisabled, func() {
 				if submitting.Peek() {
 					return

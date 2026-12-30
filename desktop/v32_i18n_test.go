@@ -16,11 +16,11 @@ import (
 	"sync"
 	"testing"
 	"time"
-	"unicode"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/eloxt/fairy/desktop/clienttools"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/desktop/quickchat"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -35,15 +35,6 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	model.SetOSLocaleOverride("")
 	os.Exit(code)
-}
-
-func containsHanRune(s string) bool {
-	for _, r := range s {
-		if unicode.Is(unicode.Han, r) {
-			return true
-		}
-	}
-	return false
 }
 
 func assertNoLeakedHanInEnglishTexts(t *testing.T, scope string, texts []string, allowedSubstrings ...string) {
@@ -208,17 +199,16 @@ func TestV32_CatalogParityPlaceholdersAndEndonymRule(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
-// Gate 2: AST Zero Bare Han Literals across desktop/*.go & desktop/model/*.go
+// Gate 2: AST Zero Bare Han Literals across ALL 6 subpackages under desktop/
 // -----------------------------------------------------------------------------
 
 func TestV32_ASTZeroBareHanLiterals(t *testing.T) {
-	// Strict, minimal whitelist of non-UI / legacy protocol-compat / forbidden-file literals.
+	// Strict, minimal whitelist of translation catalog files and non-UI NLP heuristics.
 	allowedFiles := map[string]bool{
-		// Spec-forbidden read-only file (desktop/bot_avatar*.go must not be touched).
-		"bot_avatar_3d.go": true,
-		// Bilingual translation catalogs themselves.
-		"l10n_catalog.go":       true,
-		"model/l10n_catalog.go": true,
+		// Bilingual translation catalogs themselves (pure-data maps only).
+		"l10n_catalog.go":             true,
+		"model/l10n_catalog.go":       true,
+		"clienttools/l10n_catalog.go": true,
 		// Chinese LLM no-output / filler detection patterns (protocol/NLP heuristic, never rendered as UI).
 		"model/nooutput.go": true,
 	}
@@ -226,6 +216,17 @@ func TestV32_ASTZeroBareHanLiterals(t *testing.T) {
 		// Non-UI error-text classifier for macOS Screen Recording permission error strings.
 		"quickchat_panel.go": {
 			"权限": true,
+		},
+		// Non-UI OS privacy window title / app name matchers (never rendered to users).
+		"quickchat/sanitize.go": {
+			"钥匙串":   true,
+			"密码":    true,
+			"无痕":    true,
+			"私人浏览":  true,
+			"隐私窗口":  true,
+			"隐私浏览":  true,
+			"私密浏览":  true,
+			"钥匙串访问": true,
 		},
 		// Exported legacy compatibility constants verified by pre-V3.2 unit tests.
 		"model/attachments.go": {
@@ -247,56 +248,291 @@ func TestV32_ASTZeroBareHanLiterals(t *testing.T) {
 		},
 	}
 
-	scanDir := func(dir, relPrefix string) {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatalf("ReadDir(%s): %v", dir, err)
+	fset := token.NewFileSet()
+	scannedPkgs := map[string]bool{}
+	err := filepath.WalkDir(".", func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		fset := token.NewFileSet()
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
+		if d.IsDir() {
+			base := d.Name()
+			if base != "." && (strings.HasPrefix(base, ".") || base == "assets" || base == "locales" || base == "testdata") {
+				return filepath.SkipDir
 			}
-			name := ent.Name()
-			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			rel := name
-			if relPrefix != "" {
-				rel = relPrefix + "/" + name
-			}
-			if allowedFiles[rel] {
-				continue
-			}
-			fullPath := filepath.Join(dir, name)
-			f, err := parser.ParseFile(fset, fullPath, nil, 0)
-			if err != nil {
-				t.Fatalf("parse %s: %v", rel, err)
-			}
-			ast.Inspect(f, func(n ast.Node) bool {
-				lit, ok := n.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
-					return true
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			return nil
+		}
+		rel := filepath.ToSlash(filepath.Clean(path))
+		pkgDir := filepath.ToSlash(filepath.Dir(rel))
+		scannedPkgs[pkgDir] = true
+		if allowedFiles[rel] {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			// Skip only the read-only 3D shader source literal in bot_avatar_3d.go
+			// (shaders must not be modified; all other string literals in bot_avatar_3d.go are scanned).
+			if rel == "bot_avatar_3d.go" {
+				if vs, ok := n.(*ast.ValueSpec); ok {
+					for _, id := range vs.Names {
+						if id.Name == "botAvatar3DKage" {
+							return false
+						}
+					}
 				}
-				val, err := strconv.Unquote(lit.Value)
-				if err != nil {
-					val = lit.Value
-				}
-				if !containsHanRune(val) {
-					return true
-				}
-				if allowedLiteralsByFile[rel][val] {
-					return true
-				}
-				pos := fset.Position(lit.Pos())
-				t.Errorf("unlocalized bare Han literal at %s:%d: %s", rel, pos.Line, lit.Value)
+			}
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
 				return true
-			})
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				val = lit.Value
+			}
+			if !containsHanRune(val) {
+				return true
+			}
+			if allowedLiteralsByFile[rel][val] {
+				return true
+			}
+			pos := fset.Position(lit.Pos())
+			t.Errorf("unlocalized bare Han literal at %s:%d: %s", rel, pos.Line, lit.Value)
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir(desktop): %v", err)
+	}
+	for _, wantPkg := range []string{".", "model", "clienttools", "quickchat", "rearview", "buildinfo"} {
+		if !scannedPkgs[wantPkg] {
+			t.Errorf("expected AST gate to scan desktop subpackage %q, scanned=%v", wantPkg, scannedPkgs)
+		}
+	}
+}
+
+// -----------------------------------------------------------------------------
+// Gate 2b: AST Call-Site Key Existence, Format Verb Arity, Zero Dead Keys,
+// and Zero FuncDecl in all 3 l10n_catalog.go files
+// -----------------------------------------------------------------------------
+
+func TestV32_ASTCallSitesCatalogHygieneAndZeroFuncDecl(t *testing.T) {
+	// 1. All 3 l10n_catalog.go files must remain pure-data (zero *ast.FuncDecl).
+	fset := token.NewFileSet()
+	for _, catFile := range []string{"l10n_catalog.go", "model/l10n_catalog.go", "clienttools/l10n_catalog.go"} {
+		f, err := parser.ParseFile(fset, catFile, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", catFile, err)
+		}
+		for _, decl := range f.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				t.Errorf("pure-data catalog %s must not contain FuncDecl %q", catFile, fn.Name.Name)
+			}
 		}
 	}
 
-	scanDir(".", "")
-	scanDir("model", "model")
+	uiZh := uiCatalogZhMap()
+	modelZh := model.ModelCatalogZh()
+	ctZh, _ := clienttools.CatalogKeys()
+
+	verbRe := regexp.MustCompile(`%(?:\[\d+\])?[-+# 0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?([vTtbcdoqxXUeEfFgGsp%])`)
+	countVerbs := func(tmpl string) int {
+		n := 0
+		for _, m := range verbRe.FindAllStringSubmatch(tmpl, -1) {
+			if m[1] != "%" {
+				n++
+			}
+		}
+		return n
+	}
+
+	type callSpec struct {
+		keyIdx     int
+		keyIdx2    int // >=0 for plural helpers (oneKey, otherKey)
+		argsStart  int // >=0 when format args follow
+		lookupKind string
+	}
+	desktopCalls := map[string]callSpec{
+		"tr":          {keyIdx: 1, keyIdx2: -1, argsStart: -1, lookupKind: "ui_or_model"},
+		"trLive":      {keyIdx: 1, keyIdx2: -1, argsStart: -1, lookupKind: "ui_or_model"},
+		"trFn":        {keyIdx: 1, keyIdx2: -1, argsStart: -1, lookupKind: "ui_or_model"},
+		"trPeek":      {keyIdx: 1, keyIdx2: -1, argsStart: -1, lookupKind: "ui_or_model"},
+		"trLang":      {keyIdx: 1, keyIdx2: -1, argsStart: -1, lookupKind: "ui_or_model"},
+		"tUI":         {keyIdx: 0, keyIdx2: -1, argsStart: -1, lookupKind: "ui_or_model"},
+		"trf":         {keyIdx: 1, keyIdx2: -1, argsStart: 2, lookupKind: "ui_or_model"},
+		"trfLive":     {keyIdx: 1, keyIdx2: -1, argsStart: 2, lookupKind: "ui_or_model"},
+		"trfFn":       {keyIdx: 1, keyIdx2: -1, argsStart: 2, lookupKind: "ui_or_model"},
+		"trfPeek":     {keyIdx: 1, keyIdx2: -1, argsStart: 2, lookupKind: "ui_or_model"},
+		"trfLang":     {keyIdx: 1, keyIdx2: -1, argsStart: 2, lookupKind: "ui_or_model"},
+		"tUIf":        {keyIdx: 0, keyIdx2: -1, argsStart: 1, lookupKind: "ui_or_model"},
+		"trCount":     {keyIdx: 2, keyIdx2: 3, argsStart: 4, lookupKind: "ui_or_model"},
+		"trCountLive": {keyIdx: 2, keyIdx2: 3, argsStart: 4, lookupKind: "ui_or_model"},
+		"trCountLang": {keyIdx: 2, keyIdx2: 3, argsStart: 4, lookupKind: "ui_or_model"},
+		"tUICount":    {keyIdx: 1, keyIdx2: 2, argsStart: 3, lookupKind: "ui_or_model"},
+	}
+	modelCalls := map[string]callSpec{
+		"T":       {keyIdx: 0, keyIdx2: -1, argsStart: -1, lookupKind: "model"},
+		"TrLang":  {keyIdx: 1, keyIdx2: -1, argsStart: -1, lookupKind: "model"},
+		"Tf":      {keyIdx: 0, keyIdx2: -1, argsStart: 1, lookupKind: "model"},
+		"TrfLang": {keyIdx: 1, keyIdx2: -1, argsStart: 2, lookupKind: "model"},
+		"TCount":  {keyIdx: 1, keyIdx2: 2, argsStart: 3, lookupKind: "model"},
+	}
+	ctCalls := map[string]callSpec{
+		"ctT":       {keyIdx: 0, keyIdx2: -1, argsStart: -1, lookupKind: "ct"},
+		"ctTf":      {keyIdx: 0, keyIdx2: -1, argsStart: 1, lookupKind: "ct"},
+		"ctWrapErr": {keyIdx: 0, keyIdx2: -1, argsStart: 1, lookupKind: "ct"},
+		"ctPlural":  {keyIdx: 0, keyIdx2: 1, argsStart: 2, lookupKind: "ct"},
+	}
+
+	lookup := func(kind, key string) (string, bool) {
+		switch kind {
+		case "ui_or_model":
+			if v, ok := uiZh[key]; ok {
+				return v, true
+			}
+			v, ok := modelZh[key]
+			return v, ok
+		case "model":
+			v, ok := modelZh[key]
+			return v, ok
+		case "ct":
+			v, ok := ctZh[key]
+			return v, ok
+		}
+		return "", false
+	}
+
+	usedUI := map[string]bool{}
+	usedModel := map[string]bool{}
+	usedCT := map[string]bool{}
+
+	err := filepath.WalkDir(".", func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			base := d.Name()
+			if base != "." && (strings.HasPrefix(base, ".") || base == "assets" || base == "locales" || base == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		rel := filepath.ToSlash(filepath.Clean(path))
+		if rel == "l10n_catalog.go" || rel == "model/l10n_catalog.go" || rel == "clienttools/l10n_catalog.go" {
+			return nil
+		}
+		f, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		pkgDir := filepath.ToSlash(filepath.Dir(rel))
+
+		ast.Inspect(f, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if val, err := strconv.Unquote(lit.Value); err == nil {
+					if pkgDir == "." {
+						usedUI[val] = true
+						usedModel[val] = true
+					} else if pkgDir == "model" {
+						usedModel[val] = true
+					} else if pkgDir == "clienttools" {
+						usedCT[val] = true
+					} else {
+						usedModel[val] = true
+					}
+				}
+				return true
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			var spec callSpec
+			var matched bool
+			switch fn := call.Fun.(type) {
+			case *ast.Ident:
+				if pkgDir == "." {
+					spec, matched = desktopCalls[fn.Name]
+				} else if pkgDir == "model" {
+					spec, matched = modelCalls[fn.Name]
+				} else if pkgDir == "clienttools" {
+					spec, matched = ctCalls[fn.Name]
+				}
+			case *ast.SelectorExpr:
+				if pkgIdent, ok := fn.X.(*ast.Ident); ok && pkgIdent.Name == "model" {
+					spec, matched = modelCalls[fn.Sel.Name]
+				}
+			}
+			if !matched {
+				return true
+			}
+			checkKeyArg := func(argIdx int) {
+				if argIdx < 0 || argIdx >= len(call.Args) {
+					return
+				}
+				lit, ok := call.Args[argIdx].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return
+				}
+				key, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					return
+				}
+				pos := fset.Position(call.Pos())
+				tmpl, exists := lookup(spec.lookupKind, key)
+				if !exists {
+					t.Errorf("missing l10n key %q at %s:%d", key, rel, pos.Line)
+					return
+				}
+				if spec.argsStart >= 0 && !call.Ellipsis.IsValid() {
+					gotArgs := len(call.Args) - spec.argsStart
+					wantVerbs := countVerbs(tmpl)
+					if gotArgs != wantVerbs {
+						t.Errorf("format verb/arg mismatch for key %q at %s:%d: got %d args, template %q expects %d",
+							key, rel, pos.Line, gotArgs, tmpl, wantVerbs)
+					}
+				}
+			}
+			checkKeyArg(spec.keyIdx)
+			if spec.keyIdx2 >= 0 {
+				checkKeyArg(spec.keyIdx2)
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir: %v", err)
+	}
+
+	// 2. Zero dead keys across all 3 catalogs (allowing only dynamically constructed symbol.* keys).
+	for k := range uiZh {
+		if strings.HasPrefix(k, "symbol.") {
+			continue
+		}
+		if !usedUI[k] {
+			t.Errorf("dead unreferenced key in desktop/l10n_catalog.go: %q", k)
+		}
+	}
+	for k := range modelZh {
+		if !usedModel[k] {
+			t.Errorf("dead unreferenced key in desktop/model/l10n_catalog.go: %q", k)
+		}
+	}
+	for k := range ctZh {
+		if !usedCT[k] {
+			t.Errorf("dead unreferenced key in desktop/clienttools/l10n_catalog.go: %q", k)
+		}
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -818,4 +1054,305 @@ func TestV32_AntiTruncationGuardrailsD1ToD6(t *testing.T) {
 			t.Fatalf("D-6: SM modal footer exceeds 400px width: reset=%+v del=%+v", rReset, rDel)
 		}
 	})
+}
+
+// -----------------------------------------------------------------------------
+// Wave 3 R2 Behavioral Verification Gates (P0-1, P1-2, P1-3, P1-4, P1-7, P2-4)
+// -----------------------------------------------------------------------------
+
+func TestV32_R2_P0_1_MyGoLocaleOverrideSystemReset(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+
+	var applied []string
+	sh.App.OnLocaleChanged = func(_ string) {
+		applied = append(applied, sh.App.MyGoLocaleOverride())
+	}
+
+	// Startup under "system" returns "" so MyGo follows host OS locale.
+	if got := sh.App.MyGoLocaleOverride(); got != "" {
+		t.Fatalf("startup system override = %q, want empty string", got)
+	}
+
+	// Explicit zh-CN -> "zh-Hans"
+	if err := sh.App.SetUILanguage(model.UILanguageZhCN); err != nil {
+		t.Fatalf("SetUILanguage(zh-CN): %v", err)
+	}
+	// Switch zh-CN -> system while OS is still zh-CN (prev == resolved == "zh-Hans"):
+	// OnLocaleChanged MUST still fire so MyGo SetLocale("") resets override.
+	if err := sh.App.SetUILanguage(model.UILanguageSystem); err != nil {
+		t.Fatalf("SetUILanguage(system): %v", err)
+	}
+	// Explicit en -> "en"
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+	// Switch en -> system -> ""
+	if err := sh.App.SetUILanguage(model.UILanguageSystem); err != nil {
+		t.Fatalf("SetUILanguage(system from en): %v", err)
+	}
+
+	want := []string{model.LangZhHans, "", model.LangEn, ""}
+	if strings.Join(applied, "|") != strings.Join(want, "|") {
+		t.Fatalf("MyGo locale override sequence = %v, want %v", applied, want)
+	}
+}
+
+func TestV32_R2_P1_2_ApprovalsAndReceiptsEnglishZeroHan(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+
+	approvals := []protocol.ToolApprovalDTO{
+		{
+			ID: "ap-fw", ToolName: "file_write", Status: protocol.ToolApprovalPending,
+			HumanTitle: "Write app.go",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Path", Value: "/workspace/app.go"},
+				{Label: "Diff", Value: "+package main\n+func main(){}\n"},
+			},
+		},
+		{
+			ID: "ap-fe", ToolName: "file_edit", Status: protocol.ToolApprovalPending,
+			HumanTitle: "Edit app.go",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Path", Value: "/workspace/app.go"},
+				{Label: "Diff", Value: "-old\n+new\n"},
+			},
+		},
+		{
+			ID: "ap-sh", ToolName: "shell_exec", Status: protocol.ToolApprovalPending,
+			HumanTitle: "Run command",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Command", Value: "go test ./..."},
+				{Label: "Directory", Value: "/workspace"},
+			},
+		},
+		{
+			ID: "ap-cb", ToolName: "clipboard_write", Status: protocol.ToolApprovalPending,
+			HumanTitle: "Write clipboard",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Content", Value: "hello world"},
+			},
+		},
+		{
+			ID: "ap-or", ToolName: "open_resource", Status: protocol.ToolApprovalPending,
+			HumanTitle: "Open resource",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Target", Value: "https://example.com"},
+			},
+		},
+	}
+
+	for _, ap := range approvals {
+		a := ap
+		tt := ui.NewTester(func() {
+			renderToolApprovalCard(sh, a, nil)
+		}, 520, 420)
+		tt.Frame()
+		assertNoLeakedHanInEnglishTexts(t, "Approval/"+a.ToolName, tt.Texts())
+		assertReactiveClean(t, tt, "Approval/"+a.ToolName)
+	}
+
+	receipts := []protocol.ToolApprovalDTO{
+		{
+			ID: "rc-fw", ToolName: "file_write", Status: protocol.ToolApprovalSucceeded,
+			HumanTitle: "Write notes.md",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Path", Value: "/workspace/notes.md"},
+			},
+			ResultSummary: "Wrote notes.md",
+		},
+		{
+			ID: "rc-cb", ToolName: "clipboard_write", Status: protocol.ToolApprovalSucceeded,
+			HumanTitle: "Write clipboard",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Content", Value: "hello"},
+			},
+			ResultSummary: "Copied to clipboard",
+		},
+		{
+			ID: "rc-or", ToolName: "open_resource", Status: protocol.ToolApprovalSucceeded,
+			HumanTitle: "Open resource",
+			HumanFields: []protocol.ToolApprovalFieldDTO{
+				{Label: "Target", Value: "https://example.com"},
+			},
+			ResultSummary: "Opened https://example.com",
+		},
+	}
+	for _, rc := range receipts {
+		r := rc
+		tt := ui.NewTester(func() {
+			renderToolApprovalCard(sh, r, nil)
+		}, 520, 260)
+		tt.Frame()
+		assertNoLeakedHanInEnglishTexts(t, "Receipt/"+r.ToolName, tt.Texts())
+		assertReactiveClean(t, tt, "Receipt/"+r.ToolName)
+	}
+}
+
+func TestV32_R2_P1_3_HugeMessageModalLiveHotSwitch(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+	bigText := strings.Repeat("Lorem ipsum dolor sit amet. ", 120)
+	sh.HugeMsgModal.ShowKey("huge.full_content_title", bigText)
+
+	tt := ui.NewTester(func() {
+		renderHugeMessageModal(sh)
+	}, 900, 680)
+	tt.Frame()
+	if !tt.HasText("完整消息内容") || !tt.HasText("复制全文") {
+		t.Fatalf("expected Chinese HugeMessageModal before switch, texts=%v", tt.Texts())
+	}
+
+	// Hot-switch to English while modal stays open
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+	tt.Frame()
+	assertNoLeakedHanInEnglishTexts(t, "HugeMessageModal/En", tt.Texts())
+	if !tt.HasText("Full Message Content") || !tt.HasText("Copy All") || !tt.HasText("Close") {
+		t.Fatalf("HugeMessageModal did not hot-switch live to English, texts=%v", tt.Texts())
+	}
+	assertReactiveClean(t, tt, "HugeMessageModal/LiveHotSwitch")
+}
+
+func TestV32_R2_P1_4_HotSwitchPreservesDraftRecorderAndTimeline(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+	now := time.Now().UTC()
+	seedMsgs := []protocol.MessageDTO{
+		{ID: "m-1", BotID: "bot-fairy", Seq: 1, Role: protocol.MessageRoleUser, Status: protocol.MessageStatusCompleted, Content: "Hello", CreatedAt: now},
+	}
+	sh.App.Messages.Set(seedMsgs)
+	sh.App.BotState("bot-fairy").Messages.Set(seedMsgs)
+
+	// 1. QuickChat draft survives zh -> en -> zh hot-switch without unmounting TextAreaBase
+	qc := NewQuickChatManager(sh)
+	qc.BotID.Set("bot-fairy")
+	qc.InputText.Set("Draft preserved across switch")
+
+	ttQC := ui.NewTester(func() {
+		renderQuickChatPanel(sh, qc)
+	}, 640, 360)
+	ttQC.Frame()
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+	ttQC.Frame()
+	if got := qc.InputText.Peek(); got != "Draft preserved across switch" {
+		t.Fatalf("QuickChat draft lost after zh->en switch: got %q", got)
+	}
+	assertNoLeakedHanInEnglishTexts(t, "QuickChat/PreserveDraft", ttQC.Texts())
+	assertReactiveClean(t, ttQC, "QuickChat/PreserveDraft")
+
+	// 2. Settings active shortcut recorder survives en -> zh -> en switch
+	activeRec := ui.NewSignal("qc-rec")
+	recSig := ui.NewSignal(ui.KeyShortcut{})
+	ttRec := ui.NewTester(func() {
+		renderShortcutSettingRow(shortcutSettingRowOpts{
+			sh:              sh,
+			id:              "qc-rec",
+			titleKey:        "settings.shortcuts.qc_title",
+			subKey:          "settings.shortcuts.qc_sub",
+			sig:             recSig,
+			defaultShortcut: defaultQuickChatKeyShortcutForPlatform("darwin"),
+			defaultAcc:      defaultQuickChatKeyShortcutForPlatform("darwin").Accelerator(),
+			platformName:    "darwin",
+			activeRecorder:  activeRec,
+		})
+	}, 580, 120)
+	ttRec.Frame()
+	if !ttRec.HasText("Press keys…") {
+		t.Fatalf("expected active English recording state, texts=%v", ttRec.Texts())
+	}
+	_ = sh.App.SetUILanguage(model.UILanguageZhCN)
+	ttRec.Frame()
+	if activeRec.Peek() != "qc-rec" || !ttRec.HasText("请按下快捷键…") {
+		t.Fatalf("active shortcut recorder did not survive en->zh switch: active=%q texts=%v", activeRec.Peek(), ttRec.Texts())
+	}
+	_ = sh.App.SetUILanguage(model.UILanguageEn)
+	ttRec.Frame()
+	if activeRec.Peek() != "qc-rec" || !ttRec.HasText("Press keys…") {
+		t.Fatalf("active shortcut recorder did not survive zh->en switch: active=%q texts=%v", activeRec.Peek(), ttRec.Texts())
+	}
+	assertNoLeakedHanInEnglishTexts(t, "ShortcutRecorder/LiveSwitch", ttRec.Texts())
+	assertReactiveClean(t, ttRec, "ShortcutRecorder/LiveSwitch")
+
+	// 3. Main window chat date separator updates live without rebuilding timeline rows
+	sh.ActiveRoute.Set(RouteChat)
+	ttMain := ui.NewTester(func() {
+		renderRootView(sh)
+	}, 1280, 800)
+	ttMain.Frame()
+	if !ttMain.HasText("Today") {
+		t.Fatalf("expected English 'Today' date separator, texts=%v", ttMain.Texts())
+	}
+	_ = sh.App.SetUILanguage(model.UILanguageZhCN)
+	ttMain.Frame()
+	if !ttMain.HasText("今天") {
+		t.Fatalf("expected Chinese '今天' date separator after en->zh hot-switch, texts=%v", ttMain.Texts())
+	}
+	_ = sh.App.SetUILanguage(model.UILanguageEn)
+	ttMain.Frame()
+	assertNoLeakedHanInEnglishTexts(t, "MainChat/TimelineLiveSwitch", ttMain.Texts())
+	assertReactiveClean(t, ttMain, "MainChat/TimelineLiveSwitch")
+}
+
+func TestV32_R2_P1_7_BotAvatar3DShapesAndColorsEnglish(t *testing.T) {
+	sh, _, _ := newV32TestShell(t, nil)
+	if err := sh.App.SetUILanguage(model.UILanguageEn); err != nil {
+		t.Fatalf("SetUILanguage(en): %v", err)
+	}
+	if len(bot3DShapePresets) != 14 {
+		t.Fatalf("expected 14 3D shape presets, got %d", len(bot3DShapePresets))
+	}
+	for _, shape := range bot3DShapePresets {
+		name := shape.DisplayName()
+		if name == "" || containsHanRune(name) {
+			t.Errorf("shape %q DisplayName() in English leaked Han or empty: %q", shape.ID, name)
+		}
+	}
+	if len(botColorPresets) != 11 {
+		t.Fatalf("expected 11 color presets, got %d", len(botColorPresets))
+	}
+	for _, col := range botColorPresets {
+		name := col.DisplayName()
+		if name == "" || containsHanRune(name) {
+			t.Errorf("color %q DisplayName() in English leaked Han or empty: %q", col.ID, name)
+		}
+	}
+
+	selShape := ui.NewSignal("spark")
+	selCol := ui.NewSignal("graphite")
+	tt := ui.NewTester(func() {
+		renderBot3DAppearancePicker(selShape, selCol, false, nil, bot3DPickerSurfaceBg(), nil)
+	}, 420, 260)
+	tt.Frame()
+	assertNoLeakedHanInEnglishTexts(t, "BotAvatar3DPicker/En", tt.Texts())
+	if !tt.HasText("Avatar Blob") || !tt.HasText("Color Graphite") {
+		t.Fatalf("expected English Avatar/Color A11y labels in 3D picker, texts=%v", tt.Texts())
+	}
+}
+
+func TestV32_R2_P2_4_TerminologyAndSingularPlural(t *testing.T) {
+	if got := uiCatalogZh["role.user"]; got != "普通用户" {
+		t.Fatalf("uiCatalogZh[role.user] = %q, want 普通用户", got)
+	}
+	for _, k := range []string{"admin.users.disable_msg", "admin.users.disable_msg_mail"} {
+		v := uiCatalogEn[k]
+		if strings.Contains(strings.ToLower(v), "log in") || !strings.Contains(strings.ToLower(v), "sign in") {
+			t.Fatalf("uiCatalogEn[%q] should use 'sign in' instead of 'log in': %q", k, v)
+		}
+	}
+	if got := trCountLang(model.LangEn, 1, "admin.usage.call_count_one", "admin.usage.call_count", 1); got != "1 call" {
+		t.Fatalf("singular call_count = %q, want '1 call'", got)
+	}
+	if got := trCountLang(model.LangEn, 2, "admin.usage.call_count_one", "admin.usage.call_count", 2); got != "2 calls" {
+		t.Fatalf("plural call_count = %q, want '2 calls'", got)
+	}
+	if got := trCountLang(model.LangEn, 1, "memory.count_one", "memory.count", 1); got != "1 memory" {
+		t.Fatalf("singular memory.count = %q, want '1 memory'", got)
+	}
+	if got := trCountLang(model.LangEn, 3, "memory.count_one", "memory.count", 3); got != "3 memories" {
+		t.Fatalf("plural memory.count = %q, want '3 memories'", got)
+	}
 }

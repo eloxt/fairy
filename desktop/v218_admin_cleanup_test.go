@@ -236,12 +236,12 @@ func TestHeadlessV218_AdminModelsEmbeddingAndDecisionLifecycle(t *testing.T) {
 			deadline = time.Now().Add(2 * time.Second)
 			for time.Now().Before(deadline) {
 				tt.Frame()
-				if strings.Contains(strings.Join(tt.Texts(), "\n"), "保存向量模型开关失败") {
+				if strings.Contains(strings.Join(tt.Texts(), "\n"), "服务暂时不可用") {
 					break
 				}
 				time.Sleep(15 * time.Millisecond)
 			}
-			if !strings.Contains(strings.Join(tt.Texts(), "\n"), "保存向量模型开关失败") {
+			if !strings.Contains(strings.Join(tt.Texts(), "\n"), "服务暂时不可用") {
 				t.Fatalf("theme=%s expected inline error banner on switch failure, texts=%v", themeMode, tt.Texts())
 			}
 			if cfg := sh.App.AdminEmbeddingConfig.Peek(); cfg == nil || !cfg.Enabled {
@@ -501,12 +501,12 @@ func TestHeadlessV218_AdminExaSearchModalLiteFreshnessAndDeclutter(t *testing.T)
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if strings.Contains(strings.Join(tt.Texts(), "\n"), "更新联网搜索开关失败") {
+		if strings.Contains(strings.Join(tt.Texts(), "\n"), "服务暂时不可用") {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "更新联网搜索开关失败") {
+	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "服务暂时不可用") {
 		t.Fatalf("expected inline error banner on web search switch failure, texts=%v", tt.Texts())
 	}
 

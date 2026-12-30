@@ -174,7 +174,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						s.Grow(1),
 						s.LineHeight(1.4),
 					)
-					renderIconButton(sh, tr(sh, "composer.close_att_notice"), tr(sh, "common.close"), "xmark", svgClose, 11, false, func() {
+					renderIconButton(sh, trFn(sh, "composer.close_att_notice"), trFn(sh, "common.close"), "xmark", svgClose, 11, false, func() {
 						botState.AttachmentNotice.Set("")
 					})
 				})
@@ -190,6 +190,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 
 		// V2.5-A Pending Scheduled Send Strip (32px height, 10px radius, 6px gap above composer)
 		ui.Dynamic(func() {
+			_ = activeUILang(sh)
 			ss, ok := sh.App.BotScheduledSends.Get()[bot.ID]
 			if !ok || !ss.IsActive() {
 				return
@@ -266,7 +267,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 		})
 
 		// V6.3 Optical Floating Composer Dock (r16, 0.5dip hairline, Elevation 2 + 1.5dip zero-jitter FocusWithin ring)
-		ui.Column().Label(tr(sh, "composer.box_a11y")).Style(
+		ui.Column().Label(trFn(sh, "composer.box_a11y")).Style(
 			s.Width(s.Fill),
 			s.Radius(16),
 			s.Background(elevatedSurfaceColor()),
@@ -286,6 +287,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 					s.Exit(s.Collapse(true), s.Opacity(0)),
 				).Children(func() {
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						qt := bindings.QuoteTarget.Get()
 						if qt == nil {
 							return
@@ -294,7 +296,7 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						if qt.Role == protocol.MessageRoleUser {
 							who = tr(sh, "composer.me")
 						}
-						previewText := model.BuildAttachmentPreview(qt.Content, qt.Attachments)
+						previewText := localizeSidebarPreview(activeUILang(sh), model.BuildAttachmentPreview(qt.Content, qt.Attachments))
 						ui.Row().Style(
 							s.Width(s.Fill),
 							s.Padding(5, 8, 5, 10),
@@ -332,8 +334,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 			).Children(func() {
 				// V6.0 Left compact '+' Add Attachment button (28x28 r7 borderless)
 				ui.ButtonBase().
-					Label(tr(sh, "composer.add_attachment")).
-					Tooltip(tr(sh, "composer.add_attachment_tip")).
+					Label(trFn(sh, "composer.add_attachment")).
+					Tooltip(trFn(sh, "composer.add_attachment_tip")).
 					Disabled(func() bool {
 						if sh.App.OfflineMode.Get() || sh.App.StreamingBotIDs.Get()[bot.ID] {
 							return true
@@ -469,8 +471,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 				// Send / Stop circular button (28x28): V5.5 unified pure monochrome across all bots
 				ui.Show(func() bool { return sh.App.StreamingBotIDs.Get()[bot.ID] }, func() {
 					ui.ButtonBase().
-						Label(tr(sh, "composer.stop")).
-						Tooltip(tr(sh, "composer.stop")).
+						Label(trFn(sh, "composer.stop")).
+						Tooltip(trFn(sh, "composer.stop")).
 						Style(
 							s.Size(28),
 							s.Radius(999),
@@ -491,8 +493,8 @@ func renderComposerForBot(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBin
 						})
 				}, func() {
 					ui.ButtonBase().
-						Label(tr(sh, "composer.send")).
-						Tooltip(tr(sh, "composer.send")).
+						Label(trFn(sh, "composer.send")).
+						Tooltip(trFn(sh, "composer.send")).
 						Disabled(func() bool { return !canSend(true) }).
 						Style(
 							s.Size(28),

@@ -108,7 +108,6 @@ func renderSettingsView(sh *ShellUI) {
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(28, 36, 48, 36)).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.MaxWidth(720), s.AlignSelf(s.Center)).Children(func() {
 						ui.Dynamic(func() {
-							_ = activeUILang(sh)
 							switch sh.SettingsTab.Get() {
 							case SettingsTabAccount:
 								renderAccountTab(sh)
@@ -413,7 +412,7 @@ func renderAccountTab(sh *ShellUI) {
 	})
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text(tr(sh, "settings.tab.account")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(trFn(sh, "settings.tab.account")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
@@ -424,7 +423,7 @@ func renderAccountTab(sh *ShellUI) {
 
 		// Section 1: 个人资料 (64px circular avatar + upload/replace/remove)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "settings.account.sec_profile"), nil)
+			sectionHeader(trFn(sh, "settings.account.sec_profile"), nil)
 			insetGroup(func() {
 				ui.Row().Style(
 					s.Width(s.Fill),
@@ -434,8 +433,9 @@ func renderAccountTab(sh *ShellUI) {
 					s.Gap(14),
 				).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(14), s.Grow(1), s.MinWidth(0)).Children(func() {
-						renderUserAvatarCircle(sh, 64, 24, tr(sh, "settings.account.avatar_preview"))
+						renderUserAvatarCircle(sh, 64, 24, trFn(sh, "settings.account.avatar_preview"))
 						ui.Dynamic(func() {
+							_ = activeUILang(sh)
 							u := sh.App.CurrentUser.Get()
 							nick := tr(sh, "settings.account.not_signed_in")
 							email := ""
@@ -473,12 +473,12 @@ func renderAccountTab(sh *ShellUI) {
 						ui.ButtonBase().
 							Label(func() string {
 								if avatarBusy.Get() {
-									return tr(sh, "settings.account.uploading")
+									return trLive(sh, "settings.account.uploading")
 								}
 								if hasCustomAvatar.Get() {
-									return tr(sh, "settings.account.change_avatar")
+									return trLive(sh, "settings.account.change_avatar")
 								}
-								return tr(sh, "settings.account.upload_avatar")
+								return trLive(sh, "settings.account.upload_avatar")
 							}).
 							Disabled(avatarBusy).
 							Style(
@@ -500,18 +500,18 @@ func renderAccountTab(sh *ShellUI) {
 							Children(func() {
 								ui.Text(func() string {
 									if avatarBusy.Get() {
-										return tr(sh, "settings.account.uploading")
+										return trLive(sh, "settings.account.uploading")
 									}
 									if hasCustomAvatar.Get() {
-										return tr(sh, "settings.account.change_avatar")
+										return trLive(sh, "settings.account.change_avatar")
 									}
-									return tr(sh, "settings.account.upload_avatar")
+									return trLive(sh, "settings.account.upload_avatar")
 								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 							})
 
 						ui.Show(hasCustomAvatar, func() {
 							ui.ButtonBase().
-								Label(tr(sh, "settings.account.remove_avatar")).
+								Label(trFn(sh, "settings.account.remove_avatar")).
 								Disabled(avatarBusy).
 								Style(
 									s.Padding(5, 9),
@@ -523,7 +523,7 @@ func renderAccountTab(sh *ShellUI) {
 								).
 								OnClick(handleRemoveAvatar).
 								Children(func() {
-									ui.Text(tr(sh, "settings.account.remove_avatar")).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+									ui.Text(trFn(sh, "settings.account.remove_avatar")).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 								})
 						})
 					})
@@ -533,10 +533,10 @@ func renderAccountTab(sh *ShellUI) {
 
 		// Section 2: 登录安全 (0 internal dividers)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "settings.account.sec_security"), nil)
+			sectionHeader(trFn(sh, "settings.account.sec_security"), nil)
 			insetGroup(func() {
-				insetRow(tr(sh, "settings.account.login_pwd"), "", false, func() {
-					ghostActionBtn(sh, tr(sh, "settings.account.change_pwd_btn"), func() {
+				insetRow(trFn(sh, "settings.account.login_pwd"), "", false, func() {
+					ghostActionBtn(sh, trFn(sh, "settings.account.change_pwd_btn"), func() {
 						clearPwdForm()
 						changePwdOpen.Set(true)
 					})
@@ -546,16 +546,16 @@ func renderAccountTab(sh *ShellUI) {
 
 		// Section 3: 设备会话 (2 rows separated by indented subtle hairline)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "settings.account.sec_sessions"), nil)
+			sectionHeader(trFn(sh, "settings.account.sec_sessions"), nil)
 			insetGroup(func() {
-				insetRow(tr(sh, "settings.account.logout_cur"), "", true, func() {
-					ghostActionBtn(sh, tr(sh, "settings.account.logout_btn"), func() {
+				insetRow(trFn(sh, "settings.account.logout_cur"), "", true, func() {
+					ghostActionBtn(sh, trFn(sh, "settings.account.logout_btn"), func() {
 						logoutCurrentConfirm.Set(true)
 					})
 				})
 				insetGroupDivider()
-				insetRow(tr(sh, "settings.account.logout_all"), tr(sh, "settings.account.logout_all_sub"), true, func() {
-					dangerSoftBtn(sh, tr(sh, "settings.account.logout_all_btn"), func() {
+				insetRow(trFn(sh, "settings.account.logout_all"), trFn(sh, "settings.account.logout_all_sub"), true, func() {
+					dangerSoftBtn(sh, trFn(sh, "settings.account.logout_all_btn"), func() {
 						logoutAllConfirm.Set(true)
 					})
 				})
@@ -567,8 +567,8 @@ func renderAccountTab(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:      changePwdOpen,
 		Size:      ModalSizeSM,
-		Title:     tr(sh, "settings.account.pwd_modal_title"),
-		A11yLabel: tr(sh, "settings.account.pwd_modal_a11y"),
+		Title:     trFn(sh, "settings.account.pwd_modal_title"),
+		A11yLabel: trFn(sh, "settings.account.pwd_modal_a11y"),
 		Saving:    pwdSaving,
 		OnClose: func() {
 			clearPwdForm()
@@ -576,15 +576,15 @@ func renderAccountTab(sh *ShellUI) {
 		},
 		Body: func(_ ui.Element) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-				modalField(tr(sh, "settings.account.cur_pwd_label"), func() {
-					curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder(tr(sh, "settings.account.cur_pwd_ph")).Label(tr(sh, "settings.account.cur_pwd_label")).Style(modalInputStyle())
+				modalField(trFn(sh, "settings.account.cur_pwd_label"), func() {
+					curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder(trFn(sh, "settings.account.cur_pwd_ph")).Label(trFn(sh, "settings.account.cur_pwd_label")).Style(modalInputStyle())
 					curPwdEl.Focus()
 				})
-				modalField(tr(sh, "auth.new_pwd_label"), func() {
-					ui.TextInput(newPwd).Password(true).Placeholder(tr(sh, "settings.account.new_pwd_ph")).Label(tr(sh, "auth.new_pwd_label")).Style(modalInputStyle())
+				modalField(trFn(sh, "auth.new_pwd_label"), func() {
+					ui.TextInput(newPwd).Password(true).Placeholder(trFn(sh, "settings.account.new_pwd_ph")).Label(trFn(sh, "auth.new_pwd_label")).Style(modalInputStyle())
 				})
-				modalField(tr(sh, "auth.confirm_new_pwd_label"), func() {
-					ui.TextInput(confirmPwd).Password(true).Placeholder(tr(sh, "settings.account.confirm_pwd_ph")).OnSubmit(submitChangePwd).Label(tr(sh, "auth.confirm_new_pwd_label")).Style(modalInputStyle())
+				modalField(trFn(sh, "auth.confirm_new_pwd_label"), func() {
+					ui.TextInput(confirmPwd).Password(true).Placeholder(trFn(sh, "settings.account.confirm_pwd_ph")).OnSubmit(submitChangePwd).Label(trFn(sh, "auth.confirm_new_pwd_label")).Style(modalInputStyle())
 				})
 			})
 		},
@@ -594,30 +594,30 @@ func renderAccountTab(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, tr(sh, "common.cancel"), nil, pwdSaving, func() {
+			ghostActionBtnDisabled(sh, trFn(sh, "common.cancel"), nil, pwdSaving, func() {
 				clearPwdForm()
 				changePwdOpen.Set(false)
 			})
 		},
 		FooterPrimary: func() {
-			primaryActionBtnDyn(sh, tr(sh, "common.save"), func() string {
+			primaryActionBtnDyn(sh, trFn(sh, "common.save"), func() string {
 				if pwdSaving.Get() {
-					return tr(sh, "common.saving")
+					return trLive(sh, "common.saving")
 				}
-				return tr(sh, "common.save")
+				return trLive(sh, "common.save")
 			}, pwdSaving, submitChangePwd)
 		},
 	})
 
 	// Destructive confirmation for Logout Current Device
 	fairyAlert(sh, AlertSpec{
-		Open:         logoutCurrentConfirm,
-		Severity:     AlertDestructive,
-		Icon:         svgLogout,
-		Title:        tr(sh, "settings.account.logout_cur_title"),
-		Message:      tr(sh, "settings.account.logout_cur_msg"),
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "settings.account.logout_btn"),
+		Open:           logoutCurrentConfirm,
+		Severity:       AlertDestructive,
+		Icon:           svgLogout,
+		Title:          trFn(sh, "settings.account.logout_cur_title"),
+		Message:        trFn(sh, "settings.account.logout_cur_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "settings.account.logout_btn"),
 		OnPrimary: func() {
 			resetOverlays()
 			go sh.App.Logout(context.Background(), false)
@@ -626,13 +626,13 @@ func renderAccountTab(sh *ShellUI) {
 
 	// Destructive confirmation for Logout All Devices
 	fairyAlert(sh, AlertSpec{
-		Open:         logoutAllConfirm,
-		Severity:     AlertDestructive,
-		Icon:         svgLogout,
-		Title:        tr(sh, "settings.account.logout_all_title"),
-		Message:      tr(sh, "settings.account.logout_all_msg"),
-		CancelLabel:  tr(sh, "common.cancel"),
-		PrimaryLabel: tr(sh, "settings.account.logout_all_btn"),
+		Open:           logoutAllConfirm,
+		Severity:       AlertDestructive,
+		Icon:           svgLogout,
+		Title:          trFn(sh, "settings.account.logout_all_title"),
+		Message:        trFn(sh, "settings.account.logout_all_msg"),
+		CancelLabelFn:  trFn(sh, "common.cancel"),
+		PrimaryLabelFn: trFn(sh, "settings.account.logout_all_btn"),
 		OnPrimary: func() {
 			resetOverlays()
 			go sh.App.Logout(context.Background(), true)
@@ -1001,7 +1001,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text(tr(sh, "settings.tab.general")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+		ui.Text(trFn(sh, "settings.tab.general")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return errMsg.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), errMsg)
@@ -1009,9 +1009,9 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 		// Section 1: 外观 & 语言 (V3.2 Appearance + Language insetGroup)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "settings.general.sec_appearance"), nil)
+			sectionHeader(trFn(sh, "settings.general.sec_appearance"), nil)
 			insetGroup(func() {
-				insetRow(tr(sh, "settings.general.sec_appearance"), "", false, func() {
+				insetRow(trFn(sh, "settings.general.sec_appearance"), "", false, func() {
 					ui.Dynamic(func() {
 						lang := activeUILang(sh)
 						ui.Segmented(
@@ -1023,7 +1023,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 					})
 				})
 				insetGroupDivider()
-				insetRow(tr(sh, "lang.label"), "", false, func() {
+				insetRow(trFn(sh, "lang.label"), "", false, func() {
 					ui.Dynamic(func() {
 						lang := activeUILang(sh)
 						ui.SelectNamed(uiLangSig, languagePrefValues(), func(v string) string {
@@ -1038,40 +1038,40 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 		// Section 2: 通知 (V2.5-A 本地安静时段)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "settings.general.sec_notifications"), nil)
+			sectionHeader(trFn(sh, "settings.general.sec_notifications"), nil)
 			insetGroup(func() {
 				insetRow(
-					tr(sh, "settings.general.qh_title"),
-					tr(sh, "settings.general.qh_sub"),
+					trFn(sh, "settings.general.qh_title"),
+					trFn(sh, "settings.general.qh_sub"),
 					false,
 					func() {
-						fairySwitch(quietEnabled, "").Label(tr(sh, "settings.general.qh_title"))
+						fairySwitch(quietEnabled, "").Label(trFn(sh, "settings.general.qh_title"))
 					},
 				)
 				ui.Show(quietEnabled, func() {
 					insetGroupDivider()
-					insetRow(tr(sh, "settings.general.qh_range_label"), "", false, func() {
+					insetRow(trFn(sh, "settings.general.qh_range_label"), "", false, func() {
 						ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 							ui.TimeInput(quietStartSig).
-								Label(tr(sh, "settings.general.qh_start_a11y")).
+								Label(trFn(sh, "settings.general.qh_start_a11y")).
 								Style(s.Width(112), tnumAttr())
-							ui.Text(tr(sh, "settings.general.qh_to")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+							ui.Text(trFn(sh, "settings.general.qh_to")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 							ui.Show(func() bool {
 								shVal := quietStartSig.Get().Hour()
 								ehVal := quietEndSig.Get().Hour()
 								return !isEnglishUI(sh) && model.QuietHoursCrossesMidnight(shVal, ehVal)
 							}, func() {
-								ui.Text(tr(sh, "settings.general.qh_next_day")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+								ui.Text(trFn(sh, "settings.general.qh_next_day")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 							})
 							ui.TimeInput(quietEndSig).
-								Label(tr(sh, "settings.general.qh_end_a11y")).
+								Label(trFn(sh, "settings.general.qh_end_a11y")).
 								Style(s.Width(112), tnumAttr())
 							ui.Show(func() bool {
 								shVal := quietStartSig.Get().Hour()
 								ehVal := quietEndSig.Get().Hour()
 								return isEnglishUI(sh) && model.QuietHoursCrossesMidnight(shVal, ehVal)
 							}, func() {
-								ui.Text(tr(sh, "settings.general.qh_next_day")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+								ui.Text(trFn(sh, "settings.general.qh_next_day")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 							})
 						})
 					})
@@ -1081,9 +1081,9 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 		// Section 3: 快捷键 (V6.0 瞬时悬浮问 + 全局唤起 Fairy，支持删除置空与双语录制胶囊)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader(tr(sh, "settings.general.sec_shortcuts"), func() {
+			sectionHeader(trFn(sh, "settings.general.sec_shortcuts"), func() {
 				ui.Show(func() bool { return activeRecorder.Get() != "" }, func() {
-					ui.Text(tr(sh, "shortcut.recording_hint")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+					ui.Text(trFn(sh, "shortcut.recording_hint")).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				})
 				ui.Show(func() bool { return activeRecorder.Get() == "" && statusMsg.Get() != "" }, func() {
 					ui.Text(statusMsg).Style(s.FontSize(11.5), s.FontWeight(s.Medium), s.TextColor(emeraldBadgeTextColor()))
@@ -1093,8 +1093,8 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 				renderShortcutSettingRow(shortcutSettingRowOpts{
 					sh:              sh,
 					id:              "quickchat",
-					title:           tr(sh, "settings.general.sc_quickchat_title"),
-					sub:             tr(sh, "settings.general.sc_quickchat_sub"),
+					titleKey:        "settings.general.sc_quickchat_title",
+					subKey:          "settings.general.sc_quickchat_sub",
 					sig:             qcShortcutSig,
 					defaultShortcut: defaultQCShortcut,
 					defaultAcc:      quickchat.DefaultShortcutForPlatform(platformName),
@@ -1110,8 +1110,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 				renderShortcutSettingRow(shortcutSettingRowOpts{
 					sh:              sh,
 					id:              "global",
-					title:           tr(sh, "settings.general.sc_main_title"),
-					sub:             "",
+					titleKey:        "settings.general.sc_main_title",
 					sig:             shortcutSig,
 					defaultShortcut: defaultShortcut,
 					defaultAcc:      quickchat.DefaultMainShortcut,
@@ -1133,16 +1132,16 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
 			insetGroup(func() {
 				insetRow(
-					tr(sh, "settings.diag.save_title"),
-					tr(sh, "settings.general.diag_sub"),
+					trFn(sh, "settings.diag.save_title"),
+					trFn(sh, "settings.general.diag_sub"),
 					false,
 					func() {
 						ui.ButtonBase().
 							Label(func() string {
 								if diagExportBusy.Get() {
-									return tr(sh, "settings.general.exporting")
+									return trLive(sh, "settings.general.exporting")
 								}
-								return tr(sh, "settings.general.export_btn")
+								return trLive(sh, "settings.general.export_btn")
 							}).
 							Disabled(diagExportBusy).
 							Style(
@@ -1164,9 +1163,9 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 							Children(func() {
 								ui.Text(func() string {
 									if diagExportBusy.Get() {
-										return tr(sh, "settings.general.exporting")
+										return trLive(sh, "settings.general.exporting")
 									}
-									return tr(sh, "settings.general.export_btn")
+									return trLive(sh, "settings.general.export_btn")
 								}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 							})
 					},
@@ -1334,7 +1333,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 	}
 
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		sectionHeader(tr(sh, "settings.updates.sec_title"), nil)
+		sectionHeader(trFn(sh, "settings.updates.sec_title"), nil)
 		insetGroup(func() {
 			// Primary row: 40px Obsidian Clover brand mark + Fairy <version> + subtitle | 检查更新 + 自动检查更新 Switch
 			ui.Row().Style(
@@ -1364,7 +1363,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 				})
 				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.NoShrink(true)).Children(func() {
 					ui.ButtonBase().
-						Label(tr(sh, "settings.updates.check_btn")).
+						Label(trFn(sh, "settings.updates.check_btn")).
 						Disabled(checkBusyMemo).
 						Style(
 							s.MinHeight(28),
@@ -1385,14 +1384,14 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 						Children(func() {
 							ui.Text(func() string {
 								if getSnap().Status == UpdateStatusChecking {
-									return tr(sh, "settings.updates.checking_btn")
+									return trLive(sh, "settings.updates.checking_btn")
 								}
-								return tr(sh, "settings.updates.check_btn")
+								return trLive(sh, "settings.updates.check_btn")
 							}).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 						})
 					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Text(tr(sh, "settings.updates.auto_label")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-						fairySwitch(autoUpdate, "").Label(tr(sh, "settings.updates.auto_a11y"))
+						ui.Text(trFn(sh, "settings.updates.auto_label")).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						fairySwitch(autoUpdate, "").Label(trFn(sh, "settings.updates.auto_a11y"))
 					})
 				})
 			})
@@ -1400,7 +1399,7 @@ func renderAboutAndUpdatesSection(sh *ShellUI, autoUpdate *ui.Signal[bool]) {
 			// Non-intrusive embedded update card (V5.2)
 			ui.Show(func() bool { return shouldShowEmbeddedUpdateCard(getSnap().Status) }, func() {
 				insetGroupDivider()
-				ui.Box().Label(tr(sh, "settings.updates.card_a11y")).Style(
+				ui.Box().Label(trFn(sh, "settings.updates.card_a11y")).Style(
 					s.Width(s.Fill),
 					s.Padding(14, 16),
 				).Children(func() {
@@ -1600,8 +1599,8 @@ func renderPersonalUsageTab(sh *ShellUI) {
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text(tr(sh, "settings.tab.usage")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
-			renderIconButton(sh, tr(sh, "settings.usage.refresh_a11y"), tr(sh, "settings.usage.refresh_a11y"), "arrow.clockwise", svgRefresh, 14, false, func() {
+			ui.Text(trFn(sh, "settings.tab.usage")).Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+			renderIconButton(sh, trFn(sh, "settings.usage.refresh_a11y"), trFn(sh, "settings.usage.refresh_a11y"), "arrow.clockwise", svgRefresh, 14, false, func() {
 				go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
 			})
 		})

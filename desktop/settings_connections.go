@@ -401,7 +401,7 @@ func renderConnectionsModal(sh *ShellUI) {
 	fairyModal(sh, ModalSpec{
 		Open:          sh.ConnectionsModalOpen,
 		Size:          ModalSizeWide,
-		A11yLabel:     tr(sh, "conn.title"),
+		A11yLabel:     trFn(sh, "conn.title"),
 		NoHeader:      true,
 		NoBodyPadding: true,
 		Body: func(panel ui.Element) {
@@ -431,7 +431,7 @@ func renderConnectionsModal(sh *ShellUI) {
 				s.NoShrink(true),
 			).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-					ui.Text(tr(sh, "conn.title")).Style(
+					ui.Text(trFn(sh, "conn.title")).Style(
 						s.FontSize(16),
 						s.FontWeight(s.Semibold),
 						s.LetterSpacing(-0.18),
@@ -439,11 +439,11 @@ func renderConnectionsModal(sh *ShellUI) {
 					)
 					ui.Show(func() bool { return connectedCountMemo.Get() > 0 }, func() {
 						ui.Text(func() string {
-							return trf(sh, "conn.connected_count", connectedCountMemo.Get())
+							return trfLive(sh, "conn.connected_count", connectedCountMemo.Get())
 						}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
 					})
 				})
-				renderIconButton(sh, tr(sh, "modal.close_dialog"), tr(sh, "common.close"), "xmark", svgClose, 13, false, func() {
+				renderIconButton(sh, trFn(sh, "modal.close_dialog"), trFn(sh, "common.close"), "xmark", svgClose, 13, false, func() {
 					sh.ConnectionsModalOpen.Set(false)
 				})
 			})
@@ -805,7 +805,7 @@ func renderConnectionsModal(sh *ShellUI) {
 
 								legacySSEDisabled := !srv.IsEnabled && model.IsLegacySSEMigrationNotice(srv.LastError)
 								dotCol := s.Palette.Success
-								statusText := trf(sh, "conn.tool_count", srv.ToolCount)
+								statusText := trCount(sh, srv.ToolCount, "conn.tool_count_one", "conn.tool_count", srv.ToolCount)
 								statusTextCol := s.Palette.TextMuted
 								if legacySSEDisabled {
 									dotCol = s.Palette.Warning
@@ -865,9 +865,9 @@ func renderConnectionsModal(sh *ShellUI) {
 											Children(func() {
 												ui.Text(func() string {
 													if testingPersonalMCPs.Get()[srv.ID] {
-														return tr(sh, "common.testing")
+														return trLive(sh, "common.testing")
 													}
-													return tr(sh, "common.test")
+													return trLive(sh, "common.test")
 												}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 											})
 										ghostActionBtn(sh, tr(sh, "common.edit"), func() {
@@ -918,9 +918,9 @@ func renderConnectionsModal(sh *ShellUI) {
 		IsNested: true,
 		Title: func() string {
 			if t := disconnectTarget.Get(); t != nil {
-				return trf(sh, "conn.disconnect_title_named", t.Name)
+				return trfLive(sh, "conn.disconnect_title_named", t.Name)
 			}
-			return tr(sh, "conn.disconnect_title")
+			return trLive(sh, "conn.disconnect_title")
 		},
 		Message:      tr(sh, "conn.disconnect_msg"),
 		CancelLabel:  tr(sh, "common.cancel"),
@@ -957,9 +957,9 @@ func renderConnectionsModal(sh *ShellUI) {
 		IsNested: true,
 		Title: func() string {
 			if t := deleteMCPTarget.Get(); t != nil {
-				return trf(sh, "conn.delete_custom_title_named", t.Name)
+				return trfLive(sh, "conn.delete_custom_title_named", t.Name)
 			}
-			return tr(sh, "conn.delete_custom_title")
+			return trLive(sh, "conn.delete_custom_title")
 		},
 		Message:      tr(sh, "conn.delete_custom_msg"),
 		CancelLabel:  tr(sh, "common.cancel"),

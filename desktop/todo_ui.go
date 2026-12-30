@@ -56,6 +56,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 	inProgressRowTint := s.LightDark(s.RGBA(0, 0, 0, 0.04), s.RGBA(255, 255, 255, 0.06))
 
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		items := todoItemsMemo.Get()
 		if len(items) == 0 {
 			return
@@ -73,7 +74,7 @@ func renderTodoProgressCard(sh *ShellUI, msgID string, todoItemsMemo *ui.Memo[[]
 			pillLabel := trf(sh, "todo.progress_collapsed", doneCount, len(items))
 			btnAccessLabel := tr(sh, "todo.expand_list")
 			if allDone {
-				pillLabel = trf(sh, "todo.all_done_collapsed", len(items))
+				pillLabel = trCount(sh, len(items), "todo.all_done_collapsed_one", "todo.all_done_collapsed", len(items))
 				btnAccessLabel = tr(sh, "todo.expand_done")
 			}
 			ui.ButtonBase().

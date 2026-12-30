@@ -65,7 +65,7 @@ type timelineRow struct {
 	MsgID         string
 	Role          protocol.MessageRole
 	IsDate        bool
-	DateLabel     string
+	DateTimeUnix  int64
 	AfterDate     bool
 	IsRunShimmer  bool
 	RunID         string
@@ -208,17 +208,17 @@ func renderChatCanvas(sh *ShellUI, activeBotID *ui.Memo[string], bindings chatVi
 					s.Gap(12),
 				).Children(func() {
 					if bindings.IsStandalone {
-						ui.Text(tr(sh, "chat.bot_unavailable")).Style(
+						ui.Text(trFn(sh, "chat.bot_unavailable")).Style(
 							s.FontSize(14),
 							s.TextColor(s.Palette.TextMuted),
 						)
 						return
 					}
-					ui.Text(tr(sh, "chat.empty_pick_bot")).Style(
+					ui.Text(trFn(sh, "chat.empty_pick_bot")).Style(
 						s.FontSize(14),
 						s.TextColor(s.Palette.TextMuted),
 					)
-					primaryActionBtn(sh, tr(sh, "sidebar.new_bot"), nil, func() {
+					primaryActionBtn(sh, trFn(sh, "sidebar.new_bot"), nil, func() {
 						sh.NewBotDialogOpen.Set(true)
 					})
 				})
@@ -229,7 +229,7 @@ func renderChatCanvas(sh *ShellUI, activeBotID *ui.Memo[string], bindings chatVi
 			fileDragOver := ui.NewSignal(false)
 
 			ui.Box().
-				Label(tr(sh, "chat.canvas_a11y")).
+				Label(trFn(sh, "chat.canvas_a11y")).
 				Style(s.Width(s.Fill), s.Height(s.Fill)).
 				OnFileDragOver(func(over bool) {
 					fileDragOver.Set(over)
@@ -443,8 +443,8 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 		}),
 	).PassThrough(true).Children(func() {
 		ui.ButtonBase().
-			Label(tr(sh, "chat.toggle_inspector_a11y")).
-			Tooltip(tr(sh, "chat.toggle_inspector_tip")).
+			Label(trFn(sh, "chat.toggle_inspector_a11y")).
+			Tooltip(trFn(sh, "chat.toggle_inspector_tip")).
 			Style(
 				s.Position(s.Relative),
 				s.Height(capsuleHeight),
@@ -517,7 +517,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 							s.Radius(999),
 							s.NoShrink(true),
 							s.Background(s.Palette.Accent),
-						).Tooltip(tr(sh, "chat.generating_tip"))
+						).Tooltip(trFn(sh, "chat.generating_tip"))
 					})
 				})
 			})
@@ -539,7 +539,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				s.MaxWidth(540),
 				s.Gap(6),
 			).Children(func() {
-				ui.Row().Label(tr(sh, "chat.search_pill_a11y")).Style(
+				ui.Row().Label(trFn(sh, "chat.search_pill_a11y")).Style(
 					s.Width(s.Fill),
 					s.Height(34),
 					s.Padding(0, 8, 0, 12),
@@ -554,7 +554,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 				).Children(func() {
 					// Single leading 1.6-stroke magnifying glass + borderless ui.TextInput + conditional 20x20 clear button
 					// inside the single 34px optical capsule — zero double border, zero duplicate magnifier.
-					ui.Box().Label(tr(sh, "chat.search_icon_a11y")).Style(
+					ui.Box().Label(trFn(sh, "chat.search_icon_a11y")).Style(
 						s.Size(16),
 						s.Align(s.Center),
 						s.Justify(s.Center),
@@ -562,7 +562,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					).Children(func() {
 						renderIcon(sh, "magnifyingglass", svgSearch, 13.5, textTertiaryColor())
 					})
-					ti := ui.TextInput(searchQuery).Placeholder(tr(sh, "chat.find_placeholder")).OnSubmit(runLocalSearch).OnTextKey(func(ev ui.TextKey) bool {
+					ti := ui.TextInput(searchQuery).Placeholder(trFn(sh, "chat.find_placeholder")).OnSubmit(runLocalSearch).OnTextKey(func(ev ui.TextKey) bool {
 						if ev.Key == ui.KeyEscape {
 							if searchQuery.Peek() != "" {
 								searchQuery.Set("")
@@ -576,7 +576,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 						return false
 					})
 					ti.FocusRing(false)
-					ti.Label(tr(sh, "chat.find_input_a11y")).Style(
+					ti.Label(trFn(sh, "chat.find_input_a11y")).Style(
 						s.Grow(1),
 						s.MinWidth(0),
 						s.Height(s.Fill),
@@ -592,8 +592,8 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					chatSearchInputEl = ti.Element
 					ui.Show(func() bool { return searchQuery.Get() != "" }, func() {
 						ui.ButtonBase().
-							Label(tr(sh, "chat.clear_search")).
-							Tooltip(tr(sh, "chat.clear_search")).
+							Label(trFn(sh, "chat.clear_search")).
+							Tooltip(trFn(sh, "chat.clear_search")).
 							Style(
 								s.Size(20),
 								s.Radius(999),
@@ -617,6 +617,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 							})
 					})
 					ui.Dynamic(func() {
+						_ = activeUILang(sh)
 						hits := searchHits.Get()
 						if n := len(hits); n > 0 {
 							ui.Text(trf(sh, "chat.match_count", n)).Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
@@ -627,8 +628,8 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 							ui.Text(tr(sh, "chat.no_matches")).Style(typoMicro(), s.TextColor(textTertiaryColor()), s.NoShrink(true))
 						}
 					})
-					textLinkBtn(tr(sh, "chat.find_btn"), s.Palette.Accent, runLocalSearch)
-					renderBorderlessIconBtn(sh, tr(sh, "chat.close_find"), tr(sh, "common.close"), "xmark", svgClose, 24, 6, 12, false, func() {
+					textLinkBtn(trFn(sh, "chat.find_btn"), s.Palette.Accent, runLocalSearch)
+					renderBorderlessIconBtn(sh, trFn(sh, "chat.close_find"), trFn(sh, "common.close"), "xmark", svgClose, 24, 6, 12, false, func() {
 						bindings.ChatSearchOpen.Set(false)
 						resetSearchState()
 					})
@@ -647,6 +648,7 @@ func renderSearchHitsOverlay(
 	bindings chatViewBindings,
 ) {
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		hits := searchHits.Get()
 		if len(hits) == 0 {
 			q := strings.TrimSpace(searchQuery.Get())
@@ -796,9 +798,9 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 						m.CreatedAt.Sub(*prevTime) >= 5*time.Minute
 					if needDivider {
 						rows = append(rows, timelineRow{
-							Key:       "time:" + m.ID,
-							IsDate:    true,
-							DateLabel: formatTimeSeparator(m.CreatedAt),
+							Key:          "time:" + m.ID,
+							IsDate:       true,
+							DateTimeUnix: m.CreatedAt.UnixNano(),
 						})
 						insertedDate = true
 					}
@@ -947,7 +949,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 							return s.Padding(pad, 0, 4, 0)
 						}),
 					).Children(func() {
-						textLinkBtn(tr(sh, "chat.load_older"), s.Palette.TextMuted, func() {
+						textLinkBtn(trFn(sh, "chat.load_older"), s.Palette.TextMuted, func() {
 							go func() { _ = sh.App.LoadOlderMessages(context.Background(), bot.ID) }()
 						})
 					})
@@ -956,8 +958,12 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 				listRef = ui.List(rowsMemo, func(r timelineRow) string { return r.Key }, func(r timelineRow, _ ui.ListRow) {
 					renderSafeTimelineRow(sh, r, msgMapMemo, func() {
 						if r.IsDate {
-							ui.Row().Label(tr(sh, "chat.date_sep_a11y")).Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
-								ui.Text(r.DateLabel).Style(
+							ts := time.Unix(0, r.DateTimeUnix)
+							ui.Row().Label(trFn(sh, "chat.date_sep_a11y")).Style(s.Width(s.Fill), s.Justify(s.Center), s.Padding(10, 0, 4, 0)).Children(func() {
+								ui.Text(func() string {
+									_ = activeUILang(sh)
+									return formatTimeSeparator(ts)
+								}).Style(
 									s.FontSize(11.5),
 									s.TextColor(s.Palette.TextMuted),
 									tnumAttr(),
@@ -974,7 +980,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 							return
 						}
 						if r.Role == protocol.MessageRoleSystemEvent {
-							renderSystemEventTimelineRow(r.MsgID, r.AfterDate, msgMapMemo)
+							renderSystemEventTimelineRow(sh, r.MsgID, r.AfterDate, msgMapMemo)
 							return
 						}
 						renderMessageRow(sh, bot, r.MsgID, r.Role, r.TopGap, r.PrevSameSide, r.NextSameSide, msgMapMemo, bindings)
@@ -1018,7 +1024,7 @@ func renderChatTimeline(sh *ShellUI, bot protocol.BotDTO, bindings chatViewBindi
 					s.Enter(s.Opacity(0), s.Scale(0.84)),
 					s.Exit(s.Opacity(0), s.Scale(0.84)),
 				).PassThrough(true).Children(func() {
-					renderCircleIconBtn(sh, tr(sh, "chat.scroll_to_bottom"), tr(sh, "chat.scroll_to_bottom"), "arrow.down", svgArrowDown, 14.5, false, true, func() {
+					renderCircleIconBtn(sh, trFn(sh, "chat.scroll_to_bottom"), trFn(sh, "chat.scroll_to_bottom"), "arrow.down", svgArrowDown, 14.5, false, true, func() {
 						if listRef != nil {
 							listRef.ScrollToEnd()
 						}
@@ -1059,11 +1065,12 @@ func formatSystemEventActionLabel(action protocol.ScheduleEventAction) string {
 
 // renderSystemEventTimelineRow renders V5.9 §3 centered borderless timeline event cues
 // (e.g. "已创建提醒  🕒 提醒标题") at top-level ui.List hierarchy with zero card chrome.
-func renderSystemEventTimelineRow(msgID string, afterDate bool, msgMapMemo *ui.Memo[map[string]protocol.MessageDTO]) {
+func renderSystemEventTimelineRow(sh *ShellUI, msgID string, afterDate bool, msgMapMemo *ui.Memo[map[string]protocol.MessageDTO]) {
 	evMemo := ui.NewMemo(func() struct {
 		Action string
 		Title  string
 	} {
+		_ = activeUILang(sh)
 		m, ok := msgMapMemo.Get()[msgID]
 		if !ok {
 			return struct {
@@ -1099,7 +1106,7 @@ func renderSystemEventTimelineRow(msgID string, afterDate bool, msgMapMemo *ui.M
 	}
 
 	ui.Row().
-		Label(tUI("chat.sys_event_a11y")).
+		Label(trFn(sh, "chat.sys_event_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(680),
@@ -1175,7 +1182,7 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 		s.Padding(6, 0),
 	).Children(func() {
 		ui.Row().
-			Label(tr(sh, "chat.render_guard_a11y")).
+			Label(trFn(sh, "chat.render_guard_a11y")).
 			Style(
 				s.Width(s.Fill),
 				s.MaxWidth(520),
@@ -1191,7 +1198,7 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 			Children(func() {
 				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(7)).Children(func() {
 					ui.Icon(svgAlert).Style(s.Size(14), s.TextColor(reauthBadgeTextColor()), s.NoShrink(true))
-					ui.Text(tr(sh, "chat.render_guard_msg")).Style(
+					ui.Text(trFn(sh, "chat.render_guard_msg")).Style(
 						s.Grow(1),
 						s.MinWidth(0),
 						s.FontSize(12.5),
@@ -1199,7 +1206,7 @@ func renderSafeTimelineRow(sh *ShellUI, r timelineRow, msgMapMemo *ui.Memo[map[s
 					)
 				})
 				if rawContent != "" {
-					ghostActionBtn(sh, tr(sh, "chat.copy_raw"), func() {
+					ghostActionBtn(sh, trFn(sh, "chat.copy_raw"), func() {
 						if sh != nil && sh.WriteClipboard != nil {
 							sh.WriteClipboard(rawContent)
 						} else if ctx := ui.Current(); ctx != nil {
@@ -1230,7 +1237,11 @@ func renderRunShimmerTimelineRow(sh *ShellUI, bot protocol.BotDTO, runID string,
 			return ""
 		}
 		if run.StatusText != nil {
-			return strings.TrimSpace(run.StatusText.Get())
+			raw := strings.TrimSpace(run.StatusText.Get())
+			if raw == "" {
+				return ""
+			}
+			return localizeThinkingStatus(sh, raw)
 		}
 		return ""
 	})
@@ -1258,6 +1269,7 @@ func renderTurnFailureBar(
 	msgMapMemo *ui.Memo[map[string]protocol.MessageDTO],
 ) {
 	ui.Dynamic(func() {
+		_ = activeUILang(sh)
 		if sh == nil || sh.App == nil || sh.App.TurnFailures == nil {
 			return
 		}
@@ -1322,6 +1334,7 @@ func renderTurnFailureBar(
 					})
 					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
 						ui.Dynamic(func() {
+							_ = activeUILang(sh)
 							rlInfo, hasRL := sh.App.RateLimitFailures.Get()[userMsgID]
 							if !hasRL {
 								return
@@ -1502,10 +1515,10 @@ func renderMessageRow(
 			}
 		}
 		if warnMsg != "" {
-			return warnMsg
+			return localizeAttachmentWarning(sh, warnMsg)
 		}
 		if hasTruncated {
-			return protocol.DocumentTruncatedNotice
+			return trLive(sh, "att.doc_truncated")
 		}
 		return ""
 	})
@@ -1630,10 +1643,10 @@ func renderMessageRow(
 							})
 						})
 						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-							ui.Text(tr(sh, "chat.send_failed")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.90)))
+							ui.Text(trFn(sh, "chat.send_failed")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.90)))
 						})
 						ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-							ui.Text(tr(sh, "chat.stopped")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.80)))
+							ui.Text(trFn(sh, "chat.stopped")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.80)))
 						})
 					})
 				})
@@ -1751,7 +1764,7 @@ func renderMessageRow(
 							asstBL = 6
 						}
 						bubbleEl := ui.Column().
-							Label(tr(sh, "chat.asst_bubble_a11y")).
+							Label(trFn(sh, "chat.asst_bubble_a11y")).
 							Style(
 								s.MaxWidth(560),
 								s.Shrink(1),
@@ -1848,10 +1861,10 @@ func renderMessageRow(
 							})
 
 							ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusStopped }, func() {
-								ui.Text(tr(sh, "chat.stopped")).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
+								ui.Text(trFn(sh, "chat.stopped")).Style(s.FontSize(11), s.TextColor(textTertiaryColor()))
 							})
 							ui.Show(func() bool { return statusMemo.Get() == protocol.MessageStatusFailed }, func() {
-								ui.Text(tr(sh, "chat.gen_failed")).Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
+								ui.Text(trFn(sh, "chat.gen_failed")).Style(s.FontSize(11), s.TextColor(s.Palette.Danger))
 							})
 						})
 
@@ -1999,11 +2012,11 @@ func renderQuotePreviewInline(sh *ShellUI, bot protocol.BotDTO, qp protocol.Quot
 		}()
 	}).Children(func() {
 		ui.Text(func() string {
-			qRole := tr(sh, "composer.me")
+			qRole := trLive(sh, "composer.me")
 			if qp.Role != protocol.MessageRoleUser {
 				qRole = botSyncedName(sh, bot.ID, bot.Name)
 			}
-			return trf(sh, "chat.quote_preview", qRole, qp.Seq, snippet)
+			return trfLive(sh, "chat.quote_preview", qRole, qp.Seq, snippet)
 		}).Style(
 			s.FontSize(11.5),
 			s.TextColor(textCol),
@@ -2069,8 +2082,8 @@ func renderSideMessageActions(
 				}, func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 						ui.ButtonBase().
-							Label(tr(sh, "common.retry")).
-							Tooltip(tr(sh, "chat.resend_tip")).
+							Label(trFn(sh, "common.retry")).
+							Tooltip(trFn(sh, "chat.resend_tip")).
 							Style(
 								s.Height(26),
 								s.Padding(0, 7),
@@ -2086,7 +2099,7 @@ func renderSideMessageActions(
 								go func() { _, _ = sh.App.RetryUserMessage(sh.App.SessionContext(), bot.ID, snap) }()
 							}).
 							Children(func() {
-								ui.Text(tr(sh, "common.retry")).Style(
+								ui.Text(trFn(sh, "common.retry")).Style(
 									s.FontSize(11.5),
 									s.FontWeight(s.Medium),
 									s.TextColor(s.Palette.Accent),
@@ -2094,6 +2107,7 @@ func renderSideMessageActions(
 							})
 
 						ui.Dynamic(func() {
+							_ = activeUILang(sh)
 							rlInfo, ok := sh.App.RateLimitFailures.Get()[msgID]
 							if !ok {
 								return
@@ -2165,8 +2179,8 @@ func renderSideMessageActions(
 			).Children(func() {
 				// Quote icon button
 				ui.ButtonBase().
-					Label(tr(sh, "chat.quote")).
-					Tooltip(tr(sh, "chat.quote")).
+					Label(trFn(sh, "chat.quote")).
+					Tooltip(trFn(sh, "chat.quote")).
 					Style(
 						s.Size(26),
 						s.Radius(7),
@@ -2188,8 +2202,8 @@ func renderSideMessageActions(
 
 				// Copy icon button (switches to semantic green checkmark for 1.2s on click)
 				ui.ButtonBase().
-					Label(tr(sh, "common.copy")).
-					Tooltip(tr(sh, "common.copy")).
+					Label(trFn(sh, "common.copy")).
+					Tooltip(trFn(sh, "common.copy")).
 					Style(
 						s.Size(26),
 						s.Radius(7),

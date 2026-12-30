@@ -424,6 +424,9 @@ func (s *AppState) StartClientToolsWS(parent context.Context) {
 		GetCapabilities: func() protocol.ClientCapabilitiesDTO {
 			return s.CurrentClientCapabilities()
 		},
+		GetAcceptLanguage: func() string {
+			return AcceptLanguageHeader(ActiveLang())
+		},
 		OnInvoke: func(ctx context.Context, req protocol.WSToolInvokePayload, onProgress func(protocol.WSToolProgressPayload)) protocol.WSToolResultPayload {
 			wrappedProgress := func(prog protocol.WSToolProgressPayload) {
 				if strings.TrimSpace(prog.ApprovalID) == "" {

@@ -1067,9 +1067,9 @@ func formatQuickChatSelectedChip(fc quickchat.FrontContext) string {
 		n = utf8.RuneCountInString(fc.SelectedText)
 	}
 	if fc.SelectedTruncated {
-		return tUIf("quickchat.sel_chip_trunc", n)
+		return tUICount(n, "quickchat.sel_chip_trunc_one", "quickchat.sel_chip_trunc", n)
 	}
-	return tUIf("quickchat.sel_chip", n)
+	return tUICount(n, "quickchat.sel_chip_one", "quickchat.sel_chip", n)
 }
 
 func truncateQuickChatRunes(str string, maxRunes int) string {
@@ -1168,128 +1168,127 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 		m.Dismiss()
 	})
 
-	ui.Dynamic(func() {
-		_ = activeUILang(sh)
-		ui.Box().Label(tr(sh, "quickchat.panel_a11y")).Style(
-			s.Width(s.Fill),
-			s.Height(s.Fill),
-			quickChatSurfaceAttr(),
-			s.BorderWidth(0.5),
-			s.BorderColor(hairlineStrongColor()),
-			s.Radius(14),
-			elevation3Shadow(),
-			s.Overflow(s.Clip),
-		).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				// --- Top Bar (42px): Bot Switcher Pill + Pin + Open Main Window + Esc Hint ---
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Height(42),
-					s.Padding(0, 14),
-					s.Align(s.Center),
-					s.Justify(s.SpaceBetween),
-					s.Gap(8),
-				).Children(func() {
-					// Left: Bot Switcher Pill
-					ui.Dynamic(func() {
-						bot := activeBotMemo.Get()
-						menuOpen := m.BotMenuOpen.Get()
-						bg := quickChatChipBg()
-						if menuOpen {
-							bg = quickChatChipHoverBg()
-						}
-						ui.Box().Label(tr(sh, "quickchat.switch_bot_a11y")).Style(
-							s.Height(28),
-							s.Padding(0, 10, 0, 5),
-							s.Radius(14),
-							s.Background(bg),
-							s.Hover(s.Background(quickChatChipHoverBg())),
-							s.Cursor(s.CursorPointer),
-							s.Align(s.Center),
-						).OnClick(func() {
-							m.BotMenuOpen.Set(!m.BotMenuOpen.Peek())
-							m.HoverPreviewOpen.Set(false)
-							m.SyncWindowSize()
-						}).Children(func() {
-							ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-								renderBotAvatarView(BotAvatarProps{
-									BotID:    bot.ID,
-									IconID:   bot.AvatarIcon,
-									ColorID:  bot.AvatarColor,
-									BoxSize:  20,
-									IconSize: 11,
-									Scene:    AvatarSceneQuickChat,
-								})
-								ui.Text(bot.Name).Style(
-									s.FontSize(13),
-									s.FontWeight(s.Medium),
-									s.TextColor(s.Palette.Text),
-									s.MaxLines(1),
-								)
-								renderIcon(sh, "chevron.down", svgChevronDown, 11, textTertiaryColor())
+	ui.Box().Label(trFn(sh, "quickchat.panel_a11y")).Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		quickChatSurfaceAttr(),
+		s.BorderWidth(0.5),
+		s.BorderColor(hairlineStrongColor()),
+		s.Radius(14),
+		elevation3Shadow(),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			// --- Top Bar (42px): Bot Switcher Pill + Pin + Open Main Window + Esc Hint ---
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(42),
+				s.Padding(0, 14),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(8),
+			).Children(func() {
+				// Left: Bot Switcher Pill
+				ui.Dynamic(func() {
+					bot := activeBotMemo.Get()
+					menuOpen := m.BotMenuOpen.Get()
+					bg := quickChatChipBg()
+					if menuOpen {
+						bg = quickChatChipHoverBg()
+					}
+					ui.Box().Label(trFn(sh, "quickchat.switch_bot_a11y")).Style(
+						s.Height(28),
+						s.Padding(0, 10, 0, 5),
+						s.Radius(14),
+						s.Background(bg),
+						s.Hover(s.Background(quickChatChipHoverBg())),
+						s.Cursor(s.CursorPointer),
+						s.Align(s.Center),
+					).OnClick(func() {
+						m.BotMenuOpen.Set(!m.BotMenuOpen.Peek())
+						m.HoverPreviewOpen.Set(false)
+						m.SyncWindowSize()
+					}).Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+							renderBotAvatarView(BotAvatarProps{
+								BotID:    bot.ID,
+								IconID:   bot.AvatarIcon,
+								ColorID:  bot.AvatarColor,
+								BoxSize:  20,
+								IconSize: 11,
+								Scene:    AvatarSceneQuickChat,
 							})
+							ui.Text(bot.Name).Style(
+								s.FontSize(13),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.Text),
+								s.MaxLines(1),
+							)
+							renderIcon(sh, "chevron.down", svgChevronDown, 11, textTertiaryColor())
 						})
 					})
+				})
 
-					// Right: Pin + Open Main Window + Esc hint (NEVER hardcode summon hotkey)
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Dynamic(func() {
-							pinned := m.Pinned.Get()
-							col := textTertiaryColor()
-							bg := s.Color{}
-							if pinned {
-								col = s.Palette.Accent
-								bg = s.LightDark(s.RGBA(0, 0, 0, 0.065), s.RGBA(255, 255, 255, 0.09))
-							}
-							ui.Box().Label(tr(sh, "quickchat.pin_a11y")).Style(
-								s.Size(24),
-								s.Radius(6),
-								s.Background(bg),
-								s.Hover(s.Background(quickChatChipBg())),
-								s.Align(s.Center),
-								s.Justify(s.Center),
-								s.Cursor(s.CursorPointer),
-							).OnClick(func() {
-								m.Pinned.Set(!m.Pinned.Peek())
-							}).Children(func() {
-								renderIcon(sh, "pin", svgPin, 12, col)
-							})
-						})
-
-						ui.Box().Label(tr(sh, "quickchat.open_main")).Style(
+				// Right: Pin + Open Main Window + Esc hint (NEVER hardcode summon hotkey)
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Dynamic(func() {
+						pinned := m.Pinned.Get()
+						col := textTertiaryColor()
+						bg := s.Color{}
+						if pinned {
+							col = s.Palette.Accent
+							bg = s.LightDark(s.RGBA(0, 0, 0, 0.065), s.RGBA(255, 255, 255, 0.09))
+						}
+						ui.Box().Label(trFn(sh, "quickchat.pin_a11y")).Style(
 							s.Size(24),
 							s.Radius(6),
+							s.Background(bg),
 							s.Hover(s.Background(quickChatChipBg())),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.Cursor(s.CursorPointer),
 						).OnClick(func() {
-							m.OpenInMainWindow()
+							m.Pinned.Set(!m.Pinned.Peek())
 						}).Children(func() {
-							renderIcon(sh, "arrow.up.right.square", svgExternalLink, 13, textTertiaryColor())
-						})
-
-						ui.Box().Style(
-							s.Height(22),
-							s.Padding(0, 7),
-							s.Radius(6),
-							s.Background(quickChatChipBg()),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-						).Children(func() {
-							ui.Text("Esc").Style(
-								s.FontSize(11),
-								s.FontWeight(s.Medium),
-								s.TextColor(textTertiaryColor()),
-							)
+							renderIcon(sh, "pin", svgPin, 12, col)
 						})
 					})
-				})
 
-				// Optional Bot Switcher Dropdown (pinned & default first)
-				ui.Show(m.BotMenuOpen, func() {
-					ui.Dynamic(func() {
-						bots := quickChatSortedBots(sh.App.Bots.Get())
+					ui.Box().Label(trFn(sh, "quickchat.open_main")).Style(
+						s.Size(24),
+						s.Radius(6),
+						s.Hover(s.Background(quickChatChipBg())),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.Cursor(s.CursorPointer),
+					).OnClick(func() {
+						m.OpenInMainWindow()
+					}).Children(func() {
+						renderIcon(sh, "arrow.up.right.square", svgExternalLink, 13, textTertiaryColor())
+					})
+
+					ui.Box().Style(
+						s.Height(22),
+						s.Padding(0, 7),
+						s.Radius(6),
+						s.Background(quickChatChipBg()),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						ui.Text("Esc").Style(
+							s.FontSize(11),
+							s.FontWeight(s.Medium),
+							s.TextColor(textTertiaryColor()),
+						)
+					})
+				})
+			})
+
+			// Optional Bot Switcher Dropdown (pinned & default first)
+			ui.Show(m.BotMenuOpen, func() {
+				ui.Dynamic(func() {
+					_ = activeUILang(sh)
+					bots := quickChatSortedBots(sh.App.Bots.Get())
 						curID := m.BotID.Get()
 						dropCtx := ui.Current()
 						ui.Box().Style(
@@ -1555,27 +1554,23 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 						).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
 								ui.Text(func() string {
-									raw := m.PermissionBanner.Get()
-									if raw == trLang(model.LangZhHans, "quickchat.err_no_screen_perm") || raw == trLang(model.LangEn, "quickchat.err_no_screen_perm") {
-										return tr(sh, "quickchat.err_no_screen_perm")
-									}
-									return raw
+									return localizeQuickChatErrorMessage(activeUILang(sh), m.PermissionBanner.Get())
 								}).Style(
 									s.FontSize(12),
 									s.FontWeight(s.Medium),
 									s.TextColor(reauthBadgeTextColor()),
 								)
 								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
-									textLinkBtn(tr(sh, "quickchat.open_sys_settings"), s.Palette.Accent, func() {
+									textLinkBtn(trFn(sh, "quickchat.open_sys_settings"), s.Palette.Accent, func() {
 										m.OpenScreenRecordingSettingsFromBanner()
 									})
-									renderIconButton(sh, tr(sh, "quickchat.close_perm_a11y"), tr(sh, "common.close"), "xmark", svgClose, 10, false, func() {
+									renderIconButton(sh, trFn(sh, "quickchat.close_perm_a11y"), trFn(sh, "common.close"), "xmark", svgClose, 10, false, func() {
 										m.PermissionBanner.Set("")
 										m.SyncWindowSize()
 									})
 								})
 							})
-							ui.Text(tr(sh, "local_tools.screen_restart_hint")).Style(
+							ui.Text(trFn(sh, "local_tools.screen_restart_hint")).Style(
 								s.FontSize(11),
 								s.TextColor(textTertiaryColor()),
 							)
@@ -1586,7 +1581,9 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 				// --- Inline Error Banner ---
 				ui.Show(func() bool { return m.ErrorMsg.Get() != "" }, func() {
 					ui.Box().Style(s.Width(s.Fill), s.Padding(0, 14, 6, 14)).Children(func() {
-						flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), m.ErrorMsg)
+						flatInlineNotice(s.Palette.Danger, dangerSoftColor(), func() string {
+							return localizeQuickChatErrorMessage(activeUILang(sh), m.ErrorMsg.Get())
+						})
 					})
 				})
 
@@ -1598,43 +1595,43 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 					s.Align(s.Center),
 					s.Gap(8),
 				).Children(func() {
-					ui.Dynamic(func() {
-						_ = activeUILang(sh)
-						bot := activeBotMemo.Get()
-						placeholder := trf(sh, "quickchat.input_placeholder", bot.Name)
-						ui.TextAreaBase(m.InputText).
-							Lines(1, 4).
-							Placeholder(placeholder).
-							OnTextKey(func(k ui.TextKey) bool {
-								switch k.Key {
-								case ui.KeyEnter:
-									if (k.Mods & ui.Shift) == 0 {
-										m.Send()
-										return true
-									}
-								case ui.KeyBackspace:
-									if m.InputText.Peek() == "" && m.HasAnyActiveChip() {
-										m.PopLastChip()
-										return true
-									}
-								case ui.KeyEscape:
-									m.Dismiss()
+					// Keep TextAreaBase mounted continuously across language & bot switches so input draft/focus survive intact.
+					ui.TextAreaBase(m.InputText).
+						Lines(1, 4).
+						Placeholder(func() string {
+							lang := activeUILang(sh)
+							bot := activeBotMemo.Get()
+							return trfLang(lang, "quickchat.input_placeholder", bot.Name)
+						}).
+						OnTextKey(func(k ui.TextKey) bool {
+							switch k.Key {
+							case ui.KeyEnter:
+								if (k.Mods & ui.Shift) == 0 {
+									m.Send()
 									return true
 								}
-								return false
-							}).
-							Label(tr(sh, "quickchat.input_a11y")).
-							Style(
-								s.Grow(1),
-								s.MinWidth(0),
-								s.MinHeight(34),
-								s.MaxHeight(96),
-								s.FontSize(14),
-								s.LineHeight(1.45),
-								s.TextColor(s.Palette.Text),
-								s.Background(s.Color{}),
-							)
-					})
+							case ui.KeyBackspace:
+								if m.InputText.Peek() == "" && m.HasAnyActiveChip() {
+									m.PopLastChip()
+									return true
+								}
+							case ui.KeyEscape:
+								m.Dismiss()
+								return true
+							}
+							return false
+						}).
+						Label(trFn(sh, "quickchat.input_a11y")).
+						Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.MinHeight(34),
+							s.MaxHeight(96),
+							s.FontSize(14),
+							s.LineHeight(1.45),
+							s.TextColor(s.Palette.Text),
+							s.Background(s.Color{}),
+						)
 
 					// When no chips bar is expanded, show compact "附带当前画面"/"Attach Screen" trigger inline
 					ui.Show(func() bool { return !hasAnyChipMemo.Get() }, func() {
@@ -1647,7 +1644,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 						canSend := canSendMemo.Get()
 
 						if running {
-							ui.Box().Label(tr(sh, "quickchat.stop_a11y")).Style(
+							ui.Box().Label(trFn(sh, "quickchat.stop_a11y")).Style(
 								s.Size(30),
 								s.Radius(15),
 								s.Background(s.Palette.Accent),
@@ -1675,7 +1672,7 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 								s.Pressed(s.Background(s.Palette.AccentPressed)),
 							)
 						}
-						ui.Box().Label(tr(sh, "quickchat.send_a11y")).Style(
+						ui.Box().Label(trFn(sh, "quickchat.send_a11y")).Style(
 							s.Size(30),
 							s.Radius(15),
 							s.Background(bg),
@@ -1697,7 +1694,6 @@ func renderQuickChatPanel(sh *ShellUI, m *QuickChatManager) {
 				ui.Show(m.Expanded, func() {
 					renderQuickChatReplySection(sh, m, activeBotMemo)
 				})
-			})
 		})
 	})
 }
@@ -1749,7 +1745,7 @@ func renderQuickChatChip(sh *ShellUI, label string, thumb *ui.Bitmap, onPreview 
 }
 
 func renderQuickChatAttachScreenBtn(sh *ShellUI, m *QuickChatManager) {
-	ui.Box().Label(tr(sh, "quickchat.attach_screen")).Style(
+	ui.Box().Label(trFn(sh, "quickchat.attach_screen")).Style(
 		s.Height(24),
 		s.Padding(0, 8),
 		s.Radius(12),
@@ -1762,7 +1758,7 @@ func renderQuickChatAttachScreenBtn(sh *ShellUI, m *QuickChatManager) {
 	}).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 			renderIcon(sh, "photo", svgImageFile, 11.5, s.Palette.TextMuted)
-			ui.Text(tr(sh, "quickchat.attach_screen")).Style(
+			ui.Text(trFn(sh, "quickchat.attach_screen")).Style(
 				s.FontSize(11.5),
 				s.TextColor(s.Palette.TextMuted),
 			)
@@ -1883,7 +1879,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 		)
 
 		// Middle scrollable reply content (0 SetSize calls during multi-bubble arrival)
-		ui.ScrollView().Label(tr(sh, "quickchat.reply_area_a11y")).Style(
+		ui.ScrollView().Label(trFn(sh, "quickchat.reply_area_a11y")).Style(
 			s.Width(s.Fill),
 			s.Grow(1),
 			s.MinHeight(0),
@@ -1999,7 +1995,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 					// 3. Single group-level TurnFailure notice if a multi-bubble turn stopped/failed mid-way
 					if userID != "" && sh.App.TurnFailures != nil {
 						if tf, hasTF := sh.App.TurnFailures.Get()[userID]; hasTF {
-							msgTxt := strings.TrimSpace(tf.Message)
+							msgTxt := localizeQuickChatErrorMessage(activeUILang(sh), tf.Message)
 							if msgTxt == "" {
 								if tf.Kind == model.TurnFailureStopped {
 									msgTxt = tr(sh, "quickchat.turn_stopped")
@@ -2070,6 +2066,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 		).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(4)).Children(func() {
 				ui.Dynamic(func() {
+					_ = activeUILang(sh)
 					copied := m.CopiedFeedback.Get()
 					label := tr(sh, "quickchat.copy_reply")
 					col := s.Palette.TextMuted
@@ -2100,7 +2097,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 						})
 				})
 				ui.ButtonBase().
-					Label(tr(sh, "quickchat.follow_up")).
+					Label(trFn(sh, "quickchat.follow_up")).
 					Style(
 						s.Height(26),
 						s.Padding(0, 8),
@@ -2116,11 +2113,11 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 					}).
 					Children(func() {
 						renderIcon(sh, "arrowshape.turn.up.left", svgReply, 12.5, s.Palette.TextMuted)
-						ui.Text(tr(sh, "quickchat.follow_up")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+						ui.Text(trFn(sh, "quickchat.follow_up")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 					})
 			})
 			ui.ButtonBase().
-				Label(tr(sh, "quickchat.open_main")).
+				Label(trFn(sh, "quickchat.open_main")).
 				Style(
 					s.Height(26),
 					s.Padding(0, 8),
@@ -2135,7 +2132,7 @@ func renderQuickChatReplySection(sh *ShellUI, m *QuickChatManager, activeBotMemo
 					m.OpenInMainWindow()
 				}).
 				Children(func() {
-					ui.Text(tr(sh, "quickchat.open_main")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
+					ui.Text(trFn(sh, "quickchat.open_main")).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text))
 					renderIcon(sh, "arrow.up.right.square", svgExternalLink, 12.5, s.Palette.TextMuted)
 				})
 		})

@@ -267,3 +267,107 @@ func TestV32_ModelCatalogParityAndNoHanInEnglish(t *testing.T) {
 		}
 	}
 }
+
+func TestV32_R2_P0_1_MyGoLocaleOverrideAndAlwaysNotifies(t *testing.T) {
+	prev := OSLocaleOverride()
+	t.Cleanup(func() {
+		SetOSLocaleOverride(prev)
+		SetActiveLang(LangZhHans)
+	})
+	SetOSLocaleOverride("zh-CN")
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "p01.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+
+	sec := NewMemorySecretStore()
+	app := NewAppState(st, NewClient("http://127.0.0.1:0", "dev-p01", sec, nil), sec)
+	if got := app.MyGoLocaleOverride(); got != "" {
+		t.Fatalf("initial MyGoLocaleOverride() = %q, want empty string for system", got)
+	}
+
+	var calls []string
+	app.OnLocaleChanged = func(_ string) {
+		calls = append(calls, app.MyGoLocaleOverride())
+	}
+	if err := app.SetUILanguage(UILanguageZhCN); err != nil {
+		t.Fatalf("SetUILanguage(zh-CN): %v", err)
+	}
+	// Switching back to "system" while OS is still zh-CN keeps resolvedLang == "zh-Hans",
+	// yet MUST still fire OnLocaleChanged so MyGo receives SetLocale("").
+	if err := app.SetUILanguage(UILanguageSystem); err != nil {
+		t.Fatalf("SetUILanguage(system): %v", err)
+	}
+	if len(calls) != 2 || calls[0] != LangZhHans || calls[1] != "" {
+		t.Fatalf("OnLocaleChanged override sequence = %v, want [zh-Hans '']", calls)
+	}
+}
+
+func TestV32_R2_P0_2_ConcurrentLangSwitchNoRace(t *testing.T) {
+	prev := OSLocaleOverride()
+	t.Cleanup(func() {
+		SetOSLocaleOverride(prev)
+		SetActiveLang(LangZhHans)
+	})
+	SetOSLocaleOverride("zh-CN")
+
+	st, err := OpenLocalStore(filepath.Join(t.TempDir(), "p02.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+
+	sec := NewMemorySecretStore()
+	app := NewAppState(st, NewClient("http://127.0.0.1:0", "dev-p02", sec, nil), sec)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				if (i+id)%2 == 0 {
+					_ = app.SetUILanguage(UILanguageEn)
+				} else {
+					_ = app.SetUILanguage(UILanguageZhCN)
+				}
+				_ = AcceptLanguageHeader(ActiveLang())
+				_ = app.MyGoLocaleOverride()
+			}
+		}(g)
+	}
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 120; i++ {
+				lang := ActiveLang()
+				_ = LocalizeAPIError(lang, protocol.ErrInternal, 500, "db error")
+				_ = FormatAttachmentSize(1024 * 256)
+				_ = TCount(i%2, "conn.cap_connected_count_one", "conn.cap_connected_count", i%2)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestV32_R2_P1_6_ErrInternalNeverLeaksRawDetail(t *testing.T) {
+	rawDBErr := "pq: deadlock detected on relation messages"
+	zh := LocalizeAPIError(LangZhHans, protocol.ErrInternal, http.StatusInternalServerError, rawDBErr)
+	en := LocalizeAPIError(LangEn, protocol.ErrInternal, http.StatusInternalServerError, rawDBErr)
+
+	if strings.Contains(zh, "pq:") || strings.Contains(zh, "deadlock") {
+		t.Fatalf("LocalizeAPIError(zh, ERR_INTERNAL) leaked raw detail: %q", zh)
+	}
+	if strings.Contains(en, "pq:") || strings.Contains(en, "deadlock") {
+		t.Fatalf("LocalizeAPIError(en, ERR_INTERNAL) leaked raw detail: %q", en)
+	}
+	if zh != TrLang(LangZhHans, "err.code.ERR_INTERNAL") {
+		t.Fatalf("zh ERR_INTERNAL = %q, want %q", zh, TrLang(LangZhHans, "err.code.ERR_INTERNAL"))
+	}
+	if en != TrLang(LangEn, "err.code.ERR_INTERNAL") {
+		t.Fatalf("en ERR_INTERNAL = %q, want %q", en, TrLang(LangEn, "err.code.ERR_INTERNAL"))
+	}
+}

@@ -116,7 +116,7 @@ func authBrandPrimaryBtn[V ui.StringValue](label V, disabled any, onClick func()
 
 func renderAuthBackLink(sh *ShellUI, onClick func()) {
 	ui.ButtonBase().
-		Label(tr(sh, "auth.back_to_login")).
+		Label(trFn(sh, "auth.back_to_login")).
 		Style(
 			s.AlignSelf(s.Start),
 			s.Padding(4, 6),
@@ -131,7 +131,7 @@ func renderAuthBackLink(sh *ShellUI, onClick func()) {
 		OnClick(onClick).
 		Children(func() {
 			renderIcon(sh, "arrow.left", svgArrowLeft, 13.5, s.Palette.TextMuted)
-			ui.Text(tr(sh, "auth.back_to_login")).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			ui.Text(trFn(sh, "auth.back_to_login")).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 		})
 }
 
@@ -142,7 +142,9 @@ func renderAuthErrorNotice(sh *ShellUI) {
 		s.Radius(8),
 		s.Background(dangerSoftColor()),
 	).Children(func() {
-		ui.Text(func() string { return friendlyAuthError(sh.App.AuthError.Get()) }).Style(
+		ui.Text(func() string {
+			return localizeAuthErrorMessage(activeUILang(sh), sh.App.AuthError.Get())
+		}).Style(
 			s.FontSize(12.5),
 			s.TextColor(s.Palette.Danger),
 			s.LineHeight(1.45),
@@ -381,7 +383,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 			case authViewRegister:
 				// View B: Standalone Register View (zero card, zero tabs, zero server URL)
 				renderAuthBackLink(sh, func() { switchSubView(authViewLogin) })
-				ui.Text(tr(sh, "auth.register_title")).Style(
+				ui.Text(trFn(sh, "auth.register_title")).Style(
 					typoDisplay(),
 					s.TextColor(s.Palette.Text),
 					s.MarginBottom(22),
@@ -394,30 +396,30 @@ func renderLoginRegisterView(sh *ShellUI) {
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					ui.TextInput(nickname).Placeholder(tr(sh, "auth.nickname_placeholder")).Label(tr(sh, "auth.nickname_label")).Style(authInputStyle())
-					ui.TextInput(email).Placeholder(tr(sh, "auth.email_label")).Label(tr(sh, "auth.email_label")).Style(authInputStyle())
-					ui.TextInput(regPassword).Password(true).Placeholder(tr(sh, "auth.password_placeholder")).Label(tr(sh, "auth.password_label")).Style(authInputStyle())
-					ui.TextInput(regConfirmPassword).Password(true).Placeholder(tr(sh, "auth.confirm_pwd_label")).OnSubmit(submitRegister).Label(tr(sh, "auth.confirm_pwd_label")).Style(authInputStyle())
+					ui.TextInput(nickname).Placeholder(trFn(sh, "auth.nickname_placeholder")).Label(trFn(sh, "auth.nickname_label")).Style(authInputStyle())
+					ui.TextInput(email).Placeholder(trFn(sh, "auth.email_label")).Label(trFn(sh, "auth.email_label")).Style(authInputStyle())
+					ui.TextInput(regPassword).Password(true).Placeholder(trFn(sh, "auth.password_placeholder")).Label(trFn(sh, "auth.password_label")).Style(authInputStyle())
+					ui.TextInput(regConfirmPassword).Password(true).Placeholder(trFn(sh, "auth.confirm_pwd_label")).OnSubmit(submitRegister).Label(trFn(sh, "auth.confirm_pwd_label")).Style(authInputStyle())
 
 					ui.Box().Style(s.Width(s.Fill), s.MarginTop(6)).Children(func() {
 						authBrandPrimaryBtn(func() string {
 							if busy.Get() {
-								return tr(sh, "auth.submitting")
+								return trLive(sh, "auth.submitting")
 							}
-							return tr(sh, "auth.submit_register")
+							return trLive(sh, "auth.submit_register")
 						}, registerDisabled, submitRegister)
 					})
 				})
 
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.Center), s.Align(s.Center), s.Gap(2), s.MarginTop(22)).Children(func() {
-					ui.Text(tr(sh, "auth.have_account")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-					textLinkBtn(tr(sh, "auth.back_to_login"), s.Palette.Accent, func() { switchSubView(authViewLogin) })
+					ui.Text(trFn(sh, "auth.have_account")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+					textLinkBtn(trFn(sh, "auth.back_to_login"), s.Palette.Accent, func() { switchSubView(authViewLogin) })
 				})
 
 			case authViewReset:
 				// View C: Standalone Reset Password View (zero card, zero tabs, zero server URL)
 				renderAuthBackLink(sh, func() { switchSubView(authViewLogin) })
-				ui.Text(tr(sh, "auth.reset_title")).Style(
+				ui.Text(trFn(sh, "auth.reset_title")).Style(
 					typoDisplay(),
 					s.TextColor(s.Palette.Text),
 					s.MarginBottom(22),
@@ -430,17 +432,17 @@ func renderLoginRegisterView(sh *ShellUI) {
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					ui.TextInput(email).Placeholder(tr(sh, "auth.email_label")).Label(tr(sh, "auth.email_label")).Style(authInputStyle())
-					ui.TextInput(resetCode).Placeholder(tr(sh, "auth.reset_code_placeholder")).Label(tr(sh, "auth.reset_code_label")).Style(authInputStyle(), s.Font("monospace"))
-					ui.TextInput(newPassword).Password(true).Placeholder(tr(sh, "auth.new_pwd_placeholder")).Label(tr(sh, "auth.new_pwd_label")).Style(authInputStyle())
-					ui.TextInput(confirmNewPassword).Password(true).Placeholder(tr(sh, "auth.confirm_new_pwd_label")).OnSubmit(submitReset).Label(tr(sh, "auth.confirm_new_pwd_label")).Style(authInputStyle())
+					ui.TextInput(email).Placeholder(trFn(sh, "auth.email_label")).Label(trFn(sh, "auth.email_label")).Style(authInputStyle())
+					ui.TextInput(resetCode).Placeholder(trFn(sh, "auth.reset_code_placeholder")).Label(trFn(sh, "auth.reset_code_label")).Style(authInputStyle(), s.Font("monospace"))
+					ui.TextInput(newPassword).Password(true).Placeholder(trFn(sh, "auth.new_pwd_placeholder")).Label(trFn(sh, "auth.new_pwd_label")).Style(authInputStyle())
+					ui.TextInput(confirmNewPassword).Password(true).Placeholder(trFn(sh, "auth.confirm_new_pwd_label")).OnSubmit(submitReset).Label(trFn(sh, "auth.confirm_new_pwd_label")).Style(authInputStyle())
 
 					ui.Box().Style(s.Width(s.Fill), s.MarginTop(6)).Children(func() {
 						authBrandPrimaryBtn(func() string {
 							if busy.Get() {
-								return tr(sh, "auth.submitting")
+								return trLive(sh, "auth.submitting")
 							}
-							return tr(sh, "auth.reset_title")
+							return trLive(sh, "auth.reset_title")
 						}, resetDisabled, submitReset)
 					})
 				})
@@ -449,7 +451,7 @@ func renderLoginRegisterView(sh *ShellUI) {
 				// View A: Standalone Login View (default entry; zero card, zero tabs, zero server URL)
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.MarginBottom(28)).Children(func() {
 					renderObsidianCloverMark(48)
-					ui.Text(tr(sh, "auth.login_title")).Style(
+					ui.Text(trFn(sh, "auth.login_title")).Style(
 						typoDisplay(),
 						s.TextColor(s.Palette.Text),
 					)
@@ -457,28 +459,30 @@ func renderLoginRegisterView(sh *ShellUI) {
 
 				ui.Show(func() bool { return sh.App.AuthInfo.Get() != "" }, func() {
 					ui.Box().Style(s.MarginBottom(12)).Children(func() {
-						flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), sh.App.AuthInfo)
+						flatInlineNotice(emeraldBadgeTextColor(), emeraldBadgeBgColor(), func() string {
+							return localizeAuthInfoMessage(activeUILang(sh), sh.App.AuthInfo.Get())
+						})
 					})
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					loginEmailEl = ui.TextInput(email).Placeholder(tr(sh, "auth.email_label")).Label(tr(sh, "auth.email_label")).Style(authInputStyle())
+					loginEmailEl = ui.TextInput(email).Placeholder(trFn(sh, "auth.email_label")).Label(trFn(sh, "auth.email_label")).Style(authInputStyle())
 
 					// Password field with trailing minimalist visibility toggle
 					ui.Box().Style(s.Width(s.Fill)).Children(func() {
 						ui.TextInput(password).
 							Password(func() bool { return !showLoginPwd.Get() }).
-							Placeholder(tr(sh, "auth.password_label")).
+							Placeholder(trFn(sh, "auth.password_label")).
 							OnSubmit(submitLogin).
-							Label(tr(sh, "auth.password_label")).
+							Label(trFn(sh, "auth.password_label")).
 							Style(authInputStyle(), s.Padding(0, 38, 0, 13))
 
 						ui.ButtonBase().
 							Label(func() string {
 								if showLoginPwd.Get() {
-									return tr(sh, "auth.hide_password")
+									return trLive(sh, "auth.hide_password")
 								}
-								return tr(sh, "auth.show_password")
+								return trLive(sh, "auth.show_password")
 							}).
 							Style(
 								s.Position(s.Absolute),
@@ -505,7 +509,9 @@ func renderLoginRegisterView(sh *ShellUI) {
 					})
 
 					ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
-						ui.Text(func() string { return friendlyAuthError(sh.App.AuthError.Get()) }).Style(
+						ui.Text(func() string {
+							return localizeAuthErrorMessage(activeUILang(sh), sh.App.AuthError.Get())
+						}).Style(
 							s.FontSize(12.5),
 							s.TextColor(s.Palette.Danger),
 							s.LineHeight(1.45),
@@ -515,21 +521,21 @@ func renderLoginRegisterView(sh *ShellUI) {
 					ui.Box().Style(s.Width(s.Fill), s.MarginTop(6)).Children(func() {
 						authBrandPrimaryBtn(func() string {
 							if busy.Get() {
-								return tr(sh, "auth.logging_in")
+								return trLive(sh, "auth.logging_in")
 							}
-							return tr(sh, "auth.login_btn")
+							return trLive(sh, "auth.login_btn")
 						}, loginDisabled, submitLogin)
 					})
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.MarginTop(22)).Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-						ui.Text(tr(sh, "auth.no_account")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-						textLinkBtn(tr(sh, "auth.go_register"), s.Palette.Accent, func() { switchSubView(authViewRegister) })
+						ui.Text(trFn(sh, "auth.no_account")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+						textLinkBtn(trFn(sh, "auth.go_register"), s.Palette.Accent, func() { switchSubView(authViewRegister) })
 					})
 					ui.Row().Style(s.Align(s.Center), s.Gap(2)).Children(func() {
-						ui.Text(tr(sh, "auth.forgot_pwd")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-						textLinkBtn(tr(sh, "auth.use_reset_code"), s.Palette.Accent, func() { switchSubView(authViewReset) })
+						ui.Text(trFn(sh, "auth.forgot_pwd")).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+						textLinkBtn(trFn(sh, "auth.use_reset_code"), s.Palette.Accent, func() { switchSubView(authViewReset) })
 					})
 				})
 			}
@@ -543,7 +549,7 @@ func renderPendingGateView(sh *ShellUI) {
 	renderAuthCanvas(sh, 340, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			renderObsidianCloverMark(48)
-			ui.Text(tr(sh, "auth.pending_title")).Style(
+			ui.Text(trFn(sh, "auth.pending_title")).Style(
 				typoDisplay(),
 				s.TextColor(s.Palette.Text),
 			)
@@ -560,7 +566,7 @@ func renderPendingGateView(sh *ShellUI) {
 					ui.Text(accountLine).Style(s.FontSize(12.5), s.TextColor(textTertiaryColor()))
 				}
 			})
-			ui.Text(tr(sh, "auth.pending_desc")).Style(
+			ui.Text(trFn(sh, "auth.pending_desc")).Style(
 				s.FontSize(13.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.TextAlign(s.Center),
@@ -574,9 +580,9 @@ func renderPendingGateView(sh *ShellUI) {
 
 			authBrandPrimaryBtn(func() string {
 				if refreshing.Get() {
-					return tr(sh, "common.refreshing")
+					return trLive(sh, "common.refreshing")
 				}
-				return tr(sh, "auth.refresh_status")
+				return trLive(sh, "auth.refresh_status")
 			}, refreshing, func() {
 				refreshing.Set(true)
 				go func() {
@@ -586,7 +592,7 @@ func renderPendingGateView(sh *ShellUI) {
 			})
 
 			ui.Box().Style(s.MarginTop(10)).Children(func() {
-				textLinkBtn(tr(sh, "auth.sign_out_to_login"), s.Palette.Accent, func() {
+				textLinkBtn(trFn(sh, "auth.sign_out_to_login"), s.Palette.Accent, func() {
 					go sh.App.Logout(context.Background(), false)
 				})
 			})
@@ -595,21 +601,21 @@ func renderPendingGateView(sh *ShellUI) {
 }
 
 func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
-	title := tr(sh, "auth.disabled_title")
-	desc := tr(sh, "auth.disabled_desc")
+	titleKey := "auth.disabled_title"
+	descKey := "auth.disabled_desc"
 	if gate == model.GateRejected {
-		title = tr(sh, "auth.rejected_title")
-		desc = tr(sh, "auth.rejected_desc")
+		titleKey = "auth.rejected_title"
+		descKey = "auth.rejected_desc"
 	}
 
 	renderAuthCanvas(sh, 340, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Icon(svgAlert).Style(s.Size(44), s.TextColor(s.Palette.Danger))
-			ui.Text(title).Style(
+			ui.Text(trFn(sh, titleKey)).Style(
 				typoDisplay(),
 				s.TextColor(s.Palette.Text),
 			)
-			ui.Text(desc).Style(
+			ui.Text(trFn(sh, descKey)).Style(
 				s.FontSize(13.5),
 				s.TextColor(s.Palette.TextMuted),
 				s.TextAlign(s.Center),
@@ -619,7 +625,7 @@ func renderBlockedGateView(sh *ShellUI, gate model.AuthGate) {
 			ui.Show(func() bool { return sh.App.AuthError.Get() != "" }, func() {
 				renderAuthErrorNotice(sh)
 			})
-			authBrandPrimaryBtn(tr(sh, "auth.back_to_login"), nil, func() {
+			authBrandPrimaryBtn(trFn(sh, "auth.back_to_login"), nil, func() {
 				sh.App.AuthError.Set("")
 				sh.App.SetGate(model.GateLogin)
 			})

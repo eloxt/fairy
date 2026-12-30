@@ -38,6 +38,7 @@ type WSClientOptions struct {
 	GetAccessToken    func(ctx context.Context) (string, error)
 	RefreshToken      func(ctx context.Context) (string, error)
 	GetCapabilities   func() protocol.ClientCapabilitiesDTO
+	GetAcceptLanguage func() string
 	OnInvoke          ToolInvokeHandler
 	OnToolCancel      func(protocol.WSToolCancelPayload)
 	OnDisconnect      func()
@@ -346,6 +347,11 @@ func (c *WSClient) runLoop(ctx context.Context, doneCh chan struct{}) {
 		headers := http.Header{}
 		headers.Set("Authorization", "Bearer "+token)
 		headers.Set(protocol.HeaderFairyClientInstanceID, strings.TrimSpace(c.opts.InstanceID))
+		if c.opts.GetAcceptLanguage != nil {
+			if acceptLang := strings.TrimSpace(c.opts.GetAcceptLanguage()); acceptLang != "" {
+				headers.Set(protocol.HeaderAcceptLanguage, acceptLang)
+			}
+		}
 
 		dialCtx, dialCancel := context.WithTimeout(ctx, c.opts.DialTimeout)
 		conn, resp, dialErr := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
@@ -602,7 +608,7 @@ func (c *WSClient) dispatchToolInvoke(sessCtx context.Context, req protocol.WSTo
 			ToolName:     req.ToolName,
 			OK:           false,
 			ErrorCode:    "executor_unavailable",
-			ErrorMessage: "桌面客户端未启用本机工具执行器。",
+			ErrorMessage: ctT("ct.ws.executor_unavailable"),
 		}
 	} else {
 		onProgress := func(prog protocol.WSToolProgressPayload) {

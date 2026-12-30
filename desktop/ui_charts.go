@@ -92,9 +92,9 @@ func chartHasValidData(spec *protocol.UIChartSpec) bool {
 	return false
 }
 
-func renderChartEmptyState() {
+func renderChartEmptyState(sh *ShellUI) {
 	ui.Box().
-		Label(tUI("chart.empty_a11y")).
+		Label(trFn(sh, "chart.empty_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.Height(140),
@@ -107,7 +107,7 @@ func renderChartEmptyState() {
 			s.Padding(16),
 		).
 		Children(func() {
-			ui.Text(tUI("chart.empty_text")).Style(
+			ui.Text(trFn(sh, "chart.empty_text")).Style(
 				s.FontSize(12.5),
 				s.TextColor(s.Palette.TextMuted),
 			)
@@ -216,30 +216,22 @@ func renderUIBlockCard(sh *ShellUI, bot protocol.BotDTO, msgID string, block pro
 	}
 }
 
-func renderUIChartBlock(_ *ShellUI, block protocol.UIBlockDTO) {
+func renderUIChartBlock(sh *ShellUI, block protocol.UIBlockDTO) {
 	spec := block.Chart
 	if spec == nil {
 		return
 	}
 
-	title := strings.TrimSpace(spec.Title)
-	if title == "" {
-		title = strings.TrimSpace(block.Title)
+	rawTitle := strings.TrimSpace(spec.Title)
+	if rawTitle == "" {
+		rawTitle = strings.TrimSpace(block.Title)
 	}
-	if title == "" {
-		title = tUI("chart.default_title")
-	}
-	var metaParts []string
-	if u := strings.TrimSpace(spec.Unit); u != "" {
-		metaParts = append(metaParts, tUIf("chart.unit_prefix", u))
-	}
-	if sub := strings.TrimSpace(spec.Subtitle); sub != "" {
-		metaParts = append(metaParts, sub)
-	}
-	metaLine := strings.Join(metaParts, " · ")
+	unit := strings.TrimSpace(spec.Unit)
+	subtitle := strings.TrimSpace(spec.Subtitle)
+	hasMeta := unit != "" || subtitle != ""
 
 	ui.Column().
-		Label(tUI("chart.card_a11y")).
+		Label(trFn(sh, "chart.card_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.MaxWidth(560),
@@ -253,13 +245,27 @@ func renderUIChartBlock(_ *ShellUI, block protocol.UIBlockDTO) {
 		Children(func() {
 			// Top header
 			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-				ui.Text(title).Style(
+				ui.Text(func() string {
+					if rawTitle != "" {
+						return rawTitle
+					}
+					return trLive(sh, "chart.default_title")
+				}).Style(
 					s.FontSize(14),
 					s.FontWeight(s.Semibold),
 					s.TextColor(s.Palette.Text),
 				)
-				if metaLine != "" {
-					ui.Text(metaLine).Style(
+				if hasMeta {
+					ui.Text(func() string {
+						var metaParts []string
+						if unit != "" {
+							metaParts = append(metaParts, trfLive(sh, "chart.unit_prefix", unit))
+						}
+						if subtitle != "" {
+							metaParts = append(metaParts, subtitle)
+						}
+						return strings.Join(metaParts, " · ")
+					}).Style(
 						s.FontSize(12),
 						s.TextColor(s.Palette.TextMuted),
 						tnumAttr(),
@@ -268,17 +274,17 @@ func renderUIChartBlock(_ *ShellUI, block protocol.UIBlockDTO) {
 			})
 
 			if !chartHasValidData(spec) {
-				renderChartEmptyState()
+				renderChartEmptyState(sh)
 				return
 			}
 
 			switch spec.ChartType {
 			case protocol.UIChartTypeLine:
-				renderLineChartBody(spec)
+				renderLineChartBody(sh, spec)
 			case protocol.UIChartTypePie:
-				renderPieChartBody(spec)
+				renderPieChartBody(sh, spec)
 			default:
-				renderBarChartBody(spec)
+				renderBarChartBody(sh, spec)
 			}
 		})
 }
@@ -344,10 +350,10 @@ func chartDataBounds(spec *protocol.UIChartSpec) (float64, float64) {
 	return minV, maxV
 }
 
-func renderChartTooltipCard(title string, rows []chartTooltipRow) {
+func renderChartTooltipCard(sh *ShellUI, title string, rows []chartTooltipRow) {
 	displayTitle := truncateChartAxisLabel(title, chartTooltipMaxTitleRunes)
 	ui.Column().
-		Label(tUI("chart.tooltip_a11y")).
+		Label(trFn(sh, "chart.tooltip_a11y")).
 		Style(
 			s.MaxWidth(chartTooltipMaxWidth),
 			s.Radius(10),
@@ -397,7 +403,7 @@ type chartTooltipRow struct {
 	Color s.Color
 }
 
-func renderBarChartBody(spec *protocol.UIChartSpec) {
+func renderBarChartBody(sh *ShellUI, spec *protocol.UIChartSpec) {
 	nLabels := len(spec.Labels)
 	if nLabels == 0 {
 		return
@@ -434,7 +440,7 @@ func renderBarChartBody(spec *protocol.UIChartSpec) {
 
 	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
 		chart.Plot(axes, func(area ui.Element) {
-			area.Label(tUI("chart.bar_area_a11y"))
+			area.Label(trFn(sh, "chart.bar_area_a11y"))
 			area.Draw(func(p *ui.Painter, r ui.Rect) {
 				gridCol := chartGridlineColor()
 				for _, tk := range yTicks {
@@ -562,18 +568,18 @@ func renderBarChartBody(spec *protocol.UIChartSpec) {
 				s.Right(8),
 				s.ZIndex(6),
 			).PassThrough(true).Children(func() {
-				renderChartTooltipCard(spec.Labels[i], rows)
+				renderChartTooltipCard(sh, spec.Labels[i], rows)
 			})
 		})
 	})
 
 	// Series legend (shown when multiple series or named series)
 	if len(spec.Series) > 1 || (len(spec.Series) == 1 && strings.TrimSpace(spec.Series[0].Name) != "") {
-		renderChartLegendRow(spec.Series, nil, "")
+		renderChartLegendRow(sh, spec.Series, nil, "")
 	}
 }
 
-func renderLineChartBody(spec *protocol.UIChartSpec) {
+func renderLineChartBody(sh *ShellUI, spec *protocol.UIChartSpec) {
 	nLabels := len(spec.Labels)
 	if nLabels == 0 {
 		return
@@ -623,7 +629,7 @@ func renderLineChartBody(spec *protocol.UIChartSpec) {
 
 	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
 		chart.Plot(axes, func(area ui.Element) {
-			area.Label(tUI("chart.line_area_a11y"))
+			area.Label(trFn(sh, "chart.line_area_a11y"))
 			area.Draw(func(p *ui.Painter, r ui.Rect) {
 				gridCol := chartGridlineColor()
 				for _, tk := range yTicks {
@@ -712,17 +718,17 @@ func renderLineChartBody(spec *protocol.UIChartSpec) {
 				s.Right(8),
 				s.ZIndex(6),
 			).PassThrough(true).Children(func() {
-				renderChartTooltipCard(spec.Labels[i], rows)
+				renderChartTooltipCard(sh, spec.Labels[i], rows)
 			})
 		})
 	})
 
 	if len(spec.Series) > 1 || (len(spec.Series) == 1 && strings.TrimSpace(spec.Series[0].Name) != "") {
-		renderChartLegendRow(spec.Series, nil, "")
+		renderChartLegendRow(sh, spec.Series, nil, "")
 	}
 }
 
-func renderPieChartBody(spec *protocol.UIChartSpec) {
+func renderPieChartBody(sh *ShellUI, spec *protocol.UIChartSpec) {
 	ser := spec.Series[0]
 	n := len(spec.Labels)
 	if len(ser.Values) < n {
@@ -749,7 +755,7 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 	ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
 		var lastRect ui.Rect
 		ring := ui.Box().
-			Label(tUI("chart.pie_area_a11y")).
+			Label(trFn(sh, "chart.pie_area_a11y")).
 			Style(
 				s.Width(s.Fill),
 				s.Height(216),
@@ -816,11 +822,11 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 
 		centerLabel := strings.TrimSpace(spec.CenterLabel)
 		centerValue := strings.TrimSpace(spec.CenterValue)
-		if isDonut && centerLabel == "" && centerValue == "" && total > 0 {
-			centerLabel = tUI("chart.total")
+		defaultTotalCenter := isDonut && centerLabel == "" && centerValue == "" && total > 0
+		if defaultTotalCenter {
 			centerValue = formatChartValueWithUnit(total, spec.Unit)
 		}
-		if isDonut && (centerLabel != "" || centerValue != "") {
+		if isDonut && (centerLabel != "" || centerValue != "" || defaultTotalCenter) {
 			ring.Children(func() {
 				ui.Column().Style(
 					s.Align(s.Center),
@@ -835,8 +841,13 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 							tnumAttr(),
 						)
 					}
-					if centerLabel != "" {
-						ui.Text(centerLabel).Style(
+					if centerLabel != "" || defaultTotalCenter {
+						ui.Text(func() string {
+							if centerLabel != "" {
+								return centerLabel
+							}
+							return trLive(sh, "chart.total")
+						}).Style(
 							s.FontSize(11),
 							s.TextColor(s.Palette.TextMuted),
 						)
@@ -862,7 +873,7 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 				s.Right(8),
 				s.ZIndex(6),
 			).PassThrough(true).Children(func() {
-				renderChartTooltipCard("", []chartTooltipRow{
+				renderChartTooltipCard(sh, "", []chartTooltipRow{
 					{
 						Label: spec.Labels[i],
 						Value: valStr,
@@ -884,12 +895,12 @@ func renderPieChartBody(spec *protocol.UIChartSpec) {
 		}
 		pcts = append(pcts, fmt.Sprintf("%.1f%%", pct))
 	}
-	renderChartLegendRow(pieItems, pcts, "")
+	renderChartLegendRow(sh, pieItems, pcts, "")
 }
 
-func renderChartLegendRow(items []protocol.UIChartSeries, suffixes []string, _ string) {
+func renderChartLegendRow(sh *ShellUI, items []protocol.UIChartSeries, suffixes []string, _ string) {
 	ui.Row().
-		Label(tUI("chart.legend_a11y")).
+		Label(trFn(sh, "chart.legend_a11y")).
 		Style(
 			s.Width(s.Fill),
 			s.Wrap(true),
