@@ -53,6 +53,7 @@ public struct BotAppearancePickerCard: View {
                                     size: 36,
                                     canvasSize: 44,
                                     slot: .staticOnly,
+                                    restPose: .lookUpRight,
                                     ringState: isSelected ? .selected : .none
                                 )
                                 .frame(width: 44, height: 44)
@@ -143,6 +144,7 @@ public struct NewBotSheet: View {
                             size: 96,
                             canvasSize: 112,
                             slot: .hero(radius: 130),
+                            restPose: .center,
                             popTrigger: popTrigger
                         )
 

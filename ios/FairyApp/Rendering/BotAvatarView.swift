@@ -29,6 +29,7 @@ public struct BotAvatarView: View {
     public let size: CGFloat
     public let canvasSize: CGFloat
     public let slot: BotAvatarSlotTier
+    public let restPose: BotAvatarRestPose
     public let signals: BotAvatarMoodSignals
     public let ringState: BotAvatarRingState
     public let popTrigger: Int
@@ -47,6 +48,7 @@ public struct BotAvatarView: View {
         size: CGFloat,
         canvasSize: CGFloat? = nil,
         slot: BotAvatarSlotTier = .staticOnly,
+        restPose: BotAvatarRestPose = .center,
         signals: BotAvatarMoodSignals = BotAvatarMoodSignals(),
         ringState: BotAvatarRingState = .none,
         popTrigger: Int = 0
@@ -56,6 +58,7 @@ public struct BotAvatarView: View {
         self.size = size
         self.canvasSize = max(size, canvasSize ?? size)
         self.slot = slot
+        self.restPose = restPose
         self.signals = signals
         self.ringState = ringState
         self.popTrigger = popTrigger
@@ -66,6 +69,7 @@ public struct BotAvatarView: View {
         size: CGFloat,
         canvasSize: CGFloat? = nil,
         slot: BotAvatarSlotTier = .staticOnly,
+        restPose: BotAvatarRestPose = .center,
         signals: BotAvatarMoodSignals = BotAvatarMoodSignals(),
         ringState: BotAvatarRingState = .none
     ) {
@@ -75,6 +79,7 @@ public struct BotAvatarView: View {
             size: size,
             canvasSize: canvasSize,
             slot: slot,
+            restPose: restPose,
             signals: signals,
             ringState: ringState
         )
@@ -129,7 +134,8 @@ public struct BotAvatarView: View {
                     canvasDip: canvasSize,
                     displayScale: displayScale,
                     mood: driver.currentMood,
-                    ringState: ringState
+                    ringState: ringState,
+                    restPose: restPose
                 )
                 Image(uiImage: uiImage)
                     .resizable()
@@ -149,7 +155,7 @@ public struct BotAvatarView: View {
             )
         )
         .onAppear {
-            driver.configure(slot: slot, signals: signals, reduceMotion: reduceMotion)
+            driver.configure(slot: slot, restPose: restPose, signals: signals, reduceMotion: reduceMotion)
         }
         .onDisappear {
             driver.teardown()
@@ -157,8 +163,11 @@ public struct BotAvatarView: View {
         .onChange(of: signals) { _, newSignals in
             driver.updateSignals(newSignals, reduceMotion: reduceMotion)
         }
+        .onChange(of: restPose) { _, newRestPose in
+            driver.configure(slot: slot, restPose: newRestPose, signals: signals, reduceMotion: reduceMotion)
+        }
         .onChange(of: reduceMotion) { _, newReduce in
-            driver.configure(slot: slot, signals: signals, reduceMotion: newReduce)
+            driver.configure(slot: slot, restPose: restPose, signals: signals, reduceMotion: newReduce)
         }
         .onChange(of: popTrigger) { _, _ in
             guard !reduceMotion else { return }
@@ -223,7 +232,7 @@ private struct BotAvatarInteractiveTouchModifier: ViewModifier {
     }
 }
 
-/// Drives 5-state FSM expressions and exponential touch/gyro motion for an active `BotAvatarView`.
+/// Drives 5-state FSM expressions and state-aware critically damped touch/gyro motion for an active `BotAvatarView`.
 @MainActor
 final class BotAvatarLiveDriver: ObservableObject {
     @Published private(set) var currentMood: BotAvatarMood = .idle
@@ -231,11 +240,14 @@ final class BotAvatarLiveDriver: ObservableObject {
 
     private var fsm = BotAvatarMoodFSM()
     private var motion = BotAvatarMotionController()
+    private var restPose: BotAvatarRestPose = .center
+    private var hasConfigured: Bool = false
     private var gyroToken: UUID?
     private var motionCancellable: AnyCancellable?
     private var slot: BotAvatarSlotTier = .staticOnly
     private var reduceMotion: Bool = false
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
+    private var hasFrame: Bool = false
     private var animPhaseStart: CFTimeInterval = CACurrentMediaTime()
     private let isGyroRunningProvider: @MainActor () -> Bool
 
@@ -263,14 +275,39 @@ final class BotAvatarLiveDriver: ObservableObject {
         motion.isSettled && nextMood == .idle && !isGyroBlockingTeardown
     }
 
-    func configure(slot: BotAvatarSlotTier, signals: BotAvatarMoodSignals, reduceMotion: Bool) {
+    func configure(
+        slot: BotAvatarSlotTier,
+        restPose: BotAvatarRestPose = .center,
+        signals: BotAvatarMoodSignals,
+        reduceMotion: Bool
+    ) {
+        let restPoseChanged = !hasConfigured || (self.restPose != restPose)
         self.slot = slot
+        self.restPose = restPose
         self.reduceMotion = reduceMotion
         let now = CACurrentMediaTime()
         let nextMood = fsm.updateSignals(signals, at: now)
-        if nextMood != currentMood {
+
+        if restPoseChanged {
+            motion = BotAvatarMotionController(restPose: restPose)
+            if nextMood != .idle {
+                // Cold-mounting in an active non-Idle mood snaps directly to that mood's baseline
+                // so WaitingUser/Working does not whip from LookUpRight on frame 1 (V2.17.2 R2).
+                motion.snapToStaticMood(nextMood)
+            }
+            hasConfigured = true
+            hasFrame = false
             animPhaseStart = now
             currentMood = nextMood
+        } else if nextMood != currentMood {
+            animPhaseStart = now
+            currentMood = nextMood
+            motion.invalidateSettledIfNeeded(for: nextMood)
+        }
+
+        if reduceMotion {
+            motion.snapToStaticMood(nextMood)
+            hasFrame = false
         }
 
         if case .hero = slot, !reduceMotion {
@@ -292,6 +329,11 @@ final class BotAvatarLiveDriver: ObservableObject {
         if nextMood != currentMood {
             animPhaseStart = now
             currentMood = nextMood
+            if reduceMotion {
+                motion.snapToStaticMood(nextMood)
+            } else {
+                motion.invalidateSettledIfNeeded(for: nextMood)
+            }
         }
         recomputeLiveState()
     }
@@ -314,6 +356,7 @@ final class BotAvatarLiveDriver: ObservableObject {
     func teardown() {
         unsubscribeGyro()
         motion.clearGyroscope()
+        hasFrame = false
         if isLiveActive {
             isLiveActive = false
         }
@@ -344,6 +387,9 @@ final class BotAvatarLiveDriver: ObservableObject {
         }
         if nextLive != isLiveActive {
             isLiveActive = nextLive
+            if !nextLive {
+                hasFrame = false
+            }
         }
     }
 
@@ -353,11 +399,24 @@ final class BotAvatarLiveDriver: ObservableObject {
         mode: BotAvatarColorMode,
         dipSize: CGFloat,
         canvasDip: CGFloat,
-        ringState: BotAvatarRingState
+        ringState: BotAvatarRingState,
+        fixedDt: Double? = nil
     ) -> BotAvatarRenderParams {
         let now = CACurrentMediaTime()
-        let dt = min(0.05, max(0.001, now - lastFrameTime))
-        lastFrameTime = now
+        let dt: Double
+        if let fixedDt {
+            dt = max(0.001, min(0.05, fixedDt))
+            lastFrameTime += dt
+            hasFrame = true
+        } else if hasFrame {
+            dt = max(0.001, min(0.05, now - lastFrameTime))
+            lastFrameTime = now
+        } else {
+            // Inject a real 1/60s step on wake from static cache so touch reacts immediately on frame 1.
+            dt = 1.0 / 60.0
+            lastFrameTime = now
+            hasFrame = true
+        }
 
         if isHeroSlot && isGyroRunningProvider() {
             motion.updateGyroscope(
@@ -368,40 +427,49 @@ final class BotAvatarLiveDriver: ObservableObject {
             motion.clearGyroscope()
         }
 
-        motion.step(dt: dt, reduceMotion: reduceMotion)
-
         // Only mutate @Published `currentMood` on real state transition to avoid 120Hz SwiftUI invalidation (P1-8).
         let nextMood = fsm.tick(at: now)
         if nextMood != currentMood {
             animPhaseStart = now
             currentMood = nextMood
+            motion.invalidateSettledIfNeeded(for: nextMood)
         }
 
-        let basePose = reduceMotion ? fsm.reduceMotionPose(at: now) : animatedMoodPose(mood: nextMood, t: now - animPhaseStart)
-        let combinedYaw = max(-20.0, min(20.0, basePose.yawDeg + motion.yawDeg))
-        let combinedPitch = max(-20.0, min(20.0, basePose.pitchDeg + motion.pitchDeg))
-        let combinedGazeX = max(-1.0, min(1.0, basePose.gazeX + motion.gazeX))
-        let combinedGazeY = max(-1.0, min(1.0, basePose.gazeY + motion.gazeY))
-        let dynRoll = basePose.dynRollDeg + motion.gazeX * 4.0
-
-        var scaleX = 1.0
-        var scaleY = 1.0
-        if nextMood == .thinking && !reduceMotion {
-            let breath = sin((now - animPhaseStart) * (2.0 * .pi / 1.1))
-            scaleX = 1.0 + 0.03 * breath
-            scaleY = 1.0 - 0.03 * breath
+        if reduceMotion {
+            motion.snapToStaticMood(nextMood)
+            let staticPose = fsm.reduceMotionPose(at: now, restPose: restPose)
+            return BotAvatarRenderParams(
+                shape: shape,
+                color: color,
+                mode: mode,
+                dipSize: dipSize,
+                canvasDip: canvasDip,
+                pose: staticPose,
+                ringState: ringState
+            )
         }
 
-        let finalPose = BotAvatarPose(
-            eyeOpen: basePose.eyeOpen,
-            eyeScaleW: basePose.eyeScaleW,
-            eyeScaleH: basePose.eyeScaleH,
-            eyeMode: basePose.eyeMode,
-            gazeX: combinedGazeX,
-            gazeY: combinedGazeY,
-            pitchDeg: combinedPitch,
-            yawDeg: combinedYaw,
-            dynRollDeg: dynRoll
+        let t = max(0.0, (fixedDt != nil ? lastFrameTime : now) - animPhaseStart)
+        let motionAmp = motion.isTouching ? 0.5 : 1.0
+        let moodFrame = animatedMoodFrame(mood: nextMood, t: t, motionAmp: motionAmp)
+
+        motion.stepWithMood(
+            mood: nextMood,
+            moodGazeX: moodFrame.gazeX,
+            moodGazeY: moodFrame.gazeY,
+            moodYawDeg: moodFrame.yawDeg,
+            moodPitchDeg: moodFrame.pitchDeg,
+            targetTiltDeg: moodFrame.targetTiltDeg,
+            dt: dt,
+            reduceMotion: false
+        )
+
+        let finalPose = motion.composeLivePose(
+            eyeOpen: moodFrame.eyeOpen,
+            eyeScaleW: moodFrame.eyeScaleW,
+            eyeScaleH: moodFrame.eyeScaleH,
+            eyeMode: moodFrame.eyeMode,
+            moodRollDeg: moodFrame.moodRollDeg
         )
 
         if shouldTeardownLiveMetal(nextMood: nextMood) {
@@ -417,39 +485,98 @@ final class BotAvatarLiveDriver: ObservableObject {
             dipSize: dipSize,
             canvasDip: canvasDip,
             pose: finalPose,
-            scaleX: scaleX,
-            scaleY: scaleY,
+            scaleX: moodFrame.scaleX,
+            scaleY: moodFrame.scaleY,
+            floatYDip: moodFrame.floatYDip,
             ringState: ringState
         )
     }
 
-    private func animatedMoodPose(mood: BotAvatarMood, t: CFTimeInterval) -> BotAvatarPose {
+    private struct MoodAnimFrame {
+        var eyeOpen: Double = 1.0
+        var eyeScaleW: Double = 1.0
+        var eyeScaleH: Double = 1.0
+        var eyeMode: BotAvatarEyeMode = .normal
+        var gazeX: Double = 0.0
+        var gazeY: Double = 0.0
+        var yawDeg: Double = 0.0
+        var pitchDeg: Double = 0.0
+        var targetTiltDeg: Double = 0.0
+        var moodRollDeg: Double = 0.0
+        var scaleX: Double = 1.0
+        var scaleY: Double = 1.0
+        var floatYDip: Double = 0.0
+    }
+
+    private func animatedMoodFrame(mood: BotAvatarMood, t: CFTimeInterval, motionAmp: Double) -> MoodAnimFrame {
         switch mood {
         case .idle:
             // Restrained idle blink only on live Hero slots (every ~4.6s, disabled under Reduce Motion).
             if case .hero = slot {
                 let cycle = t.truncatingRemainder(dividingBy: 4.6)
-                let eyeOpen = (cycle > 4.44) ? 0.14 : 1.0
-                return BotAvatarPose(eyeOpen: eyeOpen)
+                let eyeOpen = (cycle > 4.49) ? 0.12 : 1.0
+                return MoodAnimFrame(eyeOpen: eyeOpen)
             }
-            return BotAvatarPose()
+            return MoodAnimFrame()
         case .thinking:
-            let p = sin(t * (2.0 * .pi / 1.1)) * 3.0
-            return BotAvatarPose(eyeOpen: 0.68, gazeX: 0.28, gazeY: -0.32, pitchDeg: p)
+            let phase = t * (2.0 * .pi / 1.1)
+            let sinP = sin(phase)
+            return MoodAnimFrame(
+                eyeOpen: 0.68,
+                gazeX: 0.28 * sin(t * 0.9),
+                gazeY: -0.32,
+                pitchDeg: 3.0 * sinP * motionAmp,
+                scaleX: 1.0 + 0.028 * sinP * motionAmp,
+                scaleY: 1.0 - 0.032 * sinP * motionAmp,
+                floatYDip: -1.0 * cos(phase) * motionAmp
+            )
         case .working:
-            let scanYaw = sin(t * (2.0 * .pi / 1.4)) * 7.0
-            let nodPitch = sin(t * (2.0 * .pi / 0.75)) * 2.5
-            return BotAvatarPose(eyeScaleH: 1.05, gazeX: scanYaw / 14.0, pitchDeg: nodPitch, yawDeg: scanYaw)
+            let scanPhase = t * (2.0 * .pi / 1.4)
+            let nodPhase = t * (2.0 * .pi / 0.75)
+            let sinScan = sin(scanPhase)
+            let sinNod = sin(nodPhase)
+            return MoodAnimFrame(
+                eyeScaleH: 1.05,
+                gazeX: 0.45 * sinScan,
+                gazeY: 0.05 * sinNod,
+                yawDeg: 7.0 * sinScan * motionAmp,
+                pitchDeg: (1.0 + 3.0 * sinNod) * motionAmp,
+                floatYDip: 0.6 * (1.0 + sinNod) * motionAmp
+            )
         case .waitingUser:
             let blinkCycle = t.truncatingRemainder(dividingBy: 4.5)
-            let eyeOpen = (blinkCycle > 4.32) ? 0.14 : 1.0
-            return BotAvatarPose(eyeOpen: eyeOpen, eyeScaleW: 1.12, eyeScaleH: 1.02, pitchDeg: 4.0, dynRollDeg: 9.0)
+            let eyeOpen = (blinkCycle > 4.39) ? 0.12 : 1.0
+            return MoodAnimFrame(
+                eyeOpen: eyeOpen,
+                eyeScaleW: 1.12,
+                eyeScaleH: 1.02,
+                pitchDeg: 4.0 * motionAmp,
+                targetTiltDeg: 9.0
+            )
         case .feedback(.completed):
-            let bounce = sin(t * 10.0) * exp(-t * 3.5) * 6.0
-            return BotAvatarPose(eyeMode: .happyArc, pitchDeg: bounce)
+            if t < 0.85 {
+                let u = t / 0.85
+                let env = exp(-3.2 * u)
+                let osc = sin(u * 2.0 * .pi)
+                let b = 1.0 + 0.075 * env * osc * motionAmp
+                return MoodAnimFrame(
+                    eyeMode: .happyArc,
+                    pitchDeg: 10.0 * env * osc * motionAmp,
+                    scaleX: b,
+                    scaleY: b
+                )
+            }
+            return MoodAnimFrame(eyeMode: .happyArc)
         case .feedback(.error):
-            let shake = sin(t * 14.0) * exp(-t * 3.0) * 10.0
-            return BotAvatarPose(eyeMode: .errorHalfLid, yawDeg: shake)
+            if t < 1.0 {
+                let u = t / 1.0
+                let env = exp(-2.8 * u)
+                return MoodAnimFrame(
+                    eyeMode: .errorHalfLid,
+                    yawDeg: 7.2 * env * sin(u * 4.0 * .pi) * motionAmp
+                )
+            }
+            return MoodAnimFrame(eyeMode: .errorHalfLid)
         }
     }
 }

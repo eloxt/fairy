@@ -241,6 +241,7 @@ public struct BotDetailSheet: View {
                         size: 64,
                         canvasSize: 76,
                         slot: .hero(radius: 110),
+                        restPose: .center,
                         popTrigger: popTrigger
                     )
 
@@ -286,6 +287,7 @@ public struct BotDetailSheet: View {
                             size: 84,
                             canvasSize: 98,
                             slot: .hero(radius: 120),
+                            restPose: .center,
                             popTrigger: popTrigger
                         )
                         Spacer()

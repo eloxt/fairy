@@ -311,6 +311,7 @@ public struct HomeView: View {
                         size: 54,
                         canvasSize: 60,
                         slot: .interactiveList(radius: 64),
+                        restPose: .lookUpRight,
                         signals: session.moodSignalsByBotID[bot.id] ?? BotAvatarMoodSignals()
                     )
                     if bot.unreadCount > 0 {
@@ -343,6 +344,7 @@ public struct HomeView: View {
                     size: 42,
                     canvasSize: 46,
                     slot: .interactiveList(radius: 64),
+                    restPose: .lookUpRight,
                     signals: session.moodSignalsByBotID[bot.id] ?? BotAvatarMoodSignals()
                 )
 

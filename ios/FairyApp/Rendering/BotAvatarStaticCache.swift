@@ -1,12 +1,13 @@
 import FairyCore
 import UIKit
 
-/// Bounded LRU offscreen static image cache (max 128 entries) keyed by `FairyCore.BotAvatarStaticCacheKey`
-/// plus ring/canvas geometry. Automatically clears on `UIApplication.didReceiveMemoryWarningNotification`.
+/// Bounded LRU offscreen static image cache (max 256 entries, matching desktop `bot3DCacheMaxEntries`)
+/// keyed by `FairyCore.BotAvatarStaticCacheKey` (including `restPose`) plus ring/canvas geometry.
+/// Automatically clears on `UIApplication.didReceiveMemoryWarningNotification`.
 @MainActor
 public final class BotAvatarStaticCache {
     public static let shared = BotAvatarStaticCache()
-    public static let maxEntries = 128
+    public static let maxEntries = 256
 
     public struct CacheKey: Hashable, Sendable {
         public let base: BotAvatarStaticCacheKey
@@ -22,7 +23,8 @@ public final class BotAvatarStaticCache {
             canvasDip: CGFloat,
             displayScale: CGFloat,
             mood: BotAvatarMood,
-            ringState: BotAvatarRingState
+            ringState: BotAvatarRingState,
+            restPose: BotAvatarRestPose = .center
         ) {
             let pixelSize = max(1, Int((canvasDip * max(1.0, displayScale)).rounded()))
             self.base = BotAvatarStaticCacheKey(
@@ -30,7 +32,8 @@ public final class BotAvatarStaticCache {
                 color: color,
                 colorMode: mode,
                 pixelSize: pixelSize,
-                mood: mood
+                mood: mood,
+                restPose: restPose
             )
             self.dipSizeX10 = Int((dipSize * 10.0).rounded())
             self.canvasDipX10 = Int((canvasDip * 10.0).rounded())
@@ -74,7 +77,8 @@ public final class BotAvatarStaticCache {
         canvasDip: CGFloat? = nil,
         displayScale: CGFloat,
         mood: BotAvatarMood = .idle,
-        ringState: BotAvatarRingState = .none
+        ringState: BotAvatarRingState = .none,
+        restPose: BotAvatarRestPose = .center
     ) -> UIImage {
         let resolvedCanvas = max(dipSize, canvasDip ?? dipSize)
         let key = CacheKey(
@@ -85,7 +89,8 @@ public final class BotAvatarStaticCache {
             canvasDip: resolvedCanvas,
             displayScale: displayScale,
             mood: mood,
-            ringState: ringState
+            ringState: ringState,
+            restPose: restPose
         )
 
         if let cached = entries[key] {
@@ -95,7 +100,7 @@ public final class BotAvatarStaticCache {
         }
 
         missCount += 1
-        let pose = BotAvatarPose.staticPose(for: mood)
+        let pose = BotAvatarPose.staticPose(for: mood, restPose: restPose)
         let params = BotAvatarRenderParams(
             shape: shape,
             color: color,

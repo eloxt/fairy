@@ -245,7 +245,7 @@ public struct ShareTargetSheet: View {
             session.selectShareTargetBot(botID: bot.id)
         } label: {
             HStack(spacing: 12) {
-                BotAvatarView(bot: bot, size: 38, slot: .staticOnly)
+                BotAvatarView(bot: bot, size: 38, slot: .staticOnly, restPose: .lookUpRight)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(bot.name)

@@ -83,7 +83,8 @@ public struct GlobalSearchView: View {
                 color: matchedBot?.normalizedColor ?? .graphite,
                 size: 34,
                 canvasSize: 38,
-                slot: .staticOnly
+                slot: .staticOnly,
+                restPose: .lookUpRight
             )
 
             VStack(alignment: .leading, spacing: 4) {
