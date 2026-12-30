@@ -355,10 +355,8 @@ public struct AuthView: View {
                 FairyHaptics.success()
                 password = ""
                 confirmPassword = ""
-                mode = .login
-                if resp.user.status == .pending {
-                    infoMessage = FairyL10n.string("auth.register.pending_info", locale: localeCode)
-                } else {
+                if resp.user.status != .pending {
+                    mode = .login
                     infoMessage = FairyL10n.string("auth.register.success_info", locale: localeCode)
                 }
 

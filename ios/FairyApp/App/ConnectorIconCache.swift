@@ -15,13 +15,22 @@ public final class ConnectorIconCache: ObservableObject {
 
     private let baseDirectory: URL
     private let fileManager: FileManager
+    private let nowProvider: () -> Date
+    public var failureCooldownSeconds: TimeInterval
     private var imagesByPath: [String: UIImage] = [:]
     private var etagsByPath: [String: String] = [:]
     private var inFlightByPath: [String: Task<UIImage?, Never>] = [:]
-    private var failedPaths: Set<String> = []
+    private var failedAtByPath: [String: Date] = [:]
 
-    public init(baseDirectory: URL? = nil, fileManager: FileManager = .default) {
+    public init(
+        baseDirectory: URL? = nil,
+        fileManager: FileManager = .default,
+        failureCooldownSeconds: TimeInterval = 60,
+        now: @escaping () -> Date = Date.init
+    ) {
         self.fileManager = fileManager
+        self.failureCooldownSeconds = failureCooldownSeconds
+        self.nowProvider = now
         if let baseDirectory {
             self.baseDirectory = baseDirectory
         } else {
@@ -72,7 +81,9 @@ public final class ConnectorIconCache: ObservableObject {
         if !forceRefresh, let existing = cachedImage(for: key) {
             return existing
         }
-        if !forceRefresh, failedPaths.contains(key) {
+        if !forceRefresh,
+           let failedAt = failedAtByPath[key],
+           nowProvider().timeIntervalSince(failedAt) < failureCooldownSeconds {
             return nil
         }
         guard let client else { return cachedImage(for: key) }
@@ -92,7 +103,7 @@ public final class ConnectorIconCache: ObservableObject {
                         self.etagsByPath[key] = newETag
                         self.persistETag(newETag, for: key)
                     }
-                    self.failedPaths.remove(key)
+                    self.failedAtByPath.removeValue(forKey: key)
                     return self.cachedImage(for: key)
                 }
                 if !result.data.isEmpty, let decoded = UIImage(data: result.data) {
@@ -100,15 +111,15 @@ public final class ConnectorIconCache: ObservableObject {
                     if let newETag = result.etag, !newETag.isEmpty {
                         self.etagsByPath[key] = newETag
                     }
-                    self.failedPaths.remove(key)
+                    self.failedAtByPath.removeValue(forKey: key)
                     self.persistToDisk(data: result.data, etag: result.etag, for: key)
                     self.revision &+= 1
                     return decoded
                 }
-                self.failedPaths.insert(key)
+                self.failedAtByPath[key] = self.nowProvider()
                 return self.cachedImage(for: key)
             } catch {
-                self.failedPaths.insert(key)
+                self.failedAtByPath[key] = self.nowProvider()
                 return self.cachedImage(for: key)
             }
         }
@@ -116,12 +127,17 @@ public final class ConnectorIconCache: ObservableObject {
         return await task.value
     }
 
+    /// Clears transient icon fetch failure cooldowns so manual refresh or SSE reconnect retries immediately (`P2-1`).
+    public func clearFailureCooldowns() {
+        failedAtByPath.removeAll()
+    }
+
     public func clearAll() {
         for (_, task) in inFlightByPath { task.cancel() }
         inFlightByPath.removeAll()
         imagesByPath.removeAll()
         etagsByPath.removeAll()
-        failedPaths.removeAll()
+        failedAtByPath.removeAll()
         revision &+= 1
         try? fileManager.removeItem(at: baseDirectory)
         try? fileManager.createDirectory(at: baseDirectory, withIntermediateDirectories: true)

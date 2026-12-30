@@ -640,4 +640,451 @@ final class Stage2RedesignAndI18nTests: XCTestCase {
         let strings = try XCTUnwrap(root["strings"] as? [String: Any])
         XCTAssertEqual(Set(strings.keys), zhKeys, "Localizable.xcstrings must match FairyL10nCatalog keys 1:1")
     }
+
+    // MARK: - 6. R2 Regression Tests (2 P0 + 4 P1 + P2 Closure)
+
+    func testP0_1_DrawerRootLayoutMetricsClosedAndKeyboardOpenGeometry() {
+        // Face ID iPhone (393x852, safeTop = 59, safeBottom = 34)
+        let closed = DrawerRootLayoutMetrics.compute(
+            containerSize: CGSize(width: 393, height: 852),
+            fullScreenHeight: 852,
+            windowSafeAreaTop: 59,
+            windowSafeAreaBottom: 34
+        )
+        XCTAssertFalse(closed.isKeyboardVisible)
+        XCTAssertEqual(closed.screenWidth, 393)
+        XCTAssertEqual(closed.screenHeight, 852)
+        XCTAssertEqual(closed.drawerWidth, 290)
+        XCTAssertEqual(closed.chatSurfaceHeight, 852)
+        XCTAssertEqual(closed.chatBottomSafeInset, 34)
+        XCTAssertEqual(closed.chatHeaderTopOffset, 65) // single safeAreaTop + 6pt (no >105pt double offset)
+
+        // Same iPhone with keyboard open (336pt keyboard -> container height shrinks to 516pt, pinned at y=0)
+        let kbOpen = DrawerRootLayoutMetrics.compute(
+            containerSize: CGSize(width: 393, height: 516),
+            fullScreenHeight: 852,
+            windowSafeAreaTop: 59,
+            windowSafeAreaBottom: 34
+        )
+        XCTAssertTrue(kbOpen.isKeyboardVisible)
+        XCTAssertEqual(kbOpen.keyboardInset, 336)
+        XCTAssertEqual(kbOpen.chatSurfaceHeight, 516) // ends flush with keyboard top edge
+        XCTAssertEqual(kbOpen.chatBottomSafeInset, 0) // zero extra home-indicator gap above keyboard
+        XCTAssertEqual(kbOpen.chatHeaderTopOffset, 65) // header stays anchored at safeAreaTop + 6pt
+
+        // Compact iPhone SE (375x667, safeTop = 20, safeBottom = 0)
+        let seClosed = DrawerRootLayoutMetrics.compute(
+            containerSize: CGSize(width: 375, height: 667),
+            fullScreenHeight: 667,
+            windowSafeAreaTop: 20,
+            windowSafeAreaBottom: 0
+        )
+        XCTAssertFalse(seClosed.isKeyboardVisible)
+        XCTAssertEqual(seClosed.chatSurfaceHeight, 667)
+        XCTAssertEqual(seClosed.chatBottomSafeInset, 0)
+        XCTAssertEqual(seClosed.chatHeaderTopOffset, 26)
+
+        let seKB = DrawerRootLayoutMetrics.compute(
+            containerSize: CGSize(width: 375, height: 407),
+            fullScreenHeight: 667,
+            windowSafeAreaTop: 20,
+            windowSafeAreaBottom: 0
+        )
+        XCTAssertTrue(seKB.isKeyboardVisible)
+        XCTAssertEqual(seKB.chatSurfaceHeight, 407)
+        XCTAssertEqual(seKB.chatBottomSafeInset, 0)
+        XCTAssertEqual(seKB.chatHeaderTopOffset, 26)
+    }
+
+    func testP0_2_RealBackend403DisabledAndRejectedGateAcrossAllThreePaths() async throws {
+        let error403Body: @Sendable (String, String) -> Data = { code, message in
+            Data("{\"ok\":false,\"error\":{\"code\":\"\(code)\",\"message\":\"\(message)\"}}".utf8)
+        }
+
+        // Path 1: login() receiving real backend 403 ERR_ACCOUNT_DISABLED & ERR_ACCOUNT_REJECTED
+        for (code, expectedStatus) in [("ERR_ACCOUNT_DISABLED", UserStatus.disabled), ("ERR_ACCOUNT_REJECTED", UserStatus.rejected)] {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let store = Stage2TokenStore()
+            let transport = MockHTTPTransport { req in
+                if req.url.path.hasSuffix("/v1/auth/login") {
+                    return HTTPResponse(statusCode: 403, body: error403Body(code, "blocked"))
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+            let session = AppSessionController(
+                tokenStore: store,
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+            try await session.login(email: "blocked@fairy.test", password: "secret")
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(expectedStatus))
+            XCTAssertEqual(session.blockedAccountEmail, "blocked@fairy.test")
+            XCTAssertNil(try store.load())
+
+            await session.logout()
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.auth)
+            XCTAssertNil(session.blockedAccountGateStatus)
+            XCTAssertNil(session.blockedAccountEmail)
+        }
+
+        // Path 2: Cold restoreSessionIfPossible() where BOTH /v1/sync/bootstrap and /v1/auth/me return 403
+        for (code, expectedStatus) in [("ERR_ACCOUNT_DISABLED", UserStatus.disabled), ("ERR_ACCOUNT_REJECTED", UserStatus.rejected)] {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let defaults = makeIsolatedDefaults()
+            defaults.set("cold@fairy.test", forKey: "fairy.cachedUserEmail.u-403")
+            let store = Stage2TokenStore(initial: makeValidCredentials(userID: "u-403"))
+            let transport = MockHTTPTransport { req in
+                if req.url.path.hasSuffix("/v1/sync/bootstrap") || req.url.path.hasSuffix("/v1/auth/me") {
+                    return HTTPResponse(statusCode: 403, body: error403Body(code, "blocked"))
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+            let session = AppSessionController(
+                tokenStore: store,
+                defaults: defaults,
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+            await session.restoreSessionIfPossible()
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(expectedStatus))
+            XCTAssertEqual(session.blockedAccountEmail, "cold@fairy.test")
+            XCTAssertNil(try store.load())
+
+            await session.logout()
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.auth)
+        }
+
+        // Path 2b: Offline cold launch with currentUser == nil must NEVER enter `.main` infinite spinner
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let store = Stage2TokenStore(initial: makeValidCredentials(userID: "u-offline"))
+            let transport = MockHTTPTransport { _ in
+                throw FairyAPIError.transportError("offline")
+            }
+            let session = AppSessionController(
+                tokenStore: store,
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+            await session.restoreSessionIfPossible()
+            XCTAssertNil(session.currentUser)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.auth)
+        }
+
+        // Path 3: refreshAccountStatus() from `.pending` when admin rejects/disables -> 403 ERR_ACCOUNT_REJECTED
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let pendingUser = UserDTO(id: "u-pend-rej", email: "pend@fairy.test", nickname: "Pend", role: .user, status: .pending)
+            let pendingMeData = try jsonEnvelope(MeResponse(user: pendingUser, activeModelSupportsVision: true))
+
+            final class StepCounter: @unchecked Sendable {
+                private let lock = NSLock()
+                private var meCount = 0
+                func nextMe() -> Int { lock.withLock { meCount += 1; return meCount } }
+            }
+            let counter = StepCounter()
+            let store = Stage2TokenStore(initial: makeValidCredentials(userID: "u-pend-rej"))
+            let transport = MockHTTPTransport { req in
+                if req.url.path.hasSuffix("/v1/sync/bootstrap") {
+                    return HTTPResponse(statusCode: 403, body: error403Body("ERR_ACCOUNT_PENDING", "pending"))
+                }
+                if req.url.path.hasSuffix("/v1/auth/me") {
+                    if counter.nextMe() == 1 {
+                        return HTTPResponse(statusCode: 200, body: pendingMeData)
+                    }
+                    return HTTPResponse(statusCode: 403, body: error403Body("ERR_ACCOUNT_REJECTED", "rejected"))
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+            let session = AppSessionController(
+                tokenStore: store,
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+            await session.restoreSessionIfPossible()
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(.pending))
+
+            let statusAfterRefresh = try await session.refreshAccountStatus()
+            XCTAssertEqual(statusAfterRefresh, UserStatus.rejected)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(.rejected))
+            XCTAssertEqual(session.blockedAccountEmail, "pend@fairy.test")
+            XCTAssertNil(try store.load())
+
+            await session.logout()
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.auth)
+        }
+    }
+
+    func testP1_1_AvatarUploadSyncsCurrentUserAndSurvivesSettingsReopen() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let initialUser = UserDTO(id: "u-avatar", email: "av@fairy.test", nickname: "Av", role: .user, status: .active)
+        let uploadedAt = Date(timeIntervalSince1970: 1_782_000_000)
+        let updatedUser = UserDTO(
+            id: "u-avatar",
+            email: "av@fairy.test",
+            nickname: "Av",
+            role: .user,
+            status: .active,
+            avatarURL: "/v1/me/avatar?v=1",
+            avatarUpdatedAt: uploadedAt
+        )
+        let clearedUser = UserDTO(
+            id: "u-avatar",
+            email: "av@fairy.test",
+            nickname: "Av",
+            role: .user,
+            status: .active,
+            avatarURL: nil,
+            avatarUpdatedAt: nil
+        )
+
+        let session = AppSessionController(
+            tokenStore: Stage2TokenStore(initial: makeValidCredentials(userID: "u-avatar")),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            bindAppDelegateHooks: false
+        )
+        session.applyUpdatedUser(initialUser)
+
+        let cache = UserAvatarCache(baseDirectory: tempDir.appendingPathComponent("avatar-cache", isDirectory: true))
+        let png = makeTinyPNGData()
+
+        // Simulate SettingsSheet.uploadSelectedAvatar
+        session.applyUpdatedUser(updatedUser)
+        cache.storeUploadedAvatar(png, for: updatedUser.id, updatedAt: uploadedAt)
+        XCTAssertNotNil(cache.image)
+        XCTAssertEqual(session.currentUser?.avatarURL, "/v1/me/avatar?v=1")
+
+        // Simulate closing and reopening SettingsSheet -> .task calls loadIfNeeded(user: session.currentUser, client: nil)
+        await cache.loadIfNeeded(user: session.currentUser, client: nil)
+        XCTAssertNotNil(cache.image, "Reopening SettingsSheet must preserve newly uploaded avatar")
+
+        // Simulate SettingsSheet.deleteAvatar
+        session.applyUpdatedUser(clearedUser)
+        cache.removeAvatar(for: clearedUser.id)
+        await cache.loadIfNeeded(user: session.currentUser, client: nil)
+        XCTAssertNil(cache.image)
+        XCTAssertNil(session.currentUser?.avatarURL)
+    }
+
+    func testP1_2_SelectBotSameActiveBotTargetSeqTriggersAndConsumesScrollTarget() throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let session = AppSessionController(
+            tokenStore: Stage2TokenStore(),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            bindAppDelegateHooks: false
+        )
+        session.activeBotID = "bot-active"
+        session.isDrawerOpen = true
+
+        let token0 = session.targetScrollRequestToken
+        session.selectBot(id: "bot-active", targetSeq: 42, closeDrawer: true)
+        XCTAssertEqual(session.activeBotID, "bot-active")
+        XCTAssertFalse(session.isDrawerOpen)
+        XCTAssertEqual(session.pendingTargetAroundSeq["bot-active"], 42)
+        XCTAssertGreaterThan(session.targetScrollRequestToken, token0)
+
+        let consumed1 = session.consumePendingTargetSeq(for: "bot-active")
+        XCTAssertEqual(consumed1, 42)
+        XCTAssertNil(session.pendingTargetAroundSeq["bot-active"])
+
+        // Selecting the exact same seq again in the same active bot must bump token and re-arm targetSeq
+        let token1 = session.targetScrollRequestToken
+        session.selectBot(id: "bot-active", targetSeq: 42, closeDrawer: true)
+        XCTAssertGreaterThan(session.targetScrollRequestToken, token1)
+        XCTAssertEqual(session.consumePendingTargetSeq(for: "bot-active"), 42)
+    }
+
+    func testP1_3_ReleaseServerURLResolverIgnoresEnvAndUserDefaults() {
+        let releaseURL = AppSessionController.resolveInitialServerURL(
+            explicit: nil,
+            isDebugBuild: false,
+            environmentURL: "https://debug-override.example.test",
+            storedDefaultsURL: "https://legacy-v30.example.test"
+        )
+        XCTAssertEqual(releaseURL, AppSessionController.defaultServerURLString)
+        XCTAssertEqual(releaseURL, "https://fairy.eloxt.cn")
+
+        let debugEnvURL = AppSessionController.resolveInitialServerURL(
+            explicit: nil,
+            isDebugBuild: true,
+            environmentURL: "https://debug-env.example.test/",
+            storedDefaultsURL: "https://stored.example.test"
+        )
+        XCTAssertEqual(debugEnvURL, "https://debug-env.example.test")
+
+        let debugStoredURL = AppSessionController.resolveInitialServerURL(
+            explicit: nil,
+            isDebugBuild: true,
+            environmentURL: nil,
+            storedDefaultsURL: "https://stored.example.test/"
+        )
+        XCTAssertEqual(debugStoredURL, "https://stored.example.test")
+
+        let explicitReleaseURL = AppSessionController.resolveInitialServerURL(
+            explicit: "https://explicit.example.test/",
+            isDebugBuild: false,
+            environmentURL: nil,
+            storedDefaultsURL: nil
+        )
+        XCTAssertEqual(explicitReleaseURL, "https://explicit.example.test")
+    }
+
+    func testP1_4_ApprovalCardUsesResolvedConnectorIconURLFallbackFromUIMeta() throws {
+        let approvalJSON = Data(
+            """
+            {
+              "id": "appr-meta-1",
+              "operation_id": "op-meta-1",
+              "run_id": "run-1",
+              "bot_id": "bot-1",
+              "message_id": "msg-1",
+              "source": "chat",
+              "source_key": "mcp:slack",
+              "service_label": "Slack",
+              "tool_call_id": "call-1",
+              "tool_name": "slack_post_message",
+              "human_title": "Post to Slack",
+              "human_fields": [],
+              "risk_level": "medium",
+              "status": "pending",
+              "connector_icon_url": null,
+              "ui_meta": {
+                "connector_icon_url": "/v1/connectors/oauth-apps/slack/icon?v=2"
+              },
+              "expires_at": "2026-12-30T01:00:00Z",
+              "created_at": "2026-12-30T00:00:00Z",
+              "updated_at": "2026-12-30T00:00:00Z"
+            }
+            """.utf8
+        )
+        let approval = try FairyJSON.decoder.decode(ToolApprovalDTO.self, from: approvalJSON)
+        XCTAssertNil(approval.connectorIconURL)
+        XCTAssertEqual(
+            ApprovalCardView.connectorIconURL(for: approval),
+            "/v1/connectors/oauth-apps/slack/icon?v=2"
+        )
+        XCTAssertTrue(ApprovalCardView.shouldShowConnectorIcon(for: approval))
+    }
+
+    func testP2_IconCooldownOverlayStylePendingRegisterEdgeZoneAndCustomHeaderHint() async throws {
+        // P2-1: ConnectorIconCache transient failure cooldown + manual clearFailureCooldowns()
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let pngData = makeTinyPNGData()
+            final class ClockAndCalls: @unchecked Sendable {
+                private let lock = NSLock()
+                var now = Date(timeIntervalSince1970: 1_782_000_000)
+                var calls = 0
+                func nextCall() -> Int { lock.withLock { calls += 1; return calls } }
+                func currentDate() -> Date { lock.withLock { now } }
+                func advance(by seconds: TimeInterval) { lock.withLock { now = now.addingTimeInterval(seconds) } }
+            }
+            let state = ClockAndCalls()
+            let transport = MockHTTPTransport { _ in
+                let c = state.nextCall()
+                if c == 1 {
+                    throw FairyAPIError.transportError("transient")
+                }
+                return HTTPResponse(statusCode: 200, headers: ["Content-Type": "image/png"], body: pngData)
+            }
+            let auth = AuthTokenActor(store: Stage2TokenStore(initial: makeValidCredentials(userID: "u-cool")))
+            let client = try FairyAPIClient(baseURLString: "https://fairy.example.test", transport: transport, authActor: auth)
+            let cache = ConnectorIconCache(
+                baseDirectory: tempDir,
+                failureCooldownSeconds: 60,
+                now: { state.currentDate() }
+            )
+            let iconPath = "/v1/connectors/oauth-apps/linear/icon?v=1"
+
+            let failImg = await cache.loadIcon(urlPath: iconPath, client: client)
+            XCTAssertNil(failImg)
+
+            // Within 60s cooldown -> suppressed (no network call)
+            state.advance(by: 10)
+            let suppressedImg = await cache.loadIcon(urlPath: iconPath, client: client)
+            XCTAssertNil(suppressedImg)
+            XCTAssertEqual(state.calls, 1)
+
+            // Manual clearFailureCooldowns() -> retries immediately and succeeds
+            cache.clearFailureCooldowns()
+            let recoveredImg = await cache.loadIcon(urlPath: iconPath, client: client)
+            XCTAssertNotNil(recoveredImg)
+            XCTAssertEqual(state.calls, 2)
+        }
+
+        // P2-2: HoldToTalkOverlayWindowManager falls back to WindowAppearanceController.currentStyle when hostWindow == nil
+        WindowAppearanceController.apply(.dark)
+        XCTAssertEqual(HoldToTalkOverlayWindowManager.resolveOverrideStyle(hostWindow: nil, in: nil), .dark)
+        WindowAppearanceController.apply(.system)
+        XCTAssertEqual(HoldToTalkOverlayWindowManager.resolveOverrideStyle(hostWindow: nil, in: nil), .unspecified)
+
+        // P2-3: Pending registration routes directly into AuthGateView(.pending)
+        do {
+            let tempDir = try makeTempDir()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let pendingReg = try jsonEnvelope(
+                RegisterResponse(
+                    user: UserDTO(
+                        id: "u-new-pend",
+                        email: "newpend@fairy.test",
+                        nickname: "New",
+                        role: .user,
+                        status: .pending
+                    )
+                )
+            )
+            let transport = MockHTTPTransport { req in
+                if req.url.path.hasSuffix("/v1/auth/register") {
+                    return HTTPResponse(statusCode: 200, body: pendingReg)
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"ok\":true,\"data\":{}}".utf8))
+            }
+            let session = AppSessionController(
+                tokenStore: Stage2TokenStore(),
+                defaults: makeIsolatedDefaults(),
+                cacheDirectory: tempDir,
+                transport: transport,
+                bindAppDelegateHooks: false
+            )
+            _ = try await session.register(email: "newpend@fairy.test", password: "password123", nickname: "New", signupNote: nil)
+            XCTAssertEqual(session.rootRoute, FairyRootRoute.accountGate(.pending))
+            XCTAssertEqual(session.blockedAccountEmail, "newpend@fairy.test")
+        }
+
+        // P2-4: HoldToTalkBarView left edge exclusion aligned to 28pt
+        XCTAssertEqual(HoldToTalkBarView.leftEdgeExclusionWidth, 28)
+
+        // P2-5: Bilingual custom headers keep hint
+        XCTAssertEqual(
+            FairyL10n.string("mcp.form.custom_headers_keep_hint", locale: "en"),
+            "Leave empty to keep existing headers"
+        )
+        XCTAssertEqual(
+            FairyL10n.string("mcp.form.custom_headers_keep_hint", locale: "zh-CN"),
+            "留空将保留已有请求头"
+        )
+    }
 }

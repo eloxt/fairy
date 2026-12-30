@@ -9,6 +9,9 @@ import UIKit
 /// top-level overlay `UIWindow` appears and never conflicts with list scrolling or edge swipe-back.
 /// Automatically falls back to single-tap dictation controls when VoiceOver is running (AC-14).
 public struct HoldToTalkBarView: View {
+    /// Unified 28pt left-edge exclusion zone aligned 1:1 with `DrawerRootView` edge pan (`P2-4`).
+    public static let leftEdgeExclusionWidth: CGFloat = 28
+
     @ObservedObject public var controller: HoldToTalkController
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @Environment(\.locale) private var environmentLocale
@@ -194,10 +197,10 @@ private struct HoldToTalkGestureSurface: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            // Preserve the left-edge interactive pop gesture and avoid stray touches outside bounds.
+            // Preserve the 28pt left-edge drawer pan zone (`P2-4`) and avoid stray edge touches.
             if let window = gestureRecognizer.view?.window {
                 let pt = touch.location(in: window)
-                if pt.x < 22 {
+                if pt.x < HoldToTalkBarView.leftEdgeExclusionWidth {
                     return false
                 }
             }

@@ -15,7 +15,7 @@ public struct AuthGateView: View {
     }
 
     private var userStatus: UserStatus {
-        session.currentUser?.status ?? .pending
+        session.blockedAccountGateStatus ?? session.currentUser?.status ?? .pending
     }
 
     private var isPending: Bool {
@@ -23,7 +23,7 @@ public struct AuthGateView: View {
     }
 
     private var userEmail: String {
-        session.currentUser?.email ?? ""
+        session.currentUser?.email ?? session.blockedAccountEmail ?? ""
     }
 
     private var badgeSymbol: String {

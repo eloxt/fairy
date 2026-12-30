@@ -12,6 +12,7 @@ public struct ChatView: View {
     @ObservedObject public var session: AppSessionController
     public let botID: String
     public let safeAreaTop: CGFloat
+    public let safeAreaBottom: CGFloat
     public let onOpenDrawer: () -> Void
     public let onOpenBotDetail: (String) -> Void
 
@@ -43,12 +44,14 @@ public struct ChatView: View {
         session: AppSessionController,
         botID: String,
         safeAreaTop: CGFloat = 0,
+        safeAreaBottom: CGFloat = 0,
         onOpenDrawer: @escaping () -> Void = {},
         onOpenBotDetail: @escaping (String) -> Void = { _ in }
     ) {
         self.session = session
         self.botID = botID
         self.safeAreaTop = safeAreaTop
+        self.safeAreaBottom = safeAreaBottom
         self.onOpenDrawer = onOpenDrawer
         self.onOpenBotDetail = onOpenBotDetail
         _attachmentUploader = StateObject(wrappedValue: AttachmentUploader(botID: botID, session: session))
@@ -128,13 +131,13 @@ public struct ChatView: View {
                 + (session.connectionBanner != .hidden ? 28 : 0)
 
             ZStack(alignment: .top) {
-                MonochromeTokens.surfaceCanvas.ignoresSafeArea()
+                MonochromeTokens.surfaceCanvas
 
                 if keyedMessages.isEmpty && !isRunning {
                     emptyConversationHero
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .padding(.top, resolvedTop + 84)
-                        .padding(.bottom, 84)
+                        .padding(.bottom, 84 + safeAreaBottom)
                 } else {
                     BottomAnchoredChatList(
                         bot: bot,
@@ -146,7 +149,7 @@ public struct ChatView: View {
                         draftStore: draftStore,
                         scrollController: scrollController,
                         apiClient: session.apiClient,
-                        bottomInset: (quotePreview == nil ? 0 : 42) + (attachmentUploader.items.isEmpty ? 0 : 72) + 92,
+                        bottomInset: (quotePreview == nil ? 0 : 42) + (attachmentUploader.items.isEmpty ? 0 : 72) + 92 + safeAreaBottom,
                         topInset: headerTopInset,
                         onLoadOlder: {
                             await session.loadOlderMessages(for: botID)
@@ -227,7 +230,6 @@ public struct ChatView: View {
                 )
                 .frame(height: resolvedTop + 84)
                 .frame(maxWidth: .infinity)
-                .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
 
                 // Floating 3-column header + optional find bar + sync banner + toast
@@ -286,6 +288,7 @@ public struct ChatView: View {
                         onSelectAttachmentSource: handleAttachmentSource
                     )
                 }
+                .padding(.bottom, safeAreaBottom)
                 .animation(.spring(response: 0.24, dampingFraction: 0.86), value: isAwayFromBottom)
             }
         }
@@ -377,6 +380,24 @@ public struct ChatView: View {
         .onChange(of: session.pendingSharePrefillByBotID[botID]?.id) { _, _ in
             consumePendingSharePrefillIfAny()
         }
+        .onChange(of: session.pendingTargetAroundSeq[botID]) { _, newSeq in
+            guard let seq = newSeq else { return }
+            _ = session.consumePendingTargetSeq(for: botID)
+            Task {
+                await session.loadInitialMessages(for: botID, aroundSeq: seq)
+                scrollController.scrollToMessage(seq: seq)
+            }
+        }
+        .onChange(of: session.targetScrollRequestToken) { _, _ in
+            if let seq = session.consumePendingTargetSeq(for: botID) {
+                Task {
+                    await session.loadInitialMessages(for: botID, aroundSeq: seq)
+                    scrollController.scrollToMessage(seq: seq)
+                }
+            } else if let messageID = session.pendingTargetMessageIDByBotID.removeValue(forKey: botID) {
+                scrollController.scrollToMessage(id: messageID)
+            }
+        }
         .onChange(of: session.pendingTargetMessageIDByBotID[botID]) { _, newMessageID in
             if let messageID = newMessageID {
                 session.pendingTargetMessageIDByBotID.removeValue(forKey: botID)
@@ -389,7 +410,7 @@ public struct ChatView: View {
         .task(id: botID) {
             wireHoldToTalkCallbacks()
             consumePendingSharePrefillIfAny()
-            let targetSeq = session.pendingTargetAroundSeq.removeValue(forKey: botID)
+            let targetSeq = session.consumePendingTargetSeq(for: botID)
             let targetMessageID = session.pendingTargetMessageIDByBotID.removeValue(forKey: botID)
             await session.loadInitialMessages(for: botID, aroundSeq: targetSeq)
             if let targetSeq {

@@ -29,7 +29,10 @@ public final class HoldToTalkOverlayWindowManager {
             return
         }
 
+        let resolvedStyle = Self.resolveOverrideStyle(hostWindow: hostWindow, in: windowScene)
+
         if let existing = overlayWindow {
+            existing.overrideUserInterfaceStyle = resolvedStyle
             existing.isHidden = false
             return
         }
@@ -39,9 +42,7 @@ public final class HoldToTalkOverlayWindowManager {
         window.windowLevel = UIWindow.Level(rawValue: baseLevel.rawValue + 1)
         window.backgroundColor = .clear
         window.isUserInteractionEnabled = false
-        if let hostStyle = hostWindow?.overrideUserInterfaceStyle {
-            window.overrideUserInterfaceStyle = hostStyle
-        }
+        window.overrideUserInterfaceStyle = resolvedStyle
 
         let host = UIHostingController(rootView: HoldToTalkOverlayView(controller: controller))
         host.view.backgroundColor = .clear
@@ -50,6 +51,20 @@ public final class HoldToTalkOverlayWindowManager {
 
         self.overlayWindow = window
         self.hostingController = host
+    }
+
+    public static func resolveOverrideStyle(
+        hostWindow: UIWindow?,
+        in windowScene: UIWindowScene?
+    ) -> UIUserInterfaceStyle {
+        if let hostWindow, hostWindow.overrideUserInterfaceStyle != .unspecified {
+            return hostWindow.overrideUserInterfaceStyle
+        }
+        if let keyWindow = windowScene?.windows.first(where: \.isKeyWindow),
+           keyWindow.overrideUserInterfaceStyle != .unspecified {
+            return keyWindow.overrideUserInterfaceStyle
+        }
+        return WindowAppearanceController.currentStyle
     }
 
     public func dismiss() {

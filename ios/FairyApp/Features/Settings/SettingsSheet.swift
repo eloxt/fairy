@@ -391,9 +391,8 @@ public struct SettingsSheet: View {
         }
         do {
             let updatedUser = try await client.uploadMyAvatar(imageData: processed.jpegData, contentType: "image/jpeg")
-            if let uid = session.currentUser?.id ?? session.authenticatedUserID {
-                avatarCache.storeUploadedAvatar(processed.jpegData, for: uid, updatedAt: updatedUser.avatarUpdatedAt ?? Date())
-            }
+            session.applyUpdatedUser(updatedUser)
+            avatarCache.storeUploadedAvatar(processed.jpegData, for: updatedUser.id, updatedAt: updatedUser.avatarUpdatedAt ?? Date())
             onAvatarUpdated(processed.previewImage)
             FairyHaptics.success()
             feedbackMessage = FairyL10n.string("settings.account.avatar_updated", locale: localeCode)
@@ -434,10 +433,9 @@ public struct SettingsSheet: View {
     private func deleteAvatar() async {
         guard let client = session.apiClient else { return }
         do {
-            _ = try await client.deleteMyAvatar()
-            if let uid = session.currentUser?.id ?? session.authenticatedUserID {
-                avatarCache.removeAvatar(for: uid)
-            }
+            let updatedUser = try await client.deleteMyAvatar()
+            session.applyUpdatedUser(updatedUser)
+            avatarCache.removeAvatar(for: updatedUser.id)
             onAvatarUpdated(nil)
             FairyHaptics.success()
             feedbackMessage = FairyL10n.string("settings.account.avatar_removed", locale: localeCode)

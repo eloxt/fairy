@@ -5713,6 +5713,23 @@
         }
       }
     },
+    "mcp.form.custom_headers_keep_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leave empty to keep existing headers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "留空将保留已有请求头"
+          }
+        }
+      }
+    },
     "mcp.form.description": {
       "extractionState": "manual",
       "localizations": {

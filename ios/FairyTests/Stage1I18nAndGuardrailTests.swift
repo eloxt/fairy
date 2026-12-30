@@ -103,6 +103,7 @@ final class Stage1I18nAndGuardrailTests: XCTestCase {
         )
         let bootstrapJSON = """
         {
+          "ok": true,
           "data": {
             "user": {
               "id": "usr_1",
@@ -116,11 +117,12 @@ final class Stage1I18nAndGuardrailTests: XCTestCase {
             },
             "bots": [],
             "bot_sections": [],
-            "change_seq": 1
+            "change_seq": 1,
+            "server_time": "2026-12-30T00:00:00Z"
           }
         }
         """
-        let pushOKJSON = #"{"data":{"ok":true,"quiet_hours_enabled":false,"quiet_start_hour":23,"quiet_end_hour":8,"locale":"en"}}"#
+        let pushOKJSON = #"{"ok":true,"data":{"ok":true,"quiet_hours_enabled":false,"quiet_start_hour":23,"quiet_end_hour":8,"locale":"en"}}"#
 
         let transport = Stage1MockTransport { req in
             if req.url.path == "/v1/sync/bootstrap" {

@@ -494,6 +494,7 @@ public struct ConnectionsSheet: View {
     // MARK: - Networking
 
     private func load() async {
+        ConnectorIconCache.shared.clearFailureCooldowns()
         guard let client = session.apiClient else { return }
         if let overview = try? await client.getConnectionsOverview() {
             oauthConnectors = overview.oauthConnectors
@@ -764,6 +765,12 @@ public struct MCPServerFormSheet: View {
                     }
 
                     if authType == .customHeaders {
+                        if existing != nil {
+                            Text(FairyL10n.string("mcp.form.custom_headers_keep_hint", locale: localeCode))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(MonochromeTokens.inkMuted)
+                        }
+
                         ForEach($customHeaderEntries) { $entry in
                             HStack(spacing: 8) {
                                 TextField(FairyL10n.string("mcp.form.header_name", locale: localeCode), text: $entry.key)

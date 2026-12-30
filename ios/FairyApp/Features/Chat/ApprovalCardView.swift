@@ -43,11 +43,21 @@ public struct ApprovalCardView: View {
         FairyToolLocalizer.sourceBadge(for: approval, locale: localeCode)
     }
 
-    private var showsConnectorIcon: Bool {
-        if let url = approval.connectorIconURL?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+    /// Resolves the connector icon URL using `resolvedConnectorIconURL` (`connector_icon_url`
+    /// with fallback to `ui_meta["connector_icon_url"]`, `P1-4`).
+    public static func connectorIconURL(for approval: ToolApprovalDTO) -> String? {
+        approval.resolvedConnectorIconURL
+    }
+
+    public static func shouldShowConnectorIcon(for approval: ToolApprovalDTO) -> Bool {
+        if let url = connectorIconURL(for: approval), !url.isEmpty {
             return true
         }
         return approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("oauth")
+    }
+
+    private var showsConnectorIcon: Bool {
+        Self.shouldShowConnectorIcon(for: approval)
     }
 
     /// Pure layout helper for `I-1`: returns true when the 3-button approval bar must stack
@@ -76,7 +86,7 @@ public struct ApprovalCardView: View {
             HStack(alignment: .center, spacing: 8) {
                 if showsConnectorIcon {
                     ConnectorIconBadge(
-                        iconURL: approval.connectorIconURL,
+                        iconURL: Self.connectorIconURL(for: approval),
                         displayName: localizedSourceBadge,
                         size: 18,
                         cornerRadius: 5,

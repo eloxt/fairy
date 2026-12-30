@@ -33,8 +33,11 @@ public enum FairyAppearancePreference: String, CaseIterable, Sendable, Codable, 
 /// across all connected `UIWindowScene` windows (Alma `PM-354`).
 @MainActor
 public enum WindowAppearanceController {
+    public private(set) static var currentStyle: UIUserInterfaceStyle = .unspecified
+
     public static func apply(_ preference: FairyAppearancePreference, to window: UIWindow? = nil) {
         let style = preference.userInterfaceStyle
+        currentStyle = style
         if let window {
             window.overrideUserInterfaceStyle = style
         }
