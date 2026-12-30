@@ -42,6 +42,9 @@ public struct SidebarView: View {
             }
         }
         .environment(\.locale, l10n.locale)
+        .task(id: "\(session.currentUser?.id ?? "")-\(session.currentUser?.avatarUpdatedAt?.timeIntervalSince1970 ?? 0)") {
+            await session.userAvatarStore.refreshIfNeeded(session: session)
+        }
         .onDisappear {
             cancelDragCleanup()
             draggedBotID = nil
@@ -539,14 +542,26 @@ public struct SidebarView: View {
     private func userAvatarCircle(size: CGFloat) -> some View {
         let initial = String(userDisplayName.prefix(1)).uppercased()
         return ZStack(alignment: .topTrailing) {
-            Circle()
-                .fill(FairyTheme.accentPrimary)
-                .frame(width: size, height: size)
-                .overlay(
-                    Text(initial.isEmpty ? "F" : initial)
-                        .font(.system(size: size * 0.44, weight: .semibold))
-                        .foregroundStyle(FairyTheme.accentText)
-                )
+            if let avatarImage = session.userAvatarStore.avatarImage {
+                Image(nsImage: avatarImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                    )
+            } else {
+                Circle()
+                    .fill(FairyTheme.accentPrimary)
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Text(initial.isEmpty ? "F" : initial)
+                            .font(.system(size: size * 0.44, weight: .semibold))
+                            .foregroundStyle(FairyTheme.accentText)
+                    )
+            }
 
             if workspace.hasAppUpdateAvailable {
                 Circle()

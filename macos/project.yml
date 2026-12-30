@@ -59,6 +59,11 @@ targets:
       - sdk: Security.framework
       - sdk: Network.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: AuthenticationServices.framework
+      - sdk: ServiceManagement.framework
+      - sdk: CryptoKit.framework
+      - sdk: ApplicationServices.framework
+      - sdk: CoreGraphics.framework
     settings:
       base:
         PRODUCT_NAME: Fairy

@@ -17,6 +17,7 @@ import SwiftUI
 public final class ChatSplitPaneController: NSViewController {
     public let session: AppSessionController
     public let workspaceStore: WorkspaceStore
+    public let fixedBotID: String?
     public let messageScrollController: MessageScrollController
     public let findBarController: InChatFindBarController
     public let composerView: ComposerContainerView
@@ -32,9 +33,21 @@ public final class ChatSplitPaneController: NSViewController {
     private var lastAppliedRevision: UInt64 = UInt64.max
     private var isObservationActive: Bool = false
 
-    public init(session: AppSessionController, workspaceStore: WorkspaceStore) {
+    private var activeBot: BotDTO? {
+        if let fixedBotID {
+            return workspaceStore.bot(for: fixedBotID)
+        }
+        return workspaceStore.selectedBot
+    }
+
+    public init(
+        session: AppSessionController,
+        workspaceStore: WorkspaceStore,
+        fixedBotID: String? = nil
+    ) {
         self.session = session
         self.workspaceStore = workspaceStore
+        self.fixedBotID = fixedBotID
         self.messageScrollController = MessageScrollController(
             session: session,
             threadStore: workspaceStore.threadStore
@@ -90,7 +103,7 @@ public final class ChatSplitPaneController: NSViewController {
             self?.handleUploadFiles(urls)
         }
         dropCoordinator.onImageDropped = { [weak self] image in
-            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            guard let self, let botID = self.activeBot?.id else { return }
             Task { @MainActor in
                 await self.workspaceStore.threadStore.uploadPastedImage(botID: botID, image: image)
                 self.syncComposerState()
@@ -113,25 +126,45 @@ public final class ChatSplitPaneController: NSViewController {
         layoutOverlays()
     }
 
+    /// Jumps to a specific message in the active bot's thread (loading `around_seq` if needed)
+    /// and triggers the highlight pulse animation.
+    public func jumpToMessage(messageID: String, seq: Int64) {
+        guard let botID = activeBot?.id else { return }
+        let thread = workspaceStore.threadStore.state(for: botID)
+        if let existing = thread.keyedMessages.first(where: { $0.message.id == messageID || (seq > 0 && $0.message.seq == seq) }) {
+            messageScrollController.jumpToMessage(rowKey: existing.id)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.workspaceStore.threadStore.loadMessagesAround(botID: botID, seq: seq)
+            self.syncFromStores(force: true)
+            let updatedThread = self.workspaceStore.threadStore.state(for: botID)
+            if let hit = updatedThread.keyedMessages.first(where: { $0.message.id == messageID || (seq > 0 && $0.message.seq == seq) }) {
+                self.messageScrollController.jumpToMessage(rowKey: hit.id)
+            }
+        }
+    }
+
     // MARK: - Store Observation & Sync
 
     private func wireCallbacks() {
         messageScrollController.callbacks = MessageRowCallbacks(
             onQuoteMessage: { [weak self] message in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.activeBot?.id else { return }
                 let state = self.workspaceStore.threadStore.state(for: botID)
                 state.quotedMessage = message
                 state.bumpVersion()
                 self.syncComposerState()
             },
             onRetryTurnGroup: { [weak self] messageID in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.activeBot?.id else { return }
                 Task { @MainActor in
                     await self.workspaceStore.threadStore.retryTurnGroup(botID: botID, messageID: messageID)
                 }
             },
             onSubmitQuestion: { [weak self] questionID, answers in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.activeBot?.id else { return }
                 Task { @MainActor in
                     await self.workspaceStore.threadStore.submitQuestionAnswer(
                         botID: botID,
@@ -141,13 +174,13 @@ public final class ChatSplitPaneController: NSViewController {
                 }
             },
             onSkipQuestion: { [weak self] questionID in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.activeBot?.id else { return }
                 Task { @MainActor in
                     await self.workspaceStore.threadStore.skipQuestion(botID: botID, questionID: questionID)
                 }
             },
             onApproveTool: { [weak self] approvalID, remember in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.activeBot?.id else { return }
                 Task { @MainActor in
                     await self.workspaceStore.threadStore.approveToolApproval(
                         botID: botID,
@@ -157,19 +190,19 @@ public final class ChatSplitPaneController: NSViewController {
                 }
             },
             onCancelTool: { [weak self] approvalID in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.activeBot?.id else { return }
                 Task { @MainActor in
                     await self.workspaceStore.threadStore.cancelToolApproval(botID: botID, approvalID: approvalID)
                 }
             },
             onStopTool: { [weak self] approvalID in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+                guard let self, let botID = self.activeBot?.id else { return }
                 Task { @MainActor in
                     await self.workspaceStore.threadStore.stopToolApproval(botID: botID, approvalID: approvalID)
                 }
             },
             onRequestLoadOlder: { [weak self] in
-                guard let self, let botID = self.workspaceStore.selectedBot?.id else {
+                guard let self, let botID = self.activeBot?.id else {
                     self?.messageScrollController.cancelPendingPrependIfNeeded()
                     return
                 }
@@ -196,24 +229,24 @@ public final class ChatSplitPaneController: NSViewController {
         }
 
         composerView.onSend = { [weak self] in
-            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            guard let self, let botID = self.activeBot?.id else { return }
             self.messageScrollController.scrollToBottomAction(animated: false)
             Task { @MainActor in
                 await self.workspaceStore.threadStore.sendMessage(botID: botID)
             }
         }
         composerView.onStop = { [weak self] in
-            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            guard let self, let botID = self.activeBot?.id else { return }
             Task { @MainActor in
                 await self.workspaceStore.threadStore.stopActiveRun(botID: botID)
             }
         }
         composerView.onDraftChanged = { [weak self] text in
-            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            guard let self, let botID = self.activeBot?.id else { return }
             self.workspaceStore.threadStore.state(for: botID).draftText = text
         }
         composerView.onClearQuote = { [weak self] in
-            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            guard let self, let botID = self.activeBot?.id else { return }
             let state = self.workspaceStore.threadStore.state(for: botID)
             state.quotedMessage = nil
             state.bumpVersion()
@@ -223,14 +256,14 @@ public final class ChatSplitPaneController: NSViewController {
             self?.handleUploadFiles(urls)
         }
         composerView.onPasteImage = { [weak self] image in
-            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            guard let self, let botID = self.activeBot?.id else { return }
             Task { @MainActor in
                 await self.workspaceStore.threadStore.uploadPastedImage(botID: botID, image: image)
                 self.syncComposerState()
             }
         }
         composerView.onRemoveAttachment = { [weak self] localID in
-            guard let self, let botID = self.workspaceStore.selectedBot?.id else { return }
+            guard let self, let botID = self.activeBot?.id else { return }
             Task { @MainActor in
                 await self.workspaceStore.threadStore.removePendingAttachment(botID: botID, localID: localID)
                 self.syncComposerState()
@@ -244,7 +277,7 @@ public final class ChatSplitPaneController: NSViewController {
     }
 
     private func handleUploadFiles(_ urls: [URL]) {
-        guard let botID = workspaceStore.selectedBot?.id else { return }
+        guard let botID = activeBot?.id else { return }
         Task { @MainActor in
             for url in urls {
                 await workspaceStore.threadStore.uploadAttachment(botID: botID, fileURL: url)
@@ -261,7 +294,7 @@ public final class ChatSplitPaneController: NSViewController {
 
     private func observeLoop() {
         withObservationTracking {
-            let bot = workspaceStore.selectedBot
+            let bot = activeBot
             _ = session.languageCoordinator.revision
             if let botID = bot?.id {
                 let thread = workspaceStore.threadStore.state(for: botID)
@@ -280,7 +313,7 @@ public final class ChatSplitPaneController: NSViewController {
     }
 
     private func syncFromStores(force: Bool) {
-        let bot = workspaceStore.selectedBot
+        let bot = activeBot
         botCapsuleView.configure(bot: bot, fallbackTitle: session.languageCoordinator.localized("app.name"))
 
         let botChanged = observedBotID != bot?.id
@@ -328,7 +361,7 @@ public final class ChatSplitPaneController: NSViewController {
     }
 
     private func syncComposerState() {
-        guard let botID = workspaceStore.selectedBot?.id else { return }
+        guard let botID = activeBot?.id else { return }
         let thread = workspaceStore.threadStore.state(for: botID)
         composerView.updateState(
             draft: thread.draftText,

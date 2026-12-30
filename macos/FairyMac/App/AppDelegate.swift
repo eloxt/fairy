@@ -2,17 +2,22 @@ import AppKit
 import FairyCore
 import Observation
 
-/// AppKit `NSApplicationDelegate` orchestrating FairyMac's lifecycle, window routing,
-/// native bilingual `NSMenu` rebuilding, and foreground session recovery.
+/// AppKit `NSApplicationDelegate` orchestrating FairyMac's lifecycle, window graph (`WindowRegistry`),
+/// native bilingual `NSMenu` rebuilding (`AppDelegate+MainMenu.swift`), `fairy://oauth/callback` handling,
+/// and foreground session recovery.
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     public let session: AppSessionController
+    public let shortcutCoordinator: ShortcutCoordinator
     public private(set) var authWindowController: AuthGateWindowController?
+    public private(set) var windowRegistry: WindowRegistry?
     public private(set) var workspaceWindowController: (any MainWorkspaceWindowPresenting)?
 
     private var menuLanguageObserverID: UUID?
     private var lastAppliedRoute: FairyMacRootRoute?
-    private let workspaceFactory: @MainActor (AppSessionController) -> any MainWorkspaceWindowPresenting
+    private let workspaceFactory: (@MainActor (AppSessionController) -> any MainWorkspaceWindowPresenting)?
+    private let defaults: UserDefaults
+    private let installSystemStatusItem: Bool
 
     private static var isRunningUnitTests: Bool {
         ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -31,22 +36,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             self.init(
                 session: isolatedSession,
-                workspaceFactory: { MainWindowController(session: $0, defaults: isolatedDefaults) }
+                shortcutCoordinator: ShortcutCoordinator(defaults: isolatedDefaults),
+                defaults: isolatedDefaults,
+                installSystemStatusItem: false
             )
             return
         }
 
         self.init(
             session: AppSessionController(),
-            workspaceFactory: { MainWindowController(session: $0) }
+            shortcutCoordinator: .shared,
+            defaults: .standard,
+            installSystemStatusItem: true
         )
     }
 
     public init(
         session: AppSessionController,
-        workspaceFactory: @escaping @MainActor (AppSessionController) -> any MainWorkspaceWindowPresenting
+        shortcutCoordinator: ShortcutCoordinator = .shared,
+        defaults: UserDefaults = .standard,
+        installSystemStatusItem: Bool = true,
+        workspaceFactory: (@MainActor (AppSessionController) -> any MainWorkspaceWindowPresenting)? = nil
     ) {
         self.session = session
+        self.shortcutCoordinator = shortcutCoordinator
+        self.defaults = defaults
+        self.installSystemStatusItem = installSystemStatusItem
         self.workspaceFactory = workspaceFactory
         super.init()
     }
@@ -58,6 +73,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMainMenu()
 
         menuLanguageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainMenu) { [weak self] _ in
+            self?.rebuildMainMenu()
+        }
+
+        shortcutCoordinator.onRecordingStateChanged = { [weak self] _ in
             self?.rebuildMainMenu()
         }
 
@@ -85,12 +104,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    /// Handles external `fairy://` URLs (including `fairy://oauth/callback?...` verified via `FairyCore.OAuthCallbackParser`).
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            handleIncomingURL(url)
+        }
+    }
+
+    public func handleIncomingURL(_ url: URL) {
+        guard OAuthCallbackParser.parse(url: url) != nil else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.windowRegistry?.handleOAuthCallback(url: url)
+        }
+    }
+
     public func applicationWillTerminate(_ notification: Notification) {
         session.stopNetworkMonitoring()
+        shortcutCoordinator.onRecordingStateChanged = nil
         if let observerID = menuLanguageObserverID {
             session.languageCoordinator.removeSurfaceObserver(id: observerID)
             menuLanguageObserverID = nil
         }
+        windowRegistry?.statusBarController?.uninstall()
     }
 
     // MARK: - Window Routing
@@ -107,7 +142,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func applyRootRoute(_ route: FairyMacRootRoute, forcePresent: Bool = false) {
+    public func applyRootRoute(_ route: FairyMacRootRoute, forcePresent: Bool = false) {
         if !forcePresent, lastAppliedRoute == route {
             return
         }
@@ -115,8 +150,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         switch route {
         case .auth, .accountGate:
-            workspaceWindowController?.tearDownWorkspace()
-            workspaceWindowController = nil
+            if let registry = windowRegistry {
+                registry.tearDownForLogout()
+                windowRegistry = nil
+                workspaceWindowController = nil
+            } else {
+                workspaceWindowController?.tearDownWorkspace()
+                workspaceWindowController = nil
+            }
             if authWindowController == nil {
                 authWindowController = AuthGateWindowController(session: session)
             }
@@ -124,166 +165,24 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .main:
             authWindowController?.window?.orderOut(nil)
-            if workspaceWindowController == nil {
-                workspaceWindowController = workspaceFactory(session)
+            if let factory = workspaceFactory {
+                if workspaceWindowController == nil {
+                    workspaceWindowController = factory(session)
+                }
+                workspaceWindowController?.presentWorkspace()
+            } else {
+                if windowRegistry == nil {
+                    let registry = WindowRegistry(
+                        session: session,
+                        shortcutCoordinator: shortcutCoordinator,
+                        defaults: defaults,
+                        installSystemStatusItem: installSystemStatusItem
+                    )
+                    windowRegistry = registry
+                    workspaceWindowController = registry.mainWindowController
+                }
+                windowRegistry?.presentMainWindow()
             }
-            workspaceWindowController?.presentWorkspace()
         }
-    }
-
-    // MARK: - Native Bilingual Main Menu
-
-    public func rebuildMainMenu() {
-        let l10n = session.languageCoordinator
-        let mainMenu = NSMenu(title: "MainMenu")
-
-        // App Menu
-        let appMenuItem = NSMenuItem()
-        let appMenu = NSMenu(title: l10n.localized("app.name"))
-        appMenu.addItem(
-            withTitle: l10n.localized("menu.app.about"),
-            action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-            keyEquivalent: ""
-        )
-        appMenu.addItem(.separator())
-        appMenu.addItem(
-            withTitle: l10n.localized("menu.app.hide"),
-            action: #selector(NSApplication.hide(_:)),
-            keyEquivalent: "h"
-        )
-        let hideOthersItem = appMenu.addItem(
-            withTitle: l10n.localized("menu.app.hide_others"),
-            action: #selector(NSApplication.hideOtherApplications(_:)),
-            keyEquivalent: "h"
-        )
-        hideOthersItem.keyEquivalentModifierMask = [.command, .option]
-        appMenu.addItem(
-            withTitle: l10n.localized("menu.app.show_all"),
-            action: #selector(NSApplication.unhideAllApplications(_:)),
-            keyEquivalent: ""
-        )
-        appMenu.addItem(.separator())
-        appMenu.addItem(
-            withTitle: l10n.localized("menu.app.quit"),
-            action: #selector(NSApplication.terminate(_:)),
-            keyEquivalent: "q"
-        )
-        appMenuItem.submenu = appMenu
-        mainMenu.addItem(appMenuItem)
-
-        // File Menu (New Assistant Cmd+N)
-        let fileMenuItem = NSMenuItem()
-        let fileMenu = NSMenu(title: l10n.localized("menu.file.title"))
-        let newBotItem = fileMenu.addItem(
-            withTitle: l10n.localized("menu.file.new_assistant"),
-            action: #selector(handleNewAssistantCommand(_:)),
-            keyEquivalent: "n"
-        )
-        newBotItem.target = self
-        fileMenuItem.submenu = fileMenu
-        mainMenu.addItem(fileMenuItem)
-
-        // Edit Menu (essential for copy/paste/select-all and Cmd+F / Cmd+K)
-        let editMenuItem = NSMenuItem()
-        let editMenu = NSMenu(title: l10n.localized("menu.edit.title"))
-        editMenu.addItem(
-            withTitle: l10n.localized("menu.edit.cut"),
-            action: #selector(NSText.cut(_:)),
-            keyEquivalent: "x"
-        )
-        editMenu.addItem(
-            withTitle: l10n.localized("menu.edit.copy"),
-            action: #selector(NSText.copy(_:)),
-            keyEquivalent: "c"
-        )
-        editMenu.addItem(
-            withTitle: l10n.localized("menu.edit.paste"),
-            action: #selector(NSText.paste(_:)),
-            keyEquivalent: "v"
-        )
-        editMenu.addItem(
-            withTitle: l10n.localized("menu.edit.select_all"),
-            action: #selector(NSText.selectAll(_:)),
-            keyEquivalent: "a"
-        )
-        editMenu.addItem(.separator())
-        let findItem = editMenu.addItem(
-            withTitle: l10n.localized("menu.edit.find"),
-            action: #selector(handleFindInChatCommand(_:)),
-            keyEquivalent: "f"
-        )
-        findItem.target = self
-        let searchItem = editMenu.addItem(
-            withTitle: l10n.localized("menu.edit.search"),
-            action: #selector(handleSpotlightSearchCommand(_:)),
-            keyEquivalent: "k"
-        )
-        searchItem.target = self
-        editMenuItem.submenu = editMenu
-        mainMenu.addItem(editMenuItem)
-
-        // View Menu (Toggle Sidebar Cmd+\, Toggle Inspector Cmd+I)
-        let viewMenuItem = NSMenuItem()
-        let viewMenu = NSMenu(title: l10n.localized("menu.view.title"))
-        let toggleSidebarItem = viewMenu.addItem(
-            withTitle: l10n.localized("menu.view.toggle_sidebar"),
-            action: #selector(handleToggleSidebarCommand(_:)),
-            keyEquivalent: "\\"
-        )
-        toggleSidebarItem.target = self
-        let toggleInspectorItem = viewMenu.addItem(
-            withTitle: l10n.localized("menu.view.toggle_inspector"),
-            action: #selector(handleToggleInspectorCommand(_:)),
-            keyEquivalent: "i"
-        )
-        toggleInspectorItem.target = self
-        viewMenuItem.submenu = viewMenu
-        mainMenu.addItem(viewMenuItem)
-
-        // Window Menu
-        let windowMenuItem = NSMenuItem()
-        let windowMenu = NSMenu(title: l10n.localized("menu.window.title"))
-        windowMenu.addItem(
-            withTitle: l10n.localized("menu.window.minimize"),
-            action: #selector(NSWindow.performMiniaturize(_:)),
-            keyEquivalent: "m"
-        )
-        windowMenu.addItem(
-            withTitle: l10n.localized("menu.window.zoom"),
-            action: #selector(NSWindow.performZoom(_:)),
-            keyEquivalent: ""
-        )
-        windowMenu.addItem(
-            withTitle: l10n.localized("menu.window.close"),
-            action: #selector(NSWindow.performClose(_:)),
-            keyEquivalent: "w"
-        )
-        windowMenuItem.submenu = windowMenu
-        mainMenu.addItem(windowMenuItem)
-
-        NSApp?.mainMenu = mainMenu
-        NSApp?.windowsMenu = windowMenu
-    }
-
-    // MARK: - Main Workspace Menu Commands
-
-    @objc private func handleNewAssistantCommand(_ sender: Any?) {
-        workspaceWindowController?.openNewAssistantSheet()
-    }
-
-    @objc private func handleFindInChatCommand(_ sender: Any?) {
-        workspaceWindowController?.openInChatFind()
-    }
-
-    @objc private func handleSpotlightSearchCommand(_ sender: Any?) {
-        workspaceWindowController?.openSpotlightSearch()
-    }
-
-    @objc private func handleToggleSidebarCommand(_ sender: Any?) {
-        workspaceWindowController?.toggleSidebar()
-    }
-
-    @objc private func handleToggleInspectorCommand(_ sender: Any?) {
-        workspaceWindowController?.toggleInspector()
     }
 }

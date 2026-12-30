@@ -163,35 +163,163 @@ final class StreamingScrollAnchorTests: XCTestCase {
         XCTAssertEqual(textView.focusRingType, .none)
     }
 
-    // MARK: - 4. Character Count 350 / 1000 Guard
+    // MARK: - 4. Main Chat Long Message (>1,000 Chars Allowed) & Memory Character Guard (350 / 1,000)
 
-    func testComposerCharacterCountGuardThresholds() {
-        let below = ComposerCharacterGuard(text: String(repeating: "a", count: 349))
+    @MainActor
+    func testMemoryCharacterCountGuardThresholdsAndMainChatAllowsLongMessages() async throws {
+        // Memory editor retains exact 350 / 1,000 Unicode scalar guard.
+        let below = MemoryCharacterGuard(text: String(repeating: "a", count: 349))
         XCTAssertEqual(below.status, .normal)
         XCTAssertFalse(below.shouldDisplayCounter)
-        XCTAssertFalse(below.isSendBlocked)
+        XCTAssertFalse(below.isSaveBlocked)
 
-        let atSoft = ComposerCharacterGuard(text: String(repeating: "a", count: 350))
+        let atSoft = MemoryCharacterGuard(text: String(repeating: "a", count: 350))
         XCTAssertEqual(atSoft.status, .warning)
         XCTAssertTrue(atSoft.shouldDisplayCounter)
-        XCTAssertFalse(atSoft.isSendBlocked)
+        XCTAssertFalse(atSoft.isSaveBlocked)
         XCTAssertEqual(atSoft.formattedCounter, "350/1000")
 
-        let atHard = ComposerCharacterGuard(text: String(repeating: "a", count: 1000))
+        let atHard = MemoryCharacterGuard(text: String(repeating: "a", count: 1000))
         XCTAssertEqual(atHard.status, .warning)
         XCTAssertTrue(atHard.shouldDisplayCounter)
-        XCTAssertFalse(atHard.isSendBlocked)
+        XCTAssertFalse(atHard.isSaveBlocked)
 
-        let overHard = ComposerCharacterGuard(text: String(repeating: "a", count: 1001))
+        let overHard = MemoryCharacterGuard(text: String(repeating: "a", count: 1001))
         XCTAssertEqual(overHard.status, .overLimit)
         XCTAssertTrue(overHard.shouldDisplayCounter)
-        XCTAssertTrue(overHard.isSendBlocked)
+        XCTAssertTrue(overHard.isSaveBlocked)
         XCTAssertEqual(overHard.formattedCounter, "1001/1000")
 
-        // P2-3: Count strictly uses unicodeScalars.count (e.g. ZWJ family emoji has >1 scalars).
+        // Count strictly uses unicodeScalars.count (e.g. ZWJ family emoji has >1 scalars).
         let zwjEmoji = "👨‍👩‍👧‍👦"
         XCTAssertGreaterThan(zwjEmoji.unicodeScalars.count, 1)
-        XCTAssertEqual(ComposerCharacterGuard(text: zwjEmoji).count, zwjEmoji.unicodeScalars.count)
+        XCTAssertEqual(MemoryCharacterGuard(text: zwjEmoji).count, zwjEmoji.unicodeScalars.count)
+
+        // Main chat Composer MUST allow sending >1,000-char messages with zero client truncation/block.
+        final class LongMessageTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _lastSentContent: String?
+            let loginData: Data
+            let sendRespData: Data
+
+            init(loginData: Data, sendRespData: Data) {
+                self.loginData = loginData
+                self.sendRespData = sendRespData
+            }
+
+            var lastSentContent: String? {
+                lock.withLock { _lastSentContent }
+            }
+
+            func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+                if request.url.path == "/v1/auth/login" {
+                    return HTTPResponse(statusCode: 200, body: loginData)
+                }
+                if request.url.path.hasSuffix("/messages"), request.method == "POST" {
+                    if let body = request.body,
+                       let decoded = try? FairyJSON.decoder.decode(SendMessageRequest.self, from: body) {
+                        lock.withLock { _lastSentContent = decoded.content }
+                    }
+                    return HTTPResponse(statusCode: 200, body: sendRespData)
+                }
+                return HTTPResponse(statusCode: 200, body: Data(#"{"data":{"messages":[],"has_more_before":false}}"#.utf8))
+            }
+
+            func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
+                HTTPResponse(statusCode: 200, body: Data())
+            }
+
+            func stream(_ request: HTTPRequest) async throws -> HTTPStreamResponse {
+                let sse = "id: 1\nevent: done\ndata: {\"event\":\"done\",\"run_id\":\"run-long\",\"timestamp\":\"2026-12-30T10:00:00Z\",\"data\":{}}\n\n"
+                return HTTPStreamResponse(
+                    statusCode: 200,
+                    headers: [:],
+                    chunks: AsyncThrowingStream { cont in
+                        cont.yield(Data(sse.utf8))
+                        cont.finish()
+                    }
+                )
+            }
+        }
+
+        let suite = "com.eloxt.fairy.tests.longmsg.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let longText = String(repeating: "Long chat message content ", count: 80) // >2,000 chars
+        XCTAssertGreaterThan(longText.unicodeScalars.count, 1000)
+
+        let user = UserDTO(
+            id: "u-long",
+            email: "long@fairy.test",
+            nickname: "Long",
+            role: .user,
+            status: .active,
+            tokenVersion: 1,
+            createdAt: now,
+            updatedAt: now
+        )
+        let loginData = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: AuthResponse(
+                    accessToken: "acc-long",
+                    accessExpiresAt: now.addingTimeInterval(3600),
+                    refreshToken: "ref-long",
+                    refreshExpiresAt: now.addingTimeInterval(86400),
+                    user: user
+                ),
+                error: nil
+            )
+        )
+        let userMessage = MessageDTO(
+            id: "m-long-1",
+            botID: "bot-long",
+            userID: "u-long",
+            seq: 1,
+            role: .user,
+            content: longText,
+            status: .completed,
+            createdAt: now,
+            updatedAt: now
+        )
+        let assistantMessage = MessageDTO(
+            id: "m-long-asst",
+            botID: "bot-long",
+            userID: "u-long",
+            seq: 2,
+            role: .assistant,
+            content: "",
+            status: .streaming,
+            createdAt: now,
+            updatedAt: now
+        )
+        let sendRespData = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: SendMessageResponse(
+                    userMessage: userMessage,
+                    assistantMessage: assistantMessage,
+                    runID: "run-long"
+                ),
+                error: nil
+            )
+        )
+
+        let transport = LongMessageTransport(loginData: loginData, sendRespData: sendRespData)
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults),
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await session.login(email: "long@fairy.test", password: "password123")
+
+        let threadStore = ThreadStore(session: session)
+        await threadStore.sendMessage(botID: "bot-long", contentOverride: longText)
+
+        XCTAssertEqual(transport.lastSentContent, longText.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     // MARK: - 5. P0-2 Zero-Rebuild Unchanged Rows & Incremental Assistant Blocks

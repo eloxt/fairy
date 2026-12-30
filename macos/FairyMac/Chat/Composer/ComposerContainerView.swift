@@ -7,8 +7,8 @@ import SwiftUI
 /// - Pure monochrome V6.3 `1.5pt` zero-jitter focus ring (Light `#171717` / Dark `#F2F2F2` + halo `0.10/0.14`
 ///   + `elevation2Shadow` + `0.14s easeOut`, ZERO system blue accent, `0pt` displacement).
 /// - Hosts `FairyComposerTextView` auto-growing in `[36pt, 180pt]` with internal vertical scroll beyond `180pt`.
-/// - Displays quote preview bar, `56x56pt r10` attachment thumbnail chips + remove `×`, Unicode `>=350`/`>1000`
-///   tabular digit counter, and Send / Stop-Generation button (`POST /v1/runs/{run_id}/stop`).
+/// - Displays quote preview bar, `56x56pt r10` attachment thumbnail chips + remove `×`,
+///   and Send / Stop-Generation button (`POST /v1/runs/{run_id}/stop`) with no artificial 1,000-char block.
 @MainActor
 public final class ComposerContainerView: NSView {
     public static let cornerRadius: CGFloat = 16
@@ -263,15 +263,13 @@ public final class ComposerContainerView: NSView {
     }
 
     private func updateCounterAndButtons() {
-        let guardResult = ComposerCharacterGuard(text: textView.string)
-        counterLabel.isHidden = !guardResult.shouldDisplayCounter
-        counterLabel.stringValue = guardResult.formattedCounter
-        counterLabel.textColor = guardResult.isSendBlocked ? FairyTheme.semanticDangerNS : FairyTheme.inkMutedNS
+        counterLabel.isHidden = true
+        counterLabel.stringValue = ""
 
         let hasText = !textView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasReadyAttachment = attachments.contains(where: { $0.uploadedDTO != nil })
         let isUploading = attachments.contains(where: \.isUploading)
-        let canSend = (hasText || hasReadyAttachment) && !isUploading && !guardResult.isSendBlocked
+        let canSend = (hasText || hasReadyAttachment) && !isUploading
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isStreaming {
@@ -291,8 +289,7 @@ public final class ComposerContainerView: NSView {
     }
 
     private func applyAppearanceAndFocusRing(animated: Bool) {
-        let isOverLimit = ComposerCharacterGuard(text: textView.string).isSendBlocked
-        let showRing = isEditorFocused || isOverLimit
+        let showRing = isEditorFocused
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             dockSurface.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
@@ -305,8 +302,8 @@ public final class ComposerContainerView: NSView {
             shadow.shadowOffset = NSSize(width: 0, height: -3)
             dockSurface.shadow = shadow
 
-            let strokeColor = isOverLimit ? FairyTheme.semanticDangerNS.cgColor : FairyTheme.focusRingStrokeNS.cgColor
-            let haloColor = isOverLimit ? FairyTheme.focusRingDangerHaloNS.cgColor : FairyTheme.focusRingHaloNS.cgColor
+            let strokeColor = FairyTheme.focusRingStrokeNS.cgColor
+            let haloColor = FairyTheme.focusRingHaloNS.cgColor
             CATransaction.begin()
             if animated {
                 CATransaction.setAnimationDuration(FairyTheme.Metrics.focusRingAnimationDuration)
@@ -327,8 +324,6 @@ public final class ComposerContainerView: NSView {
             onStop?()
             return
         }
-        let guardResult = ComposerCharacterGuard(text: textView.string)
-        guard !guardResult.isSendBlocked else { return }
         onSend?()
     }
 

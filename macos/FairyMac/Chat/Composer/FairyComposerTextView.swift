@@ -1,44 +1,6 @@
 import AppKit
 import Foundation
 
-/// Pure Unicode scalar / character count guard for Fairy's Composer (`>= 350` warning, `> 1000` over limit).
-public struct ComposerCharacterGuard: Sendable, Equatable {
-    public static let softWarningThreshold = 350
-    public static let hardLimit = 1000
-
-    public enum Status: Sendable, Equatable {
-        case normal
-        case warning
-        case overLimit
-    }
-
-    public let count: Int
-    public let status: Status
-
-    public init(text: String) {
-        self.count = text.unicodeScalars.count
-        if self.count > Self.hardLimit {
-            self.status = .overLimit
-        } else if self.count >= Self.softWarningThreshold {
-            self.status = .warning
-        } else {
-            self.status = .normal
-        }
-    }
-
-    public var shouldDisplayCounter: Bool {
-        status != .normal
-    }
-
-    public var isSendBlocked: Bool {
-        status == .overLimit
-    }
-
-    public var formattedCounter: String {
-        "\(count)/\(Self.hardLimit)"
-    }
-}
-
 /// Pure AppKit `NSTextView` engineered for rock-solid CJK IME safety (UI&UX Q5):
 /// - First line of `keyDown(with:)` is `guard !hasMarkedText()` so Chinese/Japanese/Korean IME
 ///   composition (`Enter`, `Esc`, arrow keys) is NEVER intercepted or prematurely submitted.

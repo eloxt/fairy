@@ -39,6 +39,7 @@ public final class MessageRowView: NSView {
     private var showGroupRetry: Bool = false
     public private(set) var isHighlighted: Bool = false
     private var highlightPulseGeneration: UInt64 = 0
+    private var highlightPulseTask: Task<Void, Never>?
     private var containerWidth: CGFloat = 0
     private var isHovered: Bool = false
     private var lastVisibleRectInDocument: CGRect = .zero
@@ -220,6 +221,8 @@ public final class MessageRowView: NSView {
     public func setHighlighted(_ highlighted: Bool) {
         if !highlighted {
             highlightPulseGeneration &+= 1
+            highlightPulseTask?.cancel()
+            highlightPulseTask = nil
         }
         isHighlighted = highlighted
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -232,12 +235,22 @@ public final class MessageRowView: NSView {
         durationNanoseconds: UInt64 = 1_200_000_000,
         onCompleted: (@MainActor () -> Void)? = nil
     ) {
+        highlightPulseTask?.cancel()
+        highlightPulseTask = nil
         highlightPulseGeneration &+= 1
         let gen = highlightPulseGeneration
         setHighlighted(true)
-        Task { @MainActor [weak self] in
+        highlightPulseTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.highlightPulseGeneration == gen {
+                    self.highlightPulseTask = nil
+                }
+            }
             try? await Task.sleep(nanoseconds: durationNanoseconds)
-            guard let self, self.highlightPulseGeneration == gen, self.isHighlighted else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  self.highlightPulseGeneration == gen,
+                  self.isHighlighted else { return }
             self.setHighlighted(false)
             onCompleted?()
         }
