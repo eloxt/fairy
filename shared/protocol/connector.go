@@ -1,10 +1,30 @@
 package protocol
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+const (
+	MaxConnectorIconBytes     = MaxUserAvatarBytes
+	MaxConnectorIconDimension = MaxUserAvatarDimension
+	MaxConnectorIconPixels    = MaxUserAvatarPixels
+)
 
 // OAuthAppSourceKey returns the canonical bot/approval source key for a dynamic OAuth connector app.
 func OAuthAppSourceKey(appID string) string {
 	return "oauth:" + appID
+}
+
+// OAuthAppIconURL returns the versioned relative URL for an OAuth connector app's uploaded icon,
+// or "" when no custom icon has been uploaded.
+func OAuthAppIconURL(appID string, iconUpdatedAt *time.Time) string {
+	appID = strings.TrimSpace(appID)
+	if appID == "" || iconUpdatedAt == nil || iconUpdatedAt.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf("/v1/connectors/oauth-apps/%s/icon?v=%d", appID, iconUpdatedAt.UTC().UnixMilli())
 }
 
 // OAuthConnectionStatus enumerates per-user OAuth connector lifecycle states.
@@ -85,8 +105,10 @@ type AdminOAuthConnectorAppDTO struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
 	Description    string `json:"description"`
-	Icon           string `json:"icon"`  // 16 scene symbols (default "spark")
-	Color          string `json:"color"` // 11 preset colors (default "graphite")
+	Icon           string     `json:"icon"`  // 16 scene symbols (default "spark"); non-optional for iOS compatibility
+	Color          string     `json:"color"` // 11 preset colors (default "graphite"); non-optional for iOS compatibility
+	IconURL        string     `json:"icon_url,omitempty"`
+	IconUpdatedAt  *time.Time `json:"icon_updated_at,omitempty"`
 	MCPEndpointURL string `json:"mcp_endpoint_url"`
 	AllowPrivateIP bool   `json:"allow_private_ip"`
 	ConfigMode     string `json:"config_mode"`  // "auto" | "manual"
@@ -259,6 +281,8 @@ type UserOAuthConnectorItemDTO struct {
 	Description    string                `json:"description"`
 	Icon           string                `json:"icon"`
 	Color          string                `json:"color"`
+	IconURL        string                `json:"icon_url,omitempty"`
+	IconUpdatedAt  *time.Time            `json:"icon_updated_at,omitempty"`
 	AllowPrivateIP bool                  `json:"allow_private_ip"`
 	ForceReadOnly  bool                  `json:"force_read_only"`
 	Status         OAuthConnectionStatus `json:"status"` // "not_connected" | "connected" | "needs_reauth" | "error"
@@ -313,6 +337,8 @@ type BotConnectorItemDTO struct {
 	Description    string           `json:"description,omitempty"`
 	Icon           string           `json:"icon,omitempty"`
 	Color          string           `json:"color,omitempty"`
+	IconURL        string           `json:"icon_url,omitempty"`
+	IconUpdatedAt  *time.Time       `json:"icon_updated_at,omitempty"`
 	AccountLabel   string           `json:"account_label,omitempty"`
 	AllowPrivateIP bool             `json:"allow_private_ip,omitempty"`
 	IsEnabled      bool             `json:"is_enabled"`
@@ -376,6 +402,7 @@ type ToolApprovalDTO struct {
 	ServiceLabel         string                 `json:"service_label"`
 	Icon                 string                 `json:"icon,omitempty"`
 	Color                string                 `json:"color,omitempty"`
+	ConnectorIconURL     string                 `json:"connector_icon_url,omitempty"`
 	ToolCallID           string                 `json:"tool_call_id"`
 	ToolName             string                 `json:"tool_name"`
 	HumanTitle           string                 `json:"human_title"`

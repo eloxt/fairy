@@ -435,6 +435,9 @@ type Store interface {
 	UpdateOAuthConnectorAppDiscovery(ctx context.Context, appID string, disc OAuthConnectorAppDiscovery) (OAuthConnectorApp, error)
 	UpdateOAuthConnectorAppDCR(ctx context.Context, appID string, dcr OAuthConnectorAppDCR) (OAuthConnectorApp, error)
 	DeleteOAuthConnectorApp(ctx context.Context, appID string) ([]string, error)
+	UpsertOAuthConnectorAppIcon(ctx context.Context, icon OAuthConnectorAppIcon) (OAuthConnectorApp, OAuthConnectorAppIcon, error)
+	GetOAuthConnectorAppIcon(ctx context.Context, appID string) (OAuthConnectorAppIcon, error)
+	DeleteOAuthConnectorAppIcon(ctx context.Context, appID string) (OAuthConnectorApp, error)
 	CountUserOAuthConnectionsByApp(ctx context.Context) (map[string]int, error)
 	ListUserIDsByOAuthApp(ctx context.Context, appID string) ([]string, error)
 

@@ -14,7 +14,7 @@ import (
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
-const oauthConnectorAppCols = `id::text, name, description, icon, color, mcp_endpoint_url, allow_private_ip, config_mode,
+const oauthConnectorAppCols = `id::text, name, description, icon, color, icon_updated_at, mcp_endpoint_url, allow_private_ip, config_mode,
 	manual_client_id, manual_client_secret_enc, manual_auth_endpoint, manual_token_endpoint, manual_scopes,
 	dcr_client_id, dcr_client_secret_enc, dcr_client_auth_method, dcr_redirect_uri, dcr_registered_at, dcr_secret_expires_at,
 	resolved_resource_url, resolved_issuer, resolved_auth_endpoint, resolved_token_endpoint, resolved_registration_endpoint, resolved_scopes, resolved_auth_methods, metadata_refreshed_at,
@@ -24,7 +24,7 @@ const oauthConnectorAppCols = `id::text, name, description, icon, color, mcp_end
 func scanOAuthConnectorApp(row pgx.Row) (OAuthConnectorApp, error) {
 	var a OAuthConnectorApp
 	err := row.Scan(
-		&a.ID, &a.Name, &a.Description, &a.Icon, &a.Color, &a.MCPEndpointURL, &a.AllowPrivateIP, &a.ConfigMode,
+		&a.ID, &a.Name, &a.Description, &a.Icon, &a.Color, &a.IconUpdatedAt, &a.MCPEndpointURL, &a.AllowPrivateIP, &a.ConfigMode,
 		&a.ManualClientID, &a.ManualClientSecretEnc, &a.ManualAuthEndpoint, &a.ManualTokenEndpoint, &a.ManualScopes,
 		&a.DCRClientID, &a.DCRClientSecretEnc, &a.DCRClientAuthMethod, &a.DCRRedirectURI, &a.DCRRegisteredAt, &a.DCRSecretExpiresAt,
 		&a.ResolvedResourceURL, &a.ResolvedIssuer, &a.ResolvedAuthEndpoint, &a.ResolvedTokenEndpoint, &a.ResolvedRegistrationEndpoint, &a.ResolvedScopes, &a.ResolvedAuthMethods, &a.MetadataRefreshedAt,
@@ -288,6 +288,99 @@ func (s *PostgresStore) DeleteOAuthConnectorApp(ctx context.Context, appID strin
 	}
 	sort.Strings(affected)
 	return affected, nil
+}
+
+func (s *PostgresStore) UpsertOAuthConnectorAppIcon(ctx context.Context, icon OAuthConnectorAppIcon) (OAuthConnectorApp, OAuthConnectorAppIcon, error) {
+	appID := strings.TrimSpace(icon.AppID)
+	if _, err := uuid.Parse(appID); err != nil {
+		return OAuthConnectorApp{}, OAuthConnectorAppIcon{}, ErrNotFound
+	}
+	now := icon.UpdatedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var (
+		updatedApp OAuthConnectorApp
+		savedIcon  OAuthConnectorAppIcon
+	)
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		var uErr error
+		updatedApp, uErr = scanOAuthConnectorApp(ptx.db.QueryRow(ctx, `
+			UPDATE oauth_connector_apps
+			SET icon_updated_at = $2,
+			    updated_at = now()
+			WHERE id = $1::uuid
+			RETURNING `+oauthConnectorAppCols,
+			appID, now,
+		))
+		if uErr != nil {
+			return uErr
+		}
+		return ptx.db.QueryRow(ctx, `
+			INSERT INTO oauth_connector_app_icons (app_id, content_type, data, etag, updated_at)
+			VALUES ($1::uuid, $2, $3, $4, $5)
+			ON CONFLICT (app_id) DO UPDATE
+			    SET content_type = EXCLUDED.content_type,
+			        data = EXCLUDED.data,
+			        etag = EXCLUDED.etag,
+			        updated_at = EXCLUDED.updated_at
+			RETURNING app_id::text, content_type, data, etag, updated_at`,
+			appID, icon.ContentType, icon.Data, icon.ETag, now,
+		).Scan(&savedIcon.AppID, &savedIcon.ContentType, &savedIcon.Data, &savedIcon.ETag, &savedIcon.UpdatedAt)
+	})
+	if err != nil {
+		return OAuthConnectorApp{}, OAuthConnectorAppIcon{}, err
+	}
+	return updatedApp, savedIcon, nil
+}
+
+func (s *PostgresStore) GetOAuthConnectorAppIcon(ctx context.Context, appID string) (OAuthConnectorAppIcon, error) {
+	appID = strings.TrimSpace(appID)
+	if _, err := uuid.Parse(appID); err != nil {
+		return OAuthConnectorAppIcon{}, ErrNotFound
+	}
+	var icon OAuthConnectorAppIcon
+	err := s.db.QueryRow(ctx, `
+		SELECT app_id::text, content_type, data, etag, updated_at
+		FROM oauth_connector_app_icons
+		WHERE app_id = $1::uuid`, appID,
+	).Scan(&icon.AppID, &icon.ContentType, &icon.Data, &icon.ETag, &icon.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return OAuthConnectorAppIcon{}, ErrNotFound
+	}
+	if err != nil {
+		return OAuthConnectorAppIcon{}, err
+	}
+	return icon, nil
+}
+
+func (s *PostgresStore) DeleteOAuthConnectorAppIcon(ctx context.Context, appID string) (OAuthConnectorApp, error) {
+	appID = strings.TrimSpace(appID)
+	if _, err := uuid.Parse(appID); err != nil {
+		return OAuthConnectorApp{}, ErrNotFound
+	}
+	var updatedApp OAuthConnectorApp
+	err := s.InTx(ctx, func(ctx context.Context, tx Store) error {
+		ptx := tx.(*PostgresStore)
+		if _, err := ptx.db.Exec(ctx, `DELETE FROM oauth_connector_app_icons WHERE app_id = $1::uuid`, appID); err != nil {
+			return err
+		}
+		var uErr error
+		updatedApp, uErr = scanOAuthConnectorApp(ptx.db.QueryRow(ctx, `
+			UPDATE oauth_connector_apps
+			SET icon_updated_at = NULL,
+			    updated_at = now()
+			WHERE id = $1::uuid
+			RETURNING `+oauthConnectorAppCols,
+			appID,
+		))
+		return uErr
+	})
+	if err != nil {
+		return OAuthConnectorApp{}, err
+	}
+	return updatedApp, nil
 }
 
 func (s *PostgresStore) CountUserOAuthConnectionsByApp(ctx context.Context) (map[string]int, error) {

@@ -35,6 +35,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PUT /v1/admin/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
 	mux.Handle("PATCH /v1/admin/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
 	mux.Handle("DELETE /v1/admin/oauth-apps/{id}", adminOnly(h.handleAdminDeleteOAuthApp))
+	mux.Handle("PUT /v1/admin/oauth-apps/{id}/icon", adminOnly(h.handleAdminUploadOAuthAppIcon))
+	mux.Handle("DELETE /v1/admin/oauth-apps/{id}/icon", adminOnly(h.handleAdminDeleteOAuthAppIcon))
 	mux.Handle("POST /v1/admin/oauth-apps/test", adminOnly(h.handleAdminTestOAuthAppConfig))
 	mux.Handle("POST /v1/admin/oauth-apps/{id}/test", adminOnly(h.handleAdminTestOAuthApp))
 
@@ -43,6 +45,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("PUT /v1/admin/connections/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
 	mux.Handle("PATCH /v1/admin/connections/oauth-apps/{id}", adminOnly(h.handleAdminUpdateOAuthApp))
 	mux.Handle("DELETE /v1/admin/connections/oauth-apps/{id}", adminOnly(h.handleAdminDeleteOAuthApp))
+	mux.Handle("PUT /v1/admin/connections/oauth-apps/{id}/icon", adminOnly(h.handleAdminUploadOAuthAppIcon))
+	mux.Handle("DELETE /v1/admin/connections/oauth-apps/{id}/icon", adminOnly(h.handleAdminDeleteOAuthAppIcon))
 	mux.Handle("POST /v1/admin/connections/oauth-apps/test", adminOnly(h.handleAdminTestOAuthAppConfig))
 	mux.Handle("POST /v1/admin/connections/oauth-apps/{id}/test", adminOnly(h.handleAdminTestOAuthApp))
 
@@ -62,6 +66,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// User Connections Overview & Dynamic OAuth 2.1 Flow
 	mux.Handle("GET /v1/connectors", activeUser(h.handleUserConnectionsOverview))
 	mux.Handle("GET /v1/connections", activeUser(h.handleUserConnectionsOverview))
+	mux.Handle("GET /v1/connectors/oauth-apps/{id}/icon", activeUser(h.handleGetOAuthAppIcon))
+	mux.Handle("GET /v1/connections/oauth-apps/{id}/icon", activeUser(h.handleGetOAuthAppIcon))
 	mux.Handle("POST /v1/connectors/oauth/{app_id}/start", activeUser(h.handleUserStartOAuth))
 	mux.Handle("POST /v1/connectors/oauth/{app_id}/sync", activeUser(h.handleUserSyncOAuthTools))
 	mux.Handle("DELETE /v1/connectors/oauth/{app_id}", activeUser(h.handleUserDisconnectOAuth))
@@ -137,6 +143,50 @@ func (h *Handler) handleAdminDeleteOAuthApp(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handler) handleAdminUploadOAuthAppIcon(w http.ResponseWriter, r *http.Request) {
+	data, err := auth.ReadImageUploadBody(w, r, []string{"file", "icon"}, "应用图标")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UploadAdminOAuthAppIcon(r.Context(), strings.TrimSpace(r.PathValue("id")), data)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleAdminDeleteOAuthAppIcon(w http.ResponseWriter, r *http.Request) {
+	resp, err := h.svc.DeleteAdminOAuthAppIcon(r.Context(), strings.TrimSpace(r.PathValue("id")))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetOAuthAppIcon(w http.ResponseWriter, r *http.Request) {
+	icon, err := h.svc.GetOAuthAppIcon(r.Context(), strings.TrimSpace(r.PathValue("id")))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", icon.ContentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	if icon.ETag != "" {
+		w.Header().Set("ETag", icon.ETag)
+		if auth.MatchETag(r.Header.Get("If-None-Match"), icon.ETag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(icon.Data)
 }
 
 func (h *Handler) handleAdminTestOAuthAppConfig(w http.ResponseWriter, r *http.Request) {

@@ -20,6 +20,8 @@ type resolvedTool struct {
 	ServiceLabel     string
 	Icon             string
 	Color            string
+	IconURL          string
+	AppID            string
 	LLMName          string
 	Definition       llm.ToolDefinition
 	DisplayStatus    string
@@ -127,11 +129,18 @@ func (p *ExternalToolProvider) InspectTool(ctx context.Context, execCtx agent.Ex
 			RequiresApproval: reqApproval,
 			RiskLevel:        rt.RiskLevel,
 		}
-		if rt.Icon != "" || rt.Color != "" {
-			insp.UIMeta = map[string]any{
+		if rt.Icon != "" || rt.Color != "" || rt.IconURL != "" || rt.AppID != "" {
+			meta := map[string]any{
 				"connector_icon":  rt.Icon,
 				"connector_color": rt.Color,
 			}
+			if rt.IconURL != "" {
+				meta["connector_icon_url"] = rt.IconURL
+			}
+			if rt.AppID != "" {
+				meta["connector_app_id"] = rt.AppID
+			}
+			insp.UIMeta = meta
 		}
 		if reqApproval {
 			title, fields, risk := HumanizeMCPApproval(rt.ServiceLabel, rt.mcpTool, rt.mcpDestr, call.Arguments)
@@ -432,6 +441,7 @@ func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MC
 	out := make([]resolvedTool, 0, len(tools))
 	icon := protocol.NormalizeSceneIcon(app.Icon)
 	color := protocol.NormalizeBotAvatarColor(app.Color)
+	iconURL := protocol.OAuthAppIconURL(app.ID, app.IconUpdatedAt)
 	for _, tool := range tools {
 		safeName := mcpclient.SafeOAuthToolName(app.ID, tool.Name)
 		reqApproval, isDestr := mcpclient.ClassifyMCPToolWriteFlags(true, app.ForceReadOnly, tool)
@@ -452,6 +462,8 @@ func buildResolvedOAuthMCPTools(app store.OAuthConnectorApp, tools []protocol.MC
 			ServiceLabel: app.Name,
 			Icon:         icon,
 			Color:        color,
+			IconURL:      iconURL,
+			AppID:        app.ID,
 			LLMName:      safeName,
 			Definition: llm.ToolDefinition{
 				Name:        safeName,

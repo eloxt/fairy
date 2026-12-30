@@ -964,3 +964,101 @@ func TestV210AttachmentConstantsAndStorageAdminDTOs(t *testing.T) {
 		t.Fatalf("unexpected decoded TestAttachmentStorageResponse: %+v", decodedResp)
 	}
 }
+
+func TestV220OAuthConnectorIconDTOsAndBackwardCompat(t *testing.T) {
+	ts := time.Date(2026, 12, 30, 5, 30, 0, 123_000_000, time.UTC)
+	wantURL := "/v1/connectors/oauth-apps/app-123/icon?v=1798608600123"
+	if got := OAuthAppIconURL("app-123", &ts); got != wantURL {
+		t.Fatalf("OAuthAppIconURL = %q, want %q", got, wantURL)
+	}
+	if got := OAuthAppIconURL("app-123", nil); got != "" {
+		t.Fatalf("expected empty URL for nil timestamp, got %q", got)
+	}
+	if got := OAuthAppIconURL("", &ts); got != "" {
+		t.Fatalf("expected empty URL for empty appID, got %q", got)
+	}
+
+	adminDTO := AdminOAuthConnectorAppDTO{
+		ID:            "app-123",
+		Name:          "Linear",
+		Icon:          DefaultSceneIcon,
+		Color:         DefaultBotAvatarColor,
+		IconURL:       wantURL,
+		IconUpdatedAt: &ts,
+	}
+	rawAdmin, err := json.Marshal(adminDTO)
+	if err != nil {
+		t.Fatalf("marshal AdminOAuthConnectorAppDTO: %v", err)
+	}
+	var adminMap map[string]any
+	if err := json.Unmarshal(rawAdmin, &adminMap); err != nil {
+		t.Fatalf("unmarshal AdminOAuthConnectorAppDTO map: %v", err)
+	}
+	if adminMap["icon"] != DefaultSceneIcon || adminMap["color"] != DefaultBotAvatarColor {
+		t.Fatalf("expected non-empty icon/color in AdminOAuthConnectorAppDTO JSON: %s", string(rawAdmin))
+	}
+	if adminMap["icon_url"] != wantURL || adminMap["icon_updated_at"] == nil {
+		t.Fatalf("expected icon_url and icon_updated_at in AdminOAuthConnectorAppDTO JSON: %s", string(rawAdmin))
+	}
+
+	userDTO := UserOAuthConnectorItemDTO{
+		AppID:         "app-123",
+		SourceKey:     OAuthAppSourceKey("app-123"),
+		Name:          "Linear",
+		Icon:          DefaultSceneIcon,
+		Color:         DefaultBotAvatarColor,
+		IconURL:       wantURL,
+		IconUpdatedAt: &ts,
+		Status:        OAuthStatusConnected,
+	}
+	rawUser, err := json.Marshal(userDTO)
+	if err != nil {
+		t.Fatalf("marshal UserOAuthConnectorItemDTO: %v", err)
+	}
+	var userMap map[string]any
+	if err := json.Unmarshal(rawUser, &userMap); err != nil {
+		t.Fatalf("unmarshal UserOAuthConnectorItemDTO map: %v", err)
+	}
+	if userMap["icon"] != DefaultSceneIcon || userMap["color"] != DefaultBotAvatarColor || userMap["icon_url"] != wantURL {
+		t.Fatalf("unexpected UserOAuthConnectorItemDTO JSON: %s", string(rawUser))
+	}
+
+	// Verify omitempty when no uploaded icon exists while icon & color remain present (iOS non-optional compatibility).
+	userNoIconRaw, err := json.Marshal(UserOAuthConnectorItemDTO{
+		AppID: "app-123",
+		Name:  "Linear",
+		Icon:  DefaultSceneIcon,
+		Color: DefaultBotAvatarColor,
+	})
+	if err != nil {
+		t.Fatalf("marshal UserOAuthConnectorItemDTO without icon: %v", err)
+	}
+	if strings.Contains(string(userNoIconRaw), "icon_url") || strings.Contains(string(userNoIconRaw), "icon_updated_at") {
+		t.Fatalf("expected icon_url and icon_updated_at omitted when empty, got %s", string(userNoIconRaw))
+	}
+	if !strings.Contains(string(userNoIconRaw), `"icon":"spark"`) || !strings.Contains(string(userNoIconRaw), `"color":"graphite"`) {
+		t.Fatalf("expected non-empty icon and color preserved for iOS compat, got %s", string(userNoIconRaw))
+	}
+
+	approvalRaw, err := json.Marshal(ToolApprovalDTO{
+		ID:               "ap-1",
+		Icon:             DefaultSceneIcon,
+		Color:            DefaultBotAvatarColor,
+		ConnectorIconURL: wantURL,
+		UIMeta: map[string]any{
+			"connector_icon":     DefaultSceneIcon,
+			"connector_color":    DefaultBotAvatarColor,
+			"connector_icon_url": wantURL,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal ToolApprovalDTO: %v", err)
+	}
+	var decodedApproval ToolApprovalDTO
+	if err := json.Unmarshal(approvalRaw, &decodedApproval); err != nil {
+		t.Fatalf("unmarshal ToolApprovalDTO: %v", err)
+	}
+	if decodedApproval.ConnectorIconURL != wantURL {
+		t.Fatalf("expected ConnectorIconURL=%q, got %q", wantURL, decodedApproval.ConnectorIconURL)
+	}
+}

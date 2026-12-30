@@ -154,3 +154,147 @@ func TestMemoryStore_GetToolApprovalByID_AllStatuses(t *testing.T) {
 		}
 	}
 }
+
+func TestPostgresV22_OAuthConnectorIconSQLInvariants(t *testing.T) {
+	raw, err := os.ReadFile("postgres_v22.go")
+	if err != nil {
+		t.Fatalf("read postgres_v22.go: %v", err)
+	}
+	src := string(raw)
+
+	if !strings.Contains(src, "icon, color, icon_updated_at, mcp_endpoint_url") {
+		t.Fatalf("oauthConnectorAppCols must select icon_updated_at")
+	}
+
+	extractFunc := func(sig string) string {
+		idx := strings.Index(src, sig)
+		if idx < 0 {
+			t.Fatalf("%s not found in postgres_v22.go", sig)
+		}
+		end := strings.Index(src[idx+len(sig):], "\nfunc (s *PostgresStore)")
+		if end < 0 {
+			return src[idx:]
+		}
+		return src[idx : idx+len(sig)+end]
+	}
+
+	upsertBody := extractFunc("func (s *PostgresStore) UpsertOAuthConnectorAppIcon(")
+	for _, needle := range []string{"s.InTx(", "SET icon_updated_at = $2", "INSERT INTO oauth_connector_app_icons", "ON CONFLICT (app_id) DO UPDATE"} {
+		if !strings.Contains(upsertBody, needle) {
+			t.Fatalf("UpsertOAuthConnectorAppIcon missing %q:\n%s", needle, upsertBody)
+		}
+	}
+
+	getBody := extractFunc("func (s *PostgresStore) GetOAuthConnectorAppIcon(")
+	if !strings.Contains(getBody, "FROM oauth_connector_app_icons") {
+		t.Fatalf("GetOAuthConnectorAppIcon must query oauth_connector_app_icons:\n%s", getBody)
+	}
+
+	delBody := extractFunc("func (s *PostgresStore) DeleteOAuthConnectorAppIcon(")
+	for _, needle := range []string{"s.InTx(", "DELETE FROM oauth_connector_app_icons", "SET icon_updated_at = NULL"} {
+		if !strings.Contains(delBody, needle) {
+			t.Fatalf("DeleteOAuthConnectorAppIcon missing %q:\n%s", needle, delBody)
+		}
+	}
+}
+
+func TestMemoryStore_OAuthConnectorAppIconLifecycleAndApprovalDTO(t *testing.T) {
+	st := NewMemoryStore()
+	ctx := context.Background()
+
+	app, err := st.CreateOAuthConnectorApp(ctx, OAuthConnectorApp{
+		Name:           "Linear",
+		MCPEndpointURL: "https://mcp.linear.app",
+		Icon:           "compass",
+		Color:          "sky",
+		IsEnabled:      true,
+	})
+	if err != nil {
+		t.Fatalf("CreateOAuthConnectorApp: %v", err)
+	}
+	if app.IconUpdatedAt != nil {
+		t.Fatalf("expected nil IconUpdatedAt initially, got %v", app.IconUpdatedAt)
+	}
+
+	// Missing icon returns ErrNotFound.
+	if _, err := st.GetOAuthConnectorAppIcon(ctx, app.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound before upload, got %v", err)
+	}
+
+	now := time.Date(2026, 12, 30, 6, 0, 0, 500_000_000, time.UTC)
+	updatedApp, savedIcon, err := st.UpsertOAuthConnectorAppIcon(ctx, OAuthConnectorAppIcon{
+		AppID:       app.ID,
+		ContentType: "image/png",
+		Data:        []byte{0x89, 'P', 'N', 'G'},
+		ETag:        `"abc123"`,
+		UpdatedAt:   now,
+	})
+	if err != nil {
+		t.Fatalf("UpsertOAuthConnectorAppIcon: %v", err)
+	}
+	if updatedApp.IconUpdatedAt == nil || !updatedApp.IconUpdatedAt.Equal(now) {
+		t.Fatalf("expected IconUpdatedAt=%v, got %v", now, updatedApp.IconUpdatedAt)
+	}
+	if savedIcon.ContentType != "image/png" || savedIcon.ETag != `"abc123"` {
+		t.Fatalf("unexpected savedIcon: %+v", savedIcon)
+	}
+
+	// Updating app metadata must preserve IconUpdatedAt.
+	updatedApp.Description = "Issue tracker"
+	updatedApp.IconUpdatedAt = nil // simulate caller omitting timestamp
+	afterMetaUpdate, err := st.UpdateOAuthConnectorApp(ctx, updatedApp)
+	if err != nil {
+		t.Fatalf("UpdateOAuthConnectorApp: %v", err)
+	}
+	if afterMetaUpdate.IconUpdatedAt == nil || !afterMetaUpdate.IconUpdatedAt.Equal(now) {
+		t.Fatalf("UpdateOAuthConnectorApp must preserve IconUpdatedAt, got %v", afterMetaUpdate.IconUpdatedAt)
+	}
+
+	// Delete icon idempotently clears IconUpdatedAt.
+	clearedApp, err := st.DeleteOAuthConnectorAppIcon(ctx, app.ID)
+	if err != nil {
+		t.Fatalf("DeleteOAuthConnectorAppIcon: %v", err)
+	}
+	if clearedApp.IconUpdatedAt != nil {
+		t.Fatalf("expected IconUpdatedAt=nil after delete, got %v", clearedApp.IconUpdatedAt)
+	}
+	if _, err := st.GetOAuthConnectorAppIcon(ctx, app.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+
+	// Re-upload and verify deleting the app cascades icon cleanup.
+	if _, _, err := st.UpsertOAuthConnectorAppIcon(ctx, OAuthConnectorAppIcon{
+		AppID:       app.ID,
+		ContentType: "image/png",
+		Data:        []byte{0x89, 'P', 'N', 'G'},
+		ETag:        `"def456"`,
+		UpdatedAt:   now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("re-upsert icon: %v", err)
+	}
+	if _, err := st.DeleteOAuthConnectorApp(ctx, app.ID); err != nil {
+		t.Fatalf("DeleteOAuthConnectorApp: %v", err)
+	}
+	if _, err := st.GetOAuthConnectorAppIcon(ctx, app.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected icon cascade-deleted with app, got %v", err)
+	}
+
+	// Verify ToolApproval.ToDTO propagates connector_icon_url while keeping icon/color.
+	iconURL := protocol.OAuthAppIconURL("app-99", &now)
+	apDTO := (ToolApproval{
+		ID:        "ap-1",
+		SourceKey: protocol.OAuthAppSourceKey("app-99"),
+		UIMeta: map[string]any{
+			"connector_icon":     "compass",
+			"connector_color":    "sky",
+			"connector_icon_url": iconURL,
+			"connector_app_id":   "app-99",
+		},
+	}).ToDTO()
+	if apDTO.Icon != "compass" || apDTO.Color != "sky" || apDTO.ConnectorIconURL != iconURL {
+		t.Fatalf("unexpected ToolApprovalDTO icon fields: %+v", apDTO)
+	}
+	if apDTO.UIMeta["connector_icon_url"] != iconURL || apDTO.UIMeta["connector_app_id"] != "app-99" {
+		t.Fatalf("expected connector_icon_url and connector_app_id in UIMeta, got %+v", apDTO.UIMeta)
+	}
+}

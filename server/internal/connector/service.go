@@ -479,7 +479,17 @@ func (s *Service) validateAndBuildOAuthApp(adminUserID string, existing *store.O
 	if utf8.RuneCountInString(desc) > 80 {
 		return store.OAuthConnectorApp{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "应用描述不能超过 80 字")
 	}
-	icon, color, err := validateConnectorIconColor(req.Icon, req.Color)
+	reqIcon := strings.TrimSpace(req.Icon)
+	reqColor := strings.TrimSpace(req.Color)
+	if existing != nil {
+		if reqIcon == "" {
+			reqIcon = protocol.NormalizeSceneIcon(existing.Icon)
+		}
+		if reqColor == "" {
+			reqColor = protocol.NormalizeBotAvatarColor(existing.Color)
+		}
+	}
+	icon, color, err := validateConnectorIconColor(reqIcon, reqColor)
 	if err != nil {
 		return store.OAuthConnectorApp{}, err
 	}
@@ -790,12 +800,15 @@ func (s *Service) evaluateOAuthAppConfig(ctx context.Context, req protocol.Upser
 }
 
 func (s *Service) toAdminOAuthAppDTO(app store.OAuthConnectorApp, connectedCount int) protocol.AdminOAuthConnectorAppDTO {
+	iconUpdatedAt := cloneUTCTimePtr(app.IconUpdatedAt)
 	return protocol.AdminOAuthConnectorAppDTO{
 		ID:                    app.ID,
 		Name:                  app.Name,
 		Description:           app.Description,
 		Icon:                  protocol.NormalizeSceneIcon(app.Icon),
 		Color:                 protocol.NormalizeBotAvatarColor(app.Color),
+		IconURL:               protocol.OAuthAppIconURL(app.ID, iconUpdatedAt),
+		IconUpdatedAt:         iconUpdatedAt,
 		MCPEndpointURL:        app.MCPEndpointURL,
 		AllowPrivateIP:        app.AllowPrivateIP,
 		ConfigMode:            app.ConfigMode,
@@ -935,6 +948,7 @@ func (s *Service) GetUserConnectionsOverview(ctx context.Context, userID string)
 }
 
 func toUserOAuthConnectorItemDTO(app store.OAuthConnectorApp, conn *store.UserOAuthConnection) protocol.UserOAuthConnectorItemDTO {
+	iconUpdatedAt := cloneUTCTimePtr(app.IconUpdatedAt)
 	item := protocol.UserOAuthConnectorItemDTO{
 		AppID:          app.ID,
 		SourceKey:      protocol.OAuthAppSourceKey(app.ID),
@@ -942,6 +956,8 @@ func toUserOAuthConnectorItemDTO(app store.OAuthConnectorApp, conn *store.UserOA
 		Description:    app.Description,
 		Icon:           protocol.NormalizeSceneIcon(app.Icon),
 		Color:          protocol.NormalizeBotAvatarColor(app.Color),
+		IconURL:        protocol.OAuthAppIconURL(app.ID, iconUpdatedAt),
+		IconUpdatedAt:  iconUpdatedAt,
 		AllowPrivateIP: app.AllowPrivateIP,
 		ForceReadOnly:  app.ForceReadOnly,
 		Status:         protocol.OAuthStatusNotConnected,
@@ -2948,6 +2964,7 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 	for _, app := range apps {
 		if c, ok := connByApp[app.ID]; ok {
 			sk := protocol.OAuthAppSourceKey(app.ID)
+			iconUpdatedAt := cloneUTCTimePtr(app.IconUpdatedAt)
 			items = append(items, protocol.BotConnectorItemDTO{
 				SourceKey:      sk,
 				Kind:           protocol.BotConnectorKindOAuth,
@@ -2955,6 +2972,8 @@ func (s *Service) ListBotConnectors(ctx context.Context, userID, botID string) (
 				Description:    app.Description,
 				Icon:           protocol.NormalizeSceneIcon(app.Icon),
 				Color:          protocol.NormalizeBotAvatarColor(app.Color),
+				IconURL:        protocol.OAuthAppIconURL(app.ID, iconUpdatedAt),
+				IconUpdatedAt:  iconUpdatedAt,
 				AccountLabel:   c.AccountLabel,
 				AllowPrivateIP: app.AllowPrivateIP,
 				IsEnabled:      true,
