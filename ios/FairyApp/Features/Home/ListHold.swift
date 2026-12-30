@@ -1,0 +1,266 @@
+import SwiftUI
+import UIKit
+
+/// Freezes displayed list ordering while the user's finger is touching or a scroll view is decelerating,
+/// preventing background sync updates from shifting rows underneath a tap (`v3-0-arch-design.md` §7).
+@MainActor
+public final class ListHold<Item: Identifiable & Equatable>: ObservableObject {
+    @Published public private(set) var displayed: [Item]
+    public private(set) var isHeld: Bool = false
+
+    private var latest: [Item]
+    private var hasPendingOrderUpdate: Bool = false
+
+    public init(_ initial: [Item] = []) {
+        self.displayed = initial
+        self.latest = initial
+    }
+
+    /// Feeds the latest authoritative list from the session controller.
+    /// - If NOT held: updates `displayed` immediately.
+    /// - If held: updates in-place fields for already-displayed IDs (e.g., unread badge or preview),
+    ///   while deferring row insertions/removals/reordering until `setHeld(false)`.
+    public func sync(_ incoming: [Item]) {
+        latest = incoming
+        guard isHeld else {
+            displayed = incoming
+            hasPendingOrderUpdate = false
+            return
+        }
+
+        let incomingByID = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+        let updatedInPlace = displayed.map { item in
+            incomingByID[item.id] ?? item
+        }
+        if updatedInPlace != displayed {
+            displayed = updatedInPlace
+        }
+        if incoming.map(\.id) != displayed.map(\.id) {
+            hasPendingOrderUpdate = true
+        }
+    }
+
+    public func setHeld(_ held: Bool) {
+        guard held != isHeld else { return }
+        isHeld = held
+        if !held && hasPendingOrderUpdate {
+            displayed = latest
+            hasPendingOrderUpdate = false
+        }
+    }
+}
+
+/// Passive touch/scroll observer attached to the SwiftUI `List`'s underlying `UIScrollView`
+/// (locating it across ancestors, siblings, and descendants — P1-7).
+/// Holds list order throughout both active dragging and deceleration (`isDragging || isDecelerating`),
+/// with zero timers/polling at rest.
+/// Strictly enforces INV-9: `.allowsHitTesting(false)` in SwiftUI and `isUserInteractionEnabled = false` in UIKit.
+public struct HandWatchOverlay: View {
+    public let onHoldChanged: (Bool) -> Void
+
+    public init(onHoldChanged: @escaping (Bool) -> Void) {
+        self.onHoldChanged = onHoldChanged
+    }
+
+    public var body: some View {
+        HandWatchRepresentable(onHoldChanged: onHoldChanged)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct HandWatchRepresentable: UIViewRepresentable {
+    let onHoldChanged: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onHoldChanged: onHoldChanged)
+    }
+
+    func makeUIView(context: Context) -> HandWatchAnchorView {
+        let view = HandWatchAnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.onAttachScrollView = { [weak coordinator = context.coordinator] scrollView in
+            coordinator?.attach(to: scrollView)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: HandWatchAnchorView, context: Context) {
+        context.coordinator.onHoldChanged = onHoldChanged
+        uiView.locateScrollViewIfNeeded()
+    }
+
+    static func dismantleUIView(_ uiView: HandWatchAnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onHoldChanged: (Bool) -> Void
+        private weak var observedScrollView: UIScrollView?
+        private var contentOffsetObservation: NSKeyValueObservation?
+        private var settleTask: Task<Void, Never>?
+        private var isCurrentlyHeld = false
+
+        init(onHoldChanged: @escaping (Bool) -> Void) {
+            self.onHoldChanged = onHoldChanged
+        }
+
+        func attach(to scrollView: UIScrollView) {
+            guard observedScrollView !== scrollView else { return }
+            detach()
+            observedScrollView = scrollView
+            scrollView.panGestureRecognizer.addTarget(self, action: #selector(handlePan(_:)))
+            // Deduplicate per-frame KVO callbacks synchronously on main thread to avoid per-frame Task allocations (R2-P2-6).
+            contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleObservedScrollOffsetChange(in: sv)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleObservedScrollOffsetChange(in: sv)
+                    }
+                }
+            }
+        }
+
+        private func handleObservedScrollOffsetChange(in scrollView: UIScrollView) {
+            guard scrollView.isDragging || scrollView.isDecelerating else { return }
+            if isCurrentlyHeld && settleTask != nil {
+                return
+            }
+            updateHeld(true)
+            scheduleDecelerationSettleWatch()
+        }
+
+        func detach() {
+            settleTask?.cancel()
+            settleTask = nil
+            contentOffsetObservation?.invalidate()
+            contentOffsetObservation = nil
+            observedScrollView?.panGestureRecognizer.removeTarget(self, action: #selector(handlePan(_:)))
+            observedScrollView = nil
+            updateHeld(false)
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            switch recognizer.state {
+            case .began, .changed:
+                settleTask?.cancel()
+                settleTask = nil
+                updateHeld(true)
+            case .ended, .cancelled, .failed:
+                if let sv = observedScrollView, (sv.isDragging || sv.isDecelerating) {
+                    updateHeld(true)
+                    scheduleDecelerationSettleWatch()
+                } else {
+                    updateHeld(false)
+                }
+            default:
+                break
+            }
+        }
+
+        private func scheduleDecelerationSettleWatch() {
+            guard settleTask == nil else { return }
+            settleTask = Task { @MainActor [weak self] in
+                // Polls ONLY while actively decelerating (zero cost at rest); hard-capped at 3s.
+                for _ in 0..<60 {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    guard let sv = self.observedScrollView else {
+                        self.settleTask = nil
+                        self.updateHeld(false)
+                        return
+                    }
+                    if !sv.isDragging && !sv.isDecelerating {
+                        self.settleTask = nil
+                        self.updateHeld(false)
+                        return
+                    }
+                }
+                self?.settleTask = nil
+                self?.updateHeld(false)
+            }
+        }
+
+        private func updateHeld(_ held: Bool) {
+            guard held != isCurrentlyHeld else { return }
+            isCurrentlyHeld = held
+            onHoldChanged(held)
+        }
+    }
+}
+
+private final class HandWatchAnchorView: UIView {
+    var onAttachScrollView: ((UIScrollView) -> Void)?
+    private weak var lastFoundScrollView: UIScrollView?
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        locateScrollViewIfNeeded()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        locateScrollViewIfNeeded()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        locateScrollViewIfNeeded()
+    }
+
+    func locateScrollViewIfNeeded() {
+        if let existing = lastFoundScrollView, existing.window != nil {
+            onAttachScrollView?(existing)
+            return
+        }
+        guard let found = findTargetScrollView() else { return }
+        lastFoundScrollView = found
+        onAttachScrollView?(found)
+    }
+
+    /// Searches ancestors first, then sibling/descendant subviews of enclosing container views
+    /// so SwiftUI `List`'s sibling `UICollectionView`/`UITableView` is reliably discovered (P1-7).
+    private func findTargetScrollView() -> UIScrollView? {
+        var cursor: UIView? = superview
+        while let current = cursor {
+            if let sv = current as? UIScrollView {
+                return sv
+            }
+            cursor = current.superview
+        }
+
+        var container: UIView? = superview
+        for _ in 0..<4 {
+            guard let host = container else { break }
+            if let match = findBestScrollView(in: host) {
+                return match
+            }
+            container = host.superview
+        }
+        return nil
+    }
+
+    private func findBestScrollView(in root: UIView) -> UIScrollView? {
+        var queue: [UIView] = [root]
+        var fallback: UIScrollView?
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            if current === self { continue }
+            if let collectionOrTable = current as? UICollectionView {
+                return collectionOrTable
+            }
+            if let table = current as? UITableView {
+                return table
+            }
+            if let sv = current as? UIScrollView, fallback == nil {
+                fallback = sv
+            }
+            queue.append(contentsOf: current.subviews)
+        }
+        return fallback
+    }
+}

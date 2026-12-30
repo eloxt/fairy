@@ -1,0 +1,44 @@
+import SwiftUI
+
+@main
+struct FairyApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var session = AppSessionController()
+    @StateObject private var sceneCoordinator = ScenePhaseCoordinator()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        WindowGroup {
+            RootContainerView(session: session)
+                .tint(MonochromeTokens.accentPrimary)
+                .onAppear {
+                    FairyHaptics.warmUp()
+                    sceneCoordinator.attach(to: session)
+                }
+                .task {
+                    await session.restoreSessionIfPossible()
+                }
+                .onOpenURL { url in
+                    session.handleIncomingURL(url)
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    sceneCoordinator.handleScenePhaseChange(newPhase)
+                }
+        }
+    }
+}
+
+private struct RootContainerView: View {
+    @ObservedObject var session: AppSessionController
+
+    var body: some View {
+        Group {
+            if session.isAuthenticated {
+                HomeView(session: session)
+            } else {
+                AuthView(session: session)
+            }
+        }
+        .animation(MonochromeTokens.interactiveSpring, value: session.isAuthenticated)
+    }
+}
