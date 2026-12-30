@@ -141,7 +141,7 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: false, MaxPerUser: 10},
 	})
 	sh.ActiveRoute.Set(RouteSettings)
-	sh.SettingsTab.Set(SettingsTabConnections)
+	sh.ConnectionsModalOpen.Set(true)
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {
@@ -154,8 +154,8 @@ func TestHeadlessV22_SettingsConnectionsNavOAuthSharedAndPersonalMCP(t *testing.
 	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
 	tt.Frame()
 
-	// 1. Settings nav has exact 5 items: 账号 / 连接 / 通用 / 全局画像 / 用量
-	for _, nav := range []string{"账号", "连接", "通用", "全局画像", "用量"} {
+	// 1. Settings nav has exact 5 items: 通用 / 账号 / 记忆 / 用量 / 权限 (Connections is now an independent modal)
+	for _, nav := range []string{"通用", "账号", "记忆", "用量", "权限"} {
 		if !tt.HasText(nav) {
 			t.Fatalf("expected settings nav item %q, texts=%v", nav, tt.Texts())
 		}
@@ -937,8 +937,8 @@ func TestHeadlessV22_RowToggleRevertSingleRequestAndAccountSwitchReset(t *testin
 		},
 		PersonalPolicy: protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 10},
 	})
-	sh.ActiveRoute.Set(RouteSettings)
-	sh.SettingsTab.Set(SettingsTabConnections)
+	sh.ActiveRoute.Set(RouteChat)
+	sh.ConnectionsModalOpen.Set(true)
 
 	var uiCtx *ui.Context
 	tt := ui.NewTester(func() {

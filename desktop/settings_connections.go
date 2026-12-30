@@ -84,12 +84,19 @@ func cloneStringBoolMap(src map[string]bool) map[string]bool {
 	return out
 }
 
-// renderConnectionsSettingsTab implements V2.6 / V5.3 / V5.9 "设置 → 连接" (3 macOS Inset Groups, centered 720px):
-//   - Group 1: 常用服务（动态 OAuth 连接器；0 启用应用时整组隐藏）
-//   - Group 2: 平台共享能力（0 共享服务时整组隐藏）
-//   - Group 3: 自定义连接（个人全局连接，受统一个人连接配额限制，复用共享 440×580 弹窗）
-//   - All 3 unavailable: single-line gentle empty state
-func renderConnectionsSettingsTab(sh *ShellUI) {
+// renderConnectionsModal implements V6.2 independent "连接" modal (WIDE 760 x min(680, 80vh)):
+//   - Fixed 52px Header with title "连接", connected count, and close ×
+//   - Fixed top error/notice banner slot
+//   - Layer 3 surfaceGrouped ScrollView carrying 3 Layer 4 insetGroup sections:
+//     1. 常用服务（OAuth 连接器，36×36 r9 上传图标/首字母兜底；空时隐藏）
+//     2. 平台共享能力（共享 MCP；空时隐藏）
+//     3. 自定义连接（个人全局 MCP；按 AllowPersonalMCP 显隐）
+//   - Nested child modals (添加/编辑自定义连接, 断开 OAuth, 删除自定义连接) mount AFTER the
+//     outer fairyModal with IsNested: true so z-order sits strictly above and Esc closes only the top layer.
+func renderConnectionsModal(sh *ShellUI) {
+	if sh == nil || sh.ConnectionsModalOpen == nil {
+		return
+	}
 	pageNotice := ui.NewSignal("")
 	pageErr := ui.NewSignal("")
 	pendingOAuthAppID := ui.NewSignal("")
@@ -106,6 +113,9 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 	var oauthStartCancel context.CancelFunc
 	var tabAlive atomic.Bool
 	tabAlive.Store(true)
+
+	var openCreateModal func()
+	var openEditModal func(srv protocol.MCPServerDTO)
 
 	cancelPendingOAuth := func() {
 		oauthGen.Add(1)
@@ -147,6 +157,21 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		cancelPendingOAuth()
 	})
 
+	// Clear transient notices and nested dialogs when Connections modal closes.
+	connModalWatchInit := false
+	ui.Watch(sh.ConnectionsModalOpen.Get, func(open, prev bool) {
+		if !connModalWatchInit {
+			connModalWatchInit = true
+			return
+		}
+		if !open && prev {
+			disconnectOpen.Set(false)
+			deleteMCPOpen.Set(false)
+			pageErr.Set("")
+			pageNotice.Set("")
+		}
+	})
+
 	// Reset modals, pending OAuth state, and busy flags on account switch or logout.
 	userWatchInit := false
 	ui.Watch(sh.App.CurrentUser.Get, func(_, _ *protocol.UserDTO) {
@@ -160,6 +185,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		testingPersonalMCPs.Set(map[string]bool{})
 		disconnectOpen.Set(false)
 		deleteMCPOpen.Set(false)
+		sh.ConnectionsModalOpen.Set(false)
 		pageErr.Set("")
 		pageNotice.Set("")
 	})
@@ -193,19 +219,6 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 			pageNotice.Set("")
 		}
 	})
-
-	mcpModal := mountSharedMCPModal(sh, mcpModalConfig{
-		Scope: mcpModalScopeUser,
-		OnSaved: func(notice, testWarn string) {
-			pageNotice.Set(notice)
-			pageErr.Set(testWarn)
-		},
-		OnPageErr: func(errMsg string) {
-			pageErr.Set(errMsg)
-		},
-	})
-	openCreateModal := mcpModal.OpenCreate
-	openEditModal := mcpModal.OpenEdit
 
 	startOAuth := func(conn protocol.UserOAuthConnectorItemDTO) {
 		if sh.App.OfflineMode.Peek() {
@@ -322,17 +335,103 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		}(srv.ID, srv.Name)
 	}
 
-	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text("连接").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+	connectedCountMemo := ui.NewMemo(func() int {
+		ov := sh.App.ConnectionsOverview.Get()
+		if ov == nil {
+			return 0
+		}
+		n := 0
+		for _, item := range ov.OAuthConnectors {
+			if item.Status == protocol.OAuthStatusConnected {
+				n++
+			}
+		}
+		for _, item := range ov.SharedMCPServers {
+			if item.UserEnabled == nil || *item.UserEnabled {
+				n++
+			}
+		}
+		for _, item := range ov.PersonalMCPServers {
+			if item.IsEnabled {
+				n++
+			}
+		}
+		return n
+	})
 
-		ui.Show(func() bool { return pageErr.Get() != "" }, func() {
-			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pageErr)
-		})
-		ui.Show(func() bool { return pageNotice.Get() != "" }, func() {
-			flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), pageNotice)
-		})
+	fairyModal(sh, ModalSpec{
+		Open:          sh.ConnectionsModalOpen,
+		Size:          ModalSizeWide,
+		A11yLabel:     "连接",
+		NoHeader:      true,
+		NoBodyPadding: true,
+		Body: func(_ ui.Element) {
+			ctx := ui.Current()
+			// Fixed 52px Header (Layer 4 elevated surface, 0.5dip bottom divider)
+			ui.Row().Style(
+				s.Width(s.Fill),
+				s.Height(52),
+				s.Padding(0, 16, 0, 20),
+				s.Background(elevatedSurfaceColor()),
+				s.BorderWidth(0, 0, 0.5, 0),
+				s.BorderColor(hairlineSubtleColor()),
+				s.Align(s.Center),
+				s.Justify(s.SpaceBetween),
+				s.Gap(12),
+				s.NoShrink(true),
+			).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
+					ui.Text("连接").Style(
+						s.FontSize(16),
+						s.FontWeight(s.Semibold),
+						s.LetterSpacing(-0.18),
+						s.TextColor(s.Palette.Text),
+					)
+					ui.Show(func() bool { return connectedCountMemo.Get() > 0 }, func() {
+						ui.Text(func() string {
+							return fmt.Sprintf("已连接 %d 项", connectedCountMemo.Get())
+						}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), tnumAttr())
+					})
+				})
+				renderIconButton(sh, "关闭弹窗", "关闭", "xmark", svgClose, 13, false, func() {
+					sh.ConnectionsModalOpen.Set(false)
+				})
+			})
 
-		ui.Dynamic(func() {
+			// Fixed top message banner slot (outside ScrollView, zero height when empty)
+			ui.Show(func() bool { return pageErr.Get() != "" || pageNotice.Get() != "" }, func() {
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Background(modalWellBgColor()),
+					s.Padding(12, 20, 0, 20),
+					s.Gap(8),
+					s.NoShrink(true),
+				).Children(func() {
+					ui.Show(func() bool { return pageErr.Get() != "" }, func() {
+						flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pageErr)
+					})
+					ui.Show(func() bool { return pageNotice.Get() != "" }, func() {
+						flatInlineNoticeSig(emeraldBadgeTextColor(), emeraldBadgeBgColor(), pageNotice)
+					})
+				})
+			})
+
+			// Layer 3 surfaceGrouped ScrollView carrying Layer 4 insetGroup cards
+			ui.ScrollView().Style(
+				s.Width(s.Fill),
+				s.Grow(1),
+				s.MinHeight(0),
+				s.Background(modalWellBgColor()),
+				s.Dynamic(func() s.Attr {
+					mh := modalViewportMaxHeightForSize(ctx, ModalSizeWide, 680) - 56
+					if mh < 180 {
+						mh = 180
+					}
+					return s.MaxHeight(mh)
+				}),
+			).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(18, 20, 22, 20), s.Gap(20)).Children(func() {
+					ui.Dynamic(func() {
 			ov := sh.App.ConnectionsOverview.Get()
 			if ov == nil {
 				insetGroup(func() {
@@ -377,7 +476,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 
 								ui.Row().Style(
 									s.Width(s.Fill),
-									s.MinHeight(62),
+									s.MinHeight(64),
 									s.Padding(12, 16),
 									s.Align(s.Center),
 									s.Justify(s.SpaceBetween),
@@ -386,7 +485,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 									ui.Animate(&ui.Transition{Colors: true, Animation: animPress120}),
 								).Children(func() {
 									ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
-										renderConnectorServiceIcon(conn.Icon, conn.Color, 32)
+										renderConnectorAppIcon(sh, conn.AppID, conn.Name, conn.IconURL, 36, 9)
 										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 											ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 												ui.Text(conn.Name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.NoShrink(true))
@@ -525,7 +624,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 								}
 								ui.Row().Style(
 									s.Width(s.Fill),
-									s.MinHeight(58),
+									s.MinHeight(56),
 									s.Padding(12, 16),
 									s.Align(s.Center),
 									s.Justify(s.SpaceBetween),
@@ -573,7 +672,11 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 						trailing := func() {
 							btn := primaryActionBtn(sh, "+ 添加连接", func() bool {
 								return sh.App.OfflineMode.Get() || atLimit
-							}, openCreateModal)
+							}, func() {
+								if openCreateModal != nil {
+									openCreateModal()
+								}
+							})
 							if atLimit {
 								btn.Tooltip(fmt.Sprintf("已达个人连接上限（%d 个）", maxCount))
 							}
@@ -644,7 +747,7 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 
 								ui.Row().Style(
 									s.Width(s.Fill),
-									s.MinHeight(58),
+									s.MinHeight(56),
 									s.Padding(12, 16),
 									s.Align(s.Center),
 									s.Justify(s.SpaceBetween),
@@ -691,7 +794,11 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 													return "测试"
 												}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 											})
-										ghostActionBtn(sh, "编辑", func() { openEditModal(srv) })
+										ghostActionBtn(sh, "编辑", func() {
+											if openEditModal != nil {
+												openEditModal(srv)
+											}
+										})
 										textLinkBtn("删除", s.Palette.Danger, func() {
 											cp := srv
 											deleteMCPTarget.Set(&cp)
@@ -705,13 +812,33 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 				}
 			})
 		})
+				})
+			})
+		},
 	})
 
-	// Disconnect OAuth destructive confirmation
+	// Nested child modals mounted AFTER the outer Connections modal so z-order sits strictly above
+	// and Esc/Cancel closes only the top nested dialog without dismissing Connections modal.
+	mcpModal := mountSharedMCPModal(sh, mcpModalConfig{
+		Scope:    mcpModalScopeUser,
+		IsNested: true,
+		OnSaved: func(notice, testWarn string) {
+			pageNotice.Set(notice)
+			pageErr.Set(testWarn)
+		},
+		OnPageErr: func(errMsg string) {
+			pageErr.Set(errMsg)
+		},
+	})
+	openCreateModal = mcpModal.OpenCreate
+	openEditModal = mcpModal.OpenEdit
+
+	// Disconnect OAuth destructive confirmation (nested above Connections modal)
 	fairyAlert(sh, AlertSpec{
 		Open:     disconnectOpen,
 		Severity: AlertDestructive,
 		Icon:     svgLink,
+		IsNested: true,
 		Title: func() string {
 			if t := disconnectTarget.Get(); t != nil {
 				return "断开与「" + t.Name + "」的连接？"
@@ -745,11 +872,12 @@ func renderConnectionsSettingsTab(sh *ShellUI) {
 		},
 	})
 
-	// Delete personal MCP destructive confirmation
+	// Delete personal MCP destructive confirmation (nested above Connections modal)
 	fairyAlert(sh, AlertSpec{
 		Open:     deleteMCPOpen,
 		Severity: AlertDestructive,
 		Icon:     svgTrash,
+		IsNested: true,
 		Title: func() string {
 			if t := deleteMCPTarget.Get(); t != nil {
 				return "删除自定义连接「" + t.Name + "」？"

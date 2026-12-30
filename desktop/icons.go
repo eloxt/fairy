@@ -240,9 +240,28 @@ func renderSquareIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *u
 	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 26, 7, iconSize, false, onClick)
 }
 
-// renderRailIconBtn creates a V6.0 borderless 34x34 r8 minimalist icon button for the compact rail footer.
+// renderRailIconBtn creates a V6.2 borderless 32x32 r8 minimalist icon button for the compact rail footer.
 func renderRailIconBtn(sh *ShellUI, label, tooltip, sfName string, fallback *ui.SVG, iconSize float32, onClick func()) ui.Element {
-	return renderBorderlessIconBtn(sh, label, tooltip, sfName, fallback, 34, 8, iconSize, false, onClick)
+	return ui.ButtonBase().
+		Label(label).
+		Tooltip(tooltip).
+		Style(
+			s.Size(32),
+			s.Radius(8),
+			s.Background(s.Transparent),
+			s.BorderWidth(0),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.NoShrink(true),
+			s.HitSlop(2),
+			s.Hover(s.Background(hoverSurfaceColor())),
+			pressScaleAttr(),
+			ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+		).
+		OnClick(onClick).
+		Children(func() {
+			renderIcon(sh, sfName, fallback, iconSize, s.Palette.TextMuted)
+		})
 }
 
 func hexToRGBAWithAlpha(hex string, alpha float32) s.Color {

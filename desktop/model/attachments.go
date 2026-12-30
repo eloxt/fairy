@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/eloxt/fairy/shared/protocol"
+	"github.com/eloxt/fairy/shared/textutil"
 )
 
 const (
@@ -249,11 +250,11 @@ func FormatAttachmentSize(sizeBytes int64) string {
 
 // BuildAttachmentPreview produces a compact sidebar/quote preview when a message has attachments and empty text.
 func BuildAttachmentPreview(content string, atts []protocol.AttachmentDTO) string {
-	trimmed := strings.Join(strings.Fields(strings.TrimSpace(content)), " ")
+	trimmed := textutil.StripMarkdownForPreview(content)
 	if trimmed != "" {
 		runes := []rune(trimmed)
 		if len(runes) > 120 {
-			return string(runes[:120]) + "..."
+			return string(runes[:120]) + "…"
 		}
 		return trimmed
 	}

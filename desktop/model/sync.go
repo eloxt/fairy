@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eloxt/fairy/shared/protocol"
+	"github.com/eloxt/fairy/shared/textutil"
 )
 
 // BootstrapAndSync runs initial full bootstrap (or incremental catch-up when cursor exists)
@@ -622,7 +623,7 @@ func (s *AppState) handleRealtimeUserEvent(ctx context.Context, env protocol.Use
 				// Always clear ActiveRunID even on defensive reset so bot lock unblocks cleanly.
 				b.ActiveRunID = nil
 				if isTurnTransition && !data.SuppressedNoOutput && data.Preview != "" {
-					b.LastMessagePreview = StripHiddenProtocolTags(data.Preview)
+					b.LastMessagePreview = textutil.StripMarkdownForPreview(data.Preview)
 				}
 				s.upsertBotLocal(*b)
 			}

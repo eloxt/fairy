@@ -491,13 +491,13 @@ func TestV61_BindBlockingModalCoverage_AllEightPreviouslyMissingModals(t *testin
 		}
 	})
 
-	checkBlocking("B-09 ShellExecRisk", func() {
-		if err := tt.Click("允许执行本机命令"); err != nil {
-			t.Fatalf("click 允许执行本机命令: %v", err)
+	checkBlocking("B-09 UnifiedActionsRisk", func() {
+		if err := tt.Click("打开文件和运行任务"); err != nil {
+			t.Fatalf("click 打开文件和运行任务: %v", err)
 		}
 	}, func() {
-		if !tt.HasText("开启「允许执行本机命令」？") || !tt.HasText("开启命令执行") {
-			t.Fatalf("B-09 missing V6.1 copy, texts=%v", tt.Texts())
+		if !tt.HasText("开启「打开文件和运行任务」？") || !tt.HasText("确认开启") {
+			t.Fatalf("B-09 missing V6.2 copy, texts=%v", tt.Texts())
 		}
 	})
 
@@ -723,8 +723,16 @@ func TestV61_BusinessRegressions_S3WarningAlertSpotlightAndChatZeroHit(t *testin
 		t.Fatalf("A-14: expected Spotlight open and blocking")
 	}
 	sh.PaletteState.Query.Set("zzz-nonexistent-query-v61")
-	tt.Frame()
-	if !tt.HasText("未找到匹配的助手或消息") {
+	tt.Advance(250 * time.Millisecond)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("未找到与「zzz-nonexistent-query-v61」匹配的助手或消息") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("未找到与「zzz-nonexistent-query-v61」匹配的助手或消息") {
 		t.Fatalf("A-14: expected gentle empty state for unmatched Spotlight query, texts=%v", tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
@@ -743,24 +751,16 @@ func TestV61_BusinessRegressions_S3WarningAlertSpotlightAndChatZeroHit(t *testin
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(200 * time.Millisecond)
 
-	// 4. A-09 empty memory disables Save & A-10 clear-expiry disables TTL input
+	// 4. V2.20: manual 新增记忆 removed; A-10 clear-expiry disables TTL input
 	sh.InspectorOpen.Set(true)
 	sh.InspectorTab.Set(InspectorTabMemory)
 	app.BotMemory.Memories.Set([]protocol.MemoryDTO{
 		{ID: "m-1", Scope: protocol.MemoryScopeBot, BotID: strPtr("bot-1"), Tier: protocol.MemoryTierHot, Content: "偏好使用 Go 语言", Version: 1},
 	})
 	tt.Advance(220 * time.Millisecond)
-	if err := tt.Click("新增记忆"); err != nil {
-		t.Fatalf("A-09 click 新增记忆: %v", err)
+	if tt.HasText("新增记忆") {
+		t.Fatalf("V2.20: manual 新增记忆 button must be removed from Inspector memory panel")
 	}
-	tt.Frame()
-	for _, ai := range tt.AccessAll() {
-		if ai.Name == "保存" && !ai.Disabled {
-			t.Fatalf("A-09: empty memory content must disable 保存 button")
-		}
-	}
-	tt.Key(0, ui.KeyEscape)
-	tt.Advance(200 * time.Millisecond)
 
 	if err := tt.Click("编辑"); err != nil {
 		t.Fatalf("A-10 click 编辑: %v", err)

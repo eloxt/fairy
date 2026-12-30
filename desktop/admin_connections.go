@@ -78,7 +78,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	pageNotice := ui.NewSignal("")
 	testingAdminMCPs := ui.NewSignalFunc(map[string]bool{}, nil)
 
-	// --- Group 1: Dynamic OAuth Connector App Modal (480px, oauthModalGen guarded) ---
+	// --- Group 1: Dynamic OAuth Connector App Modal (V6.2 LG 560px, oauthModalGen guarded) ---
 	oauthModalOpen := ui.NewSignal(false)
 	oauthModalMode := ui.NewSignal("create") // "create" | "edit"
 	oauthEditID := ui.NewSignal("")
@@ -86,6 +86,21 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 	oauthDescSig := ui.NewSignal("")
 	oauthIconSig := ui.NewSignal(protocol.DefaultSceneIcon)
 	oauthColorSig := ui.NewSignal(protocol.DefaultBotAvatarColor)
+	oauthExistingIconURLSig := ui.NewSignal("")
+	oauthPendingIconRemove := ui.NewSignal(false)
+	oauthPendingIconVer := ui.NewSignal[uint64](0)
+	oauthIconErrSig := ui.NewSignal("")
+	var pendingIconBytes []byte
+	var pendingIconContentType string
+	var pendingIconBmp *ui.Bitmap
+	clearPendingIcon := func() {
+		pendingIconBytes = nil
+		pendingIconContentType = ""
+		pendingIconBmp = nil
+		oauthPendingIconRemove.Set(false)
+		oauthIconErrSig.Set("")
+		oauthPendingIconVer.Set(oauthPendingIconVer.Peek() + 1)
+	}
 	oauthEndpointSig := ui.NewSignal("")
 	oauthAllowPrivSig := ui.NewSignal(false)
 	oauthCallbackSig := ui.NewSignal("")
@@ -214,6 +229,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthErrSig.Set("")
 		oauthTestOKSig.Set("")
 		oauthSecretSig.Set("")
+		oauthExistingIconURLSig.Set("")
+		clearPendingIcon()
 		mcpSavingSig.Set(false)
 		mcpTestingSig.Set(false)
 		mcpErrSig.Set("")
@@ -254,6 +271,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 			oauthErrSig.Set("")
 			oauthTestOKSig.Set("")
 			oauthSecretSig.Set("")
+			oauthExistingIconURLSig.Set("")
+			clearPendingIcon()
 		}
 	})
 
@@ -286,6 +305,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthDescSig.Set("")
 		oauthIconSig.Set(protocol.DefaultSceneIcon)
 		oauthColorSig.Set(protocol.DefaultBotAvatarColor)
+		oauthExistingIconURLSig.Set("")
+		clearPendingIcon()
 		oauthEndpointSig.Set("")
 		oauthAllowPrivSig.Set(false)
 		oauthCallbackSig.Set(resolveUnifiedCallbackURL(""))
@@ -316,6 +337,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		oauthDescSig.Set(app.Description)
 		oauthIconSig.Set(protocol.NormalizeSceneIcon(app.Icon))
 		oauthColorSig.Set(protocol.NormalizeBotAvatarColor(app.Color))
+		oauthExistingIconURLSig.Set(strings.TrimSpace(app.IconURL))
+		clearPendingIcon()
 		oauthEndpointSig.Set(app.MCPEndpointURL)
 		oauthAllowPrivSig.Set(app.AllowPrivateIP)
 		oauthCallbackSig.Set(resolveUnifiedCallbackURL(app.CallbackURL))
@@ -515,6 +538,57 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		}()
 	}
 
+	pickOAuthAppIcon := func() {
+		if oauthSavingSig.Peek() {
+			return
+		}
+		picker := sh.PickConnectorIconFile
+		if picker == nil {
+			picker = defaultPickConnectorIconFile
+		}
+		gen := oauthModalGen
+		startUID := currentAccountID()
+		go func() {
+			path, err := picker()
+			if err != nil {
+				sh.App.RunOnUI(func() {
+					if !tabAlive.Load() || oauthModalGen != gen || currentAccountID() != startUID {
+						return
+					}
+					oauthIconErrSig.Set("无法打开文件选择器：" + err.Error())
+				})
+				return
+			}
+			if strings.TrimSpace(path) == "" {
+				return
+			}
+			data, ct, valErr := readAndValidateConnectorIconFile(path)
+			var bmp *ui.Bitmap
+			if valErr == nil && len(data) > 0 {
+				var decErr error
+				bmp, decErr = ui.DecodeBitmapScaled(data, 192)
+				if decErr != nil {
+					valErr = fmt.Errorf("无法解析该图片文件，请选择有效的 PNG、JPEG 或 WebP 图片")
+				}
+			}
+			sh.App.RunOnUI(func() {
+				if !tabAlive.Load() || oauthModalGen != gen || currentAccountID() != startUID {
+					return
+				}
+				if valErr != nil {
+					oauthIconErrSig.Set(valErr.Error())
+					return
+				}
+				pendingIconBytes = append([]byte(nil), data...)
+				pendingIconContentType = ct
+				pendingIconBmp = bmp
+				oauthPendingIconRemove.Set(false)
+				oauthIconErrSig.Set("")
+				oauthPendingIconVer.Set(oauthPendingIconVer.Peek() + 1)
+			})
+		}()
+	}
+
 	submitOAuthApp := func() {
 		if oauthSavingSig.Peek() || oauthTestingSig.Peek() {
 			return
@@ -526,18 +600,41 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		}
 		isEdit := oauthModalMode.Peek() == "edit" && oauthEditID.Peek() != ""
 		targetID := oauthEditID.Peek()
+		stagedBytes := append([]byte(nil), pendingIconBytes...)
+		stagedCT := pendingIconContentType
+		stagedRemove := oauthPendingIconRemove.Peek()
 		oauthModalGen++
 		gen := oauthModalGen
 		startUID := currentAccountID()
 		sessCtx := sh.App.SessionContext()
 		oauthErrSig.Set("")
+		oauthIconErrSig.Set("")
 		oauthSavingSig.Set(true)
 		go func() {
-			var err error
+			var (
+				saved protocol.AdminOAuthConnectorAppDTO
+				err   error
+			)
 			if isEdit {
-				_, err = sh.App.AdminUpdateOAuthApp(sessCtx, targetID, req)
+				saved, err = sh.App.AdminUpdateOAuthApp(sessCtx, targetID, req)
 			} else {
-				_, err = sh.App.AdminCreateOAuthApp(sessCtx, req)
+				saved, err = sh.App.AdminCreateOAuthApp(sessCtx, req)
+			}
+			var iconErr error
+			if err == nil && saved.ID != "" {
+				if len(stagedBytes) > 0 {
+					var updated protocol.AdminOAuthConnectorAppDTO
+					updated, iconErr = sh.App.AdminUploadOAuthAppIcon(sessCtx, saved.ID, stagedCT, stagedBytes)
+					if iconErr == nil && updated.ID != "" {
+						saved = updated
+					}
+				} else if stagedRemove && isEdit {
+					var updated protocol.AdminOAuthConnectorAppDTO
+					updated, iconErr = sh.App.AdminDeleteOAuthAppIcon(sessCtx, saved.ID)
+					if iconErr == nil && updated.ID != "" {
+						saved = updated
+					}
+				}
 			}
 			sh.App.RunOnUI(func() {
 				if !tabAlive.Load() || oauthModalGen != gen || currentAccountID() != startUID {
@@ -548,6 +645,24 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 					oauthErrSig.Set(formatAdminAPIError(err))
 					return
 				}
+				if iconErr != nil {
+					// Preserve created/updated app, switch to edit mode for created app so retry updates in place.
+					cp := saved
+					oauthEditBaseline = &cp
+					oauthModalMode.Set("edit")
+					oauthEditID.Set(saved.ID)
+					oauthExistingIconURLSig.Set(strings.TrimSpace(saved.IconURL))
+					if !isEdit {
+						oauthErrSig.Set("应用已创建，图标上传失败，请重试保存或稍后重新编辑上传：" + formatAdminAPIError(iconErr))
+					} else if stagedRemove {
+						oauthErrSig.Set("应用配置已保存，但清除图标失败：" + formatAdminAPIError(iconErr))
+					} else {
+						oauthErrSig.Set("应用配置已保存，但图标上传失败：" + formatAdminAPIError(iconErr))
+					}
+					return
+				}
+				clearPendingIcon()
+				oauthExistingIconURLSig.Set(strings.TrimSpace(saved.IconURL))
 				oauthModalOpen.Set(false)
 				pageErr.Set("")
 				if isEdit {
@@ -980,7 +1095,7 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							s.Gap(12),
 						).Children(func() {
 							ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(12)).Children(func() {
-								renderConnectorServiceIcon(app.Icon, app.Color, 32)
+								renderConnectorAppIcon(sh, app.ID, app.Name, app.IconURL, 32, 8)
 								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 										ui.Text(app.Name).Style(
@@ -1255,9 +1370,59 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		},
 		Body: func(_ ui.Element) {
 			// Block 1: Basic Info
-			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				modalSectionCaption("基本信息")
-				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+					// V6.2 App Icon Upload Row (48x48 r11 live preview + choose/replace + clear, zero dirty writes on Cancel)
+					ui.Column().Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+						ui.Text("应用图标").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(14), s.Padding(4, 0)).Children(func() {
+							ui.Dynamic(func() {
+								_ = oauthPendingIconVer.Get()
+								appID := oauthEditID.Get()
+								appName := oauthNameSig.Get()
+								existingURL := oauthExistingIconURLSig.Get()
+								rem := oauthPendingIconRemove.Get()
+								renderConnectorAppIconPreview(sh, appID, appName, existingURL, pendingIconBmp, rem, 48, 11)
+							})
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
+								ui.Dynamic(func() {
+									_ = oauthPendingIconVer.Get()
+									hasIcon := (len(pendingIconBytes) > 0 && !oauthPendingIconRemove.Get()) ||
+										(strings.TrimSpace(oauthExistingIconURLSig.Get()) != "" && !oauthPendingIconRemove.Get())
+									pickLabel := "选择图片"
+									if hasIcon {
+										pickLabel = "更换图片"
+									}
+									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+										ghostActionBtnDisabled(sh, pickLabel, nil, oauthSavingSig, pickOAuthAppIcon)
+										if hasIcon {
+											ghostActionBtnDisabled(sh, "清除", nil, oauthSavingSig, func() {
+												pendingIconBytes = nil
+												pendingIconContentType = ""
+												pendingIconBmp = nil
+												oauthPendingIconRemove.Set(true)
+												oauthIconErrSig.Set("")
+												oauthPendingIconVer.Set(oauthPendingIconVer.Peek() + 1)
+											})
+										}
+									})
+								})
+								ui.Text("支持 PNG、JPEG、WebP，大小不超过 2 MB").Style(
+									s.FontSize(11.5),
+									s.TextColor(textTertiaryColor()),
+								)
+								ui.Show(func() bool { return oauthIconErrSig.Get() != "" }, func() {
+									ui.Text(oauthIconErrSig).Style(
+										s.FontSize(12),
+										s.TextColor(s.Palette.Danger),
+										s.LineHeight(1.4),
+									)
+								})
+							})
+						})
+					})
+
 					ui.Field("名称", func() {
 						inp := ui.TextInput(oauthNameSig).
 							Placeholder("例如：Notion、GitHub、企业知识库").
@@ -1270,32 +1435,6 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 							Placeholder("例如：搜索与阅读页面，经确认后新建或追加内容").
 							Label("连接器应用用途说明").
 							Style(s.Width(s.Fill))
-					})
-
-					// 11-Color single row + 16-Icon 8x2 grid (reusing Bot palette & avatar presets)
-					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-						ui.Text("配色").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
-						renderBotColorSwatches(
-							oauthColorSig,
-							22,
-							8,
-							[][]botColorPreset{botColorPresets},
-							canvasSurfaceColor(),
-							nil,
-						)
-					})
-					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-						ui.Text("图标").Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
-						renderSceneSymbolGrid(
-							oauthIconSig,
-							oauthColorSig,
-							8,
-							0,
-							34,
-							20,
-							5,
-							nil,
-						)
 					})
 				})
 			})

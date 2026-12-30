@@ -3,26 +3,47 @@ package main
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
+	"github.com/eloxt/fairy/shared/textutil"
+)
+
+const searchModalDebounce = 200 * time.Millisecond
+
+type paletteItemKind uint8
+
+const (
+	paletteItemHeader paletteItemKind = iota
+	paletteItemBot
+	paletteItemMessage
+	paletteItemAction
 )
 
 type paletteItem struct {
-	ID          string
-	Title       string
-	Detail      string
-	Keywords    string
-	Group       string // "bots" | "messages" | "commands"
-	IsHeader    bool
-	IsBot       bool
-	AvatarIcon  string
-	AvatarColor string
+	ID           string
+	Kind         paletteItemKind
+	Title        string
+	Subtitle     string // stripped preview / message snippet
+	Meta         string // right-aligned time or shortcut chip
+	Keywords     string
+	Group        string // "bots" | "messages" | "commands"
+	IsHeader     bool
+	IsFirstGroup bool
+	BotID        string
+	AvatarIcon   string
+	AvatarColor  string
+	ActionSVG    *ui.SVG
+	ActionSF     string
 }
 
 func matchesPaletteQuery(it paletteItem, query string) bool {
@@ -30,7 +51,7 @@ func matchesPaletteQuery(it paletteItem, query string) bool {
 	if q == "" {
 		return true
 	}
-	hay := strings.ToLower(it.Title + " " + it.Detail + " " + it.Keywords)
+	hay := strings.ToLower(it.Title + " " + it.Subtitle + " " + it.Meta + " " + it.Keywords)
 	for _, term := range strings.Fields(q) {
 		if !strings.Contains(hay, term) {
 			return false
@@ -39,8 +60,34 @@ func matchesPaletteQuery(it paletteItem, query string) bool {
 	return true
 }
 
+func sortBotsByRecentActivity(bots []protocol.BotDTO) []protocol.BotDTO {
+	out := make([]protocol.BotDTO, len(bots))
+	copy(out, bots)
+	sort.SliceStable(out, func(i, j int) bool {
+		ti := out[i].LastMessageAt
+		tj := out[j].LastMessageAt
+		switch {
+		case ti != nil && tj != nil:
+			if !ti.Equal(*tj) {
+				return ti.After(*tj)
+			}
+		case ti != nil && tj == nil:
+			return true
+		case ti == nil && tj != nil:
+			return false
+		}
+		if out[i].IsPinned != out[j].IsPinned {
+			return out[i].IsPinned
+		}
+		return out[i].SortOrder < out[j].SortOrder
+	})
+	return out
+}
+
 func renderCommandPalette(sh *ShellUI) {
-	// Cmd/Ctrl+K opens the quick switcher & global message search palette
+	ctx := ui.Current()
+
+	// Cmd/Ctrl+K opens the independent Search modal
 	ui.Shortcut(ui.Cmd, ui.KeyK, func() {
 		if sh.App.Gate.Peek() != model.GateReady {
 			return
@@ -48,7 +95,33 @@ func renderCommandPalette(sh *ShellUI) {
 		sh.PaletteState.Open.Set(!sh.PaletteState.Open.Peek())
 	})
 
-	// Clear palette query when closed.
+	searching := ui.NewSignal(false)
+	var searchMu sync.Mutex
+	var debounceCancel func()
+	var reqCancel context.CancelFunc
+	var searchGen atomic.Uint64
+
+	cancelPendingSearch := func() {
+		searchGen.Add(1)
+		searchMu.Lock()
+		dc := debounceCancel
+		debounceCancel = nil
+		rc := reqCancel
+		reqCancel = nil
+		searchMu.Unlock()
+		if dc != nil {
+			dc()
+		}
+		if rc != nil {
+			rc()
+		}
+	}
+
+	ui.OnCleanup(func() {
+		cancelPendingSearch()
+	})
+
+	// Clear palette query and cancel pending search when closed.
 	openInit := false
 	ui.Watch(sh.PaletteState.Open.Get, func(open, _ bool) {
 		if !openInit {
@@ -56,141 +129,311 @@ func renderCommandPalette(sh *ShellUI) {
 			return
 		}
 		if !open {
+			cancelPendingSearch()
+			searching.Set(false)
+			sh.GlobalSearchHits.Set(nil)
 			sh.PaletteState.Query.Set("")
 		}
 	})
 
-	searching := ui.NewSignal(false)
-
-	// Watch palette query to execute live backend global message search
+	// Watch palette query with 200ms debounce and monotonic generation guard to execute
+	// live backend global message search without stale overwrites.
 	ui.Watch(func() string {
 		if !sh.PaletteState.Open.Get() {
 			return ""
 		}
 		return strings.TrimSpace(sh.PaletteState.Query.Get())
 	}, func(q, _ string) {
+		cancelPendingSearch()
 		if len([]rune(q)) < 2 {
 			searching.Set(false)
 			sh.GlobalSearchHits.Set(nil)
 			return
 		}
+		gen := searchGen.Add(1)
 		searching.Set(true)
-		go func(query string) {
-			resp, err := sh.App.Client.SearchMessages(context.Background(), query, nil, 12)
-			sh.App.RunOnUI(func() {
-				if strings.TrimSpace(sh.PaletteState.Query.Peek()) == query {
+
+		runFetch := func() {
+			if searchGen.Load() != gen || !sh.PaletteState.Open.Peek() || strings.TrimSpace(sh.PaletteState.Query.Peek()) != q {
+				return
+			}
+			baseCtx := sh.App.SessionContext()
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			reqCtx, cancel := context.WithCancel(baseCtx)
+			searchMu.Lock()
+			if searchGen.Load() != gen {
+				searchMu.Unlock()
+				cancel()
+				return
+			}
+			reqCancel = cancel
+			searchMu.Unlock()
+
+			go func(query string, expectedGen uint64, c context.Context, cf context.CancelFunc) {
+				defer cf()
+				resp, err := sh.App.Client.SearchMessages(c, query, nil, 12)
+				sh.App.RunOnUI(func() {
+					if searchGen.Load() != expectedGen {
+						return
+					}
+					if !sh.PaletteState.Open.Peek() || strings.TrimSpace(sh.PaletteState.Query.Peek()) != query {
+						return
+					}
 					searching.Set(false)
 					if err == nil {
 						sh.GlobalSearchHits.Set(resp.Hits)
+					} else {
+						sh.GlobalSearchHits.Set(nil)
 					}
-				}
+				})
+			}(q, gen, reqCtx, cancel)
+		}
+
+		var dc func()
+		if ctx != nil {
+			dc = ctx.After(searchModalDebounce, runFetch)
+		} else {
+			timer := time.AfterFunc(searchModalDebounce, func() {
+				sh.App.RunOnUI(runFetch)
 			})
-		}(q)
+			dc = func() { timer.Stop() }
+		}
+		searchMu.Lock()
+		if searchGen.Load() == gen {
+			debounceCancel = dc
+		} else if dc != nil {
+			dc()
+		}
+		searchMu.Unlock()
 	})
 
-	allItems := ui.NewMemoFunc(func() []paletteItem {
-		var out []paletteItem
-		for _, b := range sh.App.Bots.Get() {
-			out = append(out, paletteItem{
-				ID:          "bot:" + b.ID,
-				Title:       b.Name,
-				Detail:      "切换到助手对话",
-				Keywords:    b.Name + " bot 助手",
-				Group:       "bots",
-				IsBot:       true,
-				AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
-				AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
-			})
+	botLookupMemo := ui.NewMemoFunc(func() map[string]protocol.BotDTO {
+		all := sh.App.Bots.Get()
+		m := make(map[string]protocol.BotDTO, len(all))
+		for _, b := range all {
+			m[b.ID] = b
 		}
-
-		for _, hit := range sh.GlobalSearchHits.Get() {
-			out = append(out, paletteItem{
-				ID:       fmt.Sprintf("msg:%s:%d", hit.Message.BotID, hit.Message.Seq),
-				Title:    fmt.Sprintf("消息 [%s #%d] %s", hit.BotName, hit.Message.Seq, truncateText(hit.Snippet, 42)),
-				Detail:   formatShortTime(hit.Message.CreatedAt),
-				Keywords: hit.Snippet + " " + hit.BotName + " " + hit.Message.Content,
-				Group:    "messages",
-			})
-		}
-
-		out = append(out,
-			paletteItem{
-				ID:       "action:new_bot",
-				Title:    "新建助手",
-				Detail:   sh.ShortcutLabel("⌘N", "Ctrl+N"),
-				Keywords: "new create bot 新建 助手",
-				Group:    "commands",
-			},
-			paletteItem{
-				ID:       "action:find",
-				Title:    "在当前对话中查找",
-				Detail:   sh.ShortcutLabel("⌘F", "Ctrl+F"),
-				Keywords: "find search chat 查找 搜索 对话",
-				Group:    "commands",
-			},
-			paletteItem{
-				ID:       "action:toggle_sidebar",
-				Title:    "切换左栏图标模式",
-				Detail:   sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
-				Keywords: "sidebar compact rail 左侧栏 仅图标 展开",
-				Group:    "commands",
-			},
-			paletteItem{
-				ID:       "action:toggle_inspector",
-				Title:    "切换右侧栏",
-				Detail:   sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\"),
-				Keywords: "inspector memory 记忆 面板",
-				Group:    "commands",
-			},
-			paletteItem{
-				ID:       "action:settings",
-				Title:    "打开设置",
-				Detail:   sh.ShortcutLabel("⌘,", "Ctrl+,"),
-				Keywords: "settings usage profile 设置 用量 画像",
-				Group:    "commands",
-			},
-		)
-		if u := sh.App.CurrentUser.Get(); u != nil && u.Role.IsAdmin() {
-			out = append(out, paletteItem{
-				ID:       "action:admin",
-				Title:    "打开管理后台",
-				Detail:   "模型、用户、系统与全站用量",
-				Keywords: "admin owner 管理 后台 审核 模型",
-				Group:    "commands",
-			})
-		}
-		return out
+		return m
 	}, nil)
 
 	filteredItems := ui.NewMemoFunc(func() []paletteItem {
-		q := sh.PaletteState.Query.Get()
-		src := allItems.Get()
-		var bots, msgs, cmds []paletteItem
-		for _, it := range src {
-			if !matchesPaletteQuery(it, q) {
-				continue
+		q := strings.TrimSpace(sh.PaletteState.Query.Get())
+		allBots := sh.App.Bots.Get()
+		botMap := botLookupMemo.Get()
+		hits := sh.GlobalSearchHits.Get()
+
+		// Build quick actions (V6.2 core 5 + sidebar/inspector quick commands)
+		actions := []paletteItem{
+			{
+				ID:        "action:new_bot",
+				Kind:      paletteItemAction,
+				Title:     "新建助手",
+				Meta:      sh.ShortcutLabel("⌘N", "Ctrl+N"),
+				Keywords:  "new create bot 新建 助手",
+				Group:     "commands",
+				ActionSVG: svgPlus,
+				ActionSF:  "plus",
+			},
+			{
+				ID:        "action:connections",
+				Kind:      paletteItemAction,
+				Title:     "连接",
+				Keywords:  "connections oauth mcp 外部服务 连接 常用服务 自定义连接",
+				Group:     "commands",
+				ActionSVG: svgLayoutGrid,
+				ActionSF:  "square.grid.2x2",
+			},
+			{
+				ID:        "action:settings",
+				Kind:      paletteItemAction,
+				Title:     "设置",
+				Meta:      sh.ShortcutLabel("⌘,", "Ctrl+,"),
+				Keywords:  "settings general account memory usage permissions 设置 通用 账号 记忆 用量 权限 画像",
+				Group:     "commands",
+				ActionSVG: svgSettings,
+				ActionSF:  "gearshape",
+			},
+			{
+				ID:        "action:find",
+				Kind:      paletteItemAction,
+				Title:     "当前对话查找",
+				Meta:      sh.ShortcutLabel("⌘F", "Ctrl+F"),
+				Keywords:  "find search chat 查找 搜索 对话 在当前对话中查找",
+				Group:     "commands",
+				ActionSVG: svgSearch,
+				ActionSF:  "magnifyingglass",
+			},
+			{
+				ID:        "action:toggle_sidebar",
+				Kind:      paletteItemAction,
+				Title:     "切换左栏图标模式",
+				Meta:      sh.ShortcutLabel("⌘\\", "Ctrl+\\"),
+				Keywords:  "sidebar compact rail 左侧栏 仅图标 展开",
+				Group:     "commands",
+				ActionSVG: svgLayoutGrid,
+				ActionSF:  "sidebar.left",
+			},
+			{
+				ID:        "action:toggle_inspector",
+				Kind:      paletteItemAction,
+				Title:     "切换右侧栏",
+				Meta:      sh.ShortcutLabel("⌘⇧\\", "Ctrl+Shift+\\"),
+				Keywords:  "inspector memory 记忆 面板 右侧栏",
+				Group:     "commands",
+				ActionSVG: svgSparkles,
+				ActionSF:  "sidebar.right",
+			},
+		}
+		if u := sh.App.CurrentUser.Get(); u != nil && u.Role.IsAdmin() {
+			actions = append(actions, paletteItem{
+				ID:        "action:admin",
+				Kind:      paletteItemAction,
+				Title:     "管理后台",
+				Keywords:  "admin owner 管理 后台 审核 模型 用户 连接",
+				Group:     "commands",
+				ActionSVG: svgShield,
+				ActionSF:  "shield",
+			})
+		}
+
+		// Empty query state: 最近活跃助手 (up to 6) + 快捷操作
+		if q == "" {
+			recent := sortBotsByRecentActivity(allBots)
+			if len(recent) > 6 {
+				recent = recent[:6]
 			}
-			switch it.Group {
-			case "bots":
-				bots = append(bots, it)
-			case "messages":
-				msgs = append(msgs, it)
-			default:
-				cmds = append(cmds, it)
+			out := make([]paletteItem, 0, len(recent)+len(actions)+2)
+			firstGroup := true
+			if len(recent) > 0 {
+				out = append(out, paletteItem{
+					ID:           "hdr:recent_bots",
+					Kind:         paletteItemHeader,
+					Title:        "最近活跃助手",
+					IsHeader:     true,
+					IsFirstGroup: firstGroup,
+				})
+				firstGroup = false
+				for _, b := range recent {
+					preview := textutil.StripMarkdownForPreview(b.LastMessagePreview)
+					out = append(out, paletteItem{
+						ID:          "bot:" + b.ID,
+						Kind:        paletteItemBot,
+						Title:       b.Name,
+						Subtitle:    preview,
+						Keywords:    b.Name + " " + preview + " bot 助手",
+						Group:       "bots",
+						BotID:       b.ID,
+						AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
+						AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
+					})
+				}
+			}
+			if len(actions) > 0 {
+				out = append(out, paletteItem{
+					ID:           "hdr:commands",
+					Kind:         paletteItemHeader,
+					Title:        "快捷操作",
+					IsHeader:     true,
+					IsFirstGroup: firstGroup,
+				})
+				out = append(out, actions...)
+			}
+			return out
+		}
+
+		// Non-empty query state: 助手 + 历史消息 + 快捷操作
+		var matchedBots, matchedMsgs, matchedCmds []paletteItem
+		for _, b := range allBots {
+			preview := textutil.StripMarkdownForPreview(b.LastMessagePreview)
+			it := paletteItem{
+				ID:          "bot:" + b.ID,
+				Kind:        paletteItemBot,
+				Title:       b.Name,
+				Subtitle:    preview,
+				Keywords:    b.Name + " " + preview + " bot 助手",
+				Group:       "bots",
+				BotID:       b.ID,
+				AvatarIcon:  protocol.NormalizeBotAvatarIcon(b.AvatarIcon),
+				AvatarColor: protocol.NormalizeBotAvatarColor(b.AvatarColor),
+			}
+			if matchesPaletteQuery(it, q) {
+				matchedBots = append(matchedBots, it)
 			}
 		}
-		out := make([]paletteItem, 0, len(bots)+len(msgs)+len(cmds)+3)
-		if len(bots) > 0 {
-			out = append(out, paletteItem{ID: "hdr:bots", Title: "助手", IsHeader: true})
-			out = append(out, bots...)
+
+		for _, hit := range hits {
+			snippet := textutil.StripMarkdownForPreview(hit.Snippet)
+			if snippet == "" {
+				snippet = textutil.StripMarkdownForPreview(hit.Message.Content)
+			}
+			botName := strings.TrimSpace(hit.BotName)
+			iconID := protocol.DefaultBotAvatarIcon
+			colorID := protocol.DefaultBotAvatarColor
+			if b, ok := botMap[hit.Message.BotID]; ok {
+				if botName == "" {
+					botName = b.Name
+				}
+				iconID = protocol.NormalizeBotAvatarIcon(b.AvatarIcon)
+				colorID = protocol.NormalizeBotAvatarColor(b.AvatarColor)
+			}
+			if botName == "" {
+				botName = "助手"
+			}
+			matchedMsgs = append(matchedMsgs, paletteItem{
+				ID:          fmt.Sprintf("msg:%s:%d", hit.Message.BotID, hit.Message.Seq),
+				Kind:        paletteItemMessage,
+				Title:       botName,
+				Subtitle:    snippet,
+				Meta:        formatShortTime(hit.Message.CreatedAt),
+				Keywords:    snippet + " " + botName,
+				Group:       "messages",
+				BotID:       hit.Message.BotID,
+				AvatarIcon:  iconID,
+				AvatarColor: colorID,
+			})
 		}
-		if len(msgs) > 0 {
-			out = append(out, paletteItem{ID: "hdr:messages", Title: "历史消息", IsHeader: true})
-			out = append(out, msgs...)
+
+		for _, act := range actions {
+			if matchesPaletteQuery(act, q) {
+				matchedCmds = append(matchedCmds, act)
+			}
 		}
-		if len(cmds) > 0 {
-			out = append(out, paletteItem{ID: "hdr:commands", Title: "快捷命令", IsHeader: true})
-			out = append(out, cmds...)
+
+		out := make([]paletteItem, 0, len(matchedBots)+len(matchedMsgs)+len(matchedCmds)+3)
+		firstGroup := true
+		if len(matchedBots) > 0 {
+			out = append(out, paletteItem{
+				ID:           "hdr:bots",
+				Kind:         paletteItemHeader,
+				Title:        "助手",
+				IsHeader:     true,
+				IsFirstGroup: firstGroup,
+			})
+			firstGroup = false
+			out = append(out, matchedBots...)
+		}
+		if len(matchedMsgs) > 0 {
+			out = append(out, paletteItem{
+				ID:           "hdr:messages",
+				Kind:         paletteItemHeader,
+				Title:        "历史消息",
+				IsHeader:     true,
+				IsFirstGroup: firstGroup,
+			})
+			firstGroup = false
+			out = append(out, matchedMsgs...)
+		}
+		if len(matchedCmds) > 0 {
+			out = append(out, paletteItem{
+				ID:           "hdr:commands",
+				Kind:         paletteItemHeader,
+				Title:        "快捷操作",
+				IsHeader:     true,
+				IsFirstGroup: firstGroup,
+			})
+			out = append(out, matchedCmds...)
 		}
 		return out
 	}, nil)
@@ -213,6 +456,8 @@ func renderCommandPalette(sh *ShellUI) {
 			}
 		case id == "action:new_bot":
 			sh.NewBotDialogOpen.Set(true)
+		case id == "action:connections":
+			sh.OpenConnectionsModal()
 		case id == "action:find":
 			if sh.ActiveRoute.Peek() != RouteChat {
 				return
@@ -233,7 +478,6 @@ func renderCommandPalette(sh *ShellUI) {
 			go func() {
 				sessCtx := sh.App.SessionContext()
 				_ = sh.App.LoadMemoryScope(sessCtx, protocol.MemoryScopeGlobal, nil)
-				_, _ = sh.App.LoadConnectionsOverview(sessCtx)
 				_ = sh.App.LoadMyUsage(sessCtx)
 			}()
 		case id == "action:admin":
@@ -245,26 +489,21 @@ func renderCommandPalette(sh *ShellUI) {
 
 	label := sh.PaletteState.Label
 	if label == "" {
-		label = "快速切换与全局消息搜索"
+		label = "搜索"
 	}
 	placeholder := sh.PaletteState.Placeholder
 	if placeholder == "" {
-		placeholder = "搜索助手、命令或历史消息…"
+		placeholder = "搜索助手、历史消息或操作…"
 	}
-	emptyText := sh.PaletteState.EmptyText
-	if emptyText == "" {
-		emptyText = "未找到匹配的助手或消息"
-	}
-	listHeight := sh.PaletteState.Height
-	if listHeight <= 0 {
-		listHeight = 340
+	baseListHeight := sh.PaletteState.Height
+	if baseListHeight <= 0 {
+		baseListHeight = 420
 	}
 
-	// A-14: V6.1 Spotlight Command Palette (LG 560, 16% top golden anchor, 200ms motion,
-	// section headers, centered empty state with zero 340px hole, 28px keyboard hint bar)
+	// V6.2 Independent Search Modal (620px width, 420px list max height / 60vh clamp, 16% top golden anchor)
 	fairyModal(sh, ModalSpec{
 		Open:          sh.PaletteState.Open,
-		Size:          ModalSizeLG,
+		Size:          ModalSizeSearch,
 		A11yLabel:     label,
 		NoHeader:      true,
 		HideClose:     true,
@@ -273,10 +512,10 @@ func renderCommandPalette(sh *ShellUI) {
 			s.Justify(s.Start),
 			s.Align(s.Center),
 			s.Dynamic(func() s.Attr {
-				ctx := ui.Current()
+				c := ui.Current()
 				topPad := float32(110)
-				if ctx != nil {
-					if winH := ctx.Size().Get().Height; winH > 0 {
+				if c != nil {
+					if winH := c.Size().Get().Height; winH > 0 {
 						topPad = winH * 0.16
 						if topPad < 24 {
 							topPad = 24
@@ -310,7 +549,43 @@ func renderCommandPalette(sh *ShellUI) {
 				return ""
 			})
 
-			var list *ui.ListElement[paletteItem, string]
+			scrollState := ui.NewScrollState()
+			var scrollEl ui.Element
+			var inputEl ui.Element
+			var rowMu sync.Mutex
+			rowEls := make(map[string]ui.Element)
+
+			scrollActiveIntoView := func(id string) {
+				if !scrollEl.Valid() || id == "" {
+					return
+				}
+				rowMu.Lock()
+				el := rowEls[id]
+				rowMu.Unlock()
+				if !el.Valid() {
+					return
+				}
+				svRect := scrollEl.Bounds()
+				elRect := el.Bounds()
+				if svRect.H <= 0 || elRect.H <= 0 {
+					return
+				}
+				curY := scrollState.Y()
+				if elRect.Y < svRect.Y {
+					nextY := curY - (svRect.Y - elRect.Y) - 6
+					if nextY < 0 {
+						nextY = 0
+					}
+					scrollState.ScrollTo(0, nextY)
+				} else if elRect.Y+elRect.H > svRect.Y+svRect.H {
+					nextY := curY + ((elRect.Y + elRect.H) - (svRect.Y + svRect.H)) + 6
+					if maxY := scrollState.MaxY(); nextY > maxY {
+						nextY = maxY
+					}
+					scrollState.ScrollTo(0, nextY)
+				}
+			}
+
 			step := func(delta int) {
 				items := filteredItems.Peek()
 				if len(items) == 0 {
@@ -325,12 +600,10 @@ func renderCommandPalette(sh *ShellUI) {
 					}
 				}
 				if idx < 0 {
-					for i, it := range items {
+					for _, it := range items {
 						if !it.IsHeader {
 							selectedID.Set(it.ID)
-							if list != nil {
-								list.ScrollTo(i, 0)
-							}
+							scrollActiveIntoView(it.ID)
 							return
 						}
 					}
@@ -351,7 +624,6 @@ func renderCommandPalette(sh *ShellUI) {
 					next += dir
 				}
 				if next < 0 || next >= len(items) || items[next].IsHeader {
-					// Fallback reverse scan
 					next = idx + delta
 					if next < 0 {
 						next = 0
@@ -365,17 +637,15 @@ func renderCommandPalette(sh *ShellUI) {
 				}
 				if next >= 0 && next < len(items) && !items[next].IsHeader {
 					selectedID.Set(items[next].ID)
-					if list != nil {
-						list.ScrollTo(next, 0)
-					}
+					scrollActiveIntoView(items[next].ID)
 				}
 			}
 
-			// Spotlight-grade borderless top search header + 0.5dip bottom hairline
+			// Top search input row (52px height, 16px h-pad, 10px gap, 0.5dip bottom hairline)
 			field := ui.Row().Style(
 				s.Width(s.Fill),
-				s.Height(46),
-				s.Padding(0, 14),
+				s.Height(52),
+				s.Padding(0, 16),
 				s.Align(s.Center),
 				s.Gap(10),
 				s.BorderWidth(0, 0, 0.5, 0),
@@ -383,7 +653,7 @@ func renderCommandPalette(sh *ShellUI) {
 				s.NoShrink(true),
 			)
 			field.Children(func() {
-				renderIcon(sh, "magnifyingglass", svgSearch, 15, textTertiaryColor())
+				renderIcon(sh, "magnifyingglass", svgSearch, 16, s.Palette.TextMuted)
 				in := ui.TextInput(sh.PaletteState.Query).
 					Placeholder(placeholder).
 					OnSubmit(func() {
@@ -400,17 +670,50 @@ func renderCommandPalette(sh *ShellUI) {
 					s.BorderWidth(0),
 					s.Radius(0),
 					s.Padding(0),
-					s.FontSize(14),
+					s.FontSize(15),
 					s.Hover(s.Background(s.Transparent)),
 					s.Focused(s.BorderWidth(0), s.Background(s.Transparent)),
 				).Focus()
+				inputEl = in.Element
 
-				ui.Show(searching, func() {
-					ui.Text("搜索中…").Style(
-						s.FontSize(11.5),
-						s.TextColor(textTertiaryColor()),
-						s.NoShrink(true),
-					)
+				// Right dynamic slot: searching indicator OR 20x20 clear button
+				ui.Dynamic(func() {
+					if searching.Get() {
+						ui.Text("搜索中…").Style(
+							s.FontSize(12),
+							s.TextColor(s.Palette.TextMuted),
+							s.NoShrink(true),
+						)
+						return
+					}
+					if sh.PaletteState.Query.Get() != "" {
+						ui.ButtonBase().
+							Label("清除搜索").
+							Tooltip("清除搜索").
+							Style(
+								s.Size(20),
+								s.Radius(999),
+								s.Background(subtleFillColor()),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.NoShrink(true),
+								s.Hover(s.Background(hoverSurfaceColor())),
+								pressScaleAttr(),
+								ui.Animate(&ui.Transition{Colors: true, Pose: true, Animation: animPress120}),
+							).
+							OnClick(func() {
+								cancelPendingSearch()
+								searching.Set(false)
+								sh.GlobalSearchHits.Set(nil)
+								sh.PaletteState.Query.Set("")
+								if inputEl.Valid() {
+									inputEl.Focus()
+								}
+							}).
+							Children(func() {
+								renderIcon(sh, "xmark", svgClose, 11, s.Palette.TextMuted)
+							})
+					}
 				})
 			})
 			field.OnKey(func(k ui.KeyEvent) bool {
@@ -432,112 +735,265 @@ func renderCommandPalette(sh *ShellUI) {
 				return true
 			})
 
-			isShortcutChip := func(detail string) bool {
-				return strings.Contains(detail, "⌘") || strings.HasPrefix(detail, "Ctrl+")
+			isShortcutChip := func(meta string) bool {
+				return strings.Contains(meta, "⌘") || strings.HasPrefix(meta, "Ctrl+")
 			}
 
-			// Fix 340px empty-hole bug: swap list with centered compact empty state when 0 matches
+			// List stage: max height min(420, 60vh)
+			listStageHeightAttr := s.Dynamic(func() s.Attr {
+				maxH := baseListHeight
+				if c := ui.Current(); c != nil {
+					if winH := c.Size().Get().Height; winH > 0 {
+						if capH := winH * 0.60; capH < maxH {
+							maxH = capH
+						}
+					}
+				}
+				if maxH < 160 {
+					maxH = 160
+				}
+				return s.MaxHeight(maxH)
+			})
+
+			// Empty / async loading stage centered cleanly (zero 340px hole)
 			ui.Show(func() bool { return len(filteredItems.Get()) == 0 }, func() {
-				ui.Column().Label("命令面板空态").Style(
+				ui.Column().Label("搜索结果空态").Style(
 					s.Width(s.Fill),
-					s.Height(140),
+					s.Height(180),
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					s.Gap(8),
 					s.Padding(16),
 				).Children(func() {
-					renderIcon(sh, "magnifyingglass", svgSearch, 20, textTertiaryColor())
-					ui.Text(emptyText).Role(ui.RoleStatus).Style(
-						s.TextColor(s.Palette.TextMuted),
-						s.FontSize(12.5),
-					)
+					ui.Dynamic(func() {
+						if searching.Get() {
+							ui.Text("正在搜索历史消息…").Role(ui.RoleStatus).Style(
+								s.TextColor(s.Palette.TextMuted),
+								s.FontSize(12.5),
+							)
+							return
+						}
+						renderIcon(sh, "magnifyingglass", svgSearch, 20, textTertiaryColor())
+						q := strings.TrimSpace(sh.PaletteState.Query.Get())
+						msg := "未找到匹配的助手或消息"
+						if q != "" {
+							msg = fmt.Sprintf("未找到与「%s」匹配的助手或消息", q)
+						}
+						ui.Text(msg).Role(ui.RoleStatus).Style(
+							s.TextColor(s.Palette.TextMuted),
+							s.FontSize(12.5),
+							s.TextAlign(s.Center),
+						)
+					})
 				})
 			}, func() {
-				list = ui.List(filteredItems, func(it paletteItem) string { return it.ID }, func(it paletteItem, row ui.ListRow) {
-					if it.IsHeader {
-						row.Element().Style(
-							s.Background(s.Transparent),
-							s.Hover(s.Background(s.Transparent)),
-							s.Padding(6, 10, 2, 10),
-						)
-						ui.Text(it.Title).Style(
-							s.FontSize(11),
-							s.FontWeight(s.Semibold),
-							s.TextColor(textTertiaryColor()),
-							s.LetterSpacing(0.04),
-						)
-						return
-					}
-					row.Element().OnClick(func() { chooseItem(it.ID) }).Style(
-						s.Dynamic(func() s.Attr {
-							if activeIDMemo.Get() == it.ID {
-								return s.Background(sidebarSelectedBg())
+				sv := ui.ScrollView().TrackScroll(scrollState).Label("搜索结果列表").Style(
+					s.Width(s.Fill),
+					s.Grow(1),
+					s.MinHeight(0),
+					listStageHeightAttr,
+				)
+				scrollEl = sv
+				ui.OnCleanup(func() { scrollEl = ui.Element{} })
+				sv.Children(func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Padding(6, 8),
+						s.Align(s.Stretch),
+					).Children(func() {
+						ui.For(filteredItems, func(it paletteItem) string { return it.ID }, func(it paletteItem) {
+							if it.IsHeader {
+								topMargin := float32(4)
+								if it.IsFirstGroup {
+									topMargin = 0
+								}
+								ui.Row().Style(
+									s.Width(s.Fill),
+									s.Height(28),
+									s.MarginTop(topMargin),
+									s.Padding(8, 10, 4, 10),
+									s.Align(s.Center),
+									s.NoShrink(true),
+								).Children(func() {
+									ui.Text(it.Title).Style(
+										s.FontSize(11.5),
+										s.FontWeight(s.Semibold),
+										s.TextColor(s.Palette.TextMuted),
+										s.LetterSpacing(0.04),
+									)
+								})
+								return
 							}
-							return s.Background(s.Transparent)
-						}),
-					)
-					if it.IsBot {
-						renderBotAvatarView(BotAvatarProps{
-							BotID:    strings.TrimPrefix(it.ID, "bot:"),
-							IconID:   it.AvatarIcon,
-							ColorID:  it.AvatarColor,
-							BoxSize:  20,
-							IconSize: 20,
-							Scene:    AvatarScenePalette,
-						})
-					}
-					ui.Text(it.Title).Style(
-						s.Grow(1),
-						s.MinWidth(0),
-						s.FontSize(13),
-						s.FontWeight(s.Medium),
-						s.TextColor(s.Palette.Text),
-						s.SingleLine(true),
-					)
-					if it.Detail != "" {
-						if isShortcutChip(it.Detail) {
-							ui.Box().Style(
-								s.Height(20),
-								s.Padding(0, 6),
-								s.Radius(5),
-								s.Background(subtleFillColor()),
-								s.BorderWidth(0.5),
-								s.BorderColor(hairlineSubtleColor()),
-								s.Align(s.Center),
-								s.Justify(s.Center),
-								s.NoShrink(true),
-							).Children(func() {
-								ui.Text(it.Detail).Style(
-									s.Font("monospace"),
-									s.FontSize(11),
-									s.FontWeight(s.Medium),
-									s.TextColor(s.Palette.TextMuted),
-									tnumAttr(),
-								)
+
+							var rowHeight float32
+							var rowPad s.Attr
+							switch it.Kind {
+							case paletteItemBot:
+								rowHeight = 48
+								rowPad = s.Padding(6, 10)
+							case paletteItemMessage:
+								rowHeight = 52
+								rowPad = s.Padding(7, 10)
+							default:
+								rowHeight = 36
+								rowPad = s.Padding(0, 10)
+							}
+
+							row := ui.Row().
+								Label(it.Title).
+								Style(
+									s.Width(s.Fill),
+									s.Height(rowHeight),
+									rowPad,
+									s.Gap(10),
+									s.Radius(8),
+									s.Align(s.Center),
+									s.NoShrink(true),
+									s.Hover(s.Background(hoverSurfaceColor())),
+									s.Dynamic(func() s.Attr {
+										if activeIDMemo.Get() == it.ID {
+											return s.Background(sidebarSelectedBg())
+										}
+										return s.Background(s.Transparent)
+									}),
+								).
+								OnClick(func() { chooseItem(it.ID) })
+
+							rowMu.Lock()
+							rowEls[it.ID] = row
+							rowMu.Unlock()
+							ui.OnCleanup(func() {
+								rowMu.Lock()
+								delete(rowEls, it.ID)
+								rowMu.Unlock()
 							})
-						} else {
-							ui.Text(it.Detail).Style(
-								s.FontSize(11.5),
-								s.TextColor(textTertiaryColor()),
-								s.SingleLine(true),
-								s.NoShrink(true),
-								tnumAttr(),
-							)
-						}
-					}
-				}).
-					RowHeight(34).
-					RowLabel(func(it paletteItem) string { return it.Title }).
-					RowStyle(s.Of(
-						s.Direction(s.Horizontal),
-						s.Align(s.Center),
-						s.Gap(9),
-						s.Padding(0, 10),
-						s.Radius(7),
-						s.Hover(s.Background(hoverSurfaceColor())),
-					))
-				list.KeepFocus()
-				list.Label(label).Style(s.Width(s.Fill), s.Grow(1), s.MaxHeight(listHeight), s.MinHeight(0), s.Padding(6))
+
+							row.Children(func() {
+								switch it.Kind {
+								case paletteItemBot:
+									renderBotAvatarView(BotAvatarProps{
+										BotID:    it.BotID,
+										IconID:   it.AvatarIcon,
+										ColorID:  it.AvatarColor,
+										BoxSize:  32,
+										IconSize: 32,
+										Scene:    AvatarScenePalette,
+									})
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+										ui.Text(it.Title).Style(
+											s.FontSize(13.5),
+											s.FontWeight(s.Medium),
+											s.TextColor(s.Palette.Text),
+											s.SingleLine(true),
+											s.MinWidth(0),
+										)
+										if it.Subtitle != "" {
+											ui.Text(it.Subtitle).Style(
+												s.FontSize(12),
+												s.TextColor(s.Palette.TextMuted),
+												s.SingleLine(true),
+												s.MinWidth(0),
+											)
+										}
+									})
+								case paletteItemMessage:
+									renderBotAvatarView(BotAvatarProps{
+										BotID:    it.BotID,
+										IconID:   it.AvatarIcon,
+										ColorID:  it.AvatarColor,
+										BoxSize:  28,
+										IconSize: 28,
+										Scene:    AvatarScenePalette,
+									})
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+										ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+											ui.Text(it.Title).Style(
+												s.FontSize(12.5),
+												s.FontWeight(s.Medium),
+												s.TextColor(s.Palette.Text),
+												s.SingleLine(true),
+												s.Grow(1),
+												s.MinWidth(0),
+											)
+											if it.Meta != "" {
+												ui.Text(it.Meta).Style(
+													s.FontSize(11.5),
+													s.TextColor(s.Palette.TextMuted),
+													s.SingleLine(true),
+													s.NoShrink(true),
+													tnumAttr(),
+												)
+											}
+										})
+										if it.Subtitle != "" {
+											ui.Text(it.Subtitle).Style(
+												s.FontSize(12.5),
+												s.TextColor(s.Palette.TextMuted),
+												s.SingleLine(true),
+												s.MinWidth(0),
+											)
+										}
+									})
+								default:
+									// Quick action row: 24x24 r6 modalWell icon box + 13px Medium title + shortcut chip
+									ui.Box().Style(
+										s.Size(24),
+										s.Radius(6),
+										s.Background(modalWellBgColor()),
+										s.Align(s.Center),
+										s.Justify(s.Center),
+										s.NoShrink(true),
+									).Children(func() {
+										ic := it.ActionSVG
+										if ic == nil {
+											ic = svgSparkles
+										}
+										renderIcon(sh, it.ActionSF, ic, 13, s.Palette.TextMuted)
+									})
+									ui.Text(it.Title).Style(
+										s.Grow(1),
+										s.MinWidth(0),
+										s.FontSize(13),
+										s.FontWeight(s.Medium),
+										s.TextColor(s.Palette.Text),
+										s.SingleLine(true),
+									)
+									if it.Meta != "" {
+										if isShortcutChip(it.Meta) {
+											ui.Box().Style(
+												s.Height(20),
+												s.Padding(0, 6),
+												s.Radius(5),
+												s.Background(subtleFillColor()),
+												s.BorderWidth(0.5),
+												s.BorderColor(hairlineSubtleColor()),
+												s.Align(s.Center),
+												s.Justify(s.Center),
+												s.NoShrink(true),
+											).Children(func() {
+												ui.Text(it.Meta).Style(
+													s.Font("monospace"),
+													s.FontSize(11),
+													s.FontWeight(s.Medium),
+													s.TextColor(s.Palette.TextMuted),
+													tnumAttr(),
+												)
+											})
+										} else {
+											ui.Text(it.Meta).Style(
+												s.FontSize(11.5),
+												s.TextColor(textTertiaryColor()),
+												s.SingleLine(true),
+												s.NoShrink(true),
+												tnumAttr(),
+											)
+										}
+									}
+								}
+							})
+						})
+					})
+				})
 			})
 
 			// 28px keyboard shortcut hint footer bar
@@ -554,7 +1010,13 @@ func renderCommandPalette(sh *ShellUI) {
 			).Children(func() {
 				ui.Text("↑↓ 选择 · ↵ 打开 · Esc 关闭").Style(
 					s.FontSize(11),
-					s.TextColor(textTertiaryColor()),
+					s.TextColor(s.Palette.TextMuted),
+				)
+				ui.Text(sh.ShortcutLabel("⌘K · ⌘⇧F", "Ctrl+K · Ctrl+Shift+F")).Style(
+					s.Font("monospace"),
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+					tnumAttr(),
 				)
 			})
 		},

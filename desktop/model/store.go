@@ -216,6 +216,13 @@ func (s *LocalStore) migrate() error {
 			data BLOB NOT NULL,
 			updated_at INTEGER NOT NULL
 		);`,
+		`CREATE TABLE IF NOT EXISTS cached_connector_icons (
+			app_id TEXT PRIMARY KEY,
+			icon_url TEXT NOT NULL DEFAULT '',
+			etag TEXT NOT NULL DEFAULT '',
+			data BLOB NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
 		`CREATE TABLE IF NOT EXISTS cached_attachment_thumbs (
 			user_id TEXT NOT NULL,
 			bot_id TEXT NOT NULL DEFAULT '',
@@ -881,6 +888,37 @@ func (s *LocalStore) DeleteUserAvatar(userID string) error {
 		return nil
 	}
 	_, err := s.db.Exec(`DELETE FROM cached_user_avatars WHERE user_id = ?`, userID)
+	return err
+}
+
+func (s *LocalStore) SaveConnectorIcon(appID, iconURL, etag string, data []byte) error {
+	if strings.TrimSpace(appID) == "" || len(data) == 0 {
+		return nil
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO cached_connector_icons(app_id, icon_url, etag, data, updated_at) VALUES(?, ?, ?, ?, ?)
+		 ON CONFLICT(app_id) DO UPDATE SET icon_url=excluded.icon_url, etag=excluded.etag, data=excluded.data, updated_at=excluded.updated_at`,
+		strings.TrimSpace(appID), strings.TrimSpace(iconURL), strings.TrimSpace(etag), data, time.Now().UTC().Unix(),
+	)
+	return err
+}
+
+func (s *LocalStore) LoadConnectorIcon(appID string) (iconURL, etag string, data []byte, err error) {
+	if strings.TrimSpace(appID) == "" {
+		return "", "", nil, nil
+	}
+	err = s.db.QueryRow(`SELECT icon_url, etag, data FROM cached_connector_icons WHERE app_id = ?`, strings.TrimSpace(appID)).Scan(&iconURL, &etag, &data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil, nil
+	}
+	return iconURL, etag, data, err
+}
+
+func (s *LocalStore) DeleteConnectorIcon(appID string) error {
+	if strings.TrimSpace(appID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM cached_connector_icons WHERE app_id = ?`, strings.TrimSpace(appID))
 	return err
 }
 

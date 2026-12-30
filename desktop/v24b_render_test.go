@@ -71,23 +71,23 @@ func TestHeadlessV24B_SettingsSixTabsLocalToolsFiveSectionsAndModals(t *testing.
 	}, 1360, 1200)
 	tt.Advance(80 * time.Millisecond)
 
-	// 1. Settings left rail must expose all 6 tabs.
-	for _, tab := range []string{"账号", "连接", "本机工具", "通用", "全局画像", "用量"} {
+	// 1. Settings left rail must expose the V2.20 5 tabs: 通用 / 账号 / 记忆 / 用量 / 权限.
+	for _, tab := range []string{"通用", "账号", "记忆", "用量", "权限"} {
 		if !tt.HasText(tab) {
-			t.Fatalf("expected 6-tab settings rail item %q, texts=%v", tab, tt.Texts())
+			t.Fatalf("expected 5-tab settings rail item %q, texts=%v", tab, tt.Texts())
 		}
 	}
 
-	// Switch to 本机工具 tab.
-	if err := tt.Click("本机工具"); err != nil {
-		t.Fatalf("click 本机工具 tab: %v", err)
+	// Switch to 权限 tab.
+	if err := tt.Click("权限"); err != nil {
+		t.Fatalf("click 权限 tab: %v", err)
 	}
 	tt.Advance(60 * time.Millisecond)
 
-	// 2. All 5 sections must render.
-	for _, sec := range []string{"授权模式", "屏幕与剪贴板", "本机文件", "快捷操作", "进阶能力"} {
+	// 2. All 4 V2.20 sections must render.
+	for _, sec := range []string{"授权模式", "瞬时悬浮问感知", "屏幕与剪贴板", "操作"} {
 		if !tt.HasText(sec) {
-			t.Fatalf("expected local tools section %q, texts=%v", sec, tt.Texts())
+			t.Fatalf("expected permissions section %q, texts=%v", sec, tt.Texts())
 		}
 	}
 
@@ -151,23 +151,24 @@ func TestHeadlessV24B_SettingsSixTabsLocalToolsFiveSectionsAndModals(t *testing.
 		t.Fatalf("expected authorized dir removed, got %v", sh.App.LocalTools.Peek().AuthorizedDirs)
 	}
 
-	// 6. Toggling "允许执行本机命令" opens risk confirmation modal; confirming enables AllowShellExec.
-	if err := tt.Click("允许执行本机命令"); err != nil {
-		t.Fatalf("click 允许执行本机命令 switch: %v", err)
+	// 6. Toggling unified "打开文件和运行任务" opens risk confirmation modal; confirming enables all 3 fields.
+	if err := tt.Click("打开文件和运行任务"); err != nil {
+		t.Fatalf("click 打开文件和运行任务 switch: %v", err)
 	}
 	tt.Advance(60 * time.Millisecond)
-	if !tt.HasText("开启「允许执行本机命令」？") {
-		t.Fatalf("expected shell_exec risk confirmation modal, texts=%v", tt.Texts())
+	if !tt.HasText("开启「打开文件和运行任务」？") {
+		t.Fatalf("expected unified actions risk confirmation modal, texts=%v", tt.Texts())
 	}
 	if sh.App.LocalTools.Peek().AllowShellExec {
 		t.Fatalf("AllowShellExec must stay false before modal confirmation")
 	}
-	if err := tt.Click("开启命令执行"); err != nil {
-		t.Fatalf("click 开启命令执行: %v", err)
+	if err := tt.Click("确认开启"); err != nil {
+		t.Fatalf("click 确认开启: %v", err)
 	}
 	tt.Advance(60 * time.Millisecond)
-	if !sh.App.LocalTools.Peek().AllowShellExec {
-		t.Fatalf("expected AllowShellExec=true after confirming modal")
+	lt := sh.App.LocalTools.Peek()
+	if !lt.AllowShellExec || !lt.AllowOpenResource || !lt.AllowFileWrite || !lt.ActionsUnifiedV220 {
+		t.Fatalf("expected unified actions enabled after confirming modal, got %+v", lt)
 	}
 
 	// Also verify Dark mode renders cleanly.

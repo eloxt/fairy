@@ -30,7 +30,7 @@ func defaultPickAuthorizedDirs() ([]string, error) {
 	return paths, nil
 }
 
-// renderLocalToolsSettingsTab implements V5.1 "设置 → 本机工具" (5 macOS Inset Groups, centered 720px).
+// renderLocalToolsSettingsTab implements V6.2 "设置 → 权限" (4 macOS Inset Groups, centered 720px).
 // All preferences persist per-account/device in desktop SQLite; zero absolute paths are uploaded to the cloud.
 func renderLocalToolsSettingsTab(sh *ShellUI) {
 	ctx := ui.Current()
@@ -39,13 +39,11 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	confirmHighRiskSig := ui.NewSignal(initial.ConfirmHighRiskShell)
 	allowScreenSig := ui.NewSignal(initial.AllowScreenCapture)
 	allowClipboardSig := ui.NewSignal(initial.AllowClipboard)
-	allowFileWriteSig := ui.NewSignal(initial.AllowFileWrite)
-	allowOpenResSig := ui.NewSignal(initial.AllowOpenResource)
-	allowShellExecSig := ui.NewSignal(initial.AllowShellExec)
+	actionsUnifiedSig := ui.NewSignal(initial.ActionsUnifiedEnabled())
 	quickChatAutoCtxSig := ui.NewSignal(initial.QuickChatAutoContext)
 
 	allowAllConfirmOpen := ui.NewSignal(false)
-	shellConfirmOpen := ui.NewSignal(false)
+	actionsConfirmOpen := ui.NewSignal(false)
 	openedScreenSettings := ui.NewSignal(false)
 	pageErr := ui.NewSignal("")
 
@@ -83,15 +81,19 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	authorizedDirsMemo := ui.NewMemoFunc(func() []string {
 		return sh.App.LocalTools.Get().AuthorizedDirs
 	}, slices.Equal)
+	actionsEnabledMemo := ui.NewMemo(func() bool {
+		return sh.App.LocalTools.Get().ActionsUnifiedEnabled()
+	})
+	legacyPartialMemo := ui.NewMemo(func() bool {
+		return sh.App.LocalTools.Get().HasLegacyPartialActions()
+	})
 
 	// Keep switch signals synchronized with AppState.LocalTools (e.g., on account switch or programmatic update).
 	type localToolsBoolSnap struct {
 		confirmHighRisk  bool
 		allowScreen      bool
 		allowClipboard   bool
-		allowFileWrite   bool
-		allowOpenRes     bool
-		allowShellExec   bool
+		actionsUnified   bool
 		quickChatAutoCtx bool
 	}
 	boolSnapMemo := ui.NewMemo(func() localToolsBoolSnap {
@@ -100,9 +102,7 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 			confirmHighRisk:  cur.ConfirmHighRiskShell,
 			allowScreen:      cur.AllowScreenCapture,
 			allowClipboard:   cur.AllowClipboard,
-			allowFileWrite:   cur.AllowFileWrite,
-			allowOpenRes:     cur.AllowOpenResource,
-			allowShellExec:   cur.AllowShellExec,
+			actionsUnified:   cur.ActionsUnifiedEnabled(),
 			quickChatAutoCtx: cur.QuickChatAutoContext,
 		}
 	})
@@ -121,14 +121,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		if allowClipboardSig.Peek() != cur.allowClipboard {
 			allowClipboardSig.Set(cur.allowClipboard)
 		}
-		if allowFileWriteSig.Peek() != cur.allowFileWrite {
-			allowFileWriteSig.Set(cur.allowFileWrite)
-		}
-		if allowOpenResSig.Peek() != cur.allowOpenRes {
-			allowOpenResSig.Set(cur.allowOpenRes)
-		}
-		if allowShellExecSig.Peek() != cur.allowShellExec {
-			allowShellExecSig.Set(cur.allowShellExec)
+		if actionsUnifiedSig.Peek() != cur.actionsUnified {
+			actionsUnifiedSig.Set(cur.actionsUnified)
 		}
 		if quickChatAutoCtxSig.Peek() != cur.quickChatAutoCtx {
 			quickChatAutoCtxSig.Set(cur.quickChatAutoCtx)
@@ -143,14 +137,14 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 			return
 		}
 		allowAllConfirmOpen.Set(false)
-		shellConfirmOpen.Set(false)
+		actionsConfirmOpen.Set(false)
 		openedScreenSettings.Set(false)
 		pageErr.Set("")
 	})
 
 	saveConfig := func(mutate func(*model.LocalToolsConfig)) {
 		if err := sh.App.UpdateLocalToolsConfig(mutate); err != nil {
-			pageErr.Set("保存本机工具设置失败：" + err.Error())
+			pageErr.Set("保存权限设置失败：" + err.Error())
 			return
 		}
 		pageErr.Set("")
@@ -175,37 +169,49 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 	watchBoolToggle(confirmHighRiskSig, func(c model.LocalToolsConfig) bool { return c.ConfirmHighRiskShell }, func(c *model.LocalToolsConfig, v bool) { c.ConfirmHighRiskShell = v })
 	watchBoolToggle(allowScreenSig, func(c model.LocalToolsConfig) bool { return c.AllowScreenCapture }, func(c *model.LocalToolsConfig, v bool) { c.AllowScreenCapture = v })
 	watchBoolToggle(allowClipboardSig, func(c model.LocalToolsConfig) bool { return c.AllowClipboard }, func(c *model.LocalToolsConfig, v bool) { c.AllowClipboard = v })
-	watchBoolToggle(allowFileWriteSig, func(c model.LocalToolsConfig) bool { return c.AllowFileWrite }, func(c *model.LocalToolsConfig, v bool) { c.AllowFileWrite = v })
-	watchBoolToggle(allowOpenResSig, func(c model.LocalToolsConfig) bool { return c.AllowOpenResource }, func(c *model.LocalToolsConfig, v bool) { c.AllowOpenResource = v })
 	watchBoolToggle(quickChatAutoCtxSig, func(c model.LocalToolsConfig) bool { return c.QuickChatAutoContext }, func(c *model.LocalToolsConfig, v bool) { c.QuickChatAutoContext = v })
 
-	// Shell exec requires explicit risk confirmation modal when enabling.
-	shellInit := false
-	ui.Watch(allowShellExecSig.Get, func(on, prev bool) {
-		if !shellInit {
-			shellInit = true
+	// Unified "打开文件和运行任务" toggle requires one-time confirmation when enabling from an
+	// unmigrated state (ActionsUnifiedV220 == false), preventing silent escalation of AllowShellExec.
+	actionsInit := false
+	ui.Watch(actionsUnifiedSig.Get, func(on, prev bool) {
+		if !actionsInit {
+			actionsInit = true
 			return
 		}
-		cur := sh.App.LocalTools.Peek().AllowShellExec
-		if on == prev || on == cur {
+		curCfg := sh.App.LocalTools.Peek()
+		curOn := curCfg.ActionsUnifiedEnabled()
+		if on == prev || on == curOn {
 			return
 		}
-		if on && !cur {
-			revert := func() {
-				if !sh.App.LocalTools.Peek().AllowShellExec && allowShellExecSig.Peek() {
-					allowShellExecSig.Set(false)
+		if on && !curOn {
+			if !curCfg.ActionsUnifiedV220 {
+				revert := func() {
+					if !sh.App.LocalTools.Peek().ActionsUnifiedEnabled() && actionsUnifiedSig.Peek() {
+						actionsUnifiedSig.Set(false)
+					}
+					actionsConfirmOpen.Set(true)
 				}
-				shellConfirmOpen.Set(true)
+				if ctx != nil {
+					ctx.Post(revert)
+				} else {
+					revert()
+				}
+				return
 			}
-			if ctx != nil {
-				ctx.Post(revert)
-			} else {
-				revert()
-			}
+			saveConfig(func(cfg *model.LocalToolsConfig) {
+				cfg.AllowFileWrite = true
+				cfg.AllowOpenResource = true
+				cfg.AllowShellExec = true
+				cfg.ActionsUnifiedV220 = true
+			})
 			return
 		}
 		saveConfig(func(cfg *model.LocalToolsConfig) {
-			cfg.AllowShellExec = on
+			cfg.AllowFileWrite = false
+			cfg.AllowOpenResource = false
+			cfg.AllowShellExec = false
+			cfg.ActionsUnifiedV220 = true
 		})
 	})
 
@@ -232,8 +238,8 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		}()
 	}
 
-	ui.Column().Label("本机工具设置页").Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
-		ui.Text("本机工具").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+	ui.Column().Label("权限设置页").Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
+		ui.Text("权限").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 
 		ui.Show(func() bool { return pageErr.Get() != "" }, func() {
 			flatInlineNoticeSig(s.Palette.Danger, dangerSoftColor(), pageErr)
@@ -416,25 +422,94 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 			})
 		})
 
-		// Section 3: 本机文件
+		// Section 4: 操作 (V6.2 unified "打开文件和运行任务" + 授权文件夹 in a single insetGroup)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("本机文件", func() {
-				ghostActionBtn(sh, "+ 添加文件夹", doPickDirs)
-			})
+			sectionHeader("操作", nil)
 			insetGroup(func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
+					// Top row: unified master switch
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.MinHeight(58),
+						s.Padding(14, 16),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(14),
+					).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+							ui.Text("打开文件和运行任务").Style(
+								s.FontSize(13.5),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.Palette.Text),
+							)
+							ui.Text("允许读写授权文件夹、打开网页与本地应用，以及在授权文件夹内运行本机任务；敏感操作仍受上方授权模式与高危保护约束").Style(
+								s.FontSize(12),
+								s.TextColor(s.Palette.TextMuted),
+								s.LineHeight(1.45),
+							)
+							ui.Show(legacyPartialMemo, func() {
+								ui.Text("当前保留升级前的部分本地权限，开启后将统一启用文件读写、打开应用与本机任务").Style(
+									s.MarginTop(4),
+									s.FontSize(11.5),
+									s.TextColor(textTertiaryColor()),
+									s.LineHeight(1.4),
+								)
+							})
+						})
+						fairySwitch(actionsUnifiedSig, "").Label("打开文件和运行任务")
+					})
+
+					insetGroupDivider()
+
+					// Bottom area: 授权文件夹 sub-header + folder list / empty state
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(12, 16, 8, 16),
+						s.Align(s.Center),
+						s.Justify(s.SpaceBetween),
+						s.Gap(12),
+					).Children(func() {
+						ui.Text("授权文件夹").Style(
+							s.FontSize(12.5),
+							s.FontWeight(s.Semibold),
+							s.TextColor(s.Palette.TextMuted),
+						)
+						ghostActionBtn(sh, "+ 添加文件夹", doPickDirs)
+					})
+
 					ui.Dynamic(func() {
 						dirs := authorizedDirsMemo.Get()
 						if onLocalToolsAuthorizedDirsRenderHook != nil {
 							onLocalToolsAuthorizedDirsRenderHook()
 						}
 						if len(dirs) == 0 {
-							ui.Box().Style(s.Width(s.Fill), s.Padding(18, 16), s.Align(s.Center)).Children(func() {
-								ui.Text("尚未添加授权文件夹，添加后助手仅可访问这些目录内的文件").Style(
-									s.FontSize(12.5),
-									s.TextColor(s.Palette.TextMuted),
-									s.LineHeight(1.5),
-								)
+							ui.Dynamic(func() {
+								if actionsEnabledMemo.Get() {
+									ui.Box().Style(s.Width(s.Fill), s.Padding(4, 16, 14, 16)).Children(func() {
+										ui.Box().Style(
+											s.Width(s.Fill),
+											s.Background(modalWellBgColor()),
+											s.BorderWidth(0.5),
+											s.BorderColor(modalWellBorderColor()),
+											s.Radius(8),
+											s.Padding(10, 12),
+										).Children(func() {
+											ui.Text("添加授权文件夹后即可读写本地文件与运行任务；打开网页与应用可直接生效").Style(
+												s.FontSize(12),
+												s.TextColor(s.Palette.TextMuted),
+												s.LineHeight(1.5),
+											)
+										})
+									})
+									return
+								}
+								ui.Box().Style(s.Width(s.Fill), s.Padding(12, 16, 16, 16), s.Align(s.Center)).Children(func() {
+									ui.Text("尚未添加授权文件夹，添加后助手仅可访问这些目录内的文件").Style(
+										s.FontSize(12),
+										s.TextColor(textTertiaryColor()),
+										s.LineHeight(1.5),
+									)
+								})
 							})
 							return
 						}
@@ -447,15 +522,15 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 								display := model.FormatLocalDirDisplay(d)
 								ui.Row().Style(
 									s.Width(s.Fill),
-									s.MinHeight(44),
-									s.Padding(9, 16),
+									s.MinHeight(42),
+									s.Padding(8, 16),
 									s.Align(s.Center),
 									s.Justify(s.SpaceBetween),
-									s.Gap(12),
+									s.Gap(10),
 								).Children(func() {
 									ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(9)).Children(func() {
 										ui.Icon(svgFolder).Style(
-											s.Size(16),
+											s.Size(15),
 											s.TextColor(s.Palette.TextMuted),
 											s.NoShrink(true),
 										)
@@ -476,37 +551,6 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 							}
 						})
 					})
-
-					insetGroupDivider()
-
-					insetRow(
-						"允许新建和修改授权目录内的文件",
-						"始终自动拦截 .ssh、.env、私钥等敏感凭证文件",
-						false,
-						func() {
-							fairySwitch(allowFileWriteSig, "").Label("允许新建和修改授权目录内的文件")
-						},
-					)
-				})
-			})
-		})
-
-		// Section 4: 快捷操作
-		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("快捷操作", nil)
-			insetGroup(func() {
-				insetRow("允许打开网页、本地文件和应用", "允许助手在你的电脑上打开网页链接、定位文件或启动应用", false, func() {
-					fairySwitch(allowOpenResSig, "").Label("允许打开网页、本地文件和应用")
-				})
-			})
-		})
-
-		// Section 5: 进阶能力 (bottom visually isolated)
-		ui.Column().Style(s.Width(s.Fill), s.PaddingTop(4)).Children(func() {
-			sectionHeader("进阶能力", nil)
-			insetGroup(func() {
-				insetRow("允许执行本机命令", "允许助手在授权目录内运行终端命令或脚本，请谨慎开启", false, func() {
-					fairySwitch(allowShellExecSig, "").Label("允许执行本机命令")
 				})
 			})
 		})
@@ -529,26 +573,29 @@ func renderLocalToolsSettingsTab(sh *ShellUI) {
 		},
 	})
 
-	// Modal 2: "允许执行本机命令" destructive risk confirmation alert (B-09, auto BindBlockingModal)
-	resetShellSwitch := func() {
-		if allowShellExecSig.Peek() {
-			allowShellExecSig.Set(false)
+	// Modal 2: First-time "打开文件和运行任务" warning confirmation alert (V6.2, default focus on Cancel)
+	resetActionsSwitch := func() {
+		if !sh.App.LocalTools.Peek().ActionsUnifiedEnabled() && actionsUnifiedSig.Peek() {
+			actionsUnifiedSig.Set(false)
 		}
 	}
 	fairyAlert(sh, AlertSpec{
-		Open:         shellConfirmOpen,
-		Severity:     AlertDestructive,
-		Icon:         sceneSymbolSVG("terminal"),
-		A11yLabel:    "开启本机命令风险确认弹窗",
-		Title:        "开启「允许执行本机命令」？",
-		Message:      "开启后，助手可在授权目录内请求运行终端命令或脚本。默认每次执行前都会弹出完整命令确认卡片，你也可以在运行中随时点击停止。请确认你了解相关风险。",
+		Open:         actionsConfirmOpen,
+		Severity:     AlertWarning,
+		Icon:         svgAlert,
+		A11yLabel:    "开启操作权限确认弹窗",
+		Title:        "开启「打开文件和运行任务」？",
+		Message:      "开启后，助手可读写授权文件夹内的文件、打开网页与本地应用，并在授权文件夹内运行本机命令或脚本。敏感写入与命令仍受上方授权模式及高危拦截保护，你可随时在对话中停止或在此关闭。",
 		CancelLabel:  "取消",
-		PrimaryLabel: "开启命令执行",
-		OnCancel:     resetShellSwitch,
-		OnDismiss:    resetShellSwitch,
+		PrimaryLabel: "确认开启",
+		OnCancel:     resetActionsSwitch,
+		OnDismiss:    resetActionsSwitch,
 		OnPrimary: func() {
 			saveConfig(func(cfg *model.LocalToolsConfig) {
+				cfg.AllowFileWrite = true
+				cfg.AllowOpenResource = true
 				cfg.AllowShellExec = true
+				cfg.ActionsUnifiedV220 = true
 			})
 		},
 	})

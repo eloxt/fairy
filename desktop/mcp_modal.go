@@ -21,10 +21,11 @@ const (
 	mcpModalScopeBot
 )
 
-// mcpModalConfig configures the shared 440x580 Streamable HTTP external connection modal.
+// mcpModalConfig configures the shared 480px Streamable HTTP external connection modal.
 type mcpModalConfig struct {
 	Scope     mcpModalScope
 	BotID     string // required when Scope == mcpModalScopeBot
+	IsNested  bool
 	OnSaved   func(notice string, testWarn string)
 	OnDeleted func(serverName string)
 	OnPageErr func(errMsg string)
@@ -490,6 +491,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		Size:       ModalSizeMD,
 		Scrollable: true,
 		Saving:     modalBusyGuard,
+		IsNested:   cfg.IsNested,
 		A11yLabel:  dialogA11yLabel,
 		Title: func() string {
 			if modalMode.Get() == "edit" {

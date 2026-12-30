@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"math"
-	"strings"
 	"sync"
 	"time"
 
@@ -20,21 +19,21 @@ const (
 	sidebarDragAutoScrollMaxPx  float32 = 12
 	sectionHoverExpandDelay             = 450 * time.Millisecond
 	pinnedGridThreeColMinW      float32 = 248
-	pinnedGridHorizontalPadPx   float32 = 12
+	pinnedGridHorizontalPadPx   float32 = 10
 	pinnedGridBorderPx          float32 = 1
-	pinnedGridGapPx             float32 = 8
+	pinnedGridGapPx             float32 = 6
 	pinnedGridTwoColMaxTileW    float32 = 114
 	pinnedGridThreeColMaxTileW  float32 = 92
 	pinnedGridMinTileW          float32 = 48
 )
 
-// pinnedGridLayout computes the V5.9 adaptive pinned grid column count (2 or 3)
-// and avatar container box size (52px in 2-col, 48px in 3-col when sidebar >= 248px).
+// pinnedGridLayout computes the V6.2 adaptive pinned grid column count (2 or 3)
+// and avatar container box size (58px in 2-col, 54px in 3-col when sidebar >= 248px).
 func pinnedGridLayout(sidebarWidth float32, pinnedCount int) (cols int, boxSize float32) {
 	if sidebarWidth < pinnedGridThreeColMinW || pinnedCount <= 2 {
-		return 2, 52
+		return 2, 58
 	}
-	return 3, 48
+	return 3, 54
 }
 
 // pinnedGridTileWidth computes the fixed uniform slot width for each pinned Bot tile
@@ -69,21 +68,16 @@ type sidebarSectionBucket struct {
 }
 
 type sidebarLayoutData struct {
-	Searching       bool
 	PinnedIDs       []string
 	Sections        []sidebarSectionBucket
 	UngroupedIDs    []string
-	SearchMatchIDs  []string
 	BotByID         map[string]protocol.BotDTO
 	SectionNameByID map[string]string
 }
 
 // buildSidebarLayout partitions bots into pinned grid, ordered custom sections, and ungrouped list.
-// When query is non-empty, search results are flattened across all zones (ignoring collapse state).
-func buildSidebarLayout(bots []protocol.BotDTO, sections []protocol.BotSectionDTO, query string) sidebarLayoutData {
-	q := strings.ToLower(strings.TrimSpace(query))
+func buildSidebarLayout(bots []protocol.BotDTO, sections []protocol.BotSectionDTO) sidebarLayoutData {
 	data := sidebarLayoutData{
-		Searching:       q != "",
 		BotByID:         make(map[string]protocol.BotDTO, len(bots)),
 		SectionNameByID: make(map[string]string, len(sections)),
 	}
@@ -96,13 +90,6 @@ func buildSidebarLayout(bots []protocol.BotDTO, sections []protocol.BotSectionDT
 
 	for _, b := range bots {
 		data.BotByID[b.ID] = b
-		if q != "" {
-			hay := strings.ToLower(b.Name + " " + b.LastMessagePreview)
-			if strings.Contains(hay, q) {
-				data.SearchMatchIDs = append(data.SearchMatchIDs, b.ID)
-			}
-			continue
-		}
 		if b.IsPinned {
 			data.PinnedIDs = append(data.PinnedIDs, b.ID)
 			continue
@@ -130,7 +117,7 @@ type compactRailEntry struct {
 // Pinned bots -> 36px hairline -> non-empty sections (30px hairlines) -> ungrouped bots.
 // Empty sections never emit redundant hairlines.
 func buildCompactRailEntries(bots []protocol.BotDTO, sections []protocol.BotSectionDTO) []compactRailEntry {
-	layout := buildSidebarLayout(bots, sections, "")
+	layout := buildSidebarLayout(bots, sections)
 	var out []compactRailEntry
 
 	if len(layout.PinnedIDs) > 0 {
@@ -559,7 +546,7 @@ func (d *sidebarDragTracker) hitTest(sh *ShellUI, px, py float32, draggedID stri
 
 	bots := sh.App.Bots.Peek()
 	sections := sh.App.BotSections.Peek()
-	layout := buildSidebarLayout(bots, sections, "")
+	layout := buildSidebarLayout(bots, sections)
 
 	// 1. Empty Pin Dropzone (when 0 pinned bots exist)
 	if len(layout.PinnedIDs) == 0 && emptyEl.Valid() {
@@ -983,8 +970,8 @@ func attachSidebarDragPointer(
 	})
 
 	el.OnPointer(func(ev ui.PointerEvent) {
-		// Disable drag while search filter is active or offline (and cleanly cancel any in-progress drag).
-		if strings.TrimSpace(sh.App.BotSearchQuery.Peek()) != "" || sh.App.OfflineMode.Peek() {
+		// Disable drag while offline (and cleanly cancel any in-progress drag).
+		if sh.App.OfflineMode.Peek() {
 			if pressed || dragging {
 				pressed = false
 				dragging = false
@@ -1055,7 +1042,7 @@ func attachSidebarDragPointer(
 			if bot == nil {
 				return
 			}
-			layout := buildSidebarLayout(sh.App.Bots.Peek(), sh.App.BotSections.Peek(), "")
+			layout := buildSidebarLayout(sh.App.Bots.Peek(), sh.App.BotSections.Peek())
 			req, ok := resolveSidebarDropRequest(*bot, st.Target, layout)
 			if !ok {
 				return

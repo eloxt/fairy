@@ -46,12 +46,12 @@ func TestHeadlessV216_SidebarWideningCompactRailAndAvatarDecoupling(t *testing.T
 		{ID: "b4", UserID: "u1", Name: "旅行", AvatarIcon: "compass", AvatarColor: "amber", LastMessagePreview: "东京行程已整理", LastMessageAt: &now},
 	}
 
-	// Verify pinnedGridLayout & pinnedGridTileWidth V5.9 breakpoints
-	if cols, box := pinnedGridLayout(247, 3); cols != 2 || box != 52 {
-		t.Fatalf("pinnedGridLayout(247, 3) = (%d, %.0f), want (2, 52)", cols, box)
+	// Verify pinnedGridLayout & pinnedGridTileWidth V6.2 breakpoints
+	if cols, box := pinnedGridLayout(247, 3); cols != 2 || box != 58 {
+		t.Fatalf("pinnedGridLayout(247, 3) = (%d, %.0f), want (2, 58)", cols, box)
 	}
-	if cols, box := pinnedGridLayout(248, 3); cols != 3 || box != 48 {
-		t.Fatalf("pinnedGridLayout(248, 3) = (%d, %.0f), want (3, 48)", cols, box)
+	if cols, box := pinnedGridLayout(248, 3); cols != 3 || box != 54 {
+		t.Fatalf("pinnedGridLayout(248, 3) = (%d, %.0f), want (3, 54)", cols, box)
 	}
 	if w := pinnedGridTileWidth(360, 2); w != 114 {
 		t.Fatalf("2-col max tile width at 360px = %.0f, want 114", w)
@@ -106,7 +106,7 @@ func TestHeadlessV216_SidebarWideningCompactRailAndAvatarDecoupling(t *testing.T
 				t.Fatalf("expected 3rd pinned tile wrapped to row 2 at 220px (<248px), got r1.Y=%.1f r3.Y=%.1f", r1n.Y, r3n.Y)
 			}
 
-			// 4. Compact rail = 92px with 54x54 capsules
+			// 4. Compact rail = 92px with V6.2 58x58 capsules
 			_ = sh.App.SetSidebarCompact(true)
 			tt.Advance(300 * time.Millisecond)
 			railRect, ok := tt.Find("左侧边栏")
@@ -114,8 +114,8 @@ func TestHeadlessV216_SidebarWideningCompactRailAndAvatarDecoupling(t *testing.T
 				t.Fatalf("expected 92px compact rail, got ok=%v rect=%+v", ok, railRect)
 			}
 			capRect, ok := tt.Find("Fairy")
-			if !ok || capRect.W < 52 || capRect.W > 56 || capRect.H < 52 || capRect.H > 56 {
-				t.Fatalf("expected 54x54 compact rail capsule, got ok=%v rect=%+v", ok, capRect)
+			if !ok || capRect.W < 56 || capRect.W > 60 || capRect.H < 56 || capRect.H > 60 {
+				t.Fatalf("expected 58x58 compact rail capsule, got ok=%v rect=%+v", ok, capRect)
 			}
 
 			assertZeroV216OrdinaryJargon(t, tt.Texts(), "sidebar-"+tc.name)
@@ -559,12 +559,14 @@ func TestHeadlessV216_InspectorPersistentHeroMemoryPruningSchedulesAndBotMCP(t *
 		PersonalPolicy:        protocol.PersonalMCPPolicyDTO{AllowPersonalMCP: true, MaxPerUser: 5},
 		TotalPersonalMCPCount: 3,
 	})
-	sh.SettingsTab.Set(SettingsTabConnections)
+	sh.ConnectionsModalOpen.Set(true)
 	tt.Frame()
 	if !tt.HasText("自定义连接") {
-		t.Fatalf("expected de-jargonized 自定义连接 group title in Settings -> Connections, texts=%v", tt.Texts())
+		t.Fatalf("expected de-jargonized 自定义连接 group title in Connections modal, texts=%v", tt.Texts())
 	}
 	assertZeroV216OrdinaryJargon(t, tt.Texts(), "settings-connections")
+	sh.ConnectionsModalOpen.Set(false)
+	tt.Frame()
 	_ = createMCPCalls.Load()
 
 	// Verify dark theme renders cleanly with zero diagnostics too

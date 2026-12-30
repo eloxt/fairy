@@ -1483,6 +1483,7 @@ func (s *AppState) AdminDeleteOAuthApp(ctx context.Context, appID string) error 
 	if err := s.Client.AdminDeleteOAuthApp(reqCtx, appID); err != nil {
 		return err
 	}
+	s.removeCachedConnectorIcon(appID)
 	if !s.isCurrentAuthGen(authGen) {
 		return nil
 	}

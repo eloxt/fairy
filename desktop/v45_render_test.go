@@ -219,15 +219,15 @@ func TestHeadlessV45_PinnedGridSectionsCompactRailAndContextMenu(t *testing.T) {
 	if tt.HasText("架构师") {
 		t.Fatalf("collapsed section member 架构师 should be hidden")
 	}
-	// Search query flattens collapsed sections and reveals 架构师!
-	sh.SidebarSearchOpen.Set(true)
-	app.BotSearchQuery.Set("架构")
+	// Independent Search modal reveals 架构师 even when section 工作 is collapsed!
+	sh.PaletteState.Open.Set(true)
+	sh.PaletteState.Query.Set("架构")
 	tt.Frame()
 	if !tt.HasText("架构师") {
-		t.Fatalf("sidebar search must flatten collapsed sections and reveal 架构师")
+		t.Fatalf("Search modal must find 架构师 even when its section is collapsed")
 	}
-	sh.SidebarSearchOpen.Set(false)
-	app.BotSearchQuery.Set("")
+	sh.PaletteState.Open.Set(false)
+	sh.PaletteState.Query.Set("")
 	tt.Frame()
 	// Re-expand section 工作.
 	if err := tt.Click("分组 工作"); err != nil {
@@ -1040,7 +1040,7 @@ func TestHeadlessV45Round2_DragDropBackToSamePositionIsNoOp(t *testing.T) {
 	}
 
 	// Unit-level verification of resolveSidebarDropRequest across same-slot and adjacent no-op slots.
-	layout := buildSidebarLayout(bots, []protocol.BotSectionDTO{secWork}, "")
+	layout := buildSidebarLayout(bots, []protocol.BotSectionDTO{secWork})
 	if _, ok := resolveSidebarDropRequest(bots[0], sidebarDropTarget{Kind: dropZonePinned, TargetIndex: 0}, layout); ok {
 		t.Fatalf("expected pinned bot-p1 drop to index 0 to be no-op")
 	}

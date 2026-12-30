@@ -11,12 +11,12 @@ import (
 
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
+	"github.com/eloxt/fairy/shared/textutil"
 )
 
 func renderSidebar(sh *ShellUI) {
 	ctx := ui.Current()
 	isMac := sh.IsMacOS()
-	var searchInputEl ui.Element
 	dnd := newSidebarDragTracker()
 
 	sh.CancelSidebarDrag = func() bool {
@@ -42,36 +42,14 @@ func renderSidebar(sh *ShellUI) {
 		return sh.App.SidebarWidth.Get()
 	})
 
-	// Entering compact icon-only rail mode always closes inline search and clears query.
+	// Cancel active drag when switching between expanded sidebar and 92px compact rail.
 	compactInit := false
-	ui.Watch(compactMemo.Get, func(compact, _ bool) {
+	ui.Watch(compactMemo.Get, func(_, _ bool) {
 		if !compactInit {
 			compactInit = true
 			return
 		}
-		if compact {
-			sh.SidebarSearchOpen.Set(false)
-			sh.App.BotSearchQuery.Set("")
-		}
 		dnd.cancelDrag()
-	})
-
-	// Focus inline search input whenever search bar becomes visible (including click from compact rail 🔍).
-	searchVisibleInit := false
-	ui.Watch(func() bool {
-		return !compactMemo.Get() && sh.SidebarSearchOpen.Get()
-	}, func(visible, _ bool) {
-		if !searchVisibleInit {
-			searchVisibleInit = true
-			return
-		}
-		if visible && ctx != nil {
-			ctx.Post(func() {
-				if searchInputEl.Valid() {
-					searchInputEl.Focus()
-				}
-			})
-		}
 	})
 
 	openSettings := func() {
@@ -79,7 +57,6 @@ func renderSidebar(sh *ShellUI) {
 		go func() {
 			sessCtx := sh.App.SessionContext()
 			_ = sh.App.LoadMemoryScope(sessCtx, protocol.MemoryScopeGlobal, nil)
-			_, _ = sh.App.LoadConnectionsOverview(sessCtx)
 			_ = sh.App.LoadMyUsage(sessCtx)
 		}()
 	}
@@ -154,42 +131,6 @@ func renderSidebar(sh *ShellUI) {
 			}
 		})
 
-		// Inline Animated Search Bar (expanded mode only; 200ms smooth collapse/expand)
-		ui.Show(func() bool { return !compactMemo.Get() && sh.SidebarSearchOpen.Get() }, func() {
-			ui.Box().Style(
-				s.Width(s.Fill),
-				s.Padding(0, 10, 8, 10),
-				s.NoShrink(true),
-				ui.Animate(&ui.Transition{Opacity: true, Animation: animSearch200}),
-				s.Enter(s.Collapse(true), s.Opacity(0)),
-				s.Exit(s.Collapse(true), s.Opacity(0)),
-			).Children(func() {
-				inp := ui.TextInput(sh.App.BotSearchQuery).
-					Placeholder("搜索助手名称…").
-					OnTextKey(func(k ui.TextKey) bool {
-						if k.Key == ui.KeyEscape {
-							sh.App.BotSearchQuery.Set("")
-							sh.SidebarSearchOpen.Set(false)
-							return true
-						}
-						return false
-					})
-				inp.Label("搜索助手输入框").
-					Style(
-						s.Width(s.Fill),
-						s.Height(30),
-						s.Radius(8),
-						s.Background(elevatedSurfaceColor()),
-						s.BorderWidth(0.5),
-						s.BorderColor(hairlineDefaultColor()),
-						elevation1Shadow(),
-						s.Padding(0, 10),
-						s.FontSize(12.5),
-					)
-				searchInputEl = inp.Element
-			})
-		})
-
 		// Exception state: Offline banner only when offline & expanded
 		ui.Show(func() bool { return !compactMemo.Get() && sh.App.OfflineMode.Get() }, func() {
 			ui.Box().Style(s.Padding(0, 10, 8, 10), s.NoShrink(true)).Children(func() {
@@ -211,7 +152,6 @@ func renderSidebar(sh *ShellUI) {
 			return buildSidebarLayout(
 				sh.App.Bots.Get(),
 				sh.App.BotSections.Get(),
-				sh.App.BotSearchQuery.Get(),
 			)
 		}, nil)
 
@@ -299,20 +239,24 @@ func renderSidebar(sh *ShellUI) {
 
 		// Bottom Footer — ZERO top divider border in both expanded & 92px compact rail modes!
 		ui.Show(compactMemo, func() {
-			// Compact 92px rail footer: vertical minimalist borderless stack: + -> 🔍 -> ⊞ (Admin/Owner only) -> 32px user avatar
+			// V6.2 Compact 92px rail footer:
+			// Normal user (4 items): + 新建助手 -> 🔍 搜索 (opens Search modal without expanding rail) -> ⊞ 连接 -> 36x36 avatar
+			// Admin/Owner (5 items): + 新建助手 -> 🔍 搜索 -> ⊞ 连接 -> 🛡 管理后台 (amber pending dot) -> 36x36 avatar
 			ui.Column().Style(
 				s.Width(s.Fill),
-				s.Padding(6, 0, 14, 0),
+				s.Padding(6, 0, 12, 0),
 				s.Align(s.Center),
-				s.Gap(6),
+				s.Gap(4),
 				s.NoShrink(true),
 			).Children(func() {
-				renderRailIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 17, func() {
+				renderRailIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 16, func() {
 					sh.NewBotDialogOpen.Set(true)
 				})
-				renderRailIconBtn(sh, "搜索助手", "搜索助手", "magnifyingglass", svgSearch, 16, func() {
-					_ = sh.App.SetSidebarCompact(false)
-					sh.SidebarSearchOpen.Set(true)
+				renderRailIconBtn(sh, "搜索", "搜索 ("+sh.ShortcutLabel("⌘K", "Ctrl+K")+")", "magnifyingglass", svgSearch, 15, func() {
+					sh.PaletteState.Open.Set(true)
+				})
+				renderRailIconBtn(sh, "连接", "连接", "square.grid.2x2", svgLayoutGrid, 15, func() {
+					sh.OpenConnectionsModal()
 				})
 				ui.Dynamic(func() {
 					u := sh.App.CurrentUser.Get()
@@ -321,7 +265,7 @@ func renderSidebar(sh *ShellUI) {
 					}
 					pending := pendingUserCount(sh.App.AdminUsers.Get())
 					ui.Box().Style(s.NoShrink(true)).Children(func() {
-						renderRailIconBtn(sh, "管理后台", "管理后台", "square.grid.2x2", svgLayoutGrid, 16, func() {
+						renderRailIconBtn(sh, "管理后台", "管理后台", "shield", svgShield, 15, func() {
 							sh.ActiveRoute.Set(RouteAdmin)
 							sessCtx := sh.App.SessionContext()
 							go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
@@ -433,33 +377,42 @@ func renderSidebar(sh *ShellUI) {
 						})
 					})
 
-				// Right: Rounded-square button (RBAC: Admin Console for Owner/Admin; Settings for normal User)
+				// Right: V6.2 RBAC action cluster (Gap 4)
+				// Normal user: 1 button -> ⊞ 连接 (no redundant gear; clicking left avatar/nickname opens Settings)
+				// Admin/Owner: 2 buttons -> ① 🛡 管理后台 (7x7 amber dot) + ② ⊞ 连接
 				ui.Dynamic(func() {
 					u := sh.App.CurrentUser.Get()
 					if u != nil && u.Role.IsAdmin() {
 						pending := pendingUserCount(sh.App.AdminUsers.Get())
-						ui.Box().Style(s.NoShrink(true)).Children(func() {
-							renderSquareIconBtn(sh, "管理后台", "管理后台", "square.grid.2x2", svgLayoutGrid, 14, func() {
-								sh.ActiveRoute.Set(RouteAdmin)
-								sessCtx := sh.App.SessionContext()
-								go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
+						ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+							ui.Box().Style(s.NoShrink(true)).Children(func() {
+								renderSquareIconBtn(sh, "管理后台", "管理后台", "shield", svgShield, 14, func() {
+									sh.ActiveRoute.Set(RouteAdmin)
+									sessCtx := sh.App.SessionContext()
+									go func() { _ = sh.App.LoadAdminAll(sessCtx) }()
+								})
+								if pending > 0 {
+									ui.Box().Style(
+										s.Position(s.Absolute),
+										s.Top(2),
+										s.Right(2),
+										s.Size(7),
+										s.Radius(999),
+										s.Background(s.Palette.Warning),
+										s.BorderWidth(1.5),
+										s.BorderColor(sidebarSurfaceColor()),
+									).PassThrough(true)
+								}
 							})
-							if pending > 0 {
-								ui.Box().Style(
-									s.Position(s.Absolute),
-									s.Top(-2),
-									s.Right(-2),
-									s.Size(8),
-									s.Radius(999),
-									s.Background(s.Palette.Warning),
-									s.BorderWidth(1.5),
-									s.BorderColor(sidebarSurfaceColor()),
-								).PassThrough(true)
-							}
+							renderSquareIconBtn(sh, "连接", "连接", "square.grid.2x2", svgLayoutGrid, 14, func() {
+								sh.OpenConnectionsModal()
+							})
 						})
 						return
 					}
-					renderSquareIconBtn(sh, "打开设置", "打开设置 ("+sh.ShortcutLabel("⌘,", "Ctrl+,")+")", "gearshape", svgSettings, 14, openSettings)
+					renderSquareIconBtn(sh, "连接", "连接", "square.grid.2x2", svgLayoutGrid, 14, func() {
+						sh.OpenConnectionsModal()
+					})
 				})
 			})
 		})
@@ -478,18 +431,11 @@ func renderExpandedSidebarBody(
 	effectiveWidth *ui.Memo[float32],
 ) {
 	pinnedIDsMemo := ui.NewMemoFunc(func() []string {
-		l := layoutMemo.Get()
-		if l.Searching {
-			return nil
-		}
-		return l.PinnedIDs
+		return layoutMemo.Get().PinnedIDs
 	}, slices.Equal)
 
 	sectionIDsMemo := ui.NewMemoFunc(func() []string {
 		l := layoutMemo.Get()
-		if l.Searching {
-			return nil
-		}
 		out := make([]string, len(l.Sections))
 		for i, b := range l.Sections {
 			out[i] = b.Section.ID
@@ -498,19 +444,7 @@ func renderExpandedSidebarBody(
 	}, slices.Equal)
 
 	ungroupedIDsMemo := ui.NewMemoFunc(func() []string {
-		l := layoutMemo.Get()
-		if l.Searching {
-			return nil
-		}
-		return l.UngroupedIDs
-	}, slices.Equal)
-
-	searchMatchIDsMemo := ui.NewMemoFunc(func() []string {
-		l := layoutMemo.Get()
-		if !l.Searching {
-			return nil
-		}
-		return l.SearchMatchIDs
+		return layoutMemo.Get().UngroupedIDs
 	}, slices.Equal)
 
 	ui.Column().Style(
@@ -518,140 +452,122 @@ func renderExpandedSidebarBody(
 		s.Padding(4, 0, 12, 0),
 		s.Align(s.Stretch),
 	).Children(func() {
-		// Search Filter Mode: flatten all matching bots (ignoring collapse state)
-		ui.Show(func() bool { return layoutMemo.Get().Searching }, func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 10), s.Gap(4)).Children(func() {
-				ui.For(searchMatchIDsMemo, func(id string) string { return id }, func(botID string) {
-					renderSidebarBotRow(sh, botID, botMapMemo, dnd, compactMemo)
-				})
-				ui.Show(func() bool { return len(searchMatchIDsMemo.Get()) == 0 }, func() {
-					ui.Text("没有匹配的助手").Style(
-						s.FontSize(12),
-						s.TextColor(textTertiaryColor()),
-						s.Padding(20, 10),
-						s.TextAlign(s.Center),
-						s.Width(s.Fill),
-					)
-				})
-			})
+		// 1. Empty Pin Dropzone: slides in smoothly (64px dashed) when 0 pinned bots exist and user drags a bot
+		ui.Show(func() bool {
+			return len(pinnedIDsMemo.Get()) == 0 && dnd.State.Get().Active
 		}, func() {
-			// 1. Empty Pin Dropzone: slides in smoothly (64px dashed) when 0 pinned bots exist and user drags a bot
-			ui.Show(func() bool {
-				return len(pinnedIDsMemo.Get()) == 0 && dnd.State.Get().Active
-			}, func() {
-				dzWrap := ui.Box().Style(
+			dzWrap := ui.Box().Style(
+				s.Width(s.Fill),
+				s.Padding(2, 12, 14, 12),
+				ui.Animate(&ui.Transition{Opacity: true, Animation: animDropzone160}),
+				s.Enter(s.Collapse(true), s.Opacity(0)),
+				s.Exit(s.Collapse(true), s.Opacity(0)),
+			)
+			dzWrap.Children(func() {
+				dz := ui.Box().Label("置顶落区").Style(
 					s.Width(s.Fill),
-					s.Padding(2, 12, 14, 12),
-					ui.Animate(&ui.Transition{Opacity: true, Animation: animDropzone160}),
-					s.Enter(s.Collapse(true), s.Opacity(0)),
-					s.Exit(s.Collapse(true), s.Opacity(0)),
+					s.Height(64),
+					s.Radius(15),
+					s.BorderWidth(1.5),
+					s.BorderStyle(s.Dashed),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					ui.Animate(&ui.Transition{Colors: true, Animation: animHover150}),
+					s.Dynamic(func() s.Attr {
+						if dnd.State.Get().Target.Kind == dropZoneEmptyPin {
+							return s.Of(
+								s.BorderColor(dragAccentBlueColor()),
+								s.Background(dragDropTintColor()),
+							)
+						}
+						return s.Of(
+							s.BorderColor(dragDashedBorderColor()),
+							s.Background(s.Transparent),
+						)
+					}),
 				)
-				dzWrap.Children(func() {
-					dz := ui.Box().Label("置顶落区").Style(
-						s.Width(s.Fill),
-						s.Height(64),
-						s.Radius(15),
-						s.BorderWidth(1.5),
-						s.BorderStyle(s.Dashed),
-						s.Align(s.Center),
-						s.Justify(s.Center),
-						ui.Animate(&ui.Transition{Colors: true, Animation: animHover150}),
+				dnd.setEmptyPinEl(dz)
+				ui.OnCleanup(func() { dnd.setEmptyPinEl(ui.Element{}) })
+				dz.Children(func() {
+					ui.Text("拖到此处置顶").Style(
+						s.FontSize(12),
+						s.FontWeight(s.Medium),
 						s.Dynamic(func() s.Attr {
 							if dnd.State.Get().Target.Kind == dropZoneEmptyPin {
-								return s.Of(
-									s.BorderColor(dragAccentBlueColor()),
-									s.Background(dragDropTintColor()),
-								)
+								return s.TextColor(dragAccentBlueColor())
 							}
-							return s.Of(
-								s.BorderColor(dragDashedBorderColor()),
-								s.Background(s.Transparent),
-							)
+							return s.TextColor(sectionHeaderTextColor())
 						}),
 					)
-					dnd.setEmptyPinEl(dz)
-					ui.OnCleanup(func() { dnd.setEmptyPinEl(ui.Element{}) })
-					dz.Children(func() {
-						ui.Text("拖到此处置顶").Style(
-							s.FontSize(12),
-							s.FontWeight(s.Medium),
-							s.Dynamic(func() s.Attr {
-								if dnd.State.Get().Target.Kind == dropZoneEmptyPin {
-									return s.TextColor(dragAccentBlueColor())
-								}
-								return s.TextColor(sectionHeaderTextColor())
-							}),
-						)
-					})
 				})
 			})
+		})
 
-			// 2. Top Independent Pinned Large-Icon Grid (ZERO title, ZERO bottom divider, 14px bottom gap)
-			ui.Show(func() bool { return len(pinnedIDsMemo.Get()) > 0 }, func() {
-				renderPinnedIconGrid(sh, pinnedIDsMemo, botMapMemo, dnd, compactMemo, effectiveWidth)
-			})
+		// 2. Top Independent Pinned Large-Icon Grid (ZERO title, ZERO bottom divider, 14px bottom gap)
+		ui.Show(func() bool { return len(pinnedIDsMemo.Get()) > 0 }, func() {
+			renderPinnedIconGrid(sh, pinnedIDsMemo, botMapMemo, dnd, compactMemo, effectiveWidth)
+		})
 
-			// 3. Cloud-Synced Custom Sections (ordered by sort_order)
-			ui.For(sectionIDsMemo, func(secID string) string { return secID }, func(secID string) {
-				renderSidebarSectionGroup(sh, secID, botMapMemo, layoutMemo, dnd, compactMemo)
-			})
+		// 3. Cloud-Synced Custom Sections (ordered by sort_order)
+		ui.For(sectionIDsMemo, func(secID string) string { return secID }, func(secID string) {
+			renderSidebarSectionGroup(sh, secID, botMapMemo, layoutMemo, dnd, compactMemo)
+		})
 
-			// 4. Ungrouped Bots Area (NO redundant title; subtle 1px inset hairline only when custom sections exist)
-			ungroupedContainer := ui.Column().Label("未分组区域").Style(
-				s.Width(s.Fill),
-				s.Radius(10),
-				s.Dynamic(func() s.Attr {
-					if dnd.State.Get().Active && dnd.State.Get().Target.Kind == dropZoneUngrouped {
-						return s.Background(dragSectionTintColor())
-					}
-					return s.Background(s.Transparent)
-				}),
-			)
-			dnd.setUngroupedEl(ungroupedContainer)
-			ui.OnCleanup(func() { dnd.setUngroupedEl(ui.Element{}) })
-			ungroupedContainer.Children(func() {
-				ui.Show(func() bool {
-					return len(sectionIDsMemo.Get()) > 0 && (len(ungroupedIDsMemo.Get()) > 0 || dnd.State.Get().Active)
-				}, func() {
+		// 4. Ungrouped Bots Area (NO redundant title; subtle 1px inset hairline only when custom sections exist)
+		ungroupedContainer := ui.Column().Label("未分组区域").Style(
+			s.Width(s.Fill),
+			s.Radius(10),
+			s.Dynamic(func() s.Attr {
+				if dnd.State.Get().Active && dnd.State.Get().Target.Kind == dropZoneUngrouped {
+					return s.Background(dragSectionTintColor())
+				}
+				return s.Background(s.Transparent)
+			}),
+		)
+		dnd.setUngroupedEl(ungroupedContainer)
+		ui.OnCleanup(func() { dnd.setUngroupedEl(ui.Element{}) })
+		ungroupedContainer.Children(func() {
+			ui.Show(func() bool {
+				return len(sectionIDsMemo.Get()) > 0 && (len(ungroupedIDsMemo.Get()) > 0 || dnd.State.Get().Active)
+			}, func() {
+				ui.Box().Style(
+					s.Width(s.Fill),
+					s.Padding(12, 14, 8, 14),
+				).Children(func() {
 					ui.Box().Style(
 						s.Width(s.Fill),
-						s.Padding(12, 14, 8, 14),
-					).Children(func() {
-						ui.Box().Style(
-							s.Width(s.Fill),
-							s.Height(0),
-							s.BorderWidth(0.5, 0, 0, 0),
-							s.BorderColor(ungroupedHairlineColor()),
-						)
-					})
-				})
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Padding(0, 10),
-					s.Gap(4),
-					s.Dynamic(func() s.Attr {
-						if len(ungroupedIDsMemo.Get()) == 0 && dnd.State.Get().Active {
-							return s.MinHeight(36)
-						}
-						return s.MinHeight(0)
-					}),
-				).Children(func() {
-					ui.For(ungroupedIDsMemo, func(id string) string { return id }, func(botID string) {
-						renderSidebarBotRow(sh, botID, botMapMemo, dnd, compactMemo)
-					})
+						s.Height(0),
+						s.BorderWidth(0.5, 0, 0, 0),
+						s.BorderColor(ungroupedHairlineColor()),
+					)
 				})
 			})
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Padding(0, 10),
+				s.Gap(4),
+				s.Dynamic(func() s.Attr {
+					if len(ungroupedIDsMemo.Get()) == 0 && dnd.State.Get().Active {
+						return s.MinHeight(36)
+					}
+					return s.MinHeight(0)
+				}),
+			).Children(func() {
+				ui.For(ungroupedIDsMemo, func(id string) string { return id }, func(botID string) {
+					renderSidebarBotRow(sh, botID, botMapMemo, dnd, compactMemo)
+				})
+			})
+		})
 
-			// Empty state only when zero bots exist at all
-			ui.Show(func() bool { return len(sh.App.Bots.Get()) == 0 }, func() {
-				ui.Text("暂无助手").Style(
-					s.FontSize(12),
-					s.TextColor(textTertiaryColor()),
-					s.Padding(20, 10),
-					s.TextAlign(s.Center),
-					s.Width(s.Fill),
-				)
-			})
+		// Empty state only when zero bots exist at all
+		ui.Show(func() bool { return len(sh.App.Bots.Get()) == 0 }, func() {
+			ui.Text("暂无助手").Style(
+				s.FontSize(12),
+				s.TextColor(textTertiaryColor()),
+				s.Padding(20, 10),
+				s.TextAlign(s.Center),
+				s.Width(s.Fill),
+			)
 		})
 	})
 }
@@ -800,9 +716,9 @@ func renderPinnedBotTile(
 			s.NoShrink(true),
 			s.Dynamic(func() s.Attr {
 				if isThreeColMemo.Get() {
-					return s.Size(48)
+					return s.Size(54)
 				}
-				return s.Size(52)
+				return s.Size(58)
 			}),
 		).Children(func() {
 			renderBotAvatarView(BotAvatarProps{
@@ -811,8 +727,8 @@ func renderPinnedBotTile(
 				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
 				IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
-				BoxSize:       52,
-				IconSize:      52,
+				BoxSize:       58,
+				IconSize:      58,
 				Shell:         sh,
 				GetDipSize: func() float32 {
 					_, sz := pinnedGridLayout(effectiveWidth.Get(), len(pinnedIDsMemo.Get()))
@@ -845,11 +761,11 @@ func renderPinnedBotTile(
 			})
 		})
 
-		// Single-line centered short Bot Name (12px Medium, ZERO message preview!)
+		// Single-line centered short Bot Name (V6.2 12.5px Medium, ZERO message preview!)
 		ui.Text(func() string {
 			return metaMemo.Get().Name
 		}).Style(
-			s.FontSize(12),
+			s.FontSize(12.5),
 			s.FontWeight(s.Medium),
 			s.TextColor(s.LightDark(s.Hex("#171717"), s.Hex("#F2F2F2"))),
 			s.SingleLine(true),
@@ -943,7 +859,7 @@ func renderSidebarSectionGroup(
 				s.GroupHover(s.TextColor(sectionHeaderHoverColor())),
 			)
 			ui.Text(func() string { return secMemo.Get().Name }).Style(
-				s.FontSize(12),
+				s.FontSize(12.5),
 				s.FontWeight(s.Medium),
 				s.TextColor(sectionHeaderTextColor()),
 				s.GroupHover(s.TextColor(sectionHeaderHoverColor())),
@@ -983,9 +899,9 @@ func renderSidebarBotRow(
 	row := ui.Row().Group().
 		Style(
 			s.Width(s.Fill),
-			s.Padding(7, 10),
-			s.Gap(10),
-			s.Radius(9),
+			s.Padding(8, 10),
+			s.Gap(11),
+			s.Radius(10),
 			s.Align(s.Center),
 			s.Justify(s.Start),
 			s.BorderWidth(0),
@@ -1055,27 +971,28 @@ func renderSidebarBotRow(
 			).PassThrough(true)
 		}
 
-		// V6.0 38x38 + V2.17 rim-free Live 3D Bot avatar via unified renderBotAvatarView (30 FPS active, outer row gaze)
+		// V6.2 44x44 + V2.17 rim-free Live 3D Bot avatar via unified renderBotAvatarView (30 FPS active, outer row gaze)
 		renderBotAvatarView(BotAvatarProps{
 			BotID:         botID,
 			Scene:         AvatarSceneSidebarRow,
 			ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 			ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
 			IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
-			BoxSize:       38,
-			IconSize:      38,
+			BoxSize:       44,
+			IconSize:      44,
 			Shell:         sh,
 			Gaze:          rowGaze,
 			MaxFPS:        30,
 		})
 
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(6)).Children(func() {
 				ui.Text(func() string {
 					return metaMemo.Get().Name
 				}).Style(
-					s.FontSize(13),
+					s.FontSize(14),
 					s.FontWeight(s.Medium),
+					s.LetterSpacing(-0.08),
 					s.TextColor(s.Palette.Text),
 					s.SingleLine(true),
 					s.Grow(1),
@@ -1085,19 +1002,19 @@ func renderSidebarBotRow(
 					return metaMemo.Get().UnreadCount > 0
 				}, func() {
 					ui.Box().Style(
-						s.Size(6.5),
+						s.Size(7),
 						s.Radius(999),
 						s.NoShrink(true),
 						s.Background(s.Palette.Accent),
 					).Label("未读")
 				})
 			})
-			ui.Show(func() bool { return strings.TrimSpace(metaMemo.Get().LastMessagePreview) != "" }, func() {
-				// V6.0 AC-03: Zero hard rune truncation — let native SingleLine ellipsis adapt to sidebar width.
+			ui.Show(func() bool { return textutil.StripMarkdownForPreview(metaMemo.Get().LastMessagePreview) != "" }, func() {
+				// V6.2: Pure-text preview via StripMarkdownForPreview; native SingleLine ellipsis adapts to sidebar width.
 				ui.Text(func() string {
-					return strings.Join(strings.Fields(metaMemo.Get().LastMessagePreview), " ")
+					return textutil.StripMarkdownForPreview(metaMemo.Get().LastMessagePreview)
 				}).Style(
-					s.FontSize(11.5),
+					s.FontSize(12.5),
 					s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true),
 					s.MinWidth(0),
@@ -1134,8 +1051,8 @@ func renderCompactRailBotItem(
 			return m.Name
 		}).
 		Style(
-			s.Size(54),
-			s.Radius(12),
+			s.Size(58),
+			s.Radius(13),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.BorderWidth(0),
@@ -1204,7 +1121,7 @@ func renderCompactRailBotItem(
 		}
 
 		ui.Box().Style(
-			s.Size(42),
+			s.Size(46),
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.NoShrink(true),
@@ -1215,8 +1132,8 @@ func renderCompactRailBotItem(
 				ReactiveIcon:  func() string { return metaMemo.Get().AvatarIcon },
 				ReactiveColor: func() string { return metaMemo.Get().AvatarColor },
 				IsWorking:     func() bool { return sh.App.StreamingBotIDs.Get()[botID] },
-				BoxSize:       42,
-				IconSize:      42,
+				BoxSize:       46,
+				IconSize:      46,
 				Shell:         sh,
 				Gaze:          railGaze,
 				MaxFPS:        30,
@@ -1228,7 +1145,7 @@ func renderCompactRailBotItem(
 					s.Position(s.Absolute),
 					s.Top(0),
 					s.Right(0),
-					s.Size(7),
+					s.Size(7.5),
 					s.Radius(999),
 					s.BorderWidth(1.5),
 					s.Dynamic(func() s.Attr {
@@ -1327,13 +1244,9 @@ func buildBotContextMenu(sh *ShellUI, m *ui.Menu, botID string) {
 
 func renderSidebarTopActions(sh *ShellUI) {
 	ui.Dynamic(func() {
-		searchOpen := sh.SidebarSearchOpen.Get()
-		renderCircleIconBtn(sh, "搜索助手", "搜索助手", "magnifyingglass", svgSearch, 14, searchOpen, false, func() {
-			next := !sh.SidebarSearchOpen.Peek()
-			sh.SidebarSearchOpen.Set(next)
-			if !next {
-				sh.App.BotSearchQuery.Set("")
-			}
+		searchOpen := sh.PaletteState.Open.Get()
+		renderCircleIconBtn(sh, "搜索", "搜索 ("+sh.ShortcutLabel("⌘K", "Ctrl+K")+")", "magnifyingglass", svgSearch, 14, searchOpen, false, func() {
+			sh.PaletteState.Open.Set(true)
 		})
 	})
 	renderCircleIconBtn(sh, "新建助手", "新建助手 ("+sh.ShortcutLabel("⌘N", "Ctrl+N")+")", "plus", svgPlus, 14, false, false, func() {
@@ -1425,8 +1338,6 @@ func renderSidebarResizer(sh *ShellUI) {
 					// Started from expanded state: single threshold at 148px (zero oscillation).
 					if raw < model.SidebarCompactCollapseThreshold {
 						if !sh.App.SidebarCompact.Peek() {
-							sh.SidebarSearchOpen.Set(false)
-							sh.App.BotSearchQuery.Set("")
 							sh.App.SidebarCompact.Set(true)
 						}
 						return
@@ -1446,8 +1357,6 @@ func renderSidebarResizer(sh *ShellUI) {
 					return
 				}
 				if !sh.App.SidebarCompact.Peek() {
-					sh.SidebarSearchOpen.Set(false)
-					sh.App.BotSearchQuery.Set("")
 					sh.App.SidebarCompact.Set(true)
 				}
 			case ui.PointerRelease, ui.PointerCancel:

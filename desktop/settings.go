@@ -77,26 +77,22 @@ func renderSettingsView(sh *ShellUI) {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(2, 10), s.Gap(3)).Children(func() {
 				ui.Dynamic(func() {
 					active := sh.SettingsTab.Get()
-					renderNavSidebarItem(sh, "账号", active == SettingsTabAccount, 0, func() {
-						sh.SettingsTab.Set(SettingsTabAccount)
-					})
-					renderNavSidebarItem(sh, "连接", active == SettingsTabConnections, 0, func() {
-						sh.SettingsTab.Set(SettingsTabConnections)
-						go func() { _, _ = sh.App.LoadConnectionsOverview(sh.App.SessionContext()) }()
-					})
-					renderNavSidebarItem(sh, "本机工具", active == SettingsTabLocalTools, 0, func() {
-						sh.SettingsTab.Set(SettingsTabLocalTools)
-					})
 					renderNavSidebarItem(sh, "通用", active == SettingsTabGeneral, 0, func() {
 						sh.SettingsTab.Set(SettingsTabGeneral)
 					})
-					renderNavSidebarItem(sh, "全局画像", active == SettingsTabProfile, 0, func() {
+					renderNavSidebarItem(sh, "账号", active == SettingsTabAccount, 0, func() {
+						sh.SettingsTab.Set(SettingsTabAccount)
+					})
+					renderNavSidebarItem(sh, "记忆", active == SettingsTabProfile, 0, func() {
 						sh.SettingsTab.Set(SettingsTabProfile)
 						go func() { _ = sh.App.LoadMemoryScope(context.Background(), protocol.MemoryScopeGlobal, nil) }()
 					})
 					renderNavSidebarItem(sh, "用量", active == SettingsTabUsage, 0, func() {
 						sh.SettingsTab.Set(SettingsTabUsage)
 						go func() { _ = sh.App.LoadMyUsage(context.Background()) }()
+					})
+					renderNavSidebarItem(sh, "权限", active == SettingsTabLocalTools, 0, func() {
+						sh.SettingsTab.Set(SettingsTabLocalTools)
 					})
 				})
 			})
@@ -109,18 +105,16 @@ func renderSettingsView(sh *ShellUI) {
 					ui.Column().Style(s.Width(s.Fill), s.MaxWidth(720), s.AlignSelf(s.Center)).Children(func() {
 						ui.Dynamic(func() {
 							switch sh.SettingsTab.Get() {
-							case SettingsTabConnections:
-								renderConnectionsSettingsTab(sh)
-							case SettingsTabLocalTools:
-								renderLocalToolsSettingsTab(sh)
-							case SettingsTabGeneral:
-								renderPersonalPrefsTab(sh)
+							case SettingsTabAccount:
+								renderAccountTab(sh)
 							case SettingsTabProfile:
 								renderGlobalMemoryTab(sh)
 							case SettingsTabUsage:
 								renderPersonalUsageTab(sh)
+							case SettingsTabLocalTools:
+								renderLocalToolsSettingsTab(sh)
 							default:
-								renderAccountTab(sh)
+								renderPersonalPrefsTab(sh)
 							}
 						})
 					})

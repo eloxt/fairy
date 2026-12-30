@@ -637,6 +637,11 @@ type AppState struct {
 	cachedBotMCPServers       map[string]protocol.BotMCPServersResponse
 	botMCPLoadInFlight        map[string]int
 	botMCPLoadSeq             map[string]uint64
+	connIconBytes             map[string][]byte
+	connIconURLs              map[string]string
+	connIconETags             map[string]string
+	connIconInFlight          map[string]bool
+	connIconGen               uint64
 	approvalInFlight          map[string]bool
 	approvalStopInFlight      map[string]bool
 	approvalTerminal          map[string]bool
@@ -703,8 +708,8 @@ type AppState struct {
 	Models                    *ui.Signal[[]protocol.ModelDTO]
 	ActiveModelSupportsVision *ui.Signal[bool]
 	AttachmentThumbVersion    *ui.Signal[uint64]
+	ConnectorIconVersion      *ui.Signal[uint64]
 	SelectedBotID             *ui.Signal[string]
-	BotSearchQuery            *ui.Signal[string]
 
 	// Active timeline for SelectedBotID
 	Messages              *ui.Signal[[]protocol.MessageDTO]
@@ -830,6 +835,10 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		cachedBotMCPServers:       make(map[string]protocol.BotMCPServersResponse),
 		botMCPLoadInFlight:        make(map[string]int),
 		botMCPLoadSeq:             make(map[string]uint64),
+		connIconBytes:             make(map[string][]byte),
+		connIconURLs:              make(map[string]string),
+		connIconETags:             make(map[string]string),
+		connIconInFlight:          make(map[string]bool),
 		approvalInFlight:          make(map[string]bool),
 		approvalStopInFlight:      make(map[string]bool),
 		approvalTerminal:          make(map[string]bool),
@@ -875,8 +884,8 @@ func NewAppState(localStore *LocalStore, client *Client, secrets SecretStore) *A
 		Models:                    ui.NewSignalFunc([]protocol.ModelDTO(nil), nil),
 		ActiveModelSupportsVision: ui.NewSignal(false),
 		AttachmentThumbVersion:    ui.NewSignal[uint64](0),
+		ConnectorIconVersion:      ui.NewSignal[uint64](0),
 		SelectedBotID:             ui.NewSignal(""),
-		BotSearchQuery:            ui.NewSignal(""),
 		Messages:                  ui.NewSignalFunc([]protocol.MessageDTO(nil), nil),
 		HasMoreBefore:             ui.NewSignal(false),
 		HasMoreAfter:              ui.NewSignal(false),
