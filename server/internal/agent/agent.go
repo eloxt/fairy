@@ -1052,27 +1052,40 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				break
 			}
 		}
-		probeLastSendFinal := func() bool {
-			if len(sendIndices) == 0 {
-				return false
-			}
-			lastCall := normCalls[sendIndices[len(sendIndices)-1]]
-			repaired, _, repErr := RepairToolCallArguments(lastCall.Arguments, sendSchema)
+		// Pre-repair and pre-parse send_message calls once so both the Phase 1 HasMoreToolWork
+		// candidate check and Phase 1 delivery reuse the exact same parsed result.
+		type parsedSendCall struct {
+			repaired json.RawMessage
+			repErr   error
+			args     SendMessageArgs
+			unmErr   error
+		}
+		parsedSends := make([]parsedSendCall, len(sendIndices))
+		for i, idx := range sendIndices {
+			repaired, _, repErr := RepairToolCallArguments(normCalls[idx].Arguments, sendSchema)
 			if repErr != nil {
-				return false
+				parsedSends[i] = parsedSendCall{repErr: repErr}
+				continue
 			}
-			var probeArgs SendMessageArgs
-			if err := json.Unmarshal(repaired, &probeArgs); err != nil {
-				return false
+			var args SendMessageArgs
+			unmErr := json.Unmarshal(repaired, &args)
+			parsedSends[i] = parsedSendCall{
+				repaired: repaired,
+				args:     args,
+				unmErr:   unmErr,
 			}
-			return probeArgs.Final != nil && *probeArgs.Final
+		}
+		lastSendProbedFinal := false
+		if n := len(parsedSends); n > 0 {
+			last := parsedSends[n-1]
+			lastSendProbedFinal = last.repErr == nil && last.unmErr == nil && last.args.Final != nil && *last.args.Final
 		}
 		candidateShortCircuit := sendMessageMode &&
 			!appendToLastStep &&
 			!rejectNonSendMessage &&
 			len(sendIndices) > 0 &&
 			allOthersSilentHousekeeping &&
-			probeLastSendFinal()
+			lastSendProbedFinal
 		hasMoreToolWork := len(otherIndices) > 0 && !rejectNonSendMessage
 		if candidateShortCircuit {
 			hasMoreToolWork = false
@@ -1082,31 +1095,31 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		// 100% invisible to tool SSE/ToolTraces/status/approval).
 		sendSuccessCount := 0
 		lastSendFinal := false
-		for _, idx := range sendIndices {
+		for si, idx := range sendIndices {
 			if ctx.Err() != nil {
 				flushReadyOutcomes()
 				return nil, nil, true, false
 			}
 			tc := normCalls[idx]
 			usedInTurn[ToolNameSendMessage] = true
+			parsed := parsedSends[si]
 
-			repaired, _, repErr := RepairToolCallArguments(tc.Arguments, sendSchema)
-			if repErr != nil {
+			if parsed.repErr != nil {
 				errPayload, _ := json.Marshal(map[string]any{
 					"ok":      false,
 					"error":   "invalid_arguments",
-					"message": fmt.Sprintf("%s 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", ToolNameSendMessage, repErr),
+					"message": fmt.Sprintf("%s 参数不是合法的 JSON 对象（%v）。请传入包含 content 字符串的合法 JSON 对象。", ToolNameSendMessage, parsed.repErr),
 				})
 				setOutcome(idx, tc.ID, tc.Name, string(errPayload), true, nil)
 				continue
 			}
-			tc.Arguments = repaired
+			tc.Arguments = parsed.repaired
 
-			var args SendMessageArgs
-			if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			if parsed.unmErr != nil {
 				setOutcome(idx, tc.ID, tc.Name, fmt.Sprintf(`{"ok":false,"error":"invalid_arguments","message":"%s 参数必须是包含 content 字符串的合法 JSON 对象。"}`, ToolNameSendMessage), true, nil)
 				continue
 			}
+			args := parsed.args
 
 			cleanedContent := StripHiddenProtocolTags(args.Content)
 			if strings.TrimSpace(cleanedContent) == "" {

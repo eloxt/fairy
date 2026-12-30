@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
@@ -42,6 +44,34 @@ type SendMessageArgs struct {
 	Content             string `json:"content"`
 	Final               *bool  `json:"final"`
 	NotificationSummary string `json:"notification_summary,omitempty"`
+}
+
+// UnmarshalJSON decodes SendMessageArgs while tolerating malformed non-boolean values in
+// the "final" field (e.g. "maybe", 1, {}, []) by degrading Final to nil (semantic false)
+// so a valid user-visible content payload is never dropped.
+func (a *SendMessageArgs) UnmarshalJSON(data []byte) error {
+	type rawSendMessageArgs struct {
+		Content             string          `json:"content"`
+		Final               json.RawMessage `json:"final"`
+		NotificationSummary string          `json:"notification_summary,omitempty"`
+	}
+	var raw rawSendMessageArgs
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	a.Content = raw.Content
+	a.NotificationSummary = raw.NotificationSummary
+	a.Final = nil
+
+	trimmedFinal := bytes.TrimSpace(raw.Final)
+	if len(trimmedFinal) == 0 || bytes.Equal(trimmedFinal, []byte("null")) {
+		return nil
+	}
+	var finalVal bool
+	if err := json.Unmarshal(trimmedFinal, &finalVal); err == nil {
+		a.Final = &finalVal
+	}
+	return nil
 }
 
 var (

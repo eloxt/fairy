@@ -1606,3 +1606,124 @@ func TestV2111_FinalShortCircuit_KVCacheHistoryParityWithLegacyTwoStep(t *testin
 		t.Fatalf("next-turn KV cache history prefix diverged:\nshort-circuit: %s\nlegacy:        %s", scHist, legacyHist)
 	}
 }
+
+func TestV2111_R2_ReverseOrderHousekeepingAndApprovalCoexistenceE2E(t *testing.T) {
+	t.Run("reverse_order_memory_upsert_then_send_message_final_true_short_circuits", func(t *testing.T) {
+		memArgs, _ := json.Marshal(map[string]any{
+			"scope":   "global",
+			"content": "User prefers morning briefings",
+		})
+		var llmCalls atomic.Int32
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+			n := llmCalls.Add(1)
+			if n == 1 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{
+						{ID: "mem-rev-0", Name: "memory_upsert", Arguments: memArgs},
+						sendMsgCallFinal("sm-rev-1", "好的，已记住你偏好晨间简报。", true, "已记下偏好"),
+					},
+					Usage: llm.TokenUsage{InputTokens: 160, OutputTokens: 25},
+				}
+			}
+			t.Errorf("unexpected trailing LLM call #%d on reverse-order housekeeping short-circuit", n)
+			return llm.FakeStreamStep{}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		ctx := context.Background()
+		resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "记住我喜欢晨间简报",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		events := collectRunSSE(t, svc, resp.RunID)
+		waitRunDone(t, svc, resp.RunID)
+
+		if llmCalls.Load() != 1 {
+			t.Fatalf("expected strictly 1 LLM call, got %d", llmCalls.Load())
+		}
+		var bubblePayload *protocol.SSEMessageBubblePayload
+		for _, ev := range events {
+			if ev.Event == protocol.SSEEventMessageBubble {
+				raw, _ := json.Marshal(ev.Data)
+				var p protocol.SSEMessageBubblePayload
+				_ = json.Unmarshal(raw, &p)
+				bubblePayload = &p
+			}
+		}
+		if bubblePayload == nil || bubblePayload.HasMoreToolWork {
+			t.Fatalf("expected HasMoreToolWork=false on reverse-order housekeeping short-circuit, got %+v", bubblePayload)
+		}
+		msgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, resp.UserMessage.ID)
+		if err != nil || len(msgs) != 1 || len(msgs[0].MemoryEvents) == 0 {
+			t.Fatalf("expected persisted bubble with MemoryEvents, got %+v err=%v", msgs, err)
+		}
+		stepsMap, err := st.ListMessageToolStepsByAssistantIDs(ctx, "user-1", bot1.ID, []string{msgs[0].ID})
+		if err != nil || len(stepsMap[msgs[0].ID]) != 1 || len(stepsMap[msgs[0].ID][0].ToolResults) != 1 || stepsMap[msgs[0].ID][0].ToolResults[0].ToolCallID != "mem-rev-0" {
+			t.Fatalf("expected filtered tool step retaining only mem-rev-0, got %+v err=%v", stepsMap, err)
+		}
+	})
+
+	t.Run("send_message_final_true_with_approval_tool_pauses_and_sets_HasMoreToolWork_true", func(t *testing.T) {
+		var llmCalls atomic.Int32
+		fp := llm.NewFakeProvider()
+		fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
+			if llmCalls.Add(1) == 1 {
+				return llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{
+						sendMsgCallFinal("sm-pre-app", "请确认执行写入操作。", true, ""),
+						{ID: "tc-app-write", Name: "p23_write", Arguments: json.RawMessage(`{}`)},
+					},
+					Usage: llm.TokenUsage{InputTokens: 90, OutputTokens: 20},
+				}
+			}
+			return llm.FakeStreamStep{
+				ToolCalls: []llm.ToolCall{
+					sendMsgCallFinal("sm-post-app", "写入已完成。", true, ""),
+				},
+				Usage: llm.TokenUsage{InputTokens: 120, OutputTokens: 15},
+			}
+		}
+
+		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
+		execCh := make(chan string, 1)
+		svc.RegisterToolProvider(&p23ApprovalToolProvider{executed: execCh})
+		svc.SetApprovedToolExecutor(&p23ApprovedExecutor{executed: execCh})
+		ctx := context.Background()
+
+		resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
+			ClientMsgID: uuid.NewString(),
+			Content:     "执行写入并确认",
+		})
+		if err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		events := collectRunSSE(t, svc, resp.RunID)
+		waitRunDone(t, svc, resp.RunID)
+
+		var bubblePayload *protocol.SSEMessageBubblePayload
+		sawApproval := false
+		for _, ev := range events {
+			if ev.Event == protocol.SSEEventMessageBubble {
+				raw, _ := json.Marshal(ev.Data)
+				var p protocol.SSEMessageBubblePayload
+				_ = json.Unmarshal(raw, &p)
+				bubblePayload = &p
+			}
+			if ev.Event == protocol.SSEEventApprovalRequired {
+				sawApproval = true
+			}
+		}
+		if bubblePayload == nil || !bubblePayload.HasMoreToolWork || !sawApproval {
+			t.Fatalf("expected HasMoreToolWork=true and approval pause without short-circuit, got bubble=%+v sawApproval=%v", bubblePayload, sawApproval)
+		}
+		pending := protocol.ToolApprovalPending
+		approvals, err := st.ListToolApprovalsByBot(ctx, "user-1", bot1.ID, &pending)
+		if err != nil || len(approvals) != 1 {
+			t.Fatalf("expected 1 pending approval, got %d err=%v", len(approvals), err)
+		}
+	})
+}
