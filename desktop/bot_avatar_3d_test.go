@@ -674,8 +674,8 @@ func TestBotAvatar3D_P1_4_StandaloneWindowHeroesRespectStandaloneFocusAndResetGa
 	gz := newBotAvatarGazeHandle(140)
 	gz.setDirectTarget(true, 0.8, -0.6)
 	gz.Reset()
-	if h, tx, ty := gz.snapshot(); h || tx != 0 || ty != 0 {
-		t.Fatalf("P2-4 regression: Reset() failed to clear gaze handle: hovered=%v tx=%.2f ty=%.2f", h, tx, ty)
+	if h, hp, tx, ty := gz.snapshot(); h || hp || tx != 0 || ty != 0 {
+		t.Fatalf("P2-4 regression: Reset() failed to clear gaze handle: hovered=%v hasPointer=%v tx=%.2f ty=%.2f", h, hp, tx, ty)
 	}
 }
 
@@ -1835,28 +1835,18 @@ func TestBotAvatar3D_V2172_All14ShapesZeroEyeClippingAcrossAll9Directions(t *tes
 
 func TestBotAvatar3D_V2172_LiveStaticExactContinuityAndCacheIsolation(t *testing.T) {
 	// 1. Live <-> Static exact continuity (< 1e-6) across both RestPoseCenter and RestPoseLookUpRight
+	//    and both rest-cacheable moods (BotMoodIdle and BotMoodWaitingUser).
 	for _, profile := range []BotAvatarRestProfile{RestPoseCenter, RestPoseLookUpRight} {
-		restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(profile)
-		base := defaultBot3DPose("tablet", "rose", false, 40, 40)
-		staticPose := staticPoseForMood("tablet", "rose", false, 40, 40, BotMoodIdle, 0, profile)
+		for _, mood := range []BotAvatarMood{BotMoodIdle, BotMoodWaitingUser} {
+			eng := newBot3DAnimEngine("continuity-test", false, profile)
+			eng.snapToStaticMood(mood, profile)
+			base := defaultBot3DPose("tablet", "rose", false, 40, 40)
+			staticPose := staticPoseForMood("tablet", "rose", false, 40, 40, mood, 0, profile)
 
-		// Both Live branches (hovered/settling branch AND idle-settled live branch) MUST equal staticPose within 1e-6
-		for _, tc := range []struct {
-			name       string
-			hovered    bool
-			gazeAtRest bool
-		}{
-			{"settling_final_frame", false, false},
-			{"idle_pop_or_blink_branch", false, true},
-		} {
 			livePose := composeBot3DLivePose(
 				base,
-				profile,
-				BotMoodIdle,
-				tc.hovered,
-				tc.gazeAtRest,
-				restGX, restGY, restYaw/bot3DMaxYawDeg, restPitch/bot3DMaxPitchDeg, 0,
-				0, 0, 0, 0, 0,
+				eng.gazeX, eng.gazeY, eng.yawNorm, eng.pitchNorm, eng.tiltDeg, eng.hoverRollDeg,
+				0,
 			)
 			checks := [][3]float64{
 				{float64(livePose.GazeX), float64(staticPose.GazeX), 0},
@@ -1868,8 +1858,8 @@ func TestBotAvatar3D_V2172_LiveStaticExactContinuityAndCacheIsolation(t *testing
 			names := []string{"GazeX", "GazeY", "YawDeg", "PitchDeg", "DynRollDeg"}
 			for _, ck := range checks {
 				if math.Abs(ck[0]-ck[1]) > 1e-6 {
-					t.Fatalf("profile=%d %s field %s continuity mismatch: live=%.8f static=%.8f",
-						profile, tc.name, names[int(ck[2])], ck[0], ck[1])
+					t.Fatalf("profile=%d mood=%v field %s continuity mismatch: live=%.8f static=%.8f",
+						profile, mood, names[int(ck[2])], ck[0], ck[1])
 				}
 			}
 		}
@@ -1976,4 +1966,335 @@ func TestBotAvatar3D_V2172_LiveStaticExactContinuityAndCacheIsolation(t *testing
 			t.Fatalf("center scene %v must map to RestPoseCenter", sc)
 		}
 	}
+}
+
+func TestBotAvatar3D_V2172_R2_SidebarActiveMoodContinuityAndPointerGuard(t *testing.T) {
+	const dt float32 = 1.0 / 60.0
+	profile := restProfileForScene(AvatarSceneSidebarRow)
+	if profile != RestPoseLookUpRight {
+		t.Fatalf("expected AvatarSceneSidebarRow to use RestPoseLookUpRight")
+	}
+
+	stepPose := func(
+		eng *bot3DAnimEngine,
+		mood BotAvatarMood,
+		moodElapsed float32,
+		hoverActive bool,
+		hoverTX, hoverTY float32,
+	) (bot3DPose, bool, bool) {
+		motionAmp := float32(1.0)
+		if hoverActive {
+			motionAmp = 0.5
+		}
+		var moodGazeX, moodGazeY, moodYaw, moodPitch, moodRoll, targetTilt float32
+		switch mood {
+		case BotMoodWaitingUser:
+			targetTilt = 9.0
+			moodPitch = 4.0 * motionAmp
+		case BotMoodWorking:
+			scanPhase := float64(moodElapsed) * (2.0 * math.Pi / 1.4)
+			nodPhase := float64(moodElapsed) * (2.0 * math.Pi / 0.75)
+			sinScan := float32(math.Sin(scanPhase))
+			sinNod := float32(math.Sin(nodPhase))
+			moodGazeX = 0.45 * sinScan
+			moodGazeY = 0.05 * sinNod
+			moodYaw = 7.0 * sinScan * motionAmp
+			moodPitch = (1.0 + 3.0*sinNod) * motionAmp
+		}
+		orientSettled, tiltSettled := eng.stepOrientationSprings(
+			profile, mood, hoverActive, hoverTX, hoverTY,
+			moodGazeX, moodGazeY, moodYaw, moodPitch, targetTilt, dt,
+		)
+		base := defaultBot3DPose("tablet", "rose", false, 40, 40)
+		pose := composeBot3DLivePose(
+			base,
+			eng.gazeX, eng.gazeY, eng.yawNorm, eng.pitchNorm, eng.tiltDeg, eng.hoverRollDeg,
+			moodRoll,
+		)
+		return pose, orientSettled, tiltSettled
+	}
+
+	// 1. P1-1 WaitingUser on SidebarRow (LookUpRight): hover-enter zero whip, hover-leave <= 5°/frame + <1e-3 static handoff, WaitingUser->Idle smooth return
+	t.Run("WaitingUser_HoverEnter_HoverLeave_AndReturnToIdle", func(t *testing.T) {
+		eng := newBot3DAnimEngine("r2-waiting", false, profile)
+		eng.snapToStaticMood(BotMoodWaitingUser, profile)
+		staticWaiting := staticPoseForMood("tablet", "rose", false, 40, 40, BotMoodWaitingUser, 0, profile)
+		staticIdleUR := staticPoseForMood("tablet", "rose", false, 40, 40, BotMoodIdle, 0, profile)
+
+		prevPose, orientSettled, tiltSettled := stepPose(eng, BotMoodWaitingUser, 0, false, 0, 0)
+		if !orientSettled || !tiltSettled {
+			t.Fatalf("cold-mounted WaitingUser should start settled (orient=%v tilt=%v)", orientSettled, tiltSettled)
+		}
+
+		// Hover-enter at avatar center (0, 0): frame 1 must NOT whip toward top-right (+25°, +25°)
+		enterPose, _, _ := stepPose(eng, BotMoodWaitingUser, dt, true, 0, 0)
+		if math.Abs(float64(enterPose.YawDeg-prevPose.YawDeg)) > 0.5 || math.Abs(float64(enterPose.YawDeg)) > 0.5 {
+			t.Fatalf("WaitingUser hover-enter at center whipped yaw: prev=%.3f° enter=%.3f°", prevPose.YawDeg, enterPose.YawDeg)
+		}
+		if math.Abs(float64(enterPose.PitchDeg-prevPose.PitchDeg)) > 3.0 || enterPose.PitchDeg > 5.0 {
+			t.Fatalf("WaitingUser hover-enter at center whipped pitch: prev=%.3f° enter=%.3f°", prevPose.PitchDeg, enterPose.PitchDeg)
+		}
+		if math.Abs(float64(enterPose.DynRollDeg-prevPose.DynRollDeg)) > 0.5 {
+			t.Fatalf("WaitingUser hover-enter at center snapped roll: prev=%.3f° enter=%.3f°", prevPose.DynRollDeg, enterPose.DynRollDeg)
+		}
+
+		// Move cursor to top-right corner then leave hover -> must return smoothly to WaitingUser (0°, +4°), NEVER 25° hard jump!
+		prevPose = enterPose
+		for i := 0; i < 15; i++ {
+			prevPose, _, _ = stepPose(eng, BotMoodWaitingUser, float32(i+2)*dt, true, 0.85, -0.75)
+		}
+		if prevPose.YawDeg < 18.0 {
+			t.Fatalf("expected hover to deflect yaw near +21°, got %.2f°", prevPose.YawDeg)
+		}
+
+		settledWaiting := false
+		for i := 0; i < 45; i++ {
+			p, os, ts := stepPose(eng, BotMoodWaitingUser, float32(i+17)*dt, false, 0, 0)
+			if dy := math.Abs(float64(p.YawDeg - prevPose.YawDeg)); dy > 5.0 {
+				t.Fatalf("WaitingUser hover-leave frame %d |ΔYaw|=%.3f° > 5.0° (prev=%.3f° cur=%.3f°)", i, dy, prevPose.YawDeg, p.YawDeg)
+			}
+			if dp := math.Abs(float64(p.PitchDeg - prevPose.PitchDeg)); dp > 5.0 {
+				t.Fatalf("WaitingUser hover-leave frame %d |ΔPitch|=%.3f° > 5.0° (prev=%.3f° cur=%.3f°)", i, dp, prevPose.PitchDeg, p.PitchDeg)
+			}
+			prevPose = p
+			if os && ts {
+				settledWaiting = true
+				break
+			}
+		}
+		if !settledWaiting {
+			t.Fatalf("WaitingUser hover-leave did not settle within 45 frames (final yaw=%.3f° pitch=%.3f°)", prevPose.YawDeg, prevPose.PitchDeg)
+		}
+		// Settled handoff to WaitingUser static cache must be < 1e-3 across all 5 channels
+		for name, diff := range map[string]float64{
+			"GazeX":      math.Abs(float64(prevPose.GazeX - staticWaiting.GazeX)),
+			"GazeY":      math.Abs(float64(prevPose.GazeY - staticWaiting.GazeY)),
+			"YawDeg":     math.Abs(float64(prevPose.YawDeg - staticWaiting.YawDeg)),
+			"PitchDeg":   math.Abs(float64(prevPose.PitchDeg - staticWaiting.PitchDeg)),
+			"DynRollDeg": math.Abs(float64(prevPose.DynRollDeg - staticWaiting.DynRollDeg)),
+		} {
+			if diff >= 1e-3 {
+				t.Fatalf("WaitingUser hover-leave static handoff %s diff=%.6f >= 1e-3", name, diff)
+			}
+		}
+
+		// Transition WaitingUser -> Idle (non-hover): MUST smoothly spring over multiple frames to LookUpRight (+25°, +25°)
+		framesToIdle := 0
+		settledIdle := false
+		for i := 0; i < 60; i++ {
+			p, os, ts := stepPose(eng, BotMoodIdle, float32(i)*dt, false, 0, 0)
+			framesToIdle++
+			if i == 0 && (p.YawDeg > 6.0 || p.PitchDeg > 10.0) {
+				t.Fatalf("WaitingUser -> Idle hard-snapped on frame 1 (yaw=%.2f° pitch=%.2f°)", p.YawDeg, p.PitchDeg)
+			}
+			if dy := math.Abs(float64(p.YawDeg - prevPose.YawDeg)); dy > 5.0 {
+				t.Fatalf("WaitingUser -> Idle frame %d |ΔYaw|=%.3f° > 5.0°", i, dy)
+			}
+			if dp := math.Abs(float64(p.PitchDeg - prevPose.PitchDeg)); dp > 5.0 {
+				t.Fatalf("WaitingUser -> Idle frame %d |ΔPitch|=%.3f° > 5.0°", i, dp)
+			}
+			prevPose = p
+			if os && ts {
+				settledIdle = true
+				break
+			}
+		}
+		if !settledIdle || framesToIdle < 6 {
+			t.Fatalf("WaitingUser -> Idle must smoothly settle over >=6 frames (settled=%v frames=%d)", settledIdle, framesToIdle)
+		}
+		if math.Abs(float64(prevPose.YawDeg-staticIdleUR.YawDeg)) > 1e-6 ||
+			math.Abs(float64(prevPose.PitchDeg-staticIdleUR.PitchDeg)) > 1e-6 ||
+			math.Abs(float64(prevPose.GazeX-staticIdleUR.GazeX)) > 1e-6 ||
+			math.Abs(float64(prevPose.GazeY-staticIdleUR.GazeY)) > 1e-6 ||
+			math.Abs(float64(prevPose.DynRollDeg-staticIdleUR.DynRollDeg)) > 1e-6 {
+			t.Fatalf("WaitingUser -> Idle settled pose mismatch vs static LookUpRight: got %+v want %+v", prevPose, staticIdleUR)
+		}
+	})
+
+	// 2. P1-1 Working on SidebarRow (LookUpRight): hover-enter zero whip, hover-leave <= 5°/frame, Working->Idle smooth return
+	t.Run("Working_HoverEnter_HoverLeave_AndReturnToIdle", func(t *testing.T) {
+		eng := newBot3DAnimEngine("r2-working", false, profile)
+		eng.snapToStaticMood(BotMoodWorking, profile)
+		staticIdleUR := staticPoseForMood("tablet", "rose", false, 40, 40, BotMoodIdle, 0, profile)
+
+		var prevPose bot3DPose
+		for i := 0; i < 24; i++ {
+			prevPose, _, _ = stepPose(eng, BotMoodWorking, float32(i)*dt, false, 0, 0)
+		}
+
+		// Hover-enter at center (0, 0): must stay smooth and never whip toward +25° top-right
+		enterPose, _, _ := stepPose(eng, BotMoodWorking, 24*dt, true, 0, 0)
+		if dy := math.Abs(float64(enterPose.YawDeg - prevPose.YawDeg)); dy > 5.0 || enterPose.YawDeg > 10.0 {
+			t.Fatalf("Working hover-enter at center whipped yaw: prev=%.3f° enter=%.3f° |Δ|=%.3f°", prevPose.YawDeg, enterPose.YawDeg, dy)
+		}
+		if dp := math.Abs(float64(enterPose.PitchDeg - prevPose.PitchDeg)); dp > 5.0 || enterPose.PitchDeg > 8.0 {
+			t.Fatalf("Working hover-enter at center whipped pitch: prev=%.3f° enter=%.3f° |Δ|=%.3f°", prevPose.PitchDeg, enterPose.PitchDeg, dp)
+		}
+
+		// Hover toward upper-right, then leave hover -> smooth return to Working wave without any 25° jump
+		prevPose = enterPose
+		for i := 0; i < 15; i++ {
+			prevPose, _, _ = stepPose(eng, BotMoodWorking, float32(25+i)*dt, true, 0.85, -0.75)
+		}
+		for i := 0; i < 30; i++ {
+			p, _, _ := stepPose(eng, BotMoodWorking, float32(40+i)*dt, false, 0, 0)
+			if dy := math.Abs(float64(p.YawDeg - prevPose.YawDeg)); dy > 5.0 {
+				t.Fatalf("Working hover-leave frame %d |ΔYaw|=%.3f° > 5.0° (prev=%.3f° cur=%.3f°)", i, dy, prevPose.YawDeg, p.YawDeg)
+			}
+			if dp := math.Abs(float64(p.PitchDeg - prevPose.PitchDeg)); dp > 5.0 {
+				t.Fatalf("Working hover-leave frame %d |ΔPitch|=%.3f° > 5.0° (prev=%.3f° cur=%.3f°)", i, dp, prevPose.PitchDeg, p.PitchDeg)
+			}
+			prevPose = p
+		}
+		if prevPose.YawDeg > 10.0 || prevPose.PitchDeg > 8.0 {
+			t.Fatalf("Working after hover-leave should stay near Working wave, not LookUpRight (+25°): yaw=%.2f° pitch=%.2f°", prevPose.YawDeg, prevPose.PitchDeg)
+		}
+
+		// Working -> Idle (non-hover): smooth multi-frame return to LookUpRight
+		framesToIdle := 0
+		settledIdle := false
+		for i := 0; i < 60; i++ {
+			p, os, ts := stepPose(eng, BotMoodIdle, float32(i)*dt, false, 0, 0)
+			framesToIdle++
+			if i == 0 && (p.YawDeg > 12.0 || p.PitchDeg > 12.0) {
+				t.Fatalf("Working -> Idle hard-snapped on frame 1 (yaw=%.2f° pitch=%.2f°)", p.YawDeg, p.PitchDeg)
+			}
+			// Across a ~32° total arc (from negative scan yaw -7° to +25°), tau=32ms critically damped spring peaks ~5.8°/frame
+			if dy := math.Abs(float64(p.YawDeg - prevPose.YawDeg)); dy > 7.0 {
+				t.Fatalf("Working -> Idle frame %d |ΔYaw|=%.3f° > 7.0°", i, dy)
+			}
+			if dp := math.Abs(float64(p.PitchDeg - prevPose.PitchDeg)); dp > 7.0 {
+				t.Fatalf("Working -> Idle frame %d |ΔPitch|=%.3f° > 7.0°", i, dp)
+			}
+			prevPose = p
+			if os && ts {
+				settledIdle = true
+				break
+			}
+		}
+		if !settledIdle || framesToIdle < 6 {
+			t.Fatalf("Working -> Idle must smoothly settle over >=6 frames (settled=%v frames=%d)", settledIdle, framesToIdle)
+		}
+		if math.Abs(float64(prevPose.YawDeg-staticIdleUR.YawDeg)) > 1e-6 ||
+			math.Abs(float64(prevPose.PitchDeg-staticIdleUR.PitchDeg)) > 1e-6 {
+			t.Fatalf("Working -> Idle settled pose mismatch vs static LookUpRight: got %+v want %+v", prevPose, staticIdleUR)
+		}
+	})
+
+	// 3. P2-2 hasPointer guard + end-to-end Working -> Idle smooth static cache settle on AvatarSceneSidebarRow
+	t.Run("P2_2_HoverWithoutPointerDoesNotWhipCenter_AndWorkingToIdleSettlesStatic", func(t *testing.T) {
+		ResetBotAvatar3DCache()
+		app := model.NewAppState(nil, nil, nil)
+		app.SetDispatch(func(fn func()) { fn() })
+		sh := NewShellUI(app)
+		botID := "bot-r2-sidebar-guard"
+		gz := newBotAvatarGazeHandle(84)
+		bg := s.Hex("#141414")
+
+		tt := ui.NewTester(func() {
+			outer := ui.Box().Style(s.Size(64), s.Background(bg))
+			gz.AttachHotzone(outer)
+			outer.Children(func() {
+				renderBotAvatarLive(botAvatarLiveOpts{
+					Shell:    sh,
+					BotID:    botID,
+					Scene:    AvatarSceneSidebarRow,
+					GetIcon:  func() string { return "tablet" },
+					GetColor: func() string { return "rose" },
+					DipSize:  64,
+					Gaze:     gz,
+					MaxFPS:   30,
+				})
+			})
+		}, 64, 64)
+		tt.SetScale(2)
+		tt.Frame()
+		idleURImg := tt.Image()
+		if bot3DLiveShaderDraws.Load() != 0 {
+			t.Fatalf("initial sidebar Idle must hit static cache (0 live draws), got %d", bot3DLiveShaderDraws.Load())
+		}
+
+		// Simulate OnHover(true) without OnPointerMove (e.g. layout shift placing cursor over row before pointer move)
+		gz.mu.Lock()
+		gz.hovered = true
+		gz.hasPointer = false
+		gz.targetX = 0
+		gz.targetY = 0
+		rep := gz.repaint
+		gz.mu.Unlock()
+		if rep != nil {
+			rep()
+		}
+		tt.Frame()
+		tt.Advance(50 * time.Millisecond)
+		tt.Frame()
+		if diff := diffPixelCount(idleURImg, tt.Image()); diff != 0 {
+			t.Fatalf("P2-2: hovered && !hasPointer pulled LookUpRight avatar away from rest pose (diff=%d px)", diff)
+		}
+		if bot3DLiveShaderDraws.Load() != 0 || tt.Animating() {
+			t.Fatalf("P2-2: hovered && !hasPointer should stay on static cache (live=%d anim=%v)", bot3DLiveShaderDraws.Load(), tt.Animating())
+		}
+
+		// Reset clears both hovered and hasPointer
+		gz.setDirectTarget(true, -0.85, 0.75)
+		tt.Frame()
+		tt.Advance(80 * time.Millisecond)
+		tt.Frame()
+		if diff := diffPixelCount(idleURImg, tt.Image()); diff < 150 {
+			t.Fatalf("expected active pointer move to deflect avatar from LookUpRight, got diff=%d", diff)
+		}
+		gz.Reset()
+		if h, hp, _, _ := gz.snapshot(); h || hp {
+			t.Fatalf("Reset() must clear both hovered and hasPointer (got hovered=%v hasPointer=%v)", h, hp)
+		}
+		tt.Advance(350 * time.Millisecond)
+		tt.Frame()
+		if diff := diffPixelCount(idleURImg, tt.Image()); diff != 0 {
+			t.Fatalf("after Reset(), sidebar avatar must return pixel-identically to LookUpRight (diff=%d)", diff)
+		}
+
+		// End-to-end Working -> Idle smooth transition & final static cache lock
+		app.SetApprovalProgressLocal(protocol.ApprovalProgressEventData{
+			BotID:      botID,
+			MessageID:  "msg-r2-work",
+			ApprovalID: "ap-r2-work",
+			ToolName:   "grep",
+			Status:     "running",
+		})
+		if m, _ := ResolveBotAvatarMood(sh, botID, time.Now(), false); m != BotMoodWorking {
+			t.Fatalf("expected ResolveBotAvatarMood=BotMoodWorking, got %v", m)
+		}
+		liveBeforeWork := bot3DLiveShaderDraws.Load()
+		tt.Frame()
+		tt.Advance(350 * time.Millisecond)
+		tt.Frame()
+		if delta := bot3DLiveShaderDraws.Load() - liveBeforeWork; delta < 5 {
+			t.Fatalf("expected sidebar Working bot to render continuous live frames, got liveDelta=%d", delta)
+		}
+
+		// Stop Working -> frame 1 must NOT hard-snap to static LookUpRight; must smoothly return over >=6 live frames, then settle into static cache
+		liveBeforeReturn := bot3DLiveShaderDraws.Load()
+		app.ClearApprovalProgressLocal("ap-r2-work")
+		tt.Frame()
+		if diff := diffPixelCount(idleURImg, tt.Image()); diff < 50 {
+			t.Fatalf("Working -> Idle frame 1 hard-snapped to LookUpRight instead of smoothly returning (diff=%d px)", diff)
+		}
+		tt.Advance(450 * time.Millisecond)
+		tt.Frame()
+		if returnDraws := bot3DLiveShaderDraws.Load() - liveBeforeReturn; returnDraws < 6 {
+			t.Fatalf("Working -> Idle must smoothly return over >=6 live frames, got %d", returnDraws)
+		}
+		if tt.Animating() {
+			t.Fatalf("Working -> Idle must settle and stop animating within 450ms")
+		}
+		if diff := diffPixelCount(idleURImg, tt.Image()); diff != 0 {
+			t.Fatalf("Working -> Idle settled frame must match static LookUpRight pixel-for-pixel (diff=%d)", diff)
+		}
+		liveAfter := bot3DLiveShaderDraws.Load()
+		tt.Advance(5 * time.Second)
+		tt.Frame()
+		if bot3DLiveShaderDraws.Load() != liveAfter {
+			t.Fatalf("settled Idle sidebar bot after Working emitted %d live draws over 5s (want 0)", bot3DLiveShaderDraws.Load()-liveAfter)
+		}
+	})
 }

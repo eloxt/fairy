@@ -321,6 +321,26 @@ struct AvatarTests {
         #expect(motion.isSettled == true)
         #expect(motion.currentIdlePose == staticUpRight)
 
+        // P2-3: Gyroscope additive offset on .lookUpRight must be defensively clamped to ±touchClampDegrees (±25°)
+        var gyroMotion = BotAvatarMotionController(restPose: .lookUpRight)
+        for _ in 0..<40 {
+            gyroMotion.updateGyroscope(rawYawDeg: 45.0, rawPitchDeg: 45.0)
+            gyroMotion.step(dt: 0.016)
+            #expect(gyroMotion.targetYawDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetYawDeg <= BotAvatarMotionController.touchClampDegrees)
+            #expect(gyroMotion.targetPitchDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetPitchDeg <= BotAvatarMotionController.touchClampDegrees)
+            #expect(gyroMotion.yawDeg >= -BotAvatarMotionController.touchClampDegrees - 1e-9 && gyroMotion.yawDeg <= BotAvatarMotionController.touchClampDegrees + 1e-9)
+            #expect(gyroMotion.pitchDeg >= -BotAvatarMotionController.touchClampDegrees - 1e-9 && gyroMotion.pitchDeg <= BotAvatarMotionController.touchClampDegrees + 1e-9)
+        }
+        // Negative gyro input deflects inward smoothly from +25° without exceeding clamp bounds
+        for _ in 0..<20 {
+            gyroMotion.updateGyroscope(rawYawDeg: -45.0, rawPitchDeg: -45.0)
+            gyroMotion.step(dt: 0.016)
+            #expect(gyroMotion.targetYawDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetYawDeg <= BotAvatarMotionController.touchClampDegrees)
+            #expect(gyroMotion.targetPitchDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetPitchDeg <= BotAvatarMotionController.touchClampDegrees)
+        }
+        #expect(gyroMotion.targetYawDeg < BotAvatarRestPose.lookUpRight.yawDeg)
+        #expect(gyroMotion.targetPitchDeg < BotAvatarRestPose.lookUpRight.pitchDeg)
+
         // BotAvatarMoodFSM reduceMotionPose respects restPose
         var fsm = BotAvatarMoodFSM()
         _ = fsm.triggerCompleted(at: 10.0)

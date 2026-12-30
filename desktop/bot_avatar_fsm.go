@@ -18,14 +18,15 @@ import (
 // botAvatarGazeHandle bridges outer-container pointer hover/move events to an inner 3D Bot avatar
 // WITHOUT registering OnPointerMove on the inner avatar canvas (respecting MyGo ui/input.go:807).
 type botAvatarGazeHandle struct {
-	mu       sync.Mutex
-	radius   float32
-	hovered  bool
-	targetX  float32
-	targetY  float32
-	outerEl  ui.Element
-	avatarEl ui.Element
-	repaint  func()
+	mu         sync.Mutex
+	radius     float32
+	hovered    bool
+	hasPointer bool
+	targetX    float32
+	targetY    float32
+	outerEl    ui.Element
+	avatarEl   ui.Element
+	repaint    func()
 }
 
 func newBotAvatarGazeHandle(radius float32) *botAvatarGazeHandle {
@@ -49,6 +50,7 @@ func (g *botAvatarGazeHandle) AttachHotzone(outerEl ui.Element) {
 		g.mu.Lock()
 		g.hovered = in
 		if !in {
+			g.hasPointer = false
 			g.targetX = 0
 			g.targetY = 0
 		}
@@ -87,6 +89,7 @@ func (g *botAvatarGazeHandle) AttachHotzone(outerEl ui.Element) {
 			r := float64(g.radius)
 			g.targetX = float32(math.Tanh(dx / r))
 			g.targetY = float32(math.Tanh(dy / r))
+			g.hasPointer = true
 		}
 		rep := g.repaint
 		g.mu.Unlock()
@@ -106,12 +109,12 @@ func (g *botAvatarGazeHandle) setAvatarTarget(avatarEl ui.Element, repaint func(
 	g.mu.Unlock()
 }
 
-func (g *botAvatarGazeHandle) snapshot() (hovered bool, tx, ty float32) {
+func (g *botAvatarGazeHandle) snapshot() (hovered, hasPointer bool, tx, ty float32) {
 	if g == nil {
-		return false, 0, 0
+		return false, false, 0, 0
 	}
 	g.mu.Lock()
-	hovered, tx, ty = g.hovered, g.targetX, g.targetY
+	hovered, hasPointer, tx, ty = g.hovered, g.hasPointer, g.targetX, g.targetY
 	g.mu.Unlock()
 	return
 }
@@ -123,8 +126,9 @@ func (g *botAvatarGazeHandle) Reset() {
 		return
 	}
 	g.mu.Lock()
-	changed := g.hovered || g.targetX != 0 || g.targetY != 0
+	changed := g.hovered || g.hasPointer || g.targetX != 0 || g.targetY != 0
 	g.hovered = false
+	g.hasPointer = false
 	g.targetX = 0
 	g.targetY = 0
 	rep := g.repaint
@@ -140,6 +144,7 @@ func (g *botAvatarGazeHandle) resetSilent() {
 	}
 	g.mu.Lock()
 	g.hovered = false
+	g.hasPointer = false
 	g.targetX = 0
 	g.targetY = 0
 	g.mu.Unlock()
@@ -152,6 +157,7 @@ func (g *botAvatarGazeHandle) setDirectTarget(hovered bool, tx, ty float32) {
 	}
 	g.mu.Lock()
 	g.hovered = hovered
+	g.hasPointer = hovered
 	g.targetX = tx
 	g.targetY = ty
 	rep := g.repaint
@@ -355,12 +361,15 @@ type bot3DAnimEngine struct {
 	lastFrame time.Time
 	hasFrame  bool
 
-	// Critically damped spring for gaze X/Y, normalized yaw/pitch, and waiting-user tilt roll
-	gazeX, gazeVelX     float32
-	gazeY, gazeVelY     float32
-	yawNorm, yawVel     float32
-	pitchNorm, pitchVel float32
-	tiltDeg, tiltVel    float32
+	// Critically damped spring for gaze X/Y, normalized yaw/pitch, waiting-user tilt roll, and hover micro-roll
+	gazeX, gazeVelX           float32
+	gazeY, gazeVelY           float32
+	yawNorm, yawVel           float32
+	pitchNorm, pitchVel       float32
+	tiltDeg, tiltVel          float32
+	hoverRollDeg, hoverRollVel float32
+	wasHoverActive            bool
+	hoverReturning            bool
 
 	// Mood clock
 	lastMood    BotAvatarMood
@@ -415,6 +424,33 @@ func newBot3DAnimEngine(seedKey string, entrancePop bool, restProfile BotAvatarR
 		eng.popPeakScale = 1.04
 	}
 	return eng
+}
+
+func (e *bot3DAnimEngine) snapToStaticMood(mood BotAvatarMood, restProfile BotAvatarRestProfile) {
+	e.gazeVelX, e.gazeVelY = 0, 0
+	e.yawVel, e.pitchVel = 0, 0
+	e.tiltVel = 0
+	e.hoverRollDeg, e.hoverRollVel = 0, 0
+	e.wasHoverActive = false
+	e.hoverReturning = false
+	if mood == BotMoodIdle {
+		restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(restProfile)
+		e.gazeX = restGX
+		e.gazeY = restGY
+		e.yawNorm = restYaw / bot3DMaxYawDeg
+		e.pitchNorm = restPitch / bot3DMaxPitchDeg
+		e.tiltDeg = 0
+		return
+	}
+	e.gazeX, e.gazeY = 0, 0
+	e.yawNorm = 0
+	if mood == BotMoodWaitingUser {
+		e.pitchNorm = 4.0 / bot3DMaxPitchDeg
+		e.tiltDeg = 9.0
+	} else {
+		e.pitchNorm = 0
+		e.tiltDeg = 0
+	}
 }
 
 func (e *bot3DAnimEngine) nextRand01() float64 {
@@ -540,9 +576,6 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 	}
 
 	restProfile := restProfileForScene(opts.Scene)
-	restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(restProfile)
-	restYawNorm := restYaw / bot3DMaxYawDeg
-	restPitchNorm := restPitch / bot3DMaxPitchDeg
 
 	// Tier 3 (<=24px or explicitly static): pure LRU cached bitmap, zero shader loops, zero timers.
 	if opts.StaticOnly || (opts.GetDipSize == nil && dipSize <= 24.5) {
@@ -637,10 +670,7 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			eng.blinkActive = false
 			eng.glanceActive = false
 			eng.popActive = false
-			eng.gazeX, eng.gazeVelX = restGX, 0
-			eng.gazeY, eng.gazeVelY = restGY, 0
-			eng.yawNorm, eng.yawVel = restYawNorm, 0
-			eng.pitchNorm, eng.pitchVel = restPitchNorm, 0
+			eng.snapToStaticMood(mood, restProfile)
 			eng.lastShape = iconID
 			eng.lastColor = colorID
 			if opts.Gaze != nil {
@@ -654,10 +684,7 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			eng.blinkActive = false
 			eng.glanceActive = false
 			eng.popActive = false
-			eng.gazeX, eng.gazeVelX = restGX, 0
-			eng.gazeY, eng.gazeVelY = restGY, 0
-			eng.yawNorm, eng.yawVel = restYawNorm, 0
-			eng.pitchNorm, eng.pitchVel = restPitchNorm, 0
+			eng.snapToStaticMood(mood, restProfile)
 			eng.lastShape = iconID
 			eng.lastColor = colorID
 			// V5.10 §五: Under ReduceMotion, transient Completed/Error feedback shows static expression
@@ -717,10 +744,26 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 		idleBlinkAllowed := allowBotAvatarIdleBlink(opts.Scene)
 
 		// Track mood transition start time
-		if !eng.hasMoodTime || eng.lastMood != mood {
+		if !eng.hasMoodTime {
+			// On cold mount in an already-active non-Idle mood, initialize springs directly to that
+			// mood's static baseline so WaitingUser/Working does not whip from LookUpRight on frame 1.
+			if mood != BotMoodIdle {
+				eng.snapToStaticMood(mood, restProfile)
+			}
 			eng.lastMood = mood
 			eng.moodStart = now
 			eng.hasMoodTime = true
+			eng.blinkActive = false
+			eng.glanceActive = false
+			eng.nextEventAt = time.Time{}
+			if mood == BotMoodWaitingUser {
+				eng.scheduleNextIdleEvent(now, true)
+			} else if mood == BotMoodIdle && idleBlinkAllowed {
+				eng.scheduleNextIdleEvent(now, false)
+			}
+		} else if eng.lastMood != mood {
+			eng.lastMood = mood
+			eng.moodStart = now
 			eng.blinkActive = false
 			eng.glanceActive = false
 			eng.nextEventAt = time.Time{}
@@ -747,7 +790,8 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 		eng.lastFrame = now
 		eng.hasFrame = true
 
-		hovered, hoverTX, hoverTY := opts.Gaze.snapshot()
+		hovered, hasPointer, hoverTX, hoverTY := opts.Gaze.snapshot()
+		hoverActive := hovered && hasPointer
 
 		// Determine mood base animation parameters
 		moodElapsed := float32(now.Sub(eng.moodStart).Seconds())
@@ -769,9 +813,9 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 		needsLiveLoop := false
 		var repaintAfter time.Duration
 
-		// Motion damping when hovered: keep mood eyes + 50% motion amplitude while orientation tracks cursor (V5.10 §五.3)
+		// Motion damping when actively tracking pointer: keep mood eyes + 50% motion amplitude (V5.10 §五.3)
 		motionAmp := float32(1.0)
-		if hovered {
+		if hoverActive {
 			motionAmp = 0.5
 		}
 
@@ -862,7 +906,7 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 
 		default: // BotMoodIdle
 			if idleBlinkAllowed {
-				if !hovered && !eng.blinkActive {
+				if !hoverActive && !eng.blinkActive {
 					if eng.nextEventAt.IsZero() {
 						eng.scheduleNextIdleEvent(now, false)
 					}
@@ -894,45 +938,23 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			}
 		}
 
-		// Step critically damped tilt spring (WaitingUser +9° smooth ~260ms entry/exit)
-		eng.tiltDeg, eng.tiltVel = stepCritSpring(eng.tiltDeg, eng.tiltVel, targetTilt, 0.045, dt)
-		if !springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
-			needsLiveLoop = true
-		}
-
-		// Step hover gaze (V2.17.2):
-		// - hovered == true: ultra-snappy 1st-order exponential follower (tau = 20ms, zero overshoot)
-		// - hovered == false: gentle critically damped return (tau = 32ms, ~160-200ms settle to scene restGaze)
-		const (
-			gazeHoverTau  float32 = 0.020
-			gazeReturnTau float32 = 0.032
+		// Step unified state-aware orientation, tilt, and hover micro-roll springs (V2.17.2 R2):
+		// Guarantees zero-jump continuity across hover-enter, hover-leave, and active-mood -> Idle transitions.
+		orientSettled, tiltSettled := eng.stepOrientationSprings(
+			restProfile,
+			mood,
+			hoverActive,
+			hoverTX,
+			hoverTY,
+			moodGazeX,
+			moodGazeY,
+			moodYaw,
+			moodPitch,
+			targetTilt,
+			dt,
 		)
-		if hovered {
-			eng.gazeX = stepExpFollow(eng.gazeX, hoverTX, gazeHoverTau, dt)
-			eng.gazeY = stepExpFollow(eng.gazeY, hoverTY, gazeHoverTau, dt)
-			eng.yawNorm = stepExpFollow(eng.yawNorm, hoverTX, gazeHoverTau, dt)
-			eng.pitchNorm = stepExpFollow(eng.pitchNorm, -hoverTY, gazeHoverTau, dt)
-			eng.gazeVelX = 0
-			eng.gazeVelY = 0
-			eng.yawVel = 0
-			eng.pitchVel = 0
-			if float32(math.Abs(float64(eng.gazeX-hoverTX))) >= 0.002 ||
-				float32(math.Abs(float64(eng.gazeY-hoverTY))) >= 0.002 ||
-				float32(math.Abs(float64(eng.yawNorm-hoverTX))) >= 0.002 ||
-				float32(math.Abs(float64(eng.pitchNorm-(-hoverTY)))) >= 0.002 {
-				needsLiveLoop = true
-			}
-		} else {
-			eng.gazeX, eng.gazeVelX = stepCritSpring(eng.gazeX, eng.gazeVelX, restGX, gazeReturnTau, dt)
-			eng.gazeY, eng.gazeVelY = stepCritSpring(eng.gazeY, eng.gazeVelY, restGY, gazeReturnTau, dt)
-			eng.yawNorm, eng.yawVel = stepCritSpring(eng.yawNorm, eng.yawVel, restYawNorm, gazeReturnTau, dt)
-			eng.pitchNorm, eng.pitchVel = stepCritSpring(eng.pitchNorm, eng.pitchVel, restPitchNorm, gazeReturnTau, dt)
-			if !springSettled(eng.gazeX, eng.gazeVelX, restGX) ||
-				!springSettled(eng.gazeY, eng.gazeVelY, restGY) ||
-				!springSettled(eng.yawNorm, eng.yawVel, restYawNorm) ||
-				!springSettled(eng.pitchNorm, eng.pitchVel, restPitchNorm) {
-				needsLiveLoop = true
-			}
+		if !orientSettled || !tiltSettled {
+			needsLiveLoop = true
 		}
 
 		// Step Q-bounce pop animation (260ms)
@@ -947,15 +969,10 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			}
 		}
 
-		gazeAtRest := springSettled(eng.gazeX, eng.gazeVelX, restGX) &&
-			springSettled(eng.gazeY, eng.gazeVelY, restGY) &&
-			springSettled(eng.yawNorm, eng.yawVel, restYawNorm) &&
-			springSettled(eng.pitchNorm, eng.pitchVel, restPitchNorm)
-
-		// Zero-CPU static cache fast path: when resting (Idle or settled WaitingUser), not hovered,
-		// all springs settled, no pop, no active blink/glance -> blit cached ui.Canvas Bitmap!
-		if !needsLiveLoop && !hovered && (mood == BotMoodIdle || mood == BotMoodWaitingUser) &&
-			gazeAtRest && springSettled(eng.tiltDeg, eng.tiltVel, targetTilt) {
+		// Zero-CPU static cache fast path: when resting (Idle or settled WaitingUser), not actively hovered,
+		// all springs settled at the current mood's baseline, no pop, no active blink -> blit cached ui.Canvas Bitmap!
+		if !needsLiveLoop && !hoverActive && (mood == BotMoodIdle || mood == BotMoodWaitingUser) &&
+			orientSettled && tiltSettled {
 			eng.hasFrame = false
 			drawBot3DStatic(p, r, iconID, colorID, effDipSize, mood, 0, restProfile)
 			if repaintAfter > 0 {
@@ -967,15 +984,11 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 			return
 		}
 
-		// Blend hover orientation with mood expression (V2.17.2: exact 0-jump handoff to staticPoseForMood at restGaze)
+		// Unified continuous pose composition (zero branch discontinuity across Live <-> Static handoff)
 		pose = composeBot3DLivePose(
 			pose,
-			restProfile,
-			mood,
-			hovered,
-			gazeAtRest,
-			eng.gazeX, eng.gazeY, eng.yawNorm, eng.pitchNorm, eng.tiltDeg,
-			moodGazeX, moodGazeY, moodYaw, moodPitch, moodRoll,
+			eng.gazeX, eng.gazeY, eng.yawNorm, eng.pitchNorm, eng.tiltDeg, eng.hoverRollDeg,
+			moodRoll,
 		)
 		pose.ScaleX = moodSX * popScale
 		pose.ScaleY = moodSY * popScale
@@ -983,10 +996,10 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 
 		drawBot3DLive(p, r, vals, pose)
 		if needsLiveLoop {
-			// V5.10 §三.2: Hover tracking & return-to-center MUST run at full 60fps across all scenes;
+			// V5.10 §三.2: Hover tracking, hover-leave return, and return-to-rest MUST run at full 60fps;
 			// 30fps throttling applies ONLY to non-hover background sidebar Thinking/Working loops.
 			effFPS := maxFPS
-			if (hovered || !gazeAtRest) && effFPS < 60 {
+			if (hoverActive || eng.hoverReturning || ((mood == BotMoodIdle || mood == BotMoodWaitingUser) && !orientSettled)) && effFPS < 60 {
 				effFPS = 60
 			}
 			bot3DLastAnimFPS.Store(int32(effFPS))
@@ -1005,36 +1018,104 @@ func renderBotAvatarLive(opts botAvatarLiveOpts) ui.Element {
 	return box
 }
 
-func composeBot3DLivePose(
-	base bot3DPose,
+// stepOrientationSprings advances the avatar's state-aware orientation, WaitingUser tilt, and hover
+// micro-roll springs in one unified continuous pipeline.
+//   - hoverActive == true: ultra-snappy 1st-order exponential follower (tau = 20ms, zero overshoot)
+//   - hoverActive == false: critically damped return (tau = 32ms) toward the current mood's real
+//     non-hover baseline (RestPoseLookUpRight/Center for Idle; active mood's base pose for non-Idle).
+func (e *bot3DAnimEngine) stepOrientationSprings(
 	restProfile BotAvatarRestProfile,
 	mood BotAvatarMood,
-	hovered bool,
-	gazeAtRest bool,
-	engGazeX, engGazeY, engYawNorm, engPitchNorm, engTiltDeg float32,
-	moodGazeX, moodGazeY, moodYaw, moodPitch, moodRoll float32,
-) bot3DPose {
+	hoverActive bool,
+	hoverTX, hoverTY float32,
+	moodGazeX, moodGazeY, moodYaw, moodPitch, targetTilt float32,
+	dt float32,
+) (orientSettled, tiltSettled bool) {
+	const (
+		gazeHoverTau  float32 = 0.020
+		gazeReturnTau float32 = 0.032
+	)
 	restGX, restGY, restYaw, restPitch := bot3DRestPoseParams(restProfile)
-	pose := base
-	if hovered || !gazeAtRest {
-		pose.GazeX = clampF32(engGazeX+moodGazeX*0.35, -1, 1)
-		pose.GazeY = clampF32(engGazeY+moodGazeY*0.35, -1, 1)
-		pose.YawDeg = engYawNorm*bot3DMaxYawDeg + moodYaw*0.5
-		pose.PitchDeg = engPitchNorm*bot3DMaxPitchDeg + moodPitch*0.5
-		pose.DynRollDeg = engTiltDeg + (engGazeX-restGX)*4.0 + moodRoll
-	} else if mood == BotMoodIdle {
-		pose.GazeX = restGX
-		pose.GazeY = restGY
-		pose.YawDeg = restYaw
-		pose.PitchDeg = restPitch
-		pose.DynRollDeg = engTiltDeg + moodRoll
+
+	var targetGX, targetGY, targetYawNorm, targetPitchNorm, targetHoverRoll float32
+	if hoverActive {
+		targetGX = clampF32(hoverTX+moodGazeX*0.35, -1, 1)
+		targetGY = clampF32(hoverTY+moodGazeY*0.35, -1, 1)
+		targetYawNorm = hoverTX + (moodYaw*0.5)/bot3DMaxYawDeg
+		targetPitchNorm = -hoverTY + (moodPitch*0.5)/bot3DMaxPitchDeg
+		refGX := float32(0)
+		if mood == BotMoodIdle {
+			refGX = restGX
+		}
+		targetHoverRoll = (hoverTX - refGX) * 4.0
+		e.wasHoverActive = true
+		e.hoverReturning = false
 	} else {
-		pose.GazeX = clampF32(moodGazeX, -1, 1)
-		pose.GazeY = clampF32(moodGazeY, -1, 1)
-		pose.YawDeg = moodYaw
-		pose.PitchDeg = moodPitch
-		pose.DynRollDeg = engTiltDeg + moodRoll
+		if e.wasHoverActive {
+			e.wasHoverActive = false
+			e.hoverReturning = true
+		}
+		if mood == BotMoodIdle {
+			targetGX = restGX
+			targetGY = restGY
+			targetYawNorm = restYaw / bot3DMaxYawDeg
+			targetPitchNorm = restPitch / bot3DMaxPitchDeg
+		} else {
+			targetGX = clampF32(moodGazeX, -1, 1)
+			targetGY = clampF32(moodGazeY, -1, 1)
+			targetYawNorm = moodYaw / bot3DMaxYawDeg
+			targetPitchNorm = moodPitch / bot3DMaxPitchDeg
+		}
+		targetHoverRoll = 0
 	}
+
+	e.tiltDeg, e.tiltVel = stepCritSpring(e.tiltDeg, e.tiltVel, targetTilt, 0.045, dt)
+	tiltSettled = springSettled(e.tiltDeg, e.tiltVel, targetTilt)
+
+	if hoverActive {
+		e.gazeX = stepExpFollow(e.gazeX, targetGX, gazeHoverTau, dt)
+		e.gazeY = stepExpFollow(e.gazeY, targetGY, gazeHoverTau, dt)
+		e.yawNorm = stepExpFollow(e.yawNorm, targetYawNorm, gazeHoverTau, dt)
+		e.pitchNorm = stepExpFollow(e.pitchNorm, targetPitchNorm, gazeHoverTau, dt)
+		e.hoverRollDeg = stepExpFollow(e.hoverRollDeg, targetHoverRoll, gazeHoverTau, dt)
+		e.gazeVelX, e.gazeVelY, e.yawVel, e.pitchVel, e.hoverRollVel = 0, 0, 0, 0, 0
+		orientSettled = float32(math.Abs(float64(e.gazeX-targetGX))) < 0.002 &&
+			float32(math.Abs(float64(e.gazeY-targetGY))) < 0.002 &&
+			float32(math.Abs(float64(e.yawNorm-targetYawNorm))) < 0.002 &&
+			float32(math.Abs(float64(e.pitchNorm-targetPitchNorm))) < 0.002 &&
+			float32(math.Abs(float64(e.hoverRollDeg-targetHoverRoll))) < 0.002
+	} else {
+		e.gazeX, e.gazeVelX = stepCritSpring(e.gazeX, e.gazeVelX, targetGX, gazeReturnTau, dt)
+		e.gazeY, e.gazeVelY = stepCritSpring(e.gazeY, e.gazeVelY, targetGY, gazeReturnTau, dt)
+		e.yawNorm, e.yawVel = stepCritSpring(e.yawNorm, e.yawVel, targetYawNorm, gazeReturnTau, dt)
+		e.pitchNorm, e.pitchVel = stepCritSpring(e.pitchNorm, e.pitchVel, targetPitchNorm, gazeReturnTau, dt)
+		e.hoverRollDeg, e.hoverRollVel = stepCritSpring(e.hoverRollDeg, e.hoverRollVel, targetHoverRoll, gazeReturnTau, dt)
+		orientSettled = springSettled(e.gazeX, e.gazeVelX, targetGX) &&
+			springSettled(e.gazeY, e.gazeVelY, targetGY) &&
+			springSettled(e.yawNorm, e.yawVel, targetYawNorm) &&
+			springSettled(e.pitchNorm, e.pitchVel, targetPitchNorm) &&
+			springSettled(e.hoverRollDeg, e.hoverRollVel, targetHoverRoll)
+		if orientSettled || ((mood == BotMoodWorking || mood == BotMoodThinking) &&
+			float32(math.Abs(float64(e.yawNorm-targetYawNorm))) < 0.05 &&
+			float32(math.Abs(float64(e.pitchNorm-targetPitchNorm))) < 0.05 &&
+			float32(math.Abs(float64(e.hoverRollDeg))) < 0.1) {
+			e.hoverReturning = false
+		}
+	}
+	return orientSettled, tiltSettled
+}
+
+func composeBot3DLivePose(
+	base bot3DPose,
+	engGazeX, engGazeY, engYawNorm, engPitchNorm, engTiltDeg, engHoverRollDeg float32,
+	moodRoll float32,
+) bot3DPose {
+	pose := base
+	pose.GazeX = clampF32(engGazeX, -1, 1)
+	pose.GazeY = clampF32(engGazeY, -1, 1)
+	pose.YawDeg = engYawNorm * bot3DMaxYawDeg
+	pose.PitchDeg = engPitchNorm * bot3DMaxPitchDeg
+	pose.DynRollDeg = engTiltDeg + engHoverRollDeg + moodRoll
 	return pose
 }
 

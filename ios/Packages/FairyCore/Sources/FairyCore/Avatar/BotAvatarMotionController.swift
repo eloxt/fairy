@@ -184,8 +184,16 @@ public struct BotAvatarMotionController: Sendable, Equatable {
     }
 
     private mutating func applyGyroTarget() {
-        targetYawDeg = restPose.yawDeg + filteredGyroYawDeg
-        targetPitchDeg = restPose.pitchDeg + filteredGyroPitchDeg
+        targetYawDeg = Self.clamp(
+            restPose.yawDeg + filteredGyroYawDeg,
+            min: -Self.touchClampDegrees,
+            max: Self.touchClampDegrees
+        )
+        targetPitchDeg = Self.clamp(
+            restPose.pitchDeg + filteredGyroPitchDeg,
+            min: -Self.touchClampDegrees,
+            max: Self.touchClampDegrees
+        )
         targetGazeX = Self.clamp(restPose.gazeX + filteredGyroYawDeg / Self.gyroClampDegrees * 0.6, min: -1.0, max: 1.0)
         targetGazeY = Self.clamp(restPose.gazeY - filteredGyroPitchDeg / Self.gyroClampDegrees * 0.6, min: -1.0, max: 1.0)
     }

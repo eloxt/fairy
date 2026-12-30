@@ -507,13 +507,13 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	// Zero offset at yaw=0, pitch=0; smoothly rounds out rear volume on head rotation without distorting silhouette axis.
 	// Lossless early-out: interior pixels (dFront <= -aa*1.2) already have outerAlpha == 1.0, and far exterior pixels
 	// (when no ring is drawn) cannot reach the AA band even at max extrude offset.
-	extrude := vec2(-sinYaw, sinPitch) * (0.040 * scale)
+	extrude := vec2(-sinYaw, sinPitch) * (0.026 * scale)
 	dOuter := dFront
 	if dot(extrude, extrude) > 0.000001 && dFront > -aa*1.2 && (RingParams.x > 0.001 || dFront < 0.22*scale+aa*2.0) {
-		for i := 1; i <= 5; i++ {
-			t := float(i) * 0.2
-			// Gentle 2.5% rounded rear bevel taper along Z depth
-			bevelInset := (0.025 * scale) * t * t
+		for i := 1; i <= 3; i++ {
+			t := float(i) / 3.0
+			// Gentle 0.6% rounded rear bevel taper scaled proportionally to 0.026 Z extrusion
+			bevelInset := (0.006 * scale) * t * t
 			dt := shapeFieldPersp(uv-extrude*t, idx, totalRoll, scale, sx, sy, sinYaw, cosYaw, sinPitch, cosPitch) + bevelInset
 			if dt < dOuter {
 				dOuter = dt
