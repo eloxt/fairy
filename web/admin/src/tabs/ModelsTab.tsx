@@ -439,16 +439,30 @@ export function ModelsTab() {
       supports_tools: chatForm.supports_tools,
       supports_vision: chatForm.supports_vision,
       supports_caching: chatForm.supports_caching,
-      is_enabled: true,
     };
+    if (!editingModel) {
+      // Create as standby by default; backend auto-promotes when no active model exists.
+      // Never pass is_enabled: true on edit so updating a standby model cannot hijack active chat.
+      payload.is_enabled = false;
+    }
 
     try {
       if (editingModel) {
         const updated = await updateAdminModel(editingModel.id, payload);
-        setModels((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
+        setModels((prev) =>
+          prev.map((item) => {
+            if (item.id === updated.id) return updated;
+            return updated.is_default ? { ...item, is_default: false } : item;
+          }),
+        );
       } else {
         const created = await createAdminModel(payload);
-        setModels((prev) => [...prev, created]);
+        setModels((prev) => [
+          ...(created.is_default
+            ? prev.map((item) => ({ ...item, is_default: false }))
+            : prev),
+          created,
+        ]);
       }
       setChatModalOpen(false);
       pushToast(t('common.saved'), 'success');
@@ -648,9 +662,22 @@ export function ModelsTab() {
     }
   };
 
+  const parseEmbeddingDimensions = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const dims = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(dims) || dims < 1 || dims > 4096) return null;
+    return dims;
+  };
+
   const handleTestEmbedding = async () => {
     if (!embeddingForm.provider_model_id.trim()) {
       setEmbeddingError(t('models.embeddingModelRequired'));
+      return;
+    }
+    const dims = parseEmbeddingDimensions(embeddingForm.dimensions);
+    if (dims === null) {
+      setEmbeddingError(t('models.embeddingDimsInvalid'));
       return;
     }
     setEmbeddingTesting(true);
@@ -662,14 +689,14 @@ export function ModelsTab() {
         base_url: embeddingForm.base_url.trim(),
         provider_model_id: embeddingForm.provider_model_id.trim(),
         api_key: embeddingForm.api_key.trim(),
-        dimensions: Math.max(64, Number.parseInt(embeddingForm.dimensions, 10) || 1536),
+        dimensions: dims,
       });
       if (res.ok) {
         setEmbeddingTestResult({
           ok: true,
           message: t('models.embeddingTestOk')
             .replace('{ms}', String(res.latency_ms ?? 0))
-            .replace('{dims}', String(res.dimensions ?? embeddingForm.dimensions)),
+            .replace('{dims}', String(res.dimensions ?? dims)),
         });
       } else {
         setEmbeddingTestResult({
@@ -689,8 +716,18 @@ export function ModelsTab() {
 
   const commitEmbeddingSave = async () => {
     const modelId = embeddingForm.provider_model_id.trim();
-    const dims = Math.max(64, Number.parseInt(embeddingForm.dimensions, 10) || 1536);
+    const dims = parseEmbeddingDimensions(embeddingForm.dimensions);
+    if (dims === null) {
+      setEmbeddingRebuildConfirmOpen(false);
+      setEmbeddingError(t('models.embeddingDimsInvalid'));
+      return;
+    }
     const priceMicros = parseUsdPerMillionToMicros(embeddingForm.price_input);
+    if (priceMicros < 0) {
+      setEmbeddingRebuildConfirmOpen(false);
+      setEmbeddingError(t('models.embeddingPriceInvalid'));
+      return;
+    }
     setEmbeddingSaving(true);
     setEmbeddingError(null);
     try {
@@ -702,7 +739,7 @@ export function ModelsTab() {
         display_name: embeddingForm.display_name.trim(),
         api_key: embeddingForm.api_key.trim(),
         dimensions: dims,
-        price_input_micros: Math.max(0, priceMicros),
+        price_input_micros: priceMicros,
         enabled: nextEnabled,
       });
       setEmbedding(saved);
@@ -723,7 +760,16 @@ export function ModelsTab() {
       setEmbeddingError(t('models.embeddingModelRequired'));
       return;
     }
-    const dims = Math.max(64, Number.parseInt(embeddingForm.dimensions, 10) || 1536);
+    const dims = parseEmbeddingDimensions(embeddingForm.dimensions);
+    if (dims === null) {
+      setEmbeddingError(t('models.embeddingDimsInvalid'));
+      return;
+    }
+    const priceMicros = parseUsdPerMillionToMicros(embeddingForm.price_input);
+    if (priceMicros < 0) {
+      setEmbeddingError(t('models.embeddingPriceInvalid'));
+      return;
+    }
     const coreChanged =
       embeddingConfigured &&
       embedding &&
@@ -1725,7 +1771,8 @@ export function ModelsTab() {
               <Input
                 id="embedding-dims"
                 type="number"
-                min={64}
+                min={1}
+                max={4096}
                 className="tnum"
                 value={embeddingForm.dimensions}
                 onChange={(e) =>

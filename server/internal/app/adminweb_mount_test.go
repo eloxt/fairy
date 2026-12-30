@@ -85,23 +85,60 @@ func TestApp_AdminWebRoutesMountedWithoutInterceptingAPIOrHealthz(t *testing.T) 
 	}
 	assertAdminSecurityHeaders(t, "OPTIONS /admin/", recOpt)
 
-	// P1-2: Path traversal and double-slash requests return 404 + no-store + all 4 security headers (never 307).
-	for _, p := range []string{
-		"/admin//evil.com",
-		"/admin/../secret",
-		"/admin/%2e%2e/secret",
-		"/admin/%2E%2E/secret",
-		"/admin/foo\\bar",
+	// P1-1 / P1-2: Path traversal, leading double-slash, and absolute-form suspicious requests
+	// return 404 + no-store + all 4 security headers (never 301/307).
+	for _, tc := range []struct {
+		method     string
+		path       string
+		requestURI string
+	}{
+		{http.MethodGet, "/admin//evil.com", ""},
+		{http.MethodGet, "/admin/../secret", ""},
+		{http.MethodGet, "/admin/%2e%2e/secret", ""},
+		{http.MethodGet, "/admin/%2E%2E/secret", ""},
+		{http.MethodGet, "/admin/foo\\bar", ""},
+		{http.MethodGet, "//admin/", ""},
+		{http.MethodPost, "//admin/models", ""},
+		{http.MethodGet, "/foo/../admin/", ""},
+		{http.MethodGet, "//admin/", "http://fairy.eloxt.cn//admin/"},
+		{http.MethodGet, "/secret", "https://fairy.eloxt.cn/admin/../secret"},
+		{http.MethodGet, "/secret", "https://fairy.eloxt.cn/admin/%2e%2e/secret"},
 	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if tc.requestURI != "" {
+			req.RequestURI = tc.requestURI
+		}
 		rec := httptest.NewRecorder()
-		a.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		a.Handler().ServeHTTP(rec, req)
 		if rec.Code != http.StatusNotFound {
-			t.Fatalf("GET %s = %d (Location=%q), want 404", p, rec.Code, rec.Header().Get("Location"))
+			t.Fatalf("%s %s (uri=%q) = %d (Location=%q), want 404", tc.method, tc.path, tc.requestURI, rec.Code, rec.Header().Get("Location"))
 		}
 		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-			t.Fatalf("GET %s Cache-Control = %q, want no-store", p, cc)
+			t.Fatalf("%s %s (uri=%q) Cache-Control = %q, want no-store", tc.method, tc.path, tc.requestURI, cc)
 		}
-		assertAdminSecurityHeaders(t, "GET "+p, rec)
+		assertAdminSecurityHeaders(t, tc.method+" "+tc.path, rec)
+	}
+
+	// Valid uppercase-scheme absolute-form /admin/ request succeeds with security headers.
+	upperReq := httptest.NewRequest(http.MethodGet, "/admin/", nil)
+	upperReq.RequestURI = "HTTPS://fairy.eloxt.cn/admin/"
+	recUpper := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recUpper, upperReq)
+	if recUpper.Code != http.StatusOK && recUpper.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET HTTPS://fairy.eloxt.cn/admin/ = %d, want 200 or 503", recUpper.Code)
+	}
+	assertAdminSecurityHeaders(t, "GET HTTPS://fairy.eloxt.cn/admin/", recUpper)
+
+	// Pathless absolute-form non-admin request does not trigger /admin security headers or 404.
+	pathlessReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	pathlessReq.RequestURI = "http://fairy.eloxt.cn"
+	recPathless := httptest.NewRecorder()
+	a.Handler().ServeHTTP(recPathless, pathlessReq)
+	if recPathless.Code != http.StatusOK {
+		t.Fatalf("GET http://fairy.eloxt.cn (/healthz) = %d, want 200", recPathless.Code)
+	}
+	if got := recPathless.Header().Get("Content-Security-Policy"); got != "" {
+		t.Fatalf("pathless non-admin request unexpectedly received CSP %q", got)
 	}
 
 	// Non-admin prefix /admin-something must NOT be intercepted by ProtectAdminPrefix.

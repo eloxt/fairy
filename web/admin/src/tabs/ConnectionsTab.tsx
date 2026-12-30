@@ -71,6 +71,7 @@ interface MCPFormState {
   auth_type: MCPAuthType;
   auth_header_name: string;
   auth_secret: string;
+  custom_headers_json: string;
   force_read_only: boolean;
   allow_private_ip: boolean;
 }
@@ -120,14 +121,14 @@ function defaultMCPForm(): MCPFormState {
     auth_type: 'none',
     auth_header_name: 'X-API-Key',
     auth_secret: '',
+    custom_headers_json: '',
     force_read_only: false,
     allow_private_ip: false,
   };
 }
 
 function mcpFormFromServer(srv: MCPServerDTO): MCPFormState {
-  const authType: MCPAuthType =
-    srv.auth_type === 'bearer' || srv.auth_type === 'api_key' ? srv.auth_type : 'none';
+  const authType: MCPAuthType = (srv.auth_type || 'none') as MCPAuthType;
   return {
     name: srv.name ?? '',
     description: srv.description ?? '',
@@ -135,9 +136,38 @@ function mcpFormFromServer(srv: MCPServerDTO): MCPFormState {
     auth_type: authType,
     auth_header_name: srv.auth_header_name || 'X-API-Key',
     auth_secret: '',
+    custom_headers_json: '',
     force_read_only: Boolean(srv.force_read_only),
     allow_private_ip: Boolean(srv.allow_private_ip),
   };
+}
+
+function parseCustomHeadersJSON(
+  raw: string,
+): { ok: true; headers?: Record<string, string> } | { ok: false } {
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { ok: true, headers: undefined };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { ok: false };
+    }
+    const entries = Object.entries(parsed as Record<string, unknown>);
+    if (entries.length === 0) return { ok: false };
+    const headers: Record<string, string> = {};
+    for (const [k, v] of entries) {
+      const key = k.trim();
+      if (!key || typeof v !== 'string') {
+        return { ok: false };
+      }
+      headers[key] = v;
+    }
+    return { ok: true, headers };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function errorMessage(err: unknown, fallback: string): string {
@@ -205,6 +235,7 @@ export function ConnectionsTab() {
 
   // Personal MCP Policy state
   const [savingPolicy, setSavingPolicy] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
 
   const revokePreviewUrl = useCallback((url: string | null) => {
     if (url && url.startsWith('blob:')) {
@@ -390,22 +421,40 @@ export function ConnectionsTab() {
     setOAuthSaving(true);
     setOAuthError(null);
     try {
+      const isEdit = Boolean(editingOAuth);
+      const hadExistingIcon = Boolean(editingOAuth?.icon_url);
       let saved = editingOAuth
         ? await updateAdminOAuthApp(editingOAuth.id, buildOAuthPayloadInput())
         : await createAdminOAuthApp(buildOAuthPayloadInput());
 
+      // Immediately sync saved connector into state and switch modal to edit mode so
+      // an icon upload failure cannot cause duplicate POST on retry.
+      setOAuthApps((prev) =>
+        isEdit ? prev.map((item) => (item.id === saved.id ? saved : item)) : [...prev, saved],
+      );
+      setEditingOAuth(saved);
+
       // Commit icon upload / deletion ONLY on explicit Save (zero dirty write on file pick).
-      if (pendingIconFile) {
-        saved = await uploadAdminOAuthAppIcon(saved.id, pendingIconFile);
-      } else if (editingOAuth?.icon_url && iconCleared) {
-        saved = await deleteAdminOAuthAppIcon(saved.id);
+      if (pendingIconFile || ((hadExistingIcon || Boolean(saved.icon_url)) && iconCleared)) {
+        try {
+          if (pendingIconFile) {
+            saved = await uploadAdminOAuthAppIcon(saved.id, pendingIconFile);
+          } else {
+            saved = await deleteAdminOAuthAppIcon(saved.id);
+          }
+          setOAuthApps((prev) => prev.map((item) => (item.id === saved.id ? saved : item)));
+          setEditingOAuth(saved);
+        } catch (iconErr) {
+          const detail = errorMessage(iconErr, '');
+          setOAuthError(
+            detail
+              ? `${t('connections.oauthIconPartialFailed')} (${detail})`
+              : t('connections.oauthIconPartialFailed'),
+          );
+          return;
+        }
       }
 
-      setOAuthApps((prev) =>
-        editingOAuth
-          ? prev.map((item) => (item.id === saved.id ? saved : item))
-          : [...prev, saved],
-      );
       closeOAuthModal();
       pushToast(t('common.saved'), 'success');
     } catch (err) {
@@ -500,11 +549,41 @@ export function ConnectionsTab() {
     }
   };
 
+  const buildMCPAuthFields = ():
+    | {
+        ok: true;
+        auth_header_name?: string;
+        auth_secret?: string;
+        custom_headers?: Record<string, string>;
+      }
+    | { ok: false } => {
+    if (mcpForm.auth_type === 'custom_headers') {
+      const parsed = parseCustomHeadersJSON(mcpForm.custom_headers_json);
+      if (!parsed.ok) {
+        setMCPError(t('connections.mcpCustomHeadersInvalid'));
+        return { ok: false };
+      }
+      return { ok: true, custom_headers: parsed.headers };
+    }
+    if (mcpForm.auth_type === 'bearer' || mcpForm.auth_type === 'api_key') {
+      return {
+        ok: true,
+        auth_header_name:
+          mcpForm.auth_type === 'api_key' ? mcpForm.auth_header_name.trim() : undefined,
+        auth_secret: mcpForm.auth_secret.trim() || undefined,
+      };
+    }
+    return { ok: true };
+  };
+
   const handleTestMCPModal = async () => {
     if (!mcpForm.name.trim() || !mcpForm.endpoint_url.trim()) {
       setMCPError(t('connections.mcpRequired'));
       return;
     }
+    const authFields = buildMCPAuthFields();
+    if (!authFields.ok) return;
+
     setMCPTesting(true);
     setMCPError(null);
     setMCPTestResult(null);
@@ -516,9 +595,9 @@ export function ConnectionsTab() {
         transport: 'streamable_http',
         allow_private_ip: mcpForm.allow_private_ip,
         auth_type: mcpForm.auth_type,
-        auth_header_name:
-          mcpForm.auth_type === 'api_key' ? mcpForm.auth_header_name.trim() : undefined,
-        auth_secret: mcpForm.auth_type !== 'none' ? mcpForm.auth_secret.trim() : undefined,
+        auth_header_name: authFields.auth_header_name,
+        auth_secret: authFields.auth_secret,
+        custom_headers: authFields.custom_headers,
         force_read_only: mcpForm.force_read_only,
       });
       if (res.ok) {
@@ -547,6 +626,9 @@ export function ConnectionsTab() {
       setMCPError(t('connections.mcpRequired'));
       return;
     }
+    const authFields = buildMCPAuthFields();
+    if (!authFields.ok) return;
+
     setMCPSaving(true);
     setMCPError(null);
     const payload: Record<string, unknown> = {
@@ -556,9 +638,9 @@ export function ConnectionsTab() {
       transport: 'streamable_http',
       allow_private_ip: mcpForm.allow_private_ip,
       auth_type: mcpForm.auth_type,
-      auth_header_name:
-        mcpForm.auth_type === 'api_key' ? mcpForm.auth_header_name.trim() : undefined,
-      auth_secret: mcpForm.auth_type !== 'none' ? mcpForm.auth_secret.trim() : undefined,
+      auth_header_name: authFields.auth_header_name,
+      auth_secret: authFields.auth_secret,
+      custom_headers: authFields.custom_headers,
       force_read_only: mcpForm.force_read_only,
       is_enabled: editingMCP ? editingMCP.is_enabled : true,
     };
@@ -597,15 +679,49 @@ export function ConnectionsTab() {
 
   // --- Personal MCP Policy handlers ---
 
-  const handleSavePolicy = async (nextAllow?: boolean) => {
-    const allow = nextAllow !== undefined ? nextAllow : policy.allow_personal_mcp;
-    const maxVal = Math.max(0, Math.min(50, Number.parseInt(maxPerUserInput, 10) || 0));
+  const handleTogglePersonalMCP = async (nextAllow: boolean) => {
+    const persistedMax = Math.max(1, Math.min(50, policy.max_per_user || 5));
     const prevPolicy = policy;
+    setPolicyError(null);
     setSavingPolicy(true);
-    setPolicy({ allow_personal_mcp: allow, max_per_user: maxVal });
+    setPolicy({ allow_personal_mcp: nextAllow, max_per_user: persistedMax });
     try {
       const saved = await updatePersonalMCPPolicy({
-        allow_personal_mcp: allow,
+        allow_personal_mcp: nextAllow,
+        max_per_user: persistedMax,
+      });
+      setPolicy(saved);
+      setMaxPerUserInput(String(saved.max_per_user));
+      pushToast(t('connections.policySaved'), 'success');
+    } catch (err) {
+      setPolicy(prevPolicy);
+      setMaxPerUserInput(String(prevPolicy.max_per_user));
+      pushToast(errorMessage(err, t('common.saveFailed')), 'danger');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const handleSavePolicy = async () => {
+    const trimmed = maxPerUserInput.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setPolicyError(t('connections.maxPersonalRangeError'));
+      pushToast(t('connections.maxPersonalRangeError'), 'danger');
+      return;
+    }
+    const maxVal = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(maxVal) || maxVal < 1 || maxVal > 50) {
+      setPolicyError(t('connections.maxPersonalRangeError'));
+      pushToast(t('connections.maxPersonalRangeError'), 'danger');
+      return;
+    }
+    const prevPolicy = policy;
+    setPolicyError(null);
+    setSavingPolicy(true);
+    setPolicy({ allow_personal_mcp: policy.allow_personal_mcp, max_per_user: maxVal });
+    try {
+      const saved = await updatePersonalMCPPolicy({
+        allow_personal_mcp: policy.allow_personal_mcp,
         max_per_user: maxVal,
       });
       setPolicy(saved);
@@ -819,38 +935,48 @@ export function ConnectionsTab() {
               checked={policy.allow_personal_mcp}
               disabled={savingPolicy}
               ariaLabel={t('connections.allowPersonalMcp')}
-              onChange={(checked) => void handleSavePolicy(checked)}
+              onChange={(checked) => void handleTogglePersonalMCP(checked)}
             />
           </div>
         </CardRow>
         <CardRow>
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <label
-              htmlFor="personal-mcp-max"
-              className="text-[13.5px] font-medium text-[var(--text-primary)]"
-            >
-              {t('connections.maxPersonalPerUser')}
-            </label>
-            <div className="flex items-center gap-2">
-              <div className="w-[100px]">
-                <Input
-                  id="personal-mcp-max"
-                  type="number"
-                  min={0}
-                  max={50}
-                  className="tnum"
-                  value={maxPerUserInput}
-                  onChange={(e) => setMaxPerUserInput(e.target.value)}
-                />
-              </div>
-              <Button
-                variant="secondary"
-                loading={savingPolicy}
-                onClick={() => void handleSavePolicy()}
+          <div className="space-y-1.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <label
+                htmlFor="personal-mcp-max"
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
               >
-                {t('common.save')}
-              </Button>
+                {t('connections.maxPersonalPerUser')}
+              </label>
+              <div className="flex items-center gap-2">
+                <div className="w-[100px]">
+                  <Input
+                    id="personal-mcp-max"
+                    type="number"
+                    min={1}
+                    max={50}
+                    className="tnum"
+                    value={maxPerUserInput}
+                    onChange={(e) => {
+                      setMaxPerUserInput(e.target.value);
+                      if (policyError) setPolicyError(null);
+                    }}
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  loading={savingPolicy}
+                  onClick={() => void handleSavePolicy()}
+                >
+                  {t('common.save')}
+                </Button>
+              </div>
             </div>
+            {policyError && (
+              <div role="alert" className="text-[12px] text-[var(--danger)]">
+                {policyError}
+              </div>
+            )}
           </div>
         </CardRow>
       </CardSection>
@@ -1306,6 +1432,13 @@ export function ConnectionsTab() {
               <option value="none">{t('connections.mcpAuthNone')}</option>
               <option value="bearer">{t('connections.mcpAuthBearer')}</option>
               <option value="api_key">{t('connections.mcpAuthApiKey')}</option>
+              <option value="custom_headers">{t('connections.mcpAuthCustomHeaders')}</option>
+              {mcpForm.auth_type !== 'none' &&
+                mcpForm.auth_type !== 'bearer' &&
+                mcpForm.auth_type !== 'api_key' &&
+                mcpForm.auth_type !== 'custom_headers' && (
+                  <option value={mcpForm.auth_type}>{mcpForm.auth_type}</option>
+                )}
             </Select>
           </div>
 
@@ -1328,7 +1461,7 @@ export function ConnectionsTab() {
             </div>
           )}
 
-          {mcpForm.auth_type !== 'none' && (
+          {(mcpForm.auth_type === 'bearer' || mcpForm.auth_type === 'api_key') && (
             <div className="space-y-1">
               <label
                 htmlFor="mcp-auth-secret"
@@ -1348,6 +1481,32 @@ export function ConnectionsTab() {
                   language,
                 )}
                 onChange={(e) => setMCPForm((prev) => ({ ...prev, auth_secret: e.target.value }))}
+              />
+            </div>
+          )}
+
+          {mcpForm.auth_type === 'custom_headers' && (
+            <div className="space-y-1">
+              <label
+                htmlFor="mcp-custom-headers"
+                className="block text-[12px] font-medium text-[var(--text-secondary)]"
+              >
+                {t('connections.mcpCustomHeadersLabel')}
+              </label>
+              <textarea
+                id="mcp-custom-headers"
+                rows={3}
+                value={mcpForm.custom_headers_json}
+                placeholder={secretPlaceholder(
+                  Boolean(editingMCP?.has_auth_secret),
+                  editingMCP?.auth_secret_masked,
+                  t('connections.mcpCustomHeadersPlaceholder'),
+                  language,
+                )}
+                onChange={(e) =>
+                  setMCPForm((prev) => ({ ...prev, custom_headers_json: e.target.value }))
+                }
+                className="w-full p-2.5 font-mono-code text-[12px] leading-relaxed fairy-input"
               />
             </div>
           )}

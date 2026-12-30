@@ -35,6 +35,8 @@ function baseSystemMocks(overrides?: {
   onPromptPut?: (body: Record<string, unknown>) => Response;
   onStoragePut?: (body: Record<string, unknown>) => Response;
   onStorageTest?: (body: Record<string, unknown>) => Response;
+  onWebSearchTest?: (body: Record<string, unknown>) => Response;
+  onWebSearchPut?: (body: Record<string, unknown>) => Response;
 }) {
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = typeof input === 'string' ? input : input.toString();
@@ -127,10 +129,20 @@ function baseSystemMocks(overrides?: {
           content_mode: 'highlights',
           num_results: 5,
           max_characters: 2000,
-          max_age_hours: -1,
+          max_age_hours: 24,
           timeout_seconds: 15,
         },
       });
+    }
+    if (url === '/v1/admin/settings/web-search/test' && method === 'POST') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (overrides?.onWebSearchTest) return overrides.onWebSearchTest(body);
+      return jsonResponse({ data: { ok: true, latency_ms: 88, count: 3 } });
+    }
+    if (url === '/v1/admin/settings/web-search' && method === 'PUT') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      if (overrides?.onWebSearchPut) return overrides.onWebSearchPut(body);
+      return jsonResponse({ data: { ...body, has_api_key: true, api_key_masked: 'exa-***99' } });
     }
     if (url === '/v1/admin/attachment-storage' && method === 'GET') {
       return jsonResponse({
@@ -265,5 +277,130 @@ describe('SystemTab prompt editor, Exa lite constraint, S3 untested guard & heal
     await waitFor(() => {
       expect(storageSaved).toBe(true);
     });
+  });
+
+  it('[P1-6] 409 Keep Local Draft rebases expected_version and renders synchronized highlight marks after CJK text', async () => {
+    const putVersions: number[] = [];
+    baseSystemMocks({
+      onPromptPut: (body) => {
+        const expectedVersion = Number(body.expected_version);
+        putVersions.push(expectedVersion);
+        if (putVersions.length === 1) {
+          return jsonResponse(
+            {
+              error: {
+                code: 'ERR_CONFLICT',
+                message: 'version conflict',
+                details: { current_version: 7 },
+              },
+            },
+            409,
+          );
+        }
+        return jsonResponse({
+          data: {
+            template: String(body.template ?? ''),
+            default_template: VALID_TEMPLATE,
+            is_default: false,
+            version: 8,
+            force_effective_version: 0,
+            sha256_prefix: '88888888',
+            placeholders: DEFAULT_PLACEHOLDER_SPECS,
+            validation: {
+              valid: true,
+              blockers: [],
+              warnings: [],
+              used_placeholders: ['bot_name'],
+              rune_count: 20,
+              sha256_prefix: '88888888',
+            },
+          },
+        });
+      },
+    });
+
+    renderSystemTab();
+    const editor = (await screen.findByLabelText('全局系统提示词')) as HTMLTextAreaElement;
+
+    // Verify highlight backdrop renders valid_placeholder & syntax_error after Chinese characters
+    fireEvent.change(editor, {
+      target: { value: '你好世界 {{bot_name}} 与 {{current_time}}' },
+    });
+    const backdrop = screen.getByTestId('prompt-highlight-backdrop');
+    const validMarks = backdrop.querySelectorAll('mark[data-highlight-kind="valid_placeholder"]');
+    const errorMarks = backdrop.querySelectorAll('mark[data-highlight-kind="syntax_error"]');
+    expect(validMarks).toHaveLength(1);
+    expect(validMarks[0]?.textContent).toBe('{{bot_name}}');
+    expect(errorMarks).toHaveLength(1);
+    expect(errorMarks[0]?.textContent).toBe('{{current_time}}');
+
+    // Now use a syntactically valid prompt (with all protocol anchors to skip warning confirm)
+    fireEvent.change(editor, {
+      target: {
+        value: `${VALID_TEMPLATE}\nCustom local edit`,
+      },
+    });
+
+    const promptSaveBtn = screen.getAllByRole('button', { name: '保存' })[0]!;
+    fireEvent.click(promptSaveBtn);
+
+    const conflictDialog = await screen.findByRole('dialog', { name: '版本冲突（409）' });
+    fireEvent.click(
+      within(conflictDialog).getByRole('button', { name: '基于最新版本保留草稿继续编辑' }),
+    );
+
+    // Rebased to v7 with notice visible
+    expect(screen.getByText('v7')).toBeInTheDocument();
+    expect(screen.getByTestId('prompt-rebased-notice')).toHaveTextContent('v7');
+
+    // Second Save sends expected_version: 7 and succeeds to v8
+    fireEvent.click(promptSaveBtn);
+    await waitFor(() => {
+      expect(putVersions).toEqual([4, 7]);
+      expect(screen.getByText('v8')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('prompt-rebased-notice')).not.toBeInTheDocument();
+  });
+
+  it('[P2-1] Exa lite mode forces max_age_hours: -1 on test request', async () => {
+    let testBody: Record<string, unknown> | null = null;
+    baseSystemMocks({
+      onWebSearchTest: (body) => {
+        testBody = body;
+        return jsonResponse({ data: { ok: true, latency_ms: 60, count: 2 } });
+      },
+    });
+
+    renderSystemTab();
+    await screen.findByText('v4');
+    fireEvent.click(screen.getByRole('button', { name: '配置…' }));
+
+    const exaDialog = screen.getByRole('dialog', { name: '配置联网搜索（Exa）' });
+    // Loaded config has max_age_hours: 24; switch search_type to lite and click Test
+    fireEvent.change(within(exaDialog).getByLabelText('搜索模式'), {
+      target: { value: 'lite' },
+    });
+    fireEvent.click(within(exaDialog).getByRole('button', { name: '测试搜索' }));
+
+    await waitFor(() => {
+      expect(testBody).not.toBeNull();
+      expect(testBody?.search_type).toBe('lite');
+      expect(testBody?.max_age_hours).toBe(-1);
+    });
+  });
+
+  it('[P2-7] localizes placeholder chip tooltips in English mode with zero CJK characters', async () => {
+    window.localStorage.setItem('fairy_admin_lang', 'en');
+    baseSystemMocks();
+
+    renderSystemTab();
+    const chipBar = await screen.findByTestId('placeholder-chips-bar');
+    const chips = within(chipBar).getAllByRole('button');
+    expect(chips).toHaveLength(6);
+    for (const chip of chips) {
+      const title = chip.getAttribute('title') ?? '';
+      expect(title.length).toBeGreaterThan(0);
+      expect(/[\u4e00-\u9fff]/.test(title)).toBe(false);
+    }
   });
 });

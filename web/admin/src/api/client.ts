@@ -276,9 +276,18 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return envelope.data as T;
 }
 
+export const ALLOWED_RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+export function isAllowedRasterImageMime(rawMime: string | null | undefined): boolean {
+  if (!rawMime) return false;
+  const base = rawMime.split(';')[0]?.trim().toLowerCase() ?? '';
+  return ALLOWED_RASTER_IMAGE_MIMES.has(base);
+}
+
 /**
- * Fetches an authenticated binary asset (such as /v1/connectors/oauth-apps/{id}/icon or
- * /v1/users/{id}/avatar) with the in-memory Bearer token and single-flight 401 refresh.
+ * Fetches an authenticated binary raster image asset (such as /v1/connectors/oauth-apps/{id}/icon
+ * or /v1/users/{id}/avatar) with the in-memory Bearer token, single-flight 401 refresh, session
+ * expiry synchronization, and strict raster MIME allowlist (PNG/JPEG/WebP only; rejects SVG).
  */
 export async function fetchAuthenticatedBlob(url: string, signal?: AbortSignal): Promise<Blob | null> {
   const requestEpoch = authEpoch;
@@ -301,14 +310,29 @@ export async function fetchAuthenticatedBlob(url: string, signal?: AbortSignal):
   let res = await exec();
   if (res.status === 401) {
     const refreshed = await refreshSession();
-    if (requestEpoch === authEpoch && refreshed && refreshed.access_token) {
-      res = await exec(refreshed.access_token);
+    if (requestEpoch === authEpoch) {
+      if (refreshed && refreshed.access_token) {
+        res = await exec(refreshed.access_token);
+      } else {
+        clearAccessToken();
+        sessionExpiredListener?.();
+        return null;
+      }
     }
   }
   if (!res.ok) {
     return null;
   }
-  return res.blob();
+  const headerMime = res.headers.get('Content-Type');
+  if (headerMime && !isAllowedRasterImageMime(headerMime)) {
+    return null;
+  }
+  const blob = await res.blob();
+  const effectiveMime = blob.type || headerMime || '';
+  if (!isAllowedRasterImageMime(effectiveMime)) {
+    return null;
+  }
+  return blob;
 }
 
 // --- Auth ---
@@ -751,7 +775,10 @@ export interface AdminUsageQuery {
   call_type?: string;
 }
 
-export async function getAdminUsage(query: AdminUsageQuery = {}): Promise<AdminUsageResponse> {
+export async function getAdminUsage(
+  query: AdminUsageQuery = {},
+  signal?: AbortSignal,
+): Promise<AdminUsageResponse> {
   const params = new URLSearchParams();
   if (query.from) params.set('from', query.from);
   if (query.to) params.set('to', query.to);
@@ -759,5 +786,5 @@ export async function getAdminUsage(query: AdminUsageQuery = {}): Promise<AdminU
   if (query.model_id) params.set('model_id', query.model_id);
   if (query.call_type) params.set('call_type', query.call_type);
   const qs = params.toString();
-  return apiRequest<AdminUsageResponse>(`/v1/admin/usage${qs ? `?${qs}` : ''}`);
+  return apiRequest<AdminUsageResponse>(`/v1/admin/usage${qs ? `?${qs}` : ''}`, { signal });
 }

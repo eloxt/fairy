@@ -1,4 +1,5 @@
 import type { DecisionProtocol, UsageCallGroup, UsageCallType } from '../api/types';
+import { messages } from '../i18n/messages';
 import type { AdminLanguage } from '../i18n/messages';
 
 export function formatUsdFromMicros(micros: number): string {
@@ -66,25 +67,55 @@ export function formatDateInputValue(d: Date): string {
   return `${y}-${m}-${day}`;
 }
 
+/**
+ * Converts a local calendar date string (YYYY-MM-DD) to an RFC3339 timestamp with the
+ * browser's local timezone offset. When exclusiveEnd is true, returns the start of the
+ * next local calendar day (matching server/internal/admin/handler.go parseQueryTime).
+ */
+export function localDateToRFC3339(dateStr: string, exclusiveEnd = false): string | undefined {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return undefined;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const localDate = new Date(year, month - 1, day + (exclusiveEnd ? 1 : 0), 0, 0, 0, 0);
+  if (Number.isNaN(localDate.getTime())) return undefined;
+
+  const y = String(localDate.getFullYear()).padStart(4, '0');
+  const m = String(localDate.getMonth() + 1).padStart(2, '0');
+  const d = String(localDate.getDate()).padStart(2, '0');
+  const hh = String(localDate.getHours()).padStart(2, '0');
+  const mm = String(localDate.getMinutes()).padStart(2, '0');
+  const ss = String(localDate.getSeconds()).padStart(2, '0');
+
+  const offsetMin = -localDate.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const absOffset = Math.abs(offsetMin);
+  const offH = String(Math.floor(absOffset / 60)).padStart(2, '0');
+  const offM = String(absOffset % 60).padStart(2, '0');
+
+  return `${y}-${m}-${d}T${hh}:${mm}:${ss}${sign}${offH}:${offM}`;
+}
+
 export function providerLabel(provider: string, lang: AdminLanguage): string {
-  const isEn = lang === 'en';
+  const dict = messages[lang];
   switch (provider) {
     case 'anthropic':
       return 'Anthropic';
     case 'openai_compat':
-      return isEn ? 'OpenAI Compatible' : 'OpenAI 兼容';
+      return dict['provider.openaiCompat'];
     case 'gemini':
       return 'Gemini';
     case 'embedding':
-      return isEn ? 'Embedding' : '向量检索';
+      return dict['provider.embedding'];
     case 'openai_decisions':
-      return isEn ? 'OpenAI Decisions' : 'OpenAI 决策';
+      return dict['provider.openaiDecisions'];
     case 'systemone':
       return 'System One';
     case 'gemini_decisions':
-      return isEn ? 'Gemini Decisions' : 'Gemini 决策';
+      return dict['provider.geminiDecisions'];
     default:
-      return provider.trim() || (isEn ? 'Not configured' : '未配置');
+      return provider.trim() || dict['common.notConfigured'];
   }
 }
 
@@ -131,42 +162,42 @@ export function isOfficialDecisionModelID(raw: string): boolean {
 }
 
 export function callGroupLabel(group: UsageCallGroup, lang: AdminLanguage): string {
-  const isEn = lang === 'en';
+  const dict = messages[lang];
   switch (group) {
     case 'chat':
-      return isEn ? 'Main Chat' : '主对话';
+      return dict['usage.group.chat'];
     case 'background_memory':
-      return isEn ? 'Background & Memory' : '后台与记忆';
+      return dict['usage.group.backgroundMemory'];
     case 'embedding':
-      return isEn ? 'Embedding' : '向量检索';
+      return dict['usage.group.embedding'];
     case 'scheduled':
-      return isEn ? 'Scheduled' : '定时任务';
+      return dict['usage.group.scheduled'];
     default:
       return group;
   }
 }
 
 export function callTypeLabel(callType: UsageCallType | string, lang: AdminLanguage): string {
-  const isEn = lang === 'en';
+  const dict = messages[lang];
   switch (callType) {
     case 'chat_main':
-      return isEn ? 'Main Chat' : '主对话';
+      return dict['usage.type.chatMain'];
     case 'memory_extract':
-      return isEn ? 'Memory Extraction' : '记忆提取';
+      return dict['usage.type.memoryExtract'];
     case 'memory_sleep':
-      return isEn ? 'Nightly Consolidation' : '夜间记忆整理';
+      return dict['usage.type.memorySleep'];
     case 'memory_rewrite':
-      return isEn ? 'Memory Query Rewrite' : '记忆查询改写';
+      return dict['usage.type.memoryRewrite'];
     case 'topic_routing':
-      return isEn ? 'Topic Routing' : '话题路由决策';
+      return dict['usage.type.topicRouting'];
     case 'context_compact':
-      return isEn ? 'Context Compaction' : '上下文压缩';
+      return dict['usage.type.contextCompact'];
     case 'memory_embedding':
-      return isEn ? 'Memory Embedding' : '记忆向量化';
+      return dict['usage.type.memoryEmbedding'];
     case 'scheduled_run':
-      return isEn ? 'Scheduled Reminder' : '定时提醒执行';
+      return dict['usage.type.scheduledRun'];
     case 'tool_search':
-      return isEn ? 'Tool Search' : '工具检索';
+      return dict['usage.type.toolSearch'];
     default:
       return callType;
   }
@@ -181,15 +212,12 @@ export function secretPlaceholder(
   if (!hasSaved) {
     return emptyPlaceholder;
   }
+  const dict = messages[lang];
   const cleanMasked = (masked ?? '').trim();
-  if (lang === 'en') {
-    return cleanMasked
-      ? `Saved (${cleanMasked}), leave blank to keep`
-      : 'Saved, leave blank to keep';
+  if (cleanMasked) {
+    return dict['secret.savedMasked'].replace('{masked}', cleanMasked);
   }
-  return cleanMasked
-    ? `已保存（${cleanMasked}），留空保持不变`
-    : '已保存，留空保持不变';
+  return dict['secret.savedPlain'];
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {

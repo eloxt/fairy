@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { APIError, getAdminUsage, listAdminModels, listAdminUsers } from '../api/client';
 import type {
@@ -20,6 +20,7 @@ import {
   formatInt,
   formatPercent,
   formatUsdFromMicros,
+  localDateToRFC3339,
   providerLabel,
 } from '../utils/format';
 
@@ -88,6 +89,8 @@ export function UsageTab() {
   const [usage, setUsage] = useState<AdminUsageResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   // Load filter options once
   useEffect(() => {
@@ -106,26 +109,41 @@ export function UsageTab() {
   }, []);
 
   const loadUsage = useCallback(async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
     setLoadError(null);
     try {
-      const res = await getAdminUsage({
-        from: fromDate || undefined,
-        to: toDate || undefined,
-        user_id: selectedUserId || undefined,
-        model_id: selectedModelId || undefined,
-        call_type: selectedCallType || undefined,
-      });
+      const res = await getAdminUsage(
+        {
+          from: fromDate ? localDateToRFC3339(fromDate, false) : undefined,
+          to: toDate ? localDateToRFC3339(toDate, true) : undefined,
+          user_id: selectedUserId || undefined,
+          model_id: selectedModelId || undefined,
+          call_type: selectedCallType || undefined,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setUsage(res);
     } catch (err) {
+      if (controller.signal.aborted || seq !== requestSeqRef.current) return;
       setLoadError(errorMessage(err, t('common.loadFailed')));
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted && seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [fromDate, toDate, selectedUserId, selectedModelId, selectedCallType, t]);
 
   useEffect(() => {
     void loadUsage();
+    return () => {
+      abortControllerRef.current?.abort();
+    };
   }, [loadUsage]);
 
   const handleSelectQuickRange = (days: 7 | 30) => {

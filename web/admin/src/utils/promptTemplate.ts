@@ -1,4 +1,5 @@
 import type { HighlightSpan, PlaceholderSpec, ValidationIssue, ValidationResult } from '../api/types';
+import { messages } from '../i18n/messages';
 import type { AdminLanguage } from '../i18n/messages';
 
 export const MAX_TEMPLATE_RUNES = 32000;
@@ -30,56 +31,111 @@ const DYNAMIC_REJECTED_HINTS = new Set<string>([
   'retrieved_context',
 ]);
 
-export const DEFAULT_PLACEHOLDER_SPECS: readonly PlaceholderSpec[] = [
+const PLACEHOLDER_BASE_META: readonly {
+  key: AllowedPlaceholderKey;
+  token: string;
+  example: string;
+  cache_scope: string;
+}[] = [
   {
     key: 'bot_name',
     token: '{{bot_name}}',
-    label: '助手名称',
-    description: '当前对话助手名称（仅 Bot 改名时变化）',
     example: 'Fairy',
     cache_scope: 'bot',
   },
   {
     key: 'local_date',
     token: '{{local_date}}',
-    label: '本地日期含星期与时区',
-    description: '本地日期、英文星期与 IANA 时区，不含时分秒（跨本地零点更新）',
     example: '2026-12-29 (Tuesday, Asia/Shanghai)',
     cache_scope: 'daily_midnight',
   },
   {
     key: 'date',
     token: '{{date}}',
-    label: '纯本地日期',
-    description: '纯本地日期 YYYY-MM-DD（跨本地零点更新）',
     example: '2026-12-29',
     cache_scope: 'daily_midnight',
   },
   {
     key: 'weekday',
     token: '{{weekday}}',
-    label: '本地英文星期',
-    description: '本地英文星期名（跨本地零点更新）',
     example: 'Tuesday',
     cache_scope: 'daily_midnight',
   },
   {
     key: 'timezone',
     token: '{{timezone}}',
-    label: '用户时区',
-    description: '用户当前生效的 IANA 时区名',
     example: 'Asia/Shanghai',
     cache_scope: 'daily_midnight',
   },
   {
     key: 'procedural_preferences',
     token: '{{procedural_preferences}}',
-    label: '长期交互与工作流偏好',
-    description: '当前 Epoch 锚定的用户长期交互与工作流偏好（为空时自动折叠空标题与多余空行）',
-    example: '- 回答优先结论先行\n- 代码变更附带简要验证说明',
+    example: '- Concise answers first\n- Include verification steps',
     cache_scope: 'epoch_pinned',
   },
 ];
+
+export function localizedPlaceholderLabel(
+  key: string,
+  lang: AdminLanguage,
+  fallback?: string,
+): string {
+  const dict = messages[lang];
+  switch (key) {
+    case 'bot_name':
+      return dict['prompt.ph.bot_name.label'];
+    case 'local_date':
+      return dict['prompt.ph.local_date.label'];
+    case 'date':
+      return dict['prompt.ph.date.label'];
+    case 'weekday':
+      return dict['prompt.ph.weekday.label'];
+    case 'timezone':
+      return dict['prompt.ph.timezone.label'];
+    case 'procedural_preferences':
+      return dict['prompt.ph.procedural_preferences.label'];
+    default:
+      return fallback || key;
+  }
+}
+
+export function localizedPlaceholderDescription(
+  key: string,
+  lang: AdminLanguage,
+  fallback?: string,
+): string {
+  const dict = messages[lang];
+  switch (key) {
+    case 'bot_name':
+      return dict['prompt.ph.bot_name.desc'];
+    case 'local_date':
+      return dict['prompt.ph.local_date.desc'];
+    case 'date':
+      return dict['prompt.ph.date.desc'];
+    case 'weekday':
+      return dict['prompt.ph.weekday.desc'];
+    case 'timezone':
+      return dict['prompt.ph.timezone.desc'];
+    case 'procedural_preferences':
+      return dict['prompt.ph.procedural_preferences.desc'];
+    default:
+      return fallback || '';
+  }
+}
+
+export function getDefaultPlaceholderSpecs(lang: AdminLanguage = 'zh-CN'): PlaceholderSpec[] {
+  return PLACEHOLDER_BASE_META.map((item) => ({
+    key: item.key,
+    token: item.token,
+    label: localizedPlaceholderLabel(item.key, lang),
+    description: localizedPlaceholderDescription(item.key, lang),
+    example: item.example,
+    cache_scope: item.cache_scope,
+  }));
+}
+
+export const DEFAULT_PLACEHOLDER_SPECS: readonly PlaceholderSpec[] =
+  getDefaultPlaceholderSpecs('zh-CN');
 
 export function normalizeTemplate(raw: string): string {
   if (!raw.includes('\r')) return raw;
@@ -90,36 +146,53 @@ export function countTemplateRunes(raw: string): number {
   return Array.from(normalizeTemplate(raw)).length;
 }
 
+function utf8ByteLengthOfChar(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0;
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
 /**
  * 1:1 TypeScript mirror of shared/prompttmpl/prompttmpl.go ValidateTemplate.
  * Reports the 5 save-blocking error classes and 4 non-blocking protocol warnings,
- * plus exact rune-indexed highlight spans for valid placeholders and syntax errors.
+ * plus exact rune-indexed AND true UTF-8 byte-indexed highlight spans for valid placeholders
+ * and syntax errors (accurate after multi-byte CJK / emoji runes).
  */
 export function validatePromptTemplate(raw: string, lang: AdminLanguage = 'zh-CN'): ValidationResult {
+  const dict = messages[lang];
   const normalized = normalizeTemplate(raw);
   const chars = Array.from(normalized);
   const runeCount = chars.length;
+
+  // Precompute true UTF-8 byte offsets per rune boundary (length = runeCount + 1).
+  const runeToByte = new Array<number>(runeCount + 1);
+  let byteCursor = 0;
+  for (let i = 0; i < runeCount; i += 1) {
+    runeToByte[i] = byteCursor;
+    byteCursor += utf8ByteLengthOfChar(chars[i]!);
+  }
+  runeToByte[runeCount] = byteCursor;
 
   const blockers: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
   const usedPlaceholders: string[] = [];
   const highlights: HighlightSpan[] = [];
 
-  const isEn = lang === 'en';
-
   if (normalized.trim() === '') {
     blockers.push({
       code: 'EMPTY_TEMPLATE',
-      message: isEn ? 'System prompt cannot be empty.' : '系统提示词不能为空。',
+      message: dict['prompt.err.empty'],
     });
   }
 
   if (runeCount > MAX_TEMPLATE_RUNES) {
     blockers.push({
       code: 'TOO_LONG',
-      message: isEn
-        ? `Current length ${runeCount.toLocaleString()} chars exceeds the ${MAX_TEMPLATE_RUNES.toLocaleString()} limit.`
-        : `当前长度 ${runeCount.toLocaleString()} 字符，已超过 ${MAX_TEMPLATE_RUNES.toLocaleString()} 字符上限，请精简后再保存。`,
+      message: dict['prompt.err.tooLong']
+        .replace('{count}', runeCount.toLocaleString('en-US'))
+        .replace('{max}', MAX_TEMPLATE_RUNES.toLocaleString('en-US')),
     });
   }
 
@@ -128,73 +201,55 @@ export function validatePromptTemplate(raw: string, lang: AdminLanguage = 'zh-CN
   let hasFullwidthBlocker = false;
   let hasUnclosedBlocker = false;
 
-  const addFullwidth = (sr: number, er: number) => {
+  const pushSpan = (sr: number, er: number, kind: HighlightSpan['kind'], code?: string) => {
     highlights.push({
-      start_byte: sr,
-      end_byte: er,
+      start_byte: runeToByte[sr] ?? 0,
+      end_byte: runeToByte[er] ?? byteCursor,
       start_rune: sr,
       end_rune: er,
-      kind: 'syntax_error',
-      code: 'FULLWIDTH_BRACE',
+      kind,
+      ...(code ? { code } : {}),
     });
+  };
+
+  const addFullwidth = (sr: number, er: number) => {
+    pushSpan(sr, er, 'syntax_error', 'FULLWIDTH_BRACE');
     if (!hasFullwidthBlocker) {
       hasFullwidthBlocker = true;
       blockers.push({
         code: 'FULLWIDTH_BRACE',
-        message: isEn
-          ? 'Full-width braces (｛｛...｝｝) detected. Use ASCII double braces {{...}} instead.'
-          : '检测到中文全角花括号（如 ｛｛...｝｝），请改为英文半角双花括号 {{...}}。',
+        message: dict['prompt.err.fullwidthBrace'],
       });
     }
   };
 
   const addUnclosed = (sr: number, er: number) => {
-    highlights.push({
-      start_byte: sr,
-      end_byte: er,
-      start_rune: sr,
-      end_rune: er,
-      kind: 'syntax_error',
-      code: 'UNCLOSED_BRACE',
-    });
+    pushSpan(sr, er, 'syntax_error', 'UNCLOSED_BRACE');
     if (!hasUnclosedBlocker) {
       hasUnclosedBlocker = true;
       blockers.push({
         code: 'UNCLOSED_BRACE',
-        message: isEn
-          ? 'Unclosed, stray, or nested {{ / }} braces found. Check highlighted spans.'
-          : '存在未闭合、孤立或嵌套的 {{ / }} 花括号，请检查编辑器中标红位置。',
+        message: dict['prompt.err.unclosedBrace'],
       });
     }
   };
 
   const addUnknown = (sr: number, er: number, inner: string) => {
     const token = `{{${inner}}}`;
-    highlights.push({
-      start_byte: sr,
-      end_byte: er,
-      start_rune: sr,
-      end_rune: er,
-      kind: 'syntax_error',
-      code: 'UNKNOWN_PLACEHOLDER',
-    });
+    pushSpan(sr, er, 'syntax_error', 'UNKNOWN_PLACEHOLDER');
     if (seenUnknown.has(token)) return;
     seenUnknown.add(token);
 
     const trimmed = inner.trim();
     let msg: string;
     if (ALLOWED_SET.has(trimmed) && trimmed !== inner) {
-      msg = isEn
-        ? `Placeholder ${token} cannot contain spaces inside braces. Use {{${trimmed}}}.`
-        : `占位符 ${token} 花括号内不能包含多余空白，请改为 {{${trimmed}}}。`;
+      msg = dict['prompt.err.spaceInPlaceholder']
+        .replace('{token}', token)
+        .replace('{suggested}', `{{${trimmed}}}`);
     } else if (DYNAMIC_REJECTED_HINTS.has(trimmed.toLowerCase())) {
-      msg = isEn
-        ? `Dynamic placeholder ${token} is disallowed to protect KV cache hit rate. Allowed: {{bot_name}}, {{local_date}}, {{date}}, {{weekday}}, {{timezone}}, {{procedural_preferences}}.`
-        : `不支持动态占位符 ${token}（为保护 KV Cache 命中率，系统提示词禁止插入动态变量）。仅允许使用：{{bot_name}}、{{local_date}}、{{date}}、{{weekday}}、{{timezone}}、{{procedural_preferences}}。`;
+      msg = dict['prompt.err.dynamicPlaceholder'].replace('{token}', token);
     } else {
-      msg = isEn
-        ? `Unsupported placeholder: ${token}. Allowed: {{bot_name}}, {{local_date}}, {{date}}, {{weekday}}, {{timezone}}, {{procedural_preferences}}.`
-        : `包含未支持的占位符：${token}。仅允许使用：{{bot_name}}、{{local_date}}、{{date}}、{{weekday}}、{{timezone}}、{{procedural_preferences}}。`;
+      msg = dict['prompt.err.unknownPlaceholder'].replace('{token}', token);
     }
     blockers.push({
       code: 'UNKNOWN_PLACEHOLDER',
@@ -203,14 +258,14 @@ export function validatePromptTemplate(raw: string, lang: AdminLanguage = 'zh-CN
     });
   };
 
-  const isOpenBrace = (c: string) => c === '{' || c === '｛';
-  const isCloseBrace = (c: string) => c === '}' || c === '｝';
+  const isOpenBrace = (c: string) => c === '{' || c === '\uff5b';
+  const isCloseBrace = (c: string) => c === '}' || c === '\uff5d';
   const isOpenPair = (i: number): { ok: boolean; fw: boolean } => {
     if (i + 1 >= chars.length) return { ok: false, fw: false };
     const r1 = chars[i]!;
     const r2 = chars[i + 1]!;
     if (isOpenBrace(r1) && isOpenBrace(r2)) {
-      return { ok: true, fw: r1 === '｛' || r2 === '｛' };
+      return { ok: true, fw: r1 === '\uff5b' || r2 === '\uff5b' };
     }
     return { ok: false, fw: false };
   };
@@ -219,7 +274,7 @@ export function validatePromptTemplate(raw: string, lang: AdminLanguage = 'zh-CN
     const r1 = chars[i]!;
     const r2 = chars[i + 1]!;
     if (isCloseBrace(r1) && isCloseBrace(r2)) {
-      return { ok: true, fw: r1 === '｝' || r2 === '｝' };
+      return { ok: true, fw: r1 === '\uff5d' || r2 === '\uff5d' };
     }
     return { ok: false, fw: false };
   };
@@ -282,7 +337,7 @@ export function validatePromptTemplate(raw: string, lang: AdminLanguage = 'zh-CN
       }
 
       const inner = chars.slice(i + 2, j).join('');
-      if (inner.includes('｛') || inner.includes('｝')) {
+      if (inner.includes('\uff5b') || inner.includes('\uff5d')) {
         addFullwidth(i, endR);
         i = endR;
         continue;
@@ -294,13 +349,7 @@ export function validatePromptTemplate(raw: string, lang: AdminLanguage = 'zh-CN
       }
 
       if (ALLOWED_SET.has(inner)) {
-        highlights.push({
-          start_byte: i,
-          end_byte: endR,
-          start_rune: i,
-          end_rune: endR,
-          kind: 'valid_placeholder',
-        });
+        pushSpan(i, endR, 'valid_placeholder');
         if (!usedSet.has(inner)) {
           usedSet.add(inner);
           usedPlaceholders.push(inner);
@@ -332,33 +381,25 @@ export function validatePromptTemplate(raw: string, lang: AdminLanguage = 'zh-CN
   if (!normalized.includes('send_message')) {
     warnings.push({
       code: 'MISSING_SEND_MESSAGE',
-      message: isEn
-        ? 'Missing `send_message`: replies may fail standard delivery and trigger fallback retries.'
-        : '缺少 send_message：模型可能无法通过标准通道发送可见回复，易触发补救重试。',
+      message: dict['prompt.warn.missingSendMessage'],
     });
   }
   if (!normalized.includes('<fairy_status>')) {
     warnings.push({
       code: 'MISSING_FAIRY_STATUS',
-      message: isEn
-        ? 'Missing `<fairy_status>`: live progress indicators may not appear while waiting.'
-        : '缺少 <fairy_status>：等待期间可能无法展示自然进度提示。',
+      message: dict['prompt.warn.missingFairyStatus'],
     });
   }
   if (!normalized.includes('<retrieved_context>')) {
     warnings.push({
       code: 'MISSING_RETRIEVED_CONTEXT',
-      message: isEn
-        ? 'Missing `<retrieved_context>`: prompt-injection boundary for retrieved data may be weakened.'
-        : '缺少 <retrieved_context>：外部检索内容的防注入隔离边界可能减弱。',
+      message: dict['prompt.warn.missingRetrievedContext'],
     });
   }
   if (!usedSet.has('procedural_preferences')) {
     warnings.push({
       code: 'MISSING_PROCEDURAL_PLACEHOLDER',
-      message: isEn
-        ? 'Missing `{{procedural_preferences}}`: long-term user workflow preferences will not be injected.'
-        : '缺少 {{procedural_preferences}}：用户的长期交互与工作流偏好将不会被注入。',
+      message: dict['prompt.warn.missingProcedural'],
     });
   }
 

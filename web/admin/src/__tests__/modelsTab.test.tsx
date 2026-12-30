@@ -305,4 +305,135 @@ describe('ModelsTab interactions & backend contract', () => {
       expect(embeddingPutCalled).toBe(true);
     });
   });
+
+  it('[P0-1] editing standby model omits is_enabled and creating model sends is_enabled:false while syncing single active row', async () => {
+    let putBody: Record<string, unknown> | null = null;
+    let postBody: Record<string, unknown> | null = null;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/v1/admin/models' && method === 'GET') {
+        return jsonResponse({ data: [MODEL_A, MODEL_B] });
+      }
+      if (url === '/v1/admin/models/m-2' && method === 'PATCH') {
+        putBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({
+          data: { ...MODEL_B, display_name: String(putBody.display_name ?? MODEL_B.display_name) },
+        });
+      }
+      if (url === '/v1/admin/models' && method === 'POST') {
+        postBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({
+          data: {
+            ...MODEL_B,
+            id: 'm-3',
+            provider_model_id: String(postBody.provider_model_id),
+            display_name: String(postBody.display_name),
+            is_default: true,
+            is_enabled: true,
+          },
+        });
+      }
+      if (url === '/v1/admin/settings') return jsonResponse({ data: {} });
+      if (url === '/v1/admin/decision-config') return jsonResponse({ data: {} });
+      if (url === '/v1/admin/embedding-config') return jsonResponse({ data: {} });
+      return jsonResponse({ data: {} });
+    });
+
+    renderModelsTab();
+    await screen.findByText('gpt-4o');
+
+    // Edit standby MODEL_B -> PUT must NOT include is_enabled
+    const editButtons = screen.getAllByRole('button', { name: '编辑' });
+    fireEvent.click(editButtons[1]!);
+    const editDialog = screen.getByRole('dialog', { name: '编辑模型' });
+    fireEvent.change(within(editDialog).getByLabelText('显示名称'), {
+      target: { value: 'GPT-4o Updated' },
+    });
+    fireEvent.click(within(editDialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(putBody).not.toBeNull();
+      expect(putBody).not.toHaveProperty('is_enabled');
+      expect(putBody?.display_name).toBe('GPT-4o Updated');
+    });
+    expect(screen.getAllByText('使用中')).toHaveLength(1);
+
+    // Create new model -> POST sends is_enabled: false; if server returns is_default: true, old active badge clears
+    fireEvent.click(screen.getByRole('button', { name: '添加模型' }));
+    const addDialog = screen.getByRole('dialog', { name: '添加模型' });
+    fireEvent.change(within(addDialog).getByLabelText('模型 ID'), {
+      target: { value: 'claude-opus-4' },
+    });
+    fireEvent.change(within(addDialog).getByLabelText('显示名称'), {
+      target: { value: 'Claude Opus 4' },
+    });
+    fireEvent.click(within(addDialog).getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(postBody).not.toBeNull();
+      expect(postBody?.is_enabled).toBe(false);
+    });
+    expect(screen.getAllByText('使用中')).toHaveLength(1);
+  });
+
+  it('[P2-3] rejects negative embedding price and out-of-range dimensions without silent clamping', async () => {
+    let embeddingMutateCalls = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/v1/admin/models') return jsonResponse({ data: [MODEL_A] });
+      if (url === '/v1/admin/settings') return jsonResponse({ data: {} });
+      if (url === '/v1/admin/decision-config') return jsonResponse({ data: {} });
+      if (url === '/v1/admin/embedding-config' && method === 'GET') {
+        return jsonResponse({
+          data: {
+            provider: 'openai_compat',
+            base_url: 'https://api.openai.com/v1',
+            provider_model_id: 'text-embedding-3-small',
+            display_name: 'Small',
+            api_key_masked: 'sk-***11',
+            has_api_key: true,
+            dimensions: 1536,
+            price_input_micros: 20000,
+            enabled: true,
+          },
+        });
+      }
+      if (url.startsWith('/v1/admin/embedding-config') && method !== 'GET') {
+        embeddingMutateCalls += 1;
+      }
+      return jsonResponse({ data: {} });
+    });
+
+    renderModelsTab();
+    await screen.findByText('claude-sonnet-4-20250514');
+
+    const configureBtns = screen.getAllByRole('button', { name: '配置…' });
+    fireEvent.click(configureBtns[1]!);
+
+    const dialog = screen.getByRole('dialog', { name: '配置向量模型' });
+
+    // Dimensions = 0 -> rejected
+    fireEvent.change(within(dialog).getByLabelText('向量维度'), { target: { value: '0' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('1 到 4096');
+    expect(embeddingMutateCalls).toBe(0);
+
+    // Dimensions = 5000 -> rejected on Test too
+    fireEvent.change(within(dialog).getByLabelText('向量维度'), { target: { value: '5000' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '测试连接' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('1 到 4096');
+    expect(embeddingMutateCalls).toBe(0);
+
+    // Valid dimensions = 1536, negative price = -0.5 -> rejected
+    fireEvent.change(within(dialog).getByLabelText('向量维度'), { target: { value: '1536' } });
+    fireEvent.change(within(dialog).getByLabelText('输入单价 ($/1M)'), {
+      target: { value: '-0.5' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('不能为负数');
+    expect(embeddingMutateCalls).toBe(0);
+  });
 });

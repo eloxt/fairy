@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"path"
 	"strings"
 )
@@ -26,15 +27,17 @@ func ApplySecurityHeaders(h http.Header) {
 }
 
 // ProtectAdminPrefix wraps the application handler (outside CORS and ServeMux) so every request
-// targeting /admin or /admin/* receives the four mandatory security headers (including 405, 404,
-// and OPTIONS preflight) and suspicious paths (such as /admin//evil.com or /admin/../secret) are
-// rejected with 404 + no-store before ServeMux path cleaning can emit a 307 redirect.
+// targeting /admin or /admin/* (including pre-clean paths like //admin/, /foo/../admin/, or
+// RFC 9112 absolute-form URLs) receives the four mandatory security headers (including 405, 404,
+// and OPTIONS preflight) and suspicious paths are rejected with 404 + no-store before ServeMux
+// path cleaning can emit a 301/307 redirect.
 func ProtectAdminPrefix(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawPath := requestRawPath(r)
-		if isAdminScopePath(r.URL.Path) || isAdminScopePath(r.URL.RawPath) || isAdminScopePath(rawPath) {
+		candidates := []string{r.URL.Path, r.URL.RawPath, r.URL.EscapedPath(), rawPath}
+		if targetsAdminScope(candidates...) {
 			ApplySecurityHeaders(w.Header())
-			if hasSuspiciousPath(r.URL.Path, r.URL.RawPath, r.URL.EscapedPath(), rawPath) {
+			if hasSuspiciousPath(candidates...) {
 				writeNotFound(w)
 				return
 			}
@@ -47,6 +50,50 @@ func isAdminScopePath(p string) bool {
 	return p == "/admin" || strings.HasPrefix(p, "/admin/")
 }
 
+func targetsAdminScope(candidates ...string) bool {
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if isAdminScopePath(c) {
+			return true
+		}
+		if strings.HasPrefix(c, "/") && isAdminScopePath(path.Clean(c)) {
+			return true
+		}
+		if unescaped, err := url.PathUnescape(c); err == nil && unescaped != c {
+			if isAdminScopePath(unescaped) {
+				return true
+			}
+			if strings.HasPrefix(unescaped, "/") && isAdminScopePath(path.Clean(unescaped)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isValidScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 {
+			if !isAlpha {
+				return false
+			}
+			continue
+		}
+		if !isAlpha && !isDigit && ch != '+' && ch != '-' && ch != '.' {
+			return false
+		}
+	}
+	return true
+}
+
 func requestRawPath(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -56,9 +103,9 @@ func requestRawPath(r *http.Request) string {
 		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
 			raw = raw[:idx]
 		}
-		// RFC 9112 absolute-form (e.g. "https://fairy.eloxt.cn/admin/"): strip scheme+authority
+		// RFC 9112 absolute-form (e.g. "HTTPS://fairy.eloxt.cn/admin/"): strip scheme+authority
 		// before inspecting path segments so "https://" does not falsely trigger "//" detection.
-		if schemeIdx := strings.Index(raw, "://"); schemeIdx > 0 && !strings.ContainsRune(raw[:schemeIdx], '/') {
+		if schemeIdx := strings.Index(raw, "://"); schemeIdx > 0 && isValidScheme(raw[:schemeIdx]) {
 			rest := raw[schemeIdx+3:]
 			if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
 				raw = rest[slashIdx:]

@@ -47,8 +47,11 @@ import { useToast } from '../components/ui/Toast';
 import { useI18n } from '../i18n/I18nProvider';
 import { formatInt, formatTimeHHMM, secretPlaceholder } from '../utils/format';
 import {
-  DEFAULT_PLACEHOLDER_SPECS,
+  getDefaultPlaceholderSpecs,
+  localizedPlaceholderDescription,
+  localizedPlaceholderLabel,
   MAX_TEMPLATE_RUNES,
+  normalizeTemplate,
   validatePromptTemplate,
 } from '../utils/promptTemplate';
 
@@ -148,6 +151,7 @@ export function SystemTab() {
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [resettingPrompt, setResettingPrompt] = useState(false);
   const [conflictVersion, setConflictVersion] = useState<number | null>(null);
+  const [rebasedFromVersion, setRebasedFromVersion] = useState<number | null>(null);
   const [pullingLatest, setPullingLatest] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewEmptyPref, setPreviewEmptyPref] = useState(false);
@@ -155,6 +159,7 @@ export function SystemTab() {
   const [previewData, setPreviewData] = useState<PreviewAdminSystemPromptResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const backdropRef = useRef<HTMLDivElement | null>(null);
 
   // Group 2: Web Search (Exa)
   const [webSearch, setWebSearch] = useState<WebSearchConfigDTO | null>(null);
@@ -254,6 +259,7 @@ export function SystemTab() {
       if (promptRes && typeof promptRes.template === 'string') {
         setPromptDto(promptRes);
         setPromptDraft(promptRes.template);
+        setRebasedFromVersion(null);
       }
       const ws = webSearchRes?.provider ? webSearchRes : settingsRes?.web_search ?? null;
       setWebSearch(ws);
@@ -276,13 +282,54 @@ export function SystemTab() {
     if (promptDto && Array.isArray(promptDto.placeholders) && promptDto.placeholders.length > 0) {
       return promptDto.placeholders;
     }
-    return DEFAULT_PLACEHOLDER_SPECS;
-  }, [promptDto]);
+    return getDefaultPlaceholderSpecs(language);
+  }, [promptDto, language]);
 
   const promptValidation = useMemo(
     () => validatePromptTemplate(promptDraft, language),
     [promptDraft, language],
   );
+
+  const highlightSegments = useMemo(() => {
+    const normalized = normalizeTemplate(promptDraft);
+    const chars = Array.from(normalized);
+    const spans = [...(promptValidation.highlights ?? [])].sort(
+      (a, b) => a.start_rune - b.start_rune,
+    );
+    const segments: Array<{
+      key: string;
+      text: string;
+      kind: 'plain' | 'valid_placeholder' | 'syntax_error';
+    }> = [];
+    let cursor = 0;
+    for (const span of spans) {
+      const start = Math.max(cursor, Math.min(span.start_rune, chars.length));
+      const end = Math.max(start, Math.min(span.end_rune, chars.length));
+      if (start > cursor) {
+        segments.push({
+          key: `p-${cursor}-${start}`,
+          text: chars.slice(cursor, start).join(''),
+          kind: 'plain',
+        });
+      }
+      if (end > start) {
+        segments.push({
+          key: `${span.kind}-${start}-${end}`,
+          text: chars.slice(start, end).join(''),
+          kind: span.kind,
+        });
+      }
+      cursor = Math.max(cursor, end);
+    }
+    if (cursor < chars.length) {
+      segments.push({
+        key: `p-${cursor}-${chars.length}`,
+        text: chars.slice(cursor).join(''),
+        kind: 'plain',
+      });
+    }
+    return segments;
+  }, [promptDraft, promptValidation.highlights]);
 
   const isPromptDirty = promptDto ? promptDraft !== promptDto.template : promptDraft.length > 0;
   const hasBlockers = promptValidation.blockers.length > 0;
@@ -317,6 +364,7 @@ export function SystemTab() {
       });
       setPromptDto(saved);
       setPromptDraft(saved.template);
+      setRebasedFromVersion(null);
       setWarnConfirmOpen(false);
       pushToast(
         t('system.promptSaved').replace('{version}', String(saved.version)),
@@ -355,6 +403,7 @@ export function SystemTab() {
       setPromptDto(latest);
       setPromptDraft(latest.template);
       setConflictVersion(null);
+      setRebasedFromVersion(null);
       pushToast(
         t('system.promptSaved').replace('{version}', String(latest.version)),
         'info',
@@ -411,6 +460,7 @@ export function SystemTab() {
       });
       setPromptDto(saved);
       setPromptDraft(saved.template);
+      setRebasedFromVersion(null);
       setResetModalOpen(false);
       pushToast(
         t('system.promptResetSaved').replace('{version}', String(saved.version)),
@@ -461,6 +511,12 @@ export function SystemTab() {
     }
   };
 
+  const effectiveWebSearchMaxAge = () => {
+    if (webSearchForm.search_type === 'lite') return -1;
+    const parsed = Number.parseInt(webSearchForm.max_age_hours, 10);
+    return Number.isFinite(parsed) ? parsed : -1;
+  };
+
   const handleTestWebSearch = async () => {
     setWebSearchTesting(true);
     setWebSearchError(null);
@@ -475,7 +531,7 @@ export function SystemTab() {
           500,
           Math.min(10000, Number.parseInt(webSearchForm.max_characters, 10) || 2000),
         ),
-        max_age_hours: Number.parseInt(webSearchForm.max_age_hours, 10),
+        max_age_hours: effectiveWebSearchMaxAge(),
         timeout_seconds: Math.max(
           3,
           Math.min(60, Number.parseInt(webSearchForm.timeout_seconds, 10) || 15),
@@ -524,10 +580,7 @@ export function SystemTab() {
           500,
           Math.min(10000, Number.parseInt(webSearchForm.max_characters, 10) || 2000),
         ),
-        max_age_hours:
-          webSearchForm.search_type === 'lite'
-            ? -1
-            : Number.parseInt(webSearchForm.max_age_hours, 10),
+        max_age_hours: effectiveWebSearchMaxAge(),
         timeout_seconds: Math.max(
           3,
           Math.min(60, Number.parseInt(webSearchForm.timeout_seconds, 10) || 15),
@@ -827,6 +880,15 @@ export function SystemTab() {
               </Button>
             </div>
           </div>
+          {rebasedFromVersion !== null && (
+            <div
+              role="status"
+              data-testid="prompt-rebased-notice"
+              className="mt-2.5 px-3 py-1.5 rounded-[7px] text-[12px] bg-[var(--warning-soft)] text-[var(--warning)]"
+            >
+              {t('system.promptRebasedNotice').replace('{version}', String(rebasedFromVersion))}
+            </div>
+          )}
         </CardRow>
 
         {/* Placeholder Chips Bar (Q8: mobile single-row horizontal scroll + right fade mask + <480px collapsible) */}
@@ -868,7 +930,7 @@ export function SystemTab() {
                   <button
                     key={spec.key}
                     type="button"
-                    title={`${spec.label} — ${spec.description}`}
+                    title={`${localizedPlaceholderLabel(spec.key, language, spec.label)} — ${localizedPlaceholderDescription(spec.key, language, spec.description)}`}
                     onClick={() => insertPlaceholderAtCursor(spec.token)}
                     className="shrink-0 h-7 px-2.5 rounded-[7px] bg-[var(--bg-well)] border border-[var(--border-default)] hover:bg-[var(--ink-hover)] text-[12px] font-mono-code text-[var(--text-primary)] transition-colors cursor-pointer fairy-focus-ring"
                   >
@@ -887,17 +949,54 @@ export function SystemTab() {
           </div>
         </CardRow>
 
-        {/* Monospace Editor + Live Validation */}
+        {/* Monospace Editor + Synchronized Highlight Backdrop + Live Validation */}
         <CardRow className="space-y-3">
           <div className="space-y-1.5">
-            <textarea
-              ref={textareaRef}
-              aria-label={t('system.promptGroup')}
-              value={promptDraft}
-              onChange={(e) => setPromptDraft(e.target.value)}
-              spellCheck={false}
-              className="w-full h-[320px] max-md:h-auto max-md:min-h-[260px] p-3 font-mono-code text-[12.5px] leading-[1.55] resize-y fairy-input"
-            />
+            <div className="relative rounded-[8px] border border-[var(--border-default)] bg-[var(--bg-surface)] focus-within:border-[var(--accent-bg)] focus-within:ring-2 focus-within:ring-[var(--focus-ring)] transition-colors">
+              <div
+                ref={backdropRef}
+                aria-hidden="true"
+                data-testid="prompt-highlight-backdrop"
+                className="pointer-events-none absolute inset-0 overflow-hidden p-3 font-mono-code text-[12.5px] leading-[1.55] whitespace-pre-wrap break-words text-[var(--text-primary)]"
+              >
+                {highlightSegments.map((seg) =>
+                  seg.kind === 'valid_placeholder' ? (
+                    <mark
+                      key={seg.key}
+                      data-highlight-kind="valid_placeholder"
+                      className="rounded-[3px] bg-[var(--ink-selected)] text-[var(--text-primary)]"
+                    >
+                      {seg.text}
+                    </mark>
+                  ) : seg.kind === 'syntax_error' ? (
+                    <mark
+                      key={seg.key}
+                      data-highlight-kind="syntax_error"
+                      className="rounded-[3px] bg-[var(--danger-soft)] text-[var(--danger)] underline decoration-[var(--danger)] decoration-wavy"
+                    >
+                      {seg.text}
+                    </mark>
+                  ) : (
+                    <span key={seg.key}>{seg.text}</span>
+                  ),
+                )}
+                {promptDraft.endsWith('\n') ? '\n ' : ''}
+              </div>
+              <textarea
+                ref={textareaRef}
+                aria-label={t('system.promptGroup')}
+                value={promptDraft}
+                onChange={(e) => setPromptDraft(e.target.value)}
+                onScroll={(e) => {
+                  if (backdropRef.current) {
+                    backdropRef.current.scrollTop = e.currentTarget.scrollTop;
+                    backdropRef.current.scrollLeft = e.currentTarget.scrollLeft;
+                  }
+                }}
+                spellCheck={false}
+                className="relative z-10 block w-full h-[320px] max-md:h-auto max-md:min-h-[260px] p-3 font-mono-code text-[12.5px] leading-[1.55] whitespace-pre-wrap break-words resize-y bg-transparent text-transparent caret-[var(--text-primary)] selection:bg-[var(--ink-selected)] focus:outline-none"
+              />
+            </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
               <div className="flex items-center flex-wrap gap-1.5">
                 {promptValidation.used_placeholders.map((key) => (
@@ -976,7 +1075,7 @@ export function SystemTab() {
             <Button
               variant="primary"
               loading={savingPrompt}
-              disabled={hasBlockers || !isPromptDirty}
+              disabled={hasBlockers || (!isPromptDirty && rebasedFromVersion === null)}
               onClick={handleRequestSavePrompt}
             >
               {savingPrompt ? t('common.saving') : t('common.save')}
@@ -1209,7 +1308,7 @@ export function SystemTab() {
                       setStorageDriver(drv);
                       setStorageTestResult(null);
                     }}
-                    className="accent-[var(--accent-bg)]"
+                    className="accent-[var(--accent-bg)] fairy-focus-ring rounded-full"
                   />
                   <span className="text-[13px] font-medium text-[var(--text-primary)]">
                     {drv === 'local'
@@ -1441,7 +1540,7 @@ export function SystemTab() {
                   value={opt.id}
                   checked={ssrfMode === opt.id}
                   onChange={() => setSsrfMode(opt.id)}
-                  className="mt-1 accent-[var(--accent-bg)]"
+                  className="mt-1 accent-[var(--accent-bg)] fairy-focus-ring rounded-full"
                 />
                 <div className="min-w-0">
                   <div className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -1515,7 +1614,13 @@ export function SystemTab() {
         confirmLabel={t('system.promptConflictPullLatest')}
         confirmVariant="primary"
         leftActionLabel={t('system.promptConflictKeepLocal')}
-        onLeftAction={() => setConflictVersion(null)}
+        onLeftAction={() => {
+          if (conflictVersion !== null) {
+            setPromptDto((prev) => (prev ? { ...prev, version: conflictVersion } : prev));
+            setRebasedFromVersion(conflictVersion);
+          }
+          setConflictVersion(null);
+        }}
         busy={pullingLatest}
         onConfirm={() => void handlePullLatestPrompt()}
       />

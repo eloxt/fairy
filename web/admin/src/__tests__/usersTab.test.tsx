@@ -130,4 +130,58 @@ describe('UsersTab filtering, pending badge sync, reset code & owner protection'
     const resetDialog = await screen.findByRole('dialog', { name: '一次性重置码' });
     expect(within(resetDialog).getByText('RESET-8842-XY')).toBeInTheDocument();
   });
+
+  it('[P2-8] protects non-owner admin from disabling themselves', async () => {
+    setAccessToken(null);
+    const SELF_ADMIN = {
+      id: 'u-admin-self',
+      email: 'admin@fairy.test',
+      nickname: 'Admin Self',
+      role: 'admin' as const,
+      status: 'active' as const,
+      token_version: 1,
+      created_at: '2026-01-05T00:00:00Z',
+      updated_at: '2026-01-05T00:00:00Z',
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url === '/v1/auth/refresh') {
+        return jsonResponse({
+          data: {
+            access_token: 'admin-jwt',
+            access_expires_at: '2026-12-30T12:00:00Z',
+            user: SELF_ADMIN,
+          },
+        });
+      }
+      if (url === '/v1/admin/users') {
+        return jsonResponse({ data: [SELF_ADMIN, ACTIVE_MEMBER] });
+      }
+      return jsonResponse({ data: {} });
+    });
+
+    render(
+      <I18nProvider>
+        <ToastProvider>
+          <AuthProvider>
+            <UsersTab />
+          </AuthProvider>
+        </ToastProvider>
+      </I18nProvider>,
+    );
+
+    await screen.findAllByText('Admin Self');
+    await waitFor(() => {
+      const disableBtns = screen.getAllByRole('button', { name: '停用' });
+      // Self admin disable button is disabled with self-protection tooltip; Bob's is enabled
+      const selfBtn = disableBtns.find(
+        (btn) => btn.getAttribute('title') === '当前登录账号不可停用',
+      );
+      expect(selfBtn).toBeDefined();
+      expect(selfBtn).toBeDisabled();
+      const otherBtn = disableBtns.find((btn) => !btn.hasAttribute('disabled'));
+      expect(otherBtn).toBeDefined();
+    });
+  });
 });

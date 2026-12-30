@@ -61,4 +61,27 @@ describe('promptTemplate 1:1 validator (shared/prompttmpl mirror)', () => {
       'procedural_preferences',
     ]);
   });
+
+  it('[P1-6] computes true UTF-8 byte offsets distinct from rune offsets after CJK and emoji characters', () => {
+    const template = '你好🚀 {{bot_name}} 与 {{bad_var}}';
+    const res = validatePromptTemplate(template, 'en');
+    const encoder = new TextEncoder();
+
+    const highlights = res.highlights ?? [];
+    const validSpan = highlights.find((h) => h.kind === 'valid_placeholder');
+    const errorSpan = highlights.find((h) => h.kind === 'syntax_error');
+    expect(validSpan).toBeDefined();
+    expect(errorSpan).toBeDefined();
+
+    // '你好🚀 ' = 4 runes ('你','好','🚀',' '), UTF-8 bytes = 3 + 3 + 4 + 1 = 11 bytes
+    expect(validSpan?.start_rune).toBe(4);
+    expect(validSpan?.end_rune).toBe(16);
+    expect(validSpan?.start_byte).toBe(encoder.encode('你好🚀 ').length);
+    expect(validSpan?.end_byte).toBe(encoder.encode('你好🚀 {{bot_name}}').length);
+
+    // '你好🚀 {{bot_name}} 与 ' = 19 runes, UTF-8 bytes = 11 + 12 + 1 + 3 + 1 = 28 bytes
+    expect(errorSpan?.start_rune).toBe(19);
+    expect(errorSpan?.start_byte).toBe(encoder.encode('你好🚀 {{bot_name}} 与 ').length);
+    expect(errorSpan?.end_byte).toBe(encoder.encode('你好🚀 {{bot_name}} 与 {{bad_var}}').length);
+  });
 });

@@ -233,4 +233,214 @@ describe('ConnectionsTab OAuth icon validation, zero dirty write, Shared MCP & P
       expect(policyBody).toEqual({ allow_personal_mcp: true, max_per_user: 12 });
     });
   });
+
+  it('[P1-3] validates personal MCP max_per_user in 1..50 and switch toggle never reads empty input', async () => {
+    const policyPuts: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/v1/admin/connections/oauth-apps') {
+        return jsonResponse({ data: { callback_url: '', apps: [] } });
+      }
+      if (url === '/v1/admin/connections/mcp-servers') {
+        return jsonResponse({ data: { servers: [] } });
+      }
+      if (url === '/v1/admin/connections/policy' && method === 'GET') {
+        return jsonResponse({ data: { allow_personal_mcp: true, max_per_user: 7 } });
+      }
+      if (url === '/v1/admin/connections/policy' && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        policyPuts.push(body);
+        return jsonResponse({ data: body });
+      }
+      return jsonResponse({ data: {} });
+    });
+
+    renderConnectionsTab();
+    await screen.findByText('尚未配置 OAuth 连接器');
+
+    const maxInput = screen.getByLabelText('单用户数量上限');
+    const saveBtn = screen.getByRole('button', { name: '保存' });
+
+    // 0 -> rejected without PUT
+    fireEvent.change(maxInput, { target: { value: '0' } });
+    fireEvent.click(saveBtn);
+    expect(screen.getByRole('alert')).toHaveTextContent('1 到 50');
+    expect(policyPuts).toHaveLength(0);
+
+    // 51 -> rejected without PUT
+    fireEvent.change(maxInput, { target: { value: '51' } });
+    fireEvent.click(saveBtn);
+    expect(policyPuts).toHaveLength(0);
+
+    // Empty input -> toggling switch still sends persisted max_per_user: 7 (never 0)
+    fireEvent.change(maxInput, { target: { value: '' } });
+    const allowSwitch = screen.getByRole('switch', { name: '允许用户添加自定义连接' });
+    fireEvent.click(allowSwitch);
+    await waitFor(() => {
+      expect(policyPuts).toEqual([{ allow_personal_mcp: false, max_per_user: 7 }]);
+    });
+  });
+
+  it('[P1-4][P2-8] avoids duplicate OAuth POST after icon upload failure and revokes blob URLs on replace/clear', async () => {
+    let postCalls = 0;
+    let putAppCalls = 0;
+    let iconAttempts = 0;
+    let urlCounter = 0;
+    createObjectURLMock.mockImplementation(() => `blob:preview-${++urlCounter}`);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/v1/admin/connections/oauth-apps' && method === 'GET') {
+        return jsonResponse({ data: { callback_url: 'https://cb.test', apps: [] } });
+      }
+      if (url === '/v1/admin/connections/mcp-servers') {
+        return jsonResponse({ data: { servers: [] } });
+      }
+      if (url === '/v1/admin/connections/policy') {
+        return jsonResponse({ data: { allow_personal_mcp: true, max_per_user: 5 } });
+      }
+      const createdDto = {
+        id: 'app-once',
+        name: 'Linear',
+        description: '',
+        icon: '',
+        color: '',
+        mcp_endpoint_url: 'https://mcp.linear.app',
+        allow_private_ip: false,
+        config_mode: 'auto',
+        callback_url: 'https://cb.test',
+        has_manual_client_secret: false,
+        auth_mode: 'oauth',
+        has_dcr_client: false,
+        resolved_supports_dcr: true,
+        force_read_only: false,
+        is_enabled: true,
+        sort_order: 1,
+        connected_user_count: 0,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+      if (url === '/v1/admin/connections/oauth-apps' && method === 'POST') {
+        postCalls += 1;
+        return jsonResponse({ data: createdDto });
+      }
+      if (url === '/v1/admin/connections/oauth-apps/app-once' && method === 'PUT') {
+        putAppCalls += 1;
+        return jsonResponse({ data: createdDto });
+      }
+      if (url === '/v1/admin/connections/oauth-apps/app-once/icon' && method === 'PUT') {
+        iconAttempts += 1;
+        if (iconAttempts === 1) {
+          return jsonResponse({ error: { code: 'ERR_IO', message: 'icon store failed' } }, 500);
+        }
+        return jsonResponse({ data: { ...createdDto, icon_url: '/v1/connectors/oauth-apps/app-once/icon?v=1' } });
+      }
+      return jsonResponse({ data: {} });
+    });
+
+    renderConnectionsTab();
+    await screen.findByText('尚未配置 OAuth 连接器');
+
+    fireEvent.click(screen.getByRole('button', { name: '添加连接器' }));
+    const dialog = screen.getByRole('dialog', { name: '添加连接器' });
+    const fileInput = dialog.querySelector('input[type="file"]') as HTMLInputElement;
+
+    // Pick first PNG then replace with second PNG -> first blob URL revoked
+    const png1 = new File([new Uint8Array([137, 80, 78, 71])], 'a.png', { type: 'image/png' });
+    const png2 = new File([new Uint8Array([137, 80, 78, 71])], 'b.png', { type: 'image/png' });
+    fireEvent.change(fileInput, { target: { files: [png1] } });
+    fireEvent.change(fileInput, { target: { files: [png2] } });
+    expect(revokeObjectURLMock).toHaveBeenCalledWith('blob:preview-1');
+
+    fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: 'Linear' } });
+    fireEvent.change(within(dialog).getByLabelText('MCP 服务地址'), {
+      target: { value: 'https://mcp.linear.app' },
+    });
+
+    // First Save: POST succeeds, icon PUT fails -> modal stays open, shows partial failure alert
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(within(dialog).getByRole('alert')).toHaveTextContent('连接器配置已保存，但图标更新失败');
+    });
+    expect(postCalls).toBe(1);
+    expect(putAppCalls).toBe(0);
+
+    // Retry Save: must issue PUT (NOT duplicate POST) and succeed, revoking blob:preview-2 on close
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(putAppCalls).toBe(1);
+      expect(postCalls).toBe(1);
+      expect(iconAttempts).toBe(2);
+    });
+    expect(revokeObjectURLMock).toHaveBeenCalledWith('blob:preview-2');
+  });
+
+  it('[P1-5] preserves custom_headers auth_type on edit and omits blank custom_headers to keep stored secret', async () => {
+    let patchBody: Record<string, unknown> | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = init?.method ?? 'GET';
+      if (url === '/v1/admin/connections/oauth-apps') {
+        return jsonResponse({ data: { callback_url: '', apps: [] } });
+      }
+      if (url === '/v1/admin/connections/policy') {
+        return jsonResponse({ data: { allow_personal_mcp: true, max_per_user: 5 } });
+      }
+      const srv = {
+        id: 'mcp-ch',
+        scope: 'global',
+        name: 'Custom Header MCP',
+        description: 'Internal',
+        endpoint_url: 'https://mcp.custom.test',
+        transport: 'streamable_http',
+        allow_private_ip: false,
+        auth_type: 'custom_headers',
+        has_auth_secret: true,
+        auth_secret_masked: 'hdr-***99',
+        force_read_only: false,
+        is_enabled: true,
+        tool_count: 2,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      };
+      if (url === '/v1/admin/connections/mcp-servers' && method === 'GET') {
+        return jsonResponse({ data: { servers: [srv] } });
+      }
+      if (url === '/v1/admin/connections/mcp-servers/mcp-ch' && method === 'PATCH') {
+        patchBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return jsonResponse({ data: { ...srv, name: String(patchBody.name ?? srv.name) } });
+      }
+      return jsonResponse({ data: {} });
+    });
+
+    renderConnectionsTab();
+    await screen.findByText('Custom Header MCP');
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    const dialog = screen.getByRole('dialog', { name: '编辑共享 MCP' });
+
+    // Auth type remains custom_headers and textarea shows single-source secret placeholder
+    expect(within(dialog).getByLabelText('认证方式')).toHaveValue('custom_headers');
+    const headersArea = within(dialog).getByLabelText('自定义请求头 JSON');
+    expect(headersArea).toHaveAttribute('placeholder', '已保存（hdr-***99），留空保持不变');
+
+    // Invalid JSON is rejected
+    fireEvent.change(headersArea, { target: { value: '{not-json}' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('合法 JSON');
+    expect(patchBody).toBeNull();
+
+    // Clearing textarea preserves stored secret by omitting custom_headers while keeping auth_type: 'custom_headers'
+    fireEvent.change(headersArea, { target: { value: '' } });
+    fireEvent.change(within(dialog).getByLabelText('名称'), { target: { value: 'Renamed MCP' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(patchBody).not.toBeNull();
+      expect(patchBody?.auth_type).toBe('custom_headers');
+      expect(patchBody).not.toHaveProperty('custom_headers');
+      expect(patchBody).not.toHaveProperty('auth_secret');
+    });
+  });
 });
