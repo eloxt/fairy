@@ -90,22 +90,18 @@ public actor AuthTokenActor {
         cachedCredentials = credentials
         try await store.save(credentials)
         // If another credential mutation happened while awaiting store.save, reconcile store to latest state.
-        if gen != authGeneration {
-            if let latest = cachedCredentials {
-                try? await store.save(latest)
-            } else {
-                try? await store.clear()
-            }
-        }
+        await reconcileStoreIfSuperseded(since: gen)
     }
 
     public func clearCredentials() async {
         authGeneration &+= 1
+        let gen = authGeneration
         hasLoadedStore = true
         cachedCredentials = nil
         inFlightRefresh?.cancel()
         inFlightRefresh = nil
         try? await store.clear()
+        await reconcileStoreIfSuperseded(since: gen)
     }
 
     /// Returns a valid access token, triggering a single-flight refresh if within `leewaySeconds` of expiry.
@@ -183,11 +179,7 @@ public actor AuthTokenActor {
             try? await store.save(refreshed)
             if gen != authGeneration {
                 // Reconcile store if logout/switch occurred while store.save was awaiting.
-                if let latest = cachedCredentials {
-                    try? await store.save(latest)
-                } else {
-                    try? await store.clear()
-                }
+                await reconcileStoreIfSuperseded(since: gen)
                 throw FairyAPIError.unauthorized
             }
             return refreshed.accessToken
@@ -197,17 +189,37 @@ public actor AuthTokenActor {
             }
             // Only clear credentials if this refresh still belongs to the active session generation.
             if gen == authGeneration {
+                authGeneration &+= 1
+                let clearGen = authGeneration
                 cachedCredentials = nil
                 hasLoadedStore = true
                 try? await store.clear()
+                await reconcileStoreIfSuperseded(since: clearGen)
             }
             throw FairyAPIError.unauthorized
         }
     }
 
+    private func reconcileStoreIfSuperseded(since initialGen: UInt64) async {
+        var lastSyncedGen = initialGen
+        while lastSyncedGen != authGeneration {
+            let targetGen = authGeneration
+            let latest = cachedCredentials
+            if let latest {
+                try? await store.save(latest)
+            } else {
+                try? await store.clear()
+            }
+            lastSyncedGen = targetGen
+        }
+    }
+
     private func ensureLoaded() async throws {
         guard !hasLoadedStore else { return }
-        cachedCredentials = try await store.load()
+        let gen = authGeneration
+        let loaded = try await store.load()
+        guard gen == authGeneration, !hasLoadedStore else { return }
+        cachedCredentials = loaded
         hasLoadedStore = true
     }
 }

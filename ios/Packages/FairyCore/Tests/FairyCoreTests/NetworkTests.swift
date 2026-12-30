@@ -829,6 +829,194 @@ struct NetworkTests {
         #expect(events3.count == 1)
         #expect(events3.first?.data == "after")
     }
+
+    @Test("R2-P1-1: AuthTokenActor.ensureLoaded() generation fence prevents stale store.load() from overwriting login or logout")
+    func r2p11EnsureLoadedGenerationFence() async throws {
+        let stale = AuthCredentials(
+            accessToken: "stale_acc",
+            accessExpiresAt: Date().addingTimeInterval(3600),
+            refreshToken: "stale_ref",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_1",
+            userID: "user_old"
+        )
+        let fresh = AuthCredentials(
+            accessToken: "fresh_acc",
+            accessExpiresAt: Date().addingTimeInterval(3600),
+            refreshToken: "fresh_ref",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_1",
+            userID: "user_new"
+        )
+
+        // 1a. store.load() returns nil after concurrent updateCredentials(fresh)
+        let loadGate1a = AsyncGate()
+        let store1a = GatedTokenStore(initial: nil, loadGate: loadGate1a)
+        let actor1a = AuthTokenActor(store: store1a)
+        let loadTask1a = Task { try await actor1a.currentCredentials() }
+        await loadGate1a.waitUntilEntered()
+        try await actor1a.updateCredentials(fresh)
+        await loadGate1a.release()
+        let loadedResult1a = try await loadTask1a.value
+        #expect(loadedResult1a == fresh)
+        #expect(try await actor1a.currentCredentials() == fresh)
+        #expect(await store1a.snapshot() == fresh)
+
+        // 1b. store.load() returns stale credentials after concurrent updateCredentials(fresh)
+        let loadGate1b = AsyncGate()
+        let store1b = GatedTokenStore(initial: stale, loadGate: loadGate1b)
+        let actor1b = AuthTokenActor(store: store1b)
+        let loadTask1b = Task { try await actor1b.currentCredentials() }
+        await loadGate1b.waitUntilEntered()
+        try await actor1b.updateCredentials(fresh)
+        await loadGate1b.release()
+        let loadedResult1b = try await loadTask1b.value
+        #expect(loadedResult1b == fresh)
+        #expect(try await actor1b.currentCredentials() == fresh)
+        #expect(await store1b.snapshot() == fresh)
+
+        // 2. store.load() returns stale credentials after concurrent clearCredentials()
+        let loadGate2 = AsyncGate()
+        let store2 = GatedTokenStore(initial: stale, loadGate: loadGate2)
+        let actor2 = AuthTokenActor(store: store2)
+        let loadTask2 = Task { try await actor2.currentCredentials() }
+        await loadGate2.waitUntilEntered()
+        await actor2.clearCredentials()
+        await loadGate2.release()
+        let loadedResult2 = try await loadTask2.value
+        #expect(loadedResult2 == nil)
+        #expect(try await actor2.currentCredentials() == nil)
+        #expect(await store2.snapshot() == nil)
+    }
+
+    @Test("R2-P2-1: Late store.clear() from clearCredentials() or failed refresh reconciles store back to newer login")
+    func r2p21PostStoreClearReconciliation() async throws {
+        let oldCreds = AuthCredentials(
+            accessToken: "old_acc",
+            accessExpiresAt: Date().addingTimeInterval(3600),
+            refreshToken: "old_ref",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_1",
+            userID: "user_old"
+        )
+        let fresh = AuthCredentials(
+            accessToken: "fresh_acc",
+            accessExpiresAt: Date().addingTimeInterval(3600),
+            refreshToken: "fresh_ref",
+            refreshExpiresAt: Date().addingTimeInterval(86400),
+            deviceID: "dev_1",
+            userID: "user_new"
+        )
+
+        // Case 1: clearCredentials() suspended in store.clear() while updateCredentials(fresh) completes
+        let clearGate1 = AsyncGate()
+        let store1 = GatedTokenStore(initial: oldCreds, clearGate: clearGate1)
+        let actor1 = AuthTokenActor(store: store1)
+        let clearTask = Task { await actor1.clearCredentials() }
+        await clearGate1.waitUntilEntered()
+        try await actor1.updateCredentials(fresh)
+        await clearGate1.release()
+        await clearTask.value
+        #expect(try await actor1.currentCredentials() == fresh)
+        #expect(await store1.snapshot() == fresh)
+
+        // Case 2: refreshAfterUnauthorized() catch branch suspended in store.clear() while updateCredentials(fresh) completes
+        let clearGate2 = AsyncGate()
+        let store2 = GatedTokenStore(initial: oldCreds, clearGate: clearGate2)
+        let actor2 = AuthTokenActor(store: store2) { _, _ in
+            throw FairyAPIError.httpError(statusCode: 401, apiError: nil)
+        }
+        let refreshTask = Task { try await actor2.refreshAfterUnauthorized(failedAccessToken: "old_acc") }
+        await clearGate2.waitUntilEntered()
+        try await actor2.updateCredentials(fresh)
+        await clearGate2.release()
+        await #expect(throws: FairyAPIError.unauthorized) {
+            _ = try await refreshTask.value
+        }
+        #expect(try await actor2.currentCredentials() == fresh)
+        #expect(await store2.snapshot() == fresh)
+    }
+
+    @Test("R2-P2-2: escapePathSegment rejects percent-encoded traversal sequences locally with zero network requests")
+    func r2p22RejectsEncodedTraversalPathParameters() async throws {
+        let store = InMemoryTokenStore(
+            initial: AuthCredentials(
+                accessToken: "tok",
+                accessExpiresAt: Date().addingTimeInterval(3600),
+                refreshToken: "ref",
+                refreshExpiresAt: Date().addingTimeInterval(86400),
+                deviceID: "dev",
+                userID: "u1"
+            )
+        )
+        let authActor = AuthTokenActor(store: store)
+        let transport = MockHTTPTransport { _ in
+            HTTPResponse(statusCode: 200, body: Data(#"{"data":{}}"#.utf8))
+        }
+        let client = try FairyAPIClient(baseURLString: "https://fairy.example.com", transport: transport, authActor: authActor)
+
+        let maliciousInputs = [
+            "%2f",
+            "%2F",
+            "%5c",
+            "%5C",
+            "%2e%2e",
+            "%2E%2E",
+            "bot%2fadmin",
+            "bot%5Csecret",
+            "%2e%2e%2fadmin",
+        ]
+
+        for badID in maliciousInputs {
+            do {
+                _ = try await client.getBot(id: badID)
+                Issue.record("Expected invalidPathParameter for input: \(badID)")
+            } catch let error as FairyAPIError {
+                #expect(error == .invalidPathParameter(badID))
+            }
+        }
+
+        let sent = await transport.recordedRequests
+        #expect(sent.isEmpty)
+    }
+}
+
+private actor GatedTokenStore: SecureTokenStore {
+    private var credentials: AuthCredentials?
+    private var loadGate: AsyncGate?
+    private var clearGate: AsyncGate?
+
+    init(initial: AuthCredentials? = nil, loadGate: AsyncGate? = nil, clearGate: AsyncGate? = nil) {
+        self.credentials = initial
+        self.loadGate = loadGate
+        self.clearGate = clearGate
+    }
+
+    func load() async throws -> AuthCredentials? {
+        // Capture pre-suspension value so a concurrent update/clear while suspended tests stale read rejection.
+        let captured = credentials
+        if let gate = loadGate {
+            loadGate = nil
+            await gate.markEnteredAndWait()
+        }
+        return captured
+    }
+
+    func save(_ credentials: AuthCredentials) async throws {
+        self.credentials = credentials
+    }
+
+    func clear() async throws {
+        if let gate = clearGate {
+            clearGate = nil
+            await gate.markEnteredAndWait()
+        }
+        credentials = nil
+    }
+
+    func snapshot() -> AuthCredentials? {
+        credentials
+    }
 }
 
 private actor AsyncGate {

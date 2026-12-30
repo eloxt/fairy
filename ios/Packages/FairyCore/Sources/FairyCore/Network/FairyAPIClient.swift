@@ -848,6 +848,10 @@ public final class FairyAPIClient: Sendable {
         if raw.contains("/") || raw.contains("\\") {
             throw FairyAPIError.invalidPathParameter("Path parameter must not contain path separators")
         }
+        let lower = raw.lowercased()
+        if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e%2e") {
+            throw FairyAPIError.invalidPathParameter(raw)
+        }
         for scalar in raw.unicodeScalars {
             if scalar.value == 0 || scalar.value < 0x20 || scalar.value == 0x7F {
                 throw FairyAPIError.invalidPathParameter("Path parameter contains control characters")
