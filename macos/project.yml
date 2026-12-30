@@ -56,6 +56,9 @@ targets:
       - sdk: MetalKit.framework
       - sdk: QuartzCore.framework
       - sdk: Charts.framework
+      - sdk: ScreenCaptureKit.framework
+      - sdk: ApplicationServices.framework
+      - sdk: Carbon.framework
       - sdk: Security.framework
       - sdk: Network.framework
       - sdk: UniformTypeIdentifiers.framework
