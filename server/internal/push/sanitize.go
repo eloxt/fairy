@@ -56,7 +56,7 @@ func SanitizePushBody(raw string, maxRunes int) string {
 // using locale-appropriate redaction placeholders ("[Redacted]" for "en", "[已隐藏]" for "zh-CN").
 func SanitizePushBodyForLocale(raw string, maxRunes int, locale string) string {
 	if maxRunes <= 0 {
-		maxRunes = MaxPushBodyRunes
+		maxRunes = maxPushBodyRunesForLocale(locale)
 	}
 	redacted := "[已隐藏]"
 	if protocol.IsEnglishLocale(locale) {

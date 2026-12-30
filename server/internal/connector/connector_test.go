@@ -1905,3 +1905,189 @@ func TestV32_HumanizeMCPApprovalAndLocaleAwareProvider(t *testing.T) {
 		t.Fatalf("expected English SSE error message, got %q", appErr.Message)
 	}
 }
+
+func TestV32_R2_P1_3_And_P2_2_OAuthCallbackHTMLEnglishZeroHanAndSecondaryErrors(t *testing.T) {
+	ctx := context.Background()
+	enCtx := httpx.WithLocale(ctx, protocol.LocaleEn)
+
+	svc, st, _, _ := newTestConnectorService(t, nil)
+	admin, _ := seedActiveUserAndBot(t, st, "r2-en-admin@fairy.test")
+	user, _ := seedActiveUserAndBot(t, st, "r2-en-user@fairy.test")
+
+	var failToken bool
+	var failTools bool
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			if failToken {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "en-tok", "expires_in": 3600})
+		case "/mcp":
+			if failTools {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	appDTO, err := svc.CreateAdminOAuthApp(enCtx, admin.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Notion Workspace",
+		MCPEndpointURL:      mockSrv.URL + "/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "en-cid",
+		ManualAuthEndpoint:  mockSrv.URL + "/auth",
+		ManualTokenEndpoint: mockSrv.URL + "/token",
+	})
+	if err != nil {
+		t.Fatalf("CreateAdminOAuthApp: %v", err)
+	}
+
+	h := NewHandler(svc, nil)
+	callCallback := func(query string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v1/oauth/callback?"+query, nil)
+		req.Header.Set(protocol.HeaderAcceptLanguage, "en-US,en;q=0.9")
+		rr := httptest.NewRecorder()
+		h.handleOAuthCallback(rr, req)
+		return rr
+	}
+	assertEnglishHTML := func(t *testing.T, label string, rr *httptest.ResponseRecorder, wantStatus int) {
+		t.Helper()
+		if rr.Code != wantStatus {
+			t.Fatalf("%s: status = %d, want %d; body=%s", label, rr.Code, wantStatus, rr.Body.String())
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, `<html lang="en">`) {
+			t.Fatalf("%s: expected <html lang=\"en\">, got: %s", label, body)
+		}
+		if containsHanRune(body) {
+			t.Fatalf("%s: English OAuth callback HTML leaked Han characters: %s", label, body)
+		}
+	}
+
+	// 1. Success callback HTML + replay
+	startOK, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth: %v", err)
+	}
+	uOK, _ := url.Parse(startOK.AuthorizeURL)
+	stateOK := uOK.Query().Get("state")
+	rrOK := callCallback("code=good-code&state=" + url.QueryEscape(stateOK))
+	assertEnglishHTML(t, "success", rrOK, http.StatusOK)
+	if !strings.Contains(rrOK.Body.String(), "Connected to Fairy") || !strings.Contains(rrOK.Body.String(), "Connected successfully") {
+		t.Fatalf("unexpected success HTML: %s", rrOK.Body.String())
+	}
+	rrReplay := callCallback("code=good-code&state=" + url.QueryEscape(stateOK))
+	assertEnglishHTML(t, "replay", rrReplay, http.StatusOK)
+
+	// 2. OAuth denied error
+	rrDenied := callCallback("error=access_denied&error_description=nope")
+	assertEnglishHTML(t, "denied", rrDenied, http.StatusBadRequest)
+
+	// 3. Missing params
+	rrMissing := callCallback("state=only-state")
+	assertEnglishHTML(t, "missing_params", rrMissing, http.StatusBadRequest)
+
+	// 4. Expired / invalid state
+	rrBadState := callCallback("code=abc&state=nonexistent-state")
+	assertEnglishHTML(t, "bad_state", rrBadState, http.StatusBadRequest)
+
+	// 5. RFC 9207 issuer mismatch
+	startIss, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth iss: %v", err)
+	}
+	uIss, _ := url.Parse(startIss.AuthorizeURL)
+	rrBadIss := callCallback("code=abc&state=" + url.QueryEscape(uIss.Query().Get("state")) + "&iss=" + url.QueryEscape("https://evil.example.com"))
+	assertEnglishHTML(t, "bad_iss", rrBadIss, http.StatusBadRequest)
+
+	// 6. Token exchange failure
+	failToken = true
+	startTokFail, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth tokFail: %v", err)
+	}
+	uTokFail, _ := url.Parse(startTokFail.AuthorizeURL)
+	rrTokFail := callCallback("code=bad-code&state=" + url.QueryEscape(uTokFail.Query().Get("state")))
+	assertEnglishHTML(t, "token_exchange_failed", rrTokFail, http.StatusBadRequest)
+	failToken = false
+
+	// 7. Tools/list sync failure during English callback -> stores English LastError
+	failTools = true
+	startSyncFail, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth syncFail: %v", err)
+	}
+	uSyncFail, _ := url.Parse(startSyncFail.AuthorizeURL)
+	rrSyncFail := callCallback("code=sync-code&state=" + url.QueryEscape(uSyncFail.Query().Get("state")))
+	assertEnglishHTML(t, "sync_retry_success_html", rrSyncFail, http.StatusOK)
+	connSync, err := st.GetUserOAuthConnection(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("GetUserOAuthConnection: %v", err)
+	}
+	if connSync.LastError != msgCallbackSyncRetryEn || containsHanRune(connSync.LastError) {
+		t.Fatalf("expected English callback sync retry LastError, got %q", connSync.LastError)
+	}
+	failTools = false
+
+	// 8. Disabled app callback
+	startDisabled, err := svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	if err != nil {
+		t.Fatalf("StartOAuth disabled: %v", err)
+	}
+	uDis, _ := url.Parse(startDisabled.AuthorizeURL)
+	isEnabledFalse := false
+	if _, err := svc.UpdateAdminOAuthApp(enCtx, admin.ID, appDTO.ID, protocol.UpsertAdminOAuthConnectorAppRequest{
+		Name:                "Notion Workspace",
+		MCPEndpointURL:      mockSrv.URL + "/mcp",
+		AllowPrivateIP:      true,
+		ConfigMode:          protocol.OAuthConfigModeManual,
+		ManualClientID:      "en-cid",
+		ManualAuthEndpoint:  mockSrv.URL + "/auth",
+		ManualTokenEndpoint: mockSrv.URL + "/token",
+		IsEnabled:           &isEnabledFalse,
+	}); err != nil {
+		t.Fatalf("disable app: %v", err)
+	}
+	rrDisabled := callCallback("code=abc&state=" + url.QueryEscape(uDis.Query().Get("state")))
+	assertEnglishHTML(t, "app_disabled", rrDisabled, http.StatusBadRequest)
+
+	// 9. Secondary error localization checks (preserving exact protocol.ErrorCode, zero Han).
+	assertEnAppErr := func(label string, err error, wantCode protocol.ErrorCode) {
+		t.Helper()
+		var ae *httpx.AppError
+		if !errors.As(err, &ae) {
+			t.Fatalf("%s: expected *httpx.AppError, got %v", label, err)
+		}
+		if ae.Code != wantCode {
+			t.Fatalf("%s: code = %q, want %q", label, ae.Code, wantCode)
+		}
+		if ae.Message == "" || containsHanRune(ae.Message) {
+			t.Fatalf("%s: English error message leaked Han or empty: %q", label, ae.Message)
+		}
+	}
+
+	_, err = svc.StartOAuth(enCtx, user.ID, "nonexistent-app")
+	assertEnAppErr("StartOAuth not found", err, protocol.ErrNotFound)
+	_, err = svc.StartOAuth(enCtx, user.ID, appDTO.ID)
+	assertEnAppErr("StartOAuth disabled", err, protocol.ErrValidation)
+
+	_, err = svc.SyncUserOAuthTools(enCtx, user.ID, "nonexistent-app")
+	assertEnAppErr("SyncUserOAuthTools not found", err, protocol.ErrNotFound)
+	_, err = svc.SyncUserOAuthTools(enCtx, user.ID, appDTO.ID)
+	assertEnAppErr("SyncUserOAuthTools disabled", err, protocol.ErrValidation)
+
+	err = svc.DisconnectOAuth(enCtx, user.ID, "")
+	assertEnAppErr("DisconnectOAuth empty appID", err, protocol.ErrValidation)
+	err = svc.DisconnectOAuth(enCtx, user.ID, "nonexistent-app")
+	assertEnAppErr("DisconnectOAuth not found", err, protocol.ErrNotFound)
+}

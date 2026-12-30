@@ -1,9 +1,7 @@
 package protocol
 
 import (
-	"math"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -55,7 +53,7 @@ func IsEnglishLocale(raw string) bool {
 type acceptLangEntry struct {
 	primary string
 	locale  string
-	q       float64
+	qMilli  int
 	order   int
 }
 
@@ -80,7 +78,7 @@ func ParseAcceptLanguageOptional(header string) string {
 			continue
 		}
 
-		q := 1.0
+		qMilli := 1000
 		validQ := true
 		for _, param := range segments[1:] {
 			param = strings.TrimSpace(param)
@@ -96,14 +94,14 @@ func ParseAcceptLanguageOptional(header string) string {
 				continue
 			}
 			valStr := strings.TrimSpace(param[eq+1:])
-			parsed, err := strconv.ParseFloat(valStr, 64)
-			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < 0 || parsed > 1 {
+			parsed, ok := parseRFC9110QValue(valStr)
+			if !ok {
 				validQ = false
 				break
 			}
-			q = parsed
+			qMilli = parsed
 		}
-		if !validQ || q == 0 {
+		if !validQ || qMilli == 0 {
 			continue
 		}
 
@@ -118,7 +116,7 @@ func ParseAcceptLanguageOptional(header string) string {
 		entries = append(entries, acceptLangEntry{
 			primary: primary,
 			locale:  loc,
-			q:       q,
+			qMilli:  qMilli,
 			order:   idx,
 		})
 	}
@@ -127,8 +125,8 @@ func ParseAcceptLanguageOptional(header string) string {
 	}
 
 	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].q != entries[j].q {
-			return entries[i].q > entries[j].q
+		if entries[i].qMilli != entries[j].qMilli {
+			return entries[i].qMilli > entries[j].qMilli
 		}
 		return entries[i].order < entries[j].order
 	})
@@ -141,6 +139,52 @@ func ParseAcceptLanguageOptional(header string) string {
 	}
 	// Pass 2: if no supported language was listed, any explicit non-Chinese tag resolves to English.
 	return entries[0].locale
+}
+
+// parseRFC9110QValue strictly parses an RFC 9110 Section 12.4.2 quality value:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+//
+// It returns the quality scaled to thousandths in [0, 1000].
+func parseRFC9110QValue(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 5 {
+		return 0, false
+	}
+	switch s[0] {
+	case '0':
+		if len(s) == 1 {
+			return 0, true
+		}
+		if s[1] != '.' {
+			return 0, false
+		}
+		q := 0
+		mul := 100
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			q += int(c-'0') * mul
+			mul /= 10
+		}
+		return q, true
+	case '1':
+		if len(s) == 1 {
+			return 1000, true
+		}
+		if s[1] != '.' {
+			return 0, false
+		}
+		for i := 2; i < len(s); i++ {
+			if s[i] != '0' {
+				return 0, false
+			}
+		}
+		return 1000, true
+	default:
+		return 0, false
+	}
 }
 
 // ParseAcceptLanguage parses an RFC 9110 Accept-Language header into "zh-CN" or "en",

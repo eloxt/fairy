@@ -87,3 +87,77 @@ func TestParseAcceptLanguage(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAcceptLanguage_StrictRFC9110QValue(t *testing.T) {
+	validQCases := []struct {
+		raw   string
+		wantQ int
+	}{
+		{"0", 0},
+		{"0.", 0},
+		{"0.0", 0},
+		{"0.00", 0},
+		{"0.000", 0},
+		{"0.5", 500},
+		{"0.05", 50},
+		{"0.123", 123},
+		{"1", 1000},
+		{"1.", 1000},
+		{"1.0", 1000},
+		{"1.00", 1000},
+		{"1.000", 1000},
+	}
+	for _, tc := range validQCases {
+		got, ok := parseRFC9110QValue(tc.raw)
+		if !ok || got != tc.wantQ {
+			t.Errorf("parseRFC9110QValue(%q) = (%d, %v), want (%d, true)", tc.raw, got, ok, tc.wantQ)
+		}
+	}
+
+	invalidQValues := []string{
+		"",
+		"0.5_0",
+		"1_0",
+		"1e-1",
+		"1E0",
+		"0.5e0",
+		"+0.5",
+		"-0.5",
+		".5",
+		"0.1234",
+		"1.0000",
+		"1.001",
+		"1.1",
+		"00.5",
+		"2",
+		"NaN",
+		"Inf",
+		"+Inf",
+		"0x1",
+	}
+	for _, bad := range invalidQValues {
+		if got, ok := parseRFC9110QValue(bad); ok {
+			t.Errorf("parseRFC9110QValue(%q) = (%d, true), want rejected", bad, got)
+		}
+		if opt := ParseAcceptLanguageOptional("en-US;q=" + bad); opt != "" {
+			t.Errorf("ParseAcceptLanguageOptional(en-US;q=%s) = %q, want empty", bad, opt)
+		}
+		if got := ParseAcceptLanguage("en-US;q=" + bad + ",zh-CN;q=0.5"); got != LocaleZhCN {
+			t.Errorf("ParseAcceptLanguage(en-US;q=%s,zh-CN;q=0.5) = %q, want %q", bad, got, LocaleZhCN)
+		}
+	}
+
+	// Valid RFC 9110 boundary qvalues in headers.
+	if got := ParseAcceptLanguageOptional("zh-CN;q=0.123,en-US;q=0.124"); got != LocaleEn {
+		t.Errorf("expected 0.124 > 0.123 -> en, got %q", got)
+	}
+	if got := ParseAcceptLanguageOptional("en-US;q=1.000,zh-CN;q=0.999"); got != LocaleEn {
+		t.Errorf("expected 1.000 > 0.999 -> en, got %q", got)
+	}
+	if got := ParseAcceptLanguageOptional("en-US;q=0.,zh-CN;q=0.5"); got != LocaleZhCN {
+		t.Errorf("expected q=0. ignored -> zh-CN, got %q", got)
+	}
+	if got := ParseAcceptLanguageOptional("en-US;q=1.,zh-CN;q=0.5"); got != LocaleEn {
+		t.Errorf("expected q=1. valid -> en, got %q", got)
+	}
+}

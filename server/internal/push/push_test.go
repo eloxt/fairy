@@ -825,3 +825,23 @@ func UserSessionForTest(userID, hash, deviceID string, exp time.Time) store.User
 		ExpiresAt:        exp,
 	}
 }
+
+func TestSanitizePushBodyForLocale_DefaultMaxRunes(t *testing.T) {
+	// 60 runes: fits in English default (80), exceeds Chinese default (40).
+	mediumEn := strings.Repeat("a", 60)
+	if got := SanitizePushBodyForLocale(mediumEn, 0, protocol.LocaleEn); got != mediumEn {
+		t.Fatalf("expected 60-rune English string untouched with maxRunes=0, got len=%d (%q)", utf8.RuneCountInString(got), got)
+	}
+	if got := SanitizePushBodyForLocale(mediumEn, 0, protocol.LocaleZhCN); utf8.RuneCountInString(got) != MaxPushBodyRunes || !strings.HasSuffix(got, "…") {
+		t.Fatalf("expected 60-rune string truncated to %d runes for zh-CN, got len=%d (%q)", MaxPushBodyRunes, utf8.RuneCountInString(got), got)
+	}
+
+	// 95 runes: exceeds English default (80) -> truncated to MaxPushBodyRunesEn (80).
+	longEn := strings.Repeat("b", 95)
+	for _, maxR := range []int{0, -5} {
+		got := SanitizePushBodyForLocale(longEn, maxR, protocol.LocaleEn)
+		if utf8.RuneCountInString(got) != MaxPushBodyRunesEn || !strings.HasSuffix(got, "…") {
+			t.Fatalf("maxRunes=%d en: got len=%d (%q), want %d with ellipsis", maxR, utf8.RuneCountInString(got), got, MaxPushBodyRunesEn)
+		}
+	}
+}

@@ -36,17 +36,20 @@ func TestLocaleContextAndMiddleware(t *testing.T) {
 		t.Fatalf("LocaleText(en) = %q, want English", got)
 	}
 
-	// Middleware tests
+	// Middleware tests: HasLocaleInContext must strictly reflect whether an explicit usable Accept-Language was provided.
 	cases := []struct {
-		name   string
-		header string
-		want   string
+		name    string
+		header  string
+		want    string
+		wantHas bool
 	}{
-		{name: "no header falls back to zh-CN", header: "", want: protocol.LocaleZhCN},
-		{name: "en-US primary", header: "en-US,en;q=0.9,zh-CN;q=0.8", want: protocol.LocaleEn},
-		{name: "zh-Hans primary", header: "zh-Hans-CN,zh;q=0.9,en;q=0.8", want: protocol.LocaleZhCN},
-		{name: "q-weighted zh wins over en", header: "en;q=0.4,zh-CN;q=0.9", want: protocol.LocaleZhCN},
-		{name: "q=0 en ignored", header: "en;q=0,zh-CN;q=0.5", want: protocol.LocaleZhCN},
+		{name: "no header falls back to zh-CN without attaching", header: "", want: protocol.LocaleZhCN, wantHas: false},
+		{name: "wildcard only does not attach", header: "*", want: protocol.LocaleZhCN, wantHas: false},
+		{name: "q=0 only does not attach", header: "en;q=0", want: protocol.LocaleZhCN, wantHas: false},
+		{name: "en-US primary", header: "en-US,en;q=0.9,zh-CN;q=0.8", want: protocol.LocaleEn, wantHas: true},
+		{name: "zh-Hans primary", header: "zh-Hans-CN,zh;q=0.9,en;q=0.8", want: protocol.LocaleZhCN, wantHas: true},
+		{name: "q-weighted zh wins over en", header: "en;q=0.4,zh-CN;q=0.9", want: protocol.LocaleZhCN, wantHas: true},
+		{name: "q=0 en ignored, zh attaches", header: "en;q=0,zh-CN;q=0.5", want: protocol.LocaleZhCN, wantHas: true},
 	}
 
 	for _, tc := range cases {
@@ -67,8 +70,21 @@ func TestLocaleContextAndMiddleware(t *testing.T) {
 			if captured != tc.want {
 				t.Fatalf("captured locale = %q, want %q", captured, tc.want)
 			}
-			if tc.header != "" && !hasLocale {
-				t.Fatalf("expected HasLocaleInContext=true when Accept-Language=%q", tc.header)
+			if hasLocale != tc.wantHas {
+				t.Fatalf("HasLocaleInContext = %v, want %v for Accept-Language=%q", hasLocale, tc.wantHas, tc.header)
+			}
+
+			// RequestContextWithLocale must obey identical optional attachment semantics.
+			reqDirect := httptest.NewRequest(http.MethodGet, "/v1/test", nil)
+			if tc.header != "" {
+				reqDirect.Header.Set(protocol.HeaderAcceptLanguage, tc.header)
+			}
+			directCtx := RequestContextWithLocale(reqDirect)
+			if got := LocaleFromContext(directCtx); got != tc.want {
+				t.Fatalf("RequestContextWithLocale locale = %q, want %q", got, tc.want)
+			}
+			if gotHas := HasLocaleInContext(directCtx); gotHas != tc.wantHas {
+				t.Fatalf("RequestContextWithLocale HasLocaleInContext = %v, want %v", gotHas, tc.wantHas)
 			}
 		})
 	}

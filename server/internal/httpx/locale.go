@@ -38,7 +38,7 @@ func HasLocaleInContext(ctx context.Context) bool {
 }
 
 // RequestContextWithLocale returns r.Context() with Accept-Language parsed and attached
-// if not already injected by LocaleMiddleware.
+// if not already injected by LocaleMiddleware and an explicit supported/valid language is present.
 func RequestContextWithLocale(r *http.Request) context.Context {
 	if r == nil {
 		return context.Background()
@@ -46,7 +46,10 @@ func RequestContextWithLocale(r *http.Request) context.Context {
 	if HasLocaleInContext(r.Context()) {
 		return r.Context()
 	}
-	return WithLocale(r.Context(), protocol.ParseAcceptLanguage(r.Header.Get(protocol.HeaderAcceptLanguage)))
+	if loc := protocol.ParseAcceptLanguageOptional(r.Header.Get(protocol.HeaderAcceptLanguage)); loc != "" {
+		return WithLocale(r.Context(), loc)
+	}
+	return r.Context()
 }
 
 // IsEnglish reports whether ctx resolves to English ("en").
@@ -63,10 +66,13 @@ func LocaleText(ctx context.Context, zh, en string) string {
 }
 
 // LocaleMiddleware parses the Accept-Language header on HTTP and WebSocket upgrade requests
-// and attaches the resolved canonical locale ("zh-CN" or "en") to the request context.
+// and attaches the resolved canonical locale ("zh-CN" or "en") to the request context only
+// when an explicit usable language range is present.
 func LocaleMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		loc := protocol.ParseAcceptLanguage(r.Header.Get(protocol.HeaderAcceptLanguage))
-		next.ServeHTTP(w, r.WithContext(WithLocale(r.Context(), loc)))
+		if loc := protocol.ParseAcceptLanguageOptional(r.Header.Get(protocol.HeaderAcceptLanguage)); loc != "" {
+			r = r.WithContext(WithLocale(r.Context(), loc))
+		}
+		next.ServeHTTP(w, r)
 	})
 }
