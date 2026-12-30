@@ -38,6 +38,7 @@ func cloneOAuthConnectorApp(a OAuthConnectorApp) OAuthConnectorApp {
 	if a.ResolvedAuthMethods != nil {
 		a.ResolvedAuthMethods = append([]string(nil), a.ResolvedAuthMethods...)
 	}
+	a.IconUpdatedAt = cloneTimePtr(a.IconUpdatedAt)
 	a.DCRRegisteredAt = cloneTimePtr(a.DCRRegisteredAt)
 	a.DCRSecretExpiresAt = cloneTimePtr(a.DCRSecretExpiresAt)
 	a.MetadataRefreshedAt = cloneTimePtr(a.MetadataRefreshedAt)
@@ -177,6 +178,7 @@ func (m *MemoryStore) UpdateOAuthConnectorApp(_ context.Context, app OAuthConnec
 		return OAuthConnectorApp{}, ErrNotFound
 	}
 	app.CreatedAt = existing.CreatedAt
+	app.IconUpdatedAt = cloneTimePtr(existing.IconUpdatedAt)
 	if app.CreatedBy == nil {
 		app.CreatedBy = cloneStrPtr(existing.CreatedBy)
 	}
@@ -272,6 +274,7 @@ func (m *MemoryStore) DeleteOAuthConnectorApp(_ context.Context, appID string) (
 			delete(m.state.botConnectorOverride, key)
 		}
 	}
+	delete(m.state.oauthAppIcons, appID)
 	delete(m.state.oauthApps, appID)
 
 	affected := make([]string, 0, len(affectedMap))
@@ -280,6 +283,65 @@ func (m *MemoryStore) DeleteOAuthConnectorApp(_ context.Context, appID string) (
 	}
 	sort.Strings(affected)
 	return affected, nil
+}
+
+func (m *MemoryStore) UpsertOAuthConnectorAppIcon(_ context.Context, icon OAuthConnectorAppIcon) (OAuthConnectorApp, OAuthConnectorAppIcon, error) {
+	unlock := m.lock()
+	defer unlock()
+	appID := strings.TrimSpace(icon.AppID)
+	app, ok := m.state.oauthApps[appID]
+	if !ok {
+		return OAuthConnectorApp{}, OAuthConnectorAppIcon{}, ErrNotFound
+	}
+	now := icon.UpdatedAt.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	saved := OAuthConnectorAppIcon{
+		AppID:       appID,
+		ContentType: icon.ContentType,
+		Data:        append([]byte(nil), icon.Data...),
+		ETag:        icon.ETag,
+		UpdatedAt:   now,
+	}
+	m.state.oauthAppIcons[appID] = saved
+	app.IconUpdatedAt = &now
+	app.UpdatedAt = now
+	m.state.oauthApps[appID] = cloneOAuthConnectorApp(app)
+
+	retIcon := saved
+	retIcon.Data = append([]byte(nil), saved.Data...)
+	return cloneOAuthConnectorApp(app), retIcon, nil
+}
+
+func (m *MemoryStore) GetOAuthConnectorAppIcon(_ context.Context, appID string) (OAuthConnectorAppIcon, error) {
+	unlock := m.lock()
+	defer unlock()
+	appID = strings.TrimSpace(appID)
+	if _, ok := m.state.oauthApps[appID]; !ok {
+		return OAuthConnectorAppIcon{}, ErrNotFound
+	}
+	icon, ok := m.state.oauthAppIcons[appID]
+	if !ok {
+		return OAuthConnectorAppIcon{}, ErrNotFound
+	}
+	icon.Data = append([]byte(nil), icon.Data...)
+	return icon, nil
+}
+
+func (m *MemoryStore) DeleteOAuthConnectorAppIcon(_ context.Context, appID string) (OAuthConnectorApp, error) {
+	unlock := m.lock()
+	defer unlock()
+	appID = strings.TrimSpace(appID)
+	app, ok := m.state.oauthApps[appID]
+	if !ok {
+		return OAuthConnectorApp{}, ErrNotFound
+	}
+	delete(m.state.oauthAppIcons, appID)
+	app.IconUpdatedAt = nil
+	app.UpdatedAt = time.Now().UTC()
+	m.state.oauthApps[appID] = cloneOAuthConnectorApp(app)
+	return cloneOAuthConnectorApp(app), nil
 }
 
 func (m *MemoryStore) CountUserOAuthConnectionsByApp(_ context.Context) (map[string]int, error) {

@@ -13,6 +13,7 @@ type OAuthConnectorApp struct {
 	Description    string
 	Icon           string
 	Color          string
+	IconUpdatedAt  *time.Time
 	MCPEndpointURL string
 	AllowPrivateIP bool
 	ConfigMode     string // "auto" | "manual"
@@ -54,6 +55,15 @@ type OAuthConnectorApp struct {
 	UpdatedBy *string
 	CreatedAt time.Time
 	UpdatedAt time.Time
+}
+
+// OAuthConnectorAppIcon stores the uploaded raster icon payload for an OAuth connector app.
+type OAuthConnectorAppIcon struct {
+	AppID       string
+	ContentType string
+	Data        []byte
+	ETag        string
+	UpdatedAt   time.Time
 }
 
 // OAuthConnectorAppDiscovery carries refreshed auto-discovery metadata and optional test status updates.
@@ -213,7 +223,7 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		t := a.DecidedAt.UTC()
 		decidedAt = &t
 	}
-	var icon, color, targetDeviceName string
+	var icon, color, connectorIconURL, targetDeviceName string
 	if a.UIMeta != nil {
 		if v, ok := a.UIMeta["connector_icon"].(string); ok {
 			icon = v
@@ -221,21 +231,25 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		if v, ok := a.UIMeta["connector_color"].(string); ok {
 			color = v
 		}
+		if v, ok := a.UIMeta["connector_icon_url"].(string); ok {
+			connectorIconURL = v
+		}
 		if v, ok := a.UIMeta["target_device_name"].(string); ok {
 			targetDeviceName = v
 		}
 	}
 	return protocol.ToolApprovalDTO{
-		ID:           a.ID,
-		OperationID:  a.OperationID,
-		BotID:        a.BotID,
-		MessageID:    a.MessageID,
-		RunID:        runID,
-		Source:       a.Source,
-		SourceKey:    a.SourceKey,
-		ServiceLabel: a.ServiceLabel,
-		Icon:         icon,
-		Color:        color,
+		ID:               a.ID,
+		OperationID:      a.OperationID,
+		BotID:            a.BotID,
+		MessageID:        a.MessageID,
+		RunID:            runID,
+		Source:           a.Source,
+		SourceKey:        a.SourceKey,
+		ServiceLabel:     a.ServiceLabel,
+		Icon:             icon,
+		Color:            color,
+		ConnectorIconURL: connectorIconURL,
 		ToolCallID:   a.ToolCallID,
 		ToolName:     a.ToolName,
 		HumanTitle:   a.HumanTitle,

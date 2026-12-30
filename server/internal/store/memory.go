@@ -63,6 +63,7 @@ type memState struct {
 	attachments          map[string]Attachment
 	blobGC               map[string]AttachmentBlobGC
 	oauthApps            map[string]OAuthConnectorApp
+	oauthAppIcons        map[string]OAuthConnectorAppIcon
 	oauthStates          map[string]OAuthState
 	userOAuthConns       map[string]UserOAuthConnection // key: userID + ":" + appID
 	mcpServers           map[string]MCPServer
@@ -141,6 +142,7 @@ func newMemState() *memState {
 		attachments:          make(map[string]Attachment),
 		blobGC:               make(map[string]AttachmentBlobGC),
 		oauthApps:            make(map[string]OAuthConnectorApp),
+		oauthAppIcons:        make(map[string]OAuthConnectorAppIcon),
 		oauthStates:          make(map[string]OAuthState),
 		userOAuthConns:       make(map[string]UserOAuthConnection),
 		mcpServers:           make(map[string]MCPServer),
@@ -183,6 +185,7 @@ func (s *memState) clone() *memState {
 		attachments:          make(map[string]Attachment, len(s.attachments)),
 		blobGC:               make(map[string]AttachmentBlobGC, len(s.blobGC)),
 		oauthApps:            make(map[string]OAuthConnectorApp, len(s.oauthApps)),
+		oauthAppIcons:        make(map[string]OAuthConnectorAppIcon, len(s.oauthAppIcons)),
 		oauthStates:          make(map[string]OAuthState, len(s.oauthStates)),
 		userOAuthConns:       make(map[string]UserOAuthConnection, len(s.userOAuthConns)),
 		mcpServers:           make(map[string]MCPServer, len(s.mcpServers)),
@@ -289,6 +292,10 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.oauthApps {
 		cp.oauthApps[k] = cloneOAuthConnectorApp(v)
+	}
+	for k, v := range s.oauthAppIcons {
+		v.Data = append([]byte(nil), v.Data...)
+		cp.oauthAppIcons[k] = v
 	}
 	for k, v := range s.oauthStates {
 		cp.oauthStates[k] = cloneOAuthState(v)

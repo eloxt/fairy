@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 27 {
-		t.Fatalf("expected exactly 27 continuous embedded SQL migrations (0001..0027), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 28 {
+		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -1008,8 +1008,8 @@ func TestEmbeddedMigration0025V218ExaWebSearch(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 27 {
-		t.Fatalf("expected exactly 27 continuous embedded SQL migrations (0001..0027), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 28 {
+		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0025_v218_exa_web_search.sql")
@@ -1056,8 +1056,8 @@ func TestEmbeddedMigration0026V30MobileFoundation(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 27 {
-		t.Fatalf("expected exactly 27 continuous embedded SQL migrations (0001..0027), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 28 {
+		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0026_v30_mobile_foundation.sql")
@@ -1114,6 +1114,51 @@ func TestEmbeddedMigration0027V30TopicRoutingThreshold(t *testing.T) {
 	} {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0027_v30_topic_routing_threshold.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0028V220OAuthConnectorIcons(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlFiles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlFiles = append(sqlFiles, e.Name())
+		}
+	}
+	if len(sqlFiles) != 28 {
+		t.Fatalf("expected exactly 28 continuous embedded SQL migrations (0001..0028), got %d: %v", len(sqlFiles), sqlFiles)
+	}
+
+	raw, err := Files.ReadFile("0028_v220_oauth_connector_icons.sql")
+	if err != nil {
+		t.Fatalf("read 0028_v220_oauth_connector_icons.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY", "DROP COLUMN", "DROP TABLE"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0028_v220_oauth_connector_icons.sql must not contain %q", forbidden)
+		}
+	}
+	required := []string{
+		"ALTER TABLE oauth_connector_apps",
+		"ADD COLUMN IF NOT EXISTS icon_updated_at TIMESTAMPTZ NULL",
+		"CREATE TABLE IF NOT EXISTS oauth_connector_app_icons",
+		"REFERENCES oauth_connector_apps(id) ON DELETE CASCADE",
+		"'image/png'",
+		"'image/jpeg'",
+		"'image/webp'",
+		"2097152",
+		"etag",
+		"updated_at",
+	}
+	for _, needle := range required {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0028_v220_oauth_connector_icons.sql missing expected fragment: %s", needle)
 		}
 	}
 }

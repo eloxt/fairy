@@ -28,6 +28,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
 	"github.com/eloxt/fairy/shared/protocol"
+	"github.com/eloxt/fairy/shared/textutil"
 )
 
 const (
@@ -3139,12 +3140,13 @@ func (s *Service) appendSyncEvent(ctx context.Context, userID string, entityType
 }
 
 func previewSnippet(content string) string {
-	s := strings.Join(strings.Fields(strings.TrimSpace(content)), " ")
+	s := textutil.StripMarkdownForPreview(content)
 	if utf8.RuneCountInString(s) <= 120 {
 		return s
 	}
 	runes := []rune(s)
-	return string(runes[:120]) + "..."
+	truncated := strings.TrimSpace(string(runes[:120]))
+	return truncated + "..."
 }
 
 func resolveResumeTimezone(ctx context.Context, st store.Store, userID string, candidates ...string) string {

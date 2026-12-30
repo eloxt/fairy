@@ -29,11 +29,22 @@ var pngMagic = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}
 // per side and <= 16M total pixels), and verifies true image magic bytes plus structural image
 // headers for PNG, JPEG, and WebP. Client Content-Type and filenames are never trusted.
 func ValidateAndDetectAvatar(data []byte) (contentType string, etag string, err error) {
+	return ValidateAndDetectRasterImage(data, "头像")
+}
+
+// ValidateAndDetectRasterImage enforces the 2 MiB hard size cap, pixel dimension limits (<= 4096px
+// per side and <= 16M total pixels), and verifies true image magic bytes plus structural image
+// headers for PNG, JPEG, and WebP. SVG, GIF, HTML, and malformed images are rejected.
+func ValidateAndDetectRasterImage(data []byte, entityLabel string) (contentType string, etag string, err error) {
+	label := strings.TrimSpace(entityLabel)
+	if label == "" {
+		label = "图片"
+	}
 	if len(data) == 0 {
-		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请上传有效的头像图片文件")
+		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("请上传有效的%s图片文件", label))
 	}
 	if len(data) > protocol.MaxUserAvatarBytes {
-		return "", "", httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "头像文件大小不能超过 2 MB")
+		return "", "", httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, fmt.Sprintf("%s文件大小不能超过 2 MB", label))
 	}
 
 	detected := http.DetectContentType(data)
@@ -56,7 +67,7 @@ func ValidateAndDetectAvatar(data []byte) (contentType string, etag string, err 
 		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "仅支持 PNG、JPEG 或 WebP 格式的有效图片")
 	}
 	if !isWithinAvatarDimensions(w, h) {
-		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "头像图片分辨率不能超过 4096×4096")
+		return "", "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("%s图片分辨率不能超过 4096×4096", label))
 	}
 
 	sum := sha256.Sum256(data)
@@ -209,8 +220,18 @@ func parseWebPDimensions(data []byte) (int, int, bool) {
 // either a multipart/form-data part (field "avatar" or "file") or a raw binary request body
 // to prevent large-payload OOM and return 413 cleanly on oversized uploads.
 func readAvatarUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	return ReadImageUploadBody(w, r, []string{"avatar", "file"}, "头像")
+}
+
+// ReadImageUploadBody enforces an HTTP transport-level MaxBytesReader (<= 2 MiB) before reading
+// either a multipart/form-data part matching fieldNames or a raw binary request body.
+func ReadImageUploadBody(w http.ResponseWriter, r *http.Request, fieldNames []string, entityLabel string) ([]byte, error) {
+	label := strings.TrimSpace(entityLabel)
+	if label == "" {
+		label = "图片"
+	}
 	if r.Body == nil {
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "请上传有效的头像图片文件")
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("请上传有效的%s图片文件", label))
 	}
 	defer r.Body.Close()
 
@@ -220,10 +241,14 @@ func readAvatarUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, error
 		if boundary == "" {
 			return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "无效的 multipart 表单请求")
 		}
-		// Bound total multipart request at the HTTP transport layer (2 MiB avatar + 64 KiB multipart framing).
+		// Bound total multipart request at the HTTP transport layer (2 MiB image + 64 KiB multipart framing).
 		r.Body = http.MaxBytesReader(w, r.Body, int64(protocol.MaxUserAvatarBytes)+64*1024)
 		mr := multipart.NewReader(r.Body, boundary)
 		maxPartRead := int64(protocol.MaxUserAvatarBytes) + 1
+		allowedFields := make(map[string]struct{}, len(fieldNames))
+		for _, f := range fieldNames {
+			allowedFields[f] = struct{}{}
+		}
 		for {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
@@ -232,12 +257,11 @@ func readAvatarUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, error
 			if err != nil {
 				var maxBytesErr *http.MaxBytesError
 				if errors.As(err, &maxBytesErr) {
-					return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "头像文件大小不能超过 2 MB")
+					return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, fmt.Sprintf("%s文件大小不能超过 2 MB", label))
 				}
 				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "读取上传文件失败")
 			}
-			name := part.FormName()
-			if name != "avatar" && name != "file" {
+			if _, ok := allowedFields[part.FormName()]; !ok {
 				_, _ = io.CopyN(io.Discard, part, 64*1024)
 				_ = part.Close()
 				continue
@@ -247,13 +271,13 @@ func readAvatarUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, error
 			if readErr != nil {
 				var maxBytesErr *http.MaxBytesError
 				if errors.As(readErr, &maxBytesErr) {
-					return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "头像文件大小不能超过 2 MB")
+					return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, fmt.Sprintf("%s文件大小不能超过 2 MB", label))
 				}
 				return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "读取上传文件失败")
 			}
 			return data, nil
 		}
-		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "缺少头像文件字段（请使用 avatar 或 file）")
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("缺少%s文件字段（请使用 %s）", label, strings.Join(fieldNames, " 或 ")))
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, int64(protocol.MaxUserAvatarBytes))
@@ -261,7 +285,7 @@ func readAvatarUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, error
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
-			return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, "头像文件大小不能超过 2 MB")
+			return nil, httpx.NewError(http.StatusRequestEntityTooLarge, protocol.ErrValidation, fmt.Sprintf("%s文件大小不能超过 2 MB", label))
 		}
 		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrBadRequest, "读取上传文件失败")
 	}
@@ -269,6 +293,11 @@ func readAvatarUploadBody(w http.ResponseWriter, r *http.Request) ([]byte, error
 }
 
 func matchETag(ifNoneMatch, etag string) bool {
+	return MatchETag(ifNoneMatch, etag)
+}
+
+// MatchETag reports whether an HTTP If-None-Match header matches target ETag (weak or strong).
+func MatchETag(ifNoneMatch, etag string) bool {
 	header := strings.TrimSpace(ifNoneMatch)
 	if header == "" || etag == "" {
 		return false
