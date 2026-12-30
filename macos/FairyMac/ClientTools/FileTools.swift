@@ -1,0 +1,2315 @@
+import Compression
+import CryptoKit
+import Darwin
+import FairyCore
+import Foundation
+import PDFKit
+
+// MARK: - Text Truncation, Unified Diff & Glob Utilities
+
+public struct UnifiedDiffResult: Sendable, Equatable {
+    public let linesAdded: Int
+    public let linesRemoved: Int
+    public let diffTotalLines: Int
+    public let diffPreview: String
+
+    public init(
+        linesAdded: Int = 0,
+        linesRemoved: Int = 0,
+        diffTotalLines: Int = 0,
+        diffPreview: String = ""
+    ) {
+        self.linesAdded = linesAdded
+        self.linesRemoved = linesRemoved
+        self.diffTotalLines = diffTotalLines
+        self.diffPreview = diffPreview
+    }
+}
+
+/// Shared text truncation (30% head / 70% tail), unified diff generation, 3-level edit matching,
+/// and `**` doublestar glob matching aligned 1:1 with `desktop/clienttools/diff.go` & `files.go`.
+public enum FileTextUtilities {
+    public static let maxDiffPreviewLines = 80
+    public static let maxDiffPreviewLineRunes = 512
+    public static let maxDiffPreviewBytes = 32 * 1024
+    public static let maxLocalOutputRunes = 30_000
+    public static let maxLocalRawOutputRunes = 160_000
+    public static let headPercent = 30
+    public static let absentFileHashSentinel = "__absent__"
+
+    /// Truncates `text` safely on Unicode scalar boundaries keeping 30% head and 70% tail.
+    public static func truncateUTF83070(_ text: String, maxRunes: Int = maxLocalOutputRunes) -> (text: String, truncated: Bool) {
+        let effectiveMax = maxRunes > 0 ? maxRunes : maxLocalOutputRunes
+        let scalars = Array(text.unicodeScalars)
+        if scalars.count <= effectiveMax {
+            return (text, false)
+        }
+        let headLen = max(1, (effectiveMax * headPercent) / 100)
+        let tailLen = max(1, effectiveMax - headLen)
+        let omitted = max(0, scalars.count - headLen - tailLen)
+        let headStr = String(String.UnicodeScalarView(scalars.prefix(headLen)))
+        let tailStr = String(String.UnicodeScalarView(scalars.suffix(tailLen)))
+        let marker = "\n\n...[omitted \(omitted) characters, preserving 30% head and 70% tail]...\n\n"
+        return (headStr + marker + tailStr, true)
+    }
+
+    public static func sha256Hex(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // MARK: - Unified Diff
+
+    private enum DiffOpKind {
+        case equal
+        case delete
+        case insert
+    }
+
+    private struct DiffOp {
+        let kind: DiffOpKind
+        let line: String
+    }
+
+    public static func computeUnifiedDiff(relPath: String, oldText: String, newText: String) -> UnifiedDiffResult {
+        let oldLines = splitDiffLines(oldText)
+        let newLines = splitDiffLines(newText)
+        if oldLines.isEmpty && newLines.isEmpty {
+            return UnifiedDiffResult()
+        }
+
+        let ops = diffLines(oldLines, newLines)
+        var added = 0
+        var removed = 0
+        for op in ops {
+            switch op.kind {
+            case .insert: added += 1
+            case .delete: removed += 1
+            case .equal: break
+            }
+        }
+        if added == 0 && removed == 0 {
+            return UnifiedDiffResult()
+        }
+
+        let contextRadius = 3
+        var keep = [Bool](repeating: false, count: ops.count)
+        for (i, op) in ops.enumerated() where op.kind != .equal {
+            let lo = max(0, i - contextRadius)
+            let hi = min(ops.count - 1, i + contextRadius)
+            for j in lo...hi {
+                keep[j] = true
+            }
+        }
+
+        var outLines: [String] = []
+        if !relPath.isEmpty {
+            outLines.append("--- a/\(relPath)")
+            outLines.append("+++ b/\(relPath)")
+        }
+
+        var oldLineNo = 1
+        var newLineNo = 1
+        var i = 0
+        while i < ops.count {
+            if !keep[i] {
+                if ops[i].kind == .equal || ops[i].kind == .delete { oldLineNo += 1 }
+                if ops[i].kind == .equal || ops[i].kind == .insert { newLineNo += 1 }
+                i += 1
+                continue
+            }
+
+            let hunkOldStart = oldLineNo
+            let hunkNewStart = newLineNo
+            var hunkOldCount = 0
+            var hunkNewCount = 0
+            var hunkBody: [String] = []
+
+            while i < ops.count && keep[i] {
+                let op = ops[i]
+                switch op.kind {
+                case .equal:
+                    hunkBody.append(" " + op.line)
+                    oldLineNo += 1
+                    newLineNo += 1
+                    hunkOldCount += 1
+                    hunkNewCount += 1
+                case .delete:
+                    hunkBody.append("-" + op.line)
+                    oldLineNo += 1
+                    hunkOldCount += 1
+                case .insert:
+                    hunkBody.append("+" + op.line)
+                    newLineNo += 1
+                    hunkNewCount += 1
+                }
+                i += 1
+            }
+
+            outLines.append("@@ -\(hunkOldStart),\(hunkOldCount) +\(hunkNewStart),\(hunkNewCount) @@")
+            outLines.append(contentsOf: hunkBody)
+        }
+
+        let totalLines = outLines.count
+        let lineCountTruncated = totalLines > maxDiffPreviewLines
+        let previewLines = lineCountTruncated ? Array(outLines.prefix(maxDiffPreviewLines)) : outLines
+        let preview = buildBoundedDiffPreview(previewLines, lineCountTruncated: lineCountTruncated)
+
+        return UnifiedDiffResult(
+            linesAdded: added,
+            linesRemoved: removed,
+            diffTotalLines: totalLines,
+            diffPreview: preview
+        )
+    }
+
+    private static func splitDiffLines(_ text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        let norm = text.replacingOccurrences(of: "\r\n", with: "\n")
+        var lines = norm.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.last == "" {
+            lines.removeLast()
+        }
+        return lines
+    }
+
+    private static func diffLines(_ a: [String], _ b: [String]) -> [DiffOp] {
+        var prefix = 0
+        while prefix < a.count && prefix < b.count && a[prefix] == b[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < a.count - prefix
+            && suffix < b.count - prefix
+            && a[a.count - 1 - suffix] == b[b.count - 1 - suffix]
+        {
+            suffix += 1
+        }
+
+        let midA = Array(a[prefix..<(a.count - suffix)])
+        let midB = Array(b[prefix..<(b.count - suffix)])
+
+        var ops: [DiffOp] = []
+        ops.reserveCapacity(a.count + b.count)
+        for i in 0..<prefix {
+            ops.append(DiffOp(kind: .equal, line: a[i]))
+        }
+
+        let maxDPCells = 2_000_000
+        if midA.isEmpty {
+            ops.append(contentsOf: midB.map { DiffOp(kind: .insert, line: $0) })
+        } else if midB.isEmpty {
+            ops.append(contentsOf: midA.map { DiffOp(kind: .delete, line: $0) })
+        } else if midA.count * midB.count > maxDPCells {
+            ops.append(contentsOf: midA.map { DiffOp(kind: .delete, line: $0) })
+            ops.append(contentsOf: midB.map { DiffOp(kind: .insert, line: $0) })
+        } else {
+            ops.append(contentsOf: lcsDiff(midA, midB))
+        }
+
+        for i in (a.count - suffix)..<a.count {
+            ops.append(DiffOp(kind: .equal, line: a[i]))
+        }
+        return ops
+    }
+
+    private static func lcsDiff(_ a: [String], _ b: [String]) -> [DiffOp] {
+        let n = a.count
+        let m = b.count
+        var dp = Array(repeating: Array(repeating: 0, count: m + 1), count: n + 1)
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            for j in stride(from: m - 1, through: 0, by: -1) {
+                if a[i] == b[j] {
+                    dp[i][j] = dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+        }
+        var ops: [DiffOp] = []
+        var i = 0
+        var j = 0
+        while i < n && j < m {
+            if a[i] == b[j] {
+                ops.append(DiffOp(kind: .equal, line: a[i]))
+                i += 1
+                j += 1
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.append(DiffOp(kind: .delete, line: a[i]))
+                i += 1
+            } else {
+                ops.append(DiffOp(kind: .insert, line: b[j]))
+                j += 1
+            }
+        }
+        while i < n {
+            ops.append(DiffOp(kind: .delete, line: a[i]))
+            i += 1
+        }
+        while j < m {
+            ops.append(DiffOp(kind: .insert, line: b[j]))
+            j += 1
+        }
+        return ops
+    }
+
+    private static func truncateLine(_ line: String, maxRunes: Int) -> String {
+        let scalars = Array(line.unicodeScalars)
+        guard scalars.count > maxRunes, maxRunes > 1 else { return line }
+        return String(String.UnicodeScalarView(scalars.prefix(maxRunes - 1))) + "..."
+    }
+
+    private static func buildBoundedDiffPreview(_ lines: [String], lineCountTruncated: Bool) -> String {
+        let truncNotice = "\n...(diff preview truncated)"
+        var out = ""
+        var byteTruncated = false
+
+        for (idx, rawLine) in lines.enumerated() {
+            let line = truncateLine(rawLine, maxRunes: maxDiffPreviewLineRunes)
+            let sepLen = idx > 0 ? 1 : 0
+            let reserve = (idx < lines.count - 1 || lineCountTruncated) ? truncNotice.utf8.count : 0
+            if out.utf8.count + sepLen + line.utf8.count + reserve > maxDiffPreviewBytes {
+                if out.isEmpty {
+                    let avail = max(0, maxDiffPreviewBytes - truncNotice.utf8.count)
+                    out = truncateUTF8Bytes(line, maxBytes: avail)
+                }
+                byteTruncated = true
+                break
+            }
+            if idx > 0 { out.append("\n") }
+            out.append(line)
+        }
+
+        if (byteTruncated || lineCountTruncated) && out.utf8.count + truncNotice.utf8.count <= maxDiffPreviewBytes {
+            out.append(truncNotice)
+        }
+        return out
+    }
+
+    public static func truncateUTF8Bytes(_ s: String, maxBytes: Int) -> String {
+        guard maxBytes > 0, s.utf8.count > maxBytes else {
+            return maxBytes <= 0 ? "" : s
+        }
+        var out = ""
+        out.reserveCapacity(maxBytes)
+        var used = 0
+        for scalar in s.unicodeScalars {
+            let len = scalar.utf8.count
+            if used + len > maxBytes { break }
+            out.unicodeScalars.append(scalar)
+            used += len
+        }
+        return out
+    }
+
+    // MARK: - 3-Level Unique File Edit Matching
+
+    public enum FileEditMatchResult: Sendable, Equatable {
+        case matched(String)
+        case notFound
+        case ambiguous(Int)
+    }
+
+    /// 3-level unique replacement matching:
+    /// 1. Exact substring match
+    /// 2. LF/CRLF normalized match (preserving original dominant line endings)
+    /// 3. Trailing-whitespace-trimmed per-line unique match
+    public static func matchAndReplaceFileEdit(
+        content: String,
+        oldText: String,
+        newText: String
+    ) -> FileEditMatchResult {
+        // Level 1: exact match
+        let exactRanges = allNonOverlappingRanges(of: oldText, in: content)
+        if exactRanges.count == 1, let range = exactRanges.first {
+            var updated = content
+            updated.replaceSubrange(range, with: newText)
+            return .matched(updated)
+        }
+        if exactRanges.count > 1 {
+            return .ambiguous(exactRanges.count)
+        }
+
+        // Level 2: LF/CRLF normalized match
+        let usesCRLF = content.contains("\r\n")
+        let normContent = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let normOld = oldText.replacingOccurrences(of: "\r\n", with: "\n")
+        let normNew = newText.replacingOccurrences(of: "\r\n", with: "\n")
+        let normRanges = allNonOverlappingRanges(of: normOld, in: normContent)
+        if normRanges.count == 1, let range = normRanges.first {
+            var updated = normContent
+            updated.replaceSubrange(range, with: normNew)
+            if usesCRLF {
+                updated = updated.replacingOccurrences(of: "\n", with: "\r\n")
+            }
+            return .matched(updated)
+        }
+        if normRanges.count > 1 {
+            return .ambiguous(normRanges.count)
+        }
+
+        // Level 3: line-by-line trailing whitespace normalized match
+        let contentLines = normContent.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let oldLines = normOld.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard !oldLines.isEmpty, oldLines.count <= contentLines.count else {
+            return .notFound
+        }
+        let trimmedContentLines = contentLines.map(trimTrailingHorizontalWhitespace)
+        let trimmedOldLines = oldLines.map(trimTrailingHorizontalWhitespace)
+
+        var matchStarts: [Int] = []
+        let maxStart = contentLines.count - oldLines.count
+        for start in 0...maxStart {
+            var allEqual = true
+            for offset in 0..<oldLines.count {
+                if trimmedContentLines[start + offset] != trimmedOldLines[offset] {
+                    allEqual = false
+                    break
+                }
+            }
+            if allEqual {
+                matchStarts.append(start)
+            }
+        }
+
+        if matchStarts.isEmpty {
+            return .notFound
+        }
+        if matchStarts.count > 1 {
+            return .ambiguous(matchStarts.count)
+        }
+
+        let start = matchStarts[0]
+        let newLines = normNew.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var rebuilt = Array(contentLines[0..<start])
+        rebuilt.append(contentsOf: newLines)
+        rebuilt.append(contentsOf: contentLines[(start + oldLines.count)...])
+        var updated = rebuilt.joined(separator: "\n")
+        if usesCRLF {
+            updated = updated.replacingOccurrences(of: "\n", with: "\r\n")
+        }
+        return .matched(updated)
+    }
+
+    private static func allNonOverlappingRanges(of needle: String, in haystack: String) -> [Range<String.Index>] {
+        guard !needle.isEmpty else { return [] }
+        var ranges: [Range<String.Index>] = []
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let found = haystack.range(of: needle, range: searchStart..<haystack.endIndex)
+        {
+            ranges.append(found)
+            searchStart = found.upperBound
+        }
+        return ranges
+    }
+
+    private static func trimTrailingHorizontalWhitespace(_ line: String) -> String {
+        var end = line.endIndex
+        while end > line.startIndex {
+            let prev = line.index(before: end)
+            let ch = line[prev]
+            if ch == " " || ch == "\t" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(line[..<end])
+    }
+
+    // MARK: - Doublestar Glob Matching
+
+    public static func matchGlobPattern(pattern: String, relSlash: String, displayPath: String) -> Bool {
+        let pat = pattern.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: .whitespacesAndNewlines)
+        if pat.isEmpty || pat == "*" || pat == "**" || pat == "**/*" {
+            return true
+        }
+        if !pat.contains("/") {
+            let base = (relSlash as NSString).lastPathComponent
+            if matchGlobSegment(pat, base) {
+                return true
+            }
+        }
+        return matchDoublestar(pat, relSlash) || matchDoublestar(pat, displayPath)
+    }
+
+    private static func matchDoublestar(_ pattern: String, _ target: String) -> Bool {
+        let rawPat = pattern.trimmingCharacters(in: CharacterSet(charactersIn: "/")).split(separator: "/").map(String.init)
+        var patSegs: [String] = []
+        for seg in rawPat {
+            if seg == "**" && patSegs.last == "**" { continue }
+            patSegs.append(seg)
+        }
+        let tgtSegs = target.trimmingCharacters(in: CharacterSet(charactersIn: "/")).split(separator: "/").map(String.init)
+
+        var prev = [Bool](repeating: false, count: tgtSegs.count + 1)
+        var curr = [Bool](repeating: false, count: tgtSegs.count + 1)
+        prev[0] = true
+
+        for i in 1...max(1, patSegs.count) {
+            if i > patSegs.count { break }
+            for j in 0...tgtSegs.count { curr[j] = false }
+            let p = patSegs[i - 1]
+            if p == "**" {
+                var matched = false
+                for j in 0...tgtSegs.count {
+                    if prev[j] { matched = true }
+                    curr[j] = matched
+                }
+            } else {
+                for j in 1...tgtSegs.count {
+                    if prev[j - 1] && matchGlobSegment(p, tgtSegs[j - 1]) {
+                        curr[j] = true
+                    }
+                }
+            }
+            swap(&prev, &curr)
+        }
+        return prev[tgtSegs.count]
+    }
+
+    private static func matchGlobSegment(_ pattern: String, _ text: String) -> Bool {
+        let p = Array(pattern)
+        let t = Array(text)
+        var pi = 0
+        var ti = 0
+        var starIdx: Int?
+        var matchIdx = 0
+
+        while ti < t.count {
+            if pi < p.count && (p[pi] == "?" || p[pi] == t[ti]) {
+                pi += 1
+                ti += 1
+            } else if pi < p.count && p[pi] == "*" {
+                starIdx = pi
+                matchIdx = ti
+                pi += 1
+            } else if let star = starIdx {
+                pi = star + 1
+                matchIdx += 1
+                ti = matchIdx
+            } else {
+                return false
+            }
+        }
+        while pi < p.count && p[pi] == "*" {
+            pi += 1
+        }
+        return pi == p.count
+    }
+}
+
+// MARK: - Pure-Swift Anti-XXE & Anti-ZIP-Bomb DOCX Extractor
+
+public enum DocxExtractionError: Error, Sendable, Equatable {
+    case invalidArchive(String)
+    case zipBombRejected(String)
+    case missingDocumentXML
+    case xmlParseFailed(String)
+    case canceled
+}
+
+/// Pure-Swift DOCX extractor using ZIP Central Directory parsing + Apple `Compression`
+/// (`COMPRESSION_ZLIB` raw RFC 1951 deflate) + `XMLParser` with `shouldResolveExternalEntities = false`.
+public enum DocxExtractor {
+    public static let maxEntries = 256
+    public static let maxSingleEntryUncompressedBytes = 8 * 1024 * 1024
+    public static let maxTotalUncompressedBytes = 16 * 1024 * 1024
+    public static let maxCompressionRatio = 100
+    public static let ratioCheckMinUncompressedBytes = 4 * 1024 * 1024
+    public static let maxExtractedUTF8Bytes = 128 * 1024
+
+    private struct ZipEntry {
+        let name: String
+        let compressionMethod: UInt16
+        let compressedSize: Int
+        let uncompressedSize: Int
+        let localHeaderOffset: Int
+    }
+
+    public static func extractText(from data: Data) throws -> (text: String, truncated: Bool) {
+        let entries = try parseCentralDirectory(data)
+        guard entries.count <= maxEntries else {
+            throw DocxExtractionError.zipBombRejected("DOCX archive entry count exceeds safety limit (\(maxEntries)).")
+        }
+
+        var hasDocumentXML = false
+        var targets: [ZipEntry] = []
+
+        for entry in entries {
+            if Task.isCancelled { throw DocxExtractionError.canceled }
+            let name = entry.name
+            if name.hasPrefix("/") || name.hasPrefix("\\") || name.contains("..") || name.contains("\\") {
+                throw DocxExtractionError.zipBombRejected("DOCX contains illegal internal entry path.")
+            }
+            if entry.uncompressedSize > maxSingleEntryUncompressedBytes {
+                throw DocxExtractionError.zipBombRejected("DOCX entry uncompressed size exceeds 8 MiB limit.")
+            }
+            if entry.compressedSize > 0,
+               entry.uncompressedSize > ratioCheckMinUncompressedBytes,
+               entry.uncompressedSize / entry.compressedSize > maxCompressionRatio
+            {
+                throw DocxExtractionError.zipBombRejected("DOCX compression ratio exceeds safety limit (100x).")
+            }
+
+            let lower = name.lowercased()
+            if lower == "word/document.xml" {
+                hasDocumentXML = true
+                targets.append(entry)
+            } else if (lower.hasPrefix("word/header") || lower.hasPrefix("word/footer")) && lower.hasSuffix(".xml") {
+                targets.append(entry)
+            }
+        }
+
+        guard hasDocumentXML else {
+            throw DocxExtractionError.missingDocumentXML
+        }
+
+        targets.sort { entrySortKey($0.name) < entrySortKey($1.name) }
+
+        var totalUncompressed = 0
+        var assembled = ""
+        var truncated = false
+
+        for entry in targets {
+            if Task.isCancelled { throw DocxExtractionError.canceled }
+            let rawXML = try decompressEntry(entry, from: data, totalUncompressed: &totalUncompressed)
+            let extracted = try parseWordXML(rawXML)
+            guard !extracted.isEmpty else { continue }
+
+            if !assembled.isEmpty {
+                assembled.append("\n\n")
+            }
+            let remaining = maxExtractedUTF8Bytes - assembled.utf8.count
+            if remaining <= 0 {
+                truncated = true
+                break
+            }
+            if extracted.utf8.count > remaining {
+                assembled.append(FileTextUtilities.truncateUTF8Bytes(extracted, maxBytes: remaining))
+                truncated = true
+                break
+            }
+            assembled.append(extracted)
+        }
+
+        return (assembled.trimmingCharacters(in: .whitespacesAndNewlines), truncated)
+    }
+
+    private static func entrySortKey(_ name: String) -> String {
+        let lower = name.lowercased()
+        if lower.hasPrefix("word/header") { return "0_\(lower)" }
+        if lower == "word/document.xml" { return "1_\(lower)" }
+        return "2_\(lower)"
+    }
+
+    private static func parseCentralDirectory(_ data: Data) throws -> [ZipEntry] {
+        let bytes = [UInt8](data)
+        let count = bytes.count
+        guard count >= 22 else {
+            throw DocxExtractionError.invalidArchive("Archive is too small to be a valid ZIP/DOCX.")
+        }
+
+        // Locate End of Central Directory (EOCD) signature 0x06054b50 from the end.
+        let minOffset = max(0, count - 65_557)
+        var eocdOffset: Int?
+        var pos = count - 22
+        while pos >= minOffset {
+            if bytes[pos] == 0x50 && bytes[pos + 1] == 0x4B && bytes[pos + 2] == 0x05 && bytes[pos + 3] == 0x06 {
+                eocdOffset = pos
+                break
+            }
+            pos -= 1
+        }
+        guard let eocd = eocdOffset else {
+            throw DocxExtractionError.invalidArchive("Missing ZIP End of Central Directory record.")
+        }
+
+        let totalEntries = Int(readUInt16LE(bytes, eocd + 10))
+        let cdSize = Int(readUInt32LE(bytes, eocd + 12))
+        let cdOffset = Int(readUInt32LE(bytes, eocd + 16))
+        guard totalEntries <= maxEntries else {
+            throw DocxExtractionError.zipBombRejected("DOCX central directory declares more than \(maxEntries) entries.")
+        }
+        guard cdOffset >= 0, cdSize >= 0, cdOffset + cdSize <= count else {
+            throw DocxExtractionError.invalidArchive("Invalid ZIP Central Directory bounds.")
+        }
+
+        var entries: [ZipEntry] = []
+        entries.reserveCapacity(totalEntries)
+        var cursor = cdOffset
+        let cdEnd = cdOffset + cdSize
+
+        while cursor + 46 <= cdEnd && entries.count < totalEntries {
+            guard bytes[cursor] == 0x50,
+                  bytes[cursor + 1] == 0x4B,
+                  bytes[cursor + 2] == 0x01,
+                  bytes[cursor + 3] == 0x02
+            else {
+                throw DocxExtractionError.invalidArchive("Invalid ZIP Central Directory file header signature.")
+            }
+
+            let method = readUInt16LE(bytes, cursor + 10)
+            let compSize = Int(readUInt32LE(bytes, cursor + 20))
+            let uncompSize = Int(readUInt32LE(bytes, cursor + 24))
+            let nameLen = Int(readUInt16LE(bytes, cursor + 28))
+            let extraLen = Int(readUInt16LE(bytes, cursor + 30))
+            let commentLen = Int(readUInt16LE(bytes, cursor + 32))
+            let localOffset = Int(readUInt32LE(bytes, cursor + 42))
+
+            let nameStart = cursor + 46
+            let nameEnd = nameStart + nameLen
+            guard nameEnd <= cdEnd else {
+                throw DocxExtractionError.invalidArchive("Truncated ZIP entry filename.")
+            }
+            let name = String(decoding: bytes[nameStart..<nameEnd], as: UTF8.self)
+            entries.append(ZipEntry(
+                name: name,
+                compressionMethod: method,
+                compressedSize: compSize,
+                uncompressedSize: uncompSize,
+                localHeaderOffset: localOffset
+            ))
+
+            cursor = nameEnd + extraLen + commentLen
+        }
+
+        return entries
+    }
+
+    private static func decompressEntry(
+        _ entry: ZipEntry,
+        from data: Data,
+        totalUncompressed: inout Int
+    ) throws -> Data {
+        let bytes = [UInt8](data)
+        let lh = entry.localHeaderOffset
+        guard lh >= 0, lh + 30 <= bytes.count else {
+            throw DocxExtractionError.invalidArchive("Invalid ZIP local header offset.")
+        }
+        guard bytes[lh] == 0x50, bytes[lh + 1] == 0x4B, bytes[lh + 2] == 0x03, bytes[lh + 3] == 0x04 else {
+            throw DocxExtractionError.invalidArchive("Invalid ZIP local file header signature.")
+        }
+        let localNameLen = Int(readUInt16LE(bytes, lh + 26))
+        let localExtraLen = Int(readUInt16LE(bytes, lh + 28))
+        let dataStart = lh + 30 + localNameLen + localExtraLen
+        let dataEnd = dataStart + entry.compressedSize
+        guard dataStart >= lh + 30, dataEnd <= bytes.count else {
+            throw DocxExtractionError.invalidArchive("Truncated ZIP entry payload.")
+        }
+
+        let remainingGlobal = maxTotalUncompressedBytes - totalUncompressed
+        guard remainingGlobal > 0 else {
+            throw DocxExtractionError.zipBombRejected("DOCX total uncompressed size exceeds 16 MiB limit.")
+        }
+        let maxAllowed = min(maxSingleEntryUncompressedBytes, remainingGlobal)
+
+        let rawPayload: Data
+        switch entry.compressionMethod {
+        case 0: // Stored (uncompressed)
+            guard entry.compressedSize <= maxAllowed else {
+                throw DocxExtractionError.zipBombRejected("DOCX stored entry exceeds uncompressed limit.")
+            }
+            rawPayload = Data(bytes[dataStart..<dataEnd])
+
+        case 8: // Raw Deflate (RFC 1951 -> Apple COMPRESSION_ZLIB)
+            rawPayload = try inflateRawDeflateBounded(
+                bytes: bytes,
+                start: dataStart,
+                count: entry.compressedSize,
+                maxOutputBytes: maxAllowed
+            )
+
+        default:
+            throw DocxExtractionError.invalidArchive("Unsupported ZIP compression method \(entry.compressionMethod).")
+        }
+
+        if entry.compressedSize > 0,
+           rawPayload.count > ratioCheckMinUncompressedBytes,
+           rawPayload.count / entry.compressedSize > maxCompressionRatio
+        {
+            throw DocxExtractionError.zipBombRejected("DOCX actual decompression ratio exceeds safety limit (100x).")
+        }
+
+        totalUncompressed += rawPayload.count
+        if totalUncompressed > maxTotalUncompressedBytes {
+            throw DocxExtractionError.zipBombRejected("DOCX total uncompressed size exceeds 16 MiB limit.")
+        }
+        return rawPayload
+    }
+
+    private static func inflateRawDeflateBounded(
+        bytes: [UInt8],
+        start: Int,
+        count: Int,
+        maxOutputBytes: Int
+    ) throws -> Data {
+        if count == 0 { return Data() }
+
+        let dummyPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { dummyPtr.deallocate() }
+        var stream = compression_stream(
+            dst_ptr: dummyPtr,
+            dst_size: 0,
+            src_ptr: UnsafePointer(dummyPtr),
+            src_size: 0,
+            state: nil
+        )
+        let initStatus = compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+        guard initStatus == COMPRESSION_STATUS_OK else {
+            throw DocxExtractionError.invalidArchive("Failed to initialize deflate decoder.")
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = 64 * 1024
+        var outChunk = [UInt8](repeating: 0, count: chunkSize)
+        var result = Data()
+
+        try bytes.withUnsafeBufferPointer { srcBuf in
+            guard let base = srcBuf.baseAddress else { return }
+            stream.src_ptr = base.advanced(by: start)
+            stream.src_size = count
+
+            while true {
+                let status: compression_status = outChunk.withUnsafeMutableBufferPointer { dstBuf in
+                    stream.dst_ptr = dstBuf.baseAddress!
+                    stream.dst_size = chunkSize
+                    return compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                }
+
+                let produced = chunkSize - stream.dst_size
+                if produced > 0 {
+                    if result.count + produced > maxOutputBytes {
+                        throw DocxExtractionError.zipBombRejected("DOCX decompressed stream exceeds safety budget.")
+                    }
+                    result.append(contentsOf: outChunk[0..<produced])
+                }
+
+                switch status {
+                case COMPRESSION_STATUS_OK:
+                    continue
+                case COMPRESSION_STATUS_END:
+                    return
+                default:
+                    throw DocxExtractionError.invalidArchive("Corrupt deflate stream inside DOCX.")
+                }
+            }
+        }
+        return result
+    }
+
+    private static func parseWordXML(_ xmlData: Data) throws -> String {
+        let delegate = WordXMLParserDelegate()
+        let parser = XMLParser(data: xmlData)
+        parser.shouldResolveExternalEntities = false // Strict anti-XXE protection.
+        parser.shouldProcessNamespaces = false
+        parser.delegate = delegate
+        guard parser.parse() else {
+            throw DocxExtractionError.xmlParseFailed(parser.parserError?.localizedDescription ?? "Malformed XML")
+        }
+        return delegate.outputLines.joined(separator: "\n")
+    }
+
+    private static func readUInt16LE(_ b: [UInt8], _ offset: Int) -> UInt16 {
+        UInt16(b[offset]) | (UInt16(b[offset + 1]) << 8)
+    }
+
+    private static func readUInt32LE(_ b: [UInt8], _ offset: Int) -> UInt32 {
+        UInt32(b[offset])
+            | (UInt32(b[offset + 1]) << 8)
+            | (UInt32(b[offset + 2]) << 16)
+            | (UInt32(b[offset + 3]) << 24)
+    }
+}
+
+private final class WordXMLParserDelegate: NSObject, XMLParserDelegate {
+    var outputLines: [String] = []
+    private var inTextNode = false
+    private var inCell = false
+    private var paraBuf = ""
+    private var cellBuf = ""
+    private var rowCells: [String] = []
+
+    private func localName(_ elementName: String) -> String {
+        if let idx = elementName.lastIndex(of: ":") {
+            return String(elementName[elementName.index(after: idx)...]).lowercased()
+        }
+        return elementName.lowercased()
+    }
+
+    private func flushParagraph() {
+        let trimmed = paraBuf.trimmingCharacters(in: .whitespacesAndNewlines)
+        paraBuf.removeAll(keepingCapacity: true)
+        guard !trimmed.isEmpty else { return }
+        if inCell {
+            if !cellBuf.isEmpty { cellBuf.append(" ") }
+            cellBuf.append(trimmed)
+        } else {
+            outputLines.append(trimmed)
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        switch localName(elementName) {
+        case "t":
+            inTextNode = true
+        case "tab":
+            paraBuf.append("\t")
+        case "br", "cr":
+            paraBuf.append("\n")
+        case "tr":
+            rowCells.removeAll(keepingCapacity: true)
+        case "tc":
+            inCell = true
+            cellBuf.removeAll(keepingCapacity: true)
+        default:
+            break
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inTextNode {
+            paraBuf.append(string)
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        switch localName(elementName) {
+        case "t":
+            inTextNode = false
+        case "p":
+            flushParagraph()
+        case "tc":
+            flushParagraph()
+            rowCells.append(cellBuf.trimmingCharacters(in: .whitespacesAndNewlines))
+            cellBuf.removeAll(keepingCapacity: true)
+            inCell = false
+        case "tr":
+            if !rowCells.isEmpty {
+                outputLines.append("| " + rowCells.joined(separator: " | ") + " |")
+            }
+            rowCells.removeAll(keepingCapacity: true)
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - Per-Path Async Lock Table
+
+private actor PerPathAsyncLock {
+    private var activePaths: Set<String> = []
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func withLock<T: Sendable>(forPath path: String, operation: () async throws -> T) async rethrows -> T {
+        await acquire(path)
+        defer { release(path) }
+        return try await operation()
+    }
+
+    private func acquire(_ path: String) async {
+        if !activePaths.contains(path) {
+            activePaths.insert(path)
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters[path, default: []].append(continuation)
+        }
+    }
+
+    private func release(_ path: String) {
+        if var queue = waiters[path], !queue.isEmpty {
+            let next = queue.removeFirst()
+            if queue.isEmpty {
+                waiters.removeValue(forKey: path)
+            } else {
+                waiters[path] = queue
+            }
+            next.resume()
+        } else {
+            activePaths.remove(path)
+        }
+    }
+}
+
+// MARK: - FileTools Engine (5 of 12: file_glob, file_grep, file_read, file_write, file_edit)
+
+/// Implements `file_glob`, `file_grep`, `file_read`, `file_write`, and `file_edit` directly on top
+/// of `FileSecurity` and `ImageBudgetCompressor` with strict containment, sensitive blacklist enforcement,
+/// 3-stage TOCTOU atomic writes, PDFKit/DOCX extraction, and bounded concurrency.
+public final class FileTools: Sendable {
+    public static let maxGlobScannedEntries = 50_000
+    public static let maxGlobResults = 200
+    public static let maxGrepResults = 100
+    public static let maxGrepFileBytes = 5 * 1024 * 1024
+    public static let maxGrepWorkers = 4
+    public static let maxGrepLineChars = 16_384
+    public static let maxTextReadBytes = 10 * 1024 * 1024
+    public static let maxDocReadBytes = 20 * 1024 * 1024
+    public static let maxFileWriteBytes = 2 * 1024 * 1024
+    public static let textSniffBytes = 8_192
+
+    private let pathLocks = PerPathAsyncLock()
+
+    public init() {}
+
+    // MARK: - 5. file_glob
+
+    public func executeFileGlob(
+        policy: LocalToolsRuntimePolicy,
+        request: WSToolInvokePayload
+    ) async -> WSToolResultPayload {
+        if Task.isCancelled {
+            return .failure(for: request, code: "canceled", message: "File search was canceled.")
+        }
+        guard policy.allowFileRead else {
+            return .failure(for: request, code: "disabled", message: "Local file read is disabled in Settings.")
+        }
+        let dirs = policy.resolvedAuthorizedDirs
+        guard !dirs.isEmpty else {
+            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
+        }
+
+        struct GlobArgs: Decodable {
+            let pattern: String?
+            let path: String?
+            let limit: Int?
+        }
+
+        let args: GlobArgs
+        do {
+            args = try request.decodeArguments(GlobArgs.self)
+        } catch {
+            return .failure(for: request, code: "invalid_arguments", message: "Invalid file_glob arguments.")
+        }
+
+        let pattern = (args.pattern ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePattern = pattern.isEmpty ? "**/*" : pattern
+        let rawLimit = args.limit ?? Self.maxGlobResults
+        let limit = (rawLimit <= 0 || rawLimit > Self.maxGlobResults) ? Self.maxGlobResults : rawLimit
+
+        let walkRoots: [(realPath: String, prefix: String)]
+        do {
+            walkRoots = try resolveWalkRoots(dirs: dirs, rawSubPath: args.path)
+        } catch let secError as FileSecurityError {
+            return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+        } catch {
+            return .failure(for: request, code: "io_error", message: "Failed to resolve search roots.")
+        }
+
+        struct GlobHit {
+            let displayPath: String
+            let size: Int64
+            let modTime: Date
+        }
+
+        let realRoots = FileSecurity.resolveRealAuthorizedRoots(dirs)
+        var hits: [GlobHit] = []
+        var scanned = 0
+        var cappedScan = false
+
+        for root in walkRoots {
+            if Task.isCancelled {
+                return .failure(for: request, code: "canceled", message: "File search was canceled.")
+            }
+
+            var st = stat()
+            guard Darwin.fstatat(AT_FDCWD, root.realPath, &st, 0) == 0 else { continue }
+            if (st.st_mode & S_IFMT) != S_IFDIR {
+                if !FileSecurity.checkSensitivePath(root.realPath).blocked {
+                    let base = (root.realPath as NSString).lastPathComponent
+                    if FileTextUtilities.matchGlobPattern(pattern: effectivePattern, relSlash: base, displayPath: root.prefix) {
+                        hits.append(GlobHit(
+                            displayPath: root.prefix,
+                            size: Int64(st.st_size),
+                            modTime: Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+                        ))
+                    }
+                }
+                continue
+            }
+
+            var stack: [String] = [root.realPath]
+            while let currentDir = stack.popLast() {
+                if Task.isCancelled {
+                    return .failure(for: request, code: "canceled", message: "File search was canceled.")
+                }
+                guard let children = try? FileManager.default.contentsOfDirectory(atPath: currentDir) else {
+                    continue
+                }
+                for name in children {
+                    if Task.isCancelled {
+                        return .failure(for: request, code: "canceled", message: "File search was canceled.")
+                    }
+                    scanned += 1
+                    if scanned > Self.maxGlobScannedEntries {
+                        cappedScan = true
+                        stack.removeAll()
+                        break
+                    }
+                    if FileSecurity.shouldIgnoreWalkEntry(name) {
+                        continue
+                    }
+
+                    let childPath = (currentDir as NSString).appendingPathComponent(name)
+                    if FileSecurity.checkSensitivePath(childPath).blocked {
+                        continue
+                    }
+
+                    var lst = stat()
+                    guard Darwin.lstat(childPath, &lst) == 0 else { continue }
+                    let fileType = lst.st_mode & S_IFMT
+
+                    if fileType == S_IFLNK {
+                        // Validate symlink target stays inside authorized roots & is non-sensitive; never recurse symlink dirs.
+                        guard let resolvedTarget = resolveRealpath(childPath),
+                              (try? FileSecurity.validateAuthorizedPath(realRoots: realRoots, realTarget: resolvedTarget)) != nil
+                        else {
+                            continue
+                        }
+                        var targetStat = stat()
+                        guard Darwin.fstatat(AT_FDCWD, resolvedTarget, &targetStat, 0) == 0,
+                              (targetStat.st_mode & S_IFMT) == S_IFREG
+                        else {
+                            continue
+                        }
+                        let relSlash = relativeSlashPath(fromRoot: root.realPath, target: childPath)
+                        let display = "\(root.prefix)/\(relSlash)"
+                        if FileTextUtilities.matchGlobPattern(pattern: effectivePattern, relSlash: relSlash, displayPath: display) {
+                            hits.append(GlobHit(
+                                displayPath: display,
+                                size: Int64(targetStat.st_size),
+                                modTime: Date(timeIntervalSince1970: TimeInterval(targetStat.st_mtimespec.tv_sec))
+                            ))
+                        }
+                        continue
+                    }
+
+                    if fileType == S_IFDIR {
+                        stack.append(childPath)
+                        continue
+                    }
+
+                    if fileType == S_IFREG {
+                        let relSlash = relativeSlashPath(fromRoot: root.realPath, target: childPath)
+                        let display = "\(root.prefix)/\(relSlash)"
+                        if FileTextUtilities.matchGlobPattern(pattern: effectivePattern, relSlash: relSlash, displayPath: display) {
+                            hits.append(GlobHit(
+                                displayPath: display,
+                                size: Int64(lst.st_size),
+                                modTime: Date(timeIntervalSince1970: TimeInterval(lst.st_mtimespec.tv_sec))
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+
+        hits.sort { lhs, rhs in
+            if lhs.modTime != rhs.modTime {
+                return lhs.modTime > rhs.modTime
+            }
+            return lhs.displayPath < rhs.displayPath
+        }
+
+        let totalMatched = hits.count
+        let limitTruncated = totalMatched > limit
+        if limitTruncated {
+            hits = Array(hits.prefix(limit))
+        }
+
+        if hits.isEmpty {
+            return WSToolResultPayload(
+                callID: request.callID,
+                approvalID: request.approvalID,
+                toolName: "file_glob",
+                ok: true,
+                summary: "No matching files found",
+                content: "(no matching files)"
+            )
+        }
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+
+        var lines: [String] = []
+        lines.reserveCapacity(hits.count + 2)
+        for h in hits {
+            lines.append("\(h.displayPath) (\(h.size) B, \(formatter.string(from: h.modTime)))")
+        }
+        if limitTruncated {
+            lines.append("...matched \(totalMatched) files total; showing top \(hits.count) by modification time.")
+        }
+        if cappedScan {
+            lines.append("(scan limit reached; results truncated)")
+        }
+
+        let (content, textTruncated) = FileTextUtilities.truncateUTF83070(
+            lines.joined(separator: "\n"),
+            maxRunes: FileTextUtilities.maxLocalOutputRunes
+        )
+        return WSToolResultPayload(
+            callID: request.callID,
+            approvalID: request.approvalID,
+            toolName: "file_glob",
+            ok: true,
+            summary: "Found \(hits.count) local files",
+            content: content,
+            outputTruncated: limitTruncated || cappedScan || textTruncated
+        )
+    }
+
+    // MARK: - 6. file_grep
+
+    public func executeFileGrep(
+        policy: LocalToolsRuntimePolicy,
+        request: WSToolInvokePayload
+    ) async -> WSToolResultPayload {
+        if Task.isCancelled {
+            return .failure(for: request, code: "canceled", message: "Content search was canceled.")
+        }
+        guard policy.allowFileRead else {
+            return .failure(for: request, code: "disabled", message: "Local file read is disabled in Settings.")
+        }
+        let dirs = policy.resolvedAuthorizedDirs
+        guard !dirs.isEmpty else {
+            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
+        }
+
+        struct GrepArgs: Decodable {
+            let query: String?
+            let path: String?
+            let glob: String?
+            let isRegex: Bool?
+            let caseSensitive: Bool?
+            let limit: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case query
+                case path
+                case glob
+                case isRegex = "is_regex"
+                case caseSensitive = "case_sensitive"
+                case limit
+            }
+        }
+
+        let args: GrepArgs
+        do {
+            args = try request.decodeArguments(GrepArgs.self)
+        } catch {
+            return .failure(for: request, code: "invalid_arguments", message: "Invalid file_grep arguments.")
+        }
+
+        let query = (args.query ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            return .failure(for: request, code: "invalid_arguments", message: "file_grep requires a non-empty query.")
+        }
+        let rawLimit = args.limit ?? Self.maxGrepResults
+        let limit = (rawLimit <= 0 || rawLimit > Self.maxGrepResults) ? Self.maxGrepResults : rawLimit
+        let isRegex = args.isRegex ?? false
+        let caseSensitive = args.caseSensitive ?? false
+        let globFilter = (args.glob ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let compiledRegex: NSRegularExpression?
+        if isRegex {
+            let options: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
+            do {
+                compiledRegex = try NSRegularExpression(pattern: query, options: options)
+            } catch {
+                return .failure(for: request, code: "invalid_regex", message: "Invalid regular expression syntax.")
+            }
+        } else {
+            compiledRegex = nil
+        }
+
+        let walkRoots: [(realPath: String, prefix: String)]
+        do {
+            walkRoots = try resolveWalkRoots(dirs: dirs, rawSubPath: args.path)
+        } catch let secError as FileSecurityError {
+            return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+        } catch {
+            return .failure(for: request, code: "io_error", message: "Failed to resolve search roots.")
+        }
+
+        struct GrepCandidate: Sendable {
+            let realPath: String
+            let displayPath: String
+        }
+        struct GrepMatch: Sendable {
+            let displayPath: String
+            let lineNo: Int
+            let snippet: String
+        }
+
+        let realRoots = FileSecurity.resolveRealAuthorizedRoots(dirs)
+        var candidates: [GrepCandidate] = []
+        var scanned = 0
+
+        for root in walkRoots {
+            if Task.isCancelled {
+                return .failure(for: request, code: "canceled", message: "Content search was canceled.")
+            }
+            var st = stat()
+            guard Darwin.fstatat(AT_FDCWD, root.realPath, &st, 0) == 0 else { continue }
+            if (st.st_mode & S_IFMT) != S_IFDIR {
+                if Int(st.st_size) <= Self.maxGrepFileBytes,
+                   !FileSecurity.checkSensitivePath(root.realPath).blocked
+                {
+                    candidates.append(GrepCandidate(realPath: root.realPath, displayPath: root.prefix))
+                }
+                continue
+            }
+
+            var stack = [root.realPath]
+            while let dir = stack.popLast() {
+                if Task.isCancelled {
+                    return .failure(for: request, code: "canceled", message: "Content search was canceled.")
+                }
+                guard let children = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+                for name in children {
+                    scanned += 1
+                    if scanned > Self.maxGlobScannedEntries {
+                        stack.removeAll()
+                        break
+                    }
+                    if FileSecurity.shouldIgnoreWalkEntry(name) { continue }
+                    let childPath = (dir as NSString).appendingPathComponent(name)
+                    if FileSecurity.checkSensitivePath(childPath).blocked { continue }
+
+                    var lst = stat()
+                    guard Darwin.lstat(childPath, &lst) == 0 else { continue }
+                    let ftype = lst.st_mode & S_IFMT
+                    let targetPath: String
+
+                    if ftype == S_IFLNK {
+                        guard let realTarget = resolveRealpath(childPath),
+                              (try? FileSecurity.validateAuthorizedPath(realRoots: realRoots, realTarget: realTarget)) != nil
+                        else { continue }
+                        var tst = stat()
+                        guard Darwin.fstatat(AT_FDCWD, realTarget, &tst, 0) == 0,
+                              (tst.st_mode & S_IFMT) == S_IFREG,
+                              Int(tst.st_size) <= Self.maxGrepFileBytes
+                        else { continue }
+                        targetPath = realTarget
+                    } else if ftype == S_IFDIR {
+                        stack.append(childPath)
+                        continue
+                    } else if ftype == S_IFREG {
+                        guard Int(lst.st_size) <= Self.maxGrepFileBytes else { continue }
+                        targetPath = childPath
+                    } else {
+                        continue
+                    }
+
+                    let relSlash = relativeSlashPath(fromRoot: root.realPath, target: childPath)
+                    let display = "\(root.prefix)/\(relSlash)"
+                    if !globFilter.isEmpty && !FileTextUtilities.matchGlobPattern(pattern: globFilter, relSlash: relSlash, displayPath: display) {
+                        continue
+                    }
+                    candidates.append(GrepCandidate(realPath: targetPath, displayPath: display))
+                }
+            }
+        }
+
+        candidates.sort { $0.displayPath < $1.displayPath }
+
+        let regexBox = compiledRegex.map(SendableRegexBox.init)
+        let workerCount = min(Self.maxGrepWorkers, max(1, candidates.count))
+        var allMatches: [GrepMatch] = []
+
+        if !candidates.isEmpty {
+            await withTaskGroup(of: [GrepMatch].self) { group in
+                var nextIdx = 0
+                let initialBatch = min(workerCount, candidates.count)
+                for _ in 0..<initialBatch {
+                    let cand = candidates[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        Self.grepSingleFile(
+                            realPath: cand.realPath,
+                            displayPath: cand.displayPath,
+                            query: query,
+                            caseSensitive: caseSensitive,
+                            regexBox: regexBox,
+                            maxPerFile: limit
+                        ).map { GrepMatch(displayPath: cand.displayPath, lineNo: $0.lineNo, snippet: $0.snippet) }
+                    }
+                }
+
+                while let fileHits = await group.next() {
+                    for hit in fileHits {
+                        if allMatches.count >= limit {
+                            group.cancelAll()
+                            break
+                        }
+                        allMatches.append(hit)
+                    }
+                    if allMatches.count >= limit || Task.isCancelled {
+                        group.cancelAll()
+                        continue
+                    }
+                    if nextIdx < candidates.count {
+                        let cand = candidates[nextIdx]
+                        nextIdx += 1
+                        group.addTask {
+                            Self.grepSingleFile(
+                                realPath: cand.realPath,
+                                displayPath: cand.displayPath,
+                                query: query,
+                                caseSensitive: caseSensitive,
+                                regexBox: regexBox,
+                                maxPerFile: limit
+                            ).map { GrepMatch(displayPath: cand.displayPath, lineNo: $0.lineNo, snippet: $0.snippet) }
+                        }
+                    }
+                }
+            }
+        }
+
+        if Task.isCancelled {
+            return .failure(for: request, code: "canceled", message: "Content search was canceled.")
+        }
+
+        allMatches.sort { lhs, rhs in
+            if lhs.displayPath != rhs.displayPath {
+                return lhs.displayPath < rhs.displayPath
+            }
+            return lhs.lineNo < rhs.lineNo
+        }
+
+        if allMatches.isEmpty {
+            return WSToolResultPayload(
+                callID: request.callID,
+                approvalID: request.approvalID,
+                toolName: "file_grep",
+                ok: true,
+                summary: "No matches found",
+                content: "(no matches found)"
+            )
+        }
+
+        var blocks: [String] = []
+        blocks.reserveCapacity(allMatches.count)
+        for m in allMatches {
+            blocks.append("\(m.displayPath):\(m.lineNo)\n\(m.snippet)\n---")
+        }
+        let (content, truncated) = FileTextUtilities.truncateUTF83070(
+            blocks.joined(separator: "\n"),
+            maxRunes: FileTextUtilities.maxLocalOutputRunes
+        )
+        return WSToolResultPayload(
+            callID: request.callID,
+            approvalID: request.approvalID,
+            toolName: "file_grep",
+            ok: true,
+            summary: "Found \(allMatches.count) matches",
+            content: content,
+            outputTruncated: truncated || allMatches.count >= limit
+        )
+    }
+
+    private struct SendableRegexBox: @unchecked Sendable {
+        let regex: NSRegularExpression
+    }
+
+    private static func grepSingleFile(
+        realPath: String,
+        displayPath: String,
+        query: String,
+        caseSensitive: Bool,
+        regexBox: SendableRegexBox?,
+        maxPerFile: Int
+    ) -> [(lineNo: Int, snippet: String)] {
+        guard !Task.isCancelled else { return [] }
+        guard case .success(let raw) = readRegularFileBounded(path: realPath, maxBytes: maxGrepFileBytes),
+              !raw.isEmpty
+        else {
+            return []
+        }
+
+        let sniffCount = min(512, raw.count)
+        if raw.prefix(sniffCount).contains(0) {
+            return [] // Skip binary files.
+        }
+
+        let text = String(decoding: raw, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var hits: [(lineNo: Int, snippet: String)] = []
+
+        for (idx, line) in lines.enumerated() {
+            if Task.isCancelled { break }
+
+            // Guard against catastrophic regex backtracking on minified giant lines.
+            let candidateLine = line.count > maxGrepLineChars ? String(line.prefix(maxGrepLineChars)) : line
+            let matched: Bool
+            if let regex = regexBox?.regex {
+                let range = NSRange(location: 0, length: (candidateLine as NSString).length)
+                matched = regex.firstMatch(in: candidateLine, options: [], range: range) != nil
+            } else if caseSensitive {
+                matched = candidateLine.contains(query)
+            } else {
+                matched = candidateLine.range(of: query, options: .caseInsensitive) != nil
+            }
+
+            guard matched else { continue }
+
+            var ctxLines: [String] = []
+            if idx > 0 {
+                ctxLines.append("  L\(idx): \(trimGrepSnippetLine(lines[idx - 1]))")
+            }
+            ctxLines.append("> L\(idx + 1): \(trimGrepSnippetLine(line))")
+            if idx + 1 < lines.count {
+                ctxLines.append("  L\(idx + 2): \(trimGrepSnippetLine(lines[idx + 1]))")
+            }
+            hits.append((lineNo: idx + 1, snippet: ctxLines.joined(separator: "\n")))
+            if hits.count >= maxPerFile {
+                break
+            }
+        }
+        return hits
+    }
+
+    private static func trimGrepSnippetLine(_ line: String) -> String {
+        let scalars = Array(line.unicodeScalars)
+        guard scalars.count > 300 else { return line }
+        return String(String.UnicodeScalarView(scalars.prefix(300))) + "..."
+    }
+
+    // MARK: - 7. file_read
+
+    public func executeFileRead(
+        policy: LocalToolsRuntimePolicy,
+        request: WSToolInvokePayload
+    ) async -> WSToolResultPayload {
+        if Task.isCancelled {
+            return .failure(for: request, code: "canceled", message: "File read was canceled.")
+        }
+        guard policy.allowFileRead else {
+            return .failure(for: request, code: "disabled", message: "Local file read is disabled in Settings.")
+        }
+        let dirs = policy.resolvedAuthorizedDirs
+        guard !dirs.isEmpty else {
+            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
+        }
+
+        struct ReadArgs: Decodable {
+            let path: String?
+            let offset: Int?
+            let limit: Int?
+            let startLine: Int?
+            let endLine: Int?
+            let pageStart: Int?
+            let pageEnd: Int?
+
+            enum CodingKeys: String, CodingKey {
+                case path
+                case offset
+                case limit
+                case startLine = "start_line"
+                case endLine = "end_line"
+                case pageStart = "page_start"
+                case pageEnd = "page_end"
+            }
+        }
+
+        let args: ReadArgs
+        do {
+            args = try request.decodeArguments(ReadArgs.self)
+        } catch {
+            return .failure(for: request, code: "invalid_arguments", message: "Invalid file_read arguments.")
+        }
+
+        let rawPath = (args.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else {
+            return .failure(for: request, code: "invalid_arguments", message: "file_read requires a non-empty path.")
+        }
+
+        let resolved: ResolvedPath
+        do {
+            resolved = try FileSecurity.resolveAndValidateFS(
+                dirs: dirs,
+                rawPath: rawPath,
+                options: ResolveOptions(allowNonExistent: false, requireDir: false)
+            )
+        } catch let secError as FileSecurityError {
+            return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+        } catch {
+            return .failure(for: request, code: "io_error", message: "Failed to resolve file path.")
+        }
+
+        return await pathLocks.withLock(forPath: resolved.realPath) {
+            let raw: Data
+            switch Self.readRegularFileBounded(path: resolved.realPath, maxBytes: Self.maxDocReadBytes) {
+            case .success(let data):
+                raw = data
+            case .failure(let readErr):
+                return readErr.toToolResult(for: request)
+            }
+
+            let ext = (resolved.realPath as NSString).pathExtension.lowercased()
+
+            // 1. Image branch (PNG / JPEG / WebP / GIF / HEIC / TIFF)
+            if Self.isSupportedImage(data: raw, extension: ext) {
+                do {
+                    let compressed = try ImageBudgetCompressor.compressToBudget(
+                        imageData: raw,
+                        maxBytes: ImageBudgetCompressor.defaultMaxBytes
+                    )
+                    return WSToolResultPayload(
+                        callID: request.callID,
+                        approvalID: request.approvalID,
+                        toolName: "file_read",
+                        ok: true,
+                        summary: "Read image \(resolved.displayPath) (\(compressed.width)x\(compressed.height))",
+                        mediaType: compressed.mediaType,
+                        imageBase64: compressed.data.base64EncodedString(),
+                        targetRelPath: resolved.displayPath
+                    )
+                } catch {
+                    return .failure(for: request, code: "image_decode_failed", message: "Failed to decode or compress image file.")
+                }
+            }
+
+            // 2. PDF branch (native PDFKit)
+            if Self.hasPDFMagic(raw) || ext == "pdf" {
+                return Self.extractPDFResult(
+                    data: raw,
+                    resolved: resolved,
+                    pageStart: args.pageStart,
+                    pageEnd: args.pageEnd,
+                    request: request
+                )
+            }
+
+            // 3. DOCX branch (pure-Swift ZIP + Compression + anti-XXE XMLParser)
+            if ext == "docx" {
+                do {
+                    let (extracted, truncated) = try DocxExtractor.extractText(from: raw)
+                    let body = extracted.isEmpty ? "(Word document is empty)" : extracted
+                    let (out, trunc2) = FileTextUtilities.truncateUTF83070(
+                        body,
+                        maxRunes: FileTextUtilities.maxLocalRawOutputRunes
+                    )
+                    return WSToolResultPayload(
+                        callID: request.callID,
+                        approvalID: request.approvalID,
+                        toolName: "file_read",
+                        ok: true,
+                        summary: "Read Word document \(resolved.displayPath)",
+                        content: out,
+                        targetRelPath: resolved.displayPath,
+                        outputTruncated: truncated || trunc2
+                    )
+                } catch let docxError as DocxExtractionError {
+                    let message: String
+                    switch docxError {
+                    case .invalidArchive(let m): message = m
+                    case .zipBombRejected(let m): message = m
+                    case .missingDocumentXML: message = "Invalid DOCX file: missing word/document.xml."
+                    case .xmlParseFailed(let m): message = "Failed to parse DOCX XML: \(m)"
+                    case .canceled: return .failure(for: request, code: "canceled", message: "DOCX read was canceled.")
+                    }
+                    return .failure(for: request, code: "docx_parse_failed", message: message)
+                } catch {
+                    return .failure(for: request, code: "docx_parse_failed", message: "Failed to parse DOCX document.")
+                }
+            }
+
+            // 4. Text / code branch (max 10 MiB, NUL binary check, L0001: numbered pagination)
+            if raw.count > Self.maxTextReadBytes {
+                return .failure(for: request, code: "file_too_large", message: "Text file exceeds 10 MiB read limit.")
+            }
+            let sniffLen = min(Self.textSniffBytes, raw.count)
+            if raw.prefix(sniffLen).contains(0) {
+                return .failure(for: request, code: "binary_file", message: "Binary files cannot be read as plain text.")
+            }
+
+            let offset = max(1, args.offset ?? args.startLine ?? 1)
+            let computedLimit: Int
+            if let explicitLimit = args.limit, explicitLimit > 0 {
+                computedLimit = min(2000, explicitLimit)
+            } else if let endLine = args.endLine, endLine >= offset {
+                computedLimit = min(2000, endLine - offset + 1)
+            } else {
+                computedLimit = 500
+            }
+
+            let norm = String(decoding: raw, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
+            var lines = norm.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            if norm.hasSuffix("\n") && lines.last == "" {
+                lines.removeLast()
+            }
+            let totalLines = lines.count
+            if totalLines == 0 {
+                return WSToolResultPayload(
+                    callID: request.callID,
+                    approvalID: request.approvalID,
+                    toolName: "file_read",
+                    ok: true,
+                    summary: "Read empty file \(resolved.displayPath)",
+                    content: "(file is empty)",
+                    targetRelPath: resolved.displayPath
+                )
+            }
+
+            let startIdx = offset - 1
+            if startIdx >= totalLines {
+                return WSToolResultPayload(
+                    callID: request.callID,
+                    approvalID: request.approvalID,
+                    toolName: "file_read",
+                    ok: true,
+                    summary: "File \(resolved.displayPath) has \(totalLines) lines",
+                    content: "Start line \(offset) exceeds total line count (\(totalLines)).",
+                    targetRelPath: resolved.displayPath
+                )
+            }
+
+            let endIdx = min(totalLines, startIdx + computedLimit)
+            var outLines: [String] = []
+            outLines.reserveCapacity(endIdx - startIdx + 2)
+            outLines.append("# \(resolved.displayPath) (lines \(startIdx + 1)-\(endIdx) / \(totalLines))")
+            for i in startIdx..<endIdx {
+                outLines.append(String(format: "L%04d: %@", i + 1, lines[i]))
+            }
+            if endIdx < totalLines {
+                outLines.append("...(\(totalLines - endIdx) more lines; pass offset=\(endIdx + 1) to continue)")
+            }
+
+            let (content, truncated) = FileTextUtilities.truncateUTF83070(
+                outLines.joined(separator: "\n"),
+                maxRunes: FileTextUtilities.maxLocalRawOutputRunes
+            )
+            return WSToolResultPayload(
+                callID: request.callID,
+                approvalID: request.approvalID,
+                toolName: "file_read",
+                ok: true,
+                summary: "Read \(resolved.displayPath) (lines \(startIdx + 1)-\(endIdx))",
+                content: content,
+                targetRelPath: resolved.displayPath,
+                outputTruncated: truncated
+            )
+        }
+    }
+
+    // MARK: - 8. file_write
+
+    public func executeFileWrite(
+        policy: LocalToolsRuntimePolicy,
+        request: WSToolInvokePayload
+    ) async -> WSToolResultPayload {
+        if Task.isCancelled {
+            return .failure(for: request, code: "canceled", message: "File write was canceled.")
+        }
+        let dirs = policy.resolvedAuthorizedDirs
+        guard !dirs.isEmpty else {
+            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
+        }
+        guard policy.allowFileWrite else {
+            return .failure(for: request, code: "disabled", message: "Local file write is disabled in Settings.")
+        }
+
+        // Defense-in-depth: dry_run_diff is read-only precheck; commit requires approval_id in tiered mode.
+        let approvalID = request.approvalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !request.isDryRunDiff && policy.requiresApprovalForWriteTools && approvalID.isEmpty {
+            return .failure(
+                for: request,
+                code: "approval_required",
+                message: "Tiered permission mode requires user confirmation before writing local files."
+            )
+        }
+
+        struct WriteArgs: Decodable {
+            let path: String?
+            let content: String?
+            let expectedHash: String?
+
+            enum CodingKeys: String, CodingKey {
+                case path
+                case content
+                case expectedHash = "expected_hash"
+            }
+        }
+
+        let args: WriteArgs
+        do {
+            args = try request.decodeArguments(WriteArgs.self)
+        } catch {
+            return .failure(for: request, code: "invalid_arguments", message: "Invalid file_write arguments.")
+        }
+
+        let rawPath = (args.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else {
+            return .failure(for: request, code: "invalid_arguments", message: "file_write requires a non-empty path.")
+        }
+        let newContent = args.content ?? ""
+        let newBytes = Data(newContent.utf8)
+        if newBytes.count > Self.maxFileWriteBytes {
+            return .failure(for: request, code: "content_too_large", message: "File content exceeds 2 MiB write limit.")
+        }
+
+        let resolved: ResolvedPath
+        do {
+            resolved = try FileSecurity.resolveAndValidateFS(
+                dirs: dirs,
+                rawPath: rawPath,
+                options: ResolveOptions(allowNonExistent: true, requireDir: false)
+            )
+            try FileSecurity.rejectEscapingSymlinkAncestors(path: resolved.realPath, authorizedDirs: dirs)
+        } catch let secError as FileSecurityError {
+            return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+        } catch {
+            return .failure(for: request, code: "path_denied", message: "Target path validation failed.")
+        }
+
+        return await pathLocks.withLock(forPath: resolved.realPath) {
+            let expectedHash = (request.expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                $0.isEmpty ? nil : $0
+            } ?? (args.expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                $0.isEmpty ? nil : $0
+            }
+
+            var opKind = "create"
+            var existingContent = ""
+            var existingPermissions: mode_t = 0o644
+            var actualHash = FileTextUtilities.absentFileHashSentinel
+
+            var lst = stat()
+            if Darwin.lstat(resolved.realPath, &lst) == 0 {
+                let ftype = lst.st_mode & S_IFMT
+                if ftype == S_IFDIR {
+                    return .failure(for: request, code: "is_directory", message: "Target path is a directory.")
+                }
+                if ftype == S_IFLNK {
+                    do {
+                        _ = try FileSecurity.resolveAndValidateFS(
+                            dirs: dirs,
+                            rawPath: resolved.realPath,
+                            options: ResolveOptions(allowNonExistent: false, requireDir: false)
+                        )
+                    } catch let secError as FileSecurityError {
+                        return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+                    } catch {
+                        return .failure(for: request, code: "path_denied", message: "Symlink escapes authorized roots.")
+                    }
+                }
+
+                switch Self.readRegularFileBounded(path: resolved.realPath, maxBytes: Self.maxTextReadBytes) {
+                case .success(let oldData):
+                    actualHash = FileTextUtilities.sha256Hex(oldData)
+                    existingContent = String(decoding: oldData, as: UTF8.self)
+                    let perm = lst.st_mode & 0o777
+                    existingPermissions = perm == 0 ? 0o644 : perm
+                    opKind = "overwrite"
+                case .failure(let readErr):
+                    return readErr.toToolResult(for: request)
+                }
+            } else if errno != ENOENT {
+                return .failure(for: request, code: "io_error", message: "Failed to inspect target file.")
+            }
+
+            if let expectedHash, actualHash != expectedHash {
+                return .failure(
+                    for: request,
+                    code: "hash_mismatch",
+                    message: "Target file changed before commit (expected_hash mismatch)."
+                )
+            }
+
+            let diff = FileTextUtilities.computeUnifiedDiff(
+                relPath: resolved.displayPath,
+                oldText: existingContent,
+                newText: newContent
+            )
+            let uiMeta: [String: JSONValue] = [
+                "operation_kind": .string(opKind),
+                "target_rel_path": .string(resolved.displayPath),
+                "lines_added": .int(Int64(diff.linesAdded)),
+                "lines_removed": .int(Int64(diff.linesRemoved)),
+                "diff_total_lines": .int(Int64(diff.diffTotalLines)),
+                "expected_hash": .string(actualHash),
+                "reveal_path": .string(resolved.displayPath),
+            ]
+
+            if request.isDryRunDiff {
+                return WSToolResultPayload(
+                    callID: request.callID,
+                    approvalID: request.approvalID,
+                    toolName: "file_write",
+                    ok: true,
+                    summary: "Precheck passed for \(resolved.displayPath) (+\(diff.linesAdded) / -\(diff.linesRemoved) lines)",
+                    operationKind: opKind,
+                    targetRelPath: resolved.displayPath,
+                    linesAdded: diff.linesAdded,
+                    linesRemoved: diff.linesRemoved,
+                    diffTotalLines: diff.diffTotalLines,
+                    diffPreview: diff.diffPreview,
+                    expectedHash: actualHash,
+                    revealPath: resolved.displayPath,
+                    uiMeta: uiMeta
+                )
+            }
+
+            let writtenPath: ResolvedPath
+            do {
+                writtenPath = try FileSecurity.atomicWriteWithinAuthorizedRoots(
+                    targetPath: rawPath,
+                    data: newBytes,
+                    authorizedDirs: dirs,
+                    createIntermediateDirs: true,
+                    permissions: existingPermissions
+                )
+            } catch let secError as FileSecurityError {
+                return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+            } catch {
+                return .failure(for: request, code: "io_error", message: "Atomic file write failed.")
+            }
+
+            let verb = opKind == "overwrite" ? "Overwrote" : "Created"
+            var finalMeta = uiMeta
+            finalMeta["target_rel_path"] = .string(writtenPath.displayPath)
+            finalMeta["reveal_path"] = .string(writtenPath.displayPath)
+
+            return WSToolResultPayload(
+                callID: request.callID,
+                approvalID: request.approvalID,
+                toolName: "file_write",
+                ok: true,
+                summary: "\(verb) \(writtenPath.displayPath)",
+                operationKind: opKind,
+                targetRelPath: writtenPath.displayPath,
+                linesAdded: diff.linesAdded,
+                linesRemoved: diff.linesRemoved,
+                diffTotalLines: diff.diffTotalLines,
+                diffPreview: diff.diffPreview,
+                revealPath: writtenPath.displayPath,
+                uiMeta: finalMeta
+            )
+        }
+    }
+
+    // MARK: - 9. file_edit
+
+    public func executeFileEdit(
+        policy: LocalToolsRuntimePolicy,
+        request: WSToolInvokePayload
+    ) async -> WSToolResultPayload {
+        if Task.isCancelled {
+            return .failure(for: request, code: "canceled", message: "File edit was canceled.")
+        }
+        let dirs = policy.resolvedAuthorizedDirs
+        guard !dirs.isEmpty else {
+            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
+        }
+        guard policy.allowFileWrite else {
+            return .failure(for: request, code: "disabled", message: "Local file write is disabled in Settings.")
+        }
+
+        let approvalID = request.approvalID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !request.isDryRunDiff && policy.requiresApprovalForWriteTools && approvalID.isEmpty {
+            return .failure(
+                for: request,
+                code: "approval_required",
+                message: "Tiered permission mode requires user confirmation before editing local files."
+            )
+        }
+
+        struct EditArgs: Decodable {
+            let path: String?
+            let oldText: String?
+            let newText: String?
+            let expectedHash: String?
+
+            enum CodingKeys: String, CodingKey {
+                case path
+                case oldText = "old_text"
+                case newText = "new_text"
+                case expectedHash = "expected_hash"
+            }
+        }
+
+        let args: EditArgs
+        do {
+            args = try request.decodeArguments(EditArgs.self)
+        } catch {
+            return .failure(for: request, code: "invalid_arguments", message: "Invalid file_edit arguments.")
+        }
+
+        let rawPath = (args.path ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else {
+            return .failure(for: request, code: "invalid_arguments", message: "file_edit requires a non-empty path.")
+        }
+        let oldText = args.oldText ?? ""
+        let newText = args.newText ?? ""
+        guard !oldText.isEmpty else {
+            return .failure(for: request, code: "invalid_arguments", message: "old_text must not be empty.")
+        }
+        guard oldText != newText else {
+            return .failure(for: request, code: "invalid_arguments", message: "old_text and new_text are identical.")
+        }
+        if newText.utf8.count > Self.maxFileWriteBytes {
+            return .failure(for: request, code: "content_too_large", message: "Replacement text exceeds 2 MiB limit.")
+        }
+
+        let resolved: ResolvedPath
+        do {
+            resolved = try FileSecurity.resolveAndValidateFS(
+                dirs: dirs,
+                rawPath: rawPath,
+                options: ResolveOptions(allowNonExistent: false, requireDir: false)
+            )
+            try FileSecurity.rejectEscapingSymlinkAncestors(path: resolved.realPath, authorizedDirs: dirs)
+        } catch let secError as FileSecurityError {
+            return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+        } catch {
+            return .failure(for: request, code: "path_denied", message: "Target path validation failed.")
+        }
+
+        return await pathLocks.withLock(forPath: resolved.realPath) {
+            let rawOld: Data
+            switch Self.readRegularFileBounded(path: resolved.realPath, maxBytes: Self.maxFileWriteBytes) {
+            case .success(let data):
+                rawOld = data
+            case .failure(let readErr):
+                return readErr.toToolResult(for: request)
+            }
+
+            let sniffLen = min(Self.textSniffBytes, rawOld.count)
+            if rawOld.prefix(sniffLen).contains(0) {
+                return .failure(for: request, code: "binary_file", message: "Binary files cannot be edited as text.")
+            }
+
+            let actualHash = FileTextUtilities.sha256Hex(rawOld)
+            let expectedHash = (request.expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                $0.isEmpty ? nil : $0
+            } ?? (args.expectedHash?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+                $0.isEmpty ? nil : $0
+            }
+            if let expectedHash, actualHash != expectedHash {
+                return .failure(
+                    for: request,
+                    code: "hash_mismatch",
+                    message: "Target file changed before edit commit (expected_hash mismatch)."
+                )
+            }
+
+            let oldContent = String(decoding: rawOld, as: UTF8.self)
+            let newContent: String
+            switch FileTextUtilities.matchAndReplaceFileEdit(content: oldContent, oldText: oldText, newText: newText) {
+            case .matched(let replaced):
+                newContent = replaced
+            case .notFound:
+                return .failure(
+                    for: request,
+                    code: "old_text_not_found",
+                    message: "Could not find old_text in target file."
+                )
+            case .ambiguous(let count):
+                return .failure(
+                    for: request,
+                    code: "old_text_ambiguous",
+                    message: "old_text matched \(count) locations; provide more surrounding context."
+                )
+            }
+
+            let newBytes = Data(newContent.utf8)
+            if newBytes.count > Self.maxFileWriteBytes {
+                return .failure(for: request, code: "content_too_large", message: "Edited file exceeds 2 MiB limit.")
+            }
+
+            let diff = FileTextUtilities.computeUnifiedDiff(
+                relPath: resolved.displayPath,
+                oldText: oldContent,
+                newText: newContent
+            )
+            let uiMeta: [String: JSONValue] = [
+                "operation_kind": .string("edit"),
+                "target_rel_path": .string(resolved.displayPath),
+                "lines_added": .int(Int64(diff.linesAdded)),
+                "lines_removed": .int(Int64(diff.linesRemoved)),
+                "diff_total_lines": .int(Int64(diff.diffTotalLines)),
+                "expected_hash": .string(actualHash),
+                "reveal_path": .string(resolved.displayPath),
+            ]
+
+            if request.isDryRunDiff {
+                return WSToolResultPayload(
+                    callID: request.callID,
+                    approvalID: request.approvalID,
+                    toolName: "file_edit",
+                    ok: true,
+                    summary: "Precheck passed for \(resolved.displayPath) (+\(diff.linesAdded) / -\(diff.linesRemoved) lines)",
+                    operationKind: "edit",
+                    targetRelPath: resolved.displayPath,
+                    linesAdded: diff.linesAdded,
+                    linesRemoved: diff.linesRemoved,
+                    diffTotalLines: diff.diffTotalLines,
+                    diffPreview: diff.diffPreview,
+                    expectedHash: actualHash,
+                    revealPath: resolved.displayPath,
+                    uiMeta: uiMeta
+                )
+            }
+
+            var st = stat()
+            let existingMode: mode_t
+            if Darwin.fstatat(AT_FDCWD, resolved.realPath, &st, 0) == 0, (st.st_mode & 0o777) != 0 {
+                existingMode = st.st_mode & 0o777
+            } else {
+                existingMode = 0o644
+            }
+
+            let writtenPath: ResolvedPath
+            do {
+                writtenPath = try FileSecurity.atomicWriteWithinAuthorizedRoots(
+                    targetPath: rawPath,
+                    data: newBytes,
+                    authorizedDirs: dirs,
+                    createIntermediateDirs: false,
+                    permissions: existingMode
+                )
+            } catch let secError as FileSecurityError {
+                return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
+            } catch {
+                return .failure(for: request, code: "io_error", message: "Atomic file edit failed.")
+            }
+
+            var finalMeta = uiMeta
+            finalMeta["target_rel_path"] = .string(writtenPath.displayPath)
+            finalMeta["reveal_path"] = .string(writtenPath.displayPath)
+
+            return WSToolResultPayload(
+                callID: request.callID,
+                approvalID: request.approvalID,
+                toolName: "file_edit",
+                ok: true,
+                summary: "Edited \(writtenPath.displayPath)",
+                operationKind: "edit",
+                targetRelPath: writtenPath.displayPath,
+                linesAdded: diff.linesAdded,
+                linesRemoved: diff.linesRemoved,
+                diffTotalLines: diff.diffTotalLines,
+                diffPreview: diff.diffPreview,
+                revealPath: writtenPath.displayPath,
+                uiMeta: finalMeta
+            )
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private enum BoundedReadError: Error {
+        case isDirectory
+        case notRegularFile
+        case fileTooLarge
+        case notFound
+        case ioError
+
+        func toToolResult(for request: WSToolInvokePayload) -> WSToolResultPayload {
+            switch self {
+            case .isDirectory:
+                return .failure(for: request, code: "is_directory", message: "Target path is a directory.")
+            case .notRegularFile:
+                return .failure(for: request, code: "invalid_file", message: "Target path is not a regular file.")
+            case .fileTooLarge:
+                return .failure(for: request, code: "file_too_large", message: "Target file exceeds maximum read size.")
+            case .notFound:
+                return .failure(for: request, code: "not_found", message: "Target file does not exist.")
+            case .ioError:
+                return .failure(for: request, code: "io_error", message: "Failed to read target file.")
+            }
+        }
+    }
+
+    private static func readRegularFileBounded(path: String, maxBytes: Int) -> Result<Data, BoundedReadError> {
+        let fd = Darwin.open(path, O_RDONLY)
+        guard fd >= 0 else {
+            return .failure(errno == ENOENT ? .notFound : .ioError)
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            return .failure(.ioError)
+        }
+        let ftype = st.st_mode & S_IFMT
+        if ftype == S_IFDIR {
+            return .failure(.isDirectory)
+        }
+        if ftype != S_IFREG {
+            return .failure(.notRegularFile)
+        }
+        if maxBytes > 0 && Int64(st.st_size) > Int64(maxBytes) {
+            return .failure(.fileTooLarge)
+        }
+
+        var result = Data()
+        if st.st_size > 0 && st.st_size <= maxBytes {
+            result.reserveCapacity(Int(st.st_size))
+        }
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n: Int = buf.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return 0 }
+                while true {
+                    let rc = Darwin.read(fd, base, raw.count)
+                    if rc < 0 && errno == EINTR { continue }
+                    return rc
+                }
+            }
+            if n < 0 { return .failure(.ioError) }
+            if n == 0 { break }
+            if maxBytes > 0 && result.count + n > maxBytes {
+                return .failure(.fileTooLarge)
+            }
+            result.append(contentsOf: buf[0..<n])
+        }
+        return .success(result)
+    }
+
+    private func resolveWalkRoots(
+        dirs: [AuthorizedDir],
+        rawSubPath: String?
+    ) throws -> [(realPath: String, prefix: String)] {
+        if let sub = rawSubPath?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty {
+            let resolved = try FileSecurity.resolveAndValidateFS(
+                dirs: dirs,
+                rawPath: sub,
+                options: ResolveOptions(allowNonExistent: false, requireDir: false)
+            )
+            return [(realPath: resolved.realPath, prefix: resolved.displayPath)]
+        }
+
+        var roots: [(realPath: String, prefix: String)] = []
+        for dir in dirs {
+            guard let real = resolveRealpath(dir.path) else { continue }
+            if FileSecurity.checkSensitivePath(real).blocked { continue }
+            roots.append((realPath: real, prefix: dir.alias))
+        }
+        return roots
+    }
+
+    private func resolveRealpath(_ path: String) -> String? {
+        guard let cstr = Darwin.realpath(path, nil) else { return nil }
+        defer { free(cstr) }
+        return FileSecurity.posixPathClean(String(cString: cstr))
+    }
+
+    private func relativeSlashPath(fromRoot root: String, target: String) -> String {
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        if target.hasPrefix(prefix) {
+            return String(target.dropFirst(prefix.count))
+        }
+        return (target as NSString).lastPathComponent
+    }
+
+    private static func hasPDFMagic(_ data: Data) -> Bool {
+        data.count >= 5 && data.prefix(5) == Data("%PDF-".utf8)
+    }
+
+    private static func isSupportedImage(data: Data, extension ext: String) -> Bool {
+        if data.count >= 8 && Array(data.prefix(8)) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+            return true // PNG
+        }
+        if data.count >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+            return true // JPEG
+        }
+        if data.count >= 12 && data.prefix(4) == Data("RIFF".utf8) && data[8..<12] == Data("WEBP".utf8) {
+            return true // WebP
+        }
+        if data.count >= 6 && (data.prefix(6) == Data("GIF87a".utf8) || data.prefix(6) == Data("GIF89a".utf8)) {
+            return true // GIF
+        }
+        if ["heic", "heif", "tiff", "tif", "bmp"].contains(ext) {
+            return true
+        }
+        return false
+    }
+
+    private static func extractPDFResult(
+        data: Data,
+        resolved: ResolvedPath,
+        pageStart: Int?,
+        pageEnd: Int?,
+        request: WSToolInvokePayload
+    ) -> WSToolResultPayload {
+        guard let doc = PDFDocument(data: data) else {
+            return .failure(for: request, code: "pdf_parse_failed", message: "Failed to open PDF document.")
+        }
+        let totalPages = doc.pageCount
+        guard totalPages > 0 else {
+            return WSToolResultPayload(
+                callID: request.callID,
+                approvalID: request.approvalID,
+                toolName: "file_read",
+                ok: true,
+                summary: "Read PDF \(resolved.displayPath) (0 pages)",
+                content: "(PDF document contains no pages)",
+                targetRelPath: resolved.displayPath
+            )
+        }
+
+        let start = max(1, min(totalPages, pageStart ?? 1))
+        let end = max(start, min(totalPages, pageEnd ?? totalPages))
+        var assembled = ""
+        var truncated = false
+
+        for pageNum in start...end {
+            if Task.isCancelled {
+                return .failure(for: request, code: "canceled", message: "PDF read was canceled.")
+            }
+            guard let page = doc.page(at: pageNum - 1),
+                  let pageText = page.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !pageText.isEmpty
+            else {
+                continue
+            }
+            let block = "--- Page \(pageNum) ---\n\(pageText)"
+            if !assembled.isEmpty { assembled.append("\n\n") }
+            let remaining = DocxExtractor.maxExtractedUTF8Bytes - assembled.utf8.count
+            if remaining <= 0 {
+                truncated = true
+                break
+            }
+            if block.utf8.count > remaining {
+                assembled.append(FileTextUtilities.truncateUTF8Bytes(block, maxBytes: remaining))
+                truncated = true
+                break
+            }
+            assembled.append(block)
+        }
+
+        let body = assembled.isEmpty
+            ? "(No selectable text extracted from PDF; it may be scanned or encrypted)"
+            : assembled
+        let (out, trunc2) = FileTextUtilities.truncateUTF83070(
+            body,
+            maxRunes: FileTextUtilities.maxLocalRawOutputRunes
+        )
+        return WSToolResultPayload(
+            callID: request.callID,
+            approvalID: request.approvalID,
+            toolName: "file_read",
+            ok: true,
+            summary: "Read PDF \(resolved.displayPath) (\(totalPages) pages)",
+            content: out,
+            targetRelPath: resolved.displayPath,
+            outputTruncated: truncated || trunc2
+        )
+    }
+}
