@@ -1259,10 +1259,11 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 				modalSectionCaption("基本信息")
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 					ui.Field("名称", func() {
-						ui.TextInput(oauthNameSig).
+						inp := ui.TextInput(oauthNameSig).
 							Placeholder("例如：Notion、GitHub、企业知识库").
 							Label("连接器应用名称").
 							Style(s.Width(s.Fill))
+						inp.Focus()
 					})
 					ui.Field("一句话用途说明", func() {
 						ui.TextInput(oauthDescSig).
@@ -1539,7 +1540,8 @@ func renderAdminConnectionsTab(sh *ShellUI) {
 		},
 		Body: func(_ ui.Element) {
 			ui.Field("显示名称", func() {
-				ui.TextInput(mcpNameSig).Placeholder("例如：公司知识库").Label("显示名称").Style(s.Width(s.Fill))
+				inp := ui.TextInput(mcpNameSig).Placeholder("例如：公司知识库").Label("显示名称").Style(s.Width(s.Fill))
+				inp.Focus()
 			})
 			ui.Field("一句话用途说明", func() {
 				ui.TextInput(mcpDescSig).Placeholder("展示给普通用户的通俗用途说明").Label("一句话用途说明").Style(s.Width(s.Fill))

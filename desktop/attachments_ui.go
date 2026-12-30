@@ -1238,7 +1238,7 @@ func renderLightboxOverlay(sh *ShellUI, lb *lightboxState) {
 					s.Position(s.Absolute),
 					s.Top(0), s.Left(0), s.Right(0), s.Bottom(0),
 					s.ZIndex(90),
-					s.Background(s.RGBA(12, 12, 12, 0.88)),
+					s.Background(s.RGBA(12, 12, 12, 0.86)),
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					ui.Animate(&ui.Transition{Opacity: true, Animation: animModal200}),

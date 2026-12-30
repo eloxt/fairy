@@ -147,14 +147,17 @@ func (m *StandaloneWindowManager) OpenOrFocus(botID string) bool {
 		if offB != nil {
 			offB()
 		}
-		if lb != nil && m.sh != nil && m.sh.App != nil {
+		if m.sh != nil && m.sh.App != nil {
 			m.sh.App.RunOnUI(func() {
 				windowFocused.Set(false)
-				lb.Close()
+				if lb != nil {
+					lb.Close()
+				}
+				m.sh.ClearDeleteBotDialogForWindow("standalone:" + botID)
 			})
-		}
-		if m.sh != nil && m.sh.App != nil {
 			m.sh.App.ClearMemoryConflictForWindow("standalone:" + botID)
+		} else if m.sh != nil {
+			m.sh.ClearDeleteBotDialogForWindow("standalone:" + botID)
 		}
 	}
 
@@ -224,8 +227,15 @@ func (m *StandaloneWindowManager) CloseForBot(botID string) {
 		delete(m.windows, botID)
 	}
 	m.mu.Unlock()
-	if lb != nil && m.sh != nil && m.sh.App != nil {
-		m.sh.App.RunOnUI(func() { lb.Close() })
+	if m.sh != nil && m.sh.App != nil {
+		m.sh.App.RunOnUI(func() {
+			if lb != nil {
+				lb.Close()
+			}
+			m.sh.ClearDeleteBotDialogForWindow("standalone:" + botID)
+		})
+	} else if m.sh != nil {
+		m.sh.ClearDeleteBotDialogForWindow("standalone:" + botID)
 	}
 	if ok && entry.handle != nil && !entry.handle.IsDestroyed() {
 		entry.handle.Close()
@@ -256,12 +266,21 @@ func (m *StandaloneWindowManager) CloseAll() {
 		delete(m.windows, id)
 	}
 	m.mu.Unlock()
-	if len(lightboxes) > 0 && m.sh != nil && m.sh.App != nil {
-		m.sh.App.RunOnUI(func() {
-			for _, lb := range lightboxes {
-				lb.Close()
-			}
-		})
+	if m.sh != nil && m.sh.App != nil {
+		if len(lightboxes) > 0 || len(closedIDs) > 0 {
+			m.sh.App.RunOnUI(func() {
+				for _, lb := range lightboxes {
+					lb.Close()
+				}
+				for _, id := range closedIDs {
+					m.sh.ClearDeleteBotDialogForWindow("standalone:" + id)
+				}
+			})
+		}
+	} else if m.sh != nil {
+		for _, id := range closedIDs {
+			m.sh.ClearDeleteBotDialogForWindow("standalone:" + id)
+		}
 	}
 	for _, h := range handles {
 		h.Close()

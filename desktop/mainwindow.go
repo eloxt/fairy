@@ -41,7 +41,7 @@ func renderRootView(sh *ShellUI) {
 			sh.NewBotDialogOpen.Set(false)
 			sh.SectionDialogOpen.Set(false)
 			sh.DeleteSectionConfirmOpen.Set(false)
-			sh.DeleteBotConfirmOpen.Set(false)
+			sh.ClearDeleteBotDialogForWindow("")
 			sh.ChatSearchOpen.Set(false)
 			sh.SidebarSearchOpen.Set(false)
 			sh.App.BotSearchQuery.Set("")

@@ -1627,6 +1627,7 @@ func renderSectionDialogs(sh *ShellUI) {
 					Placeholder("例如：工作、学习").
 					OnSubmit(submit)
 				inp.Label("分组名称").Style(modalInputStyle())
+				inp.Focus()
 				nameInput = inp
 			})
 		},
@@ -1726,14 +1727,11 @@ func renderDeleteBotDialog(sh *ShellUI, sourceWindowID string) {
 			return
 		}
 		if !on && sh.DeleteBotConfirmOpen.Peek() {
-			src := ""
-			if sh.DeleteBotSourceWindow != nil {
-				src = sh.DeleteBotSourceWindow.Peek()
-			}
-			if src == sourceWindowID {
-				sh.DeleteBotConfirmOpen.Set(false)
-			}
+			sh.ClearDeleteBotDialogForWindow(sourceWindowID)
 		}
+	})
+	ui.OnCleanup(func() {
+		sh.ClearDeleteBotDialogForWindow(sourceWindowID)
 	})
 
 	fairyAlert(sh, AlertSpec{
@@ -1752,8 +1750,7 @@ func renderDeleteBotDialog(sh *ShellUI, sourceWindowID string) {
 		PrimaryLabel: "删除助手",
 		OnPrimary: func() {
 			target := sh.DeleteBotTarget.Peek()
-			sh.DeleteBotTarget.Set(nil)
-			sh.DeleteBotConfirmOpen.Set(false)
+			sh.ClearDeleteBotDialogForWindow(sourceWindowID)
 			if target != nil && !target.IsDefault {
 				if cur := sh.App.BotByID(target.ID); cur != nil && cur.IsDefault {
 					return
@@ -1891,6 +1888,7 @@ func renderNewBotDialog(sh *ShellUI) {
 					Placeholder("例如：代码助手").
 					OnSubmit(submitCreate)
 				inp.Label("名称").Style(modalInputStyle())
+				inp.Focus()
 				nameInputEl = inp.Element
 			})
 

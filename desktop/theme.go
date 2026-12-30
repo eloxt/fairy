@@ -181,41 +181,54 @@ type ShellUI struct {
 	// registered via BindBlockingModal so Chat shortcuts (1..9, Escape) never leak through.
 	blockingModalCount atomic.Int32
 
-	// Active depth of open V6.1 DialogBase modals/alerts so nested second-layer overlays
-	// automatically step down scrim opacity instead of double-darkening.
-	modalDepth atomic.Int32
+	// Per-window active depth of open V6.1 DialogBase modals/alerts (isolated by *ui.Context)
+	// so nested second-layer overlays in the same window step down scrim opacity without
+	// affecting top-level modals opened in another window (e.g. main vs standalone).
+	modalDepthMu    sync.Mutex
+	modalDepthByCtx map[*ui.Context]int32
 }
 
-// pushModalLayer increments the active V6.1 modal depth and returns the depth BEFORE increment.
-func (sh *ShellUI) pushModalLayer() int32 {
+// pushModalLayer increments the active V6.1 modal depth for ctx and returns the depth BEFORE increment.
+func (sh *ShellUI) pushModalLayer(ctx *ui.Context) int32 {
 	if sh == nil {
 		return 0
 	}
-	return sh.modalDepth.Add(1) - 1
+	sh.modalDepthMu.Lock()
+	defer sh.modalDepthMu.Unlock()
+	if sh.modalDepthByCtx == nil {
+		sh.modalDepthByCtx = make(map[*ui.Context]int32)
+	}
+	before := sh.modalDepthByCtx[ctx]
+	sh.modalDepthByCtx[ctx] = before + 1
+	return before
 }
 
-// popModalLayer decrements the active V6.1 modal depth (clamped at 0).
-func (sh *ShellUI) popModalLayer() {
+// popModalLayer decrements the active V6.1 modal depth for ctx and deletes the entry when <= 0.
+func (sh *ShellUI) popModalLayer(ctx *ui.Context) {
 	if sh == nil {
 		return
 	}
-	for {
-		cur := sh.modalDepth.Load()
-		if cur <= 0 {
-			return
-		}
-		if sh.modalDepth.CompareAndSwap(cur, cur-1) {
-			return
-		}
+	sh.modalDepthMu.Lock()
+	defer sh.modalDepthMu.Unlock()
+	if sh.modalDepthByCtx == nil {
+		return
 	}
+	cur := sh.modalDepthByCtx[ctx]
+	if cur <= 1 {
+		delete(sh.modalDepthByCtx, ctx)
+		return
+	}
+	sh.modalDepthByCtx[ctx] = cur - 1
 }
 
-// activeModalDepth returns the current number of open V6.1 modal/alert layers.
-func (sh *ShellUI) activeModalDepth() int32 {
+// activeModalDepth returns the current number of open V6.1 modal/alert layers in ctx.
+func (sh *ShellUI) activeModalDepth(ctx *ui.Context) int32 {
 	if sh == nil {
 		return 0
 	}
-	return sh.modalDepth.Load()
+	sh.modalDepthMu.Lock()
+	defer sh.modalDepthMu.Unlock()
+	return sh.modalDepthByCtx[ctx]
 }
 
 // PushBlockingModal increments the active view-local blocking modal counter.
@@ -352,6 +365,7 @@ func NewShellUI(app *model.AppState) *ShellUI {
 		attThumbBotIDs:              make(map[string]string),
 		draftThumbBitmaps:           make(map[string]*ui.Bitmap),
 		draftThumbBotIDs:            make(map[string]string),
+		modalDepthByCtx:             make(map[*ui.Context]int32),
 	}
 	sh.StandaloneWindows = NewStandaloneWindowManager(sh)
 	sh.QuickChat = NewQuickChatManager(sh)
@@ -530,6 +544,33 @@ func (sh *ShellUI) OpenDeleteBotDialogForWindow(bot protocol.BotDTO, sourceWindo
 		sh.DeleteBotSourceWindow.Set(sourceWindowID)
 	}
 	sh.DeleteBotConfirmOpen.Set(true)
+}
+
+// ClearDeleteBotDialogForWindow clears shared Delete Bot confirmation state owned by windowID
+// (or unconditionally when windowID == "", e.g. on logout/global reset) so closing a standalone
+// window while the alert is open never locks HasBlockingModalOpen or re-pops on reopen.
+func (sh *ShellUI) ClearDeleteBotDialogForWindow(windowID string) {
+	if sh == nil {
+		return
+	}
+	if windowID != "" {
+		src := ""
+		if sh.DeleteBotSourceWindow != nil {
+			src = sh.DeleteBotSourceWindow.Peek()
+		}
+		if src != windowID {
+			return
+		}
+	}
+	if sh.DeleteBotConfirmOpen != nil && sh.DeleteBotConfirmOpen.Peek() {
+		sh.DeleteBotConfirmOpen.Set(false)
+	}
+	if sh.DeleteBotSourceWindow != nil && sh.DeleteBotSourceWindow.Peek() != "" {
+		sh.DeleteBotSourceWindow.Set("")
+	}
+	if sh.DeleteBotTarget != nil && sh.DeleteBotTarget.Peek() != nil {
+		sh.DeleteBotTarget.Set(nil)
+	}
 }
 
 func (sh *ShellUI) OpenStandaloneBotWindow(botID string) {

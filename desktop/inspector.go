@@ -589,8 +589,9 @@ func renderInspectorForBot(
 							})
 						})
 
-					ui.Popover(avatarBtn, hero.pickerOpen, func(panel ui.Element) {
+					ui.PopoverBase(avatarBtn, hero.pickerOpen, func(panel ui.Element) {
 						panel.Label("选择头像与颜色").Style(
+							s.Direction(s.Vertical),
 							s.Width(332),
 							s.Padding(14),
 							s.Gap(10),
@@ -598,7 +599,7 @@ func renderInspectorForBot(
 							s.Background(elevatedSurfaceColor()),
 							s.BorderWidth(0.5),
 							s.BorderColor(hairlineDefaultColor()),
-							elevation2Shadow(),
+							elevation3Shadow(),
 							popoverMotionAttr(),
 						)
 						renderBot3DAppearancePicker(

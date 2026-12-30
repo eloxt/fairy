@@ -390,7 +390,7 @@ func TestHeadlessV216_InspectorPersistentHeroMemoryPruningSchedulesAndBotMCP(t *
 	if err := tt.Click("更换头像与颜色"); err != nil {
 		t.Fatalf("open Hero Popover on Memory tab: %v", err)
 	}
-	tt.Frame()
+	tt.Advance(180 * time.Millisecond)
 	if popRect, ok := tt.Find("选择头像与颜色"); !ok || popRect.W < 328 || popRect.W > 336 {
 		t.Fatalf("expected 332px V5.10 Hero Avatar Popover, got ok=%v rect=%+v", ok, popRect)
 	}

@@ -537,7 +537,7 @@ func renderCommandPalette(sh *ShellUI) {
 						s.Hover(s.Background(hoverSurfaceColor())),
 					))
 				list.KeepFocus()
-				list.Label(label).Style(s.Width(s.Fill), s.Height(listHeight), s.MinHeight(0), s.Padding(6))
+				list.Label(label).Style(s.Width(s.Fill), s.Grow(1), s.MaxHeight(listHeight), s.MinHeight(0), s.Padding(6))
 			})
 
 			// 28px keyboard shortcut hint footer bar

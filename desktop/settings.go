@@ -579,6 +579,7 @@ func renderAccountTab(sh *ShellUI) {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 				modalField("当前密码", func() {
 					curPwdEl = ui.TextInput(curPwd).Password(true).Placeholder("输入当前密码").Label("当前密码").Style(modalInputStyle())
+					curPwdEl.Focus()
 				})
 				modalField("新密码", func() {
 					ui.TextInput(newPwd).Password(true).Placeholder("至少 8 位字符").Label("新密码").Style(modalInputStyle())

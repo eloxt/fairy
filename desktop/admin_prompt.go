@@ -1097,9 +1097,10 @@ func renderAdminSystemPromptSection(sh *ShellUI) {
 			})
 		},
 		FooterSecondary: func() {
-			ghostActionBtnDisabled(sh, "取消", nil, resettingSig, func() {
+			cancelBtn := ghostActionBtnDisabled(sh, "取消", nil, resettingSig, func() {
 				resetModalOpen.Set(false)
 			})
+			cancelBtn.Focus()
 		},
 		FooterPrimary: func() {
 			primaryActionBtnDyn(sh, "恢复并保存", func() string {

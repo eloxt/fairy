@@ -49,7 +49,7 @@ func renderDeJargonizedEndpointField(
 					return "服务地址（支持本地或内网 HTTP）"
 				}
 				return "服务地址（HTTPS）"
-			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+			}).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(modalLabelColor()))
 
 			inp := ui.TextInput(endpointSig).
 				Placeholder(func() string {
@@ -59,7 +59,7 @@ func renderDeJargonizedEndpointField(
 					return "https://example.com/service"
 				}).
 				Label(inputLabel)
-			inp.Style(s.Width(s.Fill))
+			inp.Style(modalInputStyle())
 		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
@@ -103,8 +103,24 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 	modalSaving := ui.NewSignal(false)
 	modalTesting := ui.NewSignal(false)
 	modalDeleting := ui.NewSignal(false)
+	modalBusyGuard := ui.NewSignal(false)
 	modalErr := ui.NewSignal("")
 	modalTestOK := ui.NewSignal("")
+
+	setModalSaving := func(v bool) {
+		modalSaving.Set(v)
+		modalBusyGuard.Set(v || modalDeleting.Peek())
+	}
+	setModalDeleting := func(v bool) {
+		modalDeleting.Set(v)
+		modalBusyGuard.Set(modalSaving.Peek() || v)
+	}
+	clearModalBusy := func() {
+		modalSaving.Set(false)
+		modalTesting.Set(false)
+		modalDeleting.Set(false)
+		modalBusyGuard.Set(false)
+	}
 
 	deleteConfirmOpen := ui.NewSignal(false)
 
@@ -151,9 +167,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		editBaseline = nil
 		deleteConfirmOpen.Set(false)
 		modalOpen.Set(false)
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalDeleting.Set(false)
+		clearModalBusy()
 		modalErr.Set("")
 		modalTestOK.Set("")
 		authSecretSig.Set("")
@@ -171,9 +185,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 				return
 			}
 			connModalGen++
-			modalSaving.Set(false)
-			modalTesting.Set(false)
-			modalDeleting.Set(false)
+			clearModalBusy()
 			modalErr.Set("")
 			modalTestOK.Set("")
 			authSecretSig.Set("")
@@ -194,9 +206,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		authHeaderSig.Set("X-API-Key")
 		authSecretSig.Set("")
 		customHeadersSig.Set("")
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalDeleting.Set(false)
+		clearModalBusy()
 		modalErr.Set("")
 		modalTestOK.Set("")
 		modalOpen.Set(true)
@@ -224,9 +234,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		}
 		authSecretSig.Set("")
 		customHeadersSig.Set("")
-		modalSaving.Set(false)
-		modalTesting.Set(false)
-		modalDeleting.Set(false)
+		clearModalBusy()
 		modalErr.Set("")
 		modalTestOK.Set("")
 		modalOpen.Set(true)
@@ -354,7 +362,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		startUID := currentAccountID()
 		sessCtx := sh.App.SessionContext()
 		modalErr.Set("")
-		modalSaving.Set(true)
+		setModalSaving(true)
 		go func() {
 			saved, err := saveOrUpdate(sessCtx, isEdit, targetID, name, endpoint, allowPriv, authType, headerName, secret, headers)
 			var (
@@ -372,7 +380,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 				if !alive.Load() || connModalGen != gen || currentAccountID() != startUID {
 					return
 				}
-				modalSaving.Set(false)
+				setModalSaving(false)
 				if err != nil {
 					modalErr.Set(formatAdminAPIError(err))
 					return
@@ -481,7 +489,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 		Open:       modalOpen,
 		Size:       ModalSizeMD,
 		Scrollable: true,
-		Saving:     modalSaving,
+		Saving:     modalBusyGuard,
 		A11yLabel:  dialogA11yLabel,
 		Title: func() string {
 			if modalMode.Get() == "edit" {
@@ -490,8 +498,9 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 			return createTitle
 		},
 		Body: func(_ ui.Element) {
-			ui.Field("连接名称", func() {
-				ui.TextInput(nameSig).Placeholder("例如：公司知识库").Label("连接名称").Style(s.Width(s.Fill))
+			modalField("连接名称", func() {
+				inp := ui.TextInput(nameSig).Placeholder("例如：公司知识库").Label("连接名称").Style(modalInputStyle())
+				inp.Focus()
 			})
 
 			renderDeJargonizedEndpointField(
@@ -501,7 +510,7 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 				"允许访问本地或内网地址",
 			)
 
-			ui.Field("认证方式", func() {
+			modalField("认证方式", func() {
 				ui.SelectNamed(authTypeSig, []string{
 					string(protocol.MCPAuthNone),
 					string(protocol.MCPAuthBearer),
@@ -521,20 +530,20 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 				}
 				switch at {
 				case protocol.MCPAuthBearer:
-					ui.Field("Bearer Token", func() {
-						ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("Bearer Token").Style(s.Width(s.Fill))
+					modalField("Bearer Token", func() {
+						ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("Bearer Token").Style(modalInputStyle())
 					})
 				case protocol.MCPAuthAPIKey:
 					ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-						ui.Field("Header 名称", func() {
-							ui.TextInput(authHeaderSig).Placeholder("X-API-Key").Label("Header 名称").Style(s.Width(s.Fill))
+						modalField("Header 名称", func() {
+							ui.TextInput(authHeaderSig).Placeholder("X-API-Key").Label("Header 名称").Style(modalInputStyle())
 						})
-						ui.Field("API Key", func() {
-							ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("API Key").Style(s.Width(s.Fill))
+						modalField("API Key", func() {
+							ui.TextInput(authSecretSig).Password(true).Placeholder(secPlaceholder).Label("API Key").Style(modalInputStyle())
 						})
 					})
 				case protocol.MCPAuthCustomHeaders:
-					ui.Field("自定义请求头（每行 Header: Value）", func() {
+					modalField("自定义请求头（每行 Header: Value）", func() {
 						ph := "X-Workspace-ID: team-1"
 						if hasSec {
 							ph = "已加密保存（留空保持不变）"
@@ -614,14 +623,14 @@ func mountSharedMCPModal(sh *ShellUI, cfg mcpModalConfig) mcpModalController {
 				gen := connModalGen
 				startUID := currentAccountID()
 				sessCtx := sh.App.SessionContext()
-				modalDeleting.Set(true)
+				setModalDeleting(true)
 				go func(serverID, serverName string) {
 					err := sh.App.DeleteBotMCPServer(sessCtx, cfg.BotID, serverID)
 					sh.App.RunOnUI(func() {
 						if !alive.Load() || connModalGen != gen || currentAccountID() != startUID {
 							return
 						}
-						modalDeleting.Set(false)
+						setModalDeleting(false)
 						if err != nil {
 							modalErr.Set(formatAdminAPIError(err))
 							return

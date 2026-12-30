@@ -80,8 +80,9 @@ func modalScrimColor(nested bool) s.Color {
 }
 
 const (
-	modalEnterScale float32 = 0.96
-	modalExitScale  float32 = 0.97
+	modalEnterScale   float32 = 0.96
+	modalExitScale    float32 = 0.97
+	popoverEnterScale float32 = 0.96
 )
 
 // modalMotionAttr applies the V6.1 enter (200ms) / exit (140ms) modal & alert animation.
@@ -116,21 +117,35 @@ func modalMotionAttr() s.Attr {
 	})
 }
 
-// popoverMotionAttr applies the V6.1 160ms fade enter/exit transition for anchored popovers.
-// Keeps horizontal/vertical geometry stable from frame 1 so fixed-width popovers (e.g. 332px Hero picker)
-// never shift swatch row coordinates or clip hit-test bounds during enter animation.
+// popoverMotionAttr applies the V6.1 160ms fade + subtle scale/slide enter/exit transition
+// for anchored popovers, degrading Pose cleanly to pure opacity fade under ReduceMotion.
 func popoverMotionAttr() s.Attr {
-	return s.Of(
-		ui.Animate(&ui.Transition{
-			Opacity:      true,
-			Flip:         true,
-			Animation:    ui.Animation{Duration: 160 * time.Millisecond, Ease: easePop},
-			ExitDuration: 120 * time.Millisecond,
-			ExitEase:     easeGlide,
-		}),
-		s.Enter(s.Opacity(0)),
-		s.Exit(s.Opacity(0)),
-	)
+	ctx := ui.Current()
+	return s.Dynamic(func() s.Attr {
+		if ctx != nil && ctx.Preferences().ReduceMotion {
+			return s.Of(
+				ui.Animate(&ui.Transition{
+					Opacity:      true,
+					Animation:    ui.Animation{Duration: 160 * time.Millisecond, Ease: easePop},
+					ExitDuration: 120 * time.Millisecond,
+					ExitEase:     easeGlide,
+				}),
+				s.Enter(s.Opacity(0)),
+				s.Exit(s.Opacity(0)),
+			)
+		}
+		return s.Of(
+			ui.Animate(&ui.Transition{
+				Opacity:      true,
+				Pose:         true,
+				Animation:    ui.Animation{Duration: 160 * time.Millisecond, Ease: easePop},
+				ExitDuration: 120 * time.Millisecond,
+				ExitEase:     easeGlide,
+			}),
+			s.Enter(s.Opacity(0), s.Scale(popoverEnterScale), s.Y(-4)),
+			s.Exit(s.Opacity(0), s.Scale(popoverEnterScale), s.Y(-4)),
+		)
+	})
 }
 
 // modalWellBgColor returns the recessed well background inside Layer 4 modals.
@@ -541,9 +556,9 @@ func fairyModal(sh *ShellUI, spec ModalSpec) {
 
 	ui.DialogBase(spec.Open, func(backdrop, panel ui.Element) {
 		ctx := ui.Current()
-		depthBefore := sh.pushModalLayer()
+		depthBefore := sh.pushModalLayer(ctx)
 		ui.OnCleanup(func() {
-			sh.popModalLayer()
+			sh.popModalLayer(ctx)
 		})
 		nested := spec.IsNested || depthBefore > 0
 
@@ -633,8 +648,8 @@ func fairyModal(sh *ShellUI, spec ModalSpec) {
 									spec.Open.Set(false)
 								}
 							})
-							// Keep TabStop off initial focus path so opening a modal focuses its first input rather than ×.
-							closeBtn.TabStop(false)
+							// Keep close button keyboard-accessible (default TabStop); form modals explicitly
+							// call .Focus() on their first editable control so initial focus never lands on ×.
 							if spec.Saving != nil {
 								closeBtn.Disabled(spec.Saving)
 							}
@@ -772,11 +787,16 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 				return
 			}
 			if !on && prev {
+				// Button-initiated closes (Primary / Cancel / LeftAction / SingleButton) always
+				// proceed even if OnPrimary synchronously flips spec.Saving to true.
+				if handledByButton.Swap(false) {
+					return
+				}
 				if spec.Saving != nil && spec.Saving.Peek() {
 					spec.Open.Set(true)
 					return
 				}
-				if !handledByButton.Swap(false) && spec.OnDismiss != nil {
+				if spec.OnDismiss != nil {
 					spec.OnDismiss()
 				}
 			}
@@ -785,9 +805,9 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 
 	ui.DialogBase(spec.Open, func(backdrop, panel ui.Element) {
 		ctx := ui.Current()
-		depthBefore := sh.pushModalLayer()
+		depthBefore := sh.pushModalLayer(ctx)
 		ui.OnCleanup(func() {
-			sh.popModalLayer()
+			sh.popModalLayer(ctx)
 		})
 		nested := spec.IsNested || depthBefore > 0
 
@@ -913,6 +933,7 @@ func fairyAlert(sh *ShellUI, spec AlertSpec) {
 							spec.OnCancel()
 						}
 					})
+					defaultFocusEl = okBtn
 					okBtn.Focus()
 					return
 				}

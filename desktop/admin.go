@@ -1475,11 +1475,13 @@ func renderAdminModelsTab(sh *ShellUI) {
 
 	openEmbModal := func() {
 		embModalGen++
+		embSavedNoteGen.Add(1)
 		cfg := sh.App.AdminEmbeddingConfig.Peek()
 		embModalWasConfigured.Set(isEmbeddingConfigConfigured(cfg))
 		hydrateEmbForm(cfg)
 		embErr.Set("")
 		embTestOKNote.Set("")
+		embSavedNote.Set("")
 		embPageErr.Set("")
 		embSaving.Set(false)
 		embTesting.Set(false)
@@ -2198,10 +2200,11 @@ func renderAdminModelsTab(sh *ShellUI) {
 								return "默认：" + providerDefaultBaseURL(modelProviderFromIndex(providerIdx.Get()))
 							}).Style(s.FontSize(11), s.TextColor(textTertiaryColor()), s.SingleLine(true))
 						})
-						ui.TextInput(baseURL).
+						baseURLInput := ui.TextInput(baseURL).
 							Placeholder("留空使用官方默认地址").
 							Label("Base URL").
 							Style(s.Width(s.Fill))
+						baseURLInput.Focus()
 					})
 
 					ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
@@ -2615,6 +2618,7 @@ func renderAdminModelsTab(sh *ShellUI) {
 			return "配置决策模型"
 		},
 		Body: func(_ ui.Element) {
+			didFocusDec := false
 			ui.Field("协议格式", func() {
 				ui.SelectNamed(decProtocol, []string{
 					string(protocol.DecisionProtocolOpenAI),
@@ -2635,10 +2639,14 @@ func renderAdminModelsTab(sh *ShellUI) {
 			ui.Field("Base URL", func() {
 				ui.Dynamic(func() {
 					proto := protocol.DecisionProtocol(strings.TrimSpace(decProtocol.Get()))
-					ui.TextInput(decBaseURL).
+					inp := ui.TextInput(decBaseURL).
 						Placeholder(decisionProtocolDefaultBaseURL(proto)).
 						Label("决策模型 Base URL").
 						Style(s.Width(s.Fill))
+					if !didFocusDec {
+						didFocusDec = true
+						inp.Focus()
+					}
 				})
 			})
 
@@ -2742,7 +2750,8 @@ func renderAdminModelsTab(sh *ShellUI) {
 				})
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Field("向量模型名", func() {
-						ui.TextInput(embModelID).Placeholder("text-embedding-3-small").Label("向量模型名").Style(s.Width(s.Fill))
+						embModelInput := ui.TextInput(embModelID).Placeholder("text-embedding-3-small").Label("向量模型名").Style(s.Width(s.Fill))
+						embModelInput.Focus()
 					})
 				})
 			})
@@ -3467,11 +3476,13 @@ func renderAdminSettingsTab(sh *ShellUI) {
 
 	openWSModal := func() {
 		wsModalGen++
+		wsSavedNoteGen.Add(1)
 		cfg := currentWebSearchConfig(sh, true)
 		wsModalWasConfigured.Set(isWebSearchConfigured(cfg))
 		hydrateWSModal(cfg)
 		wsModalErr.Set("")
 		wsTestNote.Set("")
+		wsSavedNote.Set("")
 		wsPageErr.Set("")
 		wsSaving.Set(false)
 		wsTesting.Set(false)
@@ -4945,6 +4956,7 @@ func renderAdminSettingsTab(sh *ShellUI) {
 			return "配置联网搜索"
 		},
 		Body: func(_ ui.Element) {
+			didFocusWS := false
 			// Row 1: API Key (full width, single placeholder)
 			ui.Field("API Key", func() {
 				ui.Dynamic(func() {
@@ -4954,11 +4966,15 @@ func renderAdminSettingsTab(sh *ShellUI) {
 					if cfg != nil {
 						masked = cfg.APIKeyMasked
 					}
-					ui.TextInput(wsAPIKeySig).
+					inp := ui.TextInput(wsAPIKeySig).
 						Password(true).
 						Placeholder(secretInputPlaceholder(hasKey, masked, "输入 Exa API Key")).
 						Label("联网搜索 API Key").
 						Style(s.Width(s.Fill))
+					if !didFocusWS {
+						didFocusWS = true
+						inp.Focus()
+					}
 				})
 			})
 

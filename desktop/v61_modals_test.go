@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/eloxt/fairy/desktop/model"
 	"github.com/eloxt/fairy/shared/protocol"
@@ -184,7 +185,7 @@ func TestV61_ModalPrimitives_SavingGuardNestedScrimAndSizing(t *testing.T) {
 		t.Fatalf("modalViewportWidth(900, 680) = %v, want 680", got)
 	}
 
-	if sh.HasBlockingModalOpen() || sh.activeModalDepth() != 0 {
+	if sh.HasBlockingModalOpen() || sh.activeModalDepth(ttCtx) != 0 {
 		t.Fatalf("expected depth=0 and no blocking modal initially")
 	}
 
@@ -193,8 +194,8 @@ func TestV61_ModalPrimitives_SavingGuardNestedScrimAndSizing(t *testing.T) {
 		t.Fatalf("open parent: %v", err)
 	}
 	tt.Frame()
-	if !sh.HasBlockingModalOpen() || sh.activeModalDepth() != 1 {
-		t.Fatalf("expected blocking=true depth=1, got blocking=%v depth=%d", sh.HasBlockingModalOpen(), sh.activeModalDepth())
+	if !sh.HasBlockingModalOpen() || sh.activeModalDepth(ttCtx) != 1 {
+		t.Fatalf("expected blocking=true depth=1, got blocking=%v depth=%d", sh.HasBlockingModalOpen(), sh.activeModalDepth(ttCtx))
 	}
 
 	// Open nested alert -> depth 2.
@@ -202,13 +203,13 @@ func TestV61_ModalPrimitives_SavingGuardNestedScrimAndSizing(t *testing.T) {
 		t.Fatalf("open nested: %v", err)
 	}
 	tt.Frame()
-	if sh.activeModalDepth() != 2 {
-		t.Fatalf("expected activeModalDepth=2 while nested alert open, got %d", sh.activeModalDepth())
+	if sh.activeModalDepth(ttCtx) != 2 {
+		t.Fatalf("expected activeModalDepth=2 while nested alert open, got %d", sh.activeModalDepth(ttCtx))
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(200 * time.Millisecond)
-	if sh.activeModalDepth() != 1 {
-		t.Fatalf("expected activeModalDepth=1 after closing nested alert, got %d", sh.activeModalDepth())
+	if sh.activeModalDepth(ttCtx) != 1 {
+		t.Fatalf("expected activeModalDepth=1 after closing nested alert, got %d", sh.activeModalDepth(ttCtx))
 	}
 
 	// Engage saving guard -> Escape, backdrop click, xmark, and Cancel are ALL refused!
@@ -230,9 +231,9 @@ func TestV61_ModalPrimitives_SavingGuardNestedScrimAndSizing(t *testing.T) {
 	tt.Frame()
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(200 * time.Millisecond)
-	if openParent.Peek() || sh.HasBlockingModalOpen() || sh.activeModalDepth() != 0 {
+	if openParent.Peek() || sh.HasBlockingModalOpen() || sh.activeModalDepth(ttCtx) != 0 {
 		t.Fatalf("expected parent closed & depth=0 after saving cleared, open=%v blocking=%v depth=%d",
-			openParent.Peek(), sh.HasBlockingModalOpen(), sh.activeModalDepth())
+			openParent.Peek(), sh.HasBlockingModalOpen(), sh.activeModalDepth(ttCtx))
 	}
 
 	assertV61ReactiveClean(t, tt, "V61_ModalPrimitives")
@@ -572,7 +573,7 @@ func TestV61_BusinessRegressions_S3WarningAlertSpotlightAndChatZeroHit(t *testin
 					Region:   "us-east-1",
 				},
 			}))
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/messages/search":
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/search/messages":
 			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{
 				Hits: nil,
 			}))
@@ -657,17 +658,36 @@ func TestV61_BusinessRegressions_S3WarningAlertSpotlightAndChatZeroHit(t *testin
 		t.Fatalf("C-17: S3 unverified warning alert must activate BindBlockingModal")
 	}
 
-	// Clicking "先测试连接" closes alert and fires S3 test request!
+	// Pressing Enter on C-17 Warning alert must trigger safe Cancel (NOT "仍要保存").
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(200 * time.Millisecond)
+	if tt.HasText("当前对象存储配置尚未测试通过，仍要保存吗？") {
+		t.Fatalf("C-17: Enter must dismiss warning via Cancel button")
+	}
+	if saveCalls.Load() != 0 || testCalls.Load() != 0 {
+		t.Fatalf("C-17: Enter on warning alert must NOT save or test, save=%d test=%d", saveCalls.Load(), testCalls.Load())
+	}
+
+	// Re-open C-17 warning -> click "先测试连接" -> closes alert and fires S3 test request!
+	if err := tt.Click("保存配置"); err != nil {
+		t.Fatalf("re-open C-17 warning: %v", err)
+	}
+	tt.Frame()
 	if err := tt.Click("先测试连接"); err != nil {
 		t.Fatalf("click 先测试连接: %v", err)
 	}
+	probeOK := false
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if testCalls.Load() >= 1 && tt.HasText("对象存储连接测试通过") {
+		if testCalls.Load() >= 1 && tt.HasText("读写删探针已通过") {
+			probeOK = true
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	if !probeOK {
+		t.Fatalf("C-17: timed out waiting for S3 probe success text 读写删探针已通过, testCalls=%d texts=%v", testCalls.Load(), tt.Texts())
 	}
 	if testCalls.Load() != 1 || saveCalls.Load() != 0 {
 		t.Fatalf("C-17: 先测试连接 must fire test (got %d) and not save (got %d)", testCalls.Load(), saveCalls.Load())
@@ -796,4 +816,622 @@ func TestV61_BusinessRegressions_S3WarningAlertSpotlightAndChatZeroHit(t *testin
 	tt.Frame()
 
 	assertV61ReactiveClean(t, tt, "V61_BusinessRegressions")
+}
+
+// =========================================================================
+// V6.1 R2 Defect Closure Regression Tests (P1-1 ~ P1-5, C-02, P2-7)
+// =========================================================================
+
+type v61FakeStandaloneHandle struct {
+	destroyed bool
+}
+
+func (h *v61FakeStandaloneHandle) Show()               {}
+func (h *v61FakeStandaloneHandle) Focus()              {}
+func (h *v61FakeStandaloneHandle) Close()              { h.destroyed = true }
+func (h *v61FakeStandaloneHandle) IsDestroyed() bool   { return h.destroyed }
+func (h *v61FakeStandaloneHandle) SetTitle(_ string)   {}
+
+// TestV61_R2_P1_1_StandaloneCloseClearsDeleteBotDialog verifies that closing a standalone window
+// while DeleteBotConfirmOpen is active cleans up shared DeleteBot state, releases HasBlockingModalOpen,
+// and prevents ghost re-popup when reopening the standalone window.
+func TestV61_R2_P1_1_StandaloneCloseClearsDeleteBotDialog(t *testing.T) {
+	sh := newTestShell(t)
+	bot := protocol.BotDTO{ID: "bot-standalone-1", Name: "研究助手", IsDefault: false}
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-main", Name: "Fairy", IsDefault: true},
+		bot,
+	})
+	sh.App.SelectedBotID.Set("bot-main")
+	winID := "standalone:" + bot.ID
+
+	// 1. Mount standalone window tree with renderDeleteBotDialog and simulate unmount on window close.
+	mounted := ui.NewSignal(true)
+	tt := ui.NewTester(func() {
+		ui.Show(mounted, func() {
+			renderDeleteBotDialog(sh, winID)
+		})
+	}, 760, 620)
+	tt.Frame()
+
+	sh.OpenDeleteBotDialogForWindow(bot, winID)
+	tt.Frame()
+	if !sh.DeleteBotConfirmOpen.Peek() || !sh.HasBlockingModalOpen() || !tt.HasText("删除助手「研究助手」？") {
+		t.Fatalf("P1-1: expected standalone delete bot alert open and blocking")
+	}
+
+	// Simulate standalone window closing (unmounting its root tree).
+	mounted.Set(false)
+	tt.Advance(220 * time.Millisecond)
+
+	if sh.DeleteBotConfirmOpen.Peek() {
+		t.Fatalf("P1-1: DeleteBotConfirmOpen must be cleared when standalone window closes")
+	}
+	if sh.DeleteBotSourceWindow.Peek() != "" || sh.DeleteBotTarget.Peek() != nil {
+		t.Fatalf("P1-1: DeleteBotSourceWindow=%q DeleteBotTarget=%v must be cleared",
+			sh.DeleteBotSourceWindow.Peek(), sh.DeleteBotTarget.Peek())
+	}
+	if sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-1: HasBlockingModalOpen must return false after standalone window closes")
+	}
+
+	// Reopening the standalone window must NOT ghost-reopen the delete confirmation dialog.
+	mounted.Set(true)
+	tt.Frame()
+	if tt.HasText("删除助手「研究助手」？") || sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-1: reopening standalone window must NOT ghost-pop delete confirmation dialog")
+	}
+
+	// 2. Also verify StandaloneWindowManager onClosed / CloseForBot / CloseAll paths clear DeleteBot state.
+	var lastOnClosed func()
+	sh.StandaloneWindows.Factory = func(_ mygo.WindowOptions, onClosed func()) StandaloneWindowHandle {
+		lastOnClosed = onClosed
+		return &v61FakeStandaloneHandle{}
+	}
+	if !sh.StandaloneWindows.OpenOrFocus(bot.ID) {
+		t.Fatalf("P1-1: OpenOrFocus failed")
+	}
+	sh.OpenDeleteBotDialogForWindow(bot, winID)
+	if !sh.DeleteBotConfirmOpen.Peek() || !sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-1: expected delete bot dialog open before manager onClosed")
+	}
+	lastOnClosed()
+	if sh.DeleteBotConfirmOpen.Peek() || sh.DeleteBotSourceWindow.Peek() != "" || sh.DeleteBotTarget.Peek() != nil || sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-1: StandaloneWindowManager.onClosed must clear DeleteBot state")
+	}
+
+	if !sh.StandaloneWindows.OpenOrFocus(bot.ID) {
+		t.Fatalf("P1-1: second OpenOrFocus failed")
+	}
+	sh.OpenDeleteBotDialogForWindow(bot, winID)
+	sh.StandaloneWindows.CloseForBot(bot.ID)
+	if sh.DeleteBotConfirmOpen.Peek() || sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-1: CloseForBot must clear DeleteBot state")
+	}
+
+	if !sh.StandaloneWindows.OpenOrFocus(bot.ID) {
+		t.Fatalf("P1-1: third OpenOrFocus failed")
+	}
+	sh.OpenDeleteBotDialogForWindow(bot, winID)
+	sh.StandaloneWindows.CloseAll()
+	if sh.DeleteBotConfirmOpen.Peek() || sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-1: CloseAll must clear DeleteBot state")
+	}
+
+	assertV61ReactiveClean(t, tt, "V61_R2_P1_1_StandaloneDeleteBot")
+}
+
+// TestV61_R2_P1_2_FormModalsFocusFirstInputNotClose verifies that opening A-07 (schedule edit)
+// and B-04 (MCP add/edit) focuses the first editable input rather than the header × button,
+// so pressing Space or Enter never accidentally closes the modal.
+func TestV61_R2_P1_2_FormModalsFocusFirstInputNotClose(t *testing.T) {
+	sh := newTestShell(t)
+	now := time.Now().UTC()
+	nextRun := now.Add(2 * time.Hour)
+	sh.App.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", Name: "Fairy", IsDefault: true},
+	})
+	sh.App.SelectedBotID.Set("bot-1")
+	sh.App.Schedules.Set(protocol.ListSchedulesResponse{
+		Active: []protocol.ScheduleDTO{
+			{
+				ID:          "sc-1",
+				BotID:       "bot-1",
+				Status:      protocol.ScheduleStatusActive,
+				Kind:        protocol.ScheduleKindOnce,
+				Instruction: "每天提醒我喝水",
+				NextRunAt:   &nextRun,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+		},
+	})
+
+	// 1. A-07 Schedule Detail Edit Modal
+	bot := protocol.BotDTO{ID: "bot-1", Name: "Fairy", IsDefault: true}
+	bindings := mainWindowChatBindings(sh)
+	ttSched := ui.NewTester(func() {
+		renderInspectorSchedulesTab(sh, bot, bindings)
+	}, 900, 700)
+	ttSched.Frame()
+
+	if err := ttSched.Click("每天提醒我喝水"); err != nil {
+		t.Fatalf("P1-2 A-07 open schedule detail: %v", err)
+	}
+	ttSched.Frame()
+	if !ttSched.HasText("提醒详情") || !sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-2 A-07: expected 提醒详情 modal open, texts=%v", ttSched.Texts())
+	}
+	// Space and Enter must type into TextArea (NOT activate header × to close modal).
+	ttSched.Key(0, ui.KeySpace)
+	ttSched.Key(0, ui.KeyEnter)
+	ttSched.Frame()
+	if !ttSched.HasText("提醒详情") || !sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-2 A-07: Space/Enter after open must NOT close modal (focus must not be on ×)")
+	}
+	ttSched.Key(0, ui.KeyEscape)
+	ttSched.Advance(220 * time.Millisecond)
+	assertV61ReactiveClean(t, ttSched, "V61_R2_P1_2_A07")
+
+	// 2. B-04 Shared MCP Add Modal (personal & bot scope)
+	var ctrl mcpModalController
+	ttMCP := ui.NewTester(func() {
+		ctrl = mountSharedMCPModal(sh, mcpModalConfig{
+			Scope: mcpModalScopeBot,
+			BotID: "bot-1",
+		})
+	}, 900, 700)
+	ttMCP.Frame()
+
+	ctrl.OpenCreate()
+	ttMCP.Frame()
+	if !ttMCP.HasText("添加专属外部连接") || !sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-2 B-04: expected 添加专属外部连接 modal open, texts=%v", ttMCP.Texts())
+	}
+	ttMCP.Key(0, ui.KeySpace)
+	ttMCP.Key(0, ui.KeyEnter)
+	ttMCP.Frame()
+	if !ttMCP.HasText("添加专属外部连接") || !sh.HasBlockingModalOpen() {
+		t.Fatalf("P1-2 B-04: Space/Enter after open must NOT close modal (focus must not be on ×)")
+	}
+	ttMCP.Key(0, ui.KeyEscape)
+	ttMCP.Advance(220 * time.Millisecond)
+	assertV61ReactiveClean(t, ttMCP, "V61_R2_P1_2_B04")
+}
+
+// TestV61_R2_P1_3_ModalDepthIsolatedPerWindowContext verifies that ShellUI.modalDepthByCtx
+// isolates modal nesting depth per *ui.Context so an open modal in Window A never downgrades
+// the scrim of a top-level modal opened in Window B, while nested modals in the same window do.
+func TestV61_R2_P1_3_ModalDepthIsolatedPerWindowContext(t *testing.T) {
+	sh := newTestShell(t)
+
+	openA1 := ui.NewSignal(false)
+	openA2 := ui.NewSignal(false)
+	openB1 := ui.NewSignal(false)
+
+	var ctxA, ctxB *ui.Context
+	var depthSeenA1, depthSeenA2, depthSeenB1 atomic.Int32
+
+	ttA := ui.NewTester(func() {
+		if ctxA == nil {
+			ctxA = ui.Current()
+		}
+		fairyModal(sh, ModalSpec{
+			Open:  openA1,
+			Size:  ModalSizeSM,
+			Title: "窗口A一层",
+			Body: func(_ ui.Element) {
+				depthSeenA1.Store(sh.activeModalDepth(ui.Current()))
+			},
+		})
+		fairyAlert(sh, AlertSpec{
+			Open:        openA2,
+			Severity:    AlertConfirm,
+			Title:       "窗口A二层",
+			CancelLabel: "取消",
+			OnPrimary:   func() {},
+		})
+	}, 800, 600)
+
+	ttB := ui.NewTester(func() {
+		if ctxB == nil {
+			ctxB = ui.Current()
+		}
+		fairyModal(sh, ModalSpec{
+			Open:  openB1,
+			Size:  ModalSizeSM,
+			Title: "窗口B一层",
+			Body: func(_ ui.Element) {
+				depthSeenB1.Store(sh.activeModalDepth(ui.Current()))
+			},
+		})
+	}, 800, 600)
+
+	ttA.Frame()
+	ttB.Frame()
+	if ctxA == nil || ctxB == nil || ctxA == ctxB {
+		t.Fatalf("P1-3: expected two distinct *ui.Context instances")
+	}
+
+	// Open first-layer modal in Window A -> depth(A)=1, depth(B)=0.
+	openA1.Set(true)
+	ttA.Frame()
+	if sh.activeModalDepth(ctxA) != 1 || sh.activeModalDepth(ctxB) != 0 {
+		t.Fatalf("P1-3: expected depthA=1 depthB=0, got %d / %d", sh.activeModalDepth(ctxA), sh.activeModalDepth(ctxB))
+	}
+
+	// Open first-layer modal in Window B while Window A has a modal open ->
+	// Window B MUST still be depth 1 (depthBefore == 0 => top-level scrim, NOT nested!).
+	openB1.Set(true)
+	ttB.Frame()
+	if sh.activeModalDepth(ctxA) != 1 || sh.activeModalDepth(ctxB) != 1 {
+		t.Fatalf("P1-3: cross-window first modal must remain depth 1, got depthA=%d depthB=%d",
+			sh.activeModalDepth(ctxA), sh.activeModalDepth(ctxB))
+	}
+	if depthSeenA1.Load() != 1 || depthSeenB1.Load() != 1 {
+		t.Fatalf("P1-3: expected both first-layer modals to see depth 1, got A=%d B=%d",
+			depthSeenA1.Load(), depthSeenB1.Load())
+	}
+
+	// Open second-layer alert in Window A -> depth(A)=2, depth(B)=1.
+	openA2.Set(true)
+	ttA.Frame()
+	depthSeenA2.Store(sh.activeModalDepth(ctxA))
+	if depthSeenA2.Load() != 2 || sh.activeModalDepth(ctxB) != 1 {
+		t.Fatalf("P1-3: same-window nested alert must reach depth 2 in A only, got A=%d B=%d",
+			depthSeenA2.Load(), sh.activeModalDepth(ctxB))
+	}
+
+	// Close all modals -> both map entries deleted (zero map leak).
+	openA2.Set(false)
+	openA1.Set(false)
+	openB1.Set(false)
+	ttA.Advance(220 * time.Millisecond)
+	ttB.Advance(220 * time.Millisecond)
+
+	sh.modalDepthMu.Lock()
+	remainingEntries := len(sh.modalDepthByCtx)
+	sh.modalDepthMu.Unlock()
+	if remainingEntries != 0 {
+		t.Fatalf("P1-3: modalDepthByCtx leaked %d entries after closing all modals", remainingEntries)
+	}
+
+	assertV61ReactiveClean(t, ttA, "V61_R2_P1_3_WinA")
+	assertV61ReactiveClean(t, ttB, "V61_R2_P1_3_WinB")
+}
+
+// TestV61_R2_P1_4_FairyAlertSavingOnPrimaryAndSingleButtonBackdropRefocus verifies:
+// 1. fairyAlert with OnPrimary synchronously setting Saving=true closes cleanly without sticking open
+//    and without firing OnDismiss, while Esc is still blocked when Saving=true.
+// 2. Single-button alert (isSingle == true) assigns defaultFocusEl = okBtn so clicking the backdrop
+//    re-focuses okBtn and Enter subsequently closes the alert.
+func TestV61_R2_P1_4_FairyAlertSavingOnPrimaryAndSingleButtonBackdropRefocus(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+
+	savingOpen := ui.NewSignal(false)
+	savingSig := ui.NewSignal(false)
+	singleOpen := ui.NewSignal(false)
+
+	var primaryCalls, dismissCalls, singleCancelCalls atomic.Int32
+
+	tt := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			ui.Button("开同步保存确认").OnClick(func() {
+				savingSig.Set(false)
+				savingOpen.Set(true)
+			})
+			ui.Button("开单按钮拦截").OnClick(func() {
+				singleOpen.Set(true)
+			})
+		})
+
+		fairyAlert(sh, AlertSpec{
+			Open:         savingOpen,
+			Severity:     AlertDestructive,
+			Title:        "确认执行同步保存？",
+			Message:      "点击主按钮时会同步置 Saving=true。",
+			CancelLabel:  "取消",
+			PrimaryLabel: "确认删除",
+			Saving:       savingSig,
+			OnPrimary: func() {
+				primaryCalls.Add(1)
+				savingSig.Set(true)
+			},
+			OnDismiss: func() {
+				dismissCalls.Add(1)
+			},
+		})
+
+		fairyAlert(sh, AlertSpec{
+			Open:              singleOpen,
+			Severity:          AlertDestructive,
+			Title:             "无法删除模型「主模型」",
+			Message:           "请先切换主对话模型。",
+			SingleButton:      true,
+			SingleButtonLabel: "知道了",
+			OnCancel: func() {
+				singleCancelCalls.Add(1)
+			},
+		})
+	}, 900, 600)
+
+	// 1. Open alert, click primary button which synchronously sets Saving=true -> MUST close cleanly!
+	if err := tt.Click("开同步保存确认"); err != nil {
+		t.Fatalf("open saving alert: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("确认删除"); err != nil {
+		t.Fatalf("click 确认删除: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if savingOpen.Peek() || tt.HasText("确认执行同步保存？") {
+		t.Fatalf("P1-4: OnPrimary setting Saving=true must NOT stick alert open")
+	}
+	if primaryCalls.Load() != 1 || dismissCalls.Load() != 0 {
+		t.Fatalf("P1-4: expected primary=1 dismiss=0, got primary=%d dismiss=%d", primaryCalls.Load(), dismissCalls.Load())
+	}
+
+	// 2. While alert is open AND Saving=true, Escape MUST be refused!
+	savingOpen.Set(true)
+	savingSig.Set(true)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !savingOpen.Peek() || !tt.HasText("确认执行同步保存？") {
+		t.Fatalf("P1-4: Escape while Saving=true must keep alert open")
+	}
+	savingSig.Set(false)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(220 * time.Millisecond)
+	if savingOpen.Peek() || dismissCalls.Load() != 1 {
+		t.Fatalf("P1-4: Escape after Saving=false must close alert and fire OnDismiss=1, open=%v dismiss=%d",
+			savingOpen.Peek(), dismissCalls.Load())
+	}
+
+	// 3. Single-button alert: click backdrop -> stays open AND re-focuses "知道了", so Enter closes it!
+	if err := tt.Click("开单按钮拦截"); err != nil {
+		t.Fatalf("open single-button alert: %v", err)
+	}
+	tt.Frame()
+	tt.ClickAt(ui.Point{X: 12, Y: 12}) // outer backdrop
+	tt.Frame()
+	if !singleOpen.Peek() || !tt.HasText("无法删除模型「主模型」") {
+		t.Fatalf("P1-4: clicking backdrop must swallow click and keep single-button alert open")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(220 * time.Millisecond)
+	if singleOpen.Peek() || singleCancelCalls.Load() != 1 {
+		t.Fatalf("P1-4: backdrop click must re-focus okBtn so Enter dismisses single-button alert, open=%v cancel=%d",
+			singleOpen.Peek(), singleCancelCalls.Load())
+	}
+
+	assertV61ReactiveClean(t, tt, "V61_R2_P1_4_FairyAlert")
+}
+
+// TestV61_R2_P1_5_ChatSearchStaleResponseReSearchAndEmptyReset verifies D-03 searchGen protections:
+// 1. In-flight 0-hit response arriving after ChatSearchOpen closes is dropped (no ghost "无匹配" on reopen).
+// 2. Re-searching the same query immediately clears stale "无匹配" while the new request is in flight.
+// 3. Clearing searchQuery to empty (e.g. backspace) resets searchHits and "无匹配".
+func TestV61_R2_P1_5_ChatSearchStaleResponseReSearchAndEmptyReset(t *testing.T) {
+	var reqCount atomic.Int32
+	gate1 := make(chan struct{})
+	started1 := make(chan struct{})
+	gate2 := make(chan struct{})
+	started2 := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/search/messages" {
+			n := reqCount.Add(1)
+			switch n {
+			case 1:
+				close(started1)
+				<-gate1
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{Hits: nil}))
+				return
+			case 2:
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{Hits: nil}))
+				return
+			case 3:
+				close(started2)
+				<-gate2
+				_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{Hits: nil}))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.OK(protocol.SearchMessagesResponse{Hits: nil}))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.OK(map[string]any{}))
+	}))
+	defer srv.Close()
+
+	st, err := model.OpenLocalStore(filepath.Join(t.TempDir(), "v61_p15.db"))
+	if err != nil {
+		t.Fatalf("OpenLocalStore: %v", err)
+	}
+	defer st.Close()
+	sec := model.NewMemorySecretStore()
+	client := model.NewClient(srv.URL, "dev-v61-p15", sec, srv.Client())
+	app := model.NewAppState(st, client, sec)
+	defer app.Shutdown()
+	sh := NewShellUI(app)
+	sh.PlatformOS = "darwin"
+	app.CurrentUser.Set(&protocol.UserDTO{
+		ID: "u-p15", Email: "p15@fairy.test", Nickname: "P15",
+		Role: protocol.RoleUser, Status: protocol.UserStatusActive,
+	})
+	app.Gate.Set(model.GateReady)
+	app.Bots.Set([]protocol.BotDTO{
+		{ID: "bot-1", UserID: "u-p15", Name: "Fairy", IsDefault: true},
+	})
+	app.SelectedBotID.Set("bot-1")
+
+	var uiCtx *ui.Context
+	tt := ui.NewTester(func() {
+		if uiCtx == nil {
+			uiCtx = ui.Current()
+			app.SetDispatch(func(fn func()) { uiCtx.Post(fn) })
+		}
+		renderRootView(sh)
+	}, 1100, 760)
+	tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 72})
+	tt.Frame()
+
+	// 1. Trigger slow 0-hit search -> close search bar before response returns -> release slow response -> reopen.
+	sh.ChatSearchOpen.Set(true)
+	tt.Advance(220 * time.Millisecond)
+	if err := tt.Click("查找消息"); err != nil {
+		t.Fatalf("focus search input: %v", err)
+	}
+	tt.Frame()
+	tt.Type("ghost-needle")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	select {
+	case <-started1:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("P1-5: timed out waiting for search request #1 (reqCount=%d texts=%v)", reqCount.Load(), tt.Texts())
+	}
+	// Close search bar while request #1 is still in flight.
+	if err := tt.Click("关闭查找"); err != nil {
+		t.Fatalf("close search bar: %v", err)
+	}
+	tt.Frame()
+	close(gate1)
+	time.Sleep(60 * time.Millisecond)
+	tt.Frame()
+
+	// Re-open search bar: query still holds "ghost-needle", but stale 0-hit response was dropped -> NO ghost "无匹配"!
+	sh.ChatSearchOpen.Set(true)
+	tt.Frame()
+	if tt.HasText("无匹配") || tt.HasText("未找到与「ghost-needle」相关的消息") {
+		t.Fatalf("P1-5: stale 0-hit response after close must be dropped (no ghost 无匹配), texts=%v", tt.Texts())
+	}
+
+	// 2. Run search #2 -> completes with 0 hits -> "无匹配" shown.
+	if err := tt.Click("查找"); err != nil {
+		t.Fatalf("click 查找 #2: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("无匹配") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("无匹配") {
+		t.Fatalf("P1-5: expected 无匹配 after request #2")
+	}
+
+	// 3. Re-search the same query (#3, gated) -> old "无匹配" must clear IMMEDIATELY while #3 is in flight!
+	if err := tt.Click("查找"); err != nil {
+		t.Fatalf("click 查找 #3: %v", err)
+	}
+	select {
+	case <-started2:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("P1-5: timed out waiting for search request #3")
+	}
+	tt.Frame()
+	if tt.HasText("无匹配") {
+		t.Fatalf("P1-5: re-searching same query must clear old 无匹配 while new request is in flight")
+	}
+	close(gate2)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("无匹配") {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !tt.HasText("无匹配") {
+		t.Fatalf("P1-5: expected 无匹配 after request #3 finishes")
+	}
+
+	// 4. Backspacing query to empty clears "无匹配" via searchQuery watch.
+	if err := tt.Click("查找消息"); err != nil {
+		t.Fatalf("refocus search input: %v", err)
+	}
+	for i := 0; i < len("ghost-needle")+2; i++ {
+		tt.Key(0, ui.KeyBackspace)
+	}
+	tt.Frame()
+	if tt.HasText("无匹配") || tt.HasText("未找到与「ghost-needle」相关的消息") {
+		t.Fatalf("P1-5: backspacing query to empty must clear 无匹配, texts=%v", tt.Texts())
+	}
+
+	assertV61ReactiveClean(t, tt, "V61_R2_P1_5_ChatSearch")
+}
+
+// TestV61_R2_C02_DeleteModelSingleAndDualButtonDynamicSwitch verifies that C-02 Delete Model
+// alert dynamically switches between single-button blocked state ("知道了") for an enabled/referenced
+// model and two-button destructive state ("取消" / "删除模型") for an unreferenced model.
+func TestV61_R2_C02_DeleteModelSingleAndDualButtonDynamicSwitch(t *testing.T) {
+	sh := newTestShell(t)
+	sh.PlatformOS = "darwin"
+	sh.App.CurrentUser.Set(&protocol.UserDTO{
+		ID: "u-owner", Email: "owner@fairy.test", Nickname: "Owner",
+		Role: protocol.RoleOwner, Status: protocol.UserStatusActive,
+	})
+	sh.App.Gate.Set(model.GateReady)
+	sh.App.AdminModels.Set([]protocol.AdminModelDTO{
+		{ID: "m-main", DisplayName: "主力模型", Provider: protocol.ProviderAnthropic, ProviderModelID: "claude-sonnet", IsEnabled: true},
+		{ID: "m-idle", DisplayName: "备用模型", Provider: protocol.ProviderOpenAICompat, ProviderModelID: "gpt-4o-mini", IsEnabled: false},
+	})
+	sh.App.AdminSettings.Set(&protocol.SystemSettingsDTO{
+		MemoryBudget:   protocol.MemoryBudgetConfig{HotMaxTokens: 2500, HotMaxCount: 100, SoftBufferRatio: 0.2},
+		SchedulePolicy: protocol.DefaultSchedulePolicy(),
+	})
+
+	tt := ui.NewTester(func() {
+		renderAdminModelsTab(sh)
+	}, 1100, 900)
+	tt.Frame()
+
+	hasActionButton := func(name string) bool {
+		for _, ai := range tt.AccessAll() {
+			if ai.Role == ui.RoleButton && ai.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Click delete on enabled primary model -> SingleButton ("知道了"), NO "删除模型" button!
+	if err := tt.Click("删除 主力模型"); err != nil {
+		t.Fatalf("C-02 click 删除 主力模型: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("无法删除模型「主力模型」") || !hasActionButton("知道了") || hasActionButton("删除模型") {
+		t.Fatalf("C-02: expected single-button blocked alert for enabled model, texts=%v", tt.Texts())
+	}
+	// Backdrop click re-focuses "知道了", Enter closes it.
+	tt.ClickAt(ui.Point{X: 12, Y: 12})
+	tt.Frame()
+	if !tt.HasText("无法删除模型「主力模型」") {
+		t.Fatalf("C-02: backdrop click must swallow click in single-button state")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(220 * time.Millisecond)
+	if tt.HasText("无法删除模型「主力模型」") {
+		t.Fatalf("C-02: Enter after backdrop click must dismiss single-button alert via 知道了")
+	}
+
+	// 2. Click delete on unreferenced idle model -> Dual buttons ("取消" + "删除模型"), NO "知道了"!
+	if err := tt.Click("删除 备用模型"); err != nil {
+		t.Fatalf("C-02 click 删除 备用模型: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("删除模型「备用模型」？") || !hasActionButton("取消") || !hasActionButton("删除模型") || hasActionButton("知道了") {
+		t.Fatalf("C-02: expected two-button destructive alert for unreferenced model, texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(220 * time.Millisecond)
+
+	assertV61ReactiveClean(t, tt, "V61_R2_C02_DeleteModel")
 }

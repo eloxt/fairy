@@ -708,7 +708,7 @@ func TestBotAvatar3D_P1_5_InspectorHero332pxPopoverZeroClippingSingleRow11Swatch
 				if err := tt.Click("更换头像与颜色"); err != nil {
 					t.Fatalf("width %.0f: open Hero 3D Popover: %v", w, err)
 				}
-				tt.Frame()
+				tt.Advance(180 * time.Millisecond)
 
 				popRect, ok := tt.Find("选择头像与颜色")
 				if !ok || popRect.W < 328 || popRect.W > 336 {

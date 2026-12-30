@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -336,7 +337,14 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 	searchQuery := ui.NewSignal("")
 	searchHits := ui.NewSignalFunc([]protocol.SearchMessageHitDTO(nil), nil)
 	searchDoneQuery := ui.NewSignal("")
+	var searchGen atomic.Int64
 	var chatSearchInputEl ui.Element
+
+	resetSearchState := func() {
+		searchGen.Add(1)
+		searchHits.Set(nil)
+		searchDoneQuery.Set("")
+	}
 
 	chatSearchInit := false
 	ui.Watch(bindings.ChatSearchOpen.Get, func(open, _ bool) {
@@ -345,9 +353,10 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 			return
 		}
 		if !open {
-			searchDoneQuery.Set("")
+			resetSearchState()
+			return
 		}
-		if open && ctx != nil {
+		if ctx != nil {
 			ctx.Post(func() {
 				if chatSearchInputEl.Valid() {
 					chatSearchInputEl.Focus()
@@ -356,27 +365,39 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 		}
 	})
 
+	searchQueryInit := false
+	ui.Watch(searchQuery.Get, func(q, _ string) {
+		if !searchQueryInit {
+			searchQueryInit = true
+			return
+		}
+		if strings.TrimSpace(q) == "" {
+			resetSearchState()
+		}
+	})
+
 	runLocalSearch := func() {
 		q := strings.TrimSpace(searchQuery.Peek())
 		if q == "" {
-			searchHits.Set(nil)
-			searchDoneQuery.Set("")
+			resetSearchState()
 			return
 		}
+		gen := searchGen.Add(1)
+		searchDoneQuery.Set("")
 		targetBotID := botID
-		go func(query string) {
+		go func(query string, reqGen int64) {
 			resp, err := sh.App.Client.SearchMessages(context.Background(), query, &targetBotID, 15)
 			if err != nil {
 				return
 			}
 			sh.App.RunOnUI(func() {
-				if strings.TrimSpace(searchQuery.Peek()) != query {
+				if searchGen.Load() != reqGen || !bindings.ChatSearchOpen.Peek() || strings.TrimSpace(searchQuery.Peek()) != query {
 					return
 				}
 				searchHits.Set(resp.Hits)
 				searchDoneQuery.Set(query)
 			})
-		}(q)
+		}(q, gen)
 	}
 
 	// V6.0 Optical Floating Bot Capsule Header (34px r999, 0.5dip hairline, Elevation 2, subtle backdrop blur):
@@ -547,12 +568,10 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 						if ev.Key == ui.KeyEscape {
 							if searchQuery.Peek() != "" {
 								searchQuery.Set("")
-								searchHits.Set(nil)
-								searchDoneQuery.Set("")
+								resetSearchState()
 							} else {
 								bindings.ChatSearchOpen.Set(false)
-								searchHits.Set(nil)
-								searchDoneQuery.Set("")
+								resetSearchState()
 							}
 							return true
 						}
@@ -590,8 +609,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 							).
 							OnClick(func() {
 								searchQuery.Set("")
-								searchHits.Set(nil)
-								searchDoneQuery.Set("")
+								resetSearchState()
 								if chatSearchInputEl.Valid() {
 									chatSearchInputEl.Focus()
 								}
@@ -614,8 +632,7 @@ func renderFloatingChatHeader(sh *ShellUI, initialBot protocol.BotDTO, bindings 
 					textLinkBtn("查找", s.Palette.Accent, runLocalSearch)
 					renderBorderlessIconBtn(sh, "关闭查找", "关闭", "xmark", svgClose, 24, 6, 12, false, func() {
 						bindings.ChatSearchOpen.Set(false)
-						searchHits.Set(nil)
-						searchDoneQuery.Set("")
+						resetSearchState()
 					})
 				})
 				renderSearchHitsOverlay(sh, searchHits, searchQuery, searchDoneQuery, bindings)

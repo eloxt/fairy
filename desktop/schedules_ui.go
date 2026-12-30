@@ -339,6 +339,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		Scrollable: true,
 		Saving:     modalSaving,
 		Body: func(_ ui.Element) {
+			didFocusInstruction := false
 			ui.Dynamic(func() {
 				sc := detailSchedule.Get()
 				if sc == nil {
@@ -360,9 +361,9 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 								)
 							})
 						} else {
-							ui.TextArea(instructionSig).
-								Placeholder("输入提醒指令…").
-								Label("指令").
+							ta := ui.TextArea(instructionSig).
+								Placeholder("输入提醒指令…")
+							ta.Label("指令").
 								Style(
 									s.Width(s.Fill),
 									s.MinHeight(96),
@@ -370,6 +371,10 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 									s.FontSize(13),
 									s.LineHeight(1.5),
 								)
+							if !didFocusInstruction {
+								didFocusInstruction = true
+								ta.Focus()
+							}
 						}
 					})
 
@@ -473,6 +478,7 @@ func renderInspectorSchedulesTab(sh *ShellUI, bot protocol.BotDTO, _ chatViewBin
 		Open:     deleteConfirmOpen,
 		Severity: AlertDestructive,
 		Icon:     svgTrash,
+		IsNested: true,
 		Title:    "删除这条提醒？",
 		Message: func() string {
 			if t := deleteTarget.Get(); t != nil {

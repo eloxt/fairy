@@ -191,7 +191,7 @@ func renderMarkdownTableOverlayBlock(sh *ShellUI, d *parser.Document, i int, bas
 					s.Padding(2),
 					s.Radius(8),
 					s.Background(elevatedSurfaceColor()),
-					s.BorderWidth(1),
+					s.BorderWidth(0.5),
 					s.BorderColor(elevatedBorderColor()),
 					floatingPillShadow(),
 					s.Opacity(0),
