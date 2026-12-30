@@ -124,13 +124,13 @@ describe('Admin Web SSO, role gating, bilingual switching & UI primitives', () =
       expect(screen.getAllByText('1').length).toBeGreaterThan(0);
     });
 
-    // Navigate to System tab and verify real backend nested fields render.
+    // Navigate to System tab and verify real backend nested fields render in editable inputs.
     const systemBtns = screen.getAllByRole('button', { name: /系统/ });
     expect(systemBtns.length).toBeGreaterThan(0);
     fireEvent.click(systemBtns[0]!);
     await waitFor(() => {
-      expect(screen.getByText('150')).toBeInTheDocument();
-      expect(screen.getByText('25')).toBeInTheDocument();
+      expect(screen.getByDisplayValue('150')).toBeInTheDocument();
+      expect(screen.getByDisplayValue('25')).toBeInTheDocument();
     });
   });
 

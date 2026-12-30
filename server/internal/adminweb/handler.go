@@ -56,6 +56,16 @@ func requestRawPath(r *http.Request) string {
 		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
 			raw = raw[:idx]
 		}
+		// RFC 9112 absolute-form (e.g. "https://fairy.eloxt.cn/admin/"): strip scheme+authority
+		// before inspecting path segments so "https://" does not falsely trigger "//" detection.
+		if schemeIdx := strings.Index(raw, "://"); schemeIdx > 0 && !strings.ContainsRune(raw[:schemeIdx], '/') {
+			rest := raw[schemeIdx+3:]
+			if slashIdx := strings.IndexByte(rest, '/'); slashIdx >= 0 {
+				raw = rest[slashIdx:]
+			} else {
+				raw = "/"
+			}
+		}
 		return raw
 	}
 	if r.URL != nil {
@@ -200,6 +210,7 @@ func hasSuspiciousPath(candidates ...string) bool {
 		}
 		lower := strings.ToLower(raw)
 		if strings.ContainsRune(raw, '\x00') ||
+			strings.Contains(lower, "%00") ||
 			strings.ContainsRune(raw, '\\') ||
 			strings.Contains(raw, "//") ||
 			strings.Contains(lower, "%2f%2f") ||

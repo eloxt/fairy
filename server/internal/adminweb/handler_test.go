@@ -148,6 +148,8 @@ func TestAdminWebHandler_ServingCachingFallbackAndSecurity(t *testing.T) {
 			"/admin/assets/../../etc/passwd",
 			"/admin/foo\\bar",
 			"/admin//evil.com",
+			"/admin/%00",
+			"/admin/foo%00bar",
 		} {
 			req := httptest.NewRequest(http.MethodGet, p, nil)
 			rec := httptest.NewRecorder()
@@ -161,6 +163,35 @@ func TestAdminWebHandler_ServingCachingFallbackAndSecurity(t *testing.T) {
 			}
 			assertSecurityHeaders(t, rec)
 		}
+	})
+
+	t.Run("RFC 9112 absolute-form RequestURI allows valid /admin paths and blocks suspicious paths", func(t *testing.T) {
+		validReq := httptest.NewRequest(http.MethodGet, "/admin/", nil)
+		validReq.RequestURI = "https://fairy.eloxt.cn/admin/?tab=models"
+		validRec := httptest.NewRecorder()
+		handler.ServeHTTP(validRec, validReq)
+		if validRec.Code != http.StatusOK {
+			t.Fatalf("absolute-form valid /admin/: status = %d, want 200", validRec.Code)
+		}
+		assertSecurityHeaders(t, validRec)
+
+		suspiciousReq := httptest.NewRequest(http.MethodGet, "/admin/evil.com", nil)
+		suspiciousReq.RequestURI = "https://fairy.eloxt.cn/admin//evil.com"
+		suspiciousRec := httptest.NewRecorder()
+		handler.ServeHTTP(suspiciousRec, suspiciousReq)
+		if suspiciousRec.Code != http.StatusNotFound {
+			t.Fatalf("absolute-form suspicious /admin//evil.com: status = %d, want 404", suspiciousRec.Code)
+		}
+		assertSecurityHeaders(t, suspiciousRec)
+
+		nullByteReq := httptest.NewRequest(http.MethodGet, "/admin/models", nil)
+		nullByteReq.RequestURI = "https://fairy.eloxt.cn/admin/models%00.js"
+		nullByteRec := httptest.NewRecorder()
+		handler.ServeHTTP(nullByteRec, nullByteReq)
+		if nullByteRec.Code != http.StatusNotFound {
+			t.Fatalf("absolute-form %s: status = %d, want 404", "%00", nullByteRec.Code)
+		}
+		assertSecurityHeaders(t, nullByteRec)
 	})
 
 	t.Run("non-GET methods on /admin and /admin/* return 405 with all 4 security headers", func(t *testing.T) {
