@@ -188,6 +188,27 @@ func buildNativeAppMenu(shellUI *ShellUI) *mygo.Menu {
 	})
 }
 
+// buildRecordingSafeAppMenu builds a recording-time application menu with all
+// accelerators and system menu roles (RoleQuit, RoleClose, RoleHide, RoleHideOthers,
+// RoleEditMenu, RoleWindowMenu, RoleToggleFullScreen, etc.) stripped.
+// Because mygo@v1.0.0-beta.19 keeps platform.KeyCaptureSurface.CaptureKeys(bool) behind
+// unexported ui/windowHost fields, swapping to this menu while recording prevents native
+// menu performKeyEquivalent / accelerator dispatch from hijacking Cmd+Q/Cmd+W/Cmd+K/etc.
+func buildRecordingSafeAppMenu() *mygo.Menu {
+	placeholder := func() []*mygo.MenuItem {
+		return []*mygo.MenuItem{
+			{Label: "正在录制快捷键…", Disabled: true},
+		}
+	}
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{Label: "Fairy", Submenu: placeholder()},
+		{Label: "文件", Submenu: placeholder()},
+		{Label: "编辑", Submenu: placeholder()},
+		{Label: "视图", Submenu: placeholder()},
+		{Label: "窗口", Submenu: placeholder()},
+	})
+}
+
 func main() {
 	mygo.App.SetName("Fairy")
 	mygo.App.SetVersion(buildinfo.Version)
@@ -232,9 +253,14 @@ func main() {
 		rvLedger.RecordStandalone(rearview.WaypointLedger, rearview.OutcomeError)
 	}
 	desktopShell := NewDesktopShell(shellUI)
+	desktopShell.SetAppMenuBuilders(
+		func() *mygo.Menu { return buildNativeAppMenu(shellUI) },
+		buildRecordingSafeAppMenu,
+	)
 
 	shellUI.OnShortcutChanged = desktopShell.RegisterGlobalShortcut
 	shellUI.OnQuickChatShortcutChanged = desktopShell.RegisterQuickChatShortcut
+	SetShortcutPauseHook(shellUI, desktopShell.SetShortcutsPaused)
 	shellUI.OnCheckUpdates = func() {
 		if shellUI.Updater != nil {
 			shellUI.Updater.CheckNow(true)
@@ -291,6 +317,8 @@ func main() {
 		desktopShell.MarkExplicitQuit(false)
 	})
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
+		desktopShell.CleanupOnQuit()
+		SetShortcutPauseHook(shellUI, nil)
 		if shellUI.Updater != nil {
 			shellUI.Updater.Stop()
 		}
@@ -303,7 +331,7 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
-		mygo.App.SetMenu(buildNativeAppMenu(shellUI))
+		desktopShell.InstallNativeAppMenu()
 
 		desktopShell.InitTrayAndNotifications()
 		_ = desktopShell.RegisterGlobalShortcut(appState.GlobalShortcut.Peek())

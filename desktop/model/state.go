@@ -657,6 +657,7 @@ type AppState struct {
 	memoryRestoreInFlight     map[string]bool
 	memoryRevertInFlight      map[string]bool
 	schedCacheGen             uint64
+	prefsSaveMu               sync.Mutex
 	prefs                     LocalPrefs
 	clientInstanceID          string
 	cachedLocalTools          LocalToolsConfig
@@ -1631,13 +1632,32 @@ func (s *AppState) SetLastUpdateCheckAt(at time.Time) error {
 }
 
 func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) error {
+	s.prefsSaveMu.Lock()
+	defer s.prefsSaveMu.Unlock()
+
+	s.mu.RLock()
+	next := s.prefs
+	s.mu.RUnlock()
+
+	normURL, hasURL := NormalizeServerURL(serverURL)
+	if hasURL {
+		next.ServerURL = normURL
+	}
+	trimmedShortcut := strings.TrimSpace(shortcut)
+	next.GlobalShortcut = trimmedShortcut
+	next.AutoUpdate = autoUpdate
+
+	if s.Store != nil {
+		if err := s.Store.SavePrefs(next); err != nil {
+			return err
+		}
+	}
+
 	s.mu.Lock()
-	if norm, ok := NormalizeServerURL(serverURL); ok {
-		s.prefs.ServerURL = norm
+	if hasURL {
+		s.prefs.ServerURL = normURL
 	}
-	if strings.TrimSpace(shortcut) != "" {
-		s.prefs.GlobalShortcut = strings.TrimSpace(shortcut)
-	}
+	s.prefs.GlobalShortcut = trimmedShortcut
 	s.prefs.AutoUpdate = autoUpdate
 	p := s.prefs
 	s.mu.Unlock()
@@ -1648,30 +1668,92 @@ func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) erro
 		s.GlobalShortcut.Set(p.GlobalShortcut)
 		s.AutoUpdate.Set(p.AutoUpdate)
 	})
-	if s.Store != nil {
-		return s.Store.SavePrefs(p)
-	}
 	return nil
 }
 
-// UpdateQuickChatShortcut updates and persists the QuickChat global shortcut independently
-// from the main Fairy window global shortcut.
-func (s *AppState) UpdateQuickChatShortcut(shortcut string) error {
+// UpdateGlobalShortcut updates and persists the main Fairy window global shortcut atomically.
+// An empty string explicitly clears the shortcut without backfilling the platform default.
+// If SQLite persistence fails, neither in-memory prefs nor UI signals are mutated.
+func (s *AppState) UpdateGlobalShortcut(shortcut string) error {
 	trimmed := strings.TrimSpace(shortcut)
-	if trimmed == "" {
-		return errors.New("快捷键不能为空")
+	s.prefsSaveMu.Lock()
+	defer s.prefsSaveMu.Unlock()
+
+	s.mu.RLock()
+	next := s.prefs
+	s.mu.RUnlock()
+	next.GlobalShortcut = trimmed
+
+	if s.Store != nil {
+		if err := s.Store.SavePrefs(next); err != nil {
+			return err
+		}
 	}
+
 	s.mu.Lock()
-	s.prefs.QuickChatShortcut = trimmed
-	p := s.prefs
+	s.prefs.GlobalShortcut = trimmed
 	s.mu.Unlock()
 
 	s.dispatch(func() {
-		s.QuickChatShortcut.Set(p.QuickChatShortcut)
+		s.GlobalShortcut.Set(trimmed)
 	})
+	return nil
+}
+
+// SetAutoUpdate updates and persists the automatic update preference atomically
+// without touching or backfilling any configured or cleared shortcuts.
+// If SQLite persistence fails, neither in-memory prefs nor UI signals are mutated.
+func (s *AppState) SetAutoUpdate(on bool) error {
+	s.prefsSaveMu.Lock()
+	defer s.prefsSaveMu.Unlock()
+
+	s.mu.RLock()
+	next := s.prefs
+	s.mu.RUnlock()
+	next.AutoUpdate = on
+
 	if s.Store != nil {
-		return s.Store.SavePrefs(p)
+		if err := s.Store.SavePrefs(next); err != nil {
+			return err
+		}
 	}
+
+	s.mu.Lock()
+	s.prefs.AutoUpdate = on
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.AutoUpdate.Set(on)
+	})
+	return nil
+}
+
+// UpdateQuickChatShortcut updates and persists the QuickChat global shortcut atomically
+// independently from the main Fairy window global shortcut. An empty string explicitly clears
+// the shortcut. If SQLite persistence fails, neither in-memory prefs nor UI signals are mutated.
+func (s *AppState) UpdateQuickChatShortcut(shortcut string) error {
+	trimmed := strings.TrimSpace(shortcut)
+	s.prefsSaveMu.Lock()
+	defer s.prefsSaveMu.Unlock()
+
+	s.mu.RLock()
+	next := s.prefs
+	s.mu.RUnlock()
+	next.QuickChatShortcut = trimmed
+
+	if s.Store != nil {
+		if err := s.Store.SavePrefs(next); err != nil {
+			return err
+		}
+	}
+
+	s.mu.Lock()
+	s.prefs.QuickChatShortcut = trimmed
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.QuickChatShortcut.Set(trimmed)
+	})
 	return nil
 }
 

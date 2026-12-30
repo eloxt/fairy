@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/url"
 	"os"
@@ -609,12 +610,19 @@ func (s *LocalStore) ensureCachedBotsAvatarColumns() error {
 }
 
 func (s *LocalStore) getMeta(key string) (string, error) {
-	var val string
-	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	val, _, err := s.getMetaWithPresence(key)
 	return val, err
+}
+
+func (s *LocalStore) getMetaWithPresence(key string) (val string, exists bool, err error) {
+	err = s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
 }
 
 func (s *LocalStore) setMeta(key, value string) error {
@@ -638,69 +646,79 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 	}
 	// V4.7: Do NOT read legacy server_url from SQLite meta so stale local test addresses
 	// never hijack the production DefaultServerURL (https://fairy.eloxt.cn).
-	if v, err := s.getMeta("last_user_id"); err == nil {
+	readMeta := func(key string) (val string, exists bool, ok bool) {
+		v, found, err := s.getMetaWithPresence(key)
+		if err != nil {
+			log.Printf("desktop/model: LoadPrefs read meta %q failed: %v", key, err)
+			return "", false, false
+		}
+		return v, found, true
+	}
+	if v, _, ok := readMeta("last_user_id"); ok {
 		p.LastUserID = strings.TrimSpace(v)
 	}
-	if v, err := s.getMeta("device_id"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("device_id"); ok && strings.TrimSpace(v) != "" {
 		p.DeviceID = strings.TrimSpace(v)
 	} else {
 		p.DeviceID = "desktop-" + uuid.NewString()
-		_ = s.setMeta("device_id", p.DeviceID)
+		if err := s.setMeta("device_id", p.DeviceID); err != nil {
+			log.Printf("desktop/model: LoadPrefs persist device_id failed: %v", err)
+		}
 	}
-	if v, err := s.getMeta("global_shortcut"); err == nil && strings.TrimSpace(v) != "" {
+	if v, exists, ok := readMeta("global_shortcut"); ok && exists {
 		p.GlobalShortcut = strings.TrimSpace(v)
 	}
-	if v, err := s.getMeta("quickchat_shortcut"); err == nil && strings.TrimSpace(v) != "" {
+	if v, exists, ok := readMeta("quickchat_shortcut"); ok && exists {
 		p.QuickChatShortcut = strings.TrimSpace(v)
 	}
-	if v, err := s.getMeta("auto_update"); err == nil && v != "" {
+	if v, _, ok := readMeta("auto_update"); ok && v != "" {
 		p.AutoUpdate = v == "1" || strings.EqualFold(v, "true")
 	}
-	if v, err := s.getMeta("appearance"); err == nil {
+	if v, _, ok := readMeta("appearance"); ok {
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "light", "dark", "auto":
 			p.Appearance = strings.ToLower(strings.TrimSpace(v))
 		}
 	}
-	if v, err := s.getMeta("sidebar_width"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("sidebar_width"); ok && strings.TrimSpace(v) != "" {
 		if f, parseErr := strconv.ParseFloat(strings.TrimSpace(v), 32); parseErr == nil {
 			p.SidebarWidth = ClampSidebarWidth(float32(f))
 		}
 	}
-	if v, err := s.getMeta("sidebar_compact"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("sidebar_compact"); ok && strings.TrimSpace(v) != "" {
 		p.SidebarCompact = v == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
-	} else if legacy, err := s.getMeta("sidebar_collapsed"); err == nil && strings.TrimSpace(legacy) != "" {
+	} else if legacy, _, ok := readMeta("sidebar_collapsed"); ok && strings.TrimSpace(legacy) != "" {
 		// Smoothly migrate legacy V4.1 sidebar_collapsed=true into V4.2 88px icon-only rail mode.
 		p.SidebarCompact = legacy == "1" || strings.EqualFold(strings.TrimSpace(legacy), "true")
 	}
-	if v, err := s.getMeta("inspector_width"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("inspector_width"); ok && strings.TrimSpace(v) != "" {
 		if f, parseErr := strconv.ParseFloat(strings.TrimSpace(v), 32); parseErr == nil {
 			p.InspectorWidth = ClampInspectorWidth(float32(f))
 		}
 	}
-	if v, err := s.getMeta("collapsed_section_ids"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("collapsed_section_ids"); ok && strings.TrimSpace(v) != "" {
 		var ids []string
 		if json.Unmarshal([]byte(v), &ids) == nil {
 			p.CollapsedSectionIDs = normalizeSectionIDList(ids)
 		}
 	}
-	if v, err := s.getMeta("quiet_hours_enabled"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("quiet_hours_enabled"); ok && strings.TrimSpace(v) != "" {
 		p.QuietHoursEnabled = v == "1" || strings.EqualFold(strings.TrimSpace(v), "true")
 	}
-	if v, err := s.getMeta("quiet_hours_start"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("quiet_hours_start"); ok && strings.TrimSpace(v) != "" {
 		if n, parseErr := strconv.Atoi(strings.TrimSpace(v)); parseErr == nil {
 			p.QuietHoursStart = NormalizeQuietHour(n, DefaultQuietHoursStart)
 		}
 	}
-	if v, err := s.getMeta("quiet_hours_end"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("quiet_hours_end"); ok && strings.TrimSpace(v) != "" {
 		if n, parseErr := strconv.Atoi(strings.TrimSpace(v)); parseErr == nil {
 			p.QuietHoursEnd = NormalizeQuietHour(n, DefaultQuietHoursEnd)
 		}
 	}
-	if v, err := s.getMeta("skipped_update_version"); err == nil {
+	if v, _, ok := readMeta("skipped_update_version"); ok {
 		p.SkippedUpdateVersion = strings.TrimSpace(v)
 	}
-	if v, err := s.getMeta("last_update_check_at"); err == nil && strings.TrimSpace(v) != "" {
+	if v, _, ok := readMeta("last_update_check_at"); ok && strings.TrimSpace(v) != "" {
 		if ts, parseErr := strconv.ParseInt(strings.TrimSpace(v), 10, 64); parseErr == nil && ts >= 0 {
 			p.LastUpdateCheckAt = ts
 		}
@@ -739,15 +757,11 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 			return err
 		}
 	}
-	if strings.TrimSpace(p.GlobalShortcut) != "" {
-		if err := s.setMeta("global_shortcut", strings.TrimSpace(p.GlobalShortcut)); err != nil {
-			return err
-		}
+	if err := s.setMeta("global_shortcut", strings.TrimSpace(p.GlobalShortcut)); err != nil {
+		return err
 	}
-	if strings.TrimSpace(p.QuickChatShortcut) != "" {
-		if err := s.setMeta("quickchat_shortcut", strings.TrimSpace(p.QuickChatShortcut)); err != nil {
-			return err
-		}
+	if err := s.setMeta("quickchat_shortcut", strings.TrimSpace(p.QuickChatShortcut)); err != nil {
+		return err
 	}
 	au := "0"
 	if p.AutoUpdate {
