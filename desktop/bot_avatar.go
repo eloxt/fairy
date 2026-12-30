@@ -101,6 +101,8 @@ func (volumetric3DBotAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 		})
 	}
 
+	restProfile := restProfileForScene(props.Scene)
+
 	if props.ReactiveIcon != nil || props.ReactiveColor != nil {
 		getIcon := props.ReactiveIcon
 		if getIcon == nil {
@@ -112,10 +114,10 @@ func (volumetric3DBotAvatarRenderer) Render(props BotAvatarProps) ui.Element {
 			staticColor := props.ColorID
 			getColor = func() string { return staticColor }
 		}
-		return renderBot3DStaticCanvas(getIcon, getColor, boxSize)
+		return renderBot3DStaticCanvasWithProfile(getIcon, getColor, boxSize, restProfile)
 	}
 
-	return renderBot3DStaticFixed(props.IconID, props.ColorID, boxSize)
+	return renderBot3DStaticFixedWithProfile(props.IconID, props.ColorID, boxSize, restProfile)
 }
 
 type svgSceneSymbolAvatarRenderer struct{}

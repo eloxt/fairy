@@ -24,14 +24,15 @@ struct AvatarTests {
         #expect(BotAvatarShape.default == .clover)
         #expect(BotAvatarShape.allCases[4] == .clover)
 
-        // Verify exact restRollDegrees & eye offsets from desktop/bot_avatar_3d.go
+        // Verify exact V2.17.2 unified CCW negative restRollDegrees & local eye offsets from desktop/bot_avatar_3d.go
         let expectedRolls: [BotAvatarShape: Double] = [
-            .blob: 4, .cloud: -4, .square: -16, .sparkle: -10, .clover: 12,
-            .heart: -10, .flower: 10, .teardrop: -14, .tablet: -14, .wedge: 10,
-            .house: -10, .star: -8, .hex: -12, .gem: 8,
+            .blob: -22, .cloud: -15, .square: -16, .sparkle: -15, .clover: -15,
+            .heart: -15, .flower: -15, .teardrop: -15, .tablet: -15, .wedge: -15,
+            .house: -15, .star: -16, .hex: -15, .gem: -20,
         ]
         for (shape, roll) in expectedRolls {
             #expect(shape.restRollDegrees == roll)
+            #expect(shape.restRollDegrees < 0, "All 14 V2.17.2 shapes must have CCW negative restRoll")
         }
         #expect(BotAvatarShape.cloud.eyeOffsetY == 0.05)
         #expect(BotAvatarShape.heart.eyeOffsetY == -0.02)
@@ -40,6 +41,15 @@ struct AvatarTests {
         #expect(BotAvatarShape.wedge.eyeOffsetY == 0.05)
         #expect(BotAvatarShape.house.eyeOffsetY == 0.05)
         #expect(BotAvatarShape.gem.eyeOffsetY == 0.01)
+
+        // Wedge steep facet shear multiplier vs standard 1.0
+        for shape in BotAvatarShape.allCases {
+            if shape == .wedge {
+                #expect(shape.eyeShearFactor == 1.55)
+            } else {
+                #expect(shape.eyeShearFactor == 1.0)
+            }
+        }
 
         // Legacy alias normalization
         #expect(BotAvatarShape.normalize("sparkles") == .clover)
@@ -206,17 +216,17 @@ struct AvatarTests {
         #expect(fsm.triggerStopped(at: 30.5) == .idle)
     }
 
-    @Test("BotAvatarMotionController enforces ±20° touch, ±12° gyro low-pass (alpha=0.12), settle < 0.002, and StaticCacheKey hashing")
+    @Test("BotAvatarMotionController enforces ±25° touch, ±12° gyro low-pass (alpha=0.12), settle < 0.002, and StaticCacheKey hashing")
     func motionControllerDynamicsAndCacheKey() {
         var motion = BotAvatarMotionController()
         #expect(motion.isSettled == true)
 
-        // Touch clamping to ±20°
+        // Touch clamping to ±25° (aligned with desktop V2.17.2 bot3DMaxYawDeg/bot3DMaxPitchDeg)
         motion.setTouchNormalized(x: 5.0, y: -5.0)
-        #expect(motion.targetYawDeg == 20.0)
-        #expect(motion.targetPitchDeg == 20.0)
+        #expect(motion.targetYawDeg == 25.0)
+        #expect(motion.targetPitchDeg == 25.0)
         motion.step(dt: 0.020)
-        #expect(motion.yawDeg > 10.0 && motion.yawDeg < 20.0)
+        #expect(motion.yawDeg > 12.0 && motion.yawDeg < 25.0)
         #expect(motion.isSettled == false)
 
         // Release returns smoothly with tauReturn = 0.032 and settles to 0
@@ -240,6 +250,102 @@ struct AvatarTests {
         let key1 = BotAvatarStaticCacheKey(shape: .clover, color: .violet, colorMode: .dark, pixelSize: 96)
         let key2 = BotAvatarStaticCacheKey(shape: .clover, color: .violet, colorMode: .light, pixelSize: 96)
         #expect(key1 != key2)
+
+        // V2.17.2: restPose dimension must isolate .center vs .lookUpRight cache keys
+        let keyCenter = BotAvatarStaticCacheKey(shape: .tablet, color: .rose, colorMode: .light, pixelSize: 72, restPose: .center)
+        let keyUpRight = BotAvatarStaticCacheKey(shape: .tablet, color: .rose, colorMode: .light, pixelSize: 72, restPose: .lookUpRight)
+        #expect(keyCenter.restPose == .center)
+        #expect(keyUpRight.restPose == .lookUpRight)
+        #expect(keyCenter != keyUpRight)
+    }
+
+    @Test("V2.17.2: 3D perspective shear formula, LookUpRight restPose initialization/return/ReduceMotion, and Live-Static parity")
+    func v2172PerspectiveShearAndLookUpRightRestPose() {
+        // 1. Perspective shear angle: Δθ_persp = -atan(sin(yaw) * tan(pitchUp))
+        let shearUpRight = perspectiveShearDegrees(yawDeg: BotAvatarRestPose.lookUpRight.yawDeg, pitchDeg: BotAvatarRestPose.lookUpRight.pitchDeg)
+        #expect(shearUpRight > -12.0 && shearUpRight < -11.0, "LookUpRight shear should be in (-12°, -11°), got \(shearUpRight)")
+
+        // Tablet total eye angle = RestRoll (-15°) + shear (~-11.15°) ≈ -26.15° (within <1° of Grok Bot -26.47°)
+        let tabletEyeAngle = BotAvatarShape.tablet.restRollDegrees + shearUpRight
+        #expect(abs(tabletEyeAngle - (-26.47)) < 1.0, "Tablet LookUpRight eye angle should match Grok Bot (-26.47° ± 1°), got \(tabletEyeAngle)")
+
+        // Up-Left automatically flips sign to positive (+11°..+12°)
+        let shearUpLeft = perspectiveShearDegrees(yawDeg: -25.0, pitchDeg: 25.0)
+        #expect(shearUpLeft > 11.0 && shearUpLeft < 12.0, "LookUpLeft shear should be in (+11°, +12°), got \(shearUpLeft)")
+        #expect(abs(shearUpLeft + shearUpRight) < 1e-9)
+
+        // Pure horizontal or pure vertical gaze has 0° perspective shear
+        #expect(abs(perspectiveShearDegrees(yawDeg: 25.0, pitchDeg: 0.0)) < 1e-9)
+        #expect(abs(perspectiveShearDegrees(yawDeg: 0.0, pitchDeg: 25.0)) < 1e-9)
+
+        // Wedge steep-facet shear amplification
+        let wedgeShear = BotAvatarPose.perspectiveShearDegrees(
+            yawDeg: 25.0,
+            pitchDeg: 25.0,
+            shearFactor: BotAvatarShape.wedge.eyeShearFactor
+        )
+        #expect(wedgeShear < shearUpRight - 4.0)
+
+        // 2. LookUpRight BotAvatarMotionController starts directly at restPose (zero first-frame whip)
+        var motion = BotAvatarMotionController(restPose: .lookUpRight)
+        #expect(motion.isSettled == true)
+        #expect(motion.gazeX == BotAvatarRestPose.lookUpRight.gazeX)
+        #expect(motion.gazeY == BotAvatarRestPose.lookUpRight.gazeY)
+        #expect(motion.yawDeg == BotAvatarRestPose.lookUpRight.yawDeg)
+        #expect(motion.pitchDeg == BotAvatarRestPose.lookUpRight.pitchDeg)
+
+        // Live settled pose matches BotAvatarPose.staticPose(for: .idle, restPose: .lookUpRight) field-by-field
+        let staticUpRight = BotAvatarPose.staticPose(for: .idle, restPose: .lookUpRight)
+        #expect(motion.currentIdlePose == staticUpRight)
+
+        // Touch moves toward lower-left, then release smoothly returns to .lookUpRight (NOT 0,0!)
+        motion.setTouchNormalized(x: -0.9, y: 0.8)
+        for _ in 0..<8 {
+            motion.step(dt: 0.016)
+        }
+        #expect(motion.gazeX < 0)
+        #expect(motion.gazeY > 0)
+        #expect(motion.isSettled == false)
+
+        motion.endTouch()
+        for _ in 0..<40 {
+            motion.step(dt: 0.016)
+        }
+        #expect(motion.isSettled == true)
+        #expect(motion.currentIdlePose == staticUpRight)
+
+        // ReduceMotion snaps cleanly to .lookUpRight (never jumps to center 0,0!)
+        motion.setTouchNormalized(x: -1.0, y: 1.0)
+        motion.step(dt: 0.016)
+        motion.step(dt: 0.016, reduceMotion: true)
+        #expect(motion.isSettled == true)
+        #expect(motion.currentIdlePose == staticUpRight)
+
+        // P2-3: Gyroscope additive offset on .lookUpRight must be defensively clamped to ±touchClampDegrees (±25°)
+        var gyroMotion = BotAvatarMotionController(restPose: .lookUpRight)
+        for _ in 0..<40 {
+            gyroMotion.updateGyroscope(rawYawDeg: 45.0, rawPitchDeg: 45.0)
+            gyroMotion.step(dt: 0.016)
+            #expect(gyroMotion.targetYawDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetYawDeg <= BotAvatarMotionController.touchClampDegrees)
+            #expect(gyroMotion.targetPitchDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetPitchDeg <= BotAvatarMotionController.touchClampDegrees)
+            #expect(gyroMotion.yawDeg >= -BotAvatarMotionController.touchClampDegrees - 1e-9 && gyroMotion.yawDeg <= BotAvatarMotionController.touchClampDegrees + 1e-9)
+            #expect(gyroMotion.pitchDeg >= -BotAvatarMotionController.touchClampDegrees - 1e-9 && gyroMotion.pitchDeg <= BotAvatarMotionController.touchClampDegrees + 1e-9)
+        }
+        // Negative gyro input deflects inward smoothly from +25° without exceeding clamp bounds
+        for _ in 0..<20 {
+            gyroMotion.updateGyroscope(rawYawDeg: -45.0, rawPitchDeg: -45.0)
+            gyroMotion.step(dt: 0.016)
+            #expect(gyroMotion.targetYawDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetYawDeg <= BotAvatarMotionController.touchClampDegrees)
+            #expect(gyroMotion.targetPitchDeg >= -BotAvatarMotionController.touchClampDegrees && gyroMotion.targetPitchDeg <= BotAvatarMotionController.touchClampDegrees)
+        }
+        #expect(gyroMotion.targetYawDeg < BotAvatarRestPose.lookUpRight.yawDeg)
+        #expect(gyroMotion.targetPitchDeg < BotAvatarRestPose.lookUpRight.pitchDeg)
+
+        // BotAvatarMoodFSM reduceMotionPose respects restPose
+        var fsm = BotAvatarMoodFSM()
+        _ = fsm.triggerCompleted(at: 10.0)
+        #expect(fsm.reduceMotionPose(at: 10.65, restPose: .lookUpRight) == staticUpRight)
+        #expect(fsm.reduceMotionPose(at: 10.65, restPose: .center) == BotAvatarPose.staticPose(for: .idle, restPose: .center))
     }
 
     @Test("P2-9: BotAvatarColorID.normalize matches complete Go shared/protocol/bot.go exactHexColorMap")
