@@ -1,0 +1,134 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+
+  --color-sidebar: var(--bg-sidebar);
+  --color-canvas: var(--bg-canvas);
+  --color-surface: var(--bg-surface);
+  --color-well: var(--bg-well);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-default: var(--border-default);
+  --color-ink-hover: var(--ink-hover);
+  --color-ink-selected: var(--ink-selected);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-accent-bg: var(--accent-bg);
+  --color-accent-fg: var(--accent-fg);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+  --color-success: var(--success);
+}
+
+:root {
+  color-scheme: light;
+  --bg-sidebar: #F3F3F5;
+  --bg-canvas: #F5F5F7;
+  --bg-surface: #FFFFFF;
+  --bg-well: #F5F5F7;
+  --border-subtle: rgba(0, 0, 0, 0.07);
+  --border-default: rgba(0, 0, 0, 0.11);
+  --ink-hover: rgba(0, 0, 0, 0.055);
+  --ink-selected: rgba(0, 0, 0, 0.075);
+  --text-primary: #171717;
+  --text-secondary: #525257;
+  --text-muted: #86868B;
+  --accent-bg: #171717;
+  --accent-fg: #FFFFFF;
+  --focus-ring: #171717;
+  --focus-halo: rgba(23, 23, 23, 0.10);
+  --danger: #DC2626;
+  --warning: #D97706;
+  --success: #169A56;
+  --backdrop: rgba(15, 15, 18, 0.22);
+  --backdrop-nested: rgba(15, 15, 18, 0.12);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-sidebar: #0F0F10;
+  --bg-canvas: #161617;
+  --bg-surface: #1F1F21;
+  --bg-well: #161617;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --ink-hover: rgba(255, 255, 255, 0.065);
+  --ink-selected: rgba(255, 255, 255, 0.095);
+  --text-primary: #F2F2F2;
+  --text-secondary: #AEAEB2;
+  --text-muted: #7A7A80;
+  --accent-bg: #F2F2F2;
+  --accent-fg: #141414;
+  --focus-ring: #F2F2F2;
+  --focus-halo: rgba(242, 242, 242, 0.14);
+  --danger: #FF6961;
+  --warning: #FBBF24;
+  --success: #34D399;
+  --backdrop: rgba(0, 0, 0, 0.52);
+  --backdrop-nested: rgba(0, 0, 0, 0.28);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+/* V6.3 1.5px zero-jitter focus ring — never modifies border-width or layout geometry */
+.fairy-focus-ring:focus-visible,
+.fairy-input:focus {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--focus-ring), 0 0 0 3px var(--focus-halo);
+}
+
+.fairy-input {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  transition: box-shadow 120ms ease, border-color 120ms ease;
+}
+
+.fairy-input::placeholder {
+  color: var(--text-muted);
+}
+
+.fairy-input:focus {
+  border-color: transparent;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes fairy-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.fairy-spinner {
+  animation: fairy-spin 900ms linear infinite;
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/admin"
+	"github.com/eloxt/fairy/server/internal/adminweb"
 	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/bot"
@@ -449,6 +450,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	syncHandler.SetStateCache(cache)
 	syncHandler.SetShutdownContext(opts.ShutdownCtx)
 	syncHandler.RegisterRoutes(mux)
+
+	adminWebHandler := adminweb.NewHandler()
+	mux.HandleFunc("GET /admin", adminweb.RedirectToAdminRoot)
+	mux.Handle("GET /admin/{path...}", adminWebHandler)
 
 	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, httpx.LocaleMiddleware(mux)))
 
