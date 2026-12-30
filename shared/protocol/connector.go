@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -24,7 +25,7 @@ func OAuthAppIconURL(appID string, iconUpdatedAt *time.Time) string {
 	if appID == "" || iconUpdatedAt == nil || iconUpdatedAt.IsZero() {
 		return ""
 	}
-	return fmt.Sprintf("/v1/connectors/oauth-apps/%s/icon?v=%d", appID, iconUpdatedAt.UTC().UnixMilli())
+	return fmt.Sprintf("/v1/connectors/oauth-apps/%s/icon?v=%d", url.PathEscape(appID), iconUpdatedAt.UTC().UnixMilli())
 }
 
 // OAuthConnectionStatus enumerates per-user OAuth connector lifecycle states.

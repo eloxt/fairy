@@ -971,6 +971,10 @@ func TestV220OAuthConnectorIconDTOsAndBackwardCompat(t *testing.T) {
 	if got := OAuthAppIconURL("app-123", &ts); got != wantURL {
 		t.Fatalf("OAuthAppIconURL = %q, want %q", got, wantURL)
 	}
+	wantEscapedURL := "/v1/connectors/oauth-apps/app%2F1%3Fx=2%23frag/icon?v=1798608600123"
+	if got := OAuthAppIconURL("app/1?x=2#frag", &ts); got != wantEscapedURL {
+		t.Fatalf("OAuthAppIconURL escaped = %q, want %q", got, wantEscapedURL)
+	}
 	if got := OAuthAppIconURL("app-123", nil); got != "" {
 		t.Fatalf("expected empty URL for nil timestamp, got %q", got)
 	}

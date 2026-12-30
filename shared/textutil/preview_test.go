@@ -1,6 +1,10 @@
 package textutil
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestStripMarkdownForPreview(t *testing.T) {
 	tests := []struct {
@@ -139,6 +143,41 @@ func TestStripMarkdownForPreview(t *testing.T) {
 			want: "第一行 第二行 第三行 第四行加粗斜体",
 		},
 		{
+			name: "html tags with valid attributes stripped",
+			in:   `<a href="https://example.com">官方文档</a> <span class="badge">V2.20</span>`,
+			want: "官方文档 V2.20",
+		},
+		{
+			name: "preserves code comparisons and generic expressions",
+			in:   "条件 a<b && c>d 返回 Vec<A>、Map<K, V>、Box<B> 与 Pin<P>",
+			want: "条件 a<b && c>d 返回 Vec<A>、Map<K, V>、Box<B> 与 Pin<P>",
+		},
+		{
+			name: "markdown links and images with balanced parens in url",
+			in:   "参考 [Wiki](https://en.wikipedia.org/wiki/Go_(programming_language)) 与 ![图](https://cdn.example.com/fig_(1).png) 以及 [截断](https://en.wikipedia.org/wiki/Go_(programming_language)",
+			want: "参考 Wiki 与 图 以及 截断",
+		},
+		{
+			name: "short truncated hidden protocol tag and orphaned closing tail",
+			in:   "好的<fai",
+			want: "好的",
+		},
+		{
+			name: "orphaned closing hidden protocol tag fragment at tail",
+			in:   "好的</fairy_sta",
+			want: "好的",
+		},
+		{
+			name: "preserves normal less-than expressions",
+			in:   "当 x < 10 且 a <",
+			want: "当 x < 10 且 a <",
+		},
+		{
+			name: "unpaired emphasis on one line does not suppress valid italic on next line",
+			in:   "*a *b *c\n下一行 *斜体* 与 _强调_\n同行 *正常* 后接 *x *y",
+			want: "*a *b *c 下一行 斜体 与 强调 同行 正常 后接 *x *y",
+		},
+		{
 			name: "emoji and mixed CJK English",
 			in:   "🚀 **V2.20 发布** — `StripMarkdownForPreview` 已上线 _🎉_",
 			want: "🚀 V2.20 发布 — StripMarkdownForPreview 已上线 🎉",
@@ -150,6 +189,38 @@ func TestStripMarkdownForPreview(t *testing.T) {
 			got := StripMarkdownForPreview(tc.in)
 			if got != tc.want {
 				t.Fatalf("StripMarkdownForPreview(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStripMarkdownForPreview_LinearTimeLargeUnpairedEmphasis(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+	}{
+		{name: "100KB unpaired star italic", token: "*a "},
+		{name: "100KB unpaired underscore italic", token: "_a "},
+	}
+
+	const repeats = 34000 // ~102 KB single line
+	const maxDuration = 500 * time.Millisecond
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := strings.Repeat(tc.token, repeats)
+			want := strings.TrimSpace(in)
+
+			start := time.Now()
+			got := StripMarkdownForPreview(in)
+			elapsed := time.Since(start)
+			t.Logf("%s (%d bytes): %v", tc.name, len(in), elapsed)
+
+			if got != want {
+				t.Fatalf("unexpected output length: got %d, want %d", len(got), len(want))
+			}
+			if elapsed >= maxDuration {
+				t.Fatalf("%s took %v, expected < %v", tc.name, elapsed, maxDuration)
 			}
 		})
 	}
