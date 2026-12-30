@@ -1,4 +1,5 @@
 import FairyCore
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -59,7 +60,7 @@ public struct SettingsSheet: View {
                         GlobalMemoryManagementView(session: session)
                     }
                     NavigationLink("遗忘屏蔽列表") {
-                        MemoryBlocklistSheet(session: session, botID: nil, scope: .global)
+                        MemoryBlocklistContentView(session: session, botID: nil, scope: .global)
                     }
                 }
 
@@ -71,7 +72,7 @@ public struct SettingsSheet: View {
                 }
 
                 // Section 4: 电脑与通知
-                Section("电脑与通知") {
+                Section {
                     NavigationLink {
                         OnlineDesktopsDetailView(session: session)
                     } label: {
@@ -120,6 +121,13 @@ public struct SettingsSheet: View {
                                 Task { await session.syncPushPreferences() }
                             }
                         }
+                    }
+                } header: {
+                    Text("电脑与通知")
+                } footer: {
+                    if let pushError = session.pushSyncError {
+                        Text(pushError)
+                            .foregroundStyle(MonochromeTokens.semanticDanger)
                     }
                 }
 
@@ -272,21 +280,53 @@ public struct SettingsSheet: View {
 
     private func uploadSelectedAvatar(_ item: PhotosPickerItem) async {
         guard let client = session.apiClient,
-              let rawData = try? await item.loadTransferable(type: Data.self),
-              let uiImage = UIImage(data: rawData),
-              let jpegData = uiImage.jpegData(compressionQuality: 0.85) else {
+              let rawData = try? await item.loadTransferable(type: Data.self) else {
+            return
+        }
+        // Downsample off the main thread via CGImageSourceCreateThumbnailAtIndex (<=512px) to prevent RAM spikes (P1-10).
+        let processed: (jpegData: Data, previewImage: UIImage)? = await Task.detached(priority: .userInitiated) {
+            Self.downsampleAvatarToJPEG(rawData, maxPixelSize: 512)
+        }.value
+
+        guard let processed else {
+            FairyHaptics.error()
+            feedbackMessage = "无法解析所选图片，请选择其他图片"
             return
         }
         do {
-            _ = try await client.uploadMyAvatar(imageData: jpegData, contentType: "image/jpeg")
-            avatarImage = uiImage
-            onAvatarUpdated(uiImage)
+            _ = try await client.uploadMyAvatar(imageData: processed.jpegData, contentType: "image/jpeg")
+            avatarImage = processed.previewImage
+            onAvatarUpdated(processed.previewImage)
             FairyHaptics.success()
             feedbackMessage = "头像已更新"
         } catch {
             FairyHaptics.error()
             feedbackMessage = "头像上传失败：\(error.localizedDescription)"
         }
+    }
+
+    private nonisolated static func downsampleAvatarToJPEG(
+        _ data: Data,
+        maxPixelSize: Int
+    ) -> (jpegData: Data, previewImage: UIImage)? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return nil
+        }
+        let uiImage = UIImage(cgImage: cgImage)
+        guard let jpegData = uiImage.jpegData(compressionQuality: 0.85) else {
+            return nil
+        }
+        return (jpegData, uiImage)
     }
 
     private func deleteAvatar() async {
@@ -365,9 +405,17 @@ private struct GlobalMemoryManagementView: View {
     @State private var memories: [MemoryDTO] = []
     @State private var showAdd = false
     @State private var editing: MemoryDTO?
+    @State private var errorMessage: String?
 
     var body: some View {
         List {
+            if let errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(MonochromeTokens.semanticDanger)
+                }
+            }
             if memories.isEmpty {
                 ContentUnavailableView("暂无全局记忆", systemImage: "brain")
                     .listRowBackground(Color.clear)
@@ -390,8 +438,14 @@ private struct GlobalMemoryManagementView: View {
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             Task {
-                                _ = try? await session.apiClient?.deleteMemory(id: mem.id)
-                                await load()
+                                do {
+                                    _ = try await session.apiClient?.deleteMemory(id: mem.id)
+                                    errorMessage = nil
+                                    await load()
+                                } catch {
+                                    FairyHaptics.error()
+                                    errorMessage = "删除失败：\(error.localizedDescription)"
+                                }
                             }
                         } label: {
                             Label("删除", systemImage: "trash")
@@ -414,19 +468,31 @@ private struct GlobalMemoryManagementView: View {
         }
         .sheet(isPresented: $showAdd) {
             MemoryEditorSheet(title: "新增全局记忆", initialContent: "", initialPinned: false) { content, isPinned in
-                _ = try? await session.apiClient?.createMemory(
-                    CreateMemoryRequest(scope: .global, botID: nil, content: content, isPinned: isPinned)
-                )
-                await load()
+                do {
+                    _ = try await session.apiClient?.createMemory(
+                        CreateMemoryRequest(scope: .global, botID: nil, content: content, isPinned: isPinned)
+                    )
+                    errorMessage = nil
+                    await load()
+                } catch {
+                    FairyHaptics.error()
+                    errorMessage = "新增失败：\(error.localizedDescription)"
+                }
             }
         }
         .sheet(item: $editing) { mem in
             MemoryEditorSheet(title: "编辑全局记忆", initialContent: mem.content, initialPinned: mem.isPinned) { content, isPinned in
-                _ = try? await session.apiClient?.updateMemory(
-                    id: mem.id,
-                    UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
-                )
-                await load()
+                do {
+                    _ = try await session.apiClient?.updateMemory(
+                        id: mem.id,
+                        UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
+                    )
+                    errorMessage = nil
+                    await load()
+                } catch {
+                    FairyHaptics.error()
+                    errorMessage = "更新失败：\(error.localizedDescription)"
+                }
             }
         }
         .task { await load() }
@@ -507,8 +573,13 @@ private struct ConnectionsSettingsView: View {
                                 get: { server.userEnabled ?? server.isEnabled },
                                 set: { enabled in
                                     Task {
-                                        _ = try? await session.apiClient?.updateSharedMCPPreference(id: server.id, isEnabled: enabled)
-                                        await load()
+                                        do {
+                                            _ = try await session.apiClient?.updateSharedMCPPreference(id: server.id, isEnabled: enabled)
+                                            await load()
+                                        } catch {
+                                            FairyHaptics.error()
+                                            statusMessage = "更新共享 MCP 状态失败：\(error.localizedDescription)"
+                                        }
                                     }
                                 }
                             )
@@ -556,8 +627,13 @@ private struct ConnectionsSettingsView: View {
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             Task {
-                                _ = try? await session.apiClient?.deletePersonalMCPServer(id: server.id)
-                                await load()
+                                do {
+                                    _ = try await session.apiClient?.deletePersonalMCPServer(id: server.id)
+                                    await load()
+                                } catch {
+                                    FairyHaptics.error()
+                                    statusMessage = "删除 MCP 失败：\(error.localizedDescription)"
+                                }
                             }
                         } label: {
                             Label("删除", systemImage: "trash")
@@ -580,30 +656,41 @@ private struct ConnectionsSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showAddMCP) {
             MCPServerFormSheet(title: "添加个人 MCP", existing: nil) { req in
-                _ = try? await session.apiClient?.createPersonalMCPServer(req)
-                await load()
+                do {
+                    _ = try await session.apiClient?.createPersonalMCPServer(req)
+                    await load()
+                } catch {
+                    FairyHaptics.error()
+                    statusMessage = "添加 MCP 失败：\(error.localizedDescription)"
+                }
             }
         }
         .sheet(item: $editingMCP) { server in
             MCPServerFormSheet(title: "编辑个人 MCP", existing: server) { req in
-                _ = try? await session.apiClient?.updatePersonalMCPServer(
-                    id: server.id,
-                    UpdateMCPServerRequest(
-                        name: req.name,
-                        description: req.description,
-                        endpointURL: req.endpointURL,
-                        transport: .streamableHTTP,
-                        authType: req.authType,
-                        authHeaderName: req.authHeaderName,
-                        authSecret: req.authSecret,
-                        forceReadOnly: req.forceReadOnly
+                do {
+                    _ = try await session.apiClient?.updatePersonalMCPServer(
+                        id: server.id,
+                        UpdateMCPServerRequest(
+                            name: req.name,
+                            description: req.description,
+                            endpointURL: req.endpointURL,
+                            transport: .streamableHTTP,
+                            authType: req.authType,
+                            authHeaderName: req.authHeaderName,
+                            authSecret: req.authSecret,
+                            forceReadOnly: req.forceReadOnly
+                        )
                     )
-                )
-                await load()
+                    await load()
+                } catch {
+                    FairyHaptics.error()
+                    statusMessage = "更新 MCP 失败：\(error.localizedDescription)"
+                }
             }
         }
         .refreshable { await load() }
         .task { await load() }
+        .onDisappear { oauthPresenter.cancel() }
     }
 
     private func oauthSubtitle(_ app: ConnectorAppDTO) -> String {
@@ -653,16 +740,26 @@ private struct ConnectionsSettingsView: View {
 
     private func syncOAuth(_ app: ConnectorAppDTO) async {
         guard let client = session.apiClient else { return }
-        if let res = try? await client.syncOAuthTools(appID: app.appID) {
+        do {
+            let res = try await client.syncOAuthTools(appID: app.appID)
             statusMessage = res.ok ? "已同步 \(res.toolCount) 个工具" : (res.message ?? "同步失败")
             await load()
+        } catch {
+            FairyHaptics.error()
+            statusMessage = "同步失败：\(error.localizedDescription)"
         }
     }
 
     private func disconnectOAuth(_ app: ConnectorAppDTO) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.disconnectOAuth(appID: app.appID)
-        await load()
+        do {
+            _ = try await client.disconnectOAuth(appID: app.appID)
+            statusMessage = "已断开「\(app.name)」连接"
+            await load()
+        } catch {
+            FairyHaptics.error()
+            statusMessage = "断开失败：\(error.localizedDescription)"
+        }
     }
 
     private func testPersonalMCP(_ server: UserMCPServerDTO) async {

@@ -10,6 +10,8 @@ public struct ChartCardView: View {
     public let spec: ChartSpecDTO
     public let availableWidth: CGFloat
 
+    @State private var selectedLabel: String?
+
     public init(spec: ChartSpecDTO, availableWidth: CGFloat = 340) {
         self.spec = spec
         self.availableWidth = availableWidth
@@ -42,9 +44,15 @@ public struct ChartCardView: View {
 
             switch spec.chartType {
             case .bar:
+                if let selectedLabel {
+                    selectionTooltipBar(for: selectedLabel)
+                }
                 barChartBody
                 seriesLegend
             case .line:
+                if let selectedLabel {
+                    selectionTooltipBar(for: selectedLabel)
+                }
                 lineChartBody
                 seriesLegend
             case .pie:
@@ -111,14 +119,21 @@ public struct ChartCardView: View {
     }
 
     private var barChartBody: some View {
-        Chart(flattenedPoints) { pt in
-            BarMark(
-                x: .value("分类", pt.label),
-                y: .value("数值", pt.value)
-            )
-            .foregroundStyle(MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex))
-            .cornerRadius(4)
-            .position(by: .value("系列", spec.stacked == true ? "stacked" : pt.seriesName))
+        Chart {
+            ForEach(flattenedPoints) { pt in
+                BarMark(
+                    x: .value("分类", pt.label),
+                    y: .value("数值", pt.value)
+                )
+                .foregroundStyle(MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex))
+                .cornerRadius(4)
+                .position(by: .value("系列", spec.stacked == true ? "stacked" : pt.seriesName))
+            }
+            if let selectedLabel {
+                RuleMark(x: .value("选中", selectedLabel))
+                    .foregroundStyle(MonochromeTokens.inkMuted.opacity(0.45))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            }
         }
         .chartLegend(.hidden)
         .chartXAxis {
@@ -140,6 +155,31 @@ public struct ChartCardView: View {
                 AxisValueLabel()
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(MonochromeTokens.inkMuted)
+            }
+        }
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard let plotFrame = proxy.plotFrame else { return }
+                                let origin = geo[plotFrame].origin
+                                let localX = value.location.x - origin.x
+                                if let label = proxy.value(atX: localX, as: String.self),
+                                   spec.labels.contains(label) {
+                                    if selectedLabel != label {
+                                        selectedLabel = label
+                                        FairyHaptics.selection()
+                                    }
+                                }
+                            }
+                            .onEnded { _ in
+                                selectedLabel = nil
+                            }
+                    )
             }
         }
         .frame(height: 180)
@@ -148,26 +188,33 @@ public struct ChartCardView: View {
     // MARK: - Line Chart (`180pt`)
 
     private var lineChartBody: some View {
-        Chart(flattenedPoints) { pt in
-            LineMark(
-                x: .value("分类", pt.label),
-                y: .value("数值", pt.value),
-                series: .value("系列", pt.seriesName)
-            )
-            .foregroundStyle(MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex))
-            .interpolationMethod(.catmullRom)
-            .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
-
-            if spec.showArea == true {
-                AreaMark(
+        Chart {
+            ForEach(flattenedPoints) { pt in
+                LineMark(
                     x: .value("分类", pt.label),
                     y: .value("数值", pt.value),
                     series: .value("系列", pt.seriesName)
                 )
-                .foregroundStyle(
-                    MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex).opacity(0.14)
-                )
+                .foregroundStyle(MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex))
                 .interpolationMethod(.catmullRom)
+                .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
+
+                if spec.showArea == true {
+                    AreaMark(
+                        x: .value("分类", pt.label),
+                        y: .value("数值", pt.value),
+                        series: .value("系列", pt.seriesName)
+                    )
+                    .foregroundStyle(
+                        MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex).opacity(0.14)
+                    )
+                    .interpolationMethod(.catmullRom)
+                }
+            }
+            if let selectedLabel {
+                RuleMark(x: .value("选中", selectedLabel))
+                    .foregroundStyle(MonochromeTokens.inkMuted.opacity(0.45))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
             }
         }
         .chartLegend(.hidden)
@@ -192,7 +239,56 @@ public struct ChartCardView: View {
                     .foregroundStyle(MonochromeTokens.inkMuted)
             }
         }
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard let plotFrame = proxy.plotFrame else { return }
+                                let origin = geo[plotFrame].origin
+                                let localX = value.location.x - origin.x
+                                if let label = proxy.value(atX: localX, as: String.self),
+                                   spec.labels.contains(label) {
+                                    if selectedLabel != label {
+                                        selectedLabel = label
+                                        FairyHaptics.selection()
+                                    }
+                                }
+                            }
+                            .onEnded { _ in
+                                selectedLabel = nil
+                            }
+                    )
+            }
+        }
         .frame(height: 180)
+    }
+
+    private func selectionTooltipBar(for label: String) -> some View {
+        let matching = flattenedPoints.filter { $0.label == label }
+        return FairyFlowLayout(horizontalSpacing: 10, verticalSpacing: 4, alignment: .leading) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(MonochromeTokens.inkPrimary)
+            ForEach(matching) { pt in
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(MonochromeTokens.chartToneColor(pt.tone, index: pt.seriesIndex))
+                        .frame(width: 6, height: 6)
+                    Text("\(pt.seriesName): \(formatCompactNumber(pt.value))")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(MonochromeTokens.inkSecondary)
+                }
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: - Donut / Pie Chart (`168pt`, `innerRadius: .ratio(0.58)`)

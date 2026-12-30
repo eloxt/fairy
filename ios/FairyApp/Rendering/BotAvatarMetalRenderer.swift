@@ -154,28 +154,101 @@ struct BotAvatarGPUUniforms {
 }
 
 /// Shared Metal renderer for offscreen static caching and live `MTKView` drawing.
-/// Falls back cleanly to pure flat-solid CoreGraphics rendering when `MTLCreateSystemDefaultDevice()`
-/// is unavailable (e.g. headless CI test hosts).
+/// - Synchronously loads precompiled AOT `.metallib` when present (microsecond startup).
+/// - When only source `BotAvatar3D.metal` is bundled (e.g. hosts without MetalToolchain),
+///   compiles the shader asynchronously off the main thread while serving instant CoreGraphics
+///   fallbacks, then invalidates static cache and notifies mounted views once ready (P1-11).
 public final class BotAvatarMetalRenderer: @unchecked Sendable {
     public static let shared = BotAvatarMetalRenderer()
+    public static let didBecomeReadyNotification = Notification.Name("com.fairy.app.BotAvatarMetalRendererDidBecomeReady")
 
     public let device: MTLDevice?
     public let commandQueue: MTLCommandQueue?
-    public let pipelineState: MTLRenderPipelineState?
+
+    private let lock = NSLock()
+    private var _pipelineState: MTLRenderPipelineState?
+    private var asyncCompileTask: Task<Void, Never>?
+
+    public var pipelineState: MTLRenderPipelineState? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _pipelineState
+    }
+
     public var isMetalAvailable: Bool { pipelineState != nil }
 
     private init() {
         guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue(),
-              let library = Self.loadShaderLibrary(device: device),
-              let vertexFn = library.makeFunction(name: "botAvatarVertex"),
-              let fragmentFn = library.makeFunction(name: "botAvatarFragment") else {
+              let queue = device.makeCommandQueue() else {
             self.device = nil
             self.commandQueue = nil
-            self.pipelineState = nil
+            self._pipelineState = nil
             return
         }
 
+        self.device = device
+        self.commandQueue = queue
+
+        // Fast path: precompiled AOT default metallib (no runtime compilation hitch on main thread).
+        if let precompiled = Self.loadPrecompiledLibrary(device: device),
+           let state = Self.makePipelineState(device: device, library: precompiled) {
+            self._pipelineState = state
+            return
+        }
+
+        // Source-fallback path: compile asynchronously off the main thread (P1-11).
+        self._pipelineState = nil
+        let bundle = Bundle(for: BotAvatarMetalRenderer.self)
+        let sourceURL = Bundle.main.url(forResource: "BotAvatar3D", withExtension: "metal")
+            ?? bundle.url(forResource: "BotAvatar3D", withExtension: "metal")
+
+        if let sourceURL {
+            self.asyncCompileTask = Task.detached(priority: .userInitiated) { [weak self] in
+                guard let source = try? String(contentsOf: sourceURL, encoding: .utf8),
+                      let library = try? await device.makeLibrary(source: source, options: nil),
+                      let state = Self.makePipelineState(device: device, library: library) else {
+                    return
+                }
+                guard let self else { return }
+                self.setPipelineState(state)
+
+                await MainActor.run {
+                    BotAvatarStaticCache.shared.clearAll()
+                    NotificationCenter.default.post(name: Self.didBecomeReadyNotification, object: nil)
+                }
+            }
+        }
+    }
+
+    private func setPipelineState(_ state: MTLRenderPipelineState) {
+        lock.lock()
+        _pipelineState = state
+        lock.unlock()
+    }
+
+    /// Awaits completion of any background source shader compilation (useful for deterministic tests).
+    public func waitForShaderReady() async {
+        await asyncCompileTask?.value
+    }
+
+    private static func loadPrecompiledLibrary(device: MTLDevice) -> MTLLibrary? {
+        if let defaultLib = device.makeDefaultLibrary(),
+           defaultLib.makeFunction(name: "botAvatarFragment") != nil {
+            return defaultLib
+        }
+        let bundle = Bundle(for: BotAvatarMetalRenderer.self)
+        if let bundleLib = try? device.makeDefaultLibrary(bundle: bundle),
+           bundleLib.makeFunction(name: "botAvatarFragment") != nil {
+            return bundleLib
+        }
+        return nil
+    }
+
+    private static func makePipelineState(device: MTLDevice, library: MTLLibrary) -> MTLRenderPipelineState? {
+        guard let vertexFn = library.makeFunction(name: "botAvatarVertex"),
+              let fragmentFn = library.makeFunction(name: "botAvatarFragment") else {
+            return nil
+        }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vertexFn
         desc.fragmentFunction = fragmentFn
@@ -187,29 +260,7 @@ public final class BotAvatarMetalRenderer: @unchecked Sendable {
         desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         desc.colorAttachments[0].sourceAlphaBlendFactor = .one
         desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-        self.device = device
-        self.commandQueue = queue
-        self.pipelineState = try? device.makeRenderPipelineState(descriptor: desc)
-    }
-
-    private static func loadShaderLibrary(device: MTLDevice) -> MTLLibrary? {
-        if let defaultLib = device.makeDefaultLibrary(),
-           defaultLib.makeFunction(name: "botAvatarFragment") != nil {
-            return defaultLib
-        }
-        let bundle = Bundle(for: BotAvatarMetalRenderer.self)
-        if let bundleLib = try? device.makeDefaultLibrary(bundle: bundle),
-           bundleLib.makeFunction(name: "botAvatarFragment") != nil {
-            return bundleLib
-        }
-        if let url = Bundle.main.url(forResource: "BotAvatar3D", withExtension: "metal")
-            ?? bundle.url(forResource: "BotAvatar3D", withExtension: "metal"),
-           let source = try? String(contentsOf: url, encoding: .utf8),
-           let compiled = try? device.makeLibrary(source: source, options: nil) {
-            return compiled
-        }
-        return nil
+        return try? device.makeRenderPipelineState(descriptor: desc)
     }
 
     /// Encodes a single draw pass into a render command encoder (used by both offscreen textures and live `MTKView`).
@@ -226,7 +277,7 @@ public final class BotAvatarMetalRenderer: @unchecked Sendable {
     }
 
     /// Renders an offscreen static `UIImage` via Metal (`MTLTexture -> CGImage -> UIImage`),
-    /// or pure flat CoreGraphics fallback if no GPU is present.
+    /// or pure flat CoreGraphics fallback while shader compiles or when no GPU is present.
     public func renderOffscreenImage(params: BotAvatarRenderParams, displayScale: CGFloat) -> UIImage {
         let scale = max(1.0, displayScale)
         let pixelSize = max(1, Int((params.canvasDip * scale).rounded()))
@@ -298,7 +349,7 @@ public final class BotAvatarMetalRenderer: @unchecked Sendable {
         return UIImage(cgImage: cgImage, scale: scale, orientation: .up)
     }
 
-    /// Deterministic flat-solid CoreGraphics fallback for headless simulator environments lacking Metal.
+    /// Deterministic flat-solid CoreGraphics fallback for headless simulator environments or before async Metal warmup completes.
     private func renderCoreGraphicsFallback(
         params: BotAvatarRenderParams,
         pixelSize: Int,

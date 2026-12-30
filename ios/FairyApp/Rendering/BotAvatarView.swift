@@ -1,3 +1,4 @@
+import Combine
 import FairyCore
 import MetalKit
 import SwiftUI
@@ -19,6 +20,9 @@ public enum BotAvatarSlotTier: Sendable, Equatable {
 /// - Idle/resting states render a plain cached `Image(uiImage:)` from `BotAvatarStaticCache` (0 `MTKView`, 0 `CADisplayLink`).
 /// - On-demand `MTKView` mounts ONLY while actively dragged, Hero gyro-active, or displaying an animated non-idle mood,
 ///   and immediately tears down once settled (`< 0.002`) or back to `.idle`.
+/// - Strictly attaches ZERO gestures on `.staticOnly` and `.shimmerTail`, and uses non-blocking
+///   `.simultaneousGesture(DragGesture(minimumDistance: 4))` on interactive slots so taps on parent `Button`s
+///   always succeed without interception (P0-5).
 public struct BotAvatarView: View {
     public let shape: BotAvatarShape
     public let color: BotAvatarColorID
@@ -35,6 +39,7 @@ public struct BotAvatarView: View {
 
     @StateObject private var driver = BotAvatarLiveDriver()
     @State private var popScale: CGFloat = 1.0
+    @State private var metalReadyVersion: Int = 0
 
     public init(
         shape: BotAvatarShape,
@@ -79,7 +84,17 @@ public struct BotAvatarView: View {
         colorScheme == .dark ? .dark : .light
     }
 
+    private var interactiveRadius: CGFloat? {
+        switch slot {
+        case .interactiveList(let r), .hero(let r):
+            return max(24, r)
+        case .staticOnly, .shimmerTail:
+            return nil
+        }
+    }
+
     private var shouldUseLiveMetal: Bool {
+        _ = metalReadyVersion
         guard !reduceMotion, BotAvatarMetalRenderer.shared.isMetalAvailable else {
             return false
         }
@@ -88,10 +103,8 @@ public struct BotAvatarView: View {
             return false
         case .shimmerTail:
             return driver.currentMood != .idle
-        case .interactiveList:
+        case .interactiveList, .hero:
             return driver.isLiveActive
-        case .hero:
-            return driver.isLiveActive || MotionParallaxManager.shared.isRunning
         }
     }
 
@@ -108,9 +121,6 @@ public struct BotAvatarView: View {
                     driver: driver
                 )
             } else {
-                let staticMood: BotAvatarMood = reduceMotion
-                    ? driver.currentMood
-                    : (driver.currentMood == .idle ? .idle : driver.currentMood)
                 let uiImage = BotAvatarStaticCache.shared.image(
                     shape: shape,
                     color: color,
@@ -118,19 +128,26 @@ public struct BotAvatarView: View {
                     dipSize: size,
                     canvasDip: canvasSize,
                     displayScale: displayScale,
-                    mood: staticMood,
+                    mood: driver.currentMood,
                     ringState: ringState
                 )
                 Image(uiImage: uiImage)
                     .resizable()
                     .interpolation(.high)
                     .frame(width: canvasSize, height: canvasSize)
+                    .id(metalReadyVersion)
             }
         }
         .frame(width: canvasSize, height: canvasSize)
         .scaleEffect(reduceMotion ? 1.0 : popScale)
-        .contentShape(Rectangle())
-        .gesture(touchFollowGesture)
+        .modifier(
+            BotAvatarInteractiveTouchModifier(
+                radius: interactiveRadius,
+                canvasSize: canvasSize,
+                reduceMotion: reduceMotion,
+                driver: driver
+            )
+        )
         .onAppear {
             driver.configure(slot: slot, signals: signals, reduceMotion: reduceMotion)
         }
@@ -155,27 +172,38 @@ public struct BotAvatarView: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: BotAvatarMetalRenderer.didBecomeReadyNotification)) { _ in
+            metalReadyVersion &+= 1
+        }
         .accessibilityLabel(shape.displayName)
     }
+}
 
-    private var touchFollowGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                guard !reduceMotion else { return }
-                let radius: CGFloat
-                switch slot {
-                case .interactiveList(let r), .hero(let r):
-                    radius = max(24, r)
-                case .staticOnly, .shimmerTail:
-                    return
-                }
-                let nx = Double((value.location.x - canvasSize * 0.5) / radius)
-                let ny = Double((value.location.y - canvasSize * 0.5) / radius)
-                driver.updateTouch(x: nx, y: ny)
-            }
-            .onEnded { _ in
-                driver.endTouch()
-            }
+/// Attaches a non-blocking simultaneous drag gesture ONLY on `.interactiveList` and `.hero` slots.
+/// `.staticOnly` and `.shimmerTail` attach zero gestures, and `minimumDistance: 4` guarantees short taps
+/// pass straight through to enclosing `Button`s or `List` rows without interception (P0-5).
+private struct BotAvatarInteractiveTouchModifier: ViewModifier {
+    let radius: CGFloat?
+    let canvasSize: CGFloat
+    let reduceMotion: Bool
+    let driver: BotAvatarLiveDriver
+
+    func body(content: Content) -> some View {
+        if let radius, !reduceMotion {
+            content.simultaneousGesture(
+                DragGesture(minimumDistance: 4)
+                    .onChanged { value in
+                        let nx = Double((value.location.x - canvasSize * 0.5) / radius)
+                        let ny = Double((value.location.y - canvasSize * 0.5) / radius)
+                        driver.updateTouch(x: nx, y: ny)
+                    }
+                    .onEnded { _ in
+                        driver.endTouch()
+                    }
+            )
+        } else {
+            content
+        }
     }
 }
 
@@ -188,16 +216,30 @@ final class BotAvatarLiveDriver: ObservableObject {
     private var fsm = BotAvatarMoodFSM()
     private var motion = BotAvatarMotionController()
     private var gyroToken: UUID?
+    private var motionCancellable: AnyCancellable?
     private var slot: BotAvatarSlotTier = .staticOnly
     private var reduceMotion: Bool = false
     private var lastFrameTime: CFTimeInterval = CACurrentMediaTime()
     private var animPhaseStart: CFTimeInterval = CACurrentMediaTime()
 
+    init() {
+        // React immediately when MotionParallaxManager stops (background, Low Power Mode, Reduce Motion) (P1-8).
+        motionCancellable = MotionParallaxManager.shared.$isRunning
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.recomputeLiveState()
+            }
+    }
+
     func configure(slot: BotAvatarSlotTier, signals: BotAvatarMoodSignals, reduceMotion: Bool) {
         self.slot = slot
         self.reduceMotion = reduceMotion
         let now = CACurrentMediaTime()
-        currentMood = fsm.updateSignals(signals, at: now)
+        let nextMood = fsm.updateSignals(signals, at: now)
+        if nextMood != currentMood {
+            animPhaseStart = now
+            currentMood = nextMood
+        }
 
         if case .hero = slot, !reduceMotion {
             if gyroToken == nil {
@@ -214,14 +256,20 @@ final class BotAvatarLiveDriver: ObservableObject {
     func updateSignals(_ signals: BotAvatarMoodSignals, reduceMotion: Bool) {
         self.reduceMotion = reduceMotion
         let now = CACurrentMediaTime()
-        currentMood = fsm.updateSignals(signals, at: now)
+        let nextMood = fsm.updateSignals(signals, at: now)
+        if nextMood != currentMood {
+            animPhaseStart = now
+            currentMood = nextMood
+        }
         recomputeLiveState()
     }
 
     func updateTouch(x: Double, y: Double) {
         guard !reduceMotion else { return }
         motion.setTouchNormalized(x: x, y: y)
-        isLiveActive = true
+        if !isLiveActive {
+            isLiveActive = true
+        }
     }
 
     func endTouch() {
@@ -232,7 +280,9 @@ final class BotAvatarLiveDriver: ObservableObject {
     func teardown() {
         unsubscribeGyro()
         motion.clearGyroscope()
-        isLiveActive = false
+        if isLiveActive {
+            isLiveActive = false
+        }
     }
 
     private func unsubscribeGyro() {
@@ -243,19 +293,23 @@ final class BotAvatarLiveDriver: ObservableObject {
     }
 
     private func recomputeLiveState() {
+        let nextLive: Bool
         if reduceMotion {
-            isLiveActive = false
-            return
+            nextLive = false
+        } else {
+            switch slot {
+            case .staticOnly:
+                nextLive = false
+            case .shimmerTail:
+                nextLive = (currentMood != .idle)
+            case .interactiveList:
+                nextLive = (currentMood != .idle) || !motion.isSettled || motion.isTouching
+            case .hero:
+                nextLive = (currentMood != .idle) || !motion.isSettled || motion.isTouching || MotionParallaxManager.shared.isRunning
+            }
         }
-        switch slot {
-        case .staticOnly:
-            isLiveActive = false
-        case .shimmerTail:
-            isLiveActive = (currentMood != .idle)
-        case .interactiveList:
-            isLiveActive = (currentMood != .idle) || !motion.isSettled || motion.isTouching
-        case .hero:
-            isLiveActive = (currentMood != .idle) || !motion.isSettled || motion.isTouching || MotionParallaxManager.shared.isRunning
+        if nextLive != isLiveActive {
+            isLiveActive = nextLive
         }
     }
 
@@ -281,9 +335,15 @@ final class BotAvatarLiveDriver: ObservableObject {
         }
 
         motion.step(dt: dt, reduceMotion: reduceMotion)
-        currentMood = fsm.tick(at: now)
 
-        let basePose = reduceMotion ? fsm.reduceMotionPose(at: now) : animatedMoodPose(mood: currentMood, t: now - animPhaseStart)
+        // Only mutate @Published `currentMood` on real state transition to avoid 120Hz SwiftUI invalidation (P1-8).
+        let nextMood = fsm.tick(at: now)
+        if nextMood != currentMood {
+            animPhaseStart = now
+            currentMood = nextMood
+        }
+
+        let basePose = reduceMotion ? fsm.reduceMotionPose(at: now) : animatedMoodPose(mood: nextMood, t: now - animPhaseStart)
         let combinedYaw = max(-20.0, min(20.0, basePose.yawDeg + motion.yawDeg))
         let combinedPitch = max(-20.0, min(20.0, basePose.pitchDeg + motion.pitchDeg))
         let combinedGazeX = max(-1.0, min(1.0, basePose.gazeX + motion.gazeX))
@@ -292,7 +352,7 @@ final class BotAvatarLiveDriver: ObservableObject {
 
         var scaleX = 1.0
         var scaleY = 1.0
-        if currentMood == .thinking && !reduceMotion {
+        if nextMood == .thinking && !reduceMotion {
             let breath = sin((now - animPhaseStart) * (2.0 * .pi / 1.1))
             scaleX = 1.0 + 0.03 * breath
             scaleY = 1.0 - 0.03 * breath
@@ -310,7 +370,7 @@ final class BotAvatarLiveDriver: ObservableObject {
             dynRollDeg: dynRoll
         )
 
-        if motion.isSettled && currentMood == .idle && !MotionParallaxManager.shared.isRunning {
+        if motion.isSettled && nextMood == .idle && !MotionParallaxManager.shared.isRunning {
             DispatchQueue.main.async { [weak self] in
                 self?.recomputeLiveState()
             }
@@ -332,6 +392,12 @@ final class BotAvatarLiveDriver: ObservableObject {
     private func animatedMoodPose(mood: BotAvatarMood, t: CFTimeInterval) -> BotAvatarPose {
         switch mood {
         case .idle:
+            // Restrained idle blink only on live Hero slots (every ~4.6s, disabled under Reduce Motion).
+            if case .hero = slot {
+                let cycle = t.truncatingRemainder(dividingBy: 4.6)
+                let eyeOpen = (cycle > 4.44) ? 0.14 : 1.0
+                return BotAvatarPose(eyeOpen: eyeOpen)
+            }
             return BotAvatarPose()
         case .thinking:
             let p = sin(t * (2.0 * .pi / 1.1)) * 3.0
@@ -354,7 +420,8 @@ final class BotAvatarLiveDriver: ObservableObject {
     }
 }
 
-/// On-demand `MTKView` host that renders at native ProMotion refresh rate while live and tears down at rest.
+/// On-demand `MTKView` host that adapts to screen native refresh rate (60Hz / 120Hz ProMotion) while live
+/// and tears down cleanly at rest.
 private struct BotAvatarMTKViewRepresentable: UIViewRepresentable {
     let shape: BotAvatarShape
     let color: BotAvatarColorID
@@ -377,7 +444,7 @@ private struct BotAvatarMTKViewRepresentable: UIViewRepresentable {
         view.clearColor = MTLClearColorMake(0, 0, 0, 0)
         view.enableSetNeedsDisplay = false
         view.isPaused = false
-        view.preferredFramesPerSecond = 120
+        view.preferredFramesPerSecond = max(60, min(120, UIScreen.main.maximumFramesPerSecond))
         view.isUserInteractionEnabled = false
         view.delegate = context.coordinator
         return view
@@ -385,6 +452,12 @@ private struct BotAvatarMTKViewRepresentable: UIViewRepresentable {
 
     func updateUIView(_ uiView: MTKView, context: Context) {
         context.coordinator.parent = self
+        if let maxFPS = uiView.window?.windowScene?.screen.maximumFramesPerSecond {
+            let target = max(60, min(120, maxFPS))
+            if uiView.preferredFramesPerSecond != target {
+                uiView.preferredFramesPerSecond = target
+            }
+        }
         uiView.isPaused = false
     }
 

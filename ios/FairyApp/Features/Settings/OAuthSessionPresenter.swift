@@ -11,7 +11,7 @@ public enum OAuthSessionError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidAuthorizeURL: return "授权地址无效"
+        case .invalidAuthorizeURL: return "授权地址无效（远程地址必须使用 HTTPS）"
         case .userCancelled: return "已取消授权"
         case .invalidCallbackURL: return "授权回调地址无效"
         case .failed(let message): return message
@@ -21,44 +21,70 @@ public enum OAuthSessionError: Error, LocalizedError, Sendable {
 
 /// Presents `ASWebAuthenticationSession` with `callbackURLScheme: "fairy"` and validates
 /// the returned `fairy://oauth/callback` URL via `FairyCore.OAuthCallbackParser`.
+/// Enforces HTTPS for remote authorize URLs (permitting HTTP only for localhost/private LAN hosts)
+/// and supports explicit cancellation via `cancel()` on view disappear (P2-8).
 @MainActor
 public final class OAuthSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var activeSession: ASWebAuthenticationSession?
+    private var pendingContinuation: CheckedContinuation<OAuthCallbackResult, Error>?
 
     public override init() {
         super.init()
     }
 
-    public func authenticate(authorizeURLString: String) async throws -> OAuthCallbackResult {
-        guard let url = URL(string: authorizeURLString),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" else {
+    /// Validates that `authorizeURLString` uses HTTPS for remote hosts (HTTP permitted only for localhost/private LAN).
+    public static func validateAuthorizeURL(_ raw: String) throws -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host, !host.isEmpty,
+              let url = components.url else {
             throw OAuthSessionError.invalidAuthorizeURL
         }
+        if scheme == "https" {
+            return url
+        }
+        if scheme == "http" && ServerURLValidator.isLocalOrPrivateHost(host) {
+            return url
+        }
+        throw OAuthSessionError.invalidAuthorizeURL
+    }
+
+    public func authenticate(authorizeURLString: String) async throws -> OAuthCallbackResult {
+        let url = try Self.validateAuthorizeURL(authorizeURLString)
+
+        // Cancel any previously dangling session before starting a new one.
+        cancel()
 
         return try await withCheckedThrowingContinuation { continuation in
+            self.pendingContinuation = continuation
             let authSession = ASWebAuthenticationSession(
                 url: url,
                 callbackURLScheme: "fairy"
             ) { [weak self] callbackURL, error in
                 Task { @MainActor in
-                    self?.activeSession = nil
+                    guard let self, let cont = self.pendingContinuation else { return }
+                    self.pendingContinuation = nil
+                    self.activeSession = nil
                     if let error {
                         let nsErr = error as NSError
                         if nsErr.domain == ASWebAuthenticationSessionErrorDomain,
                            nsErr.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
-                            continuation.resume(throwing: OAuthSessionError.userCancelled)
+                            cont.resume(throwing: OAuthSessionError.userCancelled)
                         } else {
-                            continuation.resume(throwing: OAuthSessionError.failed(error.localizedDescription))
+                            cont.resume(throwing: OAuthSessionError.failed(error.localizedDescription))
                         }
                         return
                     }
                     guard let callbackURL,
                           let parsed = OAuthCallbackParser.parse(url: callbackURL) else {
-                        continuation.resume(throwing: OAuthSessionError.invalidCallbackURL)
+                        cont.resume(throwing: OAuthSessionError.invalidCallbackURL)
                         return
                     }
-                    continuation.resume(returning: parsed)
+                    cont.resume(returning: parsed)
                 }
             }
             authSession.presentationContextProvider = self
@@ -66,8 +92,22 @@ public final class OAuthSessionPresenter: NSObject, ASWebAuthenticationPresentat
             self.activeSession = authSession
             if !authSession.start() {
                 self.activeSession = nil
-                continuation.resume(throwing: OAuthSessionError.failed("无法启动系统授权窗口"))
+                if let cont = self.pendingContinuation {
+                    self.pendingContinuation = nil
+                    cont.resume(throwing: OAuthSessionError.failed("无法启动系统授权窗口"))
+                }
             }
+        }
+    }
+
+    /// Cancels any active `ASWebAuthenticationSession` and cleanly resumes its continuation (P2-8).
+    public func cancel() {
+        let session = activeSession
+        activeSession = nil
+        session?.cancel()
+        if let cont = pendingContinuation {
+            pendingContinuation = nil
+            cont.resume(throwing: OAuthSessionError.userCancelled)
         }
     }
 

@@ -35,6 +35,8 @@ public struct SwipeReplyRowWrapper<Content: View>: View {
 
     @State private var translationX: CGFloat = 0
     @State private var isArmed: Bool = false
+    @State private var touchY: CGFloat?
+    @State private var rowHeight: CGFloat = 0
 
     public init(
         isEnabled: Bool = true,
@@ -44,6 +46,14 @@ public struct SwipeReplyRowWrapper<Content: View>: View {
         self.isEnabled = isEnabled
         self.onTriggerReply = onTriggerReply
         self.content = content
+    }
+
+    private var badgeYOffset: CGFloat {
+        // For tall bubbles (>120pt), let the 32pt reply badge follow finger Y within row bounds (P2-10).
+        guard rowHeight > 120, let touchY else { return 0 }
+        let half = rowHeight * 0.5
+        let clampedY = min(max(24, touchY), rowHeight - 24)
+        return clampedY - half
     }
 
     public var body: some View {
@@ -59,6 +69,7 @@ public struct SwipeReplyRowWrapper<Content: View>: View {
                     )
                     .scaleEffect(0.75 + 0.25 * progress)
                     .opacity(Double(progress))
+                    .offset(y: badgeYOffset)
                     .padding(.trailing, 8)
             }
 
@@ -66,10 +77,19 @@ public struct SwipeReplyRowWrapper<Content: View>: View {
                 .offset(x: translationX)
         }
         .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { rowHeight = geo.size.height }
+                    .onChange(of: geo.size.height) { _, h in rowHeight = h }
+            }
+            .allowsHitTesting(false)
+        }
+        .background {
             if isEnabled {
                 SwipeReplyGestureInstaller(
-                    onUpdate: { dx, armed in
+                    onUpdate: { dx, armed, locationY in
                         translationX = dx
+                        touchY = locationY
                         if armed != isArmed {
                             isArmed = armed
                             if armed {
@@ -81,6 +101,7 @@ public struct SwipeReplyRowWrapper<Content: View>: View {
                         withAnimation(MonochromeTokens.interactiveSpring) {
                             translationX = 0
                             isArmed = false
+                            touchY = nil
                         }
                         if committed {
                             onTriggerReply()
@@ -94,7 +115,7 @@ public struct SwipeReplyRowWrapper<Content: View>: View {
 }
 
 private struct SwipeReplyGestureInstaller: UIViewRepresentable {
-    let onUpdate: (CGFloat, Bool) -> Void
+    let onUpdate: (CGFloat, Bool, CGFloat) -> Void
     let onEnd: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -122,7 +143,7 @@ private struct SwipeReplyGestureInstaller: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var onUpdate: (CGFloat, Bool) -> Void
+        var onUpdate: (CGFloat, Bool, CGFloat) -> Void
         var onEnd: (Bool) -> Void
 
         private weak var attachedView: UIView?
@@ -130,7 +151,7 @@ private struct SwipeReplyGestureInstaller: UIViewRepresentable {
         private var isTrackingHorizontal = false
         private var armed = false
 
-        init(onUpdate: @escaping (CGFloat, Bool) -> Void, onEnd: @escaping (Bool) -> Void) {
+        init(onUpdate: @escaping (CGFloat, Bool, CGFloat) -> Void, onEnd: @escaping (Bool) -> Void) {
             self.onUpdate = onUpdate
             self.onEnd = onEnd
         }
@@ -202,7 +223,8 @@ private struct SwipeReplyGestureInstaller: UIViewRepresentable {
                 } else if armed && mag < SwipeReplyMetrics.disarmThreshold {
                     armed = false
                 }
-                onUpdate(clamped, armed)
+                let locY = pan.location(in: view).y
+                onUpdate(clamped, armed, locY)
 
             case .ended:
                 let shouldCommit = isTrackingHorizontal && armed

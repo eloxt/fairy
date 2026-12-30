@@ -3,7 +3,14 @@ import ImageIO
 import XCTest
 
 final class AppIconAssetTests: XCTestCase {
+    /// Resolves AppIcon PNGs from the test bundle resources first (sandbox-safe on CI & devices — P1-12),
+    /// falling back to the repository source path when running directly from source tree.
     private func iconURL(named filename: String) -> URL {
+        let stem = (filename as NSString).deletingPathExtension
+        let ext = (filename as NSString).pathExtension
+        if let bundled = Bundle(for: AppIconAssetTests.self).url(forResource: stem, withExtension: ext) {
+            return bundled
+        }
         let sourceURL = URL(fileURLWithPath: #filePath)
         let iosRoot = sourceURL
             .deletingLastPathComponent() // FairyTests

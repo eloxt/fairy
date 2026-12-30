@@ -75,16 +75,26 @@ final class ProseLayoutAndChatTests: XCTestCase {
     }
 
     func testChatTimelineGroupingAndTimestampThresholds() {
-        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let t2m = t0.addingTimeInterval(120)
-        let t6m = t0.addingTimeInterval(360)
+        // Use a deterministic local calendar midday baseline so t0..t8m stay on the same calendar day (P1-14).
+        let cal = Calendar.current
+        let baseComps = DateComponents(year: 2026, month: 6, day: 15, hour: 12, minute: 0, second: 0)
+        let t0 = cal.date(from: baseComps)!
+        let t2m = t0.addingTimeInterval(120)     // +2 min (< 5 min gap from t0)
+        let t8m = t0.addingTimeInterval(480)     // +6 min from t2m (>= 5 min gap!)
 
         let m1 = MessageDTO(id: "m1", botID: "b1", userID: "u1", seq: 1, role: .assistant, content: "one", runID: "r1", createdAt: t0)
         let m2 = MessageDTO(id: "m2", botID: "b1", userID: "u1", seq: 2, role: .assistant, content: "two", runID: "r1", createdAt: t2m)
-        let m3 = MessageDTO(id: "m3", botID: "b1", userID: "u1", seq: 3, role: .assistant, content: "three", runID: "r1", createdAt: t6m)
+        let m3 = MessageDTO(id: "m3", botID: "b1", userID: "u1", seq: 3, role: .assistant, content: "three", runID: "r1", createdAt: t8m)
 
         XCTAssertFalse(ChatTimelineHelper.shouldShowTimestamp(previous: m1, current: m2))
         XCTAssertTrue(ChatTimelineHelper.shouldShowTimestamp(previous: m2, current: m3))
+
+        // Cross-day boundary: 23:59 -> next day 00:01 (2 min gap) MUST show timestamp (P1-14).
+        let lateNight = cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 23, minute: 59, second: 0))!
+        let nextDay = lateNight.addingTimeInterval(120)
+        let mNight = MessageDTO(id: "mn1", botID: "b1", userID: "u1", seq: 4, role: .user, content: "night", createdAt: lateNight)
+        let mMorning = MessageDTO(id: "mn2", botID: "b1", userID: "u1", seq: 5, role: .user, content: "morning", createdAt: nextDay)
+        XCTAssertTrue(ChatTimelineHelper.shouldShowTimestamp(previous: mNight, current: mMorning))
 
         let keyed = RowKeys.keyed([m1, m2, m3])
         XCTAssertEqual(ChatTimelineHelper.assistantGroupPosition(messages: keyed, at: 0), .first)

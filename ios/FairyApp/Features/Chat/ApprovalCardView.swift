@@ -10,14 +10,15 @@ import SwiftUI
 /// - Terminal states collapse cleanly into a compact monochrome receipt row.
 public struct ApprovalCardView: View {
     public let approval: ToolApprovalDTO
-    public let onDecide: (_ approve: Bool, _ rememberForTurn: Bool) -> Void
+    public let onDecide: (_ approve: Bool, _ rememberForTurn: Bool) async -> String?
 
     @State private var isExpanded = false
     @State private var isSubmitting = false
+    @State private var errorMessage: String?
 
     public init(
         approval: ToolApprovalDTO,
-        onDecide: @escaping (_ approve: Bool, _ rememberForTurn: Bool) -> Void
+        onDecide: @escaping (_ approve: Bool, _ rememberForTurn: Bool) async -> String?
     ) {
         self.approval = approval
         self.onDecide = onDecide
@@ -32,6 +33,10 @@ public struct ApprovalCardView: View {
             }
         }
         .animation(.easeInOut(duration: 0.26), value: approval.status)
+        .onChange(of: approval.status) { _, _ in
+            isSubmitting = false
+            errorMessage = nil
+        }
     }
 
     private var activeApprovalCard: some View {
@@ -124,6 +129,11 @@ public struct ApprovalCardView: View {
 
             if approval.status == .pending {
                 actionButtonsBar
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(MonochromeTokens.semanticDanger)
+                }
             }
         }
         .padding(14)
@@ -246,11 +256,16 @@ public struct ApprovalCardView: View {
     private func submit(approve: Bool, remember: Bool) {
         guard !isSubmitting else { return }
         isSubmitting = true
+        errorMessage = nil
         if approve {
             FairyHaptics.medium()
         } else {
             FairyHaptics.light()
         }
-        onDecide(approve, remember)
+        Task { @MainActor in
+            let err = await onDecide(approve, remember)
+            isSubmitting = false
+            errorMessage = err
+        }
     }
 }

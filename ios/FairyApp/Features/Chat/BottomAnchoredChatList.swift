@@ -106,8 +106,8 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
     public let onLoadOlder: () async -> Int
     public let onQuoteReply: (MessageDTO) -> Void
     public let onRetryFailed: (MessageDTO) -> Void
-    public let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) -> Void
-    public let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) -> Void
+    public let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
+    public let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     public let onSummaryAction: (UISummaryActionDTO) -> Void
     public let onAwayFromBottomChanged: (_ isAway: Bool, _ unseenCount: Int) -> Void
 
@@ -125,8 +125,8 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         onLoadOlder: @escaping () async -> Int,
         onQuoteReply: @escaping (MessageDTO) -> Void,
         onRetryFailed: @escaping (MessageDTO) -> Void,
-        onDecideApproval: @escaping (_ approvalID: String, _ approve: Bool, _ remember: Bool) -> Void,
-        onSubmitQuestion: @escaping (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) -> Void,
+        onDecideApproval: @escaping (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?,
+        onSubmitQuestion: @escaping (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?,
         onSummaryAction: @escaping (UISummaryActionDTO) -> Void,
         onAwayFromBottomChanged: @escaping (_ isAway: Bool, _ unseenCount: Int) -> Void
     ) {
@@ -197,7 +197,10 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         private var isLoadingOlder = false
         private var unseenCountWhileAway = 0
         private var lastMessageCount = 0
-        private var lastMessageSignature = ""
+        private var itemHashes: [RowItem: Int] = [:]
+        private var lastOrderedItems: [RowItem] = []
+        private var pendingPrependAnchor: (previousHeight: CGFloat, previousOffsetY: CGFloat)?
+        private var pendingScrollToSeq: Int64?
 
         init(parent: BottomAnchoredChatList) {
             self.parent = parent
@@ -279,42 +282,84 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         }
 
         func applyLatestData() {
-            guard let ds = dataSource, let cv = collectionView else { return }
+            guard let ds = dataSource, collectionView != nil else { return }
 
             let showShimmer = parent.isRunning || (parent.activeStatusText != nil && !(parent.activeStatusText ?? "").isEmpty)
-            let signature = buildSignature(showShimmer: showShimmer)
-            guard signature != lastMessageSignature else { return }
-            lastMessageSignature = signature
+            var orderedItems = parent.messages.map { RowItem.message($0.id) }
+            if showShimmer {
+                orderedItems.append(.shimmerTail)
+            }
+
+            // Compute per-item content hashes so ONLY mutated rows are reconfigured (P1-5).
+            var nextHashes: [RowItem: Int] = [:]
+            nextHashes.reserveCapacity(orderedItems.count)
+            for (index, keyed) in parent.messages.enumerated() {
+                let prevMsg = index > 0 ? parent.messages[index - 1].message : nil
+                let showTime = ChatTimelineHelper.shouldShowTimestamp(previous: prevMsg, current: keyed.message)
+                let groupPos = ChatTimelineHelper.assistantGroupPosition(messages: parent.messages, at: index)
+                nextHashes[.message(keyed.id)] = hashForMessage(
+                    keyed: keyed,
+                    showTimestamp: showTime,
+                    groupPosition: groupPos
+                )
+            }
+            if showShimmer {
+                nextHashes[.shimmerTail] = hashForShimmer()
+            }
+
+            let existingSet = Set(ds.snapshot().itemIdentifiers)
+            let changedExisting = orderedItems.filter { item in
+                existingSet.contains(item) && itemHashes[item] != nextHashes[item]
+            }
+
+            let structureChanged = (orderedItems != lastOrderedItems)
+            guard structureChanged || !changedExisting.isEmpty else { return }
+
+            itemHashes = nextHashes
+            lastOrderedItems = orderedItems
 
             var snapshot = NSDiffableDataSourceSnapshot<Section, RowItem>()
             snapshot.appendSections([.main])
-            let rowItems = parent.messages.map { RowItem.message($0.id) }
-            snapshot.appendItems(rowItems, toSection: .main)
-            if showShimmer {
-                snapshot.appendItems([.shimmerTail], toSection: .main)
+            snapshot.appendItems(orderedItems, toSection: .main)
+            if !changedExisting.isEmpty {
+                snapshot.reconfigureItems(changedExisting)
             }
 
             let oldCount = lastMessageCount
             let newCount = parent.messages.count
             lastMessageCount = newCount
 
-            // Reconfigure visible/changed items cleanly without animated row flicker during streaming.
-            if !rowItems.isEmpty {
-                let existing = Set(ds.snapshot().itemIdentifiers)
-                let toReconfigure = rowItems.filter { existing.contains($0) }
-                if !toReconfigure.isEmpty {
-                    snapshot.reconfigureItems(toReconfigure)
-                }
-            }
-            if showShimmer, ds.snapshot().itemIdentifiers.contains(.shimmerTail) {
-                snapshot.reconfigureItems([.shimmerTail])
+            // Capture prepend anchor atomically so `before_seq` pagination compensates inside the exact apply transaction (P1-5).
+            let prependAnchor = (newCount > oldCount) ? pendingPrependAnchor : nil
+            if prependAnchor != nil {
+                pendingPrependAnchor = nil
             }
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             ds.apply(snapshot, animatingDifferences: false) { [weak self] in
-                guard let self else { return }
-                if !self.didInitialAnchor && !rowItems.isEmpty {
+                guard let self, let cv = self.collectionView else { return }
+
+                if let anchor = prependAnchor {
+                    cv.layoutIfNeeded()
+                    let deltaH = cv.contentSize.height - anchor.previousHeight
+                    if deltaH > 0 {
+                        cv.setContentOffset(CGPoint(x: 0, y: anchor.previousOffsetY + deltaH), animated: false)
+                    }
+                    return
+                }
+
+                if let targetSeq = self.pendingScrollToSeq,
+                   let match = self.parent.messages.first(where: { $0.message.seq == targetSeq }),
+                   let indexPath = ds.indexPath(for: .message(match.id)) {
+                    self.pendingScrollToSeq = nil
+                    self.didInitialAnchor = true
+                    self.isFollowingBottom = false
+                    cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+                    return
+                }
+
+                if !self.didInitialAnchor && !self.parent.messages.isEmpty {
                     self.didInitialAnchor = true
                     self.isFollowingBottom = true
                     self.scrollToBottom(animated: false)
@@ -326,21 +371,81 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                 }
             }
             CATransaction.commit()
-            _ = cv
         }
 
-        private func buildSignature(showShimmer: Bool) -> String {
-            var parts: [String] = []
-            parts.reserveCapacity(parent.messages.count + 2)
-            for item in parent.messages {
-                let approvalsSig = (item.message.approvals ?? []).map { "\($0.id):\($0.status.rawValue)" }.joined(separator: ",")
-                let questionsSig = (item.message.questions ?? []).map { "\($0.id):\($0.status.rawValue)" }.joined(separator: ",")
-                let blocksCount = item.message.uiBlocks?.count ?? 0
-                let todosCount = item.message.todoItems?.count ?? 0
-                parts.append("\(item.id)|\(item.message.status.rawValue)|\(item.displayContent.count)|\(approvalsSig)|\(questionsSig)|\(blocksCount)|\(todosCount)")
+        private func hashForMessage(
+            keyed: KeyedMessage,
+            showTimestamp: Bool,
+            groupPosition: ChatTimelineHelper.BubbleGroupPosition
+        ) -> Int {
+            var hasher = Hasher()
+            let msg = keyed.message
+            hasher.combine(keyed.id)
+            hasher.combine(msg.status.rawValue)
+            hasher.combine(keyed.displayContent)
+            hasher.combine(showTimestamp)
+            hasher.combine(String(describing: groupPosition))
+            hasher.combine(parent.bot.normalizedColor.rawValue)
+            hasher.combine(msg.replyToPreview?.messageID)
+            hasher.combine(msg.replyToPreview?.snippet)
+            hasher.combine(msg.systemEvent?.type.rawValue)
+            hasher.combine(msg.systemEvent?.action?.rawValue)
+            hasher.combine(msg.systemEvent?.title)
+            if let approvals = msg.approvals {
+                hasher.combine(approvals.count)
+                for a in approvals {
+                    hasher.combine(a.id)
+                    hasher.combine(a.status.rawValue)
+                    hasher.combine(a.resultSummary)
+                    hasher.combine(a.errorMessage)
+                    hasher.combine(a.diffPreview)
+                }
             }
-            parts.append("shimmer:\(showShimmer):\(parent.activeStatusText ?? "")")
-            return parts.joined(separator: ";")
+            if let questions = msg.questions {
+                hasher.combine(questions.count)
+                for q in questions {
+                    hasher.combine(q.id)
+                    hasher.combine(q.status.rawValue)
+                    hasher.combine(q.answers?.count ?? 0)
+                    for ans in q.answers ?? [] {
+                        hasher.combine(ans.questionID)
+                        hasher.combine(ans.selectedOptionIDs)
+                        hasher.combine(ans.otherText)
+                    }
+                }
+            }
+            if let todos = msg.todoItems {
+                hasher.combine(todos.count)
+                for t in todos {
+                    hasher.combine(t.id)
+                    hasher.combine(t.status.rawValue)
+                    hasher.combine(t.title)
+                    hasher.combine(t.activeForm)
+                }
+            }
+            if let blocks = msg.uiBlocks {
+                hasher.combine(blocks.count)
+                for b in blocks {
+                    hasher.combine(b.blockID)
+                    hasher.combine(b.type.rawValue)
+                    hasher.combine(b.chart?.title)
+                    hasher.combine(b.chart?.series.count)
+                    hasher.combine(b.widget?.title)
+                    hasher.combine(b.widget?.widgetType.rawValue)
+                }
+            }
+            return hasher.finalize()
+        }
+
+        private func hashForShimmer() -> Int {
+            var hasher = Hasher()
+            hasher.combine(parent.activeStatusText)
+            hasher.combine(parent.moodSignals.hasPendingApprovalOrQuestion)
+            hasher.combine(parent.moodSignals.hasActiveTool)
+            hasher.combine(parent.moodSignals.isStreamingOrThinking)
+            hasher.combine(parent.bot.normalizedShape.rawValue)
+            hasher.combine(parent.bot.normalizedColor.rawValue)
+            return hasher.finalize()
         }
 
         func scrollToBottom(animated: Bool) {
@@ -361,14 +466,18 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         }
 
         func scrollToMessage(seq: Int64) {
-            guard let cv = collectionView,
-                  let ds = dataSource,
-                  let match = parent.messages.first(where: { $0.message.seq == seq }),
-                  let indexPath = ds.indexPath(for: .message(match.id)) else {
-                return
+            if let cv = collectionView,
+               let ds = dataSource,
+               let match = parent.messages.first(where: { $0.message.seq == seq }),
+               let indexPath = ds.indexPath(for: .message(match.id)) {
+                pendingScrollToSeq = nil
+                didInitialAnchor = true
+                isFollowingBottom = false
+                cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
+            } else {
+                // Defer until the target message enters the diffable snapshot (P2-4).
+                pendingScrollToSeq = seq
             }
-            isFollowingBottom = false
-            cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
         }
 
         // MARK: - UIScrollViewDelegate
@@ -400,22 +509,19 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
 
         private func triggerLoadOlder(in scrollView: UIScrollView) {
             isLoadingOlder = true
-            let previousHeight = scrollView.contentSize.height
-            let previousOffsetY = scrollView.contentOffset.y
+            pendingPrependAnchor = (
+                previousHeight: scrollView.contentSize.height,
+                previousOffsetY: scrollView.contentOffset.y
+            )
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let addedCount = await self.parent.onLoadOlder()
-                if addedCount > 0, let cv = self.collectionView {
-                    CATransaction.begin()
-                    CATransaction.setDisableActions(true)
+                if addedCount > 0 {
+                    // Applies immediately if SwiftUI updateUIView hasn't already consumed `pendingPrependAnchor`.
                     self.applyLatestData()
-                    cv.layoutIfNeeded()
-                    let deltaH = cv.contentSize.height - previousHeight
-                    if deltaH > 0 {
-                        cv.setContentOffset(CGPoint(x: 0, y: previousOffsetY + deltaH), animated: false)
-                    }
-                    CATransaction.commit()
+                } else {
+                    self.pendingPrependAnchor = nil
                 }
                 self.isLoadingOlder = false
             }
@@ -435,23 +541,24 @@ private struct ChatMessageRowView: View {
 
     let onQuoteReply: () -> Void
     let onRetryFailed: () -> Void
-    let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) -> Void
-    let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) -> Void
+    let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
+    let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     let onSummaryAction: (UISummaryActionDTO) -> Void
 
     private var message: MessageDTO { keyed.message }
 
+    // V2.11 intra-group spacing = 6pt (3 + 3); cross-turn spacing = 15pt (7.5 + 7.5) per spec 14–16pt (P2-5).
     private var topPadding: CGFloat {
         switch groupPosition {
         case .middle, .last: return 3
-        case .standalone, .first: return 6
+        case .standalone, .first: return 7.5
         }
     }
 
     private var bottomPadding: CGFloat {
         switch groupPosition {
         case .first, .middle: return 3
-        case .standalone, .last: return 6
+        case .standalone, .last: return 7.5
         }
     }
 
@@ -613,6 +720,16 @@ private struct ChatMessageRowView: View {
                         )
                         .fill(MonochromeTokens.assistantBubble)
                     )
+                    .overlay(
+                        UnevenRoundedRectangle(
+                            topLeadingRadius: topLeading,
+                            bottomLeadingRadius: bottomLeading,
+                            bottomTrailingRadius: 18,
+                            topTrailingRadius: 18,
+                            style: .continuous
+                        )
+                        .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: MonochromeTokens.hairlineWidth)
+                    )
                     .contextMenu {
                         Button {
                             UIPasteboard.general.string = keyed.displayContent
@@ -650,7 +767,7 @@ private struct ChatMessageRowView: View {
             if let approvals = message.approvals, !approvals.isEmpty {
                 ForEach(approvals) { approval in
                     ApprovalCardView(approval: approval) { approve, remember in
-                        onDecideApproval(approval.id, approve, remember)
+                        await onDecideApproval(approval.id, approve, remember)
                     }
                     .frame(maxWidth: cardWidth, alignment: .leading)
                 }
@@ -659,7 +776,7 @@ private struct ChatMessageRowView: View {
             if let questions = message.questions, !questions.isEmpty {
                 ForEach(questions) { question in
                     QuestionCardView(question: question, draftStore: draftStore) { answers in
-                        onSubmitQuestion(question.id, answers)
+                        await onSubmitQuestion(question.id, answers)
                     }
                     .frame(maxWidth: cardWidth, alignment: .leading)
                 }

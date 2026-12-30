@@ -296,7 +296,8 @@ public struct HomeView: View {
                         bot: bot,
                         size: 54,
                         canvasSize: 60,
-                        slot: .staticOnly
+                        slot: .interactiveList(radius: 64),
+                        signals: session.moodSignalsByBotID[bot.id] ?? BotAvatarMoodSignals()
                     )
                     if bot.unreadCount > 0 {
                         unreadCapsule(bot.unreadCount)
@@ -327,7 +328,8 @@ public struct HomeView: View {
                     bot: bot,
                     size: 42,
                     canvasSize: 46,
-                    slot: .staticOnly
+                    slot: .interactiveList(radius: 64),
+                    signals: session.moodSignalsByBotID[bot.id] ?? BotAvatarMoodSignals()
                 )
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -369,15 +371,7 @@ public struct HomeView: View {
                 Label(bot.isPinned ? "取消置顶" : "置顶", systemImage: bot.isPinned ? "pin.slash" : "pin")
             }
             .tint(MonochromeTokens.accentPrimary)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if !bot.isDefault {
-                Button(role: .destructive) {
-                    pendingDeleteBot = bot
-                } label: {
-                    Label("删除", systemImage: "trash")
-                }
-            }
+
             if bot.unreadCount > 0 {
                 Button {
                     FairyHaptics.selection()
@@ -386,6 +380,15 @@ public struct HomeView: View {
                     Label("标为已读", systemImage: "envelope.open")
                 }
                 .tint(MonochromeTokens.inkSecondary)
+            }
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if !bot.isDefault {
+                Button(role: .destructive) {
+                    pendingDeleteBot = bot
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
             }
         }
         .contextMenu {

@@ -78,6 +78,27 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: FairyTests
+      - path: FairyApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Standard.png
+        type: file
+        createIntermediateGroups: false
+        group: FairyTests/Resources
+        buildPhase:
+          copyFiles:
+            destination: resources
+      - path: FairyApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Dark.png
+        type: file
+        createIntermediateGroups: false
+        group: FairyTests/Resources
+        buildPhase:
+          copyFiles:
+            destination: resources
+      - path: FairyApp/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon-Tinted.png
+        type: file
+        createIntermediateGroups: false
+        group: FairyTests/Resources
+        buildPhase:
+          copyFiles:
+            destination: resources
     dependencies:
       - target: Fairy
       - package: FairyCore

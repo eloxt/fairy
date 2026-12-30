@@ -52,6 +52,8 @@ public struct BotDetailSheet: View {
 
     @State private var showDeleteBotConfirm = false
     @State private var statusBanner: String?
+    @State private var statusBannerIsError = false
+    @FocusState private var isNameFocused: Bool
 
     public init(session: AppSessionController, botID: String) {
         self.session = session
@@ -86,7 +88,8 @@ public struct BotDetailSheet: View {
                 if let statusBanner {
                     Text(statusBanner)
                         .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(MonochromeTokens.inkSecondary)
+                        .foregroundStyle(statusBannerIsError ? MonochromeTokens.semanticDanger : MonochromeTokens.inkSecondary)
+                        .padding(.horizontal, 16)
                         .padding(.bottom, 6)
                 }
 
@@ -105,8 +108,11 @@ public struct BotDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("完成") { dismiss() }
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                    Button("完成") {
+                        commitNameChange()
+                        dismiss()
+                    }
+                    .foregroundStyle(MonochromeTokens.inkPrimary)
                 }
 
                 if selectedTab == .memory {
@@ -191,9 +197,14 @@ public struct BotDetailSheet: View {
             ) {
                 Button("删除助手及全部消息", role: .destructive) {
                     Task {
-                        try? await session.deleteBot(id: botID)
-                        FairyHaptics.warning()
-                        dismiss()
+                        do {
+                            try await session.deleteBot(id: botID)
+                            FairyHaptics.warning()
+                            dismiss()
+                        } catch {
+                            FairyHaptics.error()
+                            setStatusBanner("删除失败：\(error.localizedDescription)", isError: true)
+                        }
                     }
                 }
                 Button("取消", role: .cancel) {}
@@ -250,7 +261,13 @@ public struct BotDetailSheet: View {
                 .foregroundStyle(MonochromeTokens.inkPrimary)
                 .multilineTextAlignment(.center)
                 .submitLabel(.done)
+                .focused($isNameFocused)
                 .onSubmit { commitNameChange() }
+                .onChange(of: isNameFocused) { _, focused in
+                    if !focused {
+                        commitNameChange()
+                    }
+                }
                 .padding(.horizontal, 28)
         }
         .padding(.top, 8)
@@ -545,6 +562,11 @@ public struct BotDetailSheet: View {
 
     // MARK: - Data Actions
 
+    private func setStatusBanner(_ text: String, isError: Bool = false) {
+        statusBanner = text
+        statusBannerIsError = isError
+    }
+
     private func commitNameChange() {
         let trimmed = String(editableName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(50))
         guard !trimmed.isEmpty, trimmed != bot?.name else { return }
@@ -552,7 +574,10 @@ public struct BotDetailSheet: View {
         session.enqueueBotUpdate(botID: botID, request: UpdateBotRequest(name: trimmed)) { updated in
             if updated != nil {
                 FairyHaptics.success()
-                statusBanner = "名称已保存"
+                setStatusBanner("名称已保存", isError: false)
+            } else {
+                FairyHaptics.error()
+                setStatusBanner("名称保存失败，请重试", isError: true)
             }
         }
     }
@@ -564,7 +589,12 @@ public struct BotDetailSheet: View {
                 avatarIcon: selectedShape.rawValue,
                 avatarColor: selectedColor.rawValue
             )
-        )
+        ) { updated in
+            if updated == nil {
+                FairyHaptics.error()
+                setStatusBanner("外观保存失败，请重试", isError: true)
+            }
+        }
     }
 
     private func loadMemories() async {
@@ -576,34 +606,54 @@ public struct BotDetailSheet: View {
 
     private func createBotMemory(content: String, isPinned: Bool) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.createMemory(
-            CreateMemoryRequest(scope: .bot, botID: botID, content: content, isPinned: isPinned)
-        )
-        await loadMemories()
+        do {
+            _ = try await client.createMemory(
+                CreateMemoryRequest(scope: .bot, botID: botID, content: content, isPinned: isPinned)
+            )
+            await loadMemories()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("新增记忆失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func updateBotMemory(_ mem: MemoryDTO, content: String, isPinned: Bool) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.updateMemory(
-            id: mem.id,
-            UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
-        )
-        await loadMemories()
+        do {
+            _ = try await client.updateMemory(
+                id: mem.id,
+                UpdateMemoryRequest(content: content, isPinned: isPinned, version: mem.version)
+            )
+            await loadMemories()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("更新记忆失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func togglePinMemory(_ mem: MemoryDTO) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.updateMemory(
-            id: mem.id,
-            UpdateMemoryRequest(isPinned: !mem.isPinned, version: mem.version)
-        )
-        await loadMemories()
+        do {
+            _ = try await client.updateMemory(
+                id: mem.id,
+                UpdateMemoryRequest(isPinned: !mem.isPinned, version: mem.version)
+            )
+            await loadMemories()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("置顶状态更新失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func deleteMemory(_ mem: MemoryDTO) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.deleteMemory(id: mem.id)
-        await loadMemories()
+        do {
+            _ = try await client.deleteMemory(id: mem.id)
+            await loadMemories()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("删除记忆失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func loadSchedules() async {
@@ -617,26 +667,41 @@ public struct BotDetailSheet: View {
 
     private func setScheduleActive(_ schedule: ScheduleDTO, active: Bool) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.updateSchedule(
-            id: schedule.id,
-            UpdateScheduleRequest(status: active ? .active : .paused)
-        )
-        await loadSchedules()
+        do {
+            _ = try await client.updateSchedule(
+                id: schedule.id,
+                UpdateScheduleRequest(status: active ? .active : .paused)
+            )
+            await loadSchedules()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("提醒状态更新失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func updateScheduleInstruction(_ schedule: ScheduleDTO, instruction: String) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.updateSchedule(
-            id: schedule.id,
-            UpdateScheduleRequest(instruction: instruction)
-        )
-        await loadSchedules()
+        do {
+            _ = try await client.updateSchedule(
+                id: schedule.id,
+                UpdateScheduleRequest(instruction: instruction)
+            )
+            await loadSchedules()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("提醒保存失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func deleteSchedule(_ schedule: ScheduleDTO) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.deleteSchedule(id: schedule.id)
-        await loadSchedules()
+        do {
+            _ = try await client.deleteSchedule(id: schedule.id)
+            await loadSchedules()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("删除提醒失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func loadBotMCPServers() async {
@@ -649,33 +714,48 @@ public struct BotDetailSheet: View {
 
     private func createBotMCP(_ req: CreateMCPServerRequest) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.createBotMCPServer(botID: botID, req)
-        await loadBotMCPServers()
+        do {
+            _ = try await client.createBotMCPServer(botID: botID, req)
+            await loadBotMCPServers()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("添加 MCP 失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func updateBotMCP(serverID: String, request: CreateMCPServerRequest) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.updateBotMCPServer(
-            botID: botID,
-            serverID: serverID,
-            UpdateMCPServerRequest(
-                name: request.name,
-                description: request.description,
-                endpointURL: request.endpointURL,
-                transport: .streamableHTTP,
-                authType: request.authType,
-                authHeaderName: request.authHeaderName,
-                authSecret: request.authSecret,
-                forceReadOnly: request.forceReadOnly
+        do {
+            _ = try await client.updateBotMCPServer(
+                botID: botID,
+                serverID: serverID,
+                UpdateMCPServerRequest(
+                    name: request.name,
+                    description: request.description,
+                    endpointURL: request.endpointURL,
+                    transport: .streamableHTTP,
+                    authType: request.authType,
+                    authHeaderName: request.authHeaderName,
+                    authSecret: request.authSecret,
+                    forceReadOnly: request.forceReadOnly
+                )
             )
-        )
-        await loadBotMCPServers()
+            await loadBotMCPServers()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("更新 MCP 失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func deleteBotMCP(_ server: UserMCPServerDTO) async {
         guard let client = session.apiClient else { return }
-        _ = try? await client.deleteBotMCPServer(botID: botID, serverID: server.id)
-        await loadBotMCPServers()
+        do {
+            _ = try await client.deleteBotMCPServer(botID: botID, serverID: server.id)
+            await loadBotMCPServers()
+        } catch {
+            FairyHaptics.error()
+            setStatusBanner("删除 MCP 失败：\(error.localizedDescription)", isError: true)
+        }
     }
 
     private func testBotMCP(_ server: UserMCPServerDTO) async {
@@ -830,58 +910,85 @@ struct MemoryRevisionsSheet: View {
     }
 }
 
+/// Stack-less blocklist content view safe for direct `NavigationLink` pushing inside `SettingsSheet` (P1-9).
+struct MemoryBlocklistContentView: View {
+    @ObservedObject var session: AppSessionController
+    let botID: String?
+    let scope: MemoryScope
+
+    @State private var items: [MemoryBlocklistDTO] = []
+    @State private var errorMessage: String?
+
+    var body: some View {
+        List {
+            if let errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.system(size: 13))
+                        .foregroundStyle(MonochromeTokens.semanticDanger)
+                }
+            }
+            if items.isEmpty {
+                ContentUnavailableView("暂无遗忘屏蔽项", systemImage: "hand.raised")
+                    .listRowBackground(Color.clear)
+            } else {
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.intentText)
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(MonochromeTokens.inkPrimary)
+                        Text(item.normalizedKeywords.joined(separator: " · "))
+                            .font(.system(size: 12))
+                            .foregroundStyle(MonochromeTokens.inkMuted)
+                    }
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            Task {
+                                do {
+                                    _ = try await session.apiClient?.deleteMemoryBlocklistItem(id: item.id)
+                                    errorMessage = nil
+                                    await loadItems()
+                                } catch {
+                                    FairyHaptics.error()
+                                    errorMessage = "移除失败：\(error.localizedDescription)"
+                                }
+                            }
+                        } label: {
+                            Label("移除", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("遗忘屏蔽列表")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await loadItems() }
+    }
+
+    private func loadItems() async {
+        if let resp = try? await session.apiClient?.listMemoryBlocklist(botID: botID, scope: scope) {
+            items = resp.items
+        }
+    }
+}
+
+/// Modal wrapper around `MemoryBlocklistContentView` for `.sheet` presentation in `BotDetailSheet` (P1-9).
 struct MemoryBlocklistSheet: View {
     @ObservedObject var session: AppSessionController
     let botID: String?
     let scope: MemoryScope
 
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [MemoryBlocklistDTO] = []
 
     var body: some View {
         NavigationStack {
-            List {
-                if items.isEmpty {
-                    ContentUnavailableView("暂无遗忘屏蔽项", systemImage: "hand.raised")
-                        .listRowBackground(Color.clear)
-                } else {
-                    ForEach(items) { item in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.intentText)
-                                .font(.system(size: 14.5))
-                                .foregroundStyle(MonochromeTokens.inkPrimary)
-                            Text(item.normalizedKeywords.joined(separator: " · "))
-                                .font(.system(size: 12))
-                                .foregroundStyle(MonochromeTokens.inkMuted)
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                Task {
-                                    _ = try? await session.apiClient?.deleteMemoryBlocklistItem(id: item.id)
-                                    await loadItems()
-                                }
-                            } label: {
-                                Label("移除", systemImage: "trash")
-                            }
-                        }
+            MemoryBlocklistContentView(session: session, botID: botID, scope: scope)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("关闭") { dismiss() }
                     }
                 }
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("遗忘屏蔽列表")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-            .task { await loadItems() }
-        }
-    }
-
-    private func loadItems() async {
-        if let resp = try? await session.apiClient?.listMemoryBlocklist(botID: botID, scope: scope) {
-            items = resp.items
         }
     }
 }

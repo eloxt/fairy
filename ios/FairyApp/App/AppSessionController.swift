@@ -12,6 +12,79 @@ public enum SyncConnectionBannerState: Equatable, Sendable {
     case syncing
 }
 
+/// Single-shot guard ensuring `UNUserNotificationCenterDelegate` completionHandler and
+/// `UIApplication.endBackgroundTask(_:)` are mutually exclusive and each invoked strictly once,
+/// even when the OS expiration handler races with normal async completion.
+public final class SingleShotBackgroundCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private let endBackgroundTask: @Sendable (UIBackgroundTaskIdentifier) -> Void
+    private let completion: @Sendable () -> Void
+
+    public init(
+        beginBackgroundTask: ((@escaping @Sendable () -> Void) -> UIBackgroundTaskIdentifier)? = nil,
+        endBackgroundTask: @escaping @Sendable (UIBackgroundTaskIdentifier) -> Void = { id in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { UIApplication.shared.endBackgroundTask(id) }
+            } else {
+                DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(id) }
+            }
+        },
+        completion: @escaping @Sendable () -> Void
+    ) {
+        self.endBackgroundTask = endBackgroundTask
+        self.completion = completion
+        let taskID: UIBackgroundTaskIdentifier
+        if let begin = beginBackgroundTask {
+            taskID = begin { [weak self] in
+                self?.finishOnce()
+            }
+        } else if Thread.isMainThread {
+            taskID = MainActor.assumeIsolated {
+                UIApplication.shared.beginBackgroundTask(withName: "FairyQuickApproval") { [weak self] in
+                    self?.finishOnce()
+                }
+            }
+        } else {
+            taskID = .invalid
+        }
+        lock.lock()
+        if finished {
+            lock.unlock()
+            if taskID != .invalid {
+                endBackgroundTask(taskID)
+            }
+        } else {
+            self.backgroundTaskID = taskID
+            lock.unlock()
+        }
+    }
+
+    public var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return finished
+    }
+
+    public func finishOnce() {
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let taskID = backgroundTaskID
+        backgroundTaskID = .invalid
+        lock.unlock()
+
+        completion()
+        if taskID != .invalid {
+            endBackgroundTask(taskID)
+        }
+    }
+}
+
 /// Central `@MainActor` session controller driving `AuthTokenActor`, `FairyAPIClient`,
 /// `ThreadCache`, `SendOutbox`, `DesktopRoutingSelector`, `DeepLinkRouter`, and live SSE sync.
 @MainActor
@@ -28,6 +101,9 @@ public final class AppSessionController: ObservableObject {
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var isBootstrapping: Bool = false
     @Published public private(set) var currentUser: UserDTO?
+    /// Persisted authenticated user ID populated from Keychain even on offline cold launch
+    /// so `ThreadCache` and `SendOutbox` stay functional before `/v1/sync/bootstrap` completes.
+    @Published public private(set) var authenticatedUserID: String?
     @Published public private(set) var activeModelSupportsVision: Bool = false
     @Published public private(set) var bots: [BotDTO] = []
     @Published public private(set) var sections: [BotSectionDTO] = []
@@ -36,6 +112,7 @@ public final class AppSessionController: ObservableObject {
     @Published public private(set) var connectionBanner: SyncConnectionBannerState = .hidden
     @Published public var navigationPath: [String] = []
     @Published public var pendingTargetAroundSeq: [String: Int64] = [:]
+    @Published public private(set) var pendingDeepLinkRoute: DeepLinkRoute?
     @Published public var serverURLString: String
     @Published public private(set) var latestChangeSeq: Int64 = 0
 
@@ -45,58 +122,93 @@ public final class AppSessionController: ObservableObject {
     @Published public var quietStartHour: Int
     @Published public var quietEndHour: Int
     @Published public private(set) var registeredPushToken: String?
+    @Published public var pushSyncError: String?
 
     /// Per-bot in-memory active `ThreadLedger` store so chats update seamlessly from sync SSE.
     @Published public var ledgersByBotID: [String: ThreadLedger] = [:]
     /// Per-bot active run mood signals driving 3D avatars.
     @Published public var moodSignalsByBotID: [String: BotAvatarMoodSignals] = [:]
-    /// Per-bot active stream tasks (cancelled on logout or bot deletion).
+    /// Persisted SSE `Last-Event-ID` per `(botID, runID)` for lossless reconnect / background resume.
+    public private(set) var runLastEventIDByKey: [String: String] = [:]
+
+    /// Bots whose full recent window has been loaded into `ledgersByBotID`.
+    private var loadedBotIDs: Set<String> = []
+    /// Per-bot active stream tasks + identity guards (cancelled on logout, background, or bot deletion).
     private var runStreamTasks: [String: Task<Void, Never>] = [:]
+    private var runStreamTaskIDs: [String: UUID] = [:]
     /// Per-bot FIFO update serialization queues (`PATCH /v1/bots/{id}`).
     private var botUpdateTails: [String: Task<Void, Never>] = [:]
 
-    public let tokenStore: any SecureTokenStore
-    public let authActor: AuthTokenActor
+    public private(set) var tokenStore: any SecureTokenStore
+    public private(set) var authActor: AuthTokenActor
     public let threadCache: ThreadCache
     public private(set) var apiClient: FairyAPIClient?
     public private(set) var sendOutbox: SendOutbox?
 
+    private let usesCustomTokenStore: Bool
+    private let transport: any HTTPTransport
     private var syncStreamTask: Task<Void, Never>?
     private var disconnectBannerTask: Task<Void, Never>?
     private var prewarmTask: Task<Void, Never>?
     private var lastSyncEventID: String?
     private let defaults: UserDefaults
+    private var cachedDeviceID: String?
+
+    /// Effective user ID available both online (`currentUser?.id`) and during offline cold launch (`authenticatedUserID`).
+    public var effectiveUserID: String? {
+        currentUser?.id ?? authenticatedUserID
+    }
 
     public var deviceID: String {
-        if let existing = defaults.string(forKey: Self.deviceIDDefaultsKey), !existing.isEmpty {
-            return existing
+        if let cachedDeviceID, !cachedDeviceID.isEmpty {
+            return cachedDeviceID
         }
-        let created = UUID().uuidString
-        defaults.set(created, forKey: Self.deviceIDDefaultsKey)
-        return created
+        let resolved = KeychainTokenStore.loadOrCreateDeviceID(
+            defaults: defaults,
+            defaultsKey: Self.deviceIDDefaultsKey
+        )
+        cachedDeviceID = resolved
+        return resolved
+    }
+
+    public static func runStreamKey(botID: String, runID: String) -> String {
+        "\(botID):\(runID)"
     }
 
     public init(
-        tokenStore: any SecureTokenStore = KeychainTokenStore(),
+        tokenStore: (any SecureTokenStore)? = nil,
         defaults: UserDefaults = .standard,
-        cacheDirectory: URL? = nil
+        cacheDirectory: URL? = nil,
+        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        bindAppDelegateHooks: Bool = true
     ) {
-        self.tokenStore = tokenStore
-        self.authActor = AuthTokenActor(store: tokenStore)
+        let initialURL = defaults.string(forKey: Self.serverURLDefaultsKey) ?? Self.defaultServerURLString
+        self.serverURLString = initialURL
         self.defaults = defaults
+        self.transport = transport
+
+        if let customStore = tokenStore {
+            self.tokenStore = customStore
+            self.usesCustomTokenStore = true
+        } else {
+            self.tokenStore = KeychainTokenStore(account: KeychainTokenStore.accountKey(forServerURL: initialURL))
+            self.usesCustomTokenStore = false
+        }
+        self.authActor = AuthTokenActor(store: self.tokenStore)
 
         let baseCacheDir = cacheDirectory
             ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("FairyThreadCache", isDirectory: true)
         self.threadCache = ThreadCache(baseDirectory: baseCacheDir)
 
-        self.serverURLString = defaults.string(forKey: Self.serverURLDefaultsKey) ?? Self.defaultServerURLString
         self.pushNotificationsEnabled = defaults.object(forKey: Self.pushEnabledDefaultsKey) as? Bool ?? true
         self.quietHoursEnabled = defaults.object(forKey: Self.quietEnabledDefaultsKey) as? Bool ?? false
         self.quietStartHour = defaults.object(forKey: Self.quietStartDefaultsKey) as? Int ?? 23
         self.quietEndHour = defaults.object(forKey: Self.quietEndDefaultsKey) as? Int ?? 8
 
-        configureAppDelegateHooks()
+        if bindAppDelegateHooks {
+            configureAppDelegateHooks()
+        }
     }
 
     private func configureAppDelegateHooks() {
@@ -110,27 +222,40 @@ public final class AppSessionController: ObservableObject {
                 await self?.handleRegisteredPushToken(hexToken)
             }
         }
-        AppDelegate.onQuickApprovalAction = { [weak self] approvalID, approve, completion in
-            Task { @MainActor in
-                defer { completion() }
-                guard let client = self?.apiClient else { return }
-                let bgTask = UIApplication.shared.beginBackgroundTask(withName: "FairyQuickApproval") {
-                    completion()
-                }
-                defer {
-                    if bgTask != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgTask)
-                    }
-                }
-                do {
-                    if approve {
-                        _ = try await client.approveToolApproval(id: approvalID)
-                    } else {
-                        _ = try await client.cancelToolApproval(id: approvalID)
-                    }
-                } catch {
-                    // Best-effort; user can inspect latest state in app.
-                }
+        AppDelegate.onQuickApprovalAction = { [weak self] approvalID, approve, botID, completion in
+            guard let self else {
+                completion()
+                return
+            }
+            self.handleQuickApprovalAction(
+                approvalID: approvalID,
+                approve: approve,
+                botID: botID,
+                completion: completion
+            )
+        }
+
+        // Drain any events buffered during cold launch before AppSessionController finished initializing.
+        if let bufferedRoute = AppDelegate.pendingDeepLinkRoute {
+            AppDelegate.pendingDeepLinkRoute = nil
+            handleDeepLinkRoute(bufferedRoute)
+        }
+        if let bufferedToken = AppDelegate.pendingPushToken {
+            AppDelegate.pendingPushToken = nil
+            Task { @MainActor [weak self] in
+                await self?.handleRegisteredPushToken(bufferedToken)
+            }
+        }
+        if !AppDelegate.pendingQuickApprovals.isEmpty {
+            let queued = AppDelegate.pendingQuickApprovals
+            AppDelegate.pendingQuickApprovals.removeAll()
+            for item in queued {
+                handleQuickApprovalAction(
+                    approvalID: item.approvalID,
+                    approve: item.approve,
+                    botID: item.botID,
+                    completion: item.completion
+                )
             }
         }
     }
@@ -152,9 +277,20 @@ public final class AppSessionController: ObservableObject {
 
     public func updateServerURL(_ raw: String) throws -> URL {
         let normalized = try ServerURLValidator.validateAndNormalize(raw)
+        let previousURL = serverURLString
         serverURLString = normalized.absoluteString
         defaults.set(serverURLString, forKey: Self.serverURLDefaultsKey)
-        apiClient = try FairyAPIClient(baseURLString: serverURLString, authActor: authActor)
+
+        if !usesCustomTokenStore && previousURL.lowercased() != serverURLString.lowercased() {
+            let scopedStore = KeychainTokenStore(account: KeychainTokenStore.accountKey(forServerURL: serverURLString))
+            self.tokenStore = scopedStore
+            self.authActor = AuthTokenActor(store: scopedStore)
+        }
+        apiClient = try FairyAPIClient(
+            baseURLString: serverURLString,
+            transport: transport,
+            authActor: authActor
+        )
         return normalized
     }
 
@@ -164,16 +300,20 @@ public final class AppSessionController: ObservableObject {
             await client.installDefaultRefreshHandler()
             guard let creds = try await authActor.currentCredentials(), !creds.accessToken.isEmpty else {
                 isAuthenticated = false
+                authenticatedUserID = nil
                 return
             }
+            authenticatedUserID = creds.userID
             isBootstrapping = true
             defer { isBootstrapping = false }
             try await bootstrapAuthenticatedSession(userID: creds.userID, client: client)
         } catch FairyAPIError.unauthorized {
             await performLocalCleanupOnAuthFailure()
         } catch {
-            // Keep credentials on transient offline launch so user can view cached threads or retry.
+            // Keep credentials on transient offline launch or temporarily locked Keychain
+            // so user can view cached threads or retry once unlocked/online.
             if let creds = try? await authActor.currentCredentials(), !creds.accessToken.isEmpty {
+                authenticatedUserID = creds.userID
                 isAuthenticated = true
                 setupOutbox(for: creds.userID)
             }
@@ -189,6 +329,7 @@ public final class AppSessionController: ObservableObject {
             LoginRequest(email: email, password: password, deviceID: deviceID, platform: .ios)
         )
         currentUser = resp.user
+        authenticatedUserID = resp.user.id
         try await bootstrapAuthenticatedSession(userID: resp.user.id, client: client)
         promptNotificationPermissionIfNeededAfterLogin()
     }
@@ -209,7 +350,7 @@ public final class AppSessionController: ObservableObject {
 
     public func logout(allDevices: Bool = false) async {
         let userIDToClear: String?
-        if let id = currentUser?.id {
+        if let id = effectiveUserID {
             userIDToClear = id
         } else {
             userIDToClear = (try? await authActor.currentCredentials())?.userID
@@ -229,7 +370,7 @@ public final class AppSessionController: ObservableObject {
 
     private func performLocalCleanupOnAuthFailure() async {
         let userIDToClear: String?
-        if let id = currentUser?.id {
+        if let id = effectiveUserID {
             userIDToClear = id
         } else {
             userIDToClear = (try? await authActor.currentCredentials())?.userID
@@ -238,7 +379,7 @@ public final class AppSessionController: ObservableObject {
         await performFullLocalTeardown(userID: userIDToClear)
     }
 
-    /// Atomically tears down caches, outbox, SSE streams, and motion sensors on logout or fatal 401.
+    /// Atomically tears down caches, outbox, SSE streams, layout caches, and motion sensors on logout or fatal 401.
     private func performFullLocalTeardown(userID: String?) async {
         syncStreamTask?.cancel()
         syncStreamTask = nil
@@ -248,8 +389,11 @@ public final class AppSessionController: ObservableObject {
         prewarmTask = nil
         for (_, task) in runStreamTasks { task.cancel() }
         runStreamTasks.removeAll()
+        runStreamTaskIDs.removeAll()
+        runLastEventIDByKey.removeAll()
         for (_, task) in botUpdateTails { task.cancel() }
         botUpdateTails.removeAll()
+        loadedBotIDs.removeAll()
 
         MotionParallaxManager.shared.stopAllImmediately()
 
@@ -261,9 +405,12 @@ public final class AppSessionController: ObservableObject {
         }
         sendOutbox = nil
         BotAvatarStaticCache.shared.clearAll()
+        ProseLayoutCache.shared.clearAll()
 
         isAuthenticated = false
         currentUser = nil
+        authenticatedUserID = nil
+        activeModelSupportsVision = false
         bots = []
         sections = []
         onlineDesktopDevices = []
@@ -271,18 +418,23 @@ public final class AppSessionController: ObservableObject {
         ledgersByBotID = [:]
         moodSignalsByBotID = [:]
         navigationPath = []
+        pendingTargetAroundSeq = [:]
+        pendingDeepLinkRoute = nil
         latestChangeSeq = 0
         lastSyncEventID = nil
         connectionBanner = .hidden
+        pushSyncError = nil
         try? await UNUserNotificationCenter.current().setBadgeCount(0)
     }
 
     // MARK: - Bootstrap & Foreground Recovery
 
     private func bootstrapAuthenticatedSession(userID: String, client: FairyAPIClient) async throws {
+        authenticatedUserID = userID
         setupOutbox(for: userID)
         let bootstrap = try await client.syncBootstrap()
         currentUser = bootstrap.user
+        authenticatedUserID = bootstrap.user.id
         bots = bootstrap.bots
         sections = bootstrap.botSections
         latestChangeSeq = bootstrap.changeSeq
@@ -290,13 +442,19 @@ public final class AppSessionController: ObservableObject {
 
         if let me = try? await client.getMe() {
             currentUser = me.user
+            authenticatedUserID = me.user.id
             activeModelSupportsVision = me.activeModelSupportsVision
         }
 
         await refreshOnlineDesktopDevices()
         startSyncEventStream()
-        prewarmRecentBotCaches(userID: userID, bots: bootstrap.bots)
+        prewarmRecentBotCaches(userID: bootstrap.user.id, bots: bootstrap.bots)
         syncAppBadgeCount()
+
+        if let pending = pendingDeepLinkRoute {
+            pendingDeepLinkRoute = nil
+            handleDeepLinkRoute(pending)
+        }
 
         if let activeBotID = navigationPath.last,
            let bot = bots.first(where: { $0.id == activeBotID }),
@@ -319,20 +477,30 @@ public final class AppSessionController: ObservableObject {
             if changes.resetNeeded == true {
                 let bootstrap = try await client.syncBootstrap()
                 currentUser = bootstrap.user
+                authenticatedUserID = bootstrap.user.id
                 bots = bootstrap.bots
                 sections = bootstrap.botSections
                 latestChangeSeq = bootstrap.changeSeq
+                if let openBotID = navigationPath.last {
+                    await loadInitialMessages(for: openBotID)
+                }
             } else {
+                var needsBotRefresh = false
                 for event in changes.events {
-                    applySyncChangeEvent(event)
+                    if await applySyncChangeEvent(event) {
+                        needsBotRefresh = true
+                    }
                 }
                 latestChangeSeq = max(latestChangeSeq, changes.latestSeq)
+                if needsBotRefresh {
+                    await refreshBotsAndSections()
+                }
             }
             await refreshOnlineDesktopDevices()
             startSyncEventStream()
             connectionBanner = .hidden
 
-            // Reconnect active run stream for currently open bot if running.
+            // Reconnect active run stream for currently open bot if running (using saved Last-Event-ID).
             if let openBotID = navigationPath.last,
                let bot = bots.first(where: { $0.id == openBotID }),
                let activeRunID = bot.activeRunID, !activeRunID.isEmpty {
@@ -347,12 +515,17 @@ public final class AppSessionController: ObservableObject {
         }
     }
 
+    /// Cancels foreground SSE streams on background entry while preserving `runLastEventIDByKey`
+    /// so returning to foreground resumes from the exact last SSE event ID.
     public func handleBackgroundTransition() {
         MotionParallaxManager.shared.stopAllImmediately()
         syncStreamTask?.cancel()
         syncStreamTask = nil
         disconnectBannerTask?.cancel()
         disconnectBannerTask = nil
+        for (_, task) in runStreamTasks { task.cancel() }
+        runStreamTasks.removeAll()
+        runStreamTaskIDs.removeAll()
     }
 
     // MARK: - Sync Event Stream (`GET /v1/sync/events`)
@@ -360,13 +533,14 @@ public final class AppSessionController: ObservableObject {
     private func startSyncEventStream() {
         syncStreamTask?.cancel()
         guard let client = apiClient else { return }
-        let lastID = lastSyncEventID
 
         syncStreamTask = Task { [weak self] in
             var backoffSeconds: UInt64 = 1
             while !Task.isCancelled {
+                // Re-read the latest sync event ID on every reconnect attempt (P1-1).
+                let currentLastID = await MainActor.run { self?.lastSyncEventID }
                 do {
-                    let stream = try await client.streamSyncEvents(lastEventID: lastID)
+                    let stream = try await client.streamSyncEvents(lastEventID: currentLastID)
                     await MainActor.run {
                         self?.disconnectBannerTask?.cancel()
                         if self?.connectionBanner == .reconnecting {
@@ -411,7 +585,8 @@ public final class AppSessionController: ObservableObject {
         }
     }
 
-    private func handleRawSyncSSEEvent(_ sse: SSEEvent) {
+    /// Publicly testable entry point for handling an incoming `/v1/sync/events` SSE payload.
+    public func handleRawSyncSSEEvent(_ sse: SSEEvent) {
         guard let data = sse.data.data(using: .utf8),
               let envelope = try? FairyJSON.decoder.decode(SyncEventEnvelope.self, from: data) else {
             return
@@ -430,39 +605,26 @@ public final class AppSessionController: ObservableObject {
 
         case .messageCreated:
             if let decoded = try? envelope.data?.decode(MessageCreatedEventData.self) {
-                var ledger = ledgersByBotID[decoded.botID] ?? ThreadLedger(botID: decoded.botID)
-                ledger.applySyncedMessage(decoded.message)
-                ledgersByBotID[decoded.botID] = ledger
-                Task { [weak self] in
-                    guard let self else { return }
-                    _ = try? await self.sendOutbox?.reconcileWithServerMessages([decoded.message])
-                    if let userID = self.currentUser?.id {
-                        try? await self.threadCache.save(userID: userID, botID: decoded.botID, messages: ledger.orderedMessages)
-                    }
-                }
+                applyIncomingSyncedMessageSafely(decoded.message, botID: decoded.botID)
             }
             Task { await refreshBotsAndSections() }
 
         case .approvalUpdated:
             if let decoded = try? envelope.data?.decode(ApprovalUpdatedEventData.self) {
-                var ledger = ledgersByBotID[decoded.botID] ?? ThreadLedger(botID: decoded.botID)
-                ledger.applyApprovalUpdate(decoded.approval)
-                ledgersByBotID[decoded.botID] = ledger
-                updateMoodSignals(for: decoded.botID)
+                applyIncomingApprovalUpdate(decoded.approval, botID: decoded.botID)
             }
 
         case .questionUpdated:
             if let decoded = try? envelope.data?.decode(QuestionUpdatedEventData.self) {
-                var ledger = ledgersByBotID[decoded.botID] ?? ThreadLedger(botID: decoded.botID)
-                ledger.applyQuestionUpdate(decoded.question)
-                ledgersByBotID[decoded.botID] = ledger
-                updateMoodSignals(for: decoded.botID)
+                applyIncomingQuestionUpdate(decoded.question, botID: decoded.botID)
             }
 
         case .runFinished:
             if let decoded = try? envelope.data?.decode(RunFinishedEventData.self) {
                 runStreamTasks[decoded.botID]?.cancel()
                 runStreamTasks.removeValue(forKey: decoded.botID)
+                runStreamTaskIDs.removeValue(forKey: decoded.botID)
+                runLastEventIDByKey.removeValue(forKey: Self.runStreamKey(botID: decoded.botID, runID: decoded.runID))
                 updateMoodSignals(for: decoded.botID)
             }
             Task { await refreshBotsAndSections() }
@@ -477,6 +639,7 @@ public final class AppSessionController: ObservableObject {
             Task {
                 if let me = try? await apiClient?.getMe() {
                     currentUser = me.user
+                    authenticatedUserID = me.user.id
                     activeModelSupportsVision = me.activeModelSupportsVision
                 }
             }
@@ -486,18 +649,104 @@ public final class AppSessionController: ObservableObject {
         }
     }
 
-    private func applySyncChangeEvent(_ event: SyncEventDTO) {
+    /// Merges an incoming synced message without ever overwriting a full disk cache with a 1-message ledger (P0-2).
+    private func applyIncomingSyncedMessageSafely(_ message: MessageDTO, botID: String) {
+        if loadedBotIDs.contains(botID) {
+            var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
+            ledger.applySyncedMessage(message)
+            ledgersByBotID[botID] = ledger
+            updateMoodSignals(for: botID)
+            let snapshot = ledger.orderedMessages
+            Task { [weak self] in
+                guard let self else { return }
+                _ = try? await self.sendOutbox?.reconcileWithServerMessages([message])
+                if let userID = self.effectiveUserID {
+                    try? await self.threadCache.save(userID: userID, botID: botID, messages: snapshot)
+                }
+            }
+        } else {
+            Task { [weak self] in
+                guard let self else { return }
+                _ = try? await self.sendOutbox?.reconcileWithServerMessages([message])
+                guard let userID = self.effectiveUserID else { return }
+                let existingDisk = await self.threadCache.load(userID: userID, botID: botID) ?? []
+                if self.loadedBotIDs.contains(botID) {
+                    var live = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
+                    live.applySyncedMessage(message)
+                    self.ledgersByBotID[botID] = live
+                    self.updateMoodSignals(for: botID)
+                    try? await self.threadCache.save(userID: userID, botID: botID, messages: live.orderedMessages)
+                } else {
+                    var merged = ThreadLedger(botID: botID, initialMessages: existingDisk, hasMoreBefore: true)
+                    merged.applySyncedMessage(message)
+                    try? await self.threadCache.save(userID: userID, botID: botID, messages: merged.orderedMessages)
+                }
+            }
+        }
+    }
+
+    private func applyIncomingApprovalUpdate(_ approval: ToolApprovalDTO, botID: String?) {
+        let resolvedBotID = botID ?? findLoadedBotID(containingMessageID: approval.messageID)
+        guard let targetBotID = resolvedBotID, loadedBotIDs.contains(targetBotID) || ledgersByBotID[targetBotID] != nil else {
+            return
+        }
+        var ledger = ledgersByBotID[targetBotID] ?? ThreadLedger(botID: targetBotID)
+        ledger.applyApprovalUpdate(approval)
+        ledgersByBotID[targetBotID] = ledger
+        updateMoodSignals(for: targetBotID)
+    }
+
+    private func applyIncomingQuestionUpdate(_ question: QuestionDTO, botID: String?) {
+        let resolvedBotID = botID ?? findLoadedBotID(containingMessageID: question.messageID)
+        guard let targetBotID = resolvedBotID, loadedBotIDs.contains(targetBotID) || ledgersByBotID[targetBotID] != nil else {
+            return
+        }
+        var ledger = ledgersByBotID[targetBotID] ?? ThreadLedger(botID: targetBotID)
+        ledger.applyQuestionUpdate(question)
+        ledgersByBotID[targetBotID] = ledger
+        updateMoodSignals(for: targetBotID)
+    }
+
+    private func findLoadedBotID(containingMessageID messageID: String) -> String? {
+        for (botID, ledger) in ledgersByBotID {
+            if ledger.messagesByKey.values.contains(where: { $0.id == messageID }) {
+                return botID
+            }
+        }
+        return nil
+    }
+
+    /// Applies one `SyncEventDTO` from `/v1/sync/changes`. Returns `true` when bot/section metadata must be refreshed.
+    private func applySyncChangeEvent(_ event: SyncEventDTO) async -> Bool {
         switch event.entityType {
         case .bot, .botSection:
-            Task { await refreshBotsAndSections() }
+            return true
+        case .userState:
+            if let me = try? await apiClient?.getMe() {
+                currentUser = me.user
+                authenticatedUserID = me.user.id
+                activeModelSupportsVision = me.activeModelSupportsVision
+            }
+            return false
         case .message:
             if let msg = try? event.payload?.decode(MessageDTO.self) {
-                var ledger = ledgersByBotID[msg.botID] ?? ThreadLedger(botID: msg.botID)
-                ledger.applySyncedMessage(msg)
-                ledgersByBotID[msg.botID] = ledger
+                applyIncomingSyncedMessageSafely(msg, botID: msg.botID)
             }
+            return false
+        case .approval:
+            if let approval = try? event.payload?.decode(ToolApprovalDTO.self) {
+                applyIncomingApprovalUpdate(approval, botID: nil)
+            }
+            return false
+        case .question:
+            if let question = try? event.payload?.decode(QuestionDTO.self) {
+                applyIncomingQuestionUpdate(question, botID: nil)
+            }
+            return false
+        case .unknown(let raw) where raw.lowercased().contains("run"):
+            return true
         default:
-            break
+            return false
         }
     }
 
@@ -536,15 +785,20 @@ public final class AppSessionController: ObservableObject {
     }
 
     /// Serializes per-bot `PATCH /v1/bots/{id}` mutations in strict FIFO order.
+    /// Checks `Task.isCancelled` after awaiting predecessor so logout cancellation never sends stale PATCHes (P0-3).
     public func enqueueBotUpdate(botID: String, request: UpdateBotRequest, onComplete: (@MainActor (BotDTO?) -> Void)? = nil) {
         let previous = botUpdateTails[botID]
         let next = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self, let client = self.apiClient else {
+            guard !Task.isCancelled, let self, let client = self.apiClient else {
                 onComplete?(nil)
                 return
             }
             let updated = try? await client.updateBot(id: botID, request)
+            guard !Task.isCancelled else {
+                onComplete?(nil)
+                return
+            }
             if let updated {
                 if let idx = self.bots.firstIndex(where: { $0.id == updated.id }) {
                     self.bots[idx] = updated
@@ -558,10 +812,14 @@ public final class AppSessionController: ObservableObject {
     public func deleteBot(id: String) async throws {
         let client = try ensureAPIClient()
         _ = try await client.deleteBot(id: id)
+        runStreamTasks[id]?.cancel()
+        runStreamTasks.removeValue(forKey: id)
+        runStreamTaskIDs.removeValue(forKey: id)
+        loadedBotIDs.remove(id)
         bots.removeAll { $0.id == id }
         ledgersByBotID.removeValue(forKey: id)
         navigationPath.removeAll { $0 == id }
-        if let uid = currentUser?.id {
+        if let uid = effectiveUserID {
             await threadCache.remove(userID: uid, botID: id)
         }
         syncAppBadgeCount()
@@ -598,14 +856,17 @@ public final class AppSessionController: ObservableObject {
     // MARK: - Chat Messaging & Run Streaming
 
     public func loadInitialMessages(for botID: String, aroundSeq: Int64? = nil) async {
-        guard let userID = currentUser?.id else { return }
+        guard let userID = effectiveUserID else { return }
 
-        // Tier 1: zero-I/O RAM hot cache hit for instant first frame (INV-1).
-        if aroundSeq == nil, ledgersByBotID[botID] == nil {
+        // Tier 1: zero-I/O RAM hot cache hit for instant first frame (INV-1),
+        // merging safely with any concurrent optimistic/SSE writes (P0-2).
+        if aroundSeq == nil, !loadedBotIDs.contains(botID) {
             if let hot = threadCache.hotMessages(userID: userID, botID: botID) {
-                ledgersByBotID[botID] = ThreadLedger(botID: botID, initialMessages: hot, hasMoreBefore: true)
+                mergeCachedHistory(hot, into: botID)
+                loadedBotIDs.insert(botID)
             } else if let disk = await threadCache.load(userID: userID, botID: botID) {
-                ledgersByBotID[botID] = ThreadLedger(botID: botID, initialMessages: disk, hasMoreBefore: true)
+                mergeCachedHistory(disk, into: botID)
+                loadedBotIDs.insert(botID)
             }
         }
 
@@ -619,6 +880,9 @@ public final class AppSessionController: ObservableObject {
             var current = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             current.applySnapshot(resp.messages, ticket: ticket, hasMoreBefore: resp.hasMoreBefore)
             ledgersByBotID[botID] = current
+            if aroundSeq == nil {
+                loadedBotIDs.insert(botID)
+            }
             updateMoodSignals(for: botID)
             if aroundSeq == nil {
                 try? await threadCache.save(userID: userID, botID: botID, messages: current.orderedMessages)
@@ -633,6 +897,16 @@ public final class AppSessionController: ObservableObject {
             }
         } catch {
             // Retain cached messages when offline.
+        }
+    }
+
+    /// Merges disk/hot cache messages into `ledgersByBotID[botID]` without clobbering concurrent live writes.
+    private func mergeCachedHistory(_ cached: [MessageDTO], into botID: String) {
+        if var existing = ledgersByBotID[botID] {
+            existing.prependOlderPage(cached, hasMoreBefore: true)
+            ledgersByBotID[botID] = existing
+        } else {
+            ledgersByBotID[botID] = ThreadLedger(botID: botID, initialMessages: cached, hasMoreBefore: true)
         }
     }
 
@@ -662,7 +936,7 @@ public final class AppSessionController: ObservableObject {
         existingClientMsgID: String? = nil
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let userID = currentUser?.id else { return false }
+        guard !trimmed.isEmpty, let userID = effectiveUserID else { return false }
 
         let clientMsgID = existingClientMsgID ?? UUID().uuidString
         let targetDevice = desktopRouting.targetClientInstanceID(onlineDevices: onlineDesktopDevices)
@@ -717,7 +991,9 @@ public final class AppSessionController: ObservableObject {
             var updatedLedger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             updatedLedger.applySendResponse(resp)
             ledgersByBotID[botID] = updatedLedger
-            try? await threadCache.save(userID: userID, botID: botID, messages: updatedLedger.orderedMessages)
+            if loadedBotIDs.contains(botID) {
+                try? await threadCache.save(userID: userID, botID: botID, messages: updatedLedger.orderedMessages)
+            }
 
             if !resp.runID.isEmpty {
                 attachRunStream(botID: botID, runID: resp.runID)
@@ -747,6 +1023,8 @@ public final class AppSessionController: ObservableObject {
         guard let client = apiClient, let runID = ledgersByBotID[botID]?.activeRunID else { return }
         runStreamTasks[botID]?.cancel()
         runStreamTasks.removeValue(forKey: botID)
+        runStreamTaskIDs.removeValue(forKey: botID)
+        runLastEventIDByKey.removeValue(forKey: Self.runStreamKey(botID: botID, runID: runID))
         if let resp = try? await client.stopRun(runID: runID) {
             var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             ledger.applyRunStopped(runID: runID, payload: SSEStoppedPayload(emptyCanceled: resp.emptyCanceled))
@@ -755,154 +1033,198 @@ public final class AppSessionController: ObservableObject {
         }
     }
 
-    public func attachRunStream(botID: String, runID: String) {
+    /// Attaches a live SSE run stream with `Last-Event-ID` persistence, pre-switch `StreamPacer.flush()`
+    /// isolation across V2.11 multi-bubbles, bounded reconnect backoff, and task-identity cleanup (P0-1).
+    public func attachRunStream(
+        botID: String,
+        runID: String,
+        maxAttempts: Int = 4,
+        baseBackoffNanoseconds: UInt64 = 500_000_000
+    ) {
         guard let client = apiClient else { return }
-        runStreamTasks[botID]?.cancel()
+        let streamKey = Self.runStreamKey(botID: botID, runID: runID)
+        let taskID = UUID()
 
-        runStreamTasks[botID] = Task { [weak self] in
-            var lastEventID: String?
-            var activeMessageID = "run-\(runID)"
+        runStreamTasks[botID]?.cancel()
+        runStreamTaskIDs[botID] = taskID
+
+        runStreamTasks[botID] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.runStreamTaskIDs[botID] == taskID {
+                    self.runStreamTasks.removeValue(forKey: botID)
+                    self.runStreamTaskIDs.removeValue(forKey: botID)
+                }
+            }
+
+            @MainActor
+            final class ActiveMessageHolder {
+                var id: String
+                init(_ id: String) { self.id = id }
+            }
+            let activeMessage = ActiveMessageHolder("run-\(runID)")
+
             let pacer = StreamPacer(intervalSeconds: 0.033) { [weak self] coalesced in
                 await MainActor.run {
                     guard let self else { return }
                     var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                     ledger.applyStreamDelta(
                         runID: runID,
-                        messageID: activeMessageID,
+                        messageID: activeMessage.id,
                         deltaText: coalesced,
-                        userID: self.currentUser?.id ?? ""
+                        userID: self.effectiveUserID ?? ""
                     )
                     self.ledgersByBotID[botID] = ledger
                     self.updateMoodSignals(for: botID)
                 }
             }
 
-            do {
-                let stream = try await client.streamRun(runID: runID, lastEventID: lastEventID)
-                for try await event in stream {
-                    if Task.isCancelled { break }
-                    if let id = event.id, !id.isEmpty { lastEventID = id }
-                    guard let data = event.data.data(using: .utf8),
-                          let env = try? FairyJSON.decoder.decode(RunSSEEnvelope.self, from: data) else {
-                        continue
-                    }
+            var attempt = 0
+            var terminatedCleanly = false
 
-                    switch env.event {
-                    case .delta:
-                        if let payload = try? env.decodeData(SSEDeltaPayload.self) {
-                            await pacer.push(payload.text)
+            while !Task.isCancelled && attempt < max(1, maxAttempts) {
+                attempt += 1
+                let resumeEventID = self.runLastEventIDByKey[streamKey]
+                do {
+                    let stream = try await client.streamRun(runID: runID, lastEventID: resumeEventID)
+                    for try await event in stream {
+                        if Task.isCancelled { break }
+                        if let id = event.id, !id.isEmpty {
+                            self.runLastEventIDByKey[streamKey] = id
                         }
-                    case .status:
-                        if let payload = try? env.decodeData(SSEStatusPayload.self) {
-                            activeMessageID = payload.messageID
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                        guard let data = event.data.data(using: .utf8),
+                              let env = try? FairyJSON.decoder.decode(RunSSEEnvelope.self, from: data) else {
+                            continue
+                        }
+
+                        switch env.event {
+                        case .delta:
+                            if let payload = try? env.decodeData(SSEDeltaPayload.self) {
+                                await pacer.push(payload.text)
+                            }
+                        case .status:
+                            if let payload = try? env.decodeData(SSEStatusPayload.self) {
+                                // Flush previous bubble's buffered deltas BEFORE switching activeMessage.id!
+                                if payload.messageID != activeMessage.id {
+                                    await pacer.flush()
+                                    activeMessage.id = payload.messageID
+                                }
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyStreamStatus(runID: runID, messageID: payload.messageID, text: payload.text)
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
                             }
-                        }
-                    case .messageBubble:
-                        await pacer.flush()
-                        if let payload = try? env.decodeData(SSEMessageBubblePayload.self) {
-                            activeMessageID = payload.message.id
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                        case .messageBubble:
+                            await pacer.flush()
+                            if let payload = try? env.decodeData(SSEMessageBubblePayload.self) {
+                                activeMessage.id = payload.message.id
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyMessageBubble(payload)
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
                             }
-                        }
-                    case .approvalRequired:
-                        await pacer.flush()
-                        if let payload = try? env.decodeData(SSEApprovalRequiredPayload.self),
-                           let approval = payload.approval {
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                        case .approvalRequired:
+                            await pacer.flush()
+                            if let payload = try? env.decodeData(SSEApprovalRequiredPayload.self),
+                               let approval = payload.approval {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyApprovalUpdate(approval)
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
                             }
-                        }
-                    case .questionRequired:
-                        await pacer.flush()
-                        if let payload = try? env.decodeData(SSEQuestionRequiredPayload.self),
-                           let question = payload.question {
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                        case .questionRequired:
+                            await pacer.flush()
+                            if let payload = try? env.decodeData(SSEQuestionRequiredPayload.self),
+                               let question = payload.question {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyQuestionUpdate(question)
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
                             }
-                        }
-                    case .uiBlockAdded:
-                        if let payload = try? env.decodeData(SSEUIBlockAddedPayload.self) {
-                            let msgID = payload.messageID ?? activeMessageID
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                        case .uiBlockAdded:
+                            if let payload = try? env.decodeData(SSEUIBlockAddedPayload.self) {
+                                let msgID = payload.messageID ?? activeMessage.id
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyUIBlock(payload.block, messageID: msgID)
                                 self.ledgersByBotID[botID] = ledger
                             }
-                        }
-                    case .todoUpdated:
-                        if let payload = try? env.decodeData(SSETodoUpdatedPayload.self) {
-                            let msgID = payload.messageID ?? activeMessageID
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                        case .todoUpdated:
+                            if let payload = try? env.decodeData(SSETodoUpdatedPayload.self) {
+                                let msgID = payload.messageID ?? activeMessage.id
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyTodoUpdate(payload.items, messageID: msgID)
                                 self.ledgersByBotID[botID] = ledger
                             }
-                        }
-                    case .done:
-                        await pacer.flush()
-                        if let payload = try? env.decodeData(SSEDonePayload.self) {
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                        case .done:
+                            await pacer.flush()
+                            if let payload = try? env.decodeData(SSEDonePayload.self) {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyRunDone(runID: runID, payload: payload)
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
-                                if let uid = self.currentUser?.id {
+                                if let uid = self.effectiveUserID, self.loadedBotIDs.contains(botID) {
                                     let msgs = ledger.orderedMessages
                                     Task { try? await self.threadCache.save(userID: uid, botID: botID, messages: msgs) }
                                 }
                             }
-                        }
-                        return
-                    case .stopped:
-                        await pacer.flush()
-                        if let payload = try? env.decodeData(SSEStoppedPayload.self) {
-                            await MainActor.run { [weak self] in
-                                guard let self else { return }
+                            self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                            terminatedCleanly = true
+                            return
+                        case .stopped:
+                            await pacer.flush()
+                            if let payload = try? env.decodeData(SSEStoppedPayload.self) {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyRunStopped(runID: runID, payload: payload)
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
                             }
-                        }
-                        return
-                    case .error:
-                        await pacer.flush()
-                        await MainActor.run { [weak self] in
-                            guard let self else { return }
+                            self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                            terminatedCleanly = true
+                            return
+                        case .error:
+                            await pacer.flush()
                             var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                             ledger.applyRunError(runID: runID)
                             self.ledgersByBotID[botID] = ledger
                             self.updateMoodSignals(for: botID)
+                            self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                            terminatedCleanly = true
+                            return
+                        default:
+                            break
                         }
-                        return
-                    default:
+                    }
+
+                    if Task.isCancelled { return }
+                } catch FairyAPIError.unauthorized {
+                    await self.performLocalCleanupOnAuthFailure()
+                    return
+                } catch {
+                    if Task.isCancelled { return }
+                    if let apiErr = error as? FairyAPIError,
+                       let code = apiErr.statusCode,
+                       (400..<500).contains(code) {
                         break
                     }
                 }
-            } catch {
-                // Reconnects on next foreground or sync update.
+
+                if attempt < maxAttempts && !Task.isCancelled {
+                    let shift = min(attempt - 1, 4)
+                    let delayNs = baseBackoffNanoseconds * UInt64(1 << shift)
+                    if delayNs > 0 {
+                        try? await Task.sleep(nanoseconds: delayNs)
+                    }
+                }
+            }
+
+            if !terminatedCleanly && !Task.isCancelled {
+                await pacer.flush()
+                var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
+                ledger.applyRunError(runID: runID)
+                self.ledgersByBotID[botID] = ledger
+                self.updateMoodSignals(for: botID)
+                self.runLastEventIDByKey.removeValue(forKey: streamKey)
+                await self.loadInitialMessages(for: botID)
             }
         }
     }
@@ -928,15 +1250,18 @@ public final class AppSessionController: ObservableObject {
         )
     }
 
-    // MARK: - Approvals & Questions
+    // MARK: - Approvals & Questions (Inline & Notification Quick Actions)
 
+    /// Returns `nil` on success, or an error description string on failure.
+    /// On 404/409/410 terminal conflict, automatically refreshes the conversation ledger to converge state (P1-3).
+    @discardableResult
     public func decideApproval(
         botID: String,
         approvalID: String,
         approve: Bool,
         rememberForTurn: Bool = false
-    ) async {
-        guard let client = apiClient else { return }
+    ) async -> String? {
+        guard let client = apiClient else { return "未连接服务器" }
         do {
             let resp: ApprovalDecisionResponse
             if approve {
@@ -954,17 +1279,27 @@ public final class AppSessionController: ObservableObject {
             if let runID = resp.runID, !runID.isEmpty {
                 attachRunStream(botID: botID, runID: runID)
             }
+            return nil
+        } catch let apiErr as FairyAPIError {
+            if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
+                await loadInitialMessages(for: botID)
+                return "审批状态已更新，已同步最新结果"
+            }
+            return Self.friendlyErrorMessage(apiErr)
         } catch {
-            // Surface via next refresh
+            return error.localizedDescription
         }
     }
 
+    /// Returns `nil` on success, or an error description string on failure.
+    /// On 404/409/410 terminal conflict, automatically refreshes the conversation ledger to converge state (P1-3).
+    @discardableResult
     public func submitQuestionAnswers(
         botID: String,
         questionID: String,
         answers: [ToolQuestionAnswerDTO]
-    ) async {
-        guard let client = apiClient else { return }
+    ) async -> String? {
+        guard let client = apiClient else { return "未连接服务器" }
         do {
             let resp = try await client.answerToolQuestion(
                 id: questionID,
@@ -977,21 +1312,136 @@ public final class AppSessionController: ObservableObject {
             if let runID = resp.runID, !runID.isEmpty {
                 attachRunStream(botID: botID, runID: runID)
             }
+            return nil
+        } catch let apiErr as FairyAPIError {
+            if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
+                await loadInitialMessages(for: botID)
+                return "问题已处理，已同步最新状态"
+            }
+            return Self.friendlyErrorMessage(apiErr)
         } catch {
-            // Retained in draft store for retry
+            return error.localizedDescription
         }
+    }
+
+    /// Handles APNs quick-approval actions via `FairyCore.ApprovalActionCoordinator` with strict
+    /// single-shot background task & completion semantics and local-reminder fallback (P0-4).
+    public func handleQuickApprovalAction(
+        approvalID: String,
+        approve: Bool,
+        botID: String?,
+        completion: @escaping @Sendable () -> Void
+    ) {
+        let guardCompletion = SingleShotBackgroundCompletion(completion: completion)
+        Task { @MainActor [weak self] in
+            defer { guardCompletion.finishOnce() }
+            guard let self else { return }
+            guard let client = try? self.ensureAPIClient() else {
+                await self.scheduleApprovalReminderNotification(
+                    title: "审批操作待确认",
+                    body: "请打开 Fairy 应用完成工具审批。",
+                    botID: botID,
+                    approvalID: approvalID
+                )
+                return
+            }
+            await client.installDefaultRefreshHandler()
+            let coordinator = ApprovalActionCoordinator(apiClient: client)
+            let action: ApprovalNotificationAction = approve ? .approve : .cancel
+            let outcome = await coordinator.handleAction(action, approvalID: approvalID, botID: botID ?? "")
+            await self.applyApprovalCoordinatorOutcome(outcome, botID: botID)
+        }
+    }
+
+    /// Applies an `ApprovalActionOutcome` from `ApprovalActionCoordinator` (public for deterministic tests).
+    public func applyApprovalCoordinatorOutcome(
+        _ outcome: ApprovalActionOutcome,
+        botID: String?,
+        reminderScheduler: ((_ title: String, _ body: String, _ botID: String?, _ approvalID: String) async -> Void)? = nil
+    ) async {
+        switch outcome {
+        case .decided(let resp):
+            let resolvedBotID = botID ?? findLoadedBotID(containingMessageID: resp.approval.messageID)
+            if let targetBotID = resolvedBotID {
+                applyIncomingApprovalUpdate(resp.approval, botID: targetBotID)
+                if let runID = resp.runID, !runID.isEmpty, navigationPath.last == targetBotID {
+                    attachRunStream(botID: targetBotID, runID: runID)
+                }
+            }
+        case .alreadyResolvedIdempotent:
+            if let botID, loadedBotIDs.contains(botID) {
+                await loadInitialMessages(for: botID)
+            }
+        case .needsLocalReminder(let title, let body, let reminderBotID, let approvalID, _):
+            let targetBotID = reminderBotID.isEmpty ? botID : reminderBotID
+            if let reminderScheduler {
+                await reminderScheduler(title, body, targetBotID, approvalID)
+            } else {
+                await scheduleApprovalReminderNotification(
+                    title: title,
+                    body: body,
+                    botID: targetBotID,
+                    approvalID: approvalID
+                )
+            }
+        }
+    }
+
+    private func scheduleApprovalReminderNotification(
+        title: String,
+        body: String,
+        botID: String?,
+        approvalID: String
+    ) async {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        var fairyPayload: [String: Any] = [
+            "event_type": "approval_required",
+            "approval_id": approvalID,
+        ]
+        if let botID, !botID.isEmpty {
+            fairyPayload["bot_id"] = botID
+        }
+        content.userInfo = ["fairy": fairyPayload]
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+        let request = UNNotificationRequest(
+            identifier: "fairy-approval-reminder-\(approvalID)",
+            content: content,
+            trigger: trigger
+        )
+        try? await UNUserNotificationCenter.current().add(request)
     }
 
     // MARK: - Push Notification Preferences
 
     private func promptNotificationPermissionIfNeededAfterLogin() {
-        guard !defaults.bool(forKey: Self.notificationPromptedDefaultsKey) else { return }
-        defaults.set(true, forKey: Self.notificationPromptedDefaultsKey)
-        FairyPermissionHelper.requestNotificationAuthorization { granted in
-            if granted {
+        if !defaults.bool(forKey: Self.notificationPromptedDefaultsKey) {
+            defaults.set(true, forKey: Self.notificationPromptedDefaultsKey)
+            FairyPermissionHelper.requestNotificationAuthorization { granted in
+                if granted {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.registerForRemoteNotifications()
+                    }
+                }
+            }
+            return
+        }
+
+        // Already prompted previously (re-login / account switch): re-register if authorized (P0-3).
+        FairyPermissionHelper.checkNotificationAuthorizationStatus { [weak self] status in
+            switch status {
+            case .authorized, .provisional, .ephemeral:
                 DispatchQueue.main.async {
                     UIApplication.shared.registerForRemoteNotifications()
+                    Task { @MainActor [weak self] in
+                        guard let self, let token = self.registeredPushToken, !token.isEmpty else { return }
+                        await self.syncPushPreferences()
+                    }
                 }
+            default:
+                break
             }
         }
     }
@@ -1001,33 +1451,46 @@ public final class AppSessionController: ObservableObject {
         await syncPushPreferences()
     }
 
-    public func syncPushPreferences() async {
+    @discardableResult
+    public func syncPushPreferences() async -> Bool {
+        if quietHoursEnabled && quietStartHour == quietEndHour {
+            pushSyncError = "免打扰开始与结束时间不能相同"
+            return false
+        }
+        pushSyncError = nil
+
         defaults.set(pushNotificationsEnabled, forKey: Self.pushEnabledDefaultsKey)
         defaults.set(quietHoursEnabled, forKey: Self.quietEnabledDefaultsKey)
         defaults.set(quietStartHour, forKey: Self.quietStartDefaultsKey)
         defaults.set(quietEndHour, forKey: Self.quietEndDefaultsKey)
 
-        guard let client = apiClient, let token = registeredPushToken, !token.isEmpty else { return }
-        if !pushNotificationsEnabled {
-            _ = try? await client.deletePushToken(DeletePushTokenRequest(platform: .ios, pushToken: token))
-            return
+        guard let client = apiClient, let token = registeredPushToken, !token.isEmpty else { return true }
+        do {
+            if !pushNotificationsEnabled {
+                _ = try await client.deletePushToken(DeletePushTokenRequest(platform: .ios, pushToken: token))
+                return true
+            }
+            #if DEBUG
+            let env: PushEnvironment = .sandbox
+            #else
+            let env: PushEnvironment = .production
+            #endif
+            let req = RegisterPushTokenRequest(
+                platform: .ios,
+                environment: env,
+                pushToken: token,
+                bundleID: Bundle.main.bundleIdentifier,
+                quietHoursEnabled: quietHoursEnabled,
+                quietStartHour: quietStartHour,
+                quietEndHour: quietEndHour,
+                timezone: TimeZone.current.identifier
+            )
+            _ = try await client.registerPushToken(req)
+            return true
+        } catch {
+            pushSyncError = "推送偏好同步失败：\(error.localizedDescription)"
+            return false
         }
-        #if DEBUG
-        let env: PushEnvironment = .sandbox
-        #else
-        let env: PushEnvironment = .production
-        #endif
-        let req = RegisterPushTokenRequest(
-            platform: .ios,
-            environment: env,
-            pushToken: token,
-            bundleID: Bundle.main.bundleIdentifier,
-            quietHoursEnabled: quietHoursEnabled,
-            quietStartHour: quietStartHour,
-            quietEndHour: quietEndHour,
-            timezone: TimeZone.current.identifier
-        )
-        _ = try? await client.registerPushToken(req)
     }
 
     // MARK: - Deep Links & Local Cache Management
@@ -1043,7 +1506,11 @@ public final class AppSessionController: ObservableObject {
         case .botChat(let botID, _),
              .botApproval(let botID, _, _),
              .botQuestion(let botID, _, _):
-            guard isAuthenticated else { return }
+            guard isAuthenticated else {
+                // Buffer cold-launch deep links until authentication bootstrap completes (P0-4).
+                pendingDeepLinkRoute = route
+                return
+            }
             navigationPath = [botID]
         case .oauthCallback:
             // OAuth ASWebAuthenticationSession handles callback directly; refresh connections if needed.
@@ -1055,11 +1522,12 @@ public final class AppSessionController: ObservableObject {
     }
 
     public func clearLocalCaches() async {
-        if let uid = currentUser?.id {
+        if let uid = effectiveUserID {
             await threadCache.clearUser(userID: uid)
         }
         threadCache.purgeMemory()
         BotAvatarStaticCache.shared.clearAll()
+        ProseLayoutCache.shared.clearAll()
     }
 
     // MARK: - Helpers
@@ -1068,7 +1536,11 @@ public final class AppSessionController: ObservableObject {
         if let apiClient {
             return apiClient
         }
-        let created = try FairyAPIClient(baseURLString: serverURLString, authActor: authActor)
+        let created = try FairyAPIClient(
+            baseURLString: serverURLString,
+            transport: transport,
+            authActor: authActor
+        )
         self.apiClient = created
         return created
     }
@@ -1100,6 +1572,19 @@ public final class AppSessionController: ObservableObject {
         let count = Int(min(Int64(Int.max), max(0, totalUnreadCount)))
         Task {
             try? await UNUserNotificationCenter.current().setBadgeCount(count)
+        }
+    }
+
+    private static func friendlyErrorMessage(_ error: FairyAPIError) -> String {
+        switch error {
+        case .httpError(_, let apiErr):
+            return apiErr?.message ?? "操作失败，请稍后重试"
+        case .unauthorized:
+            return "登录状态已过期"
+        case .transportError:
+            return "网络连接失败，请稍后重试"
+        default:
+            return "请求失败，请稍后重试"
         }
     }
 }

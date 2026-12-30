@@ -83,10 +83,11 @@ public final class ProseLayoutCache {
 
     public private(set) var hits: Int = 0
     public private(set) var misses: Int = 0
+    nonisolated(unsafe) private var memoryWarningObserver: NSObjectProtocol?
 
     public init(capacity: Int = 512) {
         self.capacity = max(16, capacity)
-        NotificationCenter.default.addObserver(
+        memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
@@ -94,6 +95,12 @@ public final class ProseLayoutCache {
             Task { @MainActor in
                 self?.clearAll()
             }
+        }
+    }
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 

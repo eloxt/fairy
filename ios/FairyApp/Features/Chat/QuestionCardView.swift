@@ -86,14 +86,15 @@ public final class QuestionDraftStore: ObservableObject {
 public struct QuestionCardView: View {
     public let question: QuestionDTO
     @ObservedObject public var draftStore: QuestionDraftStore
-    public let onSubmit: ([ToolQuestionAnswerDTO]) -> Void
+    public let onSubmit: ([ToolQuestionAnswerDTO]) async -> String?
 
     @State private var isSubmitting = false
+    @State private var errorMessage: String?
 
     public init(
         question: QuestionDTO,
         draftStore: QuestionDraftStore,
-        onSubmit: @escaping ([ToolQuestionAnswerDTO]) -> Void
+        onSubmit: @escaping ([ToolQuestionAnswerDTO]) async -> String?
     ) {
         self.question = question
         self.draftStore = draftStore
@@ -109,6 +110,10 @@ public struct QuestionCardView: View {
             }
         }
         .animation(.easeInOut(duration: 0.24), value: question.status)
+        .onChange(of: question.status) { _, _ in
+            isSubmitting = false
+            errorMessage = nil
+        }
     }
 
     private var pendingCard: some View {
@@ -130,9 +135,14 @@ public struct QuestionCardView: View {
             Button {
                 guard ready else { return }
                 isSubmitting = true
+                errorMessage = nil
                 FairyHaptics.medium()
                 let answers = draftStore.buildAnswers(for: question)
-                onSubmit(answers)
+                Task { @MainActor in
+                    let err = await onSubmit(answers)
+                    isSubmitting = false
+                    errorMessage = err
+                }
             } label: {
                 Text(isSubmitting ? "提交中..." : "提交回答")
                     .font(.system(size: 14, weight: .semibold))
@@ -146,6 +156,12 @@ public struct QuestionCardView: View {
             }
             .buttonStyle(FairyPressableButtonStyle())
             .disabled(!ready)
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(MonochromeTokens.semanticDanger)
+            }
         }
         .padding(14)
         .fairyCardSurface(cornerRadius: 16)

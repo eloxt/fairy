@@ -4,10 +4,22 @@ import UserNotifications
 
 /// UIApplicationDelegate managing orientation locks and completion-handler `UNUserNotificationCenterDelegate`
 /// routing (strictly obeying INV-10: completion-handler overloads + `DispatchQueue.main.async` main-thread hop).
+/// Buffers cold-launch deep links, push tokens, and quick-approval actions until `AppSessionController` attaches.
 public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+    public typealias QuickApprovalHandler = (
+        _ approvalID: String,
+        _ approve: Bool,
+        _ botID: String?,
+        _ completion: @escaping @Sendable () -> Void
+    ) -> Void
+
     @MainActor public static var onDeepLinkRoute: ((DeepLinkRoute) -> Void)?
     @MainActor public static var onPushTokenRegistered: ((String) -> Void)?
-    @MainActor public static var onQuickApprovalAction: ((_ approvalID: String, _ approve: Bool, _ completion: @escaping @Sendable () -> Void) -> Void)?
+    @MainActor public static var onQuickApprovalAction: QuickApprovalHandler?
+
+    @MainActor public static var pendingDeepLinkRoute: DeepLinkRoute?
+    @MainActor public static var pendingPushToken: String?
+    @MainActor public static var pendingQuickApprovals: [(approvalID: String, approve: Bool, botID: String?, completion: @Sendable () -> Void)] = []
 
     public nonisolated static let approvalCategoryIdentifier = "FAIRY_APPROVAL"
     public nonisolated static let approveActionIdentifier = "APPROVE_ACTION"
@@ -36,7 +48,11 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
     ) {
         let hexToken = deviceToken.map { String(format: "%02x", $0) }.joined()
         DispatchQueue.main.async {
-            Self.onPushTokenRegistered?(hexToken)
+            if let handler = Self.onPushTokenRegistered {
+                handler(hexToken)
+            } else {
+                Self.pendingPushToken = hexToken
+            }
         }
     }
 
@@ -70,13 +86,15 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         if actionID == Self.approveActionIdentifier || actionID == Self.cancelActionIdentifier,
            let approvalID = payload?.approvalID, !approvalID.isEmpty {
             let approve = (actionID == Self.approveActionIdentifier)
+            let botID = payload?.botID
+            let wrappedFinish: @Sendable () -> Void = {
+                DispatchQueue.main.async { finish() }
+            }
             DispatchQueue.main.async {
                 if let handler = Self.onQuickApprovalAction {
-                    handler(approvalID, approve) {
-                        DispatchQueue.main.async { finish() }
-                    }
+                    handler(approvalID, approve, botID, wrappedFinish)
                 } else {
-                    finish()
+                    Self.pendingQuickApprovals.append((approvalID, approve, botID, wrappedFinish))
                 }
             }
             return
@@ -85,7 +103,11 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         if let payload {
             let route = DeepLinkRouter.route(pushPayload: payload)
             DispatchQueue.main.async {
-                Self.onDeepLinkRoute?(route)
+                if let handler = Self.onDeepLinkRoute {
+                    handler(route)
+                } else {
+                    Self.pendingDeepLinkRoute = route
+                }
             }
         }
         DispatchQueue.main.async {

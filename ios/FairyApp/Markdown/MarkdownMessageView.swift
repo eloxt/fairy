@@ -2,6 +2,26 @@ import FairyCore
 import SwiftUI
 import UIKit
 
+/// Reference-backed incremental Markdown parser cache avoiding `@State` mutations during `body`
+/// evaluation while preserving O(1) finalized prefix blocks across streaming SSE deltas (P1-6).
+@MainActor
+private final class IncrementalMarkdownController: ObservableObject {
+    private var state = IncrementalMarkdownState()
+    private var isFinalized = false
+
+    func blocks(for markdown: String, isStreaming: Bool) -> [MarkdownBlock] {
+        if state.sourceText != markdown {
+            state.update(fullText: markdown)
+            isFinalized = false
+        }
+        if !isStreaming && !isFinalized {
+            state.finalize()
+            isFinalized = true
+        }
+        return state.allBlocks
+    }
+}
+
 /// Pure-Swift GFM Markdown message renderer backed by `FairyCore.IncrementalMarkdownState`,
 /// TextKit 2 leaf caching (`ProseLayoutCache`), and zero-JSC 14-language `NativeHighlighter`.
 public struct MarkdownMessageView: View {
@@ -10,7 +30,7 @@ public struct MarkdownMessageView: View {
     public let maxWidth: CGFloat
     public let textColor: UIColor
 
-    @State private var incrementalState = IncrementalMarkdownState()
+    @StateObject private var controller = IncrementalMarkdownController()
 
     public init(
         markdown: String,
@@ -24,14 +44,8 @@ public struct MarkdownMessageView: View {
         self.textColor = textColor
     }
 
-    private var blocks: [MarkdownBlock] {
-        if incrementalState.sourceText == markdown {
-            return incrementalState.allBlocks
-        }
-        return MarkdownBlockParser.parse(markdown)
-    }
-
     public var body: some View {
+        let blocks = controller.blocks(for: markdown, isStreaming: isStreaming)
         VStack(alignment: .leading, spacing: 8) {
             ForEach(blocks) { block in
                 MarkdownBlockNodeView(
@@ -40,24 +54,6 @@ public struct MarkdownMessageView: View {
                     textColor: textColor
                 )
             }
-        }
-        .onAppear {
-            syncIncremental(markdown, streaming: isStreaming)
-        }
-        .onChange(of: markdown) { _, newValue in
-            syncIncremental(newValue, streaming: isStreaming)
-        }
-        .onChange(of: isStreaming) { _, streaming in
-            if !streaming {
-                incrementalState.finalize()
-            }
-        }
-    }
-
-    private func syncIncremental(_ text: String, streaming: Bool) {
-        incrementalState.update(fullText: text)
-        if !streaming {
-            incrementalState.finalize()
         }
     }
 }

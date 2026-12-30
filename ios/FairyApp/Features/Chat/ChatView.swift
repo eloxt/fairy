@@ -98,23 +98,19 @@ public struct ChatView: View {
                             }
                         },
                         onDecideApproval: { approvalID, approve, remember in
-                            Task {
-                                await session.decideApproval(
-                                    botID: botID,
-                                    approvalID: approvalID,
-                                    approve: approve,
-                                    rememberForTurn: remember
-                                )
-                            }
+                            await session.decideApproval(
+                                botID: botID,
+                                approvalID: approvalID,
+                                approve: approve,
+                                rememberForTurn: remember
+                            )
                         },
                         onSubmitQuestion: { questionID, answers in
-                            Task {
-                                await session.submitQuestionAnswers(
-                                    botID: botID,
-                                    questionID: questionID,
-                                    answers: answers
-                                )
-                            }
+                            await session.submitQuestionAnswers(
+                                botID: botID,
+                                questionID: questionID,
+                                answers: answers
+                            )
                         },
                         onSummaryAction: { action in
                             if action.type == "copy" {
@@ -354,37 +350,47 @@ public struct ChatView: View {
     }
 
     private func desktopIndicatorPill(isCompact: Bool) -> some View {
-        let dotColor: Color
+        let dotColor: Color?
         let iconName: String
         let title: String
+        let showChevron: Bool
 
         switch desktopBadgeState {
         case .connected(let device, _):
             dotColor = MonochromeTokens.semanticSuccess
             iconName = "desktopcomputer"
             title = device.deviceName
+            showChevron = false
         case .cloudOnly:
             dotColor = MonochromeTokens.inkMuted
             iconName = "cloud"
             title = "仅云端"
+            showChevron = false
         case .needsSelection:
-            dotColor = MonochromeTokens.semanticWarning
+            // Narrow screen shows `desktopcomputer` + `chevron.down` without orange dot (P2-2).
+            dotColor = isCompact ? nil : MonochromeTokens.semanticWarning
             iconName = "desktopcomputer"
             title = "选择电脑"
+            showChevron = true
         case .selectedOffline(_, let name, _):
-            dotColor = MonochromeTokens.semanticDanger
+            // Offline desktop uses muted gray dot rather than red danger dot (P2-2).
+            dotColor = MonochromeTokens.inkMuted
             iconName = "desktopcomputer.trianglebadge.exclamationmark"
             title = "\(name)离线"
+            showChevron = false
         case .hidden:
-            dotColor = .clear
+            dotColor = nil
             iconName = "desktopcomputer"
             title = ""
+            showChevron = false
         }
 
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
+        return HStack(spacing: 4) {
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+            }
             Image(systemName: iconName)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(MonochromeTokens.inkPrimary)
@@ -394,6 +400,11 @@ public struct ChatView: View {
                     .foregroundStyle(MonochromeTokens.inkPrimary)
                     .lineLimit(1)
                     .frame(maxWidth: 68, alignment: .leading)
+            }
+            if showChevron {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(MonochromeTokens.inkSecondary)
             }
         }
         .padding(.horizontal, isCompact ? 9 : 10)
@@ -475,10 +486,10 @@ public struct ChatView: View {
         let content = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { return }
 
-        // S5 anti-guess check: if >=2 desktops online and user hasn't picked one, prompt gently.
+        // S5 non-blocking fallback: when >=2 desktops are online and none is selected,
+        // send immediately (nil target -> server cloud fallback) and show a gentle guidance toast (P1-4).
         if session.desktopRouting.requiresExplicitSelection(onlineDevices: session.onlineDesktopDevices) {
-            showTemporaryNotice("多台电脑在线，请在右上角选择目标电脑或「仅云端」")
-            return
+            showTemporaryNotice("多台电脑在线，已默认云端回复 · 可在右上角指定电脑")
         }
 
         let capturedReply = quotePreview
