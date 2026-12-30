@@ -40,8 +40,12 @@
   --focus-ring: #171717;
   --focus-halo: rgba(23, 23, 23, 0.10);
   --danger: #DC2626;
+  --danger-soft: rgba(220, 38, 38, 0.08);
   --warning: #D97706;
+  --warning-soft: rgba(217, 119, 6, 0.09);
   --success: #169A56;
+  --success-soft: rgba(22, 154, 86, 0.09);
+  --bg-avatar-fallback: #EFEFF2;
   --backdrop: rgba(15, 15, 18, 0.22);
   --backdrop-nested: rgba(15, 15, 18, 0.12);
 }
@@ -64,8 +68,12 @@
   --focus-ring: #F2F2F2;
   --focus-halo: rgba(242, 242, 242, 0.14);
   --danger: #FF6961;
+  --danger-soft: rgba(255, 105, 97, 0.14);
   --warning: #FBBF24;
+  --warning-soft: rgba(251, 191, 36, 0.14);
   --success: #34D399;
+  --success-soft: rgba(52, 211, 153, 0.14);
+  --bg-avatar-fallback: #2A2A2E;
   --backdrop: rgba(0, 0, 0, 0.52);
   --backdrop-nested: rgba(0, 0, 0, 0.28);
 }

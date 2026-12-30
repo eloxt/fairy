@@ -138,28 +138,90 @@ func TestAdminWebHandler_ServingCachingFallbackAndSecurity(t *testing.T) {
 		}
 	})
 
-	t.Run("dotfiles, double-slash, and path traversal blocked with 404 through full middleware+mux (no 307)", func(t *testing.T) {
-		for _, p := range []string{
-			"/admin/.gitkeep",
-			"/admin/.gitignore",
-			"/admin/../secret",
-			"/admin/%2e%2e/secret",
-			"/admin/%2E%2E/secret",
-			"/admin/assets/../../etc/passwd",
-			"/admin/foo\\bar",
-			"/admin//evil.com",
+	t.Run("dotfiles, double-slash, leading double-slash, and path traversal blocked with 404 through full middleware+mux (no 301/307)", func(t *testing.T) {
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/admin/.gitkeep"},
+			{http.MethodGet, "/admin/.gitignore"},
+			{http.MethodGet, "/admin/../secret"},
+			{http.MethodGet, "/admin/%2e%2e/secret"},
+			{http.MethodGet, "/admin/%2E%2E/secret"},
+			{http.MethodGet, "/admin/assets/../../etc/passwd"},
+			{http.MethodGet, "/admin/foo\\bar"},
+			{http.MethodGet, "/admin//evil.com"},
+			{http.MethodGet, "/admin/%00"},
+			{http.MethodGet, "/admin/foo%00bar"},
+			{http.MethodGet, "//admin/"},
+			{http.MethodGet, "//admin"},
+			{http.MethodPost, "//admin/models"},
+			{http.MethodGet, "/foo/../admin/"},
+			{http.MethodGet, "/foo/%2e%2e/admin/"},
 		} {
-			req := httptest.NewRequest(http.MethodGet, p, nil)
+			req := httptest.NewRequest(tc.method, tc.path, nil)
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusNotFound {
-				t.Fatalf("%s: status = %d (Location=%q), want 404", p, rec.Code, rec.Header().Get("Location"))
+				t.Fatalf("%s %s: status = %d (Location=%q), want 404", tc.method, tc.path, rec.Code, rec.Header().Get("Location"))
 			}
 			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
-				t.Fatalf("%s: Cache-Control = %q, want no-store", p, cc)
+				t.Fatalf("%s %s: Cache-Control = %q, want no-store", tc.method, tc.path, cc)
 			}
 			assertSecurityHeaders(t, rec)
+		}
+	})
+
+	t.Run("RFC 9112 absolute-form RequestURI allows valid /admin paths and blocks suspicious paths", func(t *testing.T) {
+		for _, uri := range []string{
+			"https://fairy.eloxt.cn/admin/?tab=models",
+			"HTTPS://fairy.eloxt.cn/admin/",
+		} {
+			validReq := httptest.NewRequest(http.MethodGet, "/admin/", nil)
+			validReq.RequestURI = uri
+			validRec := httptest.NewRecorder()
+			handler.ServeHTTP(validRec, validReq)
+			if validRec.Code != http.StatusOK {
+				t.Fatalf("absolute-form valid %s: status = %d, want 200", uri, validRec.Code)
+			}
+			assertSecurityHeaders(t, validRec)
+		}
+
+		// Pathless absolute-form non-admin URI must not be falsely treated as /admin or blocked.
+		rootReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		rootReq.RequestURI = "http://fairy.eloxt.cn"
+		rootRec := httptest.NewRecorder()
+		handler.ServeHTTP(rootRec, rootReq)
+		if rootRec.Code != http.StatusOK {
+			t.Fatalf("absolute-form pathless non-admin: status = %d, want 200", rootRec.Code)
+		}
+		if got := rootRec.Header().Get("Content-Security-Policy"); got != "" {
+			t.Fatalf("expected no /admin CSP on pathless non-admin request, got %q", got)
+		}
+
+		for _, tc := range []struct {
+			urlPath    string
+			requestURI string
+		}{
+			{"/admin/evil.com", "https://fairy.eloxt.cn/admin//evil.com"},
+			{"/admin/models", "https://fairy.eloxt.cn/admin/models%00.js"},
+			{"//admin/", "http://fairy.eloxt.cn//admin/"},
+			{"/secret", "https://fairy.eloxt.cn/admin/../secret"},
+			{"/secret", "https://fairy.eloxt.cn/admin/%2e%2e/secret"},
+			{"/foo/../admin/", "https://fairy.eloxt.cn/foo/../admin/"},
+		} {
+			badReq := httptest.NewRequest(http.MethodGet, tc.urlPath, nil)
+			badReq.RequestURI = tc.requestURI
+			badRec := httptest.NewRecorder()
+			handler.ServeHTTP(badRec, badReq)
+			if badRec.Code != http.StatusNotFound {
+				t.Fatalf("absolute-form %s: status = %d (Location=%q), want 404", tc.requestURI, badRec.Code, badRec.Header().Get("Location"))
+			}
+			if cc := badRec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("absolute-form %s: Cache-Control = %q, want no-store", tc.requestURI, cc)
+			}
+			assertSecurityHeaders(t, badRec)
 		}
 	})
 

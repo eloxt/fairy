@@ -1,17 +1,60 @@
 import type { AdminLanguage } from '../i18n/messages';
 import {
   buildAdminExchangePayload,
+  buildCreateMCPServerPayload,
+  buildCreateModelPayload,
+  buildDiscoverModelsPayload,
   buildLoginPayload,
   buildLogoutPayload,
+  buildLookupModelMetadataPayload,
+  buildPreviewSystemPromptPayload,
+  buildResetSystemPromptPayload,
+  buildTestAttachmentStoragePayload,
+  buildTestDecisionConfigPayload,
+  buildTestEmbeddingConfigPayload,
+  buildTestMCPServerPayload,
+  buildTestWebSearchPayload,
+  buildUpdateAttachmentStoragePayload,
+  buildUpdateDecisionConfigPayload,
+  buildUpdateEmbeddingConfigPayload,
+  buildUpdateMCPServerPayload,
+  buildUpdateModelPayload,
+  buildUpdatePersonalMCPPolicyPayload,
+  buildUpdateSystemPromptPayload,
+  buildUpdateSystemSettingsPayload,
+  buildUpdateWebSearchPayload,
+  buildUpsertOAuthAppPayload,
 } from './payloads';
 import { isAdminRole } from './types';
 import type {
   APIResponse,
-  AdminModelSummary,
+  ActivateModelResponse,
+  AdminApproveUserResponse,
+  AdminGenerateResetCodeResponse,
+  AdminModelDTO,
+  AdminOAuthAppsResponse,
+  AdminOAuthConnectorAppDTO,
   AdminSessionResponse,
   AdminSettingsSummary,
+  AdminSystemPromptDTO,
+  AdminUsageResponse,
+  AttachmentStorageConfigDTO,
+  DecisionConfigDTO,
+  DiscoverModelsResponse,
+  EmbeddingConfigDTO,
+  LookupModelMetadataResponse,
+  MCPServerDTO,
   MeResponse,
+  PersonalMCPPolicyDTO,
+  PreviewAdminSystemPromptResponse,
+  TestAttachmentStorageResponse,
+  TestDecisionConfigResponse,
+  TestEmbeddingConfigResponse,
+  TestMCPServerResponse,
+  TestOAuthConnectorAppResponse,
+  TestWebSearchResponse,
   UserDTO,
+  WebSearchConfigDTO,
 } from './types';
 
 export class APIError extends Error {
@@ -96,6 +139,7 @@ export function resetApiClientStateForTest(): void {
 interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
+  rawBody?: BodyInit;
   auth?: boolean;
   skipAuthRetry?: boolean;
   signal?: AbortSignal;
@@ -195,7 +239,12 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       method,
       credentials: 'same-origin',
       headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      body:
+        options.rawBody !== undefined
+          ? options.rawBody
+          : options.body !== undefined
+            ? JSON.stringify(options.body)
+            : undefined,
       signal: options.signal,
     });
   };
@@ -227,29 +276,95 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return envelope.data as T;
 }
 
-export async function loginAdmin(input: { email: string; password: string } & Record<string, unknown>): Promise<AdminSessionResponse> {
+export const ALLOWED_RASTER_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+export function isAllowedRasterImageMime(rawMime: string | null | undefined): boolean {
+  if (!rawMime) return false;
+  const base = rawMime.split(';')[0]?.trim().toLowerCase() ?? '';
+  return ALLOWED_RASTER_IMAGE_MIMES.has(base);
+}
+
+/**
+ * Fetches an authenticated binary raster image asset (such as /v1/connectors/oauth-apps/{id}/icon
+ * or /v1/users/{id}/avatar) with the in-memory Bearer token, single-flight 401 refresh, session
+ * expiry synchronization, and strict raster MIME allowlist (PNG/JPEG/WebP only; rejects SVG).
+ */
+export async function fetchAuthenticatedBlob(url: string, signal?: AbortSignal): Promise<Blob | null> {
+  const requestEpoch = authEpoch;
+  const exec = async (tokenOverride?: string | null): Promise<Response> => {
+    const headers: Record<string, string> = {
+      'Accept-Language': currentLanguage,
+    };
+    const token = tokenOverride !== undefined ? tokenOverride : memoryAccessToken;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    return fetch(url, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+      signal,
+    });
+  };
+
+  let res = await exec();
+  if (res.status === 401) {
+    const refreshed = await refreshSession();
+    if (requestEpoch === authEpoch) {
+      if (refreshed && refreshed.access_token) {
+        res = await exec(refreshed.access_token);
+      } else {
+        clearAccessToken();
+        sessionExpiredListener?.();
+        return null;
+      }
+    }
+  }
+  if (!res.ok) {
+    return null;
+  }
+  const headerMime = res.headers.get('Content-Type');
+  if (headerMime && !isAllowedRasterImageMime(headerMime)) {
+    return null;
+  }
+  const blob = await res.blob();
+  const effectiveMime = blob.type || headerMime || '';
+  if (!isAllowedRasterImageMime(effectiveMime)) {
+    return null;
+  }
+  return blob;
+}
+
+// --- Auth ---
+
+export async function loginAdmin(
+  input: { email: string; password: string } & Record<string, unknown>,
+): Promise<AdminSessionResponse> {
   const payload = buildLoginPayload(input);
-  const data = await apiRequest<AdminSessionResponse>('/v1/auth/login', {
+  return apiRequest<AdminSessionResponse>('/v1/auth/login', {
     method: 'POST',
     body: payload,
     auth: false,
     skipAuthRetry: true,
   });
-  return data;
 }
 
-export async function exchangeAdminSSO(input: { code: string } & Record<string, unknown>): Promise<AdminSessionResponse> {
+export async function exchangeAdminSSO(
+  input: { code: string } & Record<string, unknown>,
+): Promise<AdminSessionResponse> {
   const payload = buildAdminExchangePayload(input);
-  const data = await apiRequest<AdminSessionResponse>('/v1/auth/admin-exchange', {
+  return apiRequest<AdminSessionResponse>('/v1/auth/admin-exchange', {
     method: 'POST',
     body: payload,
     auth: false,
     skipAuthRetry: true,
   });
-  return data;
 }
 
-export async function logoutAdmin(options?: { all_devices?: boolean; tokenOverride?: string }): Promise<void> {
+export async function logoutAdmin(options?: {
+  all_devices?: boolean;
+  tokenOverride?: string;
+}): Promise<void> {
   const payload = buildLogoutPayload(options);
   const headers: Record<string, string> = {
     'Accept-Language': currentLanguage,
@@ -274,6 +389,8 @@ export async function fetchMe(): Promise<MeResponse> {
   return apiRequest<MeResponse>('/v1/auth/me');
 }
 
+// --- Users ---
+
 export async function listAdminUsers(status?: string): Promise<UserDTO[]> {
   const qs = status ? `?status=${encodeURIComponent(status)}` : '';
   const data = await apiRequest<UserDTO[] | { users?: UserDTO[] }>(`/v1/admin/users${qs}`);
@@ -283,14 +400,391 @@ export async function listAdminUsers(status?: string): Promise<UserDTO[]> {
   return Array.isArray(data?.users) ? data.users : [];
 }
 
-export async function listAdminModels(): Promise<AdminModelSummary[]> {
-  const data = await apiRequest<AdminModelSummary[] | { models?: AdminModelSummary[] }>('/v1/admin/models');
+export async function approveAdminUser(userId: string): Promise<AdminApproveUserResponse> {
+  return apiRequest<AdminApproveUserResponse>(`/v1/admin/users/${encodeURIComponent(userId)}/approve`, {
+    method: 'POST',
+  });
+}
+
+export async function rejectAdminUser(userId: string): Promise<UserDTO> {
+  return apiRequest<UserDTO>(`/v1/admin/users/${encodeURIComponent(userId)}/reject`, {
+    method: 'POST',
+  });
+}
+
+export async function disableAdminUser(userId: string): Promise<UserDTO> {
+  return apiRequest<UserDTO>(`/v1/admin/users/${encodeURIComponent(userId)}/disable`, {
+    method: 'POST',
+  });
+}
+
+export async function restoreAdminUser(userId: string): Promise<UserDTO> {
+  return apiRequest<UserDTO>(`/v1/admin/users/${encodeURIComponent(userId)}/restore`, {
+    method: 'POST',
+  });
+}
+
+export async function generateUserResetCode(userId: string): Promise<AdminGenerateResetCodeResponse> {
+  return apiRequest<AdminGenerateResetCodeResponse>(
+    `/v1/admin/users/${encodeURIComponent(userId)}/reset-code`,
+    { method: 'POST' },
+  );
+}
+
+// --- Models ---
+
+export async function listAdminModels(): Promise<AdminModelDTO[]> {
+  const data = await apiRequest<AdminModelDTO[] | { models?: AdminModelDTO[] }>('/v1/admin/models');
   if (Array.isArray(data)) {
     return data;
   }
   return Array.isArray(data?.models) ? data.models : [];
 }
 
+export async function createAdminModel(input: Record<string, unknown>): Promise<AdminModelDTO> {
+  return apiRequest<AdminModelDTO>('/v1/admin/models', {
+    method: 'POST',
+    body: buildCreateModelPayload(input),
+  });
+}
+
+export async function updateAdminModel(
+  modelId: string,
+  input: Record<string, unknown>,
+): Promise<AdminModelDTO> {
+  return apiRequest<AdminModelDTO>(`/v1/admin/models/${encodeURIComponent(modelId)}`, {
+    method: 'PATCH',
+    body: buildUpdateModelPayload(input),
+  });
+}
+
+export async function activateAdminModel(modelId: string): Promise<ActivateModelResponse> {
+  return apiRequest<ActivateModelResponse>(
+    `/v1/admin/models/${encodeURIComponent(modelId)}/activate`,
+    { method: 'POST' },
+  );
+}
+
+export async function deleteAdminModel(modelId: string): Promise<{ deleted: boolean }> {
+  return apiRequest<{ deleted: boolean }>(`/v1/admin/models/${encodeURIComponent(modelId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function discoverAdminModels(
+  input: Record<string, unknown>,
+): Promise<DiscoverModelsResponse> {
+  return apiRequest<DiscoverModelsResponse>('/v1/admin/models/discover', {
+    method: 'POST',
+    body: buildDiscoverModelsPayload(input),
+  });
+}
+
+export async function lookupAdminModelMetadata(
+  input: Record<string, unknown>,
+): Promise<LookupModelMetadataResponse> {
+  return apiRequest<LookupModelMetadataResponse>('/v1/admin/models/lookup', {
+    method: 'POST',
+    body: buildLookupModelMetadataPayload(input),
+  });
+}
+
+// --- Decision Config ---
+
+export async function getDecisionConfig(): Promise<DecisionConfigDTO> {
+  return apiRequest<DecisionConfigDTO>('/v1/admin/decision-config');
+}
+
+export async function updateDecisionConfig(
+  input: Record<string, unknown>,
+): Promise<DecisionConfigDTO> {
+  return apiRequest<DecisionConfigDTO>('/v1/admin/decision-config', {
+    method: 'PUT',
+    body: buildUpdateDecisionConfigPayload(input),
+  });
+}
+
+export async function testDecisionConfig(
+  input: Record<string, unknown>,
+): Promise<TestDecisionConfigResponse> {
+  return apiRequest<TestDecisionConfigResponse>('/v1/admin/decision-config/test', {
+    method: 'POST',
+    body: buildTestDecisionConfigPayload(input),
+  });
+}
+
+// --- Embedding Config ---
+
+export async function getEmbeddingConfig(): Promise<EmbeddingConfigDTO> {
+  return apiRequest<EmbeddingConfigDTO>('/v1/admin/embedding-config');
+}
+
+export async function updateEmbeddingConfig(
+  input: Record<string, unknown>,
+): Promise<EmbeddingConfigDTO> {
+  return apiRequest<EmbeddingConfigDTO>('/v1/admin/embedding-config', {
+    method: 'PUT',
+    body: buildUpdateEmbeddingConfigPayload(input),
+  });
+}
+
+export async function testEmbeddingConfig(
+  input: Record<string, unknown>,
+): Promise<TestEmbeddingConfigResponse> {
+  return apiRequest<TestEmbeddingConfigResponse>('/v1/admin/embedding-config/test', {
+    method: 'POST',
+    body: buildTestEmbeddingConfigPayload(input),
+  });
+}
+
+// --- Connections: OAuth Apps, Shared MCP, Personal Policy ---
+
+export async function listAdminOAuthApps(): Promise<AdminOAuthAppsResponse> {
+  const data = await apiRequest<AdminOAuthAppsResponse>('/v1/admin/connections/oauth-apps');
+  return {
+    callback_url: data?.callback_url ?? '',
+    apps: Array.isArray(data?.apps) ? data.apps : [],
+  };
+}
+
+export async function createAdminOAuthApp(
+  input: Record<string, unknown>,
+): Promise<AdminOAuthConnectorAppDTO> {
+  return apiRequest<AdminOAuthConnectorAppDTO>('/v1/admin/connections/oauth-apps', {
+    method: 'POST',
+    body: buildUpsertOAuthAppPayload(input),
+  });
+}
+
+export async function updateAdminOAuthApp(
+  appId: string,
+  input: Record<string, unknown>,
+): Promise<AdminOAuthConnectorAppDTO> {
+  return apiRequest<AdminOAuthConnectorAppDTO>(
+    `/v1/admin/connections/oauth-apps/${encodeURIComponent(appId)}`,
+    {
+      method: 'PUT',
+      body: buildUpsertOAuthAppPayload(input),
+    },
+  );
+}
+
+export async function deleteAdminOAuthApp(appId: string): Promise<{ deleted: boolean }> {
+  return apiRequest<{ deleted: boolean }>(
+    `/v1/admin/connections/oauth-apps/${encodeURIComponent(appId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function testAdminOAuthAppConfig(
+  input: Record<string, unknown>,
+): Promise<TestOAuthConnectorAppResponse> {
+  return apiRequest<TestOAuthConnectorAppResponse>('/v1/admin/connections/oauth-apps/test', {
+    method: 'POST',
+    body: buildUpsertOAuthAppPayload(input),
+  });
+}
+
+export async function uploadAdminOAuthAppIcon(
+  appId: string,
+  file: File,
+): Promise<AdminOAuthConnectorAppDTO> {
+  const form = new FormData();
+  form.append('file', file);
+  return apiRequest<AdminOAuthConnectorAppDTO>(
+    `/v1/admin/connections/oauth-apps/${encodeURIComponent(appId)}/icon`,
+    {
+      method: 'PUT',
+      rawBody: form,
+    },
+  );
+}
+
+export async function deleteAdminOAuthAppIcon(
+  appId: string,
+): Promise<AdminOAuthConnectorAppDTO> {
+  return apiRequest<AdminOAuthConnectorAppDTO>(
+    `/v1/admin/connections/oauth-apps/${encodeURIComponent(appId)}/icon`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function listAdminMCPServers(): Promise<MCPServerDTO[]> {
+  const data = await apiRequest<{ servers?: MCPServerDTO[] } | MCPServerDTO[]>(
+    '/v1/admin/connections/mcp-servers',
+  );
+  if (Array.isArray(data)) return data;
+  return Array.isArray(data?.servers) ? data.servers : [];
+}
+
+export async function createAdminMCPServer(
+  input: Record<string, unknown>,
+): Promise<MCPServerDTO> {
+  return apiRequest<MCPServerDTO>('/v1/admin/connections/mcp-servers', {
+    method: 'POST',
+    body: buildCreateMCPServerPayload(input),
+  });
+}
+
+export async function updateAdminMCPServer(
+  serverId: string,
+  input: Record<string, unknown>,
+): Promise<MCPServerDTO> {
+  return apiRequest<MCPServerDTO>(
+    `/v1/admin/connections/mcp-servers/${encodeURIComponent(serverId)}`,
+    {
+      method: 'PATCH',
+      body: buildUpdateMCPServerPayload(input),
+    },
+  );
+}
+
+export async function deleteAdminMCPServer(serverId: string): Promise<{ deleted: boolean }> {
+  return apiRequest<{ deleted: boolean }>(
+    `/v1/admin/connections/mcp-servers/${encodeURIComponent(serverId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function testAdminMCPServerById(serverId: string): Promise<TestMCPServerResponse> {
+  return apiRequest<TestMCPServerResponse>(
+    `/v1/admin/connections/mcp-servers/${encodeURIComponent(serverId)}/test`,
+    { method: 'POST' },
+  );
+}
+
+export async function testAdminMCPServerConfig(
+  input: Record<string, unknown>,
+): Promise<TestMCPServerResponse> {
+  return apiRequest<TestMCPServerResponse>('/v1/admin/connections/mcp-servers/test', {
+    method: 'POST',
+    body: buildTestMCPServerPayload(input),
+  });
+}
+
+export async function getPersonalMCPPolicy(): Promise<PersonalMCPPolicyDTO> {
+  return apiRequest<PersonalMCPPolicyDTO>('/v1/admin/connections/policy');
+}
+
+export async function updatePersonalMCPPolicy(
+  input: Record<string, unknown>,
+): Promise<PersonalMCPPolicyDTO> {
+  return apiRequest<PersonalMCPPolicyDTO>('/v1/admin/connections/policy', {
+    method: 'PUT',
+    body: buildUpdatePersonalMCPPolicyPayload(input),
+  });
+}
+
+// --- System Settings, Prompt, Web Search, Attachment Storage ---
+
 export async function getAdminSettings(): Promise<AdminSettingsSummary> {
   return apiRequest<AdminSettingsSummary>('/v1/admin/settings');
+}
+
+export async function updateAdminSettings(
+  input: Record<string, unknown>,
+): Promise<AdminSettingsSummary> {
+  return apiRequest<AdminSettingsSummary>('/v1/admin/settings', {
+    method: 'PUT',
+    body: buildUpdateSystemSettingsPayload(input),
+  });
+}
+
+export async function getAdminSystemPrompt(): Promise<AdminSystemPromptDTO> {
+  return apiRequest<AdminSystemPromptDTO>('/v1/admin/system-prompt');
+}
+
+export async function updateAdminSystemPrompt(
+  input: Record<string, unknown>,
+): Promise<AdminSystemPromptDTO> {
+  return apiRequest<AdminSystemPromptDTO>('/v1/admin/system-prompt', {
+    method: 'PUT',
+    body: buildUpdateSystemPromptPayload(input),
+  });
+}
+
+export async function resetAdminSystemPrompt(
+  input: Record<string, unknown>,
+): Promise<AdminSystemPromptDTO> {
+  return apiRequest<AdminSystemPromptDTO>('/v1/admin/system-prompt/reset', {
+    method: 'POST',
+    body: buildResetSystemPromptPayload(input),
+  });
+}
+
+export async function previewAdminSystemPrompt(
+  input: Record<string, unknown>,
+): Promise<PreviewAdminSystemPromptResponse> {
+  return apiRequest<PreviewAdminSystemPromptResponse>('/v1/admin/system-prompt/preview', {
+    method: 'POST',
+    body: buildPreviewSystemPromptPayload(input),
+  });
+}
+
+export async function getWebSearchConfig(): Promise<WebSearchConfigDTO> {
+  return apiRequest<WebSearchConfigDTO>('/v1/admin/settings/web-search');
+}
+
+export async function updateWebSearchConfig(
+  input: Record<string, unknown>,
+): Promise<WebSearchConfigDTO> {
+  return apiRequest<WebSearchConfigDTO>('/v1/admin/settings/web-search', {
+    method: 'PUT',
+    body: buildUpdateWebSearchPayload(input),
+  });
+}
+
+export async function testWebSearchConfig(
+  input: Record<string, unknown>,
+): Promise<TestWebSearchResponse> {
+  return apiRequest<TestWebSearchResponse>('/v1/admin/settings/web-search/test', {
+    method: 'POST',
+    body: buildTestWebSearchPayload(input),
+  });
+}
+
+export async function getAttachmentStorageConfig(): Promise<AttachmentStorageConfigDTO> {
+  return apiRequest<AttachmentStorageConfigDTO>('/v1/admin/attachment-storage');
+}
+
+export async function updateAttachmentStorageConfig(
+  input: Record<string, unknown>,
+): Promise<AttachmentStorageConfigDTO> {
+  return apiRequest<AttachmentStorageConfigDTO>('/v1/admin/attachment-storage', {
+    method: 'PUT',
+    body: buildUpdateAttachmentStoragePayload(input),
+  });
+}
+
+export async function testAttachmentStorageConfig(
+  input: Record<string, unknown>,
+): Promise<TestAttachmentStorageResponse> {
+  return apiRequest<TestAttachmentStorageResponse>('/v1/admin/attachment-storage/test', {
+    method: 'POST',
+    body: buildTestAttachmentStoragePayload(input),
+  });
+}
+
+// --- Usage ---
+
+export interface AdminUsageQuery {
+  from?: string;
+  to?: string;
+  user_id?: string;
+  model_id?: string;
+  call_type?: string;
+}
+
+export async function getAdminUsage(
+  query: AdminUsageQuery = {},
+  signal?: AbortSignal,
+): Promise<AdminUsageResponse> {
+  const params = new URLSearchParams();
+  if (query.from) params.set('from', query.from);
+  if (query.to) params.set('to', query.to);
+  if (query.user_id) params.set('user_id', query.user_id);
+  if (query.model_id) params.set('model_id', query.model_id);
+  if (query.call_type) params.set('call_type', query.call_type);
+  const qs = params.toString();
+  return apiRequest<AdminUsageResponse>(`/v1/admin/usage${qs ? `?${qs}` : ''}`, { signal });
 }
