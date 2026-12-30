@@ -180,6 +180,12 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await shellManager.shutdownAll()
     }
 
+    /// Synchronously terminates all tracked shell process groups for `applicationWillTerminate`
+    /// without waiting for an actor hop.
+    public nonisolated func terminateAllProcessGroupsSynchronously(gracePeriod: TimeInterval = 0.2) {
+        shellManager.terminateAllProcessGroupsSynchronously(gracePeriod: gracePeriod)
+    }
+
     private func recordPreCancelTombstone(callID: String, approvalID: String) {
         let now = Date()
         prunePreCancelTombstones(now: now)

@@ -462,6 +462,13 @@ private final class ManagedShellSession: Sendable {
         }
     }
 
+    func requestStopReasonIfRunning(_ reason: String) {
+        state.withLock { s in
+            guard s.finishedAt == nil, s.stopRequestedReason == nil else { return }
+            s.stopRequestedReason = reason
+        }
+    }
+
     func stop(reason: String) async {
         let alreadyFinished: Bool = state.withLock { s in
             if s.finishedAt != nil {
@@ -623,6 +630,7 @@ public actor ShellToolManager {
     public static let consumedApprovalTTLSeconds: TimeInterval = 3600.0
 
     private let config: ShellToolManagerConfig
+    private let liveSessionsLock = OSAllocatedUnfairLock<[String: ManagedShellSession]>(initialState: [:])
     private var sessions: [String: ManagedShellSession] = [:]
     private var consumedApprovals: [String: Date] = [:]
 
@@ -676,8 +684,24 @@ public actor ShellToolManager {
     public func shutdownAll() async {
         let all = Array(sessions.values)
         sessions.removeAll()
+        liveSessionsLock.withLock { $0.removeAll() }
         for sess in all {
             await sess.stop(reason: "shutdown")
+        }
+    }
+
+    /// Synchronously terminates ALL tracked shell process groups (`SIGTERM` -> grace -> `SIGKILL`).
+    /// Intended strictly for synchronous app termination (`applicationWillTerminate`) so zero orphan
+    /// child/grandchild processes can survive process exit.
+    public nonisolated func terminateAllProcessGroupsSynchronously(gracePeriod: TimeInterval = 0.2) {
+        let tracked = liveSessionsLock.withLock { map -> [ManagedShellSession] in
+            let values = Array(map.values)
+            map.removeAll()
+            return values
+        }
+        for sess in tracked {
+            sess.requestStopReasonIfRunning("shutdown")
+            ManagedShellSession.terminateProcessGroupBlocking(session: sess, gracePeriod: gracePeriod)
         }
     }
 
@@ -863,6 +887,7 @@ public actor ShellToolManager {
         )
 
         sessions[sessionID] = session
+        liveSessionsLock.withLock { $0[sessionID] = session }
         Self.startConcurrentPipeDrainersAndReaper(
             session: session,
             stdoutReadFD: stdoutPipe.readFD,
@@ -1502,9 +1527,19 @@ public actor ShellToolManager {
 
     private func pruneExpiredSessions() {
         let cutoff = Date().addingTimeInterval(-config.completedSessionTTL)
+        var removedIDs: [String] = []
         for (id, sess) in sessions {
             if let finishedAt = sess.finishedAt, finishedAt < cutoff {
                 sessions.removeValue(forKey: id)
+                removedIDs.append(id)
+            }
+        }
+        if !removedIDs.isEmpty {
+            let idsToRemove = removedIDs
+            liveSessionsLock.withLock { map in
+                for id in idsToRemove {
+                    map.removeValue(forKey: id)
+                }
             }
         }
     }

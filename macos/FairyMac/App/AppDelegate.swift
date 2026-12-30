@@ -22,6 +22,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public let shortcutCoordinator: ShortcutCoordinator
     public let hotKeyManager: GlobalHotKeyManager
     public let updateCoordinator: UpdateCoordinator
+    public let clientToolsCoordinator: ClientToolsCoordinator
     public private(set) var authWindowController: AuthGateWindowController?
     public private(set) var windowRegistry: WindowRegistry?
     public private(set) var workspaceWindowController: (any MainWorkspaceWindowPresenting)?
@@ -52,17 +53,31 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 shortcutCoordinator: ShortcutCoordinator(defaults: isolatedDefaults),
                 hotKeyManager: GlobalHotKeyManager(backend: NoOpTestHotKeyBackend()),
                 updateCoordinator: UpdateCoordinator(),
+                clientToolsCoordinator: ClientToolsCoordinator(
+                    session: isolatedSession,
+                    defaults: isolatedDefaults,
+                    wsFactory: NoOpTestClientToolsWebSocketFactory(),
+                    installSystemWakeHooks: false,
+                    autoManageSessionLifecycle: false
+                ),
                 defaults: isolatedDefaults,
                 installSystemStatusItem: false
             )
             return
         }
 
+        let liveSession = AppSessionController()
         self.init(
-            session: AppSessionController(),
+            session: liveSession,
             shortcutCoordinator: .shared,
             hotKeyManager: GlobalHotKeyManager(backend: CarbonHotKeyBackend()),
             updateCoordinator: UpdateCoordinator(),
+            clientToolsCoordinator: ClientToolsCoordinator(
+                session: liveSession,
+                defaults: .standard,
+                installSystemWakeHooks: true,
+                autoManageSessionLifecycle: true
+            ),
             defaults: .standard,
             installSystemStatusItem: true
         )
@@ -73,6 +88,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcutCoordinator: ShortcutCoordinator = .shared,
         hotKeyManager: GlobalHotKeyManager? = nil,
         updateCoordinator: UpdateCoordinator? = nil,
+        clientToolsCoordinator: ClientToolsCoordinator? = nil,
         defaults: UserDefaults = .standard,
         installSystemStatusItem: Bool = true,
         workspaceFactory: (@MainActor (AppSessionController) -> any MainWorkspaceWindowPresenting)? = nil
@@ -87,6 +103,32 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self.hotKeyManager = GlobalHotKeyManager(backend: CarbonHotKeyBackend())
         }
         self.updateCoordinator = updateCoordinator ?? UpdateCoordinator()
+        if let clientToolsCoordinator {
+            self.clientToolsCoordinator = clientToolsCoordinator
+        } else if Self.isRunningUnitTests {
+            let safeTestDefaults: UserDefaults
+            if defaults === UserDefaults.standard {
+                safeTestDefaults = session.defaultsStore === UserDefaults.standard
+                    ? (UserDefaults(suiteName: "com.eloxt.fairy.tests.ct.\(UUID().uuidString)") ?? defaults)
+                    : session.defaultsStore
+            } else {
+                safeTestDefaults = defaults
+            }
+            self.clientToolsCoordinator = ClientToolsCoordinator(
+                session: session,
+                defaults: safeTestDefaults,
+                wsFactory: NoOpTestClientToolsWebSocketFactory(),
+                installSystemWakeHooks: false,
+                autoManageSessionLifecycle: false
+            )
+        } else {
+            self.clientToolsCoordinator = ClientToolsCoordinator(
+                session: session,
+                defaults: defaults,
+                installSystemWakeHooks: true,
+                autoManageSessionLifecycle: true
+            )
+        }
         self.defaults = defaults
         self.installSystemStatusItem = installSystemStatusItem
         self.workspaceFactory = workspaceFactory
@@ -98,6 +140,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 1. Run legacy MyGo migration strictly BEFORE any KeychainTokenStore.load() or UI sync.
         _ = session.runStartupMigrationIfNeeded()
+        _ = clientToolsCoordinator.reloadClientInstanceID()
+        clientToolsCoordinator.permissionsStore.reloadForCurrentUser()
         shortcutCoordinator.reloadFromDefaults()
 
         // 2. Clean up stale >24h updater staging/backup directories off the main thread.
@@ -157,9 +201,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Register initial configured slots (empty/nil slots remain unregistered).
+        // Cold-start failures preserve the user's saved UserDefaults shortcut and only record
+        // an in-memory slot error for UI presentation (never writing cleared = true).
         shortcutCoordinator.clearAllSlotErrors()
         for slot in GlobalShortcutSlot.allCases {
-            applyShortcutUpdate(slot: slot, combo: shortcutCoordinator.shortcut(for: slot))
+            registerInitialShortcut(slot: slot, combo: shortcutCoordinator.shortcut(for: slot))
         }
     }
 
@@ -169,6 +215,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             windowRegistry?.toggleQuickChat()
         case .toggleMainWindow:
             windowRegistry?.toggleMainWindow()
+        }
+    }
+
+    private func registerInitialShortcut(slot: GlobalShortcutSlot, combo: ShortcutCombo?) {
+        let rawString = combo?.hotKeyDescriptor.canonicalString
+        do {
+            try hotKeyManager.updateShortcut(rawString, for: slot.hotKeySlot)
+            shortcutCoordinator.setSlotErrorKey(nil, for: slot)
+        } catch let error as GlobalHotKeyError {
+            shortcutCoordinator.setSlotErrorKey(Self.localizationKey(for: error), for: slot)
+            windowRegistry?.statusBarController?.rebuildMenu()
+        } catch {
+            shortcutCoordinator.setSlotErrorKey("settings.shortcuts.error.registration_failed", for: slot)
+            windowRegistry?.statusBarController?.rebuildMenu()
         }
     }
 
@@ -255,6 +315,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        clientToolsCoordinator.stopForTermination()
         session.stopNetworkMonitoring()
         hotKeyManager.teardown()
         shortcutCoordinator.onRecordingStateChanged = nil
@@ -288,6 +349,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         switch route {
         case .auth, .accountGate:
+            clientToolsCoordinator.reconcileWithSession()
             if let registry = windowRegistry {
                 registry.tearDownForLogout()
                 windowRegistry = nil
@@ -303,6 +365,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .main:
             authWindowController?.window?.orderOut(nil)
+            clientToolsCoordinator.reconcileWithSession()
             if let factory = workspaceFactory {
                 if workspaceWindowController == nil {
                     workspaceWindowController = factory(session)
@@ -313,6 +376,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                     let registry = WindowRegistry(
                         session: session,
                         shortcutCoordinator: shortcutCoordinator,
+                        permissionsStore: clientToolsCoordinator.permissionsStore,
                         updateCoordinator: updateCoordinator,
                         defaults: defaults,
                         installSystemStatusItem: installSystemStatusItem

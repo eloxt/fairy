@@ -112,6 +112,15 @@ public final class AppSessionController {
         currentUser?.id ?? authenticatedUserID
     }
 
+    /// Read-only accessor for the persisted stable `client_instance_id` without mutating `defaults`.
+    public var clientInstanceID: String? {
+        ClientToolsCoordinator.existingValidClientInstanceID(defaults: defaults)
+    }
+
+    internal var defaultsStore: UserDefaults {
+        defaults
+    }
+
     public let languageCoordinator: LanguageCoordinator
     public let userAvatarStore = UserAvatarStore()
     public let connectorIconCache: ConnectorIconDiskCache
@@ -132,6 +141,43 @@ public final class AppSessionController {
     private var isRecoveringForeground: Bool = false
     private var sessionGeneration: UInt64 = 0
     private var cachedDeviceID: String?
+    private var sessionStateObservers: [UUID: @MainActor () -> Void] = [:]
+    private var willTeardownObservers: [UUID: @MainActor () async -> Void] = [:]
+
+    @discardableResult
+    public func addSessionStateObserver(_ observer: @escaping @MainActor () -> Void) -> UUID {
+        let id = UUID()
+        sessionStateObservers[id] = observer
+        return id
+    }
+
+    public func removeSessionStateObserver(id: UUID) {
+        sessionStateObservers.removeValue(forKey: id)
+    }
+
+    @discardableResult
+    public func addWillTeardownObserver(_ observer: @escaping @MainActor () async -> Void) -> UUID {
+        let id = UUID()
+        willTeardownObservers[id] = observer
+        return id
+    }
+
+    public func removeWillTeardownObserver(id: UUID) {
+        willTeardownObservers.removeValue(forKey: id)
+    }
+
+    private func notifySessionStateChanged() {
+        for observer in sessionStateObservers.values {
+            observer()
+        }
+    }
+
+    private func notifyWillTeardownObservers() async {
+        let observers = Array(willTeardownObservers.values)
+        for observer in observers {
+            await observer()
+        }
+    }
 
     public var deviceID: String {
         if let cachedDeviceID, !cachedDeviceID.isEmpty {
@@ -340,6 +386,7 @@ public final class AppSessionController {
             self.authActor = AuthTokenActor(store: scopedStore)
         }
         apiClient = try buildAPIClient()
+        notifySessionStateChanged()
         return normalized
     }
 
@@ -445,6 +492,7 @@ public final class AppSessionController {
                     authenticatedUserID = cached.id
                     isAuthenticated = true
                     isOfflineSession = true
+                    notifySessionStateChanged()
                 }
             }
         }
@@ -645,6 +693,7 @@ public final class AppSessionController {
         activeModelSupportsVision = supportsVision
         isAuthenticated = true
         persistCachedUser(user)
+        notifySessionStateChanged()
     }
 
     private func routeToBlockedAccountGate(_ gateStatus: UserStatus, preservedEmail: String?) async {
@@ -673,6 +722,8 @@ public final class AppSessionController {
         blockedAccountGateStatus = nil
         blockedAccountEmail = nil
         activeModelSupportsVision = false
+
+        await notifyWillTeardownObservers()
 
         defaults.removeObject(forKey: cachedUserDefaultsKey)
         if let userID, !userID.isEmpty {

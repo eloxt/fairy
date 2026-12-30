@@ -1,0 +1,568 @@
+import FairyCore
+import Foundation
+import Observation
+import os
+
+// MARK: - Daemon Timing Configuration
+
+/// Timing parameters forwarded to `ClientToolsDaemonConfig`.
+/// Defaults match production Go server presence & heartbeat expectations; tests can override
+/// to exercise reconnect/timeout behavior deterministically without wall-clock sleeps.
+public struct ClientToolsCoordinatorDaemonTiming: Sendable, Equatable {
+    public let heartbeatInterval: TimeInterval
+    public let pingTimeout: TimeInterval
+    public let initialBackoff: TimeInterval
+    public let maxBackoff: TimeInterval
+    public let maxConsecutiveUnauthorizedRefreshes: Int
+
+    public init(
+        heartbeatInterval: TimeInterval = ClientToolsProtocolConstants.defaultHeartbeatIntervalSeconds,
+        pingTimeout: TimeInterval = ClientToolsProtocolConstants.defaultPingTimeoutSeconds,
+        initialBackoff: TimeInterval = 1.0,
+        maxBackoff: TimeInterval = 30.0,
+        maxConsecutiveUnauthorizedRefreshes: Int = 5
+    ) {
+        self.heartbeatInterval = heartbeatInterval
+        self.pingTimeout = pingTimeout
+        self.initialBackoff = initialBackoff
+        self.maxBackoff = maxBackoff
+        self.maxConsecutiveUnauthorizedRefreshes = maxConsecutiveUnauthorizedRefreshes
+    }
+}
+
+// MARK: - Session Token Provider (Single-Flight 401 Refresh Bridge)
+
+/// Bridges `ClientToolsDaemon` WebSocket authentication directly to `FairyCore.AuthTokenActor`,
+/// tracking the last issued access token so HTTP 401 triggers single-flight rotation via
+/// `refreshAfterUnauthorized(failedAccessToken:)`.
+public final class SessionClientToolsTokenProvider: ClientToolsTokenProvider, @unchecked Sendable {
+    private let authActor: AuthTokenActor
+    private let lastIssuedToken = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    public init(authActor: AuthTokenActor) {
+        self.authActor = authActor
+    }
+
+    public func currentAccessToken() async throws -> String {
+        let token = try await authActor.validAccessToken()
+        lastIssuedToken.withLock { $0 = token }
+        return token
+    }
+
+    public func refreshAccessToken() async throws -> String {
+        let failedToken = lastIssuedToken.withLock { $0 } ?? ""
+        let refreshed = try await authActor.refreshAfterUnauthorized(failedAccessToken: failedToken)
+        lastIssuedToken.withLock { $0 = refreshed }
+        return refreshed
+    }
+}
+
+// MARK: - No-Op Test WebSocket Factory
+
+/// Inert `ClientToolsWebSocketFactory` used by `AppDelegate` when instantiated inside the XCTest
+/// host without an explicit test coordinator, ensuring unit tests never open external sockets.
+public final class NoOpTestClientToolsWebSocketFactory: ClientToolsWebSocketFactory, @unchecked Sendable {
+    public init() {}
+
+    public func connect(
+        request: URLRequest,
+        maximumMessageSize: Int
+    ) async throws -> any ClientToolsWebSocketConnection {
+        throw CancellationError()
+    }
+}
+
+// MARK: - ClientToolsCoordinator
+
+/// `@MainActor @Observable` coordinator wiring `ClientToolsDaemon`, `ToolDispatcher`,
+/// `CapabilitiesBuilder`, and `ShellToolManager` into FairyMac's full application lifecycle:
+/// - Persists a validated, stable `client_instance_id` (adopting `LegacyMyGoMigrator` first).
+/// - Starts asynchronously when `AppSessionController` enters `.main` (`.active` user), isolating
+///   `LocalPermissionsStore` strictly by `user_id`.
+/// - Pushes live zero-privacy `capabilities_update` frames whenever `LocalPermissionsStore` changes.
+/// - Stops idempotently and kills all active shell process groups (`0` orphan processes) on
+///   logout, account switch, auth revocation, or `AppDelegate.applicationWillTerminate`.
+@MainActor
+@Observable
+public final class ClientToolsCoordinator {
+    /// Canonical `UserDefaults` key for the stable client instance identifier.
+    /// Synchronized bidirectionally with `LegacyMyGoMigrator.clientInstanceIDDefaultsKey`
+    /// so migrated MyGo IDs are preserved verbatim and shared across QuickChat and main chat.
+    public static let clientInstanceIDDefaultsKey = "client_instance_id"
+
+    public let session: AppSessionController
+    public let permissionsStore: LocalPermissionsStore
+
+    public private(set) var clientInstanceID: String
+    public private(set) var isRunning: Bool = false
+    public private(set) var isConnected: Bool = false
+    public private(set) var activeUserID: String?
+    public private(set) var activeServerURL: String?
+    public private(set) var latestCapabilities: ClientCapabilitiesDTO
+    public private(set) var lastHelloAck: WSHelloAckPayload?
+    public private(set) var activeToolDispatcher: ToolDispatcher?
+    public private(set) var activeDaemon: ClientToolsDaemon?
+
+    private let defaults: UserDefaults
+    private let wsFactory: any ClientToolsWebSocketFactory
+    private let screenCapturer: any ClientToolsScreenCapturer
+    private let clipboard: any ClientToolsClipboardProvider
+    private let workspaceOpener: any ClientToolsWorkspaceOpener
+    private let shellConfig: ShellToolManagerConfig
+    private let installSystemWakeHooks: Bool
+    private let daemonTiming: ClientToolsCoordinatorDaemonTiming
+    private let deviceNameOverride: String?
+    private let appVersionOverride: String?
+    private let autoManageSessionLifecycle: Bool
+
+    private let policyLock: OSAllocatedUnfairLock<LocalToolsRuntimePolicy>
+    private let instanceIDLock: OSAllocatedUnfairLock<String>
+
+    private var permissionsObserverID: UUID?
+    private var sessionStateObserverID: UUID?
+    private var sessionTeardownObserverID: UUID?
+    private var lifecycleGeneration: UInt64 = 0
+    private var inFlightLifecycleTask: Task<Void, Never>?
+
+    public init(
+        session: AppSessionController,
+        permissionsStore: LocalPermissionsStore? = nil,
+        defaults: UserDefaults = .standard,
+        permissionProbe: any SystemPermissionProbing = MacSystemPermissionProbe(),
+        wsFactory: any ClientToolsWebSocketFactory = URLSessionClientToolsWebSocketFactory(),
+        screenCapturer: any ClientToolsScreenCapturer = NativeClientToolsScreenCapturer(),
+        clipboard: any ClientToolsClipboardProvider = NativePasteboardClipboardProvider(),
+        workspaceOpener: any ClientToolsWorkspaceOpener = NativeWorkspaceResourceOpener(),
+        shellConfig: ShellToolManagerConfig = ShellToolManagerConfig(),
+        installSystemWakeHooks: Bool = true,
+        daemonTiming: ClientToolsCoordinatorDaemonTiming = ClientToolsCoordinatorDaemonTiming(),
+        deviceNameOverride: String? = nil,
+        appVersionOverride: String? = nil,
+        autoManageSessionLifecycle: Bool = true
+    ) {
+        self.session = session
+        self.defaults = defaults
+        self.wsFactory = wsFactory
+        self.screenCapturer = screenCapturer
+        self.clipboard = clipboard
+        self.workspaceOpener = workspaceOpener
+        self.shellConfig = shellConfig
+        self.installSystemWakeHooks = installSystemWakeHooks
+        self.daemonTiming = daemonTiming
+        self.deviceNameOverride = deviceNameOverride
+        self.appVersionOverride = appVersionOverride
+        self.autoManageSessionLifecycle = autoManageSessionLifecycle
+
+        let resolvedPermissions = permissionsStore ?? LocalPermissionsStore(
+            userID: session.effectiveUserID ?? "default",
+            defaults: defaults,
+            probe: permissionProbe
+        )
+        self.permissionsStore = resolvedPermissions
+
+        let resolvedID = Self.resolveOrCreateClientInstanceID(defaults: defaults)
+        self.clientInstanceID = resolvedID
+        self.instanceIDLock = OSAllocatedUnfairLock(initialState: resolvedID)
+
+        let initialPolicy = LocalToolsRuntimePolicy(permissionsConfig: resolvedPermissions.config)
+            .normalizedWithoutEscalation()
+        self.policyLock = OSAllocatedUnfairLock(initialState: initialPolicy)
+        self.latestCapabilities = CapabilitiesBuilder.build(
+            instanceID: resolvedID,
+            deviceName: deviceNameOverride,
+            appVersion: appVersionOverride,
+            policy: initialPolicy
+        )
+
+        self.permissionsObserverID = resolvedPermissions.addConfigObserver { [weak self] nextConfig in
+            self?.handlePermissionsConfigChanged(nextConfig)
+        }
+
+        if autoManageSessionLifecycle {
+            self.sessionStateObserverID = session.addSessionStateObserver { [weak self] in
+                self?.reconcileWithSession()
+            }
+            self.sessionTeardownObserverID = session.addWillTeardownObserver { [weak self] in
+                await self?.stop()
+            }
+        }
+    }
+
+    // MARK: - Stable client_instance_id Resolution
+
+    /// Read-only lookup for an already-persisted valid `client_instance_id` without mutating `defaults`.
+    public static func existingValidClientInstanceID(defaults: UserDefaults = .standard) -> String? {
+        if let legacy = defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           CapabilitiesBuilder.validateInstanceID(legacy)
+        {
+            return legacy
+        }
+        if let direct = defaults.string(forKey: Self.clientInstanceIDDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           CapabilitiesBuilder.validateInstanceID(direct)
+        {
+            return direct
+        }
+        return nil
+    }
+
+    /// Resolves a stable, server-valid `client_instance_id` matching `^[A-Za-z0-9._:-]{1,128}$`.
+    /// Priority:
+    /// 1. Migrated ID stored under `LegacyMyGoMigrator.clientInstanceIDDefaultsKey` (if valid).
+    /// 2. Persisted ID stored under `client_instance_id` (if valid).
+    /// 3. Freshly generated `"macos-<uuid-lower>"`, persisted to both keys.
+    @discardableResult
+    public static func resolveOrCreateClientInstanceID(defaults: UserDefaults = .standard) -> String {
+        if let migrated = defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           CapabilitiesBuilder.validateInstanceID(migrated)
+        {
+            if defaults.string(forKey: Self.clientInstanceIDDefaultsKey) != migrated {
+                defaults.set(migrated, forKey: Self.clientInstanceIDDefaultsKey)
+            }
+            return migrated
+        }
+
+        if let stored = defaults.string(forKey: Self.clientInstanceIDDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           CapabilitiesBuilder.validateInstanceID(stored)
+        {
+            if defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey) != stored {
+                defaults.set(stored, forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey)
+            }
+            return stored
+        }
+
+        let generated = "macos-\(UUID().uuidString.lowercased())"
+        defaults.set(generated, forKey: Self.clientInstanceIDDefaultsKey)
+        defaults.set(generated, forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey)
+        return generated
+    }
+
+    /// Re-reads `client_instance_id` after `LegacyMyGoMigrator` runs on cold start.
+    /// If the resolved ID changed while running, restarts the daemon with the migrated ID.
+    @discardableResult
+    public func reloadClientInstanceID() -> String {
+        let resolved = Self.resolveOrCreateClientInstanceID(defaults: defaults)
+        guard resolved != clientInstanceID else { return resolved }
+        clientInstanceID = resolved
+        instanceIDLock.withLock { $0 = resolved }
+        let policy = policyLock.withLock { $0 }
+        latestCapabilities = buildCapabilities(instanceID: resolved, policy: policy)
+        if isRunning {
+            Task { @MainActor [weak self] in
+                await self?.restartForCurrentSession()
+            }
+        }
+        return resolved
+    }
+
+    // MARK: - Session Lifecycle Integration
+
+    /// Synchronizes coordinator state with `session.rootRoute`, `session.effectiveUserID`,
+    /// and `session.serverURLString` asynchronously without blocking `@MainActor` UI startup.
+    public func reconcileWithSession() {
+        guard session.rootRoute == .main,
+              let userID = normalizedUserID(session.effectiveUserID)
+        else {
+            if isRunning || activeDaemon != nil || activeToolDispatcher != nil {
+                scheduleStop()
+            }
+            return
+        }
+
+        let targetURL = session.serverURLString
+        if isRunning,
+           activeUserID == userID,
+           activeServerURL == targetURL
+        {
+            permissionsStore.switchUser(userID: userID)
+            return
+        }
+
+        _ = scheduleStart(userID: userID, serverURL: targetURL)
+    }
+
+    /// Starts (or switches user/server for) the local tools daemon when `session.rootRoute == .main`.
+    /// Awaits creation and `daemon.start()` (the WebSocket connection loop itself runs in background).
+    public func startIfAuthenticated() async {
+        guard session.rootRoute == .main,
+              let userID = normalizedUserID(session.effectiveUserID)
+        else {
+            await stop()
+            return
+        }
+
+        let targetURL = session.serverURLString
+        if isRunning,
+           activeUserID == userID,
+           activeServerURL == targetURL,
+           activeDaemon != nil
+        {
+            permissionsStore.switchUser(userID: userID)
+            await inFlightLifecycleTask?.value
+            return
+        }
+
+        let task = scheduleStart(userID: userID, serverURL: targetURL)
+        await task.value
+    }
+
+    /// Idempotently and reentrantly stops the active `ClientToolsDaemon`, closes its WebSocket,
+    /// cancels foreground tool calls, and kills all background/foreground shell process groups.
+    public func stop() async {
+        let task = scheduleStop()
+        await task.value
+    }
+
+    /// Synchronous teardown strictly for `NSApplicationDelegate.applicationWillTerminate(_:)`.
+    /// Immediately kills all active shell process groups (`SIGTERM` -> grace -> `SIGKILL`) before
+    /// returning so zero orphan processes can survive app exit, and closes the WebSocket daemon.
+    public func stopForTermination() {
+        lifecycleGeneration &+= 1
+        let previousTask = inFlightLifecycleTask
+        let daemon = activeDaemon
+        let dispatcher = activeToolDispatcher
+
+        activeDaemon = nil
+        activeToolDispatcher = nil
+        activeUserID = nil
+        activeServerURL = nil
+        isRunning = false
+        isConnected = false
+        lastHelloAck = nil
+
+        dispatcher?.terminateAllProcessGroupsSynchronously(gracePeriod: 0.2)
+
+        let task = Task { @MainActor in
+            await previousTask?.value
+            await daemon?.stop()
+            await dispatcher?.shutdown()
+        }
+        inFlightLifecycleTask = task
+    }
+
+    /// Awaits any in-flight start/stop lifecycle transition (useful for deterministic test syncing).
+    public func waitForPendingLifecycleTransitions() async {
+        await inFlightLifecycleTask?.value
+    }
+
+    /// Wakes a sleeping reconnect backoff immediately (e.g., on foreground or network recovery).
+    public func kickReconnect() {
+        guard let daemon = activeDaemon else { return }
+        Task {
+            await daemon.kickReconnect()
+        }
+    }
+
+    /// Detaches registered observers from `LocalPermissionsStore` and `AppSessionController`.
+    public func detachObservers() {
+        if let id = permissionsObserverID {
+            permissionsStore.removeConfigObserver(id: id)
+            permissionsObserverID = nil
+        }
+        if let id = sessionStateObserverID {
+            session.removeSessionStateObserver(id: id)
+            sessionStateObserverID = nil
+        }
+        if let id = sessionTeardownObserverID {
+            session.removeWillTeardownObserver(id: id)
+            sessionTeardownObserverID = nil
+        }
+    }
+
+    // MARK: - Live Capabilities Synchronization
+
+    private func handlePermissionsConfigChanged(_ nextConfig: LocalToolsPermissionsConfig) {
+        let policy = LocalToolsRuntimePolicy(permissionsConfig: nextConfig)
+            .normalizedWithoutEscalation()
+        policyLock.withLock { $0 = policy }
+
+        let instID = instanceIDLock.withLock { $0 }
+        let manifest = buildCapabilities(instanceID: instID, policy: policy)
+        latestCapabilities = manifest
+
+        if let daemon = activeDaemon {
+            Task {
+                _ = await daemon.updateCapabilities(manifest)
+            }
+        }
+    }
+
+    private func buildCapabilities(
+        instanceID: String,
+        policy: LocalToolsRuntimePolicy
+    ) -> ClientCapabilitiesDTO {
+        CapabilitiesBuilder.build(
+            instanceID: instanceID,
+            deviceName: deviceNameOverride,
+            appVersion: appVersionOverride,
+            policy: policy
+        )
+    }
+
+    // MARK: - Internal Serialized Lifecycle Transitions
+
+    private func restartForCurrentSession() async {
+        await stop()
+        await startIfAuthenticated()
+    }
+
+    @discardableResult
+    private func scheduleStart(userID: String, serverURL: String) -> Task<Void, Never> {
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
+
+        let previousTask = inFlightLifecycleTask
+        let previousDaemon = activeDaemon
+        let previousDispatcher = activeToolDispatcher
+
+        activeDaemon = nil
+        activeToolDispatcher = nil
+        activeUserID = userID
+        activeServerURL = serverURL
+        isRunning = true
+        isConnected = false
+        lastHelloAck = nil
+
+        let task = Task { @MainActor [weak self] in
+            await previousTask?.value
+            await previousDaemon?.stop()
+            await previousDispatcher?.shutdown()
+
+            guard let self, self.lifecycleGeneration == gen, !Task.isCancelled else {
+                return
+            }
+            guard self.session.rootRoute == .main,
+                  self.normalizedUserID(self.session.effectiveUserID) == userID
+            else {
+                self.isRunning = false
+                self.activeUserID = nil
+                self.activeServerURL = nil
+                return
+            }
+
+            if let apiClient = try? self.session.activeAPIClient() {
+                await apiClient.installDefaultRefreshHandler()
+            }
+
+            guard self.lifecycleGeneration == gen, !Task.isCancelled else {
+                return
+            }
+
+            // Load/isolate per-user local permissions strictly before publishing capabilities.
+            self.permissionsStore.switchUser(userID: userID)
+            let policy = LocalToolsRuntimePolicy(permissionsConfig: self.permissionsStore.config)
+                .normalizedWithoutEscalation()
+            self.policyLock.withLock { $0 = policy }
+
+            let resolvedID = Self.resolveOrCreateClientInstanceID(defaults: self.defaults)
+            self.clientInstanceID = resolvedID
+            self.instanceIDLock.withLock { $0 = resolvedID }
+
+            let manifest = self.buildCapabilities(instanceID: resolvedID, policy: policy)
+            self.latestCapabilities = manifest
+
+            let policyLock = self.policyLock
+            let instanceIDLock = self.instanceIDLock
+            let deviceNameOverride = self.deviceNameOverride
+            let appVersionOverride = self.appVersionOverride
+            let languageStore = self.session.languageCoordinator.store
+
+            let dispatcher = ToolDispatcher(
+                policyProvider: { policyLock.withLock { $0 } },
+                screenCapturer: self.screenCapturer,
+                clipboard: self.clipboard,
+                workspaceOpener: self.workspaceOpener,
+                shellConfig: self.shellConfig
+            )
+
+            let daemonConfig = ClientToolsDaemonConfig(
+                baseURL: serverURL,
+                instanceID: resolvedID,
+                heartbeatInterval: self.daemonTiming.heartbeatInterval,
+                pingTimeout: self.daemonTiming.pingTimeout,
+                initialBackoff: self.daemonTiming.initialBackoff,
+                maxBackoff: self.daemonTiming.maxBackoff,
+                maxConsecutiveUnauthorizedRefreshes: self.daemonTiming.maxConsecutiveUnauthorizedRefreshes,
+                installSystemWakeHooks: self.installSystemWakeHooks
+            )
+
+            let tokenProvider = SessionClientToolsTokenProvider(authActor: self.session.authActor)
+            let languageProvider = SystemClientToolsLanguageProvider {
+                languageStore.resolvedAPILocale
+            }
+
+            let daemon = ClientToolsDaemon(
+                config: daemonConfig,
+                tokenProvider: tokenProvider,
+                wsFactory: self.wsFactory,
+                languageProvider: languageProvider,
+                capabilitiesProvider: {
+                    let currentPolicy = policyLock.withLock { $0 }
+                    let currentInstanceID = instanceIDLock.withLock { $0 }
+                    return CapabilitiesBuilder.build(
+                        instanceID: currentInstanceID,
+                        deviceName: deviceNameOverride,
+                        appVersion: appVersionOverride,
+                        policy: currentPolicy
+                    )
+                },
+                executor: dispatcher,
+                onConnectedChange: { [weak self] connected in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.lifecycleGeneration == gen else { return }
+                        self.isConnected = connected
+                    }
+                },
+                onHelloAck: { [weak self] ack in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.lifecycleGeneration == gen else { return }
+                        self.lastHelloAck = ack
+                    }
+                }
+            )
+
+            self.activeToolDispatcher = dispatcher
+            self.activeDaemon = daemon
+            await daemon.start()
+        }
+
+        inFlightLifecycleTask = task
+        return task
+    }
+
+    @discardableResult
+    private func scheduleStop() -> Task<Void, Never> {
+        lifecycleGeneration &+= 1
+        let previousTask = inFlightLifecycleTask
+        let daemon = activeDaemon
+        let dispatcher = activeToolDispatcher
+
+        activeDaemon = nil
+        activeToolDispatcher = nil
+        activeUserID = nil
+        activeServerURL = nil
+        isRunning = false
+        isConnected = false
+        lastHelloAck = nil
+
+        let task = Task { @MainActor in
+            await previousTask?.value
+            await daemon?.stop()
+            await dispatcher?.shutdown()
+        }
+        inFlightLifecycleTask = task
+        return task
+    }
+
+    private func normalizedUserID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+}

@@ -289,7 +289,8 @@ public final class ThreadStore {
                 clientMsgID: clientMsgID,
                 content: trimmed,
                 replyToMessageID: quoted?.id,
-                attachmentIDs: uploadedAttachmentIDs.isEmpty ? nil : uploadedAttachmentIDs
+                attachmentIDs: uploadedAttachmentIDs.isEmpty ? nil : uploadedAttachmentIDs,
+                clientInstanceID: session.clientInstanceID
             )
             let resp = try await client.sendMessage(botID: botID, req)
             thread.ledger.applySendResponse(resp)
@@ -519,7 +520,10 @@ public final class ThreadStore {
         do {
             let resp = try await client.answerToolQuestion(
                 id: questionID,
-                request: AnswerToolQuestionRequest(answers: answers)
+                request: AnswerToolQuestionRequest(
+                    answers: answers,
+                    clientInstanceID: session.clientInstanceID
+                )
             )
             thread.ledger.applyQuestionUpdate(resp.question)
             thread.bumpVersion()
