@@ -115,11 +115,16 @@ public struct PendingSharePrefill: Sendable, Equatable, Identifiable {
     }
 }
 
+public extension Notification.Name {
+    /// Posted on the main actor whenever the user changes Fairy's in-app UI language preference.
+    static let fairyUILanguageDidChange = Notification.Name("com.fairy.app.uiLanguageDidChange")
+}
+
 /// Central `@MainActor` session controller driving `AuthTokenActor`, `FairyAPIClient`,
 /// `ThreadCache`, `SendOutbox`, `DesktopRoutingSelector`, `DeepLinkRouter`, and live SSE sync.
 @MainActor
 public final class AppSessionController: ObservableObject {
-    public static let defaultServerURLString = "https://fairy.example.com"
+    public static let defaultServerURLString = "https://fairy.eloxt.cn"
     private static let serverURLDefaultsKey = "com.fairy.app.serverURL"
     private static let deviceIDDefaultsKey = "com.fairy.app.deviceID"
     private static let pushEnabledDefaultsKey = "com.fairy.app.pushEnabled"
@@ -127,6 +132,7 @@ public final class AppSessionController: ObservableObject {
     private static let quietStartDefaultsKey = "com.fairy.app.quietStartHour"
     private static let quietEndDefaultsKey = "com.fairy.app.quietEndHour"
     private static let notificationPromptedDefaultsKey = "com.fairy.app.notificationPrompted"
+    private static let appearanceDefaultsKey = "com.fairy.app.appearance"
 
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var isBootstrapping: Bool = false
@@ -148,6 +154,34 @@ public final class AppSessionController: ObservableObject {
     @Published public private(set) var pendingDeepLinkRoute: DeepLinkRoute?
     @Published public var serverURLString: String
     @Published public private(set) var latestChangeSeq: Int64 = 0
+
+    // UI Language & Appearance preferences (local per device, zero-restart hot switch)
+    @Published public var uiLanguage: FairyLanguagePreference {
+        didSet {
+            guard oldValue != uiLanguage else { return }
+            applyUILanguageChange(uiLanguage)
+        }
+    }
+
+    @Published public var appearancePreference: FairyAppearancePreference {
+        didSet {
+            guard oldValue != appearancePreference else { return }
+            defaults.set(appearancePreference.rawValue, forKey: Self.appearanceDefaultsKey)
+            WindowAppearanceController.apply(appearancePreference)
+        }
+    }
+
+    public var effectiveLocale: Locale {
+        languageStore.effectiveLocale
+    }
+
+    public var resolvedAPILocale: String {
+        languageStore.resolvedAPILocale
+    }
+
+    public var resolvedBundleCode: String {
+        languageStore.resolvedBundleCode
+    }
 
     // Notification preferences synced with `POST /v1/devices/push-token`
     @Published public var pushNotificationsEnabled: Bool
@@ -181,6 +215,7 @@ public final class AppSessionController: ObservableObject {
     private var botCacheMergeTails: [String: Task<Void, Never>] = [:]
     private var botCacheMergeTailIDs: [String: UUID] = [:]
 
+    public let languageStore: FairyLanguageStore
     public private(set) var tokenStore: any SecureTokenStore
     public private(set) var authActor: AuthTokenActor
     public let threadCache: ThreadCache
@@ -188,9 +223,10 @@ public final class AppSessionController: ObservableObject {
     public private(set) var apiClient: FairyAPIClient?
     public private(set) var sendOutbox: SendOutbox?
 
-    /// Injectable hooks for deterministic unit tests (badge updates & delivered notification removal).
+    /// Injectable hooks for deterministic unit tests (badge updates, delivered notification removal & category registration).
     public var badgeCountUpdater: (@Sendable (Int) async -> Void)?
     public var deliveredNotificationRemover: (@Sendable ([String]) -> Void)?
+    public var notificationCategoryRegistrar: (@Sendable (String) -> Void)?
 
     private let usesCustomTokenStore: Bool
     private let transport: any HTTPTransport
@@ -241,6 +277,7 @@ public final class AppSessionController: ObservableObject {
     public init(
         tokenStore: (any SecureTokenStore)? = nil,
         defaults: UserDefaults = .standard,
+        languageStore: FairyLanguageStore = .shared,
         cacheDirectory: URL? = nil,
         shareInboxDirectory: URL? = nil,
         transport: any HTTPTransport = URLSessionHTTPTransport(),
@@ -249,6 +286,14 @@ public final class AppSessionController: ObservableObject {
         let initialURL = defaults.string(forKey: Self.serverURLDefaultsKey) ?? Self.defaultServerURLString
         self.serverURLString = initialURL
         self.defaults = defaults
+        self.languageStore = languageStore
+        self.uiLanguage = languageStore.preference
+        if let rawAppearance = defaults.string(forKey: Self.appearanceDefaultsKey),
+           let parsedAppearance = FairyAppearancePreference(rawValue: rawAppearance) {
+            self.appearancePreference = parsedAppearance
+        } else {
+            self.appearancePreference = .system
+        }
         self.transport = transport
 
         if let customStore = tokenStore {
@@ -361,9 +406,61 @@ public final class AppSessionController: ObservableObject {
         apiClient = try FairyAPIClient(
             baseURLString: serverURLString,
             transport: transport,
-            authActor: authActor
+            authActor: authActor,
+            languageProvider: { [languageStore] in languageStore.resolvedAPILocale }
         )
         return normalized
+    }
+
+    // MARK: - UI Language & Appearance (Zero-Restart Hot Switch)
+
+    /// Persists the selected UI language, hot-reregisters lock-screen approval notification categories,
+    /// notifies UIKit observers (e.g., `BottomAnchoredChatList`), and silently refreshes the device push token `locale`.
+    public func setUILanguage(_ preference: FairyLanguagePreference) {
+        if uiLanguage != preference {
+            uiLanguage = preference
+        } else {
+            applyUILanguageChange(preference)
+        }
+    }
+
+    public func setAppearancePreference(_ preference: FairyAppearancePreference) {
+        if appearancePreference != preference {
+            appearancePreference = preference
+        } else {
+            defaults.set(preference.rawValue, forKey: Self.appearanceDefaultsKey)
+            WindowAppearanceController.apply(preference)
+        }
+    }
+
+    private func applyUILanguageChange(_ preference: FairyLanguagePreference) {
+        languageStore.preference = preference
+        let bundleCode = languageStore.resolvedBundleCode
+        let apiLocale = languageStore.resolvedAPILocale
+
+        if let registrar = notificationCategoryRegistrar {
+            registrar(bundleCode)
+        } else {
+            AppDelegate.registerNotificationCategories(locale: bundleCode)
+        }
+
+        NotificationCenter.default.post(
+            name: .fairyUILanguageDidChange,
+            object: self,
+            userInfo: [
+                "locale": bundleCode,
+                "apiLocale": apiLocale,
+            ]
+        )
+
+        if isAuthenticated,
+           pushNotificationsEnabled,
+           let token = registeredPushToken,
+           !token.isEmpty {
+            Task { @MainActor [weak self] in
+                _ = await self?.syncPushPreferences()
+            }
+        }
     }
 
     public func restoreSessionIfPossible() async {
@@ -1600,7 +1697,7 @@ public final class AppSessionController: ObservableObject {
                 return
             }
             await client.installDefaultRefreshHandler()
-            let coordinator = ApprovalActionCoordinator(apiClient: client)
+            let coordinator = ApprovalActionCoordinator(apiClient: client, languageStore: self.languageStore)
             let action: ApprovalNotificationAction = approve ? .approve : .cancel
             let outcome = await coordinator.handleAction(action, approvalID: approvalID, botID: botID ?? "")
             await self.applyApprovalCoordinatorOutcome(
@@ -1756,7 +1853,8 @@ public final class AppSessionController: ObservableObject {
                 quietHoursEnabled: quietHoursEnabled,
                 quietStartHour: quietStartHour,
                 quietEndHour: quietEndHour,
-                timezone: TimeZone.current.identifier
+                timezone: TimeZone.current.identifier,
+                locale: languageStore.resolvedAPILocale
             )
             _ = try await client.registerPushToken(req)
             return true
@@ -1908,7 +2006,8 @@ public final class AppSessionController: ObservableObject {
         let created = try FairyAPIClient(
             baseURLString: serverURLString,
             transport: transport,
-            authActor: authActor
+            authActor: authActor,
+            languageProvider: { [languageStore] in languageStore.resolvedAPILocale }
         )
         self.apiClient = created
         return created
@@ -1949,15 +2048,6 @@ public final class AppSessionController: ObservableObject {
     }
 
     private static func friendlyErrorMessage(_ error: FairyAPIError) -> String {
-        switch error {
-        case .httpError(_, let apiErr):
-            return apiErr?.message ?? "操作失败，请稍后重试"
-        case .unauthorized:
-            return "登录状态已过期"
-        case .transportError:
-            return "网络连接失败，请稍后重试"
-        default:
-            return "请求失败，请稍后重试"
-        }
+        FairyErrorLocalizer.localize(error)
     }
 }

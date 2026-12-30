@@ -3,8 +3,73 @@ import SwiftUI
 import UIKit
 
 /// Formatting helper for centered chat timeline timestamps (`>= 5 min` gap or cross-day).
+/// Caches `DateFormatter` instances per resolved locale (`zh-Hans` / `en`) and invalidates them
+/// only when UI language changes so 120Hz scrolling incurs zero per-cell formatter allocation (Alma `PM-465`).
 public enum ChatTimelineHelper {
     public static let timestampGapSeconds: TimeInterval = 5 * 60
+
+    private final class FormatterCache: @unchecked Sendable {
+        struct Bundle {
+            let localeCode: String
+            let today: DateFormatter
+            let yesterday: DateFormatter
+            let sameYear: DateFormatter
+            let otherYear: DateFormatter
+        }
+
+        private let lock = NSLock()
+        private var cached: Bundle?
+        private var rebuildCount: Int = 0
+
+        func bundle(for localeCode: String) -> Bundle {
+            lock.lock()
+            defer { lock.unlock() }
+            if let cached, cached.localeCode == localeCode {
+                return cached
+            }
+            let loc = Locale(identifier: localeCode)
+            let today = DateFormatter()
+            today.locale = loc
+            today.dateFormat = "HH:mm"
+
+            let yesterday = DateFormatter()
+            yesterday.locale = loc
+            yesterday.dateFormat = localeCode == "zh-Hans" ? "'昨天' HH:mm" : "'Yesterday' HH:mm"
+
+            let sameYear = DateFormatter()
+            sameYear.locale = loc
+            sameYear.dateFormat = localeCode == "zh-Hans" ? "M月d日 HH:mm" : "MMM d, HH:mm"
+
+            let otherYear = DateFormatter()
+            otherYear.locale = loc
+            otherYear.dateFormat = localeCode == "zh-Hans" ? "yyyy年M月d日 HH:mm" : "MMM d, yyyy HH:mm"
+
+            let built = Bundle(
+                localeCode: localeCode,
+                today: today,
+                yesterday: yesterday,
+                sameYear: sameYear,
+                otherYear: otherYear
+            )
+            cached = built
+            rebuildCount += 1
+            return built
+        }
+
+        func invalidate() {
+            lock.lock()
+            cached = nil
+            lock.unlock()
+        }
+
+        func currentRebuildCount() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return rebuildCount
+        }
+    }
+
+    private static let formatterCache = FormatterCache()
 
     public static func shouldShowTimestamp(previous: MessageDTO?, current: MessageDTO) -> Bool {
         guard let previous else { return true }
@@ -15,20 +80,35 @@ public enum ChatTimelineHelper {
         return current.createdAt.timeIntervalSince(previous.createdAt) >= timestampGapSeconds
     }
 
-    public static func formattedTimestamp(_ date: Date, now: Date = Date()) -> String {
+    public static func formattedTimestamp(
+        _ date: Date,
+        now: Date = Date(),
+        locale: String? = nil
+    ) -> String {
+        let localeCode = FairyLanguagePreference.normalizeBundleCode(locale)
+        let formatters = formatterCache.bundle(for: localeCode)
         let cal = Calendar.current
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        if cal.isDateInToday(date) {
-            formatter.dateFormat = "HH:mm"
-        } else if cal.isDateInYesterday(date) {
-            formatter.dateFormat = "'昨天' HH:mm"
-        } else if cal.component(.year, from: date) == cal.component(.year, from: now) {
-            formatter.dateFormat = "M月d日 HH:mm"
-        } else {
-            formatter.dateFormat = "yyyy年M月d日 HH:mm"
+        if cal.isDate(date, inSameDayAs: now) {
+            return formatters.today.string(from: date)
         }
-        return formatter.string(from: date)
+        if let yesterday = cal.date(byAdding: .day, value: -1, to: now),
+           cal.isDate(date, inSameDayAs: yesterday) {
+            return formatters.yesterday.string(from: date)
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: now) {
+            return formatters.sameYear.string(from: date)
+        }
+        return formatters.otherYear.string(from: date)
+    }
+
+    /// Invalidates cached `DateFormatter` instances when UI language switches (Alma `PM-465`).
+    public static func invalidateCachedFormatters() {
+        formatterCache.invalidate()
+    }
+
+    /// Exposed for unit tests verifying zero per-row `DateFormatter` rebuilds under steady locale.
+    internal static var cachedFormatterRebuildCount: Int {
+        formatterCache.currentRebuildCount()
     }
 
     /// Determines V2.11 multi-bubble grouping position for consecutive assistant bubbles in the same run.
@@ -250,11 +330,35 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         private var itemHashes: [RowItem: Int] = [:]
         private var lastOrderedItems: [RowItem] = []
         private var pendingPrependAnchor: (previousHeight: CGFloat, previousOffsetY: CGFloat)?
+        private nonisolated(unsafe) var languageObserver: NSObjectProtocol?
         internal private(set) var pendingScrollToSeq: Int64?
         internal private(set) var pendingScrollToMessageID: String?
 
         init(parent: BottomAnchoredChatList) {
             self.parent = parent
+            super.init()
+            self.languageObserver = NotificationCenter.default.addObserver(
+                forName: .fairyUILanguageDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleUILanguageChange()
+                }
+            }
+        }
+
+        deinit {
+            if let observer = languageObserver {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        private func handleUILanguageChange() {
+            ChatTimelineHelper.invalidateCachedFormatters()
+            itemHashes.removeAll()
+            applyLatestData()
+            collectionView?.reloadData()
         }
 
         func configure(collectionView: UICollectionView) {
@@ -304,7 +408,10 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                     .margins(.all, 0)
 
                 case .shimmerTail:
-                    let status = self.parent.activeStatusText ?? "思考中..."
+                    let trimmedStatus = self.parent.activeStatusText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let status = trimmedStatus.isEmpty
+                        ? FairyL10n.string("chat.thinking")
+                        : trimmedStatus
                     cell.contentConfiguration = UIHostingConfiguration {
                         ShimmerStatusRow(
                             bot: self.parent.bot,
@@ -471,6 +578,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         ) -> Int {
             var hasher = Hasher()
             let msg = keyed.message
+            hasher.combine(FairyLanguageStore.shared.resolvedBundleCode)
             hasher.combine(keyed.id)
             hasher.combine(msg.status.rawValue)
             hasher.combine(keyed.displayContent)
@@ -539,6 +647,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
 
         private func hashForShimmer() -> Int {
             var hasher = Hasher()
+            hasher.combine(FairyLanguageStore.shared.resolvedBundleCode)
             hasher.combine(parent.activeStatusText)
             hasher.combine(parent.moodSignals.hasPendingApprovalOrQuestion)
             hasher.combine(parent.moodSignals.hasActiveTool)

@@ -4,18 +4,21 @@ import Foundation
 public final class FairyAPIClient: Sendable {
     public static let clientPlatformHeader = "X-Fairy-Client-Platform"
     public static let timezoneHeader = "X-Fairy-Timezone"
+    public static let acceptLanguageHeader = "Accept-Language"
     public static let clientPlatformValue = "ios"
 
     public let baseURL: URL
     public let transport: any HTTPTransport
     public let authActor: AuthTokenActor
     public let timezoneIdentifier: String
+    private let languageProvider: @Sendable () -> String
 
     public init(
         baseURLString: String,
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         authActor: AuthTokenActor,
         timezoneIdentifier: String = TimeZone.current.identifier,
+        languageProvider: @escaping @Sendable () -> String = { FairyLanguageStore.shared.resolvedAPILocale },
         allowInsecureRemoteHTTP: Bool = false
     ) throws {
         self.baseURL = try ServerURLValidator.validateAndNormalize(
@@ -25,6 +28,7 @@ public final class FairyAPIClient: Sendable {
         self.transport = transport
         self.authActor = authActor
         self.timezoneIdentifier = timezoneIdentifier
+        self.languageProvider = languageProvider
     }
 
     /// Configures `authActor`'s refresh handler to call this client's `POST /v1/auth/refresh` endpoint.
@@ -32,6 +36,7 @@ public final class FairyAPIClient: Sendable {
         let baseURL = self.baseURL
         let transport = self.transport
         let tz = self.timezoneIdentifier
+        let languageProvider = self.languageProvider
         await authActor.setRefreshHandler { refreshToken, deviceID in
             let url = try Self.makeEndpointURL(baseURL: baseURL, path: "/v1/auth/refresh")
             let body = try FairyJSON.encoder.encode(
@@ -43,6 +48,7 @@ public final class FairyAPIClient: Sendable {
                 headers: [
                     "Content-Type": "application/json",
                     "Accept": "application/json",
+                    Self.acceptLanguageHeader: FairyLanguagePreference.normalizeAPILocale(languageProvider()),
                     Self.clientPlatformHeader: Self.clientPlatformValue,
                     Self.timezoneHeader: tz,
                 ],
@@ -459,6 +465,11 @@ public final class FairyAPIClient: Sendable {
         try await requestJSON(method: "PATCH", path: "/v1/memories/\(try escapePathSegment(id))", body: request, authenticated: true)
     }
 
+    /// Restores a cold memory back to `.hot` tier via `PATCH /v1/memories/{id}`.
+    public func restoreMemory(id: String, version: Int) async throws -> MemoryDTO {
+        try await updateMemory(id: id, UpdateMemoryRequest(tier: .hot, version: version))
+    }
+
     public func deleteMemory(id: String) async throws -> DeleteMemoryResponse {
         try await requestJSON(method: "DELETE", path: "/v1/memories/\(try escapePathSegment(id))", authenticated: true)
     }
@@ -523,6 +534,39 @@ public final class FairyAPIClient: Sendable {
 
     public func getConnectionsOverview() async throws -> ConnectionsOverviewResponse {
         try await requestJSON(method: "GET", path: "/v1/connections", authenticated: true)
+    }
+
+    /// Fetches a connector custom icon from a server-supplied relative `icon_url` path
+    /// (e.g. `/v1/connectors/oauth-apps/{id}/icon?v=...`) with `If-None-Match` / `304 Not Modified` support.
+    public func fetchConnectorIcon(
+        urlPath: String,
+        etag: String? = nil
+    ) async throws -> BinaryHTTPPayload {
+        let (path, queryItems) = try Self.parseRelativeIconPath(urlPath)
+        return try await requestBinary(
+            path: path,
+            queryItems: queryItems,
+            ifNoneMatch: etag,
+            authenticated: true
+        )
+    }
+
+    /// Fetches an OAuth connector's uploaded icon by `appID` with optional cache-busting `version` and `If-None-Match`.
+    public func getOAuthConnectorIcon(
+        appID: String,
+        version: String? = nil,
+        ifNoneMatch: String? = nil
+    ) async throws -> BinaryHTTPPayload {
+        var items: [URLQueryItem] = []
+        if let version, !version.isEmpty {
+            items.append(URLQueryItem(name: "v", value: version))
+        }
+        return try await requestBinary(
+            path: "/v1/connectors/oauth-apps/\(try escapePathSegment(appID))/icon",
+            queryItems: items,
+            ifNoneMatch: ifNoneMatch,
+            authenticated: true
+        )
     }
 
     public func startOAuth(
@@ -792,6 +836,7 @@ public final class FairyAPIClient: Sendable {
     private func baseHeaders(accessToken: String?, accept: String) -> [String: String] {
         var headers: [String: String] = [
             "Accept": accept,
+            Self.acceptLanguageHeader: FairyLanguagePreference.normalizeAPILocale(languageProvider()),
             Self.clientPlatformHeader: Self.clientPlatformValue,
             Self.timezoneHeader: timezoneIdentifier,
         ]
@@ -804,10 +849,11 @@ public final class FairyAPIClient: Sendable {
     private func requestBinary(
         method: String = "GET",
         path: String,
+        queryItems: [URLQueryItem] = [],
         ifNoneMatch: String? = nil,
         authenticated: Bool
     ) async throws -> BinaryHTTPPayload {
-        let url = try Self.makeEndpointURL(baseURL: baseURL, path: path)
+        let url = try Self.makeEndpointURL(baseURL: baseURL, path: path, queryItems: queryItems)
         let response = try await executeWithAuthRetry(authenticated: authenticated) { token in
             var headers = self.baseHeaders(accessToken: token, accept: "*/*")
             if let ifNoneMatch, !ifNoneMatch.isEmpty {
@@ -866,6 +912,28 @@ public final class FairyAPIClient: Sendable {
 
     private func escapePathSegment(_ raw: String) throws -> String {
         try Self.escapePathSegment(raw)
+    }
+
+    private static func parseRelativeIconPath(_ raw: String) throws -> (String, [URLQueryItem]) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.hasPrefix("/"),
+              !trimmed.hasPrefix("//"),
+              !trimmed.contains("://"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("..") else {
+            throw FairyAPIError.invalidPathParameter("Connector icon path must be a safe relative path")
+        }
+        guard let components = URLComponents(string: trimmed),
+              components.scheme == nil,
+              components.host == nil else {
+            throw FairyAPIError.invalidPathParameter("Connector icon path must not contain scheme or host")
+        }
+        let path = components.percentEncodedPath
+        guard path.hasPrefix("/v1/connectors/"), !path.contains("..") else {
+            throw FairyAPIError.invalidPathParameter("Connector icon path must stay under /v1/connectors/")
+        }
+        return (path, components.queryItems ?? [])
     }
 
     private static func makeEndpointURL(

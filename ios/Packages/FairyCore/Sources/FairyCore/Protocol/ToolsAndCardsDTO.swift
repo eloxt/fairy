@@ -266,6 +266,7 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
     public let serviceLabel: String
     public let icon: String?
     public let color: String?
+    public let connectorIconURL: String?
     public let toolCallID: String
     public let toolName: String
     public let humanTitle: String
@@ -300,6 +301,7 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
         case serviceLabel = "service_label"
         case icon
         case color
+        case connectorIconURL = "connector_icon_url"
         case toolCallID = "tool_call_id"
         case toolName = "tool_name"
         case humanTitle = "human_title"
@@ -335,6 +337,7 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
         serviceLabel: String = "Desktop",
         icon: String? = nil,
         color: String? = nil,
+        connectorIconURL: String? = nil,
         toolCallID: String = "",
         toolName: String,
         humanTitle: String,
@@ -368,6 +371,7 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
         self.serviceLabel = serviceLabel
         self.icon = icon
         self.color = color
+        self.connectorIconURL = connectorIconURL
         self.toolCallID = toolCallID
         self.toolName = toolName
         self.humanTitle = humanTitle
@@ -390,6 +394,18 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
         self.expiresAt = expiresAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    /// Resolves connector icon URL from top-level `connector_icon_url` first, then `ui_meta["connector_icon_url"]`.
+    public var resolvedConnectorIconURL: String? {
+        if let direct = connectorIconURL?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            return direct
+        }
+        if let meta = uiMeta?["connector_icon_url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !meta.isEmpty {
+            return meta
+        }
+        return nil
     }
 }
 

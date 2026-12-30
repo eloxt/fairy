@@ -39,6 +39,8 @@ private struct RootContainerView: View {
                 AuthView(session: session)
             }
         }
+        .environment(\.locale, session.effectiveLocale)
+        .background(WindowAppearanceAnchor(preference: session.appearancePreference))
         .animation(MonochromeTokens.interactiveSpring, value: session.isAuthenticated)
     }
 }

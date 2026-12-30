@@ -32,7 +32,7 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
     ) -> Bool {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        registerNotificationCategories(center: center)
+        Self.registerNotificationCategories(center: center)
         return true
     }
 
@@ -119,15 +119,18 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
 
     // MARK: - Helpers
 
-    public nonisolated static func buildNotificationCategories() -> Set<UNNotificationCategory> {
+    /// Builds lock-screen quick-approval notification categories in the active or explicitly specified locale
+    /// (unified verbs per V3.2 I-6: `允许` / `取消` ↔ `Allow` / `Cancel`).
+    public nonisolated static func buildNotificationCategories(locale: String? = nil) -> Set<UNNotificationCategory> {
+        let resolvedLocale = FairyLanguagePreference.normalizeBundleCode(locale)
         let approveAction = UNNotificationAction(
             identifier: Self.approveActionIdentifier,
-            title: "允许",
+            title: FairyL10n.string("push.action.allow", locale: resolvedLocale),
             options: [.authenticationRequired]
         )
         let cancelAction = UNNotificationAction(
             identifier: Self.cancelActionIdentifier,
-            title: "取消",
+            title: FairyL10n.string("push.action.cancel", locale: resolvedLocale),
             options: [.destructive, .authenticationRequired]
         )
         let approvalCategory = UNNotificationCategory(
@@ -139,8 +142,12 @@ public final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificat
         return [approvalCategory]
     }
 
-    private func registerNotificationCategories(center: UNUserNotificationCenter) {
-        center.setNotificationCategories(Self.buildNotificationCategories())
+    /// Registers (or hot-reregisters on in-app language change) lock-screen approval notification categories.
+    public nonisolated static func registerNotificationCategories(
+        center: UNUserNotificationCenter = .current(),
+        locale: String? = nil
+    ) {
+        center.setNotificationCategories(Self.buildNotificationCategories(locale: locale))
     }
 
     public nonisolated static func parsePayload(from userInfo: [AnyHashable: Any]) -> FairyPushPayload? {

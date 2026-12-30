@@ -34,9 +34,22 @@ public enum ApprovalActionOutcome: Sendable, Equatable {
 /// - Converts `404`/`410`, unauthenticated, or network failures into a structured local fallback reminder.
 public struct ApprovalActionCoordinator: Sendable {
     public let apiClient: FairyAPIClient
+    private let localeProvider: @Sendable () -> String
 
-    public init(apiClient: FairyAPIClient) {
+    public init(
+        apiClient: FairyAPIClient,
+        languageStore: FairyLanguageStore = .shared
+    ) {
         self.apiClient = apiClient
+        self.localeProvider = { languageStore.resolvedBundleCode }
+    }
+
+    public init(
+        apiClient: FairyAPIClient,
+        localeProvider: @escaping @Sendable () -> String
+    ) {
+        self.apiClient = apiClient
+        self.localeProvider = localeProvider
     }
 
     public func handleAction(
@@ -123,28 +136,40 @@ public struct ApprovalActionCoordinator: Sendable {
         botID: String,
         reason: ApprovalFallbackReason
     ) -> ApprovalActionOutcome {
-        let actionVerb = action == .approve ? "允许" : "拒绝"
+        let locale = localeProvider()
+        let actionVerb = FairyL10n.string(
+            action == .approve ? "push.action.allow" : "push.action.cancel",
+            locale: locale
+        )
         switch reason {
         case .expiredOrNotFound:
             return .needsLocalReminder(
-                title: "审批已失效",
-                body: "该操作审批已过期或不存在，请打开 Fairy 查看最新对话状态。",
+                title: FairyL10n.string("push.approval_fallback.expired.title", locale: locale),
+                body: FairyL10n.string("push.approval_fallback.expired.body", locale: locale),
                 botID: botID,
                 approvalID: approvalID,
                 reason: reason
             )
         case .authenticationRequired:
             return .needsLocalReminder(
-                title: "需要重新登录",
-                body: "无法在后台完成「\(actionVerb)」审批，请打开 Fairy 重新登录后处理。",
+                title: FairyL10n.string("push.approval_fallback.auth.title", locale: locale),
+                body: FairyL10n.string(
+                    "push.approval_fallback.auth.body",
+                    locale: locale,
+                    args: ["action": actionVerb]
+                ),
                 botID: botID,
                 approvalID: approvalID,
                 reason: reason
             )
         case .networkOrServerError:
             return .needsLocalReminder(
-                title: "审批操作未送达",
-                body: "网络异常导致「\(actionVerb)」未能提交，请轻点打开 Fairy 重试。",
+                title: FairyL10n.string("push.approval_fallback.network.title", locale: locale),
+                body: FairyL10n.string(
+                    "push.approval_fallback.network.body",
+                    locale: locale,
+                    args: ["action": actionVerb]
+                ),
                 botID: botID,
                 approvalID: approvalID,
                 reason: reason

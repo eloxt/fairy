@@ -48,22 +48,11 @@ public enum BotAvatarShape: String, CaseIterable, Sendable, Codable, Equatable, 
     public static let `default`: BotAvatarShape = .clover
 
     public var displayName: String {
-        switch self {
-        case .blob: return "柔豆"
-        case .cloud: return "云朵"
-        case .square: return "方块"
-        case .sparkle: return "闪星"
-        case .clover: return "四叶草"
-        case .heart: return "爱心"
-        case .flower: return "花瓣"
-        case .teardrop: return "水滴"
-        case .tablet: return "胶囊"
-        case .wedge: return "饭团"
-        case .house: return "小屋"
-        case .star: return "六角星"
-        case .hex: return "六边形"
-        case .gem: return "菱钻"
-        }
+        displayName(locale: nil)
+    }
+
+    public func displayName(locale: String?) -> String {
+        FairyL10n.string("avatar.shape.\(rawValue)", locale: locale)
     }
 
     /// Resting CCW Z-axis roll angle in degrees (`desktop/bot_avatar_3d.go` V2.17.2 `bot3DShapePresets`).
@@ -158,6 +147,14 @@ public enum BotAvatarColorID: String, CaseIterable, Sendable, Codable, Equatable
     case slate
 
     public static let `default`: BotAvatarColorID = .graphite
+
+    public var displayName: String {
+        displayName(locale: nil)
+    }
+
+    public func displayName(locale: String?) -> String {
+        FairyL10n.string("avatar.color.\(rawValue)", locale: locale)
+    }
 
     /// Colors eligible for random new-bot assignment (strictly excludes `.graphite`).
     public static let randomNewBotPool: [BotAvatarColorID] = allCases.filter { $0 != .graphite }
