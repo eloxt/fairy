@@ -1080,6 +1080,83 @@ final class UpdaterVerifierTests: XCTestCase {
         }
     }
 
+    func testTarSecurityGatesRejectAncestorSymlinkEscapeInBothEntryOrders() throws {
+        let tempDir = try makeTempDirectory()
+        let installer = AppBundleInstaller(codesignRunner: StubCodesignRunner())
+
+        // Order 1: Ancestor symlink declared first (`Fairy.app/Contents/sub -> ..`),
+        // then nested symlink (`Fairy.app/Contents/sub/escape -> ../outside`) escapes bundle root.
+        let order1Tar = tempDir.appendingPathComponent("ancestor-escape-order1.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import tarfile, sys
+            with tarfile.open(sys.argv[1], 'w:gz') as tf:
+                sub = tarfile.TarInfo('Fairy.app/Contents/sub')
+                sub.type = tarfile.SYMTYPE
+                sub.linkname = '..'
+                tf.addfile(sub)
+
+                esc = tarfile.TarInfo('Fairy.app/Contents/sub/escape')
+                esc.type = tarfile.SYMTYPE
+                esc.linkname = '../outside'
+                tf.addfile(esc)
+            """,
+            order1Tar.path
+        ])
+        XCTAssertThrowsError(try installer.auditTarArchive(at: order1Tar)) { err in
+            guard case .unsafeArchiveSymlink = err as? AppBundleInstallerError else {
+                return XCTFail("Expected unsafeArchiveSymlink for order 1, got \(err)")
+            }
+        }
+
+        // Order 2: Nested symlink declared BEFORE ancestor symlink — must STILL be caught during streaming audit.
+        let order2Tar = tempDir.appendingPathComponent("ancestor-escape-order2.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import tarfile, sys
+            with tarfile.open(sys.argv[1], 'w:gz') as tf:
+                esc = tarfile.TarInfo('Fairy.app/Contents/sub/escape')
+                esc.type = tarfile.SYMTYPE
+                esc.linkname = '../outside'
+                tf.addfile(esc)
+
+                sub = tarfile.TarInfo('Fairy.app/Contents/sub')
+                sub.type = tarfile.SYMTYPE
+                sub.linkname = '..'
+                tf.addfile(sub)
+            """,
+            order2Tar.path
+        ])
+        XCTAssertThrowsError(try installer.auditTarArchive(at: order2Tar)) { err in
+            guard case .unsafeArchiveSymlink = err as? AppBundleInstallerError else {
+                return XCTFail("Expected unsafeArchiveSymlink for order 2, got \(err)")
+            }
+        }
+
+        // Control: Internal ancestor symlink staying strictly inside Fairy.app still passes pre-audit.
+        let safeTar = tempDir.appendingPathComponent("ancestor-safe.tar.gz")
+        try runProcess("/usr/bin/python3", args: [
+            "-c",
+            """
+            import tarfile, sys
+            with tarfile.open(sys.argv[1], 'w:gz') as tf:
+                sub = tarfile.TarInfo('Fairy.app/Contents/sub')
+                sub.type = tarfile.SYMTYPE
+                sub.linkname = '.'
+                tf.addfile(sub)
+
+                ok = tarfile.TarInfo('Fairy.app/Contents/sub/ok')
+                ok.type = tarfile.SYMTYPE
+                ok.linkname = 'Info.plist'
+                tf.addfile(ok)
+            """,
+            safeTar.path
+        ])
+        XCTAssertNoThrow(try installer.auditTarArchive(at: safeTar))
+    }
+
     func testTripleBundleVerificationRejectsWrongBundleIDVersionAndTeamIDDowngrade() throws {
         let tempDir = try makeTempDirectory()
         let currentApp = tempDir.appendingPathComponent("Current/Fairy.app", isDirectory: true)

@@ -1428,4 +1428,633 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         XCTAssertFalse(controller.isSending)
         XCTAssertTrue(controller.sessionMessages.contains(where: { $0.message.id == "msg-u-1" }))
     }
+
+    // MARK: - 7. P0-1: ShellToolManager liveSessionsLock Cleanup & Clean-Exit Group Termination
+
+    func test07_P0_1_ShellToolManagerCleansLiveSessionsAndMarksGroupTerminatedOnCleanExit() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-ct-p01-\(UUID().uuidString)", isDirectory: true)
+        let workDir = tempRoot.appendingPathComponent("ShellWork", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let manager = ShellToolManager(
+            config: ShellToolManagerConfig(
+                progressInterval: 0.05,
+                silentHeartbeatInterval: 0.2,
+                completedSessionTTL: 60.0
+            )
+        )
+        let policy = LocalToolsRuntimePolicy(
+            permissionMode: .allowAll,
+            confirmHighRiskShell: false,
+            authorizedDirs: [workDir.path],
+            allowFileRead: true,
+            allowFileWrite: true,
+            allowOpenResource: true,
+            allowShellExec: true,
+            actionsUnifiedV220: true
+        )
+
+        // Part A: Multiple foreground executions must remove entries from liveSessionsLock and mark group terminated.
+        for idx in 1...3 {
+            let fgRes = await manager.executeShellExec(
+                policy: policy,
+                request: WSToolInvokePayload(
+                    callID: "fg-clean-\(idx)",
+                    approvalID: "appr-fg-\(idx)",
+                    approvalToken: "tok-fg-\(idx)",
+                    botID: "bot-p01",
+                    toolName: "shell_exec",
+                    arguments: .object([
+                        "command": .string("echo fg-ok-\(idx)"),
+                        "cwd": .string("ShellWork"),
+                        "background": .bool(false),
+                    ])
+                ),
+                onProgress: { _ in }
+            )
+            XCTAssertTrue(fgRes.ok, "Foreground shell_exec \(idx) must succeed: \(fgRes.errorMessage ?? "")")
+            XCTAssertEqual(
+                manager.trackedLiveSessionCountForTesting,
+                0,
+                "Foreground shell_exec must remove session from liveSessionsLock on exit"
+            )
+            let fgTerminated = await manager.lastCompletedForegroundGroupTerminatedForTesting()
+            XCTAssertEqual(
+                fgTerminated,
+                true,
+                "Completed foreground shell must mark SpawnedProcessGroup terminated"
+            )
+        }
+
+        // Part B: Background clean exit removes session from liveSessionsLock and marks group terminated,
+        // while keeping buffered output readable via shell_output within completedSessionTTL.
+        let bgStart = await manager.executeShellExec(
+            policy: policy,
+            request: WSToolInvokePayload(
+                callID: "bg-clean-1",
+                approvalID: "appr-bg-1",
+                approvalToken: "tok-bg-1",
+                botID: "bot-p01",
+                toolName: "shell_exec",
+                arguments: .object([
+                    "command": .string("echo bg-clean-output"),
+                    "cwd": .string("ShellWork"),
+                    "background": .bool(true),
+                ])
+            ),
+            onProgress: { _ in }
+        )
+        XCTAssertTrue(bgStart.ok)
+        let sessionID = try XCTUnwrap(bgStart.sessionID)
+
+        let deadline = Date().addingTimeInterval(5.0)
+        var bgExitedAndReaped = false
+        while Date() < deadline {
+            let active = await manager.activeSessionCount()
+            if active == 0 && manager.trackedLiveSessionCountForTesting == 0 {
+                bgExitedAndReaped = true
+                break
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        XCTAssertTrue(bgExitedAndReaped, "Cleanly exited background shell must leave liveSessionsLock promptly")
+
+        let bgGroupTerminated = await manager.isSessionGroupTerminatedForTesting(sessionID: sessionID)
+        XCTAssertEqual(
+            bgGroupTerminated,
+            true,
+            "Cleanly exited background shell must mark SpawnedProcessGroup terminated to prevent PGID reuse kills"
+        )
+
+        let outRes = await manager.executeShellOutput(
+            policy: policy,
+            request: WSToolInvokePayload(
+                callID: "bg-out-1",
+                botID: "bot-p01",
+                toolName: "shell_output",
+                arguments: .object([
+                    "session_id": .string(sessionID),
+                    "cursor": .int(0),
+                ])
+            )
+        )
+        XCTAssertTrue(outRes.ok, "shell_output must still read completed background session within TTL")
+        XCTAssertTrue(outRes.content?.contains("bg-clean-output") == true)
+    }
+
+    // MARK: - 8. P1-1: ClientToolsCoordinator.init Never Pre-Writes client_instance_id Before Legacy Migration
+
+    @MainActor
+    func test08_P1_1_CoordinatorInitDoesNotBlockLegacyMyGoClientInstanceIDMigration() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self)),
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+
+        // Instantiate ClientToolsCoordinator BEFORE LegacyMyGoMigrator runs (same order as AppDelegate.init).
+        let coordinator = ClientToolsCoordinator(
+            session: session,
+            defaults: defaults,
+            permissionProbe: IntegrationPermissionProbe(),
+            wsFactory: NoOpTestClientToolsWebSocketFactory(),
+            installSystemWakeHooks: false,
+            autoManageSessionLifecycle: false
+        )
+
+        XCTAssertEqual(coordinator.clientInstanceID, "")
+        XCTAssertNil(
+            defaults.string(forKey: ClientToolsCoordinator.clientInstanceIDDefaultsKey),
+            "ClientToolsCoordinator.init must NOT pre-write client_instance_id before LegacyMyGoMigrator"
+        )
+        XCTAssertNil(
+            defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey),
+            "ClientToolsCoordinator.init must NOT pre-write LegacyMyGoMigrator key before migration"
+        )
+
+        // Simulate LegacyMyGoMigrator writing migrated ID only when target key is still absent/empty.
+        if (defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey) ?? "").isEmpty {
+            defaults.set("legacy-mygo-id-001", forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey)
+        }
+
+        // AppDelegate.applicationDidFinishLaunching calls reloadClientInstanceID() right after migration.
+        let adopted = coordinator.reloadClientInstanceID()
+        XCTAssertEqual(adopted, "legacy-mygo-id-001")
+        XCTAssertEqual(coordinator.clientInstanceID, "legacy-mygo-id-001")
+        XCTAssertEqual(defaults.string(forKey: ClientToolsCoordinator.clientInstanceIDDefaultsKey), "legacy-mygo-id-001")
+        XCTAssertEqual(defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey), "legacy-mygo-id-001")
+    }
+
+    // MARK: - 9. P1-2: stopForTermination Kills Background Shell Held by Retiring ToolDispatcher
+
+    @MainActor
+    func test09_P1_2_StopForTerminationKillsBackgroundShellInRetiringDispatcherSynchronously() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-ct-p12-\(UUID().uuidString)", isDirectory: true)
+        let workDir = tempRoot.appendingPathComponent("RetireWork", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let server = try LoopbackWebSocketServer(autoHelloAck: true)
+        defer { server.stop() }
+
+        let loginBody = try makeAuthLoginData(userID: "u-retire", email: "retire@fairy.test", accessToken: "tok-retire", refreshToken: "ref-retire")
+        let meBody = try makeMeData(userID: "u-retire", email: "retire@fairy.test")
+        let transport = IntegrationMockHTTPTransport { req in
+            if req.url.path == "/v1/auth/login" { return HTTPResponse(statusCode: 200, body: loginBody) }
+            if req.url.path == "/v1/auth/me" { return HTTPResponse(statusCode: 200, body: meBody) }
+            return HTTPResponse(statusCode: 200, body: Data("{}".utf8))
+        }
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self)),
+            transport: transport,
+            serverURL: server.baseHTTPURLString,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        let coordinator = makeCoordinator(session: session, defaults: defaults, deviceNameOverride: "RetireMac")
+        defer { coordinator.stopForTermination() }
+
+        try await session.login(email: "retire@fairy.test", password: "password123")
+        let connected = await waitUntil(timeout: 5.0) { coordinator.isConnected }
+        XCTAssertTrue(connected)
+
+        coordinator.permissionsStore.addAuthorizedDirectory(workDir.path)
+        coordinator.permissionsStore.setActionsUnified(true)
+        coordinator.permissionsStore.setPermissionMode(.allowAll)
+        coordinator.permissionsStore.setConfirmHighRiskShell(false)
+
+        let pidFile = workDir.appendingPathComponent("retiring.pid")
+        let execPayload = WSToolInvokePayload(
+            callID: "retire-bg-exec",
+            approvalID: "appr-retire-1",
+            approvalToken: "tok-retire-1",
+            botID: "bot-retire",
+            toolName: "shell_exec",
+            arguments: .object([
+                "command": .string("echo $$ > \(pidFile.lastPathComponent); exec sleep 60"),
+                "cwd": .string("RetireWork"),
+                "background": .bool(true),
+            ])
+        )
+        XCTAssertTrue(server.sendEnvelope(type: .toolInvoke, callID: "retire-bg-exec", payload: execPayload))
+
+        let pidReady = await waitUntil(timeout: 5.0) {
+            (try? String(contentsOf: pidFile, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty == false
+        }
+        XCTAssertTrue(pidReady)
+        let pid = try XCTUnwrap(pid_t(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        defer { _ = Darwin.kill(-pid, SIGKILL); _ = Darwin.kill(pid, SIGKILL) }
+        XCTAssertEqual(Darwin.kill(pid, 0), 0, "Background shell must be alive before retiring stop")
+
+        // Start async stop() so activeToolDispatcher synchronously becomes nil and moves into retiringDispatchers.
+        let asyncStopTask = Task { @MainActor in
+            await coordinator.stop()
+        }
+        await Task.yield()
+        XCTAssertNil(coordinator.activeToolDispatcher, "Dispatcher should have entered retiringDispatchers")
+
+        // Immediately invoke synchronous stopForTermination() before async stop finishes.
+        coordinator.stopForTermination()
+
+        XCTAssertEqual(
+            Darwin.kill(pid, 0),
+            -1,
+            "stopForTermination() must synchronously terminate retiring dispatcher shells (0 orphans)"
+        )
+        XCTAssertEqual(errno, ESRCH)
+
+        await asyncStopTask.value
+        await coordinator.waitForPendingLifecycleTransitions()
+    }
+
+    // MARK: - 10. P1-3: Runtime Permission Revocation Kills Running Background Shells While Keeping WS Connected
+
+    @MainActor
+    func test10_P1_3_RuntimePermissionRevocationKillsBackgroundShellsWithoutDisconnectingWS() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-ct-p13-\(UUID().uuidString)", isDirectory: true)
+        let dirA = tempRoot.appendingPathComponent("RevokeDirA", isDirectory: true)
+        let dirB = tempRoot.appendingPathComponent("RevokeDirB", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let server = try LoopbackWebSocketServer(autoHelloAck: true)
+        defer { server.stop() }
+
+        let loginBody = try makeAuthLoginData(userID: "u-revoke", email: "revoke@fairy.test", accessToken: "tok-revoke", refreshToken: "ref-revoke")
+        let meBody = try makeMeData(userID: "u-revoke", email: "revoke@fairy.test")
+        let transport = IntegrationMockHTTPTransport { req in
+            if req.url.path == "/v1/auth/login" { return HTTPResponse(statusCode: 200, body: loginBody) }
+            if req.url.path == "/v1/auth/me" { return HTTPResponse(statusCode: 200, body: meBody) }
+            return HTTPResponse(statusCode: 200, body: Data("{}".utf8))
+        }
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self)),
+            transport: transport,
+            serverURL: server.baseHTTPURLString,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        let coordinator = makeCoordinator(session: session, defaults: defaults, deviceNameOverride: "RevokeMac")
+        defer { coordinator.stopForTermination() }
+
+        try await session.login(email: "revoke@fairy.test", password: "password123")
+        let connected = await waitUntil(timeout: 5.0) { coordinator.isConnected }
+        XCTAssertTrue(connected)
+
+        coordinator.permissionsStore.addAuthorizedDirectory(dirA.path)
+        coordinator.permissionsStore.addAuthorizedDirectory(dirB.path)
+        coordinator.permissionsStore.setActionsUnified(true)
+        coordinator.permissionsStore.setPermissionMode(.allowAll)
+        coordinator.permissionsStore.setConfirmHighRiskShell(false)
+
+        func spawnBackgroundSleep(callID: String, pidFileName: String) async throws -> pid_t {
+            let pidFile = dirA.appendingPathComponent(pidFileName)
+            let payload = WSToolInvokePayload(
+                callID: callID,
+                approvalID: "appr-\(callID)",
+                approvalToken: "tok-\(callID)",
+                botID: "bot-revoke",
+                toolName: "shell_exec",
+                arguments: .object([
+                    "command": .string("echo $$ > \(pidFileName); exec sleep 60"),
+                    "cwd": .string("RevokeDirA"),
+                    "background": .bool(true),
+                ])
+            )
+            XCTAssertTrue(server.sendEnvelope(type: .toolInvoke, callID: callID, payload: payload))
+            let ready = await waitUntil(timeout: 5.0) {
+                (try? String(contentsOf: pidFile, encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty == false
+            }
+            XCTAssertTrue(ready, "Expected background PID file \(pidFileName)")
+            let pid = try XCTUnwrap(pid_t(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+            XCTAssertEqual(Darwin.kill(pid, 0), 0)
+            return pid
+        }
+
+        // Part A: Revoke allowShellExec via setActionsUnified(false).
+        let pid1 = try await spawnBackgroundSleep(callID: "revoke-shell-1", pidFileName: "revoke1.pid")
+        defer { _ = Darwin.kill(-pid1, SIGKILL); _ = Darwin.kill(pid1, SIGKILL) }
+
+        coordinator.permissionsStore.setActionsUnified(false)
+
+        let pid1Dead = await waitUntil(timeout: 5.0) {
+            Darwin.kill(pid1, 0) == -1 && errno == ESRCH
+        }
+        XCTAssertTrue(pid1Dead, "Revoking allowShellExec must immediately kill surviving background shell")
+
+        let sawShellFalseUpdate = await waitUntil(timeout: 5.0) {
+            server.receivedFrames.last(where: { $0.envelope.type == .capabilitiesUpdate }).flatMap { frame in
+                try? frame.envelope.decodePayload(ClientCapabilitiesDTO.self)
+            }.map { !$0.shellExec } ?? false
+        }
+        XCTAssertTrue(sawShellFalseUpdate, "capabilities_update with shell_exec=false must be pushed")
+        XCTAssertTrue(coordinator.isConnected, "WS daemon must stay connected on runtime permission revocation")
+        XCTAssertEqual(server.activeConnectionCount, 1)
+
+        // Part B: Re-enable unified actions, start second background shell, then remove authorized dirA.
+        coordinator.permissionsStore.setActionsUnified(true)
+        let pid2 = try await spawnBackgroundSleep(callID: "revoke-dir-2", pidFileName: "revoke2.pid")
+        defer { _ = Darwin.kill(-pid2, SIGKILL); _ = Darwin.kill(pid2, SIGKILL) }
+
+        coordinator.permissionsStore.removeAuthorizedDirectory(dirA.path)
+
+        let pid2Dead = await waitUntil(timeout: 5.0) {
+            Darwin.kill(pid2, 0) == -1 && errno == ESRCH
+        }
+        XCTAssertTrue(pid2Dead, "Removing an authorized directory must immediately kill surviving background shell")
+
+        let sawDirRemovedUpdate = await waitUntil(timeout: 5.0) {
+            server.receivedFrames.last(where: { $0.envelope.type == .capabilitiesUpdate }).flatMap { frame in
+                try? frame.envelope.decodePayload(ClientCapabilitiesDTO.self)
+            }.map { $0.authorizedDirCount == 1 } ?? false
+        }
+        XCTAssertTrue(sawDirRemovedUpdate, "capabilities_update with updated authorizedDirCount must be pushed")
+        XCTAssertTrue(coordinator.isConnected, "WS daemon must stay connected after directory removal")
+        XCTAssertEqual(server.activeConnectionCount, 1)
+
+        await coordinator.stop()
+    }
+
+    // MARK: - 11. P1-4: Terminal WS 401/403 Auth Failure Stops Daemon and Transitions Session Route
+
+    @MainActor
+    func test11_P1_4_TerminalWSAuthFailureStopsDaemonAndTransitionsSession() async throws {
+        // Subcase A: WS 401 -> /v1/auth/refresh returns 401 -> session returns to .auth and daemon stops.
+        do {
+            let (defaults, suite) = makeIsolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let server = try LoopbackWebSocketServer(
+                autoHelloAck: true,
+                upgradeDecision: { _, _ in 401 }
+            )
+            defer { server.stop() }
+
+            let loginBody = try makeAuthLoginData(userID: "u-term-401", email: "t401@fairy.test", accessToken: "tok-expired", refreshToken: "ref-revoked")
+            let meBody = try makeMeData(userID: "u-term-401", email: "t401@fairy.test")
+            let unauthorizedBody = Data(#"{"error":{"code":"ERR_UNAUTHORIZED","message":"Refresh token revoked"}}"#.utf8)
+
+            let transport = IntegrationMockHTTPTransport { req in
+                switch req.url.path {
+                case "/v1/auth/login":
+                    return HTTPResponse(statusCode: 200, body: loginBody)
+                case "/v1/auth/me":
+                    return HTTPResponse(statusCode: 200, body: meBody)
+                case "/v1/auth/refresh":
+                    return HTTPResponse(statusCode: 401, body: unauthorizedBody)
+                default:
+                    return HTTPResponse(statusCode: 200, body: Data("{}".utf8))
+                }
+            }
+
+            let session = AppSessionController(
+                tokenStore: InMemoryTokenStore(),
+                defaults: defaults,
+                languageCoordinator: LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self)),
+                transport: transport,
+                serverURL: server.baseHTTPURLString,
+                isDebugBuild: true,
+                enableNetworkMonitor: false
+            )
+            let coordinator = makeCoordinator(session: session, defaults: defaults, deviceNameOverride: "Term401Mac")
+            defer { coordinator.stopForTermination() }
+
+            try await session.login(email: "t401@fairy.test", password: "password123")
+
+            let transitioned = await waitUntil(timeout: 5.0) {
+                session.rootRoute == .auth && !coordinator.isRunning
+            }
+            XCTAssertTrue(transitioned, "Terminal 401 refresh failure must exit .main to .auth and stop coordinator")
+            await coordinator.waitForPendingLifecycleTransitions()
+            XCTAssertFalse(coordinator.isRunning)
+            XCTAssertFalse(coordinator.isConnected)
+
+            let countAfterStop = server.upgrades.count
+            try await Task.sleep(nanoseconds: 250_000_000)
+            XCTAssertEqual(
+                server.upgrades.count,
+                countAfterStop,
+                "Stopped coordinator must NOT keep issuing WS reconnect attempts after terminal 401"
+            )
+        }
+
+        // Subcase B: WS 401 -> /v1/auth/refresh returns 403 ERR_ACCOUNT_DISABLED -> .accountGate(.disabled).
+        do {
+            let (defaults, suite) = makeIsolatedDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let server = try LoopbackWebSocketServer(
+                autoHelloAck: true,
+                upgradeDecision: { _, _ in 401 }
+            )
+            defer { server.stop() }
+
+            let loginBody = try makeAuthLoginData(userID: "u-term-403", email: "t403@fairy.test", accessToken: "tok-expired-403", refreshToken: "ref-disabled")
+            let meBody = try makeMeData(userID: "u-term-403", email: "t403@fairy.test")
+            let disabledBody = Data(#"{"error":{"code":"ERR_ACCOUNT_DISABLED","message":"Account disabled"}}"#.utf8)
+
+            let transport = IntegrationMockHTTPTransport { req in
+                switch req.url.path {
+                case "/v1/auth/login":
+                    return HTTPResponse(statusCode: 200, body: loginBody)
+                case "/v1/auth/me":
+                    return HTTPResponse(statusCode: 200, body: meBody)
+                case "/v1/auth/refresh":
+                    return HTTPResponse(statusCode: 403, body: disabledBody)
+                default:
+                    return HTTPResponse(statusCode: 200, body: Data("{}".utf8))
+                }
+            }
+
+            let session = AppSessionController(
+                tokenStore: InMemoryTokenStore(),
+                defaults: defaults,
+                languageCoordinator: LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self)),
+                transport: transport,
+                serverURL: server.baseHTTPURLString,
+                isDebugBuild: true,
+                enableNetworkMonitor: false
+            )
+            let coordinator = makeCoordinator(session: session, defaults: defaults, deviceNameOverride: "Term403Mac")
+            defer { coordinator.stopForTermination() }
+
+            try await session.login(email: "t403@fairy.test", password: "password123")
+
+            let gated = await waitUntil(timeout: 5.0) {
+                session.rootRoute == .accountGate(.disabled) && !coordinator.isRunning
+            }
+            XCTAssertTrue(gated, "Terminal 403 ERR_ACCOUNT_DISABLED must route to .accountGate(.disabled) and stop coordinator")
+            await coordinator.waitForPendingLifecycleTransitions()
+            XCTAssertFalse(coordinator.isRunning)
+            XCTAssertFalse(coordinator.isConnected)
+
+            let countAfterStop = server.upgrades.count
+            try await Task.sleep(nanoseconds: 250_000_000)
+            XCTAssertEqual(
+                server.upgrades.count,
+                countAfterStop,
+                "Stopped coordinator must NOT keep issuing WS reconnect attempts after 403 ERR_ACCOUNT_DISABLED"
+            )
+        }
+    }
+
+    // MARK: - 12. P2-2: Concurrent Two-Phase Batch Synchronous Termination of 4 Sessions (< 1.0s)
+
+    @MainActor
+    func test12_P2_2_TerminateAllProcessGroupsSynchronouslyKills4SessionsConcurrentlyUnder1Second() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-ct-p22-\(UUID().uuidString)", isDirectory: true)
+        let workDir = tempRoot.appendingPathComponent("BatchKillWork", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let manager = ShellToolManager(
+            config: ShellToolManagerConfig(
+                maxActiveSessions: 4,
+                progressInterval: 0.05,
+                silentHeartbeatInterval: 0.2,
+                completedSessionTTL: 60.0
+            )
+        )
+        let policy = LocalToolsRuntimePolicy(
+            permissionMode: .allowAll,
+            confirmHighRiskShell: false,
+            authorizedDirs: [workDir.path],
+            allowFileRead: true,
+            allowFileWrite: true,
+            allowOpenResource: true,
+            allowShellExec: true,
+            actionsUnifiedV220: true
+        )
+
+        var pids: [pid_t] = []
+        defer {
+            for pid in pids {
+                _ = Darwin.kill(-pid, SIGKILL)
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+
+        for idx in 1...4 {
+            let pidFile = workDir.appendingPathComponent("batch-\(idx).pid")
+            let res = await manager.executeShellExec(
+                policy: policy,
+                request: WSToolInvokePayload(
+                    callID: "batch-kill-\(idx)",
+                    approvalID: "appr-bk-\(idx)",
+                    approvalToken: "tok-bk-\(idx)",
+                    botID: "bot-batch",
+                    toolName: "shell_exec",
+                    arguments: .object([
+                        // Trap SIGTERM so all 4 sessions require grace + SIGKILL, proving concurrent batch timing.
+                        "command": .string("trap '' TERM; echo $$ > \(pidFile.lastPathComponent); while true; do sleep 1; done"),
+                        "cwd": .string("BatchKillWork"),
+                        "background": .bool(true),
+                    ])
+                ),
+                onProgress: { _ in }
+            )
+            XCTAssertTrue(res.ok, "Batch session \(idx) must start: \(res.errorMessage ?? "")")
+
+            let written = await waitUntil(timeout: 5.0) {
+                (try? String(contentsOf: pidFile, encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .isEmpty == false
+            }
+            XCTAssertTrue(written)
+            let pid = try XCTUnwrap(pid_t(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+            XCTAssertEqual(Darwin.kill(pid, 0), 0)
+            pids.append(pid)
+        }
+
+        let startedAt = Date()
+        manager.terminateAllProcessGroupsSynchronously(gracePeriod: 0.2)
+        let elapsed = Date().timeIntervalSince(startedAt)
+
+        for pid in pids {
+            XCTAssertEqual(Darwin.kill(pid, 0), -1, "PID \(pid) must be dead after synchronous batch kill")
+            XCTAssertEqual(errno, ESRCH)
+        }
+        XCTAssertLessThan(
+            elapsed,
+            1.0,
+            "Batch two-phase synchronous kill of 4 SIGTERM-trapping sessions must complete in < 1.0s (actual: \(elapsed)s)"
+        )
+    }
+
+    // MARK: - 13. P2-4: Recording Resume Preserves Cold-Start Error on Unregistered HotKey Slot
+
+    @MainActor
+    func test13_P2_4_RecordingResumePreservesColdStartErrorOnUnregisteredSlot() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let initial = ShortcutCoordinator(defaults: defaults)
+        initial.setShortcut(ShortcutCombo(keyCode: 40, modifiers: [.command, .shift]), for: .quickChat)
+        initial.setShortcut(ShortcutCombo(keyCode: 46, modifiers: [.command, .shift]), for: .toggleMainWindow)
+
+        let shortcuts = ShortcutCoordinator(defaults: defaults)
+        let backend = IntegrationHotKeyBackend()
+        backend.failSlots = [.quickChat]
+        let hotKeyManager = GlobalHotKeyManager(backend: backend)
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(),
+            defaults: defaults,
+            languageCoordinator: LanguageCoordinator(defaults: defaults, bundle: Bundle(for: AppDelegate.self)),
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        let delegate = AppDelegate(
+            session: session,
+            shortcutCoordinator: shortcuts,
+            hotKeyManager: hotKeyManager,
+            defaults: defaults,
+            installSystemStatusItem: false
+        )
+        delegate.wireGlobalHotKeys()
+
+        XCTAssertEqual(shortcuts.slotErrorKeys[.quickChat], "settings.shortcuts.error.conflict")
+        XCTAssertNil(shortcuts.slotErrorKeys[.toggleMainWindow])
+        XCTAssertNil(hotKeyManager.shortcut(for: .quickChat))
+        XCTAssertNotNil(hotKeyManager.shortcut(for: .toggleMainWindow))
+
+        // Enter recording mode (suspendAll) and exit recording mode (resumeAll).
+        shortcuts.beginRecording(slot: .toggleMainWindow)
+        shortcuts.endRecording()
+
+        // Cold-start error on unregistered .quickChat must be preserved while bound .toggleMainWindow remains clean.
+        XCTAssertEqual(
+            shortcuts.slotErrorKeys[.quickChat],
+            "settings.shortcuts.error.conflict",
+            "Resuming bound hotkeys after recording must NOT clear cold-start error on unregistered slot"
+        )
+        XCTAssertNil(shortcuts.slotErrorKeys[.toggleMainWindow])
+    }
 }

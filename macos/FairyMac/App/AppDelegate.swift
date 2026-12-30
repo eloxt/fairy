@@ -253,9 +253,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func resumeHotKeysAndSurfaceErrors() {
         do {
             try hotKeyManager.resumeAll()
-            shortcutCoordinator.clearAllSlotErrors()
+            for slot in GlobalShortcutSlot.allCases {
+                if hotKeyManager.shortcut(for: slot.hotKeySlot) != nil {
+                    shortcutCoordinator.setSlotErrorKey(nil, for: slot)
+                }
+            }
         } catch let GlobalHotKeyError.partialResumeFailed(failures) {
-            shortcutCoordinator.clearAllSlotErrors()
+            let failedSlots = Set(failures.keys.map { GlobalShortcutSlot.from($0) })
+            for slot in GlobalShortcutSlot.allCases where !failedSlots.contains(slot) {
+                if hotKeyManager.shortcut(for: slot.hotKeySlot) != nil {
+                    shortcutCoordinator.setSlotErrorKey(nil, for: slot)
+                }
+            }
             for (hkSlot, err) in failures {
                 shortcutCoordinator.setSlotErrorKey(
                     Self.localizationKey(for: err),
@@ -264,11 +273,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } catch let error as GlobalHotKeyError {
             let key = Self.localizationKey(for: error)
-            for slot in GlobalShortcutSlot.allCases where shortcutCoordinator.shortcut(for: slot) != nil {
+            for slot in GlobalShortcutSlot.allCases where hotKeyManager.shortcut(for: slot.hotKeySlot) != nil {
                 shortcutCoordinator.setSlotErrorKey(key, for: slot)
             }
         } catch {
-            for slot in GlobalShortcutSlot.allCases where shortcutCoordinator.shortcut(for: slot) != nil {
+            for slot in GlobalShortcutSlot.allCases where hotKeyManager.shortcut(for: slot.hotKeySlot) != nil {
                 shortcutCoordinator.setSlotErrorKey("settings.shortcuts.error.registration_failed", for: slot)
             }
         }
@@ -287,6 +296,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidBecomeActive(_ notification: Notification) {
         guard !Self.isRunningUnitTests else { return }
+        if session.rootRoute == .main {
+            clientToolsCoordinator.kickReconnect()
+        }
         Task { @MainActor [weak self] in
             await self?.session.handleForegroundRecovery()
         }

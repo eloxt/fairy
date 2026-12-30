@@ -34,26 +34,82 @@ public struct ClientToolsCoordinatorDaemonTiming: Sendable, Equatable {
 
 /// Bridges `ClientToolsDaemon` WebSocket authentication directly to `FairyCore.AuthTokenActor`,
 /// tracking the last issued access token so HTTP 401 triggers single-flight rotation via
-/// `refreshAfterUnauthorized(failedAccessToken:)`.
+/// `refreshAfterUnauthorized(failedAccessToken:)`, and reporting terminal auth revocation
+/// (401 / missing credentials / 403 account gate) once to stop endless reconnect loops.
 public final class SessionClientToolsTokenProvider: ClientToolsTokenProvider, @unchecked Sendable {
     private let authActor: AuthTokenActor
+    private let onTerminalAuthFailure: (@Sendable (FairyAPIError) -> Void)?
     private let lastIssuedToken = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private let didReportTerminalFailure = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-    public init(authActor: AuthTokenActor) {
+    public init(
+        authActor: AuthTokenActor,
+        onTerminalAuthFailure: (@Sendable (FairyAPIError) -> Void)? = nil
+    ) {
         self.authActor = authActor
+        self.onTerminalAuthFailure = onTerminalAuthFailure
     }
 
     public func currentAccessToken() async throws -> String {
-        let token = try await authActor.validAccessToken()
-        lastIssuedToken.withLock { $0 = token }
-        return token
+        do {
+            let token = try await authActor.validAccessToken()
+            lastIssuedToken.withLock { $0 = token }
+            return token
+        } catch {
+            reportIfTerminalAuthFailure(error)
+            throw error
+        }
     }
 
     public func refreshAccessToken() async throws -> String {
         let failedToken = lastIssuedToken.withLock { $0 } ?? ""
-        let refreshed = try await authActor.refreshAfterUnauthorized(failedAccessToken: failedToken)
-        lastIssuedToken.withLock { $0 = refreshed }
-        return refreshed
+        do {
+            let refreshed = try await authActor.refreshAfterUnauthorized(failedAccessToken: failedToken)
+            lastIssuedToken.withLock { $0 = refreshed }
+            return refreshed
+        } catch {
+            reportIfTerminalAuthFailure(error)
+            throw error
+        }
+    }
+
+    public static func terminalAuthFailure(for error: Error) -> FairyAPIError? {
+        guard let apiError = error as? FairyAPIError else {
+            return nil
+        }
+        switch apiError {
+        case .unauthorized, .missingCredentials:
+            return apiError
+        case .httpError(let statusCode, let apiErr):
+            if statusCode == 401 {
+                return apiError
+            }
+            if statusCode == 403,
+               let code = apiErr?.code,
+               code == .accountDisabled || code == .accountRejected || code == .accountPending
+            {
+                return apiError
+            }
+            return nil
+        case .transportError, .decodingError, .invalidServerURL, .invalidPathParameter, .invalidMultipartFile:
+            return nil
+        }
+    }
+
+    private func reportIfTerminalAuthFailure(_ error: Error) {
+        guard let terminalError = Self.terminalAuthFailure(for: error),
+              let callback = onTerminalAuthFailure
+        else {
+            return
+        }
+        let shouldFire = didReportTerminalFailure.withLock { reported -> Bool in
+            if reported { return false }
+            reported = true
+            return true
+        }
+        if shouldFire {
+            callback(terminalError)
+        }
     }
 }
 
@@ -123,6 +179,11 @@ public final class ClientToolsCoordinator {
     private var sessionTeardownObserverID: UUID?
     private var lifecycleGeneration: UInt64 = 0
     private var inFlightLifecycleTask: Task<Void, Never>?
+    private var retiringDispatchers: [ObjectIdentifier: ToolDispatcher] = [:]
+    private var lastAppliedAllowShellExec: Bool
+    private var lastAppliedAuthorizedDirs: Set<String>
+    private var capabilitiesPushRevision: UInt64 = 0
+    private var capabilitiesPushTask: Task<Void, Never>?
 
     public init(
         session: AppSessionController,
@@ -160,12 +221,15 @@ public final class ClientToolsCoordinator {
         )
         self.permissionsStore = resolvedPermissions
 
-        let resolvedID = Self.resolveOrCreateClientInstanceID(defaults: defaults)
+        // Read-only lookup during init so LegacyMyGoMigrator can populate defaults first on cold start.
+        let resolvedID = Self.existingValidClientInstanceID(defaults: defaults) ?? ""
         self.clientInstanceID = resolvedID
         self.instanceIDLock = OSAllocatedUnfairLock(initialState: resolvedID)
 
         let initialPolicy = LocalToolsRuntimePolicy(permissionsConfig: resolvedPermissions.config)
             .normalizedWithoutEscalation()
+        self.lastAppliedAllowShellExec = initialPolicy.allowShellExec
+        self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: initialPolicy)
         self.policyLock = OSAllocatedUnfairLock(initialState: initialPolicy)
         self.latestCapabilities = CapabilitiesBuilder.build(
             instanceID: resolvedID,
@@ -321,24 +385,37 @@ public final class ClientToolsCoordinator {
     /// returning so zero orphan processes can survive app exit, and closes the WebSocket daemon.
     public func stopForTermination() {
         lifecycleGeneration &+= 1
+        capabilitiesPushTask?.cancel()
+        capabilitiesPushTask = nil
         let previousTask = inFlightLifecycleTask
         let daemon = activeDaemon
-        let dispatcher = activeToolDispatcher
+        let currentDispatcher = activeToolDispatcher
+
+        var dispatchersByID = retiringDispatchers
+        if let currentDispatcher {
+            dispatchersByID[ObjectIdentifier(currentDispatcher)] = currentDispatcher
+        }
+        let allDispatchers = Array(dispatchersByID.values)
 
         activeDaemon = nil
         activeToolDispatcher = nil
+        retiringDispatchers.removeAll()
         activeUserID = nil
         activeServerURL = nil
         isRunning = false
         isConnected = false
         lastHelloAck = nil
 
-        dispatcher?.terminateAllProcessGroupsSynchronously(gracePeriod: 0.2)
+        for dispatcher in allDispatchers {
+            dispatcher.terminateAllProcessGroupsSynchronously(gracePeriod: 0.2)
+        }
 
         let task = Task { @MainActor in
             await previousTask?.value
             await daemon?.stop()
-            await dispatcher?.shutdown()
+            for dispatcher in allDispatchers {
+                await dispatcher.shutdown()
+            }
         }
         inFlightLifecycleTask = task
     }
@@ -379,15 +456,64 @@ public final class ClientToolsCoordinator {
             .normalizedWithoutEscalation()
         policyLock.withLock { $0 = policy }
 
+        let nextAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
+        let shellRevoked = lastAppliedAllowShellExec && !policy.allowShellExec
+        let dirsBecameEmpty = !lastAppliedAuthorizedDirs.isEmpty && nextAuthorizedDirs.isEmpty
+        let removedAnyAuthorizedDir = !lastAppliedAuthorizedDirs.subtracting(nextAuthorizedDirs).isEmpty
+
+        lastAppliedAllowShellExec = policy.allowShellExec
+        lastAppliedAuthorizedDirs = nextAuthorizedDirs
+
+        if (shellRevoked || dirsBecameEmpty || removedAnyAuthorizedDir),
+           let dispatcher = activeToolDispatcher
+        {
+            Task {
+                await dispatcher.shutdownShellSessions()
+            }
+        }
+
         let instID = instanceIDLock.withLock { $0 }
         let manifest = buildCapabilities(instanceID: instID, policy: policy)
         latestCapabilities = manifest
 
-        if let daemon = activeDaemon {
-            Task {
+        capabilitiesPushRevision &+= 1
+        scheduleCoalescedCapabilitiesPush()
+    }
+
+    private func scheduleCoalescedCapabilitiesPush() {
+        guard capabilitiesPushTask == nil, activeDaemon != nil else { return }
+        let gen = lifecycleGeneration
+        capabilitiesPushTask = Task { @MainActor [weak self] in
+            var pushedRevision: UInt64 = 0
+            while let self, !Task.isCancelled, self.lifecycleGeneration == gen {
+                let targetRevision = self.capabilitiesPushRevision
+                guard targetRevision != pushedRevision else { break }
+                guard let daemon = self.activeDaemon else { break }
+                let manifest = self.latestCapabilities
+                pushedRevision = targetRevision
                 _ = await daemon.updateCapabilities(manifest)
             }
+            if let self, self.lifecycleGeneration == gen {
+                self.capabilitiesPushTask = nil
+            }
         }
+    }
+
+    private static func authorizedDirKeySet(for policy: LocalToolsRuntimePolicy) -> Set<String> {
+        Set(policy.resolvedAuthorizedDirs.map { dir in
+            let normalizedPath = URL(fileURLWithPath: dir.path).standardizedFileURL.path
+            return "\(dir.alias)|\(normalizedPath)"
+        })
+    }
+
+    private func trackRetiringDispatcher(_ dispatcher: ToolDispatcher?) {
+        guard let dispatcher else { return }
+        retiringDispatchers[ObjectIdentifier(dispatcher)] = dispatcher
+    }
+
+    private func finishRetiringDispatcher(_ dispatcher: ToolDispatcher?) {
+        guard let dispatcher else { return }
+        retiringDispatchers.removeValue(forKey: ObjectIdentifier(dispatcher))
     }
 
     private func buildCapabilities(
@@ -414,9 +540,13 @@ public final class ClientToolsCoordinator {
         lifecycleGeneration &+= 1
         let gen = lifecycleGeneration
 
+        capabilitiesPushTask?.cancel()
+        capabilitiesPushTask = nil
+
         let previousTask = inFlightLifecycleTask
         let previousDaemon = activeDaemon
         let previousDispatcher = activeToolDispatcher
+        trackRetiringDispatcher(previousDispatcher)
 
         activeDaemon = nil
         activeToolDispatcher = nil
@@ -430,6 +560,7 @@ public final class ClientToolsCoordinator {
             await previousTask?.value
             await previousDaemon?.stop()
             await previousDispatcher?.shutdown()
+            self?.finishRetiringDispatcher(previousDispatcher)
 
             guard let self, self.lifecycleGeneration == gen, !Task.isCancelled else {
                 return
@@ -455,6 +586,8 @@ public final class ClientToolsCoordinator {
             self.permissionsStore.switchUser(userID: userID)
             let policy = LocalToolsRuntimePolicy(permissionsConfig: self.permissionsStore.config)
                 .normalizedWithoutEscalation()
+            self.lastAppliedAllowShellExec = policy.allowShellExec
+            self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
             self.policyLock.withLock { $0 = policy }
 
             let resolvedID = Self.resolveOrCreateClientInstanceID(defaults: self.defaults)
@@ -489,7 +622,16 @@ public final class ClientToolsCoordinator {
                 installSystemWakeHooks: self.installSystemWakeHooks
             )
 
-            let tokenProvider = SessionClientToolsTokenProvider(authActor: self.session.authActor)
+            let tokenProvider = SessionClientToolsTokenProvider(
+                authActor: self.session.authActor,
+                onTerminalAuthFailure: { [weak self] terminalError in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.lifecycleGeneration == gen else { return }
+                        self.scheduleStop()
+                        await self.session.handleTerminalAuthFailure(error: terminalError)
+                    }
+                }
+            )
             let languageProvider = SystemClientToolsLanguageProvider {
                 languageStore.resolvedAPILocale
             }
@@ -536,9 +678,12 @@ public final class ClientToolsCoordinator {
     @discardableResult
     private func scheduleStop() -> Task<Void, Never> {
         lifecycleGeneration &+= 1
+        capabilitiesPushTask?.cancel()
+        capabilitiesPushTask = nil
         let previousTask = inFlightLifecycleTask
         let daemon = activeDaemon
         let dispatcher = activeToolDispatcher
+        trackRetiringDispatcher(dispatcher)
 
         activeDaemon = nil
         activeToolDispatcher = nil
@@ -548,10 +693,11 @@ public final class ClientToolsCoordinator {
         isConnected = false
         lastHelloAck = nil
 
-        let task = Task { @MainActor in
+        let task = Task { @MainActor [weak self] in
             await previousTask?.value
             await daemon?.stop()
             await dispatcher?.shutdown()
+            self?.finishRetiringDispatcher(dispatcher)
         }
         inFlightLifecycleTask = task
         return task

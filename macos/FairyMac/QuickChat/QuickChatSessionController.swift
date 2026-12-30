@@ -565,7 +565,6 @@ public final class QuickChatSessionController {
         }
 
         let clientInstanceID = ClientToolsCoordinator.existingValidClientInstanceID(defaults: defaults)
-            ?? defaults.string(forKey: LegacyMyGoMigrator.clientInstanceIDDefaultsKey)
         let result = await workspaceStore.threadStore.sendQuickChatMessage(
             botID: botID,
             content: trimmed,

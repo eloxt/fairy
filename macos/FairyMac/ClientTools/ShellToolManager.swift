@@ -494,6 +494,12 @@ private final class ManagedShellSession: Sendable {
 
         await Self.terminateProcessGroupOffPool(session: self, gracePeriod: 0.5)
         await waitUntilDone()
+        if !group.isGroupTerminated,
+           group.isLeaderReaped,
+           !ProcessGroupRunner.isProcessGroupAlive(pid: group.pgid)
+        {
+            group.markGroupTerminated()
+        }
     }
 
     func waitUntilDone() async {
@@ -633,9 +639,28 @@ public actor ShellToolManager {
     private let liveSessionsLock = OSAllocatedUnfairLock<[String: ManagedShellSession]>(initialState: [:])
     private var sessions: [String: ManagedShellSession] = [:]
     private var consumedApprovals: [String: Date] = [:]
+    private var lastCompletedForegroundGroupTerminated: Bool?
 
     public init(config: ShellToolManagerConfig = ShellToolManagerConfig()) {
         self.config = config
+    }
+
+    // MARK: - Testing Inspection Hooks
+
+    internal nonisolated var trackedLiveSessionCountForTesting: Int {
+        liveSessionsLock.withLock { $0.count }
+    }
+
+    internal func isSessionGroupTerminatedForTesting(sessionID: String) -> Bool? {
+        sessions[sessionID]?.group.isGroupTerminated
+    }
+
+    internal func lastCompletedForegroundGroupTerminatedForTesting() -> Bool? {
+        lastCompletedForegroundGroupTerminated
+    }
+
+    internal func sessionPGIDForTesting(sessionID: String) -> pid_t? {
+        sessions[sessionID]?.group.pgid
     }
 
     // MARK: - Session Inspection & Lifecycle
@@ -656,6 +681,10 @@ public actor ShellToolManager {
         let foreground = sessions.values.filter { !$0.background && $0.isRunning }
         for sess in foreground {
             await sess.stop(reason: "canceled")
+            if sess.group.isGroupTerminated {
+                let id = sess.id
+                liveSessionsLock.withLock { _ = $0.removeValue(forKey: id) }
+            }
         }
     }
 
@@ -675,6 +704,10 @@ public actor ShellToolManager {
         guard !matched.isEmpty else { return false }
         for sess in matched {
             await sess.stop(reason: "canceled")
+            if sess.group.isGroupTerminated {
+                let id = sess.id
+                liveSessionsLock.withLock { _ = $0.removeValue(forKey: id) }
+            }
         }
         return true
     }
@@ -690,18 +723,78 @@ public actor ShellToolManager {
         }
     }
 
-    /// Synchronously terminates ALL tracked shell process groups (`SIGTERM` -> grace -> `SIGKILL`).
-    /// Intended strictly for synchronous app termination (`applicationWillTerminate`) so zero orphan
-    /// child/grandchild processes can survive process exit.
+    /// Synchronously terminates ALL tracked shell process groups using a two-phase concurrent batch
+    /// (`SIGTERM` all -> shared grace poll <= 0.2s -> `SIGKILL` remaining -> shared reap poll <= 0.3s)
+    /// so N sessions terminate in <= 0.5s total during `applicationWillTerminate`.
     public nonisolated func terminateAllProcessGroupsSynchronously(gracePeriod: TimeInterval = 0.2) {
         let tracked = liveSessionsLock.withLock { map -> [ManagedShellSession] in
             let values = Array(map.values)
             map.removeAll()
             return values
         }
+
+        var remaining: [ManagedShellSession] = []
+        remaining.reserveCapacity(tracked.count)
         for sess in tracked {
+            if sess.group.isGroupTerminated {
+                continue
+            }
             sess.requestStopReasonIfRunning("shutdown")
-            ManagedShellSession.terminateProcessGroupBlocking(session: sess, gracePeriod: gracePeriod)
+            _ = sess.tryReapExitCodeNonBlocking()
+            if sess.group.isLeaderReaped && !ProcessGroupRunner.isProcessGroupAlive(pid: sess.group.pgid) {
+                sess.group.markGroupTerminated()
+                continue
+            }
+            remaining.append(sess)
+        }
+        guard !remaining.isEmpty else { return }
+
+        // Phase 1: Broadcast SIGTERM to all surviving process groups concurrently.
+        for sess in remaining {
+            if sess.group.pgid > 0 {
+                _ = Darwin.kill(-sess.group.pgid, SIGTERM)
+            }
+            sess.killLeaderIfUnreapedLocked(SIGTERM)
+        }
+
+        let effectiveGrace = max(0.02, min(gracePeriod, 0.2))
+        let graceDeadline = Date().addingTimeInterval(effectiveGrace)
+        while !remaining.isEmpty && Date() < graceDeadline {
+            remaining = remaining.filter { sess in
+                _ = sess.tryReapExitCodeNonBlocking()
+                if sess.group.isLeaderReaped && !ProcessGroupRunner.isProcessGroupAlive(pid: sess.group.pgid) {
+                    sess.group.markGroupTerminated()
+                    return false
+                }
+                return true
+            }
+            if !remaining.isEmpty {
+                Darwin.usleep(10_000)
+            }
+        }
+        guard !remaining.isEmpty else { return }
+
+        // Phase 2: Escalate all remaining groups to SIGKILL concurrently with shared <= 0.3s reap poll.
+        for sess in remaining {
+            if sess.group.pgid > 0 {
+                _ = Darwin.kill(-sess.group.pgid, SIGKILL)
+            }
+            sess.killLeaderIfUnreapedLocked(SIGKILL)
+        }
+
+        let killDeadline = Date().addingTimeInterval(0.3)
+        while !remaining.isEmpty && Date() < killDeadline {
+            remaining = remaining.filter { sess in
+                _ = sess.tryReapExitCodeNonBlocking()
+                if sess.group.isLeaderReaped && !ProcessGroupRunner.isProcessGroupAlive(pid: sess.group.pgid) {
+                    sess.group.markGroupTerminated()
+                    return false
+                }
+                return true
+            }
+            if !remaining.isEmpty {
+                Darwin.usleep(10_000)
+            }
         }
     }
 
@@ -888,10 +981,14 @@ public actor ShellToolManager {
 
         sessions[sessionID] = session
         liveSessionsLock.withLock { $0[sessionID] = session }
+        let liveLock = liveSessionsLock
         Self.startConcurrentPipeDrainersAndReaper(
             session: session,
             stdoutReadFD: stdoutPipe.readFD,
-            stderrReadFD: stderrPipe.readFD
+            stderrReadFD: stderrPipe.readFD,
+            onGroupTerminated: { terminatedSessionID in
+                liveLock.withLock { _ = $0.removeValue(forKey: terminatedSessionID) }
+            }
         )
 
         // Background mode returns session handle immediately and keeps session tracked for 10 min TTL.
@@ -922,7 +1019,9 @@ public actor ShellToolManager {
 
         // Foreground mode: stream throttled 250ms tool_progress (+ 1s silent heartbeat), enforce timeout & cancel.
         defer {
+            lastCompletedForegroundGroupTerminated = session.group.isGroupTerminated
             sessions.removeValue(forKey: sessionID)
+            liveSessionsLock.withLock { _ = $0.removeValue(forKey: sessionID) }
         }
 
         let effectiveTimeoutSec: Int
@@ -1154,6 +1253,10 @@ public actor ShellToolManager {
         }
 
         await session.stop(reason: "stopped")
+        if session.group.isGroupTerminated {
+            let id = session.id
+            liveSessionsLock.withLock { _ = $0.removeValue(forKey: id) }
+        }
         let snap = session.snapshotState()
 
         var payload: [String: JSONValue] = [
@@ -1265,10 +1368,22 @@ public actor ShellToolManager {
 
         if stoppedReason == "timed_out" || stoppedReason == "canceled" {
             await session.stop(reason: stoppedReason)
+            if session.group.isGroupTerminated {
+                let id = session.id
+                liveSessionsLock.withLock { _ = $0.removeValue(forKey: id) }
+            }
         } else {
             // Ensure no backgrounded grandchild survives a completed foreground command.
-            if !session.group.isGroupTerminated && ProcessGroupRunner.isProcessGroupAlive(pid: session.group.pgid) {
-                await ManagedShellSession.terminateProcessGroupOffPool(session: session, gracePeriod: 0.2)
+            if !session.group.isGroupTerminated {
+                if ProcessGroupRunner.isProcessGroupAlive(pid: session.group.pgid) {
+                    await ManagedShellSession.terminateProcessGroupOffPool(session: session, gracePeriod: 0.2)
+                } else if session.group.isLeaderReaped {
+                    session.group.markGroupTerminated()
+                }
+            }
+            if session.group.isGroupTerminated {
+                let id = session.id
+                liveSessionsLock.withLock { _ = $0.removeValue(forKey: id) }
             }
             let snap = session.snapshotState()
             let written = session.ring.totalWritten
@@ -1285,7 +1400,8 @@ public actor ShellToolManager {
     private static func startConcurrentPipeDrainersAndReaper(
         session: ManagedShellSession,
         stdoutReadFD: Int32,
-        stderrReadFD: Int32
+        stderrReadFD: Int32,
+        onGroupTerminated: @escaping @Sendable (String) -> Void
     ) {
         let ioGroup = DispatchGroup()
         let ring = session.ring
@@ -1364,6 +1480,11 @@ public actor ShellToolManager {
 
             if firstResult == .timedOut && !session.hasStopRequested {
                 _ = ioGroup.wait(timeout: .now() + .milliseconds(1_500))
+            }
+
+            if session.group.isLeaderReaped && !ProcessGroupRunner.isProcessGroupAlive(pid: session.group.pgid) {
+                session.group.markGroupTerminated()
+                onGroupTerminated(session.id)
             }
 
             session.markFinished(exitCode: capturedExitCode)
