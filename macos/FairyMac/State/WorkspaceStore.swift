@@ -45,6 +45,10 @@ public final class WorkspaceStore {
     public private(set) var collapsedSectionIDs: Set<String> = []
     public private(set) var hasAppUpdateAvailable: Bool = false
 
+    public func setHasAppUpdateAvailable(_ available: Bool) {
+        hasAppUpdateAvailable = available
+    }
+
     private let defaults: UserDefaults
     private let externalURLOpener: @MainActor (URL) -> Bool
     private var syncTask: Task<Void, Never>?

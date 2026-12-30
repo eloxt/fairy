@@ -563,8 +563,12 @@ public final class GlobalHotKeyManager {
             try backend.register(slot: slot, descriptor: descriptor)
         } catch {
             if let previousDescriptor {
-                bindings[slot] = previousDescriptor
-                try? backend.register(slot: slot, descriptor: previousDescriptor)
+                do {
+                    try backend.register(slot: slot, descriptor: previousDescriptor)
+                    bindings[slot] = previousDescriptor
+                } catch {
+                    bindings.removeValue(forKey: slot)
+                }
             } else {
                 bindings.removeValue(forKey: slot)
             }
@@ -595,15 +599,16 @@ public final class GlobalHotKeyManager {
     /// containing all slot errors if any failed.
     public func resumeAll() throws {
         guard suspended else { return }
-        suspended = false
 
         let boundSlots = GlobalHotKeySlot.allCases.compactMap { slot -> (GlobalHotKeySlot, GlobalHotKeyDescriptor)? in
             guard let descriptor = bindings[slot] else { return nil }
             return (slot, descriptor)
         }
+        if !boundSlots.isEmpty {
+            try ensureHandlerInstalled()
+        }
+        suspended = false
         guard !boundSlots.isEmpty else { return }
-
-        try ensureHandlerInstalled()
 
         var failures: [GlobalHotKeySlot: GlobalHotKeyError] = [:]
         for (slot, descriptor) in boundSlots {

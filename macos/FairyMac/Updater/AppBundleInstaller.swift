@@ -859,10 +859,15 @@ public struct AppBundleInstaller: Sendable {
         }
     }
 
+    internal static let defaultMaxDecompressedTarBytes: UInt64 = 2 * 1024 * 1024 * 1024
+
     // MARK: - Binary 512B POSIX/ustar/PAX Tar Stream Auditor
 
-    private static func auditBinaryTarStream(from handle: FileHandle) throws {
-        var reader = TarStreamReader(handle: handle)
+    internal static func auditBinaryTarStream(
+        from handle: FileHandle,
+        maxDecompressedBytes: UInt64 = defaultMaxDecompressedTarBytes
+    ) throws {
+        var reader = TarStreamReader(handle: handle, maxDecompressedBytes: maxDecompressedBytes)
         var topLevels = Set<String>()
         var entryCount = 0
 
@@ -885,6 +890,7 @@ public struct AppBundleInstaller: Sendable {
             if header.allSatisfy({ $0 == 0 }) {
                 consecutiveZeroBlocks += 1
                 if consecutiveZeroBlocks >= 2 {
+                    try reader.drainTrailingZeroPaddingToEOF()
                     break
                 }
                 continue
@@ -903,11 +909,11 @@ public struct AppBundleInstaller: Sendable {
             // Handle PAX / GNU extended metadata headers first.
             switch typeflag {
             case 120, 103: // 'x' (per-file PAX), 'g' (global PAX)
-                guard effectiveSize <= maxTarMetadataPayloadBytes else {
+                guard headerSize <= maxTarMetadataPayloadBytes else {
                     throw AppBundleInstallerError.archiveListingFailed(detail: "PAX extended header exceeds size limit")
                 }
-                let payload = try reader.readExact(Int(effectiveSize))
-                try reader.skipPadding(for: effectiveSize)
+                let payload = try reader.readExact(Int(headerSize))
+                try reader.skipPadding(for: headerSize)
                 let records = try parsePAXRecords(payload)
                 if typeflag == 120 {
                     if let p = records["path"] { nextPAXPath = p }
@@ -1182,7 +1188,7 @@ public struct AppBundleInstaller: Sendable {
         return String(decoding: bytes, as: UTF8.self)
     }
 
-    private static func parsePAXRecords(_ data: Data) throws -> [String: String] {
+    internal static func parsePAXRecords(_ data: Data) throws -> [String: String] {
         let bytes = Array(data)
         var records: [String: String] = [:]
         var cursor = 0
@@ -1192,11 +1198,13 @@ public struct AppBundleInstaller: Sendable {
                 throw AppBundleInstallerError.archiveListingFailed(detail: "Malformed PAX record (missing space)")
             }
             let lengthStr = String(decoding: bytes[cursor..<spaceIdx], as: UTF8.self)
-            guard let recordLen = Int(lengthStr), recordLen > (spaceIdx - cursor + 1) else {
+            guard let recordLen = Int(lengthStr),
+                  recordLen > (spaceIdx - cursor + 1),
+                  recordLen <= bytes.count - cursor else {
                 throw AppBundleInstallerError.archiveListingFailed(detail: "Malformed PAX record length: \(lengthStr)")
             }
             let recordEnd = cursor + recordLen
-            guard recordEnd <= bytes.count, bytes[recordEnd - 1] == 10 else { // '\n'
+            guard bytes[recordEnd - 1] == 10 else { // '\n'
                 throw AppBundleInstallerError.archiveListingFailed(detail: "Malformed PAX record bounds/newline")
             }
 
@@ -1532,11 +1540,14 @@ public struct AppBundleInstaller: Sendable {
 
 private struct TarStreamReader {
     private let handle: FileHandle
+    private let maxDecompressedBytes: UInt64
+    private var totalBytesRead: UInt64 = 0
     private var buffer = Data()
     private var offset = 0
 
-    init(handle: FileHandle) {
+    init(handle: FileHandle, maxDecompressedBytes: UInt64 = AppBundleInstaller.defaultMaxDecompressedTarBytes) {
         self.handle = handle
+        self.maxDecompressedBytes = maxDecompressedBytes
     }
 
     mutating func readBlockOrEOF() throws -> [UInt8]? {
@@ -1619,9 +1630,48 @@ private struct TarStreamReader {
         }
     }
 
-    private func readMore() throws -> Data {
+    /// Drains any trailing zero-filled blocking-factor padding to EOF so `gzip -dc`
+    /// never hits EPIPE and always validates the gzip CRC32/ISIZE trailer.
+    /// Rejects any non-zero trailing byte after the two-block EOF marker while enforcing
+    /// the cumulative decompressed byte cap.
+    mutating func drainTrailingZeroPaddingToEOF() throws {
+        if offset < buffer.count {
+            let remainingSlice = buffer[offset...]
+            guard remainingSlice.allSatisfy({ $0 == 0 }) else {
+                throw AppBundleInstallerError.archiveListingFailed(
+                    detail: "Unexpected non-zero trailing bytes after tar EOF marker"
+                )
+            }
+            offset = buffer.count
+        }
+        while true {
+            let chunk = try readMore()
+            if chunk.isEmpty {
+                break
+            }
+            guard chunk.allSatisfy({ $0 == 0 }) else {
+                throw AppBundleInstallerError.archiveListingFailed(
+                    detail: "Unexpected non-zero trailing bytes after tar EOF marker"
+                )
+            }
+        }
+    }
+
+    private mutating func readMore() throws -> Data {
         do {
-            return try handle.read(upToCount: 32 * 1024) ?? Data()
+            let chunk = try handle.read(upToCount: 32 * 1024) ?? Data()
+            if !chunk.isEmpty {
+                let (nextTotal, overflow) = totalBytesRead.addingReportingOverflow(UInt64(chunk.count))
+                if overflow || nextTotal > maxDecompressedBytes {
+                    throw AppBundleInstallerError.archiveListingFailed(
+                        detail: "Decompressed tar stream exceeds maximum allowed size (\(maxDecompressedBytes) bytes)"
+                    )
+                }
+                totalBytesRead = nextTotal
+            }
+            return chunk
+        } catch let installerError as AppBundleInstallerError {
+            throw installerError
         } catch {
             throw AppBundleInstallerError.archiveListingFailed(detail: error.localizedDescription)
         }

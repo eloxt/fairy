@@ -150,7 +150,8 @@ public final class SpawnedProcessGroup: Sendable, Equatable {
     /// Never blocks while holding the lock.
     @discardableResult
     public func pollReapLeader() -> Bool {
-        state.withLock { st in
+        guard pid > 0 else { return false }
+        return state.withLock { st in
             if st.leaderReaped {
                 return true
             }
@@ -171,6 +172,7 @@ public final class SpawnedProcessGroup: Sendable, Equatable {
 
     /// Signals `pid` ONLY while `!leaderReaped`, preventing PID-reuse mis-signaling.
     internal func killLeaderIfUnreaped(_ signal: Int32) {
+        guard pid > 0 else { return }
         state.withLock { st in
             guard !st.leaderReaped else { return }
             _ = Darwin.kill(pid, signal)
@@ -181,6 +183,7 @@ public final class SpawnedProcessGroup: Sendable, Equatable {
     /// during blocking waits (observes exit outside the lock via `kqueue` `EVFILT_PROC`/`NOTE_EXIT`
     /// with a short bounded timeout, and reaps solely via non-blocking `pollReapLeader()`).
     public func waitReapLeader() {
+        guard pid > 0 else { return }
         while !pollReapLeader() {
             let kq = Darwin.kqueue()
             if kq >= 0 {

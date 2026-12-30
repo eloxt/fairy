@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 import Observation
 
@@ -33,6 +34,30 @@ public struct ShortcutCombo: Sendable, Codable, Equatable, Hashable {
             return true
         }
         return !relevant.isEmpty && (relevant.contains(.command) || relevant.contains(.option) || relevant.contains(.control))
+    }
+
+    /// Converts to a Carbon `GlobalHotKeyDescriptor` for registration in `GlobalHotKeyManager`.
+    public var hotKeyDescriptor: GlobalHotKeyDescriptor {
+        var carbonMods: UInt32 = 0
+        let mods = modifiers
+        if mods.contains(.command) { carbonMods |= UInt32(cmdKey) }
+        if mods.contains(.option) { carbonMods |= UInt32(optionKey) }
+        if mods.contains(.shift) { carbonMods |= UInt32(shiftKey) }
+        if mods.contains(.control) { carbonMods |= UInt32(controlKey) }
+        return GlobalHotKeyDescriptor(
+            keyCode: UInt32(keyCode),
+            carbonModifiers: carbonMods,
+            keyName: Self.keyLabel(for: keyCode)
+        )
+    }
+
+    public init(descriptor: GlobalHotKeyDescriptor) {
+        var flags: NSEvent.ModifierFlags = []
+        if (descriptor.carbonModifiers & UInt32(cmdKey)) != 0 { flags.insert(.command) }
+        if (descriptor.carbonModifiers & UInt32(optionKey)) != 0 { flags.insert(.option) }
+        if (descriptor.carbonModifiers & UInt32(shiftKey)) != 0 { flags.insert(.shift) }
+        if (descriptor.carbonModifiers & UInt32(controlKey)) != 0 { flags.insert(.control) }
+        self.init(keyCode: UInt16(descriptor.keyCode), modifiers: flags)
     }
 
     /// Human-readable macOS glyph display string (e.g. `"⌥Space"`, `"⌘⇧F"`).
@@ -127,6 +152,20 @@ public enum GlobalShortcutSlot: String, CaseIterable, Sendable, Identifiable {
     case toggleMainWindow
 
     public var id: String { rawValue }
+
+    public var hotKeySlot: GlobalHotKeySlot {
+        switch self {
+        case .quickChat: return .quickChat
+        case .toggleMainWindow: return .toggleMainWindow
+        }
+    }
+
+    public static func from(_ hotKeySlot: GlobalHotKeySlot) -> GlobalShortcutSlot {
+        switch hotKeySlot {
+        case .quickChat: return .quickChat
+        case .toggleMainWindow: return .toggleMainWindow
+        }
+    }
 }
 
 /// Centralized `@MainActor @Observable` coordinator for configurable global shortcuts and
@@ -148,6 +187,7 @@ public final class ShortcutCoordinator {
     public private(set) var quickChatShortcut: ShortcutCombo?
     public private(set) var toggleMainWindowShortcut: ShortcutCombo?
     public private(set) var activeRecordingSlot: GlobalShortcutSlot?
+    public private(set) var slotErrorKeys: [GlobalShortcutSlot: String] = [:]
 
     public var isRecordingShortcut: Bool {
         activeRecordingSlot != nil
@@ -155,6 +195,7 @@ public final class ShortcutCoordinator {
 
     public var onRecordingStateChanged: ((Bool) -> Void)?
     public var onShortcutsChanged: (() -> Void)?
+    public var onShortcutUpdated: ((GlobalShortcutSlot, ShortcutCombo?) -> Void)?
 
     private let defaults: UserDefaults
 
@@ -163,15 +204,48 @@ public final class ShortcutCoordinator {
         self.quickChatShortcut = Self.loadCombo(
             key: Self.quickChatKey,
             clearedKey: Self.quickChatExplicitlyClearedKey,
+            legacyStringKey: LegacyMyGoMigrator.quickChatShortcutDefaultsKey,
             defaultValue: .defaultQuickChat,
             defaults: defaults
         )
         self.toggleMainWindowShortcut = Self.loadCombo(
             key: Self.toggleMainKey,
             clearedKey: Self.toggleMainExplicitlyClearedKey,
+            legacyStringKey: LegacyMyGoMigrator.toggleMainShortcutDefaultsKey,
             defaultValue: .defaultToggleMainWindow,
             defaults: defaults
         )
+    }
+
+    /// Re-reads persisted and migrated shortcut preferences from `UserDefaults`
+    /// (called right after `LegacyMyGoMigrator.migrateIfNeeded()` completes on cold start).
+    public func reloadFromDefaults() {
+        quickChatShortcut = Self.loadCombo(
+            key: Self.quickChatKey,
+            clearedKey: Self.quickChatExplicitlyClearedKey,
+            legacyStringKey: LegacyMyGoMigrator.quickChatShortcutDefaultsKey,
+            defaultValue: .defaultQuickChat,
+            defaults: defaults
+        )
+        toggleMainWindowShortcut = Self.loadCombo(
+            key: Self.toggleMainKey,
+            clearedKey: Self.toggleMainExplicitlyClearedKey,
+            legacyStringKey: LegacyMyGoMigrator.toggleMainShortcutDefaultsKey,
+            defaultValue: .defaultToggleMainWindow,
+            defaults: defaults
+        )
+    }
+
+    public func setSlotErrorKey(_ localizationKey: String?, for slot: GlobalShortcutSlot) {
+        if let localizationKey, !localizationKey.isEmpty {
+            slotErrorKeys[slot] = localizationKey
+        } else {
+            slotErrorKeys.removeValue(forKey: slot)
+        }
+    }
+
+    public func clearAllSlotErrors() {
+        slotErrorKeys.removeAll()
     }
 
     public func shortcut(for slot: GlobalShortcutSlot) -> ShortcutCombo? {
@@ -207,12 +281,29 @@ public final class ShortcutCoordinator {
             toggleMainWindowShortcut = combo
             persistCombo(combo, key: Self.toggleMainKey, clearedKey: Self.toggleMainExplicitlyClearedKey)
         }
+        slotErrorKeys.removeValue(forKey: slot)
         endRecording(slot: slot)
+        onShortcutUpdated?(slot, combo)
         onShortcutsChanged?()
     }
 
     public func clearShortcut(for slot: GlobalShortcutSlot) {
         setShortcut(nil, for: slot)
+    }
+
+    /// Synchronously reverts both the in-memory state and persisted `UserDefaults` for `slot`
+    /// to the actual active Carbon binding without clearing `slotErrorKeys[slot]` or re-firing
+    /// `onShortcutUpdated`.
+    public func revertShortcutPreservingError(_ actual: ShortcutCombo?, for slot: GlobalShortcutSlot) {
+        switch slot {
+        case .quickChat:
+            quickChatShortcut = actual
+            persistCombo(actual, key: Self.quickChatKey, clearedKey: Self.quickChatExplicitlyClearedKey)
+        case .toggleMainWindow:
+            toggleMainWindowShortcut = actual
+            persistCombo(actual, key: Self.toggleMainKey, clearedKey: Self.toggleMainExplicitlyClearedKey)
+        }
+        onShortcutsChanged?()
     }
 
     private func persistCombo(_ combo: ShortcutCombo?, key: String, clearedKey: String) {
@@ -228,6 +319,7 @@ public final class ShortcutCoordinator {
     private static func loadCombo(
         key: String,
         clearedKey: String,
+        legacyStringKey: String,
         defaultValue: ShortcutCombo,
         defaults: UserDefaults
     ) -> ShortcutCombo? {
@@ -237,6 +329,15 @@ public final class ShortcutCoordinator {
         if let data = defaults.data(forKey: key),
            let decoded = try? JSONDecoder().decode(ShortcutCombo.self, from: data) {
             return decoded
+        }
+        if let rawLegacy = defaults.string(forKey: legacyStringKey) {
+            let trimmed = rawLegacy.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return nil
+            }
+            if let descriptor = try? GlobalHotKeyDescriptor.parse(trimmed) {
+                return ShortcutCombo(descriptor: descriptor)
+            }
         }
         return defaultValue
     }

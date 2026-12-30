@@ -319,6 +319,73 @@ public final class ThreadStore {
         }
     }
 
+    /// Sends a QuickChat message carrying optional memory-only `ephemeral_context`
+    /// directly onto the shared `BotThreadState` and attaches to its live SSE run stream.
+    @discardableResult
+    public func sendQuickChatMessage(
+        botID: String,
+        content: String,
+        ephemeralContext: QuickChatEphemeralContextDTO? = nil,
+        clientInstanceID: String? = nil
+    ) async -> (clientMsgID: String, serverUserMessageID: String?, runID: String?)? {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || ephemeralContext?.screenshotBase64 != nil else { return nil }
+        guard let client = try? session.activeAPIClient() else { return nil }
+
+        let thread = state(for: botID)
+        let clientMsgID = UUID().uuidString.lowercased()
+        let optimisticMessage = MessageDTO(
+            id: "local-\(clientMsgID)",
+            botID: botID,
+            userID: session.effectiveUserID ?? "",
+            seq: 0,
+            clientMsgID: clientMsgID,
+            role: .user,
+            content: trimmed,
+            status: .completed,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+
+        thread.isSending = true
+        thread.lastError = nil
+        thread.ledger.recordOptimisticUserMessage(optimisticMessage)
+        thread.bumpVersion()
+
+        do {
+            let req = QuickChatSendMessageRequest(
+                clientMsgID: clientMsgID,
+                content: trimmed,
+                clientInstanceID: clientInstanceID,
+                ephemeralContext: ephemeralContext
+            )
+            let rawBody = try FairyJSON.encoder.encode(req)
+            let escapedBotID = (botID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? botID)
+                .replacingOccurrences(of: "/", with: "%2F")
+            let resp: SendMessageResponse = try await client.requestAuthenticatedJSON(
+                method: "POST",
+                path: "/v1/bots/\(escapedBotID)/messages",
+                rawBody: rawBody
+            )
+            thread.ledger.applySendResponse(resp)
+            if let assistantID = resp.assistantMessage?.id, !assistantID.isEmpty {
+                thread.activeStreamingMessageID = assistantID
+            }
+            thread.isSending = false
+            thread.bumpVersion()
+            if !resp.runID.isEmpty {
+                attachToActiveRunIfNeeded(botID: botID, runID: resp.runID)
+            }
+            return (clientMsgID, resp.userMessage.id, resp.runID.isEmpty ? nil : resp.runID)
+        } catch {
+            thread.ledger.tombstoneMessage(id: optimisticMessage.id)
+            thread.isSending = false
+            thread.lastError = session.localizedError(error)
+            thread.bumpVersion()
+            return nil
+        }
+    }
+
     public func stopActiveRun(botID: String) async {
         let thread = state(for: botID)
         guard let runID = thread.activeRunID,

@@ -13,7 +13,8 @@ public struct StatusBarMenuSnapshot: Sendable, Equatable {
     public static func make(
         l10n: LanguageCoordinator,
         unreadCount: Int64,
-        quickChatShortcut: ShortcutCombo?
+        quickChatShortcut: ShortcutCombo?,
+        hasUpdateAvailable: Bool = false
     ) -> StatusBarMenuSnapshot {
         let baseMain = l10n.localized("statusbar.show_main_window")
         let showMain = unreadCount > 0 ? "\(baseMain) (\(unreadCount))" : baseMain
@@ -26,10 +27,11 @@ public struct StatusBarMenuSnapshot: Sendable, Equatable {
             quickTitle = baseQuick
         }
 
+        let updateKey = hasUpdateAvailable ? "statusbar.update_available" : "statusbar.check_updates"
         return StatusBarMenuSnapshot(
             showMainWindowTitle: showMain,
             quickChatTitle: quickTitle,
-            checkUpdatesTitle: l10n.localized("statusbar.check_updates"),
+            checkUpdatesTitle: l10n.localized(updateKey),
             quitTitle: l10n.localized("statusbar.quit")
         )
     }
@@ -122,7 +124,8 @@ public final class StatusBarController: NSObject {
         let snapshot = StatusBarMenuSnapshot.make(
             l10n: session.languageCoordinator,
             unreadCount: workspaceStore.totalUnreadCount,
-            quickChatShortcut: shortcutCoordinator.quickChatShortcut
+            quickChatShortcut: shortcutCoordinator.quickChatShortcut,
+            hasUpdateAvailable: workspaceStore.hasAppUpdateAvailable
         )
         lastSnapshot = snapshot
 
@@ -177,6 +180,7 @@ public final class StatusBarController: NSObject {
     private func observeLoop() {
         withObservationTracking {
             _ = workspaceStore.totalUnreadCount
+            _ = workspaceStore.hasAppUpdateAvailable
             _ = shortcutCoordinator.quickChatShortcut
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in

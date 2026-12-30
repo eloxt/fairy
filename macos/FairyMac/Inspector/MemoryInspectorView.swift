@@ -62,16 +62,19 @@ public final class MemoryListViewModel {
         return active.filter { $0.content.lowercased().contains(q) }
     }
 
-    public func loadMemories() async {
-        guard let client = try? session.activeAPIClient() else { return }
+    @discardableResult
+    public func loadMemories() async -> Bool {
+        guard let client = try? session.activeAPIClient() else { return false }
         isLoading = true
         defer { isLoading = false }
         do {
             let resp = try await client.listMemories(scope: scope, botID: scope == .bot ? botID : nil)
             memories = resp.memories
             errorMessage = nil
+            return true
         } catch {
             errorMessage = session.localizedError(error)
+            return false
         }
     }
 
@@ -161,7 +164,7 @@ public final class MemoryListViewModel {
             activeConflict = nil
             return
         }
-        await loadMemories()
+        guard await loadMemories() else { return }
         if let refreshed = memories.first(where: { $0.id == targetID }) {
             editingMemory = refreshed
             editingVersion = refreshed.version
@@ -185,7 +188,7 @@ public final class MemoryListViewModel {
             activeConflict = nil
             return
         }
-        await loadMemories()
+        guard await loadMemories() else { return }
         if let refreshed = memories.first(where: { $0.id == targetID }) {
             editingMemory = refreshed
             draftContent = refreshed.content
@@ -204,7 +207,7 @@ public final class MemoryListViewModel {
         if let latest = conflict.latest {
             resolvedLatest = latest
         } else if let targetID = editingMemory?.id {
-            await loadMemories()
+            guard await loadMemories() else { return false }
             resolvedLatest = memories.first(where: { $0.id == targetID })
         } else {
             resolvedLatest = nil
@@ -712,17 +715,20 @@ private struct MemoryEditorSheetView: View {
                             Task { await viewModel.rebaseDraftOnConflictLatest() }
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLoading || viewModel.isMutating)
 
                         Button(l10n.localized("memory.conflict.use_latest")) {
                             Task { await viewModel.adoptConflictServerVersion() }
                         }
                         .buttonStyle(.bordered)
+                        .disabled(viewModel.isLoading || viewModel.isMutating)
 
                         Button(l10n.localized("memory.conflict.overwrite")) {
                             Task { _ = await viewModel.overwriteConflictWithDraft() }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(FairyTheme.accentPrimary)
+                        .disabled(viewModel.isLoading || viewModel.isMutating)
                     }
                 }
                 .padding(10)
