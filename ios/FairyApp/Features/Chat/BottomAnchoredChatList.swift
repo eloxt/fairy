@@ -71,24 +71,63 @@ public enum ChatTimelineHelper {
 }
 
 /// Controller allowing `ChatView` to programmatically scroll `BottomAnchoredChatList` to bottom or a target `seq` / `messageID`.
+/// Buffers `seq` / `messageID` requests issued before `BottomAnchoredChatList` mounts (e.g., cold-launch APNs push into an
+/// initially empty view) and drains them immediately upon `bind(...)` inside `Coordinator.configure` (P1-4).
 @MainActor
 public final class ChatScrollController: ObservableObject {
     var scrollToBottomAction: ((Bool) -> Void)?
     var scrollToSeqAction: ((Int64) -> Void)?
     var scrollToMessageIDAction: ((String) -> Void)?
 
+    internal private(set) var bufferedSeq: Int64?
+    internal private(set) var bufferedMessageID: String?
+
     public init() {}
 
     public func scrollToBottom(animated: Bool = true) {
+        bufferedSeq = nil
+        bufferedMessageID = nil
         scrollToBottomAction?(animated)
     }
 
     public func scrollToMessage(seq: Int64) {
-        scrollToSeqAction?(seq)
+        if let action = scrollToSeqAction {
+            bufferedSeq = nil
+            bufferedMessageID = nil
+            action(seq)
+        } else {
+            bufferedSeq = seq
+            bufferedMessageID = nil
+        }
     }
 
     public func scrollToMessage(id: String) {
-        scrollToMessageIDAction?(id)
+        if let action = scrollToMessageIDAction {
+            bufferedSeq = nil
+            bufferedMessageID = nil
+            action(id)
+        } else {
+            bufferedMessageID = id
+            bufferedSeq = nil
+        }
+    }
+
+    internal func bind(
+        scrollToBottom: @escaping (Bool) -> Void,
+        scrollToSeq: @escaping (Int64) -> Void,
+        scrollToMessageID: @escaping (String) -> Void
+    ) {
+        self.scrollToBottomAction = scrollToBottom
+        self.scrollToSeqAction = scrollToSeq
+        self.scrollToMessageIDAction = scrollToMessageID
+
+        if let seq = bufferedSeq {
+            bufferedSeq = nil
+            scrollToSeq(seq)
+        } else if let id = bufferedMessageID {
+            bufferedMessageID = nil
+            scrollToMessageID(id)
+        }
     }
 }
 
@@ -211,8 +250,8 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         private var itemHashes: [RowItem: Int] = [:]
         private var lastOrderedItems: [RowItem] = []
         private var pendingPrependAnchor: (previousHeight: CGFloat, previousOffsetY: CGFloat)?
-        private var pendingScrollToSeq: Int64?
-        private var pendingScrollToMessageID: String?
+        internal private(set) var pendingScrollToSeq: Int64?
+        internal private(set) var pendingScrollToMessageID: String?
 
         init(parent: BottomAnchoredChatList) {
             self.parent = parent
@@ -220,15 +259,17 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
 
         func configure(collectionView: UICollectionView) {
             self.collectionView = collectionView
-            parent.scrollController.scrollToBottomAction = { [weak self] animated in
-                self?.scrollToBottom(animated: animated)
-            }
-            parent.scrollController.scrollToSeqAction = { [weak self] targetSeq in
-                self?.scrollToMessage(seq: targetSeq)
-            }
-            parent.scrollController.scrollToMessageIDAction = { [weak self] targetID in
-                self?.scrollToMessage(id: targetID)
-            }
+            parent.scrollController.bind(
+                scrollToBottom: { [weak self] animated in
+                    self?.scrollToBottom(animated: animated)
+                },
+                scrollToSeq: { [weak self] targetSeq in
+                    self?.scrollToMessage(seq: targetSeq)
+                },
+                scrollToMessageID: { [weak self] targetID in
+                    self?.scrollToMessage(id: targetID)
+                }
+            )
 
             let registration = UICollectionView.CellRegistration<UICollectionViewCell, RowItem> { [weak self] cell, _, item in
                 guard let self else { return }

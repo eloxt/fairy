@@ -69,7 +69,7 @@ public final class ShareViewController: UIViewController {
         do {
             let manifest = try inbox.stageBatch(texts: texts, urls: urls, files: files)
             if let handoffURL = URL(string: "fairy://share?batch=\(manifest.batchID)") {
-                openHostURL(handoffURL)
+                _ = await openHostURL(handoffURL)
             }
         } catch {
             // Empty or unsupported share payload — exit cleanly without crashing.
@@ -82,20 +82,56 @@ public final class ShareViewController: UIViewController {
         extensionContext?.completeRequest(returningItems: nil, completionHandler: nil)
     }
 
+    /// Single-shot synchronization gate ensuring `openHostURL` resumes its continuation strictly once
+    /// even when the system completion callback races with the 600ms safety timeout.
+    private final class SingleShotResumeGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+
+        init(_ continuation: CheckedContinuation<Bool, Never>) {
+            self.continuation = continuation
+        }
+
+        func resumeOnce(with value: Bool) {
+            let cont = lock.withLock { () -> CheckedContinuation<Bool, Never>? in
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            cont?.resume(returning: value)
+        }
+    }
+
     /// Uses the UIApplication responder chain with `openURL:options:completionHandler:` so the
-    /// extension compiles cleanly under `APPLICATION_EXTENSION_API_ONLY = YES`.
-    private func openHostURL(_ url: URL) {
+    /// extension compiles cleanly under `APPLICATION_EXTENSION_API_ONLY = YES`, awaiting completion
+    /// (with a 600ms fallback timeout) before finishing the extension request (P1-3).
+    private func openHostURL(_ url: URL) async -> Bool {
         let selector = NSSelectorFromString("openURL:options:completionHandler:")
         var responder: UIResponder? = self
+        var targetApplication: UIResponder?
         while let current = responder {
             if current.responds(to: selector),
                current.isKind(of: NSClassFromString("UIApplication") ?? NSNull.self) {
-                typealias OpenFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
-                let open = unsafeBitCast(current.method(for: selector), to: OpenFunc.self)
-                open(current, selector, url as NSURL, NSDictionary(), nil)
-                return
+                targetApplication = current
+                break
             }
             responder = current.next
+        }
+        guard let application = targetApplication else { return false }
+
+        return await withCheckedContinuation { continuation in
+            let gate = SingleShotResumeGate(continuation)
+            let completionBlock: @convention(block) (Bool) -> Void = { success in
+                gate.resumeOnce(with: success)
+            }
+            typealias OpenFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+            let open = unsafeBitCast(application.method(for: selector), to: OpenFunc.self)
+            open(application, selector, url as NSURL, NSDictionary(), completionBlock as AnyObject)
+
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 600_000_000)
+                gate.resumeOnce(with: false)
+            }
         }
     }
 
@@ -119,82 +155,115 @@ public final class ShareViewController: UIViewController {
         let provider = boxed.provider
         var result = ExtractedPayload()
 
-        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-            if let file = await loadFileCopy(
-                from: provider,
-                typeIdentifier: UTType.image.identifier,
-                defaultFilename: "shared-image.jpg",
-                defaultMIME: "image/jpeg",
-                tempDirectory: tempDirectory
-            ) {
-                result.files.append(file)
-                return result
-            }
+        let branches = ShareAttachmentTypeSelector.orderedBranches { typeID in
+            provider.hasItemConformingToTypeIdentifier(typeID)
         }
 
-        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-            if let file = await loadFileCopy(
-                from: provider,
-                typeIdentifier: UTType.fileURL.identifier,
-                defaultFilename: "shared-file.bin",
-                defaultMIME: "application/octet-stream",
-                tempDirectory: tempDirectory
-            ) {
-                result.files.append(file)
-                return result
-            }
-        }
-
-        if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
-            if let file = await loadFileCopy(
-                from: provider,
-                typeIdentifier: UTType.pdf.identifier,
-                defaultFilename: "document.pdf",
-                defaultMIME: "application/pdf",
-                tempDirectory: tempDirectory
-            ) {
-                result.files.append(file)
-                return result
-            }
-        }
-
-        if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
-            if let urlString = await loadURLString(from: provider) {
-                if let parsedURL = URL(string: urlString), parsedURL.isFileURL {
-                    let scoped = parsedURL.startAccessingSecurityScopedResource()
-                    defer { if scoped { parsedURL.stopAccessingSecurityScopedResource() } }
-                    let rawName = parsedURL.lastPathComponent.isEmpty ? "shared-file.bin" : parsedURL.lastPathComponent
-                    let ext = parsedURL.pathExtension.lowercased()
-                    let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
-                    let dest = tempDirectory.appendingPathComponent("\(UUID().uuidString)-\(rawName)", isDirectory: false)
-                    if (try? FileManager.default.copyItem(at: parsedURL, to: dest)) != nil {
-                        result.files.append(ShareFileInput(sourceURL: dest, filename: rawName, mimeType: mime))
-                        return result
-                    }
-                } else {
-                    result.urls.append(urlString)
+        for branch in branches {
+            switch branch {
+            case .image:
+                if let file = await loadFileCopy(
+                    from: provider,
+                    typeIdentifier: UTType.image.identifier,
+                    defaultFilename: "shared-image.jpg",
+                    defaultMIME: "image/jpeg",
+                    normalizeImages: true,
+                    tempDirectory: tempDirectory
+                ) {
+                    result.files.append(file)
                     return result
                 }
-            }
-        }
 
-        if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
-            if let text = await loadPlainText(from: provider) {
-                result.texts.append(text)
-                return result
-            }
-        }
+            case .pdf:
+                if let file = await loadFileCopy(
+                    from: provider,
+                    typeIdentifier: UTType.pdf.identifier,
+                    defaultFilename: "document.pdf",
+                    defaultMIME: "application/pdf",
+                    normalizeImages: false,
+                    tempDirectory: tempDirectory
+                ) {
+                    result.files.append(file)
+                    return result
+                }
 
-        if provider.hasItemConformingToTypeIdentifier(UTType.data.identifier) {
-            if let file = await loadFileCopy(
-                from: provider,
-                typeIdentifier: UTType.data.identifier,
-                defaultFilename: "shared-data.bin",
-                defaultMIME: "application/octet-stream",
-                tempDirectory: tempDirectory
-            ) {
-                result.files.append(file)
-                return result
+            case .officeDocument(let typeIdentifier, let defaultFilename, let defaultMIME):
+                if let file = await loadFileCopy(
+                    from: provider,
+                    typeIdentifier: typeIdentifier,
+                    defaultFilename: defaultFilename,
+                    defaultMIME: defaultMIME,
+                    normalizeImages: false,
+                    tempDirectory: tempDirectory
+                ) {
+                    result.files.append(file)
+                    return result
+                }
+
+            case .fileURL:
+                if let file = await loadFileCopy(
+                    from: provider,
+                    typeIdentifier: UTType.fileURL.identifier,
+                    defaultFilename: "shared-file.bin",
+                    defaultMIME: "application/octet-stream",
+                    normalizeImages: true,
+                    tempDirectory: tempDirectory
+                ) {
+                    result.files.append(file)
+                    return result
+                }
+
+            case .url:
+                if let urlString = await loadURLString(from: provider) {
+                    if let parsedURL = URL(string: urlString), parsedURL.isFileURL {
+                        let scoped = parsedURL.startAccessingSecurityScopedResource()
+                        defer { if scoped { parsedURL.stopAccessingSecurityScopedResource() } }
+                        let rawName = parsedURL.lastPathComponent.isEmpty ? "shared-file.bin" : parsedURL.lastPathComponent
+                        let ext = parsedURL.pathExtension.lowercased()
+                        let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "application/octet-stream"
+                        let dest = tempDirectory.appendingPathComponent("\(UUID().uuidString)-\(rawName)", isDirectory: false)
+                        if (try? FileManager.default.copyItem(at: parsedURL, to: dest)) != nil {
+                            let normalized = ImageUploadNormalizer.normalizeIfNeeded(
+                                fileURL: dest,
+                                filename: rawName,
+                                mimeType: mime,
+                                outputDirectory: tempDirectory,
+                                maxImageBytes: AttachmentPolicy.maxImageBytes,
+                                deleteSourceOnTranscode: true
+                            )
+                            result.files.append(
+                                ShareFileInput(
+                                    sourceURL: normalized.fileURL,
+                                    filename: normalized.filename,
+                                    mimeType: normalized.mimeType
+                                )
+                            )
+                            return result
+                        }
+                    } else {
+                        result.urls.append(urlString)
+                        return result
+                    }
+                }
+
+            case .plainText:
+                if let text = await loadPlainText(from: provider) {
+                    result.texts.append(text)
+                    return result
+                }
+
+            case .data:
+                if let file = await loadFileCopy(
+                    from: provider,
+                    typeIdentifier: UTType.data.identifier,
+                    defaultFilename: "shared-data.bin",
+                    defaultMIME: "application/octet-stream",
+                    normalizeImages: true,
+                    tempDirectory: tempDirectory
+                ) {
+                    result.files.append(file)
+                    return result
+                }
             }
         }
 
@@ -206,6 +275,7 @@ public final class ShareViewController: UIViewController {
         typeIdentifier: String,
         defaultFilename: String,
         defaultMIME: String,
+        normalizeImages: Bool,
         tempDirectory: URL
     ) async -> ShareFileInput? {
         let suggested = provider.suggestedName
@@ -228,9 +298,27 @@ public final class ShareViewController: UIViewController {
                 let dest = tempDirectory.appendingPathComponent("\(UUID().uuidString)-\(rawName)", isDirectory: false)
                 do {
                     try FileManager.default.copyItem(at: url, to: dest)
-                    continuation.resume(
-                        returning: ShareFileInput(sourceURL: dest, filename: rawName, mimeType: mime)
-                    )
+                    if normalizeImages {
+                        let normalized = ImageUploadNormalizer.normalizeIfNeeded(
+                            fileURL: dest,
+                            filename: rawName,
+                            mimeType: mime,
+                            outputDirectory: tempDirectory,
+                            maxImageBytes: AttachmentPolicy.maxImageBytes,
+                            deleteSourceOnTranscode: true
+                        )
+                        continuation.resume(
+                            returning: ShareFileInput(
+                                sourceURL: normalized.fileURL,
+                                filename: normalized.filename,
+                                mimeType: normalized.mimeType
+                            )
+                        )
+                    } else {
+                        continuation.resume(
+                            returning: ShareFileInput(sourceURL: dest, filename: rawName, mimeType: mime)
+                        )
+                    }
                 } catch {
                     continuation.resume(returning: nil)
                 }

@@ -1,5 +1,6 @@
 import FairyCore
 import Foundation
+import UniformTypeIdentifiers
 import XCTest
 @testable import Fairy
 
@@ -130,5 +131,98 @@ final class ShareExtensionAndInboxTests: XCTestCase {
 
         // Original App Group batch must be deleted immediately upon consumption
         XCTAssertNil(try inbox.readBatch(batchID: manifest.batchID))
+    }
+
+    // MARK: - R2 Regression Tests (P0-2, P1-3, P2-6)
+
+    func testR2_P0_2_LogoutTeardownWipesShareInboxSoNextAccountNeverSeesPreviousBatch() async throws {
+        let cacheDir = try makeTempDir()
+        let shareDir = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: cacheDir)
+            try? FileManager.default.removeItem(at: shareDir)
+        }
+
+        let inbox = ShareInbox(rootDirectory: shareDir)
+        let secretBatch = try inbox.stageBatch(texts: ["账号 A 的私密分享内容"])
+        XCTAssertEqual(inbox.listReadyBatches().count, 1)
+
+        let sessionA = AppSessionController(
+            tokenStore: InMemoryTokenStore(
+                initial: AuthCredentials(
+                    accessToken: "tok-a",
+                    accessExpiresAt: Date().addingTimeInterval(3600),
+                    refreshToken: "ref-a",
+                    refreshExpiresAt: Date().addingTimeInterval(86400),
+                    deviceID: "dev-a",
+                    userID: "user-a"
+                )
+            ),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: cacheDir,
+            shareInboxDirectory: shareDir,
+            bindAppDelegateHooks: false
+        )
+
+        // Logout Account A -> must wipe all batches from ShareInbox disk
+        await sessionA.logout()
+        XCTAssertTrue(inbox.listReadyBatches().isEmpty, "Logout must delete all on-disk ShareInbox batches")
+        XCTAssertNil(try inbox.readBatch(batchID: secretBatch.batchID))
+
+        // Account B launches and scans pending ShareInbox batches -> must NOT pop up Account A's share
+        let sessionB = AppSessionController(
+            tokenStore: InMemoryTokenStore(
+                initial: AuthCredentials(
+                    accessToken: "tok-b",
+                    accessExpiresAt: Date().addingTimeInterval(3600),
+                    refreshToken: "ref-b",
+                    refreshExpiresAt: Date().addingTimeInterval(86400),
+                    deviceID: "dev-b",
+                    userID: "user-b"
+                )
+            ),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: cacheDir,
+            shareInboxDirectory: shareDir,
+            bindAppDelegateHooks: false
+        )
+        sessionB.scanPendingShareBatches()
+        XCTAssertNil(sessionB.activeShareBatch, "Account B must never see Account A's share batch")
+
+        // Verify GC excludes currently active batch (P2-6)
+        let expiredClock = Date().addingTimeInterval(-(25 * 3600))
+        let oldInbox = ShareInbox(rootDirectory: shareDir, nowProvider: { expiredClock })
+        let activeBatch = try oldInbox.stageBatch(texts: ["正在展示中的分享"])
+        let orphanBatch = try oldInbox.stageBatch(texts: ["孤儿过期分享"])
+        let removed = inbox.garbageCollect(
+            maxAge: ShareInbox.defaultGCMaxAge,
+            excludingBatchIDs: [activeBatch.batchID]
+        )
+        XCTAssertEqual(removed, 1)
+        XCTAssertNotNil(try inbox.readBatch(batchID: activeBatch.batchID), "Active batch must be excluded from GC")
+        XCTAssertNil(try inbox.readBatch(batchID: orphanBatch.batchID))
+    }
+
+    func testR2_P1_3_DualConformingFileURLAndPDFPrioritizesPDFBranch() {
+        let provider = NSItemProvider()
+        // Register `public.file-url` BEFORE `com.adobe.pdf` to prove priority order is independent of registration order.
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { completion in
+            completion(Data("file:///tmp/report.pdf".utf8), nil)
+            return nil
+        }
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.pdf.identifier, visibility: .all) { completion in
+            completion(Data("%PDF-1.7".utf8), nil)
+            return nil
+        }
+
+        let branches = ShareAttachmentTypeSelector.orderedBranches { typeID in
+            provider.hasItemConformingToTypeIdentifier(typeID)
+        }
+        XCTAssertEqual(branches.first, .pdf, "Dual-conforming fileURL + PDF provider must select .pdf branch first")
+        let pdfIndex = branches.firstIndex(of: .pdf)
+        let fileURLIndex = branches.firstIndex(of: .fileURL)
+        XCTAssertNotNil(pdfIndex)
+        XCTAssertNotNil(fileURLIndex)
+        XCTAssertLessThan(pdfIndex!, fileURLIndex!)
     }
 }

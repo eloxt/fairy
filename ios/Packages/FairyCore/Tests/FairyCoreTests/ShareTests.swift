@@ -1,4 +1,8 @@
 import Foundation
+#if canImport(ImageIO)
+import CoreGraphics
+import ImageIO
+#endif
 import Testing
 @testable import FairyCore
 
@@ -109,5 +113,85 @@ struct ShareTests {
         let remaining = gcInbox.listReadyBatches()
         #expect(remaining.map(\.batchID) == [freshBatch.batchID])
         #expect(try gcInbox.readBatch(batchID: oldBatch.batchID) == nil)
+    }
+
+    @Test("ShareInbox deleteAllBatches wipes all directories and safely ignores missing root")
+    func deleteAllBatchesAndMissingRoot() throws {
+        let missingRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-share-missing-\(UUID().uuidString)")
+        let missingInbox = ShareInbox(rootDirectory: missingRoot)
+        try missingInbox.deleteAllBatches()
+
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-share-wipe-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let inbox = ShareInbox(rootDirectory: rootDir)
+        _ = try inbox.stageBatch(texts: ["batch 1"])
+        _ = try inbox.stageBatch(texts: ["batch 2"])
+        #expect(inbox.listReadyBatches().count == 2)
+
+        try inbox.deleteAllBatches()
+        #expect(inbox.listReadyBatches().isEmpty)
+    }
+
+    @Test("ShareAttachmentTypeSelector prioritizes PDF over generic fileURL")
+    func pdfPrioritizedOverFileURL() {
+        let supported: Set<String> = [
+            ShareAttachmentTypeSelector.fileURLTypeIdentifier,
+            ShareAttachmentTypeSelector.pdfTypeIdentifier,
+            ShareAttachmentTypeSelector.dataTypeIdentifier,
+        ]
+        let ordered = ShareAttachmentTypeSelector.orderedBranches { supported.contains($0) }
+        #expect(ordered.first == .pdf)
+        #expect(ordered == [.pdf, .fileURL, .data])
+    }
+
+    @Test("ImageUploadNormalizer sniffs magic bytes and transcodes non-whitelisted TIFF/HEIC to JPEG")
+    func imageUploadNormalizerTranscodesNonWhitelistedImage() throws {
+        #expect(ImageUploadNormalizer.detectSupportedImageMagic(prefix: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])) == "image/png")
+        #expect(ImageUploadNormalizer.detectSupportedImageMagic(prefix: Data([0xFF, 0xD8, 0xFF, 0xE0])) == "image/jpeg")
+        #expect(ImageUploadNormalizer.detectSupportedImageMagic(prefix: Data("GIF89a".utf8)) == "image/gif")
+        #expect(ImageUploadNormalizer.detectSupportedImageMagic(prefix: Data("RIFF\u{00}\u{00}\u{00}\u{00}WEBP".utf8)) == "image/webp")
+        #expect(ImageUploadNormalizer.detectSupportedImageMagic(prefix: Data("%PDF-1.7".utf8)) == nil)
+
+        #if canImport(ImageIO)
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-norm-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tiffURL = dir.appendingPathComponent("photo.tiff")
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 128,
+            height: 96,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.4, green: 0.3, blue: 0.8, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 128, height: 96))
+        let cgImage = try #require(ctx.makeImage())
+        let dest = try #require(CGImageDestinationCreateWithURL(tiffURL as CFURL, "public.tiff" as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+
+        let result = ImageUploadNormalizer.normalizeIfNeeded(
+            fileURL: tiffURL,
+            filename: "photo.tiff",
+            mimeType: "image/tiff",
+            outputDirectory: dir,
+            deleteSourceOnTranscode: true
+        )
+        #expect(result.didTranscode == true)
+        #expect(result.filename == "photo.jpg")
+        #expect(result.mimeType == "image/jpeg")
+        #expect(ImageUploadNormalizer.detectSupportedImageMagic(at: result.fileURL) == "image/jpeg")
+        #expect(!FileManager.default.fileExists(atPath: tiffURL.path))
+        #endif
     }
 }

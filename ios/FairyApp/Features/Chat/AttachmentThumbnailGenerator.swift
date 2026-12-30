@@ -88,6 +88,7 @@ public final class AttachmentImageCache {
     }()
 
     private var inFlightTasks: [String: Task<UIImage?, Never>] = [:]
+    private var generation: UInt64 = 0
 
     public init() {}
 
@@ -100,6 +101,12 @@ public final class AttachmentImageCache {
     }
 
     public func clearAll() {
+        generation &+= 1
+        let activeTasks = Array(inFlightTasks.values)
+        inFlightTasks.removeAll()
+        for task in activeTasks {
+            task.cancel()
+        }
         thumbnailCache.removeAllObjects()
         fullImageCache.removeAllObjects()
     }
@@ -110,11 +117,14 @@ public final class AttachmentImageCache {
         maxPixelSize: Int = AttachmentThumbnailGenerator.defaultBubbleMaxPixelSize
     ) async -> UIImage? {
         let key = "thumb:\(attachmentID)"
+        let expectedGeneration = generation
         if let cached = thumbnailCache.object(forKey: attachmentID as NSString) {
             return cached
         }
         if let existing = inFlightTasks[key] {
-            return await existing.value
+            let image = await existing.value
+            guard generation == expectedGeneration else { return nil }
+            return image
         }
         guard let apiClient else { return nil }
 
@@ -124,9 +134,10 @@ public final class AttachmentImageCache {
                 do {
                     payload = try await apiClient.downloadAttachmentThumbnail(id: attachmentID)
                 } catch {
+                    if Task.isCancelled { return nil }
                     payload = try await apiClient.downloadAttachmentContent(id: attachmentID)
                 }
-                guard !payload.data.isEmpty else { return nil }
+                guard !Task.isCancelled, !payload.data.isEmpty else { return nil }
                 return await AttachmentThumbnailGenerator.generateThumbnailAsync(
                     from: payload.data,
                     maxPixelSize: maxPixelSize
@@ -137,8 +148,9 @@ public final class AttachmentImageCache {
         }
         inFlightTasks[key] = task
         let image = await task.value
+        guard generation == expectedGeneration else { return nil }
         inFlightTasks.removeValue(forKey: key)
-        if let image {
+        if let image, !Task.isCancelled {
             let cost = Int(image.size.width * image.size.height * 4)
             thumbnailCache.setObject(image, forKey: attachmentID as NSString, cost: max(1, cost))
         }
@@ -151,18 +163,21 @@ public final class AttachmentImageCache {
         maxPixelSize: Int = AttachmentThumbnailGenerator.defaultLightboxMaxPixelSize
     ) async -> UIImage? {
         let key = "full:\(attachmentID)"
+        let expectedGeneration = generation
         if let cached = fullImageCache.object(forKey: attachmentID as NSString) {
             return cached
         }
         if let existing = inFlightTasks[key] {
-            return await existing.value
+            let image = await existing.value
+            guard generation == expectedGeneration else { return nil }
+            return image
         }
         guard let apiClient else { return nil }
 
         let task = Task<UIImage?, Never> {
             do {
                 let payload = try await apiClient.downloadAttachmentContent(id: attachmentID)
-                guard !payload.data.isEmpty else { return nil }
+                guard !Task.isCancelled, !payload.data.isEmpty else { return nil }
                 return await AttachmentThumbnailGenerator.generateThumbnailAsync(
                     from: payload.data,
                     maxPixelSize: maxPixelSize
@@ -173,8 +188,9 @@ public final class AttachmentImageCache {
         }
         inFlightTasks[key] = task
         let image = await task.value
+        guard generation == expectedGeneration else { return nil }
         inFlightTasks.removeValue(forKey: key)
-        if let image {
+        if let image, !Task.isCancelled {
             let cost = Int(image.size.width * image.size.height * 4)
             fullImageCache.setObject(image, forKey: attachmentID as NSString, cost: max(1, cost))
         }

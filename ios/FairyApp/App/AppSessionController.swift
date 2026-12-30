@@ -505,6 +505,10 @@ public final class AppSessionController: ObservableObject {
         sendOutbox = nil
         BotAvatarStaticCache.shared.clearAll()
         ProseLayoutCache.shared.clearAll()
+        AttachmentImageCache.shared.clearAll()
+        AttachmentStagingStore.purgeAllStagedFiles()
+        try? shareInbox.deleteAllBatches()
+        URLCache.shared.removeAllCachedResponses()
         try? await UNUserNotificationCenter.current().setBadgeCount(0)
     }
 
@@ -1806,9 +1810,10 @@ public final class AppSessionController: ObservableObject {
     }
 
     /// Scans the App Group `ShareInbox` on launch and foreground recovery, garbage-collecting
-    /// stale orphan batches (>24h) and surfacing any pending completed batch in `ShareTargetSheet`.
+    /// stale orphan batches (>24h) while preserving any active sheet batch, and surfacing any pending completed batch in `ShareTargetSheet`.
     public func scanPendingShareBatches() {
-        _ = shareInbox.garbageCollect()
+        let activeExcluded: Set<String> = activeShareBatch.map { [$0.manifest.batchID] } ?? []
+        _ = shareInbox.garbageCollect(excludingBatchIDs: activeExcluded)
         guard isAuthenticated, activeShareBatch == nil else { return }
         if let newest = shareInbox.listReadyBatches().last {
             loadShareBatch(batchID: newest.batchID)
@@ -1889,6 +1894,9 @@ public final class AppSessionController: ObservableObject {
         threadCache.purgeMemory()
         BotAvatarStaticCache.shared.clearAll()
         ProseLayoutCache.shared.clearAll()
+        AttachmentImageCache.shared.clearAll()
+        AttachmentStagingStore.purgeAllStagedFiles()
+        URLCache.shared.removeAllCachedResponses()
     }
 
     // MARK: - Helpers

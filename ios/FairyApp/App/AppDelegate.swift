@@ -182,15 +182,16 @@ public enum PushEnvironmentDetector {
         return isDebugBuild ? .sandbox : .production
     }
 
-    private nonisolated static func extractAPSEnvironment(from data: Data) -> String? {
-        guard let raw = String(data: data, encoding: .isoLatin1),
-              let startRange = raw.range(of: "<plist"),
-              let endRange = raw.range(of: "</plist>") else {
+    internal nonisolated static func extractAPSEnvironment(from data: Data) -> String? {
+        let startMarker = Data("<plist".utf8)
+        let endMarker = Data("</plist>".utf8)
+        guard let startRange = data.range(of: startMarker),
+              let endRange = data.range(of: endMarker, options: [], in: startRange.lowerBound..<data.endIndex),
+              startRange.lowerBound < endRange.upperBound else {
             return nil
         }
-        let plistSlice = String(raw[startRange.lowerBound..<endRange.upperBound])
-        guard let plistData = plistSlice.data(using: .utf8),
-              let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+        let plistData = data.subdata(in: startRange.lowerBound..<endRange.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
               let entitlements = plist["Entitlements"] as? [String: Any],
               let env = entitlements["aps-environment"] as? String else {
             return nil

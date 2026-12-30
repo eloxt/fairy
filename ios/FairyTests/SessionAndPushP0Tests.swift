@@ -1130,4 +1130,119 @@ final class SessionAndPushP0Tests: XCTestCase {
         driver.endTouch()
         XCTAssertFalse(driver.isLiveActive)
     }
+
+    // MARK: - R2 Regression Tests (P1-2, P1-4, P2-1)
+
+    func testR2_P1_2_ListHoldZeroVelocityFingerLiftUnsticksBackToFalse() async {
+        final class FakeScrollView: UIScrollView {
+            var fakeDragging = false
+            var fakeDecelerating = false
+            override var isDragging: Bool { fakeDragging }
+            override var isDecelerating: Bool { fakeDecelerating }
+        }
+
+        var heldStates: [Bool] = []
+        let coordinator = HandWatchRepresentable.Coordinator { held in
+            heldStates.append(held)
+        }
+        let sv = FakeScrollView()
+        coordinator.attach(to: sv)
+
+        // Finger drags slowly, then lifts at zero velocity while UIKit momentarily still reports `isDragging == true`
+        sv.fakeDragging = true
+        sv.fakeDecelerating = false
+        coordinator.handlePanState(.began)
+        XCTAssertEqual(heldStates.last, true)
+
+        coordinator.handlePanState(.ended)
+        XCTAssertTrue(coordinator.hasActiveSettleTask, "handlePan(.ended) with isDragging==true MUST start settle watcher")
+
+        // Next tick: UIKit finishes clearing `isDragging` with zero deceleration
+        sv.fakeDragging = false
+        sv.fakeDecelerating = false
+        for _ in 0..<20 where heldStates.last == true {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        XCTAssertEqual(heldStates.last, false, "Zero-velocity finger lift must release isHeld back to false")
+        XCTAssertFalse(coordinator.hasActiveSettleTask)
+        coordinator.detach()
+    }
+
+    func testR2_P1_4_ChatScrollControllerBuffersMessageIDAndSeqBeforeMount() {
+        let bot = BotDTO(id: "bot-scroll", userID: "u-scroll", name: "ScrollBot")
+        let scrollController = ChatScrollController()
+        let draftStore = QuestionDraftStore()
+
+        // 1) Request scrollToMessage(id:) BEFORE BottomAnchoredChatList mounts (empty cold-launch view)
+        scrollController.scrollToMessage(id: "msg-cold-42")
+        XCTAssertEqual(scrollController.bufferedMessageID, "msg-cold-42")
+
+        let listView = BottomAnchoredChatList(
+            bot: bot,
+            messages: [],
+            activeStatusText: nil,
+            isRunning: false,
+            moodSignals: BotAvatarMoodSignals(),
+            hasMoreBefore: false,
+            draftStore: draftStore,
+            scrollController: scrollController,
+            bottomInset: 0,
+            topInset: 0,
+            onLoadOlder: { 0 },
+            onQuoteReply: { _ in },
+            onRetryFailed: { _ in },
+            onDecideApproval: { _, _, _ in nil },
+            onSubmitQuestion: { _, _ in nil },
+            onSummaryAction: { _ in },
+            onAwayFromBottomChanged: { _, _ in }
+        )
+        let coordinator = listView.makeCoordinator()
+        var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
+        listConfig.showsSeparators = false
+        let cv = UICollectionView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 800),
+            collectionViewLayout: UICollectionViewCompositionalLayout.list(using: listConfig)
+        )
+        coordinator.configure(collectionView: cv)
+
+        XCTAssertNil(scrollController.bufferedMessageID, "Buffered messageID must drain immediately on configure")
+        XCTAssertEqual(
+            coordinator.pendingScrollToMessageID,
+            "msg-cold-42",
+            "Coordinator must retain pendingScrollToMessageID until snapshot contains target message"
+        )
+
+        // 2) Also verify seq buffering before mount
+        let seqController = ChatScrollController()
+        seqController.scrollToMessage(seq: 77)
+        XCTAssertEqual(seqController.bufferedSeq, 77)
+        var drainedSeq: Int64?
+        seqController.bind(
+            scrollToBottom: { _ in },
+            scrollToSeq: { drainedSeq = $0 },
+            scrollToMessageID: { _ in }
+        )
+        XCTAssertNil(seqController.bufferedSeq)
+        XCTAssertEqual(drainedSeq, 77)
+    }
+
+    func testR2_P2_1_PushEnvironmentDetectorSafelyHandlesMalformedReversedPlistMarkers() {
+        let reversedMarkers = Data("</plist>corrupted-middle<plist>".utf8)
+        XCTAssertNil(PushEnvironmentDetector.extractAPSEnvironment(from: reversedMarkers))
+        XCTAssertEqual(
+            PushEnvironmentDetector.detect(mobileProvisionData: reversedMarkers, isDebugBuild: true),
+            .sandbox
+        )
+        XCTAssertEqual(
+            PushEnvironmentDetector.detect(mobileProvisionData: reversedMarkers, isDebugBuild: false),
+            .production
+        )
+
+        let truncated = Data("<plist><dict><key>Entitlements</key>".utf8)
+        XCTAssertNil(PushEnvironmentDetector.extractAPSEnvironment(from: truncated))
+
+        let randomBytes = Data([0x00, 0xFF, 0xFE, 0x3C, 0x2F, 0x70, 0x6C, 0x69, 0x73, 0x74, 0x3E])
+        XCTAssertNil(PushEnvironmentDetector.extractAPSEnvironment(from: randomBytes))
+    }
 }

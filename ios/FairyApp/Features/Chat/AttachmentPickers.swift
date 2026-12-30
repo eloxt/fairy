@@ -1,3 +1,4 @@
+import FairyCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -55,19 +56,65 @@ public struct CameraPickerSheet: UIViewControllerRepresentable {
             _ picker: UIImagePickerController,
             didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
         ) {
-            if let imageURL = info[.imageURL] as? URL,
-               let staged = try? AttachmentStagingStore.stageCopy(from: imageURL, preferredFilename: "camera.jpg") {
-                onCaptureFile(staged)
-                return
-            }
+            let capturedURL = info[.imageURL] as? URL
+            let capturedImage = info[.originalImage] as? UIImage
+            let onCapture = self.onCaptureFile
+            let onCancel = self.onCancel
 
-            if let image = info[.originalImage] as? UIImage,
-               let jpeg = image.jpegData(compressionQuality: 0.88),
-               let staged = try? AttachmentStagingStore.stageData(jpeg, filename: "camera.jpg") {
-                onCaptureFile(staged)
-                return
+            Task.detached(priority: .userInitiated) {
+                if let imageURL = capturedURL,
+                   let staged = try? AttachmentStagingStore.stageCopy(from: imageURL, preferredFilename: "camera.jpg") {
+                    let normalized = ImageUploadNormalizer.normalizeIfNeeded(
+                        fileURL: staged,
+                        filename: "camera.jpg",
+                        mimeType: "image/jpeg",
+                        outputDirectory: AttachmentStagingStore.stagingDirectory,
+                        maxImageBytes: AttachmentPolicy.maxImageBytes,
+                        deleteSourceOnTranscode: true
+                    )
+                    let finalFile = ImageUploadNormalizer.compressOversizedImageToJPEGIfNeeded(
+                        fileURL: normalized.fileURL,
+                        filename: normalized.filename,
+                        outputDirectory: AttachmentStagingStore.stagingDirectory,
+                        maxImageBytes: AttachmentPolicy.maxImageBytes,
+                        deleteSourceOnTranscode: true
+                    )
+                    await MainActor.run {
+                        onCapture(finalFile.fileURL)
+                    }
+                    return
+                }
+
+                if let image = capturedImage {
+                    let qualitySteps: [CGFloat] = [0.88, 0.78, 0.68, 0.55]
+                    var bestJPEG: Data?
+                    for quality in qualitySteps {
+                        guard let candidate = image.jpegData(compressionQuality: quality) else { continue }
+                        bestJPEG = candidate
+                        if Int64(candidate.count) <= AttachmentPolicy.maxImageBytes {
+                            break
+                        }
+                    }
+                    if let jpeg = bestJPEG,
+                       let staged = try? AttachmentStagingStore.stageData(jpeg, filename: "camera.jpg") {
+                        let finalFile = ImageUploadNormalizer.compressOversizedImageToJPEGIfNeeded(
+                            fileURL: staged,
+                            filename: "camera.jpg",
+                            outputDirectory: AttachmentStagingStore.stagingDirectory,
+                            maxImageBytes: AttachmentPolicy.maxImageBytes,
+                            deleteSourceOnTranscode: true
+                        )
+                        await MainActor.run {
+                            onCapture(finalFile.fileURL)
+                        }
+                        return
+                    }
+                }
+
+                await MainActor.run {
+                    onCancel()
+                }
             }
-            onCancel()
         }
     }
 }
@@ -98,14 +145,23 @@ public struct DocumentPickerSheet: UIViewControllerRepresentable {
             .json,
             .xml,
             .commaSeparatedText,
+            .tabSeparatedText,
             .html,
-            .rtf,
-            .image,
-            .spreadsheet,
-            .presentation,
+            .png,
+            .jpeg,
+            .webP,
+            .gif,
+            .heic,
+            .heif,
         ]
-        for ext in ["md", "markdown", "docx", "xlsx", "pptx", "yaml", "yml", "toml", "log", "go", "swift", "ts", "py"] {
-            if let ut = UTType(filenameExtension: ext) {
+        var seen = Set(types)
+        for ext in [
+            "md", "markdown", "docx", "xlsx", "pptx",
+            "yaml", "yml", "toml", "ini", "log", "sql",
+            "go", "swift", "ts", "tsx", "js", "py", "rs",
+            "java", "kt", "sh", "css", "proto", "graphql", "rst", "tex",
+        ] {
+            if let ut = UTType(filenameExtension: ext), seen.insert(ut).inserted {
                 types.append(ut)
             }
         }

@@ -3,6 +3,7 @@ import CoreGraphics
 import FairyCore
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Shared window-coordinate hit targets reported by `HoldToTalkOverlayView`.
 @MainActor
@@ -51,10 +52,24 @@ public final class HoldToTalkController: ObservableObject {
     private let permissionAuthorizer: any VoicePermissionAuthorizing
     private let nowProvider: () -> TimeInterval
 
+    private final class CaptureTranscriptBox {
+        var latestTranscript: String = ""
+        var isFlushing: Bool = false
+    }
+
+    private enum ReleaseCommitIntent {
+        case send
+        case editText
+    }
+
     private var recognitionTask: Task<Void, Never>?
+    private var activeTranscriptBox: CaptureTranscriptBox?
+    private var captureSessionID: UInt64 = 0
     private var toastDismissTask: Task<Void, Never>?
     private var isRequestingPermissions = false
+    private let finalTranscriptFlushWindowNanoseconds: UInt64
     private nonisolated(unsafe) var interruptionObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var resignActiveObserver: NSObjectProtocol?
 
     public var onCommitSend: ((String) -> Void)?
     public var onCommitEditText: ((String) -> Void)?
@@ -64,16 +79,28 @@ public final class HoldToTalkController: ObservableObject {
         permissionAuthorizer: any VoicePermissionAuthorizing = SystemVoicePermissionAuthorizer(),
         stateMachine: HoldToTalkStateMachine = HoldToTalkStateMachine(),
         levelMeter: VoiceLevelMeter = VoiceLevelMeter(),
+        finalTranscriptFlushWindowNanoseconds: UInt64 = 140_000_000,
         nowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.speechProvider = speechProvider
         self.permissionAuthorizer = permissionAuthorizer
         self.stateMachine = stateMachine
         self.levelMeter = levelMeter
+        self.finalTranscriptFlushWindowNanoseconds = finalTranscriptFlushWindowNanoseconds
         self.nowProvider = nowProvider
 
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handleSystemInterruption()
+            }
+        }
+
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -86,6 +113,9 @@ public final class HoldToTalkController: ObservableObject {
     deinit {
         if let interruptionObserver {
             NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
         }
     }
 
@@ -145,13 +175,22 @@ public final class HoldToTalkController: ObservableObject {
     public func handleLongPressEnded(windowPoint: CGPoint) {
         guard stateMachine.phase.isRecording || isOverlayPresented else { return }
 
-        let outcome = stateMachine.touchUp(
-            at: VoicePoint(x: Double(windowPoint.x), y: Double(windowPoint.y)),
+        let now = nowProvider()
+        let point = VoicePoint(x: Double(windowPoint.x), y: Double(windowPoint.y))
+        var previewCoyote = stateMachine.coyote
+        let evaluatedZone = previewCoyote.evaluate(
+            point: point,
             cancelRect: targetRegistry.cancelVoiceRect,
             editTextRect: targetRegistry.editTextVoiceRect,
-            timestamp: nowProvider()
+            at: now
         )
-        finishCaptureAndApply(outcome: outcome)
+        let outcome = stateMachine.touchUp(
+            at: point,
+            cancelRect: targetRegistry.cancelVoiceRect,
+            editTextRect: targetRegistry.editTextVoiceRect,
+            timestamp: now
+        )
+        finishCaptureAndApply(outcome: outcome, releaseZone: evaluatedZone)
     }
 
     /// Called when the gesture recognizer is `.cancelled` or `.failed` by the system.
@@ -199,11 +238,16 @@ public final class HoldToTalkController: ObservableObject {
     // MARK: - System Interruption & Lifecycle Reset
 
     public func handleSystemInterruption() async {
+        let wasActive = stateMachine.phase != .idle || isOverlayPresented || isVoiceOverRecording || recognitionTask != nil
         let outcome = stateMachine.onInterrupted()
+        captureSessionID &+= 1
         recognitionTask?.cancel()
         recognitionTask = nil
-        await speechProvider.cancelRecognition()
+        activeTranscriptBox = nil
         resetPresentationState()
+        if wasActive {
+            await speechProvider.cancelRecognition()
+        }
         if outcome == .interrupted {
             FairyHaptics.warning()
         }
@@ -269,6 +313,11 @@ public final class HoldToTalkController: ObservableObject {
         isOverlayPresented = !isVoiceOver
         FairyHaptics.impact(.light)
 
+        captureSessionID &+= 1
+        let sessionID = captureSessionID
+        let transcriptBox = CaptureTranscriptBox()
+        activeTranscriptBox = transcriptBox
+
         recognitionTask?.cancel()
         let provider = speechProvider
         recognitionTask = Task { @MainActor [weak self] in
@@ -278,15 +327,29 @@ public final class HoldToTalkController: ObservableObject {
                 for try await event in stream {
                     if Task.isCancelled { break }
                     switch event {
-                    case .partialTranscript(let text), .finalTranscript(let text):
-                        self.partialTranscript = text
-                        self.stateMachine.updateTranscript(text)
+                    case .partialTranscript(let text):
+                        transcriptBox.latestTranscript = text
+                        if self.captureSessionID == sessionID && self.stateMachine.phase.isRecording {
+                            self.partialTranscript = text
+                            self.stateMachine.updateTranscript(text)
+                        }
+                    case .finalTranscript(let text):
+                        transcriptBox.latestTranscript = text
+                        if self.captureSessionID == sessionID && self.stateMachine.phase.isRecording {
+                            self.partialTranscript = text
+                            self.stateMachine.updateTranscript(text)
+                        }
+                        if transcriptBox.isFlushing {
+                            return
+                        }
                     case .audioLevel(let rawLevel):
-                        self.barRatios = self.levelMeter.update(rawLevel: rawLevel)
+                        if self.captureSessionID == sessionID && self.stateMachine.phase.isRecording {
+                            self.barRatios = self.levelMeter.update(rawLevel: rawLevel)
+                        }
                     }
                 }
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && self.captureSessionID == sessionID && !transcriptBox.isFlushing {
                     self.showToast("语音识别启动失败")
                     await self.handleSystemInterruption()
                 }
@@ -294,50 +357,96 @@ public final class HoldToTalkController: ObservableObject {
         }
     }
 
-    private func finishCaptureAndApply(outcome: HoldToTalkOutcome) {
-        let shouldCancelProvider: Bool
+    private func finishCaptureAndApply(outcome: HoldToTalkOutcome, releaseZone: VoiceHitZone = .send) {
         switch outcome {
         case .cancel, .discardTooShort, .interrupted:
-            shouldCancelProvider = true
-        default:
-            shouldCancelProvider = false
-        }
+            recognitionTask?.cancel()
+            recognitionTask = nil
+            activeTranscriptBox = nil
+            resetPresentationState()
 
-        let capturedTranscript = partialTranscript
-        recognitionTask?.cancel()
+            let provider = speechProvider
+            Task {
+                await provider.cancelRecognition()
+            }
+
+            if outcome == .cancel {
+                FairyHaptics.warning()
+            } else if outcome == .discardTooShort {
+                showToast("说话时间太短")
+            }
+            return
+
+        case .none, .recordingStarted:
+            return
+
+        case .send(let initialText):
+            scheduleFlushAndCommit(intent: .send, initialTranscript: initialText)
+
+        case .editText(let initialText):
+            scheduleFlushAndCommit(intent: .editText, initialTranscript: initialText)
+
+        case .discardEmpty:
+            let intent: ReleaseCommitIntent = (releaseZone == .editText) ? .editText : .send
+            scheduleFlushAndCommit(intent: intent, initialTranscript: "")
+        }
+    }
+
+    /// Keeps the detached `recognitionTask` alive for up to 140ms (or until `.finalTranscript`/stream end)
+    /// while hiding the overlay immediately and calling `speechProvider.stopRecognition()` so trailing
+    /// syllables are preserved without blocking or interfering with a rapid second long-press (P1-1).
+    private func scheduleFlushAndCommit(intent: ReleaseCommitIntent, initialTranscript: String) {
+        let sessionID = captureSessionID
+        let pendingTask = recognitionTask
+        let transcriptBox = activeTranscriptBox
+        let capturedPartial = partialTranscript
+        let flushWindowNs = finalTranscriptFlushWindowNanoseconds
+        let provider = speechProvider
+
+        transcriptBox?.isFlushing = true
         recognitionTask = nil
+        activeTranscriptBox = nil
         resetPresentationState()
 
-        let provider = speechProvider
-        Task {
-            if shouldCancelProvider {
-                await provider.cancelRecognition()
+        Task { @MainActor [weak self] in
+            // Signal provider to stop audio capture and flush final transcription (runs concurrently),
+            // strictly fenced by `sessionID` so a rapid second press is never stopped by a delayed Task hop.
+            let stopTask: Task<Void, Never>?
+            if let self, self.captureSessionID == sessionID {
+                stopTask = Task {
+                    await provider.stopRecognition()
+                }
             } else {
-                await provider.stopRecognition()
+                stopTask = nil
             }
-        }
 
-        switch outcome {
-        case .send(let transcript):
-            let finalText = transcript.isEmpty ? capturedTranscript.trimmingCharacters(in: .whitespacesAndNewlines) : transcript
-            if !finalText.isEmpty {
-                onCommitSend?(finalText)
-            } else {
-                showToast("说话时间太短")
+            if let pendingTask {
+                let timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: flushWindowNs)
+                    pendingTask.cancel()
+                }
+                await pendingTask.value
+                timeoutTask.cancel()
             }
-        case .editText(let transcript):
-            let finalText = transcript.isEmpty ? capturedTranscript.trimmingCharacters(in: .whitespacesAndNewlines) : transcript
+            _ = stopTask
+
+            guard let self else { return }
+            let boxText = transcriptBox?.latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fallbackText = initialTranscript.isEmpty
+                ? capturedPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+                : initialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalText = !boxText.isEmpty ? boxText : fallbackText
+
             if !finalText.isEmpty {
-                onCommitEditText?(finalText)
-            } else {
-                showToast("说话时间太短")
+                switch intent {
+                case .send:
+                    self.onCommitSend?(finalText)
+                case .editText:
+                    self.onCommitEditText?(finalText)
+                }
+            } else if self.captureSessionID == sessionID {
+                self.showToast("说话时间太短")
             }
-        case .cancel:
-            FairyHaptics.warning()
-        case .discardTooShort, .discardEmpty:
-            showToast("说话时间太短")
-        case .interrupted, .none, .recordingStarted:
-            break
         }
     }
 

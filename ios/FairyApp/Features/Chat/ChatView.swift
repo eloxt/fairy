@@ -8,6 +8,7 @@ public struct ChatView: View {
     public let botID: String
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var draftStore = QuestionDraftStore()
     @StateObject private var scrollController = ChatScrollController()
     @StateObject private var holdToTalk = HoldToTalkController()
@@ -165,6 +166,7 @@ public struct ChatView: View {
             .background(
                 HoldToTalkOverlayWindowHost(controller: holdToTalk)
                     .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
             )
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .trailing, spacing: 8) {
@@ -269,6 +271,16 @@ public struct ChatView: View {
         .onDisappear {
             Task {
                 await holdToTalk.handleSystemInterruption()
+            }
+            if !showPhotosPicker && !showCameraPicker && !showDocumentPicker && !showBotDetail {
+                attachmentUploader.cleanupPendingStagedFiles()
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .inactive || newPhase == .background {
+                Task {
+                    await holdToTalk.handleSystemInterruption()
+                }
             }
         }
         .onChange(of: session.pendingSharePrefillByBotID[botID]?.id) { _, _ in

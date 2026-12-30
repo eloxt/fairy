@@ -295,10 +295,29 @@ public struct ShareInbox: Sendable {
         }
     }
 
-    /// Removes orphan or expired batch directories older than `maxAge` (default 24 hours).
+    /// Removes every staged batch directory under `rootDirectory` (used on logout / account teardown).
+    /// Safely no-ops if `rootDirectory` does not exist yet.
+    public func deleteAllBatches() throws {
+        guard FileManager.default.fileExists(atPath: rootDirectory.path) else {
+            return
+        }
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: nil
+        )
+        for entry in entries {
+            try FileManager.default.removeItem(at: entry)
+        }
+    }
+
+    /// Removes orphan or expired batch directories older than `maxAge` (default 24 hours),
+    /// skipping any batch IDs currently presented in `excludingBatchIDs`.
     /// Returns the number of directories removed.
     @discardableResult
-    public func garbageCollect(maxAge: TimeInterval = ShareInbox.defaultGCMaxAge) -> Int {
+    public func garbageCollect(
+        maxAge: TimeInterval = ShareInbox.defaultGCMaxAge,
+        excludingBatchIDs: Set<String> = []
+    ) -> Int {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: rootDirectory,
             includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
@@ -307,10 +326,14 @@ public struct ShareInbox: Sendable {
             return 0
         }
 
+        let excludedLowercased = Set(excludingBatchIDs.map { $0.lowercased() })
         let cutoff = nowProvider().addingTimeInterval(-maxAge)
         var removed = 0
 
         for entry in entries {
+            if excludedLowercased.contains(entry.lastPathComponent.lowercased()) {
+                continue
+            }
             let manifestURL = entry.appendingPathComponent(Self.manifestFilename, isDirectory: false)
             let timestamp: Date
             if let data = try? Data(contentsOf: manifestURL),
@@ -358,5 +381,75 @@ public struct ShareInbox: Sendable {
             .replacingOccurrences(of: "..", with: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return replaced.isEmpty ? "file.bin" : replaced
+    }
+}
+
+/// Ordered extraction branch for `NSItemProvider` in `FairyShare` (P1-3).
+/// Ensures explicit `com.adobe.pdf` and Office OOXML types take priority over generic `public.file-url`.
+public enum ShareAttachmentBranch: Sendable, Equatable {
+    case image
+    case pdf
+    case officeDocument(typeIdentifier: String, defaultFilename: String, defaultMIME: String)
+    case fileURL
+    case url
+    case plainText
+    case data
+}
+
+public enum ShareAttachmentTypeSelector {
+    public static let imageTypeIdentifier = "public.image"
+    public static let pdfTypeIdentifier = "com.adobe.pdf"
+    public static let docxTypeIdentifier = "org.openxmlformats.wordprocessingml.document"
+    public static let xlsxTypeIdentifier = "org.openxmlformats.spreadsheetml.sheet"
+    public static let pptxTypeIdentifier = "org.openxmlformats.presentationml.presentation"
+    public static let fileURLTypeIdentifier = "public.file-url"
+    public static let urlTypeIdentifier = "public.url"
+    public static let plainTextTypeIdentifier = "public.plain-text"
+    public static let dataTypeIdentifier = "public.data"
+
+    /// Evaluates candidate UTType identifiers in deterministic priority order:
+    /// image -> PDF -> OOXML documents -> fileURL -> web URL -> plainText -> data.
+    public static func orderedBranches(conformsTo predicate: (String) -> Bool) -> [ShareAttachmentBranch] {
+        var branches: [ShareAttachmentBranch] = []
+        if predicate(imageTypeIdentifier) {
+            branches.append(.image)
+        }
+        if predicate(pdfTypeIdentifier) {
+            branches.append(.pdf)
+        }
+        if predicate(docxTypeIdentifier) {
+            branches.append(.officeDocument(
+                typeIdentifier: docxTypeIdentifier,
+                defaultFilename: "document.docx",
+                defaultMIME: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            ))
+        }
+        if predicate(xlsxTypeIdentifier) {
+            branches.append(.officeDocument(
+                typeIdentifier: xlsxTypeIdentifier,
+                defaultFilename: "spreadsheet.xlsx",
+                defaultMIME: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            ))
+        }
+        if predicate(pptxTypeIdentifier) {
+            branches.append(.officeDocument(
+                typeIdentifier: pptxTypeIdentifier,
+                defaultFilename: "presentation.pptx",
+                defaultMIME: "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            ))
+        }
+        if predicate(fileURLTypeIdentifier) {
+            branches.append(.fileURL)
+        }
+        if predicate(urlTypeIdentifier) {
+            branches.append(.url)
+        }
+        if predicate(plainTextTypeIdentifier) {
+            branches.append(.plainText)
+        }
+        if predicate(dataTypeIdentifier) {
+            branches.append(.data)
+        }
+        return branches
     }
 }

@@ -161,7 +161,11 @@ internal struct HandWatchRepresentable: UIViewRepresentable {
         }
 
         @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
-            switch recognizer.state {
+            handlePanState(recognizer.state)
+        }
+
+        internal func handlePanState(_ state: UIGestureRecognizer.State) {
+            switch state {
             case .began, .changed:
                 lastScrollOffsetTimestamp = CACurrentMediaTime()
                 if settleTask != nil {
@@ -171,11 +175,9 @@ internal struct HandWatchRepresentable: UIViewRepresentable {
                 updateHeld(true)
             case .ended, .cancelled, .failed:
                 lastScrollOffsetTimestamp = CACurrentMediaTime()
-                if let sv = observedScrollView, !sv.isDragging && sv.isDecelerating {
+                if let sv = observedScrollView, sv.isDragging || sv.isDecelerating {
                     updateHeld(true)
                     scheduleDecelerationSettleWatch()
-                } else if let sv = observedScrollView, sv.isDragging {
-                    updateHeld(true)
                 } else {
                     updateHeld(false)
                 }
@@ -187,8 +189,11 @@ internal struct HandWatchRepresentable: UIViewRepresentable {
         private func scheduleDecelerationSettleWatch() {
             guard settleTask == nil else { return }
             settleTask = Task { @MainActor [weak self] in
-                // Polls ONLY while actively decelerating (zero cost at rest); releases once scroll
-                // settles or contentOffset stays silent past `silenceTimeoutSeconds`.
+                // Polls ONLY after pan end or during deceleration (zero cost at rest).
+                // Waits until `!sv.isDragging` AND (`!sv.isDecelerating || silentDuration >= silenceTimeoutSeconds`)
+                // so a zero-velocity finger lift where UIKit momentarily still reports `isDragging == true`
+                // always settles back to `isHeld = false` (P1-2). If the user grabs mid-deceleration,
+                // `handlePanState(.began)` cancels this task cleanly.
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: Self.pollIntervalNanoseconds)
                     guard !Task.isCancelled, let self else { return }
@@ -197,14 +202,8 @@ internal struct HandWatchRepresentable: UIViewRepresentable {
                         self.updateHeld(false)
                         return
                     }
-                    if sv.isDragging {
-                        // User grabbed the list mid-deceleration; stop polling and wait for pan end.
-                        self.settleTask = nil
-                        self.updateHeld(true)
-                        return
-                    }
                     let silentDuration = CACurrentMediaTime() - self.lastScrollOffsetTimestamp
-                    if !sv.isDecelerating || silentDuration >= Self.silenceTimeoutSeconds {
+                    if !sv.isDragging && (!sv.isDecelerating || silentDuration >= Self.silenceTimeoutSeconds) {
                         self.settleTask = nil
                         self.updateHeld(false)
                         return

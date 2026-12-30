@@ -84,7 +84,8 @@ public enum AttachmentStagingStore {
 }
 
 /// Zero-copy `Transferable` for `PhotosPickerItem` that streams picked media straight to a staged
-/// temporary file on disk without loading full-resolution `Data` or `UIImage` into memory.
+/// temporary file on disk without loading full-resolution `Data` or `UIImage` into memory,
+/// automatically transcoding HEIC/HEIF/non-whitelisted images to JPEG off-main via `ImageIO`.
 public struct StagedPhotoTransferable: Transferable, Sendable {
     public let stagedURL: URL
     public let filename: String
@@ -98,7 +99,19 @@ public struct StagedPhotoTransferable: Transferable, Sendable {
                 : received.file.lastPathComponent
             let dest = try AttachmentStagingStore.stageCopy(from: received.file, preferredFilename: filename)
             let mime = UTType(filenameExtension: ext)?.preferredMIMEType ?? "image/jpeg"
-            return StagedPhotoTransferable(stagedURL: dest, filename: filename, mimeType: mime)
+            let normalized = ImageUploadNormalizer.normalizeIfNeeded(
+                fileURL: dest,
+                filename: filename,
+                mimeType: mime,
+                outputDirectory: AttachmentStagingStore.stagingDirectory,
+                maxImageBytes: AttachmentPolicy.maxImageBytes,
+                deleteSourceOnTranscode: true
+            )
+            return StagedPhotoTransferable(
+                stagedURL: normalized.fileURL,
+                filename: normalized.filename,
+                mimeType: normalized.mimeType
+            )
         }
     }
 }
@@ -112,10 +125,10 @@ public struct PendingAttachmentItem: Identifiable, Equatable {
     }
 
     public let id: UUID
-    public let stagedURL: URL
-    public let filename: String
-    public let mimeType: String
-    public let byteSize: Int64
+    public var stagedURL: URL
+    public var filename: String
+    public var mimeType: String
+    public var byteSize: Int64
     public let isImage: Bool
     public var thumbnail: UIImage?
     public var state: UploadState
@@ -163,7 +176,8 @@ public struct PendingAttachmentItem: Identifiable, Equatable {
 }
 
 /// Streaming multipart uploader using `URLSession.uploadTask(with:fromFile:)` + `URLSessionTaskDelegate`
-/// progress callbacks, reusing `FairyAPIClient.buildMultipartFile` and `AuthTokenActor` 401 refresh.
+/// progress callbacks, reusing `FairyAPIClient.buildMultipartFile`, safe path-segment escaping,
+/// standard platform/timezone headers, and `AuthTokenActor` 401 single-retry refresh.
 public enum StreamingMultipartUploader {
     public static func upload(
         apiClient: FairyAPIClient,
@@ -171,8 +185,10 @@ public enum StreamingMultipartUploader {
         fileURL: URL,
         filename: String,
         mimeType: String,
+        sessionConfiguration: URLSessionConfiguration? = nil,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> AttachmentDTO {
+        let escapedBotID = try FairyAPIClient.escapePathSegment(botID)
         let boundary = "FairyBoundary-\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
         let multipartURL = try FairyAPIClient.buildMultipartFile(
             sourceFileURL: fileURL,
@@ -183,12 +199,13 @@ public enum StreamingMultipartUploader {
         )
         defer { try? FileManager.default.removeItem(at: multipartURL) }
 
-        let escapedBotID = botID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? botID
         guard var components = URLComponents(url: apiClient.baseURL, resolvingAgainstBaseURL: false) else {
             throw FairyAPIError.invalidServerURL(apiClient.baseURL.absoluteString)
         }
-        let basePath = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
-        components.path = basePath + "/v1/bots/\(escapedBotID)/attachments"
+        let basePercentPath = components.percentEncodedPath.hasSuffix("/")
+            ? String(components.percentEncodedPath.dropLast())
+            : components.percentEncodedPath
+        components.percentEncodedPath = basePercentPath + "/v1/bots/\(escapedBotID)/attachments"
         guard let endpointURL = components.url else {
             throw FairyAPIError.invalidServerURL(apiClient.baseURL.absoluteString)
         }
@@ -199,6 +216,8 @@ public enum StreamingMultipartUploader {
             multipartURL: multipartURL,
             boundary: boundary,
             accessToken: token,
+            timezoneIdentifier: apiClient.timezoneIdentifier,
+            sessionConfiguration: sessionConfiguration,
             onProgress: onProgress
         )
 
@@ -210,6 +229,8 @@ public enum StreamingMultipartUploader {
                 multipartURL: multipartURL,
                 boundary: boundary,
                 accessToken: refreshed,
+                timezoneIdentifier: apiClient.timezoneIdentifier,
+                sessionConfiguration: sessionConfiguration,
                 onProgress: onProgress
             )
         } else {
@@ -237,19 +258,36 @@ public enum StreamingMultipartUploader {
         multipartURL: URL,
         boundary: String,
         accessToken: String?,
+        timezoneIdentifier: String,
+        sessionConfiguration: URLSessionConfiguration?,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> (Data, HTTPURLResponse) {
-        var request = URLRequest(url: endpointURL)
+        var request = URLRequest(
+            url: endpointURL,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: 120
+        )
         request.httpMethod = "POST"
-        request.timeoutInterval = 120
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        request.setValue(FairyAPIClient.clientPlatformValue, forHTTPHeaderField: FairyAPIClient.clientPlatformHeader)
+        request.setValue(timezoneIdentifier, forHTTPHeaderField: FairyAPIClient.timezoneHeader)
         if let accessToken, !accessToken.isEmpty {
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         }
 
+        let config: URLSessionConfiguration
+        if let custom = sessionConfiguration {
+            config = custom
+        } else {
+            let defaultConfig = URLSessionConfiguration.default
+            defaultConfig.urlCache = nil
+            defaultConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config = defaultConfig
+        }
+
         let delegate = UploadProgressDelegate(onProgress: onProgress)
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         let (data, response) = try await session.upload(for: request, fromFile: multipartURL)
@@ -302,6 +340,8 @@ public final class AttachmentUploader: ObservableObject {
     private let uploadRunner: UploadRunner?
     private let deleteRunner: DeleteRunner?
     private var uploadTasks: [UUID: Task<Void, Never>] = [:]
+    private let stagedURLsLock = NSLock()
+    private nonisolated(unsafe) var trackedStagedURLs: [UUID: URL] = [:]
 
     public init(
         botID: String,
@@ -318,6 +358,14 @@ public final class AttachmentUploader: ObservableObject {
     deinit {
         for task in uploadTasks.values {
             task.cancel()
+        }
+        let urlsToRemove = stagedURLsLock.withLock {
+            let urls = Array(trackedStagedURLs.values)
+            trackedStagedURLs.removeAll()
+            return urls
+        }
+        for url in urlsToRemove {
+            AttachmentStagingStore.removeStagedFile(at: url)
         }
     }
 
@@ -433,15 +481,21 @@ public final class AttachmentUploader: ObservableObject {
 
         let attrs = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
         let byteSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        let isImage = Self.isImageMIME(mimeType)
+        let needsTranscode = ImageUploadNormalizer.needsTranscode(
+            fileURL: stagedURL,
+            filename: filename,
+            mimeType: mimeType
+        )
+        let isImage = Self.isImageMIME(mimeType) || needsTranscode
 
-        if let policyErr = Self.validateAttachment(mimeType: mimeType, byteSize: byteSize) {
+        if !needsTranscode, let policyErr = Self.validateAttachment(mimeType: mimeType, byteSize: byteSize) {
             AttachmentStagingStore.removeStagedFile(at: stagedURL)
             validationError = policyErr
             return nil
         }
 
         let itemID = UUID()
+        trackStagedURL(stagedURL, for: itemID)
         let item = PendingAttachmentItem(
             id: itemID,
             stagedURL: stagedURL,
@@ -455,30 +509,30 @@ public final class AttachmentUploader: ObservableObject {
         items.append(item)
         validationError = nil
 
-        if isImage {
-            Task { [weak self] in
-                let thumb = await AttachmentThumbnailGenerator.generateThumbnailAsync(
-                    from: stagedURL,
-                    maxPixelSize: AttachmentThumbnailGenerator.defaultComposerMaxPixelSize
-                )
-                guard let self, let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
-                self.items[idx].thumbnail = thumb
-            }
+        if isImage && !needsTranscode {
+            generateThumbnailAsync(for: itemID, fileURL: stagedURL)
         }
 
-        startUploadTask(for: itemID)
+        startUploadTask(for: itemID, needsNormalization: needsTranscode)
         return itemID
     }
 
     public func retry(itemID: UUID) {
         guard let idx = items.firstIndex(where: { $0.id == itemID }) else { return }
+        let item = items[idx]
+        let needsTranscode = ImageUploadNormalizer.needsTranscode(
+            fileURL: item.stagedURL,
+            filename: item.filename,
+            mimeType: item.mimeType
+        )
         items[idx].state = .uploading(0.02)
-        startUploadTask(for: itemID)
+        startUploadTask(for: itemID, needsNormalization: needsTranscode)
     }
 
     public func remove(itemID: UUID) {
         uploadTasks[itemID]?.cancel()
         uploadTasks.removeValue(forKey: itemID)
+        untrackStagedURL(for: itemID)
         guard let idx = items.firstIndex(where: { $0.id == itemID }) else { return }
         let removed = items.remove(at: idx)
         AttachmentStagingStore.removeStagedFile(at: removed.stagedURL)
@@ -506,8 +560,14 @@ public final class AttachmentUploader: ObservableObject {
         for item in items {
             AttachmentStagingStore.removeStagedFile(at: item.stagedURL)
         }
+        clearAllTrackedStagedURLs()
         items.removeAll()
         return dtos
+    }
+
+    /// Cleans up all unsent staged temporary files when leaving the chat page or resetting state.
+    public func cleanupPendingStagedFiles() {
+        cleanupAllLocalStaging()
     }
 
     public func cleanupAllLocalStaging() {
@@ -518,25 +578,109 @@ public final class AttachmentUploader: ObservableObject {
         for item in items {
             AttachmentStagingStore.removeStagedFile(at: item.stagedURL)
         }
+        let extraURLs = stagedURLsLock.withLock {
+            let urls = Array(trackedStagedURLs.values)
+            trackedStagedURLs.removeAll()
+            return urls
+        }
+        for url in extraURLs {
+            AttachmentStagingStore.removeStagedFile(at: url)
+        }
         items.removeAll()
     }
 
     // MARK: - Private Upload Execution
 
-    private func startUploadTask(for itemID: UUID) {
+    private func trackStagedURL(_ url: URL, for itemID: UUID) {
+        stagedURLsLock.withLock {
+            trackedStagedURLs[itemID] = url
+        }
+    }
+
+    private func untrackStagedURL(for itemID: UUID) {
+        stagedURLsLock.withLock {
+            _ = trackedStagedURLs.removeValue(forKey: itemID)
+        }
+    }
+
+    private func clearAllTrackedStagedURLs() {
+        stagedURLsLock.withLock {
+            trackedStagedURLs.removeAll()
+        }
+    }
+
+    private func generateThumbnailAsync(for itemID: UUID, fileURL: URL) {
+        Task { [weak self] in
+            let thumb = await AttachmentThumbnailGenerator.generateThumbnailAsync(
+                from: fileURL,
+                maxPixelSize: AttachmentThumbnailGenerator.defaultComposerMaxPixelSize
+            )
+            guard let self, let idx = self.items.firstIndex(where: { $0.id == itemID }) else { return }
+            self.items[idx].thumbnail = thumb
+        }
+    }
+
+    private func startUploadTask(for itemID: UUID, needsNormalization: Bool = false) {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
         uploadTasks[itemID]?.cancel()
 
         let botID = self.botID
         let runner = self.uploadRunner
         let client = self.session?.apiClient
-        let stagedURL = item.stagedURL
-        let filename = item.filename
-        let mimeType = item.mimeType
+        let initialURL = item.stagedURL
+        let initialFilename = item.filename
+        let initialMIME = item.mimeType
 
         uploadTasks[itemID] = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.uploadTasks.removeValue(forKey: itemID) }
+
+            var uploadURL = initialURL
+            var uploadFilename = initialFilename
+            var uploadMIME = initialMIME
+
+            if needsNormalization {
+                let normalized = await ImageUploadNormalizer.normalizeIfNeededAsync(
+                    fileURL: initialURL,
+                    filename: initialFilename,
+                    mimeType: initialMIME,
+                    outputDirectory: AttachmentStagingStore.stagingDirectory,
+                    maxImageBytes: AttachmentPolicy.maxImageBytes,
+                    deleteSourceOnTranscode: true
+                )
+                guard !Task.isCancelled else {
+                    if normalized.fileURL.standardizedFileURL != initialURL.standardizedFileURL {
+                        AttachmentStagingStore.removeStagedFile(at: normalized.fileURL)
+                    }
+                    return
+                }
+                uploadURL = normalized.fileURL
+                uploadFilename = normalized.filename
+                uploadMIME = normalized.mimeType
+
+                let updatedAttrs = try? FileManager.default.attributesOfItem(atPath: uploadURL.path)
+                let updatedSize = (updatedAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+                if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
+                    self.items[idx].stagedURL = uploadURL
+                    self.items[idx].filename = uploadFilename
+                    self.items[idx].mimeType = uploadMIME
+                    self.items[idx].byteSize = updatedSize
+                    self.trackStagedURL(uploadURL, for: itemID)
+                }
+
+                if let policyErr = Self.validateAttachment(mimeType: uploadMIME, byteSize: updatedSize) {
+                    if let idx = self.items.firstIndex(where: { $0.id == itemID }) {
+                        self.items[idx].state = .failed(policyErr)
+                    }
+                    self.validationError = policyErr
+                    return
+                }
+
+                if Self.isImageMIME(uploadMIME) {
+                    self.generateThumbnailAsync(for: itemID, fileURL: uploadURL)
+                }
+            }
 
             let progressHandler: @Sendable (Double) -> Void = { [weak self] fraction in
                 Task { @MainActor [weak self] in
@@ -550,14 +694,14 @@ public final class AttachmentUploader: ObservableObject {
             do {
                 let dto: AttachmentDTO
                 if let runner {
-                    dto = try await runner(botID, stagedURL, filename, mimeType, progressHandler)
+                    dto = try await runner(botID, uploadURL, uploadFilename, uploadMIME, progressHandler)
                 } else if let client {
                     dto = try await StreamingMultipartUploader.upload(
                         apiClient: client,
                         botID: botID,
-                        fileURL: stagedURL,
-                        filename: filename,
-                        mimeType: mimeType,
+                        fileURL: uploadURL,
+                        filename: uploadFilename,
+                        mimeType: uploadMIME,
                         onProgress: progressHandler
                     )
                 } else {

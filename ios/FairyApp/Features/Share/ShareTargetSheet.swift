@@ -208,9 +208,16 @@ public struct ShareTargetSheet: View {
 
                     Spacer(minLength: 4)
 
-                    if documentFileItems.count > 1 {
-                        Text("+\(documentFileItems.count) 个文件")
-                            .font(.system(size: 11, weight: .medium))
+                    if documentFileItems.count > 2 {
+                        Text("+\(documentFileItems.count - 2) 个文件")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
+                            .foregroundStyle(MonochromeTokens.inkSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(MonochromeTokens.surfaceSecondary))
+                    } else if documentFileItems.count == 2 {
+                        Text("共 2 个文件")
+                            .font(.system(size: 11, weight: .medium).monospacedDigit())
                             .foregroundStyle(MonochromeTokens.inkSecondary)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)

@@ -25,20 +25,45 @@ public enum AppleSpeechProviderError: Error, LocalizedError, Sendable {
 /// background audio/podcasts resume cleanly.
 public final class AppleSpeechProvider: SpeechRecognitionProvider, @unchecked Sendable {
     private let lock = NSLock()
+    private var sessionToken: UInt64 = 0
     private var audioEngine: AVAudioEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var continuation: AsyncThrowingStream<SpeechRecognitionEvent, Error>.Continuation?
     private var sessionActive = false
+    private var hardwareAudioSessionActivated = false
     private var hasRetriedCloudFallback = false
     private var activeLocaleIdentifier: String?
 
     public init() {}
 
+    deinit {
+        teardown(expectedToken: nil, cancelTask: true, finishStream: true)
+    }
+
+    internal var currentSessionToken: UInt64 {
+        lock.withLock { sessionToken }
+    }
+
+    internal func isSessionActiveForTesting() -> Bool {
+        lock.withLock { sessionActive }
+    }
+
+    /// Test hook advancing `sessionToken` and marking active without activating simulator audio hardware.
+    internal func activateSessionForTesting() -> UInt64 {
+        lock.withLock {
+            sessionToken &+= 1
+            sessionActive = true
+            hardwareAudioSessionActivated = false
+            return sessionToken
+        }
+    }
+
     public func startRecognition(
         localeIdentifier: String? = nil
     ) async throws -> AsyncThrowingStream<SpeechRecognitionEvent, Error> {
-        teardown(cancelTask: true, finishStream: true)
+        // Tear down any previous session first before allocating a fresh monotonic token.
+        teardown(expectedToken: nil, cancelTask: true, finishStream: true)
 
         let resolvedLocale: Locale
         if let localeIdentifier, !localeIdentifier.isEmpty {
@@ -54,40 +79,55 @@ public final class AppleSpeechProvider: SpeechRecognitionProvider, @unchecked Se
             throw AppleSpeechProviderError.recognizerUnavailable
         }
 
+        let token = lock.withLock { () -> UInt64 in
+            sessionToken &+= 1
+            hasRetriedCloudFallback = false
+            activeLocaleIdentifier = recognizer.locale.identifier
+            return sessionToken
+        }
+
         return AsyncThrowingStream { streamContinuation in
-            self.lock.lock()
-            self.continuation = streamContinuation
-            self.hasRetriedCloudFallback = false
-            self.activeLocaleIdentifier = recognizer.locale.identifier
-            self.lock.unlock()
+            let installed = self.lock.withLock { () -> Bool in
+                guard self.sessionToken == token else { return false }
+                self.continuation = streamContinuation
+                return true
+            }
+            guard installed else {
+                streamContinuation.finish()
+                return
+            }
 
             streamContinuation.onTermination = { [weak self] _ in
-                self?.teardown(cancelTask: true, finishStream: false)
+                self?.teardown(expectedToken: token, cancelTask: true, finishStream: false)
             }
 
             do {
                 try self.startEngineAndTask(
                     recognizer: recognizer,
-                    preferOnDevice: recognizer.supportsOnDeviceRecognition
+                    preferOnDevice: recognizer.supportsOnDeviceRecognition,
+                    token: token
                 )
             } catch {
-                self.teardown(cancelTask: true, finishStream: false)
+                self.teardown(expectedToken: token, cancelTask: true, finishStream: false)
                 streamContinuation.finish(throwing: error)
             }
         }
     }
 
     public func stopRecognition() async {
-        endAudioInputSynchronously()
+        let token = lock.withLock { sessionToken }
+        endAudioInputSynchronously(expectedToken: token)
 
-        // Allow SFSpeechRecognizer a brief window to flush final transcription before tearing down.
+        // Allow SFSpeechRecognizer a brief 140ms window to flush final transcription before tearing down,
+        // fenced by `token` so a rapid second press can never be killed by this delayed teardown (P1-1).
         try? await Task.sleep(nanoseconds: 140_000_000)
-        teardown(cancelTask: false, finishStream: true)
+        teardown(expectedToken: token, cancelTask: false, finishStream: true)
     }
 
-    private func endAudioInputSynchronously() {
-        let (engine, request) = lock.withLock {
-            (audioEngine, recognitionRequest)
+    private func endAudioInputSynchronously(expectedToken: UInt64) {
+        let (engine, request) = lock.withLock { () -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?) in
+            guard sessionToken == expectedToken else { return (nil, nil) }
+            return (audioEngine, recognitionRequest)
         }
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
@@ -99,14 +139,16 @@ public final class AppleSpeechProvider: SpeechRecognitionProvider, @unchecked Se
     }
 
     public func cancelRecognition() async {
-        teardown(cancelTask: true, finishStream: true)
+        let token = lock.withLock { sessionToken }
+        teardown(expectedToken: token, cancelTask: true, finishStream: true)
     }
 
     // MARK: - Internal Audio Pipeline
 
     private func startEngineAndTask(
         recognizer: SFSpeechRecognizer,
-        preferOnDevice: Bool
+        preferOnDevice: Bool,
+        token: UInt64
     ) throws {
         let audioSession = AVAudioSession.sharedInstance()
         try audioSession.setCategory(
@@ -131,18 +173,30 @@ public final class AppleSpeechProvider: SpeechRecognitionProvider, @unchecked Se
         }
         request.addsPunctuation = true
 
-        lock.lock()
-        self.audioEngine = engine
-        self.recognitionRequest = request
-        self.sessionActive = true
-        let streamCont = self.continuation
-        lock.unlock()
+        let boundContinuation: AsyncThrowingStream<SpeechRecognitionEvent, Error>.Continuation? = lock.withLock {
+            guard self.sessionToken == token else { return nil }
+            self.audioEngine = engine
+            self.recognitionRequest = request
+            self.sessionActive = true
+            self.hardwareAudioSessionActivated = true
+            return self.continuation
+        }
+        guard boundContinuation != nil else {
+            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            return
+        }
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak request] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self, weak request] buffer, _ in
+            guard let self else { return }
+            let cont = self.lock.withLock { () -> AsyncThrowingStream<SpeechRecognitionEvent, Error>.Continuation? in
+                guard self.sessionToken == token else { return nil }
+                return self.continuation
+            }
+            guard let cont else { return }
             request?.append(buffer)
             let level = Self.normalizedAudioLevel(from: buffer)
-            streamCont?.yield(.audioLevel(level))
+            cont.yield(.audioLevel(level))
         }
 
         engine.prepare()
@@ -152,69 +206,79 @@ public final class AppleSpeechProvider: SpeechRecognitionProvider, @unchecked Se
             guard let self else { return }
             if let result {
                 let text = result.bestTranscription.formattedString
-                self.lock.lock()
-                let cont = self.continuation
-                self.lock.unlock()
+                let cont = self.lock.withLock { () -> AsyncThrowingStream<SpeechRecognitionEvent, Error>.Continuation? in
+                    guard self.sessionToken == token else { return nil }
+                    return self.continuation
+                }
+                guard let cont else { return }
                 if result.isFinal {
-                    cont?.yield(.finalTranscript(text))
-                    self.teardown(cancelTask: false, finishStream: true)
+                    cont.yield(.finalTranscript(text))
+                    self.teardown(expectedToken: token, cancelTask: false, finishStream: true)
                 } else {
-                    cont?.yield(.partialTranscript(text))
+                    cont.yield(.partialTranscript(text))
                 }
                 return
             }
 
             if let error {
-                self.handleRecognitionError(error, wasOnDevice: preferOnDevice)
+                self.handleRecognitionError(error, wasOnDevice: preferOnDevice, token: token)
             }
         }
 
-        lock.lock()
-        self.recognitionTask = task
-        lock.unlock()
+        let keptTask = lock.withLock { () -> Bool in
+            guard self.sessionToken == token else { return false }
+            self.recognitionTask = task
+            return true
+        }
+        if !keptTask {
+            task.cancel()
+        }
     }
 
-    private func handleRecognitionError(_ error: Error, wasOnDevice: Bool) {
-        lock.lock()
-        let shouldFallback = wasOnDevice && !hasRetriedCloudFallback && continuation != nil
-        let localeID = activeLocaleIdentifier
-        if shouldFallback {
-            hasRetriedCloudFallback = true
+    private func handleRecognitionError(_ error: Error, wasOnDevice: Bool, token: UInt64) {
+        let (isCurrent, shouldFallback, localeID) = lock.withLock { () -> (Bool, Bool, String?) in
+            guard sessionToken == token else { return (false, false, nil) }
+            let retry = wasOnDevice && !hasRetriedCloudFallback && continuation != nil
+            if retry {
+                hasRetriedCloudFallback = true
+            }
+            return (true, retry, activeLocaleIdentifier)
         }
-        lock.unlock()
+        guard isCurrent else { return }
 
         if shouldFallback,
            let localeID,
            let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeID)),
            recognizer.isAvailable {
-            teardown(cancelTask: true, finishStream: false)
+            teardown(expectedToken: token, cancelTask: true, finishStream: false)
             do {
-                try startEngineAndTask(recognizer: recognizer, preferOnDevice: false)
+                try startEngineAndTask(recognizer: recognizer, preferOnDevice: false, token: token)
                 return
             } catch {
                 // Fall through to normal termination.
             }
         }
 
-        teardown(cancelTask: false, finishStream: true)
+        teardown(expectedToken: token, cancelTask: false, finishStream: true)
     }
 
-    private func teardown(cancelTask: Bool, finishStream: Bool) {
-        lock.lock()
-        let engine = audioEngine
-        let request = recognitionRequest
-        let task = recognitionTask
-        let cont = continuation
-        let wasActive = sessionActive
-
-        audioEngine = nil
-        recognitionRequest = nil
-        recognitionTask = nil
-        sessionActive = false
-        if finishStream {
-            continuation = nil
+    internal func teardown(expectedToken: UInt64?, cancelTask: Bool, finishStream: Bool) {
+        let snapshot = lock.withLock { () -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, AsyncThrowingStream<SpeechRecognitionEvent, Error>.Continuation?, Bool, UInt64)? in
+            if let expectedToken, sessionToken != expectedToken {
+                return nil
+            }
+            let result = (audioEngine, recognitionRequest, recognitionTask, continuation, hardwareAudioSessionActivated, sessionToken)
+            audioEngine = nil
+            recognitionRequest = nil
+            recognitionTask = nil
+            sessionActive = false
+            hardwareAudioSessionActivated = false
+            if finishStream {
+                continuation = nil
+            }
+            return result
         }
-        lock.unlock()
+        guard let (engine, request, task, cont, wasHardwareActive, snapshotToken) = snapshot else { return }
 
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
@@ -229,8 +293,17 @@ public final class AppleSpeechProvider: SpeechRecognitionProvider, @unchecked Se
             task?.finish()
         }
 
-        if wasActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if wasHardwareActive {
+            if Thread.isMainThread {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    if let self, self.lock.withLock({ self.sessionToken != snapshotToken }) {
+                        return
+                    }
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }
+            } else {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
 
         if finishStream {

@@ -91,6 +91,7 @@ targets:
       - package: FairyCore
       - sdk: UIKit.framework
       - sdk: UniformTypeIdentifiers.framework
+      - sdk: ImageIO.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.fairy.app.share

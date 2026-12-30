@@ -17,8 +17,8 @@ public enum ImageLightboxPresenter {
             attachments: attachments,
             initialIndex: clampedIndex,
             apiClient: apiClient,
-            onDismiss: {
-                rootVC.dismiss(animated: true)
+            onDismiss: { [weak rootVC] in
+                rootVC?.dismiss(animated: true)
             }
         )
         let host = UIHostingController(rootView: content)
@@ -165,6 +165,7 @@ private struct ZoomableLightboxPage: View {
     @State private var lastScale: CGFloat = 1.0
     @State private var panOffset: CGSize = .zero
     @State private var lastPanOffset: CGSize = .zero
+    @State private var isVerticalDismissDragging: Bool = false
 
     var body: some View {
         ZStack {
@@ -249,14 +250,22 @@ private struct ZoomableLightboxPage: View {
                         width: lastPanOffset.width + value.translation.width,
                         height: lastPanOffset.height + value.translation.height
                     )
-                } else if abs(value.translation.height) > abs(value.translation.width) {
-                    onVerticalDragChanged(value.translation.height)
+                    return
                 }
+                if !isVerticalDismissDragging {
+                    if abs(value.translation.height) > abs(value.translation.width) * 1.25 {
+                        isVerticalDismissDragging = true
+                    } else {
+                        return
+                    }
+                }
+                onVerticalDragChanged(value.translation.height)
             }
             .onEnded { value in
                 if scale > 1.05 {
                     lastPanOffset = panOffset
-                } else {
+                } else if isVerticalDismissDragging {
+                    isVerticalDismissDragging = false
                     onVerticalDragEnded(value.translation.height)
                 }
             }
