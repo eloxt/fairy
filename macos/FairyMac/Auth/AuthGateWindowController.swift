@@ -6,9 +6,13 @@ import SwiftUI
 @MainActor
 public final class AuthGateWindowController: NSWindowController {
     private let session: AppSessionController
+    private nonisolated let languageCoordinator: LanguageCoordinator
+    private var hasPresentedOnce: Bool = false
+    private nonisolated(unsafe) var languageObserverID: UUID?
 
     public init(session: AppSessionController) {
         self.session = session
+        self.languageCoordinator = session.languageCoordinator
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 600),
@@ -16,6 +20,7 @@ public final class AuthGateWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
+        window.title = session.languageCoordinator.localized("app.name")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
@@ -24,13 +29,25 @@ public final class AuthGateWindowController: NSWindowController {
         window.tabbingMode = .disallowed
         window.backgroundColor = FairyTheme.surfaceCanvasNS
         window.isReleasedWhenClosed = false
-        window.center()
 
         super.init(window: window)
 
         let rootView = AuthGateRootContainerView(session: session)
         let hostingController = NSHostingController(rootView: rootView)
         window.contentViewController = hostingController
+
+        languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
+            self?.window?.title = l10n.localized("app.name")
+        }
+    }
+
+    deinit {
+        if let observerID = languageObserverID {
+            let coordinator = languageCoordinator
+            Task { @MainActor in
+                coordinator.removeSurfaceObserver(id: observerID)
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -40,7 +57,10 @@ public final class AuthGateWindowController: NSWindowController {
 
     public func presentWindow() {
         guard let window else { return }
-        window.center()
+        if !hasPresentedOnce {
+            hasPresentedOnce = true
+            window.center()
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

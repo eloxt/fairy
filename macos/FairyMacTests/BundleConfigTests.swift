@@ -65,6 +65,12 @@ final class BundleConfigTests: XCTestCase {
             XCTAssertEqual(rep.pixelsHigh, size)
         }
 
+        let menubar1xURL = assetsURL.appendingPathComponent("MenubarTemplateIcon.imageset/menubar-template.png")
+        let menubar1xImage = try XCTUnwrap(NSImage(contentsOf: menubar1xURL))
+        let menubar1xRep = try XCTUnwrap(menubar1xImage.representations.first)
+        XCTAssertEqual(menubar1xRep.pixelsWide, 16)
+        XCTAssertEqual(menubar1xRep.pixelsHigh, 16)
+
         let menubar2xURL = assetsURL.appendingPathComponent("MenubarTemplateIcon.imageset/menubar-template@2x.png")
         let menubarImage = try XCTUnwrap(NSImage(contentsOf: menubar2xURL))
         let menubarRep = try XCTUnwrap(menubarImage.representations.first)

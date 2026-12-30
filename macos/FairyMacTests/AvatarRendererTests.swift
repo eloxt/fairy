@@ -32,6 +32,10 @@ final class AvatarRendererTests: XCTestCase {
         let renderer = BotAvatarMacMetalRenderer.shared
         await renderer.waitForShaderReady()
 
+        if renderer.device != nil {
+            XCTAssertTrue(renderer.isMetalAvailable, "Expected Metal pipeline to be available when MTLDevice exists")
+        }
+
         XCTAssertEqual(BotAvatarShape.allCases.count, 14)
         XCTAssertEqual(BotAvatarColorID.allCases.count, 11)
 

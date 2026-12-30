@@ -41,6 +41,7 @@ final class AuthSessionTests: XCTestCase {
     private final class MockKeychainBackend: KeychainStorageBackend, @unchecked Sendable {
         private let lock = NSLock()
         private var storage: [String: Data] = [:]
+        var blockDeleteForService: String?
 
         func seed(service: String, account: String, data: Data) {
             lock.lock()
@@ -62,8 +63,31 @@ final class AuthSessionTests: XCTestCase {
 
         func deleteData(service: String, account: String) throws {
             lock.lock()
+            defer { lock.unlock() }
+            if blockDeleteForService == service {
+                throw KeychainTokenStore.KeychainError.interactionNotAllowed
+            }
             storage.removeValue(forKey: "\(service)::\(account)")
-            lock.unlock()
+        }
+    }
+
+    @MainActor
+    private final class MockNetworkPathMonitor: NetworkPathMonitoring {
+        private var handler: (@MainActor (Bool) -> Void)?
+        private(set) var isStarted: Bool = false
+
+        func start(onPathUpdate: @escaping @MainActor (Bool) -> Void) {
+            isStarted = true
+            handler = onPathUpdate
+        }
+
+        func stop() {
+            isStarted = false
+            handler = nil
+        }
+
+        func emit(satisfied: Bool) {
+            handler?(satisfied)
         }
     }
 
@@ -134,7 +158,7 @@ final class AuthSessionTests: XCTestCase {
         }
 
         let tokenStore = InMemoryTokenStore()
-        let lang = LanguageCoordinator(defaults: defaults, syncSharedStore: false, preferredLanguagesProvider: { ["en"] })
+        let lang = LanguageCoordinator(defaults: defaults, preferredLanguagesProvider: { ["en"] })
         lang.setPreference(.zhCN)
 
         let session = AppSessionController(
@@ -143,7 +167,8 @@ final class AuthSessionTests: XCTestCase {
             languageCoordinator: lang,
             transport: transport,
             serverURL: "https://fairy.eloxt.cn",
-            isDebugBuild: true
+            isDebugBuild: true,
+            enableNetworkMonitor: false
         )
 
         try await session.login(email: "alice@fairy.test", password: "password123")
@@ -159,6 +184,7 @@ final class AuthSessionTests: XCTestCase {
         let recorded = await transport.requests
         let loginReq = try XCTUnwrap(recorded.first(where: { $0.url.path == "/v1/auth/login" }))
         XCTAssertEqual(loginReq.headers["Accept-Language"], "zh-CN")
+        XCTAssertEqual(loginReq.headers["X-Fairy-Client-Platform"], "macos")
         let decodedLogin = try FairyJSON.decoder.decode(LoginRequest.self, from: try XCTUnwrap(loginReq.body))
         XCTAssertEqual(decodedLogin.platform, .macos)
     }
@@ -196,13 +222,14 @@ final class AuthSessionTests: XCTestCase {
         }
 
         let tokenStore = InMemoryTokenStore()
-        let lang = LanguageCoordinator(defaults: defaults, syncSharedStore: false)
+        let lang = LanguageCoordinator(defaults: defaults)
         let session = AppSessionController(
             tokenStore: tokenStore,
             defaults: defaults,
             languageCoordinator: lang,
             transport: transport,
-            isDebugBuild: true
+            isDebugBuild: true,
+            enableNetworkMonitor: false
         )
 
         let regResp = try await session.register(
@@ -244,13 +271,14 @@ final class AuthSessionTests: XCTestCase {
         }
 
         let tokenStore = InMemoryTokenStore()
-        let lang = LanguageCoordinator(defaults: defaults, syncSharedStore: false)
+        let lang = LanguageCoordinator(defaults: defaults)
         let session = AppSessionController(
             tokenStore: tokenStore,
             defaults: defaults,
             languageCoordinator: lang,
             transport: transport,
-            isDebugBuild: true
+            isDebugBuild: true,
+            enableNetworkMonitor: false
         )
 
         // Login returning HTTP 403 ERR_ACCOUNT_DISABLED routes to .accountGate(.disabled).
@@ -311,14 +339,15 @@ final class AuthSessionTests: XCTestCase {
         }
 
         let tokenStore = InMemoryTokenStore()
-        let lang = LanguageCoordinator(defaults: defaults, syncSharedStore: false)
+        let lang = LanguageCoordinator(defaults: defaults)
         let session = AppSessionController(
             tokenStore: tokenStore,
             defaults: defaults,
             languageCoordinator: lang,
             transport: transport,
             connectorIconsCacheDirectory: tempCacheDir,
-            isDebugBuild: true
+            isDebugBuild: true,
+            enableNetworkMonitor: false
         )
 
         try await session.login(email: "alice@fairy.test", password: "password123")
@@ -351,7 +380,7 @@ final class AuthSessionTests: XCTestCase {
         }
 
         let tokenStore = InMemoryTokenStore()
-        let lang = LanguageCoordinator(defaults: defaults, syncSharedStore: false)
+        let lang = LanguageCoordinator(defaults: defaults)
 
         // First launch signs in and caches the user profile.
         let initialSession = AppSessionController(
@@ -359,7 +388,8 @@ final class AuthSessionTests: XCTestCase {
             defaults: defaults,
             languageCoordinator: lang,
             transport: transport,
-            isDebugBuild: true
+            isDebugBuild: true,
+            enableNetworkMonitor: false
         )
         try await initialSession.login(email: "alice@fairy.test", password: "password123")
         XCTAssertEqual(initialSession.rootRoute, .main)
@@ -373,7 +403,8 @@ final class AuthSessionTests: XCTestCase {
             defaults: defaults,
             languageCoordinator: lang,
             transport: transport,
-            isDebugBuild: true
+            isDebugBuild: true,
+            enableNetworkMonitor: false
         )
         await coldLaunchSession.restoreSessionIfPossible()
         XCTAssertEqual(coldLaunchSession.rootRoute, .main)
@@ -407,9 +438,10 @@ final class AuthSessionTests: XCTestCase {
         let releaseSession = AppSessionController(
             tokenStore: InMemoryTokenStore(),
             defaults: defaults,
-            languageCoordinator: LanguageCoordinator(defaults: defaults, syncSharedStore: false),
+            languageCoordinator: LanguageCoordinator(defaults: defaults),
             serverURL: "https://override.example.com",
-            isDebugBuild: false
+            isDebugBuild: false,
+            enableNetworkMonitor: false
         )
         XCTAssertEqual(releaseSession.serverURLString, "https://fairy.eloxt.cn")
         let updated = try releaseSession.updateServerURL("http://127.0.0.1:8080")
@@ -417,7 +449,7 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(releaseSession.serverURLString, "https://fairy.eloxt.cn")
     }
 
-    func testKeychainTokenStoreUsesPrimaryServiceAndFallsBackReadOnlyToLegacyFairyService() async throws {
+    func testKeychainTokenStoreMigratesMyGoRefreshTokenAndPreventsResurrectionAfterClear() async throws {
         let backend = MockKeychainBackend()
         let store = KeychainTokenStore(
             service: KeychainTokenStore.primaryService,
@@ -430,14 +462,19 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(store.service, "com.eloxt.fairy")
         XCTAssertEqual(store.legacyFallbackService, "fairy")
 
-        // Seed legacy MyGo refresh token under service "fairy" -> read-only fallback succeeds.
+        // Seed exact MyGo desktop Keychain account key "fairyrefresh_token" (plus secondary fallback key).
         backend.seed(
             service: "fairy",
             account: KeychainTokenStore.legacyRefreshAccount,
-            data: Data("legacy-refresh-token-123".utf8)
+            data: Data("secondary-legacy-token".utf8)
+        )
+        backend.seed(
+            service: "fairy",
+            account: KeychainTokenStore.legacyMyGoRefreshAccount,
+            data: Data("mygo-refresh-token-123".utf8)
         )
         let migrated = try await store.load()
-        XCTAssertEqual(migrated?.refreshToken, "legacy-refresh-token-123")
+        XCTAssertEqual(migrated?.refreshToken, "mygo-refresh-token-123")
         XCTAssertEqual(migrated?.deviceID, "dev-mac-1")
 
         // Saving writes to primary service "com.eloxt.fairy" and takes precedence over legacy.
@@ -454,9 +491,228 @@ final class AuthSessionTests: XCTestCase {
         XCTAssertEqual(loadedPrimary?.accessToken, "new-acc")
         XCTAssertNotNil(try backend.readData(service: "com.eloxt.fairy", account: "session:https://fairy.eloxt.cn"))
 
-        // Clear removes primary entry without mutating legacy read-only entry.
+        // Clear removes primary + legacy keys and writes persistent tombstone.
         try await store.clear()
         XCTAssertNil(try backend.readData(service: "com.eloxt.fairy", account: "session:https://fairy.eloxt.cn"))
-        XCTAssertNotNil(try backend.readData(service: "fairy", account: KeychainTokenStore.legacyRefreshAccount))
+        XCTAssertNil(try backend.readData(service: "fairy", account: KeychainTokenStore.legacyMyGoRefreshAccount))
+        XCTAssertNil(try backend.readData(service: "fairy", account: KeychainTokenStore.legacyRefreshAccount))
+
+        // Cold restart with brand-new KeychainTokenStore must return nil (never resurrect legacy).
+        let restartedStore = KeychainTokenStore(
+            service: KeychainTokenStore.primaryService,
+            legacyFallbackService: KeychainTokenStore.legacyService,
+            account: "session:https://fairy.eloxt.cn",
+            fallbackDeviceID: "dev-mac-1",
+            backend: backend
+        )
+        let afterRestart = try await restartedStore.load()
+        XCTAssertNil(afterRestart)
+
+        // Even if macOS Keychain ACL blocks deleting legacy "fairy", tombstone still blocks resurrection.
+        let aclBackend = MockKeychainBackend()
+        aclBackend.blockDeleteForService = "fairy"
+        aclBackend.seed(
+            service: "fairy",
+            account: KeychainTokenStore.legacyMyGoRefreshAccount,
+            data: Data("acl-locked-mygo-token".utf8)
+        )
+        let aclStore1 = KeychainTokenStore(
+            service: KeychainTokenStore.primaryService,
+            legacyFallbackService: KeychainTokenStore.legacyService,
+            account: "session:https://fairy.eloxt.cn",
+            fallbackDeviceID: "dev-mac-2",
+            backend: aclBackend
+        )
+        let firstLoad = try await aclStore1.load()
+        XCTAssertEqual(firstLoad?.refreshToken, "acl-locked-mygo-token")
+        try await aclStore1.clear()
+        // Legacy key still physically exists due to ACL block, yet new store MUST NOT resurrect it.
+        XCTAssertNotNil(try aclBackend.readData(service: "fairy", account: KeychainTokenStore.legacyMyGoRefreshAccount))
+        let aclStore2 = KeychainTokenStore(
+            service: KeychainTokenStore.primaryService,
+            legacyFallbackService: KeychainTokenStore.legacyService,
+            account: "session:https://fairy.eloxt.cn",
+            fallbackDeviceID: "dev-mac-2",
+            backend: aclBackend
+        )
+        let resurrected = try await aclStore2.load()
+        XCTAssertNil(resurrected)
+    }
+
+    @MainActor
+    func testExpiredAccessTokenOfflineColdLaunchPreservesKeychainAndDoesNotKickToAuth() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let activeUser = makeUser(id: "u-expired-offline", status: .active)
+        let authBody = try makeEnvelopeData(makeAuthResponse(user: activeUser))
+        let meBody = try makeEnvelopeData(MeResponse(user: activeUser, activeModelSupportsVision: true))
+
+        let transport = MockHTTPTransport { req in
+            switch req.url.path {
+            case "/v1/auth/login": return HTTPResponse(statusCode: 200, body: authBody)
+            case "/v1/auth/me": return HTTPResponse(statusCode: 200, body: meBody)
+            default: return HTTPResponse(statusCode: 404)
+            }
+        }
+
+        let tokenStore = InMemoryTokenStore()
+        let lang = LanguageCoordinator(defaults: defaults)
+        let initialSession = AppSessionController(
+            tokenStore: tokenStore,
+            defaults: defaults,
+            languageCoordinator: lang,
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await initialSession.login(email: "alice@fairy.test", password: "password123")
+
+        // Simulate >15m elapsed: stored access token is now expired, refresh token still valid.
+        let expiredCreds = AuthCredentials(
+            accessToken: "expired-acc-token",
+            accessExpiresAt: Date().addingTimeInterval(-1800),
+            refreshToken: "valid-ref-token",
+            refreshExpiresAt: Date().addingTimeInterval(86400 * 30),
+            deviceID: "dev-mac-1",
+            userID: activeUser.id
+        )
+        try await tokenStore.save(expiredCreds)
+
+        // Offline cold launch: POST /v1/auth/refresh fails with transport error.
+        await transport.setHandler { _ in
+            throw FairyAPIError.transportError("The Internet connection appears to be offline.")
+        }
+        let coldSession = AppSessionController(
+            tokenStore: tokenStore,
+            defaults: defaults,
+            languageCoordinator: lang,
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        await coldSession.restoreSessionIfPossible()
+
+        XCTAssertEqual(coldSession.rootRoute, .main)
+        XCTAssertTrue(coldSession.isAuthenticated)
+        XCTAssertTrue(coldSession.isOfflineSession)
+        // Stored credentials MUST still be intact in tokenStore.
+        let preserved = try await tokenStore.load()
+        XCTAssertEqual(preserved, expiredCreds)
+    }
+
+    @MainActor
+    func testRefreshReturningHTTP403DisabledAndRejectedRoutesToAccountGate() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let disabledBody = try makeAPIErrorData(code: "ERR_ACCOUNT_DISABLED", message: "Account disabled")
+        let rejectedBody = try makeAPIErrorData(code: "ERR_ACCOUNT_REJECTED", message: "Account rejected")
+
+        for (expectedStatus, body) in [(UserStatus.disabled, disabledBody), (UserStatus.rejected, rejectedBody)] {
+            let expiredCreds = AuthCredentials(
+                accessToken: "expired-acc",
+                accessExpiresAt: Date().addingTimeInterval(-1800),
+                refreshToken: "ref-token",
+                refreshExpiresAt: Date().addingTimeInterval(86400),
+                deviceID: "dev-mac-1",
+                userID: "u-gate"
+            )
+            let tokenStore = InMemoryTokenStore(initial: expiredCreds)
+            let transport = MockHTTPTransport { req in
+                if req.url.path == "/v1/auth/refresh" {
+                    return HTTPResponse(statusCode: 403, body: body)
+                }
+                return HTTPResponse(statusCode: 401)
+            }
+            let session = AppSessionController(
+                tokenStore: tokenStore,
+                defaults: defaults,
+                languageCoordinator: LanguageCoordinator(defaults: defaults),
+                transport: transport,
+                isDebugBuild: true,
+                enableNetworkMonitor: false
+            )
+
+            await session.restoreSessionIfPossible()
+            XCTAssertEqual(session.rootRoute, .accountGate(expectedStatus))
+            let remaining = try await tokenStore.load()
+            XCTAssertNil(remaining)
+
+            // Also verify refresh sent macos client platform header & body.
+            let recordedRequests = await transport.requests
+            let refreshReq = try XCTUnwrap(recordedRequests.first(where: { $0.url.path == "/v1/auth/refresh" }))
+            XCTAssertEqual(refreshReq.headers["X-Fairy-Client-Platform"], "macos")
+            let decoded = try FairyJSON.decoder.decode(RefreshRequest.self, from: try XCTUnwrap(refreshReq.body))
+            XCTAssertEqual(decoded.platform, .macos)
+        }
+    }
+
+    @MainActor
+    func testNetworkPathMonitorRecoveryAutomaticallyReverifiesOfflineSession() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let activeUser = makeUser(id: "u-net-rec", status: .active)
+        let authBody = try makeEnvelopeData(makeAuthResponse(user: activeUser))
+        let meBody = try makeEnvelopeData(MeResponse(user: activeUser, activeModelSupportsVision: true))
+
+        let transport = MockHTTPTransport { req in
+            switch req.url.path {
+            case "/v1/auth/login": return HTTPResponse(statusCode: 200, body: authBody)
+            case "/v1/auth/me": return HTTPResponse(statusCode: 200, body: meBody)
+            default: return HTTPResponse(statusCode: 404)
+            }
+        }
+        let tokenStore = InMemoryTokenStore()
+        let lang = LanguageCoordinator(defaults: defaults)
+        let initialSession = AppSessionController(
+            tokenStore: tokenStore,
+            defaults: defaults,
+            languageCoordinator: lang,
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: false
+        )
+        try await initialSession.login(email: "alice@fairy.test", password: "password123")
+
+        // Cold launch offline with injectable mock NWPathMonitor.
+        await transport.setHandler { _ in
+            throw FairyAPIError.transportError("offline")
+        }
+        let mockMonitor = MockNetworkPathMonitor()
+        let session = AppSessionController(
+            tokenStore: tokenStore,
+            defaults: defaults,
+            languageCoordinator: lang,
+            transport: transport,
+            isDebugBuild: true,
+            enableNetworkMonitor: true,
+            networkMonitor: mockMonitor
+        )
+        session.startNetworkMonitoring()
+        XCTAssertTrue(mockMonitor.isStarted)
+        await session.restoreSessionIfPossible()
+        XCTAssertEqual(session.rootRoute, .main)
+        XCTAssertTrue(session.isOfflineSession)
+
+        // Simulate path offline -> online transition once network returns.
+        mockMonitor.emit(satisfied: false)
+        await transport.setHandler { req in
+            if req.url.path == "/v1/auth/me" {
+                return HTTPResponse(statusCode: 200, body: meBody)
+            }
+            return HTTPResponse(statusCode: 404)
+        }
+        mockMonitor.emit(satisfied: true)
+
+        // Yield to let the triggered @MainActor recovery Task finish.
+        for _ in 0..<20 where session.isOfflineSession {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(session.isOfflineSession)
+        XCTAssertEqual(session.rootRoute, .main)
+        session.stopNetworkMonitoring()
+        XCTAssertFalse(mockMonitor.isStarted)
     }
 }

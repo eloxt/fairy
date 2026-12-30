@@ -118,3 +118,20 @@ schemes:
       config: Debug
     archive:
       config: Release
+  FairyMac:
+    build:
+      targets:
+        Fairy: all
+        FairyMacTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - name: FairyMacTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

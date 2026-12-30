@@ -8,8 +8,8 @@ public extension Notification.Name {
 }
 
 /// `@MainActor @Observable` zero-restart bilingual coordinator for FairyMac.
-/// - Binds strictly to `UserDefaults.standard` (never `group.com.fairy.app`) via `FairyLanguageStore(defaults:)`,
-///   and mirrors the selection into `FairyLanguageStore.shared.preference` for shared `FairyCore` helpers.
+/// - Binds strictly to `UserDefaults.standard` (or injected defaults) via `FairyLanguageStore(defaults:)`.
+///   Never writes to `FairyLanguageStore.shared` (`group.com.fairy.app`) on non-sandboxed macOS.
 /// - Resolves strings from the app bundle's dynamic `.lproj` sub-bundle first (compiled `Localizable.xcstrings`),
 ///   falling back seamlessly to `FairyCore.FairyL10n`.
 /// - Broadcasts live updates across all 5 macOS host surfaces (main window, popout windows, QuickChat,
@@ -27,7 +27,6 @@ public final class LanguageCoordinator {
 
     public let store: FairyLanguageStore
     public let bundle: Bundle
-    private let syncSharedStore: Bool
 
     public private(set) var preference: FairyLanguagePreference
     public private(set) var locale: Locale
@@ -46,7 +45,6 @@ public final class LanguageCoordinator {
     public init(
         defaults: UserDefaults = .standard,
         bundle: Bundle = .main,
-        syncSharedStore: Bool = true,
         preferredLanguagesProvider: @escaping @Sendable () -> [String] = { Locale.preferredLanguages }
     ) {
         let languageStore = FairyLanguageStore(
@@ -55,26 +53,18 @@ public final class LanguageCoordinator {
         )
         self.store = languageStore
         self.bundle = bundle
-        self.syncSharedStore = syncSharedStore
 
         let initialPref = languageStore.preference
         self.preference = initialPref
         self.resolvedBundleCode = languageStore.resolvedBundleCode
         self.acceptLanguageHeader = languageStore.resolvedAPILocale
         self.locale = languageStore.effectiveLocale
-
-        if syncSharedStore {
-            FairyLanguageStore.shared.preference = initialPref
-        }
     }
 
     /// Switches UI language immediately with zero process restart, updating `locale`,
     /// `acceptLanguageHeader`, `revision`, and broadcasting to all registered surfaces.
     public func setPreference(_ newPreference: FairyLanguagePreference) {
         store.preference = newPreference
-        if syncSharedStore {
-            FairyLanguageStore.shared.preference = newPreference
-        }
 
         preference = newPreference
         resolvedBundleCode = store.resolvedBundleCode

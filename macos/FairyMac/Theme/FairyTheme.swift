@@ -366,6 +366,7 @@ public struct FairyFocusRingModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
         content
+            .focusEffectDisabled()
             .overlay(
                 shape
                     .strokeBorder(strokeColor, lineWidth: FairyTheme.Metrics.focusRingLineWidth)
@@ -424,33 +425,35 @@ public extension View {
 
 // MARK: - Layer 1 Native Sidebar Material with Reduce Transparency Fallback
 
-/// Native AppKit `NSVisualEffectView(.sidebar, .behindWindow)` that automatically degrades
-/// to `FairyTheme.surfaceSidebarFallbackNS` (`#F3F3F5` / `#0F0F10`) under Reduce Transparency.
-public struct FairySidebarVisualEffectBackground: NSViewRepresentable {
+/// Native AppKit `NSVisualEffectView(.sidebar, .behindWindow)` that dynamically reacts
+/// to `@Environment(\.accessibilityReduceTransparency)` and Light/Dark appearance switches
+/// without freezing a static `cgColor`.
+public struct FairySidebarVisualEffectBackground: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     public init() {}
 
-    public func makeNSView(context: Context) -> NSVisualEffectView {
+    public var body: some View {
+        if reduceTransparency {
+            FairyTheme.surfaceSidebarFallback
+        } else {
+            SidebarVisualEffectRepresentable()
+        }
+    }
+}
+
+private struct SidebarVisualEffectRepresentable: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = .sidebar
         view.blendingMode = .behindWindow
         view.state = .followsWindowActiveState
-        applyTransparencyPreference(to: view)
         return view
     }
 
-    public func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        applyTransparencyPreference(to: nsView)
-    }
-
-    private func applyTransparencyPreference(to view: NSVisualEffectView) {
-        if FairyAccessibility.shouldReduceTransparency {
-            view.state = .inactive
-            view.wantsLayer = true
-            view.layer?.backgroundColor = FairyTheme.surfaceSidebarFallbackNS.cgColor
-        } else {
-            view.state = .followsWindowActiveState
-            view.wantsLayer = true
-            view.layer?.backgroundColor = nil
-        }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .sidebar
+        nsView.blendingMode = .behindWindow
+        nsView.state = .followsWindowActiveState
     }
 }

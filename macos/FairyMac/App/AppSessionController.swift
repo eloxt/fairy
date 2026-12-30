@@ -1,6 +1,43 @@
 import FairyCore
 import Foundation
+import Network
 import Observation
+
+/// Abstraction over `Network.NWPathMonitor` so offline->online session recovery
+/// can be verified deterministically in unit tests without flaky OS network hooks.
+@MainActor
+public protocol NetworkPathMonitoring: AnyObject {
+    func start(onPathUpdate: @escaping @MainActor (Bool) -> Void)
+    func stop()
+}
+
+/// Production `Network.NWPathMonitor` adapter forwarding reachability updates to `@MainActor`.
+@MainActor
+public final class SystemNetworkPathMonitor: NetworkPathMonitoring {
+    private let queue = DispatchQueue(label: "com.eloxt.fairy.network.path-monitor", qos: .utility)
+    private var monitor: NWPathMonitor?
+
+    public init() {}
+
+    public func start(onPathUpdate: @escaping @MainActor (Bool) -> Void) {
+        stop()
+        let nwMonitor = NWPathMonitor()
+        nwMonitor.pathUpdateHandler = { path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor in
+                onPathUpdate(satisfied)
+            }
+        }
+        nwMonitor.start(queue: queue)
+        monitor = nwMonitor
+    }
+
+    public func stop() {
+        monitor?.pathUpdateHandler = nil
+        monitor?.cancel()
+        monitor = nil
+    }
+}
 
 /// Three-state top-level navigation route for FairyMac (`auth` -> `accountGate` -> `main`).
 public enum FairyMacRootRoute: Equatable, Sendable {
@@ -24,7 +61,7 @@ public final class AppSessionController {
 
     private static let serverURLDefaultsKey = "com.eloxt.fairy.serverURL"
     private static let deviceIDDefaultsKey = "com.eloxt.fairy.deviceID"
-    private static let cachedUserDefaultsKey = "com.eloxt.fairy.cachedUser.v1"
+    private static let cachedUserDefaultsKeyPrefix = "com.eloxt.fairy.cachedUser.v1."
     private static let cachedUserEmailKeyPrefix = "com.eloxt.fairy.cachedUserEmail."
 
     public private(set) var isAuthenticated: Bool = false
@@ -76,6 +113,10 @@ public final class AppSessionController {
     private let usesCustomTokenStore: Bool
     private let connectorIconsCacheDirectory: URL
     private let isDebugBuild: Bool
+    private let enableNetworkMonitor: Bool
+    private let networkMonitor: (any NetworkPathMonitoring)?
+    private var lastKnownNetworkSatisfied: Bool?
+    private var isMonitoringNetwork: Bool = false
     private var sessionGeneration: UInt64 = 0
     private var cachedDeviceID: String?
 
@@ -99,7 +140,9 @@ public final class AppSessionController {
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         serverURL: String? = nil,
         connectorIconsCacheDirectory: URL? = nil,
-        isDebugBuild: Bool? = nil
+        isDebugBuild: Bool? = nil,
+        enableNetworkMonitor: Bool = true,
+        networkMonitor: (any NetworkPathMonitoring)? = nil
     ) {
         let resolvedDebug: Bool
         if let isDebugBuild {
@@ -116,6 +159,14 @@ public final class AppSessionController {
         self.transport = transport
         self.languageCoordinator = languageCoordinator ?? LanguageCoordinator(defaults: defaults)
         self.appearancePreference = AppAppearanceController.loadSaved(defaults: defaults)
+        self.enableNetworkMonitor = enableNetworkMonitor
+        if let networkMonitor {
+            self.networkMonitor = networkMonitor
+        } else if enableNetworkMonitor {
+            self.networkMonitor = SystemNetworkPathMonitor()
+        } else {
+            self.networkMonitor = nil
+        }
 
         let envURL = resolvedDebug ? Self.resolveEnvironmentServerURL() : nil
         let storedURL = resolvedDebug ? defaults.string(forKey: Self.serverURLDefaultsKey) : nil
@@ -238,6 +289,35 @@ public final class AppSessionController {
         FairyErrorLocalizer.localize(error, locale: languageCoordinator.resolvedBundleCode)
     }
 
+    // MARK: - Network Reachability Recovery (`NWPathMonitor`)
+
+    public func startNetworkMonitoring() {
+        guard enableNetworkMonitor, !isMonitoringNetwork, let networkMonitor else { return }
+        isMonitoringNetwork = true
+        networkMonitor.start { [weak self] isSatisfied in
+            self?.handleNetworkReachabilityUpdate(isSatisfied: isSatisfied)
+        }
+    }
+
+    public func stopNetworkMonitoring() {
+        guard isMonitoringNetwork else { return }
+        isMonitoringNetwork = false
+        networkMonitor?.stop()
+    }
+
+    private func handleNetworkReachabilityUpdate(isSatisfied: Bool) {
+        let previous = lastKnownNetworkSatisfied
+        lastKnownNetworkSatisfied = isSatisfied
+
+        guard isSatisfied else { return }
+        // Trigger automatic re-verification when recovering from offline (either path transition or offline session).
+        if previous == false || isOfflineSession {
+            Task { @MainActor [weak self] in
+                await self?.handleForegroundRecovery()
+            }
+        }
+    }
+
     // MARK: - Cold Start Restore & Foreground Recovery
 
     /// Silently loads saved credentials and verifies them via `GET /v1/auth/me`.
@@ -326,6 +406,7 @@ public final class AppSessionController {
     public func login(email: String, password: String) async throws {
         let client = try ensureAPIClient()
         await client.installDefaultRefreshHandler()
+        let expectedGen = sessionGeneration
         blockedAccountGateStatus = nil
         blockedAccountEmail = nil
         isOfflineSession = false
@@ -336,6 +417,7 @@ public final class AppSessionController {
                 LoginRequest(email: email, password: password, deviceID: deviceID, platform: .macos)
             )
         } catch {
+            guard sessionGeneration == expectedGen else { return }
             if let gateStatus = Self.accountGateStatus(for: error) {
                 await routeToBlockedAccountGate(
                     gateStatus,
@@ -346,8 +428,10 @@ public final class AppSessionController {
             throw error
         }
 
+        guard sessionGeneration == expectedGen else { return }
         applyVerifiedUser(resp.user, supportsVision: activeModelSupportsVision)
         if resp.user.status == .active, let me = try? await client.getMe() {
+            guard sessionGeneration == expectedGen else { return }
             applyVerifiedUser(me.user, supportsVision: me.activeModelSupportsVision)
         }
     }
@@ -411,6 +495,7 @@ public final class AppSessionController {
             await performLocalCleanupOnAuthFailure()
             throw FairyAPIError.unauthorized
         } catch {
+            guard sessionGeneration == expectedGen else { return .pending }
             if let gateStatus = Self.accountGateStatus(for: error),
                gateStatus == .disabled || gateStatus == .rejected {
                 let preservedEmail = currentUser?.email ?? blockedAccountEmail ?? cachedUserEmail(for: effectiveUserID)
@@ -464,7 +549,8 @@ public final class AppSessionController {
             baseURLString: serverURLString,
             transport: transport,
             authActor: authActor,
-            languageProvider: { languageStore.resolvedAPILocale }
+            languageProvider: { languageStore.resolvedAPILocale },
+            clientPlatform: .macos
         )
     }
 
@@ -507,7 +593,7 @@ public final class AppSessionController {
         blockedAccountEmail = nil
         activeModelSupportsVision = false
 
-        defaults.removeObject(forKey: Self.cachedUserDefaultsKey)
+        defaults.removeObject(forKey: cachedUserDefaultsKey)
         if let userID, !userID.isEmpty {
             defaults.removeObject(forKey: Self.cachedUserEmailKey(forUserID: userID))
         }
@@ -528,9 +614,13 @@ public final class AppSessionController {
         try? fm.removeItem(at: connectorIconsCacheDirectory)
     }
 
+    private var cachedUserDefaultsKey: String {
+        "\(Self.cachedUserDefaultsKeyPrefix)\(KeychainTokenStore.accountKey(forServerURL: serverURLString))"
+    }
+
     private func persistCachedUser(_ user: UserDTO) {
         if let data = try? FairyJSON.encoder.encode(user) {
-            defaults.set(data, forKey: Self.cachedUserDefaultsKey)
+            defaults.set(data, forKey: cachedUserDefaultsKey)
         }
         let trimmedEmail = user.email.trimmingCharacters(in: .whitespacesAndNewlines)
         if !user.id.isEmpty && !trimmedEmail.isEmpty {
@@ -539,7 +629,7 @@ public final class AppSessionController {
     }
 
     private func loadCachedUser(matchingUserID expectedUserID: String) -> UserDTO? {
-        guard let data = defaults.data(forKey: Self.cachedUserDefaultsKey),
+        guard let data = defaults.data(forKey: cachedUserDefaultsKey),
               let decoded = try? FairyJSON.decoder.decode(UserDTO.self, from: data) else {
             return nil
         }

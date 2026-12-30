@@ -297,6 +297,7 @@ public final class BotAvatarMacMetalRenderer: @unchecked Sendable {
         let pixelSize = max(1, Int((params.canvasDip * scale).rounded()))
 
         if let device, let commandQueue, pipelineState != nil {
+            let usesManagedStorage = !device.hasUnifiedMemory
             let texDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .bgra8Unorm,
                 width: pixelSize,
@@ -304,7 +305,7 @@ public final class BotAvatarMacMetalRenderer: @unchecked Sendable {
                 mipmapped: false
             )
             texDesc.usage = [.renderTarget, .shaderRead]
-            texDesc.storageMode = .shared
+            texDesc.storageMode = usesManagedStorage ? .managed : .shared
 
             if let texture = device.makeTexture(descriptor: texDesc),
                let commandBuffer = commandQueue.makeCommandBuffer() {
@@ -322,6 +323,10 @@ public final class BotAvatarMacMetalRenderer: @unchecked Sendable {
                     ))
                     encode(into: encoder, params: params, pixelScale: scale)
                     encoder.endEncoding()
+                }
+                if usesManagedStorage, let blit = commandBuffer.makeBlitCommandEncoder() {
+                    blit.synchronize(resource: texture)
+                    blit.endEncoding()
                 }
                 commandBuffer.commit()
                 commandBuffer.waitUntilCompleted()

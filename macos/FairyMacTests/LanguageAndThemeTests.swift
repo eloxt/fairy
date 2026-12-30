@@ -22,7 +22,6 @@ final class LanguageAndThemeTests: XCTestCase {
         let coordinator = LanguageCoordinator(
             defaults: defaults,
             bundle: hostBundle,
-            syncSharedStore: false,
             preferredLanguagesProvider: { ["en-US"] }
         )
 

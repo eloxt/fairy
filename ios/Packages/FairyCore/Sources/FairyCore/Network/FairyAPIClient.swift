@@ -11,6 +11,7 @@ public final class FairyAPIClient: Sendable {
     public let transport: any HTTPTransport
     public let authActor: AuthTokenActor
     public let timezoneIdentifier: String
+    public let clientPlatform: DevicePlatform
     private let languageProvider: @Sendable () -> String
 
     public init(
@@ -19,6 +20,7 @@ public final class FairyAPIClient: Sendable {
         authActor: AuthTokenActor,
         timezoneIdentifier: String = TimeZone.current.identifier,
         languageProvider: @escaping @Sendable () -> String = { FairyLanguageStore.shared.resolvedAPILocale },
+        clientPlatform: DevicePlatform = .ios,
         allowInsecureRemoteHTTP: Bool = false
     ) throws {
         self.baseURL = try ServerURLValidator.validateAndNormalize(
@@ -28,6 +30,7 @@ public final class FairyAPIClient: Sendable {
         self.transport = transport
         self.authActor = authActor
         self.timezoneIdentifier = timezoneIdentifier
+        self.clientPlatform = clientPlatform
         self.languageProvider = languageProvider
     }
 
@@ -36,11 +39,12 @@ public final class FairyAPIClient: Sendable {
         let baseURL = self.baseURL
         let transport = self.transport
         let tz = self.timezoneIdentifier
+        let platform = self.clientPlatform
         let languageProvider = self.languageProvider
         await authActor.setRefreshHandler { refreshToken, deviceID in
             let url = try Self.makeEndpointURL(baseURL: baseURL, path: "/v1/auth/refresh")
             let body = try FairyJSON.encoder.encode(
-                RefreshRequest(refreshToken: refreshToken, deviceID: deviceID, platform: .ios)
+                RefreshRequest(refreshToken: refreshToken, deviceID: deviceID, platform: platform)
             )
             let req = HTTPRequest(
                 method: "POST",
@@ -49,7 +53,7 @@ public final class FairyAPIClient: Sendable {
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                     Self.acceptLanguageHeader: FairyLanguagePreference.normalizeAPILocale(languageProvider()),
-                    Self.clientPlatformHeader: Self.clientPlatformValue,
+                    Self.clientPlatformHeader: platform.rawValue,
                     Self.timezoneHeader: tz,
                 ],
                 body: body
@@ -110,7 +114,9 @@ public final class FairyAPIClient: Sendable {
     /// and unconditionally wipes local credentials even if the server request fails or is offline.
     public func logout(pushToken: String? = nil) async throws {
         let creds = try? await authActor.currentCredentials()
-        _ = try? await deletePushToken(DeletePushTokenRequest(platform: .ios, pushToken: pushToken))
+        if clientPlatform == .ios || pushToken != nil {
+            _ = try? await deletePushToken(DeletePushTokenRequest(platform: .ios, pushToken: pushToken))
+        }
         let req = LogoutRequest(refreshToken: creds?.refreshToken, allDevices: false)
         do {
             let _: OKResponse = try await requestJSON(method: "POST", path: "/v1/auth/logout", body: req, authenticated: true)
@@ -122,7 +128,9 @@ public final class FairyAPIClient: Sendable {
     }
 
     public func logoutAll(pushToken: String? = nil) async throws {
-        _ = try? await deletePushToken(DeletePushTokenRequest(platform: .ios, pushToken: pushToken))
+        if clientPlatform == .ios || pushToken != nil {
+            _ = try? await deletePushToken(DeletePushTokenRequest(platform: .ios, pushToken: pushToken))
+        }
         do {
             let _: OKResponse = try await requestJSON(method: "POST", path: "/v1/auth/logout-all", authenticated: true)
         } catch {
@@ -837,7 +845,7 @@ public final class FairyAPIClient: Sendable {
         var headers: [String: String] = [
             "Accept": accept,
             Self.acceptLanguageHeader: FairyLanguagePreference.normalizeAPILocale(languageProvider()),
-            Self.clientPlatformHeader: Self.clientPlatformValue,
+            Self.clientPlatformHeader: clientPlatform.rawValue,
             Self.timezoneHeader: timezoneIdentifier,
         ]
         if let accessToken, !accessToken.isEmpty {

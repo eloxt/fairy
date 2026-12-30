@@ -19,6 +19,23 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public override convenience init() {
+        if Self.isRunningUnitTests {
+            let suiteName = "com.eloxt.fairy.tests.host.\(UUID().uuidString)"
+            let isolatedDefaults = UserDefaults(suiteName: suiteName) ?? .standard
+            let isolatedLanguage = LanguageCoordinator(defaults: isolatedDefaults)
+            let isolatedSession = AppSessionController(
+                tokenStore: InMemoryTokenStore(),
+                defaults: isolatedDefaults,
+                languageCoordinator: isolatedLanguage,
+                enableNetworkMonitor: false
+            )
+            self.init(
+                session: isolatedSession,
+                workspaceFactory: { PlaceholderMainWindowController(session: $0) }
+            )
+            return
+        }
+
         self.init(
             session: AppSessionController(),
             workspaceFactory: { PlaceholderMainWindowController(session: $0) }
@@ -46,6 +63,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         startObservingRootRoute()
         applyRootRoute(session.rootRoute)
+        session.startNetworkMonitoring()
 
         Task { @MainActor [weak self] in
             await self?.session.restoreSessionIfPossible()
@@ -68,6 +86,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        session.stopNetworkMonitoring()
         if let observerID = menuLanguageObserverID {
             session.languageCoordinator.removeSurfaceObserver(id: observerID)
             menuLanguageObserverID = nil

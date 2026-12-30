@@ -675,12 +675,21 @@ private struct HoverTrackingOverlay: NSViewRepresentable {
         var onExited: (@MainActor () -> Void)?
 
         private var activeTrackingArea: NSTrackingArea?
+        private var isPointerInside: Bool = false
 
         override var isFlipped: Bool { true }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             // Do not intercept clicks destined for enclosing SwiftUI Buttons or list rows.
             nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil && isPointerInside {
+                isPointerInside = false
+                onExited?()
+            }
         }
 
         override func updateTrackingAreas() {
@@ -700,6 +709,7 @@ private struct HoverTrackingOverlay: NSViewRepresentable {
         }
 
         override func mouseEntered(with event: NSEvent) {
+            isPointerInside = true
             let norm = normalizedPointer(for: event)
             onEntered?(norm.x, norm.y)
         }
@@ -710,15 +720,66 @@ private struct HoverTrackingOverlay: NSViewRepresentable {
         }
 
         override func mouseExited(with event: NSEvent) {
+            isPointerInside = false
             onExited?()
         }
 
         private func normalizedPointer(for event: NSEvent) -> (x: Double, y: Double) {
             let local = convert(event.locationInWindow, from: nil)
-            let radius = max(16.0, hoverRadius)
-            let nx = max(-1.0, min(1.0, Double((local.x - bounds.midX) / radius)))
-            let ny = max(-1.0, min(1.0, Double((local.y - bounds.midY) / radius)))
+            let halfW = max(12.0, bounds.width * 0.5)
+            let halfH = max(12.0, bounds.height * 0.5)
+            let radiusX = hoverRadius > 0 ? min(halfW, hoverRadius) : halfW
+            let radiusY = hoverRadius > 0 ? min(halfH, hoverRadius) : halfH
+            let nx = max(-1.0, min(1.0, Double((local.x - bounds.midX) / radiusX)))
+            let ny = max(-1.0, min(1.0, Double((local.y - bounds.midY) / radiusY)))
             return (nx, ny)
+        }
+    }
+}
+
+/// `MTKView` subclass that dynamically synchronizes `preferredFramesPerSecond`
+/// across 60Hz / 120Hz ProMotion displays on window attachment and screen changes.
+@MainActor
+private final class ScreenAwareMTKView: MTKView {
+    private nonisolated(unsafe) var screenChangeObserver: NSObjectProtocol?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        detachScreenObserver()
+        if let window {
+            screenChangeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.syncPreferredFramesPerSecond()
+                }
+            }
+        }
+        syncPreferredFramesPerSecond()
+    }
+
+    func detachScreenObserver() {
+        if let observer = screenChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenChangeObserver = nil
+        }
+    }
+
+    func syncPreferredFramesPerSecond() {
+        let raw = window?.screen?.maximumFramesPerSecond
+            ?? NSScreen.main?.maximumFramesPerSecond
+            ?? 60
+        let targetFPS = max(60, min(120, raw))
+        if preferredFramesPerSecond != targetFPS {
+            preferredFramesPerSecond = targetFPS
+        }
+    }
+
+    deinit {
+        if let observer = screenChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 }
@@ -738,8 +799,8 @@ private struct BotAvatarMacMTKViewRepresentable: NSViewRepresentable {
         Coordinator(self)
     }
 
-    func makeNSView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: BotAvatarMacMetalRenderer.shared.device)
+    func makeNSView(context: Context) -> ScreenAwareMTKView {
+        let view = ScreenAwareMTKView(frame: .zero, device: BotAvatarMacMetalRenderer.shared.device)
         view.wantsLayer = true
         view.layer?.isOpaque = false
         view.framebufferOnly = true
@@ -747,30 +808,21 @@ private struct BotAvatarMacMTKViewRepresentable: NSViewRepresentable {
         view.clearColor = MTLClearColorMake(0, 0, 0, 0)
         view.enableSetNeedsDisplay = false
         view.isPaused = false
-        view.preferredFramesPerSecond = resolvedMaxFPS(for: view)
+        view.syncPreferredFramesPerSecond()
         view.delegate = context.coordinator
         return view
     }
 
-    func updateNSView(_ nsView: MTKView, context: Context) {
+    func updateNSView(_ nsView: ScreenAwareMTKView, context: Context) {
         context.coordinator.parent = self
-        let targetFPS = resolvedMaxFPS(for: nsView)
-        if nsView.preferredFramesPerSecond != targetFPS {
-            nsView.preferredFramesPerSecond = targetFPS
-        }
+        nsView.syncPreferredFramesPerSecond()
         nsView.isPaused = false
     }
 
-    static func dismantleNSView(_ nsView: MTKView, coordinator: Coordinator) {
+    static func dismantleNSView(_ nsView: ScreenAwareMTKView, coordinator: Coordinator) {
+        nsView.detachScreenObserver()
         nsView.isPaused = true
         nsView.delegate = nil
-    }
-
-    private func resolvedMaxFPS(for view: MTKView) -> Int {
-        let raw = view.window?.screen?.maximumFramesPerSecond
-            ?? NSScreen.main?.maximumFramesPerSecond
-            ?? 60
-        return max(60, min(120, raw))
     }
 
     @MainActor

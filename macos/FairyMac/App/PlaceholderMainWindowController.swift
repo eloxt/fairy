@@ -17,9 +17,13 @@ public protocol MainWorkspaceWindowPresenting: AnyObject {
 @MainActor
 public final class PlaceholderMainWindowController: NSWindowController, MainWorkspaceWindowPresenting {
     private let session: AppSessionController
+    private nonisolated let languageCoordinator: LanguageCoordinator
+    private var hasPresentedOnce: Bool = false
+    private nonisolated(unsafe) var languageObserverID: UUID?
 
     public init(session: AppSessionController) {
         self.session = session
+        self.languageCoordinator = session.languageCoordinator
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1020, height: 680),
@@ -27,6 +31,7 @@ public final class PlaceholderMainWindowController: NSWindowController, MainWork
             backing: .buffered,
             defer: false
         )
+        window.title = session.languageCoordinator.localized("app.name")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = false
@@ -34,12 +39,24 @@ public final class PlaceholderMainWindowController: NSWindowController, MainWork
         window.tabbingMode = .disallowed
         window.backgroundColor = FairyTheme.surfaceCanvasNS
         window.isReleasedWhenClosed = false
-        window.center()
 
         super.init(window: window)
 
         let rootView = PlaceholderMainWorkspaceView(session: session)
         window.contentViewController = NSHostingController(rootView: rootView)
+
+        languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
+            self?.window?.title = l10n.localized("app.name")
+        }
+    }
+
+    deinit {
+        if let observerID = languageObserverID {
+            let coordinator = languageCoordinator
+            Task { @MainActor in
+                coordinator.removeSurfaceObserver(id: observerID)
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -49,6 +66,10 @@ public final class PlaceholderMainWindowController: NSWindowController, MainWork
 
     public func presentWorkspace() {
         guard let window else { return }
+        if !hasPresentedOnce {
+            hasPresentedOnce = true
+            window.center()
+        }
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }

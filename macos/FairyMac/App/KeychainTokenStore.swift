@@ -93,19 +93,33 @@ public struct SystemKeychainBackend: KeychainStorageBackend {
 
 /// macOS Keychain-backed `FairyCore.SecureTokenStore`.
 /// - Primary service is strictly `"com.eloxt.fairy"`.
-/// - On read miss, falls back read-only to legacy MyGo service `"fairy"` (supporting both encoded
-///   `AuthCredentials` and legacy MyGo `"fairy.v1.refresh_token"` entries for seamless 4.0.0 migration).
-/// - Writes and clears ONLY operate on the primary service (`"com.eloxt.fairy"`).
+/// - On first read miss (before any `save()` or `clear()` tombstone), falls back read-only to legacy MyGo
+///   service `"fairy"` — checking `"fairyrefresh_token"` first (matching `desktop/main.go` + `desktop/model/secrets.go`)
+///   and `"fairy.v1.refresh_token"` as secondary compatibility fallback.
+/// - `save(_:)` and `clear()` write a persistent tombstone under the primary service (`"\(account).legacy_migrated"`)
+///   and `clear()` also best-effort removes legacy `"fairy"` keys so logged-out / 403-blocked credentials
+///   can never resurrect on subsequent cold launches.
 public actor KeychainTokenStore: SecureTokenStore {
     public static let primaryService = "com.eloxt.fairy"
     public static let legacyService = "fairy"
+    /// Exact MyGo desktop Keychain account key (`NewKeychainSecretStore("fairy")` + `"refresh_token"`).
+    public static let legacyMyGoRefreshAccount = "fairyrefresh_token"
+    /// Secondary legacy compatibility account key.
     public static let legacyRefreshAccount = "fairy.v1.refresh_token"
+    public static let legacyFallbackRefreshAccounts: [String] = [
+        legacyMyGoRefreshAccount,
+        legacyRefreshAccount,
+    ]
 
     public nonisolated let service: String
     public nonisolated let legacyFallbackService: String?
     public nonisolated let account: String
     public nonisolated let fallbackDeviceID: String
     private let backend: any KeychainStorageBackend
+
+    public nonisolated var legacyTombstoneAccount: String {
+        "\(account).legacy_migrated"
+    }
 
     public init(
         service: String = KeychainTokenStore.primaryService,
@@ -136,24 +150,31 @@ public actor KeychainTokenStore: SecureTokenStore {
             return try decodeCredentials(from: primaryData)
         }
 
-        // Read-only compatibility fallback to legacy MyGo Keychain service `"fairy"`.
+        // Never fall back to legacy `"fairy"` once migration or explicit logout/clear has been recorded.
+        if hasLegacyTombstone() {
+            return nil
+        }
+
+        // One-shot compatibility fallback to legacy MyGo Keychain service `"fairy"`.
         if let legacyService = legacyFallbackService, legacyService != service {
             if let legacyData = try? backend.readData(service: legacyService, account: account),
                let creds = try? decodeCredentials(from: legacyData) {
                 return creds
             }
-            if let legacyRefreshData = try? backend.readData(service: legacyService, account: Self.legacyRefreshAccount),
-               let rawRefresh = String(data: legacyRefreshData, encoding: .utf8)?
-                   .trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawRefresh.isEmpty {
-                return AuthCredentials(
-                    accessToken: "",
-                    accessExpiresAt: Date.distantPast,
-                    refreshToken: rawRefresh,
-                    refreshExpiresAt: Date.distantFuture,
-                    deviceID: fallbackDeviceID,
-                    userID: ""
-                )
+            for legacyAccount in Self.legacyFallbackRefreshAccounts {
+                if let legacyRefreshData = try? backend.readData(service: legacyService, account: legacyAccount),
+                   let rawRefresh = String(data: legacyRefreshData, encoding: .utf8)?
+                       .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawRefresh.isEmpty {
+                    return AuthCredentials(
+                        accessToken: "",
+                        accessExpiresAt: Date.distantPast,
+                        refreshToken: rawRefresh,
+                        refreshExpiresAt: Date.distantFuture,
+                        deviceID: fallbackDeviceID,
+                        userID: ""
+                    )
+                }
             }
         }
 
@@ -163,10 +184,29 @@ public actor KeychainTokenStore: SecureTokenStore {
     public func save(_ credentials: AuthCredentials) async throws {
         let data = try FairyJSON.encoder.encode(credentials)
         try backend.writeData(data, service: service, account: account)
+        writeLegacyTombstone()
     }
 
     public func clear() async throws {
         try backend.deleteData(service: service, account: account)
+        writeLegacyTombstone()
+        if let legacyService = legacyFallbackService, legacyService != service {
+            try? backend.deleteData(service: legacyService, account: account)
+            for legacyAccount in Self.legacyFallbackRefreshAccounts {
+                try? backend.deleteData(service: legacyService, account: legacyAccount)
+            }
+        }
+    }
+
+    private func hasLegacyTombstone() -> Bool {
+        guard let marker = try? backend.readData(service: service, account: legacyTombstoneAccount) else {
+            return false
+        }
+        return !marker.isEmpty
+    }
+
+    private func writeLegacyTombstone() {
+        try? backend.writeData(Data("1".utf8), service: service, account: legacyTombstoneAccount)
     }
 
     private func decodeCredentials(from data: Data) throws -> AuthCredentials {

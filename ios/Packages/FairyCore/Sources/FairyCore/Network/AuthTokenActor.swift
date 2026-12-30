@@ -142,7 +142,7 @@ public actor AuthTokenActor {
                 }
                 return refreshed.accessToken
             } catch {
-                throw FairyAPIError.unauthorized
+                throw Self.classifiedRefreshFailure(error).propagatedError
             }
         }
 
@@ -187,8 +187,10 @@ public actor AuthTokenActor {
             if inFlightRefreshGeneration == gen {
                 inFlightRefresh = nil
             }
-            // Only clear credentials if this refresh still belongs to the active session generation.
-            if gen == authGeneration {
+            let classification = Self.classifiedRefreshFailure(error)
+            // Preserve stored credentials on transient transport/offline/5xx/cancellation errors.
+            // Only clear credentials on definitive auth invalidation (e.g. 401/403 account disabled/rejected).
+            if classification.shouldClearCredentials, gen == authGeneration {
                 authGeneration &+= 1
                 let clearGen = authGeneration
                 cachedCredentials = nil
@@ -196,8 +198,45 @@ public actor AuthTokenActor {
                 try? await store.clear()
                 await reconcileStoreIfSuperseded(since: clearGen)
             }
-            throw FairyAPIError.unauthorized
+            throw classification.propagatedError
         }
+    }
+
+    private struct RefreshErrorClassification {
+        let shouldClearCredentials: Bool
+        let propagatedError: Error
+    }
+
+    private static func classifiedRefreshFailure(_ error: Error) -> RefreshErrorClassification {
+        if error is CancellationError {
+            return RefreshErrorClassification(shouldClearCredentials: false, propagatedError: error)
+        }
+        if error is URLError {
+            return RefreshErrorClassification(shouldClearCredentials: false, propagatedError: error)
+        }
+        if let apiError = error as? FairyAPIError {
+            switch apiError {
+            case .transportError:
+                return RefreshErrorClassification(shouldClearCredentials: false, propagatedError: apiError)
+            case .httpError(let statusCode, let apiErr):
+                if statusCode == 403 {
+                    let isAccountGate = apiErr?.code == .accountDisabled || apiErr?.code == .accountRejected
+                    return RefreshErrorClassification(
+                        shouldClearCredentials: isAccountGate,
+                        propagatedError: apiError
+                    )
+                }
+                if statusCode >= 500 || statusCode == 408 || statusCode == 429 {
+                    return RefreshErrorClassification(shouldClearCredentials: false, propagatedError: apiError)
+                }
+                return RefreshErrorClassification(shouldClearCredentials: true, propagatedError: FairyAPIError.unauthorized)
+            case .unauthorized, .missingCredentials:
+                return RefreshErrorClassification(shouldClearCredentials: true, propagatedError: FairyAPIError.unauthorized)
+            case .decodingError, .invalidServerURL, .invalidPathParameter, .invalidMultipartFile:
+                return RefreshErrorClassification(shouldClearCredentials: false, propagatedError: apiError)
+            }
+        }
+        return RefreshErrorClassification(shouldClearCredentials: true, propagatedError: FairyAPIError.unauthorized)
     }
 
     private func reconcileStoreIfSuperseded(since initialGen: UInt64) async {

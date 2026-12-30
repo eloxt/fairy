@@ -195,6 +195,7 @@ public struct LoginRegisterView: View {
     #if DEBUG
     @State private var showDebugServerSheet: Bool = false
     @State private var debugServerURLDraft: String = ""
+    @FocusState private var isDebugServerFieldFocused: Bool
     #endif
 
     public init(session: AppSessionController) {
@@ -455,6 +456,7 @@ public struct LoginRegisterView: View {
         let isFocused = focusedField == field
         return TextField(placeholder, text: text)
             .textFieldStyle(.plain)
+            .focusEffectDisabled()
             .font(monospaced ? FairyTheme.Typography.codeMono : FairyTheme.Typography.body13)
             .foregroundStyle(FairyTheme.inkPrimary)
             .focused($focusedField, equals: field)
@@ -540,8 +542,10 @@ public struct LoginRegisterView: View {
 
             TextField(AppSessionController.defaultServerURLString, text: $debugServerURLDraft)
                 .textFieldStyle(.plain)
+                .focusEffectDisabled()
                 .font(FairyTheme.Typography.codeMono)
                 .foregroundStyle(FairyTheme.inkPrimary)
+                .focused($isDebugServerFieldFocused)
                 .padding(.horizontal, 12)
                 .frame(height: FairyTheme.Metrics.authInputHeight)
                 .background(
@@ -551,6 +555,10 @@ public struct LoginRegisterView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: FairyTheme.Metrics.authInputRadius, style: .continuous)
                         .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                )
+                .fairyFocusRing(
+                    isFocused: isDebugServerFieldFocused,
+                    cornerRadius: FairyTheme.Metrics.authInputRadius
                 )
 
             Text(l10n.localized("auth.debug.server_hint"))
@@ -624,6 +632,7 @@ public struct FairyPasswordField: View {
                 if isRevealed {
                     TextField(placeholder, text: $text)
                         .textFieldStyle(.plain)
+                        .focusEffectDisabled()
                         .font(FairyTheme.Typography.body13)
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .focused($activeKind, equals: .plain)
@@ -631,6 +640,7 @@ public struct FairyPasswordField: View {
                 } else {
                     SecureField(placeholder, text: $text)
                         .textFieldStyle(.plain)
+                        .focusEffectDisabled()
                         .font(FairyTheme.Typography.body13)
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .focused($activeKind, equals: .secure)
