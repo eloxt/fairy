@@ -81,34 +81,34 @@ func TestV31FocusRing_TokensShadowsAndTransition(t *testing.T) {
 		t.Fatalf("inputFocusTransition duration = %v, want 140ms (animHover140)", tr.Animation.Duration)
 	}
 
-	// 3. Helper 1: fairyFloatingCapsuleFocusShadows (4 layers: halo + 2x elevation2 drop + 1.0dip inset stroke)
+	// 3. Helper 1: fairyFloatingCapsuleFocusShadows (4 layers aligned with elevation2Shadow()[0..2] for smooth shadowsMix)
 	capsule := fairyFloatingCapsuleFocusShadows()
 	if len(capsule) != 4 {
 		t.Fatalf("fairyFloatingCapsuleFocusShadows len = %d, want 4", len(capsule))
 	}
-	if capsule[0].Inset || capsule[0].X != 0 || capsule[0].Y != 0 || capsule[0].Blur != 0 || capsule[0].Spread != 3.0 {
-		t.Errorf("capsule[0] outer halo = %+v, want Spread:3.0 Blur:0 !Inset", capsule[0])
+	if capsule[0].Inset || capsule[0].X != 0 || capsule[0].Y != 10 || capsule[0].Blur != 24 || capsule[0].Spread != 0 {
+		t.Errorf("capsule[0] elevation2 main drop = %+v, want Y:10 Blur:24 !Inset", capsule[0])
 	}
-	assertColorMatchesRGBA(t, "capsule[0].Light", light.Resolve(capsule[0].Color), s.RGBA(23, 23, 23, 0.10))
-	assertColorMatchesRGBA(t, "capsule[0].Dark", dark.Resolve(capsule[0].Color), s.RGBA(242, 242, 242, 0.14))
+	assertColorMatchesRGBA(t, "capsule[0].Light", light.Resolve(capsule[0].Color), s.RGBA(0, 0, 0, 0.10))
+	assertColorMatchesRGBA(t, "capsule[0].Dark", dark.Resolve(capsule[0].Color), s.RGBA(0, 0, 0, 0.46))
 
-	if capsule[1].Inset || capsule[1].X != 0 || capsule[1].Y != 10 || capsule[1].Blur != 24 || capsule[1].Spread != 0 {
-		t.Errorf("capsule[1] elevation2 main drop = %+v, want Y:10 Blur:24 !Inset", capsule[1])
+	if capsule[1].Inset || capsule[1].X != 0 || capsule[1].Y != 2 || capsule[1].Blur != 6 || capsule[1].Spread != 0 {
+		t.Errorf("capsule[1] elevation2 near drop = %+v, want Y:2 Blur:6 !Inset", capsule[1])
 	}
-	assertColorMatchesRGBA(t, "capsule[1].Light", light.Resolve(capsule[1].Color), s.RGBA(0, 0, 0, 0.10))
-	assertColorMatchesRGBA(t, "capsule[1].Dark", dark.Resolve(capsule[1].Color), s.RGBA(0, 0, 0, 0.46))
+	assertColorMatchesRGBA(t, "capsule[1].Light", light.Resolve(capsule[1].Color), s.RGBA(0, 0, 0, 0.05))
+	assertColorMatchesRGBA(t, "capsule[1].Dark", dark.Resolve(capsule[1].Color), s.RGBA(0, 0, 0, 0.28))
 
-	if capsule[2].Inset || capsule[2].X != 0 || capsule[2].Y != 2 || capsule[2].Blur != 6 || capsule[2].Spread != 0 {
-		t.Errorf("capsule[2] elevation2 near drop = %+v, want Y:2 Blur:6 !Inset", capsule[2])
+	if !capsule[2].Inset || capsule[2].X != 0 || capsule[2].Y != 0 || capsule[2].Blur != 0 || capsule[2].Spread != 1.0 {
+		t.Errorf("capsule[2] inset stroke = %+v, want Inset:true Blur:0 Spread:1.0 (0.5+1.0=1.5dip)", capsule[2])
 	}
-	assertColorMatchesRGBA(t, "capsule[2].Light", light.Resolve(capsule[2].Color), s.RGBA(0, 0, 0, 0.05))
-	assertColorMatchesRGBA(t, "capsule[2].Dark", dark.Resolve(capsule[2].Color), s.RGBA(0, 0, 0, 0.28))
+	assertColorMatchesRGBA(t, "capsule[2].Light", light.Resolve(capsule[2].Color), s.Hex("#171717"))
+	assertColorMatchesRGBA(t, "capsule[2].Dark", dark.Resolve(capsule[2].Color), s.Hex("#F2F2F2"))
 
-	if !capsule[3].Inset || capsule[3].X != 0 || capsule[3].Y != 0 || capsule[3].Blur != 0 || capsule[3].Spread != 1.0 {
-		t.Errorf("capsule[3] inset stroke = %+v, want Inset:true Blur:0 Spread:1.0 (0.5+1.0=1.5dip)", capsule[3])
+	if capsule[3].Inset || capsule[3].X != 0 || capsule[3].Y != 0 || capsule[3].Blur != 0 || capsule[3].Spread != 3.0 {
+		t.Errorf("capsule[3] outer halo = %+v, want Spread:3.0 Blur:0 !Inset", capsule[3])
 	}
-	assertColorMatchesRGBA(t, "capsule[3].Light", light.Resolve(capsule[3].Color), s.Hex("#171717"))
-	assertColorMatchesRGBA(t, "capsule[3].Dark", dark.Resolve(capsule[3].Color), s.Hex("#F2F2F2"))
+	assertColorMatchesRGBA(t, "capsule[3].Light", light.Resolve(capsule[3].Color), s.RGBA(23, 23, 23, 0.10))
+	assertColorMatchesRGBA(t, "capsule[3].Dark", dark.Resolve(capsule[3].Color), s.RGBA(242, 242, 242, 0.14))
 
 	// 4. Helper 2: fairyHairlineInputFocusShadows (0.5dip + 1.0dip inset = 1.5dip)
 	hairline := fairyHairlineInputFocusShadows()
@@ -253,17 +253,27 @@ func TestV31FocusRing_ZeroJitterLayoutAndRetinaPixels(t *testing.T) {
 			tt.SetScale(2)
 			tt.Frame()
 
+			theme := buildMacLightTheme(ui.Preferences{})
+			if themeCase.dark {
+				theme = buildMacDarkTheme(ui.Preferences{})
+			}
+			elevBg := theme.Resolve(elevatedSurfaceColor())
+			surfBg := theme.Resolve(s.Palette.Surface)
+			elevNRGBA := color.NRGBA{R: elevBg.R, G: elevBg.G, B: elevBg.B, A: elevBg.A}
+			surfNRGBA := color.NRGBA{R: surfBg.R, G: surfBg.G, B: surfBg.B, A: surfBg.A}
+
 			targets := []struct {
 				focusLabel  string
 				borderLabel string
 				wantColor   color.NRGBA
+				wantInnerBg color.NRGBA
 			}{
-				{"胶囊内输入框", "测试悬浮胶囊", themeCase.wantNormalRGBA},
-				{"认证输入框", "认证输入框", themeCase.wantNormalRGBA},
-				{"弹窗输入框", "弹窗输入框", themeCase.wantNormalRGBA},
-				{"标准输入框", "标准输入框", themeCase.wantNormalRGBA},
-				{"报错标准框", "报错标准框", themeCase.wantErrorRGBA},
-				{"报错发丝框", "报错发丝框", themeCase.wantErrorRGBA},
+				{"胶囊内输入框", "测试悬浮胶囊", themeCase.wantNormalRGBA, elevNRGBA},
+				{"认证输入框", "认证输入框", themeCase.wantNormalRGBA, elevNRGBA},
+				{"弹窗输入框", "弹窗输入框", themeCase.wantNormalRGBA, elevNRGBA},
+				{"标准输入框", "标准输入框", themeCase.wantNormalRGBA, surfNRGBA},
+				{"报错标准框", "报错标准框", themeCase.wantErrorRGBA, surfNRGBA},
+				{"报错发丝框", "报错发丝框", themeCase.wantErrorRGBA, elevNRGBA},
 			}
 
 			for _, tc := range targets {
@@ -336,13 +346,15 @@ func TestV31FocusRing_ZeroJitterLayoutAndRetinaPixels(t *testing.T) {
 					t.Errorf("%s (%s): caret shifted across 20 focus cycles: first=%+v final=%+v ok=%v", tc.focusLabel, themeCase.name, caretFirst, caretFinal, ok)
 				}
 
-				// Verify 2x Retina pixel rendering along top center edge: exact 3px (1.5dip) solid opaque stroke!
+				// Verify 2x Retina pixel rendering along top center edge:
+				// exact 3px (1.5dip) solid opaque stroke at dy=0..2, and dy=3 falls back cleanly to interior fill!
 				img := tt.Image()
 				cx := int(math.Round(float64(rectAfter.X+rectAfter.W/2) * 2))
 				topY := int(math.Round(float64(rectAfter.Y) * 2))
 				for dy := 0; dy < 3; dy++ {
 					assertPixelNear(t, img, cx, topY+dy, tc.wantColor, 3, tc.borderLabel+"("+themeCase.name+") top-stroke["+string(rune('0'+dy))+"]")
 				}
+				assertPixelNear(t, img, cx, topY+3, tc.wantInnerBg, 4, tc.borderLabel+"("+themeCase.name+") interior[dy=3]")
 			}
 
 			if ow := tt.OwnedWrites(); len(ow) > 0 {
@@ -395,6 +407,9 @@ func TestV31FocusRing_ExemptionsBorderless_PaletteAndQuickChat(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected palette input %q", inLabel)
 	}
+	if _, hasCaret := tt.TextCaret(); !hasCaret {
+		t.Errorf("exempt palette.go Spotlight input must actively hold keyboard focus (TextCaret) during borderless assertion")
+	}
 	img := tt.Image()
 	// Sample the top border pixel of the inner Spotlight input: must NOT be dark #171717 focus stroke
 	cx := int(math.Round(float64(inRect.X+inRect.W/2) * 2))
@@ -424,6 +439,9 @@ func TestV31FocusRing_ExemptionsBorderless_PaletteAndQuickChat(t *testing.T) {
 	qcRect, ok := ttQC.Find("瞬时提问输入框")
 	if !ok {
 		t.Fatalf("expected quickchat input 瞬时提问输入框")
+	}
+	if _, hasCaret := ttQC.TextCaret(); !hasCaret {
+		t.Errorf("exempt quickchat_panel.go inner TextAreaBase must actively hold keyboard focus (TextCaret) during borderless assertion")
 	}
 	qcImg := ttQC.Image()
 	qcx := int(math.Round(float64(qcRect.X+qcRect.W/2) * 2))
@@ -537,27 +555,209 @@ func TestV31FocusRing_RealScreens_ComposerChatSearchAndAuth(t *testing.T) {
 	}
 }
 
+func TestV31FocusRing_FloatingCapsuleSmoothTransition_NoDoubleShadowFlicker(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dark       bool
+		wantStroke color.NRGBA
+	}{
+		{"Light", false, color.NRGBA{R: 0x17, G: 0x17, B: 0x17, A: 255}},
+		{"Dark", true, color.NRGBA{R: 0xF2, G: 0xF2, B: 0xF2, A: 255}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capSig := ui.NewSignal("smooth transition")
+			tt := ui.NewTester(func() {
+				c := ui.Current()
+				if tc.dark {
+					c.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+				} else {
+					c.SetTheme(buildMacLightTheme(ui.Preferences{}))
+				}
+				ui.Column().Style(
+					s.Size(s.Fill),
+					s.Background(s.Palette.Background),
+					s.Padding(24),
+					s.Gap(16),
+				).Children(func() {
+					ui.ButtonBase().Label("平滑过渡锚点").Style(s.Width(100), s.Height(24)).Children(func() {
+						ui.Text("anchor")
+					})
+					ui.Column().Label("平滑过渡胶囊").Style(
+						s.Width(320),
+						s.Height(44),
+						s.Radius(16),
+						s.Background(elevatedSurfaceColor()),
+						s.BorderWidth(0.5),
+						s.BorderColor(hairlineDefaultColor()),
+						elevation2Shadow(),
+						fairyFloatingCapsuleFocusAttr(),
+						s.Padding(8, 12),
+					).Children(func() {
+						ta := ui.TextAreaBase(capSig).Lines(1, 2)
+						ta.FocusRing(false)
+						ta.Label("平滑过渡输入").Style(
+							s.Width(s.Fill),
+							s.MinHeight(0),
+							s.BorderWidth(0),
+							s.Background(s.Transparent),
+							s.TextColor(s.Palette.Text),
+						)
+					})
+				})
+			}, 440, 220)
+			defer tt.Close()
+
+			tt.SetScale(2)
+			if err := tt.Focus("平滑过渡锚点"); err != nil {
+				t.Fatalf("focus anchor: %v", err)
+			}
+			tt.Advance(220 * time.Millisecond)
+
+			rect, ok := tt.Find("平滑过渡胶囊")
+			if !ok {
+				t.Fatalf("missing 平滑过渡胶囊")
+			}
+			cx := int(math.Round(float64(rect.X+rect.W/2) * 2))
+			topY := int(math.Round(float64(rect.Y) * 2))
+			// Sample well inside the elevation2 main drop shadow below the 3dip (6px) outer halo: 10dip = 20px below bottom edge
+			dropY := int(math.Round(float64(rect.Y+rect.H)*2)) + 20
+
+			imgUnfocused := tt.Image()
+			insetUnfocused := color.NRGBAModel.Convert(imgUnfocused.RGBAAt(cx, topY+2)).(color.NRGBA)
+			dropUnfocused := color.NRGBAModel.Convert(imgUnfocused.RGBAAt(cx, dropY)).(color.NRGBA)
+
+			// Trigger FocusWithin and step one 16ms frame into the 140ms transition
+			if err := tt.Focus("平滑过渡输入"); err != nil {
+				t.Fatalf("focus input: %v", err)
+			}
+			tt.Frame() // t = 16ms intermediate frame
+			imgMid := tt.Image()
+			insetMid := color.NRGBAModel.Convert(imgMid.RGBAAt(cx, topY+2)).(color.NRGBA)
+			dropMid := color.NRGBAModel.Convert(imgMid.RGBAAt(cx, dropY)).(color.NRGBA)
+
+			// 1. At t=16ms, inset stroke pixel (dy=2) must be smoothly interpolating (strictly between unfocused fill and full target stroke)
+			distMidToTarget := int(absDiffU8(insetMid.R, tc.wantStroke.R)) + int(absDiffU8(insetMid.G, tc.wantStroke.G)) + int(absDiffU8(insetMid.B, tc.wantStroke.B))
+			distMidToUnfocused := int(absDiffU8(insetMid.R, insetUnfocused.R)) + int(absDiffU8(insetMid.G, insetUnfocused.G)) + int(absDiffU8(insetMid.B, insetUnfocused.B))
+			if distMidToTarget <= 15 {
+				t.Errorf("%s t=16ms inset stroke snapped to target color immediately (shadowsMix aborted?): unfocused=%+v mid=%+v target=%+v",
+					tc.name, insetUnfocused, insetMid, tc.wantStroke)
+			}
+			if distMidToUnfocused <= 15 {
+				t.Errorf("%s t=16ms inset stroke did not begin interpolating: unfocused=%+v mid=%+v target=%+v",
+					tc.name, insetUnfocused, insetMid, tc.wantStroke)
+			}
+
+			// 2. At t=16ms, outer drop-shadow pixel must stay constant (zero double-shadow darkening flicker)
+			assertPixelNear(t, imgMid, cx, dropY, dropUnfocused, 2, tc.name+" t=16ms drop-shadow stability")
+
+			// 3. At t=220ms, settle to exact 3px opaque focus stroke + stable drop shadow
+			tt.Advance(220 * time.Millisecond)
+			imgSettled := tt.Image()
+			for dy := 0; dy < 3; dy++ {
+				assertPixelNear(t, imgSettled, cx, topY+dy, tc.wantStroke, 3, tc.name+" t=220ms settled top-stroke")
+			}
+			assertPixelNear(t, imgSettled, cx, dropY, dropUnfocused, 2, tc.name+" t=220ms settled drop-shadow")
+			_ = dropMid
+		})
+	}
+}
+
+func TestV31FocusRing_ErrorInputHoverPreservesDangerBorder(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		dark       bool
+		wantDanger color.NRGBA
+	}{
+		{"Light", false, color.NRGBA{R: 0xDC, G: 0x26, B: 0x26, A: 255}},
+		{"Dark", true, color.NRGBA{R: 0xFF, G: 0x69, B: 0x61, A: 255}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdSig := ui.NewSignal("invalid-std")
+			hairSig := ui.NewSignal("invalid-hair")
+			tt := ui.NewTester(func() {
+				c := ui.Current()
+				if tc.dark {
+					c.SetTheme(buildMacDarkTheme(ui.Preferences{}))
+				} else {
+					c.SetTheme(buildMacLightTheme(ui.Preferences{}))
+				}
+				ui.Column().Style(
+					s.Size(s.Fill),
+					s.Background(s.Palette.Background),
+					s.Padding(24),
+					s.Gap(16),
+				).Children(func() {
+					ui.ButtonBase().Label("报错悬停锚点").Style(s.Width(100), s.Height(24)).Children(func() {
+						ui.Text("anchor")
+					})
+					ui.TextInput(stdSig).Label("失焦报错标准框").Style(
+						s.Width(280),
+						s.BorderWidth(1),
+						fairyInputErrorFocusAttr(false),
+					)
+					ui.TextInput(hairSig).Label("失焦报错发丝框").Style(
+						s.Width(280),
+						s.Height(32),
+						s.Radius(8),
+						s.Padding(0, 10),
+						s.Background(elevatedSurfaceColor()),
+						s.BorderWidth(0.5),
+						fairyInputErrorFocusAttr(true),
+					)
+				})
+			}, 400, 220)
+			defer tt.Close()
+
+			tt.SetScale(2)
+			if err := tt.Focus("报错悬停锚点"); err != nil {
+				t.Fatalf("focus anchor: %v", err)
+			}
+			tt.Advance(220 * time.Millisecond)
+
+			for _, label := range []string{"失焦报错标准框", "失焦报错发丝框"} {
+				if err := tt.Hover(label); err != nil {
+					t.Fatalf("hover %s: %v", label, err)
+				}
+				tt.Advance(220 * time.Millisecond)
+				if tt.Focused(label) {
+					t.Fatalf("%s should remain unfocused during hover test", label)
+				}
+				r, ok := tt.Find(label)
+				if !ok {
+					t.Fatalf("missing %s", label)
+				}
+				img := tt.Image()
+				cx := int(math.Round(float64(r.X+r.W/2) * 2))
+				topY := int(math.Round(float64(r.Y) * 2))
+				assertPixelNear(t, img, cx, topY, tc.wantDanger, 4, tc.name+" "+label+" unfocused hover border")
+			}
+		})
+	}
+}
+
 func TestV31FocusRing_StaticSourceInvariants(t *testing.T) {
 	fset := token.NewFileSet()
 	var scanned int
 
-	// Expected raw ui.TextInput / ui.TextArea call counts outside fairyTextInput/fairyTextArea.
-	// Every raw call must be wired to an approved hairline/dynamic helper or be one of the 2 borderless inner inputs.
-	allowedRawFiles := map[string]bool{
-		"theme.go":        true, // fairyTextInput / fairyTextArea definitions
-		"auth_view.go":    true, // all use authInputStyle()
-		"settings.go":     true, // all use modalInputStyle()
-		"mcp_modal.go":    true, // all remaining ui.TextInput use modalInputStyle()
-		"sheet_memory.go": true, // remaining ui.TextInput uses modalInputStyle()
-		"sidebar.go":      true, // all use modalInputStyle()
-		"admin_prompt.go": true, // promptEditorEl (dynamic focus/error) + previewTextArea (hairline)
-		"inspector.go":    true, // inline rename uses fairyInputFocusAttr()
-		"chat.go":         true, // borderless inner search input inside fairyFloatingCapsuleFocusAttr()
-		"palette.go":      true, // exempt Spotlight borderless input
+	// Per-call-site policy for raw ui.TextInput / ui.TextArea outside theme.go:
+	// every single call site's surrounding style window MUST explicitly reference an approved token for that file.
+	requiredRawStyleTokens := map[string][]string{
+		"auth_view.go":    {"authInputStyle("},
+		"settings.go":     {"modalInputStyle("},
+		"mcp_modal.go":    {"modalInputStyle("},
+		"sheet_memory.go": {"modalInputStyle("},
+		"sidebar.go":      {"modalInputStyle("},
+		"admin_prompt.go": {"fairyInputFocusAttr(", "fairyHairlineInputFocusAttr(", "fairyInputErrorFocusAttr("},
+		"inspector.go":    {"fairyInputFocusAttr("},
+		"chat.go":         {"s.Focused(s.BorderWidth(0), s.Background(s.Transparent), s.Shadow(s.BoxShadow{}))"},
+		"palette.go":      {"s.Focused(s.BorderWidth(0), s.Background(s.Transparent), s.Shadow(s.BoxShadow{}))"},
 	}
 
 	var rawInputCount int
 	var fairyInputCount int
+	borderlessInnerCounts := map[string]int{}
+	textInputBaseCounts := map[string]int{}
+	textAreaBaseCounts := map[string]int{}
 
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -578,6 +778,7 @@ func TestV31FocusRing_StaticSourceInvariants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
+		lines := strings.Split(string(raw), "\n")
 		file, err := parser.ParseFile(fset, rel, raw, 0)
 		if err != nil {
 			t.Fatalf("parse %s: %v", rel, err)
@@ -647,12 +848,42 @@ func TestV31FocusRing_StaticSourceInvariants(t *testing.T) {
 					}
 				}
 
-				// 2. Track every ui.TextInput / ui.TextArea call
-				if pkgIdent.Name == "ui" && (sel.Sel.Name == "TextInput" || sel.Sel.Name == "TextArea") {
-					rawInputCount++
-					if !allowedRawFiles[rel] {
-						pos := fset.Position(call.Pos())
-						t.Errorf("unwrapped %s.%s at %s:%d: use fairyTextInput/fairyTextArea or a V6.3 focus helper", pkgIdent.Name, sel.Sel.Name, rel, pos.Line)
+				// 2. Per-call-site verification for ui.TextInput / ui.TextArea / ui.TextInputBase / ui.TextAreaBase
+				if pkgIdent.Name == "ui" {
+					pos := fset.Position(call.Pos())
+					switch sel.Sel.Name {
+					case "TextInputBase":
+						textInputBaseCounts[rel]++
+					case "TextAreaBase":
+						textAreaBaseCounts[rel]++
+					case "TextInput", "TextArea":
+						rawInputCount++
+						if rel == "theme.go" {
+							// Allowed only inside fairyTextInput / fairyTextArea definitions
+							break
+						}
+						tokens, ok := requiredRawStyleTokens[rel]
+						if !ok {
+							t.Errorf("unwrapped ui.%s at %s:%d: use fairyTextInput/fairyTextArea or a V6.3 focus helper", sel.Sel.Name, rel, pos.Line)
+							break
+						}
+						if rel == "chat.go" || rel == "palette.go" {
+							borderlessInnerCounts[rel]++
+						}
+						// Inspect the call site's style chain window (line..line+30) to verify this specific call wires an approved helper
+						startIdx := pos.Line - 1
+						endIdx := min(len(lines), startIdx+32)
+						window := strings.Join(lines[startIdx:endIdx], "\n")
+						matched := false
+						for _, tok := range tokens {
+							if strings.Contains(window, tok) {
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							t.Errorf("raw ui.%s at %s:%d missing required V6.3 style token (one of %v) in its style chain", sel.Sel.Name, rel, pos.Line, tokens)
+						}
 					}
 				}
 			} else if ident, ok := call.Fun.(*ast.Ident); ok {
@@ -675,6 +906,17 @@ func TestV31FocusRing_StaticSourceInvariants(t *testing.T) {
 	}
 	if rawInputCount == 0 {
 		t.Errorf("expected non-zero raw hairline/exempt ui.TextInput/TextArea usages, got 0")
+	}
+
+	// Lock exact borderless inner TextInput and TextInputBase / TextAreaBase counts across the entire desktop/ tree
+	if borderlessInnerCounts["chat.go"] != 1 || borderlessInnerCounts["palette.go"] != 1 {
+		t.Errorf("unexpected borderless inner ui.TextInput counts: %v (want chat.go=1, palette.go=1)", borderlessInnerCounts)
+	}
+	if len(textInputBaseCounts) != 0 {
+		t.Errorf("unexpected ui.TextInputBase usages: %v (want 0)", textInputBaseCounts)
+	}
+	if len(textAreaBaseCounts) != 2 || textAreaBaseCounts["composer.go"] != 1 || textAreaBaseCounts["quickchat_panel.go"] != 1 {
+		t.Errorf("unexpected ui.TextAreaBase usages: %v (want composer.go=1, quickchat_panel.go=1)", textAreaBaseCounts)
 	}
 
 	// 3. Targeted wiring & exemption checks

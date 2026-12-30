@@ -952,14 +952,18 @@ func inputFocusTransition() *ui.Transition {
 	return &ui.Transition{Colors: true, Shadow: true, Animation: animHover140}
 }
 
-// fairyFloatingCapsuleFocusShadows merges outer halo + elevation2Shadow outer drops + 1.0dip solid inset stroke
-// (replacing the 0.5px top inner highlight so 0.5dip hairline + 1.0dip inset = 1.5dip seamless focus stroke).
+// fairyFloatingCapsuleFocusShadows aligns indices [0..2] with elevation2Shadow() so MyGo's shadowsMix()
+// interpolates smoothly across 140ms without double-shadow flicker:
+//   [0] drop1 (Y:10 Blur:24, !Inset)   — matches elevation2Shadow()[0]
+//   [1] drop2 (Y:2  Blur:6,  !Inset)   — matches elevation2Shadow()[1]
+//   [2] insetStroke (Spread:1, Inset)  — matches elevation2Shadow()[2] Inset slot (0.5 + 1.0 = 1.5dip)
+//   [3] outerHalo (Spread:3, !Inset)   — smoothly fades in from transparent zero shadow
 func fairyFloatingCapsuleFocusShadows() []s.BoxShadow {
 	return []s.BoxShadow{
-		{Spread: 3.0, Color: inputFocusHaloColor()},
 		{Y: 10, Blur: 24, Color: s.LightDark(s.RGBA(0, 0, 0, 0.10), s.RGBA(0, 0, 0, 0.46))},
 		{Y: 2, Blur: 6, Color: s.LightDark(s.RGBA(0, 0, 0, 0.05), s.RGBA(0, 0, 0, 0.28))},
 		{Spread: 1.0, Color: inputFocusStrokeColor(), Inset: true},
+		{Spread: 3.0, Color: inputFocusHaloColor()},
 	}
 }
 
@@ -1025,6 +1029,7 @@ func fairyInputFocusAttr() s.Attr {
 func fairyInputErrorFocusAttr(isHairline bool) s.Attr {
 	return s.Of(
 		s.BorderColor(inputErrorFocusStrokeColor()),
+		s.Hover(s.BorderColor(inputErrorFocusStrokeColor())),
 		s.Focused(
 			s.BorderColor(inputErrorFocusStrokeColor()),
 			s.Shadow(fairyInputErrorFocusShadows(isHairline)),
