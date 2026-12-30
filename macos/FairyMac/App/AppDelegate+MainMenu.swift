@@ -98,7 +98,7 @@ public extension AppDelegate {
         fileMenuItem.submenu = fileMenu
         mainMenu.addItem(fileMenuItem)
 
-        // 3. Edit Menu (Undo/Redo, Cut/Copy/Paste/Select All, Cmd+F / Cmd+K / Cmd+Shift+F)
+        // 3. Edit Menu (Cut/Copy/Paste/Select All, Cmd+F / Cmd+K)
         let editMenuItem = NSMenuItem()
         let editMenu = NSMenu(title: l10n.localized("menu.edit.title"))
         editMenu.addItem(
@@ -136,16 +136,6 @@ public extension AppDelegate {
             keyEquivalent: key("k")
         )
         searchItem.target = self
-
-        let shiftFindItem = editMenu.addItem(
-            withTitle: l10n.localized("menu.edit.search_all"),
-            action: #selector(handleSpotlightSearchCommand(_:)),
-            keyEquivalent: key("f")
-        )
-        if !isRecording {
-            shiftFindItem.keyEquivalentModifierMask = [.command, .shift]
-        }
-        shiftFindItem.target = self
 
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)

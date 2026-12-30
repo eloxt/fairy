@@ -71,13 +71,13 @@ public final class ConnectionsModalViewModel {
         }
     }
 
-    /// Requests an authorize URL for `macos` with `fairy://oauth/callback` return scheme.
+    /// Requests an authorize URL for `desktop` with `fairy://oauth/callback` return scheme.
     public func requestOAuthStartURL(appID: String) async throws -> URL {
         let client = try session.activeAPIClient()
         let resp = try await client.startOAuth(
             appID: appID,
             request: StartOAuthRequest(
-                clientPlatform: "macos",
+                clientPlatform: "desktop",
                 returnScheme: OAuthCallbackParser.canonicalReturnScheme
             )
         )

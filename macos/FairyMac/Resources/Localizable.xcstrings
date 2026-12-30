@@ -1990,6 +1990,22 @@
         }
       }
     },
+    "inspector.settings.mcp_delete_confirm_message": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove {{name}} from this assistant's MCP tools? This cannot be undone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确定要从此助手的 MCP 工具中移除 {{name}} 吗？此操作无法撤销。"
+          }
+        }
+      }
+    },
     "inspector.settings.mcp_empty": {
       "extractionState": "manual",
       "localizations": {
@@ -3112,23 +3128,6 @@
         }
       }
     },
-    "menu.edit.search_all": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Search Everywhere..."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "全局搜索..."
-          }
-        }
-      }
-    },
     "menu.edit.select_all": {
       "extractionState": "manual",
       "localizations": {
@@ -3707,6 +3706,22 @@
         }
       }
     },
+    "settings.account.avatar_read_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the selected image file."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法读取所选图片文件。"
+          }
+        }
+      }
+    },
     "settings.account.avatar_removed": {
       "extractionState": "manual",
       "localizations": {
@@ -3720,6 +3735,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "头像已移除。"
+          }
+        }
+      }
+    },
+    "settings.account.avatar_too_large": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avatar image must be 2 MB or smaller."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "头像图片大小不能超过 2 MB。"
           }
         }
       }

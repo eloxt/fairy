@@ -117,8 +117,14 @@ public final class LanguageCoordinator {
 
     /// Endonym-compliant option display title (System localized, Simplified Chinese endonym, English).
     public func displayTitle(for option: FairyLanguagePreference) -> String {
-        _ = revision
-        return option.displayTitle(currentResolvedBundleCode: resolvedBundleCode)
+        switch option {
+        case .system:
+            return localized("language.option.system")
+        case .zhCN:
+            return localized("language.option.zh_cn")
+        case .en:
+            return localized("language.option.en")
+        }
     }
 
     private func lookupInBundle(key: String, bundleCode: String) -> String? {

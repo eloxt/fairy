@@ -93,6 +93,7 @@ public final class SpotlightSearchEngine {
     public var selectedIndex: Int = 0
 
     private var debounceTask: Task<Void, Never>?
+    private var currentSearchSequence: UInt64 = 0
 
     public init(
         session: AppSessionController,
@@ -120,6 +121,7 @@ public final class SpotlightSearchEngine {
     }
 
     public func reset() {
+        currentSearchSequence &+= 1
         debounceTask?.cancel()
         debounceTask = nil
         query = ""
@@ -130,6 +132,8 @@ public final class SpotlightSearchEngine {
     }
 
     public func updateQuery(_ newQuery: String) {
+        currentSearchSequence &+= 1
+        let seq = currentSearchSequence
         query = newQuery
         selectedIndex = 0
         recomputeLocalResults()
@@ -148,8 +152,8 @@ public final class SpotlightSearchEngine {
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay)
             }
-            guard !Task.isCancelled, let self else { return }
-            await self.performRemoteMessageSearch(query: trimmed)
+            guard !Task.isCancelled, let self, self.currentSearchSequence == seq else { return }
+            await self.performRemoteMessageSearch(query: trimmed, sequence: seq)
         }
     }
 
@@ -202,19 +206,38 @@ public final class SpotlightSearchEngine {
         clampSelectedIndex()
     }
 
-    public func performRemoteMessageSearch(query trimmed: String) async {
+    public func performRemoteMessageSearch(query trimmed: String, sequence: UInt64? = nil) async {
+        let seq: UInt64
+        if let sequence {
+            seq = sequence
+        } else {
+            currentSearchSequence &+= 1
+            seq = currentSearchSequence
+            isSearchingMessages = true
+        }
+
         guard let client = try? session.activeAPIClient() else {
-            isSearchingMessages = false
+            if self.currentSearchSequence == seq {
+                isSearchingMessages = false
+            }
             return
         }
-        defer { isSearchingMessages = false }
+        defer {
+            if self.currentSearchSequence == seq {
+                isSearchingMessages = false
+            }
+        }
         do {
             let resp = try await client.searchMessages(query: trimmed, limit: 20)
-            guard self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+            guard self.currentSearchSequence == seq,
+                  self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else {
+                return
+            }
             self.messageHits = resp.hits
             clampSelectedIndex()
         } catch {
-            if self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
+            if self.currentSearchSequence == seq,
+               self.query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed {
                 self.messageHits = []
             }
         }
@@ -281,6 +304,8 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
     private let effectView = NSVisualEffectView()
     private let solidFallbackView = NSView()
     private let hostingController: NSHostingController<SpotlightPanelRootView>
+    private weak var searchTextField: NSTextField?
+    private var focusRequestToken: Int = 0
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
@@ -308,6 +333,8 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         let rootView = SpotlightPanelRootView(
             session: session,
             engine: engine,
+            focusRequestToken: 0,
+            onTextFieldReady: { _ in },
             onCommitItem: { _ in },
             onDismiss: {}
         )
@@ -315,6 +342,16 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
 
         super.init(window: panel)
         panel.delegate = self
+        panel.onEscapeKey = { [weak self] in
+            self?.dismiss()
+        }
+        panel.onCommandDigit = { [weak self] digit in
+            guard let self, let item = self.engine.itemForQuickSelectDigit(digit) else {
+                return false
+            }
+            self.handleCommit(item)
+            return true
+        }
 
         let container = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
         container.wantsLayer = true
@@ -377,6 +414,7 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
     public func present(relativeTo hostWindow: NSWindow?) {
         guard let panel = window else { return }
         engine.reset()
+        focusRequestToken &+= 1
         updateRootViewCallbacks()
 
         let screen = hostWindow?.screen ?? NSScreen.main
@@ -390,6 +428,13 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         applyChrome()
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        focusSearchField()
+    }
+
+    public func focusSearchField() {
+        guard let panel = window, let field = searchTextField else { return }
+        panel.makeFirstResponder(field)
+        field.selectText(nil)
     }
 
     public func dismiss() {
@@ -404,6 +449,10 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         hostingController.rootView = SpotlightPanelRootView(
             session: session,
             engine: engine,
+            focusRequestToken: focusRequestToken,
+            onTextFieldReady: { [weak self] field in
+                self?.searchTextField = field
+            },
             onCommitItem: { [weak self] item in
                 self?.handleCommit(item)
             },
@@ -441,13 +490,42 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
 
 @MainActor
 private final class SpotlightFloatingPanel: NSPanel {
+    var onEscapeKey: (() -> Void)?
+    var onCommandDigit: ((Int) -> Bool)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        if let tv = firstResponder as? NSTextView, tv.hasMarkedText() {
+            super.cancelOperation(sender)
+            return
+        }
+        onEscapeKey?()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if let tv = firstResponder as? NSTextView, tv.hasMarkedText() {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if flags == .command,
+           let chars = event.charactersIgnoringModifiers,
+           chars.count == 1,
+           let digit = Int(chars),
+           (1...9).contains(digit),
+           onCommandDigit?(digit) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 private struct SpotlightPanelRootView: View {
     let session: AppSessionController
     let engine: SpotlightSearchEngine
+    let focusRequestToken: Int
+    let onTextFieldReady: (NSTextField) -> Void
     let onCommitItem: (SpotlightResultItem) -> Void
     let onDismiss: () -> Void
 
@@ -471,6 +549,8 @@ private struct SpotlightPanelRootView: View {
                         set: { engine.updateQuery($0) }
                     ),
                     placeholder: l10n.localized("spotlight.search_placeholder"),
+                    focusToken: focusRequestToken,
+                    onTextFieldReady: onTextFieldReady,
                     onMoveUp: { engine.moveSelection(delta: -1) },
                     onMoveDown: { engine.moveSelection(delta: 1) },
                     onSubmit: {
@@ -478,12 +558,7 @@ private struct SpotlightPanelRootView: View {
                             onCommitItem(item)
                         }
                     },
-                    onEscape: onDismiss,
-                    onCommandDigit: { digit in
-                        if let item = engine.itemForQuickSelectDigit(digit) {
-                            onCommitItem(item)
-                        }
-                    }
+                    onEscape: onDismiss
                 )
                 .frame(height: 26)
 
@@ -685,22 +760,23 @@ private struct SpotlightPanelRootView: View {
 }
 
 /// Pure AppKit IME-safe frameless search field guarding `Up/Down/Enter/Escape` behind `!hasMarkedText()`
-/// and handling `Cmd+1..Cmd+9` quick-select without colliding with CJK composition.
+/// while panel-level `SpotlightFloatingPanel` handles `Cmd+1..Cmd+9` and `Esc` regardless of focus.
 private struct IMESafeSpotlightSearchField: NSViewRepresentable {
     @Binding var text: String
     let placeholder: String
+    let focusToken: Int
+    let onTextFieldReady: (NSTextField) -> Void
     let onMoveUp: () -> Void
     let onMoveDown: () -> Void
     let onSubmit: () -> Void
     let onEscape: () -> Void
-    let onCommandDigit: (Int) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
     }
 
-    func makeNSView(context: Context) -> SpotlightNSTextField {
-        let field = SpotlightNSTextField()
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = false
@@ -709,27 +785,34 @@ private struct IMESafeSpotlightSearchField: NSViewRepresentable {
         field.textColor = FairyTheme.inkPrimaryNS
         field.placeholderString = placeholder
         field.delegate = context.coordinator
-        field.onCommandDigit = { digit in
-            context.coordinator.parent.onCommandDigit(digit)
-        }
+        context.coordinator.lastFocusToken = focusToken
+        onTextFieldReady(field)
         DispatchQueue.main.async {
             field.window?.makeFirstResponder(field)
         }
         return field
     }
 
-    func updateNSView(_ nsView: SpotlightNSTextField, context: Context) {
+    func updateNSView(_ nsView: NSTextField, context: Context) {
         context.coordinator.parent = self
+        onTextFieldReady(nsView)
         nsView.placeholderString = placeholder
         if nsView.stringValue != text,
            (nsView.currentEditor() as? NSTextView)?.hasMarkedText() != true {
             nsView.stringValue = text
+        }
+        if context.coordinator.lastFocusToken != focusToken {
+            context.coordinator.lastFocusToken = focusToken
+            DispatchQueue.main.async {
+                nsView.window?.makeFirstResponder(nsView)
+            }
         }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var parent: IMESafeSpotlightSearchField
+        var lastFocusToken: Int = -1
 
         init(_ parent: IMESafeSpotlightSearchField) {
             self.parent = parent
@@ -764,26 +847,6 @@ private struct IMESafeSpotlightSearchField: NSViewRepresentable {
             default:
                 return false
             }
-        }
-    }
-
-    final class SpotlightNSTextField: NSTextField {
-        var onCommandDigit: ((Int) -> Void)?
-
-        override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            if let tv = currentEditor() as? NSTextView, tv.hasMarkedText() {
-                return super.performKeyEquivalent(with: event)
-            }
-            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            if flags == .command,
-               let chars = event.charactersIgnoringModifiers,
-               chars.count == 1,
-               let digit = Int(chars),
-               (1...9).contains(digit) {
-                onCommandDigit?(digit)
-                return true
-            }
-            return super.performKeyEquivalent(with: event)
         }
     }
 }

@@ -23,7 +23,7 @@ public struct PopoutInspectorLayoutModel: Sendable, Equatable {
     public enum PresentationMode: Sendable, Equatable {
         case closed
         case splitInline
-        case splitExpanded(savedWidth: CGFloat)
+        case splitExpanded(savedFrame: CGRect, userResized: Bool)
         case overlayDrawer
     }
 
@@ -75,7 +75,7 @@ public struct PopoutInspectorLayoutModel: Sendable, Equatable {
                     screenVisibleFrame.maxX - requiredExpandedWidth
                 )
             }
-            mode = .splitExpanded(savedWidth: currentFrame.width)
+            mode = .splitExpanded(savedFrame: currentFrame, userResized: false)
             return LayoutDecision(
                 mode: mode,
                 targetWindowFrame: expandedFrame,
@@ -94,15 +94,53 @@ public struct PopoutInspectorLayoutModel: Sendable, Equatable {
         )
     }
 
-    /// Closes the Inspector and restores pre-expansion width if it was auto-expanded.
+    /// Reacts to user or programmatic window resizes while the Inspector is open:
+    /// - Dragging below `820pt` switches inline/expanded modes into `.overlayDrawer` so chat stays `>= 424pt`.
+    /// - Widening back to `>= 820pt` transitions `.overlayDrawer` back into `.splitInline`.
+    /// - Manually resizing while `.splitExpanded` marks `userResized = true` so closing respects the user's new size.
+    @discardableResult
+    public mutating func handleWindowResize(
+        newFrame: CGRect,
+        isProgrammatic: Bool
+    ) -> PresentationMode {
+        guard mode != .closed else { return .closed }
+        guard !isProgrammatic else { return mode }
+
+        switch mode {
+        case .closed:
+            return .closed
+        case .splitExpanded(let savedFrame, _):
+            if newFrame.width < Self.inlineThresholdWidth {
+                mode = .overlayDrawer
+            } else {
+                mode = .splitExpanded(savedFrame: savedFrame, userResized: true)
+            }
+        case .splitInline:
+            if newFrame.width < Self.inlineThresholdWidth {
+                mode = .overlayDrawer
+            }
+        case .overlayDrawer:
+            if newFrame.width >= Self.inlineThresholdWidth {
+                mode = .splitInline
+            }
+        }
+        return mode
+    }
+
+    /// Closes the Inspector and restores the full pre-expansion frame (`origin.x` + `width`) if auto-expanded
+    /// and not manually resized by the user.
     public mutating func closeInspector(
         currentFrame: CGRect,
         screenVisibleFrame: CGRect
     ) -> LayoutDecision {
         var restoredFrame = currentFrame
-        if case .splitExpanded(let savedWidth) = mode {
-            let clamped = max(Self.minimumWindowSize.width, min(savedWidth, screenVisibleFrame.width))
-            restoredFrame.size.width = clamped
+        if case .splitExpanded(let savedFrame, let userResized) = mode, !userResized {
+            let clampedWidth = max(Self.minimumWindowSize.width, min(savedFrame.width, screenVisibleFrame.width))
+            let minX = screenVisibleFrame.minX
+            let maxX = max(minX, screenVisibleFrame.maxX - clampedWidth)
+            let clampedX = min(maxX, max(minX, savedFrame.origin.x))
+            restoredFrame.size.width = clampedWidth
+            restoredFrame.origin.x = clampedX
         }
         mode = .closed
         return LayoutDecision(
@@ -171,6 +209,8 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
     private var isObservationActive: Bool = false
+    private var isProgrammaticFrameUpdate: Bool = false
+    private var didNotifyWindowClosed: Bool = false
 
     public init(
         botID: String,
@@ -296,17 +336,34 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
     }
 
     private func observeLoop() {
+        guard isObservationActive else { return }
         withObservationTracking {
+            _ = workspaceStore.bots
             _ = workspaceStore.bot(for: botID)?.name
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isObservationActive else { return }
                 if let bot = self.workspaceStore.bot(for: self.botID) {
                     self.window?.title = bot.name
+                    self.observeLoop()
+                } else {
+                    self.closeForDeletedBot()
                 }
-                self.observeLoop()
             }
         }
+    }
+
+    private func closeForDeletedBot() {
+        isObservationActive = false
+        window?.close()
+        notifyWindowClosedIfNeeded()
+    }
+
+    private func notifyWindowClosedIfNeeded() {
+        guard !didNotifyWindowClosed else { return }
+        didNotifyWindowClosed = true
+        isObservationActive = false
+        onWindowClosed?(botID)
     }
 
     // MARK: - Public Actions
@@ -351,6 +408,8 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         }
 
         if decision.targetWindowFrame != window.frame {
+            isProgrammaticFrameUpdate = true
+            defer { isProgrammaticFrameUpdate = false }
             window.setFrame(decision.targetWindowFrame, display: true, animate: !FairyAccessibility.shouldReduceMotion)
         }
 
@@ -421,11 +480,21 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
     // MARK: - NSWindowDelegate
 
     public func windowDidResize(_ notification: Notification) {
+        if let window {
+            let previousMode = inspectorLayoutModel.mode
+            let updatedMode = inspectorLayoutModel.handleWindowResize(
+                newFrame: window.frame,
+                isProgrammatic: isProgrammaticFrameUpdate
+            )
+            if updatedMode != previousMode {
+                attachInspectorForCurrentMode()
+            }
+        }
         layoutSubviews()
     }
 
     public func windowWillClose(_ notification: Notification) {
-        onWindowClosed?(botID)
+        notifyWindowClosedIfNeeded()
     }
 }
 

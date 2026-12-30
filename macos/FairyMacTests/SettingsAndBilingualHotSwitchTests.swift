@@ -80,6 +80,71 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
         XCTAssertNil(shortcuts.quickChatShortcut)
         let reloaded = ShortcutCoordinator(defaults: defaults)
         XCTAssertNil(reloaded.quickChatShortcut)
+
+        // R2 P1-1: Tab switch and windowDidResignKey cancel active shortcut recording cleanly.
+        shortcuts.beginRecording(slot: .quickChat)
+        XCTAssertTrue(shortcuts.isRecordingShortcut)
+        settingsVC.selectTab(.account)
+        XCTAssertFalse(shortcuts.isRecordingShortcut, "Switching Settings tabs must cancel shortcut recording")
+
+        shortcuts.beginRecording(slot: .toggleMainWindow)
+        XCTAssertTrue(shortcuts.isRecordingShortcut)
+        settingsVC.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: settingsVC.window))
+        XCTAssertFalse(shortcuts.isRecordingShortcut, "Resigning key window must cancel shortcut recording")
+
+        // R2 P1-1: Key capture guard rejects non-key or foreign-window events.
+        let winA = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        let winB = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        XCTAssertTrue(ShortcutKeyCaptureGuard.shouldIntercept(isRecordingActive: true, hostWindow: winA, isHostWindowKey: true, eventWindow: winA))
+        XCTAssertFalse(ShortcutKeyCaptureGuard.shouldIntercept(isRecordingActive: true, hostWindow: winA, isHostWindowKey: false, eventWindow: winA))
+        XCTAssertFalse(ShortcutKeyCaptureGuard.shouldIntercept(isRecordingActive: true, hostWindow: winA, isHostWindowKey: true, eventWindow: winB))
+        XCTAssertFalse(ShortcutKeyCaptureGuard.shouldIntercept(isRecordingActive: false, hostWindow: winA, isHostWindowKey: true, eventWindow: winA))
+
+        // R2 P2-4: Edit menu keeps Cmd+K and does NOT bind conflicting Cmd+Shift+F.
+        let editMenu = normalMenu.items.compactMap(\.submenu).first(where: { $0.title == "Edit" })
+        XCTAssertNotNil(editMenu)
+        let hasCmdShiftF = editMenu?.items.contains(where: {
+            $0.keyEquivalent.lowercased() == "f" && $0.keyEquivalentModifierMask.contains(.shift)
+        }) ?? false
+        XCTAssertFalse(hasCmdShiftF, "Edit menu must not bind Cmd+Shift+F which conflicts with global Toggle Main Window")
+
+        // R2 P2-6: LanguageCoordinator.displayTitle(for:) binds to xcstrings with Endonyms.
+        l10n.setPreference(.en)
+        XCTAssertEqual(l10n.displayTitle(for: .system), "System")
+        XCTAssertEqual(l10n.displayTitle(for: .zhCN), "简体中文")
+        XCTAssertEqual(l10n.displayTitle(for: .en), "English")
+        l10n.setPreference(.zhCN)
+        XCTAssertEqual(l10n.displayTitle(for: .system), "跟随系统")
+        XCTAssertEqual(l10n.displayTitle(for: .zhCN), "简体中文")
+        XCTAssertEqual(l10n.displayTitle(for: .en), "English")
+    }
+
+    // MARK: - 1b. R2 P2-2: Account Avatar 2 MiB Off-Main-Actor Limit
+
+    func testAccountAvatarFileLoaderEnforcesTwoMiBLimit() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-avatar-limit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let oversizedURL = tempDir.appendingPathComponent("huge.png")
+        let oversizedData = Data(repeating: 0xAA, count: AccountAvatarFileLoader.maxAvatarBytes + 1)
+        try oversizedData.write(to: oversizedURL)
+
+        do {
+            _ = try await AccountAvatarFileLoader.load(from: oversizedURL)
+            XCTFail("Oversized avatar (> 2 MiB) must be rejected before upload")
+        } catch let AccountAvatarLoadError.exceedsMaxSize(byteCount, maxBytes) {
+            XCTAssertEqual(byteCount, AccountAvatarFileLoader.maxAvatarBytes + 1)
+            XCTAssertEqual(maxBytes, 2 * 1024 * 1024)
+        }
+
+        let smallURL = tempDir.appendingPathComponent("ok.webp")
+        let smallData = Data([0x52, 0x49, 0x46, 0x46, 0x04, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+        try smallData.write(to: smallURL)
+        let loaded = try await AccountAvatarFileLoader.load(from: smallURL)
+        XCTAssertEqual(loaded.data, smallData)
+        XCTAssertEqual(loaded.contentType, "image/webp")
     }
 
     // MARK: - 2. Usage Display Projection Pure $ USD Contract (Zero Tokens / Models / Cache Hit Rate)

@@ -163,6 +163,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     public func selectTab(_ tab: SettingsTab) {
+        shortcutCoordinator.endRecording()
         selectedTab = tab
         rebuildRootView()
     }
@@ -247,6 +248,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
                 completion(response == .alertSecondButtonReturn)
             }
         }
+    }
+
+    public func windowDidResignKey(_ notification: Notification) {
+        shortcutCoordinator.endRecording()
     }
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {

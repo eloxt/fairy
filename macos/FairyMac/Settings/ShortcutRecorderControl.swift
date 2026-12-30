@@ -1,6 +1,24 @@
 import AppKit
 import SwiftUI
 
+/// Pure guard deciding whether the shortcut recorder's local key monitor may intercept an event.
+/// Requires active recording AND the recorder's hosting window to be the current key window
+/// matching the event's target window, preventing leaked monitors from swallowing keystrokes elsewhere.
+public enum ShortcutKeyCaptureGuard {
+    @MainActor
+    public static func shouldIntercept(
+        isRecordingActive: Bool,
+        hostWindow: NSWindow?,
+        isHostWindowKey: Bool,
+        eventWindow: NSWindow?
+    ) -> Bool {
+        guard isRecordingActive, let hostWindow, isHostWindowKey else {
+            return false
+        }
+        return eventWindow === hostWindow
+    }
+}
+
 /// Native macOS shortcut recorder control (`MinWidth 136pt`, `Height 30pt`, `r7`) with V6.3 monochrome focus ring,
 /// hover `x` clear button, `Backspace`/`Delete` clear, and `ShortcutCoordinator` recording-mode mutual exclusion.
 public struct ShortcutRecorderControl: View {
@@ -178,7 +196,15 @@ private struct ShortcutKeyCaptureRepresentable: NSViewRepresentable {
         private func installMonitor() {
             removeMonitor()
             localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, self.isRecordingActive else { return event }
+                guard let self else { return event }
+                guard ShortcutKeyCaptureGuard.shouldIntercept(
+                    isRecordingActive: self.isRecordingActive,
+                    hostWindow: self.window,
+                    isHostWindowKey: self.window?.isKeyWindow ?? false,
+                    eventWindow: event.window
+                ) else {
+                    return event
+                }
                 return self.handleRecordedKeyEvent(event)
             }
         }

@@ -3,6 +3,49 @@ import FairyCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+public enum AccountAvatarLoadError: Error, Equatable, Sendable {
+    case emptyFile
+    case exceedsMaxSize(byteCount: Int, maxBytes: Int)
+    case unreadable
+}
+
+/// Off-main-actor avatar file loader enforcing the strict `2 MiB` (`2,097,152` bytes) upload limit
+/// before and after reading file bytes from disk.
+public enum AccountAvatarFileLoader: Sendable {
+    public static let maxAvatarBytes: Int = 2 * 1024 * 1024
+
+    public struct LoadedAvatar: Sendable, Equatable {
+        public let data: Data
+        public let contentType: String
+    }
+
+    public static func load(from url: URL) async throws -> LoadedAvatar {
+        try await Task.detached(priority: .userInitiated) {
+            if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+               let fileSize = values.fileSize,
+               fileSize > maxAvatarBytes {
+                throw AccountAvatarLoadError.exceedsMaxSize(byteCount: fileSize, maxBytes: maxAvatarBytes)
+            }
+            guard let data = try? Data(contentsOf: url) else {
+                throw AccountAvatarLoadError.unreadable
+            }
+            guard !data.isEmpty else {
+                throw AccountAvatarLoadError.emptyFile
+            }
+            if data.count > maxAvatarBytes {
+                throw AccountAvatarLoadError.exceedsMaxSize(byteCount: data.count, maxBytes: maxAvatarBytes)
+            }
+            let mime: String
+            switch url.pathExtension.lowercased() {
+            case "jpg", "jpeg": mime = "image/jpeg"
+            case "webp": mime = "image/webp"
+            default: mime = "image/png"
+            }
+            return LoadedAvatar(data: data, contentType: mime)
+        }.value
+    }
+}
+
 /// Tab 2 of Settings: Account (profile avatar upload/remove, nickname/email/role,
 /// Change Password 8-128 chars with show/hide eye buttons, Sign Out This Device / All Devices).
 public struct AccountSettingsView: View {
@@ -309,29 +352,29 @@ public struct AccountSettingsView: View {
         panel.allowedContentTypes = [.png, .jpeg, .webP]
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return }
-        let mime: String
-        switch url.pathExtension.lowercased() {
-        case "jpg", "jpeg": mime = "image/jpeg"
-        case "webp": mime = "image/webp"
-        default: mime = "image/png"
-        }
-
         isUploadingAvatar = true
         errorMessage = nil
         statusMessage = nil
         Task { @MainActor in
             defer { isUploadingAvatar = false }
             do {
+                let loaded = try await AccountAvatarFileLoader.load(from: url)
                 let client = try session.activeAPIClient()
-                let updatedUser = try await client.uploadMyAvatar(imageData: data, contentType: mime)
+                let updatedUser = try await client.uploadMyAvatar(
+                    imageData: loaded.data,
+                    contentType: loaded.contentType
+                )
                 session.updateCurrentUser(updatedUser)
                 session.userAvatarStore.setUploadedImage(
-                    NSImage(data: data),
+                    NSImage(data: loaded.data),
                     userID: updatedUser.id,
                     updatedAt: updatedUser.avatarUpdatedAt
                 )
                 statusMessage = l10n.localized("settings.account.avatar_updated")
+            } catch AccountAvatarLoadError.exceedsMaxSize {
+                errorMessage = l10n.localized("settings.account.avatar_too_large")
+            } catch AccountAvatarLoadError.emptyFile, AccountAvatarLoadError.unreadable {
+                errorMessage = l10n.localized("settings.account.avatar_read_failed")
             } catch {
                 errorMessage = session.localizedError(error)
             }

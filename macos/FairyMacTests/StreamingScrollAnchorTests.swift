@@ -681,7 +681,9 @@ final class StreamingScrollAnchorTests: XCTestCase {
             )
         }
         threadStore.attachToActiveRunIfNeeded(botID: "bot-1", runID: "run-eof")
-        for _ in 0..<60 where threadStore.state(for: "bot-1").isStreaming {
+        for _ in 0..<60 where threadStore.state(for: "bot-1").isStreaming
+            || threadStore.state(for: "bot-1").isLoadingInitial
+            || !threadStore.state(for: "bot-1").ledger.orderedMessages.contains(where: { $0.id == "msg-reconcile" }) {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertFalse(threadStore.state(for: "bot-1").isStreaming)

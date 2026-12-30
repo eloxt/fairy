@@ -202,7 +202,7 @@ final class InspectorAndMemoryTests: XCTestCase {
         XCTAssertEqual(vm.activeConflict?.latest?.version, 5)
 
         // Option A: Rebase keeps draft content and updates editingVersion to 5.
-        vm.rebaseDraftOnConflictLatest()
+        await vm.rebaseDraftOnConflictLatest()
         XCTAssertNil(vm.activeConflict)
         XCTAssertEqual(vm.editingVersion, 5)
         XCTAssertEqual(vm.draftContent, "User edited draft content.")
@@ -227,6 +227,114 @@ final class InspectorAndMemoryTests: XCTestCase {
             await vm.forgetMemory(latest)
         }
         XCTAssertFalse(vm.memories.contains(where: { $0.id == "mem-1" }))
+    }
+
+    // MARK: - 1b. R2 P2-1: HTTP 409 Without `latest` Re-fetches Real Server Version
+
+    @MainActor
+    func testMemoryConflictWithoutLatestRefetchesAuthoritativeServerVersion() async throws {
+        func decodeMemory(_ json: String) throws -> MemoryDTO {
+            try FairyJSON.decoder.decode(MemoryDTO.self, from: Data(json.utf8))
+        }
+
+        let initialMem = try decodeMemory("""
+        {
+          "id": "mem-1", "user_id": "u-insp-1", "bot_id": "bot-1", "scope": "bot",
+          "content": "Initial draft", "tier": "hot", "is_pinned": false,
+          "status": "active", "source": "user_manual", "content_hash": "h1", "token_estimate": 4,
+          "version": 2,
+          "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:00:00Z"
+        }
+        """)
+        let savedAfterOverwrite = try decodeMemory("""
+        {
+          "id": "mem-1", "user_id": "u-insp-1", "bot_id": "bot-1", "scope": "bot",
+          "content": "My new content", "tier": "hot", "is_pinned": false,
+          "status": "active", "source": "user_manual", "content_hash": "h10", "token_estimate": 6,
+          "version": 10,
+          "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:06:00Z"
+        }
+        """)
+
+        // Conflict payload with expected_version == client's stale 2 and NO latest object.
+        let conflictNoLatest = try FairyJSON.encoder.encode(
+            APIResponse<MemoryDTO>(
+                data: nil,
+                error: APIErrorDTO(
+                    code: .conflict,
+                    message: "Version conflict",
+                    details: .object(["expected_version": .int(2)])
+                )
+            )
+        )
+        let listBody = Data("""
+        {
+          "data": {
+            "scope": "bot",
+            "bot_id": "bot-1",
+            "memories": [
+              {
+                "id": "mem-1", "user_id": "u-insp-1", "bot_id": "bot-1", "scope": "bot",
+                "content": "Server updated elsewhere", "tier": "hot", "is_pinned": true,
+                "status": "active", "source": "user_manual", "content_hash": "h9", "token_estimate": 6,
+                "version": 9,
+                "created_at": "2026-12-30T10:00:00Z", "updated_at": "2026-12-30T10:05:00Z"
+              }
+            ],
+            "budget": {
+              "used_tokens": 6, "max_tokens": 4000, "soft_max_tokens": 3200,
+              "used_count": 1, "max_count": 100, "soft_max_count": 80,
+              "usage_ratio": 0.01, "warning": false, "in_soft_buffer": false, "auto_extract_paused": false
+            }
+          }
+        }
+        """.utf8)
+        let savedBody = try FairyJSON.encoder.encode(APIResponse(data: savedAfterOverwrite, error: nil))
+
+        let (session, transport, suite) = try await makeAuthenticatedSession { req in
+            if req.url.path == "/v1/memories", req.method == "GET" {
+                return HTTPResponse(statusCode: 200, body: listBody)
+            }
+            if req.url.path == "/v1/memories/mem-1", req.method == "PATCH" {
+                let body = try FairyJSON.decoder.decode(UpdateMemoryRequest.self, from: req.body ?? Data())
+                if body.version == 2 {
+                    return HTTPResponse(statusCode: 409, body: conflictNoLatest)
+                }
+                if body.version == 9 {
+                    return HTTPResponse(statusCode: 200, body: savedBody)
+                }
+            }
+            return HTTPResponse(statusCode: 200, body: Data(#"{"data":{}}"#.utf8))
+        }
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let vm = MemoryListViewModel(session: session, scope: .bot, botID: "bot-1")
+        vm.seedForTest([initialMem])
+        vm.beginEditing(initialMem)
+        vm.draftContent = "My new content"
+
+        // First save hits 409 without latest.
+        let firstSave = await vm.saveEdit()
+        XCTAssertFalse(firstSave)
+        XCTAssertNotNil(vm.activeConflict)
+        XCTAssertNil(vm.activeConflict?.latest)
+
+        // Rebase re-fetches /v1/memories and adopts authoritative version 9 (never stale expectedVersion 2).
+        await vm.rebaseDraftOnConflictLatest()
+        XCTAssertNil(vm.activeConflict)
+        XCTAssertEqual(vm.editingVersion, 9)
+        XCTAssertEqual(vm.draftContent, "My new content")
+        XCTAssertTrue(transport.requests.contains(where: { $0.url.path == "/v1/memories" && $0.method == "GET" }))
+
+        // Trigger 409 without latest again and verify overwriteConflictWithDraft re-fetches version 9 and succeeds!
+        vm.editingVersion = 2
+        let secondSave = await vm.saveEdit()
+        XCTAssertFalse(secondSave)
+        XCTAssertNil(vm.activeConflict?.latest)
+
+        let overwriteOK = await vm.overwriteConflictWithDraft()
+        XCTAssertTrue(overwriteOK)
+        XCTAssertEqual(vm.memories.first(where: { $0.id == "mem-1" })?.version, 10)
     }
 
     // MARK: - 2. Reminders Formatting, Active Toggle, Instruction-Only Update & Delete

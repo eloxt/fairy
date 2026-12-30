@@ -146,42 +146,76 @@ public final class MemoryListViewModel {
         }
     }
 
-    /// Resolves a 409 conflict by updating the editing base version to `latest.version` while preserving the user's draft.
-    public func rebaseDraftOnConflictLatest() {
+    /// Resolves a 409 conflict by updating the editing base version to the server's authoritative version
+    /// while preserving the user's draft. When `conflict.latest == nil`, re-fetches `/v1/memories`
+    /// instead of falling back to the client's stale `expectedVersion`.
+    public func rebaseDraftOnConflictLatest() async {
         guard let conflict = activeConflict else { return }
         if let latest = conflict.latest {
             editingMemory = latest
             editingVersion = latest.version
-        } else if let expected = conflict.expectedVersion {
-            editingVersion = expected
-        }
-        activeConflict = nil
-    }
-
-    /// Resolves a 409 conflict by replacing the draft with the server's latest content and version.
-    public func adoptConflictServerVersion() {
-        guard let conflict = activeConflict, let latest = conflict.latest else {
             activeConflict = nil
             return
         }
-        editingMemory = latest
-        draftContent = latest.content
-        draftPinned = latest.isPinned
-        editingVersion = latest.version
-        activeConflict = nil
+        guard let targetID = editingMemory?.id else {
+            activeConflict = nil
+            return
+        }
+        await loadMemories()
+        if let refreshed = memories.first(where: { $0.id == targetID }) {
+            editingMemory = refreshed
+            editingVersion = refreshed.version
+            activeConflict = nil
+        }
     }
 
-    /// Resolves a 409 conflict by overwriting the server with the user's draft using `latest.version`.
+    /// Resolves a 409 conflict by replacing the draft with the server's latest content and version.
+    /// When `conflict.latest == nil`, re-fetches `/v1/memories` to retrieve authoritative server state.
+    public func adoptConflictServerVersion() async {
+        guard let conflict = activeConflict else { return }
+        if let latest = conflict.latest {
+            editingMemory = latest
+            draftContent = latest.content
+            draftPinned = latest.isPinned
+            editingVersion = latest.version
+            activeConflict = nil
+            return
+        }
+        guard let targetID = editingMemory?.id else {
+            activeConflict = nil
+            return
+        }
+        await loadMemories()
+        if let refreshed = memories.first(where: { $0.id == targetID }) {
+            editingMemory = refreshed
+            draftContent = refreshed.content
+            draftPinned = refreshed.isPinned
+            editingVersion = refreshed.version
+            activeConflict = nil
+        }
+    }
+
+    /// Resolves a 409 conflict by overwriting the server with the user's draft using the authoritative
+    /// server version (re-fetching `/v1/memories` when `conflict.latest == nil`).
     @discardableResult
     public func overwriteConflictWithDraft() async -> Bool {
         guard let conflict = activeConflict else { return false }
-        let nextVersion = conflict.latest?.version ?? conflict.expectedVersion ?? (editingVersion + 1)
-        editingVersion = nextVersion
+        let resolvedLatest: MemoryDTO?
         if let latest = conflict.latest {
-            editingMemory = latest
+            resolvedLatest = latest
+        } else if let targetID = editingMemory?.id {
+            await loadMemories()
+            resolvedLatest = memories.first(where: { $0.id == targetID })
+        } else {
+            resolvedLatest = nil
         }
+        guard let latest = resolvedLatest else {
+            return false
+        }
+        editingMemory = latest
+        editingVersion = latest.version
         activeConflict = nil
-        return await saveEdit(versionOverride: nextVersion)
+        return await saveEdit(versionOverride: latest.version)
     }
 
     public func togglePin(_ memory: MemoryDTO) async {
@@ -675,12 +709,12 @@ private struct MemoryEditorSheetView: View {
 
                     HStack(spacing: 8) {
                         Button(l10n.localized("memory.conflict.keep_draft")) {
-                            viewModel.rebaseDraftOnConflictLatest()
+                            Task { await viewModel.rebaseDraftOnConflictLatest() }
                         }
                         .buttonStyle(.bordered)
 
                         Button(l10n.localized("memory.conflict.use_latest")) {
-                            viewModel.adoptConflictServerVersion()
+                            Task { await viewModel.adoptConflictServerVersion() }
                         }
                         .buttonStyle(.bordered)
 

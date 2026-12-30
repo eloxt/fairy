@@ -151,6 +151,7 @@ public struct BotSettingsInspectorView: View {
     @State private var viewModel: BotSettingsInspectorViewModel
     @State private var isPresentingMCPEditor: Bool = false
     @State private var editingMCPServer: UserMCPServerDTO?
+    @State private var pendingDeleteMCPServer: UserMCPServerDTO?
     @State private var showDeleteBotAlert: Bool = false
     @State private var deleteErrorMessage: String?
 
@@ -296,7 +297,7 @@ public struct BotSettingsInspectorView: View {
                             .controlSize(.small)
 
                             Button {
-                                Task { await viewModel.deleteMCPServer(server) }
+                                pendingDeleteMCPServer = server
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 11))
@@ -370,6 +371,27 @@ public struct BotSettingsInspectorView: View {
                     editingMCPServer = nil
                 }
             )
+        }
+        .alert(
+            l10n.localized("connections.mcp.delete_confirm_title"),
+            isPresented: Binding(
+                get: { pendingDeleteMCPServer != nil },
+                set: { if !$0 { pendingDeleteMCPServer = nil } }
+            )
+        ) {
+            Button(l10n.localized("common.cancel"), role: .cancel) {
+                pendingDeleteMCPServer = nil
+            }
+            Button(l10n.localized("common.delete"), role: .destructive) {
+                if let server = pendingDeleteMCPServer {
+                    pendingDeleteMCPServer = nil
+                    Task { await viewModel.deleteMCPServer(server) }
+                }
+            }
+        } message: {
+            if let server = pendingDeleteMCPServer {
+                Text(l10n.localized("inspector.settings.mcp_delete_confirm_message", args: ["name": server.name]))
+            }
         }
         .alert(l10n.localized("inspector.settings.delete_confirm_title"), isPresented: $showDeleteBotAlert) {
             Button(l10n.localized("common.cancel"), role: .cancel) {}
