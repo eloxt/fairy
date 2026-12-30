@@ -46,7 +46,7 @@ func TestV215_DecisionAPI_EndToEndConfigTestRoutingUsageAndDeleteCompat(t *testi
 			_, _ = w.Write([]byte(`{"answers":[{"name":"is_true","type":"predicate","choice":"true","probability":0.99}],"usage":{"input_tokens":30}}`))
 			return
 		}
-		// Topic routing decision -> unrelated (0.18 < 0.50 -> SPLIT)
+		// Topic routing decision -> unrelated (0.18 < 0.70 -> SPLIT)
 		_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"false","probability":0.18}],"usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":200}}}`))
 	}))
 	defer decisionUpstream.Close()

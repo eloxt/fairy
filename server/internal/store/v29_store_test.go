@@ -169,22 +169,22 @@ func TestV29_IdleTopicRoutingPolicyParsingAndClamping(t *testing.T) {
 		t.Fatalf("expected decision_related_threshold > 0.90 clamped to 0.90, got %v", highThresh.DecisionRelatedThreshold)
 	}
 	zeroThresh := ParseIdleTopicRoutingPolicy(json.RawMessage(`{"decision_related_threshold": 0}`))
-	if zeroThresh.DecisionRelatedThreshold != 0.50 {
-		t.Fatalf("expected decision_related_threshold <= 0 defaulted to 0.50, got %v", zeroThresh.DecisionRelatedThreshold)
+	if zeroThresh.DecisionRelatedThreshold != 0.70 {
+		t.Fatalf("expected decision_related_threshold <= 0 defaulted to 0.70, got %v", zeroThresh.DecisionRelatedThreshold)
 	}
 	negThresh := ParseIdleTopicRoutingPolicy(json.RawMessage(`{"decision_related_threshold": -0.2}`))
-	if negThresh.DecisionRelatedThreshold != 0.50 {
-		t.Fatalf("expected negative decision_related_threshold defaulted to 0.50, got %v", negThresh.DecisionRelatedThreshold)
+	if negThresh.DecisionRelatedThreshold != 0.70 {
+		t.Fatalf("expected negative decision_related_threshold defaulted to 0.70, got %v", negThresh.DecisionRelatedThreshold)
 	}
 	nanCfg := DefaultIdleTopicRoutingPolicy()
 	nanCfg.DecisionRelatedThreshold = math.NaN()
-	if got := NormalizeIdleTopicRoutingPolicy(nanCfg).DecisionRelatedThreshold; got != 0.50 {
-		t.Fatalf("expected NaN decision_related_threshold defaulted to 0.50, got %v", got)
+	if got := NormalizeIdleTopicRoutingPolicy(nanCfg).DecisionRelatedThreshold; got != 0.70 {
+		t.Fatalf("expected NaN decision_related_threshold defaulted to 0.70, got %v", got)
 	}
 	infCfg := DefaultIdleTopicRoutingPolicy()
 	infCfg.DecisionRelatedThreshold = math.Inf(1)
-	if got := NormalizeIdleTopicRoutingPolicy(infCfg).DecisionRelatedThreshold; got != 0.50 {
-		t.Fatalf("expected +Inf decision_related_threshold defaulted to 0.50, got %v", got)
+	if got := NormalizeIdleTopicRoutingPolicy(infCfg).DecisionRelatedThreshold; got != 0.70 {
+		t.Fatalf("expected +Inf decision_related_threshold defaulted to 0.70, got %v", got)
 	}
 
 	// Upper-bound clamping + cross-field long_idle_hours*60 > idle_minutes:

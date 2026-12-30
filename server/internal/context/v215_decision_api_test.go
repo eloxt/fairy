@@ -73,14 +73,14 @@ func TestV215_IdleTopicRouter_ThresholdAndRefusalDoesNotTripBreaker(t *testing.T
 		case r.URL.Path == "/v1/decisions":
 			switch n {
 			case 1:
-				// prob 0.50 >= default 0.50 -> KEEP
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"true","probability":0.50}],"usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":100}}}`))
+				// prob 0.70 >= default 0.70 -> KEEP
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"true","probability":0.70}],"usage":{"input_tokens":500,"input_tokens_details":{"cached_tokens":100}}}`))
 			case 2:
-				// prob 0.49 < default 0.50 -> SPLIT
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"false","probability":0.49}],"usage":{"input_tokens":400}}`))
+				// prob 0.69 < default 0.70 -> SPLIT
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"false","probability":0.69}],"usage":{"input_tokens":400}}`))
 			case 3:
-				// after hot-updating threshold to 0.70, prob 0.65 < 0.70 -> SPLIT
-				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"true","probability":0.65}],"usage":{"input_tokens":300}}`))
+				// after hot-updating threshold to 0.80, prob 0.75 < 0.80 -> SPLIT
+				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"predicate","choice":"true","probability":0.75}],"usage":{"input_tokens":300}}`))
 			case 4, 5, 6, 7, 8:
 				// 5 consecutive OpenAI refusals -> MUST KEEP with l2_decision_refused and NEVER trip 3-failure breaker!
 				_, _ = w.Write([]byte(`{"answers":[{"name":"related","type":"refusal","refusal":"safety policy refusal"}],"usage":{"input_tokens":200}}`))
@@ -125,27 +125,27 @@ func TestV215_IdleTopicRouter_ThresholdAndRefusalDoesNotTripBreaker(t *testing.T
 	ir := NewIdleTopicRouter(st, router, usageSvc, cache)
 	t0 := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
 
-	// 1. prob=0.50 vs default 0.50 -> KEEP
+	// 1. prob=0.70 vs default 0.70 -> KEEP
 	d1, _ := ir.Evaluate(ctx, makeV215IdleInput(t0, 2*time.Hour))
 	if d1.Switch || d1.Reason != "l2_decision_related" {
-		t.Fatalf("expected prob=0.50 KEEP (l2_decision_related), got %+v", d1)
+		t.Fatalf("expected prob=0.70 KEEP (l2_decision_related), got %+v", d1)
 	}
 
-	// 2. prob=0.49 vs default 0.50 -> SPLIT
+	// 2. prob=0.69 vs default 0.70 -> SPLIT
 	d2, _ := ir.Evaluate(ctx, makeV215IdleInput(t0, 2*time.Hour))
 	if !d2.Switch || d2.Reason != "l2_decision_unrelated" {
-		t.Fatalf("expected prob=0.49 SPLIT (l2_decision_unrelated), got %+v", d2)
+		t.Fatalf("expected prob=0.69 SPLIT (l2_decision_unrelated), got %+v", d2)
 	}
 
-	// 3. Hot-update threshold to 0.70 -> prob=0.65 splits!
+	// 3. Hot-update threshold to 0.80 -> prob=0.75 splits!
 	polRaw, _ := json.Marshal(map[string]any{
 		"enabled":                    true,
-		"decision_related_threshold": 0.70,
+		"decision_related_threshold": 0.80,
 	})
 	_, _ = st.SetSetting(ctx, store.SettingKeyIdleTopicRoutingPolicy, polRaw)
 	d3, _ := ir.Evaluate(ctx, makeV215IdleInput(t0, 2*time.Hour))
 	if !d3.Switch || d3.Reason != "l2_decision_unrelated" {
-		t.Fatalf("expected prob=0.65 < 0.70 SPLIT, got %+v", d3)
+		t.Fatalf("expected prob=0.75 < 0.80 SPLIT, got %+v", d3)
 	}
 
 	// 4. 5 consecutive OpenAI refusals -> all KEEP (l2_decision_refused), circuit failure count strictly 0!

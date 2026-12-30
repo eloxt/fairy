@@ -840,7 +840,7 @@ func (r *IdleTopicRouter) evaluateL2DedicatedDecision(
 
 	relThreshold := policy.DecisionRelatedThreshold
 	if relThreshold <= 0 {
-		relThreshold = 0.50
+		relThreshold = 0.70
 	}
 	if ans.TrueProbability >= relThreshold {
 		base.Switch = false

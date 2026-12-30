@@ -122,7 +122,7 @@ func newMemState() *memState {
 			},
 			SettingKeyIdleTopicRoutingPolicy: {
 				Key:       SettingKeyIdleTopicRoutingPolicy,
-				ValueJSON: []byte(`{"enabled":true,"idle_minutes":30,"long_idle_hours":24,"min_turns":4,"min_tokens":2000,"timeout_ms":1000,"circuit_failures":3,"circuit_cooldown_minutes":30,"preheat_idle_minutes":10,"carryover_max_tokens":300,"decision_related_threshold":0.5}`),
+				ValueJSON: []byte(`{"enabled":true,"idle_minutes":30,"long_idle_hours":24,"min_turns":4,"min_tokens":2000,"timeout_ms":1000,"circuit_failures":3,"circuit_cooldown_minutes":30,"preheat_idle_minutes":10,"carryover_max_tokens":300,"decision_related_threshold":0.7}`),
 				UpdatedAt: now,
 			},
 		},

@@ -3,10 +3,10 @@
 -- Zero new tables, zero DDL locks, zero new PostgreSQL extensions, 100% idempotent.
 -- =============================================================================
 
--- Part 1: Idempotently backfill decision_related_threshold = 0.5 into
+-- Part 1: Idempotently backfill decision_related_threshold = 0.7 into
 --         system_settings['idle_topic_routing_policy'] without overriding explicit values.
 UPDATE system_settings
-SET value_json = value_json || '{"decision_related_threshold": 0.5}'::jsonb,
+SET value_json = value_json || '{"decision_related_threshold": 0.7}'::jsonb,
     updated_at = now()
 WHERE key = 'idle_topic_routing_policy'
   AND jsonb_typeof(value_json) = 'object'

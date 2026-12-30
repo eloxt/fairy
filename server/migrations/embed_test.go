@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 26 {
-		t.Fatalf("expected exactly 26 continuous embedded SQL migrations (0001..0026), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 27 {
+		t.Fatalf("expected exactly 27 continuous embedded SQL migrations (0001..0027), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -901,7 +901,7 @@ func TestEmbeddedMigration0022V215DecisionAPI(t *testing.T) {
 	}
 	required := []string{
 		"idle_topic_routing_policy",
-		`"decision_related_threshold": 0.5`,
+		`"decision_related_threshold": 0.7`,
 		"NOT (value_json ? 'decision_related_threshold')",
 		"DELETE FROM system_settings",
 		"key = 'decision_model_id'",
@@ -1008,8 +1008,8 @@ func TestEmbeddedMigration0025V218ExaWebSearch(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 26 {
-		t.Fatalf("expected exactly 26 continuous embedded SQL migrations (0001..0026), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 27 {
+		t.Fatalf("expected exactly 27 continuous embedded SQL migrations (0001..0027), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0025_v218_exa_web_search.sql")
@@ -1056,8 +1056,8 @@ func TestEmbeddedMigration0026V30MobileFoundation(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 26 {
-		t.Fatalf("expected exactly 26 continuous embedded SQL migrations (0001..0026), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 27 {
+		t.Fatalf("expected exactly 27 continuous embedded SQL migrations (0001..0027), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0026_v30_mobile_foundation.sql")
@@ -1089,6 +1089,31 @@ func TestEmbeddedMigration0026V30MobileFoundation(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0026_v30_mobile_foundation.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0027V30TopicRoutingThreshold(t *testing.T) {
+	raw, err := Files.ReadFile("0027_v30_topic_routing_threshold.sql")
+	if err != nil {
+		t.Fatalf("read 0027_v30_topic_routing_threshold.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{"CREATE EXTENSION", "CONCURRENTLY", "CREATE TABLE", "ALTER TABLE"} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0027_v30_topic_routing_threshold.sql must not contain %q", forbidden)
+		}
+	}
+	for _, needle := range []string{
+		"idle_topic_routing_policy",
+		"decision_related_threshold",
+		"jsonb_set",
+		"= '0.5'",
+		"'0.7'::jsonb",
+	} {
+		if !strings.Contains(sql, needle) {
+			t.Errorf("0027_v30_topic_routing_threshold.sql missing expected fragment: %s", needle)
 		}
 	}
 }

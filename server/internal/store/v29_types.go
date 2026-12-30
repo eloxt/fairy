@@ -47,7 +47,7 @@ func DefaultIdleTopicRoutingPolicy() IdleTopicRoutingPolicyConfig {
 		CircuitCooldownMinutes:   30,
 		PreheatIdleMinutes:       10,
 		CarryoverMaxTokens:       300,
-		DecisionRelatedThreshold: 0.50,
+		DecisionRelatedThreshold: 0.70,
 	}
 }
 
@@ -91,7 +91,7 @@ func NormalizeIdleTopicRoutingPolicy(cfg IdleTopicRoutingPolicyConfig) IdleTopic
 
 	cfg.CarryoverMaxTokens = clampInt(cfg.CarryoverMaxTokens, 100, 600)
 	if math.IsNaN(cfg.DecisionRelatedThreshold) || math.IsInf(cfg.DecisionRelatedThreshold, 0) || cfg.DecisionRelatedThreshold <= 0 {
-		cfg.DecisionRelatedThreshold = 0.50
+		cfg.DecisionRelatedThreshold = 0.70
 	} else {
 		cfg.DecisionRelatedThreshold = clampFloat64(cfg.DecisionRelatedThreshold, 0.10, 0.90)
 	}
