@@ -712,10 +712,13 @@ func TestHeadlessV47SettingsAccountAvatarPasswordSessionsAndSlimGeneral(t *testi
 		t.Fatalf("click 通用: %v", err)
 	}
 	tt.Frame()
-	for _, want := range []string{"外观", "自动", "浅色", "深色", "关于与更新", "自动检查更新", "快捷键", "全局唤起 Fairy", "重置"} {
+	for _, want := range []string{"外观", "自动", "浅色", "深色", "关于与更新", "自动检查更新", "快捷键", "全局唤起 Fairy"} {
 		if !tt.HasText(want) {
 			t.Fatalf("Settings -> 通用 missing %q, texts=%v", want, tt.Texts())
 		}
+	}
+	if tt.HasText("重置") {
+		t.Fatalf("Settings -> 通用 must hide on-demand 重置 when shortcuts equal platform defaults, texts=%v", tt.Texts())
 	}
 	for _, forbidden := range []string{"服务器地址", "应用与连接", "切换左栏图标模式", "⌘\\", "Ctrl+\\", "退出全部设备"} {
 		if tt.HasText(forbidden) {

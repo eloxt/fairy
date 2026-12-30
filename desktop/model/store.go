@@ -609,12 +609,19 @@ func (s *LocalStore) ensureCachedBotsAvatarColumns() error {
 }
 
 func (s *LocalStore) getMeta(key string) (string, error) {
-	var val string
-	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	val, _, err := s.getMetaWithPresence(key)
 	return val, err
+}
+
+func (s *LocalStore) getMetaWithPresence(key string) (val string, exists bool, err error) {
+	err = s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
 }
 
 func (s *LocalStore) setMeta(key, value string) error {
@@ -647,10 +654,10 @@ func (s *LocalStore) LoadPrefs() (LocalPrefs, error) {
 		p.DeviceID = "desktop-" + uuid.NewString()
 		_ = s.setMeta("device_id", p.DeviceID)
 	}
-	if v, err := s.getMeta("global_shortcut"); err == nil && strings.TrimSpace(v) != "" {
+	if v, exists, err := s.getMetaWithPresence("global_shortcut"); err == nil && exists {
 		p.GlobalShortcut = strings.TrimSpace(v)
 	}
-	if v, err := s.getMeta("quickchat_shortcut"); err == nil && strings.TrimSpace(v) != "" {
+	if v, exists, err := s.getMetaWithPresence("quickchat_shortcut"); err == nil && exists {
 		p.QuickChatShortcut = strings.TrimSpace(v)
 	}
 	if v, err := s.getMeta("auto_update"); err == nil && v != "" {
@@ -739,15 +746,11 @@ func (s *LocalStore) SavePrefs(p LocalPrefs) error {
 			return err
 		}
 	}
-	if strings.TrimSpace(p.GlobalShortcut) != "" {
-		if err := s.setMeta("global_shortcut", strings.TrimSpace(p.GlobalShortcut)); err != nil {
-			return err
-		}
+	if err := s.setMeta("global_shortcut", strings.TrimSpace(p.GlobalShortcut)); err != nil {
+		return err
 	}
-	if strings.TrimSpace(p.QuickChatShortcut) != "" {
-		if err := s.setMeta("quickchat_shortcut", strings.TrimSpace(p.QuickChatShortcut)); err != nil {
-			return err
-		}
+	if err := s.setMeta("quickchat_shortcut", strings.TrimSpace(p.QuickChatShortcut)); err != nil {
+		return err
 	}
 	au := "0"
 	if p.AutoUpdate {

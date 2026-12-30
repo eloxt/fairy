@@ -235,6 +235,7 @@ func main() {
 
 	shellUI.OnShortcutChanged = desktopShell.RegisterGlobalShortcut
 	shellUI.OnQuickChatShortcutChanged = desktopShell.RegisterQuickChatShortcut
+	SetShortcutPauseHook(shellUI, desktopShell.SetShortcutsPaused)
 	shellUI.OnCheckUpdates = func() {
 		if shellUI.Updater != nil {
 			shellUI.Updater.CheckNow(true)
@@ -291,6 +292,7 @@ func main() {
 		desktopShell.MarkExplicitQuit(false)
 	})
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
+		SetShortcutPauseHook(shellUI, nil)
 		if shellUI.Updater != nil {
 			shellUI.Updater.Stop()
 		}

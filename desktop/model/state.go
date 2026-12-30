@@ -1635,9 +1635,7 @@ func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) erro
 	if norm, ok := NormalizeServerURL(serverURL); ok {
 		s.prefs.ServerURL = norm
 	}
-	if strings.TrimSpace(shortcut) != "" {
-		s.prefs.GlobalShortcut = strings.TrimSpace(shortcut)
-	}
+	s.prefs.GlobalShortcut = strings.TrimSpace(shortcut)
 	s.prefs.AutoUpdate = autoUpdate
 	p := s.prefs
 	s.mu.Unlock()
@@ -1654,13 +1652,45 @@ func (s *AppState) UpdatePrefs(serverURL, shortcut string, autoUpdate bool) erro
 	return nil
 }
 
+// UpdateGlobalShortcut updates and persists the main Fairy window global shortcut.
+// An empty string explicitly clears the shortcut without backfilling the platform default.
+func (s *AppState) UpdateGlobalShortcut(shortcut string) error {
+	trimmed := strings.TrimSpace(shortcut)
+	s.mu.Lock()
+	s.prefs.GlobalShortcut = trimmed
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.GlobalShortcut.Set(p.GlobalShortcut)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
+// SetAutoUpdate updates and persists the automatic update preference independently
+// without touching or backfilling any configured or cleared shortcuts.
+func (s *AppState) SetAutoUpdate(on bool) error {
+	s.mu.Lock()
+	s.prefs.AutoUpdate = on
+	p := s.prefs
+	s.mu.Unlock()
+
+	s.dispatch(func() {
+		s.AutoUpdate.Set(p.AutoUpdate)
+	})
+	if s.Store != nil {
+		return s.Store.SavePrefs(p)
+	}
+	return nil
+}
+
 // UpdateQuickChatShortcut updates and persists the QuickChat global shortcut independently
-// from the main Fairy window global shortcut.
+// from the main Fairy window global shortcut. An empty string explicitly clears the shortcut.
 func (s *AppState) UpdateQuickChatShortcut(shortcut string) error {
 	trimmed := strings.TrimSpace(shortcut)
-	if trimmed == "" {
-		return errors.New("快捷键不能为空")
-	}
 	s.mu.Lock()
 	s.prefs.QuickChatShortcut = trimmed
 	p := s.prefs

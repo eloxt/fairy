@@ -21,6 +21,7 @@ import (
 var (
 	pwdSuccessDismissDelay        = 1500 * time.Millisecond
 	diagExportSuccessDismissDelay = 1500 * time.Millisecond
+	shortcutStatusDismissDelay    = 3000 * time.Millisecond
 )
 
 func defaultSaveDiagnosticLogFile(defaultName string) (string, error) {
@@ -644,22 +645,20 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			platformName = "windows"
 		}
 	}
-	defaultShortcut := ui.KeyShortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyF}
-	initialKey, err := ui.ParseKeyShortcut(sh.App.GlobalShortcut.Peek())
-	if err != nil || initialKey.IsZero() {
+	defaultShortcut := defaultMainKeyShortcutForPlatform(platformName)
+	initialKey, err := parseShortcutForPlatform(sh.App.GlobalShortcut.Peek(), platformName)
+	if err != nil {
 		initialKey = defaultShortcut
 	}
 	shortcutSig := ui.NewSignal(initialKey)
 
-	defaultQCShortcut := ui.KeyShortcut{Mods: ui.Alt | ui.Shift, Key: ui.KeySpace}
-	if sh.IsMacOS() {
-		defaultQCShortcut = ui.KeyShortcut{Mods: ui.Alt, Key: ui.KeySpace}
-	}
-	initialQCKey, qcErr := ui.ParseKeyShortcut(sh.App.QuickChatShortcut.Peek())
-	if qcErr != nil || initialQCKey.IsZero() {
+	defaultQCShortcut := defaultQuickChatKeyShortcutForPlatform(platformName)
+	initialQCKey, qcErr := parseShortcutForPlatform(sh.App.QuickChatShortcut.Peek(), platformName)
+	if qcErr != nil {
 		initialQCKey = defaultQCShortcut
 	}
 	qcShortcutSig := ui.NewSignal(initialQCKey)
+	activeRecorder := ui.NewSignal("")
 	qcConflictMsg := ui.NewSignal("")
 	mainConflictMsg := ui.NewSignal("")
 	statusMsg := ui.NewSignal("")
@@ -669,10 +668,24 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 	var tabClosed atomic.Bool
 	var diagStatusGen atomic.Uint64
 	var diagTimerMu atomic.Pointer[time.Timer]
+	var statusMsgGen atomic.Uint64
+	var statusTimerMu atomic.Pointer[time.Timer]
+	var pausedByTab bool
+	setTabShortcutsPaused := func(want bool) {
+		if pausedByTab == want {
+			return
+		}
+		pausedByTab = want
+		setShellShortcutsPaused(sh, want)
+	}
 
 	ui.OnCleanup(func() {
 		tabClosed.Store(true)
+		setTabShortcutsPaused(false)
 		if t := diagTimerMu.Swap(nil); t != nil {
+			t.Stop()
+		}
+		if t := statusTimerMu.Swap(nil); t != nil {
 			t.Stop()
 		}
 	})
@@ -845,12 +858,38 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		if on == prev {
 			return
 		}
-		_ = sh.App.UpdateGeneralPrefs(sh.App.GlobalShortcut.Peek(), on)
+		_ = sh.App.SetAutoUpdate(on)
 		if sh.OnAutoUpdateSet != nil {
 			sh.OnAutoUpdateSet(on)
 		}
 	})
-	// Persist QuickChat Global Hotkey immediately when recorded or reset
+	// Auto-dismiss transient shortcut success status notice after 3s.
+	statusWatchInit := false
+	ui.Watch(statusMsg.Get, func(msg, _ string) {
+		if !statusWatchInit {
+			statusWatchInit = true
+			return
+		}
+		gen := statusMsgGen.Add(1)
+		if old := statusTimerMu.Swap(nil); old != nil {
+			old.Stop()
+		}
+		if msg == "" || shortcutStatusDismissDelay <= 0 {
+			return
+		}
+		t := time.AfterFunc(shortcutStatusDismissDelay, func() {
+			if tabClosed.Load() {
+				return
+			}
+			sh.App.RunOnUI(func() {
+				if !tabClosed.Load() && statusMsgGen.Load() == gen {
+					statusMsg.Set("")
+				}
+			})
+		})
+		statusTimerMu.Store(t)
+	})
+	// Persist QuickChat Global Hotkey immediately when recorded, cleared, or reset.
 	watchShortcutRecorder(
 		qcShortcutSig,
 		quickchat.DefaultShortcutForPlatform(platformName),
@@ -863,18 +902,40 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 		statusMsg,
 	)
 
-	// Persist Global Hotkey immediately when recorded or reset (skip initial mount callback)
+	// Persist Global Hotkey immediately when recorded, cleared, or reset (skip initial mount callback).
 	watchShortcutRecorder(
 		shortcutSig,
-		defaultShortcut.Accelerator(),
+		quickchat.DefaultMainShortcut,
 		func() string { return sh.App.QuickChatShortcut.Peek() },
 		platformName,
 		sh.OnShortcutChanged,
-		func(acc string) error { return sh.App.UpdateGeneralPrefs(acc, autoUpdate.Peek()) },
+		sh.App.UpdateGlobalShortcut,
 		mainConflictMsg,
 		errMsg,
 		statusMsg,
 	)
+	// Suspend/resume OS global hotkeys strictly around active recording (registered after shortcut
+	// watchers so clearing a shortcut while recording updates OS state before remaining hotkeys resume).
+	recorderPauseInit := false
+	ui.Watch(activeRecorder.Get, func(cur, _ string) {
+		if !recorderPauseInit {
+			recorderPauseInit = true
+			return
+		}
+		setTabShortcutsPaused(cur != "")
+	})
+	if ctx := ui.Current(); ctx != nil {
+		winActiveInit := false
+		ui.Watch(ctx.WindowActive().Get, func(active, _ bool) {
+			if !winActiveInit {
+				winActiveInit = true
+				return
+			}
+			if !active && activeRecorder.Peek() != "" {
+				activeRecorder.Set("")
+			}
+		})
+	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		ui.Text("通用").Style(s.FontSize(20), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
@@ -932,15 +993,24 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 			})
 		})
 
-		// Section 3: 快捷键 (V2.5-B 瞬时悬浮问 + 全局唤起 Fairy)
+		// Section 3: 快捷键 (V6.0 瞬时悬浮问 + 全局唤起 Fairy，支持删除置空与全中文录制胶囊)
 		ui.Column().Style(s.Width(s.Fill)).Children(func() {
-			sectionHeader("快捷键", nil)
+			sectionHeader("快捷键", func() {
+				ui.Show(func() bool { return activeRecorder.Get() != "" }, func() {
+					ui.Text(shortcutRecordingHintText).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
+				})
+			})
 			insetGroup(func() {
-				insetRow("瞬时悬浮问（QuickChat）", "在任意应用上方呼出轻量悬浮提问窗", false, func() {
-					ui.ShortcutRecorder(qcShortcutSig).Label("瞬时悬浮问（QuickChat）")
-					textLinkBtn("重置", s.Palette.TextMuted, func() {
-						qcShortcutSig.Set(defaultQCShortcut)
-					})
+				renderShortcutSettingRow(shortcutSettingRowOpts{
+					sh:              sh,
+					id:              "quickchat",
+					title:           "瞬时悬浮问（QuickChat）",
+					sub:             "在任意应用上方呼出轻量悬浮提问窗",
+					sig:             qcShortcutSig,
+					defaultShortcut: defaultQCShortcut,
+					defaultAcc:      quickchat.DefaultShortcutForPlatform(platformName),
+					platformName:    platformName,
+					activeRecorder:  activeRecorder,
 				})
 				ui.Show(func() bool { return qcConflictMsg.Get() != "" }, func() {
 					ui.Box().Style(s.Width(s.Fill), s.Padding(0, 16, 10, 16)).Children(func() {
@@ -948,11 +1018,16 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 					})
 				})
 				insetGroupDivider()
-				insetRow("全局唤起 Fairy", "", false, func() {
-					ui.ShortcutRecorder(shortcutSig).Label("全局唤起 Fairy")
-					textLinkBtn("重置", s.Palette.TextMuted, func() {
-						shortcutSig.Set(defaultShortcut)
-					})
+				renderShortcutSettingRow(shortcutSettingRowOpts{
+					sh:              sh,
+					id:              "global",
+					title:           "全局唤起 Fairy",
+					sub:             "",
+					sig:             shortcutSig,
+					defaultShortcut: defaultShortcut,
+					defaultAcc:      quickchat.DefaultMainShortcut,
+					platformName:    platformName,
+					activeRecorder:  activeRecorder,
 				})
 				ui.Show(func() bool { return mainConflictMsg.Get() != "" }, func() {
 					ui.Box().Style(s.Width(s.Fill), s.Padding(0, 16, 10, 16)).Children(func() {
@@ -1019,7 +1094,7 @@ func renderPersonalPrefsTab(sh *ShellUI) {
 
 func watchShortcutRecorder(
 	sig *ui.Signal[ui.KeyShortcut],
-	defaultAcc string,
+	_ string,
 	otherAccFn func() string,
 	platformName string,
 	onRegister func(acc string) error,
@@ -1042,22 +1117,27 @@ func watchShortcutRecorder(
 		if ks == prev {
 			return
 		}
-		acc := ks.Accelerator()
-		if acc == "" {
-			acc = defaultAcc
-		}
+		acc := strings.TrimSpace(ks.Accelerator())
 		errMsg.Set("")
 		statusMsg.Set("")
 		conflictMsg.Set("")
-		if otherAccFn != nil && quickchat.ShortcutsConflict(acc, otherAccFn(), platformName) {
-			conflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
-			reverting = true
-			sig.Set(prev)
-			return
+		if acc != "" {
+			if menuLabel, blocked := appMenuShortcutName(acc, platformName); blocked {
+				conflictMsg.Set(formatAppMenuConflictNotice(menuLabel))
+				reverting = true
+				sig.Set(prev)
+				return
+			}
+			if otherAccFn != nil && quickchat.ShortcutsConflict(acc, otherAccFn(), platformName) {
+				conflictMsg.Set(shortcutConflictNotice)
+				reverting = true
+				sig.Set(prev)
+				return
+			}
 		}
 		if onRegister != nil {
 			if err := onRegister(acc); err != nil {
-				conflictMsg.Set("该快捷键与系统或其他操作冲突，请点击重新录入")
+				conflictMsg.Set(shortcutConflictNotice)
 				reverting = true
 				sig.Set(prev)
 				return
@@ -1071,7 +1151,11 @@ func watchShortcutRecorder(
 				return
 			}
 		}
-		statusMsg.Set("快捷键已更新")
+		if acc == "" {
+			statusMsg.Set(shortcutClearedNotice)
+			return
+		}
+		statusMsg.Set(shortcutUpdatedNotice)
 	})
 }
 

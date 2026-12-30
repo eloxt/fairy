@@ -39,6 +39,7 @@ func (h *mygoMainWindowHandle) IsFocused() bool { return h.w.IsFocused() }
 // and main-window close-to-hide residency) with ShellUI.
 type DesktopShell struct {
 	mu                     sync.Mutex
+	shortcutOpMu           sync.Mutex
 	win                    MainWindowHandle
 	tray                   *mygo.Tray
 	trayMenu               *mygo.Menu
@@ -47,6 +48,9 @@ type DesktopShell struct {
 	sh                     *ShellUI
 	currentShortcut        string
 	quickChatShortcut      string
+	shortcutsPaused        bool
+	mainHotkeyActive       bool
+	quickChatHotkeyActive  bool
 	explicitQuit           bool
 	platformOS             string
 	trayAvailable          bool
@@ -85,6 +89,9 @@ func NewDesktopShell(sh *ShellUI) *DesktopShell {
 			func() { d.ShowAndFocus() },
 			func(botID string) { d.OpenBotInMainWindow(botID) },
 		)
+	}
+	if sh != nil {
+		SetShortcutPauseHook(sh, d.SetShortcutsPaused)
 	}
 	return d
 }
@@ -627,30 +634,121 @@ func (d *DesktopShell) OpenBotInMainWindow(botID string) {
 	d.ShowAndFocus()
 }
 
-func (d *DesktopShell) RegisterGlobalShortcut(acc string) error {
-	acc = strings.TrimSpace(acc)
-	if acc == "" {
-		acc = quickchat.DefaultMainShortcut
+// SetShortcutsPaused temporarily suspends or resumes registered OS global hotkeys.
+// It is concurrency-safe and idempotent: pausing unregisters active hotkeys so shortcut
+// recording cannot be hijacked by existing OS bindings; resuming re-registers only the
+// currently configured non-empty shortcuts (never reviving shortcuts cleared while paused).
+func (d *DesktopShell) SetShortcutsPaused(paused bool) {
+	if d == nil {
+		return
+	}
+	d.shortcutOpMu.Lock()
+	defer d.shortcutOpMu.Unlock()
+
+	d.mu.Lock()
+	if d.shortcutsPaused == paused {
+		d.mu.Unlock()
+		return
+	}
+	d.shortcutsPaused = paused
+	mainAcc := d.currentShortcut
+	mainActive := d.mainHotkeyActive
+	qcAcc := d.quickChatShortcut
+	qcActive := d.quickChatHotkeyActive
+	regFn := d.registerShortcutFn
+	unregFn := d.unregisterShortcutFn
+	d.mu.Unlock()
+
+	if paused {
+		if mainActive && mainAcc != "" && unregFn != nil {
+			unregFn(mainAcc)
+		}
+		if qcActive && qcAcc != "" && unregFn != nil {
+			unregFn(qcAcc)
+		}
+		d.mu.Lock()
+		d.mainHotkeyActive = false
+		d.quickChatHotkeyActive = false
+		d.mu.Unlock()
+		return
+	}
+
+	var newMainActive, newQCActive bool
+	if mainAcc != "" {
+		if regFn == nil {
+			newMainActive = true
+		} else if err := regFn(mainAcc, func() { d.ToggleWindow() }); err == nil {
+			newMainActive = true
+		}
+	}
+	if qcAcc != "" {
+		if regFn == nil {
+			newQCActive = true
+		} else if err := regFn(qcAcc, func() { d.ToggleQuickChat() }); err == nil {
+			newQCActive = true
+		}
 	}
 	d.mu.Lock()
+	d.mainHotkeyActive = newMainActive
+	d.quickChatHotkeyActive = newQCActive
+	d.mu.Unlock()
+}
+
+func (d *DesktopShell) RegisterGlobalShortcut(acc string) error {
+	if d == nil {
+		return nil
+	}
+	d.shortcutOpMu.Lock()
+	defer d.shortcutOpMu.Unlock()
+
+	acc = strings.TrimSpace(acc)
+	d.mu.Lock()
 	prev := d.currentShortcut
+	prevActive := d.mainHotkeyActive
 	other := d.quickChatShortcut
+	paused := d.shortcutsPaused
 	plat := d.platformOS
 	regFn := d.registerShortcutFn
 	unregFn := d.unregisterShortcutFn
 	d.mu.Unlock()
 
+	if acc == "" {
+		if prev != "" && prevActive && unregFn != nil {
+			unregFn(prev)
+		}
+		d.mu.Lock()
+		d.currentShortcut = ""
+		d.mainHotkeyActive = false
+		d.mu.Unlock()
+		return nil
+	}
+
 	if quickchat.ShortcutsConflict(acc, other, plat) {
 		return fmt.Errorf("shortcut conflicts with quickchat shortcut")
 	}
-	if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) && unregFn != nil {
+	if paused {
+		if regFn != nil {
+			if err := regFn(acc, func() { d.ToggleWindow() }); err != nil {
+				return err
+			}
+			if unregFn != nil {
+				unregFn(acc)
+			}
+		}
+		d.mu.Lock()
+		d.currentShortcut = acc
+		d.mainHotkeyActive = false
+		d.mu.Unlock()
+		return nil
+	}
+	if prev != "" && prevActive && !quickchat.ShortcutsConflict(prev, acc, plat) && unregFn != nil {
 		unregFn(prev)
 	}
 	if regFn != nil {
 		if err := regFn(acc, func() {
 			d.ToggleWindow()
 		}); err != nil {
-			if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) {
+			if prev != "" && prevActive && !quickchat.ShortcutsConflict(prev, acc, plat) {
 				_ = regFn(prev, func() { d.ToggleWindow() })
 			}
 			return err
@@ -658,36 +756,69 @@ func (d *DesktopShell) RegisterGlobalShortcut(acc string) error {
 	}
 	d.mu.Lock()
 	d.currentShortcut = acc
+	d.mainHotkeyActive = true
 	d.mu.Unlock()
 	return nil
 }
 
 // RegisterQuickChatShortcut registers the global QuickChat summon hotkey independently
 // from the main Fairy window hotkey, validating conflicts and rolling back on failure.
+// Passing an empty string cleanly unregisters any previous hotkey without backfilling defaults.
 func (d *DesktopShell) RegisterQuickChatShortcut(acc string) error {
+	if d == nil {
+		return nil
+	}
+	d.shortcutOpMu.Lock()
+	defer d.shortcutOpMu.Unlock()
+
+	acc = strings.TrimSpace(acc)
 	d.mu.Lock()
 	prev := d.quickChatShortcut
+	prevActive := d.quickChatHotkeyActive
 	other := d.currentShortcut
+	paused := d.shortcutsPaused
 	plat := d.platformOS
 	regFn := d.registerShortcutFn
 	unregFn := d.unregisterShortcutFn
 	d.mu.Unlock()
 
-	acc = strings.TrimSpace(acc)
 	if acc == "" {
-		acc = quickchat.DefaultShortcutForPlatform(plat)
+		if prev != "" && prevActive && unregFn != nil {
+			unregFn(prev)
+		}
+		d.mu.Lock()
+		d.quickChatShortcut = ""
+		d.quickChatHotkeyActive = false
+		d.mu.Unlock()
+		return nil
 	}
+
 	if quickchat.ShortcutsConflict(acc, other, plat) {
 		return fmt.Errorf("shortcut conflicts with main window shortcut")
 	}
-	if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) && unregFn != nil {
+	if paused {
+		if regFn != nil {
+			if err := regFn(acc, func() { d.ToggleQuickChat() }); err != nil {
+				return err
+			}
+			if unregFn != nil {
+				unregFn(acc)
+			}
+		}
+		d.mu.Lock()
+		d.quickChatShortcut = acc
+		d.quickChatHotkeyActive = false
+		d.mu.Unlock()
+		return nil
+	}
+	if prev != "" && prevActive && !quickchat.ShortcutsConflict(prev, acc, plat) && unregFn != nil {
 		unregFn(prev)
 	}
 	if regFn != nil {
 		if err := regFn(acc, func() {
 			d.ToggleQuickChat()
 		}); err != nil {
-			if prev != "" && !quickchat.ShortcutsConflict(prev, acc, plat) {
+			if prev != "" && prevActive && !quickchat.ShortcutsConflict(prev, acc, plat) {
 				_ = regFn(prev, func() { d.ToggleQuickChat() })
 			}
 			return err
@@ -695,6 +826,7 @@ func (d *DesktopShell) RegisterQuickChatShortcut(acc string) error {
 	}
 	d.mu.Lock()
 	d.quickChatShortcut = acc
+	d.quickChatHotkeyActive = true
 	d.mu.Unlock()
 	return nil
 }
