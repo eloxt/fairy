@@ -101,4 +101,35 @@ struct VoiceTests {
         #expect(bars.count == 4)
         #expect(bars[1] > bars[2] && bars[2] > bars[0] && bars[0] > bars[3])
     }
+
+    @Test("P2-1: HoldToTalkStateMachine exact 0.12s / 0.40s boundaries tolerate IEEE-754 rounding (e.g. 1.4 - 1.0)")
+    func p21FloatingPointBoundaryEpsilon() {
+        var sm = HoldToTalkStateMachine()
+
+        // 1.4 - 1.0 == 0.3999999999999999 in binary64, must NOT be discarded as too short!
+        sm.touchDown(at: 1.0)
+        #expect(sm.evaluatePressThreshold(at: 1.12) == .recordingStarted)
+        sm.updateTranscript("精准边界")
+        #expect(
+            sm.touchUp(
+                at: VoicePoint(x: 180, y: 300),
+                cancelRect: cancelRect,
+                editTextRect: editRect,
+                timestamp: 1.4
+            ) == .send(transcript: "精准边界")
+        )
+
+        // 1.7 - 1.3 == 0.3999999999999999 in binary64
+        sm.touchDown(at: 1.3)
+        #expect(sm.evaluatePressThreshold(at: 1.42) == .recordingStarted)
+        sm.updateTranscript("边界二")
+        #expect(
+            sm.touchUp(
+                at: VoicePoint(x: 180, y: 300),
+                cancelRect: cancelRect,
+                editTextRect: editRect,
+                timestamp: 1.7
+            ) == .send(transcript: "边界二")
+        )
+    }
 }

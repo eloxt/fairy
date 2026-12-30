@@ -439,17 +439,22 @@ public enum NativeHighlighter {
         var tokens: [HighlightToken] = []
         var lineStart = code.startIndex
 
+        func emit(_ kind: HighlightTokenKind, _ range: Range<String.Index>) {
+            guard range.lowerBound < range.upperBound else { return }
+            tokens.append(HighlightToken(kind: kind, range: range))
+        }
+
         while lineStart < code.endIndex {
             let lineEnd = code[lineStart...].firstIndex(of: "\n") ?? code.endIndex
             let line = code[lineStart..<lineEnd]
             let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
 
             if trimmed.hasPrefix("#") {
-                tokens.append(HighlightToken(kind: .comment, range: lineStart..<lineEnd))
+                emit(.comment, lineStart..<lineEnd)
             } else if let colon = line.firstIndex(of: ":") {
-                tokens.append(HighlightToken(kind: .property, range: lineStart..<colon))
+                emit(.property, lineStart..<colon)
                 let afterColon = code.index(after: colon)
-                tokens.append(HighlightToken(kind: .punctuation, range: colon..<afterColon))
+                emit(.punctuation, colon..<afterColon)
                 if afterColon < lineEnd {
                     let val = line[afterColon..<lineEnd].trimmingCharacters(in: .whitespaces)
                     let kind: HighlightTokenKind
@@ -462,15 +467,15 @@ public enum NativeHighlighter {
                     } else {
                         kind = .plain
                     }
-                    tokens.append(HighlightToken(kind: kind, range: afterColon..<lineEnd))
+                    emit(kind, afterColon..<lineEnd)
                 }
             } else {
-                tokens.append(HighlightToken(kind: .plain, range: lineStart..<lineEnd))
+                emit(.plain, lineStart..<lineEnd)
             }
 
             if lineEnd < code.endIndex {
                 let afterNL = code.index(after: lineEnd)
-                tokens.append(HighlightToken(kind: .plain, range: lineEnd..<afterNL))
+                emit(.plain, lineEnd..<afterNL)
                 lineStart = afterNL
             } else {
                 break
@@ -486,7 +491,8 @@ public enum NativeHighlighter {
         while idx < code.endIndex {
             if code[idx...].hasPrefix("<!--") {
                 let start = idx
-                if let endRange = code.range(of: "-->", range: idx..<code.endIndex) {
+                let afterOpen = code.index(idx, offsetBy: 4)
+                if let endRange = code.range(of: "-->", range: afterOpen..<code.endIndex) {
                     idx = endRange.upperBound
                 } else {
                     idx = code.endIndex

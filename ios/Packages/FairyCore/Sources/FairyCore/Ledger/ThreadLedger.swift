@@ -266,10 +266,12 @@ public struct ThreadLedger: Sendable, Equatable {
     }
 
     /// Applies a V2.11 `message_bubble` SSE event, preserving earlier bubbles in the same run.
+    /// Ignores stale bubbles from non-active runs while another run is active.
     public mutating func applyMessageBubble(_ payload: SSEMessageBubblePayload) {
         if activeRunID == nil {
             activeRunID = payload.runID
         }
+        guard activeRunID == payload.runID else { return }
         let key = resolveCanonicalKey(for: payload.message)
         tombstones.remove(key)
         tombstones.remove(payload.message.id)

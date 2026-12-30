@@ -2,31 +2,107 @@ import Foundation
 
 // MARK: - Memory (`shared/protocol/memory.go`)
 
-public enum MemoryScope: String, Sendable, Codable, Equatable, Hashable {
+public enum MemoryScope: FairyWireEnum {
     case global
     case bot
     case all
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "global": self = .global
+        case "bot": self = .bot
+        case "all": self = .all
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .global: return "global"
+        case .bot: return "bot"
+        case .all: return "all"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MemoryTier: String, Sendable, Codable, Equatable, Hashable {
+public enum MemoryTier: FairyWireEnum {
     case hot
     case cold
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "hot": self = .hot
+        case "cold": self = .cold
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .hot: return "hot"
+        case .cold: return "cold"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MemoryStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum MemoryStatus: FairyWireEnum {
     case active
     case expired
     case superseded
     case deleted
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "active": self = .active
+        case "expired": self = .expired
+        case "superseded": self = .superseded
+        case "deleted": self = .deleted
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .active: return "active"
+        case .expired: return "expired"
+        case .superseded: return "superseded"
+        case .deleted: return "deleted"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MemorySource: String, Sendable, Codable, Equatable, Hashable {
+public enum MemorySource: FairyWireEnum {
     case explicit
     case auto
     case manual
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "explicit": self = .explicit
+        case "auto": self = .auto
+        case "manual": self = .manual
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .explicit: return "explicit"
+        case .auto: return "auto"
+        case .manual: return "manual"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MemoryRevisionAction: String, Sendable, Codable, Equatable, Hashable {
+public enum MemoryRevisionAction: FairyWireEnum {
     case create
     case update
     case delete
@@ -34,12 +110,67 @@ public enum MemoryRevisionAction: String, Sendable, Codable, Equatable, Hashable
     case restore
     case forget
     case revert
+    case sleepArchive
+    case sleepMerge
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "create": self = .create
+        case "update": self = .update
+        case "delete": self = .delete
+        case "archive": self = .archive
+        case "restore": self = .restore
+        case "forget": self = .forget
+        case "revert": self = .revert
+        case "sleep_archive": self = .sleepArchive
+        case "sleep_merge": self = .sleepMerge
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .create: return "create"
+        case .update: return "update"
+        case .delete: return "delete"
+        case .archive: return "archive"
+        case .restore: return "restore"
+        case .forget: return "forget"
+        case .revert: return "revert"
+        case .sleepArchive: return "sleep_archive"
+        case .sleepMerge: return "sleep_merge"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MemoryRevisionActor: String, Sendable, Codable, Equatable, Hashable {
+public enum MemoryRevisionActor: FairyWireEnum {
     case user
-    case assistantTool = "assistant_tool"
-    case asyncWorker = "async_worker"
+    case assistantTool
+    case asyncWorker
+    case sleepConsolidator
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "user": self = .user
+        case "assistant_tool": self = .assistantTool
+        case "async_worker": self = .asyncWorker
+        case "sleep_consolidator": self = .sleepConsolidator
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .user: return "user"
+        case .assistantTool: return "assistant_tool"
+        case .asyncWorker: return "async_worker"
+        case .sleepConsolidator: return "sleep_consolidator"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct MemoryDTO: Sendable, Codable, Equatable, Identifiable {
@@ -111,7 +242,7 @@ public struct MemoryBudgetDTO: Sendable, Codable, Equatable {
 public struct ListMemoriesResponse: Sendable, Codable, Equatable {
     public let scope: MemoryScope
     public let botID: String?
-    public let memories: [MemoryDTO]
+    @NullSafeArray public var memories: [MemoryDTO]
     public let budget: MemoryBudgetDTO
 
     enum CodingKeys: String, CodingKey {
@@ -119,6 +250,13 @@ public struct ListMemoriesResponse: Sendable, Codable, Equatable {
         case botID = "bot_id"
         case memories
         case budget
+    }
+
+    public init(scope: MemoryScope, botID: String? = nil, memories: [MemoryDTO] = [], budget: MemoryBudgetDTO) {
+        self.scope = scope
+        self.botID = botID
+        self._memories = NullSafeArray(wrappedValue: memories)
+        self.budget = budget
     }
 }
 
@@ -224,8 +362,22 @@ public struct UpdateMemoryRequest: Sendable, Codable, Equatable {
     }
 }
 
+public struct DeleteMemoryResponse: Sendable, Codable, Equatable {
+    public let deleted: Bool
+    public let revision: MemoryRevisionDTO
+
+    public init(deleted: Bool = true, revision: MemoryRevisionDTO) {
+        self.deleted = deleted
+        self.revision = revision
+    }
+}
+
 public struct ListMemoryRevisionsResponse: Sendable, Codable, Equatable {
-    public let revisions: [MemoryRevisionDTO]
+    @NullSafeArray public var revisions: [MemoryRevisionDTO]
+
+    public init(revisions: [MemoryRevisionDTO] = []) {
+        self._revisions = NullSafeArray(wrappedValue: revisions)
+    }
 }
 
 public struct RevertMemoryRevisionResponse: Sendable, Codable, Equatable {
@@ -246,7 +398,7 @@ public struct MemoryBlocklistDTO: Sendable, Codable, Equatable, Identifiable {
     public let botID: String?
     public let scope: MemoryScope
     public let intentText: String
-    public let normalizedKeywords: [String]
+    @NullSafeArray public var normalizedKeywords: [String]
     public let sourceMessageID: String?
     public let isActive: Bool
     public let createdAt: Date
@@ -264,39 +416,145 @@ public struct MemoryBlocklistDTO: Sendable, Codable, Equatable, Identifiable {
         case createdAt = "created_at"
         case updatedAt = "updated_at"
     }
+
+    public init(
+        id: String,
+        userID: String,
+        botID: String? = nil,
+        scope: MemoryScope,
+        intentText: String,
+        normalizedKeywords: [String] = [],
+        sourceMessageID: String? = nil,
+        isActive: Bool = true,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.userID = userID
+        self.botID = botID
+        self.scope = scope
+        self.intentText = intentText
+        self._normalizedKeywords = NullSafeArray(wrappedValue: normalizedKeywords)
+        self.sourceMessageID = sourceMessageID
+        self.isActive = isActive
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
 }
 
 public struct ListMemoryBlocklistResponse: Sendable, Codable, Equatable {
-    public let items: [MemoryBlocklistDTO]
+    @NullSafeArray public var items: [MemoryBlocklistDTO]
+
+    public init(items: [MemoryBlocklistDTO] = []) {
+        self._items = NullSafeArray(wrappedValue: items)
+    }
 }
 
 // MARK: - Schedules (`shared/protocol/schedule.go`)
 
-public enum ScheduleKind: String, Sendable, Codable, Equatable, Hashable {
+public enum ScheduleKind: FairyWireEnum {
     case once
     case daily
     case weekdays
     case weekly
     case monthly
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "once": self = .once
+        case "daily": self = .daily
+        case "weekdays": self = .weekdays
+        case "weekly": self = .weekly
+        case "monthly": self = .monthly
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .once: return "once"
+        case .daily: return "daily"
+        case .weekdays: return "weekdays"
+        case .weekly: return "weekly"
+        case .monthly: return "monthly"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum ScheduleStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum ScheduleStatus: FairyWireEnum {
     case active
     case paused
     case completed
     case deleted
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "active": self = .active
+        case "paused": self = .paused
+        case "completed": self = .completed
+        case "deleted": self = .deleted
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .active: return "active"
+        case .paused: return "paused"
+        case .completed: return "completed"
+        case .deleted: return "deleted"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum ScheduleRunStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum ScheduleRunStatus: FairyWireEnum {
     case pending
     case queued
     case running
     case succeeded
-    case awaitingApproval = "awaiting_approval"
+    case silentNoOutput
+    case awaitingApproval
     case failed
     case skipped
-    case skippedMissed = "skipped_missed"
-    case lateNoticed = "late_noticed"
+    case skippedMissed
+    case lateNoticed
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "pending": self = .pending
+        case "queued": self = .queued
+        case "running": self = .running
+        case "succeeded": self = .succeeded
+        case "silent_no_output": self = .silentNoOutput
+        case "awaiting_approval": self = .awaitingApproval
+        case "failed": self = .failed
+        case "skipped": self = .skipped
+        case "skipped_missed": self = .skippedMissed
+        case "late_noticed": self = .lateNoticed
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .pending: return "pending"
+        case .queued: return "queued"
+        case .running: return "running"
+        case .succeeded: return "succeeded"
+        case .silentNoOutput: return "silent_no_output"
+        case .awaitingApproval: return "awaiting_approval"
+        case .failed: return "failed"
+        case .skipped: return "skipped"
+        case .skippedMissed: return "skipped_missed"
+        case .lateNoticed: return "late_noticed"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct ScheduleDTO: Sendable, Codable, Equatable, Identifiable {
@@ -430,36 +688,120 @@ public struct UpdateScheduleRequest: Sendable, Codable, Equatable {
 }
 
 public struct ListSchedulesResponse: Sendable, Codable, Equatable {
-    public let active: [ScheduleDTO]
-    public let paused: [ScheduleDTO]
-    public let completed: [ScheduleDTO]
+    @NullSafeArray public var active: [ScheduleDTO]
+    @NullSafeArray public var paused: [ScheduleDTO]
+    @NullSafeArray public var completed: [ScheduleDTO]
+
+    public init(active: [ScheduleDTO] = [], paused: [ScheduleDTO] = [], completed: [ScheduleDTO] = []) {
+        self._active = NullSafeArray(wrappedValue: active)
+        self._paused = NullSafeArray(wrappedValue: paused)
+        self._completed = NullSafeArray(wrappedValue: completed)
+    }
 }
 
 // MARK: - User Connectors & MCP (`shared/protocol/connector.go`, strictly NO Admin DTOs)
 
-public enum OAuthConnectionStatus: String, Sendable, Codable, Equatable, Hashable {
-    case notConnected = "not_connected"
+public enum OAuthConnectionStatus: FairyWireEnum {
+    case notConnected
     case connected
-    case needsReauth = "needs_reauth"
+    case needsReauth
     case error
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "not_connected": self = .notConnected
+        case "connected": self = .connected
+        case "needs_reauth": self = .needsReauth
+        case "error": self = .error
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .notConnected: return "not_connected"
+        case .connected: return "connected"
+        case .needsReauth: return "needs_reauth"
+        case .error: return "error"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MCPScope: String, Sendable, Codable, Equatable, Hashable {
+public enum MCPScope: FairyWireEnum {
     case global
     case user
     case bot
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "global": self = .global
+        case "user": self = .user
+        case "bot": self = .bot
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .global: return "global"
+        case .user: return "user"
+        case .bot: return "bot"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MCPTransport: String, Sendable, Codable, Equatable, Hashable {
-    case streamableHTTP = "streamable_http"
+public enum MCPTransport: FairyWireEnum {
+    case streamableHTTP
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "streamable_http": self = .streamableHTTP
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .streamableHTTP: return "streamable_http"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum MCPAuthType: String, Sendable, Codable, Equatable, Hashable {
+public enum MCPAuthType: FairyWireEnum {
     case none
     case bearer
-    case apiKey = "api_key"
-    case customHeaders = "custom_headers"
+    case apiKey
+    case customHeaders
     case oauth
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "none": self = .none
+        case "bearer": self = .bearer
+        case "api_key": self = .apiKey
+        case "custom_headers": self = .customHeaders
+        case "oauth": self = .oauth
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .none: return "none"
+        case .bearer: return "bearer"
+        case .apiKey: return "api_key"
+        case .customHeaders: return "custom_headers"
+        case .oauth: return "oauth"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct PersonalMCPPolicyDTO: Sendable, Codable, Equatable {
@@ -519,18 +861,31 @@ public struct UserMCPServerDTO: Sendable, Codable, Equatable, Identifiable {
 }
 
 public typealias MCPServerDTO = UserMCPServerDTO
+public typealias SharedMCPServerDTO = UserMCPServerDTO
 
 public struct BotMCPServersResponse: Sendable, Codable, Equatable {
     public let botID: String
     public let personalPolicy: PersonalMCPPolicyDTO
     public let totalPersonalCount: Int
-    public let servers: [UserMCPServerDTO]
+    @NullSafeArray public var servers: [UserMCPServerDTO]
 
     enum CodingKeys: String, CodingKey {
         case botID = "bot_id"
         case personalPolicy = "personal_policy"
         case totalPersonalCount = "total_personal_count"
         case servers
+    }
+
+    public init(
+        botID: String,
+        personalPolicy: PersonalMCPPolicyDTO,
+        totalPersonalCount: Int,
+        servers: [UserMCPServerDTO] = []
+    ) {
+        self.botID = botID
+        self.personalPolicy = personalPolicy
+        self.totalPersonalCount = totalPersonalCount
+        self._servers = NullSafeArray(wrappedValue: servers)
     }
 }
 
@@ -613,6 +968,81 @@ public struct UpdateMCPServerRequest: Sendable, Codable, Equatable {
         case customHeaders = "custom_headers"
         case forceReadOnly = "force_read_only"
         case isEnabled = "is_enabled"
+    }
+    public init(
+        name: String? = nil,
+        description: String? = nil,
+        endpointURL: String? = nil,
+        transport: MCPTransport? = nil,
+        allowPrivateIP: Bool? = nil,
+        authType: MCPAuthType? = nil,
+        authHeaderName: String? = nil,
+        authSecret: String? = nil,
+        customHeaders: [String: String]? = nil,
+        forceReadOnly: Bool? = nil,
+        isEnabled: Bool? = nil
+    ) {
+        self.name = name
+        self.description = description
+        self.endpointURL = endpointURL
+        self.transport = transport
+        self.allowPrivateIP = allowPrivateIP
+        self.authType = authType
+        self.authHeaderName = authHeaderName
+        self.authSecret = authSecret
+        self.customHeaders = customHeaders
+        self.forceReadOnly = forceReadOnly
+        self.isEnabled = isEnabled
+    }
+}
+
+public struct TestMCPServerRequest: Sendable, Codable, Equatable {
+    public let serverID: String?
+    public let name: String?
+    public let endpointURL: String
+    public let transport: MCPTransport?
+    public let allowPrivateIP: Bool?
+    public let authType: MCPAuthType?
+    public let authHeaderName: String?
+    public let authSecret: String?
+    public let customHeaders: [String: String]?
+    public let forceReadOnly: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case serverID = "server_id"
+        case name
+        case endpointURL = "endpoint_url"
+        case transport
+        case allowPrivateIP = "allow_private_ip"
+        case authType = "auth_type"
+        case authHeaderName = "auth_header_name"
+        case authSecret = "auth_secret"
+        case customHeaders = "custom_headers"
+        case forceReadOnly = "force_read_only"
+    }
+
+    public init(
+        serverID: String? = nil,
+        name: String? = nil,
+        endpointURL: String,
+        transport: MCPTransport? = .streamableHTTP,
+        allowPrivateIP: Bool? = nil,
+        authType: MCPAuthType? = MCPAuthType.none,
+        authHeaderName: String? = nil,
+        authSecret: String? = nil,
+        customHeaders: [String: String]? = nil,
+        forceReadOnly: Bool? = nil
+    ) {
+        self.serverID = serverID
+        self.name = name
+        self.endpointURL = endpointURL
+        self.transport = transport
+        self.allowPrivateIP = allowPrivateIP
+        self.authType = authType
+        self.authHeaderName = authHeaderName
+        self.authSecret = authSecret
+        self.customHeaders = customHeaders
+        self.forceReadOnly = forceReadOnly
     }
 }
 
@@ -703,9 +1133,9 @@ public struct SyncOAuthConnectorToolsResponse: Sendable, Codable, Equatable {
 }
 
 public struct ConnectionsOverviewResponse: Sendable, Codable, Equatable {
-    public let oauthConnectors: [ConnectorAppDTO]
-    public let sharedMCPServers: [UserMCPServerDTO]
-    public let personalMCPServers: [UserMCPServerDTO]
+    @NullSafeArray public var oauthConnectors: [ConnectorAppDTO]
+    @NullSafeArray public var sharedMCPServers: [UserMCPServerDTO]
+    @NullSafeArray public var personalMCPServers: [UserMCPServerDTO]
     public let personalPolicy: PersonalMCPPolicyDTO
     public let totalPersonalMCPCount: Int?
 
@@ -715,6 +1145,20 @@ public struct ConnectionsOverviewResponse: Sendable, Codable, Equatable {
         case personalMCPServers = "personal_mcp_servers"
         case personalPolicy = "personal_policy"
         case totalPersonalMCPCount = "total_personal_mcp_count"
+    }
+
+    public init(
+        oauthConnectors: [ConnectorAppDTO] = [],
+        sharedMCPServers: [UserMCPServerDTO] = [],
+        personalMCPServers: [UserMCPServerDTO] = [],
+        personalPolicy: PersonalMCPPolicyDTO,
+        totalPersonalMCPCount: Int? = nil
+    ) {
+        self._oauthConnectors = NullSafeArray(wrappedValue: oauthConnectors)
+        self._sharedMCPServers = NullSafeArray(wrappedValue: sharedMCPServers)
+        self._personalMCPServers = NullSafeArray(wrappedValue: personalMCPServers)
+        self.personalPolicy = personalPolicy
+        self.totalPersonalMCPCount = totalPersonalMCPCount
     }
 }
 
@@ -750,10 +1194,29 @@ public struct StartOAuthResponse: Sendable, Codable, Equatable {
     }
 }
 
-public enum BotConnectorKind: String, Sendable, Codable, Equatable, Hashable {
+public enum BotConnectorKind: FairyWireEnum {
     case oauth
-    case mcpGlobal = "mcp_global"
-    case mcpUser = "mcp_user"
+    case mcpGlobal
+    case mcpUser
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "oauth": self = .oauth
+        case "mcp_global": self = .mcpGlobal
+        case "mcp_user": self = .mcpUser
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .oauth: return "oauth"
+        case .mcpGlobal: return "mcp_global"
+        case .mcpUser: return "mcp_user"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct BotConnectorItemDTO: Sendable, Codable, Equatable {
@@ -782,11 +1245,16 @@ public struct BotConnectorItemDTO: Sendable, Codable, Equatable {
 
 public struct BotConnectorsResponse: Sendable, Codable, Equatable {
     public let botID: String
-    public let connectors: [BotConnectorItemDTO]
+    @NullSafeArray public var connectors: [BotConnectorItemDTO]
 
     enum CodingKeys: String, CodingKey {
         case botID = "bot_id"
         case connectors
+    }
+
+    public init(botID: String, connectors: [BotConnectorItemDTO] = []) {
+        self.botID = botID
+        self._connectors = NullSafeArray(wrappedValue: connectors)
     }
 }
 
@@ -879,13 +1347,25 @@ public struct UsagePeriodSummaryDTO: Sendable, Codable, Equatable {
     public let total: TokenUsageSummaryDTO
     public let chatMain: TokenUsageSummaryDTO
     public let background: TokenUsageSummaryDTO
-    public let byBot: [BotUsageSummaryDTO]
+    @NullSafeArray public var byBot: [BotUsageSummaryDTO]
 
     enum CodingKeys: String, CodingKey {
         case total
         case chatMain = "chat_main"
         case background
         case byBot = "by_bot"
+    }
+
+    public init(
+        total: TokenUsageSummaryDTO,
+        chatMain: TokenUsageSummaryDTO,
+        background: TokenUsageSummaryDTO,
+        byBot: [BotUsageSummaryDTO] = []
+    ) {
+        self.total = total
+        self.chatMain = chatMain
+        self.background = background
+        self._byBot = NullSafeArray(wrappedValue: byBot)
     }
 }
 
@@ -992,9 +1472,26 @@ public struct PushTokenStatusResponse: Sendable, Codable, Equatable {
     }
 }
 
-public enum ClientPermissionMode: String, Sendable, Codable, Equatable, Hashable {
+public enum ClientPermissionMode: FairyWireEnum {
     case tiered
-    case allowAll = "allow_all"
+    case allowAll
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "tiered": self = .tiered
+        case "allow_all": self = .allowAll
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .tiered: return "tiered"
+        case .allowAll: return "allow_all"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct ClientDeviceCapabilitiesDTO: Sendable, Codable, Equatable {
@@ -1096,9 +1593,9 @@ public struct ClientDeviceDTO: Sendable, Codable, Equatable, Identifiable {
 }
 
 public struct ListClientDevicesResponse: Sendable, Codable, Equatable {
-    public let devices: [ClientDeviceDTO]
+    @NullSafeArray public var devices: [ClientDeviceDTO]
 
-    public init(devices: [ClientDeviceDTO]) {
-        self.devices = devices
+    public init(devices: [ClientDeviceDTO] = []) {
+        self._devices = NullSafeArray(wrappedValue: devices)
     }
 }

@@ -92,6 +92,36 @@ public struct OKResponse: Sendable, Codable, Equatable {
     }
 }
 
+public struct DeletedResponse: Sendable, Codable, Equatable {
+    public let deleted: Bool
+
+    public init(deleted: Bool = true) {
+        self.deleted = deleted
+    }
+}
+
+public struct DisconnectedResponse: Sendable, Codable, Equatable {
+    public let disconnected: Bool
+
+    public init(disconnected: Bool = true) {
+        self.disconnected = disconnected
+    }
+}
+
+public struct BinaryHTTPPayload: Sendable, Equatable {
+    public let data: Data
+    public let contentType: String
+    public let etag: String?
+    public let statusCode: Int
+
+    public init(data: Data, contentType: String, etag: String? = nil, statusCode: Int = 200) {
+        self.data = data
+        self.contentType = contentType
+        self.etag = etag
+        self.statusCode = statusCode
+    }
+}
+
 public struct EmptyResponseData: Sendable, Codable, Equatable {
     public init() {}
 }

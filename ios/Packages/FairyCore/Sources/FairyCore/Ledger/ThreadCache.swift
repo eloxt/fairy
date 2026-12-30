@@ -1,5 +1,24 @@
 import Foundation
 
+enum FairyFileProtection {
+    static var atomicWriteOptions: Data.WritingOptions {
+        #if os(iOS)
+        return [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        #else
+        return [.atomic]
+        #endif
+    }
+
+    static func applyProtection(to url: URL) {
+        #if os(iOS)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path
+        )
+        #endif
+    }
+}
+
 /// Pure Swift SHA-256 implementation (zero external dependencies) used for deterministic
 /// per-user disk cache partitioning without leaking raw user IDs in filesystem paths.
 public enum FairySHA256 {
@@ -117,12 +136,21 @@ public final class ThreadCache: @unchecked Sendable {
     private let lock = NSLock()
     private var memoryEntries: [MemoryKey: [MessageDTO]] = [:]
     private var memoryLRU: [MemoryKey] = []
+    private var memoryEpoch: UInt64 = 0
+    private var userGenerations: [String: UInt64] = [:]
+    private var keyGenerations: [MemoryKey: UInt64] = [:]
 
     private let diskActor: ThreadDiskCacheActor
 
     private struct MemoryKey: Hashable, Sendable {
         let userID: String
         let botID: String
+    }
+
+    private struct GenerationSnapshot: Equatable {
+        let memoryEpoch: UInt64
+        let userGeneration: UInt64
+        let keyGeneration: UInt64
     }
 
     public init(
@@ -137,7 +165,26 @@ public final class ThreadCache: @unchecked Sendable {
         self.diskActor = ThreadDiskCacheActor(
             baseDirectory: baseDirectory,
             maxDiskBots: self.maxDiskBots,
-            maxMessagesPerBot: self.maxMessagesPerBot
+            maxMessagesPerBot: self.maxMessagesPerBot,
+            afterDiskReadHook: nil
+        )
+    }
+
+    internal init(
+        baseDirectory: URL,
+        maxMemoryBots: Int = ThreadCache.defaultMaxMemoryBots,
+        maxDiskBots: Int = ThreadCache.defaultMaxDiskBots,
+        maxMessagesPerBot: Int = ThreadCache.defaultMaxMessagesPerBot,
+        afterDiskReadHook: (@Sendable () async -> Void)?
+    ) {
+        self.maxMemoryBots = max(1, maxMemoryBots)
+        self.maxDiskBots = max(1, maxDiskBots)
+        self.maxMessagesPerBot = max(1, maxMessagesPerBot)
+        self.diskActor = ThreadDiskCacheActor(
+            baseDirectory: baseDirectory,
+            maxDiskBots: self.maxDiskBots,
+            maxMessagesPerBot: self.maxMessagesPerBot,
+            afterDiskReadHook: afterDiskReadHook
         )
     }
 
@@ -167,29 +214,44 @@ public final class ThreadCache: @unchecked Sendable {
     public func purgeMemory() {
         lock.lock()
         defer { lock.unlock() }
+        memoryEpoch &+= 1
         memoryEntries.removeAll()
         memoryLRU.removeAll()
     }
 
     // MARK: - Unified Tier 1 + Tier 2 Async Operations
 
-    /// Loads messages: checks RAM first; on RAM miss reads disk asynchronously and hydrates RAM.
+    private enum LoadStart {
+        case hit([MessageDTO])
+        case miss(GenerationSnapshot)
+    }
+
+    /// Loads messages: checks RAM first; on RAM miss reads disk asynchronously and hydrates RAM
+    /// only if neither `clearUser`, `remove`, `save`, nor `purgeMemory` invalidated the entry while awaiting disk.
     public func load(userID: String, botID: String) async -> [MessageDTO]? {
-        if let hot = hotMessages(userID: userID, botID: botID) {
+        let key = MemoryKey(userID: userID, botID: botID)
+        let start = beginLoad(userID: userID, key: key)
+        let expectedGen: GenerationSnapshot
+        switch start {
+        case .hit(let hot):
             return hot
+        case .miss(let snapshot):
+            expectedGen = snapshot
         }
+
         guard let diskMessages = await diskActor.load(userID: userID, botID: botID) else {
             return nil
         }
-        putMemory(userID: userID, botID: botID, messages: diskMessages)
-        return diskMessages
+
+        return finishLoad(userID: userID, key: key, expectedGen: expectedGen, diskMessages: diskMessages)
     }
 
     /// Saves the newest `maxMessagesPerBot` messages into both RAM and `.atomic` disk storage.
     public func save(userID: String, botID: String, messages: [MessageDTO]) async throws {
         let trimmed = Self.trimToNewest(messages, limit: maxMessagesPerBot)
-        putMemory(userID: userID, botID: botID, messages: trimmed)
-        try await diskActor.save(userID: userID, botID: botID, messages: trimmed)
+        let key = MemoryKey(userID: userID, botID: botID)
+        let userGen = recordMemorySave(userID: userID, key: key, messages: trimmed)
+        try await diskActor.save(userID: userID, botID: botID, messages: trimmed, userGeneration: userGen)
     }
 
     /// Removes a single bot's thread cache from RAM and disk.
@@ -201,8 +263,8 @@ public final class ThreadCache: @unchecked Sendable {
 
     /// Deletes all RAM entries and the entire `SHA256(userID)` disk directory on logout.
     public func clearUser(userID: String) async {
-        removeMemory(userID: userID)
-        await diskActor.clearUser(userID: userID)
+        let clearedGen = removeMemory(userID: userID)
+        await diskActor.clearUser(userID: userID, clearedGeneration: clearedGen)
     }
 
     /// Returns the number of bots persisted on disk for a user (useful for diagnostics/tests).
@@ -217,24 +279,74 @@ public final class ThreadCache: @unchecked Sendable {
 
     // MARK: - Private Helpers
 
+    private func beginLoad(userID: String, key: MemoryKey) -> LoadStart {
+        lock.lock()
+        defer { lock.unlock() }
+        if let hot = memoryEntries[key] {
+            touchMemoryKeyLocked(key)
+            return .hit(hot)
+        }
+        return .miss(snapshotGenerationLocked(userID: userID, key: key))
+    }
+
+    private func finishLoad(
+        userID: String,
+        key: MemoryKey,
+        expectedGen: GenerationSnapshot,
+        diskMessages: [MessageDTO]
+    ) -> [MessageDTO]? {
+        lock.lock()
+        defer { lock.unlock() }
+        let currentGen = snapshotGenerationLocked(userID: userID, key: key)
+        if currentGen.userGeneration != expectedGen.userGeneration
+            || currentGen.keyGeneration != expectedGen.keyGeneration {
+            // User was cleared, bot was removed, or a newer save superseded this read; never resurrect stale data.
+            return memoryEntries[key]
+        }
+        if currentGen.memoryEpoch != expectedGen.memoryEpoch {
+            // Memory was purged during disk read; do not re-hydrate RAM.
+            return diskMessages
+        }
+        putMemoryLocked(key: key, messages: diskMessages)
+        return diskMessages
+    }
+
+    private func recordMemorySave(userID: String, key: MemoryKey, messages: [MessageDTO]) -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        keyGenerations[key, default: 0] &+= 1
+        putMemoryLocked(key: key, messages: messages)
+        return userGenerations[userID, default: 0]
+    }
+
+    private func snapshotGenerationLocked(userID: String, key: MemoryKey) -> GenerationSnapshot {
+        GenerationSnapshot(
+            memoryEpoch: memoryEpoch,
+            userGeneration: userGenerations[userID, default: 0],
+            keyGeneration: keyGenerations[key, default: 0]
+        )
+    }
+
     private func removeMemory(key: MemoryKey) {
         lock.lock()
         defer { lock.unlock() }
+        keyGenerations[key, default: 0] &+= 1
         memoryEntries.removeValue(forKey: key)
         memoryLRU.removeAll { $0 == key }
     }
 
-    private func removeMemory(userID: String) {
+    @discardableResult
+    private func removeMemory(userID: String) -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
+        userGenerations[userID, default: 0] &+= 1
+        let gen = userGenerations[userID, default: 0]
         memoryEntries = memoryEntries.filter { $0.key.userID != userID }
         memoryLRU.removeAll { $0.userID == userID }
+        return gen
     }
 
-    private func putMemory(userID: String, botID: String, messages: [MessageDTO]) {
-        let key = MemoryKey(userID: userID, botID: botID)
-        lock.lock()
-        defer { lock.unlock() }
+    private func putMemoryLocked(key: MemoryKey, messages: [MessageDTO]) {
         memoryEntries[key] = messages
         touchMemoryKeyLocked(key)
         while memoryLRU.count > maxMemoryBots {
@@ -263,11 +375,19 @@ private actor ThreadDiskCacheActor {
     private let baseDirectory: URL
     private let maxDiskBots: Int
     private let maxMessagesPerBot: Int
+    private let afterDiskReadHook: (@Sendable () async -> Void)?
+    private var clearedUserGenerations: [String: UInt64] = [:]
 
-    init(baseDirectory: URL, maxDiskBots: Int, maxMessagesPerBot: Int) {
+    init(
+        baseDirectory: URL,
+        maxDiskBots: Int,
+        maxMessagesPerBot: Int,
+        afterDiskReadHook: (@Sendable () async -> Void)?
+    ) {
         self.baseDirectory = baseDirectory
         self.maxDiskBots = maxDiskBots
         self.maxMessagesPerBot = maxMessagesPerBot
+        self.afterDiskReadHook = afterDiskReadHook
     }
 
     func userDirectoryURL(for userID: String) -> URL {
@@ -286,7 +406,7 @@ private actor ThreadDiskCacheActor {
         userDir.appendingPathComponent("_index.json", isDirectory: false)
     }
 
-    func load(userID: String, botID: String) -> [MessageDTO]? {
+    func load(userID: String, botID: String) async -> [MessageDTO]? {
         let userDir = userDirectoryURL(for: userID)
         let key = botKey(for: botID)
         let fileURL = botFileURL(userDir: userDir, botKey: key)
@@ -300,18 +420,26 @@ private actor ThreadDiskCacheActor {
         index.lruKeys.removeAll { $0 == key }
         index.lruKeys.append(key)
         try? writeIndex(index, userDir: userDir)
+
+        if let hook = afterDiskReadHook {
+            await hook()
+        }
         return messages
     }
 
-    func save(userID: String, botID: String, messages: [MessageDTO]) throws {
+    func save(userID: String, botID: String, messages: [MessageDTO], userGeneration: UInt64) throws {
+        if let clearedGen = clearedUserGenerations[userID], userGeneration < clearedGen {
+            return
+        }
         let userDir = userDirectoryURL(for: userID)
         try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+        FairyFileProtection.applyProtection(to: userDir)
 
         let trimmed = ThreadCache.trimToNewest(messages, limit: maxMessagesPerBot)
         let key = botKey(for: botID)
         let fileURL = botFileURL(userDir: userDir, botKey: key)
         let data = try FairyJSON.encoder.encode(trimmed)
-        try data.write(to: fileURL, options: [.atomic])
+        try data.write(to: fileURL, options: FairyFileProtection.atomicWriteOptions)
 
         var index = readIndex(userDir: userDir)
         index.lruKeys.removeAll { $0 == key }
@@ -334,7 +462,8 @@ private actor ThreadDiskCacheActor {
         try? writeIndex(index, userDir: userDir)
     }
 
-    func clearUser(userID: String) {
+    func clearUser(userID: String, clearedGeneration: UInt64) {
+        clearedUserGenerations[userID] = max(clearedUserGenerations[userID] ?? 0, clearedGeneration)
         let userDir = userDirectoryURL(for: userID)
         try? FileManager.default.removeItem(at: userDir)
     }
@@ -356,6 +485,6 @@ private actor ThreadDiskCacheActor {
     private func writeIndex(_ index: DiskIndex, userDir: URL) throws {
         let url = indexFileURL(userDir: userDir)
         let data = try FairyJSON.encoder.encode(index)
-        try data.write(to: url, options: [.atomic])
+        try data.write(to: url, options: FairyFileProtection.atomicWriteOptions)
     }
 }

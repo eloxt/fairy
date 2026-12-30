@@ -18,15 +18,51 @@ public enum AttachmentPolicy {
     }
 }
 
-public enum AttachmentKind: String, Sendable, Codable, Equatable, Hashable {
+public enum AttachmentKind: FairyWireEnum {
     case image
     case document
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "image": self = .image
+        case "document": self = .document
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .image: return "image"
+        case .document: return "document"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum AttachmentStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum AttachmentStatus: FairyWireEnum {
     case pending
     case attached
     case deleting
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "pending": self = .pending
+        case "attached": self = .attached
+        case "deleting": self = .deleting
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .pending: return "pending"
+        case .attached: return "attached"
+        case .deleting: return "deleting"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct AttachmentDTO: Sendable, Codable, Equatable, Identifiable {
@@ -117,7 +153,7 @@ public struct AttachmentDTO: Sendable, Codable, Equatable, Identifiable {
 
 // MARK: - Tool Approvals (`shared/protocol/connector.go`)
 
-public enum ToolApprovalStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum ToolApprovalStatus: FairyWireEnum {
     case pending
     case executing
     case succeeded
@@ -125,25 +161,86 @@ public enum ToolApprovalStatus: String, Sendable, Codable, Equatable, Hashable {
     case canceled
     case expired
     case stopped
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "pending": self = .pending
+        case "executing": self = .executing
+        case "succeeded": self = .succeeded
+        case "failed": self = .failed
+        case "canceled": self = .canceled
+        case "expired": self = .expired
+        case "stopped": self = .stopped
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .pending: return "pending"
+        case .executing: return "executing"
+        case .succeeded: return "succeeded"
+        case .failed: return "failed"
+        case .canceled: return "canceled"
+        case .expired: return "expired"
+        case .stopped: return "stopped"
+        case .unknown(let value): return value
+        }
+    }
 
     public var isTerminal: Bool {
         switch self {
         case .succeeded, .failed, .canceled, .expired, .stopped:
             return true
-        case .pending, .executing:
+        case .pending, .executing, .unknown:
             return false
         }
     }
 }
 
-public enum ToolApprovalRiskLevel: String, Sendable, Codable, Equatable, Hashable {
+public enum ToolApprovalRiskLevel: FairyWireEnum {
     case write
     case destructive
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "write": self = .write
+        case "destructive": self = .destructive
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .write: return "write"
+        case .destructive: return "destructive"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum ToolApprovalSource: String, Sendable, Codable, Equatable, Hashable {
+public enum ToolApprovalSource: FairyWireEnum {
     case chat
     case scheduled
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "chat": self = .chat
+        case "scheduled": self = .scheduled
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .chat: return "chat"
+        case .scheduled: return "scheduled"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct ToolApprovalFieldDTO: Sendable, Codable, Equatable {
@@ -172,7 +269,7 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
     public let toolCallID: String
     public let toolName: String
     public let humanTitle: String
-    public let humanFields: [ToolApprovalFieldDTO]
+    @NullSafeArray public var humanFields: [ToolApprovalFieldDTO]
     public let riskLevel: ToolApprovalRiskLevel
     public let allowRememberForTurn: Bool?
     public let status: ToolApprovalStatus
@@ -274,7 +371,7 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
         self.toolCallID = toolCallID
         self.toolName = toolName
         self.humanTitle = humanTitle
-        self.humanFields = humanFields
+        self._humanFields = NullSafeArray(wrappedValue: humanFields)
         self.riskLevel = riskLevel
         self.allowRememberForTurn = allowRememberForTurn
         self.status = status
@@ -327,24 +424,52 @@ public struct ApprovalDecisionResponse: Sendable, Codable, Equatable {
 }
 
 public struct ListBotApprovalsResponse: Sendable, Codable, Equatable {
-    public let approvals: [ToolApprovalDTO]
+    @NullSafeArray public var approvals: [ToolApprovalDTO]
 
-    public init(approvals: [ToolApprovalDTO]) {
-        self.approvals = approvals
+    public init(approvals: [ToolApprovalDTO] = []) {
+        self._approvals = NullSafeArray(wrappedValue: approvals)
     }
 }
 
 // MARK: - Questions (`shared/protocol/client_tools.go`)
 
-public enum ToolQuestionStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum ToolQuestionStatus: FairyWireEnum {
     case pending
     case answered
-    case answeredByMessage = "answered_by_message"
+    case answeredByMessage
     case canceled
     case expired
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "pending": self = .pending
+        case "answered": self = .answered
+        case "answered_by_message": self = .answeredByMessage
+        case "canceled": self = .canceled
+        case "expired": self = .expired
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .pending: return "pending"
+        case .answered: return "answered"
+        case .answeredByMessage: return "answered_by_message"
+        case .canceled: return "canceled"
+        case .expired: return "expired"
+        case .unknown(let value): return value
+        }
+    }
 
     public var isTerminal: Bool {
-        self != .pending
+        switch self {
+        case .answered, .answeredByMessage, .canceled, .expired:
+            return true
+        case .pending, .unknown:
+            return false
+        }
     }
 }
 
@@ -366,7 +491,7 @@ public struct ToolQuestionItemDTO: Sendable, Codable, Equatable, Identifiable {
     public let id: String
     public let prompt: String
     public let multiSelect: Bool?
-    public let options: [ToolQuestionOptionDTO]
+    @NullSafeArray public var options: [ToolQuestionOptionDTO]
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -375,11 +500,11 @@ public struct ToolQuestionItemDTO: Sendable, Codable, Equatable, Identifiable {
         case options
     }
 
-    public init(id: String, prompt: String, multiSelect: Bool? = nil, options: [ToolQuestionOptionDTO]) {
+    public init(id: String, prompt: String, multiSelect: Bool? = nil, options: [ToolQuestionOptionDTO] = []) {
         self.id = id
         self.prompt = prompt
         self.multiSelect = multiSelect
-        self.options = options
+        self._options = NullSafeArray(wrappedValue: options)
     }
 }
 
@@ -407,7 +532,7 @@ public struct QuestionDTO: Sendable, Codable, Equatable, Identifiable {
     public let messageID: String
     public let runID: String?
     public let toolCallID: String
-    public let questions: [ToolQuestionItemDTO]
+    @NullSafeArray public var questions: [ToolQuestionItemDTO]
     public let answers: [ToolQuestionAnswerDTO]?
     public let status: ToolQuestionStatus
     public let answeredByMessageID: String?
@@ -452,7 +577,7 @@ public struct QuestionDTO: Sendable, Codable, Equatable, Identifiable {
         self.messageID = messageID
         self.runID = runID
         self.toolCallID = toolCallID
-        self.questions = questions
+        self._questions = NullSafeArray(wrappedValue: questions)
         self.answers = answers
         self.status = status
         self.answeredByMessageID = answeredByMessageID
@@ -466,7 +591,7 @@ public struct QuestionDTO: Sendable, Codable, Equatable, Identifiable {
 public typealias ToolQuestionDTO = QuestionDTO
 
 public struct AnswerToolQuestionRequest: Sendable, Codable, Equatable {
-    public let answers: [ToolQuestionAnswerDTO]
+    @NullSafeArray public var answers: [ToolQuestionAnswerDTO]
     public let clientInstanceID: String?
 
     enum CodingKeys: String, CodingKey {
@@ -474,8 +599,8 @@ public struct AnswerToolQuestionRequest: Sendable, Codable, Equatable {
         case clientInstanceID = "client_instance_id"
     }
 
-    public init(answers: [ToolQuestionAnswerDTO], clientInstanceID: String? = nil) {
-        self.answers = answers
+    public init(answers: [ToolQuestionAnswerDTO] = [], clientInstanceID: String? = nil) {
+        self._answers = NullSafeArray(wrappedValue: answers)
         self.clientInstanceID = clientInstanceID
     }
 }
@@ -492,10 +617,29 @@ public struct QuestionDecisionResponse: Sendable, Codable, Equatable {
 
 // MARK: - Todos (`shared/protocol/client_tools.go`)
 
-public enum TodoItemStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum TodoItemStatus: FairyWireEnum {
     case pending
-    case inProgress = "in_progress"
+    case inProgress
     case completed
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "pending": self = .pending
+        case "in_progress": self = .inProgress
+        case "completed": self = .completed
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .pending: return "pending"
+        case .inProgress: return "in_progress"
+        case .completed: return "completed"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct TodoItemDTO: Sendable, Codable, Equatable, Identifiable {
@@ -520,10 +664,10 @@ public struct TodoItemDTO: Sendable, Codable, Equatable, Identifiable {
 }
 
 public struct TodoListDTO: Sendable, Codable, Equatable {
-    public let items: [TodoItemDTO]
+    @NullSafeArray public var items: [TodoItemDTO]
 
-    public init(items: [TodoItemDTO]) {
-        self.items = items
+    public init(items: [TodoItemDTO] = []) {
+        self._items = NullSafeArray(wrappedValue: items)
     }
 
     public var completedCount: Int {
@@ -533,15 +677,51 @@ public struct TodoListDTO: Sendable, Codable, Equatable {
 
 // MARK: - Charts & Widgets (`shared/protocol/client_tools.go`)
 
-public enum UIBlockType: String, Sendable, Codable, Equatable, Hashable {
+public enum UIBlockType: FairyWireEnum {
     case chart
     case widget
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "chart": self = .chart
+        case "widget": self = .widget
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .chart: return "chart"
+        case .widget: return "widget"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum UIChartType: String, Sendable, Codable, Equatable, Hashable {
+public enum UIChartType: FairyWireEnum {
     case bar
     case line
     case pie
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "bar": self = .bar
+        case "line": self = .line
+        case "pie": self = .pie
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .bar: return "bar"
+        case .line: return "line"
+        case .pie: return "pie"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 /// Aligns 1:1 with `ValidChartSemanticTones` in `shared/protocol/client_tools.go`.
@@ -561,7 +741,7 @@ public enum ChartSemanticTone: String, CaseIterable, Sendable, Codable, Equatabl
 
 public struct UIChartSeriesDTO: Sendable, Codable, Equatable {
     public let name: String
-    public let values: [Double]
+    @NullSafeArray public var values: [Double]
     public let semanticTone: String?
 
     enum CodingKeys: String, CodingKey {
@@ -570,9 +750,9 @@ public struct UIChartSeriesDTO: Sendable, Codable, Equatable {
         case semanticTone = "semantic_tone"
     }
 
-    public init(name: String, values: [Double], semanticTone: String? = nil) {
+    public init(name: String, values: [Double] = [], semanticTone: String? = nil) {
         self.name = name
-        self.values = values
+        self._values = NullSafeArray(wrappedValue: values)
         self.semanticTone = semanticTone
     }
 
@@ -586,8 +766,8 @@ public struct ChartSpecDTO: Sendable, Codable, Equatable {
     public let title: String
     public let subtitle: String?
     public let unit: String?
-    public let labels: [String]
-    public let series: [UIChartSeriesDTO]
+    @NullSafeArray public var labels: [String]
+    @NullSafeArray public var series: [UIChartSeriesDTO]
     public let donut: Bool?
     public let centerLabel: String?
     public let centerValue: String?
@@ -613,8 +793,8 @@ public struct ChartSpecDTO: Sendable, Codable, Equatable {
         title: String,
         subtitle: String? = nil,
         unit: String? = nil,
-        labels: [String],
-        series: [UIChartSeriesDTO],
+        labels: [String] = [],
+        series: [UIChartSeriesDTO] = [],
         donut: Bool? = nil,
         centerLabel: String? = nil,
         centerValue: String? = nil,
@@ -625,8 +805,8 @@ public struct ChartSpecDTO: Sendable, Codable, Equatable {
         self.title = title
         self.subtitle = subtitle
         self.unit = unit
-        self.labels = labels
-        self.series = series
+        self._labels = NullSafeArray(wrappedValue: labels)
+        self._series = NullSafeArray(wrappedValue: series)
         self.donut = donut
         self.centerLabel = centerLabel
         self.centerValue = centerValue
@@ -637,11 +817,32 @@ public struct ChartSpecDTO: Sendable, Codable, Equatable {
 
 public typealias UIChartSpecDTO = ChartSpecDTO
 
-public enum UIWidgetType: String, Sendable, Codable, Equatable, Hashable {
+public enum UIWidgetType: FairyWireEnum {
     case metrics
     case comparison
-    case summaryCard = "summary_card"
+    case summaryCard
     case checklist
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "metrics": self = .metrics
+        case "comparison": self = .comparison
+        case "summary_card": self = .summaryCard
+        case "checklist": self = .checklist
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .metrics: return "metrics"
+        case .comparison: return "comparison"
+        case .summaryCard: return "summary_card"
+        case .checklist: return "checklist"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct UIMetricItemDTO: Sendable, Codable, Equatable {
@@ -654,14 +855,26 @@ public struct UIMetricItemDTO: Sendable, Codable, Equatable {
 
 public struct UIComparisonOptionDTO: Sendable, Codable, Equatable {
     public let name: String
-    public let values: [String]
+    @NullSafeArray public var values: [String]
     public let recommended: Bool?
     public let badge: String?
+
+    public init(name: String, values: [String] = [], recommended: Bool? = nil, badge: String? = nil) {
+        self.name = name
+        self._values = NullSafeArray(wrappedValue: values)
+        self.recommended = recommended
+        self.badge = badge
+    }
 }
 
 public struct UIComparisonDataDTO: Sendable, Codable, Equatable {
-    public let dimensions: [String]
-    public let options: [UIComparisonOptionDTO]
+    @NullSafeArray public var dimensions: [String]
+    @NullSafeArray public var options: [UIComparisonOptionDTO]
+
+    public init(dimensions: [String] = [], options: [UIComparisonOptionDTO] = []) {
+        self._dimensions = NullSafeArray(wrappedValue: dimensions)
+        self._options = NullSafeArray(wrappedValue: options)
+    }
 }
 
 public struct UISummaryActionDTO: Sendable, Codable, Equatable {
@@ -675,7 +888,7 @@ public struct UISummaryCardDataDTO: Sendable, Codable, Equatable {
     public let title: String
     public let subtitle: String?
     public let tags: [String]?
-    public let bullets: [String]
+    @NullSafeArray public var bullets: [String]
     public let actions: [UISummaryActionDTO]?
 
     enum CodingKeys: String, CodingKey {
@@ -685,6 +898,22 @@ public struct UISummaryCardDataDTO: Sendable, Codable, Equatable {
         case tags
         case bullets
         case actions
+    }
+
+    public init(
+        iconID: String,
+        title: String,
+        subtitle: String? = nil,
+        tags: [String]? = nil,
+        bullets: [String] = [],
+        actions: [UISummaryActionDTO]? = nil
+    ) {
+        self.iconID = iconID
+        self.title = title
+        self.subtitle = subtitle
+        self.tags = tags
+        self._bullets = NullSafeArray(wrappedValue: bullets)
+        self.actions = actions
     }
 }
 
@@ -697,13 +926,19 @@ public struct UIChecklistItemDTO: Sendable, Codable, Equatable, Identifiable {
 
 public struct UIChecklistDataDTO: Sendable, Codable, Equatable {
     public let title: String
-    public let items: [UIChecklistItemDTO]
+    @NullSafeArray public var items: [UIChecklistItemDTO]
     public let allowSyncBack: Bool?
 
     enum CodingKeys: String, CodingKey {
         case title
         case items
         case allowSyncBack = "allow_sync_back"
+    }
+
+    public init(title: String, items: [UIChecklistItemDTO] = [], allowSyncBack: Bool? = nil) {
+        self.title = title
+        self._items = NullSafeArray(wrappedValue: items)
+        self.allowSyncBack = allowSyncBack
     }
 }
 

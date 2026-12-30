@@ -76,6 +76,16 @@ struct PushTests {
         let httpURL = try #require(URL(string: "https://fairy.example.com/bot/bot_42"))
         #expect(DeepLinkRouter.route(url: httpURL) == nil)
 
+        // P2-4: userinfo, port, fragment, and trailing slash rejected
+        let userinfoBot = try #require(URL(string: "fairy://evil@bot/bot_42"))
+        #expect(DeepLinkRouter.route(url: userinfoBot) == nil)
+        let portBot = try #require(URL(string: "fairy://bot:8080/bot_42"))
+        #expect(DeepLinkRouter.route(url: portBot) == nil)
+        let fragBot = try #require(URL(string: "fairy://bot/bot_42#frag"))
+        #expect(DeepLinkRouter.route(url: fragBot) == nil)
+        let trailingSlashBot = try #require(URL(string: "fairy://bot/bot_42/"))
+        #expect(DeepLinkRouter.route(url: trailingSlashBot) == nil)
+
         // Push payload routing
         let qPayload = FairyPushPayload(eventType: .questionRequired, botID: "bot_1", messageID: "m1", questionID: "q_1")
         #expect(DeepLinkRouter.route(pushPayload: qPayload) == .botQuestion(botID: "bot_1", questionID: "q_1", messageID: "m1"))

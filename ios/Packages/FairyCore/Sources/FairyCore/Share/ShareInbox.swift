@@ -188,6 +188,7 @@ public struct ShareInbox: Sendable {
 
         let batchDir = try batchDirectoryURL(for: batchID)
         try FileManager.default.createDirectory(at: batchDir, withIntermediateDirectories: true)
+        FairyFileProtection.applyProtection(to: batchDir)
 
         var finalItems = dedupedNonFile
         do {
@@ -199,6 +200,7 @@ public struct ShareInbox: Sendable {
                 let relativePath = "\(index)-\(UUID().uuidString.prefix(8))-\(sanitizedBase)"
                 let destURL = batchDir.appendingPathComponent(relativePath, isDirectory: false)
                 try FileManager.default.copyItem(at: file.sourceURL, to: destURL)
+                FairyFileProtection.applyProtection(to: destURL)
                 let attrs = try? FileManager.default.attributesOfItem(atPath: destURL.path)
                 let byteSize = (attrs?[.size] as? NSNumber)?.int64Value
                 finalItems.append(
@@ -216,7 +218,7 @@ public struct ShareInbox: Sendable {
             let data = try FairyJSON.encoder.encode(manifest)
             let manifestURL = batchDir.appendingPathComponent(Self.manifestFilename, isDirectory: false)
             // Write manifest LAST and atomically so readers never see incomplete directories.
-            try data.write(to: manifestURL, options: [.atomic])
+            try data.write(to: manifestURL, options: FairyFileProtection.atomicWriteOptions)
             return manifest
         } catch {
             try? FileManager.default.removeItem(at: batchDir)

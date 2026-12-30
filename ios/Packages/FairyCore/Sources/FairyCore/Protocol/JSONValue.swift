@@ -96,6 +96,64 @@ public enum JSONValue: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Property wrapper that safely decodes Go `null` slices and omitted keys as an empty Swift array `[]`.
+@propertyWrapper
+public struct NullSafeArray<Element: Sendable & Codable>: Sendable, Codable {
+    public var wrappedValue: [Element]
+
+    public init(wrappedValue: [Element] = []) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self.wrappedValue = []
+        } else {
+            self.wrappedValue = try container.decode([Element].self)
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(wrappedValue)
+    }
+}
+
+extension NullSafeArray: Equatable where Element: Equatable {}
+extension NullSafeArray: Hashable where Element: Hashable {}
+
+public extension KeyedDecodingContainer {
+    func decode<T: Sendable & Codable>(
+        _ type: NullSafeArray<T>.Type,
+        forKey key: Key
+    ) throws -> NullSafeArray<T> {
+        try decodeIfPresent(NullSafeArray<T>.self, forKey: key) ?? NullSafeArray(wrappedValue: [])
+    }
+}
+
+/// Protocol for wire-format string enums that preserve unknown server values instead of failing decoding.
+public protocol FairyWireEnum: RawRepresentable, Sendable, Codable, Equatable, Hashable where RawValue == String {
+    init(wireValue: String)
+}
+
+public extension FairyWireEnum {
+    init?(rawValue: String) {
+        self.init(wireValue: rawValue)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        self.init(wireValue: raw)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
 /// Shared JSON encoder/decoder configured for Go RFC3339 / RFC3339Nano timestamps.
 public enum FairyJSON {
     public static var encoder: JSONEncoder {

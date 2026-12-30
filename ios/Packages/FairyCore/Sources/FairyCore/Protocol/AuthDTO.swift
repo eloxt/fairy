@@ -1,16 +1,56 @@
 import Foundation
 
-public enum UserRole: String, Sendable, Codable, Equatable, Hashable {
+public enum UserRole: FairyWireEnum {
     case owner
     case admin
     case user
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "owner": self = .owner
+        case "admin": self = .admin
+        case "user": self = .user
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .owner: return "owner"
+        case .admin: return "admin"
+        case .user: return "user"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum UserStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum UserStatus: FairyWireEnum {
     case pending
     case active
     case rejected
     case disabled
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "pending": self = .pending
+        case "active": self = .active
+        case "rejected": self = .rejected
+        case "disabled": self = .disabled
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .pending: return "pending"
+        case .active: return "active"
+        case .rejected: return "rejected"
+        case .disabled: return "disabled"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public enum DevicePlatform: String, Sendable, Codable, Equatable, Hashable {

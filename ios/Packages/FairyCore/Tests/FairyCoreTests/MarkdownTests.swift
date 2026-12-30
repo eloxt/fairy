@@ -171,4 +171,42 @@ struct MarkdownTests {
             #expect(hasSyntaxHighlight, "Expected syntax tokens in \(lang)")
         }
     }
+
+    @Test("P2-8: NativeHighlighter emits zero empty ranges in YAML blank/colon lines and handles HTML <!--> safely")
+    func p28YAMLBlankLinesAndHTMLShortComment() {
+        let yaml = "a: 1\n\n: leading_colon\nb: true\n"
+        let yamlTokens = NativeHighlighter.highlight(yaml, language: .yaml)
+        var cursor = yaml.startIndex
+        for tok in yamlTokens {
+            #expect(tok.range.lowerBound == cursor)
+            #expect(tok.range.lowerBound < tok.range.upperBound)
+            cursor = tok.range.upperBound
+        }
+        #expect(cursor == yaml.endIndex)
+
+        // HTML `<!-->` must NOT prematurely close on its own opening marker
+        let shortComment = "<!-->still comment"
+        let htmlTokens = NativeHighlighter.highlight(shortComment, language: .html)
+        #expect(htmlTokens.count == 1)
+        #expect(htmlTokens[0].kind == .comment)
+        #expect(String(shortComment[htmlTokens[0].range]) == shortComment)
+    }
+
+    @Test("P2-9: MarkdownBlockParser preserves nested list indentLevel")
+    func p29NestedListIndentLevel() {
+        let md = """
+        - Level 0
+          - Level 1
+            - Level 2
+        \t- Tab Level 1
+        """
+        let blocks = MarkdownBlockParser.parse(md)
+        #expect(blocks.count == 1)
+        if case .list(let ordered, _, let items) = blocks[0].kind {
+            #expect(ordered == false)
+            #expect(items.map(\.indentLevel) == [0, 1, 2, 1])
+        } else {
+            Issue.record("Expected list block")
+        }
+    }
 }

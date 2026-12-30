@@ -182,15 +182,23 @@ struct AvatarTests {
         #expect(fsm.reduceMotionPose(at: 10.5).dynRollDeg == 9.0)
 
         // Clear signals; completed feedback expires at 10.0 + 0.85 = 10.85
-        _ = fsm.updateSignals(BotAvatarMoodSignals(), at: 10.80)
+        // P2-2: Under ReduceMotion, feedback decays to .idle after 0.60s (while animated mood stays active until 0.85s)
+        _ = fsm.updateSignals(BotAvatarMoodSignals(), at: 10.55)
+        #expect(fsm.mood(at: 10.55) == .feedback(.completed))
+        #expect(fsm.reduceMotionPose(at: 10.55).eyeMode == .happyArc)
+
         #expect(fsm.mood(at: 10.80) == .feedback(.completed))
-        #expect(fsm.reduceMotionPose(at: 10.80).eyeMode == .happyArc)
+        #expect(fsm.reduceMotionPose(at: 10.60) == BotAvatarPose.staticPose(for: .idle))
+        #expect(fsm.reduceMotionPose(at: 10.80) == BotAvatarPose.staticPose(for: .idle))
         #expect(fsm.tick(at: 10.86) == .idle)
 
-        // Error feedback lasts 1.00s
+        // Error feedback lasts 1.00s (P2-3: .errorHalfLid; P2-2: ReduceMotion decays at 0.60s)
         _ = fsm.triggerError(at: 20.0)
+        #expect(fsm.mood(at: 20.55) == .feedback(.error))
+        #expect(fsm.reduceMotionPose(at: 20.55).eyeMode == .errorHalfLid)
+        #expect(BotAvatarEyeMode.errorHalfLid.rawValue == 2)
         #expect(fsm.mood(at: 20.95) == .feedback(.error))
-        #expect(fsm.reduceMotionPose(at: 20.95).eyeMode == .errorCross)
+        #expect(fsm.reduceMotionPose(at: 20.60) == BotAvatarPose.staticPose(for: .idle))
         #expect(fsm.tick(at: 21.01) == .idle)
 
         // Stopped goes straight to idle, never error
@@ -232,5 +240,26 @@ struct AvatarTests {
         let key1 = BotAvatarStaticCacheKey(shape: .clover, color: .violet, colorMode: .dark, pixelSize: 96)
         let key2 = BotAvatarStaticCacheKey(shape: .clover, color: .violet, colorMode: .light, pixelSize: 96)
         #expect(key1 != key2)
+    }
+
+    @Test("P2-9: BotAvatarColorID.normalize matches complete Go shared/protocol/bot.go exactHexColorMap")
+    func p29LegacyHexColorMapParity() {
+        let cases: [(String, BotAvatarColorID)] = [
+            ("#169a56", .emerald), ("#2ac774", .emerald), ("#158b4e", .emerald),
+            ("#966748", .caramel), ("#c88b57", .caramel),
+            ("#df7216", .orange), ("#e86412", .orange), ("#ff8438", .orange), ("#cc5710", .orange),
+            ("#7356e8", .violet), ("#9e82ff", .violet),
+            ("#12a164", .teal), ("#0f9b8e", .teal), ("#25c4b5", .teal), ("#0e8a7e", .teal),
+            ("#dc3b4b", .coral), ("#e53945", .coral), ("#ff5c66", .coral), ("#d1323e", .coral),
+            ("#1c1c1e", .graphite), ("#e5e5e5", .graphite), ("#e5e5ea", .graphite), ("#3a3a42", .graphite),
+            ("#d9840b", .amber), ("#f5ad31", .amber), ("#b86e08", .amber),
+            ("#1d84ff", .sky), ("#4da3ff", .sky), ("#1973e0", .sky),
+            ("#df2e88", .rose), ("#ff5ca8", .rose), ("#c82678", .rose),
+            ("#a3a3a3", .slate), ("#6b7280", .slate), ("#a1a6b3", .slate), ("#4b515c", .slate),
+        ]
+        for (hex, expected) in cases {
+            #expect(BotAvatarColorID.normalize(hex) == expected, "Expected \(hex) -> \(expected)")
+            #expect(BotAvatarColorID.normalize(hex.uppercased()) == expected)
+        }
     }
 }

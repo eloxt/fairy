@@ -159,18 +159,30 @@ public enum BotAvatarColorID: String, CaseIterable, Sendable, Codable, Equatable
             return direct
         }
         switch key {
-        case "#000000", "#171717", "#181818", "#303030", "#ffffff", "black", "charcoal": return .graphite
-        case "#a06b39", "#a16b39", "#9a6537", "#8f5d32", "brown": return .caramel
-        case "#fb2b3e", "#fc2c3e", "#d9303c", "#c62834", "red": return .coral
-        case "#fd690f", "#f9670e", "#c94f08", "#b84706": return .orange
-        case "#f59312", "#f69412", "#a96300", "#9c5b00", "yellow", "gold": return .amber
-        case "#14c16f", "#14c370", "#12854a", "#0f7641", "green": return .emerald
-        case "#13b7a2", "#13b8a3", "#0b8277", "#097268", "cyan": return .teal
-        case "#1e86fc", "#1884fc", "#1472e6", "#1266d0", "blue": return .sky
-        case "#8f59f9", "#905afb", "#7b5ce8", "#6d4ed9", "purple", "indigo": return .violet
-        case "#f93498", "#fb3499", "#d4267e", "#be1f6e", "pink": return .rose
-        case "#959595", "#737373", "#525252", "gray", "grey": return .slate
-        default: return .default
+        case "#000000", "#171717", "#181818", "#303030", "#1c1c1e", "#3a3a42", "#e5e5e5", "#e5e5ea", "#ffffff", "black", "charcoal":
+            return .graphite
+        case "#966748", "#9a6537", "#c88b57", "#8f5d32", "#a06b39", "#a16b39", "brown":
+            return .caramel
+        case "#dc3b4b", "#e53945", "#ff5c66", "#d1323e", "#fb2b3e", "#fc2c3e", "#d9303c", "#c62834", "red":
+            return .coral
+        case "#df7216", "#e86412", "#ff8438", "#cc5710", "#fd690f", "#f9670e", "#c94f08", "#b84706":
+            return .orange
+        case "#d9840b", "#f5ad31", "#b86e08", "#f59312", "#f69412", "#a96300", "#9c5b00", "yellow", "gold":
+            return .amber
+        case "#169a56", "#2ac774", "#158b4e", "#14c16f", "#14c370", "#12854a", "#0f7641", "green":
+            return .emerald
+        case "#12a164", "#0f9b8e", "#25c4b5", "#0e8a7e", "#13b7a2", "#13b8a3", "#0b8277", "#097268", "cyan":
+            return .teal
+        case "#1d84ff", "#4da3ff", "#1973e0", "#1e86fc", "#1884fc", "#1472e6", "#1266d0", "blue":
+            return .sky
+        case "#7356e8", "#7b5ce8", "#9e82ff", "#6d4ed9", "#8f59f9", "#905afb", "purple", "indigo":
+            return .violet
+        case "#df2e88", "#ff5ca8", "#c82678", "#f93498", "#fb3499", "#d4267e", "#be1f6e", "pink":
+            return .rose
+        case "#737373", "#a3a3a3", "#525252", "#6b7280", "#a1a6b3", "#4b515c", "#959595", "gray", "grey":
+            return .slate
+        default:
+            return .default
         }
     }
 }

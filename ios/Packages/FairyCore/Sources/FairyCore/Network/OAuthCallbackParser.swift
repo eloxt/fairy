@@ -21,6 +21,16 @@ public struct OAuthCallbackResult: Sendable, Equatable {
 public enum OAuthCallbackParser {
     public static let canonicalReturnScheme = "fairy://oauth/callback"
 
+    /// Exact closed whitelist of OAuth callback error codes from `server/internal/connector/handler.go`.
+    public static let allowedErrorCodes: Set<String> = [
+        "oauth_denied",
+        "state_invalid",
+        "account_inactive",
+        "app_disabled",
+        "token_exchange_failed",
+        "internal_error",
+    ]
+
     /// Validates a mobile OAuth return URI against the strict exact-match whitelist (preventing Open Redirect / CRLF).
     public static func validateReturnURI(_ raw: String, allowedUniversalLink: String? = nil) -> Bool {
         guard !raw.isEmpty else { return false }
@@ -45,9 +55,16 @@ public enum OAuthCallbackParser {
     }
 
     /// Parses `fairy://oauth/callback?status=success|error&app_id=...&error_code=...`.
-    /// Strictly rejects non-`fairy` schemes, unexpected hosts/paths, missing `app_id`, or unknown status values.
+    /// Strictly rejects non-`fairy` schemes, userinfo, port, fragment, trailing slash, unexpected hosts/paths,
+    /// missing `app_id`, or unknown status values, and restricts `error_code` to the closed 6-code whitelist.
     public static func parse(url: URL) -> OAuthCallbackResult? {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        guard components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              components.fragment == nil else {
             return nil
         }
         guard components.scheme?.lowercased() == "fairy" else {
@@ -56,10 +73,7 @@ public enum OAuthCallbackParser {
         guard components.host?.lowercased() == "oauth" else {
             return nil
         }
-        let normalizedPath = components.path.hasSuffix("/") && components.path.count > 1
-            ? String(components.path.dropLast())
-            : components.path
-        guard normalizedPath == "/callback" else {
+        guard components.path == "/callback" else {
             return nil
         }
 
@@ -85,14 +99,7 @@ public enum OAuthCallbackParser {
 
         let errorCode: String?
         if let rawCode = params["error_code"]?.trimmingCharacters(in: .whitespacesAndNewlines), !rawCode.isEmpty {
-            // Only accept safe ASCII identifier error codes (prevents untrusted text injection).
-            let safe = rawCode.unicodeScalars.allSatisfy { scalar in
-                (scalar.value >= 0x30 && scalar.value <= 0x39)
-                    || (scalar.value >= 0x41 && scalar.value <= 0x5A)
-                    || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-                    || scalar.value == 0x5F || scalar.value == 0x2D
-            }
-            errorCode = safe ? rawCode : nil
+            errorCode = allowedErrorCodes.contains(rawCode) ? rawCode : nil
         } else {
             errorCode = nil
         }

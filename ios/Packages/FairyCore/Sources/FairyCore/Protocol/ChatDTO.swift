@@ -1,19 +1,72 @@
 import Foundation
 
-public enum MessageRole: String, Sendable, Codable, Equatable, Hashable {
+public enum MessageRole: FairyWireEnum {
     case user
     case assistant
-    case systemEvent = "system_event"
+    case systemEvent
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "user": self = .user
+        case "assistant": self = .assistant
+        case "system_event": self = .systemEvent
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .user: return "user"
+        case .assistant: return "assistant"
+        case .systemEvent: return "system_event"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum SystemEventType: String, Sendable, Codable, Equatable, Hashable {
-    case scheduleChanged = "schedule_changed"
+public enum SystemEventType: FairyWireEnum {
+    case scheduleChanged
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "schedule_changed": self = .scheduleChanged
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .scheduleChanged: return "schedule_changed"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum ScheduleEventAction: String, Sendable, Codable, Equatable, Hashable {
+public enum ScheduleEventAction: FairyWireEnum {
     case created
     case updated
     case deleted
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "created": self = .created
+        case "updated": self = .updated
+        case "deleted": self = .deleted
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .created: return "created"
+        case .updated: return "updated"
+        case .deleted: return "deleted"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct SystemEventDTO: Sendable, Codable, Equatable {
@@ -42,21 +95,69 @@ public struct SystemEventDTO: Sendable, Codable, Equatable {
     }
 }
 
-public enum MessageStatus: String, Sendable, Codable, Equatable, Hashable {
+public enum MessageStatus: FairyWireEnum {
     case streaming
-    case awaitingApproval = "awaiting_approval"
-    case awaitingQuestion = "awaiting_question"
+    case awaitingApproval
+    case awaitingQuestion
     case completed
     case stopped
     case failed
     case superseded
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "streaming": self = .streaming
+        case "awaiting_approval": self = .awaitingApproval
+        case "awaiting_question": self = .awaitingQuestion
+        case "completed": self = .completed
+        case "stopped": self = .stopped
+        case "failed": self = .failed
+        case "superseded": self = .superseded
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .streaming: return "streaming"
+        case .awaitingApproval: return "awaiting_approval"
+        case .awaitingQuestion: return "awaiting_question"
+        case .completed: return "completed"
+        case .stopped: return "stopped"
+        case .failed: return "failed"
+        case .superseded: return "superseded"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum RecallSourceType: String, Sendable, Codable, Equatable, Hashable {
-    case coldMemory = "cold_memory"
-    case topicSegment = "topic_segment"
-    case historyMessage = "history_message"
-    case quotePair = "quote_pair"
+public enum RecallSourceType: FairyWireEnum {
+    case coldMemory
+    case topicSegment
+    case historyMessage
+    case quotePair
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "cold_memory": self = .coldMemory
+        case "topic_segment": self = .topicSegment
+        case "history_message": self = .historyMessage
+        case "quote_pair": self = .quotePair
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .coldMemory: return "cold_memory"
+        case .topicSegment: return "topic_segment"
+        case .historyMessage: return "history_message"
+        case .quotePair: return "quote_pair"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct RecallItemDTO: Sendable, Codable, Equatable {
@@ -394,7 +495,7 @@ public struct SendMessageResponse: Sendable, Codable, Equatable {
 }
 
 public struct ListMessagesResponse: Sendable, Codable, Equatable {
-    public let messages: [MessageDTO]
+    @NullSafeArray public var messages: [MessageDTO]
     public let hasMoreBefore: Bool
     public let hasMoreAfter: Bool
 
@@ -404,8 +505,8 @@ public struct ListMessagesResponse: Sendable, Codable, Equatable {
         case hasMoreAfter = "has_more_after"
     }
 
-    public init(messages: [MessageDTO], hasMoreBefore: Bool = false, hasMoreAfter: Bool = false) {
-        self.messages = messages
+    public init(messages: [MessageDTO] = [], hasMoreBefore: Bool = false, hasMoreAfter: Bool = false) {
+        self._messages = NullSafeArray(wrappedValue: messages)
         self.hasMoreBefore = hasMoreBefore
         self.hasMoreAfter = hasMoreAfter
     }
@@ -451,33 +552,122 @@ public typealias SearchMessageHitDTO = MessageSearchHitDTO
 
 public struct SearchMessagesResponse: Sendable, Codable, Equatable {
     public let query: String
-    public let hits: [MessageSearchHitDTO]
+    @NullSafeArray public var hits: [MessageSearchHitDTO]
 
-    public init(query: String, hits: [MessageSearchHitDTO]) {
+    public init(query: String, hits: [MessageSearchHitDTO] = []) {
         self.query = query
-        self.hits = hits
+        self._hits = NullSafeArray(wrappedValue: hits)
     }
 }
 
 // MARK: - Run SSE Payloads (`shared/protocol/sse.go`)
 
-public enum SSEEventType: String, Sendable, Codable, Equatable, Hashable {
-    case recallMeta = "recall_meta"
+public enum SSEEventType: FairyWireEnum {
+    case recallMeta
     case status
     case delta
-    case messageBubble = "message_bubble"
-    case memoryEvent = "memory_event"
+    case messageBubble
+    case memoryEvent
     case usage
     case done
     case stopped
     case error
-    case toolStart = "tool_start"
-    case toolProgress = "tool_progress"
-    case toolEnd = "tool_end"
-    case approvalRequired = "approval_required"
-    case uiBlockAdded = "ui_block_added"
-    case todoUpdated = "todo_updated"
-    case questionRequired = "question_required"
+    case toolStart
+    case toolProgress
+    case toolEnd
+    case approvalRequired
+    case uiBlockAdded
+    case todoUpdated
+    case questionRequired
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "recall_meta": self = .recallMeta
+        case "status": self = .status
+        case "delta": self = .delta
+        case "message_bubble": self = .messageBubble
+        case "memory_event": self = .memoryEvent
+        case "usage": self = .usage
+        case "done": self = .done
+        case "stopped": self = .stopped
+        case "error": self = .error
+        case "tool_start": self = .toolStart
+        case "tool_progress": self = .toolProgress
+        case "tool_end": self = .toolEnd
+        case "approval_required": self = .approvalRequired
+        case "ui_block_added": self = .uiBlockAdded
+        case "todo_updated": self = .todoUpdated
+        case "question_required": self = .questionRequired
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .recallMeta: return "recall_meta"
+        case .status: return "status"
+        case .delta: return "delta"
+        case .messageBubble: return "message_bubble"
+        case .memoryEvent: return "memory_event"
+        case .usage: return "usage"
+        case .done: return "done"
+        case .stopped: return "stopped"
+        case .error: return "error"
+        case .toolStart: return "tool_start"
+        case .toolProgress: return "tool_progress"
+        case .toolEnd: return "tool_end"
+        case .approvalRequired: return "approval_required"
+        case .uiBlockAdded: return "ui_block_added"
+        case .todoUpdated: return "todo_updated"
+        case .questionRequired: return "question_required"
+        case .unknown(let value): return value
+        }
+    }
+}
+
+/// Aligns 1:1 with `shared/protocol/sse.go` `SSEEnvelope`.
+public struct RunSSEEnvelope: Sendable, Codable, Equatable {
+    public let id: String?
+    public let event: SSEEventType
+    public let runID: String
+    public let timestamp: Date
+    public let data: JSONValue?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case event
+        case runID = "run_id"
+        case timestamp
+        case data
+    }
+
+    public init(
+        id: String? = nil,
+        event: SSEEventType,
+        runID: String,
+        timestamp: Date = Date(),
+        data: JSONValue? = nil
+    ) {
+        self.id = id
+        self.event = event
+        self.runID = runID
+        self.timestamp = timestamp
+        self.data = data
+    }
+
+    public func decodeData<T: Decodable>(_ type: T.Type) throws -> T {
+        guard let data else {
+            throw DecodingError.valueNotFound(
+                T.self,
+                DecodingError.Context(
+                    codingPath: [CodingKeys.data],
+                    debugDescription: "Missing SSE envelope data"
+                )
+            )
+        }
+        return try data.decode(type)
+    }
 }
 
 public struct SSEDeltaPayload: Sendable, Codable, Equatable {
@@ -550,6 +740,48 @@ public struct SSEDonePayload: Sendable, Codable, Equatable {
         case bubbleCount = "bubble_count"
         case suppressedNoOutput = "suppressed_no_output"
     }
+
+    public init(
+        message: MessageDTO? = nil,
+        messages: [MessageDTO]? = nil,
+        bubbleCount: Int? = nil,
+        suppressedNoOutput: Bool? = nil
+    ) {
+        self.message = message
+        self.messages = messages
+        self.bubbleCount = bubbleCount
+        self.suppressedNoOutput = suppressedNoOutput
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.messages = try container.decodeIfPresent([MessageDTO].self, forKey: .messages)
+        self.bubbleCount = try container.decodeIfPresent(Int.self, forKey: .bubbleCount)
+        self.suppressedNoOutput = try container.decodeIfPresent(Bool.self, forKey: .suppressedNoOutput)
+        self.message = try Self.decodeMessageIgnoringGoZeroValue(
+            from: container,
+            forKey: .message,
+            suppressedNoOutput: self.suppressedNoOutput == true
+        )
+    }
+
+    static func decodeMessageIgnoringGoZeroValue<K: CodingKey>(
+        from container: KeyedDecodingContainer<K>,
+        forKey key: K,
+        suppressedNoOutput: Bool = false
+    ) throws -> MessageDTO? {
+        guard let raw = try container.decodeIfPresent(JSONValue.self, forKey: key), raw != .null else {
+            return nil
+        }
+        if case .object(let dict) = raw {
+            let id = dict["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let role = dict["role"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if id.isEmpty || (suppressedNoOutput && role.isEmpty) {
+                return nil
+            }
+        }
+        return try raw.decode(MessageDTO.self)
+    }
 }
 
 public struct SSEStoppedPayload: Sendable, Codable, Equatable {
@@ -561,6 +793,19 @@ public struct SSEStoppedPayload: Sendable, Codable, Equatable {
         case message
         case emptyCanceled = "empty_canceled"
         case bubbleCount = "bubble_count"
+    }
+
+    public init(message: MessageDTO? = nil, emptyCanceled: Bool, bubbleCount: Int? = nil) {
+        self.message = message
+        self.emptyCanceled = emptyCanceled
+        self.bubbleCount = bubbleCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.emptyCanceled = try container.decode(Bool.self, forKey: .emptyCanceled)
+        self.bubbleCount = try container.decodeIfPresent(Int.self, forKey: .bubbleCount)
+        self.message = try SSEDonePayload.decodeMessageIgnoringGoZeroValue(from: container, forKey: .message)
     }
 }
 
@@ -614,11 +859,16 @@ public struct SSEUIBlockAddedPayload: Sendable, Codable, Equatable {
 
 public struct SSETodoUpdatedPayload: Sendable, Codable, Equatable {
     public let messageID: String?
-    public let items: [TodoItemDTO]
+    @NullSafeArray public var items: [TodoItemDTO]
 
     enum CodingKeys: String, CodingKey {
         case messageID = "message_id"
         case items
+    }
+
+    public init(messageID: String? = nil, items: [TodoItemDTO] = []) {
+        self.messageID = messageID
+        self._items = NullSafeArray(wrappedValue: items)
     }
 }
 
@@ -640,22 +890,75 @@ public struct SSEQuestionRequiredPayload: Sendable, Codable, Equatable {
 
 // MARK: - Sync & Realtime User Events (`shared/protocol/sync.go`)
 
-public enum SyncEntityType: String, Sendable, Codable, Equatable, Hashable {
+public enum SyncEntityType: FairyWireEnum {
     case bot
-    case botSection = "bot_section"
+    case botSection
     case message
     case memory
     case blocklist
-    case userState = "user_state"
+    case userState
     case connection
     case approval
     case question
     case schedule
+    case scheduledSend
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "bot": self = .bot
+        case "bot_section": self = .botSection
+        case "message": self = .message
+        case "memory": self = .memory
+        case "blocklist": self = .blocklist
+        case "user_state": self = .userState
+        case "connection": self = .connection
+        case "approval": self = .approval
+        case "question": self = .question
+        case "schedule": self = .schedule
+        case "scheduled_send": self = .scheduledSend
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .bot: return "bot"
+        case .botSection: return "bot_section"
+        case .message: return "message"
+        case .memory: return "memory"
+        case .blocklist: return "blocklist"
+        case .userState: return "user_state"
+        case .connection: return "connection"
+        case .approval: return "approval"
+        case .question: return "question"
+        case .schedule: return "schedule"
+        case .scheduledSend: return "scheduled_send"
+        case .unknown(let value): return value
+        }
+    }
 }
 
-public enum SyncOp: String, Sendable, Codable, Equatable, Hashable {
+public enum SyncOp: FairyWireEnum {
     case upsert
     case delete
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "upsert": self = .upsert
+        case "delete": self = .delete
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .upsert: return "upsert"
+        case .delete: return "delete"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct SyncEventDTO: Sendable, Codable, Equatable {
@@ -705,10 +1008,10 @@ public struct ClientModelSummaryDTO: Sendable, Codable, Equatable, Identifiable 
 
 public struct SyncBootstrapResponse: Sendable, Codable, Equatable {
     public let user: UserDTO
-    public let bots: [BotDTO]
-    public let botSections: [BotSectionDTO]
-    public let models: [ClientModelSummaryDTO]
-    public let globalMemories: [MemoryDTO]
+    @NullSafeArray public var bots: [BotDTO]
+    @NullSafeArray public var botSections: [BotSectionDTO]
+    @NullSafeArray public var models: [ClientModelSummaryDTO]
+    @NullSafeArray public var globalMemories: [MemoryDTO]
     public let changeSeq: Int64
     public let serverTime: Date
 
@@ -721,10 +1024,28 @@ public struct SyncBootstrapResponse: Sendable, Codable, Equatable {
         case changeSeq = "change_seq"
         case serverTime = "server_time"
     }
+
+    public init(
+        user: UserDTO,
+        bots: [BotDTO] = [],
+        botSections: [BotSectionDTO] = [],
+        models: [ClientModelSummaryDTO] = [],
+        globalMemories: [MemoryDTO] = [],
+        changeSeq: Int64,
+        serverTime: Date
+    ) {
+        self.user = user
+        self._bots = NullSafeArray(wrappedValue: bots)
+        self._botSections = NullSafeArray(wrappedValue: botSections)
+        self._models = NullSafeArray(wrappedValue: models)
+        self._globalMemories = NullSafeArray(wrappedValue: globalMemories)
+        self.changeSeq = changeSeq
+        self.serverTime = serverTime
+    }
 }
 
 public struct SyncChangesResponse: Sendable, Codable, Equatable {
-    public let events: [SyncEventDTO]
+    @NullSafeArray public var events: [SyncEventDTO]
     public let latestSeq: Int64
     public let hasMore: Bool
     public let resetNeeded: Bool?
@@ -736,30 +1057,76 @@ public struct SyncChangesResponse: Sendable, Codable, Equatable {
         case resetNeeded = "reset_needed"
     }
 
-    public init(events: [SyncEventDTO], latestSeq: Int64, hasMore: Bool, resetNeeded: Bool? = nil) {
-        self.events = events
+    public init(events: [SyncEventDTO] = [], latestSeq: Int64, hasMore: Bool, resetNeeded: Bool? = nil) {
+        self._events = NullSafeArray(wrappedValue: events)
         self.latestSeq = latestSeq
         self.hasMore = hasMore
         self.resetNeeded = resetNeeded
     }
 }
 
-public enum UserEventType: String, Sendable, Codable, Equatable, Hashable {
-    case botUpdated = "bot_updated"
-    case botSectionUpdated = "bot_section_updated"
-    case runStarted = "run_started"
-    case runFinished = "run_finished"
-    case messageCreated = "message_created"
-    case memoryChanged = "memory_changed"
-    case userUpdated = "user_updated"
-    case accountRevoked = "account_revoked"
-    case connectionUpdated = "connection_updated"
-    case approvalUpdated = "approval_updated"
-    case approvalProgress = "approval_progress"
-    case questionUpdated = "question_updated"
-    case scheduleUpdated = "schedule_updated"
-    case scheduleTriggered = "schedule_triggered"
-    case desktopDevicesChanged = "desktop_devices_changed"
+public enum UserEventType: FairyWireEnum {
+    case botUpdated
+    case botSectionUpdated
+    case runStarted
+    case runFinished
+    case messageCreated
+    case memoryChanged
+    case userUpdated
+    case accountRevoked
+    case connectionUpdated
+    case approvalUpdated
+    case approvalProgress
+    case questionUpdated
+    case scheduleUpdated
+    case scheduleTriggered
+    case scheduledSendUpdated
+    case desktopDevicesChanged
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "bot_updated": self = .botUpdated
+        case "bot_section_updated": self = .botSectionUpdated
+        case "run_started": self = .runStarted
+        case "run_finished": self = .runFinished
+        case "message_created": self = .messageCreated
+        case "memory_changed": self = .memoryChanged
+        case "user_updated": self = .userUpdated
+        case "account_revoked": self = .accountRevoked
+        case "connection_updated": self = .connectionUpdated
+        case "approval_updated": self = .approvalUpdated
+        case "approval_progress": self = .approvalProgress
+        case "question_updated": self = .questionUpdated
+        case "schedule_updated": self = .scheduleUpdated
+        case "schedule_triggered": self = .scheduleTriggered
+        case "scheduled_send_updated": self = .scheduledSendUpdated
+        case "desktop_devices_changed": self = .desktopDevicesChanged
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .botUpdated: return "bot_updated"
+        case .botSectionUpdated: return "bot_section_updated"
+        case .runStarted: return "run_started"
+        case .runFinished: return "run_finished"
+        case .messageCreated: return "message_created"
+        case .memoryChanged: return "memory_changed"
+        case .userUpdated: return "user_updated"
+        case .accountRevoked: return "account_revoked"
+        case .connectionUpdated: return "connection_updated"
+        case .approvalUpdated: return "approval_updated"
+        case .approvalProgress: return "approval_progress"
+        case .questionUpdated: return "question_updated"
+        case .scheduleUpdated: return "schedule_updated"
+        case .scheduleTriggered: return "schedule_triggered"
+        case .scheduledSendUpdated: return "scheduled_send_updated"
+        case .desktopDevicesChanged: return "desktop_devices_changed"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct SyncEventEnvelope: Sendable, Codable, Equatable {
@@ -794,11 +1161,32 @@ public struct SyncEventEnvelope: Sendable, Codable, Equatable {
 
 public typealias UserEventEnvelope = SyncEventEnvelope
 
-public enum RunFinishedReason: String, Sendable, Codable, Equatable, Hashable {
+public enum RunFinishedReason: FairyWireEnum {
     case completed
     case stopped
     case failed
     case reset
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue {
+        case "completed": self = .completed
+        case "stopped": self = .stopped
+        case "failed": self = .failed
+        case "reset": self = .reset
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .completed: return "completed"
+        case .stopped: return "stopped"
+        case .failed: return "failed"
+        case .reset: return "reset"
+        case .unknown(let value): return value
+        }
+    }
 }
 
 public struct RunFinishedEventData: Sendable, Codable, Equatable {
@@ -860,9 +1248,9 @@ public struct QuestionUpdatedEventData: Sendable, Codable, Equatable {
 }
 
 public struct DesktopDevicesChangedEventData: Sendable, Codable, Equatable {
-    public let devices: [ClientDeviceDTO]
+    @NullSafeArray public var devices: [ClientDeviceDTO]
 
-    public init(devices: [ClientDeviceDTO]) {
-        self.devices = devices
+    public init(devices: [ClientDeviceDTO] = []) {
+        self._devices = NullSafeArray(wrappedValue: devices)
     }
 }

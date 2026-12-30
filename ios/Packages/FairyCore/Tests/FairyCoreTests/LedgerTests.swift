@@ -112,7 +112,7 @@ struct LedgerTests {
         ledger.applyMessageBubble(SSEMessageBubblePayload(message: b2, runID: "run_mb", bubbleIndex: 1, hasMoreToolWork: false))
         #expect(ledger.orderedMessages.map(\.id) == ["a1", "a2"])
 
-        // V2.16 system_event schedule_changed
+        // V2.16 system_event schedule_changed (P2-7 reminder wording)
         let sysMsg = makeMessage(
             id: "sys_1",
             seq: 22,
@@ -121,7 +121,30 @@ struct LedgerTests {
             systemEvent: SystemEventDTO(type: .scheduleChanged, action: .created, scheduleID: "s1", title: "周报提醒")
         )
         ledger.applySyncedMessage(sysMsg)
-        #expect(SystemEventFormatter.displayText(for: sysMsg) == "已创建定时任务：周报提醒")
+        #expect(SystemEventFormatter.displayText(for: sysMsg) == "已创建提醒：周报提醒")
+
+        let sysUpdated = makeMessage(
+            id: "sys_2",
+            seq: 23,
+            role: .systemEvent,
+            content: "",
+            systemEvent: SystemEventDTO(type: .scheduleChanged, action: .updated, scheduleID: "s1", title: "周报提醒")
+        )
+        #expect(SystemEventFormatter.displayText(for: sysUpdated) == "已更新提醒：周报提醒")
+
+        let sysDeleted = makeMessage(
+            id: "sys_3",
+            seq: 24,
+            role: .systemEvent,
+            content: "",
+            systemEvent: SystemEventDTO(type: .scheduleChanged, action: .deleted, scheduleID: "s1", title: "周报提醒")
+        )
+        #expect(SystemEventFormatter.displayText(for: sysDeleted) == "已删除提醒：周报提醒")
+
+        // P2-6: applyMessageBubble ignores stale bubbles from non-active runs
+        let staleBubble = makeMessage(id: "stale_b", seq: 25, role: .assistant, content: "stale", runID: "run_other", bubbleIndex: 0)
+        ledger.applyMessageBubble(SSEMessageBubblePayload(message: staleBubble, runID: "run_other", bubbleIndex: 0))
+        #expect(ledger.orderedMessages.contains(where: { $0.id == "stale_b" }) == false)
 
         // Prepend older page with overlapping message a1 -> deduplicated cleanly
         let old1 = makeMessage(id: "m_old", seq: 5, role: .user, content: "历史消息")
@@ -227,5 +250,68 @@ struct LedgerTests {
         let outbox2 = SendOutbox(baseDirectory: baseDir, userID: "usr_1", nowProvider: { t8DaysLater })
         let remaining = try await outbox2.entries()
         #expect(remaining.isEmpty)
+    }
+
+    @Test("P1-7: Concurrent ThreadCache.load racing against clearUser never resurrects cleared user data into RAM")
+    func p17ThreadCacheLoadVsClearUserNoResurrection() async throws {
+        let baseDir = FileManager.default.temporaryDirectory.appendingPathComponent("fairy-cache-race-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let gate = LedgerAsyncGate()
+        let cache = ThreadCache(baseDirectory: baseDir) {
+            await gate.markEnteredAndWait()
+        }
+
+        // Persist message to disk then evict RAM so next load must read from disk.
+        try await cache.save(userID: "user_race", botID: "bot_1", messages: [makeMessage(id: "m1", seq: 1, content: "secret")])
+        cache.purgeMemory()
+        #expect(cache.memoryBotCount == 0)
+
+        let loadTask = Task {
+            await cache.load(userID: "user_race", botID: "bot_1")
+        }
+
+        // Wait until disk read has finished reading bytes, then clear user before load finishes hydrating RAM.
+        await gate.waitUntilEntered()
+        await cache.clearUser(userID: "user_race")
+        await gate.release()
+
+        let result = await loadTask.value
+        #expect(result == nil)
+        #expect(cache.hotMessages(userID: "user_race", botID: "bot_1") == nil)
+        #expect(cache.memoryBotCount == 0)
+        let userDir = await cache.userDirectoryURL(for: "user_race")
+        #expect(!FileManager.default.fileExists(atPath: userDir.path))
+    }
+}
+
+private actor LedgerAsyncGate {
+    private var entered = false
+    private var released = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markEnteredAndWait() async {
+        entered = true
+        for w in enteredWaiters { w.resume() }
+        enteredWaiters.removeAll()
+        if !released {
+            await withCheckedContinuation { cont in
+                releaseWaiters.append(cont)
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enteredWaiters.append(cont)
+        }
+    }
+
+    func release() {
+        released = true
+        for w in releaseWaiters { w.resume() }
+        releaseWaiters.removeAll()
     }
 }

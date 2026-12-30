@@ -240,7 +240,8 @@ public actor SendOutbox {
     private func persistLocked() throws {
         let dir = storageFileURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        FairyFileProtection.applyProtection(to: dir)
         let data = try FairyJSON.encoder.encode(entries)
-        try data.write(to: storageFileURL, options: [.atomic])
+        try data.write(to: storageFileURL, options: FairyFileProtection.atomicWriteOptions)
     }
 }

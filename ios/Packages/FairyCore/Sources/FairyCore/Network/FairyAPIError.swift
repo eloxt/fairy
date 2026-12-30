@@ -2,6 +2,7 @@ import Foundation
 
 public enum FairyAPIError: Error, Sendable, Equatable {
     case invalidServerURL(String)
+    case invalidPathParameter(String)
     case unauthorized
     case httpError(statusCode: Int, apiError: APIErrorDTO?)
     case decodingError(String)

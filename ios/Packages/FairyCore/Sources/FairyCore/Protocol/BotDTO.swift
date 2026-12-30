@@ -162,10 +162,10 @@ public struct UpdateBotRequest: Sendable, Codable, Equatable {
 }
 
 public struct ListBotsResponse: Sendable, Codable, Equatable {
-    public let bots: [BotDTO]
+    @NullSafeArray public var bots: [BotDTO]
 
-    public init(bots: [BotDTO]) {
-        self.bots = bots
+    public init(bots: [BotDTO] = []) {
+        self._bots = NullSafeArray(wrappedValue: bots)
     }
 }
 
@@ -239,22 +239,22 @@ public struct UpdateBotSectionRequest: Sendable, Codable, Equatable {
 }
 
 public struct ReorderBotSectionsRequest: Sendable, Codable, Equatable {
-    public let sectionIDs: [String]
+    @NullSafeArray public var sectionIDs: [String]
 
     enum CodingKeys: String, CodingKey {
         case sectionIDs = "section_ids"
     }
 
-    public init(sectionIDs: [String]) {
-        self.sectionIDs = sectionIDs
+    public init(sectionIDs: [String] = []) {
+        self._sectionIDs = NullSafeArray(wrappedValue: sectionIDs)
     }
 }
 
 public struct ListBotSectionsResponse: Sendable, Codable, Equatable {
-    public let sections: [BotSectionDTO]
+    @NullSafeArray public var sections: [BotSectionDTO]
 
-    public init(sections: [BotSectionDTO]) {
-        self.sections = sections
+    public init(sections: [BotSectionDTO] = []) {
+        self._sections = NullSafeArray(wrappedValue: sections)
     }
 }
 
@@ -308,10 +308,10 @@ public struct OrganizeBotRequest: Sendable, Codable, Equatable {
 
 public struct OrganizeBotResponse: Sendable, Codable, Equatable {
     public let bot: BotDTO
-    public let bots: [BotDTO]
+    @NullSafeArray public var bots: [BotDTO]
 
-    public init(bot: BotDTO, bots: [BotDTO]) {
+    public init(bot: BotDTO, bots: [BotDTO] = []) {
         self.bot = bot
-        self.bots = bots
+        self._bots = NullSafeArray(wrappedValue: bots)
     }
 }

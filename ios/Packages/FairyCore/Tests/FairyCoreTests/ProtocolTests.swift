@@ -245,4 +245,210 @@ struct ProtocolTests {
         #expect(errEnv.error?.code == .conflict)
         #expect(errEnv.error?.message == "Approval already decided")
     }
+
+    @Test("P0-2: RunSSEEnvelope and Go zero-value SSEDonePayload with suppressed_no_output decode cleanly")
+    func runSSEEnvelopeAndSuppressedNoOutputDonePayload() throws {
+        let suppressedEnvelopeJSON = """
+        {
+          "id": "evt_done_1",
+          "event": "done",
+          "run_id": "run_quiet_1",
+          "timestamp": "2026-12-30T08:00:00.123456Z",
+          "data": {
+            "message": {
+              "id": "",
+              "bot_id": "",
+              "user_id": "",
+              "seq": 0,
+              "role": "",
+              "content": "",
+              "status": "",
+              "token_count": 0,
+              "created_at": "0001-01-01T00:00:00Z",
+              "updated_at": "0001-01-01T00:00:00Z"
+            },
+            "suppressed_no_output": true
+          }
+        }
+        """
+        let env = try FairyJSON.decoder.decode(RunSSEEnvelope.self, from: Data(suppressedEnvelopeJSON.utf8))
+        #expect(env.id == "evt_done_1")
+        #expect(env.event == .done)
+        #expect(env.runID == "run_quiet_1")
+
+        let done = try env.decodeData(SSEDonePayload.self)
+        #expect(done.suppressedNoOutput == true)
+        #expect(done.message == nil)
+
+        // Non-empty normal done payload still decodes MessageDTO cleanly
+        let normalDoneJSON = """
+        {
+          "message": {
+            "id": "msg_done_1",
+            "bot_id": "bot_1",
+            "user_id": "usr_1",
+            "seq": 9,
+            "role": "assistant",
+            "content": "完成啦",
+            "status": "completed",
+            "token_count": 12,
+            "created_at": "2026-12-30T08:00:00Z",
+            "updated_at": "2026-12-30T08:00:01Z"
+          },
+          "bubble_count": 1
+        }
+        """
+        let normalDone = try FairyJSON.decoder.decode(SSEDonePayload.self, from: Data(normalDoneJSON.utf8))
+        #expect(normalDone.message?.id == "msg_done_1")
+        #expect(normalDone.bubbleCount == 1)
+    }
+
+    @Test("P1-2: Go null slices decode cleanly to empty Swift arrays across all DTOs")
+    func goNullSlicesDecodeToEmptyArrays() throws {
+        let bots = try FairyJSON.decoder.decode(ListBotsResponse.self, from: Data(#"{"bots":null}"#.utf8))
+        #expect(bots.bots.isEmpty)
+
+        let sections = try FairyJSON.decoder.decode(ListBotSectionsResponse.self, from: Data(#"{"sections":null}"#.utf8))
+        #expect(sections.sections.isEmpty)
+
+        let messages = try FairyJSON.decoder.decode(
+            ListMessagesResponse.self,
+            from: Data(#"{"messages":null,"has_more_before":false,"has_more_after":false}"#.utf8)
+        )
+        #expect(messages.messages.isEmpty)
+
+        let search = try FairyJSON.decoder.decode(
+            SearchMessagesResponse.self,
+            from: Data(#"{"query":"hello","hits":null}"#.utf8)
+        )
+        #expect(search.hits.isEmpty)
+
+        let todoSSE = try FairyJSON.decoder.decode(
+            SSETodoUpdatedPayload.self,
+            from: Data(#"{"message_id":"m1","items":null}"#.utf8)
+        )
+        #expect(todoSSE.items.isEmpty)
+
+        let syncChanges = try FairyJSON.decoder.decode(
+            SyncChangesResponse.self,
+            from: Data(#"{"events":null,"latest_seq":10,"has_more":false}"#.utf8)
+        )
+        #expect(syncChanges.events.isEmpty)
+
+        let syncBootstrapJSON = """
+        {
+          "user": {
+            "id": "u1", "email": "a@b.c", "nickname": "A", "role": "user", "status": "active",
+            "token_version": 1, "created_at": "2026-12-30T00:00:00Z", "updated_at": "2026-12-30T00:00:00Z"
+          },
+          "bots": null,
+          "bot_sections": null,
+          "models": null,
+          "global_memories": null,
+          "change_seq": 5,
+          "server_time": "2026-12-30T00:00:00Z"
+        }
+        """
+        let boot = try FairyJSON.decoder.decode(SyncBootstrapResponse.self, from: Data(syncBootstrapJSON.utf8))
+        #expect(boot.bots.isEmpty && boot.botSections.isEmpty && boot.models.isEmpty && boot.globalMemories.isEmpty)
+
+        let devices = try FairyJSON.decoder.decode(DesktopDevicesChangedEventData.self, from: Data(#"{"devices":null}"#.utf8))
+        #expect(devices.devices.isEmpty)
+
+        let clientDevices = try FairyJSON.decoder.decode(ListClientDevicesResponse.self, from: Data(#"{"devices":null}"#.utf8))
+        #expect(clientDevices.devices.isEmpty)
+
+        let approvals = try FairyJSON.decoder.decode(ListBotApprovalsResponse.self, from: Data(#"{"approvals":null}"#.utf8))
+        #expect(approvals.approvals.isEmpty)
+
+        let qItem = try FairyJSON.decoder.decode(
+            ToolQuestionItemDTO.self,
+            from: Data(#"{"id":"q1","prompt":"Pick one","options":null}"#.utf8)
+        )
+        #expect(qItem.options.isEmpty)
+
+        let chart = try FairyJSON.decoder.decode(
+            ChartSpecDTO.self,
+            from: Data(#"{"chart_type":"bar","title":"T","labels":null,"series":null}"#.utf8)
+        )
+        #expect(chart.labels.isEmpty && chart.series.isEmpty)
+
+        let series = try FairyJSON.decoder.decode(
+            UIChartSeriesDTO.self,
+            from: Data(#"{"name":"S","values":null}"#.utf8)
+        )
+        #expect(series.values.isEmpty)
+
+        let comp = try FairyJSON.decoder.decode(
+            UIComparisonDataDTO.self,
+            from: Data(#"{"dimensions":null,"options":null}"#.utf8)
+        )
+        #expect(comp.dimensions.isEmpty && comp.options.isEmpty)
+
+        let summaryCard = try FairyJSON.decoder.decode(
+            UISummaryCardDataDTO.self,
+            from: Data(#"{"icon_id":"star","title":"Summary","bullets":null}"#.utf8)
+        )
+        #expect(summaryCard.bullets.isEmpty)
+
+        let checklist = try FairyJSON.decoder.decode(
+            UIChecklistDataDTO.self,
+            from: Data(#"{"title":"Checklist","items":null}"#.utf8)
+        )
+        #expect(checklist.items.isEmpty)
+
+        let memRevs = try FairyJSON.decoder.decode(ListMemoryRevisionsResponse.self, from: Data(#"{"revisions":null}"#.utf8))
+        #expect(memRevs.revisions.isEmpty)
+
+        let blockItem = try FairyJSON.decoder.decode(
+            MemoryBlocklistDTO.self,
+            from: Data(#"{"id":"bl1","user_id":"u1","scope":"global","intent_text":"no","normalized_keywords":null,"is_active":true,"created_at":"2026-12-30T00:00:00Z","updated_at":"2026-12-30T00:00:00Z"}"#.utf8)
+        )
+        #expect(blockItem.normalizedKeywords.isEmpty)
+
+        let blockList = try FairyJSON.decoder.decode(ListMemoryBlocklistResponse.self, from: Data(#"{"items":null}"#.utf8))
+        #expect(blockList.items.isEmpty)
+
+        let schedules = try FairyJSON.decoder.decode(
+            ListSchedulesResponse.self,
+            from: Data(#"{"active":null,"paused":null,"completed":null}"#.utf8)
+        )
+        #expect(schedules.active.isEmpty && schedules.paused.isEmpty && schedules.completed.isEmpty)
+
+        let conns = try FairyJSON.decoder.decode(
+            ConnectionsOverviewResponse.self,
+            from: Data(#"{"oauth_connectors":null,"shared_mcp_servers":null,"personal_mcp_servers":null,"personal_policy":{"allow_personal_mcp":true,"max_per_user":5}}"#.utf8)
+        )
+        #expect(conns.oauthConnectors.isEmpty && conns.sharedMCPServers.isEmpty && conns.personalMCPServers.isEmpty)
+
+        let botConns = try FairyJSON.decoder.decode(
+            BotConnectorsResponse.self,
+            from: Data(#"{"bot_id":"b1","connectors":null}"#.utf8)
+        )
+        #expect(botConns.connectors.isEmpty)
+    }
+
+    @Test("P1-3: V2.5-A enum values and forward-compatible .unknown(String) round-trip cleanly")
+    func v25aAndForwardCompatEnums() throws {
+        // 6 V2.5-A values
+        #expect(try FairyJSON.decoder.decode(MemoryRevisionAction.self, from: Data(#""sleep_archive""#.utf8)) == .sleepArchive)
+        #expect(try FairyJSON.decoder.decode(MemoryRevisionAction.self, from: Data(#""sleep_merge""#.utf8)) == .sleepMerge)
+        #expect(try FairyJSON.decoder.decode(MemoryRevisionActor.self, from: Data(#""sleep_consolidator""#.utf8)) == .sleepConsolidator)
+        #expect(try FairyJSON.decoder.decode(SyncEntityType.self, from: Data(#""scheduled_send""#.utf8)) == .scheduledSend)
+        #expect(try FairyJSON.decoder.decode(UserEventType.self, from: Data(#""scheduled_send_updated""#.utf8)) == .scheduledSendUpdated)
+        #expect(try FairyJSON.decoder.decode(ScheduleRunStatus.self, from: Data(#""silent_no_output""#.utf8)) == .silentNoOutput)
+
+        // Forward-compatible unknown values survive decode + re-encode without crashing
+        let futureAction = try FairyJSON.decoder.decode(MemoryRevisionAction.self, from: Data(#""future_v4_action""#.utf8))
+        #expect(futureAction == .unknown("future_v4_action"))
+        #expect(futureAction.rawValue == "future_v4_action")
+        let encodedFuture = try String(decoding: FairyJSON.encoder.encode(futureAction), as: UTF8.self)
+        #expect(encodedFuture == #""future_v4_action""#)
+
+        let futureEvent = try FairyJSON.decoder.decode(UserEventType.self, from: Data(#""future_sync_event""#.utf8))
+        #expect(futureEvent == .unknown("future_sync_event"))
+
+        let futureSSE = try FairyJSON.decoder.decode(SSEEventType.self, from: Data(#""future_sse_type""#.utf8))
+        #expect(futureSSE == .unknown("future_sse_type"))
+    }
 }

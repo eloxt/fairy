@@ -39,11 +39,12 @@ public struct BotAvatarMoodSignals: Sendable, Equatable {
     }
 }
 
-/// Eye rendering mode matching `desktop/bot_avatar_3d.go` (`0 = normal`, `1 = happy arc`, `2 = error X`).
+/// Eye rendering mode matching `desktop/bot_avatar_3d.go` and Fairy iOS V1.0 spec
+/// (`0 = normal`, `1 = happy arc`, `2 = error half-lid ~50%`).
 public enum BotAvatarEyeMode: Int, Sendable, Equatable, Hashable {
     case normal = 0
     case happyArc = 1
-    case errorCross = 2
+    case errorHalfLid = 2
 }
 
 /// Rendering pose parameters produced for either animated frames or `ReduceMotion` static poses.
@@ -94,7 +95,7 @@ public struct BotAvatarPose: Sendable, Equatable {
         case .feedback(.completed):
             return BotAvatarPose(eyeMode: .happyArc)
         case .feedback(.error):
-            return BotAvatarPose(eyeMode: .errorCross)
+            return BotAvatarPose(eyeMode: .errorHalfLid)
         }
     }
 }
@@ -102,13 +103,18 @@ public struct BotAvatarPose: Sendable, Equatable {
 /// Deterministic 5-state mood finite state machine enforcing strict priority:
 /// `waitingUser > working > thinking > feedback (completed 0.85s / error 1.0s) > idle`.
 public struct BotAvatarMoodFSM: Sendable, Equatable {
+    /// Maximum feedback pose hold duration under `ReduceMotion` accessibility mode (0.60s).
+    public static let reduceMotionFeedbackMaxDuration: TimeInterval = 0.60
+
     public private(set) var signals: BotAvatarMoodSignals
     private var activeFeedback: BotAvatarFeedbackKind?
+    private var feedbackStartedAt: TimeInterval?
     private var feedbackExpiresAt: TimeInterval?
 
     public init(signals: BotAvatarMoodSignals = BotAvatarMoodSignals()) {
         self.signals = signals
         self.activeFeedback = nil
+        self.feedbackStartedAt = nil
         self.feedbackExpiresAt = nil
     }
 
@@ -141,6 +147,7 @@ public struct BotAvatarMoodFSM: Sendable, Equatable {
     @discardableResult
     public mutating func triggerCompleted(at now: TimeInterval) -> BotAvatarMood {
         activeFeedback = .completed
+        feedbackStartedAt = now
         feedbackExpiresAt = now + BotAvatarFeedbackKind.completed.durationSeconds
         return mood(at: now)
     }
@@ -149,6 +156,7 @@ public struct BotAvatarMoodFSM: Sendable, Equatable {
     @discardableResult
     public mutating func triggerError(at now: TimeInterval) -> BotAvatarMood {
         activeFeedback = .error
+        feedbackStartedAt = now
         feedbackExpiresAt = now + BotAvatarFeedbackKind.error.durationSeconds
         return mood(at: now)
     }
@@ -162,6 +170,7 @@ public struct BotAvatarMoodFSM: Sendable, Equatable {
             isStreamingOrThinking: false
         )
         activeFeedback = nil
+        feedbackStartedAt = nil
         feedbackExpiresAt = nil
         return mood(at: now)
     }
@@ -174,13 +183,21 @@ public struct BotAvatarMoodFSM: Sendable, Equatable {
     }
 
     /// Returns static pose for `ReduceMotion` accessibility mode.
+    /// Feedback poses automatically decay to `.idle` after `reduceMotionFeedbackMaxDuration` (0.60s).
     public func reduceMotionPose(at now: TimeInterval) -> BotAvatarPose {
-        BotAvatarPose.staticPose(for: mood(at: now))
+        let resolvedMood = mood(at: now)
+        if case .feedback = resolvedMood,
+           let startedAt = feedbackStartedAt,
+           (now - startedAt) + 1e-9 >= Self.reduceMotionFeedbackMaxDuration {
+            return BotAvatarPose.staticPose(for: .idle)
+        }
+        return BotAvatarPose.staticPose(for: resolvedMood)
     }
 
     private mutating func pruneExpiredFeedback(at now: TimeInterval) {
         if let expiresAt = feedbackExpiresAt, now >= expiresAt {
             activeFeedback = nil
+            feedbackStartedAt = nil
             feedbackExpiresAt = nil
         }
     }

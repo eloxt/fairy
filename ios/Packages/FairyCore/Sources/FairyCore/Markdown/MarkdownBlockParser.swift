@@ -23,11 +23,19 @@ public indirect enum MarkdownInline: Sendable, Equatable, Hashable {
 public struct MarkdownListItem: Sendable, Equatable, Hashable {
     /// Non-nil for GFM task list items (`- [ ]` -> `false`, `- [x]` -> `true`).
     public let checked: Bool?
+    /// Nesting indentation level derived from leading spaces/tabs (0 = top level).
+    public let indentLevel: Int
     public let inlines: [MarkdownInline]
     public let children: [MarkdownBlock]
 
-    public init(checked: Bool? = nil, inlines: [MarkdownInline], children: [MarkdownBlock] = []) {
+    public init(
+        checked: Bool? = nil,
+        indentLevel: Int = 0,
+        inlines: [MarkdownInline],
+        children: [MarkdownBlock] = []
+    ) {
         self.checked = checked
+        self.indentLevel = max(0, indentLevel)
         self.inlines = inlines
         self.children = children
     }
@@ -217,6 +225,7 @@ public enum MarkdownBlockParser {
                         items.append(
                             MarkdownListItem(
                                 checked: parsedItem.checked,
+                                indentLevel: parsedItem.indentLevel,
                                 inlines: parseInlines(parsedItem.content)
                             )
                         )
@@ -228,7 +237,14 @@ public enum MarkdownBlockParser {
                         let cont = lines[i].trimmingCharacters(in: .whitespaces)
                         let prev = items.removeLast()
                         let combined = prev.inlines + [.softBreak] + parseInlines(cont)
-                        items.append(MarkdownListItem(checked: prev.checked, inlines: combined, children: prev.children))
+                        items.append(
+                            MarkdownListItem(
+                                checked: prev.checked,
+                                indentLevel: prev.indentLevel,
+                                inlines: combined,
+                                children: prev.children
+                            )
+                        )
                         i += 1
                     } else {
                         break
@@ -462,14 +478,27 @@ public enum MarkdownBlockParser {
         return alignments
     }
 
-    private static func parseListItemLine(_ line: String) -> (ordered: Bool, number: Int?, checked: Bool?, content: String)? {
+    private static func parseListItemLine(
+        _ line: String
+    ) -> (ordered: Bool, number: Int?, checked: Bool?, indentLevel: Int, content: String)? {
+        var leadingSpaces = 0
+        for ch in line {
+            if ch == " " {
+                leadingSpaces += 1
+            } else if ch == "\t" {
+                leadingSpaces += 2
+            } else {
+                break
+            }
+        }
+        let indentLevel = leadingSpaces / 2
         let trimmed = line.trimmingCharacters(in: .whitespaces)
         // Unordered: `- `, `* `, `+ `
         if let first = trimmed.first, (first == "-" || first == "*" || first == "+"),
            trimmed.count >= 2, trimmed[trimmed.index(after: trimmed.startIndex)] == " " {
             let rest = String(trimmed.dropFirst(2))
             let task = extractTaskPrefix(rest)
-            return (false, nil, task.checked, task.content)
+            return (false, nil, task.checked, indentLevel, task.content)
         }
         // Ordered: `1. ` or `1) `
         let digits = trimmed.prefix(while: { $0.isNumber })
@@ -481,7 +510,7 @@ public enum MarkdownBlockParser {
                 if afterPunct.first == " " {
                     let rest = String(afterPunct.dropFirst())
                     let task = extractTaskPrefix(rest)
-                    return (true, num, task.checked, task.content)
+                    return (true, num, task.checked, indentLevel, task.content)
                 }
             }
         }

@@ -19,7 +19,10 @@ public struct SSEEvent: Sendable, Equatable {
 /// Buffers raw bytes until ASCII `\r` / `\n` line terminators, guaranteeing multi-byte UTF-8
 /// characters (Chinese, Emoji, etc.) split arbitrarily across TCP chunks are NEVER corrupted.
 public struct SSEParser: Sendable {
+    private static let utf8BOM: [UInt8] = [0xEF, 0xBB, 0xBF]
+
     private var lineBuffer: [UInt8] = []
+    private var bomBuffer: [UInt8] = []
     private var pendingCR = false
     private var hasCheckedBOM = false
 
@@ -41,22 +44,35 @@ public struct SSEParser: Sendable {
         var bytes = Array(chunk)
 
         if !hasCheckedBOM {
-            // Buffer first up to 3 bytes if they could be the start of a UTF-8 BOM (EF BB BF).
-            if lineBuffer.isEmpty && bytes.count < 3 {
-                let possibleBOM: [UInt8] = [0xEF, 0xBB, 0xBF]
-                if bytes == Array(possibleBOM.prefix(bytes.count)) {
-                    lineBuffer.append(contentsOf: bytes)
-                    return []
+            var index = 0
+            while index < bytes.count && !hasCheckedBOM {
+                let byte = bytes[index]
+                if byte == Self.utf8BOM[bomBuffer.count] {
+                    bomBuffer.append(byte)
+                    index += 1
+                    if bomBuffer.count == Self.utf8BOM.count {
+                        // Full 3-byte UTF-8 BOM matched and stripped.
+                        bomBuffer.removeAll(keepingCapacity: false)
+                        hasCheckedBOM = true
+                    }
+                } else {
+                    // Mismatch: flush buffered prefix back before current byte.
+                    hasCheckedBOM = true
+                    if !bomBuffer.isEmpty {
+                        bytes = bomBuffer + Array(bytes[index...])
+                        bomBuffer.removeAll(keepingCapacity: false)
+                        index = 0
+                    }
+                    break
                 }
             }
-            if !lineBuffer.isEmpty {
-                bytes = lineBuffer + bytes
-                lineBuffer.removeAll(keepingCapacity: true)
+            if !hasCheckedBOM {
+                // Still matching BOM prefix and awaiting more bytes.
+                return []
             }
-            if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-                bytes.removeFirst(3)
+            if index > 0 {
+                bytes = Array(bytes[index...])
             }
-            hasCheckedBOM = true
         }
 
         var emitted: [SSEEvent] = []
@@ -92,6 +108,11 @@ public struct SSEParser: Sendable {
     /// Note: per WHATWG EventSource, an event is only dispatched on a blank line; `finish()` resets buffers.
     public mutating func finish() -> [SSEEvent] {
         var emitted: [SSEEvent] = []
+        if !bomBuffer.isEmpty {
+            lineBuffer.append(contentsOf: bomBuffer)
+            bomBuffer.removeAll(keepingCapacity: false)
+            hasCheckedBOM = true
+        }
         if !lineBuffer.isEmpty {
             if let event = processRawLine(lineBuffer) {
                 emitted.append(event)

@@ -143,6 +143,7 @@ public enum HoldToTalkOutcome: Sendable, Equatable {
 public struct HoldToTalkStateMachine: Sendable, Equatable {
     public static let defaultMinimumPressDuration: TimeInterval = 0.12
     public static let defaultMinimumHoldDuration: TimeInterval = 0.40
+    private static let timingEpsilon: TimeInterval = 1e-9
 
     public let minimumPressDuration: TimeInterval
     public let minimumHoldDuration: TimeInterval
@@ -171,7 +172,7 @@ public struct HoldToTalkStateMachine: Sendable, Equatable {
         guard case .arming(let startedAt) = phase else {
             return .none
         }
-        if (timestamp - startedAt) >= minimumPressDuration {
+        if (timestamp - startedAt) + Self.timingEpsilon >= minimumPressDuration {
             phase = .recording(startedAt: startedAt, zone: .send, partialTranscript: "")
             return .recordingStarted
         }
@@ -185,7 +186,8 @@ public struct HoldToTalkStateMachine: Sendable, Equatable {
         editTextRect: VoiceRect,
         at timestamp: TimeInterval
     ) -> VoiceHitZone {
-        if case .arming(let startedAt) = phase, (timestamp - startedAt) >= minimumPressDuration {
+        if case .arming(let startedAt) = phase,
+           (timestamp - startedAt) + Self.timingEpsilon >= minimumPressDuration {
             phase = .recording(startedAt: startedAt, zone: .send, partialTranscript: "")
         }
         guard case .recording(let startedAt, _, let transcript) = phase else {
@@ -231,7 +233,7 @@ public struct HoldToTalkStateMachine: Sendable, Equatable {
             if finalZone == .cancel {
                 return .cancel
             }
-            if holdDuration < minimumHoldDuration {
+            if holdDuration + Self.timingEpsilon < minimumHoldDuration {
                 return .discardTooShort
             }
             let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)

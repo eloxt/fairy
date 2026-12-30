@@ -63,7 +63,9 @@ public actor AuthTokenActor {
     private var refreshHandler: RefreshHandler?
     private var cachedCredentials: AuthCredentials?
     private var hasLoadedStore = false
+    private var authGeneration: UInt64 = 0
     private var inFlightRefresh: Task<AuthCredentials, Error>?
+    private var inFlightRefreshGeneration: UInt64 = 0
 
     public init(store: any SecureTokenStore, refreshHandler: RefreshHandler? = nil) {
         self.store = store
@@ -80,12 +82,25 @@ public actor AuthTokenActor {
     }
 
     public func updateCredentials(_ credentials: AuthCredentials) async throws {
+        authGeneration &+= 1
+        let gen = authGeneration
+        inFlightRefresh?.cancel()
+        inFlightRefresh = nil
         hasLoadedStore = true
         cachedCredentials = credentials
         try await store.save(credentials)
+        // If another credential mutation happened while awaiting store.save, reconcile store to latest state.
+        if gen != authGeneration {
+            if let latest = cachedCredentials {
+                try? await store.save(latest)
+            } else {
+                try? await store.clear()
+            }
+        }
     }
 
     public func clearCredentials() async {
+        authGeneration &+= 1
         hasLoadedStore = true
         cachedCredentials = nil
         inFlightRefresh?.cancel()
@@ -108,7 +123,8 @@ public actor AuthTokenActor {
     /// Performs single-flight token refresh after a 401 response.
     /// - If another task already rotated the token away from `failedAccessToken`, returns the new token immediately.
     /// - If a refresh is currently in flight, awaits the shared task without issuing another network request.
-    /// - On failure, clears stale credentials and throws `FairyAPIError.unauthorized`.
+    /// - Uses `authGeneration` fencing so an in-flight refresh can NEVER resurrect logged-out credentials
+    ///   or overwrite a newly switched account's credentials.
     public func refreshAfterUnauthorized(failedAccessToken: String?) async throws -> String {
         try await ensureLoaded()
 
@@ -122,8 +138,12 @@ public actor AuthTokenActor {
 
         // Join existing single-flight refresh if one is already running.
         if let existing = inFlightRefresh {
+            let joinedGen = authGeneration
             do {
                 let refreshed = try await existing.value
+                guard joinedGen == authGeneration, !Task.isCancelled else {
+                    throw FairyAPIError.unauthorized
+                }
                 return refreshed.accessToken
             } catch {
                 throw FairyAPIError.unauthorized
@@ -139,6 +159,7 @@ public actor AuthTokenActor {
             throw FairyAPIError.unauthorized
         }
 
+        let gen = authGeneration
         let refreshToken = current.refreshToken
         let deviceID = current.deviceID
 
@@ -146,20 +167,40 @@ public actor AuthTokenActor {
             try await handler(refreshToken, deviceID)
         }
         inFlightRefresh = task
+        inFlightRefreshGeneration = gen
 
         do {
             let refreshed = try await task.value
-            // Commit credentials BEFORE clearing inFlightRefresh so late-arriving 401s see the rotated token.
+            if inFlightRefreshGeneration == gen {
+                inFlightRefresh = nil
+            }
+            guard gen == authGeneration, !Task.isCancelled else {
+                throw FairyAPIError.unauthorized
+            }
+            // Commit credentials only when generation still matches.
             cachedCredentials = refreshed
             hasLoadedStore = true
             try? await store.save(refreshed)
-            inFlightRefresh = nil
+            if gen != authGeneration {
+                // Reconcile store if logout/switch occurred while store.save was awaiting.
+                if let latest = cachedCredentials {
+                    try? await store.save(latest)
+                } else {
+                    try? await store.clear()
+                }
+                throw FairyAPIError.unauthorized
+            }
             return refreshed.accessToken
         } catch {
-            cachedCredentials = nil
-            hasLoadedStore = true
-            try? await store.clear()
-            inFlightRefresh = nil
+            if inFlightRefreshGeneration == gen {
+                inFlightRefresh = nil
+            }
+            // Only clear credentials if this refresh still belongs to the active session generation.
+            if gen == authGeneration {
+                cachedCredentials = nil
+                hasLoadedStore = true
+                try? await store.clear()
+            }
             throw FairyAPIError.unauthorized
         }
     }

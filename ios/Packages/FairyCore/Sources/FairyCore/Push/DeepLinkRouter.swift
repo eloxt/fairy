@@ -11,16 +11,25 @@ public enum DeepLinkRoute: Sendable, Equatable {
 
 /// Strict router for `fairy://` deep links and APNs push notifications.
 public enum DeepLinkRouter {
-    /// Routes a deep-link URL. Strictly requires `fairy://` scheme and validates parameters against
-    /// path traversal and injection attacks.
+    /// Routes a deep-link URL. Strictly requires `fairy://` scheme with no userinfo, port, or fragment,
+    /// and validates parameters against path traversal and injection attacks.
     public static func route(url: URL) -> DeepLinkRoute? {
-        guard let scheme = url.scheme?.lowercased(), scheme == "fairy" else {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        guard components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              components.fragment == nil else {
+            return nil
+        }
+        guard let scheme = components.scheme?.lowercased(), scheme == "fairy" else {
             return nil
         }
 
-        let host = (url.host ?? "").lowercased()
+        let host = (components.host ?? "").lowercased()
         let pathComponents = url.pathComponents.filter { $0 != "/" }
-        let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let queryItems = components.queryItems ?? []
 
         switch host {
         case "oauth":
@@ -30,7 +39,7 @@ public enum DeepLinkRouter {
             return nil
 
         case "share":
-            guard pathComponents.isEmpty,
+            guard components.path.isEmpty,
                   let rawBatch = queryItems.first(where: { $0.name == "batch" })?.value,
                   let validBatchID = try? ShareInbox.validateBatchID(rawBatch) else {
                 return nil
@@ -39,6 +48,7 @@ public enum DeepLinkRouter {
 
         case "bot":
             guard pathComponents.count == 1,
+                  !components.path.hasSuffix("/"),
                   let botID = sanitizeIdentifier(pathComponents[0]) else {
                 return nil
             }

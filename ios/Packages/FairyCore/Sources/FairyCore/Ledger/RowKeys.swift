@@ -148,14 +148,16 @@ public enum SystemEventFormatter {
             let title = (event.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             switch event.action {
             case .created:
-                return title.map { "已创建定时任务：\($0)" } ?? "已创建定时任务"
+                return title.map { "已创建提醒：\($0)" } ?? "已创建提醒"
             case .updated:
-                return title.map { "已更新定时任务：\($0)" } ?? "已更新定时任务"
+                return title.map { "已更新提醒：\($0)" } ?? "已更新提醒"
             case .deleted:
-                return title.map { "已删除定时任务：\($0)" } ?? "已删除定时任务"
-            case nil:
-                return message.content.isEmpty ? "定时任务已变更" : message.content
+                return title.map { "已删除提醒：\($0)" } ?? "已删除提醒"
+            case .unknown, nil:
+                return message.content.isEmpty ? "提醒已变更" : message.content
             }
+        case .unknown:
+            return message.content
         }
     }
 }
