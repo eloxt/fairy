@@ -27,9 +27,10 @@ type Notification struct {
 	QuestionID string
 	Title      string
 	Body       string
-	Category   string
-	CollapseID string
-	Expiration *time.Time
+	Category        string
+	CollapseID      string
+	Expiration      *time.Time
+	renderForLocale func(locale string) (title string, body string)
 }
 
 // SendResult captures the outcome of a single push provider delivery attempt.

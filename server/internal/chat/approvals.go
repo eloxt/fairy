@@ -92,6 +92,7 @@ type approvalContinuation struct {
 	UserMessageID           string                    `json:"user_message_id,omitempty"`
 	TopicSwitched           bool                      `json:"topic_switched,omitempty"`
 	ClientInstanceID        string                    `json:"client_instance_id,omitempty"`
+	RequestLocale           string                    `json:"request_locale,omitempty"`
 	SentBubbleCount         int                       `json:"sent_bubble_count,omitempty"`
 	LastBubbleMessageID     string                    `json:"last_bubble_message_id,omitempty"`
 	LastNotificationSummary string                    `json:"last_notification_summary,omitempty"`
@@ -195,7 +196,7 @@ func (s *Service) finalizeAwaitingApproval(
 	}
 	if execTarget == "client" && effectiveInstanceID != "" && s.clientToolsHub != nil {
 		if rec, pErr := s.clientToolsHub.GetPresence(ctx, bot.UserID, effectiveInstanceID); pErr == nil && rec != nil {
-			if devName := strings.TrimSpace(rec.EffectiveDeviceName()); devName != "" {
+			if devName := strings.TrimSpace(rec.EffectiveDeviceNameForLocale(httpx.LocaleFromContext(ctx))); devName != "" {
 				approvalUIMeta["target_device_name"] = devName
 			}
 		}
@@ -231,6 +232,7 @@ func (s *Service) finalizeAwaitingApproval(
 		UserMessageID:           userMsgID,
 		TopicSwitched:           topicSwitched,
 		ClientInstanceID:        effectiveInstanceID,
+		RequestLocale:           httpx.LocaleFromContext(ctx),
 		SentBubbleCount:         sentBubbleCount,
 		LastBubbleMessageID:     lastBubbleID,
 		LastNotificationSummary: lastNotifSummary,
@@ -458,17 +460,20 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
 				http.StatusConflict,
 				protocol.ErrConflict,
-				"该确认卡片已过期，未执行任何写入操作",
+				httpx.LocaleText(ctx, "该确认卡片已过期，未执行任何写入操作", "This approval card has expired; no write action was executed"),
 				map[string]any{"approval": dto},
 			)
 		}
 		return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
 			http.StatusConflict,
 			protocol.ErrConflict,
-			fmt.Sprintf("该确认卡片已处于 %s 状态，无法重复执行", claimedRow.Status),
+			fmt.Sprintf(httpx.LocaleText(ctx, "该确认卡片已处于 %s 状态，无法重复执行", "This approval card is already in %s status and cannot be executed again"), claimedRow.Status),
 			map[string]any{"approval": dto},
 		)
 	}
+
+	execLocale := s.resolveApprovalLocale(ctx, claimedRow.ContinuationStateEnc)
+	execLocaleCtx := httpx.WithLocale(context.Background(), execLocale)
 
 	// Decrypt raw arguments BEFORE broadcasting executing so we can register the in-flight stop
 	// handle first and eliminate the race window where StopToolApproval fires right after
@@ -491,7 +496,7 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	)
 	if decErr == nil && isClientApproval && s.clientApprovedExec != nil {
 		clientTimeout := computeApprovedClientToolTimeout(claimedRow.ToolName, rawArgsPlain)
-		clientToolCtx, clientCancel = context.WithTimeout(context.Background(), clientTimeout)
+		clientToolCtx, clientCancel = context.WithTimeout(httpx.WithLocale(context.Background(), execLocale), clientTimeout)
 		callID := strings.TrimSpace(claimedRow.ToolCallID)
 		if callID == "" {
 			callID = "appr_" + claimedRow.OperationID
@@ -536,8 +541,8 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			// Stopped right after executing was broadcast; skip WS dispatch completely.
 			execIsErr = true
 			execErr = context.Canceled
-			llmOutput = "已手动停止命令执行。"
-			resultSummary = "已手动停止"
+			llmOutput = httpx.LocaleText(execLocaleCtx, "已手动停止命令执行。", "Command execution stopped by user.")
+			resultSummary = httpx.LocaleText(execLocaleCtx, "已手动停止", "Stopped by user")
 		} else {
 			onProgress := func(p protocol.WSToolProgressPayload) {
 				if inflight.stopped.Load() {
@@ -573,7 +578,7 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		execErr = errors.New("external connector executor is not configured")
 		llmOutput = execErr.Error()
 	} else {
-		toolCtx, cancel := context.WithTimeout(context.Background(), agent.DefaultToolCallTimeout)
+		toolCtx, cancel := context.WithTimeout(httpx.WithLocale(context.Background(), execLocale), agent.DefaultToolCallTimeout)
 		llmOutput, resultSummary, execIsErr, execErr = s.approvedToolExec.ExecuteApprovedTool(
 			toolCtx,
 			userID,
@@ -598,7 +603,7 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		} else {
 			errMsg = strings.TrimSpace(llmOutput)
 			if errMsg == "" {
-				errMsg = "外部服务执行失败"
+				errMsg = httpx.LocaleText(execLocaleCtx, "外部服务执行失败", "External service execution failed")
 			}
 		}
 		errMsg = sanitizeApprovalText(errMsg, maxApprovalErrorRunes)
@@ -608,11 +613,15 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	} else {
 		resultSummary = sanitizeApprovalText(resultSummary, maxApprovalErrorRunes)
 		if resultSummary == "" {
-			resultSummary = fmt.Sprintf("已完成「%s」", claimedRow.HumanTitle)
+			resultSummary = fmt.Sprintf(httpx.LocaleText(execLocaleCtx, "已完成「%s」", "Completed \"%s\""), claimedRow.HumanTitle)
 		}
 	}
 
-	postCtx, cancelPost := context.WithTimeout(context.Background(), 15*time.Second)
+	postBaseCtx := context.Background()
+	if httpx.HasLocaleInContext(ctx) {
+		postBaseCtx = httpx.WithLocale(postBaseCtx, httpx.LocaleFromContext(ctx))
+	}
+	postCtx, cancelPost := context.WithTimeout(postBaseCtx, 15*time.Second)
 	defer cancelPost()
 
 	// V2.4-C: 30KB UTF-8 rune-safe 30/70 truncation + PG tool_overflow_blobs persistence
@@ -813,14 +822,14 @@ func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, ses
 			return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
 				http.StatusConflict,
 				protocol.ErrConflict,
-				"该确认卡片已过期，未执行任何写入操作",
+				httpx.LocaleText(ctx, "该确认卡片已过期，未执行任何写入操作", "This approval card has expired; no write action was executed"),
 				map[string]any{"approval": dto},
 			)
 		}
 		return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
 			http.StatusConflict,
 			protocol.ErrConflict,
-			fmt.Sprintf("该确认卡片已处于 %s 状态，无法取消", row.Status),
+			fmt.Sprintf(httpx.LocaleText(ctx, "该确认卡片已处于 %s 状态，无法取消", "This approval card is already in %s status and cannot be canceled"), row.Status),
 			map[string]any{"approval": dto},
 		)
 	}
@@ -844,7 +853,7 @@ func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, ses
 // to the bound desktop client (locally or across replicas), and broadcasts approval_updated.
 func (s *Service) StopToolApproval(ctx context.Context, userID, approvalID string) (protocol.ApprovalDecisionResponse, error) {
 	now := s.now()
-	row, stopped, err := s.store.StopExecutingToolApproval(ctx, userID, approvalID, "已手动停止", "", now)
+	row, stopped, err := s.store.StopExecutingToolApproval(ctx, userID, approvalID, httpx.LocaleText(ctx, "已手动停止", "Stopped by user"), "", now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.ApprovalDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "approval not found")
@@ -856,7 +865,7 @@ func (s *Service) StopToolApproval(ctx context.Context, userID, approvalID strin
 		return protocol.ApprovalDecisionResponse{}, httpx.NewErrorWithDetails(
 			http.StatusConflict,
 			protocol.ErrConflict,
-			fmt.Sprintf("该操作当前处于 %s 状态，无法停止", row.Status),
+			fmt.Sprintf(httpx.LocaleText(ctx, "该操作当前处于 %s 状态，无法停止", "This action is currently in %s status and cannot be stopped"), row.Status),
 			map[string]any{"approval": dto},
 		)
 	}
@@ -1173,7 +1182,13 @@ func (s *Service) maybeLaunchApprovalResume(
 		}
 	}
 
-	runCtx, cancel := context.WithCancel(context.Background())
+	resumeLocale := protocol.DefaultLocale
+	if httpx.HasLocaleInContext(ctx) {
+		resumeLocale = httpx.LocaleFromContext(ctx)
+	} else if strings.TrimSpace(cont.RequestLocale) != "" {
+		resumeLocale = protocol.ResolveLocale(cont.RequestLocale)
+	}
+	runCtx, cancel := context.WithCancel(httpx.WithLocale(context.Background(), resumeLocale))
 	rs := newRunState(resumeRunID, bot.UserID, bot.ID, runStartedAsstID, cancel)
 	s.runsMu.Lock()
 	s.pruneExpiredRunsLocked()
@@ -1195,6 +1210,21 @@ func (s *Service) maybeLaunchApprovalResume(
 	return resumeRunID
 }
 
+func (s *Service) resolveApprovalLocale(ctx context.Context, continuationStateEnc string) string {
+	if httpx.HasLocaleInContext(ctx) {
+		return httpx.LocaleFromContext(ctx)
+	}
+	if strings.TrimSpace(continuationStateEnc) != "" {
+		if plain, err := config.DecryptSecret(s.secretKey, continuationStateEnc); err == nil {
+			var cont approvalContinuation
+			if json.Unmarshal([]byte(plain), &cont) == nil && strings.TrimSpace(cont.RequestLocale) != "" {
+				return protocol.ResolveLocale(cont.RequestLocale)
+			}
+		}
+	}
+	return protocol.DefaultLocale
+}
+
 func (s *Service) executeApprovalResumeRun(
 	runCtx context.Context,
 	rs *runState,
@@ -1208,7 +1238,7 @@ func (s *Service) executeApprovalResumeRun(
 	allowedTurnToolID string,
 	rememberedApprovalIDs map[string]string,
 ) {
-	bgCtx := context.Background()
+	bgCtx := httpx.WithLocale(context.Background(), httpx.LocaleFromContext(runCtx))
 	priorBubbleCount := cont.SentBubbleCount
 	if priorBubbleCount == 0 && cont.Pending.SentBubbleCount > 0 {
 		priorBubbleCount = cont.Pending.SentBubbleCount

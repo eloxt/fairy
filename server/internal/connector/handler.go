@@ -23,10 +23,10 @@ func NewHandler(svc *Service, authSvc *auth.Service) *Handler {
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	adminOnly := func(fn http.HandlerFunc) http.Handler {
-		return h.authSvc.Authenticate(false, auth.RequireAdmin(fn))
+		return httpx.LocaleMiddleware(h.authSvc.Authenticate(false, auth.RequireAdmin(fn)))
 	}
 	activeUser := func(fn http.HandlerFunc) http.Handler {
-		return h.authSvc.Authenticate(false, fn)
+		return httpx.LocaleMiddleware(h.authSvc.Authenticate(false, fn))
 	}
 
 	// Admin Dynamic OAuth Connector Apps (canonical V2.6 + /v1/admin/connections/oauth-apps aliases)
@@ -360,9 +360,10 @@ func safeOAuthErrorCode(code string) string {
 }
 
 func (h *Handler) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
+	ctx := httpx.RequestContextWithLocale(r)
 	q := r.URL.Query()
 	res := h.svc.HandleOAuthCallback(
-		r.Context(),
+		ctx,
 		q.Get("code"),
 		q.Get("state"),
 		q.Get("error"),
@@ -400,7 +401,7 @@ func (h *Handler) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusBadRequest
 	}
 	w.WriteHeader(status)
-	_, _ = w.Write(renderOAuthCallbackHTML(res))
+	_, _ = w.Write(renderOAuthCallbackHTML(res, httpx.IsEnglish(ctx)))
 }
 
 func (h *Handler) handleUserSetSharedMCPPref(w http.ResponseWriter, r *http.Request) {
@@ -582,11 +583,11 @@ func (h *Handler) handleBotTestMCPServerConfig(w http.ResponseWriter, r *http.Re
 }
 
 var oauthCallbackTemplate = template.Must(template.New("oauth_callback").Parse(`<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{{if .IsEnglish}}en{{else}}zh-CN{{end}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{if .Success}}连接成功 - Fairy{{else}}连接未完成 - Fairy{{end}}</title>
+<title>{{if .IsEnglish}}{{if .Success}}Connected - Fairy{{else}}Connection Incomplete - Fairy{{end}}{{else}}{{if .Success}}连接成功 - Fairy{{else}}连接未完成 - Fairy{{end}}{{end}}</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f5f5f7; color: #1d1d1f; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
   .card { background: #ffffff; border-radius: 16px; padding: 32px; max-width: 420px; width: 90%; box-shadow: 0 8px 28px rgba(0,0,0,0.08); text-align: center; }
@@ -601,27 +602,29 @@ var oauthCallbackTemplate = template.Must(template.New("oauth_callback").Parse(`
 <body>
   <div class="card">
     {{if .Success}}
-      <div class="badge ok">授权成功</div>
-      <h1>已连接到 Fairy</h1>
-      {{if .AppName}}<p>已连接应用：{{.AppName}}</p>{{end}}
+      <div class="badge ok">{{if .IsEnglish}}Authorized{{else}}授权成功{{end}}</div>
+      <h1>{{if .IsEnglish}}Connected to Fairy{{else}}已连接到 Fairy{{end}}</h1>
+      {{if .AppName}}<p>{{if .IsEnglish}}Connected app: {{else}}已连接应用：{{end}}{{.AppName}}</p>{{end}}
       {{if .AccountLabel}}<p class="acct">{{.AccountLabel}}</p>{{end}}
       <p>{{.Message}}</p>
     {{else}}
-      <div class="badge err">连接未完成</div>
-      <h1>未能完成授权</h1>
+      <div class="badge err">{{if .IsEnglish}}Connection Incomplete{{else}}连接未完成{{end}}</div>
+      <h1>{{if .IsEnglish}}Authorization Failed{{else}}未能完成授权{{end}}</h1>
       <p>{{.Message}}</p>
     {{end}}
   </div>
 </body>
 </html>`))
 
-func renderOAuthCallbackHTML(res OAuthCallbackResult) []byte {
+func renderOAuthCallbackHTML(res OAuthCallbackResult, isEn bool) []byte {
 	data := struct {
+		IsEnglish    bool
 		Success      bool
 		AppName      string
 		AccountLabel string
 		Message      string
 	}{
+		IsEnglish:    isEn,
 		Success:      res.Success,
 		AppName:      res.AppName,
 		AccountLabel: res.AccountLabel,

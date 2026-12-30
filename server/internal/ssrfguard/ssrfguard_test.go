@@ -713,3 +713,31 @@ func TestR2_SSRFGuard_IPv6TransitionPortsAndMetadataGoog(t *testing.T) {
 	}
 }
 
+func TestV32_LocalizedMessages(t *testing.T) {
+	_, privErr := ValidateURL("https://10.0.0.1/mcp", Options{})
+	if got := UserMessageForLocale(privErr, "zh-CN"); got != MsgPrivateNotAllowed {
+		t.Fatalf("zh UserMessage = %q, want %q", got, MsgPrivateNotAllowed)
+	}
+	if got := UserMessageForLocale(privErr, "en"); got != MsgPrivateNotAllowedEn {
+		t.Fatalf("en UserMessage = %q, want %q", got, MsgPrivateNotAllowedEn)
+	}
+
+	_, httpErr := ValidateURL("http://8.8.8.8/mcp", Options{AllowPrivate: true, AllowHTTPForPrivate: true})
+	if got := UserMessageForLocale(httpErr, "zh-CN"); got != MsgPublicMustHTTPS {
+		t.Fatalf("zh public http = %q, want %q", got, MsgPublicMustHTTPS)
+	}
+	if got := UserMessageForLocale(httpErr, "en"); got != MsgPublicMustHTTPSEn {
+		t.Fatalf("en public http = %q, want %q", got, MsgPublicMustHTTPSEn)
+	}
+
+	if got := UserMessageForLocale(ErrRedirectDisallowed, "en"); got != MsgRedirectDisallowedEn {
+		t.Fatalf("en redirect = %q, want %q", got, MsgRedirectDisallowedEn)
+	}
+	if got := UserMessageForLocale(ErrSSRFBlocked, "en"); got != MsgBlockedSecurityEn {
+		t.Fatalf("en generic ssrf = %q, want %q", got, MsgBlockedSecurityEn)
+	}
+	if got := AdminMessageForLocale(privErr, "en"); got != MsgPrivateNotAllowedEn {
+		t.Fatalf("en AdminMessage = %q, want %q", got, MsgPrivateNotAllowedEn)
+	}
+}
+

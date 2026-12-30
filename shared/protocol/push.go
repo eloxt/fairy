@@ -26,6 +26,7 @@ type RegisterPushTokenRequest struct {
 	QuietStartHour    int    `json:"quiet_start_hour"`             // 0..23
 	QuietEndHour      int    `json:"quiet_end_hour"`               // 0..23
 	Timezone          string `json:"timezone,omitempty"`           // IANA timezone, default "UTC"
+	Locale            string `json:"locale,omitempty"`             // optional BCP 47 locale normalized to "zh-CN" | "en"
 }
 
 // DeletePushTokenRequest deletes a specific push token owned by the authenticated user,
@@ -44,4 +45,5 @@ type PushTokenStatusResponse struct {
 	QuietStartHour    int    `json:"quiet_start_hour"`
 	QuietEndHour      int    `json:"quiet_end_hour"`
 	Timezone          string `json:"timezone,omitempty"`
+	Locale            string `json:"locale,omitempty"`
 }

@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/eloxt/fairy/server/internal/agent"
+	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/shared/prompttmpl"
@@ -109,9 +110,15 @@ func TestV221_AC03_AC04_AC10_AllBuiltinToolSchemasAndCapabilityOverviewPureEngli
 		},
 	}
 
-	cat := reg.BuildCatalog(ctx, execCtx)
+	zhCtx := httpx.WithLocale(ctx, protocol.LocaleZhCN)
+	enCtx := httpx.WithLocale(ctx, protocol.LocaleEn)
+	cat := reg.BuildCatalog(zhCtx, execCtx)
 	if cat == nil {
-		t.Fatal("BuildCatalog returned nil")
+		t.Fatal("BuildCatalog(zhCtx) returned nil")
+	}
+	catEn := reg.BuildCatalog(enCtx, execCtx)
+	if catEn == nil {
+		t.Fatal("BuildCatalog(enCtx) returned nil")
 	}
 
 	builtinCount := 0
@@ -162,7 +169,13 @@ func TestV221_AC03_AC04_AC10_AllBuiltinToolSchemasAndCapabilityOverviewPureEngli
 		t.Fatalf("expected CapabilityOverview to start with [Available Capabilities], got:\n%s", overview)
 	}
 	if containsCJKApp(overview) {
-		t.Fatalf("CapabilityOverview must contain 0 CJK characters, got:\n%s", overview)
+		t.Fatalf("CapabilityOverview must contain 0 CJK characters even under zh-CN locale, got:\n%s", overview)
+	}
+	if overviewEn := catEn.RenderCapabilityOverview(); overview != overviewEn {
+		t.Fatalf("CapabilityOverview must be locale-independent (zh-CN vs en mismatch):\nzh:\n%s\nen:\n%s", overview, overviewEn)
+	}
+	if cat.Hash() != catEn.Hash() {
+		t.Fatalf("ToolCatalog.Hash() must be locale-independent (zh=%s en=%s)", cat.Hash(), catEn.Hash())
 	}
 }
 

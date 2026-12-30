@@ -450,7 +450,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	syncHandler.SetShutdownContext(opts.ShutdownCtx)
 	syncHandler.RegisterRoutes(mux)
 
-	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, mux))
+	handler := httpx.Recover(httpx.CORS(cfg.AllowOrigin, httpx.LocaleMiddleware(mux)))
 
 	return &App{
 		Config:            cfg,

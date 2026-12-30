@@ -16,6 +16,7 @@ type UserPushToken struct {
 	QuietStartHour    int
 	QuietEndHour      int
 	Timezone          string
+	Locale            string // "", "zh-CN", or "en"
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 }

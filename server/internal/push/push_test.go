@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/eloxt/fairy/server/internal/auth"
@@ -548,6 +549,299 @@ func TestDispatcher_ForegroundSuppressionQuietHoursAnd410Cleanup(t *testing.T) {
 	for _, tk := range remaining {
 		if tk.PushToken == tokGone {
 			t.Fatalf("expected 410 token %s to be deleted", tokGone)
+		}
+	}
+}
+
+func containsHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestV32_SanitizeAndFormatAllPushStringsPerLocale(t *testing.T) {
+	// 1. Redaction marker in zh-CN vs en vs "" (legacy fallback -> zh-CN)
+	rawSecret := "Updated /Users/zane/.ssh/id_rsa with key sk-1234567890abcdef"
+	cleanZh := SanitizePushBodyForLocale(rawSecret, 120, protocol.LocaleZhCN)
+	cleanLegacy := SanitizePushBodyForLocale(rawSecret, 120, "")
+	cleanEn := SanitizePushBodyForLocale(rawSecret, 120, protocol.LocaleEn)
+	if !strings.Contains(cleanZh, "[已隐藏]") || cleanLegacy != cleanZh {
+		t.Fatalf("zh/legacy redaction mismatch: zh=%q legacy=%q", cleanZh, cleanLegacy)
+	}
+	if !strings.Contains(cleanEn, "[Redacted]") || containsHan(cleanEn) {
+		t.Fatalf("en redaction mismatch: %q", cleanEn)
+	}
+
+	// 2. Schedule & RunFinished fallbacks
+	if got := formatSchedulePushBody("", protocol.LocaleZhCN); got != "收到一条定时提醒" {
+		t.Fatalf("schedule zh fallback = %q", got)
+	}
+	if got := formatSchedulePushBody("", ""); got != "收到一条定时提醒" {
+		t.Fatalf("schedule legacy fallback = %q", got)
+	}
+	if got := formatSchedulePushBody("", protocol.LocaleEn); got != "You have a scheduled reminder" || containsHan(got) {
+		t.Fatalf("schedule en fallback = %q", got)
+	}
+	if got := formatRunFinishedPushBody("", protocol.LocaleZhCN); got != "回复已完成" {
+		t.Fatalf("runFinished zh fallback = %q", got)
+	}
+	if got := formatRunFinishedPushBody("", protocol.LocaleEn); got != "Reply finished" || containsHan(got) {
+		t.Fatalf("runFinished en fallback = %q", got)
+	}
+
+	// 3. Approval prefix with device, without device, empty title, and fallback device name localization
+	apprWithDev := protocol.ToolApprovalDTO{
+		HumanTitle:       "Edit file",
+		TargetDeviceName: "macOS 电脑",
+	}
+	if got := FormatApprovalPushBodyForLocale(apprWithDev, protocol.LocaleZhCN); got != "等待确认（macOS 电脑）：Edit file" {
+		t.Fatalf("approval zh with dev = %q", got)
+	}
+	if got := FormatApprovalPushBodyForLocale(apprWithDev, protocol.LocaleEn); got != "Approval needed (macOS Desktop): Edit file" || containsHan(got) {
+		t.Fatalf("approval en with dev = %q", got)
+	}
+	apprNoDevEmptyTitle := protocol.ToolApprovalDTO{}
+	if got := FormatApprovalPushBodyForLocale(apprNoDevEmptyTitle, protocol.LocaleZhCN); got != "等待确认：执行操作" {
+		t.Fatalf("approval zh empty = %q", got)
+	}
+	if got := FormatApprovalPushBodyForLocale(apprNoDevEmptyTitle, protocol.LocaleEn); got != "Approval needed: Action" || containsHan(got) {
+		t.Fatalf("approval en empty = %q", got)
+	}
+
+	// 4. Question prefix with prompt and empty prompt
+	if got := FormatQuestionPushBodyForLocale("Choose environment", protocol.LocaleZhCN); got != "需要你选择：Choose environment" {
+		t.Fatalf("question zh = %q", got)
+	}
+	if got := FormatQuestionPushBodyForLocale("Choose environment", protocol.LocaleEn); got != "Selection needed: Choose environment" || containsHan(got) {
+		t.Fatalf("question en = %q", got)
+	}
+	if got := FormatQuestionPushBodyForLocale("", protocol.LocaleZhCN); got != "需要你做出选择" {
+		t.Fatalf("question zh empty = %q", got)
+	}
+	if got := FormatQuestionPushBodyForLocale("", protocol.LocaleEn); got != "Your choice is needed" || containsHan(got) {
+		t.Fatalf("question en empty = %q", got)
+	}
+}
+
+func TestHandler_V32RegisterPushTokenLocaleAndSwitching(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cache := realtime.NewMemoryStateCache()
+	bus := realtime.NewMemoryBus()
+	authSvc := auth.NewService(st, cache, bus, auth.ServiceConfig{
+		JWTSecret:       "push-locale-handler-test-secret-32!",
+		AccessTokenTTL:  time.Hour,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+	u, _ := st.CreateUser(ctx, store.User{Email: "push-locale@example.com", PasswordHash: "x", Role: protocol.RoleUser, Status: protocol.UserStatusActive, TokenVersion: 1})
+	sess, _ := st.CreateSession(ctx, store.UserSession{UserID: u.ID, RefreshTokenHash: "h-pl", DeviceID: "iphone-1", Platform: protocol.PlatformIOS, ExpiresAt: time.Now().UTC().Add(time.Hour)})
+	jwtTok, _, err := authSvc.Signer().SignAccessTokenWithSession(u.ID, u.Role, u.TokenVersion, sess.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("sign jwt: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	NewHandler(st, authSvc, "com.fairy.app").RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	tokHex := strings.Repeat("a", 64)
+	postReg := func(reqBody protocol.RegisterPushTokenRequest, acceptLang string) protocol.PushTokenStatusResponse {
+		t.Helper()
+		b, _ := json.Marshal(reqBody)
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/devices/push-token", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+jwtTok)
+		req.Header.Set("Content-Type", "application/json")
+		if acceptLang != "" {
+			req.Header.Set(protocol.HeaderAcceptLanguage, acceptLang)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST push-token: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST push-token status = %d, want 200", resp.StatusCode)
+		}
+		var out protocol.APIResponse[protocol.PushTokenStatusResponse]
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		return out.Data
+	}
+
+	// 1. Register with explicit zh-Hans-CN -> normalized to "zh-CN".
+	r1 := postReg(protocol.RegisterPushTokenRequest{
+		Platform: "ios", PushToken: tokHex, Environment: "production", Locale: "zh-Hans-CN",
+	}, "")
+	if r1.Locale != protocol.LocaleZhCN {
+		t.Fatalf("r1.Locale = %q, want %q", r1.Locale, protocol.LocaleZhCN)
+	}
+
+	// 2. Switch same token to English ("en-US") -> atomically updated to "en".
+	r2 := postReg(protocol.RegisterPushTokenRequest{
+		Platform: "ios", PushToken: tokHex, Environment: "production", Locale: "en-US",
+	}, "")
+	if r2.Locale != protocol.LocaleEn {
+		t.Fatalf("r2.Locale = %q, want %q", r2.Locale, protocol.LocaleEn)
+	}
+
+	// 3. Omit locale in body AND header (legacy client re-register) -> preserves "en".
+	r3 := postReg(protocol.RegisterPushTokenRequest{
+		Platform: "ios", PushToken: tokHex, Environment: "production",
+	}, "")
+	if r3.Locale != protocol.LocaleEn {
+		t.Fatalf("r3.Locale = %q, want preserved %q", r3.Locale, protocol.LocaleEn)
+	}
+
+	// 4. Omit locale in body, provide Accept-Language: zh-CN -> updates to "zh-CN".
+	r4 := postReg(protocol.RegisterPushTokenRequest{
+		Platform: "ios", PushToken: tokHex, Environment: "production",
+	}, "zh-CN,zh;q=0.9,en;q=0.8")
+	if r4.Locale != protocol.LocaleZhCN {
+		t.Fatalf("r4.Locale = %q, want %q from Accept-Language", r4.Locale, protocol.LocaleZhCN)
+	}
+}
+
+func TestDispatcher_V32DualDeviceLocaleIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	cache := realtime.NewMemoryStateCache()
+
+	user, _ := st.CreateUser(ctx, store.User{Email: "dual@example.com", PasswordHash: "x", Role: protocol.RoleUser, Status: protocol.UserStatusActive})
+	exp := time.Now().UTC().Add(24 * time.Hour)
+	sessZh, _ := st.CreateSession(ctx, UserSessionForTest(user.ID, "h-zh", "iphone-zh", exp))
+	sessEn, _ := st.CreateSession(ctx, UserSessionForTest(user.ID, "h-en", "ipad-en", exp))
+	sessLegacy, _ := st.CreateSession(ctx, UserSessionForTest(user.ID, "h-lg", "iphone-legacy", exp))
+
+	tokZh := strings.Repeat("1", 64)
+	tokEn := strings.Repeat("2", 64)
+	tokLegacy := strings.Repeat("3", 64)
+
+	_, _ = st.UpsertPushToken(ctx, store.UserPushToken{UserID: user.ID, SessionID: sessZh.ID, Platform: "ios", PushToken: tokZh, Timezone: "UTC", Locale: protocol.LocaleZhCN})
+	_, _ = st.UpsertPushToken(ctx, store.UserPushToken{UserID: user.ID, SessionID: sessEn.ID, Platform: "ios", PushToken: tokEn, Timezone: "UTC", Locale: protocol.LocaleEn})
+	_, _ = st.UpsertPushToken(ctx, store.UserPushToken{UserID: user.ID, SessionID: sessLegacy.ID, Platform: "ios", PushToken: tokLegacy, Timezone: "UTC", Locale: ""})
+
+	sender := &fakeSender{}
+	disp := NewDispatcher(DispatcherOptions{
+		Store:   st,
+		Cache:   cache,
+		Senders: []PlatformSender{sender},
+		NowFn:   func() time.Time { return time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC) },
+	})
+	defer disp.Close()
+
+	// Dispatch all 4 notification types across both fallback & dynamic/redacted inputs.
+	disp.NotifyScheduleTriggered(user.ID, "bot-1", "Fairy", "sched-1", "msg-s1", "")
+	disp.NotifyScheduleTriggered(user.ID, "bot-1", "Fairy", "sched-2", "msg-s2", "Check /Users/zane/secret.env now")
+	disp.NotifyRunFinished(user.ID, "bot-1", "Fairy", "run-1", "msg-r1", "")
+	disp.NotifyRunFinished(user.ID, "bot-1", "Fairy", "run-2", "msg-r2", "Token sk-1234567890abcdef rotated")
+	disp.NotifyApprovalRequired(user.ID, "bot-1", "Fairy", protocol.ToolApprovalDTO{
+		ID:               "ap-1",
+		MessageID:        "msg-a1",
+		HumanTitle:       "Run deploy script",
+		TargetDeviceName: "macOS 电脑",
+	})
+	disp.NotifyApprovalRequired(user.ID, "bot-1", "Fairy", protocol.ToolApprovalDTO{
+		ID:        "ap-2",
+		MessageID: "msg-a2",
+	})
+	disp.NotifyQuestionRequired(user.ID, "bot-1", "Fairy", protocol.ToolQuestionDTO{
+		ID:        "q-1",
+		MessageID: "msg-q1",
+		Questions: []protocol.ToolQuestionItemDTO{{Prompt: "Select target cluster"}},
+	})
+	disp.NotifyQuestionRequired(user.ID, "bot-1", "Fairy", protocol.ToolQuestionDTO{
+		ID:        "q-2",
+		MessageID: "msg-q2",
+	})
+
+	if err := disp.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+
+	byToken := map[string]map[string]string{
+		tokZh:     {},
+		tokEn:     {},
+		tokLegacy: {},
+	}
+	for i, tok := range sender.sent {
+		n := sender.notifs[i]
+		byToken[tok.PushToken][n.MessageID] = n.Body
+	}
+
+	expectedZh := map[string]string{
+		"msg-s1": "收到一条定时提醒",
+		"msg-s2": "Check [已隐藏] now",
+		"msg-r1": "回复已完成",
+		"msg-r2": "Token [已隐藏] rotated",
+		"msg-a1": "等待确认（macOS 电脑）：Run deploy script",
+		"msg-a2": "等待确认：执行操作",
+		"msg-q1": "需要你选择：Select target cluster",
+		"msg-q2": "需要你做出选择",
+	}
+	expectedEn := map[string]string{
+		"msg-s1": "You have a scheduled reminder",
+		"msg-s2": "Check [Redacted] now",
+		"msg-r1": "Reply finished",
+		"msg-r2": "Token [Redacted] rotated",
+		"msg-a1": "Approval needed (macOS Desktop): Run deploy script",
+		"msg-a2": "Approval needed: Action",
+		"msg-q1": "Selection needed: Select target cluster",
+		"msg-q2": "Your choice is needed",
+	}
+
+	for msgID, want := range expectedZh {
+		if got := byToken[tokZh][msgID]; got != want {
+			t.Errorf("zh device %s: got %q, want %q", msgID, got, want)
+		}
+		if got := byToken[tokLegacy][msgID]; got != want {
+			t.Errorf("legacy device %s: got %q, want %q (default zh-CN)", msgID, got, want)
+		}
+	}
+	for msgID, want := range expectedEn {
+		got := byToken[tokEn][msgID]
+		if got != want {
+			t.Errorf("en device %s: got %q, want %q", msgID, got, want)
+		}
+		if containsHan(got) {
+			t.Errorf("en device %s leaked Han characters: %q", msgID, got)
+		}
+	}
+}
+
+func UserSessionForTest(userID, hash, deviceID string, exp time.Time) store.UserSession {
+	return store.UserSession{
+		UserID:           userID,
+		RefreshTokenHash: hash,
+		DeviceID:         deviceID,
+		Platform:         protocol.PlatformIOS,
+		ExpiresAt:        exp,
+	}
+}
+
+func TestSanitizePushBodyForLocale_DefaultMaxRunes(t *testing.T) {
+	// 60 runes: fits in English default (80), exceeds Chinese default (40).
+	mediumEn := strings.Repeat("a", 60)
+	if got := SanitizePushBodyForLocale(mediumEn, 0, protocol.LocaleEn); got != mediumEn {
+		t.Fatalf("expected 60-rune English string untouched with maxRunes=0, got len=%d (%q)", utf8.RuneCountInString(got), got)
+	}
+	if got := SanitizePushBodyForLocale(mediumEn, 0, protocol.LocaleZhCN); utf8.RuneCountInString(got) != MaxPushBodyRunes || !strings.HasSuffix(got, "…") {
+		t.Fatalf("expected 60-rune string truncated to %d runes for zh-CN, got len=%d (%q)", MaxPushBodyRunes, utf8.RuneCountInString(got), got)
+	}
+
+	// 95 runes: exceeds English default (80) -> truncated to MaxPushBodyRunesEn (80).
+	longEn := strings.Repeat("b", 95)
+	for _, maxR := range []int{0, -5} {
+		got := SanitizePushBodyForLocale(longEn, maxR, protocol.LocaleEn)
+		if utf8.RuneCountInString(got) != MaxPushBodyRunesEn || !strings.HasSuffix(got, "…") {
+			t.Fatalf("maxRunes=%d en: got len=%d (%q), want %d with ellipsis", maxR, utf8.RuneCountInString(got), got, MaxPushBodyRunesEn)
 		}
 	}
 }

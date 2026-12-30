@@ -38,7 +38,7 @@ func (h *Handler) shutdownDone() <-chan struct{} {
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	active := func(fn http.HandlerFunc) http.Handler {
-		return h.authSvc.Authenticate(false, fn)
+		return httpx.LocaleMiddleware(h.authSvc.Authenticate(false, fn))
 	}
 	mux.Handle("POST /v1/bots/{id}/messages", active(h.handleSendMessage))
 	mux.Handle("GET /v1/bots/{id}/messages", active(h.handleListMessages))
