@@ -70,11 +70,12 @@ public enum ChatTimelineHelper {
     }
 }
 
-/// Controller allowing `ChatView` to programmatically scroll `BottomAnchoredChatList` to bottom or a target `seq`.
+/// Controller allowing `ChatView` to programmatically scroll `BottomAnchoredChatList` to bottom or a target `seq` / `messageID`.
 @MainActor
 public final class ChatScrollController: ObservableObject {
     var scrollToBottomAction: ((Bool) -> Void)?
     var scrollToSeqAction: ((Int64) -> Void)?
+    var scrollToMessageIDAction: ((String) -> Void)?
 
     public init() {}
 
@@ -84,6 +85,10 @@ public final class ChatScrollController: ObservableObject {
 
     public func scrollToMessage(seq: Int64) {
         scrollToSeqAction?(seq)
+    }
+
+    public func scrollToMessage(id: String) {
+        scrollToMessageIDAction?(id)
     }
 }
 
@@ -100,6 +105,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
     public let hasMoreBefore: Bool
     public let draftStore: QuestionDraftStore
     public let scrollController: ChatScrollController
+    public let apiClient: FairyAPIClient?
     public let bottomInset: CGFloat
     public let topInset: CGFloat
 
@@ -109,6 +115,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
     public let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
     public let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     public let onSummaryAction: (UISummaryActionDTO) -> Void
+    public let onOpenImageLightbox: ([AttachmentDTO], Int) -> Void
     public let onAwayFromBottomChanged: (_ isAway: Bool, _ unseenCount: Int) -> Void
 
     public init(
@@ -120,6 +127,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         hasMoreBefore: Bool,
         draftStore: QuestionDraftStore,
         scrollController: ChatScrollController,
+        apiClient: FairyAPIClient? = nil,
         bottomInset: CGFloat,
         topInset: CGFloat,
         onLoadOlder: @escaping () async -> Int,
@@ -128,6 +136,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         onDecideApproval: @escaping (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?,
         onSubmitQuestion: @escaping (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?,
         onSummaryAction: @escaping (UISummaryActionDTO) -> Void,
+        onOpenImageLightbox: @escaping ([AttachmentDTO], Int) -> Void = { _, _ in },
         onAwayFromBottomChanged: @escaping (_ isAway: Bool, _ unseenCount: Int) -> Void
     ) {
         self.bot = bot
@@ -138,6 +147,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         self.hasMoreBefore = hasMoreBefore
         self.draftStore = draftStore
         self.scrollController = scrollController
+        self.apiClient = apiClient
         self.bottomInset = bottomInset
         self.topInset = topInset
         self.onLoadOlder = onLoadOlder
@@ -146,6 +156,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         self.onDecideApproval = onDecideApproval
         self.onSubmitQuestion = onSubmitQuestion
         self.onSummaryAction = onSummaryAction
+        self.onOpenImageLightbox = onOpenImageLightbox
         self.onAwayFromBottomChanged = onAwayFromBottomChanged
     }
 
@@ -201,6 +212,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         private var lastOrderedItems: [RowItem] = []
         private var pendingPrependAnchor: (previousHeight: CGFloat, previousOffsetY: CGFloat)?
         private var pendingScrollToSeq: Int64?
+        private var pendingScrollToMessageID: String?
 
         init(parent: BottomAnchoredChatList) {
             self.parent = parent
@@ -213,6 +225,9 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
             }
             parent.scrollController.scrollToSeqAction = { [weak self] targetSeq in
                 self?.scrollToMessage(seq: targetSeq)
+            }
+            parent.scrollController.scrollToMessageIDAction = { [weak self] targetID in
+                self?.scrollToMessage(id: targetID)
             }
 
             let registration = UICollectionView.CellRegistration<UICollectionViewCell, RowItem> { [weak self] cell, _, item in
@@ -236,11 +251,13 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                             groupPosition: groupPos,
                             availableWidth: width,
                             draftStore: self.parent.draftStore,
+                            apiClient: self.parent.apiClient,
                             onQuoteReply: { self.parent.onQuoteReply(keyed.message) },
                             onRetryFailed: { self.parent.onRetryFailed(keyed.message) },
                             onDecideApproval: self.parent.onDecideApproval,
                             onSubmitQuestion: self.parent.onSubmitQuestion,
-                            onSummaryAction: self.parent.onSummaryAction
+                            onSummaryAction: self.parent.onSummaryAction,
+                            onOpenImageLightbox: self.parent.onOpenImageLightbox
                         )
                     }
                     .margins(.all, 0)
@@ -372,6 +389,16 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                     return
                 }
 
+                if let targetMessageID = self.pendingScrollToMessageID,
+                   let match = self.parent.messages.first(where: { $0.message.id == targetMessageID }),
+                   let indexPath = ds.indexPath(for: .message(match.id)) {
+                    self.pendingScrollToMessageID = nil
+                    self.didInitialAnchor = true
+                    self.isFollowingBottom = false
+                    cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+                    return
+                }
+
                 if !self.didInitialAnchor && !self.parent.messages.isEmpty {
                     self.didInitialAnchor = true
                     self.isFollowingBottom = true
@@ -457,6 +484,15 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                     hasher.combine(b.widget?.widgetType.rawValue)
                 }
             }
+            if let attachments = msg.attachments {
+                hasher.combine(attachments.count)
+                for att in attachments {
+                    hasher.combine(att.id)
+                    hasher.combine(att.filename)
+                    hasher.combine(att.status.rawValue)
+                    hasher.combine(att.thumbnailURL)
+                }
+            }
             return hasher.finalize()
         }
 
@@ -500,6 +536,20 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
             } else {
                 // Defer until the target message enters the diffable snapshot (P2-4).
                 pendingScrollToSeq = seq
+            }
+        }
+
+        func scrollToMessage(id: String) {
+            if let cv = collectionView,
+               let ds = dataSource,
+               let match = parent.messages.first(where: { $0.message.id == id }),
+               let indexPath = ds.indexPath(for: .message(match.id)) {
+                pendingScrollToMessageID = nil
+                didInitialAnchor = true
+                isFollowingBottom = false
+                cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
+            } else {
+                pendingScrollToMessageID = id
             }
         }
 
@@ -561,12 +611,14 @@ private struct ChatMessageRowView: View {
     let groupPosition: ChatTimelineHelper.BubbleGroupPosition
     let availableWidth: CGFloat
     @ObservedObject var draftStore: QuestionDraftStore
+    let apiClient: FairyAPIClient?
 
     let onQuoteReply: () -> Void
     let onRetryFailed: () -> Void
     let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
     let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     let onSummaryAction: (UISummaryActionDTO) -> Void
+    let onOpenImageLightbox: ([AttachmentDTO], Int) -> Void
 
     private var message: MessageDTO { keyed.message }
 
@@ -644,10 +696,21 @@ private struct ChatMessageRowView: View {
                     if let quote = message.replyToPreview {
                         quoteInsideBubble(quote, foreground: fgColor.opacity(0.85), barColor: fgColor.opacity(0.45))
                     }
-                    Text(keyed.displayContent)
-                        .font(.system(size: 15.5))
-                        .foregroundStyle(fgColor)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let attachments = message.attachments, !attachments.isEmpty {
+                        MessageAttachmentsView(
+                            attachments: attachments,
+                            isUserBubble: true,
+                            foregroundColor: fgColor,
+                            apiClient: apiClient,
+                            onOpenImageLightbox: onOpenImageLightbox
+                        )
+                    }
+                    if !keyed.displayContent.isEmpty {
+                        Text(keyed.displayContent)
+                            .font(.system(size: 15.5))
+                            .foregroundStyle(fgColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(.horizontal, 13)
                 .padding(.vertical, 10)
@@ -712,7 +775,8 @@ private struct ChatMessageRowView: View {
         let bottomLeading: CGFloat = (groupPosition == .first || groupPosition == .middle) ? 6 : 18
 
         return VStack(alignment: .leading, spacing: 8) {
-            if !keyed.displayContent.isEmpty || message.replyToPreview != nil {
+            let hasAttachments = !(message.attachments ?? []).isEmpty
+            if !keyed.displayContent.isEmpty || message.replyToPreview != nil || hasAttachments {
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
                         if let quote = message.replyToPreview {
@@ -720,6 +784,15 @@ private struct ChatMessageRowView: View {
                                 quote,
                                 foreground: MonochromeTokens.inkSecondary,
                                 barColor: MonochromeTokens.hairlineDefault
+                            )
+                        }
+                        if let attachments = message.attachments, !attachments.isEmpty {
+                            MessageAttachmentsView(
+                                attachments: attachments,
+                                isUserBubble: false,
+                                foregroundColor: MonochromeTokens.inkPrimary,
+                                apiClient: apiClient,
+                                onOpenImageLightbox: onOpenImageLightbox
                             )
                         }
                         if !keyed.displayContent.isEmpty {

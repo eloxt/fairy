@@ -1,7 +1,8 @@
 import FairyCore
+import PhotosUI
 import SwiftUI
 
-/// Primary single-Bot conversation screen (`fairy-ios-ui-spec-v1-0.md` §三.2).
+/// Primary single-Bot conversation screen (`fairy-ios-ui-spec-v1-0.md` §三.2 & §三.3).
 public struct ChatView: View {
     @ObservedObject public var session: AppSessionController
     public let botID: String
@@ -9,10 +10,17 @@ public struct ChatView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var draftStore = QuestionDraftStore()
     @StateObject private var scrollController = ChatScrollController()
+    @StateObject private var holdToTalk = HoldToTalkController()
+    @StateObject private var attachmentUploader: AttachmentUploader
 
     @State private var draftText = ""
+    @State private var isVoiceMode = false
     @State private var quotePreview: QuoteReplyPreviewDTO?
     @State private var showBotDetail = false
+    @State private var showPhotosPicker = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showCameraPicker = false
+    @State private var showDocumentPicker = false
     @State private var isAwayFromBottom = false
     @State private var unseenWhileAway = 0
     @State private var toastNotice: String?
@@ -20,6 +28,7 @@ public struct ChatView: View {
     public init(session: AppSessionController, botID: String) {
         self.session = session
         self.botID = botID
+        _attachmentUploader = StateObject(wrappedValue: AttachmentUploader(botID: botID, session: session))
     }
 
     private var bot: BotDTO {
@@ -70,7 +79,8 @@ public struct ChatView: View {
                         hasMoreBefore: ledger.hasMoreBefore,
                         draftStore: draftStore,
                         scrollController: scrollController,
-                        bottomInset: quotePreview == nil ? 86 : 128,
+                        apiClient: session.apiClient,
+                        bottomInset: (quotePreview == nil ? 0 : 42) + (attachmentUploader.items.isEmpty ? 0 : 72) + 86,
                         topInset: session.connectionBanner == .hidden ? 56 : 86,
                         onLoadOlder: {
                             await session.loadOlderMessages(for: botID)
@@ -92,6 +102,7 @@ public struct ChatView: View {
                                 _ = await session.sendMessage(
                                     botID: botID,
                                     text: failedMsg.content,
+                                    attachments: failedMsg.attachments ?? [],
                                     replyTo: failedMsg.replyToPreview,
                                     existingClientMsgID: cid
                                 )
@@ -120,6 +131,13 @@ public struct ChatView: View {
                                 draftText = action.payload
                             }
                         },
+                        onOpenImageLightbox: { images, index in
+                            ImageLightboxPresenter.present(
+                                attachments: images,
+                                initialIndex: index,
+                                apiClient: session.apiClient
+                            )
+                        },
                         onAwayFromBottomChanged: { away, unseen in
                             isAwayFromBottom = away
                             unseenWhileAway = unseen
@@ -132,8 +150,8 @@ public struct ChatView: View {
                     if session.connectionBanner != .hidden {
                         connectionBannerView
                     }
-                    if let toastNotice {
-                        Text(toastNotice)
+                    if let activeToast = toastNotice ?? holdToTalk.toastMessage ?? attachmentUploader.validationError {
+                        Text(activeToast)
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(MonochromeTokens.accentText)
                             .padding(.horizontal, 12)
@@ -144,6 +162,10 @@ public struct ChatView: View {
                     }
                 }
             }
+            .background(
+                HoldToTalkOverlayWindowHost(controller: holdToTalk)
+                    .frame(width: 0, height: 0)
+            )
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .trailing, spacing: 8) {
                     if isAwayFromBottom {
@@ -154,6 +176,9 @@ public struct ChatView: View {
 
                     ComposerBarView(
                         text: $draftText,
+                        isVoiceMode: $isVoiceMode,
+                        holdToTalk: holdToTalk,
+                        attachmentUploader: attachmentUploader,
                         replyPreview: quotePreview,
                         isRunning: isRunning,
                         onClearReply: { quotePreview = nil },
@@ -161,12 +186,7 @@ public struct ChatView: View {
                         onStop: {
                             Task { await session.stopActiveRun(for: botID) }
                         },
-                        onAttachmentHookNotice: { notice in
-                            showTemporaryNotice(notice)
-                        },
-                        onVoiceHookNotice: {
-                            showTemporaryNotice("按住说话语音输入将在 M3 阶段启用")
-                        }
+                        onSelectAttachmentSource: handleAttachmentSource
                     )
                 }
             }
@@ -176,11 +196,100 @@ public struct ChatView: View {
         .sheet(isPresented: $showBotDetail) {
             BotDetailSheet(session: session, botID: botID)
         }
+        .photosPicker(
+            isPresented: $showPhotosPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: max(1, attachmentUploader.remainingSlots),
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            let picked = newItems
+            selectedPhotoItems = []
+            Task {
+                await attachmentUploader.stagePhotoPickerItems(picked)
+            }
+        }
+        .sheet(isPresented: $showCameraPicker) {
+            CameraPickerSheet(
+                onCaptureFile: { stagedURL in
+                    showCameraPicker = false
+                    attachmentUploader.stageCameraFile(url: stagedURL)
+                },
+                onCancel: {
+                    showCameraPicker = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .sheet(isPresented: $showDocumentPicker) {
+            DocumentPickerSheet(
+                allowsMultipleSelection: attachmentUploader.remainingSlots > 1,
+                onPickDocuments: { urls in
+                    showDocumentPicker = false
+                    attachmentUploader.stageDocumentURLs(urls)
+                },
+                onCancel: {
+                    showDocumentPicker = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .alert(
+            "需要访问权限",
+            isPresented: Binding(
+                get: { holdToTalk.permissionDeniedMessage != nil || attachmentUploader.cameraPermissionDenied },
+                set: { shown in
+                    if !shown {
+                        holdToTalk.permissionDeniedMessage = nil
+                        attachmentUploader.cameraPermissionDenied = false
+                    }
+                }
+            )
+        ) {
+            Button("前往设置") {
+                holdToTalk.permissionDeniedMessage = nil
+                attachmentUploader.cameraPermissionDenied = false
+                VoicePermissionBridge.openAppSettings()
+            }
+            Button("取消", role: .cancel) {
+                holdToTalk.permissionDeniedMessage = nil
+                attachmentUploader.cameraPermissionDenied = false
+            }
+        } message: {
+            Text(
+                holdToTalk.permissionDeniedMessage
+                    ?? "请在「系统设置 → Fairy」中开启相机权限，以拍摄照片作为附件发送。"
+            )
+        }
+        .onAppear {
+            wireHoldToTalkCallbacks()
+            consumePendingSharePrefillIfAny()
+        }
+        .onDisappear {
+            Task {
+                await holdToTalk.handleSystemInterruption()
+            }
+        }
+        .onChange(of: session.pendingSharePrefillByBotID[botID]?.id) { _, _ in
+            consumePendingSharePrefillIfAny()
+        }
+        .onChange(of: session.pendingTargetMessageIDByBotID[botID]) { _, newMessageID in
+            if let messageID = newMessageID {
+                session.pendingTargetMessageIDByBotID.removeValue(forKey: botID)
+                scrollController.scrollToMessage(id: messageID)
+            }
+        }
         .task(id: botID) {
+            wireHoldToTalkCallbacks()
+            consumePendingSharePrefillIfAny()
             let targetSeq = session.pendingTargetAroundSeq.removeValue(forKey: botID)
+            let targetMessageID = session.pendingTargetMessageIDByBotID.removeValue(forKey: botID)
             await session.loadInitialMessages(for: botID, aroundSeq: targetSeq)
             if let targetSeq {
                 scrollController.scrollToMessage(seq: targetSeq)
+            } else if let targetMessageID {
+                scrollController.scrollToMessage(id: targetMessageID)
             }
         }
     }
@@ -482,9 +591,108 @@ public struct ChatView: View {
 
     // MARK: - Actions
 
-    private func handleSend() {
-        let content = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func wireHoldToTalkCallbacks() {
+        holdToTalk.onCommitSend = { transcript in
+            sendDirectText(transcript)
+        }
+        holdToTalk.onCommitEditText = { transcript in
+            withAnimation(MonochromeTokens.interactiveSpring) {
+                isVoiceMode = false
+            }
+            if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                draftText = transcript
+            } else {
+                draftText += (draftText.hasSuffix(" ") || draftText.hasSuffix("\n") ? "" : " ") + transcript
+            }
+        }
+    }
+
+    private func consumePendingSharePrefillIfAny() {
+        guard let prefill = session.pendingSharePrefillByBotID.removeValue(forKey: botID) else { return }
+        isVoiceMode = false
+        if !prefill.text.isEmpty {
+            if draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                draftText = prefill.text
+            } else {
+                draftText += "\n" + prefill.text
+            }
+        }
+        if !prefill.files.isEmpty {
+            attachmentUploader.stagePendingShareFiles(prefill.files)
+        }
+    }
+
+    private func handleAttachmentSource(_ source: ComposerAttachmentSource) {
+        guard attachmentUploader.remainingSlots > 0 else {
+            showTemporaryNotice("单条消息最多附加 \(AttachmentPolicy.maxAttachmentsPerMessage) 个文件")
+            return
+        }
+        switch source {
+        case .photos:
+            showPhotosPicker = true
+        case .files:
+            showDocumentPicker = true
+        case .camera:
+            guard CameraPickerSheet.isCameraAvailable else {
+                showTemporaryNotice("当前设备不支持相机拍摄")
+                return
+            }
+            let status = CameraPermissionBridge.authorizationStatus()
+            switch status {
+            case .authorized:
+                showCameraPicker = true
+            case .notDetermined:
+                Task {
+                    let granted = await CameraPermissionBridge.requestAccessAsync()
+                    if granted {
+                        showCameraPicker = true
+                    } else {
+                        attachmentUploader.cameraPermissionDenied = true
+                    }
+                }
+            case .denied, .restricted:
+                attachmentUploader.cameraPermissionDenied = true
+            @unknown default:
+                attachmentUploader.cameraPermissionDenied = true
+            }
+        }
+    }
+
+    private func sendDirectText(_ rawText: String) {
+        let content = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { return }
+
+        if session.desktopRouting.requiresExplicitSelection(onlineDevices: session.onlineDesktopDevices) {
+            showTemporaryNotice("多台电脑在线，已默认云端回复 · 可在右上角指定电脑")
+        }
+
+        let capturedReply = quotePreview
+        quotePreview = nil
+        scrollController.scrollToBottom(animated: true)
+
+        Task {
+            _ = await session.sendMessage(
+                botID: botID,
+                text: content,
+                attachments: [],
+                replyTo: capturedReply
+            )
+        }
+    }
+
+    private func handleSend() {
+        if attachmentUploader.hasUploadingItems {
+            showTemporaryNotice("附件仍在上传中，请稍候")
+            return
+        }
+        if attachmentUploader.hasFailedItems {
+            showTemporaryNotice("存在上传失败的附件，请点按重试或移除")
+            return
+        }
+
+        let content = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let uploadedAttachments = attachmentUploader.uploadedAttachments
+        guard !content.isEmpty || !uploadedAttachments.isEmpty else { return }
 
         // S5 non-blocking fallback: when >=2 desktops are online and none is selected,
         // send immediately (nil target -> server cloud fallback) and show a gentle guidance toast (P1-4).
@@ -493,6 +701,7 @@ public struct ChatView: View {
         }
 
         let capturedReply = quotePreview
+        let consumedAttachments = attachmentUploader.consumeUploadedAttachmentsForSend()
         draftText = ""
         quotePreview = nil
         scrollController.scrollToBottom(animated: true)
@@ -501,6 +710,7 @@ public struct ChatView: View {
             _ = await session.sendMessage(
                 botID: botID,
                 text: content,
+                attachments: consumedAttachments,
                 replyTo: capturedReply
             )
         }

@@ -830,4 +830,304 @@ final class SessionAndPushP0Tests: XCTestCase {
         XCTAssertThrowsError(try OAuthSessionPresenter.validateAuthorizeURL("http://remote.example.com/oauth/authorize"))
         XCTAssertThrowsError(try OAuthSessionPresenter.validateAuthorizeURL("javascript:alert(1)"))
     }
+
+    // MARK: - M3 AC-17: APNs 4-Event Payload Routing, PushEnvironmentDetector & Badge Sync
+
+    func testM3_AC17_FourAPNsEventPayloadsRoutingAndPushEnvironmentDetector() throws {
+        let replyUserInfo: [AnyHashable: Any] = [
+            "fairy": [
+                "event_type": "run_finished",
+                "bot_id": "bot-1",
+                "message_id": "msg-10",
+            ],
+        ]
+        let approvalUserInfo: [AnyHashable: Any] = [
+            "fairy": [
+                "event_type": "approval_required",
+                "bot_id": "bot-2",
+                "approval_id": "ap-22",
+                "message_id": "msg-22",
+            ],
+        ]
+        let questionUserInfo: [AnyHashable: Any] = [
+            "fairy": [
+                "event_type": "question_required",
+                "bot_id": "bot-3",
+                "question_id": "q-33",
+                "message_id": "msg-33",
+            ],
+        ]
+        let scheduleUserInfo: [AnyHashable: Any] = [
+            "fairy": [
+                "event_type": "schedule_triggered",
+                "bot_id": "bot-4",
+                "message_id": "msg-44",
+            ],
+        ]
+
+        let p1 = try XCTUnwrap(AppDelegate.parsePayload(from: replyUserInfo))
+        let p2 = try XCTUnwrap(AppDelegate.parsePayload(from: approvalUserInfo))
+        let p3 = try XCTUnwrap(AppDelegate.parsePayload(from: questionUserInfo))
+        let p4 = try XCTUnwrap(AppDelegate.parsePayload(from: scheduleUserInfo))
+
+        XCTAssertEqual(DeepLinkRouter.route(pushPayload: p1), .botChat(botID: "bot-1", messageID: "msg-10"))
+        XCTAssertEqual(DeepLinkRouter.route(pushPayload: p2), .botApproval(botID: "bot-2", approvalID: "ap-22", messageID: "msg-22"))
+        XCTAssertEqual(DeepLinkRouter.route(pushPayload: p3), .botQuestion(botID: "bot-3", questionID: "q-33", messageID: "msg-33"))
+        XCTAssertEqual(DeepLinkRouter.route(pushPayload: p4), .botChat(botID: "bot-4", messageID: "msg-44"))
+
+        // PushEnvironmentDetector parses embedded.mobileprovision aps-environment accurately
+        let devProvision = Data("<plist><dict><key>Entitlements</key><dict><key>aps-environment</key><string>development</string></dict></dict></plist>".utf8)
+        let prodProvision = Data("<plist><dict><key>Entitlements</key><dict><key>aps-environment</key><string>production</string></dict></dict></plist>".utf8)
+        XCTAssertEqual(PushEnvironmentDetector.detect(mobileProvisionData: devProvision, isDebugBuild: false), .sandbox)
+        XCTAssertEqual(PushEnvironmentDetector.detect(mobileProvisionData: prodProvision, isDebugBuild: true), .production)
+        XCTAssertEqual(PushEnvironmentDetector.detect(mobileProvisionData: nil, isDebugBuild: true), .sandbox)
+        XCTAssertEqual(PushEnvironmentDetector.detect(mobileProvisionData: nil, isDebugBuild: false), .production)
+    }
+
+    func testM3_AC17_PushDeepLinkBuffersColdLaunchAndAnchorsMessageIDWithBadgeSync() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let user = UserDTO(id: "user-push", email: "u@fairy.test", nickname: "Tester")
+        let bot = BotDTO(
+            id: "bot-push",
+            userID: "user-push",
+            name: "PushBot",
+            lastMessageSeq: 8,
+            lastReadSeq: 5,
+            unreadCount: 3
+        )
+        let bootstrapData = try jsonEnvelope(
+            SyncBootstrapResponse(
+                user: user,
+                bots: [bot],
+                botSections: [],
+                changeSeq: 12,
+                serverTime: Date()
+            )
+        )
+        let botsData = try jsonEnvelope(ListBotsResponse(bots: [bot]))
+        let sectionsData = try jsonEnvelope(ListBotSectionsResponse(sections: []))
+
+        let transport = MockHTTPTransport(sendHandler: { req in
+            if req.url.path.contains("/sync/bootstrap") {
+                return HTTPResponse(statusCode: 200, body: bootstrapData)
+            }
+            if req.url.path.contains("/bot-sections") {
+                return HTTPResponse(statusCode: 200, body: sectionsData)
+            }
+            if req.url.path.contains("/bots") {
+                return HTTPResponse(statusCode: 200, body: botsData)
+            }
+            return HTTPResponse(statusCode: 200, body: #"{"ok":true,"data":{"ok":true}}"#.data(using: .utf8)!)
+        })
+
+        let recordedBadges = AtomicCounter()
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(initial: makeValidCredentials(userID: "user-push")),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            transport: transport,
+            bindAppDelegateHooks: false
+        )
+        session.badgeCountUpdater = { (count: Int) in
+            if count == 3 {
+                _ = recordedBadges.increment()
+            }
+        }
+
+        // Cold launch: push arrives before authentication completes
+        let expectedRoute = DeepLinkRoute.botApproval(botID: "bot-push", approvalID: "ap-9", messageID: "msg-9")
+        session.handleDeepLinkRoute(expectedRoute)
+        XCTAssertTrue(session.navigationPath.isEmpty)
+        XCTAssertEqual(session.pendingDeepLinkRoute, expectedRoute)
+
+        await session.restoreSessionIfPossible()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(session.navigationPath, ["bot-push"])
+        XCTAssertEqual(session.pendingTargetMessageIDByBotID["bot-push"], "msg-9")
+        XCTAssertGreaterThanOrEqual(recordedBadges.current, 1, "Badge count must sync with total unread count (3)")
+    }
+
+    // MARK: - M3 AC-18: Notification Category Security, 401 Refresh Retry & Delivered Banner Removal
+
+    func testM3_AC18_ApprovalCategoryRequiresUnlockAndRemovesDeliveredNotificationOnSuccess() async throws {
+        let categories = AppDelegate.buildNotificationCategories()
+        let approvalCat = try XCTUnwrap(categories.first { $0.identifier == AppDelegate.approvalCategoryIdentifier })
+        XCTAssertEqual(approvalCat.actions.count, 2)
+
+        let approveAction = try XCTUnwrap(approvalCat.actions.first { $0.identifier == AppDelegate.approveActionIdentifier })
+        let cancelAction = try XCTUnwrap(approvalCat.actions.first { $0.identifier == AppDelegate.cancelActionIdentifier })
+        XCTAssertTrue(approveAction.options.contains(.authenticationRequired))
+        XCTAssertTrue(cancelAction.options.contains(.authenticationRequired))
+        XCTAssertTrue(cancelAction.options.contains(.destructive))
+
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let refreshedUser = UserDTO(id: "user-ap", email: "ap@fairy.test", nickname: "AP")
+        let refreshedTokens = try jsonEnvelope(
+            AuthResponse(
+                accessToken: "fresh-access-token",
+                accessExpiresAt: Date().addingTimeInterval(3600),
+                refreshToken: "fresh-refresh-token",
+                refreshExpiresAt: Date().addingTimeInterval(86400),
+                user: refreshedUser
+            )
+        )
+        let decidedResp = try jsonEnvelope(
+            ApprovalDecisionResponse(
+                approval: ToolApprovalDTO(
+                    id: "ap-401",
+                    botID: "bot-ap",
+                    messageID: "msg-ap-401",
+                    toolCallID: "tc-1",
+                    toolName: "shell_exec",
+                    humanTitle: "执行 Shell 命令",
+                    riskLevel: .destructive,
+                    status: .succeeded
+                ),
+                runID: "run-ap-401"
+            )
+        )
+
+        let approveAttempts = AtomicCounter()
+        let transport = MockHTTPTransport(sendHandler: { req in
+            if req.url.path.contains("/auth/refresh") {
+                return HTTPResponse(statusCode: 200, body: refreshedTokens)
+            }
+            if req.url.path.contains("/approvals/ap-401/approve") {
+                let attempt = approveAttempts.increment()
+                if attempt == 1 {
+                    return HTTPResponse(statusCode: 401, body: #"{"ok":false,"error":{"code":"UNAUTHORIZED","message":"expired"}}"#.data(using: .utf8)!)
+                }
+                XCTAssertEqual(req.headers["Authorization"], "Bearer fresh-access-token")
+                return HTTPResponse(statusCode: 200, body: decidedResp)
+            }
+            return HTTPResponse(statusCode: 200, body: #"{"ok":true,"data":{"ok":true}}"#.data(using: .utf8)!)
+        })
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(initial: makeValidCredentials(userID: "user-ap")),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            transport: transport,
+            bindAppDelegateHooks: false
+        )
+
+        final class CapturedIDsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String] = []
+            func append(_ ids: [String]) { lock.withLock { values.append(contentsOf: ids) } }
+            func snapshot() -> [String] { lock.withLock { values } }
+        }
+        let removedIDsBox = CapturedIDsBox()
+        session.deliveredNotificationRemover = { (ids: [String]) in
+            removedIDsBox.append(ids)
+        }
+
+        let finished = expectation(description: "quick approval finished")
+        session.handleQuickApprovalAction(
+            approvalID: "ap-401",
+            approve: true,
+            botID: "bot-ap",
+            notificationIdentifier: "notif-ap-401"
+        ) {
+            finished.fulfill()
+        }
+
+        await fulfillment(of: [finished], timeout: 3.0)
+        XCTAssertEqual(approveAttempts.current, 2, "401 must trigger single-flight refresh and retry exactly once")
+        XCTAssertEqual(removedIDsBox.snapshot(), ["notif-ap-401"], "Decided quick approval must remove delivered notification banner")
+    }
+
+    // MARK: - M3 R3 Polish (R3-P2-1, R3-P2-2, R3-P2-3)
+
+    func testR3_P2_1_ListHoldDoesNotSpawnSettleTaskDuringActiveDrag() {
+        final class FakeScrollView: UIScrollView {
+            var fakeDragging = false
+            var fakeDecelerating = false
+            override var isDragging: Bool { fakeDragging }
+            override var isDecelerating: Bool { fakeDecelerating }
+        }
+
+        var heldStates: [Bool] = []
+        let coordinator = HandWatchRepresentable.Coordinator { held in
+            heldStates.append(held)
+        }
+        let sv = FakeScrollView()
+        sv.fakeDragging = true
+        sv.fakeDecelerating = false
+
+        // Repeated contentOffset ticks while actively dragging must NOT churn settleTask.
+        for i in 0..<10 {
+            coordinator.handleObservedScrollOffsetChange(in: sv, now: TimeInterval(i) * 0.016)
+        }
+        XCTAssertEqual(heldStates, [true])
+        XCTAssertFalse(coordinator.hasActiveSettleTask, "Active finger drag must not create settleTask")
+
+        // Transition to decelerating after finger lifts -> spawns deceleration settle watcher.
+        sv.fakeDragging = false
+        sv.fakeDecelerating = true
+        coordinator.handleObservedScrollOffsetChange(in: sv, now: 0.20)
+        XCTAssertTrue(coordinator.hasActiveSettleTask, "Deceleration must start settleTask")
+    }
+
+    func testR3_P2_2_SecondaryWritePathsFenceStaleResponsesAfterLogout() async throws {
+        let tempDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let oldBot = BotDTO(id: "bot-old", userID: "user-old", name: "OldBot", isPinned: false, lastMessageSeq: 5, lastReadSeq: 1)
+        let pinnedBot = BotDTO(id: "bot-old", userID: "user-old", name: "OldBot", isPinned: true)
+        let pinnedResp = try jsonEnvelope(
+            OrganizeBotResponse(bot: pinnedBot, bots: [pinnedBot])
+        )
+        let readResp = try jsonEnvelope(
+            BotDTO(id: "bot-old", userID: "user-old", name: "OldBot", lastMessageSeq: 5, lastReadSeq: 5)
+        )
+
+        let transport = MockHTTPTransport(sendHandler: { req in
+            // Artificial delay so logout completes before responses return
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            if req.url.path.contains("/organize") {
+                return HTTPResponse(statusCode: 200, body: pinnedResp)
+            }
+            if req.url.path.contains("/read") {
+                return HTTPResponse(statusCode: 200, body: readResp)
+            }
+            return HTTPResponse(statusCode: 200, body: #"{"ok":true,"data":{"ok":true}}"#.data(using: .utf8)!)
+        })
+
+        let session = AppSessionController(
+            tokenStore: InMemoryTokenStore(initial: makeValidCredentials(userID: "user-old")),
+            defaults: makeIsolatedDefaults(),
+            cacheDirectory: tempDir,
+            transport: transport,
+            bindAppDelegateHooks: false
+        )
+        _ = try session.ensureAPIClient()
+
+        let pinTask = Task { await session.togglePinBot(oldBot) }
+        let readTask = Task { await session.markBotRead(oldBot) }
+
+        // Logout immediately bumps sessionGeneration and clears bots
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        await session.logout()
+
+        await pinTask.value
+        await readTask.value
+
+        XCTAssertTrue(session.bots.isEmpty, "Stale organize/read responses arriving after logout must be discarded by sessionGeneration")
+    }
+
+    func testR3_P2_3_BotAvatarLiveDriverEndTouchIsNoOpWhenNotTouching() {
+        let driver = BotAvatarLiveDriver()
+        driver.configure(slot: .interactiveList(radius: 64), signals: BotAvatarMoodSignals(), reduceMotion: false)
+        XCTAssertFalse(driver.isLiveActive)
+
+        // Calling endTouch() without an active touch must not wake Metal or spin CADisplayLink.
+        driver.endTouch()
+        XCTAssertFalse(driver.isLiveActive)
+    }
 }

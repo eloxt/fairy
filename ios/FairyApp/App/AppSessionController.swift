@@ -85,6 +85,36 @@ public final class SingleShotBackgroundCompletion: @unchecked Sendable {
     }
 }
 
+/// Pre-filled composer draft created when the user picks a target Bot in `ShareTargetSheet`.
+/// Strictly pre-fills the composer instead of auto-sending (`fairy-ios-ui-spec-v1-0.md` §三.4).
+public struct PendingShareFile: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let stagedURL: URL
+    public let filename: String
+    public let mimeType: String
+
+    public init(id: UUID = UUID(), stagedURL: URL, filename: String, mimeType: String) {
+        self.id = id
+        self.stagedURL = stagedURL
+        self.filename = filename
+        self.mimeType = mimeType
+    }
+}
+
+public struct PendingSharePrefill: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let botID: String
+    public let text: String
+    public let files: [PendingShareFile]
+
+    public init(id: String = UUID().uuidString, botID: String, text: String, files: [PendingShareFile]) {
+        self.id = id
+        self.botID = botID
+        self.text = text
+        self.files = files
+    }
+}
+
 /// Central `@MainActor` session controller driving `AuthTokenActor`, `FairyAPIClient`,
 /// `ThreadCache`, `SendOutbox`, `DesktopRoutingSelector`, `DeepLinkRouter`, and live SSE sync.
 @MainActor
@@ -112,6 +142,9 @@ public final class AppSessionController: ObservableObject {
     @Published public private(set) var connectionBanner: SyncConnectionBannerState = .hidden
     @Published public var navigationPath: [String] = []
     @Published public var pendingTargetAroundSeq: [String: Int64] = [:]
+    @Published public var pendingTargetMessageIDByBotID: [String: String] = [:]
+    @Published public var activeShareBatch: ResolvedShareBatch?
+    @Published public var pendingSharePrefillByBotID: [String: PendingSharePrefill] = [:]
     @Published public private(set) var pendingDeepLinkRoute: DeepLinkRoute?
     @Published public var serverURLString: String
     @Published public private(set) var latestChangeSeq: Int64 = 0
@@ -151,8 +184,13 @@ public final class AppSessionController: ObservableObject {
     public private(set) var tokenStore: any SecureTokenStore
     public private(set) var authActor: AuthTokenActor
     public let threadCache: ThreadCache
+    public let shareInbox: ShareInbox
     public private(set) var apiClient: FairyAPIClient?
     public private(set) var sendOutbox: SendOutbox?
+
+    /// Injectable hooks for deterministic unit tests (badge updates & delivered notification removal).
+    public var badgeCountUpdater: (@Sendable (Int) async -> Void)?
+    public var deliveredNotificationRemover: (@Sendable ([String]) -> Void)?
 
     private let usesCustomTokenStore: Bool
     private let transport: any HTTPTransport
@@ -204,6 +242,7 @@ public final class AppSessionController: ObservableObject {
         tokenStore: (any SecureTokenStore)? = nil,
         defaults: UserDefaults = .standard,
         cacheDirectory: URL? = nil,
+        shareInboxDirectory: URL? = nil,
         transport: any HTTPTransport = URLSessionHTTPTransport(),
         bindAppDelegateHooks: Bool = true
     ) {
@@ -226,6 +265,12 @@ public final class AppSessionController: ObservableObject {
                 .appendingPathComponent("FairyThreadCache", isDirectory: true)
         self.threadCache = ThreadCache(baseDirectory: baseCacheDir)
 
+        let resolvedShareRoot = shareInboxDirectory
+            ?? ShareInbox.appGroupRootDirectory()
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("FairyShareInbox", isDirectory: true)
+        self.shareInbox = ShareInbox(rootDirectory: resolvedShareRoot)
+
         self.pushNotificationsEnabled = defaults.object(forKey: Self.pushEnabledDefaultsKey) as? Bool ?? true
         self.quietHoursEnabled = defaults.object(forKey: Self.quietEnabledDefaultsKey) as? Bool ?? false
         self.quietStartHour = defaults.object(forKey: Self.quietStartDefaultsKey) as? Int ?? 23
@@ -247,7 +292,7 @@ public final class AppSessionController: ObservableObject {
                 await self?.handleRegisteredPushToken(hexToken)
             }
         }
-        AppDelegate.onQuickApprovalAction = { [weak self] approvalID, approve, botID, completion in
+        AppDelegate.onQuickApprovalAction = { [weak self] approvalID, approve, botID, notificationID, completion in
             guard let self else {
                 completion()
                 return
@@ -256,6 +301,7 @@ public final class AppSessionController: ObservableObject {
                 approvalID: approvalID,
                 approve: approve,
                 botID: botID,
+                notificationIdentifier: notificationID,
                 completion: completion
             )
         }
@@ -279,6 +325,7 @@ public final class AppSessionController: ObservableObject {
                     approvalID: item.approvalID,
                     approve: item.approve,
                     botID: item.botID,
+                    notificationIdentifier: item.notificationIdentifier,
                     completion: item.completion
                 )
             }
@@ -440,6 +487,9 @@ public final class AppSessionController: ObservableObject {
         moodSignalsByBotID = [:]
         navigationPath = []
         pendingTargetAroundSeq = [:]
+        pendingTargetMessageIDByBotID = [:]
+        activeShareBatch = nil
+        pendingSharePrefillByBotID = [:]
         pendingDeepLinkRoute = nil
         latestChangeSeq = 0
         lastSyncEventID = nil
@@ -486,11 +536,15 @@ public final class AppSessionController: ObservableObject {
         startSyncEventStream()
         prewarmRecentBotCaches(userID: bootstrap.user.id, bots: bootstrap.bots)
         syncAppBadgeCount()
+        ensurePushRegistrationIfAlreadyAuthorized()
 
         if let pending = pendingDeepLinkRoute {
             pendingDeepLinkRoute = nil
             handleDeepLinkRoute(pending)
         }
+
+        // Scan App Group ShareInbox for pending batches and clean up >24h orphans.
+        scanPendingShareBatches()
 
         if let activeBotID = navigationPath.last,
            let bot = bots.first(where: { $0.id == activeBotID }),
@@ -551,6 +605,7 @@ public final class AppSessionController: ObservableObject {
                 attachRunStream(botID: openBotID, runID: activeRunID)
             }
             syncAppBadgeCount()
+            scanPendingShareBatches()
         } catch FairyAPIError.unauthorized {
             guard sessionGeneration == expectedGen else { return }
             await performLocalCleanupOnAuthFailure()
@@ -823,7 +878,9 @@ public final class AppSessionController: ObservableObject {
         case .bot, .botSection:
             return true
         case .userState:
+            let expectedGen = sessionGeneration
             if let me = try? await apiClient?.getMe() {
+                guard sessionGeneration == expectedGen else { return false }
                 currentUser = me.user
                 authenticatedUserID = me.user.id
                 activeModelSupportsVision = me.activeModelSupportsVision
@@ -883,9 +940,11 @@ public final class AppSessionController: ObservableObject {
 
     public func createBot(name: String, shape: BotAvatarShape, color: BotAvatarColorID) async throws -> BotDTO {
         let client = try ensureAPIClient()
+        let expectedGen = sessionGeneration
         let created = try await client.createBot(
             CreateBotRequest(name: name, avatarIcon: shape.rawValue, avatarColor: color.rawValue)
         )
+        guard sessionGeneration == expectedGen else { return created }
         await refreshBotsAndSections()
         return created
     }
@@ -945,25 +1004,31 @@ public final class AppSessionController: ObservableObject {
 
     public func togglePinBot(_ bot: BotDTO) async {
         guard let client = apiClient else { return }
+        let expectedGen = sessionGeneration
         if let resp = try? await client.organizeBot(id: bot.id, OrganizeBotRequest(isPinned: !bot.isPinned)) {
+            guard sessionGeneration == expectedGen else { return }
             bots = resp.bots
         }
     }
 
     public func moveBot(_ bot: BotDTO, toSectionID sectionID: String?) async {
         guard let client = apiClient else { return }
+        let expectedGen = sessionGeneration
         let req = OrganizeBotRequest(
             sectionID: sectionID,
             clearSection: sectionID == nil ? true : nil
         )
         if let resp = try? await client.organizeBot(id: bot.id, req) {
+            guard sessionGeneration == expectedGen else { return }
             bots = resp.bots
         }
     }
 
     public func markBotRead(_ bot: BotDTO) async {
         guard let client = apiClient, bot.lastMessageSeq > bot.lastReadSeq else { return }
+        let expectedGen = sessionGeneration
         if let updated = try? await client.markBotRead(id: bot.id, lastReadSeq: bot.lastMessageSeq) {
+            guard sessionGeneration == expectedGen else { return }
             if let idx = bots.firstIndex(where: { $0.id == updated.id }) {
                 bots[idx] = updated
             }
@@ -1064,15 +1129,17 @@ public final class AppSessionController: ObservableObject {
     public func sendMessage(
         botID: String,
         text: String,
+        attachments: [AttachmentDTO] = [],
         replyTo: QuoteReplyPreviewDTO? = nil,
         existingClientMsgID: String? = nil
     ) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let userID = effectiveUserID else { return false }
+        guard (!trimmed.isEmpty || !attachments.isEmpty), let userID = effectiveUserID else { return false }
         let expectedGen = sessionGeneration
 
         let clientMsgID = existingClientMsgID ?? UUID().uuidString
         let targetDevice = desktopRouting.targetClientInstanceID(onlineDevices: onlineDesktopDevices)
+        let attachmentIDs = attachments.map(\.id)
 
         // Immediately record optimistic message in ThreadLedger and persistent SendOutbox (INV-2 & INV-3).
         let optimistic = MessageDTO(
@@ -1085,7 +1152,8 @@ public final class AppSessionController: ObservableObject {
             content: trimmed,
             status: .completed,
             replyToMessageID: replyTo?.messageID,
-            replyToPreview: replyTo
+            replyToPreview: replyTo,
+            attachments: attachments.isEmpty ? nil : attachments
         )
         var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
         ledger.recordOptimisticUserMessage(optimistic)
@@ -1098,6 +1166,7 @@ public final class AppSessionController: ObservableObject {
                 _ = try? await outbox.enqueue(
                     botID: botID,
                     text: trimmed,
+                    attachmentIDs: attachmentIDs,
                     replyToMessageID: replyTo?.messageID,
                     targetClientInstanceID: targetDevice,
                     clientMsgID: clientMsgID
@@ -1117,6 +1186,7 @@ public final class AppSessionController: ObservableObject {
                 clientMsgID: clientMsgID,
                 content: trimmed,
                 replyToMessageID: replyTo?.messageID,
+                attachmentIDs: attachmentIDs.isEmpty ? nil : attachmentIDs,
                 targetClientInstanceID: targetDevice
             )
             let resp = try await client.sendMessage(botID: botID, req)
@@ -1433,6 +1503,7 @@ public final class AppSessionController: ObservableObject {
         rememberForTurn: Bool = false
     ) async -> String? {
         guard let client = apiClient else { return "未连接服务器" }
+        let expectedGen = sessionGeneration
         do {
             let resp: ApprovalDecisionResponse
             if approve {
@@ -1443,6 +1514,7 @@ public final class AppSessionController: ObservableObject {
             } else {
                 resp = try await client.cancelToolApproval(id: approvalID)
             }
+            guard sessionGeneration == expectedGen else { return nil }
             var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             ledger.applyApprovalUpdate(resp.approval)
             ledgersByBotID[botID] = ledger
@@ -1452,12 +1524,14 @@ public final class AppSessionController: ObservableObject {
             }
             return nil
         } catch let apiErr as FairyAPIError {
+            guard sessionGeneration == expectedGen else { return nil }
             if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
                 await loadInitialMessages(for: botID)
                 return "审批状态已更新，已同步最新结果"
             }
             return Self.friendlyErrorMessage(apiErr)
         } catch {
+            guard sessionGeneration == expectedGen else { return nil }
             return error.localizedDescription
         }
     }
@@ -1471,11 +1545,13 @@ public final class AppSessionController: ObservableObject {
         answers: [ToolQuestionAnswerDTO]
     ) async -> String? {
         guard let client = apiClient else { return "未连接服务器" }
+        let expectedGen = sessionGeneration
         do {
             let resp = try await client.answerToolQuestion(
                 id: questionID,
                 request: AnswerToolQuestionRequest(answers: answers)
             )
+            guard sessionGeneration == expectedGen else { return nil }
             var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             ledger.applyQuestionUpdate(resp.question)
             ledgersByBotID[botID] = ledger
@@ -1485,22 +1561,25 @@ public final class AppSessionController: ObservableObject {
             }
             return nil
         } catch let apiErr as FairyAPIError {
+            guard sessionGeneration == expectedGen else { return nil }
             if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
                 await loadInitialMessages(for: botID)
                 return "问题已处理，已同步最新状态"
             }
             return Self.friendlyErrorMessage(apiErr)
         } catch {
+            guard sessionGeneration == expectedGen else { return nil }
             return error.localizedDescription
         }
     }
 
     /// Handles APNs quick-approval actions via `FairyCore.ApprovalActionCoordinator` with strict
-    /// single-shot background task & completion semantics and local-reminder fallback (P0-4).
+    /// single-shot background task & completion semantics, delivered-banner cleanup, and local-reminder fallback (P0-4, AC-18).
     public func handleQuickApprovalAction(
         approvalID: String,
         approve: Bool,
         botID: String?,
+        notificationIdentifier: String? = nil,
         completion: @escaping @Sendable () -> Void
     ) {
         let guardCompletion = SingleShotBackgroundCompletion(completion: completion)
@@ -1520,7 +1599,11 @@ public final class AppSessionController: ObservableObject {
             let coordinator = ApprovalActionCoordinator(apiClient: client)
             let action: ApprovalNotificationAction = approve ? .approve : .cancel
             let outcome = await coordinator.handleAction(action, approvalID: approvalID, botID: botID ?? "")
-            await self.applyApprovalCoordinatorOutcome(outcome, botID: botID)
+            await self.applyApprovalCoordinatorOutcome(
+                outcome,
+                botID: botID,
+                notificationIdentifier: notificationIdentifier
+            )
         }
     }
 
@@ -1528,10 +1611,12 @@ public final class AppSessionController: ObservableObject {
     public func applyApprovalCoordinatorOutcome(
         _ outcome: ApprovalActionOutcome,
         botID: String?,
+        notificationIdentifier: String? = nil,
         reminderScheduler: ((_ title: String, _ body: String, _ botID: String?, _ approvalID: String) async -> Void)? = nil
     ) async {
         switch outcome {
         case .decided(let resp):
+            removeDeliveredNotificationIfNeeded(notificationIdentifier)
             let resolvedBotID = botID ?? findLoadedBotID(containingMessageID: resp.approval.messageID)
             if let targetBotID = resolvedBotID {
                 applyIncomingApprovalUpdate(resp.approval, botID: targetBotID)
@@ -1540,6 +1625,7 @@ public final class AppSessionController: ObservableObject {
                 }
             }
         case .alreadyResolvedIdempotent:
+            removeDeliveredNotificationIfNeeded(notificationIdentifier)
             if let botID, loadedBotIDs.contains(botID) {
                 await loadInitialMessages(for: botID)
             }
@@ -1555,6 +1641,15 @@ public final class AppSessionController: ObservableObject {
                     approvalID: approvalID
                 )
             }
+        }
+    }
+
+    private func removeDeliveredNotificationIfNeeded(_ identifier: String?) {
+        guard let identifier, !identifier.isEmpty else { return }
+        if let remover = deliveredNotificationRemover {
+            remover([identifier])
+        } else {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
         }
     }
 
@@ -1587,20 +1682,9 @@ public final class AppSessionController: ObservableObject {
 
     // MARK: - Push Notification Preferences
 
-    private func promptNotificationPermissionIfNeededAfterLogin() {
-        if !defaults.bool(forKey: Self.notificationPromptedDefaultsKey) {
-            defaults.set(true, forKey: Self.notificationPromptedDefaultsKey)
-            FairyPermissionHelper.requestNotificationAuthorization { granted in
-                if granted {
-                    DispatchQueue.main.async {
-                        UIApplication.shared.registerForRemoteNotifications()
-                    }
-                }
-            }
-            return
-        }
-
-        // Already prompted previously (re-login / account switch): re-register if authorized (P0-3).
+    /// Cold-launch helper: re-registers APNs device token silently when the user has already granted
+    /// notification permission, without prompting on the login screen (AC-17).
+    private func ensurePushRegistrationIfAlreadyAuthorized() {
         FairyPermissionHelper.checkNotificationAuthorizationStatus { [weak self] status in
             switch status {
             case .authorized, .provisional, .ephemeral:
@@ -1615,6 +1699,23 @@ public final class AppSessionController: ObservableObject {
                 break
             }
         }
+    }
+
+    private func promptNotificationPermissionIfNeededAfterLogin() {
+        if !defaults.bool(forKey: Self.notificationPromptedDefaultsKey) {
+            defaults.set(true, forKey: Self.notificationPromptedDefaultsKey)
+            FairyPermissionHelper.requestNotificationAuthorization { granted in
+                if granted {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.registerForRemoteNotifications()
+                    }
+                }
+            }
+            return
+        }
+
+        // Already prompted previously (re-login / account switch): re-register if authorized (P0-3).
+        ensurePushRegistrationIfAlreadyAuthorized()
     }
 
     public func handleRegisteredPushToken(_ hexToken: String) async {
@@ -1636,16 +1737,13 @@ public final class AppSessionController: ObservableObject {
         defaults.set(quietEndHour, forKey: Self.quietEndDefaultsKey)
 
         guard let client = apiClient, let token = registeredPushToken, !token.isEmpty else { return true }
+        let expectedGen = sessionGeneration
         do {
             if !pushNotificationsEnabled {
                 _ = try await client.deletePushToken(DeletePushTokenRequest(platform: .ios, pushToken: token))
                 return true
             }
-            #if DEBUG
-            let env: PushEnvironment = .sandbox
-            #else
-            let env: PushEnvironment = .production
-            #endif
+            let env = PushEnvironmentDetector.currentEnvironment()
             let req = RegisterPushTokenRequest(
                 platform: .ios,
                 environment: env,
@@ -1659,12 +1757,13 @@ public final class AppSessionController: ObservableObject {
             _ = try await client.registerPushToken(req)
             return true
         } catch {
+            guard sessionGeneration == expectedGen else { return false }
             pushSyncError = "推送偏好同步失败：\(error.localizedDescription)"
             return false
         }
     }
 
-    // MARK: - Deep Links & Local Cache Management
+    // MARK: - Deep Links, Share Extension Inbox & Local Cache Management
 
     public func handleIncomingURL(_ url: URL) {
         if let route = DeepLinkRouter.route(url: url) {
@@ -1674,22 +1773,113 @@ public final class AppSessionController: ObservableObject {
 
     public func handleDeepLinkRoute(_ route: DeepLinkRoute) {
         switch route {
-        case .botChat(let botID, _),
-             .botApproval(let botID, _, _),
-             .botQuestion(let botID, _, _):
+        case .botChat(let botID, let messageID),
+             .botApproval(let botID, _, let messageID),
+             .botQuestion(let botID, _, let messageID):
             guard isAuthenticated else {
                 // Buffer cold-launch deep links until authentication bootstrap completes (P0-4).
                 pendingDeepLinkRoute = route
                 return
             }
+            if let messageID, !messageID.isEmpty {
+                pendingTargetMessageIDByBotID[botID] = messageID
+            }
+            let alreadyViewingBot = (navigationPath.last == botID)
             navigationPath = [botID]
+            if alreadyViewingBot {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.loadInitialMessages(for: botID)
+                    await self.refreshBotsAndSections()
+                }
+            }
         case .oauthCallback:
             // OAuth ASWebAuthenticationSession handles callback directly; refresh connections if needed.
             break
-        case .shareBatch:
-            // Reserved hook for M3 Share Extension inbox handoff.
-            break
+        case .shareBatch(let batchID):
+            guard isAuthenticated else {
+                pendingDeepLinkRoute = route
+                return
+            }
+            loadShareBatch(batchID: batchID)
         }
+    }
+
+    /// Scans the App Group `ShareInbox` on launch and foreground recovery, garbage-collecting
+    /// stale orphan batches (>24h) and surfacing any pending completed batch in `ShareTargetSheet`.
+    public func scanPendingShareBatches() {
+        _ = shareInbox.garbageCollect()
+        guard isAuthenticated, activeShareBatch == nil else { return }
+        if let newest = shareInbox.listReadyBatches().last {
+            loadShareBatch(batchID: newest.batchID)
+        }
+    }
+
+    public func loadShareBatch(batchID: String) {
+        if let resolved = try? shareInbox.readBatch(batchID: batchID) {
+            activeShareBatch = resolved
+        }
+    }
+
+    /// Consumes the active `ShareInbox` batch into a composer pre-fill for `botID` (NEVER auto-sends),
+    /// copies staged files into `FairyUploadStaging`, deletes the App Group batch, and navigates to `botID`.
+    public func selectShareTargetBot(botID: String) {
+        guard let batch = activeShareBatch else { return }
+
+        var textParts: [String] = []
+        var stagedFiles: [PendingShareFile] = []
+        let stagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FairyUploadStaging", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+
+        for item in batch.manifest.items {
+            switch item.kind {
+            case .text:
+                if let text = item.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    textParts.append(text)
+                }
+            case .url:
+                if let urlStr = item.urlString?.trimmingCharacters(in: .whitespacesAndNewlines), !urlStr.isEmpty {
+                    textParts.append(urlStr)
+                }
+            case .file:
+                if let rel = item.relativeFilePath,
+                   let sourceURL = batch.fileURLsByRelativePath[rel],
+                   FileManager.default.fileExists(atPath: sourceURL.path) {
+                    let filename = item.filename ?? sourceURL.lastPathComponent
+                    let mimeType = item.mimeType ?? "application/octet-stream"
+                    let destURL = stagingDir.appendingPathComponent("\(UUID().uuidString)-\(filename)", isDirectory: false)
+                    do {
+                        try FileManager.default.copyItem(at: sourceURL, to: destURL)
+                        stagedFiles.append(
+                            PendingShareFile(stagedURL: destURL, filename: filename, mimeType: mimeType)
+                        )
+                    } catch {
+                        // Skip unreadable file cleanly rather than crashing.
+                    }
+                }
+            }
+        }
+
+        let prefillText = textParts.joined(separator: "\n")
+        if !prefillText.isEmpty || !stagedFiles.isEmpty {
+            pendingSharePrefillByBotID[botID] = PendingSharePrefill(
+                botID: botID,
+                text: prefillText,
+                files: stagedFiles
+            )
+        }
+
+        try? shareInbox.deleteBatch(batchID: batch.manifest.batchID)
+        activeShareBatch = nil
+        navigationPath = [botID]
+    }
+
+    public func dismissActiveShareBatch(deleteBatch: Bool = true) {
+        if deleteBatch, let batchID = activeShareBatch?.manifest.batchID {
+            try? shareInbox.deleteBatch(batchID: batchID)
+        }
+        activeShareBatch = nil
     }
 
     public func clearLocalCaches() async {
@@ -1741,8 +1931,12 @@ public final class AppSessionController: ObservableObject {
 
     private func syncAppBadgeCount() {
         let count = Int(min(Int64(Int.max), max(0, totalUnreadCount)))
-        Task {
-            try? await UNUserNotificationCenter.current().setBadgeCount(count)
+        if let updater = badgeCountUpdater {
+            Task { await updater(count) }
+        } else {
+            Task {
+                try? await UNUserNotificationCenter.current().setBadgeCount(count)
+            }
         }
     }
 
