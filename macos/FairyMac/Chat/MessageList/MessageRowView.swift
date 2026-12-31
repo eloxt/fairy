@@ -36,6 +36,8 @@ public final class MessageRowView: NSView {
 
     // Internal test hooks.
     var isHoverBarVisibleForTesting: Bool { isHovered && !(hoverActionBar?.isHidden ?? true) }
+    var hoverActionBarFrameForTesting: CGRect { hoverActionBar?.frame ?? .zero }
+    var bubbleFrameInRowForTesting: CGRect { bubbleFrameInRow }
     var assistantBubbleViewForTesting: AssistantBubbleRowView? { assistantBubbleView }
     var userBubbleContainerForTesting: NSView? { userBubbleView?.containerForTesting }
     var userBubbleQuoteLabelForTesting: NSTextField? { userBubbleView?.quoteLabelForTesting }
@@ -164,6 +166,28 @@ public final class MessageRowView: NSView {
         return (columnWidth, maxBubbleWidth)
     }
 
+    internal static func canRenderAsStandaloneTableCard(
+        message: MessageDTO,
+        displayContent: String
+    ) -> Bool {
+        message.role == .assistant
+            && message.replyToPreview == nil
+            && (message.attachments?.isEmpty ?? true)
+            && !displayContent.isEmpty
+            && MarkdownBlockParser.isPureSingleMarkdownTable(displayContent)
+    }
+
+    internal static func resolvedStandaloneTableMaxWidth(
+        for containerWidth: CGFloat,
+        columnOriginX: CGFloat
+    ) -> CGFloat {
+        let hoverReserve = HoverActionBarLayout.horizontalGap
+            + HoverActionBarView.fixedSize.width
+            + HoverActionBarLayout.viewportEdgePadding // 8 + 56 + 8 = 72pt
+        let hoverSafeMax = max(180, containerWidth - columnOriginX - hoverReserve)
+        return min(AssistantBubbleRowView.maxStandaloneTableWidth, hoverSafeMax)
+    }
+
     /// Configures the row only when message content/state or container width actually changed.
     /// Returns `true` if content or layout changed, `false` on a zero-work equality short-circuit.
     @discardableResult
@@ -241,7 +265,12 @@ public final class MessageRowView: NSView {
             }
         } else {
             if let ab = assistantBubbleView {
-                ab.relayout(maxWidth: maxBubbleW)
+                let isStandaloneCandidate = ab.isStandaloneTableCard
+                    || Self.canRenderAsStandaloneTableCard(message: msg, displayContent: km.displayContent)
+                let assistantMaxW = isStandaloneCandidate
+                    ? Self.resolvedStandaloneTableMaxWidth(for: containerWidth, columnOriginX: columnOriginX)
+                    : maxBubbleW
+                ab.relayout(maxWidth: assistantMaxW)
                 let size = ab.measuredSize
                 ab.frame = NSRect(x: columnOriginX, y: cursorY, width: size.width, height: size.height)
                 bubbleFrameInRow = ab.frame
@@ -386,12 +415,21 @@ public final class MessageRowView: NSView {
                     addSubview(ab)
                     assistantBubbleView = ab
                 }
-                let (_, maxBubbleW) = Self.resolvedColumnAndBubbleWidths(for: containerWidth)
+                let (columnWidth, maxBubbleW) = Self.resolvedColumnAndBubbleWidths(for: containerWidth)
+                let columnOriginX = floor((containerWidth - columnWidth) * 0.5)
+                let allowsStandalone = msg.replyToPreview == nil && (msg.attachments?.isEmpty ?? true)
+                let isStandaloneCandidate = allowsStandalone
+                    && MarkdownBlockParser.isPureSingleMarkdownTable(km.displayContent)
+                let assistantMaxW = isStandaloneCandidate
+                    ? Self.resolvedStandaloneTableMaxWidth(for: containerWidth, columnOriginX: columnOriginX)
+                    : maxBubbleW
                 ab.configure(
                     messageID: msg.id,
                     markdown: km.displayContent,
                     isStreaming: msg.status == .streaming,
-                    maxWidth: maxBubbleW
+                    maxWidth: assistantMaxW,
+                    allowsStandaloneTableCard: allowsStandalone,
+                    replyToPreview: msg.replyToPreview
                 ) { [weak self] in
                     guard let self else { return }
                     let oldHeight = self.measuredHeight

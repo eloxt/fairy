@@ -109,7 +109,7 @@ public enum FairyMacMarkdownTheme {
         theme.colors.codeBlockBarBackground = codeBlockBarBackgroundNS
         theme.colors.selectionBackground = selectionBackgroundNS
 
-        theme.table.cornerRadius = 10
+        theme.table.cornerRadius = 12
         theme.table.borderWidth = FairyTheme.hairlineWidth
         theme.table.borderColor = tableBorderNS
         theme.table.headerBackgroundColor = tableHeaderBackgroundNS
