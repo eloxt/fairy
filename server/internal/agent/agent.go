@@ -1576,6 +1576,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			if res.PendingBrowserHandoff != nil && !res.IsError && execErr == nil {
+				// Browser handoffs always originate from untrusted web browsing sessions.
+				recordWebTaint(res.TaintedOrigin)
 				flushReadyOutcomesBefore(idx)
 				remaining := append([]llm.ToolCall(nil), normCalls[idx+1:]...)
 				preExecuted := collectPreExecutedAfter(idx)
@@ -2652,15 +2654,24 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 // once the current turn has ingested untrusted web content from browser_* tools (V4.4 Taint Guard).
 func isSensitiveToolUnderWebTaint(toolName string, hasDesc bool, desc ToolDescriptor, insp ToolCallInspection) bool {
 	switch toolName {
-	case "shell_exec", "file_write", "file_edit", "open_resource", "email_send", "browser_upload_file":
+	case "shell_exec", "shell_kill", "file_write", "file_edit", "open_resource",
+		"clipboard_write", "email_send", "browser_upload_file",
+		"schedule_create", "schedule_update", "schedule_delete",
+		"email_automation_create", "email_automation_update", "email_automation_delete":
+		return true
+	case "approval_decide":
+		return false
+	}
+	if isSilentHousekeepingTool(toolName) {
+		return false
+	}
+	if strings.HasPrefix(toolName, "browser_") {
+		return false
+	}
+	if hasDesc && (desc.RiskLevel == RiskL2Write || desc.RiskLevel == RiskL3Exec) {
 		return true
 	}
-	if hasDesc && (desc.Source == ToolSourceConnectorOAuth || desc.Source == ToolSourceRemoteMCP) {
-		if desc.RiskLevel == RiskL2Write || desc.RiskLevel == RiskL3Exec {
-			return true
-		}
-	}
-	if insp.RequiresApproval && (insp.RiskLevel == protocol.ToolApprovalRiskWrite || insp.RiskLevel == protocol.ToolApprovalRiskDestructive) {
+	if insp.RiskLevel == protocol.ToolApprovalRiskWrite || insp.RiskLevel == protocol.ToolApprovalRiskDestructive {
 		return true
 	}
 	return false

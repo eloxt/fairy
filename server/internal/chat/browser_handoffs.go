@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/attachment"
+	"github.com/eloxt/fairy/server/internal/clienttools"
 	"github.com/eloxt/fairy/server/internal/config"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -52,6 +54,35 @@ type browserHandoffContinuation struct {
 	PersistedUIBlockCount   int                         `json:"persisted_ui_block_count,omitempty"`
 	PersistedTodoItemCount  int                         `json:"persisted_todo_item_count,omitempty"`
 	RequestLocale           string                      `json:"request_locale,omitempty"`
+}
+
+func normalizeWebOrigin(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return scheme + "://" + strings.ToLower(u.Host)
+}
+
+func appendUniqueWebOrigin(origins []string, raw string) []string {
+	o := normalizeWebOrigin(raw)
+	if o == "" {
+		return origins
+	}
+	for _, existing := range origins {
+		if existing == o {
+			return origins
+		}
+	}
+	return append(origins, o)
 }
 
 func (s *Service) makeBrowserSnapshotPruner() func(messages []llm.ChatMessage) ([]llm.ChatMessage, int) {
@@ -110,8 +141,12 @@ func (s *Service) finalizeAwaitingBrowserHuman(
 		sendMessageMode = tracker.sendMessageMode
 	}
 
+	pendingCopy := *pending
+	pendingCopy.TaintedByWeb = true
+	pendingCopy.TaintedOrigins = appendUniqueWebOrigin(append([]string(nil), pendingCopy.TaintedOrigins...), pendingCopy.URLAtPause)
+
 	contBytes, err := json.Marshal(browserHandoffContinuation{
-		Pending:                 *pending,
+		Pending:                 pendingCopy,
 		RecallMeta:              recallMeta,
 		MemoryEvents:            allMemEvents,
 		ToolTraces:              result.ToolTraces,
@@ -296,23 +331,36 @@ func (s *Service) finalizeAwaitingBrowserHuman(
 	})
 }
 
-// ResumeBrowserHandoff atomically transitions waiting_human -> resumed via DB CAS,
+// ResumeBrowserHandoff atomically transitions waiting_human -> resumed via DB CAS with optimistic session_epoch locking,
 // broadcasts browser_handoff_updated across all user devices, and launches the resumed agent turn.
 func (s *Service) ResumeBrowserHandoff(ctx context.Context, userID, handoffID string, req protocol.BrowserHandoffResumeRequest) (protocol.BrowserHandoffDecisionResponse, error) {
 	note := strings.TrimSpace(req.Note)
 	if utf8.RuneCountInString(note) > maxBrowserHandoffNote {
 		return protocol.BrowserHandoffDecisionResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, fmt.Sprintf("note exceeds %d chars", maxBrowserHandoffNote))
 	}
-	reqEpoch := 0
-	if req.SessionEpoch != nil && *req.SessionEpoch > 0 {
-		reqEpoch = *req.SessionEpoch
+	var expectedEpoch *int
+	if req.SessionEpoch != nil {
+		ep := *req.SessionEpoch
+		if ep < 0 {
+			ep = 0
+		}
+		expectedEpoch = &ep
 	}
 
 	now := s.now()
-	resumedRow, resumed, err := s.store.ResumeBrowserHandoff(ctx, userID, handoffID, reqEpoch, nil, now)
+	resumeRunID := uuid.NewString()
+	resumedRow, resumed, err := s.store.ResumeBrowserHandoff(ctx, userID, handoffID, expectedEpoch, &resumeRunID, now)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.BrowserHandoffDecisionResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "browser handoff not found")
+		}
+		if errors.Is(err, store.ErrConflict) {
+			return protocol.BrowserHandoffDecisionResponse{}, httpx.NewErrorWithDetails(
+				http.StatusConflict,
+				protocol.ErrConflict,
+				httpx.LocaleText(ctx, "浏览器会话状态已更新，请刷新后重试恢复", "Browser session epoch has changed; refresh and retry resume"),
+				map[string]any{"handoff": resumedRow.ToDTO()},
+			)
 		}
 		return protocol.BrowserHandoffDecisionResponse{}, err
 	}
@@ -336,17 +384,21 @@ func (s *Service) ResumeBrowserHandoff(ctx context.Context, userID, handoffID st
 		)
 	}
 
+	if s.clientToolsHub != nil && strings.TrimSpace(resumedRow.ClientInstanceID) != "" {
+		s.clientToolsHub.UpdateBrowserSessionEpoch(userID, resumedRow.ClientInstanceID, resumedRow.SessionEpoch)
+	}
 	s.broadcastBrowserHandoffUpdated(ctx, resumedRow)
 
-	clientInstanceID := strings.TrimSpace(req.ClientInstanceID)
+	// Device affinity: always bind resumed execution to the handoff's owning desktop instance first.
+	clientInstanceID := strings.TrimSpace(resumedRow.ClientInstanceID)
+	if clientInstanceID == "" {
+		clientInstanceID = strings.TrimSpace(req.ClientInstanceID)
+	}
 	if clientInstanceID == "" {
 		clientInstanceID = ClientInstanceIDFromContext(ctx)
 	}
-	if clientInstanceID == "" {
-		clientInstanceID = strings.TrimSpace(resumedRow.ClientInstanceID)
-	}
 
-	runID := s.maybeLaunchBrowserHandoffResume(ctx, resumedRow, strings.TrimSpace(req.CurrentURL), note, clientInstanceID)
+	runID := s.maybeLaunchBrowserHandoffResume(ctx, resumedRow, strings.TrimSpace(req.CurrentURL), note, clientInstanceID, resumeRunID)
 	return protocol.BrowserHandoffDecisionResponse{
 		Handoff: resumedRow.ToDTO(),
 		RunID:   runID,
@@ -459,18 +511,63 @@ func (s *Service) GetBrowserHandoffQR(ctx context.Context, userID, handoffID str
 	if len(imgBytes) == 0 || len(imgBytes) > maxBrowserQRImageBytes {
 		return nil, "", httpx.NewError(http.StatusBadGateway, protocol.ErrInternal, "QR image size out of bounds")
 	}
-	return imgBytes, mediaType, nil
+	// Magic-byte sniffing: strictly verify actual raster image bytes (reject SVG/HTML/text masquerading as PNG/JPEG).
+	detectedType := http.DetectContentType(imgBytes)
+	switch detectedType {
+	case "image/jpeg", "image/png", "image/webp":
+	default:
+		return nil, "", httpx.NewError(http.StatusBadGateway, protocol.ErrInternal, "unsupported or invalid QR image content")
+	}
+	return imgBytes, detectedType, nil
 }
 
 // HandleDesktopBrowserSessionEvent processes client-initiated 28pt takeover bar events pushed over WS.
 func (s *Service) HandleDesktopBrowserSessionEvent(ctx context.Context, userID, instanceID string, evt protocol.WSBrowserSessionEventPayload) {
 	handoffID := strings.TrimSpace(evt.HandoffID)
 	action := strings.ToLower(strings.TrimSpace(evt.Action))
+	instanceID = strings.TrimSpace(instanceID)
+
+	if evt.SessionEpoch > 0 && s.clientToolsHub != nil && instanceID != "" {
+		s.clientToolsHub.UpdateBrowserSessionEpoch(userID, instanceID, evt.SessionEpoch)
+	}
+
 	if handoffID == "" {
+		if action == protocol.BrowserSessionActionEpochBumped {
+			if s.clientToolsHub != nil && instanceID != "" {
+				s.clientToolsHub.CancelInFlightBrowserTools(ctx, userID, instanceID, "human_takeover")
+			}
+			if evt.SessionEpoch > 0 && instanceID != "" {
+				if updatedRows, err := s.store.BumpWaitingBrowserHandoffsEpoch(ctx, userID, instanceID, evt.SessionEpoch, s.now()); err == nil {
+					for _, row := range updatedRows {
+						s.broadcastBrowserHandoffUpdated(ctx, row)
+					}
+				}
+			}
+		}
 		return
 	}
+
+	existing, err := s.store.GetBrowserHandoffByID(ctx, userID, handoffID)
+	if err != nil {
+		return
+	}
+	ownerInstance := strings.TrimSpace(existing.ClientInstanceID)
+	if ownerInstance != "" && instanceID != ownerInstance {
+		slog.Warn("desktop_browser_session_event_instance_mismatch",
+			"user_id", userID,
+			"handoff_id", handoffID,
+			"event_instance_id", instanceID,
+			"owner_instance_id", ownerInstance,
+			"action", action,
+		)
+		return
+	}
+
 	switch action {
 	case protocol.BrowserSessionActionEpochBumped:
+		if s.clientToolsHub != nil && instanceID != "" {
+			s.clientToolsHub.CancelInFlightBrowserTools(ctx, userID, instanceID, "human_takeover")
+		}
 		if evt.SessionEpoch <= 0 {
 			return
 		}
@@ -547,7 +644,8 @@ func formatBrowserHandoffResumeForLLM(handoff store.BrowserHandoff, currentURL, 
 	}
 	payload["instruction"] = "The user has completed the requested browser action and handed control back. Call browser_snapshot first to inspect the updated page state before taking further actions."
 	raw, _ := json.Marshal(payload)
-	return "[Browser Resume]\n" + string(raw)
+	origin := normalizeWebOrigin(urlStr)
+	return clienttools.WrapBrowserResult(origin, "[Browser Resume]\n"+string(raw))
 }
 
 func (s *Service) maybeLaunchBrowserHandoffResume(
@@ -556,6 +654,7 @@ func (s *Service) maybeLaunchBrowserHandoffResume(
 	currentURL string,
 	note string,
 	overrideClientInstanceID string,
+	preGeneratedRunID string,
 ) string {
 	bot, err := s.store.GetBotByID(ctx, handoff.UserID, handoff.BotID)
 	if err != nil {
@@ -585,6 +684,10 @@ func (s *Service) maybeLaunchBrowserHandoffResume(
 		s.finalizeAwaitingBrowserHumanMessageIfNoPending(ctx, handoff.UserID, handoff.BotID, handoff.MessageID)
 		return ""
 	}
+	// Always preserve/enforce web taint across browser handoff resume and merge current_url / url_at_pause origins.
+	cont.Pending.TaintedByWeb = true
+	cont.Pending.TaintedOrigins = appendUniqueWebOrigin(cont.Pending.TaintedOrigins, handoff.URLAtPause)
+	cont.Pending.TaintedOrigins = appendUniqueWebOrigin(cont.Pending.TaintedOrigins, currentURL)
 
 	model, err := s.resolveBotModel(ctx, bot)
 	if err != nil {
@@ -592,7 +695,10 @@ func (s *Service) maybeLaunchBrowserHandoffResume(
 		return ""
 	}
 
-	resumeRunID := uuid.NewString()
+	resumeRunID := strings.TrimSpace(preGeneratedRunID)
+	if resumeRunID == "" {
+		resumeRunID = uuid.NewString()
+	}
 	if err := s.acquireSingleFlight(ctx, bot, resumeRunID); err != nil {
 		s.finalizeAwaitingBrowserHumanMessageIfNoPending(ctx, handoff.UserID, handoff.BotID, handoff.MessageID)
 		return ""

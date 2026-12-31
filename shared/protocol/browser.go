@@ -152,6 +152,8 @@ type BrowserRuntimeConfigDTO struct {
 	MirrorBaseURL   string `json:"mirror_base_url,omitempty"`
 	OfficialBaseURL string `json:"official_base_url"`
 	ManifestURL     string `json:"manifest_url"`
+	SHA256MacArm64  string `json:"sha256_mac_arm64,omitempty"`
+	SHA256MacX64    string `json:"sha256_mac_x64,omitempty"`
 }
 
 // BrowserSessionEventAction enumerates actions pushed by desktop 28pt takeover bar via WS.

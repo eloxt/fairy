@@ -15,6 +15,7 @@ import (
 
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/attachment"
+	"github.com/eloxt/fairy/server/internal/clienttools"
 	"github.com/eloxt/fairy/server/internal/config"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -573,6 +574,25 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 				execDurMs = res.DurationMs
 			}
 		}
+	} else if isBuiltinWebTaintApprovedTool(claimedRow.SourceKey, claimedRow.ToolName) {
+		toolCtx, cancel := context.WithTimeout(httpx.WithLocale(context.Background(), execLocale), agent.DefaultToolCallTimeout)
+		callID := strings.TrimSpace(claimedRow.ToolCallID)
+		if callID == "" {
+			callID = "appr_" + claimedRow.OperationID
+		}
+		_, execRes, rErr := s.registry.Execute(toolCtx, agent.ExecutionContext{
+			UserID: userID,
+			BotID:  claimedRow.BotID,
+		}, llm.ToolCall{
+			ID:        callID,
+			Name:      claimedRow.ToolName,
+			Arguments: json.RawMessage(rawArgsPlain),
+		})
+		cancel()
+		llmOutput = execRes.Content
+		resultSummary = execRes.Summary
+		execIsErr = execRes.IsError
+		execErr = rErr
 	} else if s.approvedToolExec == nil {
 		execIsErr = true
 		execErr = errors.New("external connector executor is not configured")
@@ -766,11 +786,29 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		}
 	}
 
+	extraTaintedByWeb := false
+	extraTaintedOrigin := ""
+	if clientRes != nil && clientRes.TaintsWeb {
+		extraTaintedByWeb = true
+		extraTaintedOrigin = strings.TrimSpace(clientRes.TaintedOrigin)
+	}
+	if clienttools.IsBrowserTool(completedRow.ToolName) {
+		extraTaintedByWeb = true
+		if extraTaintedOrigin == "" && completedRow.UIMeta != nil {
+			if rawOrigin, ok := completedRow.UIMeta["site_origin"].(string); ok {
+				extraTaintedOrigin = strings.TrimSpace(rawOrigin)
+			}
+		}
+		if llmOutput != "" && !strings.HasPrefix(strings.TrimSpace(llmOutput), "<browser_result") {
+			llmOutput = clienttools.WrapBrowserResult(extraTaintedOrigin, llmOutput)
+		}
+	}
+
 	var runID string
 	if !opts.SuppressResume {
 		// PM Rule (b): resume follow-up reply ONLY when this card's assistant message is still the latest turn
 		// AND the bot single-flight lock is immediately available.
-		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID, rememberedApprovalIDs, receiptTrace)
+		runID = s.maybeLaunchApprovalResume(postCtx, completedRow, llmOutput, finalStatus != protocol.ToolApprovalSucceeded, false, allowedTurnToolID, rememberedApprovalIDs, receiptTrace, extraTaintedByWeb, extraTaintedOrigin)
 	}
 
 	return protocol.ApprovalDecisionResponse{
@@ -846,7 +884,7 @@ func (s *Service) CancelToolApprovalWithOptions(ctx context.Context, userID, ses
 	var runID string
 	if !opts.SuppressResume {
 		cancelToolOutput := "User explicitly canceled this write operation. Do not execute or retry it unless the user asks again; briefly acknowledge the cancellation."
-		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "", nil, nil)
+		runID = s.maybeLaunchApprovalResume(ctx, row, cancelToolOutput, true, true, "", nil, nil, false, "")
 	}
 
 	return protocol.ApprovalDecisionResponse{
@@ -1032,6 +1070,19 @@ func (s *Service) FinalizeAwaitingMessageIfNoPending(ctx context.Context, userID
 //  2. non-blocking single-flight lock acquisition succeeds immediately (bot is idle).
 //
 // Otherwise it silently closes the original awaiting_approval message to completed without inserting any stale reply.
+func isBuiltinWebTaintApprovedTool(sourceKey, toolName string) bool {
+	if strings.HasPrefix(strings.TrimSpace(sourceKey), "internal:") {
+		return true
+	}
+	switch strings.TrimSpace(toolName) {
+	case "schedule_create", "schedule_update", "schedule_delete",
+		"email_automation_create", "email_automation_update", "email_automation_delete":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Service) maybeLaunchApprovalResume(
 	ctx context.Context,
 	approval store.ToolApproval,
@@ -1041,6 +1092,8 @@ func (s *Service) maybeLaunchApprovalResume(
 	allowedTurnToolID string,
 	rememberedApprovalIDs map[string]string,
 	receiptTrace *protocol.ToolTraceDTO,
+	extraTaintedByWeb bool,
+	extraTaintedOrigin string,
 ) string {
 	bot, err := s.store.GetBotByID(ctx, approval.UserID, approval.BotID)
 	if err != nil {
@@ -1073,6 +1126,10 @@ func (s *Service) maybeLaunchApprovalResume(
 	}
 	if receiptTrace != nil {
 		cont.ToolTraces = mergeReceiptTrace(cont.ToolTraces, *receiptTrace)
+	}
+	if extraTaintedByWeb {
+		cont.Pending.TaintedByWeb = true
+		cont.Pending.TaintedOrigins = appendUniqueWebOrigin(cont.Pending.TaintedOrigins, extraTaintedOrigin)
 	}
 
 	model, err := s.resolveBotModel(ctx, bot)

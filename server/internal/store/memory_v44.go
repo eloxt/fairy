@@ -117,7 +117,7 @@ func (m *MemoryStore) ListWaitingBrowserHandoffsByBot(_ context.Context, userID,
 	return out, nil
 }
 
-func (m *MemoryStore) ResumeBrowserHandoff(_ context.Context, userID, handoffID string, sessionEpoch int, resumeRunID *string, now time.Time) (BrowserHandoff, bool, error) {
+func (m *MemoryStore) ResumeBrowserHandoff(_ context.Context, userID, handoffID string, expectedEpoch *int, resumeRunID *string, now time.Time) (BrowserHandoff, bool, error) {
 	unlock := m.lock()
 	defer unlock()
 	if now.IsZero() {
@@ -139,10 +139,11 @@ func (m *MemoryStore) ResumeBrowserHandoff(_ context.Context, userID, handoffID 
 		m.state.browserHandoffs[id] = h
 		return cloneBrowserHandoff(h), false, nil
 	}
-	h.Status = protocol.BrowserHandoffResumed
-	if sessionEpoch > h.SessionEpoch {
-		h.SessionEpoch = sessionEpoch
+	if expectedEpoch != nil && h.SessionEpoch != *expectedEpoch {
+		return cloneBrowserHandoff(h), false, ErrConflict
 	}
+	h.Status = protocol.BrowserHandoffResumed
+	h.SessionEpoch = h.SessionEpoch + 1
 	if resumeRunID != nil {
 		if trimmed := strings.TrimSpace(*resumeRunID); trimmed != "" {
 			v := trimmed
@@ -166,7 +167,7 @@ func (m *MemoryStore) BumpBrowserHandoffEpoch(_ context.Context, userID, handoff
 	}
 	id := strings.TrimSpace(handoffID)
 	h, ok := m.state.browserHandoffs[id]
-	if !ok || h.UserID != userID {
+	if !ok || h.UserID != userID || h.Status != protocol.BrowserHandoffWaitingHuman {
 		return BrowserHandoff{}, ErrNotFound
 	}
 	if sessionEpoch > h.SessionEpoch {
@@ -175,6 +176,33 @@ func (m *MemoryStore) BumpBrowserHandoffEpoch(_ context.Context, userID, handoff
 	h.UpdatedAt = now
 	m.state.browserHandoffs[id] = h
 	return cloneBrowserHandoff(h), nil
+}
+
+func (m *MemoryStore) BumpWaitingBrowserHandoffsEpoch(_ context.Context, userID, clientInstanceID string, sessionEpoch int, now time.Time) ([]BrowserHandoff, error) {
+	unlock := m.lock()
+	defer unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	inst := strings.TrimSpace(clientInstanceID)
+	if strings.TrimSpace(userID) == "" || inst == "" {
+		return []BrowserHandoff{}, nil
+	}
+	out := make([]BrowserHandoff, 0)
+	for id, h := range m.state.browserHandoffs {
+		if h.UserID == userID && h.ClientInstanceID == inst && h.Status == protocol.BrowserHandoffWaitingHuman {
+			if sessionEpoch > h.SessionEpoch {
+				h.SessionEpoch = sessionEpoch
+			}
+			h.UpdatedAt = now
+			m.state.browserHandoffs[id] = h
+			out = append(out, cloneBrowserHandoff(h))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
 }
 
 func (m *MemoryStore) CancelBrowserHandoff(_ context.Context, userID, handoffID string, now time.Time) (BrowserHandoff, bool, error) {

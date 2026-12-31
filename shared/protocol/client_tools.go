@@ -152,6 +152,7 @@ type WSToolInvokePayload struct {
 	Arguments      json.RawMessage      `json:"arguments,omitempty"`
 	TimeoutMs      int                  `json:"timeout_ms,omitempty"`
 	PermissionMode ClientPermissionMode `json:"permission_mode,omitempty"`
+	SessionEpoch   *int                 `json:"session_epoch,omitempty"`
 }
 
 type WSToolProgressPayload struct {

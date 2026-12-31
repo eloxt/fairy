@@ -30,7 +30,20 @@ const (
 	BrowserReadOnlyErrorCode = "BROWSER_READONLY_FALLBACK"
 )
 
-var closingBrowserResultTagRe = regexp.MustCompile(`(?i)</\s*browser_result\s*>`)
+var browserResultTagRe = regexp.MustCompile(`(?i)<\s*/?\s*browser_result\b[^>]*>`)
+
+// stripInvisibleTagChars removes zero-width and soft-hyphen formatting runes that could split
+// `<browser_result>` delimiters across characters to bypass tag escaping.
+func stripInvisibleTagChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF', '\u00AD':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
 
 // IsBrowserTool reports whether toolName is one of the 13 V4.4 browser automation tools.
 func IsBrowserTool(toolName string) bool {
@@ -57,13 +70,20 @@ func IsBrowserReadOnlyAllowed(toolName string) bool {
 }
 
 // WrapBrowserResult isolates untrusted webpage payloads in a strict <browser_result> delimiter
-// and escapes any inner closing tag to prevent prompt-injection tag breakout.
+// and escapes any inner opening or closing browser_result tags (including case/whitespace/attribute
+// variants and zero-width character obfuscation) to prevent prompt-injection tag breakout.
 func WrapBrowserResult(origin, content string) string {
 	cleanOrigin := normalizeOrigin(origin)
 	if cleanOrigin == "" {
 		cleanOrigin = "unknown"
 	}
-	safeContent := closingBrowserResultTagRe.ReplaceAllString(content, `<\/browser_result>`)
+	normalized := stripInvisibleTagChars(content)
+	safeContent := browserResultTagRe.ReplaceAllStringFunc(normalized, func(match string) string {
+		if len(match) > 0 && match[0] == '<' {
+			return "&lt;" + match[1:]
+		}
+		return match
+	})
 	return fmt.Sprintf("<browser_result origin=%q untrusted=\"true\">\n%s\n</browser_result>", cleanOrigin, safeContent)
 }
 
@@ -896,12 +916,18 @@ func (p *ClientToolProvider) executeBrowserTool(
 func (p *ClientToolProvider) executeApprovedBrowserTool(
 	ctx context.Context,
 	approval store.ToolApproval,
+	caps *protocol.ClientCapabilitiesDTO,
 	runID, instanceID, callID string,
 	rawArgs json.RawMessage,
 	onProgress func(protocol.WSToolProgressPayload),
 ) (agent.ToolExecutionResult, error, bool) {
 	if !IsBrowserTool(approval.ToolName) {
 		return agent.ToolExecutionResult{}, nil, false
+	}
+	// Hard block non-readonly browser actions (including browser_upload_file) when the desktop
+	// client switched into readonly_fallback mode between approval creation and approval execution.
+	if caps != nil && caps.BrowserMode == protocol.BrowserModeReadOnlyFallback && !IsBrowserReadOnlyAllowed(approval.ToolName) {
+		return browserReadOnlyErrorResult(approval.ToolName), nil, true
 	}
 	if approval.ToolName == "browser_upload_file" {
 		res, err := p.execBrowserUploadFile(ctx, approval.UserID, approval.BotID, runID, instanceID, approval.ID, callID, rawArgs, onProgress)
@@ -946,8 +972,10 @@ func (p *ClientToolProvider) execBrowserRequestHuman(call llm.ToolCall) (agent.T
 		}
 	}
 	return agent.ToolExecutionResult{
-		Content:     "Waiting for human action in browser.",
-		CapsuleMode: agent.CapsuleModeHidden,
+		Content:       "Waiting for human action in browser.",
+		CapsuleMode:   agent.CapsuleModeHidden,
+		TaintsWeb:     true,
+		TaintedOrigin: normalizeOrigin(urlAtPause),
 		PendingBrowserHandoff: &agent.PendingBrowserHandoffSpec{
 			Kind:         kind,
 			Reason:       truncateRunes(reason, 500),
@@ -1099,10 +1127,14 @@ func (p *ClientToolProvider) execBrowserScreenshot(
 		}, nil
 	}
 	if !res.OK {
+		origin := extractOriginFromBrowserPayload(res.Content, "")
+		msg := firstNonEmpty(res.ErrorMessage, "browser screenshot failed")
 		return agent.ToolExecutionResult{
-			Content: firstNonEmpty(res.ErrorMessage, "browser screenshot failed"),
-			Summary: "网页截图失败",
-			IsError: true,
+			Content:       WrapBrowserResult(origin, msg),
+			Summary:       "网页截图失败",
+			IsError:       true,
+			TaintsWeb:     true,
+			TaintedOrigin: origin,
 		}, nil
 	}
 	imgBytes, mimeType, err := decodeClientImage(res.ImageBase64, res.MediaType)
@@ -1171,11 +1203,14 @@ func (p *ClientToolProvider) execBrowserUploadFile(
 		}, err
 	}
 	if !res.OK {
+		origin := extractOriginFromBrowserPayload(res.Content, args.SiteOrigin)
 		msg := firstNonEmpty(res.ErrorMessage, "browser_upload_file failed")
 		return agent.ToolExecutionResult{
-			Content: msg,
-			Summary: firstNonEmpty(res.Summary, msg),
-			IsError: true,
+			Content:       WrapBrowserResult(origin, msg),
+			Summary:       firstNonEmpty(res.Summary, msg),
+			IsError:       true,
+			TaintsWeb:     true,
+			TaintedOrigin: origin,
 		}, nil
 	}
 	origin := extractOriginFromBrowserPayload(res.Content, args.SiteOrigin)
@@ -1218,11 +1253,14 @@ func (p *ClientToolProvider) execGenericBrowserAction(
 		}, nil
 	}
 	if !res.OK {
+		origin := extractOriginFromBrowserPayload(res.Content, fallbackURL)
 		msg := firstNonEmpty(res.ErrorMessage, fmt.Sprintf("%s failed", call.Name))
 		return agent.ToolExecutionResult{
-			Content: msg,
-			Summary: firstNonEmpty(res.Summary, msg),
-			IsError: true,
+			Content:       WrapBrowserResult(origin, msg),
+			Summary:       firstNonEmpty(res.Summary, msg),
+			IsError:       true,
+			TaintsWeb:     true,
+			TaintedOrigin: origin,
 		}, nil
 	}
 	rawContent := firstNonEmpty(res.Content, res.Summary, `{"ok":true}`)

@@ -19,7 +19,8 @@ func TestV44BrowserHandoffsSQLContracts(t *testing.T) {
 	}
 	src := string(raw)
 
-	// ResumeBrowserHandoff must enforce CAS (status = 'waiting_human' AND expires_at > $5) and monotonic GREATEST(session_epoch, $3).
+	// ResumeBrowserHandoff must enforce CAS (status = 'waiting_human' AND expires_at > $5),
+	// optimistic lock (session_epoch = $3), atomic session_epoch = session_epoch + 1, and UUID guards.
 	rIdx := strings.Index(src, "func (s *PostgresStore) ResumeBrowserHandoff(")
 	if rIdx < 0 {
 		t.Fatalf("ResumeBrowserHandoff not found")
@@ -29,15 +30,59 @@ func TestV44BrowserHandoffsSQLContracts(t *testing.T) {
 		rBody = rBody[:endIdx]
 	}
 	for _, needle := range []string{
+		"isValidUUIDString(userID)",
+		"isValidUUIDString(handoffID)",
 		"status = 'resumed'",
-		"GREATEST(session_epoch, $3)",
+		"session_epoch = session_epoch + 1",
+		"session_epoch = $3",
 		"status = 'waiting_human'",
 		"expires_at > $5",
 		"expires_at <= $3",
 		"status = 'expired'",
+		"ErrConflict",
 	} {
 		if !strings.Contains(rBody, needle) {
 			t.Fatalf("ResumeBrowserHandoff missing required SQL fragment %q", needle)
+		}
+	}
+
+	// BumpBrowserHandoffEpoch must restrict updates to status = 'waiting_human'.
+	bIdx := strings.Index(src, "func (s *PostgresStore) BumpBrowserHandoffEpoch(")
+	if bIdx < 0 {
+		t.Fatalf("BumpBrowserHandoffEpoch not found")
+	}
+	bBody := src[bIdx:]
+	if endIdx := strings.Index(bBody, "\nfunc "); endIdx > 0 {
+		bBody = bBody[:endIdx]
+	}
+	for _, needle := range []string{
+		"isValidUUIDString(userID)",
+		"isValidUUIDString(handoffID)",
+		"status = 'waiting_human'",
+		"GREATEST(session_epoch, $3)",
+	} {
+		if !strings.Contains(bBody, needle) {
+			t.Fatalf("BumpBrowserHandoffEpoch missing required SQL fragment %q", needle)
+		}
+	}
+
+	// BumpWaitingBrowserHandoffsEpoch must update waiting_human rows scoped by (user_id, client_instance_id).
+	bwIdx := strings.Index(src, "func (s *PostgresStore) BumpWaitingBrowserHandoffsEpoch(")
+	if bwIdx < 0 {
+		t.Fatalf("BumpWaitingBrowserHandoffsEpoch not found")
+	}
+	bwBody := src[bwIdx:]
+	if endIdx := strings.Index(bwBody, "\nfunc "); endIdx > 0 {
+		bwBody = bwBody[:endIdx]
+	}
+	for _, needle := range []string{
+		"isValidUUIDString(userID)",
+		"client_instance_id = $2",
+		"status = 'waiting_human'",
+		"GREATEST(session_epoch, $3)",
+	} {
+		if !strings.Contains(bwBody, needle) {
+			t.Fatalf("BumpWaitingBrowserHandoffsEpoch missing required SQL fragment %q", needle)
 		}
 	}
 
@@ -130,7 +175,8 @@ func TestMemoryStore_BrowserHandoffLifecycleAndCascade(t *testing.T) {
 	if _, err := st.GetBrowserHandoffByID(ctx, otherUser.ID, hA.ID); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound for cross-user read, got %v", err)
 	}
-	if _, _, err := st.ResumeBrowserHandoff(ctx, otherUser.ID, hA.ID, 3, nil, now); err != ErrNotFound {
+	ep3 := 3
+	if _, _, err := st.ResumeBrowserHandoff(ctx, otherUser.ID, hA.ID, &ep3, nil, now); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound for cross-user resume, got %v", err)
 	}
 
@@ -140,19 +186,38 @@ func TestMemoryStore_BrowserHandoffLifecycleAndCascade(t *testing.T) {
 		t.Fatalf("unexpected DTO: %+v", dto)
 	}
 
-	// CAS resume advances epoch monotonically and prevents double transition.
+	// Optimistic lock guard: stale/mismatched expectedEpoch returns ErrConflict with latest row.
+	staleEp := 1
+	conflictRow, conflictTrans, conflictErr := st.ResumeBrowserHandoff(ctx, user.ID, hA.ID, &staleEp, nil, now.Add(30*time.Second))
+	if conflictErr != ErrConflict || conflictTrans || conflictRow.SessionEpoch != 2 || conflictRow.Status != protocol.BrowserHandoffWaitingHuman {
+		t.Fatalf("expected ErrConflict with latest waiting row (epoch=2), got trans=%v err=%v row=%+v", conflictTrans, conflictErr, conflictRow)
+	}
+
+	// Batch bump waiting handoffs by (userID, clientInstanceID) advances waiting row from 2 -> 4.
+	bumpedRows, err := st.BumpWaitingBrowserHandoffsEpoch(ctx, user.ID, "desk_1", 4, now.Add(40*time.Second))
+	if err != nil || len(bumpedRows) != 1 || bumpedRows[0].SessionEpoch != 4 {
+		t.Fatalf("BumpWaitingBrowserHandoffsEpoch: got %+v err=%v", bumpedRows, err)
+	}
+
+	// CAS resume with matching expectedEpoch=4 transitions waiting_human -> resumed and bumps epoch 4 -> 5.
 	resumeRun := uuid.NewString()
-	resumed, transitioned, err := st.ResumeBrowserHandoff(ctx, user.ID, hA.ID, 1, &resumeRun, now.Add(time.Minute))
+	ep4 := 4
+	resumed, transitioned, err := st.ResumeBrowserHandoff(ctx, user.ID, hA.ID, &ep4, &resumeRun, now.Add(time.Minute))
 	if err != nil || !transitioned {
 		t.Fatalf("ResumeBrowserHandoff first: transitioned=%v err=%v", transitioned, err)
 	}
-	if resumed.SessionEpoch != 2 {
-		t.Fatalf("expected monotonic session_epoch >= 2, got %d", resumed.SessionEpoch)
+	if resumed.SessionEpoch != 5 {
+		t.Fatalf("expected atomic session_epoch increment 4 -> 5, got %d", resumed.SessionEpoch)
 	}
 	if resumed.Status != protocol.BrowserHandoffResumed || resumed.ResumeRunID == nil || *resumed.ResumeRunID != resumeRun {
 		t.Fatalf("unexpected resumed state: %+v", resumed)
 	}
-	_, transitioned2, err := st.ResumeBrowserHandoff(ctx, user.ID, hA.ID, 5, nil, now.Add(2*time.Minute))
+	// Terminal row cannot be mutated by BumpBrowserHandoffEpoch.
+	if _, bErr := st.BumpBrowserHandoffEpoch(ctx, user.ID, hA.ID, 99, now.Add(90*time.Second)); bErr != ErrNotFound {
+		t.Fatalf("expected ErrNotFound bumping terminal handoff epoch, got %v", bErr)
+	}
+	ep5 := 5
+	_, transitioned2, err := st.ResumeBrowserHandoff(ctx, user.ID, hA.ID, &ep5, nil, now.Add(2*time.Minute))
 	if err != nil || transitioned2 {
 		t.Fatalf("expected second ResumeBrowserHandoff to be no-op CAS, got transitioned=%v err=%v", transitioned2, err)
 	}
@@ -170,7 +235,7 @@ func TestMemoryStore_BrowserHandoffLifecycleAndCascade(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateBrowserHandoff overdue: %v", err)
 	}
-	expH, expTrans, err := st.ResumeBrowserHandoff(ctx, user.ID, hOverdue.ID, 1, nil, now)
+	expH, expTrans, err := st.ResumeBrowserHandoff(ctx, user.ID, hOverdue.ID, nil, nil, now)
 	if err != nil || expTrans || expH.Status != protocol.BrowserHandoffExpired {
 		t.Fatalf("expected lazy expiry, got status=%s transitioned=%v err=%v", expH.Status, expTrans, err)
 	}

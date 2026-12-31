@@ -742,7 +742,7 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 	if res, err, handled := p.executeApprovedV24CTool(ctx, approval, runID, instanceID, callID, rawArgs, onProgress); handled {
 		return res, err
 	}
-	if res, err, handled := p.executeApprovedBrowserTool(ctx, approval, runID, instanceID, callID, rawArgs, onProgress); handled {
+	if res, err, handled := p.executeApprovedBrowserTool(ctx, approval, &rec.Capabilities, runID, instanceID, callID, rawArgs, onProgress); handled {
 		return res, err
 	}
 

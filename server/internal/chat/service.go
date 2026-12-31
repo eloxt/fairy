@@ -171,12 +171,15 @@ func (r *runState) snapshotAndSubscribe(afterSeq int64) ([]bufferedEvent, <-chan
 	return backlog, ch, unsub, false
 }
 
-// ClientToolsHub resolves live desktop presence and dispatches cancel/QR signals over WS/PubSub.
+// ClientToolsHub resolves live desktop presence and dispatches cancel/QR/epoch signals over WS/PubSub.
 type ClientToolsHub interface {
 	GetPresence(ctx context.Context, userID, clientInstanceID string) (*clienttools.PresenceRecord, error)
 	ListUserDevices(ctx context.Context, userID string) ([]protocol.ClientDeviceDTO, error)
 	CancelTool(ctx context.Context, userID, clientInstanceID, callID, approvalID, reason string) error
 	RequestBrowserQR(ctx context.Context, userID, clientInstanceID string, req protocol.WSBrowserQRRequestPayload, timeout time.Duration) (protocol.WSBrowserQRResponsePayload, error)
+	GetBrowserSessionEpoch(userID, clientInstanceID string) int
+	UpdateBrowserSessionEpoch(userID, clientInstanceID string, epoch int) int
+	CancelInFlightBrowserTools(ctx context.Context, userID, clientInstanceID, reason string) int
 }
 
 // ClientApprovedToolExecutor executes approved client-targeted write tools via Hub.

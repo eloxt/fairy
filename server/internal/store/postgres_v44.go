@@ -42,6 +42,29 @@ func scanBrowserHandoff(row pgx.Row) (BrowserHandoff, error) {
 func (s *PostgresStore) CreateBrowserHandoff(ctx context.Context, h BrowserHandoff) (BrowserHandoff, error) {
 	if strings.TrimSpace(h.ID) == "" {
 		h.ID = uuid.NewString()
+	} else if !isValidUUIDString(h.ID) {
+		return BrowserHandoff{}, ErrNotFound
+	}
+	if !isValidUUIDString(h.UserID) || !isValidUUIDString(h.BotID) || !isValidUUIDString(h.MessageID) {
+		return BrowserHandoff{}, ErrNotFound
+	}
+	var runPtr *string
+	if h.RunID != nil {
+		if trimmed := strings.TrimSpace(*h.RunID); trimmed != "" {
+			if !isValidUUIDString(trimmed) {
+				return BrowserHandoff{}, ErrNotFound
+			}
+			runPtr = &trimmed
+		}
+	}
+	var resumeRunPtr *string
+	if h.ResumeRunID != nil {
+		if trimmed := strings.TrimSpace(*h.ResumeRunID); trimmed != "" {
+			if !isValidUUIDString(trimmed) {
+				return BrowserHandoff{}, ErrNotFound
+			}
+			resumeRunPtr = &trimmed
+		}
 	}
 	if h.Status == "" {
 		h.Status = protocol.BrowserHandoffWaitingHuman
@@ -66,7 +89,7 @@ func (s *PostgresStore) CreateBrowserHandoff(ctx context.Context, h BrowserHando
 			$15, $16, $17, $18
 		)
 		RETURNING `+browserHandoffCols,
-		h.ID, h.UserID, h.BotID, h.MessageID, h.RunID, h.ResumeRunID,
+		h.ID, h.UserID, h.BotID, h.MessageID, runPtr, resumeRunPtr,
 		h.ToolCallID, h.ClientInstanceID, h.DeviceName,
 		string(h.Kind), h.Reason, h.URLAtPause, h.TabID, h.SessionEpoch,
 		string(h.Status), h.ContinuationStateEnc, h.ExpiresAt.UTC(), h.ResumedAt,
@@ -74,24 +97,27 @@ func (s *PostgresStore) CreateBrowserHandoff(ctx context.Context, h BrowserHando
 }
 
 func (s *PostgresStore) GetBrowserHandoffByID(ctx context.Context, userID, handoffID string) (BrowserHandoff, error) {
-	if _, err := uuid.Parse(strings.TrimSpace(handoffID)); err != nil {
+	if !isValidUUIDString(userID) || !isValidUUIDString(handoffID) {
 		return BrowserHandoff{}, ErrNotFound
 	}
 	return scanBrowserHandoff(s.db.QueryRow(ctx, `
 		SELECT `+browserHandoffCols+`
 		FROM browser_handoffs
 		WHERE id = $1::uuid AND user_id = $2::uuid`,
-		handoffID, userID,
+		strings.TrimSpace(handoffID), strings.TrimSpace(userID),
 	))
 }
 
 func (s *PostgresStore) ListBrowserHandoffsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]BrowserHandoff, error) {
 	result := make(map[string][]BrowserHandoff)
+	if !isValidUUIDString(userID) {
+		return result, nil
+	}
 	validIDs := make([]string, 0, len(messageIDs))
 	seen := make(map[string]struct{}, len(messageIDs))
 	for _, rawID := range messageIDs {
 		id := strings.TrimSpace(rawID)
-		if _, err := uuid.Parse(id); err != nil {
+		if !isValidUUIDString(id) {
 			continue
 		}
 		if _, dup := seen[id]; dup {
@@ -108,7 +134,7 @@ func (s *PostgresStore) ListBrowserHandoffsByMessageIDs(ctx context.Context, use
 		FROM browser_handoffs
 		WHERE user_id = $1::uuid AND message_id = ANY($2::uuid[])
 		ORDER BY created_at ASC, id ASC`,
-		userID, validIDs,
+		strings.TrimSpace(userID), validIDs,
 	)
 	if err != nil {
 		return nil, err
@@ -125,7 +151,7 @@ func (s *PostgresStore) ListBrowserHandoffsByMessageIDs(ctx context.Context, use
 }
 
 func (s *PostgresStore) ListWaitingBrowserHandoffsByBot(ctx context.Context, userID, botID string) ([]BrowserHandoff, error) {
-	if _, err := uuid.Parse(strings.TrimSpace(botID)); err != nil {
+	if !isValidUUIDString(userID) || !isValidUUIDString(botID) {
 		return []BrowserHandoff{}, nil
 	}
 	rows, err := s.db.Query(ctx, `
@@ -133,7 +159,7 @@ func (s *PostgresStore) ListWaitingBrowserHandoffsByBot(ctx context.Context, use
 		FROM browser_handoffs
 		WHERE user_id = $1::uuid AND bot_id = $2::uuid AND status = 'waiting_human'
 		ORDER BY created_at DESC, id DESC`,
-		userID, botID,
+		strings.TrimSpace(userID), strings.TrimSpace(botID),
 	)
 	if err != nil {
 		return nil, err
@@ -151,42 +177,60 @@ func (s *PostgresStore) ListWaitingBrowserHandoffsByBot(ctx context.Context, use
 }
 
 // ResumeBrowserHandoff atomically transitions status 'waiting_human' -> 'resumed' when expires_at > now (CAS).
-// session_epoch is monotonically advanced with GREATEST(session_epoch, $3).
-func (s *PostgresStore) ResumeBrowserHandoff(ctx context.Context, userID, handoffID string, sessionEpoch int, resumeRunID *string, now time.Time) (BrowserHandoff, bool, error) {
-	if _, err := uuid.Parse(strings.TrimSpace(handoffID)); err != nil {
+// When expectedEpoch != nil, enforces optimistic locking (AND session_epoch = $3) and returns ErrConflict
+// with the latest row if session_epoch drifted; on success atomically increments session_epoch = session_epoch + 1.
+func (s *PostgresStore) ResumeBrowserHandoff(ctx context.Context, userID, handoffID string, expectedEpoch *int, resumeRunID *string, now time.Time) (BrowserHandoff, bool, error) {
+	if !isValidUUIDString(userID) || !isValidUUIDString(handoffID) {
 		return BrowserHandoff{}, false, ErrNotFound
 	}
+	userID = strings.TrimSpace(userID)
+	handoffID = strings.TrimSpace(handoffID)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {
 		now = now.UTC()
 	}
-	if sessionEpoch < 0 {
-		sessionEpoch = 0
-	}
 	var runPtr *string
 	if resumeRunID != nil {
 		trimmed := strings.TrimSpace(*resumeRunID)
-		if trimmed != "" {
-			if _, err := uuid.Parse(trimmed); err == nil {
-				runPtr = &trimmed
-			}
+		if trimmed != "" && isValidUUIDString(trimmed) {
+			runPtr = &trimmed
 		}
 	}
-	row := s.db.QueryRow(ctx, `
-		UPDATE browser_handoffs
-		SET status = 'resumed',
-		    session_epoch = GREATEST(session_epoch, $3),
-		    resume_run_id = COALESCE($4::uuid, resume_run_id),
-		    resumed_at = $5,
-		    updated_at = $5
-		WHERE id = $1::uuid
-		  AND user_id = $2::uuid
-		  AND status = 'waiting_human'
-		  AND expires_at > $5
-		RETURNING `+browserHandoffCols,
-		handoffID, userID, sessionEpoch, runPtr, now,
-	)
+
+	var row pgx.Row
+	if expectedEpoch != nil {
+		row = s.db.QueryRow(ctx, `
+			UPDATE browser_handoffs
+			SET status = 'resumed',
+			    session_epoch = session_epoch + 1,
+			    resume_run_id = COALESCE($4::uuid, resume_run_id),
+			    resumed_at = $5,
+			    updated_at = $5
+			WHERE id = $1::uuid
+			  AND user_id = $2::uuid
+			  AND status = 'waiting_human'
+			  AND expires_at > $5
+			  AND session_epoch = $3
+			RETURNING `+browserHandoffCols,
+			handoffID, userID, *expectedEpoch, runPtr, now,
+		)
+	} else {
+		row = s.db.QueryRow(ctx, `
+			UPDATE browser_handoffs
+			SET status = 'resumed',
+			    session_epoch = session_epoch + 1,
+			    resume_run_id = COALESCE($3::uuid, resume_run_id),
+			    resumed_at = $4,
+			    updated_at = $4
+			WHERE id = $1::uuid
+			  AND user_id = $2::uuid
+			  AND status = 'waiting_human'
+			  AND expires_at > $4
+			RETURNING `+browserHandoffCols,
+			handoffID, userID, runPtr, now,
+		)
+	}
 	resumed, err := scanBrowserHandoff(row)
 	if err == nil {
 		return resumed, true, nil
@@ -219,12 +263,15 @@ func (s *PostgresStore) ResumeBrowserHandoff(ctx context.Context, userID, handof
 	if curErr != nil {
 		return BrowserHandoff{}, false, curErr
 	}
+	if current.Status == protocol.BrowserHandoffWaitingHuman && expectedEpoch != nil && current.SessionEpoch != *expectedEpoch {
+		return current, false, ErrConflict
+	}
 	return current, false, nil
 }
 
-// BumpBrowserHandoffEpoch monotonically advances session_epoch for a handoff while waiting_human.
+// BumpBrowserHandoffEpoch monotonically advances session_epoch for a handoff strictly while status = 'waiting_human'.
 func (s *PostgresStore) BumpBrowserHandoffEpoch(ctx context.Context, userID, handoffID string, sessionEpoch int, now time.Time) (BrowserHandoff, error) {
-	if _, err := uuid.Parse(strings.TrimSpace(handoffID)); err != nil {
+	if !isValidUUIDString(userID) || !isValidUUIDString(handoffID) {
 		return BrowserHandoff{}, ErrNotFound
 	}
 	if now.IsZero() {
@@ -241,16 +288,58 @@ func (s *PostgresStore) BumpBrowserHandoffEpoch(ctx context.Context, userID, han
 		    updated_at = $4
 		WHERE id = $1::uuid
 		  AND user_id = $2::uuid
+		  AND status = 'waiting_human'
 		RETURNING `+browserHandoffCols,
-		handoffID, userID, sessionEpoch, now,
+		strings.TrimSpace(handoffID), strings.TrimSpace(userID), sessionEpoch, now,
 	))
+}
+
+// BumpWaitingBrowserHandoffsEpoch monotonically advances session_epoch for all waiting_human handoffs
+// owned by (userID, clientInstanceID). Used when a desktop takeover bar bumps epoch without a handoff_id.
+func (s *PostgresStore) BumpWaitingBrowserHandoffsEpoch(ctx context.Context, userID, clientInstanceID string, sessionEpoch int, now time.Time) ([]BrowserHandoff, error) {
+	if !isValidUUIDString(userID) || strings.TrimSpace(clientInstanceID) == "" {
+		return []BrowserHandoff{}, nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	if sessionEpoch < 0 {
+		sessionEpoch = 0
+	}
+	rows, err := s.db.Query(ctx, `
+		UPDATE browser_handoffs
+		SET session_epoch = GREATEST(session_epoch, $3),
+		    updated_at = $4
+		WHERE user_id = $1::uuid
+		  AND client_instance_id = $2
+		  AND status = 'waiting_human'
+		RETURNING `+browserHandoffCols,
+		strings.TrimSpace(userID), strings.TrimSpace(clientInstanceID), sessionEpoch, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]BrowserHandoff, 0)
+	for rows.Next() {
+		h, err := scanBrowserHandoff(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
 }
 
 // CancelBrowserHandoff atomically transitions status 'waiting_human' -> 'cancelled' when expires_at > now (CAS).
 func (s *PostgresStore) CancelBrowserHandoff(ctx context.Context, userID, handoffID string, now time.Time) (BrowserHandoff, bool, error) {
-	if _, err := uuid.Parse(strings.TrimSpace(handoffID)); err != nil {
+	if !isValidUUIDString(userID) || !isValidUUIDString(handoffID) {
 		return BrowserHandoff{}, false, ErrNotFound
 	}
+	userID = strings.TrimSpace(userID)
+	handoffID = strings.TrimSpace(handoffID)
 	if now.IsZero() {
 		now = time.Now().UTC()
 	} else {

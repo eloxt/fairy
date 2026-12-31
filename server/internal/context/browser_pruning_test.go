@@ -148,3 +148,128 @@ func TestPruneBrowserSnapshots_Rule4_GlobalCapAndBatchEpochPrefixStability(t *te
 		}
 	}
 }
+
+func makeNestedNativeCDPBrowserMsg(callID, url, docVer string, scrollY float64, startLine, epoch int, tree string) llm.ChatMessage {
+	// Matches real macOS NativeCDPDriver.swift payload shape: nested viewport.scroll_y & window.start_line.
+	payload := map[string]any{
+		"ok":               true,
+		"url":              url,
+		"tab_id":           "tab_native_1",
+		"document_version": docVer,
+		"session_epoch":    epoch,
+		"viewport": map[string]any{
+			"width":    1280,
+			"height":   800,
+			"scroll_y": scrollY,
+		},
+		"window": map[string]any{
+			"start_line": startLine,
+			"max_lines":  200,
+		},
+		"tree": tree,
+	}
+	raw, _ := json.Marshal(payload)
+	content := fmt.Sprintf("<browser_result origin=\"https://example.com\" untrusted=\"true\">\n%s\n</browser_result>", string(raw))
+	return llm.ChatMessage{
+		Role: llm.RoleTool,
+		ToolResult: &llm.ToolResult{
+			CallID:  callID,
+			Name:    "browser_snapshot",
+			Content: content,
+		},
+	}
+}
+
+func TestPruneBrowserSnapshots_NestedViewportScrollYAndWindowStartLine(t *testing.T) {
+	// Three distinct scroll buckets (0, 600, 1200) and a distinct window.start_line=201
+	// on the same URL must NOT be erroneously collapsed into a single (y=0, l=0) bucket!
+	msgs := []llm.ChatMessage{
+		makeNestedNativeCDPBrowserMsg("n1", "https://example.com/article", "dv1", 0, 1, 1, "top"),
+		makeNestedNativeCDPBrowserMsg("n2", "https://example.com/article", "dv2", 600, 1, 1, "middle"),
+		makeNestedNativeCDPBrowserMsg("n3", "https://example.com/article", "dv3", 1200, 1, 1, "bottom"),
+		makeNestedNativeCDPBrowserMsg("n4", "https://example.com/article", "dv4", 1200, 201, 1, "bottom page 2"),
+	}
+	pruned, count := PruneBrowserSnapshots(msgs, BrowserSnapshotPruneOptions{Force: true})
+	if count != 0 {
+		t.Fatalf("expected 0 pruned across distinct nested viewport.scroll_y / window.start_line buckets, got %d", count)
+	}
+	for i := range pruned {
+		if isTreePruned(pruned[i]) {
+			t.Fatalf("msg %d should remain live in distinct scroll/window bucket", i)
+		}
+	}
+
+	// Now add 2 more snapshots at scroll_y=1210 (same 1200 bucket) and window.start_line=201 ->
+	// total 3 in that viewKey bucket so oldest (n4) is pruned while n1/n2/n3 remain live!
+	msgs2 := append(append([]llm.ChatMessage(nil), msgs...),
+		makeNestedNativeCDPBrowserMsg("n5", "https://example.com/article", "dv5", 1210, 201, 1, "bottom page 2 v2"),
+		makeNestedNativeCDPBrowserMsg("n6", "https://example.com/article", "dv6", 1220, 201, 1, "bottom page 2 v3"),
+	)
+	pruned2, count2 := PruneBrowserSnapshots(msgs2, BrowserSnapshotPruneOptions{Force: true})
+	if count2 != 1 {
+		t.Fatalf("expected exactly 1 pruned in overloaded nested viewKey bucket, got %d", count2)
+	}
+	if !isTreePruned(pruned2[3]) {
+		t.Fatalf("expected n4 (index 3) to be pruned")
+	}
+	for _, keepIdx := range []int{0, 1, 2, 4, 5} {
+		if isTreePruned(pruned2[keepIdx]) {
+			t.Fatalf("expected index %d to stay live", keepIdx)
+		}
+	}
+}
+
+func TestPruneBrowserSnapshots_NonDestructiveScreenshotImagePruning(t *testing.T) {
+	makeShot := func(callID, url string, imgByte byte) llm.ChatMessage {
+		raw, _ := json.Marshal(map[string]any{
+			"ok":         true,
+			"url":        url,
+			"media_type": "image/jpeg",
+			"bytes":      4,
+		})
+		return llm.ChatMessage{
+			Role: llm.RoleTool,
+			ToolResult: &llm.ToolResult{
+				CallID:  callID,
+				Name:    "browser_screenshot",
+				Content: fmt.Sprintf("<browser_result origin=\"https://example.com\" untrusted=\"true\">\n%s\n</browser_result>", string(raw)),
+				Images: []llm.ContentPart{{
+					Type:     llm.ContentPartImage,
+					MIMEType: "image/jpeg",
+					Data:     []byte{0xFF, 0xD8, 0xFF, imgByte},
+				}},
+			},
+		}
+	}
+
+	msgs := []llm.ChatMessage{
+		makeShot("s1", "https://example.com/1", 0x01),
+		makeShot("s2", "https://example.com/2", 0x02),
+		makeShot("s3", "https://example.com/3", 0x03),
+	}
+	origContent0 := msgs[0].ToolResult.Content
+
+	pruned, folded := PruneBrowserSnapshots(msgs, BrowserSnapshotPruneOptions{})
+	if folded != 2 {
+		t.Fatalf("expected 2 older screenshots pruned even with 0 tree snapshots, got %d", folded)
+	}
+	for _, idx := range []int{0, 1} {
+		if len(pruned[idx].ToolResult.Images) != 0 {
+			t.Fatalf("expected older screenshot %d images stripped, got %d", idx, len(pruned[idx].ToolResult.Images))
+		}
+		if !strings.Contains(pruned[idx].ToolResult.Content, `"image_pruned":true`) {
+			t.Fatalf("expected metadata placeholder on pruned screenshot %d, got: %s", idx, pruned[idx].ToolResult.Content)
+		}
+		if !strings.HasPrefix(pruned[idx].ToolResult.Content, "<browser_result ") || !strings.HasSuffix(pruned[idx].ToolResult.Content, "</browser_result>") {
+			t.Fatalf("expected <browser_result> wrapper preserved on pruned screenshot %d", idx)
+		}
+	}
+	// Latest screenshot MUST retain its inline image intact.
+	if len(pruned[2].ToolResult.Images) != 1 || pruned[2].ToolResult.Images[0].Data[3] != 0x03 {
+		t.Fatalf("expected latest screenshot image preserved, got %+v", pruned[2].ToolResult.Images)
+	}
+	// Non-destructive invariant: original slice & ToolResult structs MUST remain untouched!
+	if len(msgs[0].ToolResult.Images) != 1 || msgs[0].ToolResult.Content != origContent0 {
+		t.Fatalf("original screenshot message was mutated!")
+	}
+}

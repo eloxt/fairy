@@ -107,10 +107,34 @@ func parseBrowserSnapshotMessage(msgIdx int, tr *llm.ToolResult) (*parsedBrowser
 		tabID:           stringField(payload, "tab_id"),
 		documentVersion: stringField(payload, "document_version"),
 		sessionEpoch:    intField(payload, "session_epoch"),
-		scrollY:         floatField(payload, "scroll_y"),
-		startLine:       intField(payload, "start_line"),
+		scrollY:         extractScrollY(payload),
+		startLine:       extractStartLine(payload),
 	}
 	return snap, true
+}
+
+func extractScrollY(payload map[string]any) float64 {
+	if _, ok := payload["scroll_y"]; ok {
+		return floatField(payload, "scroll_y")
+	}
+	if vp, ok := payload["viewport"].(map[string]any); ok && vp != nil {
+		if _, has := vp["scroll_y"]; has {
+			return floatField(vp, "scroll_y")
+		}
+	}
+	return 0
+}
+
+func extractStartLine(payload map[string]any) int {
+	if _, ok := payload["start_line"]; ok {
+		return intField(payload, "start_line")
+	}
+	if win, ok := payload["window"].(map[string]any); ok && win != nil {
+		if _, has := win["start_line"]; has {
+			return intField(win, "start_line")
+		}
+	}
+	return 0
 }
 
 func stringField(m map[string]any, key string) string {
@@ -193,7 +217,44 @@ func formatPrunedBrowserSnapshot(snap *parsedBrowserSnapshot) (string, bool) {
 	return string(rawJSON), true
 }
 
-// PruneBrowserSnapshots applies the 4-rule non-destructive view-only browser snapshot pruner.
+func formatPrunedBrowserScreenshotContent(raw string) string {
+	const placeholder = "[Pruned older browser screenshot image; call browser_screenshot to recapture]"
+	var prefixTag, suffixTag, inner string
+	if m := browserResultWrapperRe.FindStringSubmatch(raw); len(m) == 4 {
+		prefixTag = m[1]
+		inner = m[2]
+		suffixTag = m[3]
+	} else {
+		inner = strings.TrimSpace(raw)
+	}
+	if strings.HasPrefix(inner, "{") {
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(inner), &payload); err == nil && payload != nil {
+			cloned := make(map[string]any, len(payload)+2)
+			for k, v := range payload {
+				cloned[k] = v
+			}
+			cloned["image_pruned"] = true
+			cloned["image_placeholder"] = placeholder
+			if rawJSON, err := json.Marshal(cloned); err == nil {
+				if prefixTag != "" && suffixTag != "" {
+					return prefixTag + "\n" + string(rawJSON) + "\n" + suffixTag
+				}
+				return string(rawJSON)
+			}
+		}
+	}
+	if strings.Contains(raw, placeholder) {
+		return raw
+	}
+	if strings.TrimSpace(raw) == "" {
+		return placeholder
+	}
+	return raw + "\n" + placeholder
+}
+
+// PruneBrowserSnapshots applies the 4-rule non-destructive view-only browser snapshot pruner
+// plus same-turn browser_screenshot image pruning (retaining Images on the latest screenshot only).
 // It NEVER mutates the input slice or any underlying ToolResult struct (preserving durable PG message_tool_steps).
 //
 // Rules:
@@ -205,6 +266,8 @@ func formatPrunedBrowserSnapshot(snap *parsedBrowserSnapshot) (string, bool) {
 //     - Cap at 2 live snapshots per viewKey = url|y=round(scrollY/200)*200|l=startLine.
 //  4. Cap global live full-tree snapshots at MaxLive (default 6), folding prunable snapshots in exact
 //     multiples of BatchSize (default 4) unless Force=true so KV Prompt Cache prefixes remain byte-stable.
+//  5. For browser_screenshot tool results carrying inline Images, retain Images only on the latest
+//     browser_screenshot and strip Images from older screenshots in the view projection.
 func PruneBrowserSnapshots(messages []llm.ChatMessage, opts BrowserSnapshotPruneOptions) ([]llm.ChatMessage, int) {
 	if len(messages) == 0 {
 		return messages, 0
@@ -220,9 +283,13 @@ func PruneBrowserSnapshots(messages []llm.ChatMessage, opts BrowserSnapshotPrune
 
 	var allBrowser []*parsedBrowserSnapshot
 	var treeSnaps []*parsedBrowserSnapshot
+	var screenshotImgIndices []int
 	for i, m := range messages {
 		if m.Role != llm.RoleTool || m.ToolResult == nil {
 			continue
+		}
+		if strings.TrimSpace(m.ToolResult.Name) == "browser_screenshot" && !m.ToolResult.IsError && len(m.ToolResult.Images) > 0 {
+			screenshotImgIndices = append(screenshotImgIndices, i)
 		}
 		snap, ok := parseBrowserSnapshotMessage(i, m.ToolResult)
 		if !ok {
@@ -233,120 +300,128 @@ func PruneBrowserSnapshots(messages []llm.ChatMessage, opts BrowserSnapshotPrune
 			treeSnaps = append(treeSnaps, snap)
 		}
 	}
-	if len(treeSnaps) <= 1 {
-		return messages, 0
-	}
 
-	// Rule 1: Latest full-tree snapshot is unconditionally protected.
-	latestTreeMsgIdx := treeSnaps[len(treeSnaps)-1].msgIdx
-	latestBrowserMsgIdx := allBrowser[len(allBrowser)-1].msgIdx
+	var orderedPrunable []int
+	var snapByMsgIdx map[int]*parsedBrowserSnapshot
+	if len(treeSnaps) > 1 {
+		// Rule 1: Latest full-tree snapshot is unconditionally protected.
+		latestTreeMsgIdx := treeSnaps[len(treeSnaps)-1].msgIdx
+		latestBrowserMsgIdx := allBrowser[len(allBrowser)-1].msgIdx
 
-	prunable := make(map[int]bool)
+		prunable := make(map[int]bool)
 
-	// Rule 2: Fold intermediate form-input snapshots once any newer browser result exists.
-	for _, s := range treeSnaps {
-		if s.msgIdx == latestTreeMsgIdx {
-			continue
+		// Rule 2: Fold intermediate form-input snapshots once any newer browser result exists.
+		for _, s := range treeSnaps {
+			if s.msgIdx == latestTreeMsgIdx {
+				continue
+			}
+			if isBrowserFormInputTool(s.toolName) && s.msgIdx < latestBrowserMsgIdx {
+				prunable[s.msgIdx] = true
+			}
 		}
-		if isBrowserFormInputTool(s.toolName) && s.msgIdx < latestBrowserMsgIdx {
-			prunable[s.msgIdx] = true
-		}
-	}
 
-	// Rule 3: Within the same visit segment, deduplicate by document_version and cap viewKey at 2.
-	visitSegID := 0
-	prevVisitSig := ""
-	segByMsgIdx := make(map[int]int, len(allBrowser))
-	for _, s := range allBrowser {
-		sig := fmt.Sprintf("%s|%s|%d", s.tabID, normalizeVisitURL(s.url), s.sessionEpoch)
-		if prevVisitSig != "" && sig != prevVisitSig {
-			visitSegID++
+		// Rule 3: Within the same visit segment, deduplicate by document_version and cap viewKey at 2.
+		visitSegID := 0
+		prevVisitSig := ""
+		segByMsgIdx := make(map[int]int, len(allBrowser))
+		for _, s := range allBrowser {
+			sig := fmt.Sprintf("%s|%s|%d", s.tabID, normalizeVisitURL(s.url), s.sessionEpoch)
+			if prevVisitSig != "" && sig != prevVisitSig {
+				visitSegID++
+			}
+			prevVisitSig = sig
+			segByMsgIdx[s.msgIdx] = visitSegID
 		}
-		prevVisitSig = sig
-		segByMsgIdx[s.msgIdx] = visitSegID
-	}
 
-	// 3a: Deduplicate by (visitSeg, document_version) — keep only the newest snapshot per document_version.
-	newestByDocVer := make(map[string]int)
-	for _, s := range treeSnaps {
-		if prunable[s.msgIdx] || s.documentVersion == "" {
-			continue
+		// 3a: Deduplicate by (visitSeg, document_version) — keep only the newest snapshot per document_version.
+		newestByDocVer := make(map[string]int)
+		for _, s := range treeSnaps {
+			if prunable[s.msgIdx] || s.documentVersion == "" {
+				continue
+			}
+			key := fmt.Sprintf("%d|%s", segByMsgIdx[s.msgIdx], s.documentVersion)
+			if prevIdx, exists := newestByDocVer[key]; exists && prevIdx != latestTreeMsgIdx {
+				prunable[prevIdx] = true
+			}
+			newestByDocVer[key] = s.msgIdx
 		}
-		key := fmt.Sprintf("%d|%s", segByMsgIdx[s.msgIdx], s.documentVersion)
-		if prevIdx, exists := newestByDocVer[key]; exists && prevIdx != latestTreeMsgIdx {
-			prunable[prevIdx] = true
-		}
-		newestByDocVer[key] = s.msgIdx
-	}
 
-	// 3b: Cap at BrowserSnapshotMaxPerViewKey (2) per (visitSeg, viewKey).
-	byViewKey := make(map[string][]int)
-	for _, s := range treeSnaps {
-		if prunable[s.msgIdx] {
-			continue
+		// 3b: Cap at BrowserSnapshotMaxPerViewKey (2) per (visitSeg, viewKey).
+		byViewKey := make(map[string][]int)
+		for _, s := range treeSnaps {
+			if prunable[s.msgIdx] {
+				continue
+			}
+			vk := fmt.Sprintf("%d|%s|y=%d|l=%d", segByMsgIdx[s.msgIdx], normalizeVisitURL(s.url), scrollBucket(s.scrollY), s.startLine)
+			byViewKey[vk] = append(byViewKey[vk], s.msgIdx)
 		}
-		vk := fmt.Sprintf("%d|%s|y=%d|l=%d", segByMsgIdx[s.msgIdx], normalizeVisitURL(s.url), scrollBucket(s.scrollY), s.startLine)
-		byViewKey[vk] = append(byViewKey[vk], s.msgIdx)
-	}
-	for _, indices := range byViewKey {
-		if len(indices) <= BrowserSnapshotMaxPerViewKey {
-			continue
+		for _, indices := range byViewKey {
+			if len(indices) <= BrowserSnapshotMaxPerViewKey {
+				continue
+			}
+			excess := len(indices) - BrowserSnapshotMaxPerViewKey
+			for i := 0; i < excess; i++ {
+				if indices[i] != latestTreeMsgIdx {
+					prunable[indices[i]] = true
+				}
+			}
 		}
-		excess := len(indices) - BrowserSnapshotMaxPerViewKey
-		for i := 0; i < excess; i++ {
-			if indices[i] != latestTreeMsgIdx {
-				prunable[indices[i]] = true
+
+		// Rule 4: Cap global live full-tree snapshots at maxLive (keeping newest).
+		var liveIndices []int
+		for _, s := range treeSnaps {
+			if !prunable[s.msgIdx] {
+				liveIndices = append(liveIndices, s.msgIdx)
+			}
+		}
+		if len(liveIndices) > maxLive {
+			excess := len(liveIndices) - maxLive
+			for i := 0; i < excess; i++ {
+				if liveIndices[i] != latestTreeMsgIdx {
+					prunable[liveIndices[i]] = true
+				}
+			}
+		}
+
+		if len(prunable) > 0 {
+			// Collect prunable indices in deterministic chronological order.
+			orderedPrunable = make([]int, 0, len(prunable))
+			for idx := range prunable {
+				orderedPrunable = append(orderedPrunable, idx)
+			}
+			sort.Ints(orderedPrunable)
+
+			// Epoch batch quantization for Prompt Cache prefix stability:
+			// unless Force=true, fold in exact multiples of batchSize so prefix stays byte-stable between batches.
+			foldCountTarget := len(orderedPrunable)
+			if !opts.Force && batchSize > 1 {
+				foldCountTarget = (len(orderedPrunable) / batchSize) * batchSize
+			}
+			if foldCountTarget > 0 {
+				orderedPrunable = orderedPrunable[:foldCountTarget]
+				snapByMsgIdx = make(map[int]*parsedBrowserSnapshot, len(treeSnaps))
+				for _, s := range treeSnaps {
+					snapByMsgIdx[s.msgIdx] = s
+				}
+			} else {
+				orderedPrunable = nil
 			}
 		}
 	}
 
-	// Rule 4: Cap global live full-tree snapshots at maxLive (keeping newest).
-	var liveIndices []int
-	for _, s := range treeSnaps {
-		if !prunable[s.msgIdx] {
-			liveIndices = append(liveIndices, s.msgIdx)
-		}
-	}
-	if len(liveIndices) > maxLive {
-		excess := len(liveIndices) - maxLive
-		for i := 0; i < excess; i++ {
-			if liveIndices[i] != latestTreeMsgIdx {
-				prunable[liveIndices[i]] = true
-			}
-		}
+	var pruneScreenshotIndices []int
+	if len(screenshotImgIndices) > 1 {
+		pruneScreenshotIndices = screenshotImgIndices[:len(screenshotImgIndices)-1]
 	}
 
-	if len(prunable) == 0 {
+	if len(orderedPrunable) == 0 && len(pruneScreenshotIndices) == 0 {
 		return messages, 0
 	}
 
-	// Collect prunable indices in deterministic chronological order.
-	orderedPrunable := make([]int, 0, len(prunable))
-	for idx := range prunable {
-		orderedPrunable = append(orderedPrunable, idx)
-	}
-	sort.Ints(orderedPrunable)
-
-	// Epoch batch quantization for Prompt Cache prefix stability:
-	// unless Force=true, fold in exact multiples of batchSize so prefix stays byte-stable between batches.
-	foldCountTarget := len(orderedPrunable)
-	if !opts.Force && batchSize > 1 {
-		foldCountTarget = (len(orderedPrunable) / batchSize) * batchSize
-	}
-	if foldCountTarget <= 0 {
-		return messages, 0
-	}
-
-	snapByMsgIdx := make(map[int]*parsedBrowserSnapshot, len(treeSnaps))
-	for _, s := range treeSnaps {
-		snapByMsgIdx[s.msgIdx] = s
-	}
-
-	// Clone message slice non-destructively before applying view-only tree folding.
+	// Clone message slice non-destructively before applying view-only folding / image stripping.
 	out := append([]llm.ChatMessage(nil), messages...)
 	folded := 0
-	for i := 0; i < foldCountTarget; i++ {
-		msgIdx := orderedPrunable[i]
+	for _, msgIdx := range orderedPrunable {
 		snap := snapByMsgIdx[msgIdx]
 		if snap == nil {
 			continue
@@ -357,6 +432,13 @@ func PruneBrowserSnapshots(messages []llm.ChatMessage, opts BrowserSnapshotPrune
 		}
 		cp := *out[msgIdx].ToolResult
 		cp.Content = replaced
+		out[msgIdx].ToolResult = &cp
+		folded++
+	}
+	for _, msgIdx := range pruneScreenshotIndices {
+		cp := *out[msgIdx].ToolResult
+		cp.Images = nil
+		cp.Content = formatPrunedBrowserScreenshotContent(cp.Content)
 		out[msgIdx].ToolResult = &cp
 		folded++
 	}
