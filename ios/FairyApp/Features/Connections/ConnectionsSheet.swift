@@ -22,6 +22,7 @@ public struct ConnectionsSheet: View {
     @State private var showAddEmail = false
     @State private var editingEmail: EmailAccountDTO?
     @State private var pendingDeleteEmail: EmailAccountDTO?
+    @State private var togglingEmailIDs: Set<String> = []
     @State private var showAddMCP = false
     @State private var editingMCP: UserMCPServerDTO?
     @State private var pendingDisconnectApp: ConnectorAppDTO?
@@ -335,41 +336,43 @@ public struct ConnectionsSheet: View {
             } else {
                 ForEach(emailAccounts) { account in
                     HStack(spacing: 12) {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(MonochromeTokens.surfaceSecondary)
-                            .frame(width: 36, height: 36)
-                            .overlay(
-                                Image(systemName: "envelope")
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                            )
-
                         Button {
                             editingEmail = account
                         } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(account.primaryTitle)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                                        .lineLimit(1)
-                                    if account.isDefault {
-                                        capabilityPill(FairyL10n.string("connections.email.default_badge", locale: localeCode))
+                            HStack(spacing: 12) {
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(MonochromeTokens.surfaceSecondary)
+                                    .frame(width: 36, height: 36)
+                                    .overlay(
+                                        Image(systemName: "envelope")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(MonochromeTokens.inkPrimary)
+                                    )
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(account.primaryTitle)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(MonochromeTokens.inkPrimary)
+                                            .lineLimit(1)
+                                        if account.isDefault {
+                                            capabilityPill(FairyL10n.string("connections.email.default_badge", locale: localeCode))
+                                        }
+                                        if account.allowPrivateIP {
+                                            capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
+                                        }
                                     }
-                                    if account.allowPrivateIP {
-                                        capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
+                                    HStack(spacing: 5) {
+                                        if account.status == .needsReauth || account.status == .error {
+                                            Circle()
+                                                .fill(emailStatusColor(account.status))
+                                                .frame(width: 6, height: 6)
+                                        }
+                                        Text(Self.emailAccountSubtitle(account, locale: localeCode))
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(emailStatusForeground(account.status))
+                                            .lineLimit(1)
                                     }
-                                }
-                                HStack(spacing: 5) {
-                                    if account.status == .needsReauth || account.status == .error {
-                                        Circle()
-                                            .fill(emailStatusColor(account.status))
-                                            .frame(width: 6, height: 6)
-                                    }
-                                    Text(Self.emailAccountSubtitle(account, locale: localeCode))
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(emailStatusForeground(account.status))
-                                        .lineLimit(1)
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -387,6 +390,7 @@ public struct ConnectionsSheet: View {
                             )
                         )
                         .labelsHidden()
+                        .disabled(togglingEmailIDs.contains(account.id))
                         .accessibilityLabel(account.emailAddress)
 
                         Image(systemName: "chevron.right")
@@ -881,6 +885,9 @@ public struct ConnectionsSheet: View {
 
     private func toggleEmailAccount(_ account: EmailAccountDTO, enabled: Bool) async {
         guard let client = session.apiClient else { return }
+        guard !togglingEmailIDs.contains(account.id) else { return }
+        togglingEmailIDs.insert(account.id)
+        defer { togglingEmailIDs.remove(account.id) }
         do {
             _ = try await client.updateEmailAccount(
                 id: account.id,

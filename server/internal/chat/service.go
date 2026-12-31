@@ -2013,9 +2013,12 @@ func (s *Service) makeUsageHook() agent.UsageHook {
 			msgIDPtr = &trimmed
 		}
 		modID := execCtx.Model.ID
-		callType := protocol.CallTypeChatMain
-		if execCtx.IsScheduled {
-			callType = protocol.CallTypeScheduledRun
+		callType := execCtx.UsageCallType
+		if callType == "" {
+			callType = protocol.CallTypeChatMain
+			if execCtx.IsScheduled {
+				callType = protocol.CallTypeScheduledRun
+			}
 		}
 		entry, err := s.usageSvc.RecordUsage(uCtx, usage.RecordInput{
 			UserID:           execCtx.UserID,

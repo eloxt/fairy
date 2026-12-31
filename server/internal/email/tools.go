@@ -419,7 +419,12 @@ func (p *ToolProvider) Definitions(ctx context.Context, execCtx agent.ExecutionC
 	if !p.hasActiveAccount(ctx, execCtx.UserID) {
 		return nil
 	}
-	return FixedEmailToolDefinitions()
+	base := FixedEmailToolDefinitions()
+	auto := FixedEmailAutomationToolDefinitions()
+	out := make([]llm.ToolDefinition, 0, len(base)+len(auto))
+	out = append(out, base...)
+	out = append(out, auto...)
+	return out
 }
 
 func (p *ToolProvider) Descriptors(ctx context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
@@ -480,6 +485,38 @@ func (p *ToolProvider) Descriptors(ctx context.Context, execCtx agent.ExecutionC
 			d.RunningLabel = "正在发送邮件…"
 			d.ActionLabel = "发送了邮件"
 			d.SearchKeywords = []string{"email", "mail", "send", "reply", "compose", "smtp", "发邮件", "发送邮件", "回复邮件", "写邮件"}
+		case ToolNameEmailAutomationCreate:
+			d.RiskLevel = agent.RiskL1Read
+			d.CapsuleMode = agent.CapsuleModeHidden
+			d.DisplayLabel = "create email trigger"
+			d.RunningLabel = "正在创建邮件触发规则…"
+			d.ActionLabel = "创建了邮件触发规则"
+			d.CompanionTools = []string{ToolNameEmailAutomationList, ToolNameEmailAutomationUpdate}
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "watch", "monitor", "notify", "alert", "邮件触发", "邮件提醒", "监控邮件", "自动提醒", "新邮件"}
+		case ToolNameEmailAutomationList:
+			d.RiskLevel = agent.RiskL1Read
+			d.CapsuleMode = agent.CapsuleModeHidden
+			d.DisplayLabel = "list email triggers"
+			d.RunningLabel = "正在查看邮件触发规则…"
+			d.ActionLabel = "查看了邮件触发规则"
+			d.CompanionTools = []string{ToolNameEmailAutomationCreate, ToolNameEmailAutomationUpdate}
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "list", "邮件触发", "邮件规则", "查看邮件提醒"}
+		case ToolNameEmailAutomationUpdate:
+			d.RiskLevel = agent.RiskL1Read
+			d.CapsuleMode = agent.CapsuleModeHidden
+			d.DisplayLabel = "update email trigger"
+			d.RunningLabel = "正在更新邮件触发规则…"
+			d.ActionLabel = "更新了邮件触发规则"
+			d.CompanionTools = []string{ToolNameEmailAutomationList}
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "update", "pause", "resume", "修改邮件规则", "暂停邮件触发", "恢复邮件触发"}
+		case ToolNameEmailAutomationDelete:
+			d.RiskLevel = agent.RiskL1Read
+			d.CapsuleMode = agent.CapsuleModeHidden
+			d.DisplayLabel = "delete email trigger"
+			d.RunningLabel = "正在删除邮件触发规则…"
+			d.ActionLabel = "删除了邮件触发规则"
+			d.CompanionTools = []string{ToolNameEmailAutomationList}
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "delete", "remove", "删除邮件规则", "取消邮件触发"}
 		}
 		out = append(out, d)
 	}
@@ -531,6 +568,9 @@ func (p *ToolProvider) InspectTool(ctx context.Context, execCtx agent.ExecutionC
 	case ToolNameEmailSend:
 		return p.inspectEmailSend(ctx, execCtx, call)
 	default:
+		if insp, ok := inspectEmailAutomationTool(call); ok {
+			return insp
+		}
 		return agent.ToolCallInspection{}
 	}
 }
@@ -673,6 +713,8 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 			Content: "email_send cannot execute without explicit user approval.",
 			IsError: true,
 		}, nil
+	case ToolNameEmailAutomationCreate, ToolNameEmailAutomationList, ToolNameEmailAutomationUpdate, ToolNameEmailAutomationDelete:
+		return p.executeAutomationTool(ctx, execCtx, call)
 	default:
 		return agent.ToolExecutionResult{
 			Content: fmt.Sprintf("unknown email tool %q", call.Name),

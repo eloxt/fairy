@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -16,7 +17,8 @@ const (
 type SystemEventType string
 
 const (
-	SystemEventScheduleChanged SystemEventType = "schedule_changed"
+	SystemEventScheduleChanged        SystemEventType = "schedule_changed"
+	SystemEventEmailAutomationChanged SystemEventType = "email_automation_changed"
 )
 
 type ScheduleEventAction string
@@ -24,14 +26,36 @@ type ScheduleEventAction string
 const (
 	ScheduleEventCreated ScheduleEventAction = "created"
 	ScheduleEventUpdated ScheduleEventAction = "updated"
+	ScheduleEventPaused  ScheduleEventAction = "paused"
+	ScheduleEventResumed ScheduleEventAction = "resumed"
 	ScheduleEventDeleted ScheduleEventAction = "deleted"
 )
 
 type SystemEventDTO struct {
-	Type       SystemEventType     `json:"type"`
-	Action     ScheduleEventAction `json:"action,omitempty"`
-	ScheduleID string              `json:"schedule_id,omitempty"`
-	Title      string              `json:"title,omitempty"`
+	Type         SystemEventType     `json:"type"`
+	Action       ScheduleEventAction `json:"action,omitempty"`
+	ScheduleID   string              `json:"schedule_id,omitempty"`
+	AutomationID string              `json:"automation_id,omitempty"`
+	Title        string              `json:"title,omitempty"`
+	Reason       string              `json:"reason,omitempty"`
+}
+
+// UnmarshalJSON normalizes legacy "email_automation_created" wire values to
+// type = email_automation_changed, action = created.
+func (s *SystemEventDTO) UnmarshalJSON(data []byte) error {
+	type alias SystemEventDTO
+	var aux alias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if string(aux.Type) == "email_automation_created" {
+		aux.Type = SystemEventEmailAutomationChanged
+		if aux.Action == "" {
+			aux.Action = ScheduleEventCreated
+		}
+	}
+	*s = SystemEventDTO(aux)
+	return nil
 }
 
 type MessageStatus string

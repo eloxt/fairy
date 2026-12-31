@@ -277,6 +277,29 @@ func (d *Dispatcher) NotifyScheduleTriggered(userID, botID, botName, scheduleRun
 	})
 }
 
+func (d *Dispatcher) NotifyEmailAutomationTriggered(userID, botID, botName, automationRunID, messageID, preview string) {
+	if d == nil || !d.active {
+		return
+	}
+	collapseID := ""
+	if strings.TrimSpace(automationRunID) != "" {
+		collapseID = "email_auto:" + strings.TrimSpace(automationRunID)
+	}
+	d.Enqueue(Notification{
+		UserID:     userID,
+		EventType:  EventEmailAutomationTriggered,
+		BotID:      botID,
+		BotName:    botName,
+		MessageID:  messageID,
+		Title:      resolvePushTitleForLocale(botName, protocol.DefaultLocale),
+		Body:       formatEmailAutomationPushBody(preview, protocol.DefaultLocale),
+		CollapseID: collapseID,
+		renderForLocale: func(locale string) (string, string) {
+			return resolvePushTitleForLocale(botName, locale), formatEmailAutomationPushBody(preview, locale)
+		},
+	})
+}
+
 func (d *Dispatcher) NotifyRunFinished(userID, botID, botName, runID, messageID, summary string) {
 	if d == nil || !d.active {
 		return

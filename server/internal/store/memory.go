@@ -82,6 +82,10 @@ type memState struct {
 	pushTokens           map[string]UserPushToken      // key: id
 	emailAccounts        map[string]UserEmailAccount   // key: id
 	emailSendReceipts    map[string]EmailSendReceipt   // key: operation_id
+	emailFolderCursors   map[string]EmailFolderCursor  // key: id
+	emailAutomations     map[string]EmailAutomation    // key: id
+	emailAutomationRuns  map[string]EmailAutomationRun // key: id
+	emailRunDedupe       map[string]string             // key: automationID|uidValidity|emailUID -> runID
 }
 
 func newMemState() *memState {
@@ -168,6 +172,10 @@ func newMemState() *memState {
 		pushTokens:           make(map[string]UserPushToken),
 		emailAccounts:        make(map[string]UserEmailAccount),
 		emailSendReceipts:    make(map[string]EmailSendReceipt),
+		emailFolderCursors:   make(map[string]EmailFolderCursor),
+		emailAutomations:     make(map[string]EmailAutomation),
+		emailAutomationRuns:  make(map[string]EmailAutomationRun),
+		emailRunDedupe:       make(map[string]string),
 	}
 }
 
@@ -213,6 +221,10 @@ func (s *memState) clone() *memState {
 		pushTokens:           make(map[string]UserPushToken, len(s.pushTokens)),
 		emailAccounts:        make(map[string]UserEmailAccount, len(s.emailAccounts)),
 		emailSendReceipts:    make(map[string]EmailSendReceipt, len(s.emailSendReceipts)),
+		emailFolderCursors:   make(map[string]EmailFolderCursor, len(s.emailFolderCursors)),
+		emailAutomations:     make(map[string]EmailAutomation, len(s.emailAutomations)),
+		emailAutomationRuns:  make(map[string]EmailAutomationRun, len(s.emailAutomationRuns)),
+		emailRunDedupe:       make(map[string]string, len(s.emailRunDedupe)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -361,6 +373,18 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.emailSendReceipts {
 		cp.emailSendReceipts[k] = cloneEmailSendReceipt(v)
+	}
+	for k, v := range s.emailFolderCursors {
+		cp.emailFolderCursors[k] = cloneEmailFolderCursor(v)
+	}
+	for k, v := range s.emailAutomations {
+		cp.emailAutomations[k] = cloneEmailAutomation(v)
+	}
+	for k, v := range s.emailAutomationRuns {
+		cp.emailAutomationRuns[k] = cloneEmailAutomationRun(v)
+	}
+	for k, v := range s.emailRunDedupe {
+		cp.emailRunDedupe[k] = v
 	}
 	return cp
 }

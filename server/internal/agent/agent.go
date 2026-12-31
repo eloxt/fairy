@@ -42,6 +42,7 @@ type ExecutionContext struct {
 	Model               store.Model
 	IsScheduled         bool
 	Unattended          bool
+	UsageCallType       protocol.UsageCallType
 	SilentIfNoChange    bool
 	AllowClientTools    bool
 	ClientInstanceID    string
@@ -864,9 +865,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 		}
 		modelID := execCtx.Model.ID
-		callType := protocol.CallTypeChatMain
-		if execCtx.IsScheduled {
-			callType = protocol.CallTypeScheduledRun
+		callType := execCtx.UsageCallType
+		if callType == "" {
+			callType = protocol.CallTypeChatMain
+			if execCtx.IsScheduled {
+				callType = protocol.CallTypeScheduledRun
+			}
 		}
 		emit(protocol.SSEEventUsage, protocol.SSEUsagePayload{
 			ModelID:          &modelID,

@@ -4523,6 +4523,23 @@
         }
       }
     },
+    "connections.email.clear_smtp_password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear custom SMTP password (reuse primary password)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除独立 SMTP 密码（恢复复用主密码）"
+          }
+        }
+      }
+    },
     "connections.email.default_badge": {
       "extractionState": "manual",
       "localizations": {
@@ -4723,6 +4740,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "IMAP 端口"
+          }
+        }
+      }
+    },
+    "connections.email.imap_tls": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IMAP Security"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IMAP 加密模式"
           }
         }
       }
@@ -4961,6 +4995,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "SMTP 端口"
+          }
+        }
+      }
+    },
+    "connections.email.smtp_tls": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SMTP Security"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SMTP 加密模式"
           }
         }
       }
@@ -5781,6 +5832,482 @@
         }
       }
     },
+    "email_automations.connect_email_action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect Email"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往连接邮箱"
+          }
+        }
+      }
+    },
+    "email_automations.connect_email_prompt": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect an email account to enable automatic email triggers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "绑定邮箱后即可启用新邮件自动提醒"
+          }
+        }
+      }
+    },
+    "email_automations.delete_action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Email Trigger"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除邮件规则"
+          }
+        }
+      }
+    },
+    "email_automations.delete_message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This assistant will stop watching for matching incoming emails. You can recreate it in chat anytime."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除后该助手将不再监控此类新邮件，可随时通过对话重新创建。"
+          }
+        }
+      }
+    },
+    "email_automations.delete_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete \"{{title}}\"?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除「{{title}}」？"
+          }
+        }
+      }
+    },
+    "email_automations.editor.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Email Trigger"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑邮件触发规则"
+          }
+        }
+      }
+    },
+    "email_automations.empty": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No email triggers yet. Ask this assistant in chat to watch for specific incoming emails."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无邮件触发规则。直接在对话中告诉助手需要关注哪些新邮件即可创建。"
+          }
+        }
+      }
+    },
+    "email_automations.field.account": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mailbox"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "监控邮箱"
+          }
+        }
+      }
+    },
+    "email_automations.field.condition_prompt": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Semantic Condition"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "智能语义条件"
+          }
+        }
+      }
+    },
+    "email_automations.field.condition_prompt_placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optional natural-language condition to evaluate"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可选：用自然语言描述额外触发条件"
+          }
+        }
+      }
+    },
+    "email_automations.field.folder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "监控文件夹"
+          }
+        }
+      }
+    },
+    "email_automations.field.from_filters": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From Filters"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发件人过滤"
+          }
+        }
+      }
+    },
+    "email_automations.field.from_filters_placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comma-separated addresses or domains, e.g. @vip.com"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多个地址或域名用逗号分隔，如 @vip.com"
+          }
+        }
+      }
+    },
+    "email_automations.field.instruction": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instruction"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "触发指令"
+          }
+        }
+      }
+    },
+    "email_automations.field.silent_if_no_change": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stay silent if nothing actionable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无重要变动时静默"
+          }
+        }
+      }
+    },
+    "email_automations.field.subject_contains": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subject Keywords"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主题关键词"
+          }
+        }
+      }
+    },
+    "email_automations.field.subject_contains_placeholder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comma-separated keywords, e.g. invoice, receipt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "多个关键词用逗号分隔，如 发票, 账单"
+          }
+        }
+      }
+    },
+    "email_automations.field.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rule Title"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "规则名称"
+          }
+        }
+      }
+    },
+    "email_automations.pause_badge.account_error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused (account)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮箱异常已暂停"
+          }
+        }
+      }
+    },
+    "email_automations.pause_badge.consecutive_failures": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused (errors)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连续失败已暂停"
+          }
+        }
+      }
+    },
+    "email_automations.pause_badge.unread_spend_guard": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-paused (unread)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连续未读已自动暂停"
+          }
+        }
+      }
+    },
+    "email_automations.pause_banner.account_error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The linked email account is disabled or needs re-authentication. Fix the connection to resume."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联邮箱当前已停用或需重新授权，修复邮箱连接后即可恢复。"
+          }
+        }
+      }
+    },
+    "email_automations.pause_banner.consecutive_failures": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-paused after repeated execution failures. Verify your email connection and resume."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该规则连续多次执行失败，系统已自动暂停。检查邮箱连接后可重新启用。"
+          }
+        }
+      }
+    },
+    "email_automations.pause_banner.unread_spend_guard": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-paused after multiple consecutive unread notifications to avoid unnecessary spend."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "该规则连续多次触发后消息未被查看，系统已自动暂停以节省额度。"
+          }
+        }
+      }
+    },
+    "email_automations.resume_now": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复监控"
+          }
+        }
+      }
+    },
+    "email_automations.summary.all_in_folder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Watching all new mail in {{folder}}"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "监控 {{folder}} 全部新邮件"
+          }
+        }
+      }
+    },
+    "email_automations.summary.from": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发件人:"
+          }
+        }
+      }
+    },
+    "email_automations.summary.subject": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subject:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主题含:"
+          }
+        }
+      }
+    },
     "error.code.ERR_ACCOUNT_DISABLED": {
       "extractionState": "manual",
       "localizations": {
@@ -6355,6 +6882,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "发生未知错误，请稍后重试。"
+          }
+        }
+      }
+    },
+    "inspector.reminders.section.email_triggers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Email Triggers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮件触发"
+          }
+        }
+      }
+    },
+    "inspector.reminders.section.scheduled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scheduled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "定时提醒"
           }
         }
       }
@@ -8756,6 +9317,295 @@
         }
       }
     },
+    "system_event.email_automation.changed_fallback": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Email rule updated"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "邮件规则已变更"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.created": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Created email rule \"{{title}}\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已创建邮件规则「{{title}}」"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.created_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Created email rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已创建邮件规则"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.deleted": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted email rule \"{{title}}\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除邮件规则「{{title}}」"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.deleted_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deleted email rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已删除邮件规则"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_account": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused email rule \"{{title}}\" due to email account issue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停邮件规则「{{title}}」（邮箱账号异常）"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_account_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused email rule due to email account issue"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停邮件规则（邮箱账号异常）"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_failures": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-paused email rule \"{{title}}\" after consecutive failures"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已自动暂停邮件规则「{{title}}」（连续失败过多）"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_failures_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-paused email rule after consecutive failures"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已自动暂停邮件规则（连续失败过多）"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_manual": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused email rule \"{{title}}\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停邮件规则「{{title}}」"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_manual_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused email rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停邮件规则"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_unread": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-paused email rule \"{{title}}\" after consecutive unread triggers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已自动暂停邮件规则「{{title}}」（连续多次未读）"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.paused_unread_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-paused email rule after consecutive unread triggers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已自动暂停邮件规则（连续多次未读）"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.resumed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resumed email rule \"{{title}}\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复邮件规则「{{title}}」"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.resumed_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resumed email rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已恢复邮件规则"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.updated": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated email rule \"{{title}}\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已更新邮件规则「{{title}}」"
+          }
+        }
+      }
+    },
+    "system_event.email_automation.updated_untitled": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updated email rule"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已更新邮件规则"
+          }
+        }
+      }
+    },
     "system_event.schedule.changed_fallback": {
       "extractionState": "manual",
       "localizations": {
@@ -9398,6 +10248,74 @@
           "stringUnit": {
             "state": "translated",
             "value": "写入剪贴板"
+          }
+        }
+      }
+    },
+    "tool.title.email_automation_create": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create email trigger"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "创建邮件触发规则"
+          }
+        }
+      }
+    },
+    "tool.title.email_automation_delete": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete email trigger"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除邮件触发规则"
+          }
+        }
+      }
+    },
+    "tool.title.email_automation_list": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "List email triggers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看邮件触发规则"
+          }
+        }
+      }
+    },
+    "tool.title.email_automation_update": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update email trigger"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新邮件触发规则"
           }
         }
       }
@@ -10520,57 +11438,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "说话时间太短"
-          }
-        }
-      }
-    },
-    "connections.email.imap_tls": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "IMAP Security"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "IMAP 加密模式"
-          }
-        }
-      }
-    },
-    "connections.email.smtp_tls": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "SMTP Security"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "SMTP 加密模式"
-          }
-        }
-      }
-    },
-    "connections.email.clear_smtp_password": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Clear custom SMTP password (reuse primary password)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "清除独立 SMTP 密码（恢复复用主密码）"
           }
         }
       }

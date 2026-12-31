@@ -91,12 +91,14 @@ public struct EmailAccountFormSheet: View {
                 isEditingExisting: existing != nil,
                 initialPresetID: initialPresetID,
                 initialSnapshot: EmailFormPresetGuard.ServerSnapshot(
+                    username: existing?.username ?? "",
                     imapHost: initialIMAPHost,
                     imapPort: initialIMAPPort,
                     imapTLSMode: initialIMAPTLS,
                     smtpHost: initialSMTPHost,
                     smtpPort: initialSMTPPort,
-                    smtpTLSMode: initialSMTPTLS
+                    smtpTLSMode: initialSMTPTLS,
+                    smtpUsername: existing?.smtpUsername ?? ""
                 )
             )
         )
@@ -104,12 +106,14 @@ public struct EmailAccountFormSheet: View {
 
     private var currentServerSnapshot: EmailFormPresetGuard.ServerSnapshot {
         EmailFormPresetGuard.ServerSnapshot(
+            username: username,
             imapHost: imapHost,
             imapPort: imapPort,
             imapTLSMode: imapTLSMode,
             smtpHost: smtpHost,
             smtpPort: smtpPort,
-            smtpTLSMode: smtpTLSMode
+            smtpTLSMode: smtpTLSMode,
+            smtpUsername: smtpUsername
         )
     }
 
@@ -270,6 +274,11 @@ public struct EmailAccountFormSheet: View {
 
                 Section {
                     Toggle(FairyL10n.string("connections.email.send_enabled", locale: localeCode), isOn: $sendEnabled)
+                        .onChange(of: sendEnabled) { _, newValue in
+                            if !newValue {
+                                clearSMTPPassword = false
+                            }
+                        }
                     Toggle(FairyL10n.string("connections.email.set_default", locale: localeCode), isOn: $isDefault)
 
                     DisclosureGroup(
@@ -279,6 +288,9 @@ public struct EmailAccountFormSheet: View {
                         TextField(FairyL10n.string("connections.email.username", locale: localeCode), text: $username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .onChange(of: username) { _, _ in
+                                presetGuard.handleServerFieldChange(current: currentServerSnapshot)
+                            }
 
                         TextField(FairyL10n.string("connections.email.imap_host", locale: localeCode), text: $imapHost)
                             .textInputAutocapitalization(.never)
@@ -328,6 +340,9 @@ public struct EmailAccountFormSheet: View {
                             TextField(FairyL10n.string("connections.email.smtp_username", locale: localeCode), text: $smtpUsername)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
+                                .onChange(of: smtpUsername) { _, _ in
+                                    presetGuard.handleServerFieldChange(current: currentServerSnapshot)
+                                }
 
                             HStack(spacing: 8) {
                                 Group {
@@ -520,11 +535,12 @@ public struct EmailAccountFormSheet: View {
         let cleanIMAPHost = imapHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSMTPHost = sendEnabled ? smtpHost.trimmingCharacters(in: .whitespacesAndNewlines) : ""
         let cleanSMTPUser = sendEnabled ? smtpUsername.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-        let cleanSMTPPass = (sendEnabled && !clearSMTPPassword) ? smtpPassword : ""
+        let effectiveClearSMTP = sendEnabled && clearSMTPPassword
+        let cleanSMTPPass = (sendEnabled && !effectiveClearSMTP) ? smtpPassword : ""
 
         do {
             if let existing {
-                if !clearSMTPPassword {
+                if !effectiveClearSMTP {
                     let testRes = try await client.testEmailAccountConfig(
                         TestEmailAccountRequest(
                             accountID: existing.id,
@@ -567,7 +583,7 @@ public struct EmailAccountFormSheet: View {
                         smtpTLSMode: smtpTLSMode,
                         smtpUsername: sendEnabled ? cleanSMTPUser : "",
                         smtpPassword: cleanSMTPPass.isEmpty ? nil : cleanSMTPPass,
-                        clearSMTPPassword: clearSMTPPassword ? true : nil,
+                        clearSMTPPassword: effectiveClearSMTP ? true : nil,
                         allowPrivateIP: allowPrivateIP,
                         isDefault: isDefault
                     )

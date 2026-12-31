@@ -72,6 +72,7 @@ type App struct {
 	AttachmentSvc     *attachment.Service
 	ConnectorSvc      *connector.Service
 	EmailSvc          *email.Service
+	EmailPoller       *email.Poller
 	WebToolsSvc       *webtools.Service
 	ClientToolsHub    *clienttools.Hub
 	AuthSvc           *auth.Service
@@ -355,6 +356,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		}()
 	}
 	chatSvc.SetPushDispatcher(pushDispatcher)
+	emailSvc.SetSystemEventPoster(chatSvc)
+	emailGate := email.NewRouterSemanticGate(st, router, usageSvc)
+	emailFunnel := email.NewFunnelEngine(emailSvc, st, emailGate, chatSvc, pushDispatcher)
+	emailPoller := email.NewPoller(emailSvc, st, emailFunnel, email.WithPollerLogger(logger))
 
 	var hubOpts clienttools.HubOptions
 	if opts.ClientToolsHubOpts != nil {
@@ -429,6 +434,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		return err
 	})
 	bgWorker.SetScheduler(schedulerSvc.Run)
+	bgWorker.SetEmailPoller(emailPoller.Run)
 	adminSvc.SetOverflowStatsProvider(func(sCtx context.Context) (*protocol.ToolOverflowStatsDTO, error) {
 		stStats, sErr := st.GetToolOverflowStats(sCtx)
 		if sErr != nil {
@@ -490,6 +496,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		AttachmentSvc:     attSvc,
 		ConnectorSvc:      connectorSvc,
 		EmailSvc:          emailSvc,
+		EmailPoller:       emailPoller,
 		WebToolsSvc:       webToolsSvc,
 		ClientToolsHub:    clientToolsHub,
 		AuthSvc:           authSvc,

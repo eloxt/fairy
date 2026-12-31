@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/mail"
 	"sort"
 	"strings"
 	"time"
@@ -697,3 +698,277 @@ func (c *MailClient) SendEmail(ctx context.Context, creds MailCredentials, msg O
 }
 
 var ErrEmailNotFound = errors.New("email message not found")
+
+// PolledEmailMessage is a newly arrived email fetched during incremental IMAP polling.
+type PolledEmailMessage struct {
+	UID           uint32                 `json:"uid"`
+	Folder        string                 `json:"folder"`
+	Subject       string                 `json:"subject"`
+	From          string                 `json:"from"`
+	FromAddress   string                 `json:"from_address"`
+	To            []string               `json:"to,omitempty"`
+	Cc            []string               `json:"cc,omitempty"`
+	Date          *time.Time             `json:"date,omitempty"`
+	MessageID     string                 `json:"message_id,omitempty"`
+	AutoSubmitted string                 `json:"auto_submitted,omitempty"`
+	Precedence    string                 `json:"precedence,omitempty"`
+	BodyText      string                 `json:"body_text"`
+	FreshBody     string                 `json:"fresh_body,omitempty"`
+	Truncated     bool                   `json:"truncated,omitempty"`
+	Attachments   []ParsedAttachmentMeta `json:"attachments,omitempty"`
+}
+
+// FolderPollSnapshot captures the IMAP folder state and any newly arrived messages after lastSeenUID.
+type FolderPollSnapshot struct {
+	UIDValidity        uint32
+	UIDNext            uint32
+	BaselineUID        int64
+	BaselineReset      bool
+	HighestObservedUID int64
+	HasMore            bool
+	Messages           []PolledEmailMessage
+}
+
+// PollFolder implements UIDNEXT-1 baseline initialization and incremental UID fetching.
+// When initialized == false or UIDVALIDITY has changed, it establishes a fresh baseline at
+// UIDNEXT-1 (never replaying historical messages) and returns zero messages.
+func (c *MailClient) PollFolder(
+	ctx context.Context,
+	creds MailCredentials,
+	folder string,
+	initialized bool,
+	prevUIDValidity int64,
+	lastSeenUID int64,
+	maxBatch int,
+) (FolderPollSnapshot, error) {
+	cleanFolder := strings.TrimSpace(folder)
+	if cleanFolder == "" {
+		cleanFolder = "INBOX"
+	}
+	if maxBatch <= 0 {
+		maxBatch = 25
+	}
+
+	client, cleanup, err := c.openIMAP(ctx, creds)
+	if err != nil {
+		return FolderPollSnapshot{}, err
+	}
+	defer func() {
+		_ = client.Logout().Wait()
+		cleanup()
+	}()
+
+	sel, err := client.Select(cleanFolder, &imap.SelectOptions{ReadOnly: true}).Wait()
+	if err != nil {
+		return FolderPollSnapshot{}, fmt.Errorf("imap select %q: %w", cleanFolder, err)
+	}
+
+	uidValidity := sel.UIDValidity
+	uidNext := uint32(sel.UIDNext)
+	computeBaseline := func() (int64, error) {
+		if uidNext > 0 {
+			return int64(uidNext) - 1, nil
+		}
+		// Fallback when server omits UIDNEXT: find max existing UID without fetching bodies.
+		sd, sErr := client.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
+		if sErr != nil {
+			return 0, nil
+		}
+		var maxU imap.UID
+		for _, u := range sd.AllUIDs() {
+			if u > maxU {
+				maxU = u
+			}
+		}
+		return int64(maxU), nil
+	}
+
+	// First sync or UIDVALIDITY changed: anchor strictly at UIDNEXT-1, zero historical replay.
+	if !initialized || (prevUIDValidity > 0 && uint32(prevUIDValidity) != uidValidity) {
+		base, bErr := computeBaseline()
+		if bErr != nil {
+			return FolderPollSnapshot{}, bErr
+		}
+		return FolderPollSnapshot{
+			UIDValidity:        uidValidity,
+			UIDNext:            uidNext,
+			BaselineUID:        base,
+			BaselineReset:      true,
+			HighestObservedUID: base,
+		}, nil
+	}
+
+	// Fast path: UIDNEXT did not advance beyond lastSeenUID.
+	if uidNext > 0 && int64(uidNext)-1 <= lastSeenUID {
+		return FolderPollSnapshot{
+			UIDValidity:        uidValidity,
+			UIDNext:            uidNext,
+			BaselineUID:        lastSeenUID,
+			HighestObservedUID: lastSeenUID,
+		}, nil
+	}
+
+	// Search for UIDs strictly greater than lastSeenUID.
+	var rangeSet imap.UIDSet
+	startUID := imap.UID(1)
+	if lastSeenUID >= 0 {
+		startUID = imap.UID(lastSeenUID + 1)
+	}
+	rangeSet.AddRange(startUID, 0)
+	searchData, err := client.UIDSearch(&imap.SearchCriteria{
+		UID: []imap.UIDSet{rangeSet},
+	}, nil).Wait()
+	if err != nil {
+		return FolderPollSnapshot{}, fmt.Errorf("imap poll uid search: %w", err)
+	}
+
+	rawUIDs := searchData.AllUIDs()
+	newUIDs := make([]imap.UID, 0, len(rawUIDs))
+	for _, u := range rawUIDs {
+		if int64(u) > lastSeenUID {
+			newUIDs = append(newUIDs, u)
+		}
+	}
+	if len(newUIDs) == 0 {
+		hi := lastSeenUID
+		if uidNext > 0 && int64(uidNext)-1 > hi {
+			hi = int64(uidNext) - 1
+		}
+		return FolderPollSnapshot{
+			UIDValidity:        uidValidity,
+			UIDNext:            uidNext,
+			BaselineUID:        lastSeenUID,
+			HighestObservedUID: hi,
+		}, nil
+	}
+
+	sort.Slice(newUIDs, func(i, j int) bool { return newUIDs[i] < newUIDs[j] })
+	hasMore := false
+	if len(newUIDs) > maxBatch {
+		newUIDs = newUIDs[:maxBatch]
+		hasMore = true
+	}
+
+	// First check sizes to enforce MaxRawEmailBytes before pulling literals.
+	var uidSet imap.UIDSet
+	for _, u := range newUIDs {
+		uidSet.AddNum(u)
+	}
+	sizeMsgs, err := client.Fetch(uidSet, &imap.FetchOptions{UID: true, RFC822Size: true}).Collect()
+	if err != nil {
+		return FolderPollSnapshot{}, fmt.Errorf("imap poll fetch sizes: %w", err)
+	}
+	oversized := make(map[imap.UID]bool)
+	for _, sm := range sizeMsgs {
+		if sm.RFC822Size > MaxRawEmailBytes {
+			oversized[sm.UID] = true
+		}
+	}
+
+	var fetchSet imap.UIDSet
+	fetchCount := 0
+	for _, u := range newUIDs {
+		if !oversized[u] {
+			fetchSet.AddNum(u)
+			fetchCount++
+		}
+	}
+
+	highestUID := lastSeenUID
+	for _, u := range newUIDs {
+		if int64(u) > highestUID {
+			highestUID = int64(u)
+		}
+	}
+	if !hasMore && uidNext > 0 && int64(uidNext)-1 > highestUID {
+		highestUID = int64(uidNext) - 1
+	}
+
+	messages := make([]PolledEmailMessage, 0, fetchCount)
+	if fetchCount > 0 {
+		bodySection := &imap.FetchItemBodySection{Peek: true}
+		fetchCmd := client.Fetch(fetchSet, &imap.FetchOptions{
+			UID:         true,
+			BodySection: []*imap.FetchItemBodySection{bodySection},
+		})
+		for {
+			msg := fetchCmd.Next()
+			if msg == nil {
+				break
+			}
+			var (
+				msgUID uint32
+				raw    []byte
+			)
+			for {
+				item := msg.Next()
+				if item == nil {
+					break
+				}
+				switch v := item.(type) {
+				case imapclient.FetchItemDataUID:
+					msgUID = uint32(v.UID)
+				case imapclient.FetchItemDataBodySection:
+					b, rErr := io.ReadAll(io.LimitReader(v.Literal, MaxRawEmailBytes+1))
+					if rErr == nil && len(b) <= MaxRawEmailBytes {
+						raw = b
+					}
+				}
+			}
+			if msgUID == 0 || int64(msgUID) <= lastSeenUID || len(raw) == 0 {
+				continue
+			}
+			parsed, pErr := ParseMIMEMessage(raw, false)
+			if pErr != nil {
+				continue
+			}
+			fromAddr := extractBareEmailAddress(parsed.From)
+			messages = append(messages, PolledEmailMessage{
+				UID:           msgUID,
+				Folder:        cleanFolder,
+				Subject:       parsed.Subject,
+				From:          parsed.From,
+				FromAddress:   fromAddr,
+				To:            parsed.To,
+				Cc:            parsed.Cc,
+				Date:          parsed.Date,
+				MessageID:     parsed.MessageID,
+				AutoSubmitted: parsed.AutoSubmitted,
+				Precedence:    parsed.Precedence,
+				BodyText:      parsed.BodyText,
+				FreshBody:     parsed.FreshBody,
+				Truncated:     parsed.Truncated,
+				Attachments:   parsed.Attachments,
+			})
+		}
+		if err := fetchCmd.Close(); err != nil {
+			return FolderPollSnapshot{}, fmt.Errorf("imap poll fetch close: %w", err)
+		}
+	}
+
+	sort.Slice(messages, func(i, j int) bool { return messages[i].UID < messages[j].UID })
+	return FolderPollSnapshot{
+		UIDValidity:        uidValidity,
+		UIDNext:            uidNext,
+		BaselineUID:        lastSeenUID,
+		HighestObservedUID: highestUID,
+		HasMore:            hasMore,
+		Messages:           messages,
+	}, nil
+}
+
+func extractBareEmailAddress(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := mail.ParseAddress(trimmed); err == nil && parsed != nil {
+		return strings.ToLower(strings.TrimSpace(parsed.Address))
+	}
+	if start := strings.LastIndex(trimmed, "<"); start >= 0 {
+		if end := strings.Index(trimmed[start:], ">"); end > 1 {
+			return strings.ToLower(strings.TrimSpace(trimmed[start+1 : start+end]))
+		}
+	}
+	return strings.ToLower(trimmed)
+}

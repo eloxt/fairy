@@ -500,6 +500,14 @@ public enum FairyToolLocalizer {
             return "tool.title.email_read"
         case "email_download_attachment":
             return "tool.title.email_download_attachment"
+        case "email_automation_create":
+            return "tool.title.email_automation_create"
+        case "email_automation_list":
+            return "tool.title.email_automation_list"
+        case "email_automation_update":
+            return "tool.title.email_automation_update"
+        case "email_automation_delete":
+            return "tool.title.email_automation_delete"
         case "email_send":
             switch mode {
             case "reply":

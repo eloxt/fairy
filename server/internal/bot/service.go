@@ -637,6 +637,8 @@ func (s *Service) MarkRead(ctx context.Context, userID, botID string, lastReadSe
 			}
 			return markErr
 		}
+		// V4.3 Phase 2 Spend Guard: user reading this bot's conversation resets active email automation unread streaks.
+		_, _ = tx.ResetEmailAutomationUnreadStreakByBot(ctx, userID, botID)
 		dto := updated.ToDTO()
 		payload, _ := json.Marshal(dto)
 		changeSeq, markErr = tx.AppendSyncEvent(ctx, store.SyncEvent{

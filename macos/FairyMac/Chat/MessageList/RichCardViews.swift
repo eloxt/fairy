@@ -179,19 +179,21 @@ public enum ToolApprovalFieldFormatter {
     }
 }
 
-/// V2.16 centered frameless system event line (`12pt` clock icon + localized event description).
+/// V2.16 / V4.3 centered frameless system event line (`12pt` SF Symbol icon + localized event description).
 public struct SystemEventRowSwiftUIView: View {
     public let text: String
+    public let iconName: String
 
-    public init(text: String) {
+    public init(text: String, iconName: String = "clock") {
         self.text = text
+        self.iconName = iconName
     }
 
     public var body: some View {
         let sanitizedText = SystemEventTextSanitizer.stripClockEmojis(text)
         HStack(spacing: 6) {
             Spacer(minLength: 0)
-            Image(systemName: "clock")
+            Image(systemName: iconName)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(FairyTheme.inkMuted)
                 .frame(width: 12, height: 12)
@@ -200,6 +202,7 @@ public struct SystemEventRowSwiftUIView: View {
                 .foregroundStyle(FairyTheme.inkMuted)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
         .padding(.vertical, 4)

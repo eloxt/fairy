@@ -675,12 +675,12 @@ func TestEmailService_CRUD_Tools_ApprovalCancel_And_Idempotency(t *testing.T) {
 		t.Fatalf("TestAccountByID after blank-password PATCH failed: err=%v res=%+v", err, testRes)
 	}
 
-	// Exercise all 5 tools via ToolProvider.
+	// Exercise all 9 tools (5 Phase 1 + 4 Phase 2 automation tools) via ToolProvider.
 	tp := svc.NewToolProvider()
 	execCtx := agent.ExecutionContext{UserID: userID, BotID: botID}
 	defs := tp.Definitions(ctx, execCtx)
-	if len(defs) != 5 {
-		t.Fatalf("expected 5 email tool definitions, got %d", len(defs))
+	if len(defs) != 9 {
+		t.Fatalf("expected 9 email tool definitions, got %d", len(defs))
 	}
 
 	// 1. email_list_folders

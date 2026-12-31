@@ -137,15 +137,22 @@ public enum FairyStatusParser {
     }
 }
 
-/// Formatter for V2.16 `role == .systemEvent` messages (e.g. `schedule_changed`).
+/// Formatter for V2.16+ `role == .systemEvent` messages (`schedule_changed` & `email_automation_changed`).
 public enum SystemEventFormatter {
+    public static func systemImageName(for message: MessageDTO) -> String {
+        if message.role == .systemEvent, message.systemEvent?.type == .emailAutomationChanged {
+            return "envelope"
+        }
+        return "clock"
+    }
+
     public static func displayText(for message: MessageDTO, locale: String? = nil) -> String {
         guard message.role == .systemEvent, let event = message.systemEvent else {
             return message.content
         }
+        let title = (event.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
         switch event.type {
         case .scheduleChanged:
-            let title = (event.title?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             switch event.action {
             case .created:
                 if let title {
@@ -162,9 +169,60 @@ public enum SystemEventFormatter {
                     return FairyL10n.string("system_event.schedule.deleted", locale: locale, args: ["title": title])
                 }
                 return FairyL10n.string("system_event.schedule.deleted_untitled", locale: locale)
-            case .unknown, nil:
+            case .paused, .resumed, .unknown, nil:
                 return message.content.isEmpty
                     ? FairyL10n.string("system_event.schedule.changed_fallback", locale: locale)
+                    : message.content
+            }
+        case .emailAutomationChanged:
+            let reason = (event.reason ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch event.action {
+            case .created:
+                if let title {
+                    return FairyL10n.string("system_event.email_automation.created", locale: locale, args: ["title": title])
+                }
+                return FairyL10n.string("system_event.email_automation.created_untitled", locale: locale)
+            case .updated:
+                if let title {
+                    return FairyL10n.string("system_event.email_automation.updated", locale: locale, args: ["title": title])
+                }
+                return FairyL10n.string("system_event.email_automation.updated_untitled", locale: locale)
+            case .deleted:
+                if let title {
+                    return FairyL10n.string("system_event.email_automation.deleted", locale: locale, args: ["title": title])
+                }
+                return FairyL10n.string("system_event.email_automation.deleted_untitled", locale: locale)
+            case .resumed:
+                if let title {
+                    return FairyL10n.string("system_event.email_automation.resumed", locale: locale, args: ["title": title])
+                }
+                return FairyL10n.string("system_event.email_automation.resumed_untitled", locale: locale)
+            case .paused:
+                switch reason {
+                case "unread_spend_guard":
+                    if let title {
+                        return FairyL10n.string("system_event.email_automation.paused_unread", locale: locale, args: ["title": title])
+                    }
+                    return FairyL10n.string("system_event.email_automation.paused_unread_untitled", locale: locale)
+                case "consecutive_failures":
+                    if let title {
+                        return FairyL10n.string("system_event.email_automation.paused_failures", locale: locale, args: ["title": title])
+                    }
+                    return FairyL10n.string("system_event.email_automation.paused_failures_untitled", locale: locale)
+                case "account_error":
+                    if let title {
+                        return FairyL10n.string("system_event.email_automation.paused_account", locale: locale, args: ["title": title])
+                    }
+                    return FairyL10n.string("system_event.email_automation.paused_account_untitled", locale: locale)
+                default:
+                    if let title {
+                        return FairyL10n.string("system_event.email_automation.paused_manual", locale: locale, args: ["title": title])
+                    }
+                    return FairyL10n.string("system_event.email_automation.paused_manual_untitled", locale: locale)
+                }
+            case .unknown, nil:
+                return message.content.isEmpty
+                    ? FairyL10n.string("system_event.email_automation.changed_fallback", locale: locale)
                     : message.content
             }
         case .unknown:

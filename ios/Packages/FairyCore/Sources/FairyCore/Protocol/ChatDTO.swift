@@ -27,11 +27,13 @@ public enum MessageRole: FairyWireEnum {
 
 public enum SystemEventType: FairyWireEnum {
     case scheduleChanged
+    case emailAutomationChanged
     case unknown(String)
 
     public init(wireValue: String) {
         switch wireValue {
         case "schedule_changed": self = .scheduleChanged
+        case "email_automation_changed", "email_automation_created": self = .emailAutomationChanged
         default: self = .unknown(wireValue)
         }
     }
@@ -39,6 +41,7 @@ public enum SystemEventType: FairyWireEnum {
     public var rawValue: String {
         switch self {
         case .scheduleChanged: return "schedule_changed"
+        case .emailAutomationChanged: return "email_automation_changed"
         case .unknown(let value): return value
         }
     }
@@ -48,6 +51,8 @@ public enum ScheduleEventAction: FairyWireEnum {
     case created
     case updated
     case deleted
+    case paused
+    case resumed
     case unknown(String)
 
     public init(wireValue: String) {
@@ -55,6 +60,8 @@ public enum ScheduleEventAction: FairyWireEnum {
         case "created": self = .created
         case "updated": self = .updated
         case "deleted": self = .deleted
+        case "paused": self = .paused
+        case "resumed": self = .resumed
         default: self = .unknown(wireValue)
         }
     }
@@ -64,6 +71,8 @@ public enum ScheduleEventAction: FairyWireEnum {
         case .created: return "created"
         case .updated: return "updated"
         case .deleted: return "deleted"
+        case .paused: return "paused"
+        case .resumed: return "resumed"
         case .unknown(let value): return value
         }
     }
@@ -73,25 +82,49 @@ public struct SystemEventDTO: Sendable, Codable, Equatable {
     public let type: SystemEventType
     public let action: ScheduleEventAction?
     public let scheduleID: String?
+    public let automationID: String?
     public let title: String?
+    public let reason: String?
 
     enum CodingKeys: String, CodingKey {
         case type
         case action
         case scheduleID = "schedule_id"
+        case automationID = "automation_id"
         case title
+        case reason
     }
 
     public init(
         type: SystemEventType,
         action: ScheduleEventAction? = nil,
         scheduleID: String? = nil,
-        title: String? = nil
+        automationID: String? = nil,
+        title: String? = nil,
+        reason: String? = nil
     ) {
         self.type = type
         self.action = action
         self.scheduleID = scheduleID
+        self.automationID = automationID
         self.title = title
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawType = try c.decode(String.self, forKey: .type)
+        self.type = SystemEventType(wireValue: rawType)
+        let decodedAction = try c.decodeIfPresent(ScheduleEventAction.self, forKey: .action)
+        if rawType == "email_automation_created" && decodedAction == nil {
+            self.action = .created
+        } else {
+            self.action = decodedAction
+        }
+        self.scheduleID = try c.decodeIfPresent(String.self, forKey: .scheduleID)
+        self.automationID = try c.decodeIfPresent(String.self, forKey: .automationID)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
     }
 }
 
@@ -1081,6 +1114,7 @@ public enum UserEventType: FairyWireEnum {
     case scheduleUpdated
     case scheduleTriggered
     case scheduledSendUpdated
+    case emailAutomationUpdated
     case desktopDevicesChanged
     case unknown(String)
 
@@ -1101,6 +1135,7 @@ public enum UserEventType: FairyWireEnum {
         case "schedule_updated": self = .scheduleUpdated
         case "schedule_triggered": self = .scheduleTriggered
         case "scheduled_send_updated": self = .scheduledSendUpdated
+        case "email_automation_updated": self = .emailAutomationUpdated
         case "desktop_devices_changed": self = .desktopDevicesChanged
         default: self = .unknown(wireValue)
         }
@@ -1123,6 +1158,7 @@ public enum UserEventType: FairyWireEnum {
         case .scheduleUpdated: return "schedule_updated"
         case .scheduleTriggered: return "schedule_triggered"
         case .scheduledSendUpdated: return "scheduled_send_updated"
+        case .emailAutomationUpdated: return "email_automation_updated"
         case .desktopDevicesChanged: return "desktop_devices_changed"
         case .unknown(let value): return value
         }

@@ -633,6 +633,7 @@ type Store interface {
 	// V4.3 Phase 1: Hosted email accounts and send idempotency receipts.
 	CreateEmailAccount(ctx context.Context, acct UserEmailAccount) (UserEmailAccount, error)
 	GetEmailAccountByID(ctx context.Context, userID, accountID string) (UserEmailAccount, error)
+	GetEmailAccountByIDInternal(ctx context.Context, accountID string) (UserEmailAccount, error)
 	ListEmailAccounts(ctx context.Context, userID string) ([]UserEmailAccount, error)
 	UpdateEmailAccount(ctx context.Context, acct UserEmailAccount) (UserEmailAccount, error)
 	UpdateEmailAccountStatus(ctx context.Context, userID, accountID string, status protocol.EmailAccountStatus, lastError string, consecutiveFailures int, testedAt *time.Time) error
@@ -640,4 +641,21 @@ type Store interface {
 	EnsureDefaultEmailAccount(ctx context.Context, userID, preferredAccountID string) error
 	TryBeginEmailSendReceipt(ctx context.Context, receipt EmailSendReceipt) (EmailSendReceipt, bool, error)
 	FinishEmailSendReceipt(ctx context.Context, operationID string, status EmailSendReceiptStatus, errorMsg string) error
+
+	// V4.3 Phase 2: IMAP folder polling cursors, email automations, and deduplicated runs.
+	EnsureEmailFolderCursor(ctx context.Context, accountID, folder string, nextPollAt time.Time, pollIntervalSec int) (EmailFolderCursor, error)
+	ClaimDueEmailFolderCursors(ctx context.Context, workerID string, now time.Time, lockDuration time.Duration, limit int) ([]EmailFolderCursor, error)
+	UpdateEmailFolderCursor(ctx context.Context, cursor EmailFolderCursor) error
+	CreateEmailAutomation(ctx context.Context, rule EmailAutomation) (EmailAutomation, error)
+	GetEmailAutomation(ctx context.Context, userID, automationID string) (EmailAutomation, error)
+	ListEmailAutomations(ctx context.Context, filter EmailAutomationFilter) ([]EmailAutomation, error)
+	ListActiveEmailAutomationsByAccountFolder(ctx context.Context, accountID, folder string) ([]EmailAutomation, error)
+	UpdateEmailAutomation(ctx context.Context, rule EmailAutomation) (EmailAutomation, error)
+	DeleteEmailAutomation(ctx context.Context, userID, automationID string) (EmailAutomation, error)
+	CountActiveEmailAutomationsByUser(ctx context.Context, userID string) (int, error)
+	TryCreateEmailAutomationRun(ctx context.Context, run EmailAutomationRun) (EmailAutomationRun, bool, error)
+	FinishEmailAutomationRun(ctx context.Context, run EmailAutomationRun) error
+	ResetEmailAutomationUnreadStreakByBot(ctx context.Context, userID, botID string) (int64, error)
+	PauseActiveEmailAutomationsByAccount(ctx context.Context, userID, accountID string, reason protocol.EmailAutomationPauseReason) ([]EmailAutomation, error)
+	PruneOldEmailAutomationRuns(ctx context.Context, cutoff time.Time) (int64, error)
 }

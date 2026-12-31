@@ -47,6 +47,7 @@ type Worker struct {
 	approvalExpire     func(context.Context, time.Time) error
 	scheduleReclaim    func(context.Context, time.Time) error
 	schedulerRun       func(context.Context)
+	emailPollerRun     func(context.Context)
 	logger             *slog.Logger
 	pollInterval       time.Duration
 	nowFn              func() time.Time
@@ -98,6 +99,10 @@ func (w *Worker) SetScheduleReclaim(fn func(context.Context, time.Time) error) {
 
 func (w *Worker) SetScheduler(fn func(context.Context)) {
 	w.schedulerRun = fn
+}
+
+func (w *Worker) SetEmailPoller(fn func(context.Context)) {
+	w.emailPollerRun = fn
 }
 
 func (w *Worker) SetSleepConsolidator(sc *memory.SleepConsolidator) {
@@ -163,6 +168,13 @@ func (w *Worker) Run(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			w.schedulerRun(ctx)
+		}()
+	}
+	if w.emailPollerRun != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.emailPollerRun(ctx)
 		}()
 	}
 	defer wg.Wait()
