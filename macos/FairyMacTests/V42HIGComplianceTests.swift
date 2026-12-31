@@ -374,6 +374,17 @@ final class V42HIGComplianceTests: XCTestCase {
             "Clamped Settings window must stay inside visibleFrame.maxY"
         )
 
+        // [P2-R2-2] Ultra-short screen (visible.height < targetFrameSize.height) clamps height and keeps titlebar inside visible.maxY.
+        let ultraShortVisible = CGRect(x: 0, y: 40, width: 1440, height: 400)
+        let ultraShortClamped = SettingsWindowController.clampedTopLeftAnchoredFrame(
+            oldFrame: NSRect(x: 160, y: 120, width: 560, height: 320),
+            targetFrameSize: NSSize(width: 560, height: 620),
+            visibleFrame: ultraShortVisible
+        )
+        XCTAssertLessThanOrEqual(ultraShortClamped.height, ultraShortVisible.height)
+        XCTAssertLessThanOrEqual(ultraShortClamped.maxY, ultraShortVisible.maxY)
+        XCTAssertGreaterThanOrEqual(ultraShortClamped.minY, ultraShortVisible.minY)
+
         // [P1-5] Zero-restart bilingual hot-switch updates window.title & all 5 toolbar items WITHOUT remounting rootView.
         settingsWC.selectTab(.account, animated: false)
         XCTAssertEqual(win.title, "Account")
@@ -446,6 +457,73 @@ final class V42HIGComplianceTests: XCTestCase {
             onCancel: {}
         )
         XCTAssertEqual(darkPopover.appearance?.name, .darkAqua)
+    }
+
+    // MARK: - 4b. [P1-R2-1] MemoryInspectorView Search Field in Form(.grouped) Keeps Prompt & Full Width
+
+    @MainActor
+    func testMemoryInspectorGroupedFormSearchFieldPreservesWidthPromptAndZeroBlue() throws {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let expectedPlaceholder = session.languageCoordinator.localized("memory.search_placeholder")
+        XCTAssertFalse(expectedPlaceholder.isEmpty)
+
+        let view = MemoryInspectorView(session: session, scope: .bot, botID: "b-narrow-search")
+            .frame(width: 300, height: 420)
+            .background(FairyTheme.surfaceInspector)
+
+        let window = ActiveKeyTestWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 300, height: 420),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 420)
+        window.contentView = host
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        pumpRunLoop(0.1)
+
+        let searchField = try XCTUnwrap(
+            findFirstSubview(ofType: NSTextField.self, in: host, where: { $0.isEditable }),
+            "MemoryInspectorView must render an editable search NSTextField"
+        )
+        XCTAssertEqual(
+            searchField.placeholderString,
+            expectedPlaceholder,
+            "Search field inside Form(.grouped) must preserve explicit localized prompt"
+        )
+        XCTAssertGreaterThanOrEqual(
+            searchField.frame.width,
+            160,
+            "Search field inside 300pt narrow Inspector Form(.grouped) must not be squeezed by a left form label column (measured \(searchField.frame.width)pt)"
+        )
+
+        // Confirm Form(.grouped) did not synthesize a stray non-editable left label column with the placeholder text.
+        let strayLabel = findFirstSubview(ofType: NSTextField.self, in: host) { field in
+            !field.isEditable && field.stringValue == expectedPlaceholder
+        }
+        XCTAssertNil(strayLabel, "labelsHidden() must suppress Form(.grouped) left label column for search field")
+
+        // Focus search field inside ActiveKeyTestWindow and confirm zero system-blue focus ring leakage.
+        window.makeFirstResponder(searchField)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        pumpRunLoop(0.08)
+        let rep = try makeRetinaBitmapRep(for: host)
+        XCTAssertEqual(
+            countSystemBluePixels(in: rep),
+            0,
+            "Focused MemoryInspectorView search field must have 0 system-blue leak pixels"
+        )
+
+        window.orderOut(nil)
+        window.close()
     }
 
     // MARK: - 5. Capture All 12 @2x HIG Visual Proofs (Env-Gated, Zero Focus Steal, Zero XCTSkip)

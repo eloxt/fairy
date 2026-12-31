@@ -352,21 +352,35 @@ public extension View {
     }
 }
 
+private enum FairyProminentForegroundResolver {
+    static func color(
+        isEnabled: Bool,
+        controlActiveState: ControlActiveState,
+        isDestructive: Bool
+    ) -> Color {
+        if !isEnabled {
+            return FairyTheme.disabledButtonForeground
+        }
+        if controlActiveState == .inactive {
+            return FairyTheme.inkPrimary
+        }
+        return isDestructive ? Color.white : FairyTheme.accentText
+    }
+}
+
 private struct FairyProminentButtonLabelModifier: ViewModifier {
     let isDestructive: Bool
     @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.isEnabled) private var isEnabled
 
     func body(content: Content) -> some View {
-        if !isEnabled {
-            content.foregroundStyle(FairyTheme.disabledButtonForeground)
-        } else if controlActiveState == .inactive {
-            content.foregroundStyle(FairyTheme.inkPrimary)
-        } else if isDestructive {
-            content.foregroundStyle(Color.white)
-        } else {
-            content.foregroundStyle(FairyTheme.accentText)
-        }
+        content.foregroundStyle(
+            FairyProminentForegroundResolver.color(
+                isEnabled: isEnabled,
+                controlActiveState: controlActiveState,
+                isDestructive: isDestructive
+            )
+        )
     }
 }
 
@@ -392,10 +406,18 @@ public struct FairyProminentProgressView: View {
         return colorScheme == .dark ? .light : .dark
     }
 
+    private var resolvedTint: Color {
+        FairyProminentForegroundResolver.color(
+            isEnabled: isEnabled,
+            controlActiveState: controlActiveState,
+            isDestructive: isDestructive
+        )
+    }
+
     public var body: some View {
         ProgressView()
             .controlSize(.small)
-            .tint(isDestructive ? Color.white : FairyTheme.accentText)
+            .tint(resolvedTint)
             .environment(\.colorScheme, effectiveColorScheme)
     }
 }

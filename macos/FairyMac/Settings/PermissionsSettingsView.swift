@@ -240,6 +240,7 @@ public struct PermissionsSettingsView: View {
         }
 
         if let hostWindow = hostWindowProvider() {
+            guard hostWindow.attachedSheet == nil else { return }
             panel.beginSheetModal(for: hostWindow) { response in
                 Task { @MainActor in
                     handlePanelResult(response)

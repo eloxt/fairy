@@ -245,22 +245,25 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         targetFrameSize: NSSize,
         visibleFrame: NSRect?
     ) -> NSRect {
+        var clampedSize = targetFrameSize
+        if let visible = visibleFrame, visible.width > 0, visible.height > 0 {
+            clampedSize.width = min(clampedSize.width, visible.width)
+            clampedSize.height = min(clampedSize.height, visible.height)
+        }
+
         var originX = oldFrame.origin.x
-        var originY = oldFrame.maxY - targetFrameSize.height
+        var originY = oldFrame.maxY - clampedSize.height
 
         if let visible = visibleFrame, visible.width > 0, visible.height > 0 {
             if originY < visible.minY {
                 originY = visible.minY
             }
-            if originY + targetFrameSize.height > visible.maxY {
-                originY = visible.maxY - targetFrameSize.height
-            }
-            if originY < visible.minY {
-                originY = visible.minY
+            if originY + clampedSize.height > visible.maxY {
+                originY = visible.maxY - clampedSize.height
             }
 
-            if originX + targetFrameSize.width > visible.maxX {
-                originX = visible.maxX - targetFrameSize.width
+            if originX + clampedSize.width > visible.maxX {
+                originX = visible.maxX - clampedSize.width
             }
             if originX < visible.minX {
                 originX = visible.minX
@@ -269,7 +272,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         return NSRect(
             origin: NSPoint(x: floor(originX), y: floor(originY)),
-            size: targetFrameSize
+            size: clampedSize
         )
     }
 

@@ -258,7 +258,7 @@ private struct InChatFindSearchFieldBridge: NSViewRepresentable {
         if context.coordinator.lastFocusNonce != focusNonce {
             context.coordinator.lastFocusNonce = focusNonce
             DispatchQueue.main.async {
-                guard let window = nsView.window else { return }
+                guard !nsView.isHiddenOrHasHiddenAncestor, let window = nsView.window else { return }
                 window.makeFirstResponder(nsView)
             }
         }

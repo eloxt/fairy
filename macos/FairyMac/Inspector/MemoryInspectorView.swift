@@ -430,13 +430,24 @@ public struct MemoryInspectorView: View {
 
     private var searchAndHistoryBar: some View {
         HStack(spacing: 6) {
-            TextField(l10n.localized("memory.search_placeholder"), text: $viewModel.searchQuery)
-                .textFieldStyle(.roundedBorder)
-                .font(FairyTheme.Typography.body13)
-                .focused($isSearchFocused)
-                .onExitCommand(perform: viewModel.searchQuery.isEmpty ? nil : {
-                    viewModel.searchQuery = ""
-                })
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(FairyTheme.inkMuted)
+                .accessibilityHidden(true)
+
+            TextField(
+                l10n.localized("memory.search_placeholder"),
+                text: $viewModel.searchQuery,
+                prompt: Text(l10n.localized("memory.search_placeholder"))
+            )
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .font(FairyTheme.Typography.body13)
+            .frame(maxWidth: .infinity)
+            .focused($isSearchFocused)
+            .onExitCommand(perform: viewModel.searchQuery.isEmpty ? nil : {
+                viewModel.searchQuery = ""
+            })
 
             if !viewModel.searchQuery.isEmpty {
                 Button {
