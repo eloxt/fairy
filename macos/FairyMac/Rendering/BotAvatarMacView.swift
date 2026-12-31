@@ -481,6 +481,7 @@ public struct BotAvatarMacView: View {
     public let ringState: BotAvatarRingState
     public let interactiveHover: Bool
     public let hoverRadius: CGFloat
+    public let exposeAccessibilityLabel: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
@@ -498,7 +499,8 @@ public struct BotAvatarMacView: View {
         restPose: BotAvatarRestPose = .lookUpRight,
         ringState: BotAvatarRingState = .none,
         interactiveHover: Bool = true,
-        hoverRadius: CGFloat? = nil
+        hoverRadius: CGFloat? = nil,
+        exposeAccessibilityLabel: Bool = false
     ) {
         self.shape = shape
         self.color = color
@@ -510,6 +512,7 @@ public struct BotAvatarMacView: View {
         self.ringState = ringState
         self.interactiveHover = interactiveHover
         self.hoverRadius = max(24, hoverRadius ?? max(size * 0.9, 52))
+        self.exposeAccessibilityLabel = exposeAccessibilityLabel
         _driver = State(
             initialValue: BotAvatarMacLiveDriver(
                 restPose: restPose,
@@ -537,7 +540,8 @@ public struct BotAvatarMacView: View {
             restPose: slot.defaultRestPose,
             ringState: ringState,
             interactiveHover: slot.interactiveHover,
-            hoverRadius: slot.hoverRadius
+            hoverRadius: slot.hoverRadius,
+            exposeAccessibilityLabel: slot == .pickerTile
         )
     }
 
@@ -641,7 +645,8 @@ public struct BotAvatarMacView: View {
         .onReceive(NotificationCenter.default.publisher(for: BotAvatarMacMetalRenderer.didBecomeReadyNotification)) { _ in
             metalReadyVersion &+= 1
         }
-        .accessibilityLabel(shape.displayName)
+        .accessibilityHidden(!exposeAccessibilityLabel)
+        .accessibilityLabel(exposeAccessibilityLabel ? shape.displayName : "")
     }
 }
 

@@ -457,3 +457,88 @@ private struct SidebarVisualEffectRepresentable: NSViewRepresentable {
         nsView.state = .followsWindowActiveState
     }
 }
+
+// MARK: - Flipped AppKit Container
+
+/// Pure AppKit top-down (`isFlipped == true`) container view so subviews positioned
+/// with `cursorY` from `0` downward align identically with their parent's coordinate system.
+@MainActor
+public final class FlippedNSView: NSView {
+    public override var isFlipped: Bool { true }
+}
+
+// MARK: - Unified Monochrome Switch Style
+
+/// Crisp pure-monochrome switch replacing inconsistent macOS 26 system `AccentColor` toggle rendering.
+/// Delivers unmistakable ON vs OFF contrast in both Light and Dark appearances across Inspector,
+/// Connections, and Settings, while honoring `ReduceMotion`.
+public struct FairySwitchToggleStyle: ToggleStyle {
+    @Environment(\.accessibilityReduceMotion) private var envReduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    public init() {}
+
+    private var reduceMotion: Bool {
+        envReduceMotion || FairyAccessibility.shouldReduceMotion
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let isOn = configuration.isOn
+        HStack(spacing: 8) {
+            configuration.label
+            Button {
+                guard isEnabled else { return }
+                if reduceMotion {
+                    configuration.isOn.toggle()
+                } else {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        configuration.isOn.toggle()
+                    }
+                }
+            } label: {
+                ZStack(alignment: isOn ? .trailing : .leading) {
+                    Capsule(style: .continuous)
+                        .fill(isOn ? FairyTheme.accentPrimary : FairyTheme.switchOffTrack)
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(
+                                    isOn ? Color.clear : FairyTheme.hairlineDefault,
+                                    lineWidth: FairyTheme.hairlineWidth
+                                )
+                        )
+                        .frame(width: 32, height: 18)
+
+                    Circle()
+                        .fill(isOn ? FairyTheme.accentText : FairyTheme.switchOffThumb)
+                        .shadow(color: Color.black.opacity(0.16), radius: 1.5, x: 0, y: 0.5)
+                        .frame(width: 14, height: 14)
+                        .padding(2)
+                }
+                .contentShape(Rectangle())
+                .opacity(isEnabled ? 1.0 : 0.45)
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityValue(isOn ? "1" : "0")
+        }
+    }
+}
+
+public extension FairyTheme {
+    /// Off-state capsule track for `FairySwitchToggleStyle` (clear silhouette in Light & Dark).
+    static let switchOffTrackNS: NSColor = dynamicRGBA(
+        name: "switchOffTrack",
+        light: (0.0, 0.0, 0.0, 0.16),
+        dark: (1.0, 1.0, 1.0, 0.22)
+    )
+    static var switchOffTrack: Color { Color(nsColor: switchOffTrackNS) }
+
+    /// Off-state thumb color for `FairySwitchToggleStyle`.
+    static let switchOffThumbNS: NSColor = dynamicColor(
+        name: "switchOffThumb",
+        light: 0xFFFFFF,
+        dark: 0xE5E5E7
+    )
+    static var switchOffThumb: Color { Color(nsColor: switchOffThumbNS) }
+}

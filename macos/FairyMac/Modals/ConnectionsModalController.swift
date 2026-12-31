@@ -312,7 +312,10 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
                 self?.window?.orderOut(nil)
             }
         )
-        window.contentViewController = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        window.contentViewController = hosting
 
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
             self?.window?.title = l10n.localized("connections.title")
@@ -752,8 +755,7 @@ private struct ConnectionsModalRootView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
                     }
                     .padding(.vertical, 3)
                 }
@@ -855,8 +857,7 @@ private struct ConnectionsModalRootView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
 
                         Button {
                             onConfirmDeletePersonalMCP(server)

@@ -28,10 +28,18 @@ public final class MessageRowView: NSView {
     public let threadStore: ThreadStore?
     public let callbacks: MessageRowCallbacks
     public var onRowHeightChanged: ((String) -> Void)?
+    public var onHoverChanged: ((String, Bool) -> Void)?
 
     public private(set) var measuredHeight: CGFloat = 44
     /// Counter tracking how many times content subviews were actually reconfigured (used by P0-2 regression tests).
     public private(set) var contentConfigureCount: Int = 0
+
+    // Internal test hooks.
+    var isHoverBarVisibleForTesting: Bool { !(hoverActionBar?.isHidden ?? true) }
+    var assistantBubbleViewForTesting: AssistantBubbleRowView? { assistantBubbleView }
+    var userBubbleContainerForTesting: NSView? { userBubbleView?.containerForTesting }
+    var userBubbleQuoteLabelForTesting: NSTextField? { userBubbleView?.quoteLabelForTesting }
+    var userBubbleTextViewForTesting: NSTextView? { userBubbleView?.textViewForTesting }
 
     private var keyedMessage: KeyedMessage?
     private var lastRenderedSignature: RowRenderSignature?
@@ -89,13 +97,32 @@ public final class MessageRowView: NSView {
         trackingArea = area
     }
 
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = isHighlighted ? FairyTheme.semanticWarningSoftNS.cgColor : NSColor.clear.cgColor
+        }
+    }
+
     public override func mouseEntered(with event: NSEvent) {
-        isHovered = true
-        updateHoverBarVisibilityAndPosition()
+        if let onHoverChanged {
+            onHoverChanged(rowKey, true)
+        } else {
+            setHoverActive(true)
+        }
     }
 
     public override func mouseExited(with event: NSEvent) {
-        isHovered = false
+        if let onHoverChanged {
+            onHoverChanged(rowKey, false)
+        } else {
+            setHoverActive(false)
+        }
+    }
+
+    public func setHoverActive(_ hovered: Bool) {
+        guard isHovered != hovered || (hoverActionBar?.isHidden == hovered) else { return }
+        isHovered = hovered
         updateHoverBarVisibilityAndPosition()
     }
 
@@ -264,10 +291,11 @@ public final class MessageRowView: NSView {
 
         if msg.role == .systemEvent {
             removeBubbleAndCardViews()
-            let text = SystemEventFormatter.displayText(
+            let rawText = SystemEventFormatter.displayText(
                 for: msg,
                 locale: session.languageCoordinator.resolvedBundleCode
             )
+            let text = SystemEventTextSanitizer.stripClockEmojis(rawText)
             let root = SystemEventRowSwiftUIView(text: text)
             if let existing = systemEventHost {
                 existing.rootView = root
@@ -465,7 +493,7 @@ public final class MessageRowView: NSView {
 @MainActor
 private final class UserBubbleMacView: NSView {
     private let l10n: LanguageCoordinator
-    private let container = NSView()
+    private let container = FlippedNSView()
     private var textView: StaticSelectableTextView?
     private var quoteLabel: NSTextField?
     private var currentMessage: MessageDTO?
@@ -474,6 +502,10 @@ private final class UserBubbleMacView: NSView {
     private var lastLayoutColorID: BotAvatarColorID?
     private var lastLayoutMaxWidth: CGFloat = 0
     private(set) var measuredSize: NSSize = NSSize(width: 80, height: 36)
+
+    var containerForTesting: NSView { container }
+    var quoteLabelForTesting: NSTextField? { quoteLabel }
+    var textViewForTesting: NSTextView? { textView }
 
     override var isFlipped: Bool { true }
 

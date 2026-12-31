@@ -265,8 +265,7 @@ private struct ReminderRowCard: View {
                 )
             )
             .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            .toggleStyle(FairySwitchToggleStyle())
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

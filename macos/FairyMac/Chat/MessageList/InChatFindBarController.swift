@@ -19,6 +19,8 @@ public final class InChatFindState {
     }
 
     public var counterText: String {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
         guard !matchedRowKeys.isEmpty else { return "0/0" }
         return "\(currentMatchIndex + 1)/\(matchedRowKeys.count)"
     }
@@ -56,6 +58,8 @@ public final class InChatFindBarController: NSViewController {
             onDismiss: { [weak self] in self?.dismiss() }
         )
         let host = NSHostingController(rootView: root)
+        host.sizingOptions = []
+        host.safeAreaRegions = []
         self.hostingController = host
         self.view = host.view
         self.view.isHidden = true
@@ -137,10 +141,12 @@ private struct InChatFindCapsuleView: View {
                 }
             }
 
-            Text(state.counterText)
-                .font(FairyTheme.Typography.micro11)
-                .foregroundStyle(FairyTheme.inkMuted)
-                .fairyMonospacedDigits()
+            if !state.counterText.isEmpty {
+                Text(state.counterText)
+                    .font(FairyTheme.Typography.micro11)
+                    .foregroundStyle(FairyTheme.inkMuted)
+                    .fairyMonospacedDigits()
+            }
 
             Button(action: onPrevious) {
                 Image(systemName: "chevron.up")
@@ -179,6 +185,7 @@ private struct InChatFindCapsuleView: View {
             RoundedRectangle(cornerRadius: 17, style: .continuous)
                 .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
+        .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
         .fairyFocusRing(
             isFocused: isSearchFocused,
             cornerRadius: 17,

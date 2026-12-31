@@ -175,8 +175,7 @@ public struct GeneralSettingsView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
                     }
 
                     if let launchAtLoginError {
@@ -189,7 +188,9 @@ public struct GeneralSettingsView: View {
                         .fill(FairyTheme.hairlineSubtle)
                         .frame(height: FairyTheme.hairlineWidth)
 
-                    HStack {
+                    HStack(spacing: 12) {
+                        FairyBrandMarkView(size: 36, cornerRadius: 9)
+
                         VStack(alignment: .leading, spacing: 2) {
                             Text(l10n.localized("settings.general.about_title"))
                                 .font(FairyTheme.Typography.body13Medium)

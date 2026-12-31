@@ -19,19 +19,120 @@ public enum FairyToolLocalizer {
 
         let rawTitle = approval.humanTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawTitle.isEmpty {
+            let formattedTitle = hasMcpHexPrefix(rawTitle) ? formatExternalToolName(rawTitle) : rawTitle
             if bundleCode == "en" {
-                if !FairyL10n.containsHan(rawTitle) {
-                    return rawTitle
+                if !FairyL10n.containsHan(formattedTitle) {
+                    return formattedTitle
                 }
             } else {
-                return rawTitle
+                return formattedTitle
             }
         }
 
         if !tool.isEmpty {
-            return FairyL10n.string("tool.title.external_named", locale: bundleCode, args: ["tool": approval.toolName])
+            let readable = formatExternalToolName(approval.toolName)
+            return FairyL10n.string("tool.title.external_named", locale: bundleCode, args: ["tool": readable])
         }
         return FairyL10n.string("tool.title.external_fallback", locale: bundleCode)
+    }
+
+    /// Formats internal MCP/external tool identifiers such as `mcp_42b92d0d_buddy-cangdan_manifest_send_route`
+    /// into human-readable display names (`Buddy Cangdan · Manifest Send Route`) without exposing raw hex hashes.
+    public static func formatExternalToolName(_ rawToolName: String) -> String {
+        let trimmed = rawToolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let stripped = stripMcpHexPrefix(trimmed)
+        let underscoreParts = stripped.split(separator: "_", omittingEmptySubsequences: true).map(String.init)
+        guard !underscoreParts.isEmpty else { return trimmed }
+
+        if underscoreParts.count >= 2, underscoreParts[0].contains("-") {
+            let serverName = formatSlugWords(underscoreParts[0])
+            let actionName = formatSlugWords(underscoreParts.dropFirst().joined(separator: " "))
+            if !serverName.isEmpty && !actionName.isEmpty {
+                return "\(serverName) · \(actionName)"
+            }
+        }
+
+        let formatted = formatSlugWords(stripped)
+        return formatted.isEmpty ? trimmed : formatted
+    }
+
+    private static func hasMcpHexPrefix(_ raw: String) -> Bool {
+        let lowered = raw.lowercased()
+        guard lowered.hasPrefix("mcp_") else { return false }
+        let rest = lowered.dropFirst(4)
+        guard let underscoreIdx = rest.firstIndex(of: "_") else { return false }
+        let hashPart = rest[..<underscoreIdx]
+        return hashPart.count >= 6 && hashPart.allSatisfy { $0.isHexDigit }
+    }
+
+    private static func stripMcpHexPrefix(_ raw: String) -> String {
+        if hasMcpHexPrefix(raw) {
+            let afterMcp = raw.dropFirst(4)
+            if let underscoreIdx = afterMcp.firstIndex(of: "_") {
+                let tail = String(afterMcp[afterMcp.index(after: underscoreIdx)...])
+                if !tail.isEmpty {
+                    return tail
+                }
+            }
+        }
+        return raw
+    }
+
+    private static func formatSlugWords(_ raw: String) -> String {
+        let acronyms: Set<String> = ["mcp", "api", "url", "uri", "id", "ids", "sql", "csv", "pdf", "http", "https", "json", "xml", "ssh", "html"]
+        let tokens = raw
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "/", with: " ")
+            .replacingOccurrences(of: ".", with: " ")
+            .replacingOccurrences(of: ":", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+
+        return tokens.map { token in
+            let lowered = token.lowercased()
+            if acronyms.contains(lowered) {
+                return lowered.uppercased()
+            }
+            return splitCamelCaseWords(token)
+                .map { word in
+                    let lw = word.lowercased()
+                    if acronyms.contains(lw) { return lw.uppercased() }
+                    return lw.prefix(1).uppercased() + lw.dropFirst()
+                }
+                .joined(separator: " ")
+        }
+        .joined(separator: " ")
+    }
+
+    private static func splitCamelCaseWords(_ token: String) -> [String] {
+        guard !token.isEmpty else { return [] }
+        let chars = Array(token)
+        var words: [String] = []
+        var current = ""
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            if i > 0 {
+                let prev = chars[i - 1]
+                let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+                let isLowerToUpper = prev.isLowercase && ch.isUppercase
+                let isAcronymEnd = prev.isUppercase && ch.isUppercase && (next?.isLowercase == true)
+                let isLetterDigitBoundary = (prev.isLetter && ch.isNumber) || (prev.isNumber && ch.isLetter)
+                if isLowerToUpper || isAcronymEnd || isLetterDigitBoundary {
+                    if !current.isEmpty {
+                        words.append(current)
+                        current = ""
+                    }
+                }
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty {
+            words.append(current)
+        }
+        return words
     }
 
     /// Localized service/source badge for a `ToolApprovalDTO` (`Local Tools` / `External Extension` ↔ `本机工具` / `外部扩展`).
@@ -52,12 +153,13 @@ public enum FairyToolLocalizer {
             || loweredLabel == "desktop"
             || loweredLabel == "client_tools"
         if !isGenericPlaceholder {
+            let formattedLabel = hasMcpHexPrefix(label) ? formatExternalToolName(label) : label
             if bundleCode == "en" {
-                if !FairyL10n.containsHan(label) {
-                    return label
+                if !FairyL10n.containsHan(formattedLabel) {
+                    return formattedLabel
                 }
             } else {
-                return label
+                return formattedLabel
             }
         }
         return FairyL10n.string("tool.source.external_extension", locale: bundleCode)
@@ -100,6 +202,12 @@ public enum FairyToolLocalizer {
         }
         if bundleCode == "en", FairyL10n.containsHan(trimmed) {
             return FairyL10n.string("tool.field.target", locale: bundleCode)
+        }
+        if !trimmed.contains(" ") && !FairyL10n.containsHan(trimmed) && (trimmed.contains("_") || trimmed.contains("-") || trimmed.contains(where: \.isUppercase)) {
+            let formatted = formatSlugWords(trimmed)
+            if !formatted.isEmpty {
+                return formatted
+            }
         }
         return trimmed
     }

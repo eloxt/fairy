@@ -34,7 +34,10 @@ public final class NewBotSheetController {
                 sheet.orderOut(nil)
             }
         )
-        window.contentViewController = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
+        window.setContentSize(NSSize(width: 420, height: 470))
         self.sheetWindow = window
         return window
     }
@@ -83,8 +86,8 @@ public struct NewBotSheetView: View {
                     .focusEffectDisabled()
                     .font(FairyTheme.Typography.body14)
                     .foregroundStyle(FairyTheme.inkPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 34)
+                    .padding(.horizontal, 12)
+                    .frame(height: FairyTheme.Metrics.authInputHeight)
                     .background(
                         FairyTheme.surfaceCanvas,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -108,10 +111,11 @@ public struct NewBotSheetView: View {
                     .foregroundStyle(FairyTheme.inkSecondary)
 
                 LazyVGrid(
-                    columns: Array(repeating: GridItem(.fixed(44), spacing: 8), count: 7),
-                    spacing: 8
+                    columns: Array(repeating: GridItem(.fixed(44), spacing: 10), count: 7),
+                    spacing: 10
                 ) {
                     ForEach(BotAvatarShape.allCases, id: \.self) { shape in
+                        let isSelected = selectedShape == shape
                         Button {
                             selectedShape = shape
                         } label: {
@@ -119,9 +123,14 @@ public struct NewBotSheetView: View {
                                 shape: shape,
                                 color: selectedColor,
                                 slot: .pickerTile,
-                                ringState: selectedShape == shape ? .selected : .none
+                                ringState: isSelected ? .selected : .none
                             )
                             .frame(width: 44, height: 44)
+                            .background(
+                                isSelected ? FairyTheme.inkFillSelected : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -188,12 +197,19 @@ public struct NewBotSheetView: View {
                 Button(action: submitCreate) {
                     Text(l10n.localized("new_bot.create_action"))
                         .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.accentText)
+                        .foregroundStyle(canSubmit ? FairyTheme.accentText : FairyTheme.inkMuted)
                         .padding(.horizontal, 16)
                         .frame(height: FairyTheme.Metrics.standardButtonHeight)
                         .background(
-                            FairyTheme.accentPrimary.opacity(canSubmit ? 1.0 : 0.45),
+                            canSubmit ? FairyTheme.accentPrimary : FairyTheme.inkFillSelected,
                             in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
+                                .strokeBorder(
+                                    canSubmit ? Color.clear : FairyTheme.hairlineSubtle,
+                                    lineWidth: FairyTheme.hairlineWidth
+                                )
                         )
                 }
                 .buttonStyle(.plain)

@@ -166,6 +166,11 @@ public struct BotSettingsInspectorView: View {
         session.languageCoordinator
     }
 
+    /// Displays the current assistant's attached MCP server count (never misleading global quota).
+    public static func mcpCountBadgeText(attachedCount: Int) -> String {
+        "\(max(0, attachedCount))"
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let err = viewModel.errorMessage ?? deleteErrorMessage, !err.isEmpty {
@@ -213,8 +218,7 @@ public struct BotSettingsInspectorView: View {
                                 )
                             )
                             .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
+                            .toggleStyle(FairySwitchToggleStyle())
                         }
                         .padding(.vertical, 2)
                     }
@@ -237,12 +241,10 @@ public struct BotSettingsInspectorView: View {
 
                     Spacer(minLength: 0)
 
-                    if let policy = viewModel.personalPolicy, policy.maxPerUser > 0 {
-                        Text("\(viewModel.totalPersonalCount)/\(policy.maxPerUser)")
-                            .font(FairyTheme.Typography.micro11)
-                            .foregroundStyle(FairyTheme.inkMuted)
-                            .fairyMonospacedDigits()
-                    }
+                    Text(Self.mcpCountBadgeText(attachedCount: viewModel.mcpServers.count))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fairyMonospacedDigits()
 
                     Button {
                         editingMCPServer = nil
@@ -293,8 +295,7 @@ public struct BotSettingsInspectorView: View {
                                 )
                             )
                             .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
+                            .toggleStyle(FairySwitchToggleStyle())
 
                             Button {
                                 pendingDeleteMCPServer = server

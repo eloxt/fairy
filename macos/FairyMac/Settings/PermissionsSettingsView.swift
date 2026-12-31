@@ -85,8 +85,7 @@ public struct PermissionsSettingsView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
                     }
                 }
             }
@@ -120,8 +119,7 @@ public struct PermissionsSettingsView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
                     }
 
                     if !store.isAccessibilityTrusted {
@@ -169,8 +167,7 @@ public struct PermissionsSettingsView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
                     }
 
                     if !store.isScreenRecordingGranted {
@@ -209,8 +206,7 @@ public struct PermissionsSettingsView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
                     }
                 }
             }
@@ -250,8 +246,7 @@ public struct PermissionsSettingsView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
                     }
 
                     if store.config.hasLegacyPartialActions {

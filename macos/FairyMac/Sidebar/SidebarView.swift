@@ -694,14 +694,16 @@ private struct SidebarSelectableTile<Content: View>: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
-        content()
-            .background(
-                backgroundFill,
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .onTapGesture(perform: onSelect)
-            .onHover { isHovered = $0 }
+        Button(action: onSelect) {
+            content()
+                .background(
+                    backgroundFill,
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 
     private var backgroundFill: Color {

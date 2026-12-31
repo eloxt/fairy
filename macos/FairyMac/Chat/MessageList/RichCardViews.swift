@@ -3,6 +3,111 @@ import Charts
 import FairyCore
 import SwiftUI
 
+/// Strips redundant leading/inline clock emojis (`🕒`, `⏰`, `🕐`–`🕧`) from `system_event` copy
+/// because `SystemEventRowSwiftUIView` already renders a single crisp SF Symbol `clock` icon.
+public enum SystemEventTextSanitizer {
+    public static func stripClockEmojis(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        var previousWasClock = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let isClock = (v == 0x23F0 || v == 0x23F1 || v == 0x23F2 || (0x1F550...0x1F567).contains(v))
+            if isClock {
+                previousWasClock = true
+                continue
+            }
+            if previousWasClock && (v == 0xFE0F || v == 0xFE0E) {
+                previousWasClock = false
+                continue
+            }
+            previousWasClock = false
+            scalars.append(scalar)
+        }
+        let cleaned = String(scalars)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned
+    }
+}
+
+/// Human-friendly formatter for `ToolApprovalDTO.humanFields` labels and values so raw JSON
+/// blobs and internal UUIDs (`fileId`, `id`, etc.) are never exposed directly in approval cards.
+public enum ToolApprovalFieldFormatter {
+    private static let preferredDisplayKeys = [
+        "fileName", "filename", "file_name",
+        "displayName", "display_name",
+        "name", "title", "label", "subject",
+        "path", "url", "route", "summary"
+    ]
+    private static let hiddenIdentifierKeys: Set<String> = [
+        "id", "uuid", "fileid", "file_id", "botid", "bot_id", "userid", "user_id",
+        "attachmentid", "attachment_id", "objectid", "object_id", "resourceid", "resource_id"
+    ]
+
+    public static func formatLabel(_ raw: String, locale: String) -> String {
+        FairyToolLocalizer.fieldLabel(for: raw, locale: locale)
+    }
+
+    public static func formatValue(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
+              let data = trimmed.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) else {
+            return trimmed
+        }
+        let formatted = summarizeJSON(json)
+        return formatted.isEmpty ? trimmed : formatted
+    }
+
+    private static func summarizeJSON(_ value: Any) -> String {
+        if let dict = value as? [String: Any] {
+            for key in preferredDisplayKeys {
+                if let str = dict[key] as? String {
+                    let clean = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty && !looksLikeUUID(clean) {
+                        return clean
+                    }
+                }
+            }
+            let pairs: [String] = dict.keys.sorted().compactMap { key in
+                guard !hiddenIdentifierKeys.contains(key.lowercased()) else { return nil }
+                guard let val = dict[key] else { return nil }
+                let str = summarizeScalarOrNested(val)
+                guard !str.isEmpty && !looksLikeUUID(str) else { return nil }
+                let label = FairyToolLocalizer.fieldLabel(for: key, locale: "en")
+                return "\(label): \(str)"
+            }
+            return pairs.joined(separator: " · ")
+        }
+        if let array = value as? [Any] {
+            let items = array.map { summarizeScalarOrNested($0) }.filter { !$0.isEmpty && !looksLikeUUID($0) }
+            return items.joined(separator: ", ")
+        }
+        return summarizeScalarOrNested(value)
+    }
+
+    private static func summarizeScalarOrNested(_ value: Any) -> String {
+        if let str = value as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue ? "true" : "false"
+            }
+            return num.stringValue
+        }
+        if value is [String: Any] || value is [Any] {
+            return summarizeJSON(value)
+        }
+        return ""
+    }
+
+    private static func looksLikeUUID(_ value: String) -> Bool {
+        UUID(uuidString: value) != nil
+    }
+}
+
 /// V2.16 centered frameless system event line (`12pt` clock icon + localized event description).
 public struct SystemEventRowSwiftUIView: View {
     public let text: String
@@ -12,13 +117,14 @@ public struct SystemEventRowSwiftUIView: View {
     }
 
     public var body: some View {
+        let sanitizedText = SystemEventTextSanitizer.stripClockEmojis(text)
         HStack(spacing: 6) {
             Spacer(minLength: 0)
             Image(systemName: "clock")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(FairyTheme.inkMuted)
                 .frame(width: 12, height: 12)
-            Text(text)
+            Text(sanitizedText)
                 .font(FairyTheme.Typography.caption12)
                 .foregroundStyle(FairyTheme.inkMuted)
                 .lineLimit(2)
@@ -1153,11 +1259,11 @@ public struct ToolApprovalCardView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { _, field in
                         HStack(alignment: .top, spacing: 8) {
-                            Text(FairyToolLocalizer.fieldLabel(for: field.label, locale: localeCode))
+                            Text(ToolApprovalFieldFormatter.formatLabel(field.label, locale: localeCode))
                                 .font(FairyTheme.Typography.caption12Medium)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .frame(maxWidth: 120, alignment: .leading)
-                            Text(field.value)
+                            Text(ToolApprovalFieldFormatter.formatValue(field.value))
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkPrimary)
                                 .textSelection(.enabled)

@@ -21,6 +21,7 @@ public final class AssistantBubbleRowView: NSView {
         let tokenCount: Int
         let widthBucket: Int
         let isDark: Bool
+        let languageRevision: UInt64
     }
 
     public let session: AppSessionController
@@ -28,13 +29,18 @@ public final class AssistantBubbleRowView: NSView {
     /// Telemetry counter tracking how many individual block subviews were instantiated (used by P0-2 tests).
     public private(set) var blockViewCreationCount: Int = 0
 
-    private let bubbleLayerView = NSView()
+    private let bubbleLayerView = FlippedNSView()
     private var blockViews: [NSView] = []
+
+    /// Exposed internally for regression tests verifying flipped coordinate ordering.
+    var bubbleContainerForTesting: NSView { bubbleLayerView }
+    var blockViewsForTesting: [NSView] { blockViews }
     private var renderedSignatures: [BlockRenderSignature] = []
     private var renderedSizes: [NSSize] = []
     private var currentMessageID: String = ""
     private var currentMarkdown: String = ""
     private var currentIsStreaming: Bool = false
+    private var currentLanguageRevision: UInt64 = UInt64.max
     private var currentBlocks: [PrecomputedMarkdownBlock] = []
     private var lastLayoutMaxWidth: CGFloat = 0
     private var precomputeTask: Task<Void, Never>?
@@ -72,16 +78,19 @@ public final class AssistantBubbleRowView: NSView {
         onAsyncRelayout: @escaping @MainActor () -> Void
     ) {
         let clampedMax = min(Self.maxBubbleWidth, max(180, maxWidth))
+        let langRev = session.languageCoordinator.revision
         let contentChanged = (currentMessageID != messageID || currentMarkdown != markdown || currentIsStreaming != isStreaming)
         let widthChanged = abs(clampedMax - lastLayoutMaxWidth) > 0.5
+        let languageChanged = currentLanguageRevision != langRev
 
-        if !contentChanged && !widthChanged && !blockViews.isEmpty {
+        if !contentChanged && !widthChanged && !languageChanged && !blockViews.isEmpty {
             return
         }
 
         currentMessageID = messageID
         currentMarkdown = markdown
         currentIsStreaming = isStreaming
+        currentLanguageRevision = langRev
         lastLayoutMaxWidth = clampedMax
 
         let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
@@ -188,6 +197,7 @@ public final class AssistantBubbleRowView: NSView {
         let innerMaxWidth = max(120, maxWidth - Self.bubblePaddingH * 2)
         let widthBucket = Int((innerMaxWidth * 2.0).rounded())
         let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+        let langRev = session.languageCoordinator.revision
         var cursorY: CGFloat = Self.bubblePaddingV
         var maxUsedWidth: CGFloat = 0
 
@@ -197,7 +207,8 @@ public final class AssistantBubbleRowView: NSView {
                 contentHash: UInt64(bitPattern: Int64(currentMarkdown.hashValue)),
                 tokenCount: 0,
                 widthBucket: widthBucket,
-                isDark: isDark
+                isDark: isDark,
+                languageRevision: langRev
             )
             if renderedSignatures.count == 1, renderedSignatures[0] == emptySig, let existing = blockViews.first, let size = renderedSizes.first {
                 existing.frame = NSRect(x: Self.bubblePaddingH, y: cursorY, width: size.width, height: size.height)
@@ -243,7 +254,8 @@ public final class AssistantBubbleRowView: NSView {
                     contentHash: item.block.contentHash,
                     tokenCount: item.highlightedCodeTokens?.count ?? 0,
                     widthBucket: widthBucket,
-                    isDark: isDark
+                    isDark: isDark,
+                    languageRevision: langRev
                 )
                 if idx < blockViews.count, idx < renderedSignatures.count, renderedSignatures[idx] == sig {
                     let size = renderedSizes[idx]
@@ -305,11 +317,7 @@ public final class AssistantBubbleRowView: NSView {
             return (tableView, NSSize(width: maxWidth, height: tableView.measuredHeight))
 
         case .thematicBreak:
-            let sep = NSView()
-            sep.wantsLayer = true
-            effectiveAppearance.performAsCurrentDrawingAppearance {
-                sep.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
-            }
+            let sep = HairlineSeparatorNSView()
             return (sep, NSSize(width: maxWidth, height: 1))
 
         default:
@@ -322,6 +330,43 @@ public final class AssistantBubbleRowView: NSView {
     private func makeReadOnlyTextView(attributed: NSAttributedString, maxWidth: CGFloat) -> StaticSelectableTextView {
         let tv = StaticSelectableTextView(attributedString: attributed, maxWidth: maxWidth)
         return tv
+    }
+
+    /// Presents the full-width table preview sheet for the first table block (used by tests & visual capture).
+    @discardableResult
+    func presentFirstTableExpandSheet() -> NSWindow? {
+        for view in blockViews {
+            if let table = view as? MarkdownTableMacView {
+                return table.presentExpandSheet()
+            }
+        }
+        return nil
+    }
+}
+
+/// Appearance-aware 1pt horizontal rule inside assistant Markdown bubbles.
+@MainActor
+private final class HairlineSeparatorNSView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        applyColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    private func applyColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
+        }
     }
 }
 
@@ -367,12 +412,15 @@ final class StaticSelectableTextView: NSTextView {
 
 /// Syntax-highlighted code block card with language header and 2-second copy feedback.
 @MainActor
-private final class CodeBlockMacView: NSView {
+final class CodeBlockMacView: NSView {
     let measuredHeight: CGFloat
     private let code: String
     private let l10n: LanguageCoordinator
     private let copyButton = NSButton(title: "", target: nil, action: nil)
+    private let hairline = NSView()
     private var resetCopyTask: Task<Void, Never>?
+
+    var hairlineLayerForTesting: CALayer? { hairline.layer }
 
     override var isFlipped: Bool { true }
 
@@ -448,12 +496,10 @@ private final class CodeBlockMacView: NSView {
         copyButton.alignment = .right
         addSubview(copyButton)
 
-        let hairline = NSView(frame: NSRect(x: 0, y: headerHeight, width: width, height: FairyTheme.hairlineWidth))
+        hairline.frame = NSRect(x: 0, y: headerHeight, width: width, height: FairyTheme.hairlineWidth)
         hairline.wantsLayer = true
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            hairline.layer?.backgroundColor = FairyTheme.hairlineSubtleNS.cgColor
-        }
         addSubview(hairline)
+        applyColors()
 
         let scroll = NSScrollView(frame: NSRect(x: 12, y: headerHeight + 8, width: visibleScrollWidth, height: contentHeight + 4))
         scroll.drawsBackground = false
@@ -478,6 +524,7 @@ private final class CodeBlockMacView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = FairyTheme.codeBlockBgNS.cgColor
             layer?.borderColor = FairyTheme.hairlineSubtleNS.cgColor
+            hairline.layer?.backgroundColor = FairyTheme.hairlineSubtleNS.cgColor
         }
     }
 
@@ -497,10 +544,108 @@ private final class CodeBlockMacView: NSView {
     }
 }
 
+/// Pure layout calculator for GFM Markdown tables supporting natural column sizing
+/// and wrapped multi-line row height measurement so cells never clip or truncate.
+struct MarkdownTableLayout: Equatable {
+    static let headerBarHeight: CGFloat = 28
+    static let cellHorizontalPadding: CGFloat = 10
+    static let cellVerticalPadding: CGFloat = 7
+    static let minColumnWidth: CGFloat = 88
+    static let maxColumnWidth: CGFloat = 240
+    static let minRowHeight: CGFloat = 34
+    static let maxInlineCardHeight: CGFloat = 380
+
+    let columnWidths: [CGFloat]
+    let headerHeight: CGFloat
+    let rowHeights: [CGFloat]
+    let totalWidth: CGFloat
+    let totalHeight: CGFloat
+    let measuredCardHeight: CGFloat
+
+    static func calculate(
+        headers: [[MarkdownInline]],
+        rows: [[[MarkdownInline]]],
+        maxWidth: CGFloat,
+        maxColumnWidth: CGFloat = maxColumnWidth
+    ) -> MarkdownTableLayout {
+        let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 1))
+        let headerFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        let bodyFont = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        let horizontalInset = cellHorizontalPadding * 2
+
+        var naturalWidths = Array(repeating: minColumnWidth, count: colCount)
+        for col in 0..<colCount {
+            if col < headers.count {
+                let text = MarkdownAttributedBuilder.plainText(for: headers[col])
+                let w = ceil((text as NSString).size(withAttributes: [.font: headerFont]).width) + horizontalInset + 4
+                naturalWidths[col] = max(naturalWidths[col], min(maxColumnWidth, w))
+            }
+            for row in rows where col < row.count {
+                let text = MarkdownAttributedBuilder.plainText(for: row[col])
+                let w = ceil((text as NSString).size(withAttributes: [.font: bodyFont]).width) + horizontalInset + 4
+                naturalWidths[col] = max(naturalWidths[col], min(maxColumnWidth, w))
+            }
+        }
+
+        let naturalSum = naturalWidths.reduce(0, +)
+        let targetWidth = max(maxWidth, 160)
+        let columnWidths: [CGFloat]
+        if naturalSum < targetWidth {
+            let extra = targetWidth - naturalSum
+            let share = extra / CGFloat(colCount)
+            columnWidths = naturalWidths.map { floor($0 + share) }
+        } else {
+            columnWidths = naturalWidths.map { ceil($0) }
+        }
+
+        let totalWidth = max(targetWidth, columnWidths.reduce(0, +))
+
+        func measureRowHeight(cells: [[MarkdownInline]], font: NSFont) -> CGFloat {
+            var tallest = minRowHeight
+            let para = NSMutableParagraphStyle()
+            para.lineBreakMode = .byWordWrapping
+            para.lineSpacing = 2.5
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: para]
+            for col in 0..<colCount {
+                let text = col < cells.count ? MarkdownAttributedBuilder.plainText(for: cells[col]) : ""
+                guard !text.isEmpty else { continue }
+                let textW = max(36, columnWidths[col] - horizontalInset)
+                let rect = (text as NSString).boundingRect(
+                    with: NSSize(width: textW, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    attributes: attrs
+                )
+                let h = ceil(rect.height) + cellVerticalPadding * 2 + 2
+                tallest = max(tallest, h)
+            }
+            return tallest
+        }
+
+        let headerHeight = measureRowHeight(cells: headers, font: headerFont)
+        let rowHeights = rows.map { measureRowHeight(cells: $0, font: bodyFont) }
+        let dividerTotal = CGFloat(1 + max(0, rows.count - 1))
+        let totalHeight = headerHeight + rowHeights.reduce(0, +) + dividerTotal + 2
+        let measuredCardHeight = min(maxInlineCardHeight, headerBarHeight + totalHeight + 4)
+
+        return MarkdownTableLayout(
+            columnWidths: columnWidths,
+            headerHeight: headerHeight,
+            rowHeights: rowHeights,
+            totalWidth: totalWidth,
+            totalHeight: totalHeight,
+            measuredCardHeight: measuredCardHeight
+        )
+    }
+}
+
 /// Horizontally scrollable GFM table card with top-right "Expand Full Width" modal Sheet button.
 @MainActor
-private final class MarkdownTableMacView: NSView {
+final class MarkdownTableMacView: NSView {
+    static let sheetDefaultSize = NSSize(width: 820, height: 480)
+    static let sheetMinSize = NSSize(width: 680, height: 380)
+
     let measuredHeight: CGFloat
+    let tableLayout: MarkdownTableLayout
     private let headers: [[MarkdownInline]]
     private let alignments: [MarkdownTableAlignment]
     private let rows: [[[MarkdownInline]]]
@@ -520,10 +665,9 @@ private final class MarkdownTableMacView: NSView {
         self.rows = rows
         self.l10n = l10n
 
-        let rowHeight: CGFloat = 30
-        let headerBarHeight: CGFloat = 28
-        let totalTableHeight = CGFloat(1 + rows.count) * rowHeight
-        self.measuredHeight = min(340, headerBarHeight + totalTableHeight + 10)
+        let layout = MarkdownTableLayout.calculate(headers: headers, rows: rows, maxWidth: maxWidth)
+        self.tableLayout = layout
+        self.measuredHeight = layout.measuredCardHeight
 
         super.init(frame: NSRect(x: 0, y: 0, width: maxWidth, height: measuredHeight))
         wantsLayer = true
@@ -548,17 +692,18 @@ private final class MarkdownTableMacView: NSView {
             rootView: MarkdownTableGridSwiftUIView(
                 headers: headers,
                 alignments: alignments,
-                rows: rows
+                rows: rows,
+                layout: layout
             )
         )
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: headerBarHeight, width: maxWidth, height: measuredHeight - headerBarHeight))
+        let headerBarHeight = MarkdownTableLayout.headerBarHeight
+        let scrollHeight = measuredHeight - headerBarHeight
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: headerBarHeight, width: maxWidth, height: scrollHeight))
         scroll.drawsBackground = false
-        scroll.hasHorizontalScroller = true
-        scroll.hasVerticalScroller = totalTableHeight > (measuredHeight - headerBarHeight)
+        scroll.hasHorizontalScroller = layout.totalWidth > maxWidth + 1
+        scroll.hasVerticalScroller = layout.totalHeight > scrollHeight + 1
         scroll.autohidesScrollers = true
-        let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 1))
-        let contentW = max(maxWidth, CGFloat(colCount) * 140)
-        hosting.frame = NSRect(x: 0, y: 0, width: contentW, height: totalTableHeight + 4)
+        hosting.frame = NSRect(x: 0, y: 0, width: layout.totalWidth, height: layout.totalHeight)
         scroll.documentView = hosting
         addSubview(scroll)
     }
@@ -581,38 +726,82 @@ private final class MarkdownTableMacView: NSView {
     }
 
     @objc private func handleExpandSheet() {
-        guard let parentWindow = window else { return }
+        _ = presentExpandSheet()
+    }
+
+    @discardableResult
+    func presentExpandSheet() -> NSWindow? {
+        guard let parentWindow = window else { return nil }
+        let sheetSize = Self.sheetDefaultSize
+        let sheetLayout = MarkdownTableLayout.calculate(
+            headers: headers,
+            rows: rows,
+            maxWidth: sheetSize.width - 32,
+            maxColumnWidth: 320
+        )
+
         let sheet = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 820, height: 480),
+            contentRect: NSRect(origin: .zero, size: sheetSize),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
         sheet.title = l10n.localized("chat.table.sheet_title")
+        sheet.minSize = Self.sheetMinSize
         sheet.isReleasedWhenClosed = false
-        sheet.contentViewController = NSHostingController(
-            rootView: VStack(spacing: 0) {
-                ScrollView([.horizontal, .vertical]) {
-                    MarkdownTableGridSwiftUIView(
-                        headers: headers,
-                        alignments: alignments,
-                        rows: rows
-                    )
-                    .padding(16)
-                }
-                HStack {
-                    Spacer()
-                    Button(l10n.localized("common.close")) {
+        sheet.appearance = parentWindow.effectiveAppearance
+
+        let closeTitle = l10n.localized("common.close")
+        let sheetRoot = VStack(spacing: 0) {
+            ScrollView([.horizontal, .vertical]) {
+                MarkdownTableGridSwiftUIView(
+                    headers: headers,
+                    alignments: alignments,
+                    rows: rows,
+                    layout: sheetLayout
+                )
+                .frame(minWidth: sheetLayout.totalWidth, alignment: .topLeading)
+                .padding(16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Divider().overlay(FairyTheme.hairlineSubtle)
+
+            HStack {
+                Spacer()
+                Button(closeTitle) { [weak parentWindow, weak sheet] in
+                    guard let sheet else { return }
+                    if let parentWindow {
                         parentWindow.endSheet(sheet)
+                    } else {
                         sheet.orderOut(nil)
                     }
-                    .keyboardShortcut(.cancelAction)
                 }
-                .padding(12)
+                .keyboardShortcut(.cancelAction)
+                .controlSize(.regular)
             }
-            .background(FairyTheme.surfaceCanvas)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+        }
+        .frame(
+            minWidth: Self.sheetMinSize.width,
+            idealWidth: sheetSize.width,
+            minHeight: Self.sheetMinSize.height,
+            idealHeight: sheetSize.height
         )
-        parentWindow.beginSheet(sheet)
+        .background(FairyTheme.surfaceCanvas)
+
+        let hosting = NSHostingController(rootView: sheetRoot)
+        hosting.sizingOptions = []
+        sheet.contentViewController = hosting
+        sheet.setContentSize(sheetSize)
+
+        parentWindow.beginSheet(sheet) { [weak sheet] _ in
+            sheet?.orderOut(nil)
+            sheet?.contentViewController = nil
+            sheet?.close()
+        }
+        return sheet
     }
 }
 
@@ -620,40 +809,53 @@ private struct MarkdownTableGridSwiftUIView: View {
     let headers: [[MarkdownInline]]
     let alignments: [MarkdownTableAlignment]
     let rows: [[[MarkdownInline]]]
+    let layout: MarkdownTableLayout
 
     private var columnCount: Int {
-        max(1, max(headers.count, rows.map(\.count).max() ?? 1))
+        layout.columnWidths.count
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 0) {
+            HStack(alignment: .center, spacing: 0) {
                 ForEach(0..<columnCount, id: \.self) { col in
                     let cellText = col < headers.count ? MarkdownAttributedBuilder.plainText(for: headers[col]) : ""
                     Text(cellText)
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(FairyTheme.inkPrimary)
-                        .frame(minWidth: 120, maxWidth: .infinity, alignment: swiftUIAlignment(for: col))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .multilineTextAlignment(textAlignment(for: col))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, MarkdownTableLayout.cellHorizontalPadding)
+                        .padding(.vertical, MarkdownTableLayout.cellVerticalPadding)
+                        .frame(
+                            width: layout.columnWidths[col],
+                            alignment: swiftUIAlignment(for: col)
+                        )
                 }
             }
+            .frame(minHeight: layout.headerHeight)
             .background(FairyTheme.modalWell)
 
             Divider().overlay(FairyTheme.hairlineSubtle)
 
             ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                HStack(spacing: 0) {
+                HStack(alignment: .center, spacing: 0) {
                     ForEach(0..<columnCount, id: \.self) { col in
                         let cellText = col < row.count ? MarkdownAttributedBuilder.plainText(for: row[col]) : ""
                         Text(cellText)
                             .font(.system(size: 12.5, weight: .regular))
                             .foregroundStyle(FairyTheme.inkPrimary)
-                            .frame(minWidth: 120, maxWidth: .infinity, alignment: swiftUIAlignment(for: col))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                            .multilineTextAlignment(textAlignment(for: col))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, MarkdownTableLayout.cellHorizontalPadding)
+                            .padding(.vertical, MarkdownTableLayout.cellVerticalPadding)
+                            .frame(
+                                width: layout.columnWidths[col],
+                                alignment: swiftUIAlignment(for: col)
+                            )
                     }
                 }
+                .frame(minHeight: rowIdx < layout.rowHeights.count ? layout.rowHeights[rowIdx] : MarkdownTableLayout.minRowHeight)
                 .background(rowIdx.isMultiple(of: 2) ? Color.clear : FairyTheme.inkFillHover.opacity(0.45))
 
                 if rowIdx + 1 < rows.count {
@@ -664,6 +866,15 @@ private struct MarkdownTableGridSwiftUIView: View {
     }
 
     private func swiftUIAlignment(for col: Int) -> Alignment {
+        guard col < alignments.count else { return .leading }
+        switch alignments[col] {
+        case .center: return .center
+        case .right: return .trailing
+        default: return .leading
+        }
+    }
+
+    private func textAlignment(for col: Int) -> TextAlignment {
         guard col < alignments.count else { return .leading }
         switch alignments[col] {
         case .center: return .center

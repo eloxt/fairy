@@ -1,6 +1,14 @@
 import AppKit
 import FairyCore
+import Observation
 import SwiftUI
+
+/// Observable bridge allowing programmatic tab selection in `InspectorShellViewController`.
+@MainActor
+@Observable
+final class InspectorSelectionModel {
+    var selectedSegment: InspectorSegment = .memory
+}
 
 /// Three-segment Inspector tab model (Memory | Reminders | Settings).
 public enum InspectorSegment: String, CaseIterable, Identifiable, Sendable {
@@ -28,6 +36,8 @@ public final class InspectorShellViewController: NSViewController {
     public let workspaceStore: WorkspaceStore
     public let fixedBotID: String?
     public var onCloseRequested: (() -> Void)?
+    let selectionModel = InspectorSelectionModel()
+    private(set) var hostingControllerForTesting: NSHostingController<AnyView>?
 
     public init(
         session: AppSessionController,
@@ -54,13 +64,21 @@ public final class InspectorShellViewController: NSViewController {
             session: session,
             workspace: workspaceStore,
             fixedBotID: fixedBotID,
+            selectionModel: selectionModel,
             onClose: { [weak self] in self?.onCloseRequested?() }
         )
-        let hosting = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: AnyView(rootView))
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        self.hostingControllerForTesting = hosting
         addChild(hosting)
         hosting.view.frame = container.bounds
         hosting.view.autoresizingMask = [.width, .height]
         container.addSubview(hosting.view)
+    }
+
+    public func selectSegment(_ segment: InspectorSegment) {
+        selectionModel.selectedSegment = segment
     }
 }
 
@@ -68,9 +86,9 @@ private struct InspectorShellView: View {
     let session: AppSessionController
     let workspace: WorkspaceStore
     let fixedBotID: String?
+    @Bindable var selectionModel: InspectorSelectionModel
     let onClose: () -> Void
 
-    @State private var selectedSegment: InspectorSegment = .memory
     @State private var isHoveringClose: Bool = false
     @State private var isHoveringAvatar: Bool = false
     @State private var showAvatarPopover: Bool = false
@@ -104,6 +122,7 @@ private struct InspectorShellView: View {
                             isHoveringClose ? FairyTheme.inkFillHover : Color.clear,
                             in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .onHover { isHoveringClose = $0 }
@@ -119,9 +138,9 @@ private struct InspectorShellView: View {
             // Recessed 3-segment switcher (28pt height, r8 track, r6 elevated thumb).
             HStack(spacing: 2) {
                 ForEach(InspectorSegment.allCases) { segment in
-                    let active = selectedSegment == segment
+                    let active = selectionModel.selectedSegment == segment
                     Button {
-                        selectedSegment = segment
+                        selectionModel.selectedSegment = segment
                     } label: {
                         Text(l10n.localized(segment.localizationKey))
                             .font(FairyTheme.Typography.caption12Medium)
@@ -153,7 +172,7 @@ private struct InspectorShellView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
                     if let bot = activeBot {
-                        switch selectedSegment {
+                        switch selectionModel.selectedSegment {
                         case .memory:
                             MemoryInspectorView(
                                 session: session,

@@ -948,7 +948,24 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发消息给助手..."
+            "value": "给 Fairy 发消息..."
+          }
+        }
+      }
+    },
+    "chat.composer.placeholder_named": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message {{name}}..."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "给 {{name}} 发消息..."
           }
         }
       }
@@ -3209,6 +3226,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "文件"
+          }
+        }
+      }
+    },
+    "menu.view.enter_full_screen": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter Full Screen"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进入全屏幕"
           }
         }
       }
@@ -5876,6 +5910,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "最近助手"
+          }
+        }
+      }
+    },
+    "spotlight.sender.user_format": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{{bot}} · You"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{{bot}} · 我"
           }
         }
       }
