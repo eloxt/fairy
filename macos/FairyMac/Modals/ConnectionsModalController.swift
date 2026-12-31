@@ -497,6 +497,11 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
 }
 
 private struct ConnectionsModalRootView: View {
+    static let barHeight: CGFloat = AuthChromeControlsBar.barHeight
+    static let leadingTrafficLightClearance: CGFloat = AuthChromeControlsBar.leadingTrafficLightClearance
+    static let controlRowTopOffset: CGFloat = AuthChromeControlsBar.controlRowTopOffset
+    static let controlHeight: CGFloat = AuthChromeControlsBar.controlHeight
+
     let session: AppSessionController
     let viewModel: ConnectionsModalViewModel
     let onStartOAuth: (String) -> Void
@@ -511,27 +516,36 @@ private struct ConnectionsModalRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Fixed 52pt top header bar (respecting left traffic light clearance).
-            HStack {
-                Spacer().frame(width: 66)
-                Text(l10n.localized("connections.title"))
-                    .font(FairyTheme.Typography.subhead15)
-                    .foregroundStyle(FairyTheme.inkPrimary)
-                Spacer(minLength: 0)
-                Button {
-                    Task { await viewModel.loadOverview() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                        .frame(width: 26, height: 26)
+            // Fixed 44pt top header bar aligning title & refresh button vertically with macOS traffic lights.
+            ZStack(alignment: .top) {
+                WindowTitlebarDragOverlay()
+
+                HStack(spacing: 8) {
+                    Text(l10n.localized("connections.title"))
+                        .font(FairyTheme.Typography.subhead15)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                        .frame(height: Self.controlHeight, alignment: .center)
+
+                    Spacer(minLength: 0)
+
+                    Button {
+                        Task { await viewModel.loadOverview() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(FairyTheme.inkSecondary)
+                            .frame(width: Self.controlHeight, height: Self.controlHeight)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(viewModel.isLoading)
+                    .help(l10n.localized("common.refresh"))
+                    .accessibilityLabel(l10n.localized("common.refresh"))
                 }
-                .buttonStyle(.borderless)
-                .disabled(viewModel.isLoading)
-                .help(l10n.localized("common.refresh"))
+                .padding(.top, Self.controlRowTopOffset)
+                .padding(.leading, Self.leadingTrafficLightClearance)
+                .padding(.trailing, 16)
             }
-            .padding(.horizontal, 16)
-            .frame(height: 52)
+            .frame(height: Self.barHeight)
             .background(FairyTheme.surfaceElevated)
 
             Rectangle()

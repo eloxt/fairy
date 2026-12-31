@@ -7,6 +7,15 @@ import XCTest
 @testable import Fairy
 
 final class V42HIGComplianceTests: XCTestCase {
+    /// Headless NSWindow that always reports `isKeyWindow == true` while staying out of foreground
+    /// via `orderBack(nil)`, forcing AppKit & SwiftUI controls to draw in active `.key` state
+    /// without stealing user focus during test execution.
+    @MainActor
+    private final class ActiveKeyTestWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+        override var canBecomeKey: Bool { true }
+    }
+
     private final class MockConnectionsTransport: HTTPTransport, @unchecked Sendable {
         private let handler: @Sendable (HTTPRequest) throws -> HTTPResponse
 
@@ -80,10 +89,13 @@ final class V42HIGComplianceTests: XCTestCase {
         }
         XCTAssertTrue(hasHighContrast, "AccentColor.colorset must include Increase Contrast (High Contrast) entries")
 
-        let controlSample = VStack(alignment: .leading, spacing: 14) {
+        let controlSample = VStack(alignment: .leading, spacing: 12) {
             Toggle("Enable Notifications", isOn: .constant(true))
                 .toggleStyle(.switch)
                 .controlSize(.small)
+
+            Toggle("Allow similar this turn", isOn: .constant(true))
+                .toggleStyle(.checkbox)
 
             Picker("Inspector Tab", selection: .constant(0)) {
                 Text("Memory").tag(0)
@@ -95,7 +107,7 @@ final class V42HIGComplianceTests: XCTestCase {
 
             Button(action: {}) {
                 Text("Save Changes")
-                    .foregroundStyle(FairyTheme.accentText)
+                    .fairyProminentButtonLabel()
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -104,7 +116,7 @@ final class V42HIGComplianceTests: XCTestCase {
 
             Button(action: {}) {
                 Text("Disabled Action")
-                    .foregroundStyle(FairyTheme.disabledButtonForeground)
+                    .fairyProminentButtonLabel()
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
@@ -114,16 +126,26 @@ final class V42HIGComplianceTests: XCTestCase {
 
             TextField("Search", text: .constant("Fairy monochrome"))
                 .textFieldStyle(.roundedBorder)
+
+            Form {
+                Section("General") {
+                    Toggle("Launch at Login", isOn: .constant(true))
+                        .toggleStyle(.switch)
+                }
+            }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .frame(height: 82)
         }
         .padding(16)
-        .frame(width: 280, height: 220)
+        .frame(width: 300, height: 360)
         .background(FairyTheme.surfaceCanvas)
         .fairyNativeAccentGuard()
 
         for dark in [false, true] {
             let appearanceName: NSAppearance.Name = dark ? .darkAqua : .aqua
-            let window = NSWindow(
-                contentRect: NSRect(x: -2400, y: 200, width: 280, height: 220),
+            let window = ActiveKeyTestWindow(
+                contentRect: NSRect(x: -2400, y: 200, width: 300, height: 360),
                 styleMask: [.titled],
                 backing: .buffered,
                 defer: false
@@ -131,25 +153,37 @@ final class V42HIGComplianceTests: XCTestCase {
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: appearanceName)
             let host = NSHostingView(rootView: controlSample)
-            host.frame = NSRect(x: 0, y: 0, width: 280, height: 220)
+            host.frame = NSRect(x: 0, y: 0, width: 300, height: 360)
             window.contentView = host
             window.orderBack(nil)
             host.layoutSubtreeIfNeeded()
+            if let textField = findFirstSubview(ofType: NSTextField.self, in: host, where: { $0.isEditable }) {
+                window.makeFirstResponder(textField)
+            }
+            host.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
-            pumpRunLoop(0.06)
+            pumpRunLoop(0.08)
 
             let rep = try makeRetinaBitmapRep(for: host)
+            let bgColor = resolveColor(FairyTheme.surfaceCanvasNS, dark: dark)
+            let nonBackgroundPixels = countNonBackgroundPixels(in: rep, background: bgColor)
+            XCTAssertGreaterThan(
+                nonBackgroundPixels,
+                500,
+                "Expected active controls to render non-background pixels in \(dark ? "Dark" : "Light") mode"
+            )
             let bluePixelCount = countSystemBluePixels(in: rep)
             XCTAssertEqual(
                 bluePixelCount,
                 0,
-                "Expected 0 system-blue leak pixels in \(dark ? "Dark" : "Light") mode native controls, found \(bluePixelCount)"
+                "Expected 0 system-blue leak pixels in \(dark ? "Dark" : "Light") mode active native controls, found \(bluePixelCount)"
             )
             window.orderOut(nil)
             window.close()
         }
 
-        // Verify Dark mode primary button (#141414 on #F2F2F2) and Light/Dark disabled contrast (>= 4.5:1).
+        // Verify token-level and real rendered bitmap pixel contrast (>= 4.5:1 WCAG AA)
+        // for Light & Dark destructive prominent buttons and disabled prominent buttons.
         let darkProminentContrast = wcagContrastRatio(
             foreground: FairyTheme.accentTextNS,
             background: FairyTheme.accentPrimaryNS,
@@ -160,20 +194,49 @@ final class V42HIGComplianceTests: XCTestCase {
             background: FairyTheme.accentPrimaryNS,
             dark: false
         )
-        let lightDisabledContrast = wcagContrastRatio(
-            foreground: FairyTheme.disabledButtonForegroundNS,
-            background: FairyTheme.disabledButtonBackgroundNS,
+        let lightDestructiveTokenContrast = wcagContrastRatio(
+            foreground: .white,
+            background: FairyTheme.destructiveButtonFillNS,
             dark: false
         )
-        let darkDisabledContrast = wcagContrastRatio(
-            foreground: FairyTheme.disabledButtonForegroundNS,
-            background: FairyTheme.disabledButtonBackgroundNS,
+        let darkDestructiveTokenContrast = wcagContrastRatio(
+            foreground: .white,
+            background: FairyTheme.destructiveButtonFillNS,
             dark: true
         )
         XCTAssertGreaterThanOrEqual(darkProminentContrast, 12.0, "Dark .borderedProminent (#141414 on #F2F2F2) must exceed 12:1 contrast")
         XCTAssertGreaterThanOrEqual(lightProminentContrast, 12.0, "Light .borderedProminent (#FFFFFF on #171717) must exceed 12:1 contrast")
-        XCTAssertGreaterThanOrEqual(lightDisabledContrast, 4.5)
-        XCTAssertGreaterThanOrEqual(darkDisabledContrast, 4.5)
+        XCTAssertGreaterThanOrEqual(lightDestructiveTokenContrast, 4.5, "Light destructive prominent token must meet WCAG AA >= 4.5:1")
+        XCTAssertGreaterThanOrEqual(darkDestructiveTokenContrast, 4.5, "Dark destructive prominent token must meet WCAG AA >= 4.5:1")
+
+        // Real rendered bitmap pixel contrast for destructive & disabled .borderedProminent in active Light & Dark windows.
+        for dark in [false, true] {
+            let destructiveContrast = try measureRenderedProminentButtonContrast(
+                title: "Delete Permanently",
+                tint: FairyTheme.destructiveButtonFill,
+                isDestructive: true,
+                isDisabled: false,
+                dark: dark
+            )
+            XCTAssertGreaterThanOrEqual(
+                destructiveContrast,
+                4.5,
+                "Rendered \(dark ? "Dark" : "Light") destructive .borderedProminent pixel contrast must be >= 4.5:1 (measured \(String(format: "%.2f", destructiveContrast)):1)"
+            )
+
+            let disabledContrast = try measureRenderedProminentButtonContrast(
+                title: "Sign In",
+                tint: FairyTheme.disabledButtonBackground,
+                isDestructive: false,
+                isDisabled: true,
+                dark: dark
+            )
+            XCTAssertGreaterThanOrEqual(
+                disabledContrast,
+                4.5,
+                "Rendered \(dark ? "Dark" : "Light") disabled .borderedProminent pixel contrast must be >= 4.5:1 (measured \(String(format: "%.2f", disabledContrast)):1)"
+            )
+        }
     }
 
     // MARK: - 2. Zero Outer Focus Halo on Composer & Zero Outer Borders on Bubbles / Capsules / Panels
@@ -242,6 +305,7 @@ final class V42HIGComplianceTests: XCTestCase {
             shortcutCoordinator: shortcuts,
             permissionsStore: perms
         )
+        settingsWC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let win = try XCTUnwrap(settingsWC.window)
         win.setFrameTopLeftPoint(NSPoint(x: 160, y: 780))
         win.orderBack(nil)
@@ -252,6 +316,7 @@ final class V42HIGComplianceTests: XCTestCase {
         XCTAssertFalse(win.titlebarAppearsTransparent)
         XCTAssertNil(win.sheetParent, "Settings window must be non-modal")
         XCTAssertNil(NSApp.modalWindow, "Settings window must not run modal")
+        XCTAssertEqual(settingsWC.rootViewMountCountForTesting, 1)
 
         let toolbar = try XCTUnwrap(win.toolbar)
         XCTAssertEqual(toolbar.items.count, 5)
@@ -273,17 +338,71 @@ final class V42HIGComplianceTests: XCTestCase {
             XCTAssertEqual(win.title, session.languageCoordinator.localized(tab.titleKey))
         }
 
-        // Zero-restart bilingual hot-switch updates window.title and all 5 toolbar item labels.
+        // [P1-3] Reopening preserves user-moved origin instead of re-centering relative to hostWindow.
+        let hostWin = NSWindow(
+            contentRect: NSRect(x: 600, y: 200, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        hostWin.isReleasedWhenClosed = false
+        defer { hostWin.close() }
+        settingsWC.prepareForPresentation(initialTab: .general, relativeTo: hostWin)
+        let userMovedOrigin = NSPoint(x: 210, y: 340)
+        win.setFrameOrigin(userMovedOrigin)
+        settingsWC.windowDidMove(Notification(name: NSWindow.didMoveNotification, object: win))
+        let movedTopY = win.frame.maxY
+        settingsWC.closeWindow()
+        settingsWC.prepareForPresentation(initialTab: .general, relativeTo: hostWin)
+        XCTAssertEqual(win.frame.origin.x, userMovedOrigin.x, accuracy: 1.0, "Reopening Settings must preserve user-moved X")
+        XCTAssertEqual(win.frame.maxY, movedTopY, accuracy: 1.0, "Reopening Settings must preserve user-moved top Y")
+
+        // [P1-3] Expanding from General (460pt) to Permissions (640pt) near bottom of visibleFrame clamps minY >= visibleFrame.minY.
+        let constrainedScreen = CGRect(x: 0, y: 40, width: 1440, height: 820)
+        settingsWC.screenVisibleFrameOverrideForTesting = constrainedScreen
+        settingsWC.selectTab(.general, animated: false)
+        win.setFrameOrigin(NSPoint(x: 160, y: 60))
         settingsWC.selectTab(.permissions, animated: false)
-        XCTAssertEqual(win.title, "Permissions")
+        XCTAssertGreaterThanOrEqual(
+            win.frame.minY,
+            constrainedScreen.minY - 0.5,
+            "Expanding to Permissions near bottom of screen must clamp inside visibleFrame.minY"
+        )
+        XCTAssertLessThanOrEqual(
+            win.frame.maxY,
+            constrainedScreen.maxY + 0.5,
+            "Clamped Settings window must stay inside visibleFrame.maxY"
+        )
+
+        // [P1-5] Zero-restart bilingual hot-switch updates window.title & all 5 toolbar items WITHOUT remounting rootView.
+        settingsWC.selectTab(.account, animated: false)
+        XCTAssertEqual(win.title, "Account")
         session.languageCoordinator.setPreference(.zhCN)
         XCTAssertTrue(FairyL10n.containsHan(win.title))
         for item in toolbar.items {
             XCTAssertTrue(FairyL10n.containsHan(item.label))
         }
+        XCTAssertEqual(settingsWC.rootViewMountCountForTesting, 1, "Bilingual hot-switch must never recreate hostingController.rootView")
         session.languageCoordinator.setPreference(.en)
-        XCTAssertEqual(win.title, "Permissions")
+        XCTAssertEqual(win.title, "Account")
         XCTAssertEqual(toolbar.items.map(\.label), ["General", "Account", "Memory", "Usage", "Permissions"])
+        XCTAssertEqual(settingsWC.rootViewMountCountForTesting, 1)
+
+        // [P1-5] Static guard: zero app-modal NSOpenPanel.runModal() calls anywhere under Settings/.
+        let settingsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("FairyMac/Settings")
+        let settingsFiles = try FileManager.default.contentsOfDirectory(at: settingsDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        XCTAssertFalse(settingsFiles.isEmpty)
+        for fileURL in settingsFiles {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            XCTAssertFalse(
+                source.contains(".runModal()"),
+                "Found forbidden app-modal .runModal() in \(fileURL.lastPathComponent); use beginSheetModal(for:)"
+            )
+        }
 
         // Unified Actions warning NSAlert preserves Cancel as default ("\r") focus.
         let alert = UnifiedActionsWarningAlertFactory.makeAlert(l10n: session.languageCoordinator)
@@ -294,7 +413,7 @@ final class V42HIGComplianceTests: XCTestCase {
         win.close()
     }
 
-    // MARK: - 4. Inspector Avatar Picker NSPopover Inherits Anchor Effective Appearance
+    // MARK: - 4. Inspector Avatar Picker NSPopover Shared Factory Inherits Anchor Effective Appearance
 
     @MainActor
     func testInspectorPopoverInheritsAnchorEffectiveAppearance() {
@@ -303,18 +422,29 @@ final class V42HIGComplianceTests: XCTestCase {
 
         let now = Date()
         let bot = BotDTO(id: "b-pop", userID: "u-1", name: "Fairy", isDefault: true, createdAt: now, updatedAt: now)
-        let workspace = WorkspaceStore(session: session, defaults: defaults)
-        workspace.seedForPreviewOrTest(bots: [bot], selectedBotID: bot.id)
-        let inspector = InspectorShellViewController(session: session, workspaceStore: workspace)
 
         let lightAnchor = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: 44))
         lightAnchor.appearance = NSAppearance(named: .aqua)
-        let lightPopover = inspector.makeAvatarPickerPopoverForTesting(anchorView: lightAnchor, bot: bot)
+        let lightPopover = InspectorShellViewController.makeAvatarPickerPopover(
+            anchorView: lightAnchor,
+            bot: bot,
+            l10n: session.languageCoordinator,
+            animates: false,
+            onConfirm: { _, _ in },
+            onCancel: {}
+        )
         XCTAssertEqual(lightPopover.appearance?.name, .aqua)
 
         let darkAnchor = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: 44))
         darkAnchor.appearance = NSAppearance(named: .darkAqua)
-        let darkPopover = inspector.makeAvatarPickerPopoverForTesting(anchorView: darkAnchor, bot: bot)
+        let darkPopover = InspectorShellViewController.makeAvatarPickerPopover(
+            anchorView: darkAnchor,
+            bot: bot,
+            l10n: session.languageCoordinator,
+            animates: false,
+            onConfirm: { _, _ in },
+            onCancel: {}
+        )
         XCTAssertEqual(darkPopover.appearance?.name, .darkAqua)
     }
 
@@ -752,9 +882,13 @@ final class V42HIGComplianceTests: XCTestCase {
         darkAnchor.effectiveAppearance.performAsCurrentDrawingAppearance {
             darkAnchor.layer?.backgroundColor = FairyTheme.surfaceInspectorNS.cgColor
         }
-        let darkPopover = mainWC.splitViewController.inspectorViewController.makeAvatarPickerPopoverForTesting(
+        let darkPopover = InspectorShellViewController.makeAvatarPickerPopover(
             anchorView: darkAnchor,
-            bot: botFairy
+            bot: botFairy,
+            l10n: session.languageCoordinator,
+            animates: false,
+            onConfirm: { _, _ in },
+            onCancel: {}
         )
         XCTAssertEqual(darkPopover.appearance?.name, .darkAqua)
         if let popoverVC = darkPopover.contentViewController {
@@ -832,6 +966,131 @@ final class V42HIGComplianceTests: XCTestCase {
             }
         }
         return count
+    }
+
+    private func resolveColor(_ color: NSColor, dark: Bool) -> NSColor {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+        var resolved = color
+        appearance.performAsCurrentDrawingAppearance {
+            resolved = color.usingColorSpace(.sRGB) ?? color
+        }
+        return resolved
+    }
+
+    private func countNonBackgroundPixels(in rep: NSBitmapImageRep, background: NSColor) -> Int {
+        guard let bg = background.usingColorSpace(.sRGB) else { return 0 }
+        var count = 0
+        for y in stride(from: 0, to: rep.pixelsHigh, by: 2) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: 2) {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let diff = abs(c.redComponent - bg.redComponent)
+                    + abs(c.greenComponent - bg.greenComponent)
+                    + abs(c.blueComponent - bg.blueComponent)
+                if diff > 0.08 {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
+
+    @MainActor
+    private func findFirstSubview<T: NSView>(
+        ofType type: T.Type,
+        in root: NSView,
+        where predicate: (T) -> Bool = { _ in true }
+    ) -> T? {
+        if let typed = root as? T, predicate(typed) {
+            return typed
+        }
+        for sub in root.subviews {
+            if let found = findFirstSubview(ofType: type, in: sub, where: predicate) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// Renders a real SwiftUI `.borderedProminent` button inside an active headless `ActiveKeyTestWindow`
+    /// (`isKeyWindow == true`, `orderBack(nil)`) and samples actual rendered bitmap pixels
+    /// (interior bezel background vs foreground text glyph core) to compute true WCAG contrast.
+    @MainActor
+    private func measureRenderedProminentButtonContrast(
+        title: String,
+        tint: Color,
+        isDestructive: Bool,
+        isDisabled: Bool,
+        dark: Bool
+    ) throws -> Double {
+        let content = VStack {
+            Button(action: {}) {
+                Text(title)
+                    .font(FairyTheme.Typography.body14)
+                    .fairyProminentButtonLabel(isDestructive: isDestructive)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(tint)
+            .controlSize(.large)
+            .disabled(isDisabled)
+            .frame(width: 240)
+        }
+        .frame(width: 280, height: 72)
+        .background(FairyTheme.surfaceCanvas)
+        .fairyNativeAccentGuard()
+
+        let window = ActiveKeyTestWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 280, height: 72),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let host = NSHostingView(rootView: content)
+        host.frame = NSRect(x: 0, y: 0, width: 280, height: 72)
+        window.contentView = host
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        pumpRunLoop(0.08)
+
+        let rep = try makeRetinaBitmapRep(for: host)
+        window.orderOut(nil)
+        window.close()
+
+        // Button occupies centered 240pt inside 280pt (@2x => pixels x: 40..520, y: ~48..96).
+        // Sample solid bezel interior on the left margin of the button (away from centered text).
+        let midY = rep.pixelsHigh / 2
+        var bezelLuminances: [Double] = []
+        for y in (midY - 6)...(midY + 6) {
+            for x in 68...96 {
+                if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                    bezelLuminances.append(relativeLuminance(of: c))
+                }
+            }
+        }
+        XCTAssertFalse(bezelLuminances.isEmpty)
+        bezelLuminances.sort()
+        let bezelLum = bezelLuminances[bezelLuminances.count / 2]
+
+        // Sample the centered text band to find glyph core pixels (max contrast against bezel).
+        var glyphContrasts: [Double] = []
+        for y in (midY - 14)...(midY + 14) {
+            for x in (rep.pixelsWide / 2 - 140)...(rep.pixelsWide / 2 + 140) {
+                guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let lum = relativeLuminance(of: c)
+                let ratio = (max(lum, bezelLum) + 0.05) / (min(lum, bezelLum) + 0.05)
+                if ratio > 1.2 {
+                    glyphContrasts.append(ratio)
+                }
+            }
+        }
+        XCTAssertGreaterThan(glyphContrasts.count, 20, "Expected rendered text glyph pixels inside button")
+        glyphContrasts.sort()
+        // Use 90th percentile of foreground pixels to measure crisp glyph stroke centers (not anti-aliased fringes).
+        let p90Index = min(glyphContrasts.count - 1, Int(Double(glyphContrasts.count) * 0.90))
+        return glyphContrasts[p90Index]
     }
 
     private func wcagContrastRatio(foreground: NSColor, background: NSColor, dark: Bool) -> Double {

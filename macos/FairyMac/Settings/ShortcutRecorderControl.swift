@@ -47,7 +47,50 @@ public struct ShortcutRecorderControl: View {
     }
 
     public var body: some View {
-        ZStack {
+        HStack(spacing: 4) {
+            if isRecording {
+                Button {
+                    coordinator.endRecording(slot: slot)
+                } label: {
+                    Text(displayLabel)
+                        .font(FairyTheme.Typography.body13Medium)
+                        .fairyProminentButtonLabel()
+                        .lineLimit(1)
+                        .fairyMonospacedDigits()
+                        .frame(minWidth: 112)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
+            } else {
+                Button {
+                    coordinator.beginRecording(slot: slot)
+                } label: {
+                    Text(displayLabel)
+                        .font(FairyTheme.Typography.body13Medium)
+                        .foregroundStyle(labelColor)
+                        .lineLimit(1)
+                        .fairyMonospacedDigits()
+                        .frame(minWidth: 112)
+                }
+                .buttonStyle(.bordered)
+            }
+
+            if !isRecording, currentCombo != nil, isHovered {
+                Button {
+                    coordinator.clearShortcut(for: slot)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .help(l10n.localized("settings.shortcuts.clear_tooltip"))
+                .accessibilityLabel(l10n.localized("settings.shortcuts.clear_tooltip"))
+            }
+        }
+        .background(
             ShortcutKeyCaptureRepresentable(
                 isRecording: isRecording,
                 onRecorded: { combo in
@@ -60,50 +103,9 @@ public struct ShortcutRecorderControl: View {
                     coordinator.endRecording(slot: slot)
                 }
             )
+            .frame(width: 0, height: 0)
             .allowsHitTesting(false)
-
-            HStack(spacing: 4) {
-                if isRecording {
-                    Button {
-                        coordinator.endRecording(slot: slot)
-                    } label: {
-                        Text(displayLabel)
-                            .font(FairyTheme.Typography.body13Medium)
-                            .fairyProminentButtonLabel()
-                            .lineLimit(1)
-                            .fairyMonospacedDigits()
-                            .frame(minWidth: 112)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(FairyTheme.accentPrimary)
-                } else {
-                    Button {
-                        coordinator.beginRecording(slot: slot)
-                    } label: {
-                        Text(displayLabel)
-                            .font(FairyTheme.Typography.body13Medium)
-                            .foregroundStyle(labelColor)
-                            .lineLimit(1)
-                            .fairyMonospacedDigits()
-                            .frame(minWidth: 112)
-                    }
-                    .buttonStyle(.bordered)
-                }
-
-                if !isRecording, currentCombo != nil, isHovered {
-                    Button {
-                        coordinator.clearShortcut(for: slot)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(FairyTheme.inkMuted)
-                    }
-                    .buttonStyle(.borderless)
-                    .help(l10n.localized("settings.shortcuts.clear_tooltip"))
-                    .accessibilityLabel(l10n.localized("settings.shortcuts.clear_tooltip"))
-                }
-            }
-        }
+        )
         .onHover { isHovered = $0 }
         .onDisappear {
             if isRecording {
@@ -123,10 +125,7 @@ public struct ShortcutRecorderControl: View {
     }
 
     private var labelColor: Color {
-        if isRecording {
-            return FairyTheme.inkPrimary
-        }
-        return currentCombo == nil ? FairyTheme.inkMuted : FairyTheme.inkPrimary
+        currentCombo == nil ? FairyTheme.inkMuted : FairyTheme.inkPrimary
     }
 }
 

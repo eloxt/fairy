@@ -164,41 +164,41 @@ public struct ReminderInspectorView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        Form {
             if let err = viewModel.errorMessage, !err.isEmpty {
-                Text(err)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticDanger)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Section {
+                    Text(err)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
 
             if viewModel.isLoading && viewModel.schedules.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(l10n.localized("common.loading"))
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.inkMuted)
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(l10n.localized("common.loading"))
+                            .font(FairyTheme.Typography.caption12)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                    }
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else if viewModel.schedules.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(l10n.localized("inspector.reminders.empty_title"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.inkPrimary)
-                    Text(l10n.localized("inspector.reminders.empty_body"))
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.inkMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.localized("inspector.reminders.empty_title"))
+                            .font(FairyTheme.Typography.body13Medium)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                        Text(l10n.localized("inspector.reminders.empty_body"))
+                            .font(FairyTheme.Typography.caption12)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
-                VStack(spacing: 8) {
+                Section {
                     ForEach(viewModel.schedules) { schedule in
                         ReminderRowCard(
                             schedule: schedule,
@@ -212,6 +212,9 @@ public struct ReminderInspectorView: View {
                 }
             }
         }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .fairyNativeAccentGuard()
         .task(id: botID) {
             await viewModel.loadSchedules()
         }
@@ -231,8 +234,6 @@ private struct ReminderRowCard: View {
     let l10n: LanguageCoordinator
     let onSelect: () -> Void
     let onToggleActive: (Bool) -> Void
-
-    @State private var isHovered: Bool = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -265,13 +266,7 @@ private struct ReminderRowCard: View {
             .controlSize(.small)
             .accessibilityLabel(schedule.title)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            isHovered ? FairyTheme.inkFillHover : FairyTheme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .onHover { isHovered = $0 }
+        .padding(.vertical, 2)
     }
 }
 

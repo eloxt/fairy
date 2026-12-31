@@ -1357,7 +1357,11 @@ public struct ToolApprovalCardView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .tint(isDestructive ? FairyTheme.semanticDanger : FairyTheme.accentPrimary)
+                    .tint(
+                        isSubmittingDecision
+                            ? FairyTheme.disabledButtonBackground
+                            : (isDestructive ? FairyTheme.destructiveButtonFill : FairyTheme.accentPrimary)
+                    )
                     .disabled(isSubmittingDecision)
                 }
             } else if approval.status == .executing {

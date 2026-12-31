@@ -136,8 +136,7 @@ public struct AccountStatusGateView: View {
                         } label: {
                             HStack(spacing: 8) {
                                 if isRefreshing {
-                                    ProgressView()
-                                        .controlSize(.small)
+                                    FairyProminentProgressView()
                                 }
                                 Text(l10n.localized("auth.refresh_status"))
                                     .font(FairyTheme.Typography.body14)
@@ -146,6 +145,7 @@ public struct AccountStatusGateView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint((isRefreshing || isSigningOut) ? FairyTheme.disabledButtonBackground : FairyTheme.accentPrimary)
                         .controlSize(.large)
                         .disabled(isRefreshing || isSigningOut)
 
@@ -171,8 +171,7 @@ public struct AccountStatusGateView: View {
                         } label: {
                             HStack(spacing: 8) {
                                 if isSigningOut {
-                                    ProgressView()
-                                        .controlSize(.small)
+                                    FairyProminentProgressView()
                                 }
                                 Text(l10n.localized("auth.sign_out"))
                                     .font(FairyTheme.Typography.body14)
@@ -181,6 +180,7 @@ public struct AccountStatusGateView: View {
                             .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(isSigningOut ? FairyTheme.disabledButtonBackground : FairyTheme.accentPrimary)
                         .controlSize(.large)
                         .disabled(isSigningOut)
                     }

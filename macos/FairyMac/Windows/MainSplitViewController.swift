@@ -446,10 +446,10 @@ public final class FairySplitView: NSSplitView {
 }
 
 /// Pure AppKit three-column `NSSplitViewController` coordinating:
-/// - Column 0: `SidebarViewController` (`268pt` default, `[240, 400pt]`, `<148pt` snap to `92pt`)
+/// - Column 0: `SidebarViewController` (`264pt` default, `[240, 400pt]`, `<148pt` snap to `92pt`)
 /// - Column 1: `ChatSplitPaneController` (`>= 424pt`, `.defaultLow` holding priority)
 /// - Column 2: `InspectorInlineSlotViewController` hosting `InspectorShellViewController` (`320pt` default,
-///   `[280, 420pt]` inline at `>= 1080pt`; on `< 1080pt`, auto-expands window rightward or opens a `300pt`
+///   `[280, 400pt]` inline at `>= 1080pt`; on `< 1080pt`, auto-expands window rightward or opens a `300pt`
 ///   right-edge overlay drawer with translucent scrim and click-outside/`Esc` dismissal).
 @MainActor
 public final class MainSplitViewController: NSSplitViewController {

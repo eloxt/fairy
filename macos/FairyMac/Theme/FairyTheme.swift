@@ -145,6 +145,8 @@ public enum FairyTheme {
     // MARK: - Strict Semantic Whitelist (Danger / Warning / Success)
 
     public static let semanticDangerNS = dynamicColor(name: "semanticDanger", light: 0xDC2626, dark: 0xFF6961)
+    /// High-contrast destructive `.borderedProminent` fill (`#C81E1E`, ~5.7:1 WCAG AA with `#FFFFFF` in both Light & Dark).
+    public static let destructiveButtonFillNS = dynamicColor(name: "destructiveButtonFill", light: 0xC81E1E, dark: 0xC81E1E)
     public static let semanticDangerSoftNS = dynamicRGBA(
         name: "semanticDangerSoft",
         light: (0xDC / 255.0, 0x26 / 255.0, 0x26 / 255.0, 0.09),
@@ -201,6 +203,7 @@ public enum FairyTheme {
     public static var inlineCode: Color { Color(nsColor: inlineCodeNS) }
 
     public static var semanticDanger: Color { Color(nsColor: semanticDangerNS) }
+    public static var destructiveButtonFill: Color { Color(nsColor: destructiveButtonFillNS) }
     public static var semanticDangerSoft: Color { Color(nsColor: semanticDangerSoftNS) }
     public static var semanticWarning: Color { Color(nsColor: semanticWarningNS) }
     public static var semanticWarningSoft: Color { Color(nsColor: semanticWarningSoftNS) }
@@ -328,7 +331,9 @@ public extension View {
     /// SwiftUI controls (`Toggle(.switch)`, `Picker(.segmented)`, `.borderedProminent`, links,
     /// selection highlights) so macOS system blue never leaks regardless of user System Settings.
     func fairyNativeAccentGuard() -> some View {
-        self.tint(FairyTheme.accentPrimary)
+        self
+            .tint(FairyTheme.accentPrimary)
+            .accentColor(FairyTheme.accentPrimary)
     }
 
     /// Adaptive foreground color for native `.borderedProminent` button labels:
@@ -362,6 +367,36 @@ private struct FairyProminentButtonLabelModifier: ViewModifier {
         } else {
             content.foregroundStyle(FairyTheme.accentText)
         }
+    }
+}
+
+/// High-contrast `ProgressView` spinner sized and tinted for native `.borderedProminent` buttons
+/// so spinner spokes remain clearly visible on inverted monochrome and destructive fills.
+public struct FairyProminentProgressView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.isEnabled) private var isEnabled
+    public let isDestructive: Bool
+
+    public init(isDestructive: Bool = false) {
+        self.isDestructive = isDestructive
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        if !isEnabled || controlActiveState == .inactive {
+            return colorScheme
+        }
+        if isDestructive {
+            return .dark
+        }
+        return colorScheme == .dark ? .light : .dark
+    }
+
+    public var body: some View {
+        ProgressView()
+            .controlSize(.small)
+            .tint(isDestructive ? Color.white : FairyTheme.accentText)
+            .environment(\.colorScheme, effectiveColorScheme)
     }
 }
 

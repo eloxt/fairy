@@ -389,8 +389,7 @@ public struct LoginRegisterView: View {
                     } label: {
                         HStack(spacing: 8) {
                             if isSubmitting {
-                                ProgressView()
-                                    .controlSize(.small)
+                                FairyProminentProgressView()
                             }
                             Text(primaryButtonTitle)
                                 .font(FairyTheme.Typography.body14)
@@ -551,6 +550,7 @@ public struct LoginRegisterView: View {
                         .fairyProminentButtonLabel()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -562,13 +562,16 @@ public struct LoginRegisterView: View {
     #endif
 }
 
-/// Native macOS rounded-bezel password field with trailing borderless show/hide eye toggle.
+/// Native macOS rounded-bezel password field with non-overlapping trailing borderless
+/// show/hide eye toggle, async focus preservation, and semantic error highlight.
 public struct FairyPasswordField: View {
     public let placeholder: String
     @Binding public var text: String
     public let isError: Bool
     public let showLabel: String
     public let hideLabel: String
+    public let controlSize: ControlSize
+    public let hidesFieldLabel: Bool
     public let onSubmit: () -> Void
 
     @State private var isRevealed: Bool = false
@@ -585,6 +588,8 @@ public struct FairyPasswordField: View {
         isError: Bool = false,
         showLabel: String,
         hideLabel: String,
+        controlSize: ControlSize = .large,
+        hidesFieldLabel: Bool = false,
         onSubmit: @escaping () -> Void = {}
     ) {
         self.placeholder = placeholder
@@ -592,28 +597,38 @@ public struct FairyPasswordField: View {
         self.isError = isError
         self.showLabel = showLabel
         self.hideLabel = hideLabel
+        self.controlSize = controlSize
+        self.hidesFieldLabel = hidesFieldLabel
         self.onSubmit = onSubmit
     }
 
     public var body: some View {
-        ZStack(alignment: .trailing) {
+        HStack(spacing: 6) {
             Group {
                 if isRevealed {
-                    TextField(placeholder, text: $text)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.large)
-                        .font(FairyTheme.Typography.body13)
-                        .focused($activeKind, equals: .plain)
-                        .onSubmit(onSubmit)
+                    fieldWithOptionalHiddenLabel(
+                        TextField(placeholder, text: $text)
+                            .focused($activeKind, equals: .plain)
+                    )
                 } else {
-                    SecureField(placeholder, text: $text)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.large)
-                        .font(FairyTheme.Typography.body13)
-                        .focused($activeKind, equals: .secure)
-                        .onSubmit(onSubmit)
+                    fieldWithOptionalHiddenLabel(
+                        SecureField(placeholder, text: $text)
+                            .focused($activeKind, equals: .secure)
+                    )
                 }
             }
+            .textFieldStyle(.roundedBorder)
+            .controlSize(controlSize)
+            .font(FairyTheme.Typography.body13)
+            .onSubmit(onSubmit)
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                        isError ? FairyTheme.semanticDanger.opacity(0.85) : Color.clear,
+                        lineWidth: isError ? 1.0 : 0
+                    )
+                    .allowsHitTesting(false)
+            )
 
             Button {
                 let wasFocused = activeKind != nil
@@ -626,14 +641,22 @@ public struct FairyPasswordField: View {
                 }
             } label: {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: controlSize == .large ? 13 : 12, weight: .medium))
                     .foregroundStyle(FairyTheme.inkMuted)
-                    .frame(width: 28, height: 24)
+                    .frame(width: 24, height: 24)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .padding(.trailing, 4)
             .accessibilityLabel(isRevealed ? hideLabel : showLabel)
+        }
+    }
+
+    @ViewBuilder
+    private func fieldWithOptionalHiddenLabel<V: View>(_ field: V) -> some View {
+        if hidesFieldLabel {
+            field.labelsHidden()
+        } else {
+            field
         }
     }
 }

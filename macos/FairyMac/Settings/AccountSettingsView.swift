@@ -50,29 +50,24 @@ public enum AccountAvatarFileLoader: Sendable {
 /// Change Password 8-128 chars with show/hide eye buttons, Sign Out This Device / All Devices).
 public struct AccountSettingsView: View {
     public let session: AppSessionController
+    public let hostWindowProvider: () -> NSWindow?
     public let onConfirmSignOut: (Bool) -> Void
 
     @State private var currentPassword: String = ""
     @State private var newPassword: String = ""
     @State private var confirmPassword: String = ""
-    @State private var showCurrentPassword: Bool = false
-    @State private var showNewPassword: Bool = false
-    @State private var showConfirmPassword: Bool = false
     @State private var isUploadingAvatar: Bool = false
     @State private var isChangingPassword: Bool = false
     @State private var statusMessage: String?
     @State private var errorMessage: String?
-    @FocusState private var focusedField: PasswordField?
-
-    private enum PasswordField: Hashable {
-        case current, new, confirm
-    }
 
     public init(
         session: AppSessionController,
+        hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
         onConfirmSignOut: @escaping (Bool) -> Void
     ) {
         self.session = session
+        self.hostWindowProvider = hostWindowProvider
         self.onConfirmSignOut = onConfirmSignOut
     }
 
@@ -151,23 +146,19 @@ public struct AccountSettingsView: View {
             Section(l10n.localized("settings.account.change_password_title")) {
                 passwordFieldRow(
                     label: l10n.localized("settings.account.current_password"),
-                    text: $currentPassword,
-                    isRevealed: $showCurrentPassword,
-                    field: .current
+                    text: $currentPassword
                 )
 
                 passwordFieldRow(
                     label: l10n.localized("settings.account.new_password"),
                     text: $newPassword,
-                    isRevealed: $showNewPassword,
-                    field: .new
+                    isError: !newPassword.isEmpty && !(8...128).contains(newPassword.count)
                 )
 
                 passwordFieldRow(
                     label: l10n.localized("settings.account.confirm_password"),
                     text: $confirmPassword,
-                    isRevealed: $showConfirmPassword,
-                    field: .confirm
+                    isError: !confirmPassword.isEmpty && confirmPassword != newPassword
                 )
 
                 HStack {
@@ -255,33 +246,23 @@ public struct AccountSettingsView: View {
     private func passwordFieldRow(
         label: String,
         text: Binding<String>,
-        isRevealed: Binding<Bool>,
-        field: PasswordField
+        isError: Bool = false
     ) -> some View {
         LabeledContent(label) {
-            HStack(spacing: 6) {
-                if isRevealed.wrappedValue {
-                    TextField(label, text: text)
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: field)
-                } else {
-                    SecureField(label, text: text)
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focusedField, equals: field)
+            FairyPasswordField(
+                placeholder: label,
+                text: text,
+                isError: isError,
+                showLabel: l10n.localized("auth.password.show"),
+                hideLabel: l10n.localized("auth.password.hide"),
+                controlSize: .regular,
+                hidesFieldLabel: true,
+                onSubmit: {
+                    if canSubmitPassword && !isChangingPassword {
+                        submitPasswordChange()
+                    }
                 }
-
-                Button {
-                    isRevealed.wrappedValue.toggle()
-                } label: {
-                    Image(systemName: isRevealed.wrappedValue ? "eye.slash" : "eye")
-                        .font(.system(size: 12))
-                        .foregroundStyle(FairyTheme.inkMuted)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(label)
-            }
+            )
             .frame(width: 240)
         }
     }
@@ -300,8 +281,28 @@ public struct AccountSettingsView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.png, .jpeg, .webP]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        let handlePanelResult: @MainActor (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            startAvatarUpload(from: url)
+        }
+
+        if let hostWindow = hostWindowProvider() {
+            panel.beginSheetModal(for: hostWindow) { response in
+                Task { @MainActor in
+                    handlePanelResult(response)
+                }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in
+                    handlePanelResult(response)
+                }
+            }
+        }
+    }
+
+    private func startAvatarUpload(from url: URL) {
         isUploadingAvatar = true
         errorMessage = nil
         statusMessage = nil

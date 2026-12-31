@@ -30,6 +30,12 @@ private actor V402MockTransport: HTTPTransport {
 
 final class V402UXPolishTests: XCTestCase {
     @MainActor
+    private final class ActiveKeyTestWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+        override var canBecomeKey: Bool { true }
+    }
+
+    @MainActor
     private func makeSession(
         language: FairyLanguagePreference = .en,
         transportHandler: (@Sendable (HTTPRequest) async throws -> HTTPResponse)? = nil
@@ -159,19 +165,95 @@ final class V402UXPolishTests: XCTestCase {
         window.orderOut(nil)
         window.close()
 
-        // Verify disabled submit button tokens achieve >= 4.5:1 WCAG AA contrast in both Light and Dark.
-        let lightContrast = wcagContrastRatio(
-            foreground: FairyTheme.disabledButtonForegroundNS,
-            background: FairyTheme.disabledButtonBackgroundNS,
-            dark: false
-        )
-        let darkContrast = wcagContrastRatio(
-            foreground: FairyTheme.disabledButtonForegroundNS,
-            background: FairyTheme.disabledButtonBackgroundNS,
-            dark: true
-        )
-        XCTAssertGreaterThanOrEqual(lightContrast, 4.5, "Light disabled submit contrast must be >= 4.5:1")
-        XCTAssertGreaterThanOrEqual(darkContrast, 4.5, "Dark disabled submit contrast must be >= 4.5:1")
+        // [P1-7] Verify real rendered bitmap pixel contrast (>= 4.5:1 WCAG AA) for disabled Login primary CTA
+        // (.buttonStyle(.borderedProminent) + .fairyProminentButtonLabel() + .disabled(true))
+        // inside an active headless test window (`isKeyWindow == true`) in BOTH Light & Dark modes.
+        for dark in [false, true] {
+            let disabledButton = VStack {
+                Button(action: {}) {
+                    Text(session.languageCoordinator.localized("auth.sign_in.action"))
+                        .font(FairyTheme.Typography.body14)
+                        .fairyProminentButtonLabel()
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .tint(FairyTheme.disabledButtonBackground)
+                .disabled(true)
+                .frame(width: 240)
+            }
+            .frame(width: 280, height: 72)
+            .background(FairyTheme.surfaceCanvas)
+            .fairyNativeAccentGuard()
+
+            let activeWin = ActiveKeyTestWindow(
+                contentRect: NSRect(x: -2400, y: 200, width: 280, height: 72),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            activeWin.isReleasedWhenClosed = false
+            activeWin.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let host = NSHostingView(rootView: disabledButton)
+            host.frame = NSRect(x: 0, y: 0, width: 280, height: 72)
+            activeWin.contentView = host
+            activeWin.orderBack(nil)
+            host.layoutSubtreeIfNeeded()
+            activeWin.displayIfNeeded()
+            pumpRunLoop(0.08)
+
+            let scale: CGFloat = 2.0
+            let rep = try XCTUnwrap(
+                NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: Int(host.bounds.width * scale),
+                    pixelsHigh: Int(host.bounds.height * scale),
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                )
+            )
+            rep.size = host.bounds.size
+            host.cacheDisplay(in: host.bounds, to: rep)
+            activeWin.orderOut(nil)
+            activeWin.close()
+
+            let midY = rep.pixelsHigh / 2
+            var bezelLums: [Double] = []
+            for y in (midY - 6)...(midY + 6) {
+                for x in 68...96 {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        bezelLums.append(relativeLuminance(of: c))
+                    }
+                }
+            }
+            bezelLums.sort()
+            let bezelLum = bezelLums[bezelLums.count / 2]
+
+            var glyphContrasts: [Double] = []
+            for y in (midY - 14)...(midY + 14) {
+                for x in (rep.pixelsWide / 2 - 120)...(rep.pixelsWide / 2 + 120) {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    let lum = relativeLuminance(of: c)
+                    let ratio = (max(lum, bezelLum) + 0.05) / (min(lum, bezelLum) + 0.05)
+                    if ratio > 1.2 {
+                        glyphContrasts.append(ratio)
+                    }
+                }
+            }
+            XCTAssertGreaterThan(glyphContrasts.count, 16, "Disabled Login CTA must render visible glyph pixels")
+            glyphContrasts.sort()
+            let measuredRatio = glyphContrasts[min(glyphContrasts.count - 1, Int(Double(glyphContrasts.count) * 0.90))]
+            XCTAssertGreaterThanOrEqual(
+                measuredRatio,
+                4.5,
+                "Rendered \(dark ? "Dark" : "Light") disabled Login primary CTA contrast must be >= 4.5:1 (measured \(String(format: "%.2f", measuredRatio)):1)"
+            )
+        }
     }
 
     // MARK: - Task 2: Narrow Main Window Adaptive Inspector (Auto-Expand + Restore + 300pt Overlay Drawer + Esc)

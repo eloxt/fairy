@@ -228,6 +228,7 @@ public struct GeneralSettingsView: View {
                     .fairyProminentButtonLabel()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
                 .controlSize(.small)
             }
 
@@ -273,6 +274,7 @@ public struct GeneralSettingsView: View {
                         .fairyProminentButtonLabel()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
                 .controlSize(.small)
             }
 
@@ -289,6 +291,7 @@ public struct GeneralSettingsView: View {
                         .fairyProminentButtonLabel()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
                 .controlSize(.small)
             }
 

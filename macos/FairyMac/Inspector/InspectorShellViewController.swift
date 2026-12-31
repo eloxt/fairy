@@ -39,22 +39,27 @@ public final class InspectorShellViewController: NSViewController {
     let selectionModel = InspectorSelectionModel()
     private(set) var hostingControllerForTesting: NSHostingController<AnyView>?
 
-    /// Creates and configures a Bot Avatar `NSPopover` anchored to `anchorView`, propagating
-    /// `anchorView.effectiveAppearance` so Dark/Light mode never falls back to system default.
-    func makeAvatarPickerPopoverForTesting(
+    /// Shared production factory configuring a Bot Avatar `NSPopover` anchored to `anchorView`,
+    /// explicitly propagating `anchorView.effectiveAppearance` so Dark/Light mode never falls back
+    /// to system default. Used by both production popover presentation and `V42HIGComplianceTests`.
+    static func makeAvatarPickerPopover(
         anchorView: NSView,
         bot: BotDTO,
-        onConfirm: @escaping (BotAvatarShape, BotAvatarColorID) -> Void = { _, _ in },
-        onCancel: @escaping () -> Void = {}
+        l10n: LanguageCoordinator,
+        animates: Bool = !FairyAccessibility.shouldReduceMotion,
+        delegate: (any NSPopoverDelegate)? = nil,
+        onConfirm: @escaping (BotAvatarShape, BotAvatarColorID) -> Void,
+        onCancel: @escaping () -> Void
     ) -> NSPopover {
         let popover = NSPopover()
         popover.behavior = .transient
-        popover.animates = false
+        popover.animates = animates
+        popover.delegate = delegate
         popover.appearance = anchorView.effectiveAppearance
         let content = BotAvatarPickerPopoverContent(
             initialShape: bot.normalizedShape,
             initialColor: bot.normalizedColor,
-            l10n: session.languageCoordinator,
+            l10n: l10n,
             onConfirm: onConfirm,
             onCancel: onCancel
         )
@@ -180,24 +185,18 @@ private struct InspectorShellView: View {
                 if let bot = activeBot {
                     switch selectionModel.selectedSegment {
                     case .memory:
-                        ScrollView(.vertical, showsIndicators: false) {
-                            MemoryInspectorView(
-                                session: session,
-                                scope: .bot,
-                                botID: bot.id
-                            )
-                            .padding(14)
-                            .id("mem-\(bot.id)")
-                        }
+                        MemoryInspectorView(
+                            session: session,
+                            scope: .bot,
+                            botID: bot.id
+                        )
+                        .id("mem-\(bot.id)")
                     case .reminders:
-                        ScrollView(.vertical, showsIndicators: false) {
-                            ReminderInspectorView(
-                                session: session,
-                                botID: bot.id
-                            )
-                            .padding(14)
-                            .id("rem-\(bot.id)")
-                        }
+                        ReminderInspectorView(
+                            session: session,
+                            botID: bot.id
+                        )
+                        .id("rem-\(bot.id)")
                     case .settings:
                         BotSettingsInspectorView(
                             session: session,
@@ -361,49 +360,44 @@ private struct AvatarPickerNSPopoverAnchor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.parent = self
         if isPresented {
-            if !context.coordinator.popover.isShown, nsView.window != nil {
+            if context.coordinator.popover?.isShown != true, nsView.window != nil {
                 context.coordinator.show(relativeTo: nsView)
             }
-        } else if context.coordinator.popover.isShown {
-            context.coordinator.popover.performClose(nil)
+        } else if context.coordinator.popover?.isShown == true {
+            context.coordinator.popover?.performClose(nil)
         }
     }
 
     @MainActor
     final class Coordinator: NSObject, NSPopoverDelegate {
         var parent: AvatarPickerNSPopoverAnchor
-        let popover: NSPopover
+        var popover: NSPopover?
 
         init(_ parent: AvatarPickerNSPopoverAnchor) {
             self.parent = parent
-            self.popover = NSPopover()
             super.init()
-            self.popover.behavior = .transient
-            self.popover.animates = !FairyAccessibility.shouldReduceMotion
-            self.popover.delegate = self
         }
 
         func show(relativeTo anchorView: NSView) {
-            popover.appearance = anchorView.effectiveAppearance
-            let content = BotAvatarPickerPopoverContent(
-                initialShape: parent.bot.normalizedShape,
-                initialColor: parent.bot.normalizedColor,
+            let pop = InspectorShellViewController.makeAvatarPickerPopover(
+                anchorView: anchorView,
+                bot: parent.bot,
                 l10n: parent.l10n,
+                delegate: self,
                 onConfirm: { [weak self] shape, color in
                     self?.parent.onSave(shape, color)
-                    self?.popover.performClose(nil)
+                    self?.popover?.performClose(nil)
                 },
                 onCancel: { [weak self] in
-                    self?.popover.performClose(nil)
+                    self?.popover?.performClose(nil)
                 }
             )
-            let hosting = NSHostingController(rootView: content)
-            popover.contentViewController = hosting
-            popover.contentSize = NSSize(width: 332, height: 224)
-            popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minX)
+            self.popover = pop
+            pop.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minX)
         }
 
         func popoverDidClose(_ notification: Notification) {
+            popover = nil
             if parent.isPresented {
                 parent.isPresented = false
             }
@@ -497,6 +491,7 @@ private struct BotAvatarPickerPopoverContent: View {
                         .fairyProminentButtonLabel()
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
                 .controlSize(.small)
             }
         }

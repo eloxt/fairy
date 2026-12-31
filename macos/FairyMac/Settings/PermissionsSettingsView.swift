@@ -11,15 +11,18 @@ import SwiftUI
 public struct PermissionsSettingsView: View {
     public let session: AppSessionController
     public let store: LocalPermissionsStore
+    public let hostWindowProvider: () -> NSWindow?
     public let onRequestUnifiedActionsWarning: (@escaping @MainActor (Bool) -> Void) -> Void
 
     public init(
         session: AppSessionController,
         store: LocalPermissionsStore,
+        hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
         onRequestUnifiedActionsWarning: @escaping (@escaping @MainActor (Bool) -> Void) -> Void
     ) {
         self.session = session
         self.store = store
+        self.hostWindowProvider = hostWindowProvider
         self.onRequestUnifiedActionsWarning = onRequestUnifiedActionsWarning
     }
 
@@ -230,7 +233,24 @@ public struct PermissionsSettingsView: View {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        store.addAuthorizedDirectory(url.path)
+
+        let handlePanelResult: @MainActor (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            store.addAuthorizedDirectory(url.path)
+        }
+
+        if let hostWindow = hostWindowProvider() {
+            panel.beginSheetModal(for: hostWindow) { response in
+                Task { @MainActor in
+                    handlePanelResult(response)
+                }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in
+                    handlePanelResult(response)
+                }
+            }
+        }
     }
 }

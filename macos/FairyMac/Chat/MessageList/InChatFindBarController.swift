@@ -10,6 +10,7 @@ public final class InChatFindState {
     public var query: String = ""
     public var matchedRowKeys: [String] = []
     public var currentMatchIndex: Int = 0
+    public var focusNonce: UInt64 = 0
 
     public var currentRowKey: String? {
         guard !matchedRowKeys.isEmpty, currentMatchIndex >= 0, currentMatchIndex < matchedRowKeys.count else {
@@ -67,6 +68,7 @@ public final class InChatFindBarController: NSViewController {
 
     public func present() {
         state.isVisible = true
+        state.focusNonce &+= 1
         view.isHidden = false
         if !state.query.isEmpty {
             handleQueryChanged(state.query)
@@ -109,8 +111,6 @@ private struct InChatFindCapsuleView: View {
     let onPrevious: () -> Void
     let onDismiss: () -> Void
 
-    @FocusState private var isSearchFocused: Bool
-
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
     }
@@ -121,24 +121,18 @@ private struct InChatFindCapsuleView: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(FairyTheme.inkMuted)
 
-            TextField(
-                l10n.localized("chat.find.placeholder"),
+            InChatFindSearchFieldBridge(
                 text: Binding(
                     get: { state.query },
                     set: { onQueryChanged($0) }
-                )
+                ),
+                placeholder: l10n.localized("chat.find.placeholder"),
+                focusNonce: state.focusNonce,
+                onNext: onNext,
+                onPrevious: onPrevious,
+                onDismiss: onDismiss
             )
-            .textFieldStyle(.plain)
-            .font(FairyTheme.Typography.body13)
-            .foregroundStyle(FairyTheme.inkPrimary)
-            .focused($isSearchFocused)
-            .onSubmit {
-                if NSEvent.modifierFlags.contains(.shift) {
-                    onPrevious()
-                } else {
-                    onNext()
-                }
-            }
+            .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
 
             if !state.counterText.isEmpty {
                 Text(state.counterText)
@@ -176,17 +170,134 @@ private struct InChatFindCapsuleView: View {
         }
         .padding(.horizontal, 12)
         .frame(width: 320, height: 34)
-        .background(
-            FairyTheme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: 17, style: .continuous)
-        )
+        .background(InChatFindGlassBackdrop())
+        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
         .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
-        .onChange(of: state.isVisible) { _, visible in
-            if visible {
-                isSearchFocused = true
-            }
-        }
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
+    }
+}
+
+/// Native `.hudWindow` material backdrop with automatic `Reduce Transparency` solid fallback,
+/// matching `FloatingBotCapsuleView`.
+private struct InChatFindGlassBackdrop: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        if reduceTransparency || FairyAccessibility.shouldReduceTransparency {
+            FairyTheme.surfaceElevated
+        } else {
+            InChatFindHUDVisualEffectRepresentable()
+        }
+    }
+}
+
+private struct InChatFindHUDVisualEffectRepresentable: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .hudWindow
+        view.blendingMode = .withinWindow
+        view.state = .active
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .hudWindow
+        nsView.blendingMode = .withinWindow
+        nsView.state = .active
+    }
+}
+
+/// Frameless AppKit `NSTextField` wrapper (`focusRingType = .none`) preventing macOS system-blue
+/// focus rectangles inside the `34pt` floating Find capsule while protecting CJK IME composition.
+private struct InChatFindSearchFieldBridge: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let focusNonce: UInt64
+    let onNext: () -> Void
+    let onPrevious: () -> Void
+    let onDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        field.textColor = FairyTheme.inkPrimaryNS
+        field.placeholderString = placeholder
+        field.stringValue = text
+        field.lineBreakMode = .byTruncatingTail
+        if let cell = field.cell as? NSTextFieldCell {
+            cell.usesSingleLineMode = true
+            cell.wraps = false
+            cell.isScrollable = true
+        }
+        field.delegate = context.coordinator
+        context.coordinator.textField = field
+        return field
+    }
+
+    func updateNSView(_ nsView: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.placeholderString != placeholder {
+            nsView.placeholderString = placeholder
+        }
+        nsView.textColor = FairyTheme.inkPrimaryNS
+
+        let isComposingIME = (nsView.currentEditor() as? NSTextView)?.hasMarkedText() == true
+        if !isComposingIME && nsView.stringValue != text {
+            nsView.stringValue = text
+        }
+
+        if context.coordinator.lastFocusNonce != focusNonce {
+            context.coordinator.lastFocusNonce = focusNonce
+            DispatchQueue.main.async {
+                guard let window = nsView.window else { return }
+                window.makeFirstResponder(nsView)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: InChatFindSearchFieldBridge
+        weak var textField: NSTextField?
+        var lastFocusNonce: UInt64 = 0
+
+        init(parent: InChatFindSearchFieldBridge) {
+            self.parent = parent
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = textField else { return }
+            if parent.text != field.stringValue {
+                parent.text = field.stringValue
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if textView.hasMarkedText() {
+                return false
+            }
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                if NSEvent.modifierFlags.contains(.shift) {
+                    parent.onPrevious()
+                } else {
+                    parent.onNext()
+                }
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                parent.onDismiss()
+                return true
+            }
+            return false
+        }
     }
 }
