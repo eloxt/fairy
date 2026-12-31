@@ -1273,7 +1273,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			l2Remembered := false
 			if insp.RequiresApproval {
 				isDestructive := insp.RiskLevel == protocol.ToolApprovalRiskDestructive || (hasDesc && desc.RiskLevel == RiskL3Exec) || tc.Name == "shell_exec"
-				if !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && tc.Name != "shell_exec" && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
+				if !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && !protocol.ToolDisallowsRememberForTurn(tc.Name) && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
 					l2Remembered = true
 				} else {
 					flushReadyOutcomesBefore(idx)

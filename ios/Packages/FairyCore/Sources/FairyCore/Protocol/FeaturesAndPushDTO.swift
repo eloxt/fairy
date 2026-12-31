@@ -1142,6 +1142,7 @@ public struct ConnectionsOverviewResponse: Sendable, Codable, Equatable {
     @NullSafeArray public var personalMCPServers: [UserMCPServerDTO]
     public let personalPolicy: PersonalMCPPolicyDTO
     public let totalPersonalMCPCount: Int?
+    @NullSafeArray public var emailAccounts: [EmailAccountDTO]
 
     enum CodingKeys: String, CodingKey {
         case oauthConnectors = "oauth_connectors"
@@ -1149,6 +1150,7 @@ public struct ConnectionsOverviewResponse: Sendable, Codable, Equatable {
         case personalMCPServers = "personal_mcp_servers"
         case personalPolicy = "personal_policy"
         case totalPersonalMCPCount = "total_personal_mcp_count"
+        case emailAccounts = "email_accounts"
     }
 
     public init(
@@ -1156,13 +1158,15 @@ public struct ConnectionsOverviewResponse: Sendable, Codable, Equatable {
         sharedMCPServers: [UserMCPServerDTO] = [],
         personalMCPServers: [UserMCPServerDTO] = [],
         personalPolicy: PersonalMCPPolicyDTO,
-        totalPersonalMCPCount: Int? = nil
+        totalPersonalMCPCount: Int? = nil,
+        emailAccounts: [EmailAccountDTO] = []
     ) {
         self._oauthConnectors = NullSafeArray(wrappedValue: oauthConnectors)
         self._sharedMCPServers = NullSafeArray(wrappedValue: sharedMCPServers)
         self._personalMCPServers = NullSafeArray(wrappedValue: personalMCPServers)
         self.personalPolicy = personalPolicy
         self.totalPersonalMCPCount = totalPersonalMCPCount
+        self._emailAccounts = NullSafeArray(wrappedValue: emailAccounts)
     }
 }
 

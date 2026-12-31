@@ -85,8 +85,9 @@ type Service struct {
 	safeClientPublic   *http.Client
 	safeClientPrivate  *http.Client
 	mcpSafetyOverride  *MCPSafetyOverride
-	nowFn              func() time.Time
-	onApprovalCanceled func(ctx context.Context, row store.ToolApproval)
+	nowFn                 func() time.Time
+	onApprovalCanceled    func(ctx context.Context, row store.ToolApproval)
+	emailAccountsProvider func(ctx context.Context, userID string) ([]protocol.EmailAccountDTO, error)
 
 	refreshLocks  [256]sync.Mutex
 	dcrLocks      [64]sync.Mutex
@@ -95,6 +96,11 @@ type Service struct {
 	callbackMu       sync.Mutex
 	callbackInflight map[string]*oauthCallbackFlight
 	recentCallbacks  map[string]recentCallbackEntry
+}
+
+// SetEmailAccountsProvider injects a read-only provider for the user's connected email accounts.
+func (s *Service) SetEmailAccountsProvider(fn func(ctx context.Context, userID string) ([]protocol.EmailAccountDTO, error)) {
+	s.emailAccountsProvider = fn
 }
 
 // CloseIdleConnections releases idle HTTP connections held by outbound connector HTTP clients.
@@ -957,12 +963,23 @@ func (s *Service) GetUserConnectionsOverview(ctx context.Context, userID string)
 		return protocol.ConnectionsOverviewResponse{}, err
 	}
 
+	var emailAccounts []protocol.EmailAccountDTO
+	if s.emailAccountsProvider != nil {
+		if items, eErr := s.emailAccountsProvider(ctx, userID); eErr == nil {
+			emailAccounts = items
+		}
+	}
+	if emailAccounts == nil {
+		emailAccounts = []protocol.EmailAccountDTO{}
+	}
+
 	return protocol.ConnectionsOverviewResponse{
 		OAuthConnectors:       oauthItems,
 		SharedMCPServers:      sharedDTOs,
 		PersonalMCPServers:    personalDTOs,
 		PersonalPolicy:        policy,
 		TotalPersonalMCPCount: totalPersonalCount,
+		EmailAccounts:         emailAccounts,
 	}, nil
 }
 

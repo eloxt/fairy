@@ -1258,6 +1258,9 @@ public final class AppSessionController: ObservableObject {
         case .botUpdated, .botSectionUpdated, .runStarted, .scheduleUpdated, .scheduleTriggered:
             Task { await refreshBotsAndSections() }
 
+        case .connectionUpdated:
+            NotificationCenter.default.post(name: Notification.Name("FairyConnectionsDidUpdate"), object: nil)
+
         case .accountRevoked:
             Task { await performLocalCleanupOnAuthFailure() }
 

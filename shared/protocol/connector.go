@@ -309,6 +309,7 @@ type ConnectionsOverviewResponse struct {
 	PersonalMCPServers    []MCPServerDTO              `json:"personal_mcp_servers"`
 	PersonalPolicy        PersonalMCPPolicyDTO        `json:"personal_policy"`
 	TotalPersonalMCPCount int                         `json:"total_personal_mcp_count,omitempty"`
+	EmailAccounts         []EmailAccountDTO           `json:"email_accounts,omitempty"`
 }
 
 type StartOAuthRequest struct {
@@ -409,7 +410,7 @@ type ToolApprovalDTO struct {
 	HumanTitle           string                 `json:"human_title"`
 	HumanFields          []ToolApprovalFieldDTO `json:"human_fields"`
 	RiskLevel            ToolApprovalRiskLevel  `json:"risk_level"`
-	AllowRememberForTurn bool                   `json:"allow_remember_for_turn,omitempty"`
+	AllowRememberForTurn bool                   `json:"allow_remember_for_turn"`
 	Status               ToolApprovalStatus     `json:"status"`
 	ResultSummary        string                 `json:"result_summary,omitempty"`
 	ErrorMessage         string                 `json:"error_message,omitempty"`

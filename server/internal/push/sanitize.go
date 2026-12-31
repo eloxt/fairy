@@ -108,10 +108,40 @@ func FormatApprovalPushBody(approval protocol.ToolApprovalDTO) string {
 	return FormatApprovalPushBodyForLocale(approval, protocol.DefaultLocale)
 }
 
+// FormatApprovalPushTitleForLocale builds a lock-screen-safe localized title for a pending approval.
+func FormatApprovalPushTitleForLocale(botName string, approval protocol.ToolApprovalDTO, locale string) string {
+	base := resolvePushTitleForLocale(botName, locale)
+	if approval.ToolName == "email_send" {
+		if protocol.IsEnglishLocale(locale) {
+			return SanitizePushBodyForLocale(base+" needs your confirmation", maxPushBodyRunesForLocale(locale), locale)
+		}
+		return SanitizePushBodyForLocale(base+" 需要你的确认", maxPushBodyRunesForLocale(locale), locale)
+	}
+	return base
+}
+
 // FormatApprovalPushBodyForLocale builds a lock-screen-safe localized summary for a pending write-tool approval.
 // It uses only the sanitized target device name and human title—never arguments, diffs, paths, or UUIDs.
 func FormatApprovalPushBodyForLocale(approval protocol.ToolApprovalDTO, locale string) string {
 	isEn := protocol.IsEnglishLocale(locale)
+	if approval.ToolName == "email_send" {
+		recipient := extractEmailRecipientSummary(approval)
+		var raw string
+		if isEn {
+			if recipient != "" {
+				raw = "Ready to send email to " + recipient
+			} else {
+				raw = "Ready to send email"
+			}
+		} else {
+			if recipient != "" {
+				raw = "待发送邮件给 " + recipient
+			} else {
+				raw = "待发送邮件"
+			}
+		}
+		return SanitizePushBodyForLocale(raw, maxPushBodyRunesForLocale(locale), locale)
+	}
 	title := strings.TrimSpace(approval.HumanTitle)
 	if title == "" {
 		if isEn {
@@ -136,6 +166,23 @@ func FormatApprovalPushBodyForLocale(approval protocol.ToolApprovalDTO, locale s
 		}
 	}
 	return SanitizePushBodyForLocale(raw, maxPushBodyRunesForLocale(locale), locale)
+}
+
+func extractEmailRecipientSummary(approval protocol.ToolApprovalDTO) string {
+	if approval.UIMeta != nil {
+		if s, ok := approval.UIMeta["recipient_summary"].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	for _, f := range approval.HumanFields {
+		lbl := strings.ToLower(strings.TrimSpace(f.Label))
+		if lbl == "to" || lbl == "收件人" {
+			if v := strings.TrimSpace(f.Value); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
 }
 
 // FormatQuestionPushBody builds a lock-screen-safe summary for an ask_user_question prompt

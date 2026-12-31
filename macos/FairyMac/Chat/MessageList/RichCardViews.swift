@@ -1245,6 +1245,7 @@ public struct ToolApprovalCardView: View {
     public let onStop: () -> Void
 
     @State private var rememberForTurn: Bool = false
+    @State private var expandedFieldIndices: Set<Int> = []
     @State private var connectorIconImage: NSImage?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -1278,7 +1279,137 @@ public struct ToolApprovalCardView: View {
         approval.riskLevel == .destructive
     }
 
+    private var isEmailApproval: Bool {
+        approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("email:")
+            || approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "email_send"
+    }
+
     public var body: some View {
+        Group {
+            if approval.status.isTerminal {
+                terminalReceiptRow
+            } else {
+                activeApprovalCard
+            }
+        }
+        .onChange(of: approval.id) { _, _ in
+            rememberForTurn = false
+            expandedFieldIndices.removeAll()
+        }
+    }
+
+    /// Returns the display text for a `humanFields` item. Email approvals bypass `ToolApprovalFieldFormatter`
+    /// so bracketed subjects like `[URGENT] Q3 Review` or `{template}` are rendered verbatim without JSON mangling.
+    public static func displayFieldValue(
+        for field: ToolApprovalFieldDTO,
+        isEmailApproval: Bool,
+        locale: String
+    ) -> String {
+        if isEmailApproval {
+            return field.value
+        }
+        return ToolApprovalFieldFormatter.formatValue(field.value, locale: locale)
+    }
+
+    private static func isSubjectField(_ label: String) -> Bool {
+        FairyToolLocalizer.fieldLabel(for: label, locale: "en").lowercased() == "subject"
+    }
+
+    private static func isAttachmentsField(_ label: String) -> Bool {
+        FairyToolLocalizer.fieldLabel(for: label, locale: "en").lowercased() == "attachments"
+    }
+
+    /// Frameless compact terminal receipt (V4.3): no card background/border, zero retry button on failed.
+    /// Failed receipts wrap their detailed reason onto a second line so SMTP/tool errors never truncate.
+    private var terminalReceiptRow: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: terminalReceiptIconName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(terminalReceiptIconColor)
+
+                Text(terminalReceiptText)
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(approval.status == .failed ? FairyTheme.semanticDanger : FairyTheme.inkMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if approval.status != .succeeded {
+                    statusBadge
+                }
+            }
+
+            if let detail = Self.terminalReceiptDetail(for: approval, locale: localeCode) {
+                Text(detail)
+                    .font(FairyTheme.Typography.micro11)
+                    .foregroundStyle(approval.status == .failed ? FairyTheme.semanticDanger : FairyTheme.semanticWarning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 18)
+            }
+        }
+        .padding(.vertical, 3)
+        .padding(.horizontal, 2)
+    }
+
+    private var terminalReceiptIconName: String {
+        if isEmailApproval {
+            return "envelope"
+        }
+        switch approval.status {
+        case .succeeded: return "checkmark.circle.fill"
+        case .failed: return "xmark.circle.fill"
+        case .expired: return "clock.badge.exclamationmark"
+        case .canceled, .stopped: return "slash.circle"
+        case .unknown: return "questionmark.circle"
+        default: return "circle"
+        }
+    }
+
+    private var terminalReceiptIconColor: Color {
+        switch approval.status {
+        case .succeeded: return FairyTheme.semanticSuccess
+        case .failed: return FairyTheme.semanticDanger
+        default: return FairyTheme.inkMuted
+        }
+    }
+
+    private var terminalReceiptText: String {
+        let baseTitle = FairyToolLocalizer.title(for: approval, locale: localeCode)
+        if approval.status == .succeeded,
+           let summary = approval.resultSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty,
+           !(localeCode == "en" && FairyL10n.containsHan(summary)) {
+            return summary
+        }
+        return baseTitle
+    }
+
+    public static func terminalReceiptDetail(for approval: ToolApprovalDTO, locale: String) -> String? {
+        let candidate: String?
+        switch approval.status {
+        case .failed:
+            candidate = approval.errorMessage
+        case .unknown:
+            let err = approval.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let err, !err.isEmpty {
+                candidate = err
+            } else {
+                candidate = approval.resultSummary
+            }
+        default:
+            return nil
+        }
+        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !(locale == "en" && FairyL10n.containsHan(trimmed)) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private var activeApprovalCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 connectorIconView
@@ -1291,22 +1422,59 @@ public struct ToolApprovalCardView: View {
                         .foregroundStyle(FairyTheme.inkMuted)
                 }
                 Spacer(minLength: 8)
-                statusBadge
+                if approval.status != .executing {
+                    statusBadge
+                }
             }
 
             if !approval.humanFields.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { _, field in
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { idx, field in
+                        let isExpandableField = field.expandable == true
+                        let isFieldExpanded = expandedFieldIndices.contains(idx)
+                        let formattedValue = Self.displayFieldValue(
+                            for: field,
+                            isEmailApproval: isEmailApproval,
+                            locale: localeCode
+                        )
+                        let needsToggle = isExpandableField && FairyToolLocalizer.shouldShowExpandToggle(for: formattedValue)
+                        let isSubject = Self.isSubjectField(field.label)
+                        let isAttachments = Self.isAttachmentsField(field.label)
                         HStack(alignment: .top, spacing: 8) {
                             Text(ToolApprovalFieldFormatter.formatLabel(field.label, locale: localeCode))
                                 .font(FairyTheme.Typography.caption12Medium)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .frame(maxWidth: 120, alignment: .leading)
-                            Text(ToolApprovalFieldFormatter.formatValue(field.value, locale: localeCode))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                    if isAttachments {
+                                        Image(systemName: "paperclip")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(FairyTheme.inkMuted)
+                                    }
+                                    Text(formattedValue)
+                                        .font(isSubject ? FairyTheme.Typography.caption12Medium : FairyTheme.Typography.caption12)
+                                        .foregroundStyle(FairyTheme.inkPrimary)
+                                        .lineLimit(isExpandableField ? (isFieldExpanded ? nil : 5) : nil)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                if needsToggle {
+                                    Button(
+                                        l10n.localized(isFieldExpanded ? "chat.approval.show_less" : "chat.approval.show_more")
+                                    ) {
+                                        if isFieldExpanded {
+                                            expandedFieldIndices.remove(idx)
+                                        } else {
+                                            expandedFieldIndices.insert(idx)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(FairyTheme.Typography.caption12Medium)
+                                    .foregroundStyle(FairyTheme.inkSecondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
@@ -1335,8 +1503,8 @@ public struct ToolApprovalCardView: View {
             }
 
             if approval.status == .pending {
-                // L3 destructive approvals strictly hide "Allow similar this turn".
-                if !isDestructive && (approval.allowRememberForTurn ?? true) {
+                // L3 destructive approvals and non-rememberable tools (e.g. shell_exec, email_send) strictly hide "Allow similar this turn".
+                if !isDestructive && (approval.allowRememberForTurn == true) {
                     Toggle(isOn: $rememberForTurn) {
                         Text(l10n.localized("chat.approval.allow_similar_turn"))
                             .font(FairyTheme.Typography.caption12)
@@ -1358,7 +1526,7 @@ public struct ToolApprovalCardView: View {
 
                     Button {
                         guard !isSubmittingDecision else { return }
-                        onApprove(!isDestructive && rememberForTurn)
+                        onApprove(!isDestructive && (approval.allowRememberForTurn == true) && rememberForTurn)
                     } label: {
                         Text(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: localeCode))
                             .fairyProminentButtonLabel(isDestructive: isDestructive)
@@ -1376,19 +1544,21 @@ public struct ToolApprovalCardView: View {
                 HStack {
                     ProgressView()
                         .controlSize(.small)
-                    Text(l10n.localized("chat.approval.executing"))
+                    Text(l10n.localized(isEmailApproval ? "chat.approval.sending" : "chat.approval.executing"))
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkSecondary)
                     Spacer()
-                    Button(role: .destructive) {
-                        guard !isSubmittingDecision else { return }
-                        onStop()
-                    } label: {
-                        Text(l10n.localized("chat.approval.stop"))
+                    if approval.executionTarget == "client" {
+                        Button(role: .destructive) {
+                            guard !isSubmittingDecision else { return }
+                            onStop()
+                        } label: {
+                            Text(l10n.localized("chat.approval.stop"))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isSubmittingDecision)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isSubmittingDecision)
                 }
             }
         }
@@ -1433,11 +1603,19 @@ public struct ToolApprovalCardView: View {
     }
 
     private var fallbackConnectorGlyph: some View {
-        RoundedRectangle(cornerRadius: 5, style: .continuous)
+        let symbolName: String
+        if isDestructive {
+            symbolName = "exclamationmark.triangle"
+        } else if isEmailApproval {
+            symbolName = "envelope"
+        } else {
+            symbolName = "terminal"
+        }
+        return RoundedRectangle(cornerRadius: 5, style: .continuous)
             .fill(FairyTheme.modalWell)
             .frame(width: 18, height: 18)
             .overlay(
-                Image(systemName: isDestructive ? "exclamationmark.triangle" : "terminal")
+                Image(systemName: symbolName)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(isDestructive ? FairyTheme.semanticDanger : FairyTheme.inkSecondary)
             )
@@ -1449,7 +1627,7 @@ public struct ToolApprovalCardView: View {
         case .pending:
             EmptyView()
         case .executing:
-            Text(l10n.localized("chat.approval.executing"))
+            Text(l10n.localized(isEmailApproval ? "chat.approval.sending" : "chat.approval.executing"))
                 .font(FairyTheme.Typography.micro11)
                 .foregroundStyle(FairyTheme.semanticWarning)
         case .succeeded:
@@ -1460,8 +1638,20 @@ public struct ToolApprovalCardView: View {
             Text(l10n.localized("chat.approval.status_failed"))
                 .font(FairyTheme.Typography.micro11)
                 .foregroundStyle(FairyTheme.semanticDanger)
-        case .canceled, .stopped, .expired, .unknown:
+        case .expired:
+            Text(l10n.localized("chat.approval.status_expired"))
+                .font(FairyTheme.Typography.micro11)
+                .foregroundStyle(FairyTheme.inkMuted)
+        case .stopped:
+            Text(l10n.localized("chat.approval.status_stopped"))
+                .font(FairyTheme.Typography.micro11)
+                .foregroundStyle(FairyTheme.inkMuted)
+        case .canceled:
             Text(l10n.localized("chat.approval.status_canceled"))
+                .font(FairyTheme.Typography.micro11)
+                .foregroundStyle(FairyTheme.inkMuted)
+        case .unknown:
+            Text(l10n.localized("chat.approval.status_unknown"))
                 .font(FairyTheme.Typography.micro11)
                 .foregroundStyle(FairyTheme.inkMuted)
         }

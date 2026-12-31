@@ -316,13 +316,13 @@ func (d *Dispatcher) NotifyApprovalRequired(userID, botID, botName string, appro
 		BotName:    botName,
 		MessageID:  approval.MessageID,
 		ApprovalID: approval.ID,
-		Title:      resolvePushTitleForLocale(botName, protocol.DefaultLocale),
+		Title:      FormatApprovalPushTitleForLocale(botName, approval, protocol.DefaultLocale),
 		Body:       FormatApprovalPushBodyForLocale(approval, protocol.DefaultLocale),
 		Category:   CategoryApproval,
 		CollapseID: "approval:" + approval.ID,
 		Expiration: exp,
 		renderForLocale: func(locale string) (string, string) {
-			return resolvePushTitleForLocale(botName, locale), FormatApprovalPushBodyForLocale(approval, locale)
+			return FormatApprovalPushTitleForLocale(botName, approval, locale), FormatApprovalPushBodyForLocale(approval, locale)
 		},
 	})
 }

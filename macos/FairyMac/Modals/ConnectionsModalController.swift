@@ -12,6 +12,8 @@ public final class ConnectionsModalViewModel {
     public let session: AppSessionController
 
     public private(set) var oauthConnectors: [ConnectorAppDTO] = []
+    public private(set) var emailAccounts: [EmailAccountDTO] = []
+    public private(set) var emailPresets: [EmailProviderPresetDTO] = EmailProviderPresetDTO.builtInFallbackPresets
     public private(set) var sharedMCPServers: [UserMCPServerDTO] = []
     public private(set) var personalMCPServers: [UserMCPServerDTO] = []
     public private(set) var personalPolicy: PersonalMCPPolicyDTO?
@@ -47,12 +49,16 @@ public final class ConnectionsModalViewModel {
         do {
             let resp = try await client.getConnectionsOverview()
             oauthConnectors = resp.oauthConnectors
+            emailAccounts = resp.emailAccounts
             sharedMCPServers = resp.sharedMCPServers
             personalMCPServers = resp.personalMCPServers
             personalPolicy = resp.personalPolicy
             totalPersonalMCPCount = resp.totalPersonalMCPCount ?? resp.personalMCPServers.count
             hasLoadedOnce = true
             errorMessage = nil
+            if let presetResp = try? await client.listEmailPresets(), !presetResp.presets.isEmpty {
+                emailPresets = presetResp.presets
+            }
             await loadConnectorIcons(client: client)
         } catch {
             errorMessage = session.localizedError(error)
@@ -244,6 +250,109 @@ public final class ConnectionsModalViewModel {
             personalMCPServers.append(server)
         }
     }
+
+    // MARK: - Hosted Email Accounts (V4.3 Phase 1)
+
+    public func testEmailAccount(_ account: EmailAccountDTO) async {
+        guard let client = try? session.activeAPIClient() else { return }
+        busyItemIDs.insert(account.id)
+        defer { busyItemIDs.remove(account.id) }
+        do {
+            let res = try await client.testEmailAccount(id: account.id)
+            if res.ok {
+                if res.smtpSkipped {
+                    statusBannerMessage = session.languageCoordinator.localized(
+                        "connections.email.test_success_imap_only",
+                        args: ["imap_ms": "\(res.imapLatencyMs ?? 0)"]
+                    )
+                } else {
+                    statusBannerMessage = session.languageCoordinator.localized(
+                        "connections.email.test_success",
+                        args: [
+                            "imap_ms": "\(res.imapLatencyMs ?? 0)",
+                            "smtp_ms": "\(res.smtpLatencyMs ?? 0)",
+                        ]
+                    )
+                }
+                errorMessage = nil
+            } else {
+                statusBannerMessage = nil
+                errorMessage = res.message ?? session.languageCoordinator.localized("connections.email.test_failed")
+            }
+            await loadOverview()
+        } catch {
+            errorMessage = session.localizedError(error)
+        }
+    }
+
+    public func testEmailAccountConfig(_ submission: EmailAccountFormSubmission, existingID: String?) async -> Result<TestEmailAccountResponse, Error> {
+        guard let client = try? session.activeAPIClient() else {
+            return .failure(FairyAPIError.unauthorized)
+        }
+        do {
+            let res = try await client.testEmailAccountConfig(submission.toTestRequest(accountID: existingID))
+            return .success(res)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    public func saveEmailAccount(_ submission: EmailAccountFormSubmission, existing: EmailAccountDTO?) async -> Error? {
+        guard let client = try? session.activeAPIClient() else {
+            return FairyAPIError.unauthorized
+        }
+        do {
+            if let existing {
+                _ = try await client.updateEmailAccount(id: existing.id, submission.toUpdateRequest())
+            } else {
+                _ = try await client.createEmailAccount(submission.toCreateRequest())
+            }
+            statusBannerMessage = session.languageCoordinator.localized("connections.email.saved_toast")
+            errorMessage = nil
+            await loadOverview()
+            return nil
+        } catch {
+            return error
+        }
+    }
+
+    public func toggleEmailAccount(_ account: EmailAccountDTO, enabled: Bool) async {
+        guard let client = try? session.activeAPIClient() else { return }
+        busyItemIDs.insert(account.id)
+        defer { busyItemIDs.remove(account.id) }
+        do {
+            _ = try await client.updateEmailAccount(
+                id: account.id,
+                UpdateEmailAccountRequest(status: enabled ? .connected : .disabled)
+            )
+            errorMessage = nil
+            await loadOverview()
+        } catch {
+            errorMessage = session.localizedError(error)
+        }
+    }
+
+    public func setEmailAccountsForTesting(_ accounts: [EmailAccountDTO]) {
+        emailAccounts = accounts
+        hasLoadedOnce = true
+    }
+
+    public func deleteEmailAccount(_ account: EmailAccountDTO) async {
+        guard let client = try? session.activeAPIClient() else { return }
+        busyItemIDs.insert(account.id)
+        defer { busyItemIDs.remove(account.id) }
+        do {
+            _ = try await client.deleteEmailAccount(id: account.id)
+            emailAccounts.removeAll { $0.id == account.id }
+            statusBannerMessage = session.languageCoordinator.localized(
+                "connections.email.deleted_toast",
+                args: ["email": account.emailAddress]
+            )
+            errorMessage = nil
+        } catch {
+            errorMessage = session.localizedError(error)
+        }
+    }
 }
 
 /// Pure geometry helper for Connections modal (`760pt x min(680pt, 80vh)`).
@@ -269,6 +378,7 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
     private weak var hostingControllerForTesting: NSHostingController<ConnectionsModalRootView>?
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
+    private nonisolated(unsafe) var connectionsUpdateObserver: NSObjectProtocol?
 
     var hasEmptySafeAreaRegionsForTesting: Bool {
         hostingControllerForTesting?.safeAreaRegions.isEmpty ?? false
@@ -316,6 +426,12 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
             onConfirmDisconnectOAuth: { [weak self] connector in
                 self?.presentDisconnectAlert(for: connector)
             },
+            onPresentEmailEditor: { [weak self] existing in
+                self?.presentEmailAccountEditorSheet(existing: existing)
+            },
+            onConfirmDeleteEmail: { [weak self] account in
+                self?.presentDeleteEmailAccountAlert(for: account)
+            },
             onPresentPersonalMCPEditor: { [weak self] existing in
                 self?.presentPersonalMCPEditorSheet(existing: existing)
             },
@@ -336,9 +452,22 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
             self?.window?.title = l10n.localized("connections.title")
         }
+        connectionsUpdateObserver = NotificationCenter.default.addObserver(
+            forName: .fairyConnectionsDidUpdate,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.window?.isVisible == true else { return }
+                await self.viewModel.loadOverview()
+            }
+        }
     }
 
     deinit {
+        if let obs = connectionsUpdateObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
         if let observerID = languageObserverID {
             let coordinator = languageCoordinator
             Task { @MainActor in
@@ -420,6 +549,83 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
                 authSession.start()
             } catch {
                 self.viewModel.errorMessage = self.session.localizedError(error)
+            }
+        }
+    }
+
+    /// Presents the Hosted Email editor as a child sheet directly on the Connections window (`sheetParent`).
+    public func presentEmailAccountEditorSheet(existing: EmailAccountDTO?) {
+        guard let parentWindow = window else { return }
+        let sheetWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        sheetWindow.isReleasedWhenClosed = false
+        sheetWindow.backgroundColor = FairyTheme.surfaceElevatedNS
+        sheetWindow.appearance = parentWindow.effectiveAppearance
+
+        let editor = EmailAccountEditorSheetView(
+            existingAccount: existing,
+            presets: viewModel.emailPresets,
+            l10n: session.languageCoordinator,
+            onTest: { [weak self] sub in
+                guard let self else { return .failure(FairyAPIError.unauthorized) }
+                return await self.viewModel.testEmailAccountConfig(sub, existingID: existing?.id)
+            },
+            onSave: { [weak self] sub in
+                guard let self else { return FairyAPIError.unauthorized }
+                return await self.viewModel.saveEmailAccount(sub, existing: existing)
+            },
+            onDelete: existing == nil ? nil : { [weak self, weak sheetWindow] account in
+                if let sheet = sheetWindow {
+                    sheet.sheetParent?.endSheet(sheet)
+                    sheet.orderOut(nil)
+                }
+                Task { @MainActor [weak self] in
+                    self?.presentDeleteEmailAccountAlert(for: account)
+                }
+            },
+            onDismiss: { [weak sheetWindow] in
+                guard let sheet = sheetWindow else { return }
+                sheet.sheetParent?.endSheet(sheet)
+                sheet.orderOut(nil)
+            }
+        )
+        let hosting = NSHostingController(rootView: editor)
+        hosting.sizingOptions = .preferredContentSize
+        sheetWindow.contentViewController = hosting
+        parentWindow.beginSheet(sheetWindow) { _ in }
+    }
+
+    public static func deleteEmailAccountMessage(for account: EmailAccountDTO, l10n: LanguageCoordinator) -> String {
+        if account.automationCount > 0 {
+            return l10n.localized(
+                "connections.email.delete_message_with_automations",
+                args: ["count": "\(account.automationCount)"]
+            )
+        }
+        return l10n.localized("connections.email.delete_message")
+    }
+
+    private func presentDeleteEmailAccountAlert(for account: EmailAccountDTO) {
+        guard let parentWindow = window else { return }
+        let l10n = session.languageCoordinator
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.localized(
+            "connections.email.delete_title",
+            args: ["email": account.emailAddress]
+        )
+        alert.informativeText = Self.deleteEmailAccountMessage(for: account, l10n: l10n)
+        alert.addButton(withTitle: l10n.localized("common.cancel"))
+        let deleteBtn = alert.addButton(withTitle: l10n.localized("common.delete"))
+        deleteBtn.hasDestructiveAction = true
+        alert.beginSheetModal(for: parentWindow) { [weak self] response in
+            guard response == .alertSecondButtonReturn else { return }
+            Task { @MainActor [weak self] in
+                await self?.viewModel.deleteEmailAccount(account)
             }
         }
     }
@@ -516,6 +722,8 @@ private struct ConnectionsModalRootView: View {
     let viewModel: ConnectionsModalViewModel
     let onStartOAuth: (String) -> Void
     let onConfirmDisconnectOAuth: (ConnectorAppDTO) -> Void
+    let onPresentEmailEditor: (EmailAccountDTO?) -> Void
+    let onConfirmDeleteEmail: (EmailAccountDTO) -> Void
     let onPresentPersonalMCPEditor: (UserMCPServerDTO?) -> Void
     let onConfirmDeletePersonalMCP: (UserMCPServerDTO) -> Void
     let onClose: () -> Void
@@ -583,6 +791,7 @@ private struct ConnectionsModalRootView: View {
                 }
 
                 oauthConnectorsSection
+                emailAccountsSection
                 sharedMCPSection
                 personalMCPSection
             }
@@ -723,6 +932,164 @@ private struct ConnectionsModalRootView: View {
             .buttonStyle(.borderedProminent)
             .tint(FairyTheme.accentPrimary)
             .controlSize(.small)
+        }
+    }
+
+    // MARK: - Section 1.5: Hosted Email Accounts (V4.3 Phase 1)
+
+    private var emailAccountsSection: some View {
+        Section {
+            if viewModel.emailAccounts.isEmpty {
+                Text(l10n.localized("connections.email.empty"))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkMuted)
+            } else {
+                ForEach(viewModel.emailAccounts) { account in
+                    HStack(spacing: 10) {
+                        Button {
+                            onPresentEmailEditor(account)
+                        } label: {
+                            HStack(spacing: 10) {
+                                ZStack {
+                                    FairyTheme.modalWell
+                                    Image(systemName: "envelope")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(FairyTheme.inkPrimary)
+                                }
+                                .frame(width: 36, height: 36)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(account.primaryTitle)
+                                            .font(FairyTheme.Typography.body13Medium)
+                                            .foregroundStyle(FairyTheme.inkPrimary)
+                                            .lineLimit(1)
+                                        if account.isDefault {
+                                            badgePill(l10n.localized("connections.email.default_badge"))
+                                        }
+                                        if account.allowPrivateIP {
+                                            badgePill(l10n.localized("connections.badge.private_network"))
+                                        }
+                                    }
+
+                                    HStack(spacing: 5) {
+                                        if account.status == .needsReauth || account.status == .error {
+                                            Circle()
+                                                .fill(
+                                                    account.status == .needsReauth
+                                                        ? FairyTheme.semanticWarning
+                                                        : FairyTheme.semanticDanger
+                                                )
+                                                .frame(width: 6, height: 6)
+                                        }
+                                        Text(emailRowSubtitle(for: account))
+                                            .font(FairyTheme.Typography.caption12)
+                                            .foregroundStyle(emailRowSubtitleColor(for: account.status))
+                                            .lineLimit(1)
+                                    }
+                                }
+
+                                Spacer(minLength: 0)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        if viewModel.busyItemIDs.contains(account.id) {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Toggle(
+                                account.emailAddress,
+                                isOn: Binding(
+                                    get: { account.status != .disabled },
+                                    set: { enabled in Task { await viewModel.toggleEmailAccount(account, enabled: enabled) } }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel(account.emailAddress)
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(FairyTheme.inkMuted)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .contextMenu {
+                        Button(l10n.localized("common.edit")) {
+                            onPresentEmailEditor(account)
+                        }
+                        Button(l10n.localized("connections.email.test")) {
+                            Task { await viewModel.testEmailAccount(account) }
+                        }
+                        Button(
+                            account.status == .disabled
+                                ? l10n.localized("connections.email.status.connected")
+                                : l10n.localized("connections.email.status.disabled")
+                        ) {
+                            Task { await viewModel.toggleEmailAccount(account, enabled: account.status == .disabled) }
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            onConfirmDeleteEmail(account)
+                        } label: {
+                            Text(l10n.localized("connections.email.delete_action"))
+                        }
+                    }
+                }
+            }
+        } header: {
+            HStack {
+                Text(l10n.localized("connections.email.section_title"))
+                Spacer(minLength: 0)
+                Button {
+                    onPresentEmailEditor(nil)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(FairyTheme.inkSecondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .help(l10n.localized("connections.email.add"))
+                .accessibilityLabel(l10n.localized("connections.email.add"))
+            }
+        }
+    }
+
+    private func emailRowSubtitle(for account: EmailAccountDTO) -> String {
+        var parts: [String] = []
+        if let secondary = account.secondarySubtitle {
+            parts.append(secondary)
+        }
+        switch account.status {
+        case .connected:
+            if parts.isEmpty {
+                parts.append(l10n.localized("connections.email.status.connected"))
+            }
+        case .needsReauth:
+            parts.append(l10n.localized("connections.email.status.needs_reauth"))
+        case .error:
+            parts.append(l10n.localized("connections.email.status.error"))
+        case .disabled, .unknown:
+            parts.append(l10n.localized("connections.email.status.disabled"))
+        }
+        if account.status != .disabled && !account.sendEnabled {
+            parts.append(l10n.localized("connections.email.receive_only_badge"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func emailRowSubtitleColor(for status: EmailAccountStatus) -> Color {
+        switch status {
+        case .needsReauth:
+            return FairyTheme.semanticWarning
+        case .error:
+            return FairyTheme.semanticDanger
+        case .connected, .disabled, .unknown:
+            return FairyTheme.inkMuted
         }
     }
 

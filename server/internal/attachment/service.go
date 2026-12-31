@@ -85,6 +85,26 @@ func (s *Service) now() time.Time {
 
 // Upload validates, parses, persists the physical blob(s), and creates a pending attachment row scoped to (userID, botID).
 func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredContentType string, data []byte) (protocol.AttachmentDTO, error) {
+	now := s.now()
+	expiresAt := now.Add(PendingAttachmentTTL)
+	return s.saveAttachment(ctx, userID, botID, filename, declaredContentType, data, protocol.AttachmentStatusPending, &expiresAt, now)
+}
+
+// SaveInternalAttached validates, parses, persists the physical blob(s), and creates an immediately
+// attached row scoped to (userID, botID) without a 24h pending expiration. Used by server-side tools
+// such as email_download_attachment so attachment_read / attachment_search can inspect the saved file immediately.
+func (s *Service) SaveInternalAttached(ctx context.Context, userID, botID, filename, declaredContentType string, data []byte) (protocol.AttachmentDTO, error) {
+	return s.saveAttachment(ctx, userID, botID, filename, declaredContentType, data, protocol.AttachmentStatusAttached, nil, s.now())
+}
+
+func (s *Service) saveAttachment(
+	ctx context.Context,
+	userID, botID, filename, declaredContentType string,
+	data []byte,
+	status protocol.AttachmentStatus,
+	expiresAt *time.Time,
+	now time.Time,
+) (protocol.AttachmentDTO, error) {
 	if _, err := s.store.GetBotByID(ctx, userID, botID); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.AttachmentDTO{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "bot not found")
@@ -97,7 +117,6 @@ func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredC
 		return protocol.AttachmentDTO{}, err
 	}
 
-	now := s.now()
 	attID := uuid.NewString()
 
 	writtenRefs := make([]StorageObjectRef, 0, 1+len(parsed.ScannedPageImages))
@@ -127,7 +146,6 @@ func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredC
 		scannedKeys = append(scannedKeys, pageRef.Key)
 	}
 
-	expiresAt := now.Add(PendingAttachmentTTL)
 	created, err := s.store.CreateAttachment(ctx, store.Attachment{
 		ID:                  attID,
 		UserID:              userID,
@@ -155,8 +173,8 @@ func (s *Service) Upload(ctx context.Context, userID, botID, filename, declaredC
 		TextEncoding:        parsed.TextEncoding,
 		ScannedPageKeys:     scannedKeys,
 		ParseWarning:        parsed.ParseWarning,
-		Status:              protocol.AttachmentStatusPending,
-		ExpiresAt:           &expiresAt,
+		Status:              status,
+		ExpiresAt:           expiresAt,
 		CreatedAt:           now,
 		UpdatedAt:           now,
 	})
