@@ -741,7 +741,6 @@ final class V421LiquidGlassPolishTests: XCTestCase {
 
         // 02: Main Dark
         mainWin.appearance = NSAppearance(named: .darkAqua)
-        mainWin.contentView?.v421RefreshAppearanceSubtree()
         await settleAsyncUI(settleMs)
         if let dirURL {
             try captureWindow(mainWin, to: dirURL.appendingPathComponent("02-main-dark.png"))
@@ -749,7 +748,6 @@ final class V421LiquidGlassPolishTests: XCTestCase {
 
         // 03: Narrow 760pt Main + Inspector open (auto-narrow 92pt sidebar + pure inline squeeze)
         mainWin.appearance = NSAppearance(named: .aqua)
-        mainWin.contentView?.v421RefreshAppearanceSubtree()
         mainWin.setFrame(NSRect(x: 100, y: 120, width: 760, height: 720), display: true)
         await settleAsyncUI(settleMs)
         mainWC.splitViewController.toggleInspector()
@@ -827,13 +825,621 @@ final class V421LiquidGlassPolishTests: XCTestCase {
         try pngData.write(to: url, options: .atomic)
         XCTAssertGreaterThan(pngData.count, 4_000, "Captured screenshot \(url.lastPathComponent) is unexpectedly small (\(pngData.count) bytes)")
     }
-}
 
-private extension NSView {
-    func v421RefreshAppearanceSubtree() {
-        viewDidChangeEffectiveAppearance()
-        for sub in subviews {
-            sub.v421RefreshAppearanceSubtree()
+    // MARK: - 7. R2 [P1-1] First-Frame Forced-Light Code Block Bar Under Dark Host
+
+    @MainActor
+    func test07_ForcedLightCodeBlockBarRendersLightHexOnFirstFrameUnderDarkHost() async throws {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let bot = BotDTO(id: "b-codebar", userID: "u-1", name: "Fairy", isPinned: true, isDefault: true, createdAt: now, updatedAt: now)
+        let workspace = WorkspaceStore(session: session, defaults: defaults)
+        workspace.seedForPreviewOrTest(bots: [bot], selectedBotID: bot.id)
+
+        let thread = workspace.threadStore.state(for: bot.id)
+        let ticket = thread.ledger.issueFetchTicket()
+        let codeMsg = MessageDTO(
+            id: "m-codebar-1",
+            botID: bot.id,
+            userID: "u-1",
+            seq: 1,
+            role: .assistant,
+            content: """
+            Code block first-frame check:
+
+            ```swift
+            let canvas = FairyTheme.surfaceCanvasNS
+            ```
+            """,
+            status: .completed,
+            createdAt: now,
+            updatedAt: now
+        )
+        thread.ledger.applySnapshot([codeMsg], ticket: ticket, hasMoreBefore: false)
+        thread.hasLoadedInitial = true
+        thread.bumpVersion()
+
+        // Simulate a macOS Dark Mode host drawing context while forcing the window to Light (.aqua).
+        let darkHost = try XCTUnwrap(NSAppearance(named: .darkAqua))
+        var mainWC: MainWindowController!
+        darkHost.performAsCurrentDrawingAppearance {
+            mainWC = MainWindowController(session: session, workspaceStore: workspace, defaults: defaults)
+            if let win = mainWC.window {
+                win.setFrame(NSRect(x: 100, y: 120, width: 1000, height: 700), display: false)
+                win.appearance = NSAppearance(named: .aqua)
+                win.orderBack(nil)
+                win.contentView?.layoutSubtreeIfNeeded()
+                win.displayIfNeeded()
+            }
         }
+        defer { mainWC.tearDownWorkspace() }
+        let mainWin = try XCTUnwrap(mainWC.window)
+        await settleAsyncUI(180)
+        mainWin.contentView?.layoutSubtreeIfNeeded()
+        mainWin.displayIfNeeded()
+
+        let scrollCtrl = mainWC.splitViewController.chatPaneController.messageScrollController
+        let row = try XCTUnwrap(scrollCtrl.retainedRows.values.first)
+        let assistantBubble = try XCTUnwrap(row.assistantBubbleViewForTesting)
+        let codeView = try XCTUnwrap(assistantBubble.markdownStreamViewForTesting.embeddedCodeViewsForTesting.first)
+        XCTAssertGreaterThan(codeView.bounds.width, 40)
+        XCTAssertGreaterThan(codeView.bounds.height, 40)
+
+        let lightSample = try sampleTopBarPixelRGB(of: codeView)
+        // Expected Light codeBlockBarBackgroundNS = #EAEAEA (234/255 = 0.9176), NOT Dark #252525 (37/255 = 0.145).
+        let expectedLight: CGFloat = 234.0 / 255.0
+        XCTAssertLessThanOrEqual(
+            abs(lightSample.r - expectedLight),
+            4.0 / 255.0,
+            "First-frame forced-light CodeView bar must render #EAEAEA (~0.918), got RGB=(\(lightSample.r), \(lightSample.g), \(lightSample.b))"
+        )
+        XCTAssertLessThanOrEqual(abs(lightSample.r - lightSample.g), 2.0 / 255.0)
+        XCTAssertLessThanOrEqual(abs(lightSample.g - lightSample.b), 2.0 / 255.0)
+
+        // Dynamic appearance switch to Dark -> #252525 (37/255 = 0.145) without manual subtree hacks.
+        mainWin.appearance = NSAppearance(named: .darkAqua)
+        await settleAsyncUI(120)
+        mainWin.contentView?.layoutSubtreeIfNeeded()
+        mainWin.displayIfNeeded()
+
+        let darkCodeView = try XCTUnwrap(assistantBubble.markdownStreamViewForTesting.embeddedCodeViewsForTesting.first)
+        let darkSample = try sampleTopBarPixelRGB(of: darkCodeView)
+        let expectedDark: CGFloat = 37.0 / 255.0
+        XCTAssertLessThanOrEqual(
+            abs(darkSample.r - expectedDark),
+            4.0 / 255.0,
+            "Dark Mode CodeView bar must switch cleanly to #252525 (~0.145), got RGB=(\(darkSample.r), \(darkSample.g), \(darkSample.b))"
+        )
+    }
+
+    @MainActor
+    private func sampleTopBarPixelRGB(of codeView: NSView) throws -> (r: CGFloat, g: CGFloat, b: CGFloat) {
+        let bounds = codeView.bounds
+        let scale: CGFloat = 2.0
+        let pixelW = max(2, Int((bounds.width * scale).rounded()))
+        let pixelH = max(2, Int((bounds.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .calibratedRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            throw NSError(domain: "V421Tests", code: 1)
+        }
+        rep.size = bounds.size
+        codeView.cacheDisplay(in: bounds, to: rep)
+
+        // Sample the middle of the top header bar (horizontal midpoint, 10pt below top edge).
+        let sampleX = min(pixelW - 1, max(0, pixelW / 2))
+        let sampleY = min(pixelH - 1, max(0, Int((10.0 * scale).rounded())))
+        let color = try XCTUnwrap(rep.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.sRGB))
+        return (color.redComponent, color.greenComponent, color.blueComponent)
+    }
+
+    // MARK: - 8. R2 [P1-2] Login & Connections Top Bar Alignment With Traffic Lights (|ΔY| <= 1.5pt)
+
+    @MainActor
+    func test08_LoginAndConnectionsTopBarAlignWithTrafficLights() throws {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1. Login window
+        let loginWC = AuthGateWindowController(session: session, initialLoginMode: .login)
+        let loginWin = try XCTUnwrap(loginWC.window)
+        defer {
+            loginWin.orderOut(nil)
+            loginWin.close()
+        }
+        loginWin.appearance = NSAppearance(named: .aqua)
+        loginWin.orderBack(nil)
+        loginWin.contentView?.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.10)
+
+        let loginTrafficMidY = try trafficLightMidYFromTop(in: loginWin)
+        let loginTopControlMidYs = collectTopBarControlMidYsFromTop(in: loginWin, maxTopY: 52)
+        XCTAssertEqual(
+            Set(loginTopControlMidYs.map(\.0)),
+            Set(["auth.appearance", "auth.language"]),
+            "Expected Appearance + Language controls in Login top bar"
+        )
+        for (label, midYFromTop) in loginTopControlMidYs {
+            XCTAssertLessThanOrEqual(
+                abs(midYFromTop - loginTrafficMidY),
+                1.5,
+                "Login top-bar control '\(label)' midY (\(midYFromTop)) must align with traffic lights (\(loginTrafficMidY)) within 1.5pt"
+            )
+        }
+
+        // 2. Connections window
+        let connWC = ConnectionsModalController(session: session)
+        let connWin = try XCTUnwrap(connWC.window)
+        defer {
+            connWin.orderOut(nil)
+            connWin.close()
+        }
+        connWin.appearance = NSAppearance(named: .aqua)
+        connWin.orderBack(nil)
+        connWin.contentView?.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.10)
+
+        let connTrafficMidY = try trafficLightMidYFromTop(in: connWin)
+        let connTopControlMidYs = collectTopBarControlMidYsFromTop(in: connWin, maxTopY: 52)
+        XCTAssertEqual(
+            Set(connTopControlMidYs.map(\.0)),
+            Set(["connections.title", "connections.refresh"]),
+            "Expected Title + Refresh controls in Connections top bar"
+        )
+        for (label, midYFromTop) in connTopControlMidYs {
+            XCTAssertLessThanOrEqual(
+                abs(midYFromTop - connTrafficMidY),
+                1.5,
+                "Connections top-bar control '\(label)' midY (\(midYFromTop)) must align with traffic lights (\(connTrafficMidY)) within 1.5pt"
+            )
+        }
+    }
+
+    @MainActor
+    private func trafficLightMidYFromTop(in window: NSWindow) throws -> CGFloat {
+        let closeBtn = try XCTUnwrap(window.standardWindowButton(.closeButton))
+        let rectInWin = closeBtn.convert(closeBtn.bounds, to: nil)
+        return window.frame.height - rectInWin.midY
+    }
+
+    @MainActor
+    private func collectTopBarControlMidYsFromTop(in window: NSWindow, maxTopY: CGFloat) -> [(String, CGFloat)] {
+        guard let root = window.contentView else { return [] }
+        let winHeight = window.frame.height
+        var hits: [(String, CGFloat)] = []
+
+        func walk(_ view: NSView) {
+            if let anchor = view as? TopBarLayoutAnchorNSView {
+                let rectInWin = anchor.convert(anchor.bounds, to: nil)
+                let midYFromTop = winHeight - rectInWin.midY
+                if rectInWin.height > 8 && midYFromTop >= 0 && midYFromTop <= maxTopY {
+                    hits.append((anchor.anchorID, midYFromTop))
+                }
+            }
+            for subview in view.subviews {
+                walk(subview)
+            }
+        }
+        walk(root)
+        return hits
+    }
+
+    // MARK: - 9. R2 [P1-4] SidebarRowHoverCoordinator Strict Single Active Metal Driver & Pruning
+
+    @MainActor
+    func test09_SidebarHoverCoordinatorSingleActiveDriverAcrossRapidSweepAndPruning() {
+        let coordinator = SidebarRowHoverCoordinator()
+        let botIDs = (1...6).map { "sweep-bot-\($0)" }
+
+        for id in botIDs {
+            coordinator.handlePointerEntered(botID: id, normalizedX: 0.35, normalizedY: -0.1)
+            XCTAssertEqual(coordinator.activeBotID, id)
+            XCTAssertLessThanOrEqual(
+                coordinator.activeLiveDriverCountForTesting,
+                1,
+                "Rapidly sweeping across bots must NEVER leave > 1 active Metal driver (failed on \(id))"
+            )
+            XCTAssertTrue(coordinator.driver(for: id).isMTKViewMounted)
+        }
+        XCTAssertEqual(coordinator.driverCountForTesting, 6)
+
+        coordinator.exitAll()
+        XCTAssertNil(coordinator.activeBotID)
+        XCTAssertEqual(coordinator.activeLiveDriverCountForTesting, 0)
+
+        coordinator.pruneDrivers(keeping: Set(["sweep-bot-2", "sweep-bot-5"]))
+        XCTAssertEqual(coordinator.driverCountForTesting, 2)
+
+        coordinator.pruneDrivers(keeping: [])
+        XCTAssertEqual(coordinator.driverCountForTesting, 0)
+    }
+
+    // MARK: - 10. R2 [P1-5] [P2-2] [P2-4] Popout 520pt Narrow Layout, Find Bar, Capsule Clearance & Soft Scroll Edge
+
+    @MainActor
+    func test10_Popout520ptNarrowLayoutFindBarCapsuleClearanceAndSoftScrollEdge() throws {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let bot = BotDTO(
+            id: "b-pop-narrow",
+            userID: "u-1",
+            name: "Systems Architecture Review Assistant",
+            isPinned: true,
+            isDefault: true,
+            createdAt: now,
+            updatedAt: now
+        )
+        let workspace = WorkspaceStore(session: session, defaults: defaults)
+        workspace.seedForPreviewOrTest(bots: [bot], selectedBotID: bot.id)
+
+        let thread = workspace.threadStore.state(for: bot.id)
+        let ticket = thread.ledger.issueFetchTicket()
+        thread.ledger.applySnapshot(
+            [
+                MessageDTO(
+                    id: "m-pop-1",
+                    botID: bot.id,
+                    userID: "u-1",
+                    seq: 1,
+                    role: .user,
+                    content: "Check narrow 520pt Popout + Inspector layout without right-edge clipping.",
+                    status: .completed,
+                    createdAt: now.addingTimeInterval(-60),
+                    updatedAt: now.addingTimeInterval(-60)
+                ),
+                MessageDTO(
+                    id: "m-pop-2",
+                    botID: bot.id,
+                    userID: "u-1",
+                    seq: 2,
+                    role: .assistant,
+                    content: "Everything adapts cleanly down to 240pt chat column width with zero horizontal overflow.",
+                    status: .completed,
+                    createdAt: now,
+                    updatedAt: now
+                ),
+            ],
+            ticket: ticket,
+            hasMoreBefore: false
+        )
+        thread.hasLoadedInitial = true
+        thread.bumpVersion()
+
+        let popFrame = NSRect(x: 120, y: 120, width: 520, height: 520)
+        let popoutWC = PopoutBotWindowController(
+            botID: bot.id,
+            session: session,
+            workspaceStore: workspace,
+            initialFrame: popFrame
+        )
+        let popWin = try XCTUnwrap(popoutWC.window)
+        defer {
+            popWin.orderOut(nil)
+            popWin.close()
+        }
+        popWin.orderBack(nil)
+        popWin.contentView?.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.06)
+
+        popoutWC.setInspectorOpen(true)
+        popoutWC.openInChatFind()
+        popWin.contentView?.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.08)
+
+        XCTAssertEqual(popWin.frame, popFrame, "Popout window must never resize when toggling Inspector")
+        let chatW = popoutWC.chatPaneController.view.bounds.width
+        XCTAssertLessThan(chatW, 320, "520pt Popout with 220pt Inspector should have ~299.5pt chat column")
+
+        // Top Bot capsule must keep >= 88pt leading clearance from traffic lights and stay within chatW.
+        let capsuleFrame = popoutWC.chatPaneController.botCapsuleViewForTesting.frame
+        XCTAssertGreaterThanOrEqual(capsuleFrame.minX, 88.0, "Popout Bot capsule must never overlap the green zoom traffic light")
+        XCTAssertLessThanOrEqual(capsuleFrame.maxX, chatW - 15.5, "Popout Bot capsule must not clip the right divider")
+
+        // In-Chat Find Bar must fit cleanly inside narrow chatW with >= 16pt margins on both sides.
+        let findFrame = popoutWC.chatPaneController.findBarController.view.frame
+        XCTAssertLessThanOrEqual(findFrame.width, chatW - 31.5)
+        XCTAssertGreaterThanOrEqual(findFrame.minX, 15.0)
+        XCTAssertLessThanOrEqual(findFrame.maxX, chatW - 15.0)
+
+        // Message rows and bubbles must fit strictly within chatW (zero right-edge clipping).
+        let rows = Array(popoutWC.chatPaneController.messageScrollController.retainedRows.values)
+        XCTAssertEqual(rows.count, 2)
+        for row in rows {
+            XCTAssertLessThanOrEqual(row.frame.width, chatW + 0.5)
+            if let ab = row.assistantBubbleViewForTesting {
+                XCTAssertLessThanOrEqual(ab.frame.maxX, chatW + 0.5, "Assistant bubble must not clip right edge at 299.5pt")
+            }
+            if let ubParent = row.userBubbleContainerForTesting?.superview {
+                XCTAssertLessThanOrEqual(ubParent.frame.maxX, chatW + 0.5, "User bubble must not clip right edge at 299.5pt")
+            }
+        }
+
+        // [P2-2] Composer textView has empty autoresizingMask so narrow transitions produce zero AL conflicts.
+        XCTAssertEqual(popoutWC.chatPaneController.composerView.textView.autoresizingMask, [])
+
+        // [P2-4] Popout mounts soft scroll-edge titlebar accessory on macOS 26.1+ without shifting traffic lights.
+        if #available(macOS 26.1, *) {
+            XCTAssertTrue(popoutWC.hasSoftScrollEdgeAccessoryForTesting)
+        }
+        let popTrafficMidY = try trafficLightMidYFromTop(in: popWin)
+        XCTAssertLessThanOrEqual(abs(capsuleFrame.midY - popTrafficMidY), 1.5)
+    }
+
+    // MARK: - 11. R2 [P1-6] Bot-Switch Async Hydration Zero Entrance Animation & Shimmer Cleanup
+
+    @MainActor
+    func test11_BotSwitchAsyncHydrationZeroEntranceAnimationAndShimmerCleanup() async throws {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let botA = BotDTO(id: "bot-a", userID: "u-1", name: "Bot A", isPinned: false, isDefault: true, createdAt: now, updatedAt: now)
+        let botB = BotDTO(id: "bot-b", userID: "u-1", name: "Bot B", isPinned: false, isDefault: false, createdAt: now, updatedAt: now)
+
+        let scrollController = MessageScrollController(session: session)
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 120, width: 520, height: 220),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = scrollController.view
+        win.orderBack(nil)
+        win.contentView?.layoutSubtreeIfNeeded()
+        defer {
+            win.orderOut(nil)
+            win.close()
+        }
+
+        func makeKeyed(_ id: String, botID: String, seq: Int64, content: String) -> KeyedMessage {
+            KeyedMessage(
+                id: id,
+                message: MessageDTO(
+                    id: id,
+                    botID: botID,
+                    userID: "u-1",
+                    seq: seq,
+                    role: .assistant,
+                    content: content,
+                    status: .completed,
+                    createdAt: now.addingTimeInterval(TimeInterval(seq)),
+                    updatedAt: now.addingTimeInterval(TimeInterval(seq))
+                ),
+                displayContent: content
+            )
+        }
+
+        // 1. Switch to uncached Bot A: frame 1 empty + hasLoadedInitial == false.
+        scrollController.applySnapshot(
+            bot: botA,
+            messages: [],
+            isStreaming: false,
+            statusText: nil,
+            hasMoreBefore: false,
+            hasLoadedInitial: false,
+            resetScrollToBottom: true
+        )
+        XCTAssertEqual(scrollController.liveEntranceAnimationCountForTesting, 0)
+
+        // 2. Async history hydration arrives (2 messages) with hasLoadedInitial == true -> MUST play 0 entrance animations!
+        let a1 = makeKeyed("a-1", botID: botA.id, seq: 1, content: "History message 1")
+        let a2 = makeKeyed("a-2", botID: botA.id, seq: 2, content: "History message 2")
+        scrollController.applySnapshot(
+            bot: botA,
+            messages: [a1, a2],
+            isStreaming: false,
+            statusText: nil,
+            hasMoreBefore: false,
+            hasLoadedInitial: true,
+            resetScrollToBottom: false
+        )
+        XCTAssertEqual(
+            scrollController.liveEntranceAnimationCountForTesting,
+            0,
+            "Async initial history hydration after switching to an uncached bot must NEVER trigger live entrance animation"
+        )
+
+        // 3. Subsequent live message on Bot A -> animates cleanly (count == 1).
+        let a3 = makeKeyed("a-3", botID: botA.id, seq: 3, content: "Live message 3")
+        scrollController.applySnapshot(
+            bot: botA,
+            messages: [a1, a2, a3],
+            isStreaming: true,
+            statusText: "Thinking...",
+            hasMoreBefore: false,
+            hasLoadedInitial: true,
+            resetScrollToBottom: false
+        )
+        XCTAssertEqual(scrollController.liveEntranceAnimationCountForTesting, 1)
+        XCTAssertFalse(scrollController.isShimmerTailHiddenForTesting)
+
+        // 4. Switch from streaming Bot A to idle Bot B -> shimmer hides IMMEDIATELY (zero 0.16s cross-bot ghost fade).
+        let b1 = makeKeyed("b-1", botID: botB.id, seq: 1, content: "Bot B message 1")
+        let b2 = makeKeyed("b-2", botID: botB.id, seq: 2, content: "Bot B message 2")
+        let b3 = makeKeyed("b-3", botID: botB.id, seq: 3, content: "Bot B message 3")
+        scrollController.applySnapshot(
+            bot: botB,
+            messages: [b1, b2, b3],
+            isStreaming: false,
+            statusText: nil,
+            hasMoreBefore: false,
+            hasLoadedInitial: true,
+            resetScrollToBottom: true
+        )
+        XCTAssertTrue(scrollController.isShimmerTailHiddenForTesting, "Shimmer must hide synchronously on bot switch")
+        XCTAssertEqual(scrollController.shimmerTailAlphaForTesting, 0, accuracy: 0.001)
+        XCTAssertEqual(scrollController.liveEntranceAnimationCountForTesting, 1)
+
+        // 5. Stream on Bot B then stop -> fade-out completion must reclaim the 44pt shimmer height.
+        scrollController.applySnapshot(
+            bot: botB,
+            messages: [b1, b2, b3],
+            isStreaming: true,
+            statusText: "Generating...",
+            hasMoreBefore: false,
+            hasLoadedInitial: true,
+            resetScrollToBottom: false
+        )
+        XCTAssertFalse(scrollController.isShimmerTailHiddenForTesting)
+        let docHeightStreaming = scrollController.documentHeightForTesting
+
+        scrollController.applySnapshot(
+            bot: botB,
+            messages: [b1, b2, b3],
+            isStreaming: false,
+            statusText: nil,
+            hasMoreBefore: false,
+            hasLoadedInitial: true,
+            resetScrollToBottom: false
+        )
+        await settleAsyncUI(260)
+        XCTAssertTrue(scrollController.isShimmerTailHiddenForTesting)
+        let docHeightAfterFade = scrollController.documentHeightForTesting
+        XCTAssertLessThanOrEqual(
+            docHeightAfterFade,
+            docHeightStreaming - 38.0,
+            "Finishing shimmer fade-out must relayout and reclaim the 44pt shimmer tail height"
+        )
+    }
+
+    // MARK: - 12. R2 [P1-7] Concurrent Reorder Generation Guard & Ordering-Only Rollback Preserving SSE
+
+    @MainActor
+    func test12_ConcurrentReorderGenerationGuardAndOrderingOnlyRollbackPreservesSSE() async throws {
+        actor Gate {
+            private var continuations: [String: CheckedContinuation<Void, Never>] = [:]
+            private var opened: Set<String> = []
+
+            func wait(for key: String) async {
+                if opened.contains(key) { return }
+                await withCheckedContinuation { cont in
+                    continuations[key] = cont
+                }
+            }
+
+            func open(_ key: String) {
+                opened.insert(key)
+                continuations.removeValue(forKey: key)?.resume()
+            }
+        }
+
+        let gate = Gate()
+        let now = Date()
+        let botA = BotDTO(id: "a", userID: "u", name: "A", sortOrder: 0, pinnedOrder: 0, isPinned: false, isDefault: true, unreadCount: 0, createdAt: now, updatedAt: now)
+        let botB = BotDTO(id: "b", userID: "u", name: "B", sortOrder: 1, pinnedOrder: 0, isPinned: false, isDefault: false, unreadCount: 0, createdAt: now, updatedAt: now)
+        let botC = BotDTO(id: "c", userID: "u", name: "C", sortOrder: 2, pinnedOrder: 0, isPinned: false, isDefault: false, unreadCount: 0, createdAt: now, updatedAt: now)
+
+        let loginData = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: AuthResponse(
+                    accessToken: "acc-race",
+                    accessExpiresAt: now.addingTimeInterval(3600),
+                    refreshToken: "ref-race",
+                    refreshExpiresAt: now.addingTimeInterval(86400),
+                    user: UserDTO(id: "u", email: "race@fairy.test", nickname: "Race", role: .user, status: .active, tokenVersion: 1, createdAt: now, updatedAt: now)
+                ),
+                error: nil
+            )
+        )
+
+        // Response for fast Request 2 (/bots/b/organize): authoritative order [c, b, a].
+        let req2Bots = [
+            BotDTO(id: "c", userID: "u", name: "C", sortOrder: 0, pinnedOrder: 0, isPinned: false, isDefault: false, unreadCount: 0, createdAt: now, updatedAt: now),
+            BotDTO(id: "b", userID: "u", name: "B", sortOrder: 1, pinnedOrder: 0, isPinned: false, isDefault: false, unreadCount: 0, createdAt: now, updatedAt: now),
+            BotDTO(id: "a", userID: "u", name: "A", sortOrder: 2, pinnedOrder: 0, isPinned: false, isDefault: true, unreadCount: 0, createdAt: now, updatedAt: now),
+        ]
+        let req2Data = try FairyJSON.encoder.encode(
+            APIResponse(data: OrganizeBotResponse(bot: req2Bots[1], bots: req2Bots), error: nil)
+        )
+
+        let (session, defaults, suite) = makeSession(language: .en) { req in
+            if req.url.path == "/v1/auth/login" {
+                return HTTPResponse(statusCode: 200, body: loginData)
+            }
+            if req.url.path == "/v1/bots/a/organize" {
+                await gate.wait(for: "req1")
+                return HTTPResponse(statusCode: 500, body: Data(#"{"error":{"code":"internal_error","message":"stale failure"}}"#.utf8))
+            }
+            if req.url.path == "/v1/bots/b/organize" {
+                return HTTPResponse(statusCode: 200, body: req2Data)
+            }
+            if req.url.path == "/v1/bots/c/organize" {
+                await gate.wait(for: "req3")
+                return HTTPResponse(statusCode: 500, body: Data(#"{"error":{"code":"internal_error","message":"rollback failure"}}"#.utf8))
+            }
+            return HTTPResponse(statusCode: 200, body: Data(#"{"data":{}}"#.utf8))
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try await session.login(email: "race@fairy.test", password: "password123")
+
+        let workspace = WorkspaceStore(session: session, defaults: defaults)
+        workspace.seedForPreviewOrTest(bots: [botA, botB, botC], selectedBotID: botA.id)
+
+        // Part A: Slow Request 1 followed by fast Request 2 -> stale Request 1 must NEVER overwrite Request 2!
+        let slowReq1 = Task { @MainActor in
+            await workspace.reorderBot("a", isPinned: false, clearSection: true, targetIndex: 1, orderedBotIDs: ["b", "a", "c"])
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+
+        let req2OK = await workspace.reorderBot("b", isPinned: false, clearSection: true, targetIndex: 1, orderedBotIDs: ["c", "b", "a"])
+        XCTAssertTrue(req2OK)
+        XCTAssertEqual(workspace.unpinnedBots(inSectionID: nil).map(\.id), ["c", "b", "a"])
+
+        // Release stale Request 1 (HTTP 500) -> must be ignored without reverting [c, b, a] or setting lastError.
+        await gate.open("req1")
+        _ = await slowReq1.value
+        XCTAssertEqual(
+            workspace.unpinnedBots(inSectionID: nil).map(\.id),
+            ["c", "b", "a"],
+            "Stale earlier reorder failure must NEVER roll back a newer reorder"
+        )
+        XCTAssertNil(workspace.lastError)
+
+        // Part B: Failing reorder rolls back ONLY ordering fields while preserving concurrent SSE unreadCount/preview!
+        let slowReq3 = Task { @MainActor in
+            await workspace.reorderBot("c", isPinned: false, clearSection: true, targetIndex: 2, orderedBotIDs: ["a", "b", "c"])
+        }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(workspace.unpinnedBots(inSectionID: nil).map(\.id), ["a", "b", "c"])
+
+        // Concurrent SSE messageCreated arrives for non-selected bot "b".
+        let incomingMsg = MessageDTO(
+            id: "m-sse-1",
+            botID: "b",
+            userID: "u",
+            seq: 42,
+            role: .assistant,
+            content: "Fresh SSE preview while reorder in flight",
+            status: .completed,
+            createdAt: now.addingTimeInterval(10),
+            updatedAt: now.addingTimeInterval(10)
+        )
+        let msgJSON = String(decoding: try FairyJSON.encoder.encode(incomingMsg), as: UTF8.self)
+        let envelopeJSON = #"{"event":"message_created","user_id":"u","change_seq":99,"timestamp":"2026-12-31T10:00:00Z","data":{"bot_id":"b","message":\#(msgJSON)}}"#
+        await workspace.handleRawSyncSSEEvent(SSEEvent(id: "99", event: "message_created", data: envelopeJSON))
+        XCTAssertEqual(workspace.bot(for: "b")?.unreadCount, 1)
+        XCTAssertEqual(workspace.bot(for: "b")?.lastMessagePreview, "Fresh SSE preview while reorder in flight")
+
+        // Release Request 3 (HTTP 500) -> order rolls back to [c, b, a], while SSE unreadCount & preview survive!
+        await gate.open("req3")
+        let req3OK = await slowReq3.value
+        XCTAssertFalse(req3OK)
+        XCTAssertEqual(workspace.unpinnedBots(inSectionID: nil).map(\.id), ["c", "b", "a"])
+        XCTAssertEqual(workspace.bot(for: "b")?.unreadCount, 1, "Ordering rollback must NOT clobber concurrent SSE unreadCount")
+        XCTAssertEqual(workspace.bot(for: "b")?.lastMessagePreview, "Fresh SSE preview while reorder in flight")
     }
 }

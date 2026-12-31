@@ -150,6 +150,20 @@ public final class MessageRowView: NSView {
         layer.add(slide, forKey: "fairyLiveEntranceSlide")
     }
 
+    private static func resolvedColumnAndBubbleWidths(for containerWidth: CGFloat) -> (columnWidth: CGFloat, maxBubbleWidth: CGFloat) {
+        let horizontalMargin: CGFloat = containerWidth < 320 ? 24 : 40
+        let bubbleInset: CGFloat = containerWidth < 320 ? 20 : 48
+        let columnWidth = min(
+            MessageScrollController.readingColumnMaxWidth,
+            max(200, containerWidth - horizontalMargin)
+        )
+        let maxBubbleWidth = min(
+            AssistantBubbleRowView.maxBubbleWidth,
+            max(180, columnWidth - bubbleInset)
+        )
+        return (columnWidth, maxBubbleWidth)
+    }
+
     /// Configures the row only when message content/state or container width actually changed.
     /// Returns `true` if content or layout changed, `false` on a zero-work equality short-circuit.
     @discardableResult
@@ -160,7 +174,7 @@ public final class MessageRowView: NSView {
         isHighlighted: Bool,
         containerWidth: CGFloat
     ) -> Bool {
-        let clampedWidth = max(320, containerWidth)
+        let clampedWidth = max(240, containerWidth)
         let signature = RowRenderSignature(
             message: keyedMessage.message,
             displayContent: keyedMessage.displayContent,
@@ -197,11 +211,11 @@ public final class MessageRowView: NSView {
     }
 
     public func relayoutForWidth(_ width: CGFloat) {
-        containerWidth = max(320, width)
+        containerWidth = max(240, width)
         guard let km = keyedMessage else { return }
         let msg = km.message
 
-        let columnWidth = min(MessageScrollController.readingColumnMaxWidth, max(280, containerWidth - 40))
+        let (columnWidth, maxBubbleW) = Self.resolvedColumnAndBubbleWidths(for: containerWidth)
         let columnOriginX = floor((containerWidth - columnWidth) * 0.5)
         var cursorY: CGFloat = 0
 
@@ -218,7 +232,6 @@ public final class MessageRowView: NSView {
 
         if msg.role == .user {
             if let ub = userBubbleView {
-                let maxBubbleW = min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
                 ub.relayout(maxWidth: maxBubbleW)
                 let size = ub.measuredSize
                 let bx = columnOriginX + columnWidth - size.width
@@ -227,7 +240,6 @@ public final class MessageRowView: NSView {
                 cursorY += size.height
             }
         } else {
-            let maxBubbleW = min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
             if let ab = assistantBubbleView {
                 ab.relayout(maxWidth: maxBubbleW)
                 let size = ab.measuredSize
@@ -374,12 +386,12 @@ public final class MessageRowView: NSView {
                     addSubview(ab)
                     assistantBubbleView = ab
                 }
-                let columnWidth = min(MessageScrollController.readingColumnMaxWidth, max(280, containerWidth - 40))
+                let (_, maxBubbleW) = Self.resolvedColumnAndBubbleWidths(for: containerWidth)
                 ab.configure(
                     messageID: msg.id,
                     markdown: km.displayContent,
                     isStreaming: msg.status == .streaming,
-                    maxWidth: min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
+                    maxWidth: maxBubbleW
                 ) { [weak self] in
                     guard let self else { return }
                     let oldHeight = self.measuredHeight

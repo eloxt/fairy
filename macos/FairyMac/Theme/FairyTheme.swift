@@ -525,6 +525,14 @@ public extension View {
     func fairyAdaptiveGlassChromeButtonStyle() -> some View {
         modifier(FairyAdaptiveGlassChromeButtonStyleModifier())
     }
+
+    /// Applies native `.buttonStyle(.glass)` on macOS 26+ when Reduce Transparency is off for `Menu` chrome,
+    /// explicitly falling back to `.menuStyle(.borderlessButton)` on macOS 14/15 or Reduce Transparency so
+    /// top-bar menus never degrade into bordered gray system buttons.
+    @ViewBuilder
+    func fairyAdaptiveGlassChromeMenuStyle() -> some View {
+        modifier(FairyAdaptiveGlassChromeMenuStyleModifier())
+    }
 }
 
 private struct FairyAdaptiveGlassChromeButtonStyleModifier: ViewModifier {
@@ -539,13 +547,164 @@ private struct FairyAdaptiveGlassChromeButtonStyleModifier: ViewModifier {
     }
 }
 
-/// Applies macOS 26+ Liquid Glass styling to `Settings` `Form(.grouped)` pages over `#F3F3F3 / #1A1A1A`
-/// so all 5 Settings tabs share crisp `#FFFFFF / #242424` grouped cards with zero stark-white washout.
+private struct FairyAdaptiveGlassChromeMenuStyleModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            content
+                .buttonStyle(.glass)
+                .menuIndicator(.hidden)
+        } else {
+            content
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+        }
+    }
+}
+
+/// Applies macOS 26+ Liquid Glass-harmonized styling to `Settings` `Form(.grouped)` pages over `#F3F3F3 / #1A1A1A`
+/// so all 5 Settings tabs share crisp `#FFFFFF / #242424` grouped cards with zero stark-white washout
+/// and zero `#EBEBEB` inverted-polarity card dimming.
 public extension View {
     func fairySettingsGroupedSurface() -> some View {
         self
+            .listRowBackground(FairyTheme.surfaceSettingsCard)
             .scrollContentBackground(.hidden)
             .background(FairyTheme.surfaceSettings)
+            .overlay(
+                FairySettingsCardSurfaceBridge()
+                    .allowsHitTesting(false)
+            )
+    }
+}
+
+private struct FairySettingsCardSurfaceBridge: NSViewRepresentable {
+    func makeNSView(context: Context) -> FairySettingsCardSurfaceNSView {
+        FairySettingsCardSurfaceNSView()
+    }
+
+    func updateNSView(_ nsView: FairySettingsCardSurfaceNSView, context: Context) {
+        nsView.scheduleCardSync()
+    }
+}
+
+@MainActor
+private final class FairySettingsCardSurfaceNSView: NSView {
+    private var syncScheduled: Bool = false
+    private var observedContainers: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private nonisolated(unsafe) var frameObservers: [NSObjectProtocol] = []
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            tearDownObservers()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleCardSync()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyCardSurfaceToEnclosingForm()
+        scheduleCardSync()
+    }
+
+    override func layout() {
+        super.layout()
+        applyCardSurfaceToEnclosingForm()
+    }
+
+    deinit {
+        // NSKeyValueObservation invalidates automatically on deinit; NotificationCenter block tokens must be removed.
+        for token in frameObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func tearDownObservers() {
+        observedContainers.removeAll()
+        for token in frameObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        frameObservers.removeAll()
+    }
+
+    func scheduleCardSync() {
+        guard !syncScheduled else { return }
+        syncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.syncScheduled = false
+            self.applyCardSurfaceToEnclosingForm()
+        }
+    }
+
+    private func applyCardSurfaceToEnclosingForm() {
+        guard let root = window?.contentView ?? superview else { return }
+        let appearance = effectiveAppearance
+        paintGroupedFormCards(in: root, appearance: appearance)
+    }
+
+    private func observeContainerIfNeeded(_ view: NSView) {
+        let oid = ObjectIdentifier(view)
+        guard observedContainers[oid] == nil, let layer = view.layer else { return }
+        view.postsFrameChangedNotifications = true
+        let frameToken = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: view,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCardSync()
+            }
+        }
+        frameObservers.append(frameToken)
+        observedContainers[oid] = layer.observe(\.sublayers, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCardSync()
+            }
+        }
+    }
+
+    private func paintGroupedFormCards(in view: NSView, appearance: NSAppearance) {
+        let typeName = String(describing: type(of: view))
+        if typeName.contains("PlatformGroupContainer"),
+           let sublayers = view.layer?.sublayers
+        {
+            observeContainerIfNeeded(view)
+            appearance.performAsCurrentDrawingAppearance {
+                let cardColor = FairyTheme.surfaceSettingsCardNS.cgColor
+                let borderColor = FairyTheme.hairlineSubtleNS.cgColor
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for layer in sublayers {
+                    // macOS 26 Form(.grouped) draws each section card box as a plain CALayer
+                    // with cornerRadius ~12pt behind all CGDrawingLayer text & control layers.
+                    if type(of: layer) == CALayer.self,
+                       layer.cornerRadius >= 8,
+                       layer.frame.width > 40,
+                       layer.frame.height > 16,
+                       layer.backgroundColor != nil
+                    {
+                        layer.backgroundColor = cardColor
+                        layer.borderWidth = FairyTheme.hairlineWidth
+                        layer.borderColor = borderColor
+                    }
+                }
+                CATransaction.commit()
+            }
+        }
+        for subview in view.subviews {
+            paintGroupedFormCards(in: subview, appearance: appearance)
+        }
     }
 }
 
@@ -589,4 +748,37 @@ public final class WindowTitlebarDragNSView: NSView {
         }
         window.performDrag(with: event)
     }
+}
+
+/// Invisible, non-interactive AppKit geometry anchor attached via `.background(...)` to top-bar
+/// SwiftUI controls so tests can deterministically verify exact window-space vertical alignment
+/// against AppKit traffic lights (`standardWindowButton(.closeButton)`) across macOS 14/15/26.
+struct TopBarLayoutAnchorView: NSViewRepresentable {
+    let id: String
+
+    func makeNSView(context: Context) -> TopBarLayoutAnchorNSView {
+        TopBarLayoutAnchorNSView(anchorID: id)
+    }
+
+    func updateNSView(_ nsView: TopBarLayoutAnchorNSView, context: Context) {
+        nsView.anchorID = id
+    }
+}
+
+@MainActor
+final class TopBarLayoutAnchorNSView: NSView {
+    var anchorID: String
+
+    init(anchorID: String) {
+        self.anchorID = anchorID
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
 }

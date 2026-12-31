@@ -49,11 +49,19 @@ public final class WorkspaceStore {
         hasAppUpdateAvailable = available
     }
 
+    private struct BotOrderingSnapshot {
+        let isPinned: Bool
+        let pinnedOrder: Int
+        let sortOrder: Int
+        let sectionID: String?
+    }
+
     private let defaults: UserDefaults
     private let externalURLOpener: @MainActor (URL) -> Bool
     private var syncTask: Task<Void, Never>?
     private var lastChangeSeq: Int64 = 0
     private var lastSyncEventID: String?
+    private var reorderGeneration: UInt64 = 0
 
     public init(
         session: AppSessionController,
@@ -269,8 +277,9 @@ public final class WorkspaceStore {
         }
     }
 
-    /// Reorders / pins / moves a bot with immediate local optimistic state update
-    /// and automatic rollback to the prior `bots` snapshot if the API request fails.
+    /// Reorders / pins / moves a bot with immediate local optimistic state update,
+    /// monotonic generation guarding against stale out-of-order responses, and
+    /// ordering-only rollback (preserving concurrent SSE unread/preview updates) on failure.
     @discardableResult
     public func reorderBot(
         _ botID: String,
@@ -280,7 +289,22 @@ public final class WorkspaceStore {
         targetIndex: Int? = nil,
         orderedBotIDs: [String]? = nil
     ) async -> Bool {
-        let previousBots = bots
+        let previousOrdering: [String: BotOrderingSnapshot] = Dictionary(
+            uniqueKeysWithValues: bots.map {
+                (
+                    $0.id,
+                    BotOrderingSnapshot(
+                        isPinned: $0.isPinned,
+                        pinnedOrder: $0.pinnedOrder,
+                        sortOrder: $0.sortOrder,
+                        sectionID: $0.sectionID
+                    )
+                )
+            }
+        )
+        reorderGeneration &+= 1
+        let gen = reorderGeneration
+
         applyOptimisticBotReorder(
             botID: botID,
             isPinned: isPinned,
@@ -290,8 +314,9 @@ public final class WorkspaceStore {
         )
 
         guard let client = try? session.activeAPIClient() else {
-            bots = previousBots
-            ensureValidSelection()
+            if gen == reorderGeneration {
+                restoreBotOrdering(from: previousOrdering)
+            }
             return false
         }
         let req = OrganizeBotRequest(
@@ -303,14 +328,54 @@ public final class WorkspaceStore {
         )
         do {
             let resp = try await client.organizeBot(id: botID, req)
+            guard gen == reorderGeneration else {
+                return true
+            }
             applyOrganizedBots(resp)
             return true
         } catch {
-            bots = previousBots
-            ensureValidSelection()
+            guard gen == reorderGeneration else {
+                return false
+            }
+            restoreBotOrdering(from: previousOrdering)
             lastError = session.localizedError(error)
             return false
         }
+    }
+
+    private func restoreBotOrdering(from snapshot: [String: BotOrderingSnapshot]) {
+        bots = bots.map { existing in
+            guard let prior = snapshot[existing.id] else { return existing }
+            if existing.isPinned == prior.isPinned
+                && existing.pinnedOrder == prior.pinnedOrder
+                && existing.sortOrder == prior.sortOrder
+                && existing.sectionID == prior.sectionID
+            {
+                return existing
+            }
+            return BotDTO(
+                id: existing.id,
+                userID: existing.userID,
+                name: existing.name,
+                avatarIcon: existing.avatarIcon,
+                avatarColor: existing.avatarColor,
+                sectionID: prior.sectionID,
+                sortOrder: prior.sortOrder,
+                pinnedOrder: prior.pinnedOrder,
+                isPinned: prior.isPinned,
+                isDefault: existing.isDefault,
+                allowClientTools: existing.allowClientTools,
+                lastMessageSeq: existing.lastMessageSeq,
+                lastMessageAt: existing.lastMessageAt,
+                lastMessagePreview: existing.lastMessagePreview,
+                lastReadSeq: existing.lastReadSeq,
+                unreadCount: existing.unreadCount,
+                activeRunID: existing.activeRunID,
+                createdAt: existing.createdAt,
+                updatedAt: existing.updatedAt
+            )
+        }
+        ensureValidSelection()
     }
 
     private func applyOptimisticBotReorder(

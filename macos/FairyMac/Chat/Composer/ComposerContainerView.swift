@@ -174,6 +174,7 @@ public final class ComposerContainerView: NSView {
             self.glassEffectView = glass
         }
 
+        textScrollView.frame = NSRect(x: 0, y: 0, width: 400, height: FairyComposerTextView.minimumHeight)
         textScrollView.drawsBackground = false
         textScrollView.hasVerticalScroller = false
         textScrollView.hasHorizontalScroller = false
@@ -314,13 +315,10 @@ public final class ComposerContainerView: NSView {
 
         if abs(textWidth - lastTextLayoutWidth) > 0.5 {
             lastTextLayoutWidth = textWidth
-            textView.frame.size.width = textWidth
             textView.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
             let recomputed = textView.recomputePreferredHeight()
             textAreaHeight = recomputed
             textScrollView.hasVerticalScroller = recomputed >= FairyComposerTextView.maximumHeight
-        } else {
-            textView.frame.size.width = textWidth
         }
 
         let effectiveTextH = max(FairyComposerTextView.minimumHeight, textAreaHeight)
@@ -357,6 +355,7 @@ public final class ComposerContainerView: NSView {
             attachButton.frame = nextAttachFrame
             sendOrStopButton.frame = nextSendFrame
         }
+        textView.frame.size.width = textWidth
 
         if counterVisible {
             let counterH: CGFloat = 16

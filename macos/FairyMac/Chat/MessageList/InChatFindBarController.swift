@@ -209,27 +209,35 @@ private struct InChatFindCapsuleView: View {
             .keyboardShortcut(.escape, modifiers: [])
         }
         .padding(.horizontal, 12)
-        .frame(width: 320, height: 34)
-        .background(InChatFindGlassBackdrop())
-        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-        .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
+        .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+        .modifier(InChatFindSurfaceChromeModifier())
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }
 }
 
-/// Native Liquid Glass (`NSGlassEffectView`, r17) backdrop on macOS 26+, `.hudWindow` on macOS 14/15,
-/// and solid pure-neutral `surfaceElevated` fallback when Reduce Transparency is enabled.
-private struct InChatFindGlassBackdrop: View {
+/// Applies native Liquid Glass (`NSGlassEffectView`, r17) without redundant `clipShape` or outer shadow
+/// on macOS 26+ (preserving glass edge highlights and avoiding double shadows), while keeping
+/// rounded clip + ambient shadow on macOS 14/15 `.hudWindow` and Reduce Transparency solid fallback.
+private struct InChatFindSurfaceChromeModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    var body: some View {
-        if reduceTransparency || FairyAccessibility.shouldReduceTransparency {
-            FairyTheme.surfaceElevated
-        } else if #available(macOS 26.0, *) {
-            InChatFindLiquidGlassRepresentable()
+    func body(content: Content) -> some View {
+        if !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            if #available(macOS 26.0, *) {
+                content
+                    .background(InChatFindLiquidGlassRepresentable())
+            } else {
+                content
+                    .background(InChatFindHUDVisualEffectRepresentable())
+                    .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
+            }
         } else {
-            InChatFindHUDVisualEffectRepresentable()
+            content
+                .background(FairyTheme.surfaceElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
         }
     }
 }

@@ -78,7 +78,10 @@ public final class FairyComposerTextView: NSTextView {
         focusRingType = .none
         isVerticallyResizable = true
         isHorizontallyResizable = false
-        autoresizingMask = [.width]
+        // ComposerContainerView explicitly sizes textView width on every layout pass;
+        // leaving autoresizingMask empty prevents NSAutoresizingMaskLayoutConstraint conflicts
+        // when textScrollView narrows in compact Popout + Inspector widths.
+        autoresizingMask = []
         let resolvedFont = NSFont.systemFont(ofSize: Self.defaultFontSize, weight: .regular)
         font = resolvedFont
         let insetY = Self.singleLineVerticalInset(for: resolvedFont, layoutManager: layoutManager)

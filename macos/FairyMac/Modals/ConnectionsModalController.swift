@@ -526,15 +526,16 @@ private struct ConnectionsModalRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Fixed 44pt top header bar aligning title & refresh button vertically with macOS traffic lights.
-            ZStack(alignment: .top) {
+            // Fixed 52pt `.unified` top header bar centering title & refresh button on macOS traffic-light centerY (26pt).
+            ZStack(alignment: .center) {
                 WindowTitlebarDragOverlay()
 
-                HStack(spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(l10n.localized("connections.title"))
                         .font(FairyTheme.Typography.subhead15)
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .frame(height: Self.controlHeight, alignment: .center)
+                        .background(TopBarLayoutAnchorView(id: "connections.title"))
 
                     Spacer(minLength: 0)
 
@@ -547,11 +548,11 @@ private struct ConnectionsModalRootView: View {
                             .frame(width: Self.controlHeight, height: Self.controlHeight)
                     }
                     .fairyAdaptiveGlassChromeButtonStyle()
+                    .background(TopBarLayoutAnchorView(id: "connections.refresh"))
                     .disabled(viewModel.isLoading)
                     .help(l10n.localized("common.refresh"))
                     .accessibilityLabel(l10n.localized("common.refresh"))
                 }
-                .padding(.top, Self.controlRowTopOffset)
                 .padding(.leading, Self.leadingTrafficLightClearance)
                 .padding(.trailing, 16)
             }

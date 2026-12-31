@@ -362,6 +362,7 @@ public final class ChatSplitPaneController: NSViewController {
                     isStreaming: thread.isStreaming,
                     statusText: thread.activeStatusText,
                     hasMoreBefore: thread.hasMoreBefore,
+                    hasLoadedInitial: thread.hasLoadedInitial,
                     resetScrollToBottom: botChanged
                 )
             }
@@ -441,14 +442,28 @@ public final class ChatSplitPaneController: NSViewController {
         titlebarDragView.frame = NSRect(x: 0, y: 0, width: w, height: 52)
 
         // Centered 34pt floating Bot capsule at y = 9pt -> centerY = 26.0pt (aligns 1:1 with `.unified` traffic lights).
+        // In Popout mode (`fixedBotID != nil`, no sidebar), enforce `>= 88pt` leading clearance so the capsule
+        // never overlaps the green zoom traffic light even when a 520pt Popout window opens its inline Inspector.
         let pillSize = botCapsuleView.intrinsicContentSize
-        let maxPillW = max(118, w - 48)
-        let pillW = min(max(118, pillSize.width), maxPillW)
-        let pillX = floor((w - pillW) * 0.5)
+        let pillW: CGFloat
+        let pillX: CGFloat
+        if fixedBotID != nil {
+            let leadingClearance: CGFloat = 88
+            let trailingMargin: CGFloat = 16
+            let maxPillW = max(118, w - leadingClearance - trailingMargin)
+            pillW = min(max(118, pillSize.width), maxPillW)
+            let centeredX = floor((w - pillW) * 0.5)
+            let maxPillX = max(leadingClearance, w - trailingMargin - pillW)
+            pillX = min(max(leadingClearance, centeredX), maxPillX)
+        } else {
+            let maxPillW = max(118, w - 48)
+            pillW = min(max(118, pillSize.width), maxPillW)
+            pillX = floor((w - pillW) * 0.5)
+        }
         botCapsuleView.frame = NSRect(x: pillX, y: 9, width: pillW, height: 34)
 
         // In-Chat Find capsule directly below top Bot capsule (10pt vertical clearance).
-        let findW = min(320, max(240, w - 32))
+        let findW = min(320, max(200, w - 32))
         findBarController.view.frame = NSRect(x: floor((w - findW) * 0.5), y: 53, width: findW, height: 34)
 
         // Bottom Composer Dock.

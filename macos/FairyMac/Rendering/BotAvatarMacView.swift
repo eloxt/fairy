@@ -460,6 +460,19 @@ public final class BotAvatarMacLiveDriver {
         didPresentFirstFrame = false
     }
 
+    /// Immediately restores the static underlay and unmounts any live `MTKView` without waiting
+    /// for a settle animation. Used by `SidebarRowHoverCoordinator` to guarantee at most one active
+    /// Metal driver during rapid cursor sweeps across rows.
+    public func forceIdleImmediately() {
+        unmountGeneration &+= 1
+        stateMachine.teardown()
+        lastFrameTimestamp = nil
+        shouldMountMTKView = false
+        didPresentFirstFrame = false
+        isMTKViewMounted = false
+        currentMood = stateMachine.currentMood
+    }
+
     public func teardown() {
         unmountGeneration &+= 1
         stateMachine.teardown()

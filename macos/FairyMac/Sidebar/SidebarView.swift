@@ -197,16 +197,16 @@ public final class SidebarRowHoverCoordinator {
     }
 
     public func handlePointerEntered(botID: String, normalizedX: Double, normalizedY: Double) {
-        if let previous = activeBotID, previous != botID {
-            drivers[previous]?.handleMouseExited()
+        for (otherID, otherDriver) in drivers where otherID != botID {
+            otherDriver.forceIdleImmediately()
         }
         activeBotID = botID
         driver(for: botID).handleMouseEntered(normalizedX: normalizedX, normalizedY: normalizedY)
     }
 
     public func handlePointerMoved(botID: String, normalizedX: Double, normalizedY: Double) {
-        if let previous = activeBotID, previous != botID {
-            drivers[previous]?.handleMouseExited()
+        for (otherID, otherDriver) in drivers where otherID != botID {
+            otherDriver.forceIdleImmediately()
         }
         activeBotID = botID
         driver(for: botID).handleMouseMoved(normalizedX: normalizedX, normalizedY: normalizedY)
@@ -220,14 +220,30 @@ public final class SidebarRowHoverCoordinator {
     }
 
     public func exitAll() {
-        if let previous = activeBotID {
-            drivers[previous]?.handleMouseExited()
+        for driver in drivers.values {
+            driver.forceIdleImmediately()
+        }
+        activeBotID = nil
+    }
+
+    /// Prunes stale hover drivers whenever bots are deleted or accounts switch.
+    public func pruneDrivers(keeping validBotIDs: Set<String>) {
+        let staleIDs = drivers.keys.filter { !validBotIDs.contains($0) }
+        for id in staleIDs {
+            drivers[id]?.forceIdleImmediately()
+            drivers.removeValue(forKey: id)
+        }
+        if let active = activeBotID, !validBotIDs.contains(active) {
             activeBotID = nil
         }
     }
 
     public var activeLiveDriverCountForTesting: Int {
-        drivers.values.filter { $0.shouldMountMTKView }.count
+        drivers.values.filter { $0.shouldMountMTKView || $0.isMTKViewMounted }.count
+    }
+
+    public var driverCountForTesting: Int {
+        drivers.count
     }
 }
 
@@ -343,6 +359,12 @@ public struct SidebarView: View {
         .task(id: "\(session.currentUser?.id ?? "")-\(session.currentUser?.avatarUpdatedAt?.timeIntervalSince1970 ?? 0)") {
             await session.userAvatarStore.refreshIfNeeded(session: session)
         }
+        .onChange(of: workspace.bots.map(\.id)) { _, nextIDs in
+            hoverCoordinator.pruneDrivers(keeping: Set(nextIDs))
+        }
+        .onChange(of: session.currentUser?.id) { _, _ in
+            hoverCoordinator.pruneDrivers(keeping: Set(workspace.bots.map(\.id)))
+        }
         .onDisappear {
             hoverCoordinator.exitAll()
             activeDropTarget = nil
@@ -411,23 +433,27 @@ public struct SidebarView: View {
 
     private var emptyPinnedTopDropStrip: some View {
         let isTargeted = effectiveDropTarget == .pinnedSectionEnd
-        return VStack(spacing: 0) {
+        return ZStack {
             if isTargeted {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(FairyTheme.inkFillHover)
+                    .padding(.horizontal, 8)
                 SidebarDropInsertionLine()
                     .padding(.horizontal, 12)
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 8)
+        .frame(height: 16)
         .contentShape(Rectangle())
+        .animation(
+            FairyAccessibility.shouldReduceMotion ? nil : .easeOut(duration: 0.14),
+            value: isTargeted
+        )
         .onDrop(
             of: [.fairyBotDragItem],
-            delegate: SidebarTargetedDropDelegate(
-                targetResolver: { _ in .pinnedSectionEnd },
-                onTargetChanged: { activeDropTarget = $0 },
-                onPerformDrop: { providers, target in
-                    handleDrop(providers: providers, target: target)
-                }
+            delegate: makeDropDelegate(
+                ownsTarget: { $0 == .pinnedSectionEnd },
+                targetResolver: { _ in .pinnedSectionEnd }
             )
         )
     }
@@ -470,12 +496,9 @@ public struct SidebarView: View {
         }
         .onDrop(
             of: [.fairyBotDragItem],
-            delegate: SidebarTargetedDropDelegate(
-                targetResolver: { _ in .pinnedSectionEnd },
-                onTargetChanged: { activeDropTarget = $0 },
-                onPerformDrop: { providers, target in
-                    handleDrop(providers: providers, target: target)
-                }
+            delegate: makeDropDelegate(
+                ownsTarget: { $0 == .pinnedSectionEnd },
+                targetResolver: { _ in .pinnedSectionEnd }
             )
         )
     }
@@ -574,14 +597,14 @@ public struct SidebarView: View {
         .draggable(BotDragPayload(botID: bot.id))
         .onDrop(
             of: [.fairyBotDragItem],
-            delegate: SidebarTargetedDropDelegate(
+            delegate: makeDropDelegate(
+                ownsTarget: {
+                    if case .pinnedTile(let id, _) = $0 { return id == bot.id }
+                    return false
+                },
                 targetResolver: { location in
                     let edge = SidebarBotDropCalculator.edge(forLocalX: location.x, width: tileWidth)
                     return .pinnedTile(botID: bot.id, edge: edge)
-                },
-                onTargetChanged: { activeDropTarget = $0 },
-                onPerformDrop: { providers, target in
-                    handleDrop(providers: providers, target: target)
                 }
             )
         )
@@ -621,12 +644,9 @@ public struct SidebarView: View {
             .buttonStyle(.plain)
             .onDrop(
                 of: [.fairyBotDragItem],
-                delegate: SidebarTargetedDropDelegate(
-                    targetResolver: { _ in .sectionHeader(sectionID: section.id) },
-                    onTargetChanged: { activeDropTarget = $0 },
-                    onPerformDrop: { providers, target in
-                        handleDrop(providers: providers, target: target)
-                    }
+                delegate: makeDropDelegate(
+                    ownsTarget: { $0 == .sectionHeader(sectionID: section.id) },
+                    targetResolver: { _ in .sectionHeader(sectionID: section.id) }
                 )
             )
 
@@ -746,14 +766,16 @@ public struct SidebarView: View {
         .draggable(BotDragPayload(botID: bot.id))
         .onDrop(
             of: [.fairyBotDragItem],
-            delegate: SidebarTargetedDropDelegate(
+            delegate: makeDropDelegate(
+                ownsTarget: {
+                    if case .regularRow(let id, let sec, _) = $0 {
+                        return id == bot.id && sec == sectionID
+                    }
+                    return false
+                },
                 targetResolver: { location in
                     let edge = SidebarBotDropCalculator.edge(forLocalY: location.y, height: Self.regularRowHeight)
                     return .regularRow(botID: bot.id, sectionID: sectionID, edge: edge)
-                },
-                onTargetChanged: { activeDropTarget = $0 },
-                onPerformDrop: { providers, target in
-                    handleDrop(providers: providers, target: target)
                 }
             )
         )
@@ -773,12 +795,9 @@ public struct SidebarView: View {
         .contentShape(Rectangle())
         .onDrop(
             of: [.fairyBotDragItem],
-            delegate: SidebarTargetedDropDelegate(
-                targetResolver: { _ in .ungroupedEnd },
-                onTargetChanged: { activeDropTarget = $0 },
-                onPerformDrop: { providers, target in
-                    handleDrop(providers: providers, target: target)
-                }
+            delegate: makeDropDelegate(
+                ownsTarget: { $0 == .ungroupedEnd },
+                targetResolver: { _ in .ungroupedEnd }
             )
         )
     }
@@ -988,14 +1007,14 @@ public struct SidebarView: View {
         .draggable(BotDragPayload(botID: bot.id))
         .onDrop(
             of: [.fairyBotDragItem],
-            delegate: SidebarTargetedDropDelegate(
+            delegate: makeDropDelegate(
+                ownsTarget: {
+                    if case .narrowRow(let id, _) = $0 { return id == bot.id }
+                    return false
+                },
                 targetResolver: { location in
                     let edge = SidebarBotDropCalculator.edge(forLocalY: location.y, height: Self.narrowCapsuleSize)
                     return .narrowRow(botID: bot.id, edge: edge)
-                },
-                onTargetChanged: { activeDropTarget = $0 },
-                onPerformDrop: { providers, target in
-                    handleDrop(providers: providers, target: target)
                 }
             )
         )
@@ -1076,6 +1095,21 @@ public struct SidebarView: View {
     }
 
     // MARK: - Drag & Drop Execution (Custom UTType, Optimistic Local Reorder)
+
+    private func makeDropDelegate(
+        ownsTarget: @escaping (SidebarDropTarget) -> Bool,
+        targetResolver: @escaping (CGPoint) -> SidebarDropTarget
+    ) -> SidebarTargetedDropDelegate {
+        SidebarTargetedDropDelegate(
+            targetResolver: targetResolver,
+            currentTarget: { activeDropTarget },
+            ownsTarget: ownsTarget,
+            onTargetChanged: { activeDropTarget = $0 },
+            onPerformDrop: { providers, target in
+                handleDrop(providers: providers, target: target)
+            }
+        )
+    }
 
     private func handleDrop(providers: [NSItemProvider], target: SidebarDropTarget) -> Bool {
         activeDropTarget = nil
@@ -1434,6 +1468,8 @@ private enum SidebarTimestampFormatter {
 /// without any polling loop.
 private struct SidebarTargetedDropDelegate: DropDelegate {
     let targetResolver: (CGPoint) -> SidebarDropTarget
+    let currentTarget: () -> SidebarDropTarget?
+    let ownsTarget: (SidebarDropTarget) -> Bool
     let onTargetChanged: (SidebarDropTarget?) -> Void
     let onPerformDrop: ([NSItemProvider], SidebarDropTarget) -> Bool
 
@@ -1448,7 +1484,9 @@ private struct SidebarTargetedDropDelegate: DropDelegate {
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
         guard validateDrop(info: info) else {
-            onTargetChanged(nil)
+            if let active = currentTarget(), ownsTarget(active) {
+                onTargetChanged(nil)
+            }
             return DropProposal(operation: .forbidden)
         }
         onTargetChanged(targetResolver(info.location))
@@ -1456,7 +1494,9 @@ private struct SidebarTargetedDropDelegate: DropDelegate {
     }
 
     func dropExited(info: DropInfo) {
-        onTargetChanged(nil)
+        if let active = currentTarget(), ownsTarget(active) {
+            onTargetChanged(nil)
+        }
     }
 
     func performDrop(info: DropInfo) -> Bool {

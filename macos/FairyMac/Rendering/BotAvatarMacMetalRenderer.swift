@@ -293,7 +293,7 @@ public final class BotAvatarMacMetalRenderer: @unchecked Sendable {
         encode(into: encoder, params: params, pixelScale: max(1.0, displayScale))
         encoder.endEncoding()
         if let onScheduled {
-            buffer.addScheduledHandler { _ in
+            buffer.addCompletedHandler { _ in
                 onScheduled()
             }
         }

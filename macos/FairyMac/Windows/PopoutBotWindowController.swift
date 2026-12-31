@@ -154,6 +154,14 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
     private let splitDividerLine = NSView()
 
     var contentRootViewForTesting: NSView { contentRootView }
+    var hasSoftScrollEdgeAccessoryForTesting: Bool {
+        if #available(macOS 26.1, *) {
+            return window?.titlebarAccessoryViewControllers.contains(where: {
+                $0.preferredScrollEdgeEffectStyle == .soft
+            }) ?? false
+        }
+        return false
+    }
 
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
@@ -208,6 +216,13 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         toolbar.autosavesConfiguration = false
         toolbar.showsBaselineSeparator = false
         window.toolbar = toolbar
+
+        if #available(macOS 26.1, *) {
+            let edgeAccessory = PopoutTopScrollEdgeAccessoryViewController()
+            edgeAccessory.layoutAttribute = .bottom
+            edgeAccessory.preferredScrollEdgeEffectStyle = .soft
+            window.addTitlebarAccessoryViewController(edgeAccessory)
+        }
 
         window.minSize = PopoutInspectorLayoutModel.minimumWindowSize
         let minDelta = window.minSize.height - PopoutInspectorLayoutModel.minimumWindowSize.height
@@ -495,5 +510,20 @@ private final class PopoutContentContainerView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onEffectiveAppearanceChanged?()
+    }
+}
+
+@MainActor
+private final class PopoutPassThroughAccessoryView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+@available(macOS 26.1, *)
+@MainActor
+private final class PopoutTopScrollEdgeAccessoryViewController: NSTitlebarAccessoryViewController {
+    override func loadView() {
+        self.view = PopoutPassThroughAccessoryView(frame: NSRect(x: 0, y: 0, width: 100, height: 1))
     }
 }

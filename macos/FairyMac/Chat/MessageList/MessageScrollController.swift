@@ -399,6 +399,7 @@ public final class MessageScrollController: NSViewController {
     private var pendingLoadOlderTriggered: Bool = false
     private var hasPopulatedCurrentBot: Bool = false
     private var shimmerFadeGeneration: UInt64 = 0
+    public private(set) var liveEntranceAnimationCountForTesting: Int = 0
     public private(set) var highlightedRowKey: String?
     public private(set) var hoveredRowKey: String?
     private var highlightGeneration: UInt64 = 0
@@ -409,6 +410,9 @@ public final class MessageScrollController: NSViewController {
     private nonisolated(unsafe) var windowResignKeyObserver: NSObjectProtocol?
 
     var clipViewForTesting: NSClipView { clipView }
+    var isShimmerTailHiddenForTesting: Bool { shimmerTailView?.isHidden ?? true }
+    var shimmerTailAlphaForTesting: CGFloat { shimmerTailView?.alphaValue ?? 0 }
+    var documentHeightForTesting: CGFloat { documentView.frame.height }
 
     public init(
         session: AppSessionController,
@@ -490,7 +494,7 @@ public final class MessageScrollController: NSViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         scrollView.contentInsets = NSEdgeInsets(top: topContentInset, left: 0, bottom: bottomContentInset, right: 0)
-        relayoutFramesOnly(containerWidth: max(320, scrollView.contentSize.width))
+        relayoutFramesOnly(containerWidth: max(240, scrollView.contentSize.width))
         if anchorStateMachine.completeResizeOrInsetTransition() {
             scrollToBottomImmediately()
         }
@@ -532,6 +536,7 @@ public final class MessageScrollController: NSViewController {
         isStreaming: Bool,
         statusText: String?,
         hasMoreBefore: Bool,
+        hasLoadedInitial: Bool = true,
         resetScrollToBottom: Bool = false
     ) {
         let botChanged = currentBot?.id != bot?.id
@@ -580,7 +585,7 @@ public final class MessageScrollController: NSViewController {
             retainedRows.removeValue(forKey: key)
         }
 
-        let viewportWidth = max(320, scrollView.contentSize.width)
+        let viewportWidth = max(240, scrollView.contentSize.width)
         let widthChanged = abs(viewportWidth - lastKnownWidth) > 0.5
         lastKnownWidth = viewportWidth
         let bubbleColor = bot?.normalizedColor ?? .graphite
@@ -620,7 +625,7 @@ public final class MessageScrollController: NSViewController {
             )
         }
 
-        updateShimmerTail(bot: bot, isStreaming: isStreaming, statusText: statusText)
+        updateShimmerTail(bot: bot, isStreaming: isStreaming, statusText: statusText, immediate: botChanged)
         if widthChanged {
             relayoutAllRows(containerWidth: viewportWidth)
         } else {
@@ -640,8 +645,11 @@ public final class MessageScrollController: NSViewController {
             for row in newlyInsertedLiveRows {
                 row.animateLiveEntrance()
             }
+            liveEntranceAnimationCountForTesting += newlyInsertedLiveRows.count
         }
-        hasPopulatedCurrentBot = true
+        if !messages.isEmpty || hasLoadedInitial {
+            hasPopulatedCurrentBot = true
+        }
 
         // Post-layout scroll anchoring.
         if case .prependingHistory(let anchorKey, _) = anchorStateMachine.mode {
@@ -885,7 +893,7 @@ public final class MessageScrollController: NSViewController {
     }
 
     private func handleAsyncRowHeightChanged() {
-        let width = max(320, scrollView.contentSize.width)
+        let width = max(240, scrollView.contentSize.width)
         let wasPinned = anchorStateMachine.isPinnedToBottom
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1026,9 +1034,9 @@ public final class MessageScrollController: NSViewController {
         documentView.frame = NSRect(x: 0, y: 0, width: containerWidth, height: max(cursorY, clipView.bounds.height - topContentInset - bottomContentInset))
     }
 
-    private func updateShimmerTail(bot: BotDTO?, isStreaming: Bool, statusText: String?) {
+    private func updateShimmerTail(bot: BotDTO?, isStreaming: Bool, statusText: String?, immediate: Bool = false) {
         let shouldShow = isStreaming || (statusText != nil && !(statusText?.isEmpty ?? true))
-        let shouldAnimate = !FairyAccessibility.shouldReduceMotion && scrollView.window != nil
+        let shouldAnimate = !immediate && !FairyAccessibility.shouldReduceMotion && scrollView.window != nil
         if shouldShow {
             shimmerFadeGeneration &+= 1
             let wasHidden: Bool
@@ -1071,6 +1079,16 @@ public final class MessageScrollController: NSViewController {
                     Task { @MainActor [weak self] in
                         guard let self, self.shimmerFadeGeneration == gen else { return }
                         self.shimmerTailView?.isHidden = true
+                        let width = max(240, self.scrollView.contentSize.width)
+                        let wasPinned = self.anchorStateMachine.isPinnedToBottom
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.relayoutFramesOnly(containerWidth: width)
+                        if wasPinned {
+                            self.scrollToBottomImmediately()
+                        }
+                        CATransaction.commit()
+                        self.updateHoverClampingForVisibleRows()
                     }
                 }
             } else {

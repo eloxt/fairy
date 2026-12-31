@@ -643,16 +643,15 @@ public final class MainSplitViewController: NSSplitViewController {
         if open {
             guard !layoutModel.isInspectorOpen else { return }
             let decision = layoutModel.openInspector(currentFrame: currentFrame)
+            let shouldAnimate = !FairyAccessibility.shouldReduceMotion
             if decision.didAutoNarrowSidebar {
-                applySidebarPosition(
-                    MainSplitLayoutModel.sidebarNarrowWidth,
-                    animated: !FairyAccessibility.shouldReduceMotion
-                )
+                applyCoordinatedSidebarNarrowAndInspectorOpen(animated: shouldAnimate)
                 if wasNarrow != layoutModel.isSidebarNarrow {
                     onSidebarNarrowStateChanged?(layoutModel.isSidebarNarrow)
                 }
+            } else {
+                applySplitInspectorCollapsed(false, animated: shouldAnimate)
             }
-            applySplitInspectorCollapsed(false, animated: !FairyAccessibility.shouldReduceMotion)
         } else {
             guard layoutModel.isInspectorOpen else { return }
             _ = layoutModel.closeInspector(currentFrame: currentFrame)
@@ -829,7 +828,11 @@ public final class MainSplitViewController: NSSplitViewController {
             }
 
             if narrowFlipped {
-                onSidebarNarrowStateChanged?(layoutModel.isSidebarNarrow)
+                let targetNarrow = layoutModel.isSidebarNarrow
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.layoutModel.isSidebarNarrow == targetNarrow else { return }
+                    self.onSidebarNarrowStateChanged?(targetNarrow)
+                }
             }
         }
 
@@ -906,6 +909,65 @@ public final class MainSplitViewController: NSSplitViewController {
             disableAnimation: true
         )
         onSidebarNarrowStateChanged?(layoutModel.isSidebarNarrow)
+    }
+
+    private func applyCoordinatedSidebarNarrowAndInspectorOpen(animated: Bool) {
+        let targetSidebarWidth = MainSplitLayoutModel.sidebarNarrowWidth
+        sidebarAnimationGeneration &+= 1
+        inspectorAnimationGeneration &+= 1
+        let sGen = sidebarAnimationGeneration
+        let iGen = inspectorAnimationGeneration
+
+        sidebarItem.canCollapse = false
+        sidebarItem.isCollapsed = false
+        sidebarViewController.updateSidebarGeometry(
+            width: targetSidebarWidth,
+            isNarrow: true,
+            disableAnimation: true
+        )
+
+        if !animated || FairyAccessibility.shouldReduceMotion || splitView.window == nil {
+            withProgrammaticSplitUpdate {
+                splitView.setPosition(targetSidebarWidth, ofDividerAt: 0)
+                inspectorItem.isCollapsed = false
+                if splitView.bounds.width > 0 {
+                    applyInspectorWidthSynchronously(layoutModel.inspectorWidth)
+                }
+                splitView.layoutSubtreeIfNeeded()
+            }
+            return
+        }
+
+        beginProgrammaticSplitUpdate()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.20
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            splitView.animator().setPosition(targetSidebarWidth, ofDividerAt: 0)
+            inspectorItem.animator().isCollapsed = false
+        } completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.endProgrammaticSplitUpdate() }
+                if self.sidebarAnimationGeneration == sGen {
+                    self.sidebarItem.isCollapsed = false
+                    if abs(self.sidebarViewController.view.frame.width - targetSidebarWidth) > 0.5 {
+                        self.splitView.setPosition(targetSidebarWidth, ofDividerAt: 0)
+                    }
+                    self.sidebarViewController.updateSidebarGeometry(
+                        width: targetSidebarWidth,
+                        isNarrow: true,
+                        disableAnimation: true
+                    )
+                }
+                if self.inspectorAnimationGeneration == iGen,
+                   !self.inspectorItem.isCollapsed,
+                   self.splitView.bounds.width > 0
+                {
+                    self.applyInspectorWidthSynchronously(self.layoutModel.inspectorWidth)
+                }
+                self.splitView.layoutSubtreeIfNeeded()
+            }
+        }
     }
 
     private func applySidebarPosition(_ width: CGFloat, animated: Bool) {

@@ -47,10 +47,10 @@ struct AuthChromeControlsBar: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack(alignment: .center) {
             WindowTitlebarDragOverlay()
 
-            HStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
                 if let leadingAction, let leadingTitle {
                     Button(action: leadingAction) {
                         HStack(spacing: 4) {
@@ -105,9 +105,9 @@ struct AuthChromeControlsBar: View {
                         .foregroundStyle(FairyTheme.inkSecondary)
                         .frame(width: Self.controlHeight, height: Self.controlHeight)
                 }
-                .fairyAdaptiveGlassChromeButtonStyle()
-                .menuIndicator(.hidden)
+                .fairyAdaptiveGlassChromeMenuStyle()
                 .fixedSize()
+                .background(TopBarLayoutAnchorView(id: "auth.appearance"))
                 .help(l10n.localized("appearance.title"))
                 .accessibilityLabel(l10n.localized("appearance.title"))
 
@@ -136,13 +136,12 @@ struct AuthChromeControlsBar: View {
                     .padding(.horizontal, 6)
                     .frame(height: Self.controlHeight)
                 }
-                .fairyAdaptiveGlassChromeButtonStyle()
-                .menuIndicator(.hidden)
+                .fairyAdaptiveGlassChromeMenuStyle()
                 .fixedSize()
+                .background(TopBarLayoutAnchorView(id: "auth.language"))
                 .help(l10n.localized("language.title"))
                 .accessibilityLabel(l10n.localized("language.title"))
             }
-            .padding(.top, Self.controlRowTopOffset)
             .padding(.leading, Self.leadingTrafficLightClearance)
             .padding(.trailing, Self.trailingPadding)
         }
