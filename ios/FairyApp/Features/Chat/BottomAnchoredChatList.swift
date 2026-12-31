@@ -233,6 +233,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
     public let onQuoteReply: (MessageDTO) -> Void
     public let onRetryFailed: (MessageDTO) -> Void
     public let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
+    public let onDecideBrowserHandoff: (_ handoffID: String, _ resume: Bool) async -> String?
     public let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     public let onSummaryAction: (UISummaryActionDTO) -> Void
     public let onOpenImageLightbox: ([AttachmentDTO], Int) -> Void
@@ -254,6 +255,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         onQuoteReply: @escaping (MessageDTO) -> Void,
         onRetryFailed: @escaping (MessageDTO) -> Void,
         onDecideApproval: @escaping (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?,
+        onDecideBrowserHandoff: @escaping (_ handoffID: String, _ resume: Bool) async -> String? = { _, _ in nil },
         onSubmitQuestion: @escaping (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?,
         onSummaryAction: @escaping (UISummaryActionDTO) -> Void,
         onOpenImageLightbox: @escaping ([AttachmentDTO], Int) -> Void = { _, _ in },
@@ -274,6 +276,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         self.onQuoteReply = onQuoteReply
         self.onRetryFailed = onRetryFailed
         self.onDecideApproval = onDecideApproval
+        self.onDecideBrowserHandoff = onDecideBrowserHandoff
         self.onSubmitQuestion = onSubmitQuestion
         self.onSummaryAction = onSummaryAction
         self.onOpenImageLightbox = onOpenImageLightbox
@@ -401,6 +404,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                             onQuoteReply: { self.parent.onQuoteReply(keyed.message) },
                             onRetryFailed: { self.parent.onRetryFailed(keyed.message) },
                             onDecideApproval: self.parent.onDecideApproval,
+                            onDecideBrowserHandoff: self.parent.onDecideBrowserHandoff,
                             onSubmitQuestion: self.parent.onSubmitQuestion,
                             onSummaryAction: self.parent.onSummaryAction,
                             onOpenImageLightbox: self.parent.onOpenImageLightbox
@@ -809,6 +813,7 @@ internal struct ChatMessageRowView: View {
     let onQuoteReply: () -> Void
     let onRetryFailed: () -> Void
     let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
+    var onDecideBrowserHandoff: (_ handoffID: String, _ resume: Bool) async -> String? = { _, _ in nil }
     let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     let onSummaryAction: (UISummaryActionDTO) -> Void
     let onOpenImageLightbox: ([AttachmentDTO], Int) -> Void
@@ -1068,6 +1073,15 @@ internal struct ChatMessageRowView: View {
                 ForEach(approvals) { approval in
                     ApprovalCardView(approval: approval, apiClient: apiClient) { approve, remember in
                         await onDecideApproval(approval.id, approve, remember)
+                    }
+                    .frame(maxWidth: cardWidth, alignment: .leading)
+                }
+            }
+
+            if let handoffs = message.browserHandoffs, !handoffs.isEmpty {
+                ForEach(handoffs) { handoff in
+                    BrowserHandoffCardView(handoff: handoff, apiClient: apiClient) { resume in
+                        await onDecideBrowserHandoff(handoff.id, resume)
                     }
                     .frame(maxWidth: cardWidth, alignment: .leading)
                 }

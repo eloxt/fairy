@@ -220,6 +220,8 @@ public struct MessageRichCardsStackView: View {
     public let onApproveTool: (String, Bool) -> Void
     public let onCancelTool: (String) -> Void
     public let onStopTool: (String) -> Void
+    public let onResumeBrowserHandoff: (String) -> Void
+    public let onCancelBrowserHandoff: (String) -> Void
 
     public init(
         session: AppSessionController,
@@ -229,7 +231,9 @@ public struct MessageRichCardsStackView: View {
         onSkipQuestion: @escaping (String) -> Void,
         onApproveTool: @escaping (String, Bool) -> Void,
         onCancelTool: @escaping (String) -> Void,
-        onStopTool: @escaping (String) -> Void
+        onStopTool: @escaping (String) -> Void,
+        onResumeBrowserHandoff: @escaping (String) -> Void = { _ in },
+        onCancelBrowserHandoff: @escaping (String) -> Void = { _ in }
     ) {
         self.session = session
         self.threadStore = threadStore
@@ -239,6 +243,8 @@ public struct MessageRichCardsStackView: View {
         self.onApproveTool = onApproveTool
         self.onCancelTool = onCancelTool
         self.onStopTool = onStopTool
+        self.onResumeBrowserHandoff = onResumeBrowserHandoff
+        self.onCancelBrowserHandoff = onCancelBrowserHandoff
     }
 
     public var body: some View {
@@ -287,6 +293,19 @@ public struct MessageRichCardsStackView: View {
                         onApprove: { remember in onApproveTool(approval.id, remember) },
                         onCancel: { onCancelTool(approval.id) },
                         onStop: { onStopTool(approval.id) }
+                    )
+                }
+            }
+
+            if let handoffs = message.browserHandoffs, !handoffs.isEmpty {
+                ForEach(handoffs) { handoff in
+                    BrowserHandoffCardView(
+                        handoff: handoff,
+                        l10n: session.languageCoordinator,
+                        isSubmitting: threadStore?.inFlightHandoffIDs.contains(handoff.id) ?? false,
+                        inlineError: threadStore?.handoffErrorsByID[handoff.id],
+                        onResume: { onResumeBrowserHandoff(handoff.id) },
+                        onCancel: { onCancelBrowserHandoff(handoff.id) }
                     )
                 }
             }
@@ -1287,6 +1306,18 @@ public struct ToolApprovalCardView: View {
             || approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "email_send"
     }
 
+    private var isBrowserUploadApproval: Bool {
+        approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "browser_upload_file"
+    }
+
+    private var isTaintedByWeb: Bool {
+        approval.isTaintedByWeb == true
+    }
+
+    private var canRememberForTurn: Bool {
+        !isDestructive && !isTaintedByWeb && (approval.allowRememberForTurn == true)
+    }
+
     public var body: some View {
         Group {
             if approval.status.isTerminal {
@@ -1319,7 +1350,8 @@ public struct ToolApprovalCardView: View {
     }
 
     private static func isAttachmentsField(_ label: String) -> Bool {
-        FairyToolLocalizer.fieldLabel(for: label, locale: "en").lowercased() == "attachments"
+        let lower = FairyToolLocalizer.fieldLabel(for: label, locale: "en").lowercased()
+        return lower == "attachments" || lower == "files"
     }
 
     /// Frameless compact terminal receipt (V4.3): no card background/border, zero retry button on failed.
@@ -1430,6 +1462,10 @@ public struct ToolApprovalCardView: View {
                 }
             }
 
+            if isTaintedByWeb {
+                taintGuardWarningBanner
+            }
+
             if !approval.humanFields.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { idx, field in
@@ -1506,8 +1542,8 @@ public struct ToolApprovalCardView: View {
             }
 
             if approval.status == .pending {
-                // L3 destructive approvals and non-rememberable tools (e.g. shell_exec, email_send) strictly hide "Allow similar this turn".
-                if !isDestructive && (approval.allowRememberForTurn == true) {
+                // L3 destructive approvals, web-tainted approvals, and non-rememberable tools strictly hide "Allow similar this turn".
+                if canRememberForTurn {
                     Toggle(isOn: $rememberForTurn) {
                         Text(l10n.localized("chat.approval.allow_similar_turn"))
                             .font(FairyTheme.Typography.caption12)
@@ -1529,7 +1565,7 @@ public struct ToolApprovalCardView: View {
 
                     Button {
                         guard !isSubmittingDecision else { return }
-                        onApprove(!isDestructive && (approval.allowRememberForTurn == true) && rememberForTurn)
+                        onApprove(canRememberForTurn && rememberForTurn)
                     } label: {
                         Text(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: localeCode))
                             .fairyProminentButtonLabel(isDestructive: isDestructive)
@@ -1622,6 +1658,41 @@ public struct ToolApprovalCardView: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(isDestructive ? FairyTheme.semanticDanger : FairyTheme.inkSecondary)
             )
+    }
+
+    private var taintGuardWarningBanner: some View {
+        let originsText = approval.taintedOrigins
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(FairyTheme.semanticWarning)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l10n.localized("tool.approval.tainted_warning"))
+                    .font(FairyTheme.Typography.caption12Medium)
+                    .foregroundStyle(FairyTheme.semanticWarning)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !originsText.isEmpty {
+                    Text(l10n.localized("tool.approval.tainted_sources", args: ["origins": originsText]))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(FairyTheme.semanticWarningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(FairyTheme.semanticWarning.opacity(0.32), lineWidth: 1)
+        )
     }
 
     @ViewBuilder

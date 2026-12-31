@@ -98,6 +98,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public let session: AppSessionController
     public let shortcutCoordinator: ShortcutCoordinator
     public let permissionsStore: LocalPermissionsStore
+    public let browserRuntimeManager: BrowserRuntimeManager
     public let updateCoordinator: UpdateCoordinator?
 
     public var onCheckForUpdates: (() -> Void)?
@@ -127,6 +128,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         session: AppSessionController,
         shortcutCoordinator: ShortcutCoordinator = .shared,
         permissionsStore: LocalPermissionsStore? = nil,
+        browserRuntimeManager: BrowserRuntimeManager? = nil,
         updateCoordinator: UpdateCoordinator? = nil,
         autosaveNameOverrideForTesting: String? = nil
     ) {
@@ -136,6 +138,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.permissionsStore = permissionsStore ?? LocalPermissionsStore(
             userID: session.effectiveUserID ?? "default"
         )
+        self.browserRuntimeManager = browserRuntimeManager ?? BrowserRuntimeManager()
         self.updateCoordinator = updateCoordinator
 
         let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
@@ -172,6 +175,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             session: session,
             shortcutCoordinator: shortcutCoordinator,
             permissionsStore: self.permissionsStore,
+            browserRuntimeManager: self.browserRuntimeManager,
             updateCoordinator: updateCoordinator,
             windowState: windowState,
             actionBox: actionBox
@@ -535,6 +539,7 @@ private struct SettingsWindowRootView: View {
     let session: AppSessionController
     let shortcutCoordinator: ShortcutCoordinator
     let permissionsStore: LocalPermissionsStore
+    let browserRuntimeManager: BrowserRuntimeManager
     let updateCoordinator: UpdateCoordinator?
     @Bindable var windowState: SettingsWindowState
     let actionBox: SettingsWindowActionBox
@@ -569,6 +574,7 @@ private struct SettingsWindowRootView: View {
                 PermissionsSettingsView(
                     session: session,
                     store: permissionsStore,
+                    browserRuntimeManager: browserRuntimeManager,
                     hostWindowProvider: { actionBox.hostWindowProvider?() },
                     onRequestUnifiedActionsWarning: { completion in
                         actionBox.onRequestUnifiedActionsWarning?(completion)

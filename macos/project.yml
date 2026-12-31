@@ -73,6 +73,7 @@ targets:
       - sdk: ServiceManagement.framework
       - sdk: CryptoKit.framework
       - sdk: CoreGraphics.framework
+      - sdk: WebKit.framework
     settings:
       base:
         PRODUCT_NAME: Fairy

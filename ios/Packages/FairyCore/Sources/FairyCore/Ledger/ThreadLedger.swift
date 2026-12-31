@@ -399,6 +399,25 @@ public struct ThreadLedger: Sendable, Equatable {
         messagesByKey[key] = msg
     }
 
+    /// Updates or inserts a `BrowserHandoffDTO` on its owning message, enforcing terminal monotonicity.
+    public mutating func applyBrowserHandoffUpdate(_ handoff: BrowserHandoffDTO) {
+        guard let key = findKey(messageID: handoff.messageID), var msg = messagesByKey[key] else {
+            return
+        }
+        var handoffs = msg.browserHandoffs ?? []
+        if let idx = handoffs.firstIndex(where: { $0.id == handoff.id }) {
+            let current = handoffs[idx]
+            if current.status.isTerminal && !handoff.status.isTerminal {
+                return
+            }
+            handoffs[idx] = handoff
+        } else {
+            handoffs.append(handoff)
+        }
+        msg.browserHandoffs = handoffs
+        messagesByKey[key] = msg
+    }
+
     public mutating func applyUIBlock(_ block: UIBlockDTO, messageID: String) {
         guard let key = findKey(messageID: messageID), var msg = messagesByKey[key] else { return }
         var blocks = msg.uiBlocks ?? []
@@ -479,6 +498,7 @@ public struct ThreadLedger: Sendable, Equatable {
         var merged = existing
         merged.approvals = Self.mergeApprovals(existing: existing.approvals, incoming: incoming.approvals)
         merged.questions = Self.mergeQuestions(existing: existing.questions, incoming: incoming.questions)
+        merged.browserHandoffs = Self.mergeBrowserHandoffs(existing: existing.browserHandoffs, incoming: incoming.browserHandoffs)
         if merged.uiBlocks == nil { merged.uiBlocks = incoming.uiBlocks }
         if merged.todoItems == nil { merged.todoItems = incoming.todoItems }
         return merged
@@ -488,6 +508,7 @@ public struct ThreadLedger: Sendable, Equatable {
         var merged = incoming
         merged.approvals = Self.mergeApprovals(existing: existing.approvals, incoming: incoming.approvals)
         merged.questions = Self.mergeQuestions(existing: existing.questions, incoming: incoming.questions)
+        merged.browserHandoffs = Self.mergeBrowserHandoffs(existing: existing.browserHandoffs, incoming: incoming.browserHandoffs)
         return merged
     }
 
@@ -510,6 +531,24 @@ public struct ThreadLedger: Sendable, Equatable {
     }
 
     private static func mergeQuestions(existing: [QuestionDTO]?, incoming: [QuestionDTO]?) -> [QuestionDTO]? {
+        guard let existing, !existing.isEmpty else { return incoming }
+        guard let incoming, !incoming.isEmpty else { return existing }
+        var map = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })
+        var orderedIDs = incoming.map(\.id)
+        for old in existing {
+            if let next = map[old.id] {
+                if old.status.isTerminal && !next.status.isTerminal {
+                    map[old.id] = old
+                }
+            } else {
+                map[old.id] = old
+                orderedIDs.append(old.id)
+            }
+        }
+        return orderedIDs.compactMap { map[$0] }
+    }
+
+    private static func mergeBrowserHandoffs(existing: [BrowserHandoffDTO]?, incoming: [BrowserHandoffDTO]?) -> [BrowserHandoffDTO]? {
         guard let existing, !existing.isEmpty else { return incoming }
         guard let incoming, !incoming.isEmpty else { return existing }
         var map = Dictionary(uniqueKeysWithValues: incoming.map { ($0.id, $0) })

@@ -231,6 +231,18 @@ public final class ChatSplitPaneController: NSViewController {
                     await self.workspaceStore.threadStore.stopToolApproval(botID: botID, approvalID: approvalID)
                 }
             },
+            onResumeBrowserHandoff: { [weak self] handoffID in
+                guard let self, let botID = self.activeBot?.id else { return }
+                Task { @MainActor in
+                    await self.workspaceStore.threadStore.resumeBrowserHandoff(botID: botID, handoffID: handoffID)
+                }
+            },
+            onCancelBrowserHandoff: { [weak self] handoffID in
+                guard let self, let botID = self.activeBot?.id else { return }
+                Task { @MainActor in
+                    await self.workspaceStore.threadStore.cancelBrowserHandoff(botID: botID, handoffID: handoffID)
+                }
+            },
             onRequestLoadOlder: { [weak self] in
                 guard let self, let botID = self.activeBot?.id else {
                     self?.messageScrollController.cancelPendingPrependIfNeeded()

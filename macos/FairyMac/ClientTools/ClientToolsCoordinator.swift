@@ -148,6 +148,8 @@ public final class ClientToolsCoordinator {
 
     public let session: AppSessionController
     public let permissionsStore: LocalPermissionsStore
+    public let browserRuntimeManager: BrowserRuntimeManager
+    public let handoffBarController: BrowserHandoffBarController
 
     public private(set) var clientInstanceID: String
     public private(set) var isRunning: Bool = false
@@ -173,8 +175,10 @@ public final class ClientToolsCoordinator {
 
     private let policyLock: OSAllocatedUnfairLock<LocalToolsRuntimePolicy>
     private let instanceIDLock: OSAllocatedUnfairLock<String>
+    private let browserStatusLock: OSAllocatedUnfairLock<BrowserRuntimeStatusSnapshot>
 
     private var permissionsObserverID: UUID?
+    private var browserStatusObserverID: UUID?
     private var sessionStateObserverID: UUID?
     private var sessionTeardownObserverID: UUID?
     private var lifecycleGeneration: UInt64 = 0
@@ -188,6 +192,7 @@ public final class ClientToolsCoordinator {
     public init(
         session: AppSessionController,
         permissionsStore: LocalPermissionsStore? = nil,
+        browserRuntimeManager: BrowserRuntimeManager? = nil,
         defaults: UserDefaults = .standard,
         permissionProbe: any SystemPermissionProbing = MacSystemPermissionProbe(),
         wsFactory: any ClientToolsWebSocketFactory = URLSessionClientToolsWebSocketFactory(),
@@ -214,20 +219,39 @@ public final class ClientToolsCoordinator {
         self.appVersionOverride = appVersionOverride
         self.autoManageSessionLifecycle = autoManageSessionLifecycle
 
+        let resolvedBrowserRuntime = browserRuntimeManager ?? BrowserRuntimeManager()
+        self.browserRuntimeManager = resolvedBrowserRuntime
+        self.handoffBarController = BrowserHandoffBarController(l10n: session.languageCoordinator)
+
         let resolvedPermissions = permissionsStore ?? LocalPermissionsStore(
             userID: session.effectiveUserID ?? "default",
             defaults: defaults,
             probe: permissionProbe
         )
+        let initialBrowserStatus = resolvedBrowserRuntime.status
+        resolvedPermissions.applyInitialBrowserDefaultIfUnset(
+            systemBrowserDetected: initialBrowserStatus.mode == BrowserModeID.systemChromium
+        )
         self.permissionsStore = resolvedPermissions
+
+        resolvedBrowserRuntime.setConfigFetcher { [weak session] in
+            guard let session else {
+                throw FairyAPIError.missingCredentials
+            }
+            let client = try await MainActor.run { try session.activeAPIClient() }
+            return try await client.fetchBrowserRuntimeConfig()
+        }
 
         // Read-only lookup during init so LegacyMyGoMigrator can populate defaults first on cold start.
         let resolvedID = Self.existingValidClientInstanceID(defaults: defaults) ?? ""
         self.clientInstanceID = resolvedID
         self.instanceIDLock = OSAllocatedUnfairLock(initialState: resolvedID)
+        self.browserStatusLock = OSAllocatedUnfairLock(initialState: initialBrowserStatus)
 
-        let initialPolicy = LocalToolsRuntimePolicy(permissionsConfig: resolvedPermissions.config)
-            .normalizedWithoutEscalation()
+        let initialPolicy = LocalToolsRuntimePolicy(
+            permissionsConfig: resolvedPermissions.config,
+            browserStatus: initialBrowserStatus
+        ).normalizedWithoutEscalation()
         self.lastAppliedAllowShellExec = initialPolicy.allowShellExec
         self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: initialPolicy)
         self.policyLock = OSAllocatedUnfairLock(initialState: initialPolicy)
@@ -241,6 +265,10 @@ public final class ClientToolsCoordinator {
         self.permissionsObserverID = resolvedPermissions.addConfigObserver { [weak self] nextConfig in
             self?.handlePermissionsConfigChanged(nextConfig)
         }
+        self.browserStatusObserverID = resolvedBrowserRuntime.addStatusObserver { [weak self] nextStatus in
+            self?.handleBrowserRuntimeStatusChanged(nextStatus)
+        }
+        wireHandoffBarCallbacks()
 
         if autoManageSessionLifecycle {
             self.sessionStateObserverID = session.addSessionStateObserver { [weak self] in
@@ -439,6 +467,10 @@ public final class ClientToolsCoordinator {
             permissionsStore.removeConfigObserver(id: id)
             permissionsObserverID = nil
         }
+        if let id = browserStatusObserverID {
+            browserRuntimeManager.removeStatusObserver(id: id)
+            browserStatusObserverID = nil
+        }
         if let id = sessionStateObserverID {
             session.removeSessionStateObserver(id: id)
             sessionStateObserverID = nil
@@ -449,11 +481,68 @@ public final class ClientToolsCoordinator {
         }
     }
 
+    // MARK: - Browser Takeover Bar & Session Events
+
+    private func wireHandoffBarCallbacks() {
+        handoffBarController.onTakeOver = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.triggerHumanBrowserTakeOver()
+            }
+        }
+        handoffBarController.onResume = { [weak self] handoffID in
+            Task { @MainActor [weak self] in
+                await self?.emitBrowserSessionEvent(handoffID: handoffID, action: .humanResumed)
+                self?.handoffBarController.hide()
+            }
+        }
+        handoffBarController.onCancel = { [weak self] handoffID in
+            Task { @MainActor [weak self] in
+                await self?.emitBrowserSessionEvent(handoffID: handoffID, action: .humanCancelled)
+                self?.handoffBarController.hide()
+            }
+        }
+    }
+
+    public func triggerHumanBrowserTakeOver() async {
+        guard let dispatcher = activeToolDispatcher,
+              let state = await dispatcher.bumpBrowserSessionEpoch()
+        else { return }
+        if let daemon = activeDaemon {
+            _ = await daemon.sendBrowserSessionEvent(WSBrowserSessionEventPayload(
+                handoffID: nil,
+                sessionEpoch: state.sessionEpoch,
+                action: .epochBumped,
+                currentURL: state.url,
+                tabID: state.tabID
+            ))
+        }
+    }
+
+    public func emitBrowserSessionEvent(handoffID: String?, action: BrowserSessionEventAction) async {
+        let state = await activeToolDispatcher?.currentBrowserSessionState()
+        guard let daemon = activeDaemon else { return }
+        _ = await daemon.sendBrowserSessionEvent(WSBrowserSessionEventPayload(
+            handoffID: handoffID,
+            sessionEpoch: state?.sessionEpoch ?? 1,
+            action: action,
+            currentURL: state?.url,
+            tabID: state?.tabID
+        ))
+    }
+
     // MARK: - Live Capabilities Synchronization
 
+    private func handleBrowserRuntimeStatusChanged(_ nextStatus: BrowserRuntimeStatusSnapshot) {
+        browserStatusLock.withLock { $0 = nextStatus }
+        handlePermissionsConfigChanged(permissionsStore.config)
+    }
+
     private func handlePermissionsConfigChanged(_ nextConfig: LocalToolsPermissionsConfig) {
-        let policy = LocalToolsRuntimePolicy(permissionsConfig: nextConfig)
-            .normalizedWithoutEscalation()
+        let browserStatus = browserStatusLock.withLock { $0 }
+        let policy = LocalToolsRuntimePolicy(
+            permissionsConfig: nextConfig,
+            browserStatus: browserStatus
+        ).normalizedWithoutEscalation()
         policyLock.withLock { $0 = policy }
 
         let nextAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
@@ -584,8 +673,12 @@ public final class ClientToolsCoordinator {
 
             // Load/isolate per-user local permissions strictly before publishing capabilities.
             self.permissionsStore.switchUser(userID: userID)
-            let policy = LocalToolsRuntimePolicy(permissionsConfig: self.permissionsStore.config)
-                .normalizedWithoutEscalation()
+            let browserStatus = self.browserRuntimeManager.status
+            self.browserStatusLock.withLock { $0 = browserStatus }
+            let policy = LocalToolsRuntimePolicy(
+                permissionsConfig: self.permissionsStore.config,
+                browserStatus: browserStatus
+            ).normalizedWithoutEscalation()
             self.lastAppliedAllowShellExec = policy.allowShellExec
             self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
             self.policyLock.withLock { $0 = policy }
@@ -599,16 +692,25 @@ public final class ClientToolsCoordinator {
 
             let policyLock = self.policyLock
             let instanceIDLock = self.instanceIDLock
+            let browserStatusLock = self.browserStatusLock
             let deviceNameOverride = self.deviceNameOverride
             let appVersionOverride = self.appVersionOverride
             let languageStore = self.session.languageCoordinator.store
+
+            let cdpDriver = NativeCDPDriver(
+                executablePathProvider: { browserStatusLock.withLock { $0.executablePath } },
+                profileDirProvider: { browserStatusLock.withLock { $0.profileDirectoryPath } }
+            )
+            let readOnlyFallback = ReadOnlyWebViewFallback()
 
             let dispatcher = ToolDispatcher(
                 policyProvider: { policyLock.withLock { $0 } },
                 screenCapturer: self.screenCapturer,
                 clipboard: self.clipboard,
                 workspaceOpener: self.workspaceOpener,
-                shellConfig: self.shellConfig
+                shellConfig: self.shellConfig,
+                browserBackend: cdpDriver,
+                readOnlyBrowserFallback: readOnlyFallback
             )
 
             let daemonConfig = ClientToolsDaemonConfig(

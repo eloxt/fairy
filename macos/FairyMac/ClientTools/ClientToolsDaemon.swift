@@ -676,6 +676,22 @@ public actor ClientToolsDaemon {
         return queue.enqueue(OutboundFrame(type: .capabilitiesUpdate, data: data))
     }
 
+    /// Pushes a `browser_session_event` frame over the active WebSocket connection.
+    @discardableResult
+    public func sendBrowserSessionEvent(_ event: WSBrowserSessionEventPayload) -> Bool {
+        guard isConnectedState, let queue = activeQueue else {
+            return false
+        }
+        guard let data = try? ClientToolsWSEnvelope.encode(
+            type: .browserSessionEvent,
+            callID: nil,
+            payload: event
+        ), data.count <= ClientToolsProtocolConstants.maxOutboundPayloadBytes else {
+            return false
+        }
+        return queue.enqueue(OutboundFrame(type: .browserSessionEvent, data: data))
+    }
+
     /// Triggers an immediate single-flight access token refresh (used both internally on HTTP 401
     /// and externally if needed).
     public func refreshTokenSingleFlight() async throws -> String {
@@ -1122,7 +1138,29 @@ public actor ClientToolsDaemon {
             }
             await executor.cancelCall(callID: targetCallID, approvalID: cancelPayload.approvalID)
 
-        case .hello, .capabilitiesUpdate, .heartbeat, .toolProgress, .toolResult, .unknown:
+        case .browserQRRequest:
+            guard let qrReq = try? envelope.decodePayload(WSBrowserQRRequestPayload.self),
+                  !qrReq.requestID.isEmpty
+            else {
+                return
+            }
+            let executor = self.executor
+            Task {
+                var response = await executor.handleBrowserQRRequest(qrReq)
+                response.requestID = qrReq.requestID
+                if response.handoffID == nil {
+                    response.handoffID = qrReq.handoffID
+                }
+                if let encoded = try? ClientToolsWSEnvelope.encode(
+                    type: .browserQRResponse,
+                    callID: nil,
+                    payload: response
+                ), encoded.count <= ClientToolsProtocolConstants.maxOutboundPayloadBytes {
+                    _ = queue.enqueue(OutboundFrame(type: .browserQRResponse, data: encoded))
+                }
+            }
+
+        case .hello, .capabilitiesUpdate, .heartbeat, .toolProgress, .toolResult, .browserSessionEvent, .browserQRResponse, .unknown:
             break
         }
     }

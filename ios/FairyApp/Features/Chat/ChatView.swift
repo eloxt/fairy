@@ -223,6 +223,13 @@ public struct ChatView: View {
                                 rememberForTurn: remember
                             )
                         },
+                        onDecideBrowserHandoff: { handoffID, resume in
+                            await session.decideBrowserHandoff(
+                                botID: botID,
+                                handoffID: handoffID,
+                                resume: resume
+                            )
+                        },
                         onSubmitQuestion: { questionID, answers in
                             await session.submitQuestionAnswers(
                                 botID: botID,
@@ -797,6 +804,9 @@ public struct ChatView: View {
                 : "chat.desktop.permission.tiered",
             locale: localeCode
         )
+        if let browserLabel = ConnectionsSheet.browserCapabilityPillText(for: device, locale: localeCode) {
+            return "\(os) · \(mode) · \(browserLabel)"
+        }
         return "\(os) · \(mode)"
     }
 

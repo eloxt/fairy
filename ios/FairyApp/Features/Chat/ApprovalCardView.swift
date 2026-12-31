@@ -62,6 +62,10 @@ public struct ApprovalCardView: View {
             || approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "email_send"
     }
 
+    private var isTaintedByWeb: Bool {
+        approval.isTaintedByWeb == true
+    }
+
     private var showsConnectorIcon: Bool {
         Self.shouldShowConnectorIcon(for: approval)
     }
@@ -139,6 +143,10 @@ public struct ApprovalCardView: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if isTaintedByWeb {
+                taintGuardWarningBanner
             }
 
             if !approval.humanFields.isEmpty {
@@ -249,9 +257,50 @@ public struct ApprovalCardView: View {
         .fairyCardSurface(cornerRadius: 16)
     }
 
+    private var taintGuardWarningBanner: some View {
+        let originsText = approval.taintedOrigins
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(MonochromeTokens.semanticWarning)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(FairyL10n.string("tool.approval.tainted_warning", locale: localeCode))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(MonochromeTokens.semanticWarning)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !originsText.isEmpty {
+                    Text(
+                        FairyL10n.string(
+                            "tool.approval.tainted_sources",
+                            locale: localeCode,
+                            args: ["origins": originsText]
+                        )
+                    )
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(MonochromeTokens.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(MonochromeTokens.semanticWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(MonochromeTokens.semanticWarning.opacity(0.32), lineWidth: 1)
+        )
+    }
+
     @ViewBuilder
     private var actionButtonsBar: some View {
-        let showMiddle = approval.allowRememberForTurn == true
+        let showMiddle = (approval.allowRememberForTurn == true) && !isTaintedByWeb && approval.riskLevel != .destructive
         let stacked = showMiddle && Self.shouldStackThreeButtonLayout(for: dynamicTypeSize)
 
         if stacked {
@@ -445,8 +494,8 @@ public struct ApprovalCardView: View {
     }
 
     private static func isAttachmentsField(_ label: String) -> Bool {
-        let key = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return key == "attachments" || key == "附件"
+        let normalized = FairyToolLocalizer.fieldLabel(for: label, locale: "en").lowercased()
+        return normalized == "attachments" || normalized == "files"
     }
 
     private func submit(approve: Bool, remember: Bool) {

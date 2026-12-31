@@ -677,6 +677,13 @@ public final class WorkspaceStore {
                 threadStore.applyQuestionUpdate(botID: updated.botID, question: updated.question)
             }
 
+        case .browserHandoffUpdated, .browserHandoffRequired, .browserHandoffResolved:
+            if let updated = try? envelope.data?.decode(BrowserHandoffUpdatedEventData.self) {
+                threadStore.applyBrowserHandoffUpdate(botID: updated.botID, handoff: updated.handoff)
+            } else if let direct = try? envelope.data?.decode(BrowserHandoffDTO.self) {
+                threadStore.applyBrowserHandoffUpdate(botID: direct.botID, handoff: direct)
+            }
+
         case .userUpdated, .accountRevoked:
             await session.handleForegroundRecovery()
             await refreshPendingAdminUserCount()
@@ -733,6 +740,10 @@ public final class WorkspaceStore {
             } else if let msg = try? event.payload?.decode(MessageDTO.self) {
                 threadStore.applySyncedMessage(msg)
                 updateBotPreviewFromMessage(msg)
+            }
+        case .browserHandoff:
+            if let handoff = try? event.payload?.decode(BrowserHandoffDTO.self) {
+                threadStore.applyBrowserHandoffUpdate(botID: handoff.botID, handoff: handoff)
             }
         default:
             break

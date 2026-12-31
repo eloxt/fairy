@@ -638,6 +638,16 @@ public struct ConnectionsSheet: View {
 
     // MARK: - Section 4: Online Desktop Devices (Conditional)
 
+    public static func browserCapabilityPillText(for device: ClientDeviceDTO, locale: String) -> String? {
+        guard device.capabilities.browserAutomation == true else {
+            return nil
+        }
+        if device.capabilities.browserMode == BrowserModeID.readOnlyFallback {
+            return FairyL10n.string("connections.desktop.cap.browser_readonly", locale: locale)
+        }
+        return FairyL10n.string("connections.desktop.cap.browser", locale: locale)
+    }
+
     private var onlineDesktopsSection: some View {
         Section(FairyL10n.string("connections.desktop.title", locale: localeCode)) {
             ForEach(session.onlineDesktopDevices) { device in
@@ -660,6 +670,9 @@ public struct ConnectionsSheet: View {
                             .font(.system(size: 12.5))
                             .foregroundStyle(MonochromeTokens.inkMuted)
                             .lineLimit(1)
+                        if let browserPill = Self.browserCapabilityPillText(for: device, locale: localeCode) {
+                            capabilityPill(browserPill)
+                        }
                     }
                     Spacer(minLength: 6)
                     if let dirs = device.authorizedDirCount {

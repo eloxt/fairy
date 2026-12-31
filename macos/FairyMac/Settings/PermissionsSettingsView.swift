@@ -11,17 +11,20 @@ import SwiftUI
 public struct PermissionsSettingsView: View {
     public let session: AppSessionController
     public let store: LocalPermissionsStore
+    public let browserRuntimeManager: BrowserRuntimeManager
     public let hostWindowProvider: () -> NSWindow?
     public let onRequestUnifiedActionsWarning: (@escaping @MainActor (Bool) -> Void) -> Void
 
     public init(
         session: AppSessionController,
         store: LocalPermissionsStore,
+        browserRuntimeManager: BrowserRuntimeManager? = nil,
         hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
         onRequestUnifiedActionsWarning: @escaping (@escaping @MainActor (Bool) -> Void) -> Void
     ) {
         self.session = session
         self.store = store
+        self.browserRuntimeManager = browserRuntimeManager ?? BrowserRuntimeManager()
         self.hostWindowProvider = hostWindowProvider
         self.onRequestUnifiedActionsWarning = onRequestUnifiedActionsWarning
     }
@@ -193,15 +196,24 @@ public struct PermissionsSettingsView: View {
                     permissionStatusPill(granted: store.isScreenRecordingGranted)
                 }
             }
+
+            // Section 5: Browser Control (V4.4)
+            BrowserPermissionsSectionView(
+                l10n: l10n,
+                store: store,
+                browserRuntimeManager: browserRuntimeManager
+            )
         }
         .formStyle(.grouped)
         .fairySettingsGroupedSurface()
         .fairyNativeAccentGuard()
         .onAppear {
             store.refreshSystemPermissionStatus()
+            browserRuntimeManager.refreshDetection()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             store.refreshSystemPermissionStatus()
+            browserRuntimeManager.refreshDetection()
         }
     }
 
@@ -254,5 +266,265 @@ public struct PermissionsSettingsView: View {
                 }
             }
         }
+    }
+}
+
+/// Dedicated Section 5 view owning its `@State` cleanly for both `PermissionsSettingsView`
+/// and isolated visual verification renders.
+internal struct BrowserPermissionsSectionView: View {
+    let l10n: LanguageCoordinator
+    let store: LocalPermissionsStore
+    let browserRuntimeManager: BrowserRuntimeManager
+
+    @State private var browserDataClearedNotice: Bool = false
+    @State private var browserActionError: String?
+
+    var body: some View {
+        Section {
+            Toggle(
+                isOn: Binding(
+                    get: { store.config.allowBrowserAutomation },
+                    set: { store.setAllowBrowserAutomation($0) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.localized("browser.settings.toggle"))
+                    Text(l10n.localized("browser.settings.footer"))
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+
+            browserRuntimeStatusRow
+
+            HStack(spacing: 8) {
+                Button(l10n.localized("browser.settings.clear_data")) {
+                    clearBrowserSiteData()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if case .managedReady = browserRuntimeManager.installState {
+                    Button(role: .destructive) {
+                        removeManagedBrowserComponent()
+                    } label: {
+                        Text(l10n.localized("browser.settings.remove_engine"))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Spacer(minLength: 0)
+
+                if browserDataClearedNotice {
+                    Text(l10n.localized("browser.settings.clear_data.done"))
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticSuccess)
+                }
+            }
+
+            if let browserActionError, !browserActionError.isEmpty {
+                Text(browserActionError)
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.semanticDanger)
+            }
+        } header: {
+            HStack {
+                Text(l10n.localized("browser.settings.section"))
+                Spacer(minLength: 0)
+                browserRuntimeStatusPill
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var browserRuntimeStatusRow: some View {
+        switch browserRuntimeManager.installState {
+        case .systemReady(let browserName, _):
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(FairyTheme.semanticSuccess)
+                        .frame(width: 6, height: 6)
+                    Text(l10n.localized("browser.settings.status.system_ready", args: ["browser": browserName]))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                }
+                Text(l10n.localized("browser.settings.guide.system_ready_hint", args: ["browser": browserName]))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case .managedReady:
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(FairyTheme.semanticSuccess)
+                        .frame(width: 6, height: 6)
+                    Text(l10n.localized("browser.settings.status.managed_ready"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                }
+                Text(l10n.localized("browser.settings.footer"))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+        case .notInstalled:
+            VStack(alignment: .leading, spacing: 6) {
+                Text(l10n.localized("browser.settings.guide.not_installed_hint"))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    browserRuntimeManager.startManagedInstall()
+                } label: {
+                    Text(l10n.localized("browser.settings.enable_managed"))
+                        .fairyProminentButtonLabel(isDestructive: false)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(FairyTheme.accentPrimary)
+            }
+
+        case .downloading(let progress, let downloadedBytes, let totalBytes):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(l10n.localized("browser.settings.status.downloading"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    Spacer(minLength: 8)
+                    Text(formatDownloadProgress(progress: progress, downloaded: downloadedBytes, total: totalBytes))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                }
+                ProgressView(value: max(0.0, min(1.0, progress)))
+                    .progressViewStyle(.linear)
+                    .tint(FairyTheme.accentPrimary)
+                HStack {
+                    Spacer(minLength: 0)
+                    Button(l10n.localized("browser.settings.cancel_download")) {
+                        browserRuntimeManager.cancelManagedInstall()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+        case .verifying:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(l10n.localized("browser.settings.status.verifying"))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkSecondary)
+            }
+
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(FairyTheme.semanticWarning)
+                        .padding(.top, 1)
+                    Text(message.isEmpty ? l10n.localized("browser.settings.status.failed") : message)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button {
+                    browserRuntimeManager.startManagedInstall()
+                } label: {
+                    Text(l10n.localized("browser.settings.retry_download"))
+                        .fairyProminentButtonLabel(isDestructive: false)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(FairyTheme.accentPrimary)
+            }
+        }
+    }
+
+    private var browserRuntimeStatusPill: some View {
+        let isReady = browserRuntimeManager.installState.isReady
+        let isBusy = browserRuntimeManager.installState.isBusy
+        let fg: Color = isReady ? FairyTheme.semanticSuccess : FairyTheme.semanticWarning
+        let bg: Color = isReady ? FairyTheme.semanticSuccessSoft : FairyTheme.semanticWarningSoft
+        let key: String
+        if isReady {
+            key = "browser.settings.pill.ready"
+        } else if isBusy {
+            key = "browser.settings.pill.installing"
+        } else {
+            key = "browser.settings.pill.readonly"
+        }
+        return HStack(spacing: 5) {
+            Circle()
+                .fill(fg)
+                .frame(width: 6, height: 6)
+            Text(l10n.localized(key))
+                .font(FairyTheme.Typography.micro11)
+                .foregroundStyle(fg)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(bg, in: Capsule())
+    }
+
+    private func formatDownloadProgress(progress: Double, downloaded: Int64, total: Int64) -> String {
+        let pct = Int((max(0, min(1, progress)) * 100).rounded())
+        if total > 0 {
+            let downMB = Double(downloaded) / (1024.0 * 1024.0)
+            let totalMB = Double(total) / (1024.0 * 1024.0)
+            return String(format: "%.1f / %.1f MB (%d%%)", downMB, totalMB, pct)
+        }
+        return "\(pct)%"
+    }
+
+    private func clearBrowserSiteData() {
+        browserActionError = nil
+        do {
+            try browserRuntimeManager.clearSiteData()
+            browserDataClearedNotice = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                browserDataClearedNotice = false
+            }
+        } catch {
+            browserActionError = error.localizedDescription
+        }
+    }
+
+    private func removeManagedBrowserComponent() {
+        browserActionError = nil
+        do {
+            try browserRuntimeManager.removeManagedRuntime()
+        } catch {
+            browserActionError = error.localizedDescription
+        }
+    }
+}
+
+/// Focused Section 5 wrapper for deterministic visual verification.
+internal struct PermissionsBrowserSectionPreviewView: View {
+    let session: AppSessionController
+    let store: LocalPermissionsStore
+    let browserRuntimeManager: BrowserRuntimeManager
+
+    var body: some View {
+        Form {
+            BrowserPermissionsSectionView(
+                l10n: session.languageCoordinator,
+                store: store,
+                browserRuntimeManager: browserRuntimeManager
+            )
+        }
+        .formStyle(.grouped)
+        .fairySettingsGroupedSurface()
+        .fairyNativeAccentGuard()
     }
 }

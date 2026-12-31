@@ -407,6 +407,50 @@ public struct ToolApprovalDTO: Sendable, Codable, Equatable, Identifiable {
         }
         return nil
     }
+
+    /// Whether this approval was triggered after ingesting untrusted web/browser content (`ui_meta.tainted_by_web`).
+    public var isTaintedByWeb: Bool {
+        guard let value = uiMeta?["tainted_by_web"] else { return false }
+        switch value {
+        case .bool(let flag):
+            return flag
+        case .string(let raw):
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return normalized == "true" || normalized == "1" || normalized == "yes"
+        case .int(let num):
+            return num != 0
+        case .double(let num):
+            return num != 0
+        default:
+            return false
+        }
+    }
+
+    /// Deduplicated untrusted web origins associated with a web-tainted approval (`ui_meta.tainted_origins`).
+    public var taintedOrigins: [String] {
+        guard let value = uiMeta?["tainted_origins"] else { return [] }
+        var seen: Set<String> = []
+        var out: [String] = []
+        func appendIfValid(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  seen.insert(trimmed).inserted else {
+                return
+            }
+            out.append(trimmed)
+        }
+        switch value {
+        case .array(let items):
+            for item in items {
+                appendIfValid(item.stringValue)
+            }
+        case .string(let single):
+            appendIfValid(single)
+        default:
+            break
+        }
+        return out
+    }
 }
 
 public struct ApproveToolApprovalRequest: Sendable, Codable, Equatable {

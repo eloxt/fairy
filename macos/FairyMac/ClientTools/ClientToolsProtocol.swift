@@ -38,6 +38,9 @@ public enum ClientToolsWSMessageType: FairyWireEnum {
     case toolProgress
     case toolResult
     case toolCancel
+    case browserSessionEvent
+    case browserQRRequest
+    case browserQRResponse
     case unknown(String)
 
     public init(wireValue: String) {
@@ -51,6 +54,9 @@ public enum ClientToolsWSMessageType: FairyWireEnum {
         case "tool_progress": self = .toolProgress
         case "tool_result": self = .toolResult
         case "tool_cancel": self = .toolCancel
+        case "browser_session_event": self = .browserSessionEvent
+        case "browser_qr_request": self = .browserQRRequest
+        case "browser_qr_response": self = .browserQRResponse
         default: self = .unknown(wireValue)
         }
     }
@@ -66,6 +72,9 @@ public enum ClientToolsWSMessageType: FairyWireEnum {
         case .toolProgress: return "tool_progress"
         case .toolResult: return "tool_result"
         case .toolCancel: return "tool_cancel"
+        case .browserSessionEvent: return "browser_session_event"
+        case .browserQRRequest: return "browser_qr_request"
+        case .browserQRResponse: return "browser_qr_response"
         case .unknown(let value): return value
         }
     }
@@ -167,6 +176,11 @@ public struct ClientCapabilitiesDTO: Sendable, Codable, Equatable {
     public var fileRead: Bool
     public var fileWrite: Bool
     public var shellExec: Bool
+    public var browserAutomation: Bool
+    public var browserEngine: String?
+    public var browserMode: String?
+    public var browserRuntimeInstalled: Bool
+    public var browserRuntimeVersion: String?
 
     public var authorizedDirCount: Int
     public var authorizedDirAliases: [String]
@@ -188,6 +202,11 @@ public struct ClientCapabilitiesDTO: Sendable, Codable, Equatable {
         case fileRead = "file_read"
         case fileWrite = "file_write"
         case shellExec = "shell_exec"
+        case browserAutomation = "browser_automation"
+        case browserEngine = "browser_engine"
+        case browserMode = "browser_mode"
+        case browserRuntimeInstalled = "browser_runtime_installed"
+        case browserRuntimeVersion = "browser_runtime_version"
         case authorizedDirCount = "authorized_dir_count"
         case authorizedDirAliases = "authorized_dir_aliases"
     }
@@ -209,6 +228,11 @@ public struct ClientCapabilitiesDTO: Sendable, Codable, Equatable {
         fileRead: Bool = false,
         fileWrite: Bool = false,
         shellExec: Bool = false,
+        browserAutomation: Bool = false,
+        browserEngine: String? = nil,
+        browserMode: String? = nil,
+        browserRuntimeInstalled: Bool = false,
+        browserRuntimeVersion: String? = nil,
         authorizedDirCount: Int = 0,
         authorizedDirAliases: [String] = []
     ) {
@@ -228,6 +252,11 @@ public struct ClientCapabilitiesDTO: Sendable, Codable, Equatable {
         self.fileRead = fileRead
         self.fileWrite = fileWrite
         self.shellExec = shellExec
+        self.browserAutomation = browserAutomation
+        self.browserEngine = browserEngine
+        self.browserMode = browserMode
+        self.browserRuntimeInstalled = browserRuntimeInstalled
+        self.browserRuntimeVersion = browserRuntimeVersion
         self.authorizedDirCount = authorizedDirCount
         self.authorizedDirAliases = authorizedDirAliases
     }
@@ -250,6 +279,11 @@ public struct ClientCapabilitiesDTO: Sendable, Codable, Equatable {
         self.fileRead = try c.decodeIfPresent(Bool.self, forKey: .fileRead) ?? false
         self.fileWrite = try c.decodeIfPresent(Bool.self, forKey: .fileWrite) ?? false
         self.shellExec = try c.decodeIfPresent(Bool.self, forKey: .shellExec) ?? false
+        self.browserAutomation = try c.decodeIfPresent(Bool.self, forKey: .browserAutomation) ?? false
+        self.browserEngine = try c.decodeIfPresent(String.self, forKey: .browserEngine)
+        self.browserMode = try c.decodeIfPresent(String.self, forKey: .browserMode)
+        self.browserRuntimeInstalled = try c.decodeIfPresent(Bool.self, forKey: .browserRuntimeInstalled) ?? false
+        self.browserRuntimeVersion = try c.decodeIfPresent(String.self, forKey: .browserRuntimeVersion)
         self.authorizedDirCount = try c.decodeIfPresent(Int.self, forKey: .authorizedDirCount) ?? 0
         self.authorizedDirAliases = try c.decodeIfPresent([String].self, forKey: .authorizedDirAliases) ?? []
     }
@@ -272,6 +306,13 @@ public struct ClientCapabilitiesDTO: Sendable, Codable, Equatable {
         if fileRead { try c.encode(fileRead, forKey: .fileRead) }
         if fileWrite { try c.encode(fileWrite, forKey: .fileWrite) }
         if shellExec { try c.encode(shellExec, forKey: .shellExec) }
+        if browserAutomation { try c.encode(browserAutomation, forKey: .browserAutomation) }
+        if let browserEngine, !browserEngine.isEmpty { try c.encode(browserEngine, forKey: .browserEngine) }
+        if let browserMode, !browserMode.isEmpty { try c.encode(browserMode, forKey: .browserMode) }
+        if browserRuntimeInstalled { try c.encode(browserRuntimeInstalled, forKey: .browserRuntimeInstalled) }
+        if let browserRuntimeVersion, !browserRuntimeVersion.isEmpty {
+            try c.encode(browserRuntimeVersion, forKey: .browserRuntimeVersion)
+        }
         if authorizedDirCount > 0 { try c.encode(authorizedDirCount, forKey: .authorizedDirCount) }
         if !authorizedDirAliases.isEmpty { try c.encode(authorizedDirAliases, forKey: .authorizedDirAliases) }
     }
@@ -631,6 +672,103 @@ public struct WSToolCancelPayload: Sendable, Codable, Equatable {
     }
 }
 
+// MARK: - V4.4 Browser Automation WebSocket Payloads
+
+public enum BrowserSessionEventAction: String, Sendable, Codable, Equatable {
+    case epochBumped = "epoch_bumped"
+    case humanResumed = "human_resumed"
+    case humanCancelled = "human_cancelled"
+}
+
+public struct WSBrowserSessionEventPayload: Sendable, Codable, Equatable {
+    public let handoffID: String?
+    public let sessionEpoch: Int
+    public let action: String
+    public let currentURL: String?
+    public let tabID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case handoffID = "handoff_id"
+        case sessionEpoch = "session_epoch"
+        case action
+        case currentURL = "current_url"
+        case tabID = "tab_id"
+    }
+
+    public init(
+        handoffID: String? = nil,
+        sessionEpoch: Int,
+        action: BrowserSessionEventAction,
+        currentURL: String? = nil,
+        tabID: String? = nil
+    ) {
+        self.handoffID = handoffID?.isEmpty == true ? nil : handoffID
+        self.sessionEpoch = sessionEpoch
+        self.action = action.rawValue
+        self.currentURL = currentURL?.isEmpty == true ? nil : currentURL
+        self.tabID = tabID?.isEmpty == true ? nil : tabID
+    }
+}
+
+public struct WSBrowserQRRequestPayload: Sendable, Codable, Equatable {
+    public let requestID: String
+    public let handoffID: String
+    public let tabID: String?
+    public let timeoutMs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case handoffID = "handoff_id"
+        case tabID = "tab_id"
+        case timeoutMs = "timeout_ms"
+    }
+
+    public init(requestID: String, handoffID: String, tabID: String? = nil, timeoutMs: Int? = nil) {
+        self.requestID = requestID
+        self.handoffID = handoffID
+        self.tabID = tabID
+        self.timeoutMs = timeoutMs
+    }
+}
+
+public struct WSBrowserQRResponsePayload: Sendable, Codable, Equatable {
+    public var requestID: String
+    public var handoffID: String?
+    public var ok: Bool
+    public var errorCode: String?
+    public var errorMessage: String?
+    public var mediaType: String?
+    public var imageBase64: String?
+
+    enum CodingKeys: String, CodingKey {
+        case requestID = "request_id"
+        case handoffID = "handoff_id"
+        case ok
+        case errorCode = "error_code"
+        case errorMessage = "error_message"
+        case mediaType = "media_type"
+        case imageBase64 = "image_base64"
+    }
+
+    public init(
+        requestID: String,
+        handoffID: String? = nil,
+        ok: Bool,
+        errorCode: String? = nil,
+        errorMessage: String? = nil,
+        mediaType: String? = nil,
+        imageBase64: String? = nil
+    ) {
+        self.requestID = requestID
+        self.handoffID = handoffID?.isEmpty == true ? nil : handoffID
+        self.ok = ok
+        self.errorCode = errorCode?.isEmpty == true ? nil : errorCode
+        self.errorMessage = errorMessage?.isEmpty == true ? nil : errorMessage
+        self.mediaType = mediaType?.isEmpty == true ? nil : mediaType
+        self.imageBase64 = imageBase64?.isEmpty == true ? nil : imageBase64
+    }
+}
+
 // MARK: - Injectable Daemon & Tool Abstractions
 
 public enum ClientToolsWebSocketError: Error, Sendable, Equatable {
@@ -706,4 +844,19 @@ public protocol ClientToolsToolExecutor: Sendable {
 
     /// Terminates all foreground and background tasks/processes (called on explicit shutdown/logout).
     func shutdown() async
+
+    /// Handles an on-demand memory-only login QR capture request from the server.
+    func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload
+}
+
+public extension ClientToolsToolExecutor {
+    func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload {
+        WSBrowserQRResponsePayload(
+            requestID: request.requestID,
+            handoffID: request.handoffID,
+            ok: false,
+            errorCode: "unsupported",
+            errorMessage: "Browser QR preview is not available on this executor."
+        )
+    }
 }

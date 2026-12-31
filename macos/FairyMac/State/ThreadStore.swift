@@ -96,6 +96,8 @@ public final class ThreadStore {
     public private(set) var threadsByBotID: [String: BotThreadState] = [:]
     public private(set) var inFlightQuestionIDs: Set<String> = []
     public private(set) var inFlightApprovalIDs: Set<String> = []
+    public private(set) var inFlightHandoffIDs: Set<String> = []
+    public private(set) var handoffErrorsByID: [String: String] = [:]
 
     private var runStreamTasks: [String: Task<Void, Never>] = [:]
     private var activeRunIDByBot: [String: String] = [:]
@@ -630,6 +632,78 @@ public final class ThreadStore {
         }
     }
 
+    // MARK: - Browser Handoff Decisions
+
+    public func resumeBrowserHandoff(
+        botID: String,
+        handoffID: String,
+        sessionEpoch: Int? = nil,
+        currentURL: String? = nil,
+        clientInstanceID: String? = nil
+    ) async {
+        let thread = state(for: botID)
+        guard !inFlightHandoffIDs.contains(handoffID) else { return }
+        inFlightHandoffIDs.insert(handoffID)
+        handoffErrorsByID.removeValue(forKey: handoffID)
+        thread.bumpVersion()
+        defer {
+            inFlightHandoffIDs.remove(handoffID)
+            thread.bumpVersion()
+        }
+        guard let client = try? session.activeAPIClient() else { return }
+        do {
+            let resp = try await client.resumeBrowserHandoff(
+                id: handoffID,
+                sessionEpoch: sessionEpoch,
+                currentURL: currentURL,
+                clientInstanceID: clientInstanceID
+            )
+            thread.ledger.applyBrowserHandoffUpdate(resp.handoff)
+            thread.bumpVersion()
+            if let runID = resp.runID, !runID.isEmpty {
+                attachToActiveRunIfNeeded(botID: botID, runID: runID)
+            }
+        } catch {
+            let localized = session.localizedError(error)
+            handoffErrorsByID[handoffID] = localized
+            thread.lastError = localized
+        }
+    }
+
+    public func cancelBrowserHandoff(botID: String, handoffID: String) async {
+        let thread = state(for: botID)
+        guard !inFlightHandoffIDs.contains(handoffID) else { return }
+        inFlightHandoffIDs.insert(handoffID)
+        handoffErrorsByID.removeValue(forKey: handoffID)
+        thread.bumpVersion()
+        defer {
+            inFlightHandoffIDs.remove(handoffID)
+            thread.bumpVersion()
+        }
+        guard let client = try? session.activeAPIClient() else { return }
+        do {
+            let resp = try await client.cancelBrowserHandoff(id: handoffID)
+            thread.ledger.applyBrowserHandoffUpdate(resp.handoff)
+            thread.bumpVersion()
+            if let runID = resp.runID, !runID.isEmpty {
+                attachToActiveRunIfNeeded(botID: botID, runID: runID)
+            }
+        } catch {
+            let localized = session.localizedError(error)
+            handoffErrorsByID[handoffID] = localized
+            thread.lastError = localized
+        }
+    }
+
+    public func applyBrowserHandoffUpdate(botID: String, handoff: BrowserHandoffDTO) {
+        let thread = state(for: botID)
+        if handoff.status.isTerminal {
+            handoffErrorsByID.removeValue(forKey: handoff.id)
+        }
+        thread.ledger.applyBrowserHandoffUpdate(handoff)
+        thread.bumpVersion()
+    }
+
     // MARK: - Sync Helpers
 
     public func applySyncedMessage(_ message: MessageDTO) {
@@ -837,6 +911,15 @@ public final class ThreadStore {
                            let question = payload.question {
                             thread.ledger.applyQuestionUpdate(question)
                             thread.bumpVersion()
+                        }
+
+                    case .browserHandoffRequired, .browserHandoffUpdated, .browserHandoffResolved:
+                        flushAllPending()
+                        if let payload = try? envelope.decodeData(SSEBrowserHandoffRequiredPayload.self),
+                           let handoff = payload.handoff {
+                            applyBrowserHandoffUpdate(botID: botID, handoff: handoff)
+                        } else if let direct = try? envelope.decodeData(BrowserHandoffDTO.self) {
+                            applyBrowserHandoffUpdate(botID: botID, handoff: direct)
                         }
 
                     case .done:

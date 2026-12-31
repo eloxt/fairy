@@ -33,6 +33,18 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         "shell_exec",
         "shell_output",
         "shell_kill",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_screenshot",
+        "browser_scroll",
+        "browser_click",
+        "browser_type",
+        "browser_press_key",
+        "browser_select",
+        "browser_wait_for",
+        "browser_back",
+        "browser_tabs",
+        "browser_upload_file",
     ]
 
     public static let defaultToolTimeoutMs = 30_000
@@ -50,6 +62,8 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     private let fileTools: FileTools
     private let shellConfig: ShellToolManagerConfig
     public let shellManager: ShellToolManager
+    public let browserBackend: (any BrowserDriverBackend)?
+    public let readOnlyBrowserFallback: (any BrowserDriverBackend)?
 
     private var activeCalls: [String: ActiveCallEntry] = [:]
     private var preCanceledCallIDs: [String: Date] = [:]
@@ -60,7 +74,9 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         screenCapturer: any ClientToolsScreenCapturer = NativeClientToolsScreenCapturer(),
         clipboard: any ClientToolsClipboardProvider = NativePasteboardClipboardProvider(),
         workspaceOpener: any ClientToolsWorkspaceOpener = NativeWorkspaceResourceOpener(),
-        shellConfig: ShellToolManagerConfig = ShellToolManagerConfig()
+        shellConfig: ShellToolManagerConfig = ShellToolManagerConfig(),
+        browserBackend: (any BrowserDriverBackend)? = nil,
+        readOnlyBrowserFallback: (any BrowserDriverBackend)? = nil
     ) {
         self.policyProvider = policyProvider
         self.screenClipboardTools = ScreenClipboardTools(
@@ -71,6 +87,8 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         self.fileTools = FileTools()
         self.shellConfig = shellConfig
         self.shellManager = ShellToolManager(config: shellConfig)
+        self.browserBackend = browserBackend
+        self.readOnlyBrowserFallback = readOnlyBrowserFallback
     }
 
     public func activeCallCount() -> Int {
@@ -96,6 +114,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         let openResource = self.openResourceTool
         let files = self.fileTools
         let shells = self.shellManager
+        let activeBrowser = self.activeBrowserBackend(for: policy)
         let effectiveTimeoutMs = Self.resolveOuterTimeoutMs(for: request, shellConfig: self.shellConfig)
         let executionToken = UUID()
 
@@ -109,6 +128,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
                 openResource: openResource,
                 files: files,
                 shells: shells,
+                browser: activeBrowser,
                 onProgress: onProgress
             )
             if result.durationMs == nil {
@@ -174,7 +194,8 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await shellManager.shutdownAll()
     }
 
-    /// Shuts down all active tool invocations AND kills every foreground and background shell session.
+    /// Shuts down all active tool invocations AND kills every foreground and background shell session
+    /// as well as any spawned browser engine process group.
     public func shutdown() async {
         let entries = Array(activeCalls.values)
         activeCalls.removeAll()
@@ -184,12 +205,54 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             entry.task.cancel()
         }
         await shellManager.shutdownAll()
+        await browserBackend?.shutdown()
+        await readOnlyBrowserFallback?.shutdown()
     }
 
-    /// Synchronously terminates all tracked shell process groups for `applicationWillTerminate`
+    public func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        guard policy.allowBrowserAutomation, let backend = activeBrowserBackend(for: policy) else {
+            return WSBrowserQRResponsePayload(
+                requestID: request.requestID,
+                handoffID: request.handoffID,
+                ok: false,
+                errorCode: "browser_unavailable",
+                errorMessage: "Browser automation is currently disabled or unavailable."
+            )
+        }
+        var resp = await backend.captureEphemeralLoginQR(tabID: request.tabID)
+        resp.requestID = request.requestID
+        resp.handoffID = request.handoffID
+        return resp
+    }
+
+    public func bumpBrowserSessionEpoch() async -> (url: String, tabID: String, sessionEpoch: Int)? {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        guard let backend = activeBrowserBackend(for: policy) else { return nil }
+        let newEpoch = await backend.bumpSessionEpoch()
+        let state = await backend.currentSessionState()
+        return (state.url, state.tabID, newEpoch)
+    }
+
+    public func currentBrowserSessionState() async -> (url: String, tabID: String, sessionEpoch: Int)? {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        guard let backend = activeBrowserBackend(for: policy) else { return nil }
+        return await backend.currentSessionState()
+    }
+
+    /// Synchronously terminates all tracked shell and browser process groups for `applicationWillTerminate`
     /// without waiting for an actor hop.
     public nonisolated func terminateAllProcessGroupsSynchronously(gracePeriod: TimeInterval = 0.2) {
         shellManager.terminateAllProcessGroupsSynchronously(gracePeriod: gracePeriod)
+        browserBackend?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
+        readOnlyBrowserFallback?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
+    }
+
+    private func activeBrowserBackend(for policy: LocalToolsRuntimePolicy) -> (any BrowserDriverBackend)? {
+        if policy.browserMode == BrowserModeID.readOnlyFallback || !policy.browserRuntimeInstalled {
+            return readOnlyBrowserFallback ?? browserBackend
+        }
+        return browserBackend ?? readOnlyBrowserFallback
     }
 
     private func recordPreCancelTombstone(callID: String, approvalID: String) {
@@ -251,6 +314,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         openResource: OpenResourceTool,
         files: FileTools,
         shells: ShellToolManager,
+        browser: (any BrowserDriverBackend)?,
         onProgress: @escaping @Sendable (WSToolProgressPayload) -> Void
     ) async -> WSToolResultPayload {
         let timeoutNs = UInt64(max(50, timeoutMs)) * 1_000_000
@@ -264,6 +328,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
                     openResource: openResource,
                     files: files,
                     shells: shells,
+                    browser: browser,
                     onProgress: onProgress
                 )
             }
@@ -300,6 +365,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         openResource: OpenResourceTool,
         files: FileTools,
         shells: ShellToolManager,
+        browser: (any BrowserDriverBackend)?,
         onProgress: @escaping @Sendable (WSToolProgressPayload) -> Void
     ) async -> WSToolResultPayload {
         if Task.isCancelled {
@@ -331,6 +397,17 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             return await shells.executeShellOutput(policy: policy, request: request)
         case "shell_kill":
             return await shells.executeShellKill(policy: policy, request: request)
+        case "browser_navigate", "browser_snapshot", "browser_screenshot", "browser_scroll",
+             "browser_click", "browser_type", "browser_press_key", "browser_select",
+             "browser_wait_for", "browser_back", "browser_tabs", "browser_upload_file":
+            guard let browser else {
+                return .failure(
+                    for: request,
+                    code: "browser_unavailable",
+                    message: "Browser automation backend is not initialized."
+                )
+            }
+            return await browser.execute(request, policy: policy)
         default:
             return .failure(
                 for: request,

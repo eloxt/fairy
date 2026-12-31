@@ -1243,6 +1243,13 @@ public final class AppSessionController: ObservableObject {
                 applyIncomingQuestionUpdate(decoded.question, botID: decoded.botID)
             }
 
+        case .browserHandoffUpdated, .browserHandoffRequired, .browserHandoffResolved:
+            if let decoded = try? envelope.data?.decode(BrowserHandoffUpdatedEventData.self) {
+                applyIncomingBrowserHandoffUpdate(decoded.handoff, botID: decoded.botID)
+            } else if let direct = try? envelope.data?.decode(BrowserHandoffDTO.self) {
+                applyIncomingBrowserHandoffUpdate(direct, botID: direct.botID)
+            }
+
         case .runFinished:
             if let decoded = try? envelope.data?.decode(RunFinishedEventData.self) {
                 runStreamTasks[decoded.botID]?.cancel()
@@ -1390,6 +1397,19 @@ public final class AppSessionController: ObservableObject {
         updateMoodSignals(for: targetBotID)
     }
 
+    private func applyIncomingBrowserHandoffUpdate(_ handoff: BrowserHandoffDTO, botID: String?) {
+        let resolvedBotID = (botID?.isEmpty == false ? botID : nil)
+            ?? (!handoff.botID.isEmpty ? handoff.botID : nil)
+            ?? findLoadedBotID(containingMessageID: handoff.messageID)
+        guard let targetBotID = resolvedBotID, loadedBotIDs.contains(targetBotID) || ledgersByBotID[targetBotID] != nil else {
+            return
+        }
+        var ledger = ledgersByBotID[targetBotID] ?? ThreadLedger(botID: targetBotID)
+        ledger.applyBrowserHandoffUpdate(handoff)
+        ledgersByBotID[targetBotID] = ledger
+        updateMoodSignals(for: targetBotID)
+    }
+
     private func findLoadedBotID(containingMessageID messageID: String) -> String? {
         for (botID, ledger) in ledgersByBotID {
             if ledger.messagesByKey.values.contains(where: { $0.id == messageID }) {
@@ -1426,6 +1446,11 @@ public final class AppSessionController: ObservableObject {
         case .question:
             if let question = try? event.payload?.decode(QuestionDTO.self) {
                 applyIncomingQuestionUpdate(question, botID: nil)
+            }
+            return false
+        case .browserHandoff:
+            if let handoff = try? event.payload?.decode(BrowserHandoffDTO.self) {
+                applyIncomingBrowserHandoffUpdate(handoff, botID: handoff.botID)
             }
             return false
         case .unknown(let raw) where raw.lowercased().contains("run"):
@@ -1951,6 +1976,21 @@ public final class AppSessionController: ObservableObject {
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
                             }
+                        case .browserHandoffRequired, .browserHandoffUpdated, .browserHandoffResolved:
+                            await pacer.flush()
+                            guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }
+                            if let payload = try? env.decodeData(SSEBrowserHandoffRequiredPayload.self),
+                               let handoff = payload.handoff {
+                                var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
+                                ledger.applyBrowserHandoffUpdate(handoff)
+                                self.ledgersByBotID[botID] = ledger
+                                self.updateMoodSignals(for: botID)
+                            } else if let direct = try? env.decodeData(BrowserHandoffDTO.self) {
+                                var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
+                                ledger.applyBrowserHandoffUpdate(direct)
+                                self.ledgersByBotID[botID] = ledger
+                                self.updateMoodSignals(for: botID)
+                            }
                         case .uiBlockAdded:
                             if let payload = try? env.decodeData(SSEUIBlockAddedPayload.self) {
                                 let msgID = payload.messageID ?? activeMessage.id
@@ -2100,6 +2140,47 @@ public final class AppSessionController: ObservableObject {
             guard sessionGeneration == expectedGen else { return nil }
             var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
             ledger.applyApprovalUpdate(resp.approval)
+            ledgersByBotID[botID] = ledger
+            updateMoodSignals(for: botID)
+            if let runID = resp.runID, !runID.isEmpty {
+                attachRunStream(botID: botID, runID: runID)
+            }
+            return nil
+        } catch let apiErr as FairyAPIError {
+            guard sessionGeneration == expectedGen else { return nil }
+            if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
+                await loadInitialMessages(for: botID)
+                return FairyL10n.string("session.approval.synced", locale: resolvedBundleCode)
+            }
+            return Self.friendlyErrorMessage(apiErr, locale: resolvedBundleCode)
+        } catch {
+            guard sessionGeneration == expectedGen else { return nil }
+            return FairyErrorLocalizer.localize(error, locale: resolvedBundleCode)
+        }
+    }
+
+    /// Resumes or cancels a pending `browser_request_human` handoff.
+    /// Returns `nil` on success, or a localized inline error message on failure.
+    @discardableResult
+    public func decideBrowserHandoff(
+        botID: String,
+        handoffID: String,
+        resume: Bool
+    ) async -> String? {
+        guard let client = apiClient else {
+            return FairyL10n.string("session.error.not_connected", locale: resolvedBundleCode)
+        }
+        let expectedGen = sessionGeneration
+        do {
+            let resp: BrowserHandoffDecisionResponse
+            if resume {
+                resp = try await client.resumeBrowserHandoff(id: handoffID)
+            } else {
+                resp = try await client.cancelBrowserHandoff(id: handoffID)
+            }
+            guard sessionGeneration == expectedGen else { return nil }
+            var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
+            ledger.applyBrowserHandoffUpdate(resp.handoff)
             ledgersByBotID[botID] = ledger
             updateMoodSignals(for: botID)
             if let runID = resp.runID, !runID.isEmpty {
@@ -2365,7 +2446,8 @@ public final class AppSessionController: ObservableObject {
         switch route {
         case .botChat(let botID, let messageID),
              .botApproval(let botID, _, let messageID),
-             .botQuestion(let botID, _, let messageID):
+             .botQuestion(let botID, _, let messageID),
+             .botBrowserHandoff(let botID, _, let messageID):
             guard isAuthenticated, !requiresAccountGate else {
                 // Buffer cold-launch deep links until authentication bootstrap completes (P0-4).
                 pendingDeepLinkRoute = route

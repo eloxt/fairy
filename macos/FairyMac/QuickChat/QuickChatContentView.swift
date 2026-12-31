@@ -469,6 +469,7 @@ public struct QuickChatContentView: View {
                 || !(message.todoItems?.isEmpty ?? true)
                 || !(message.questions?.isEmpty ?? true)
                 || !(message.approvals?.isEmpty ?? true)
+                || !(message.browserHandoffs?.isEmpty ?? true)
 
             if !cleanedText.isEmpty || hasRichCards {
                 VStack(alignment: .leading, spacing: 8) {
@@ -530,6 +531,22 @@ public struct QuickChatContentView: View {
                                     await controller.workspaceStore.threadStore.stopToolApproval(
                                         botID: botID,
                                         approvalID: approvalID
+                                    )
+                                }
+                            },
+                            onResumeBrowserHandoff: { handoffID in
+                                Task {
+                                    await controller.workspaceStore.threadStore.resumeBrowserHandoff(
+                                        botID: botID,
+                                        handoffID: handoffID
+                                    )
+                                }
+                            },
+                            onCancelBrowserHandoff: { handoffID in
+                                Task {
+                                    await controller.workspaceStore.threadStore.cancelBrowserHandoff(
+                                        botID: botID,
+                                        handoffID: handoffID
                                     )
                                 }
                             }

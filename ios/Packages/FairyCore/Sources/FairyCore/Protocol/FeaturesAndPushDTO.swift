@@ -1523,6 +1523,11 @@ public struct ClientDeviceCapabilitiesDTO: Sendable, Codable, Equatable {
     public let fileRead: Bool?
     public let fileWrite: Bool?
     public let shellExec: Bool?
+    public let browserAutomation: Bool?
+    public let browserEngine: String?
+    public let browserMode: String?
+    public let browserRuntimeInstalled: Bool?
+    public let browserRuntimeVersion: String?
 
     enum CodingKeys: String, CodingKey {
         case uiRich = "ui_rich"
@@ -1535,6 +1540,11 @@ public struct ClientDeviceCapabilitiesDTO: Sendable, Codable, Equatable {
         case fileRead = "file_read"
         case fileWrite = "file_write"
         case shellExec = "shell_exec"
+        case browserAutomation = "browser_automation"
+        case browserEngine = "browser_engine"
+        case browserMode = "browser_mode"
+        case browserRuntimeInstalled = "browser_runtime_installed"
+        case browserRuntimeVersion = "browser_runtime_version"
     }
 
     public init(
@@ -1547,7 +1557,12 @@ public struct ClientDeviceCapabilitiesDTO: Sendable, Codable, Equatable {
         openResource: Bool? = nil,
         fileRead: Bool? = nil,
         fileWrite: Bool? = nil,
-        shellExec: Bool? = nil
+        shellExec: Bool? = nil,
+        browserAutomation: Bool? = nil,
+        browserEngine: String? = nil,
+        browserMode: String? = nil,
+        browserRuntimeInstalled: Bool? = nil,
+        browserRuntimeVersion: String? = nil
     ) {
         self.uiRich = uiRich
         self.askUserQuestion = askUserQuestion
@@ -1559,6 +1574,11 @@ public struct ClientDeviceCapabilitiesDTO: Sendable, Codable, Equatable {
         self.fileRead = fileRead
         self.fileWrite = fileWrite
         self.shellExec = shellExec
+        self.browserAutomation = browserAutomation
+        self.browserEngine = browserEngine
+        self.browserMode = browserMode
+        self.browserRuntimeInstalled = browserRuntimeInstalled
+        self.browserRuntimeVersion = browserRuntimeVersion
     }
 }
 

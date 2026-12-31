@@ -389,6 +389,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         session: session,
                         shortcutCoordinator: shortcutCoordinator,
                         permissionsStore: clientToolsCoordinator.permissionsStore,
+                        browserRuntimeManager: clientToolsCoordinator.browserRuntimeManager,
                         updateCoordinator: updateCoordinator,
                         defaults: defaults,
                         installSystemStatusItem: installSystemStatusItem
