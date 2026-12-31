@@ -279,8 +279,15 @@ func (s *PostgresStore) TryBeginEmailSendReceipt(ctx context.Context, receipt Em
 	if !isValidUUIDString(receipt.OperationID) || !isValidUUIDString(receipt.UserID) {
 		return EmailSendReceipt{}, false, ErrNotFound
 	}
-	if receipt.AccountID != nil && strings.TrimSpace(*receipt.AccountID) != "" && !isValidUUIDString(*receipt.AccountID) {
-		return EmailSendReceipt{}, false, ErrNotFound
+	if receipt.AccountID != nil {
+		trimmed := strings.TrimSpace(*receipt.AccountID)
+		if trimmed == "" {
+			receipt.AccountID = nil
+		} else if !isValidUUIDString(trimmed) {
+			return EmailSendReceipt{}, false, ErrNotFound
+		} else {
+			receipt.AccountID = &trimmed
+		}
 	}
 	if receipt.Status == "" {
 		receipt.Status = EmailSendReceiptSending

@@ -175,6 +175,10 @@ func TestV43EmailPhase1_HTTPAndApprovalRememberBlocked(t *testing.T) {
 	}
 
 	// 4. Verify ToolApprovalDTO for email_send explicitly serializes "allow_remember_for_turn":false and "risk_level":"write".
+	encArgs, err := config.EncryptSecret(cfg.JWTSecret, fmt.Sprintf(`{"account_id":%q,"to":["bob@example.com"],"subject":"Hello","body":"Hi"}`, acctID))
+	if err != nil {
+		t.Fatalf("EncryptSecret: %v", err)
+	}
 	appr, err := st.CreateToolApproval(ctx, store.ToolApproval{
 		ID:           "appr-e2e-email-1",
 		OperationID:  "op-e2e-email-1",
@@ -186,7 +190,7 @@ func TestV43EmailPhase1_HTTPAndApprovalRememberBlocked(t *testing.T) {
 		ServiceLabel: "admin@gmail.com",
 		ToolCallID:   "tc-1",
 		ToolName:     "email_send",
-		ArgumentsEnc: "enc:test",
+		ArgumentsEnc: encArgs,
 		HumanTitle:   "发送邮件",
 		HumanFields: []protocol.ToolApprovalFieldDTO{
 			{Label: "收件人", Value: "bob@example.com"},
@@ -210,13 +214,38 @@ func TestV43EmailPhase1_HTTPAndApprovalRememberBlocked(t *testing.T) {
 		t.Fatalf("expected expandable:true on Body field in JSON, got: %s", string(rawDTO))
 	}
 
-	// 4b. Force remember_for_turn_scope="same_tool" on email_send approval via HTTP -> must NEVER grant remember_for_turn.
-	rApprove, bApprove := doReq("POST", "/v1/tool-approvals/"+appr.ID+"/approve", map[string]any{
-		"remember_for_turn_scope": protocol.RememberForTurnScopeSameTool,
+	// 4b. Force remember_for_turn_scope="same_tool" on email_send approval via real POST /v1/approvals/{id}/approve -> must return 200 and NEVER grant remember_for_turn.
+	rApprove, bApprove := doReq("POST", "/v1/approvals/"+appr.ID+"/approve", protocol.ApproveToolApprovalRequest{
+		RememberForTurnScope: protocol.RememberForTurnScopeSameTool,
+		RememberForTurn:      true,
 	})
-	// Execution fails against mock dialer (DeadlineExceeded), or succeeds — either way allow_remember_for_turn MUST stay false!
-	if rApprove.StatusCode == http.StatusOK && strings.Contains(string(bApprove), `"allow_remember_for_turn":true`) {
+	if rApprove.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/approvals/%s/approve failed: status=%d body=%s", appr.ID, rApprove.StatusCode, string(bApprove))
+	}
+	var approveEnv struct {
+		Data protocol.ApprovalDecisionResponse `json:"data"`
+	}
+	if err := json.Unmarshal(bApprove, &approveEnv); err != nil {
+		t.Fatalf("decode approve response: %v body=%s", err, string(bApprove))
+	}
+	if approveEnv.Data.Approval.ID != appr.ID {
+		t.Fatalf("unexpected approval id in response: %+v", approveEnv.Data.Approval)
+	}
+	if approveEnv.Data.Approval.AllowRememberForTurn {
 		t.Fatalf("email_send approval must NEVER allow remember_for_turn: %s", string(bApprove))
+	}
+	if approveEnv.Data.Approval.Status != protocol.ToolApprovalFailed {
+		t.Fatalf("expected mock dialer execution to transition approval to failed (proving real decrypt+route), got %s", approveEnv.Data.Approval.Status)
+	}
+	if approveEnv.Data.RunID != "" {
+		t.Fatalf("expected no remembered resume run_id, got %q", approveEnv.Data.RunID)
+	}
+	persistedAppr, err := st.GetToolApprovalByID(ctx, userID, appr.ID)
+	if err != nil {
+		t.Fatalf("GetToolApprovalByID after approve: %v", err)
+	}
+	if persistedAppr.Status != protocol.ToolApprovalFailed || persistedAppr.ToDTO().AllowRememberForTurn || !protocol.ToolDisallowsRememberForTurn(email.ToolNameEmailSend) {
+		t.Fatalf("unexpected persisted approval state: %+v", persistedAppr)
 	}
 
 	// Re-create a fresh pending email_send approval to verify DELETE cancellation as well.

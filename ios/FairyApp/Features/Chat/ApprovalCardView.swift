@@ -360,10 +360,10 @@ public struct ApprovalCardView: View {
                 }
             }
 
-            if let failureReason = terminalReceiptFailureReason {
-                Text(failureReason)
+            if let detail = Self.terminalReceiptDetail(for: approval, locale: localeCode) {
+                Text(detail)
                     .font(.system(size: 12, weight: .regular))
-                    .foregroundStyle(MonochromeTokens.semanticDanger)
+                    .foregroundStyle(approval.status == .failed ? MonochromeTokens.semanticDanger : MonochromeTokens.semanticWarning)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 18.5)
             }
@@ -382,14 +382,27 @@ public struct ApprovalCardView: View {
         return localizedTitle
     }
 
-    private var terminalReceiptFailureReason: String? {
-        guard approval.status == .failed,
-              let errMsg = approval.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !errMsg.isEmpty,
-              !(localeCode == "en" && FairyL10n.containsHan(errMsg)) else {
+    public static func terminalReceiptDetail(for approval: ToolApprovalDTO, locale: String) -> String? {
+        let candidate: String?
+        switch approval.status {
+        case .failed:
+            candidate = approval.errorMessage
+        case .unknown:
+            let err = approval.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let err, !err.isEmpty {
+                candidate = err
+            } else {
+                candidate = approval.resultSummary
+            }
+        default:
             return nil
         }
-        return errMsg
+        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !(locale == "en" && FairyL10n.containsHan(trimmed)) else {
+            return nil
+        }
+        return trimmed
     }
 
     private var receiptIconName: String {

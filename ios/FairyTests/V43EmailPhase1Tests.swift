@@ -63,11 +63,11 @@ final class V43EmailPhase1Tests: XCTestCase {
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send"), locale: "zh-Hans"), "发送邮件")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send"), locale: "en"), "Send Email")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "reply"), locale: "zh-Hans"), "回复邮件")
-        XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "reply"), locale: "en"), "Reply to Email")
+        XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "reply"), locale: "en"), "Reply")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "reply_all"), locale: "zh-Hans"), "全部回复")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "reply_all"), locale: "en"), "Reply All")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "forward"), locale: "zh-Hans"), "转发邮件")
-        XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "forward"), locale: "en"), "Forward Email")
+        XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_send", mode: "forward"), locale: "en"), "Forward")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_list_folders"), locale: "en"), "List email folders")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_search"), locale: "zh-Hans"), "检索邮件")
         XCTAssertEqual(FairyToolLocalizer.title(for: makeToolApproval("email_read"), locale: "zh-Hans"), "阅读邮件")
@@ -91,11 +91,25 @@ final class V43EmailPhase1Tests: XCTestCase {
     func testEmailSendApprovalCardRendersPendingExecutingAndTerminalStates() {
         let statuses: [ToolApprovalStatus] = [.pending, .executing, .succeeded, .failed, .expired, .stopped, .canceled, .unknown("uncertain")]
         for status in statuses {
+            let errMsg: String?
+            if status == .failed {
+                errMsg = "SMTP 535 Authentication failed: please update your app password in Connections settings"
+            } else if case .unknown = status {
+                errMsg = "Connection dropped after SMTP DATA; check your Sent folder before retrying."
+            } else {
+                errMsg = nil
+            }
             let approval = makeEmailSendApproval(
                 status: status,
                 allowRememberForTurn: status == .pending ? nil : false,
-                errorMessage: status == .failed ? "SMTP 535 Authentication failed: please update your app password in Connections settings" : nil
+                errorMessage: errMsg
             )
+            if case .unknown = status {
+                XCTAssertEqual(
+                    ApprovalCardView.terminalReceiptDetail(for: approval, locale: "en"),
+                    "Connection dropped after SMTP DATA; check your Sent folder before retrying."
+                )
+            }
             let view = ApprovalCardView(approval: approval, apiClient: nil) { _, _ in nil }
             let controller = UIHostingController(rootView: view)
             controller.view.frame = CGRect(x: 0, y: 0, width: 358, height: 480)
@@ -104,11 +118,11 @@ final class V43EmailPhase1Tests: XCTestCase {
 
             let fitting = controller.sizeThatFits(in: CGSize(width: 358, height: UIView.layoutFittingExpandedSize.height))
             XCTAssertGreaterThan(fitting.height, 16, "Expected non-zero layout height for status \(status.rawValue)")
-            if status.isTerminal && status != .failed {
+            if status.isTerminal && status != .failed && status != .unknown("uncertain") {
                 XCTAssertLessThan(fitting.height, 90, "Terminal receipt \(status.rawValue) should stay compact and frameless")
             }
-            if status == .failed {
-                XCTAssertLessThan(fitting.height, 140, "Failed multi-line receipt should wrap cleanly without card chrome")
+            if status == .failed || status == .unknown("uncertain") {
+                XCTAssertLessThan(fitting.height, 140, "Multi-line terminal receipt should wrap cleanly without card chrome")
             }
         }
     }
@@ -184,10 +198,51 @@ final class V43EmailPhase1Tests: XCTestCase {
         XCTAssertEqual(EmailProviderPresetDTO.inferPreset(forEmail: "ops@icloud.com", from: presets)?.presetID, "icloud")
         XCTAssertNil(EmailProviderPresetDTO.inferPreset(forEmail: "dev@custom-corp.io", from: presets))
 
-        var guardState = EmailFormPresetGuard(isEditingExisting: false)
-        XCTAssertEqual(guardState.inferredPresetOnEmailChange(email: "alice@qq.com", currentPresetID: "gmail", from: presets)?.presetID, "qq")
-        guardState.recordManualAdvancedServerEdit()
+        let gmailPreset = presets.first(where: { $0.presetID == "gmail" })!
+        var guardState = EmailFormPresetGuard(
+            isEditingExisting: false,
+            initialPresetID: gmailPreset.presetID,
+            initialSnapshot: .init(preset: gmailPreset)
+        )
+        // R2-P1-3 async .onChange simulation: foo@qq.com -> delayed .onChange -> foo@163.com still auto-switches
+        let qqInferred = guardState.inferredPresetOnEmailChange(email: "foo@qq.com", currentPresetID: "gmail", from: presets)
+        XCTAssertEqual(qqInferred?.presetID, "qq")
+        let qqSnap = EmailFormPresetGuard.ServerSnapshot(preset: qqInferred!)
+        guardState.recordProgrammaticPresetApply(presetID: "qq", snapshot: qqSnap)
+        XCTAssertFalse(guardState.handlePresetSelectionChange(newPresetID: "qq"))
+        XCTAssertFalse(guardState.handleServerFieldChange(current: qqSnap))
+
+        let neteaseInferred = guardState.inferredPresetOnEmailChange(email: "foo@163.com", currentPresetID: "qq", from: presets)
+        XCTAssertEqual(neteaseInferred?.presetID, "netease_163")
+
+        var customSnap = qqSnap
+        customSnap.imapHost = "imap.internal.corp"
+        XCTAssertTrue(guardState.handleServerFieldChange(current: customSnap))
         XCTAssertNil(guardState.inferredPresetOnEmailChange(email: "alice@gmail.com", currentPresetID: "qq", from: presets))
+
+        // R2-P1-4 & R2-P2-6: iOS ConnectionsSheet enable/disable toggle contract & light-text Read-only subtitle
+        XCTAssertEqual(ConnectionsSheet.emailToggleUpdateRequest(enabled: false).status, .disabled)
+        XCTAssertEqual(ConnectionsSheet.emailToggleUpdateRequest(enabled: true).status, .connected)
+
+        let roActive = EmailAccountDTO(
+            id: "acc-ro-1",
+            displayName: "账单收件箱",
+            emailAddress: "alerts@yeah.net",
+            sendEnabled: false,
+            status: .connected
+        )
+        XCTAssertEqual(ConnectionsSheet.emailAccountSubtitle(roActive, locale: "zh-Hans"), "alerts@yeah.net · 仅读取")
+        XCTAssertEqual(ConnectionsSheet.emailAccountSubtitle(roActive, locale: "en"), "alerts@yeah.net · Read-only")
+
+        let roDisabled = EmailAccountDTO(
+            id: "acc-ro-2",
+            displayName: "账单收件箱",
+            emailAddress: "alerts@yeah.net",
+            sendEnabled: false,
+            status: .disabled
+        )
+        XCTAssertFalse(ConnectionsSheet.emailAccountSubtitle(roDisabled, locale: "zh-Hans").contains("仅读取"))
+        XCTAssertTrue(ConnectionsSheet.emailAccountSubtitle(roDisabled, locale: "zh-Hans").contains("已停用"))
 
         for preset in presets {
             XCTAssertFalse(FairyL10n.containsHan(preset.localizedName(locale: "en")), "EN preset name leaked Han: \(preset.presetID)")

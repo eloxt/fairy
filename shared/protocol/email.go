@@ -116,8 +116,9 @@ type UpdateEmailAccountRequest struct {
 	SMTPHost       *string             `json:"smtp_host,omitempty"`
 	SMTPPort       *int                `json:"smtp_port,omitempty"`
 	SMTPTLSMode    *EmailTLSMode       `json:"smtp_tls_mode,omitempty"`
-	SMTPUsername   *string             `json:"smtp_username,omitempty"`
-	SMTPPassword   *string             `json:"smtp_password,omitempty"`
+	SMTPUsername      *string             `json:"smtp_username,omitempty"`
+	SMTPPassword      *string             `json:"smtp_password,omitempty"`
+	ClearSMTPPassword *bool               `json:"clear_smtp_password,omitempty"`
 	AllowPrivateIP *bool               `json:"allow_private_ip,omitempty"`
 	IsDefault      *bool               `json:"is_default,omitempty"`
 	Status         *EmailAccountStatus `json:"status,omitempty"`

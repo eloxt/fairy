@@ -188,7 +188,7 @@ final class V43EmailTests: XCTestCase {
         XCTAssertEqual(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: "zh-Hans"), "确认发送")
         XCTAssertEqual(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: "en"), "Send")
         XCTAssertEqual(FairyToolLocalizer.title(for: approval, locale: "zh-Hans"), "回复邮件")
-        XCTAssertEqual(FairyToolLocalizer.title(for: approval, locale: "en"), "Reply to Email")
+        XCTAssertEqual(FairyToolLocalizer.title(for: approval, locale: "en"), "Reply")
         XCTAssertEqual(FairyToolLocalizer.sourceBadge(for: approval, locale: "zh-Hans"), "邮箱")
         XCTAssertEqual(FairyToolLocalizer.sourceBadge(for: approval, locale: "en"), "Email")
         XCTAssertEqual(FairyToolLocalizer.fieldLabel(for: "from", locale: "zh-Hans"), "发件箱")
@@ -233,23 +233,67 @@ final class V43EmailTests: XCTestCase {
     }
 
     func testP17_EmailFormPresetGuardPreventsOverwritingManualServerEdits() {
-        var guardState = EmailFormPresetGuard(isEditingExisting: false)
-        // Fresh form auto-infers QQ on typing alice@qq.com
-        let inferredQQ = guardState.inferredPresetOnEmailChange(email: "alice@qq.com", currentPresetID: "gmail")
+        let gmailPreset = EmailProviderPresetDTO.builtInFallbackPresets.first { $0.presetID == "gmail" }!
+        var guardState = EmailFormPresetGuard(
+            isEditingExisting: false,
+            initialPresetID: gmailPreset.presetID,
+            initialSnapshot: .init(preset: gmailPreset)
+        )
+
+        // R2-P1-3 async SwiftUI `.onChange` simulation:
+        // 1. User types foo@qq.com -> infers QQ and programmatically applies QQ preset.
+        let inferredQQ = guardState.inferredPresetOnEmailChange(email: "foo@qq.com", currentPresetID: "gmail")
         XCTAssertEqual(inferredQQ?.presetID, "qq")
+        let qqSnap = EmailFormPresetGuard.ServerSnapshot(preset: inferredQQ!)
+        guardState.recordProgrammaticPresetApply(presetID: inferredQQ!.presetID, snapshot: qqSnap)
 
-        // User edits IMAP host manually in Advanced -> subsequent email edit must NOT overwrite
-        guardState.recordManualAdvancedServerEdit()
-        XCTAssertNil(guardState.inferredPresetOnEmailChange(email: "alice@gmail.com", currentPresetID: "qq"))
+        // 2. On next SwiftUI render tick, delayed `.onChange` fires for preset picker & server fields -> MUST NOT lock!
+        XCTAssertFalse(guardState.handlePresetSelectionChange(newPresetID: "qq"))
+        XCTAssertFalse(guardState.handleServerFieldChange(current: qqSnap))
+        XCTAssertFalse(guardState.hasManualPresetSelection)
+        XCTAssertFalse(guardState.hasManuallyEditedAdvancedServer)
 
-        // Explicit picker selection overrides manual lock unless Custom is chosen
-        guardState.recordUserPresetSelection(presetID: "custom")
+        // 3. User corrects email to foo@163.com -> MUST still auto-switch to netease_163!
+        let inferred163 = guardState.inferredPresetOnEmailChange(email: "foo@163.com", currentPresetID: "qq")
+        XCTAssertEqual(inferred163?.presetID, "netease_163")
+        let snap163 = EmailFormPresetGuard.ServerSnapshot(preset: inferred163!)
+        guardState.recordProgrammaticPresetApply(presetID: inferred163!.presetID, snapshot: snap163)
+        XCTAssertFalse(guardState.handlePresetSelectionChange(newPresetID: "netease_163"))
+        XCTAssertFalse(guardState.handleServerFieldChange(current: snap163))
+
+        // 4. User manually edits IMAP host in Advanced -> snapshot diverges -> locks auto-overwrite!
+        var editedSnap = snap163
+        editedSnap.imapHost = "mail.corp.local"
+        XCTAssertTrue(guardState.handleServerFieldChange(current: editedSnap))
+        XCTAssertTrue(guardState.hasManuallyEditedAdvancedServer)
+        XCTAssertNil(guardState.inferredPresetOnEmailChange(email: "alice@gmail.com", currentPresetID: "netease_163"))
+
+        // 5. Genuine manual picker selection locks manual preset selection (and marks custom as manual server).
+        XCTAssertTrue(guardState.handlePresetSelectionChange(newPresetID: "custom"))
         XCTAssertTrue(guardState.hasManualPresetSelection)
         XCTAssertTrue(guardState.hasManuallyEditedAdvancedServer)
         XCTAssertNil(guardState.inferredPresetOnEmailChange(email: "alice@163.com", currentPresetID: "custom"))
 
-        // Editing existing account starts locked against auto-overwrite
+        // 6. Editing existing account starts locked against auto-overwrite.
         let editGuard = EmailFormPresetGuard(isEditingExisting: true)
         XCTAssertNil(editGuard.inferredPresetOnEmailChange(email: "alice@gmail.com", currentPresetID: "qq"))
+    }
+
+    func testR3_ClearSMTPPasswordWireSerializationAndPresetParity() throws {
+        let req = UpdateEmailAccountRequest(sendEnabled: true, smtpUsername: "", clearSMTPPassword: true)
+        let data = try FairyJSON.encoder.encode(req)
+        let json = String(data: data, encoding: .utf8) ?? ""
+        XCTAssertTrue(json.contains("\"clear_smtp_password\":true"), "Expected clear_smtp_password:true in JSON: \(json)")
+
+        // Verify R2-P2-7 preset name parity with Go server/internal/email/presets.go
+        let byID = Dictionary(uniqueKeysWithValues: EmailProviderPresetDTO.builtInFallbackPresets.map { ($0.presetID, $0) })
+        XCTAssertEqual(byID["icloud"]?.nameZh, "iCloud 邮件")
+        XCTAssertEqual(byID["outlook"]?.nameZh, "Outlook / Microsoft 365")
+        XCTAssertEqual(byID["outlook"]?.nameEn, "Outlook / Microsoft 365")
+        XCTAssertEqual(byID["netease_yeah"]?.nameZh, "网易 Yeah 邮箱")
+        XCTAssertEqual(byID["netease_yeah"]?.nameEn, "NetEase Yeah Mail")
+        XCTAssertEqual(byID["netease_qiye"]?.nameZh, "网易企业邮箱")
+        XCTAssertEqual(byID["custom"]?.nameZh, "自定义邮箱 (IMAP/SMTP)")
+        XCTAssertTrue(byID["sina"]?.domains.contains("vip.sina.com") == true)
     }
 }

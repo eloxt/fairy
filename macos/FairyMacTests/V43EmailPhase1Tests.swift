@@ -288,6 +288,36 @@ final class V43EmailPhase1Tests: XCTestCase {
         XCTAssertEqual(createReq.smtpUsername, "smtp-relay-user")
         XCTAssertEqual(createReq.smtpPassword, "smtp-relay-password")
         XCTAssertFalse(createReq.skipTest)
+
+        // R2-P2-8: New account creation skips redundant /test pre-call (server tests once inside createEmailAccount).
+        XCTAssertFalse(EmailAccountEditorSheetView.shouldPreTestBeforeSave(existingAccount: nil, submission: createSub))
+        let existingAcct = EmailAccountDTO(id: "acc-1", emailAddress: "alice@corp.example", hasSMTPPassword: true)
+        XCTAssertTrue(EmailAccountEditorSheetView.shouldPreTestBeforeSave(existingAccount: existingAcct, submission: submission))
+
+        // R2-P2-11: Clear custom SMTP password maps clear_smtp_password=true, omits smtpPassword, and relies on server update test.
+        let clearSMTPSub = EmailAccountFormSubmission(
+            providerPreset: "custom",
+            displayName: "Corp",
+            emailAddress: "alice@corp.example",
+            username: "alice@corp.example",
+            password: "",
+            sendEnabled: true,
+            imapHost: "imap.corp.example",
+            imapPort: 993,
+            imapTLSMode: .tls,
+            smtpHost: "smtp.corp.example",
+            smtpPort: 465,
+            smtpTLSMode: .tls,
+            smtpUsername: "",
+            smtpPassword: "should-be-omitted",
+            clearSMTPPassword: true,
+            allowPrivateIP: false,
+            isDefault: true
+        )
+        let clearUpdateReq = clearSMTPSub.toUpdateRequest()
+        XCTAssertEqual(clearUpdateReq.clearSMTPPassword, true)
+        XCTAssertNil(clearUpdateReq.smtpPassword)
+        XCTAssertFalse(EmailAccountEditorSheetView.shouldPreTestBeforeSave(existingAccount: existingAcct, submission: clearSMTPSub))
     }
 
     // MARK: - 2. Real Go Wire Contract, ConnectionsModalViewModel CRUD & WS connection_updated Refresh
@@ -443,7 +473,7 @@ final class V43EmailPhase1Tests: XCTestCase {
         await vm.testEmailAccount(acct)
         XCTAssertTrue(transport.requests.contains(where: { $0.method == "POST" && $0.url.path == "/v1/connections/email-accounts/acc-gmail-1/test" }))
         XCTAssertNil(vm.errorMessage)
-        XCTAssertTrue(vm.statusBannerMessage?.contains("Receive only") == true)
+        XCTAssertTrue(vm.statusBannerMessage?.contains("Read-only") == true)
 
         await vm.deleteEmailAccount(acct)
         XCTAssertTrue(transport.requests.contains(where: { $0.method == "DELETE" && $0.url.path == "/v1/connections/email-accounts/acc-gmail-1" }))
@@ -478,11 +508,35 @@ final class V43EmailPhase1Tests: XCTestCase {
             "report.pdf"
         )
 
-        // P1-7: Manual edit anti-overwrite guard verification.
-        var presetGuard = EmailFormPresetGuard(isEditingExisting: false)
-        XCTAssertEqual(presetGuard.inferredPresetOnEmailChange(email: "u@yeah.net", currentPresetID: "gmail")?.presetID, "netease_yeah")
-        presetGuard.recordManualAdvancedServerEdit()
-        XCTAssertNil(presetGuard.inferredPresetOnEmailChange(email: "u@gmail.com", currentPresetID: "netease_yeah"))
+        // R2-P1-3: Snapshot-based preset guard survives async SwiftUI .onChange echoes while still locking genuine manual edits.
+        let gmailPreset = try XCTUnwrap(EmailProviderPresetDTO.builtInFallbackPresets.first { $0.presetID == "gmail" })
+        var presetGuard = EmailFormPresetGuard(
+            isEditingExisting: false,
+            initialPresetID: gmailPreset.presetID,
+            initialSnapshot: .init(preset: gmailPreset)
+        )
+        let inferredQQ = try XCTUnwrap(presetGuard.inferredPresetOnEmailChange(email: "foo@qq.com", currentPresetID: "gmail"))
+        XCTAssertEqual(inferredQQ.presetID, "qq")
+        let qqSnap = EmailFormPresetGuard.ServerSnapshot(preset: inferredQQ)
+        presetGuard.recordProgrammaticPresetApply(presetID: "qq", snapshot: qqSnap)
+        XCTAssertFalse(presetGuard.handlePresetSelectionChange(newPresetID: "qq"))
+        XCTAssertFalse(presetGuard.handleServerFieldChange(current: qqSnap))
+        XCTAssertEqual(presetGuard.inferredPresetOnEmailChange(email: "foo@163.com", currentPresetID: "qq")?.presetID, "netease_163")
+        var editedSnap = qqSnap
+        editedSnap.imapHost = "imap.manual.local"
+        XCTAssertTrue(presetGuard.handleServerFieldChange(current: editedSnap))
+        XCTAssertNil(presetGuard.inferredPresetOnEmailChange(email: "u@gmail.com", currentPresetID: "qq"))
+
+        // R2-P2-10: .unknown terminal receipt exposes sanitized detail (suppressing Han in EN).
+        let unknownReceipt = makeSampleEmailSendApproval(
+            status: .unknown("uncertain"),
+            allowRememberForTurn: false,
+            errorMessage: "Connection dropped after SMTP DATA; check your Sent folder before retrying."
+        )
+        XCTAssertEqual(
+            ToolApprovalCardView.terminalReceiptDetail(for: unknownReceipt, locale: "en"),
+            "Connection dropped after SMTP DATA; check your Sent folder before retrying."
+        )
 
         // 3a. email_send with allowRememberForTurn == nil OR false MUST NOT render any checkbox button.
         for rememberFlag in [nil as Bool?, false] {
@@ -813,7 +867,11 @@ final class V43EmailPhase1Tests: XCTestCase {
                 onStop: {}
             )
             ToolApprovalCardView(
-                approval: makeSampleEmailSendApproval(status: .unknown("uncertain"), allowRememberForTurn: false),
+                approval: makeSampleEmailSendApproval(
+                    status: .unknown("uncertain"),
+                    allowRememberForTurn: false,
+                    errorMessage: "邮件已提交至 SMTP 服务器后网络中断，无法确认对方是否收到，请先检查发件箱后再决定是否重发。"
+                ),
                 session: session,
                 threadStore: nil,
                 l10n: l10n,
@@ -841,13 +899,13 @@ final class V43EmailPhase1Tests: XCTestCase {
             )
         }
         .padding(20)
-        .frame(width: 540, height: 280, alignment: .topLeading)
+        .frame(width: 540, height: 330, alignment: .topLeading)
         .background(FairyTheme.surfaceCanvas)
 
         for (dark, filename) in [(false, "07-email-send-terminal-receipts-light.png"), (true, "08-email-send-terminal-receipts-dark.png")] {
             let rep = try renderOffscreenView(
                 terminalScene,
-                size: NSSize(width: 540, height: 280),
+                size: NSSize(width: 540, height: 330),
                 dark: dark,
                 saveTo: outputDir?.appendingPathComponent(filename)
             )

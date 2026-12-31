@@ -240,13 +240,20 @@ func (s *Service) normalizeAndValidateAccountFields(
 	}, disp, nil
 }
 
-func sameMailEndpoints(existing store.UserEmailAccount, creds MailCredentials) bool {
+func sameIMAPEndpoint(existing store.UserEmailAccount, creds MailCredentials) bool {
 	return strings.EqualFold(strings.TrimSpace(existing.IMAPHost), strings.TrimSpace(creds.IMAPHost)) &&
 		existing.IMAPPort == creds.IMAPPort &&
-		existing.IMAPTLSMode == creds.IMAPTLSMode &&
-		strings.EqualFold(strings.TrimSpace(existing.SMTPHost), strings.TrimSpace(creds.SMTPHost)) &&
-		existing.SMTPPort == creds.SMTPPort &&
-		existing.SMTPTLSMode == creds.SMTPTLSMode
+		existing.IMAPTLSMode == creds.IMAPTLSMode
+}
+
+func sameMailEndpoints(existing store.UserEmailAccount, creds MailCredentials) bool {
+	if !sameIMAPEndpoint(existing, creds) {
+		return false
+	}
+	if !creds.SendEnabled {
+		return true
+	}
+	return sameSMTPEndpoint(existing, creds)
 }
 
 func sameSMTPEndpoint(existing store.UserEmailAccount, creds MailCredentials) bool {
@@ -381,13 +388,17 @@ func (s *Service) TestAccountConfig(ctx context.Context, userID string, req prot
 
 	password := req.Password
 	if password == "" && existing != nil {
-		// P0-1 SSRF / credential-exfiltration guard: never send stored credentials to changed hosts/ports/TLS
+		// P0-1 SSRF / credential-exfiltration guard: never send stored credentials to changed hosts/ports/TLS/identity
 		// or when elevating allow_private_ip from false to true.
-		if !sameMailEndpoints(*existing, creds) {
+		identityChanged := !strings.EqualFold(strings.TrimSpace(existing.EmailAddress), creds.EmailAddress) ||
+			!strings.EqualFold(strings.TrimSpace(existing.Username), creds.Username)
+		smtpUserChangedForPrimary := creds.SendEnabled && existing.SMTPPasswordEnc == "" &&
+			!strings.EqualFold(strings.TrimSpace(existing.SMTPUsername), creds.SMTPUsername)
+		if !sameMailEndpoints(*existing, creds) || identityChanged || smtpUserChangedForPrimary {
 			return protocol.TestEmailAccountResponse{}, httpx.NewError(
 				http.StatusBadRequest,
 				protocol.ErrValidation,
-				httpx.LocaleText(ctx, "修改服务器地址、端口或加密模式后请重新输入密码，禁止将已保存凭据发送至新主机", "Please re-enter your password after changing server host, port, or TLS mode; saved credentials cannot be reused across hosts"),
+				httpx.LocaleText(ctx, "修改邮箱、用户名、服务器地址、端口或加密模式后请重新输入密码，禁止将已保存凭据发送至新主机或新身份", "Please re-enter your password after changing email address, username, server host, port, or TLS mode; saved credentials cannot be reused across hosts or identities"),
 			)
 		}
 		if !existing.AllowPrivateIP && creds.AllowPrivateIP {
@@ -409,11 +420,13 @@ func (s *Service) TestAccountConfig(ctx context.Context, userID string, req prot
 
 	smtpPassword := req.SMTPPassword
 	if sendEnabled && smtpPassword == "" && existing != nil && existing.SMTPPasswordEnc != "" {
-		if !sameSMTPEndpoint(*existing, creds) || (!existing.AllowPrivateIP && creds.AllowPrivateIP) {
+		if !sameSMTPEndpoint(*existing, creds) ||
+			!strings.EqualFold(strings.TrimSpace(existing.SMTPUsername), creds.SMTPUsername) ||
+			(!existing.AllowPrivateIP && creds.AllowPrivateIP) {
 			return protocol.TestEmailAccountResponse{}, httpx.NewError(
 				http.StatusBadRequest,
 				protocol.ErrValidation,
-				httpx.LocaleText(ctx, "修改 SMTP 配置或内网访问策略后请重新输入 SMTP 密码", "Please re-enter the SMTP password after changing SMTP server settings or private network access"),
+				httpx.LocaleText(ctx, "修改 SMTP 配置、SMTP 用户名或内网访问策略后请重新输入 SMTP 密码", "Please re-enter the SMTP password after changing SMTP server settings, SMTP username, or private network access"),
 			)
 		}
 		plainSMTP, decErr := config.DecryptSecret(s.secretKey, existing.SMTPPasswordEnc)
@@ -597,21 +610,33 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	if req.SendEnabled != nil {
 		sendEnabled = *req.SendEnabled
 	}
+	passwordChanged := req.Password != nil && strings.TrimSpace(*req.Password) != ""
+	smtpPasswordChanged := req.SMTPPassword != nil && strings.TrimSpace(*req.SMTPPassword) != ""
+	clearSMTPPassword := req.ClearSMTPPassword != nil && *req.ClearSMTPPassword
+
 	smtpHost := cur.SMTPHost
 	if req.SMTPHost != nil {
-		smtpHost = *req.SMTPHost
+		if sendEnabled || strings.TrimSpace(*req.SMTPHost) != "" {
+			smtpHost = *req.SMTPHost
+		}
 	}
 	smtpPort := cur.SMTPPort
 	if req.SMTPPort != nil {
-		smtpPort = *req.SMTPPort
+		if sendEnabled || *req.SMTPPort != 0 {
+			smtpPort = *req.SMTPPort
+		}
 	}
 	smtpTLS := cur.SMTPTLSMode
 	if req.SMTPTLSMode != nil {
-		smtpTLS = *req.SMTPTLSMode
+		if sendEnabled || *req.SMTPTLSMode != "" {
+			smtpTLS = *req.SMTPTLSMode
+		}
 	}
 	smtpUsername := cur.SMTPUsername
 	if req.SMTPUsername != nil {
-		smtpUsername = *req.SMTPUsername
+		if sendEnabled || strings.TrimSpace(*req.SMTPUsername) != "" || clearSMTPPassword || smtpPasswordChanged {
+			smtpUsername = *req.SMTPUsername
+		}
 	}
 	allowPrivate := cur.AllowPrivateIP
 	if req.AllowPrivateIP != nil {
@@ -631,26 +656,26 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 		return protocol.EmailAccountDTO{}, err
 	}
 
-	passwordChanged := req.Password != nil && strings.TrimSpace(*req.Password) != ""
-	smtpPasswordChanged := req.SMTPPassword != nil && strings.TrimSpace(*req.SMTPPassword) != ""
-
-	endpointOrIdentityChanged := !strings.EqualFold(strings.TrimSpace(cur.EmailAddress), creds.EmailAddress) ||
+	imapOrIdentityChanged := !strings.EqualFold(strings.TrimSpace(cur.EmailAddress), creds.EmailAddress) ||
 		!strings.EqualFold(strings.TrimSpace(cur.Username), creds.Username) ||
-		!sameMailEndpoints(cur, creds)
+		!sameIMAPEndpoint(cur, creds)
+	smtpEndpointChanged := !sameSMTPEndpoint(cur, creds)
+	smtpUsernameChanged := !strings.EqualFold(strings.TrimSpace(cur.SMTPUsername), creds.SMTPUsername)
 	privateIPElevated := !cur.AllowPrivateIP && creds.AllowPrivateIP
 
-	// P0-1 guard: forbid reusing stored primary password when identity, endpoints, or private-IP scope change.
-	if !passwordChanged && (endpointOrIdentityChanged || privateIPElevated) {
+	// P0-1 guard: forbid reusing stored primary password when identity, endpoints (IMAP or explicit SMTP), or private-IP scope change.
+	primaryCredReuseBlocked := imapOrIdentityChanged || smtpEndpointChanged || privateIPElevated ||
+		(smtpUsernameChanged && !(clearSMTPPassword && creds.SMTPUsername == ""))
+	if !passwordChanged && primaryCredReuseBlocked {
 		return protocol.EmailAccountDTO{}, httpx.NewError(
 			http.StatusBadRequest,
 			protocol.ErrValidation,
 			httpx.LocaleText(ctx, "修改邮箱、用户名、服务器配置或允许内网访问后请重新输入密码", "Please re-enter your password after changing email address, username, server endpoints, or private network access"),
 		)
 	}
-	// Guard independent SMTP credential reuse as well.
-	if sendEnabled && cur.SMTPPasswordEnc != "" && !smtpPasswordChanged {
-		smtpChanged := !sameSMTPEndpoint(cur, creds) || !strings.EqualFold(strings.TrimSpace(cur.SMTPUsername), creds.SMTPUsername)
-		if smtpChanged || privateIPElevated {
+	// Guard independent SMTP credential reuse regardless of send_enabled to prevent 2-step host/policy tampering while send_enabled=false.
+	if cur.SMTPPasswordEnc != "" && !smtpPasswordChanged && !clearSMTPPassword {
+		if smtpEndpointChanged || smtpUsernameChanged || privateIPElevated {
 			return protocol.EmailAccountDTO{}, httpx.NewError(
 				http.StatusBadRequest,
 				protocol.ErrValidation,
@@ -671,6 +696,9 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	}
 	smtpPasswordEnc := cur.SMTPPasswordEnc
 	plainSMTPPassword := ""
+	if clearSMTPPassword && !smtpPasswordChanged {
+		smtpPasswordEnc = ""
+	}
 	if smtpPasswordChanged {
 		plainSMTPPassword = *req.SMTPPassword
 		enc, encErr := config.EncryptSecret(s.secretKey, plainSMTPPassword)
@@ -702,9 +730,15 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 		}
 	}
 
-	// P2-4: Verify connectivity before persisting credential/endpoint changes or recovering to connected.
+	// P2-4 & R2-P1-2: Verify connectivity before persisting credential/endpoint changes, re-enabling send,
+	// or recovering an error/needs_reauth/disabled account back to connected.
+	recoveringUnhealthy := cur.Status == protocol.EmailAccountStatusError || cur.Status == protocol.EmailAccountStatusNeedsReauth
+	reenablingDisabled := cur.Status == protocol.EmailAccountStatusDisabled && status == protocol.EmailAccountStatusConnected
 	needsConnectivityCheck := status != protocol.EmailAccountStatusDisabled &&
-		(passwordChanged || smtpPasswordChanged || endpointOrIdentityChanged || privateIPElevated || (sendEnabled && !cur.SendEnabled))
+		(passwordChanged || smtpPasswordChanged || clearSMTPPassword ||
+			imapOrIdentityChanged || smtpEndpointChanged || smtpUsernameChanged ||
+			privateIPElevated || (sendEnabled && !cur.SendEnabled) ||
+			recoveringUnhealthy || reenablingDisabled)
 	if needsConnectivityCheck {
 		if plainPassword == "" {
 			dec, decErr := config.DecryptSecret(s.secretKey, passwordEnc)
@@ -734,12 +768,13 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	}
 
 	disabling := status == protocol.EmailAccountStatusDisabled && cur.Status != protocol.EmailAccountStatusDisabled
+	disablingSend := cur.SendEnabled && !creds.SendEnabled
 	var (
 		updated           store.UserEmailAccount
 		canceledApprovals []store.ToolApproval
 	)
 	err = s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
-		if disabling {
+		if disabling || disablingSend {
 			uid := userID
 			rows, cErr := tx.CancelPendingToolApprovalsBySourceKey(txCtx, &uid, "email:"+acctID, s.now())
 			if cErr != nil {

@@ -356,9 +356,6 @@ public struct ConnectionsSheet: View {
                                     if account.isDefault {
                                         capabilityPill(FairyL10n.string("connections.email.default_badge", locale: localeCode))
                                     }
-                                    if !account.sendEnabled {
-                                        capabilityPill(FairyL10n.string("connections.email.receive_only_badge", locale: localeCode))
-                                    }
                                     if account.allowPrivateIP {
                                         capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
                                     }
@@ -369,7 +366,7 @@ public struct ConnectionsSheet: View {
                                             .fill(emailStatusColor(account.status))
                                             .frame(width: 6, height: 6)
                                     }
-                                    Text(emailAccountSubtitle(account))
+                                    Text(Self.emailAccountSubtitle(account, locale: localeCode))
                                         .font(.system(size: 12))
                                         .foregroundStyle(emailStatusForeground(account.status))
                                         .lineLimit(1)
@@ -380,15 +377,45 @@ public struct ConnectionsSheet: View {
                         }
                         .buttonStyle(.plain)
 
-                        Button(FairyL10n.string("connections.custom.test", locale: localeCode)) {
-                            Task { await testEmailAccount(account) }
-                        }
-                        .font(.system(size: 12.5, weight: .medium))
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .fixedSize()
+                        Toggle(
+                            account.emailAddress,
+                            isOn: Binding(
+                                get: { account.status != .disabled },
+                                set: { enabled in
+                                    Task { await toggleEmailAccount(account, enabled: enabled) }
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .accessibilityLabel(account.emailAddress)
+
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(MonochromeTokens.inkMuted)
                     }
                     .padding(.vertical, 2)
+                    .contextMenu {
+                        Button(FairyL10n.string("connections.email.test", locale: localeCode)) {
+                            Task { await testEmailAccount(account) }
+                        }
+                        Button(FairyL10n.string("connections.email.edit_title", locale: localeCode)) {
+                            editingEmail = account
+                        }
+                        if !account.isDefault {
+                            Button(FairyL10n.string("connections.email.set_default", locale: localeCode)) {
+                                Task { await setDefaultEmailAccount(account) }
+                            }
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            pendingDeleteEmail = account
+                        } label: {
+                            Label(
+                                FairyL10n.string("connections.email.delete_action", locale: localeCode),
+                                systemImage: "trash"
+                            )
+                        }
+                    }
                     .swipeActions(edge: .trailing) {
                         Button(role: .destructive) {
                             pendingDeleteEmail = account
@@ -428,22 +455,31 @@ public struct ConnectionsSheet: View {
         }
     }
 
-    private func emailAccountSubtitle(_ account: EmailAccountDTO) -> String {
-        let statusLabel: String
+    public static func emailToggleUpdateRequest(enabled: Bool) -> UpdateEmailAccountRequest {
+        UpdateEmailAccountRequest(status: enabled ? .connected : .disabled)
+    }
+
+    public static func emailAccountSubtitle(_ account: EmailAccountDTO, locale: String) -> String {
+        var parts: [String] = []
+        if let secondary = account.secondarySubtitle {
+            parts.append(secondary)
+        }
         switch account.status {
         case .connected:
-            statusLabel = FairyL10n.string("connections.email.status.connected", locale: localeCode)
+            if parts.isEmpty {
+                parts.append(FairyL10n.string("connections.email.status.connected", locale: locale))
+            }
         case .needsReauth:
-            statusLabel = FairyL10n.string("connections.email.status.needs_reauth", locale: localeCode)
+            parts.append(FairyL10n.string("connections.email.status.needs_reauth", locale: locale))
         case .error:
-            statusLabel = FairyL10n.string("connections.email.status.error", locale: localeCode)
+            parts.append(FairyL10n.string("connections.email.status.error", locale: locale))
         case .disabled, .unknown:
-            statusLabel = FairyL10n.string("connections.email.status.disabled", locale: localeCode)
+            parts.append(FairyL10n.string("connections.email.status.disabled", locale: locale))
         }
-        if let secondary = account.secondarySubtitle {
-            return "\(secondary) · \(statusLabel)"
+        if account.status != .disabled && !account.sendEnabled {
+            parts.append(FairyL10n.string("connections.email.receive_only_badge", locale: locale))
         }
-        return statusLabel
+        return parts.joined(separator: " · ")
     }
 
     // MARK: - Section 2: Shared Tools
@@ -836,6 +872,37 @@ public struct ConnectionsSheet: View {
                 FairyHaptics.error()
                 setStatus(res.message ?? FairyL10n.string("connections.email.test_failed", locale: localeCode), isError: true)
             }
+            await load()
+        } catch {
+            FairyHaptics.error()
+            setStatus(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
+        }
+    }
+
+    private func toggleEmailAccount(_ account: EmailAccountDTO, enabled: Bool) async {
+        guard let client = session.apiClient else { return }
+        do {
+            _ = try await client.updateEmailAccount(
+                id: account.id,
+                Self.emailToggleUpdateRequest(enabled: enabled)
+            )
+            FairyHaptics.light()
+            await load()
+        } catch {
+            FairyHaptics.error()
+            setStatus(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
+            await load()
+        }
+    }
+
+    private func setDefaultEmailAccount(_ account: EmailAccountDTO) async {
+        guard let client = session.apiClient else { return }
+        do {
+            _ = try await client.updateEmailAccount(
+                id: account.id,
+                UpdateEmailAccountRequest(isDefault: true)
+            )
+            FairyHaptics.success()
             await load()
         } catch {
             FairyHaptics.error()

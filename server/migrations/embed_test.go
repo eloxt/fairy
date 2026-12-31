@@ -1234,6 +1234,7 @@ func TestEmbeddedMigration0030V43EmailAccountsAndAutomations(t *testing.T) {
 			t.Errorf("0030_v43_email_accounts_and_automations.sql must not contain %q", forbidden)
 		}
 	}
+	normalized := strings.Join(strings.Fields(sql), " ")
 	required := []string{
 		"CREATE TABLE IF NOT EXISTS user_email_accounts",
 		"uq_user_email_accounts_user_addr",
@@ -1255,9 +1256,15 @@ func TestEmbeddedMigration0030V43EmailAccountsAndAutomations(t *testing.T) {
 		"current_schema()::regnamespace",
 		"'email_policy'",
 		"ON CONFLICT (key) DO NOTHING",
+		"send_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+		"smtp_username TEXT NOT NULL DEFAULT ''",
+		"smtp_password_enc TEXT NOT NULL DEFAULT ''",
+		"'unknown'",
+		"'gmail'", "'icloud'", "'outlook'", "'qq'", "'qq_exmail'", "'netease_163'", "'netease_126'",
+		"'netease_yeah'", "'netease_qiye'", "'aliyun'", "'feishu'", "'sina'", "'fastmail'", "'custom'",
 	}
 	for _, needle := range required {
-		if !strings.Contains(sql, needle) {
+		if !strings.Contains(normalized, needle) {
 			t.Errorf("0030_v43_email_accounts_and_automations.sql missing expected fragment: %s", needle)
 		}
 	}

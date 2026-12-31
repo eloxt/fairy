@@ -17,6 +17,7 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
     public let smtpTLSMode: EmailTLSMode
     public let smtpUsername: String
     public let smtpPassword: String
+    public let clearSMTPPassword: Bool
     public let allowPrivateIP: Bool
     public let isDefault: Bool
 
@@ -35,6 +36,7 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
         smtpTLSMode: EmailTLSMode,
         smtpUsername: String = "",
         smtpPassword: String = "",
+        clearSMTPPassword: Bool = false,
         allowPrivateIP: Bool,
         isDefault: Bool
     ) {
@@ -52,6 +54,7 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
         self.smtpTLSMode = smtpTLSMode
         self.smtpUsername = smtpUsername
         self.smtpPassword = smtpPassword
+        self.clearSMTPPassword = clearSMTPPassword
         self.allowPrivateIP = allowPrivateIP
         self.isDefault = isDefault
     }
@@ -93,7 +96,8 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
             smtpPort: sendEnabled ? (smtpPort > 0 ? smtpPort : nil) : 0,
             smtpTLSMode: smtpTLSMode,
             smtpUsername: sendEnabled ? smtpUsername : "",
-            smtpPassword: sendEnabled && !smtpPassword.isEmpty ? smtpPassword : nil,
+            smtpPassword: (sendEnabled && !clearSMTPPassword && !smtpPassword.isEmpty) ? smtpPassword : nil,
+            clearSMTPPassword: clearSMTPPassword ? true : nil,
             allowPrivateIP: allowPrivateIP,
             isDefault: isDefault
         )
@@ -151,12 +155,12 @@ public struct EmailAccountEditorSheetView: View {
     @State private var smtpTLSMode: EmailTLSMode
     @State private var smtpUsername: String
     @State private var smtpPassword: String = ""
+    @State private var clearSMTPPassword: Bool = false
     @State private var isSMTPPasswordVisible: Bool = false
     @State private var allowPrivateIP: Bool
     @State private var isDefault: Bool
     @State private var showAdvanced: Bool
     @State private var presetGuard: EmailFormPresetGuard
-    @State private var isApplyingPresetProgrammatically: Bool = false
 
     @State private var isSubmitting: Bool = false
     @State private var errorMessage: String?
@@ -181,24 +185,56 @@ public struct EmailAccountEditorSheetView: View {
 
         let initialPreset = effectivePresets.first(where: { $0.presetID == (existingAccount?.providerPreset ?? "gmail") })
             ?? effectivePresets[0]
-        _selectedPresetID = State(initialValue: existingAccount?.providerPreset ?? initialPreset.presetID)
+        let initialPresetID = existingAccount?.providerPreset ?? initialPreset.presetID
+        let initialIMAPHost = existingAccount?.imapHost ?? initialPreset.imapHost
+        let initialIMAPPort = String(existingAccount?.imapPort ?? initialPreset.imapPort)
+        let initialIMAPTLS = existingAccount?.imapTLSMode ?? initialPreset.imapTLSMode
+        let initialSMTPHost = existingAccount?.smtpHost ?? initialPreset.smtpHost
+        let initialSMTPPortNum = existingAccount?.smtpPort ?? initialPreset.smtpPort
+        let initialSMTPPort = initialSMTPPortNum > 0 ? String(initialSMTPPortNum) : String(initialPreset.smtpPort)
+        let initialSMTPTLS = existingAccount?.smtpTLSMode ?? initialPreset.smtpTLSMode
+
+        _selectedPresetID = State(initialValue: initialPresetID)
         _emailAddress = State(initialValue: existingAccount?.emailAddress ?? "")
         _displayName = State(initialValue: existingAccount?.displayName ?? "")
         _username = State(initialValue: existingAccount?.username ?? "")
         _sendEnabled = State(initialValue: existingAccount?.sendEnabled ?? true)
-        _imapHost = State(initialValue: existingAccount?.imapHost ?? initialPreset.imapHost)
-        _imapPort = State(initialValue: String(existingAccount?.imapPort ?? initialPreset.imapPort))
-        _imapTLSMode = State(initialValue: existingAccount?.imapTLSMode ?? initialPreset.imapTLSMode)
-        _smtpHost = State(initialValue: existingAccount?.smtpHost ?? initialPreset.smtpHost)
-        let initialSMTPPort = existingAccount?.smtpPort ?? initialPreset.smtpPort
-        _smtpPort = State(initialValue: initialSMTPPort > 0 ? String(initialSMTPPort) : String(initialPreset.smtpPort))
-        _smtpTLSMode = State(initialValue: existingAccount?.smtpTLSMode ?? initialPreset.smtpTLSMode)
+        _imapHost = State(initialValue: initialIMAPHost)
+        _imapPort = State(initialValue: initialIMAPPort)
+        _imapTLSMode = State(initialValue: initialIMAPTLS)
+        _smtpHost = State(initialValue: initialSMTPHost)
+        _smtpPort = State(initialValue: initialSMTPPort)
+        _smtpTLSMode = State(initialValue: initialSMTPTLS)
         _smtpUsername = State(initialValue: existingAccount?.smtpUsername ?? "")
         _allowPrivateIP = State(initialValue: existingAccount?.allowPrivateIP ?? false)
         _isDefault = State(initialValue: existingAccount?.isDefault ?? false)
         let hasCustomSMTPAuth = (existingAccount?.smtpUsername?.isEmpty == false) || (existingAccount?.hasSMTPPassword == true)
         _showAdvanced = State(initialValue: (existingAccount?.providerPreset ?? "") == "custom" || hasCustomSMTPAuth)
-        _presetGuard = State(initialValue: EmailFormPresetGuard(isEditingExisting: existingAccount != nil))
+        _presetGuard = State(
+            initialValue: EmailFormPresetGuard(
+                isEditingExisting: existingAccount != nil,
+                initialPresetID: initialPresetID,
+                initialSnapshot: EmailFormPresetGuard.ServerSnapshot(
+                    imapHost: initialIMAPHost,
+                    imapPort: initialIMAPPort,
+                    imapTLSMode: initialIMAPTLS,
+                    smtpHost: initialSMTPHost,
+                    smtpPort: initialSMTPPort,
+                    smtpTLSMode: initialSMTPTLS
+                )
+            )
+        )
+    }
+
+    private var currentServerSnapshot: EmailFormPresetGuard.ServerSnapshot {
+        EmailFormPresetGuard.ServerSnapshot(
+            imapHost: imapHost,
+            imapPort: imapPort,
+            imapTLSMode: imapTLSMode,
+            smtpHost: smtpHost,
+            smtpPort: smtpPort,
+            smtpTLSMode: smtpTLSMode
+        )
     }
 
     private var activePreset: EmailProviderPresetDTO? {
@@ -284,9 +320,9 @@ public struct EmailAccountEditorSheetView: View {
                         }
                     }
                     .onChange(of: selectedPresetID) { _, newValue in
-                        guard !isApplyingPresetProgrammatically else { return }
-                        presetGuard.recordUserPresetSelection(presetID: newValue)
-                        applyPreset(id: newValue)
+                        if presetGuard.handlePresetSelectionChange(newPresetID: newValue) {
+                            applyPreset(id: newValue)
+                        }
                     }
 
                     TextField(l10n.localized("connections.email.address"), text: $emailAddress)
@@ -297,10 +333,8 @@ public struct EmailAccountEditorSheetView: View {
                                 currentPresetID: selectedPresetID,
                                 from: presets
                             ) {
-                                isApplyingPresetProgrammatically = true
                                 selectedPresetID = inferred.presetID
                                 applyPreset(id: inferred.presetID)
-                                isApplyingPresetProgrammatically = false
                             }
                         }
 
@@ -356,30 +390,24 @@ public struct EmailAccountEditorSheetView: View {
                             TextField(l10n.localized("connections.email.imap_host"), text: $imapHost)
                                 .textFieldStyle(.roundedBorder)
                                 .onChange(of: imapHost) { _, _ in
-                                    if !isApplyingPresetProgrammatically {
-                                        presetGuard.recordManualAdvancedServerEdit()
-                                    }
+                                    presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                                 }
                             TextField(l10n.localized("connections.email.imap_port"), text: $imapPort)
                                 .textFieldStyle(.roundedBorder)
                                 .monospacedDigit()
                                 .frame(width: 72)
                                 .onChange(of: imapPort) { _, _ in
-                                    if !isApplyingPresetProgrammatically {
-                                        presetGuard.recordManualAdvancedServerEdit()
-                                    }
+                                    presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                                 }
                         }
 
-                        Picker(l10n.localized("connections.email.tls_mode") + " (IMAP)", selection: $imapTLSMode) {
+                        Picker(l10n.localized("connections.email.imap_tls"), selection: $imapTLSMode) {
                             Text("TLS").tag(EmailTLSMode.tls)
                             Text("STARTTLS").tag(EmailTLSMode.starttls)
                         }
                         .pickerStyle(.segmented)
                         .onChange(of: imapTLSMode) { _, _ in
-                            if !isApplyingPresetProgrammatically {
-                                presetGuard.recordManualAdvancedServerEdit()
-                            }
+                            presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                         }
 
                         if sendEnabled {
@@ -387,30 +415,24 @@ public struct EmailAccountEditorSheetView: View {
                                 TextField(l10n.localized("connections.email.smtp_host"), text: $smtpHost)
                                     .textFieldStyle(.roundedBorder)
                                     .onChange(of: smtpHost) { _, _ in
-                                        if !isApplyingPresetProgrammatically {
-                                            presetGuard.recordManualAdvancedServerEdit()
-                                        }
+                                        presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                                     }
                                 TextField(l10n.localized("connections.email.smtp_port"), text: $smtpPort)
                                     .textFieldStyle(.roundedBorder)
                                     .monospacedDigit()
                                     .frame(width: 72)
                                     .onChange(of: smtpPort) { _, _ in
-                                        if !isApplyingPresetProgrammatically {
-                                            presetGuard.recordManualAdvancedServerEdit()
-                                        }
+                                        presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                                     }
                             }
 
-                            Picker(l10n.localized("connections.email.tls_mode") + " (SMTP)", selection: $smtpTLSMode) {
+                            Picker(l10n.localized("connections.email.smtp_tls"), selection: $smtpTLSMode) {
                                 Text("TLS").tag(EmailTLSMode.tls)
                                 Text("STARTTLS").tag(EmailTLSMode.starttls)
                             }
                             .pickerStyle(.segmented)
                             .onChange(of: smtpTLSMode) { _, _ in
-                                if !isApplyingPresetProgrammatically {
-                                    presetGuard.recordManualAdvancedServerEdit()
-                                }
+                                presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                             }
 
                             TextField(l10n.localized("connections.email.smtp_username"), text: $smtpUsername)
@@ -429,6 +451,11 @@ public struct EmailAccountEditorSheetView: View {
                                                 .textFieldStyle(.roundedBorder)
                                         }
                                     }
+                                    .onChange(of: smtpPassword) { _, newValue in
+                                        if !newValue.isEmpty {
+                                            clearSMTPPassword = false
+                                        }
+                                    }
 
                                     Button {
                                         isSMTPPasswordVisible.toggle()
@@ -440,6 +467,15 @@ public struct EmailAccountEditorSheetView: View {
                                     }
                                     .buttonStyle(.borderless)
                                 }
+                            }
+
+                            if existingAccount?.hasSMTPPassword == true {
+                                Toggle(l10n.localized("connections.email.clear_smtp_password"), isOn: $clearSMTPPassword)
+                                    .onChange(of: clearSMTPPassword) { _, newValue in
+                                        if newValue {
+                                            smtpPassword = ""
+                                        }
+                                    }
                             }
                         }
 
@@ -474,9 +510,10 @@ public struct EmailAccountEditorSheetView: View {
                         onDelete(existingAccount)
                     } label: {
                         Text(l10n.localized("connections.email.delete_action"))
+                            .font(FairyTheme.Typography.body13Medium)
                             .foregroundStyle(FairyTheme.semanticDanger)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderless)
                     .controlSize(.regular)
                     .disabled(isSubmitting)
                 }
@@ -545,7 +582,8 @@ public struct EmailAccountEditorSheetView: View {
             smtpPort: sendEnabled ? (Int(smtpPort) ?? 465) : 0,
             smtpTLSMode: smtpTLSMode,
             smtpUsername: sendEnabled ? smtpUsername.trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            smtpPassword: sendEnabled ? smtpPassword : "",
+            smtpPassword: (sendEnabled && !clearSMTPPassword) ? smtpPassword : "",
+            clearSMTPPassword: clearSMTPPassword,
             allowPrivateIP: allowPrivateIP,
             isDefault: isDefault
         )
@@ -553,8 +591,6 @@ public struct EmailAccountEditorSheetView: View {
 
     private func applyPreset(id: String) {
         guard let preset = presets.first(where: { $0.presetID == id }) else { return }
-        isApplyingPresetProgrammatically = true
-        defer { isApplyingPresetProgrammatically = false }
         if id == "custom" {
             showAdvanced = true
         }
@@ -568,6 +604,13 @@ public struct EmailAccountEditorSheetView: View {
         }
         smtpPort = String(preset.smtpPort)
         smtpTLSMode = preset.smtpTLSMode
+        presetGuard.recordProgrammaticPresetApply(presetID: id, snapshot: currentServerSnapshot)
+    }
+
+    /// Pure submit coordinator: creating a new account relies on `createEmailAccount(skipTest: false)`
+    /// for a single IMAP+SMTP handshake (matching iOS) instead of double-testing via `/test` + `/create`.
+    public static func shouldPreTestBeforeSave(existingAccount: EmailAccountDTO?, submission: EmailAccountFormSubmission) -> Bool {
+        existingAccount != nil && !submission.clearSMTPPassword
     }
 
     private func testAndSave() async {
@@ -576,16 +619,18 @@ public struct EmailAccountEditorSheetView: View {
         defer { isSubmitting = false }
 
         let submission = buildSubmission()
-        let testResult = await onTest(submission)
-        switch testResult {
-        case .success(let resp):
-            guard resp.ok else {
-                errorMessage = resp.message ?? l10n.localized("connections.email.test_failed")
+        if Self.shouldPreTestBeforeSave(existingAccount: existingAccount, submission: submission) {
+            let testResult = await onTest(submission)
+            switch testResult {
+            case .success(let resp):
+                guard resp.ok else {
+                    errorMessage = resp.message ?? l10n.localized("connections.email.test_failed")
+                    return
+                }
+            case .failure(let err):
+                errorMessage = FairyErrorLocalizer.localize(err, locale: l10n.resolvedBundleCode)
                 return
             }
-        case .failure(let err):
-            errorMessage = FairyErrorLocalizer.localize(err, locale: l10n.resolvedBundleCode)
-            return
         }
 
         if let err = await onSave(submission) {

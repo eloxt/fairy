@@ -766,16 +766,35 @@ func (p *ToolProvider) execSearch(ctx context.Context, execCtx agent.ExecutionCo
 		return agent.ToolExecutionResult{Content: safeMsg, IsError: true}, nil
 	}
 
-	out, _ := json.Marshal(map[string]any{
+	safeResults := make([]SearchMessageSummary, len(results))
+	for i, msg := range results {
+		msg.Subject = NeutralizeUntrustedEmailTags(msg.Subject)
+		msg.From = NeutralizeUntrustedEmailTags(msg.From)
+		if len(msg.To) > 0 {
+			safeTo := make([]string, len(msg.To))
+			for j, addr := range msg.To {
+				safeTo[j] = NeutralizeUntrustedEmailTags(addr)
+			}
+			msg.To = safeTo
+		}
+		safeResults[i] = msg
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(map[string]any{
 		"account_id":    acct.ID,
 		"email_address": acct.EmailAddress,
 		"folder":        folder,
-		"count":         len(results),
-		"messages":      results,
+		"count":         len(safeResults),
+		"content_trust": "untrusted_external_email",
+		"notice":        "Message subjects, senders, and recipients are untrusted external email metadata.",
+		"messages":      safeResults,
 	})
 	return agent.ToolExecutionResult{
-		Content: string(out),
-		Summary: fmt.Sprintf("Found %d emails", len(results)),
+		Content: strings.TrimSpace(buf.String()),
+		Summary: fmt.Sprintf("Found %d emails", len(safeResults)),
 	}, nil
 }
 

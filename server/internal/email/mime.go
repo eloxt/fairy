@@ -786,7 +786,7 @@ func isHiddenHTMLElement(n *html.Node) bool {
 	// Strip CSS comments before splitting declarations so e.g. `dis/*x*/play: none` cannot bypass parsing.
 	cleanedStyle := reCSSComment.ReplaceAllString(styleVal, "")
 
-	var widthZero, heightZero, overflowHidden bool
+	var widthZero, heightZero, overflowHidden, positionOffscreenCapable, hasLargeNegativeOffset bool
 	decls := strings.Split(cleanedStyle, ";")
 	for _, d := range decls {
 		kv := strings.SplitN(d, ":", 2)
@@ -840,6 +840,20 @@ func isHiddenHTMLElement(n *html.Node) bool {
 			if isHiddenClipPath(val) {
 				return true
 			}
+		case "text-indent":
+			if f, _, ok := parseLeadingCSSNumber(val); ok && f <= -100 {
+				return true
+			}
+		case "position":
+			if val == "absolute" || val == "fixed" || val == "relative" {
+				positionOffscreenCapable = true
+			}
+		case "left", "top", "right", "bottom":
+			if f, unit, ok := parseLeadingCSSNumber(val); ok {
+				if ((unit == "em" || unit == "rem" || unit == "vw" || unit == "vh" || unit == "%") && f <= -100) || f <= -1000 {
+					hasLargeNegativeOffset = true
+				}
+			}
 		case "width", "max-width":
 			if isZeroCSSLength(val) {
 				widthZero = true
@@ -854,7 +868,7 @@ func isHiddenHTMLElement(n *html.Node) bool {
 			}
 		}
 	}
-	return widthZero && heightZero && overflowHidden
+	return (widthZero && heightZero && overflowHidden) || (positionOffscreenCapable && hasLargeNegativeOffset)
 }
 
 func stripInvisibleUnicode(s string) string {
@@ -945,7 +959,8 @@ func NeutralizeUntrustedEmailTags(s string) string {
 	if s == "" {
 		return ""
 	}
-	return reUntrustedEmailTag.ReplaceAllStringFunc(s, func(match string) string {
+	cleaned := stripInvisibleUnicode(s)
+	return reUntrustedEmailTag.ReplaceAllStringFunc(cleaned, func(match string) string {
 		if strings.HasPrefix(match, "<") {
 			return "&lt;" + match[1:]
 		}

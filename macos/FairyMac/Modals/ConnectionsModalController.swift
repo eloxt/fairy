@@ -957,9 +957,6 @@ private struct ConnectionsModalRootView: View {
                                         if account.isDefault {
                                             badgePill(l10n.localized("connections.email.default_badge"))
                                         }
-                                        if !account.sendEnabled {
-                                            badgePill(l10n.localized("connections.email.receive_only_badge"))
-                                        }
                                         if account.allowPrivateIP {
                                             badgePill(l10n.localized("connections.badge.private_network"))
                                         }
@@ -1052,26 +1049,26 @@ private struct ConnectionsModalRootView: View {
     }
 
     private func emailRowSubtitle(for account: EmailAccountDTO) -> String {
-        let statusText: String?
+        var parts: [String] = []
+        if let secondary = account.secondarySubtitle {
+            parts.append(secondary)
+        }
         switch account.status {
         case .connected:
-            statusText = account.secondarySubtitle == nil
-                ? l10n.localized("connections.email.status.connected")
-                : nil
-        case .needsReauth:
-            statusText = l10n.localized("connections.email.status.needs_reauth")
-        case .error:
-            statusText = l10n.localized("connections.email.status.error")
-        case .disabled, .unknown:
-            statusText = l10n.localized("connections.email.status.disabled")
-        }
-        if let secondary = account.secondarySubtitle {
-            if let statusText {
-                return "\(secondary) · \(statusText)"
+            if parts.isEmpty {
+                parts.append(l10n.localized("connections.email.status.connected"))
             }
-            return secondary
+        case .needsReauth:
+            parts.append(l10n.localized("connections.email.status.needs_reauth"))
+        case .error:
+            parts.append(l10n.localized("connections.email.status.error"))
+        case .disabled, .unknown:
+            parts.append(l10n.localized("connections.email.status.disabled"))
         }
-        return statusText ?? l10n.localized("connections.email.status.connected")
+        if account.status != .disabled && !account.sendEnabled {
+            parts.append(l10n.localized("connections.email.receive_only_badge"))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func emailRowSubtitleColor(for status: EmailAccountStatus) -> Color {

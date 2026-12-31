@@ -169,7 +169,7 @@ var builtinPresets = []protocol.EmailProviderPresetDTO{
 		PresetID:    "sina",
 		NameZH:      "新浪邮箱",
 		NameEN:      "Sina Mail",
-		Domains:     []string{"sina.com", "sina.cn"},
+		Domains:     []string{"sina.com", "sina.cn", "vip.sina.com"},
 		IMAPHost:    "imap.sina.com",
 		IMAPPort:    993,
 		IMAPTLSMode: protocol.EmailTLSModeTLS,

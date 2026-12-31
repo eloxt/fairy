@@ -4580,13 +4580,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Removing this account deletes stored credentials, cancels pending send approvals, and pauses {{count}} linked email automation rules."
+            "value": "Removing this account deletes stored credentials, cancels pending send approvals, and permanently deletes {{count}} linked email automation rules. This action cannot be undone."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "移除后将撤销凭据、自动取消待确认发信请求，并同步停用关联的 {{count}} 条邮件自动化规则。"
+            "value": "移除后将撤销凭据、自动取消待确认发信请求，并永久删除关联的 {{count}} 条邮件自动化规则，此操作不可恢复。"
           }
         }
       }
@@ -4818,13 +4818,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Receive only"
+            "value": "Read-only"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅接收"
+            "value": "仅读取"
           }
         }
       }
@@ -5141,13 +5141,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connected (IMAP {{imap_ms}}ms · Receive only)"
+            "value": "Connected (IMAP {{imap_ms}}ms · Read-only)"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "连接成功（IMAP {{imap_ms}}ms · 仅接收）"
+            "value": "连接成功（IMAP {{imap_ms}}ms · 仅读取）"
           }
         }
       }
@@ -9425,7 +9425,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Forward Email"
+            "value": "Forward"
           }
         },
         "zh-Hans": {
@@ -9476,7 +9476,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reply to Email"
+            "value": "Reply"
           }
         },
         "zh-Hans": {
@@ -10520,6 +10520,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "说话时间太短"
+          }
+        }
+      }
+    },
+    "connections.email.imap_tls": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IMAP Security"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "IMAP 加密模式"
+          }
+        }
+      }
+    },
+    "connections.email.smtp_tls": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SMTP Security"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SMTP 加密模式"
+          }
+        }
+      }
+    },
+    "connections.email.clear_smtp_password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear custom SMTP password (reuse primary password)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除独立 SMTP 密码（恢复复用主密码）"
           }
         }
       }

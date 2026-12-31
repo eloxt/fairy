@@ -186,14 +186,14 @@ public struct EmailProviderPresetDTO: Sendable, Codable, Equatable, Identifiable
             authHintEN: "Generate a 16-character App Password in Google Account → Security → 2-Step Verification."
         ),
         EmailProviderPresetDTO(
-            presetID: "icloud", nameZh: "iCloud 邮箱", nameEn: "iCloud Mail", domains: ["icloud.com", "me.com", "mac.com"],
+            presetID: "icloud", nameZh: "iCloud 邮件", nameEn: "iCloud Mail", domains: ["icloud.com", "me.com", "mac.com"],
             imapHost: "imap.mail.me.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpTLSMode: .starttls,
             authHintZH: "请前往 account.apple.com → 登录与安全 → App 专用密码生成专用密码。",
             authHintEN: "Generate an App-Specific Password at account.apple.com → Sign-In and Security."
         ),
         EmailProviderPresetDTO(
-            presetID: "outlook", nameZh: "Outlook / Hotmail", nameEn: "Outlook / Hotmail", domains: ["outlook.com", "hotmail.com", "live.com", "msn.com"],
+            presetID: "outlook", nameZh: "Outlook / Microsoft 365", nameEn: "Outlook / Microsoft 365", domains: ["outlook.com", "hotmail.com", "live.com", "msn.com"],
             imapHost: "outlook.office365.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.office365.com", smtpPort: 587, smtpTLSMode: .starttls,
             authHintZH: "请使用开启 IMAP 后的应用密码或 Microsoft 账户安全凭证。",
@@ -230,7 +230,7 @@ public struct EmailProviderPresetDTO: Sendable, Codable, Equatable, Identifiable
             requiresIMAPID: true
         ),
         EmailProviderPresetDTO(
-            presetID: "netease_yeah", nameZh: "网易 yeah.net 邮箱", nameEn: "NetEase yeah.net Mail", domains: ["yeah.net"],
+            presetID: "netease_yeah", nameZh: "网易 Yeah 邮箱", nameEn: "NetEase Yeah Mail", domains: ["yeah.net"],
             imapHost: "imap.yeah.net", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.yeah.net", smtpPort: 465, smtpTLSMode: .tls,
             authHintZH: "请前往网易 yeah.net 邮箱网页版 → 设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务并填写客户端授权密码。",
@@ -238,7 +238,7 @@ public struct EmailProviderPresetDTO: Sendable, Codable, Equatable, Identifiable
             requiresIMAPID: true
         ),
         EmailProviderPresetDTO(
-            presetID: "netease_qiye", nameZh: "网易企业邮", nameEn: "NetEase Enterprise Mail", domains: [],
+            presetID: "netease_qiye", nameZh: "网易企业邮箱", nameEn: "NetEase Enterprise Mail", domains: [],
             imapHost: "imaphz.qiye.163.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtphz.qiye.163.com", smtpPort: 994, smtpTLSMode: .tls,
             authHintZH: "请前往网易企业邮网页版 → 设置 → 客户端设置 → 生成客户端授权码。",
@@ -274,7 +274,7 @@ public struct EmailProviderPresetDTO: Sendable, Codable, Equatable, Identifiable
             authHintEN: "Create an App Password with Mail (IMAP & SMTP) access in Fastmail Settings → Privacy & Security."
         ),
         EmailProviderPresetDTO(
-            presetID: "custom", nameZh: "自定义 IMAP / SMTP", nameEn: "Custom IMAP / SMTP", domains: [],
+            presetID: "custom", nameZh: "自定义邮箱 (IMAP/SMTP)", nameEn: "Custom IMAP / SMTP", domains: [],
             imapHost: "", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "", smtpPort: 465, smtpTLSMode: .tls,
             authHintZH: "手动填写邮件服务商提供的 IMAP 与 SMTP 主机、端口及加密模式。",
@@ -294,14 +294,84 @@ public struct EmailProviderPresetDTO: Sendable, Codable, Equatable, Identifiable
 }
 
 /// Pure state machine governing automatic preset inference on email address typing.
-/// Guarantees that manual advanced server edits or explicit preset picks are never silently overwritten.
+/// Uses explicit snapshot comparison instead of transient synchronous booleans so
+/// asynchronous SwiftUI `.onChange` callbacks from programmatic preset application
+/// never falsely lock subsequent auto-inference while genuine user edits remain protected.
 public struct EmailFormPresetGuard: Sendable, Equatable {
+    public struct ServerSnapshot: Sendable, Equatable {
+        public var imapHost: String
+        public var imapPort: String
+        public var imapTLSMode: EmailTLSMode
+        public var smtpHost: String
+        public var smtpPort: String
+        public var smtpTLSMode: EmailTLSMode
+
+        public init(
+            imapHost: String,
+            imapPort: String,
+            imapTLSMode: EmailTLSMode,
+            smtpHost: String,
+            smtpPort: String,
+            smtpTLSMode: EmailTLSMode
+        ) {
+            self.imapHost = imapHost
+            self.imapPort = imapPort
+            self.imapTLSMode = imapTLSMode
+            self.smtpHost = smtpHost
+            self.smtpPort = smtpPort
+            self.smtpTLSMode = smtpTLSMode
+        }
+
+        public init(preset: EmailProviderPresetDTO) {
+            self.imapHost = preset.imapHost
+            self.imapPort = String(preset.imapPort)
+            self.imapTLSMode = preset.imapTLSMode
+            self.smtpHost = preset.smtpHost
+            self.smtpPort = String(preset.smtpPort)
+            self.smtpTLSMode = preset.smtpTLSMode
+        }
+    }
+
     public var hasManualPresetSelection: Bool
     public var hasManuallyEditedAdvancedServer: Bool
+    public var lastAppliedPresetID: String?
+    public var lastAppliedServerSnapshot: ServerSnapshot?
 
-    public init(isEditingExisting: Bool) {
+    public init(
+        isEditingExisting: Bool,
+        initialPresetID: String? = nil,
+        initialSnapshot: ServerSnapshot? = nil
+    ) {
         self.hasManualPresetSelection = isEditingExisting
         self.hasManuallyEditedAdvancedServer = isEditingExisting
+        self.lastAppliedPresetID = initialPresetID
+        self.lastAppliedServerSnapshot = initialSnapshot
+    }
+
+    public mutating func recordProgrammaticPresetApply(presetID: String, snapshot: ServerSnapshot) {
+        self.lastAppliedPresetID = presetID
+        self.lastAppliedServerSnapshot = snapshot
+    }
+
+    /// Returns `true` if `newPresetID` is a genuine user picker selection (not an async echo of programmatic apply).
+    @discardableResult
+    public mutating func handlePresetSelectionChange(newPresetID: String) -> Bool {
+        if newPresetID == lastAppliedPresetID {
+            return false
+        }
+        recordUserPresetSelection(presetID: newPresetID)
+        lastAppliedPresetID = newPresetID
+        return true
+    }
+
+    /// Marks manual advanced server edit only when `current` differs from the last programmatically applied snapshot.
+    @discardableResult
+    public mutating func handleServerFieldChange(current: ServerSnapshot) -> Bool {
+        if current == lastAppliedServerSnapshot {
+            return false
+        }
+        recordManualAdvancedServerEdit()
+        return true
     }
 
     public mutating func recordManualAdvancedServerEdit() {
@@ -607,6 +677,7 @@ public struct UpdateEmailAccountRequest: Sendable, Codable, Equatable {
     public let smtpTLSMode: EmailTLSMode?
     public let smtpUsername: String?
     public let smtpPassword: String?
+    public let clearSMTPPassword: Bool?
     public let allowPrivateIP: Bool?
     public let isDefault: Bool?
     public let status: EmailAccountStatus?
@@ -626,6 +697,7 @@ public struct UpdateEmailAccountRequest: Sendable, Codable, Equatable {
         case smtpTLSMode = "smtp_tls_mode"
         case smtpUsername = "smtp_username"
         case smtpPassword = "smtp_password"
+        case clearSMTPPassword = "clear_smtp_password"
         case allowPrivateIP = "allow_private_ip"
         case isDefault = "is_default"
         case status
@@ -646,6 +718,7 @@ public struct UpdateEmailAccountRequest: Sendable, Codable, Equatable {
         smtpTLSMode: EmailTLSMode? = nil,
         smtpUsername: String? = nil,
         smtpPassword: String? = nil,
+        clearSMTPPassword: Bool? = nil,
         allowPrivateIP: Bool? = nil,
         isDefault: Bool? = nil,
         status: EmailAccountStatus? = nil
@@ -664,6 +737,7 @@ public struct UpdateEmailAccountRequest: Sendable, Codable, Equatable {
         self.smtpTLSMode = smtpTLSMode
         self.smtpUsername = smtpUsername
         self.smtpPassword = smtpPassword
+        self.clearSMTPPassword = clearSMTPPassword
         self.allowPrivateIP = allowPrivateIP
         self.isDefault = isDefault
         self.status = status
