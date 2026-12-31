@@ -192,9 +192,9 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 	if !strings.Contains(env0.Data.Template, "## 2. Output (`send_message`) & Status (`<fairy_status>`)") ||
 		!strings.Contains(env0.Data.Template, "## 3. Context, Attachments, Search & Memory") ||
 		!strings.Contains(env0.Data.Template, "**Summary Pointers**") ||
-		env0.Data.SHA256Prefix != "496380ed21e2e790" ||
-		env0.Data.Validation.RuneCount != 6378 {
-		t.Fatalf("initial default template must match V2.21 streamlined English baseline (sha=%s runes=%d)", env0.Data.SHA256Prefix, env0.Data.Validation.RuneCount)
+		env0.Data.SHA256Prefix != "23f575143e643357" ||
+		env0.Data.Validation.RuneCount != 7258 {
+		t.Fatalf("initial default template must match V2.21.1 streamlined English baseline (sha=%s runes=%d)", env0.Data.SHA256Prefix, env0.Data.Validation.RuneCount)
 	}
 
 	// Warm both replica caches at v0.

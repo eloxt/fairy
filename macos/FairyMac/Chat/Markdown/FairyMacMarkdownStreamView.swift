@@ -63,6 +63,10 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     /// (code blocks, tables, or thematic breaks) that should expand to the available width.
     public private(set) var hasFullWidthBlock: Bool = false
 
+    /// Indicates whether the current rendered document consists solely of a single Markdown table
+    /// block (Layer 2 AST confirmation complementing `MarkdownBlockParser.isPureSingleMarkdownTable`).
+    public private(set) var isSingleTableDocument: Bool = false
+
     /// Count of SwiftMath / appearance-driven `MarkdownContent` rebuilds (exposed for tests).
     public private(set) var appearanceRebuildCount: Int = 0
 
@@ -194,6 +198,7 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
             representedParseResult = result
             representedIsDark = effectiveIsDark
             hasFullWidthBlock = Self.containsFullWidthBlock(in: repairedContent.blocks)
+            isSingleTableDocument = Self.isSingleTableOnly(in: repairedContent.blocks)
 
             setContentImmediately(repairedContent, theme: theme)
             self.isStreaming = isStreaming && animates
@@ -230,6 +235,7 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
             representedParseResult = result
             representedIsDark = effectiveIsDark
             hasFullWidthBlock = Self.containsFullWidthBlock(in: repairedContent.blocks)
+            isSingleTableDocument = Self.isSingleTableOnly(in: repairedContent.blocks)
 
             if appearanceChanged {
                 appearanceRebuildCount += 1
@@ -1120,6 +1126,11 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
             }
         }
         return text.string.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func isSingleTableOnly(in blocks: [MarkdownBlockNode]) -> Bool {
+        guard blocks.count == 1, case .table = blocks[0] else { return false }
+        return true
     }
 
     private static func containsFullWidthBlock(in blocks: [MarkdownBlockNode]) -> Bool {

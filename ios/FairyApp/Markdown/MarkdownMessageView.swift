@@ -46,8 +46,15 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
     /// Optional hook used by tests or callers to intercept safe link openings.
     public var onOpenSafeURL: ((URL) -> Void)?
 
-    /// Optional quote-reply callback surfaced in the native `Litext` selection edit menu.
-    public var onQuoteReply: (() -> Void)?
+    /// Optional quote-reply callback surfaced in the native `Litext` selection edit menu
+    /// and the standalone pure-table title-bar context menu.
+    public var onQuoteReply: (() -> Void)? {
+        didSet {
+            if !isSingleTableDocument {
+                hideTableTitleContextMenuStrip()
+            }
+        }
+    }
 
     /// Injectable Reduce Motion provider (defaults to `UIAccessibility.isReduceMotionEnabled`).
     public var reduceMotionProvider: () -> Bool = { UIAccessibility.isReduceMotionEnabled } {
@@ -62,6 +69,10 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
     /// Indicates whether the current rendered document contains full-width embedded blocks
     /// (code blocks, tables, or thematic breaks) that should expand to the available width.
     public private(set) var hasFullWidthBlock: Bool = false
+
+    /// Indicates whether the current rendered document consists solely of a single Markdown table
+    /// block (Layer 2 AST confirmation complementing `MarkdownBlockParser.isPureSingleMarkdownTable`).
+    public private(set) var isSingleTableDocument: Bool = false
 
     /// Count of SwiftMath / appearance-driven `MarkdownContent` rebuilds (exposed for tests).
     public private(set) var appearanceRebuildCount: Int = 0
@@ -81,6 +92,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
     private var hasPendingFinalStreamDelivery: Bool = false
     private var trackedTableViews: [WeakViewBox] = []
     private var tableSheetObserver: TableSheetStyleObserver?
+    private var tableTitleContextMenuView: TableTitleContextMenuHitView?
     private var revealObservation: NSKeyValueObservation?
     private nonisolated(unsafe) var appearanceObserver: NSObjectProtocol?
     private nonisolated(unsafe) var reduceMotionObserver: NSObjectProtocol?
@@ -215,6 +227,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
             representedParseResult = result
             representedUserInterfaceStyle = effectiveStyle
             hasFullWidthBlock = Self.containsFullWidthBlock(in: repairedContent.blocks)
+            isSingleTableDocument = Self.isSingleTableOnly(in: repairedContent.blocks)
 
             setContentImmediately(repairedContent, theme: theme)
             self.isStreaming = isStreaming && animates
@@ -251,6 +264,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
             representedParseResult = result
             representedUserInterfaceStyle = effectiveStyle
             hasFullWidthBlock = Self.containsFullWidthBlock(in: repairedContent.blocks)
+            isSingleTableDocument = Self.isSingleTableOnly(in: repairedContent.blocks)
 
             if styleChanged {
                 appearanceRebuildCount += 1
@@ -310,6 +324,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         super.layoutSubviews()
         trackedScrollView = nearestEnclosingScrollView()
         styleEmbeddedTableViews(in: [])
+        updateTableTitleContextMenuStrip()
         updateTilesAfterListLayout()
     }
 
@@ -390,6 +405,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
 
         super.applyDocument(text, newContextViews: newContextViews, animated: animated)
         styleEmbeddedTableViews(in: newContextViews)
+        updateTableTitleContextMenuStrip()
         spokenTextIsCurrent = false
         updateSpokenText()
 
@@ -514,27 +530,12 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
                 trackedTableViews.append(WeakViewBox(view))
             }
         }
-        trackedTableViews.removeAll { $0.value == nil }
-
-        var candidates: [UIView] = []
-        var seen = Set<ObjectIdentifier>()
-
-        func appendIfTable(_ view: UIView) {
-            guard Self.isTableView(view) else { return }
-            let id = ObjectIdentifier(view)
-            if seen.insert(id).inserted {
-                candidates.append(view)
-            }
+        trackedTableViews.removeAll { box in
+            guard let view = box.value else { return true }
+            return view.superview !== self || view.isHidden
         }
 
-        for box in trackedTableViews {
-            if let table = box.value { appendIfTable(table) }
-        }
-        for subview in subviews {
-            appendIfTable(subview)
-        }
-
-        for tableView in candidates {
+        for tableView in embeddedTableViewsForTesting {
             styleTableView(tableView)
         }
     }
@@ -658,26 +659,88 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         return result
     }
 
-    /// Exposed for tests inspecting inline embedded table views inside this stream view.
+    /// Exposed for tests inspecting inline embedded table views currently mounted and visible
+    /// inside this stream view (strictly excluding offscreen stashed views in `ReusableViewProvider`).
     internal var embeddedTableViewsForTesting: [UIView] {
-        var tables: [UIView] = []
-        var seen = Set<ObjectIdentifier>()
-        for box in trackedTableViews {
-            if let view = box.value, Self.isTableView(view), seen.insert(ObjectIdentifier(view)).inserted {
-                tables.append(view)
-            }
-        }
-        for view in subviews where Self.isTableView(view) {
-            if seen.insert(ObjectIdentifier(view)).inserted {
-                tables.append(view)
-            }
-        }
-        return tables
+        subviews.filter { Self.isTableView($0) && !$0.isHidden }
     }
 
     /// Exposed for tests inspecting inline embedded `TextLabelView` table cells.
     internal var embeddedTableCellLabelsForTesting: [TextLabelView] {
         embeddedTableViewsForTesting.flatMap { Self.tableCellLabels(in: $0, excluding: textLabelView) }
+    }
+
+    /// Exposed for tests verifying the non-scrolling pure-table title-bar context menu strip.
+    internal var tableTitleContextMenuViewForTesting: UIView? {
+        guard let strip = tableTitleContextMenuView, !strip.isHidden else { return nil }
+        return strip
+    }
+
+    /// Exposed for tests inspecting the underlying title-bar hit view even when hidden after reuse.
+    internal var rawTableTitleContextMenuViewForTesting: UIView? {
+        tableTitleContextMenuView
+    }
+
+    /// Exposed for tests verifying localized Copy / Quote Reply menu actions on the pure-table title bar.
+    internal func tableTitleContextMenuForTesting() -> UIMenu? {
+        guard let strip = tableTitleContextMenuView, !strip.isHidden else { return nil }
+        return strip.makeContextMenu()
+    }
+
+    private func hideTableTitleContextMenuStrip() {
+        tableTitleContextMenuView?.isHidden = true
+        tableTitleContextMenuView?.isUserInteractionEnabled = false
+        tableTitleContextMenuView?.frame = .zero
+    }
+
+    private func updateTableTitleContextMenuStrip() {
+        let activeTables = subviews.filter { Self.isTableView($0) && !$0.isHidden }
+        guard isSingleTableDocument,
+              activeTables.count == 1,
+              let tableView = activeTables.first,
+              let scrollView = tableView.subviews.first(where: { $0 is UIScrollView }) else {
+            hideTableTitleContextMenuStrip()
+            return
+        }
+
+        tableView.layoutIfNeeded()
+
+        let controls = tableView.subviews
+            .compactMap { $0 as? UIControl }
+            .filter { !$0.isHidden }
+        let controlsMinX = controls.map(\.frame.minX).min() ?? tableView.bounds.width
+        let barHeight = scrollView.frame.minY
+        let stripWidth = max(0, controlsMinX - 4)
+
+        guard stripWidth >= 24, barHeight >= 16 else {
+            hideTableTitleContextMenuStrip()
+            return
+        }
+
+        let strip: TableTitleContextMenuHitView
+        if let existing = tableTitleContextMenuView {
+            strip = existing
+        } else {
+            let created = TableTitleContextMenuHitView()
+            created.onCopyTable = { [weak self] in
+                guard let self, let markdown = self.representedMarkdown, !markdown.isEmpty else { return }
+                UIPasteboard.general.string = markdown
+                FairyHaptics.selection()
+            }
+            created.quoteReplyProvider = { [weak self] in
+                guard let self, self.isSingleTableDocument else { return nil }
+                return self.onQuoteReply
+            }
+            addSubview(created)
+            tableTitleContextMenuView = created
+            strip = created
+        }
+
+        let localRect = CGRect(x: 0, y: 0, width: stripWidth, height: barHeight)
+        strip.frame = tableView.convert(localRect, to: self)
+        strip.isHidden = false
+        strip.isUserInteractionEnabled = true
+        bringSubviewToFront(strip)
     }
 
     // MARK: - Edit Menu Helpers
@@ -794,6 +857,11 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         return text.string.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func isSingleTableOnly(in blocks: [MarkdownBlockNode]) -> Bool {
+        guard blocks.count == 1, case .table = blocks[0] else { return false }
+        return true
+    }
+
     private static func containsFullWidthBlock(in blocks: [MarkdownBlockNode]) -> Bool {
         for block in blocks {
             switch block {
@@ -852,6 +920,61 @@ private struct WeakViewBox {
     weak var value: UIView?
     init(_ value: UIView) {
         self.value = value
+    }
+}
+
+/// Transparent hit target positioned strictly over the non-control, non-scrolling left region of
+/// a standalone `TableView`'s title bar. Enables native long-press Copy / Quote Reply without
+/// overlapping `Litext` cells or `copyControl` / `expandControl`, while remaining outside the
+/// table's `HorizontalScrollView` so left-swipe-to-reply continues to work on wide tables.
+@MainActor
+private final class TableTitleContextMenuHitView: UIView, UIContextMenuInteractionDelegate {
+    var onCopyTable: (() -> Void)?
+    var quoteReplyProvider: (() -> (() -> Void)?)?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        addInteraction(UIContextMenuInteraction(delegate: self))
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func makeContextMenu() -> UIMenu {
+        let localeCode = FairyLanguageStore.shared.resolvedBundleCode
+        var actions: [UIAction] = [
+            UIAction(
+                title: FairyL10n.string("common.copy", locale: localeCode),
+                image: UIImage(systemName: "doc.on.doc")
+            ) { [weak self] _ in
+                self?.onCopyTable?()
+            },
+        ]
+        if quoteReplyProvider?() != nil {
+            actions.append(
+                UIAction(
+                    title: FairyL10n.string("chat.action.quote", locale: localeCode),
+                    image: UIImage(systemName: "arrowshape.turn.up.left")
+                ) { [weak self] _ in
+                    self?.quoteReplyProvider?()?()
+                }
+            )
+        }
+        return UIMenu(children: actions)
+    }
+
+    func contextMenuInteraction(
+        _ interaction: UIContextMenuInteraction,
+        configurationForMenuAtLocation location: CGPoint
+    ) -> UIContextMenuConfiguration? {
+        guard !isHidden, isUserInteractionEnabled else { return nil }
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            self?.makeContextMenu()
+        }
     }
 }
 

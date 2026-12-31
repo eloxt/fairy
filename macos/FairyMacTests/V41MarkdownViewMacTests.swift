@@ -217,7 +217,7 @@ final class V41MarkdownViewMacTests: XCTestCase {
         XCTAssertEqual(darkLinkHL.a, 0.14, accuracy: 0.01)
 
         // Table tokens
-        XCTAssertEqual(theme.table.cornerRadius, 10, accuracy: 0.01)
+        XCTAssertEqual(theme.table.cornerRadius, 12, accuracy: 0.01)
         XCTAssertEqual(theme.table.borderWidth, 0.5, accuracy: 0.01)
         XCTAssertEqual(FairyTheme.hexString(of: theme.table.headerBackgroundColor, dark: false), "#EFEFEF")
         XCTAssertEqual(FairyTheme.hexString(of: theme.table.headerBackgroundColor, dark: true), "#272727")

@@ -21,22 +21,27 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 	if len(res.SHA256Prefix) != 16 {
 		t.Fatalf("expected 16-char sha256 prefix, got %q", res.SHA256Prefix)
 	}
-	if res.SHA256Prefix != "496380ed21e2e790" {
-		t.Fatalf("DefaultSystemPromptTemplate SHA256 prefix mismatch: got %q want %q", res.SHA256Prefix, "496380ed21e2e790")
+	if res.SHA256Prefix != "23f575143e643357" {
+		t.Fatalf("DefaultSystemPromptTemplate SHA256 prefix mismatch: got %q want %q", res.SHA256Prefix, "23f575143e643357")
 	}
-	if res.RuneCount != 6378 {
-		t.Fatalf("DefaultSystemPromptTemplate rune count mismatch: got %d want 6378", res.RuneCount)
+	if res.RuneCount != 7258 {
+		t.Fatalf("DefaultSystemPromptTemplate rune count mismatch: got %d want 7258", res.RuneCount)
+	}
+	if len(DefaultSystemPromptTemplate) != 7264 {
+		t.Fatalf("DefaultSystemPromptTemplate UTF-8 byte count mismatch: got %d want 7264", len(DefaultSystemPromptTemplate))
 	}
 	if res.RuneCount != utf8.RuneCountInString(DefaultSystemPromptTemplate) {
 		t.Fatalf("rune count mismatch: got %d want %d", res.RuneCount, utf8.RuneCountInString(DefaultSystemPromptTemplate))
 	}
-	// Verify key Appendix A phrases & all 3 default placeholders appear.
+	// Verify key Appendix A & V2.21.1 Standalone Markdown Tables phrases & all 3 default placeholders appear.
 	for _, needle := range []string{
 		"You are {{bot_name}}, a warm, sharp, and dependable personal AI assistant.",
 		"## 1. Communication & Core Principles",
 		"without `[1]`/`[2]` citation markers or reference URL lists",
 		"## 2. Output (`send_message`) & Status (`<fairy_status>`)",
-		"Always set `final=true` when a `send_message` call completes your reply",
+		"Always set `final=true` on the **last** `send_message` call that completes your reply",
+		"2. **Standalone Markdown Tables**:",
+		"in its own dedicated `send_message` call containing ONLY the Markdown table itself",
 		"## 3. Context, Attachments, Search & Memory",
 		"Conversation Search (`search_conversations`)",
 		"Summary Pointers",

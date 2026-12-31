@@ -11,6 +11,7 @@ import MarkdownView
 @MainActor
 public final class AssistantBubbleRowView: NSView {
     public static let maxBubbleWidth: CGFloat = 560
+    public static let maxStandaloneTableWidth: CGFloat = MessageScrollController.readingColumnMaxWidth
     public static let bubbleCornerRadius: CGFloat = 16
     public static let bubblePaddingH: CGFloat = 14
     public static let bubblePaddingV: CGFloat = 11
@@ -18,16 +19,30 @@ public final class AssistantBubbleRowView: NSView {
     public let session: AppSessionController
     public private(set) var measuredSize: NSSize = NSSize(width: 240, height: 40)
 
+    /// Authoritative two-layer confirmation that this row renders as a standalone rounded table card
+    /// with the outer gray prose bubble shell and padding stripped.
+    public var isStandaloneTableCard: Bool {
+        currentAllowsStandaloneTableCard
+            && currentReplyToPreview == nil
+            && MarkdownBlockParser.isPureSingleMarkdownTable(currentMarkdown)
+            && markdownStreamView.isSingleTableDocument
+    }
+
     private let bubbleLayerView = FlippedNSView()
     private let markdownStreamView = FairyMacMarkdownStreamView()
+    private var quoteBarView: NSView?
+    private var quoteLabel: NSTextField?
 
     /// Exposed internally for regression tests verifying flipped coordinate ordering and MarkdownView integration.
     var bubbleContainerForTesting: NSView { bubbleLayerView }
     var markdownStreamViewForTesting: FairyMacMarkdownStreamView { markdownStreamView }
+    var quoteLabelForTesting: NSTextField? { quoteLabel }
 
     private var currentMessageID: String = ""
     private var currentMarkdown: String = ""
     private var currentIsStreaming: Bool = false
+    private var currentAllowsStandaloneTableCard: Bool = true
+    private var currentReplyToPreview: QuoteReplyPreviewDTO?
     private var currentLanguageRevision: UInt64 = UInt64.max
     private var lastLayoutMaxWidth: CGFloat = 0
     private var isInSynchronousConfigure: Bool = false
@@ -78,14 +93,26 @@ public final class AssistantBubbleRowView: NSView {
         markdown: String,
         isStreaming: Bool,
         maxWidth: CGFloat,
+        allowsStandaloneTableCard: Bool = true,
+        replyToPreview: QuoteReplyPreviewDTO? = nil,
         precomputedResult: MarkdownParser.ParseResult? = nil,
         onAsyncRelayout: @escaping @MainActor () -> Void
     ) {
         latestOnAsyncRelayout = onAsyncRelayout
 
-        let clampedMax = min(Self.maxBubbleWidth, max(180, maxWidth))
+        let isCandidateStandalone = allowsStandaloneTableCard
+            && replyToPreview == nil
+            && MarkdownBlockParser.isPureSingleMarkdownTable(markdown)
+        let widthCap = isCandidateStandalone ? Self.maxStandaloneTableWidth : Self.maxBubbleWidth
+        let clampedMax = min(widthCap, max(180, maxWidth))
         let langRev = session.languageCoordinator.revision
-        let contentChanged = (currentMessageID != messageID || currentMarkdown != markdown || currentIsStreaming != isStreaming)
+        let contentChanged = (
+            currentMessageID != messageID
+                || currentMarkdown != markdown
+                || currentIsStreaming != isStreaming
+                || currentAllowsStandaloneTableCard != allowsStandaloneTableCard
+                || currentReplyToPreview != replyToPreview
+        )
         let widthChanged = abs(clampedMax - lastLayoutMaxWidth) > 0.5
         let languageChanged = currentLanguageRevision != langRev
 
@@ -96,6 +123,8 @@ public final class AssistantBubbleRowView: NSView {
         currentMessageID = messageID
         currentMarkdown = markdown
         currentIsStreaming = isStreaming
+        currentAllowsStandaloneTableCard = allowsStandaloneTableCard
+        currentReplyToPreview = replyToPreview
         currentLanguageRevision = langRev
         lastLayoutMaxWidth = clampedMax
 
@@ -141,7 +170,8 @@ public final class AssistantBubbleRowView: NSView {
     }
 
     public func relayout(maxWidth: CGFloat) {
-        let clampedMax = min(Self.maxBubbleWidth, max(180, maxWidth))
+        let widthCap = isStandaloneTableCard ? Self.maxStandaloneTableWidth : Self.maxBubbleWidth
+        let clampedMax = min(widthCap, max(180, maxWidth))
         if abs(clampedMax - lastLayoutMaxWidth) <= 0.5, measuredSize.height > 0 {
             return
         }
@@ -234,9 +264,19 @@ public final class AssistantBubbleRowView: NSView {
 
     private func applyAppearanceColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            bubbleLayerView.layer?.backgroundColor = FairyTheme.assistantBubbleNS.cgColor
-            bubbleLayerView.layer?.borderWidth = 0
-            bubbleLayerView.layer?.borderColor = nil
+            if isStandaloneTableCard {
+                bubbleLayerView.layer?.backgroundColor = NSColor.clear.cgColor
+                bubbleLayerView.layer?.cornerRadius = 0
+                bubbleLayerView.layer?.borderWidth = 0
+                bubbleLayerView.layer?.borderColor = nil
+            } else {
+                bubbleLayerView.layer?.backgroundColor = FairyTheme.assistantBubbleNS.cgColor
+                bubbleLayerView.layer?.cornerRadius = Self.bubbleCornerRadius
+                bubbleLayerView.layer?.borderWidth = 0
+                bubbleLayerView.layer?.borderColor = nil
+            }
+            quoteBarView?.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
+            quoteLabel?.textColor = FairyTheme.inkSecondaryNS
         }
     }
 
@@ -244,19 +284,74 @@ public final class AssistantBubbleRowView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             applyAppearanceColors()
 
-            let innerMaxWidth = max(120, maxWidth - Self.bubblePaddingH * 2)
+            let standalone = isStandaloneTableCard
+            let effectiveMaxWidth = standalone
+                ? min(Self.maxStandaloneTableWidth, max(180, maxWidth))
+                : min(Self.maxBubbleWidth, max(180, maxWidth))
+            let padH: CGFloat = standalone ? 0 : Self.bubblePaddingH
+            let padV: CGFloat = standalone ? 0 : Self.bubblePaddingV
+            let innerMaxWidth = max(120, effectiveMaxWidth - padH * 2)
+
+            var cursorY = padV
+            var quoteWidth: CGFloat = 0
+
+            if !standalone, let quote = currentReplyToPreview, !quote.snippet.isEmpty {
+                let bar: NSView
+                if let existing = quoteBarView {
+                    bar = existing
+                } else {
+                    let created = NSView()
+                    created.wantsLayer = true
+                    created.layer?.cornerRadius = 1
+                    bubbleLayerView.addSubview(created)
+                    quoteBarView = created
+                    bar = created
+                }
+                let label: NSTextField
+                if let existing = quoteLabel {
+                    label = existing
+                } else {
+                    let created = NSTextField(labelWithString: "")
+                    created.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+                    created.lineBreakMode = .byTruncatingTail
+                    created.maximumNumberOfLines = 1
+                    bubbleLayerView.addSubview(created)
+                    quoteLabel = created
+                    label = created
+                }
+                bar.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
+                label.textColor = FairyTheme.inkSecondaryNS
+                label.stringValue = quote.snippet
+                label.sizeToFit()
+                let barW: CGFloat = 2
+                let barGap: CGFloat = 7
+                let maxLabelW = max(40, innerMaxWidth - barW - barGap)
+                let labelW = min(maxLabelW, ceil(label.frame.width))
+                let quoteH: CGFloat = 16
+                bar.frame = NSRect(x: padH, y: cursorY + 1, width: barW, height: quoteH - 2)
+                label.frame = NSRect(x: padH + barW + barGap, y: cursorY, width: labelW, height: quoteH)
+                quoteWidth = barW + barGap + labelW
+                cursorY += quoteH + 8
+            } else {
+                quoteBarView?.removeFromSuperview()
+                quoteBarView = nil
+                quoteLabel?.removeFromSuperview()
+                quoteLabel = nil
+            }
+
             let contentSize = markdownStreamView.resolvedSize(for: innerMaxWidth)
             markdownStreamView.frame = NSRect(
-                x: Self.bubblePaddingH,
-                y: Self.bubblePaddingV,
+                x: padH,
+                y: cursorY,
                 width: contentSize.width,
                 height: contentSize.height
             )
             markdownStreamView.layoutSubtreeIfNeeded()
             refreshEmbeddedMarkdownContextViewsAppearance()
 
-            let finalWidth = min(maxWidth, max(64, ceil(contentSize.width) + Self.bubblePaddingH * 2))
-            let finalHeight = max(36, ceil(contentSize.height) + Self.bubblePaddingV * 2)
+            let usedInnerWidth = max(ceil(contentSize.width), quoteWidth)
+            let finalWidth = min(effectiveMaxWidth, max(64, usedInnerWidth + padH * 2))
+            let finalHeight = max(36, ceil(cursorY + contentSize.height + padV))
             bubbleLayerView.frame = NSRect(x: 0, y: 0, width: finalWidth, height: finalHeight)
             measuredSize = NSSize(width: finalWidth, height: finalHeight)
         }
