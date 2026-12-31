@@ -113,6 +113,31 @@ public actor MarkdownPrecomputeActor {
         return parsed
     }
 
+    /// Prewarms settled Markdown messages off the main thread and populates `FairyMacMarkdownCache`
+    /// so subsequent `AssistantBubbleRowView.configure` calls render with zero main-thread parse work.
+    public func prewarmSettled(markdowns: [String]) async {
+        var prepared: [(String, MarkdownParser.ParseResult)] = []
+        prepared.reserveCapacity(markdowns.count)
+        for markdown in markdowns {
+            if Task.isCancelled { return }
+            let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let result = precompute(markdown: markdown, isStreaming: false)
+            prepared.append((markdown, result))
+        }
+        guard !prepared.isEmpty, !Task.isCancelled else { return }
+        await MainActor.run {
+            for (markdown, result) in prepared {
+                FairyMacMarkdownCache.shared.storeSettled(result, for: markdown)
+            }
+        }
+    }
+
+    public func resetStats() {
+        cacheHits = 0
+        cacheMisses = 0
+    }
+
     public func clearCache() async {
         parseCache.removeAll(keepingCapacity: false)
         lruOrder.removeAll(keepingCapacity: false)

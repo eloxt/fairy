@@ -608,7 +608,7 @@ final class V401LiveUXFixesTests: XCTestCase {
         XCTAssertTrue(quickChat.hasEmptySafeAreaRegionsForTesting)
         quickChat.panel.orderOut(nil)
 
-        // P2-2: MarkdownTableMacView.presentExpandSheet() guards against double sheet presentation.
+        // P2-2: FairyMacMarkdownStreamView.presentFirstTableExpandSheet() guards against double sheet presentation.
         let tableWindow = NSWindow(
             contentRect: NSRect(x: -2400, y: 200, width: 960, height: 680),
             styleMask: [.titled, .closable],

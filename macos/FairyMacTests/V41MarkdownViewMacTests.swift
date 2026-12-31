@@ -403,7 +403,7 @@ final class V41MarkdownViewMacTests: XCTestCase {
         var openedURLs: [URL] = []
         streamView.onOpenSafeURL = { openedURLs.append($0) }
         streamView.linkHandler?(.string("javascript:alert(1)"), NSRange(location: 0, length: 4), .zero)
-        streamView.linkHandler?(.string("file:///Users/zane/.ssh/id_rsa"), NSRange(location: 0, length: 4), .zero)
+        streamView.linkHandler?(.string("file:///Users/alice/.ssh/id_rsa"), NSRange(location: 0, length: 4), .zero)
         streamView.linkHandler?(.string("https://fairy.eloxt.cn"), NSRange(location: 0, length: 4), .zero)
         XCTAssertEqual(openedURLs.map(\.absoluteString), ["https://fairy.eloxt.cn"])
     }
@@ -790,12 +790,12 @@ final class V41MarkdownViewMacTests: XCTestCase {
                     botID: bot.id,
                     messageID: "msg-v41-zh-a1",
                     sourceKey: "local:filesystem",
-                    serviceLabel: "Local Workspace",
+                    serviceLabel: "本地工作区",
                     toolName: "filesystem.write_report",
                     humanTitle: "写入 V4.1 验证报告",
                     humanFields: [
-                        ToolApprovalFieldDTO(label: "Path", value: "v4-1-markdownview-macos-report.md"),
-                        ToolApprovalFieldDTO(label: "Format", value: "Markdown"),
+                        ToolApprovalFieldDTO(label: "文件路径", value: "v4-1-macos-report.md"),
+                        ToolApprovalFieldDTO(label: "输出格式", value: "结构化报告"),
                     ],
                     riskLevel: .write,
                     status: .pending
@@ -813,6 +813,536 @@ final class V41MarkdownViewMacTests: XCTestCase {
 
         mainWindow.orderOut(nil)
         mainWC.tearDownWorkspace()
+    }
+
+    // MARK: - 9. P0-1 Two-Layer Link & Image Sanitization (Litext Context-Menu Bypass Defense)
+
+    @MainActor
+    func test09_P0LinkAndImageSanitizationBlocksLitextContextMenuBypass() {
+        let (session, defaults, suite) = makeSession()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let markdown = """
+        Dangerous prose links: [XSS](javascript:alert(1)), [SSH Key](file:///Users/alice/.ssh/id_rsa), [SMB](smb://evil/share), [SSH](ssh://root@host), [Data](data:text/html,<script>alert(1)</script>), and safe [Docs](https://fairy.eloxt.cn/safe).
+
+        Dangerous image: ![Secret Key](file:///Users/alice/.ssh/id_rsa)
+
+        | Vector | Payload |
+        | --- | --- |
+        | JS | [Run](javascript:alert(1)) |
+        | File | [Read](file:///Users/alice/.ssh/id_rsa) |
+        | SMB | [Mount](smb://evil/share) |
+        | SSH | [Shell](ssh://root@host) |
+        | Data | [HTML](data:text/html,hi) |
+        | Image | ![Leak](file:///Users/alice/.ssh/id_rsa) |
+        | Safe | [Fairy](https://fairy.eloxt.cn/safe) |
+        """
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 900, height: 680),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let bubble = AssistantBubbleRowView(session: session)
+        bubble.configure(messageID: "msg-p0-sec", markdown: markdown, isStreaming: false, maxWidth: 540, onAsyncRelayout: {})
+        bubble.frame = NSRect(origin: .zero, size: bubble.measuredSize)
+        window.contentView = bubble
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let streamView = bubble.markdownStreamViewForTesting
+
+        func assertOnlySafeLinks(in attr: NSAttributedString, context: String) -> Int {
+            var safeLinkCount = 0
+            let full = NSRange(location: 0, length: attr.length)
+            attr.enumerateAttribute(.link, in: full, options: []) { value, range, _ in
+                guard let value else { return }
+                let raw: String?
+                if let url = value as? URL {
+                    raw = url.absoluteString
+                } else if let str = value as? String {
+                    raw = str
+                } else {
+                    raw = nil
+                }
+                let text = (attr.string as NSString).substring(with: range)
+                XCTAssertNotNil(
+                    raw.flatMap(FairyMacMarkdownLinkPolicy.validatedURL(from:)),
+                    "Invalid .link attribute leaked in \(context) on text '\(text)': \(String(describing: value))"
+                )
+                safeLinkCount += 1
+            }
+            return safeLinkCount
+        }
+
+        let proseSafeLinks = assertOnlySafeLinks(in: streamView.textLabelView.attributedText, context: "prose")
+        XCTAssertEqual(proseSafeLinks, 1, "Only the single safe HTTPS link should retain .link in prose")
+
+        var tableCellSafeLinks = 0
+        for cellLabel in streamView.embeddedTableCellLabelsForTesting {
+            tableCellSafeLinks += assertOnlySafeLinks(in: cellLabel.attributedText, context: "TableView cell")
+        }
+        XCTAssertEqual(tableCellSafeLinks, 1, "Only the single safe HTTPS link should retain .link in TableView cells")
+
+        guard let tableContents = streamView.firstTableContentsForTesting else {
+            return XCTFail("Expected TableView.contents via Mirror")
+        }
+        var tableContentsSafeLinks = 0
+        for row in tableContents {
+            for cell in row {
+                tableContentsSafeLinks += assertOnlySafeLinks(in: cell, context: "TableView.contents")
+            }
+        }
+        XCTAssertEqual(tableContentsSafeLinks, 1, "Only the single safe HTTPS link should retain .link in TableView.contents")
+
+        // Layer-2 NSAttributedString defense-in-depth directly strips raw dangerous `.link` attributes.
+        let synthetic = NSMutableAttributedString(string: "badURL badStr goodURL")
+        synthetic.addAttributes(
+            [.link: URL(string: "file:///Users/alice/.ssh/id_rsa")!, .underlineStyle: NSUnderlineStyle.single.rawValue],
+            range: NSRange(location: 0, length: 6)
+        )
+        synthetic.addAttributes(
+            [.link: "javascript:alert(1)", .underlineStyle: NSUnderlineStyle.single.rawValue],
+            range: NSRange(location: 7, length: 6)
+        )
+        synthetic.addAttributes(
+            [.link: "https://fairy.eloxt.cn/docs"],
+            range: NSRange(location: 14, length: 7)
+        )
+        let sanitized = FairyMacMarkdownStreamView.applyInlineTypographyStyling(to: synthetic, theme: FairyMacMarkdownTheme.default)
+        XCTAssertNil(sanitized.attribute(.link, at: 0, effectiveRange: nil))
+        XCTAssertNil(sanitized.attribute(.underlineStyle, at: 0, effectiveRange: nil))
+        XCTAssertEqual(sanitized.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor, FairyMacMarkdownTheme.default.colors.body)
+        XCTAssertNil(sanitized.attribute(.link, at: 7, effectiveRange: nil))
+        XCTAssertNotNil(sanitized.attribute(.link, at: 14, effectiveRange: nil))
+
+        window.close()
+    }
+
+    // MARK: - 10. P1-1 Async Streaming Coalesce / Tail-Flush Relayout Callback
+
+    @MainActor
+    func test10_P1AsyncStreamingCoalesceTailFlushTriggersRelayoutWithoutClipping() {
+        let (session, defaults, suite) = makeSession()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 820, height: 800),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let bubble = AssistantBubbleRowView(session: session)
+        bubble.markdownStreamViewForTesting.reduceMotionProvider = { false }
+        window.contentView = bubble
+
+        var asyncRelayoutCount = 0
+        let maxW: CGFloat = 520
+
+        let chunk1 = "Starting streaming response."
+        let chunk2 = chunk1 + "\n\nSecond rapidly coalesced paragraph arriving within 16ms."
+        let finalMarkdown = """
+        \(chunk2)
+
+        Third detailed paragraph added in the final tail chunk so height expands substantially beyond the earlier coalesced frame.
+
+        ```swift
+        func computeChecksum(_ values: [Int]) -> Int {
+            values.reduce(0, +)
+        }
+        ```
+
+        | Stage | Metric | Result |
+        | --- | --- | --- |
+        | Coalesce | Latency | Passed |
+        | Finalize | Layout Height | Synchronized |
+        """
+
+        bubble.configure(messageID: "msg-stream-relayout", markdown: chunk1, isStreaming: true, maxWidth: maxW) {
+            asyncRelayoutCount += 1
+        }
+        pumpRunLoop(0.016)
+        bubble.configure(messageID: "msg-stream-relayout", markdown: chunk2, isStreaming: true, maxWidth: maxW) {
+            asyncRelayoutCount += 1
+        }
+        pumpRunLoop(0.016)
+        bubble.configure(messageID: "msg-stream-relayout", markdown: finalMarkdown, isStreaming: false, maxWidth: maxW) {
+            asyncRelayoutCount += 1
+        }
+
+        // Pump runloop past CoalescingScheduler's 33ms-125ms interval so tail chunk flushes asynchronously.
+        pumpRunLoop(0.35)
+
+        let freshBubble = AssistantBubbleRowView(session: session)
+        freshBubble.configure(messageID: "msg-fresh-ref", markdown: finalMarkdown, isStreaming: false, maxWidth: maxW, onAsyncRelayout: {})
+
+        XCTAssertGreaterThanOrEqual(asyncRelayoutCount, 1, "Async coalesced/tail flush must trigger onAsyncRelayout")
+        XCTAssertEqual(
+            bubble.measuredSize.height,
+            freshBubble.measuredSize.height,
+            accuracy: 1.0,
+            "Streamed bubble height after tail flush must match fresh full render without bottom clipping"
+        )
+
+        window.close()
+    }
+
+    // MARK: - 11. P1-2 Zero-Restart In-App Bilingual Localization for TableTitleLabel & Sheets
+
+    @MainActor
+    func test11_P1ZeroRestartBilingualLocalizationForTablesCodeAndSheets() {
+        let (session, defaults, suite) = makeSession(language: .zhCN)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let shortTableMD = """
+        | 键 | 值 |
+        | --- | --- |
+        | 状态 | 正常 |
+
+        ```
+        let unnamedCodeBlock = 42
+        ```
+        """
+        let longRows = (1...105).map { "| Row \($0) | Value \($0) |" }.joined(separator: "\n")
+        let longTableMD = """
+        | Item | Detail |
+        | --- | --- |
+        \(longRows)
+        """
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 920, height: 720),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+
+        let shortBubble = AssistantBubbleRowView(session: session)
+        shortBubble.configure(messageID: "msg-l10n-short", markdown: shortTableMD, isStreaming: false, maxWidth: 520, onAsyncRelayout: {})
+        shortBubble.frame = NSRect(origin: .zero, size: shortBubble.measuredSize)
+        window.contentView = shortBubble
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let shortStream = shortBubble.markdownStreamViewForTesting
+        XCTAssertEqual(shortStream.firstTableTitleLabelForTesting?.attributedText.string, "表格")
+        XCTAssertEqual(shortStream.firstTableCopyControlForTesting?.toolTip, "复制")
+        XCTAssertEqual(shortStream.firstTableExpandControlForTesting?.toolTip, "展开")
+        XCTAssertEqual(shortStream.firstCodeCopyButtonForTesting?.toolTip, "复制")
+        XCTAssertEqual(shortStream.firstCodeExpandButtonForTesting?.toolTip, "展开")
+
+        // Verify TableSheetWindow header & title in zh-Hans.
+        guard let zhTableSheet = shortStream.presentFirstTableExpandSheet() else {
+            return XCTFail("Expected TableSheetWindow in zh-Hans")
+        }
+        pumpRunLoop(0.08)
+        XCTAssertEqual(zhTableSheet.title, "表格")
+        XCTAssertEqual(findSheetTitleField(in: zhTableSheet)?.stringValue, "表格")
+        window.endSheet(zhTableSheet)
+        pumpRunLoop(0.15)
+
+        // Verify unlabeled CodeSheetWindow header & title in zh-Hans.
+        guard let zhCodeSheet = shortStream.presentFirstCodeExpandSheet() else {
+            return XCTFail("Expected CodeSheetWindow in zh-Hans")
+        }
+        pumpRunLoop(0.08)
+        XCTAssertEqual(zhCodeSheet.title, "代码")
+        XCTAssertEqual(findSheetTitleField(in: zhCodeSheet)?.stringValue, "代码")
+        window.endSheet(zhCodeSheet)
+        pumpRunLoop(0.15)
+
+        // Verify truncated long table title in zh-Hans.
+        let longBubble = AssistantBubbleRowView(session: session)
+        longBubble.configure(messageID: "msg-l10n-long", markdown: longTableMD, isStreaming: false, maxWidth: 520, onAsyncRelayout: {})
+        longBubble.frame = NSRect(origin: .zero, size: longBubble.measuredSize)
+        window.contentView = longBubble
+        window.contentView?.layoutSubtreeIfNeeded()
+        let zhLongTitle = longBubble.markdownStreamViewForTesting.firstTableTitleLabelForTesting?.attributedText.string ?? ""
+        XCTAssertTrue(zhLongTitle.hasPrefix("表格（另有 "), "Expected zh-Hans truncated table title, got: \(zhLongTitle)")
+        XCTAssertTrue(zhLongTitle.hasSuffix(" 行未显示）"), "Expected zh-Hans truncated suffix, got: \(zhLongTitle)")
+
+        // Zero-restart hot-switch to English and re-verify.
+        session.languageCoordinator.setPreference(.en)
+        window.contentView = shortBubble
+        shortBubble.configure(messageID: "msg-l10n-short", markdown: shortTableMD, isStreaming: false, maxWidth: 520, onAsyncRelayout: {})
+        shortBubble.frame = NSRect(origin: .zero, size: shortBubble.measuredSize)
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(shortStream.firstTableTitleLabelForTesting?.attributedText.string, "Table")
+        XCTAssertEqual(shortStream.firstTableCopyControlForTesting?.toolTip, "Copy")
+        XCTAssertEqual(shortStream.firstTableExpandControlForTesting?.toolTip, "Expand")
+
+        guard let enTableSheet = shortStream.presentFirstTableExpandSheet() else {
+            return XCTFail("Expected TableSheetWindow in en")
+        }
+        pumpRunLoop(0.08)
+        XCTAssertEqual(enTableSheet.title, "Table")
+        XCTAssertEqual(findSheetTitleField(in: enTableSheet)?.stringValue, "Table")
+        window.endSheet(enTableSheet)
+        pumpRunLoop(0.15)
+
+        guard let enCodeSheet = shortStream.presentFirstCodeExpandSheet() else {
+            return XCTFail("Expected CodeSheetWindow in en")
+        }
+        pumpRunLoop(0.08)
+        XCTAssertEqual(enCodeSheet.title, "Code")
+        XCTAssertEqual(findSheetTitleField(in: enCodeSheet)?.stringValue, "Code")
+        window.endSheet(enCodeSheet)
+        pumpRunLoop(0.15)
+
+        window.close()
+    }
+
+    // MARK: - 12. P1-3 & P2-2 CodeSheetWindow Monochrome Selection, Real-UI Double-Sheet Guard & Window Coordinator
+
+    @MainActor
+    func test12_P1CodeSheetMonochromeSelectionDoubleSheetGuardAndWindowCoordinator() {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let markdown = """
+        | Col | Val |
+        | --- | --- |
+        | A | 1 |
+
+        ```swift
+        struct Sample { let value = 123 }
+        ```
+        """
+
+        let window = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 920, height: 720),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 700))
+        window.contentView = container
+
+        // Mount 3 bubbles in the same window and verify O(1) window-level observer pair.
+        var bubbles: [AssistantBubbleRowView] = []
+        for idx in 0..<3 {
+            let b = AssistantBubbleRowView(session: session)
+            b.configure(messageID: "msg-coord-\(idx)", markdown: markdown, isStreaming: false, maxWidth: 520, onAsyncRelayout: {})
+            b.frame = NSRect(origin: CGPoint(x: 0, y: CGFloat(idx) * 200), size: b.measuredSize)
+            container.addSubview(b)
+            bubbles.append(b)
+        }
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(
+            FairyMacMarkdownSheetCoordinator.shared.observerPairCount(for: window),
+            1,
+            "Multiple bubbles in one NSWindow must share exactly 1 window-level observer pair"
+        )
+
+        let streamView = bubbles[0].markdownStreamViewForTesting
+        guard let tableExpand = streamView.firstTableExpandControlForTesting,
+              let codeExpand = streamView.firstCodeExpandButtonForTesting else {
+            return XCTFail("Expected real TableView.expandControl and CodeView.expandButton")
+        }
+
+        // 1. Trigger real TableView expandControl TWICE in a row -> only 1 sheet presented, no queued duplicate.
+        XCTAssertTrue(tableExpand.accessibilityPerformPress())
+        XCTAssertFalse(tableExpand.accessibilityPerformPress(), "Second real TableView expand press while sheet active must be blocked")
+        XCTAssertFalse(codeExpand.isEnabled, "CodeView expandButton must be disabled while a sheet is active")
+        guard let firstTableSheet = window.attachedSheet else {
+            return XCTFail("Expected TableSheetWindow attached")
+        }
+        XCTAssertTrue(String(describing: type(of: firstTableSheet)).contains("TableSheetWindow"))
+        window.endSheet(firstTableSheet)
+        pumpRunLoop(0.2)
+        XCTAssertNil(window.attachedSheet, "Ending first TableSheetWindow must not reveal a queued duplicate sheet")
+        XCTAssertTrue(codeExpand.isEnabled, "CodeView expandButton must re-enable after sheet dismissal")
+
+        // 2. Trigger real CodeView expandButton TWICE in a row in Light mode -> monochrome NSTextView selection & no duplicate.
+        codeExpand.performClick(nil)
+        codeExpand.performClick(nil)
+        XCTAssertFalse(codeExpand.isEnabled)
+        pumpRunLoop(0.05)
+        guard let lightCodeSheet = window.attachedSheet else {
+            return XCTFail("Expected CodeSheetWindow in Light mode")
+        }
+        XCTAssertTrue(String(describing: type(of: lightCodeSheet)).contains("CodeSheetWindow"))
+        XCTAssertEqual(lightCodeSheet.appearance?.name, .aqua)
+        if let lightTV = findFirstNSTextView(in: lightCodeSheet),
+           let selColor = lightTV.selectedTextAttributes[.backgroundColor] as? NSColor {
+            let comps = srgbComponents(of: selColor, dark: false)
+            XCTAssertEqual(comps.r, comps.g, accuracy: 0.01)
+            XCTAssertEqual(comps.g, comps.b, accuracy: 0.01)
+            XCTAssertEqual(comps.a, 0.15, accuracy: 0.02)
+        } else {
+            XCTFail("Expected NSTextView with monochrome selectedTextAttributes inside Light CodeSheetWindow")
+        }
+        window.endSheet(lightCodeSheet)
+        pumpRunLoop(0.2)
+        XCTAssertNil(window.attachedSheet, "Ending Light CodeSheetWindow must not reveal a queued duplicate sheet")
+        XCTAssertTrue(codeExpand.isEnabled)
+
+        // 3. Switch to Dark mode and verify CodeSheetWindow appearance & Dark monochrome selection.
+        window.appearance = NSAppearance(named: .darkAqua)
+        container.v41SubtreeRefreshAppearance()
+        codeExpand.performClick(nil)
+        pumpRunLoop(0.05)
+        guard let darkCodeSheet = window.attachedSheet else {
+            return XCTFail("Expected CodeSheetWindow in Dark mode")
+        }
+        XCTAssertEqual(darkCodeSheet.appearance?.name, .darkAqua)
+        if let darkTV = findFirstNSTextView(in: darkCodeSheet),
+           let selColor = darkTV.selectedTextAttributes[.backgroundColor] as? NSColor {
+            let comps = srgbComponents(of: selColor, dark: true)
+            XCTAssertEqual(comps.r, comps.g, accuracy: 0.01)
+            XCTAssertEqual(comps.g, comps.b, accuracy: 0.01)
+            XCTAssertEqual(comps.a, 0.20, accuracy: 0.02)
+        } else {
+            XCTFail("Expected NSTextView with monochrome selectedTextAttributes inside Dark CodeSheetWindow")
+        }
+        window.endSheet(darkCodeSheet)
+        pumpRunLoop(0.2)
+
+        // Detaching all bubbles releases the window-level observer registration cleanly.
+        for b in bubbles { b.removeFromSuperview() }
+        XCTAssertEqual(FairyMacMarkdownSheetCoordinator.shared.observerPairCount(for: window), 0)
+        window.close()
+    }
+
+    // MARK: - 13. P2-1 Single Settled Parse, P2-4 Bold-Italic Weight + Mirror Contract, P2-6 Blockquote Ink
+
+    @MainActor
+    func test13_P2SingleParseSettledBoldItalicWeightMirrorContractAndBlockquoteInk() async {
+        let (session, defaults, suite) = makeSession()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // P2-1: Settled message configured synchronously must NOT dispatch a duplicate MarkdownPrecomputeActor parse.
+        await MarkdownPrecomputeActor.shared.clearCache()
+        FairyMacMarkdownCache.shared.clearAll()
+        FairyMacMarkdownCache.shared.resetStats()
+        await MarkdownPrecomputeActor.shared.resetStats()
+
+        let uniqueSettledMD = "Unique settled historical message \(UUID().uuidString) with **bold**."
+        let bubble1 = AssistantBubbleRowView(session: session)
+        bubble1.configure(messageID: "msg-p2-1a", markdown: uniqueSettledMD, isStreaming: false, maxWidth: 480, onAsyncRelayout: {})
+        await settleAsyncUI(150)
+
+        let actorMissesAfterSync = await MarkdownPrecomputeActor.shared.cacheMisses
+        XCTAssertEqual(FairyMacMarkdownCache.shared.misses, 1, "Settled message should parse exactly once on main")
+        XCTAssertEqual(actorMissesAfterSync, 0, "AssistantBubbleRowView must not dispatch a duplicate actor parse for the same settled message")
+
+        // Prewarming off-main feeds FairyMacMarkdownCache so subsequent configure performs 0 main-thread parses.
+        let prewarmedMD = "Prewarmed off-main message \(UUID().uuidString) with *italic*."
+        await MarkdownPrecomputeActor.shared.prewarmSettled(markdowns: [prewarmedMD])
+        FairyMacMarkdownCache.shared.resetStats()
+        let bubble2 = AssistantBubbleRowView(session: session)
+        bubble2.configure(messageID: "msg-p2-1b", markdown: prewarmedMD, isStreaming: false, maxWidth: 480, onAsyncRelayout: {})
+        XCTAssertEqual(FairyMacMarkdownCache.shared.misses, 0, "Prewarmed message must not re-parse on main thread")
+        XCTAssertGreaterThanOrEqual(FairyMacMarkdownCache.shared.hits, 1)
+
+        // P2-4 & P2-6: Bold-italic preserves heavy weight + Mirror contracts + Blockquote secondary ink polish.
+        let richMD = """
+        Sample with ***bold italic*** emphasis.
+
+        > Blockquote prose with `codeChip` and [Quote Link](https://fairy.eloxt.cn/quote).
+
+        ```swift
+        let k = 1
+        ```
+
+        | H1 | H2 |
+        | --- | --- |
+        | C1 | C2 |
+        """
+        let window = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 900, height: 680),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        let bubble3 = AssistantBubbleRowView(session: session)
+        bubble3.configure(messageID: "msg-p2-46", markdown: richMD, isStreaming: false, maxWidth: 520, onAsyncRelayout: {})
+        bubble3.frame = NSRect(origin: .zero, size: bubble3.measuredSize)
+        window.contentView = bubble3
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let streamView = bubble3.markdownStreamViewForTesting
+        let doc = streamView.textLabelView.attributedText
+        let nsStr = doc.string as NSString
+
+        // Bold-italic must preserve bold/semibold weight AND italic/oblique slant.
+        let biRange = nsStr.range(of: "bold italic")
+        XCTAssertNotEqual(biRange.location, NSNotFound)
+        if let biFont = doc.attribute(.font, at: biRange.location, effectiveRange: nil) as? NSFont {
+            let expectedMinWeight = NSFontManager.shared.weight(of: FairyMacMarkdownTheme.default.fonts.bold)
+            let actualWeight = NSFontManager.shared.weight(of: biFont)
+            XCTAssertGreaterThanOrEqual(actualWeight, expectedMinWeight, "Bold-italic must preserve heavy weight (got \(actualWeight), expected >= \(expectedMinWeight))")
+            let isSlanted = biFont.fontDescriptor.symbolicTraits.contains(.italic)
+                || abs(CTFontGetMatrix(biFont as CTFont).c) > 0.05
+            XCTAssertTrue(isSlanted, "Bold-italic font must be italic or oblique")
+        } else {
+            XCTFail("Expected NSFont on bold italic run")
+        }
+
+        // Mirror contract assertions on real TableView and CodeView instances.
+        XCTAssertNotNil(streamView.firstTableContentsForTesting)
+        XCTAssertNotNil(streamView.firstTableTitleLabelForTesting)
+        XCTAssertNotNil(streamView.firstTableCopyControlForTesting)
+        XCTAssertNotNil(streamView.firstTableExpandControlForTesting)
+        XCTAssertNotNil(streamView.firstCodeCopyButtonForTesting)
+        XCTAssertNotNil(streamView.firstCodeExpandButtonForTesting)
+
+        // P2-6: Blockquote prose uses secondary ink while inline code chip and link remain untouched.
+        let quoteProseRange = nsStr.range(of: "Blockquote prose")
+        XCTAssertNotEqual(quoteProseRange.location, NSNotFound)
+        XCTAssertEqual(
+            doc.attribute(.foregroundColor, at: quoteProseRange.location, effectiveRange: nil) as? NSColor,
+            FairyTheme.inkSecondaryNS
+        )
+        let quoteCodeRange = nsStr.range(of: "codeChip")
+        XCTAssertNotEqual(quoteCodeRange.location, NSNotFound)
+        XCTAssertEqual(
+            doc.attribute(.foregroundColor, at: quoteCodeRange.location, effectiveRange: nil) as? NSColor,
+            FairyMacMarkdownTheme.codeTextNS
+        )
+        let quoteLinkRange = nsStr.range(of: "Quote Link")
+        XCTAssertNotEqual(quoteLinkRange.location, NSNotFound)
+        XCTAssertEqual(
+            doc.attribute(.foregroundColor, at: quoteLinkRange.location, effectiveRange: nil) as? NSColor,
+            FairyMacMarkdownTheme.linkHighlightTextNS
+        )
+
+        window.close()
+    }
+
+    @MainActor
+    private func findSheetTitleField(in sheet: NSWindow) -> NSTextField? {
+        func walk(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField,
+               String(describing: type(of: field)).contains("SheetTitleLabel") {
+                return field
+            }
+            for child in view.subviews {
+                if let hit = walk(child) { return hit }
+            }
+            return nil
+        }
+        return sheet.contentView.flatMap(walk)
+    }
+
+    @MainActor
+    private func findFirstNSTextView(in window: NSWindow) -> NSTextView? {
+        func walk(_ view: NSView) -> NSTextView? {
+            if let tv = view as? NSTextView { return tv }
+            for child in view.subviews {
+                if let hit = walk(child) { return hit }
+            }
+            return nil
+        }
+        return window.contentView.flatMap(walk)
     }
 
     @MainActor

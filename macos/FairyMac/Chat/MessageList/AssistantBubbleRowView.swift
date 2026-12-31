@@ -30,7 +30,8 @@ public final class AssistantBubbleRowView: NSView {
     private var currentIsStreaming: Bool = false
     private var currentLanguageRevision: UInt64 = UInt64.max
     private var lastLayoutMaxWidth: CGFloat = 0
-    private var precomputeTask: Task<Void, Never>?
+    private var isInSynchronousConfigure: Bool = false
+    private var latestOnAsyncRelayout: (@MainActor () -> Void)?
 
     public override var isFlipped: Bool { true }
 
@@ -44,6 +45,9 @@ public final class AssistantBubbleRowView: NSView {
         bubbleLayerView.layer?.borderWidth = FairyTheme.hairlineWidth
         addSubview(bubbleLayerView)
 
+        markdownStreamView.onDocumentApplied = { [weak self] in
+            self?.handleStreamDocumentApplied()
+        }
         bubbleLayerView.addSubview(markdownStreamView)
         applyAppearanceColors()
     }
@@ -67,8 +71,11 @@ public final class AssistantBubbleRowView: NSView {
         markdown: String,
         isStreaming: Bool,
         maxWidth: CGFloat,
+        precomputedResult: MarkdownParser.ParseResult? = nil,
         onAsyncRelayout: @escaping @MainActor () -> Void
     ) {
+        latestOnAsyncRelayout = onAsyncRelayout
+
         let clampedMax = min(Self.maxBubbleWidth, max(180, maxWidth))
         let langRev = session.languageCoordinator.revision
         let contentChanged = (currentMessageID != messageID || currentMarkdown != markdown || currentIsStreaming != isStreaming)
@@ -86,38 +93,40 @@ public final class AssistantBubbleRowView: NSView {
         lastLayoutMaxWidth = clampedMax
 
         let locale = Locale(identifier: session.languageCoordinator.resolvedBundleCode)
+        let resolvedPrecomputed: MarkdownParser.ParseResult?
+        if let precomputedResult {
+            resolvedPrecomputed = precomputedResult
+            if !isStreaming {
+                FairyMacMarkdownCache.shared.storeSettled(precomputedResult, for: markdown)
+            }
+        } else if !isStreaming {
+            resolvedPrecomputed = FairyMacMarkdownCache.shared.cachedSettledResult(for: markdown)
+        } else {
+            resolvedPrecomputed = nil
+        }
+
+        isInSynchronousConfigure = true
+        defer { isInSynchronousConfigure = false }
+
         markdownStreamView.configure(
             markdown: markdown,
             messageID: messageID,
             isStreaming: isStreaming,
             theme: FairyMacMarkdownTheme.default,
-            locale: locale
+            locale: locale,
+            precomputedResult: resolvedPrecomputed
         )
 
         layoutBubble(maxWidth: clampedMax)
+    }
 
-        // Warm the background precompute LRU for settled messages without duplicating work on the main thread.
-        guard contentChanged, !isStreaming else { return }
-        precomputeTask?.cancel()
-        precomputeTask = Task { [weak self] in
-            let parsed = await MarkdownPrecomputeActor.shared.precompute(
-                markdown: markdown,
-                isStreaming: false
-            )
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self,
-                      self.currentMessageID == messageID,
-                      self.currentMarkdown == markdown,
-                      !self.currentIsStreaming else { return }
-                FairyMacMarkdownCache.shared.storeSettled(parsed, for: markdown)
-                let oldSize = self.measuredSize
-                self.layoutBubble(maxWidth: self.lastLayoutMaxWidth)
-                if abs(self.measuredSize.height - oldSize.height) > 0.5
-                    || abs(self.measuredSize.width - oldSize.width) > 0.5 {
-                    onAsyncRelayout()
-                }
-            }
+    private func handleStreamDocumentApplied() {
+        guard !isInSynchronousConfigure, lastLayoutMaxWidth > 0 else { return }
+        let oldSize = measuredSize
+        layoutBubble(maxWidth: lastLayoutMaxWidth)
+        if abs(measuredSize.height - oldSize.height) > 0.5
+            || abs(measuredSize.width - oldSize.width) > 0.5 {
+            latestOnAsyncRelayout?()
         }
     }
 

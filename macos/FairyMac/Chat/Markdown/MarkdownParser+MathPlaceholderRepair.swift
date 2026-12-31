@@ -91,16 +91,16 @@ public extension MarkdownParser.ParseResult {
                 }
             )
         case let .paragraph(content):
-            return .paragraph(content: content.map { repair(inlineNode: $0, mathContext: mathContext) })
+            return .paragraph(content: repairAndSanitize(inlines: content, mathContext: mathContext))
         case let .heading(level, content):
-            return .heading(level: level, content: content.map { repair(inlineNode: $0, mathContext: mathContext) })
+            return .heading(level: level, content: repairAndSanitize(inlines: content, mathContext: mathContext))
         case let .table(columnAlignments, rows):
             return .table(
                 columnAlignments: columnAlignments,
                 rows: rows.map {
                     RawTableRow(
                         cells: $0.cells.map {
-                            RawTableCell(content: $0.content.map { repair(inlineNode: $0, mathContext: mathContext) })
+                            RawTableCell(content: repairAndSanitize(inlines: $0.content, mathContext: mathContext))
                         }
                     )
                 }
@@ -110,31 +110,71 @@ public extension MarkdownParser.ParseResult {
         }
     }
 
-    private static func repair(inlineNode: MarkdownInlineNode, mathContext: [Int: String]) -> MarkdownInlineNode {
+    private static func repairAndSanitize(
+        inlines: [MarkdownInlineNode],
+        mathContext: [Int: String]
+    ) -> [MarkdownInlineNode] {
+        inlines.flatMap { repair(inlineNode: $0, mathContext: mathContext) }
+    }
+
+    private static func repair(inlineNode: MarkdownInlineNode, mathContext: [Int: String]) -> [MarkdownInlineNode] {
         switch inlineNode {
         case let .code(content):
             guard MarkdownParser.typeForReplacementText(content) == .math,
                   let id = MarkdownParser.identifierForReplacementText(content),
                   let index = Int(id),
                   let latex = mathContext[index]
-            else { return inlineNode }
-            return .math(
-                content: latex,
-                replacementIdentifier: MarkdownParser.replacementText(for: .math, identifier: id)
-            )
+            else { return [inlineNode] }
+            return [
+                .math(
+                    content: latex,
+                    replacementIdentifier: MarkdownParser.replacementText(for: .math, identifier: id)
+                )
+            ]
         case let .emphasis(children):
-            return .emphasis(children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
+            return [.emphasis(children: repairAndSanitize(inlines: children, mathContext: mathContext))]
         case let .strong(children):
-            return .strong(children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
+            return [.strong(children: repairAndSanitize(inlines: children, mathContext: mathContext))]
         case let .strikethrough(children):
-            return .strikethrough(children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
+            return [.strikethrough(children: repairAndSanitize(inlines: children, mathContext: mathContext))]
         case let .link(destination, children):
-            return .link(destination: destination, children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
+            let safeChildren = repairAndSanitize(inlines: children, mathContext: mathContext)
+            if FairyMacMarkdownLinkPolicy.validatedURL(from: destination) != nil {
+                return [.link(destination: destination, children: safeChildren)]
+            }
+            // Strip disallowed link destinations at the AST layer so upstream AppKit Litext
+            // context menus ("Open Link") can never invoke NSWorkspace.shared.open directly.
+            return safeChildren
         case let .image(source, children):
-            return .image(source: source, children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
+            let safeChildren = repairAndSanitize(inlines: children, mathContext: mathContext)
+            if FairyMacMarkdownLinkPolicy.validatedURL(from: source) != nil {
+                return [.image(source: source, children: safeChildren)]
+            }
+            let altText = plainText(from: safeChildren)
+            return [.text(altText.isEmpty ? source : altText)]
         default:
-            return inlineNode
+            return [inlineNode]
         }
+    }
+
+    private static func plainText(from inlines: [MarkdownInlineNode]) -> String {
+        var out = ""
+        for node in inlines {
+            switch node {
+            case let .text(str), let .code(str), let .html(str):
+                out += str
+            case let .math(latex, _):
+                out += latex
+            case .softBreak:
+                out += " "
+            case .lineBreak:
+                out += "\n"
+            case let .emphasis(children), let .strong(children), let .strikethrough(children),
+                 let .link(_, children), let .image(_, children):
+                out += plainText(from: children)
+            }
+        }
+        return out
     }
 }
 
@@ -182,6 +222,14 @@ public final class FairyMacMarkdownCache {
         let parsed = FairyMacMarkdownParser.parse(markdown, isStreaming: false)
         store(parsed, forKey: key)
         return parsed
+    }
+
+    public func cachedSettledResult(for markdown: String) -> MarkdownParser.ParseResult? {
+        let key = Key(markdown: markdown, isStreaming: false)
+        guard let existing = storage[key] else { return nil }
+        hits += 1
+        promote(key)
+        return existing
     }
 
     public func storeSettled(_ result: MarkdownParser.ParseResult, for markdown: String) {

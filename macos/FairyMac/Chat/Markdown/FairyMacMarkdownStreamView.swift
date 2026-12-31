@@ -5,6 +5,7 @@ import Litext
 import LitextAnimation
 import MarkdownParser
 import MarkdownView
+import ObjectiveC.runtime
 
 /// Production pure-AppKit `MarkdownStreamView` subclass for FairyMac assistant messages.
 /// - Enforces Fairy's monochrome palette on `selectionBackground` and `textLabelView.linkHighlightColor`.
@@ -25,6 +26,9 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     private enum InlineDecorationCacheKey: Hashable { case fairyMac }
 
     private static let obliqueSkewMatrix = CGAffineTransform(a: 1, b: 0, c: 0.2, d: 1, tx: 0, ty: 0)
+    private static let blockquoteGroupKey = NSAttributedString.Key("blockquoteGroup")
+    private static let inlineCodeBackgroundKey = NSAttributedString.Key("MarkdownView.inlineCodeBackground")
+    private static let missingL10nSentinel = "__FAIRY_MAC_MD_L10N_MISSING__"
 
     public static let revealDuration: TimeInterval = 0.35
     public static let revealConfiguration = LTXFadeInAnimator.Configuration(
@@ -41,8 +45,9 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     /// Optional hook used by tests or callers to intercept safe link openings.
     public var onOpenSafeURL: ((URL) -> Void)?
 
-    /// Optional quote-reply callback surfaced in the native selection context menu.
-    public var onQuoteReply: (() -> Void)?
+    /// Invoked after every `applyDocument(_:newContextViews:animated:)` pass, including
+    /// asynchronous coalesced streaming updates and final tail flushes.
+    public var onDocumentApplied: (() -> Void)?
 
     /// Injectable Reduce Motion provider (defaults to `FairyAccessibility.shouldReduceMotion`).
     public var reduceMotionProvider: () -> Bool = { FairyAccessibility.shouldReduceMotion } {
@@ -78,7 +83,6 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     private var trackedCodeViews: [WeakNSViewBox] = []
     private var revealObservation: NSKeyValueObservation?
     private nonisolated(unsafe) var reduceMotionObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var willBeginSheetObserver: NSObjectProtocol?
     private weak var observedSheetWindow: NSWindow?
     private var spokenTextIsCurrent = false
 
@@ -121,9 +125,6 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     deinit {
         if let reduceMotionObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(reduceMotionObserver)
-        }
-        if let willBeginSheetObserver {
-            NotificationCenter.default.removeObserver(willBeginSheetObserver)
         }
     }
 
@@ -294,6 +295,9 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     override public func layout() {
         super.layout()
         trackedScrollView = nearestEnclosingScrollView()
+        for tableView in embeddedTableViewsForTesting {
+            tableView.layoutSubtreeIfNeeded()
+        }
         styleEmbeddedTableViews(in: [])
         styleEmbeddedCodeViews(in: [])
     }
@@ -374,6 +378,7 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         styleEmbeddedCodeViews(in: newContextViews)
         spokenTextIsCurrent = false
         updateSpokenText()
+        onDocumentApplied?()
 
         if finishesStreamWhenStill, !streamLabel.isAnimating {
             Task { @MainActor [weak self] in
@@ -382,8 +387,9 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         }
     }
 
-    /// Shared idempotent inline typography pass used by `decorate(inlineText:theme:)`,
-    /// `applyDocument(_:newContextViews:animated:)`, embedded `TableView` cells, and `TableSheetWindow`.
+    /// Shared idempotent inline typography, link-sanitization, and blockquote-ink pass used by
+    /// `decorate(inlineText:theme:)`, `applyDocument(_:newContextViews:animated:)`, embedded
+    /// `TableView` cells, `TableView.contents`, and `TableSheetWindow`.
     public static func applyInlineTypographyStyling(
         to input: NSAttributedString,
         theme: MarkdownTheme
@@ -393,7 +399,12 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
 
         var needsMutation = false
         input.enumerateAttributes(in: fullRange, options: []) { attrs, _, stop in
-            if attrs[.link] != nil {
+            if let linkVal = attrs[.link] {
+                if !Self.isValidLinkAttributeValue(linkVal) {
+                    needsMutation = true
+                    stop.pointee = true
+                    return
+                }
                 let currentStyle = attrs[.underlineStyle] as? Int
                 let currentColor = attrs[.underlineColor] as? NSColor
                 if currentStyle != NSUnderlineStyle.single.rawValue || currentColor != FairyMacMarkdownTheme.linkUnderlineNS {
@@ -406,6 +417,16 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
                underline == NSUnderlineStyle.thick.rawValue {
                 needsMutation = true
                 stop.pointee = true
+                return
+            }
+            if attrs[blockquoteGroupKey] != nil,
+               attrs[inlineCodeBackgroundKey] == nil,
+               attrs[.link] == nil,
+               attrs[.litextAttachment] == nil {
+                if (attrs[.foregroundColor] as? NSColor) != FairyTheme.inkSecondaryNS {
+                    needsMutation = true
+                    stop.pointee = true
+                }
             }
         }
         guard needsMutation else { return input }
@@ -413,7 +434,7 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         let mutable = NSMutableAttributedString(attributedString: input)
 
         // 1. Convert MarkdownView's default thick-underline emphasis into true italic typography
-        // while strictly preserving monospace and heading font families and exact point sizes.
+        // while strictly preserving monospace, heading, and bold/semibold font weights.
         mutable.enumerateAttribute(.underlineStyle, in: fullRange, options: []) { value, range, _ in
             guard let style = value as? Int, style == NSUnderlineStyle.thick.rawValue else { return }
             mutable.removeAttribute(.underlineStyle, range: range)
@@ -425,19 +446,50 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
             }
         }
 
-        // 2. Style all `.link` runs with a restrained single `inkMuted` underline.
+        // 2. Enforce FairyMacMarkdownLinkPolicy as defense-in-depth on every `.link` attribute run:
+        // strip disallowed destinations completely so AppKit Litext context menus can never bypass
+        // link policy, and style allowed links with a restrained single `inkMuted` underline.
         mutable.enumerateAttribute(.link, in: fullRange, options: []) { value, range, _ in
+            guard let value else { return }
+            if Self.isValidLinkAttributeValue(value) {
+                mutable.addAttributes(
+                    [
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                        .underlineColor: FairyMacMarkdownTheme.linkUnderlineNS,
+                    ],
+                    range: range
+                )
+            } else {
+                mutable.removeAttribute(.link, range: range)
+                mutable.removeAttribute(.underlineStyle, range: range)
+                mutable.removeAttribute(.underlineColor, range: range)
+                mutable.addAttribute(.foregroundColor, value: theme.colors.body, range: range)
+            }
+        }
+
+        // 3. Subtly tint non-code, non-link blockquote prose runs with secondary monochrome ink
+        // (`#525257` light / `#AEAEB2` dark) per the Fairy macOS UI spec.
+        mutable.enumerateAttribute(blockquoteGroupKey, in: fullRange, options: []) { value, quoteRange, _ in
             guard value != nil else { return }
-            mutable.addAttributes(
-                [
-                    .underlineStyle: NSUnderlineStyle.single.rawValue,
-                    .underlineColor: FairyMacMarkdownTheme.linkUnderlineNS,
-                ],
-                range: range
-            )
+            mutable.enumerateAttributes(in: quoteRange, options: []) { attrs, subRange, _ in
+                guard attrs[inlineCodeBackgroundKey] == nil,
+                      attrs[.link] == nil,
+                      attrs[.litextAttachment] == nil else { return }
+                mutable.addAttribute(.foregroundColor, value: FairyTheme.inkSecondaryNS, range: subRange)
+            }
         }
 
         return mutable
+    }
+
+    private static func isValidLinkAttributeValue(_ value: Any?) -> Bool {
+        if let url = value as? URL {
+            return FairyMacMarkdownLinkPolicy.validatedURL(from: url.absoluteString) != nil
+        }
+        if let string = value as? String {
+            return FairyMacMarkdownLinkPolicy.validatedURL(from: string) != nil
+        }
+        return false
     }
 
     private static func italicVariant(of existingFont: NSFont?, theme: MarkdownTheme) -> NSFont {
@@ -455,14 +507,17 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
             return obliqueVariant(of: existingFont)
         }
 
+        let originalWeight = NSFontManager.shared.weight(of: existingFont)
         let converted = NSFontManager.shared.convert(existingFont, toHaveTrait: .italicFontMask)
+        let convertedWeight = NSFontManager.shared.weight(of: converted)
         if converted.fontDescriptor.symbolicTraits.contains(.italic),
-           abs(converted.pointSize - existingFont.pointSize) < 0.01 {
+           abs(converted.pointSize - existingFont.pointSize) < 0.01,
+           convertedWeight >= originalWeight {
             return converted
         }
 
-        // Preserve original font family and exact point size using an affine oblique transform
-        // instead of ever downgrading to `theme.fonts.italic`.
+        // Preserve original font family, weight, and exact point size using an affine oblique
+        // transform instead of dropping bold/semibold weight or downgrading to `theme.fonts.italic`.
         return obliqueVariant(of: existingFont)
     }
 
@@ -471,7 +526,52 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         return CTFontCreateWithFontDescriptor(font.fontDescriptor as CTFontDescriptor, font.pointSize, &matrix) as NSFont
     }
 
-    // MARK: - Embedded TableView, CodeView & TableSheetWindow Styling
+    // MARK: - Localization (Zero-Restart, Zero Bare Han)
+
+    /// Resolves a bilingual key from compiled `Localizable.xcstrings` for the supplied locale identifier.
+    public static func localizedString(
+        _ key: String,
+        localeIdentifier: String?,
+        args: [String: String] = [:]
+    ) -> String {
+        let bundleCode = FairyLanguagePreference.normalizeBundleCode(localeIdentifier)
+        let searchBundles = [Bundle(for: FairyMacMarkdownStreamView.self), Bundle.main]
+        for candidate in searchBundles {
+            if let sub = FairyL10n.localizedSubBundle(in: candidate, bundleCode: bundleCode) {
+                let value = sub.localizedString(forKey: key, value: missingL10nSentinel, table: nil)
+                if value != missingL10nSentinel {
+                    return args.isEmpty ? value : FairyL10n.interpolate(value, args: args)
+                }
+            }
+        }
+        return FairyL10n.string(key, locale: bundleCode, args: args, bundles: searchBundles)
+    }
+
+    private static func upstreamMarkdownViewLocalizedCodeTitle() -> String? {
+        let candidateBundles = [Bundle(for: FairyMacMarkdownStreamView.self), Bundle.main]
+        for parent in candidateBundles {
+            if let url = parent.url(forResource: "MarkdownView_MarkdownView", withExtension: "bundle"),
+               let mvBundle = Bundle(url: url) {
+                let value = mvBundle.localizedString(forKey: "Code", value: missingL10nSentinel, table: nil)
+                if value != missingL10nSentinel {
+                    return value
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isDefaultUnlabeledCodeSheetTitle(_ title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        let enTitle = localizedString("markdown.code.title", localeIdentifier: "en")
+        let zhTitle = localizedString("markdown.code.title", localeIdentifier: "zh-Hans")
+        if trimmed == enTitle || trimmed == zhTitle { return true }
+        if let upstream = upstreamMarkdownViewLocalizedCodeTitle(), trimmed == upstream { return true }
+        return false
+    }
+
+    // MARK: - Embedded TableView, CodeView & Sheet Styling
 
     private func configureMonochromeInteractionColors() {
         textLabelView.linkHighlightColor = FairyMacMarkdownTheme.linkHighlightBackgroundNS
@@ -490,6 +590,10 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         String(describing: type(of: view)) == "TableTapControl"
     }
 
+    private static func isTableTitleLabel(_ view: NSView) -> Bool {
+        String(describing: type(of: view)) == "TableTitleLabel"
+    }
+
     private func styleEmbeddedCodeViews(in newContextViews: [NSView]) {
         for view in newContextViews where Self.isCodeView(view) {
             if !trackedCodeViews.contains(where: { $0.value === view }) {
@@ -498,10 +602,24 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         }
         trackedCodeViews.removeAll { $0.value == nil }
 
+        let copyTitle = Self.localizedString("markdown.action.copy", localeIdentifier: representedLocaleIdentifier)
+        let expandTitle = Self.localizedString("markdown.action.expand", localeIdentifier: representedLocaleIdentifier)
+        let expandEnabled = (window?.attachedSheet == nil)
+
         for codeView in embeddedCodeViewsForTesting {
             for label in Self.allTextLabels(in: codeView) {
                 label.linkHighlightColor = FairyMacMarkdownTheme.linkHighlightBackgroundNS
                 label.selectionBackgroundColor = FairyMacMarkdownTheme.selectionBackgroundNS
+            }
+            if let copyButton = Self.findCodeButton(named: "copyButton", in: codeView) {
+                copyButton.toolTip = copyTitle
+                copyButton.setAccessibilityLabel(copyTitle)
+            }
+            if let expandButton = Self.findCodeButton(named: "expandButton", in: codeView) {
+                expandButton.toolTip = expandTitle
+                expandButton.setAccessibilityLabel(expandTitle)
+                expandButton.isEnabled = expandEnabled
+                expandButton.alphaValue = expandEnabled ? 1.0 : 0.45
             }
         }
     }
@@ -521,10 +639,14 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
 
     private func styleTableView(_ tableView: NSView) {
         let activeTheme = representedTheme ?? theme
+        let localeID = representedLocaleIdentifier
+        let copyTitle = Self.localizedString("markdown.action.copy", localeIdentifier: localeID)
+        let expandTitle = Self.localizedString("markdown.action.expand", localeIdentifier: localeID)
+        let expandEnabled = (window?.attachedSheet == nil)
 
         // 1. Style stored `TableView.contents` mutable attributed strings in place so
-        // `TableSheetContent(tableView)` -> `TableSheetWindow` inherits styled links
-        // and true italic emphasis across all rows (including sorted and large sheets).
+        // `TableSheetContent(tableView)` -> `TableSheetWindow` inherits styled links,
+        // stripped unsafe links, and true italic emphasis across all rows.
         for child in Mirror(reflecting: tableView).children where child.label == "contents" {
             if let rows = child.value as? [[NSAttributedString]] {
                 for row in rows {
@@ -540,7 +662,7 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         }
 
         // 2. Style all inline `TextLabelView` cells inside `tableView` (strictly skipping
-        // `self.textLabelView` and any `CodeView` descendants).
+        // `self.textLabelView`, `TableTitleLabel`, and any `CodeView` descendants).
         var mutatedCellText = false
         for label in Self.tableCellLabels(in: tableView, excluding: textLabelView) {
             let styled = Self.applyInlineTypographyStyling(to: label.attributedText, theme: activeTheme)
@@ -553,12 +675,85 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         }
         if mutatedCellText {
             tableView.needsLayout = true
+            tableView.layoutSubtreeIfNeeded()
+        }
+
+        // 3. Localize TableView title bar buttons and install real-UI double-sheet guard.
+        let copyControl = Self.findTableControl(named: "copyControl", in: tableView)
+        if let copyControl {
+            copyControl.toolTip = copyTitle
+            copyControl.setAccessibilityLabel(copyTitle)
+        }
+        if let expandControl = Self.findExpandControl(in: tableView) {
+            expandControl.toolTip = expandTitle
+            expandControl.setAccessibilityLabel(expandTitle)
+            TableTapControlSheetGuard.installAndMark(expandControl)
+            expandControl.alphaValue = expandEnabled ? 1.0 : 0.45
+        }
+
+        // 4. Localize `TableTitleLabel` for the active in-app locale without being overwritten
+        // by upstream `BarTextLabel.fitTextIfNeeded()`.
+        if let titleLabel = Self.findTableTitleLabel(in: tableView) {
+            let hiddenRowCount = Self.tableHiddenRowCount(in: tableView, titleLabel: titleLabel)
+            let localizedTitle: String
+            if hiddenRowCount > 0 {
+                localizedTitle = Self.localizedString(
+                    "markdown.table.title_truncated",
+                    localeIdentifier: localeID,
+                    args: ["count": "\(hiddenRowCount)"]
+                )
+            } else {
+                localizedTitle = Self.localizedString("markdown.table.title", localeIdentifier: localeID)
+            }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: activeTheme.fonts.footnote,
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+            let localizedAttr = NSAttributedString(string: localizedTitle, attributes: attrs)
+            let measuredWidth = ceil(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(localizedAttr), nil, nil, nil))
+            if tableView.bounds.width > 0 {
+                let trailingLimit: CGFloat
+                if let copyControl, !copyControl.isHidden, copyControl.frame.minX > titleLabel.frame.minX + 4 {
+                    trailingLimit = copyControl.frame.minX - 4
+                } else {
+                    trailingLimit = max(titleLabel.frame.maxX, tableView.bounds.width - 12)
+                }
+                let availableWidth = max(0, trailingLimit - titleLabel.frame.minX)
+                let targetWidth = min(max(measuredWidth + 2, 0), availableWidth)
+                if targetWidth > 0, abs(titleLabel.frame.width - targetWidth) > 0.5 {
+                    var frame = titleLabel.frame
+                    frame.size.width = targetWidth
+                    titleLabel.frame = frame
+                }
+            }
+            // Let `BarTextLabel.layout()` sync its internal `fittedWidth` to the current bounds
+            // BEFORE writing `attributedText`, so future redraws never reset it to OS English.
+            titleLabel.layoutSubtreeIfNeeded()
+            if !titleLabel.attributedText.isEqual(to: localizedAttr) {
+                titleLabel.attributedText = localizedAttr
+            }
+        }
+    }
+
+    /// Enables or disables all embedded `TableView` and `CodeView` expand controls in this stream view.
+    internal func setExpandControlsEnabled(_ enabled: Bool) {
+        for codeView in embeddedCodeViewsForTesting {
+            if let expandButton = Self.findCodeButton(named: "expandButton", in: codeView) {
+                expandButton.isEnabled = enabled
+                expandButton.alphaValue = enabled ? 1.0 : 0.45
+            }
+        }
+        for tableView in embeddedTableViewsForTesting {
+            if let expandControl = Self.findExpandControl(in: tableView) {
+                TableTapControlSheetGuard.installAndMark(expandControl)
+                expandControl.alphaValue = enabled ? 1.0 : 0.45
+            }
         }
     }
 
     /// Presents the native `TableSheetWindow` for the first embedded Markdown table,
-    /// guarding strictly against duplicate sheet attachment and synchronizing appearance
-    /// and monochrome interaction tokens onto the sheet window.
+    /// guarding strictly against duplicate sheet attachment and synchronizing appearance,
+    /// localization, and monochrome interaction tokens onto the sheet window.
     @discardableResult
     public func presentFirstTableExpandSheet() -> NSWindow? {
         guard let parentWindow = window, parentWindow.attachedSheet == nil else { return nil }
@@ -570,18 +765,40 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
         _ = expandControl.accessibilityPerformPress()
 
         guard let sheet = parentWindow.attachedSheet else { return nil }
-        stylePresentedTableSheetWindow(sheet, parentAppearance: parentWindow.effectiveAppearance)
+        stylePresentedSheetWindow(sheet, parentAppearance: parentWindow.effectiveAppearance)
         return sheet
     }
 
-    /// Applies FairyMac appearance and monochrome typography/highlight styling to a `TableSheetWindow`.
-    public func stylePresentedTableSheetWindow(_ sheet: NSWindow, parentAppearance: NSAppearance? = nil) {
+    /// Presents the native `CodeSheetWindow` for the first embedded Markdown code block,
+    /// guarding strictly against duplicate sheet attachment and synchronizing appearance,
+    /// localization, and monochrome `NSTextView` selection onto the sheet window.
+    @discardableResult
+    public func presentFirstCodeExpandSheet() -> NSWindow? {
+        guard let parentWindow = window, parentWindow.attachedSheet == nil else { return nil }
+        layoutSubtreeIfNeeded()
+        styleEmbeddedCodeViews(in: [])
+        guard let codeView = embeddedCodeViewsForTesting.first else { return nil }
+        guard let expandButton = Self.findCodeButton(named: "expandButton", in: codeView) else { return nil }
+
+        expandButton.performClick(nil)
+
+        guard let sheet = parentWindow.attachedSheet else { return nil }
+        stylePresentedSheetWindow(sheet, parentAppearance: parentWindow.effectiveAppearance)
+        return sheet
+    }
+
+    /// Applies FairyMac appearance, localization, and monochrome typography/selection styling
+    /// to a presented `TableSheetWindow` or `CodeSheetWindow`.
+    public func stylePresentedSheetWindow(_ sheet: NSWindow, parentAppearance: NSAppearance? = nil) {
         if let parentAppearance {
             sheet.appearance = parentAppearance
         } else if let hostAppearance = window?.effectiveAppearance {
             sheet.appearance = hostAppearance
         }
         let activeTheme = representedTheme ?? theme
+        let localeID = representedLocaleIdentifier
+        let typeName = String(describing: type(of: sheet))
+
         if let rootView = sheet.contentView {
             for label in Self.tableCellLabels(in: rootView, excluding: nil) {
                 let styled = Self.applyInlineTypographyStyling(to: label.attributedText, theme: activeTheme)
@@ -591,47 +808,139 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
                 label.linkHighlightColor = FairyMacMarkdownTheme.linkHighlightBackgroundNS
                 label.selectionBackgroundColor = FairyMacMarkdownTheme.selectionBackgroundNS
             }
+
+            // Override native AppKit `NSTextView` selection color inside `CodeSheetWindow`
+            // (and any other sheet text view) so zero system cobalt blue leaks.
+            for textView in Self.allNSTextViews(in: rootView) {
+                textView.selectedTextAttributes = [
+                    .backgroundColor: FairyMacMarkdownTheme.selectionBackgroundNS,
+                ]
+                textView.insertionPointColor = FairyMacMarkdownTheme.bodyTextNS
+            }
+
+            // Localize `TableSheetWindow` and unlabeled `CodeSheetWindow` headers/titles.
+            if typeName.contains("TableSheetWindow") {
+                let tableTitle = Self.localizedString("markdown.table.title", localeIdentifier: localeID)
+                sheet.title = tableTitle
+                if let headerLabel = Self.findSheetTitleLabel(in: rootView) {
+                    headerLabel.stringValue = tableTitle
+                    headerLabel.sizeToFit()
+                }
+            } else if typeName.contains("CodeSheetWindow"), Self.isDefaultUnlabeledCodeSheetTitle(sheet.title) {
+                let codeTitle = Self.localizedString("markdown.code.title", localeIdentifier: localeID)
+                sheet.title = codeTitle
+                if let headerLabel = Self.findSheetTitleLabel(in: rootView) {
+                    headerLabel.stringValue = codeTitle
+                    headerLabel.sizeToFit()
+                }
+            }
+
+            rootView.needsLayout = true
             rootView.layoutSubtreeIfNeeded()
         }
     }
 
+    /// Backwards-compatible alias for `stylePresentedSheetWindow(_:parentAppearance:)`.
+    public func stylePresentedTableSheetWindow(_ sheet: NSWindow, parentAppearance: NSAppearance? = nil) {
+        stylePresentedSheetWindow(sheet, parentAppearance: parentAppearance)
+    }
+
     private func updateSheetObserverForCurrentWindow() {
         if observedSheetWindow === window { return }
-        if let willBeginSheetObserver {
-            NotificationCenter.default.removeObserver(willBeginSheetObserver)
-            self.willBeginSheetObserver = nil
+        if let previousWindow = observedSheetWindow {
+            FairyMacMarkdownSheetCoordinator.shared.unregister(self, from: previousWindow)
         }
         observedSheetWindow = window
-        guard let hostWindow = window else { return }
-
-        let weakSelf = WeakMacStreamViewBox(self)
-        willBeginSheetObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willBeginSheetNotification,
-            object: hostWindow,
-            queue: .main
-        ) { [weak hostWindow] _ in
-            Task { @MainActor [weak hostWindow] in
-                guard let self = weakSelf.value,
-                      let hostWindow,
-                      let sheet = hostWindow.attachedSheet else { return }
-                let typeName = String(describing: type(of: sheet))
-                if typeName.contains("TableSheetWindow") || typeName.contains("CodeSheetWindow") {
-                    self.stylePresentedTableSheetWindow(sheet, parentAppearance: hostWindow.effectiveAppearance)
-                }
-            }
+        if let hostWindow = window {
+            FairyMacMarkdownSheetCoordinator.shared.register(self, in: hostWindow)
         }
     }
 
     private static func findExpandControl(in tableView: NSView) -> NSView? {
-        // Prefer exact property lookup via Mirror for `expandControl`, falling back to last TableTapControl.
+        if let control = findTableControl(named: "expandControl", in: tableView) {
+            return control
+        }
+        return tableView.subviews.last(where: { isTableTapControl($0) })
+    }
+
+    private static func findTableControl(named name: String, in tableView: NSView) -> NSView? {
         for child in Mirror(reflecting: tableView).children {
             if let label = child.label,
-               label.contains("expandControl"),
+               label.contains(name),
                let view = child.value as? NSView {
                 return view
             }
         }
-        return tableView.subviews.last(where: { isTableTapControl($0) })
+        return nil
+    }
+
+    private static func findTableTitleLabel(in tableView: NSView) -> TextLabelView? {
+        for child in Mirror(reflecting: tableView).children {
+            if let label = child.label,
+               label.contains("titleLabel"),
+               let view = child.value as? TextLabelView {
+                return view
+            }
+        }
+        return tableView.subviews.first(where: { isTableTitleLabel($0) }) as? TextLabelView
+    }
+
+    private static func tableHiddenRowCount(in tableView: NSView, titleLabel: TextLabelView?) -> Int {
+        for child in Mirror(reflecting: tableView).children where child.label == "display" {
+            for displayChild in Mirror(reflecting: child.value).children where displayChild.label == "rowLimit" {
+                for limitChild in Mirror(reflecting: displayChild.value).children where limitChild.label == "hiddenRowCount" {
+                    if let count = limitChild.value as? Int {
+                        return max(0, count)
+                    }
+                }
+            }
+        }
+        if let raw = titleLabel?.attributedText.string,
+           let range = raw.range(of: #"\d+"#, options: .regularExpression),
+           let parsed = Int(raw[range]) {
+            return max(0, parsed)
+        }
+        return 0
+    }
+
+    private static func findCodeButton(named name: String, in codeView: NSView) -> NSButton? {
+        for child in Mirror(reflecting: codeView).children {
+            if let label = child.label,
+               label.contains(name),
+               let button = child.value as? NSButton {
+                return button
+            }
+        }
+        return nil
+    }
+
+    private static func findSheetTitleLabel(in rootView: NSView) -> NSTextField? {
+        func walk(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField,
+               String(describing: type(of: field)).contains("SheetTitleLabel") {
+                return field
+            }
+            for subview in view.subviews {
+                if let hit = walk(subview) { return hit }
+            }
+            return nil
+        }
+        return walk(rootView)
+    }
+
+    private static func allNSTextViews(in rootView: NSView) -> [NSTextView] {
+        var result: [NSTextView] = []
+        func walk(_ view: NSView) {
+            if let tv = view as? NSTextView {
+                result.append(tv)
+                return
+            }
+            for subview in view.subviews {
+                walk(subview)
+            }
+        }
+        walk(rootView)
+        return result
     }
 
     private func refreshContextSubviewsAppearance() {
@@ -666,7 +975,7 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     private static func tableCellLabels(in rootView: NSView, excluding mainLabel: TextLabelView?) -> [TextLabelView] {
         var result: [TextLabelView] = []
         func walk(_ view: NSView) {
-            if isCodeView(view) { return }
+            if isCodeView(view) || isTableTitleLabel(view) { return }
             if let label = view as? TextLabelView {
                 if mainLabel == nil || label !== mainLabel {
                     result.append(label)
@@ -718,6 +1027,35 @@ public final class FairyMacMarkdownStreamView: MarkdownStreamView {
     /// Exposed for tests inspecting inline embedded `TextLabelView` table cells.
     internal var embeddedTableCellLabelsForTesting: [TextLabelView] {
         embeddedTableViewsForTesting.flatMap { Self.tableCellLabels(in: $0, excluding: textLabelView) }
+    }
+
+    /// Exposed for tests verifying `TableTitleLabel`, controls, `TableView.contents`, and `CodeView` controls.
+    internal var firstTableTitleLabelForTesting: TextLabelView? {
+        embeddedTableViewsForTesting.first.flatMap { Self.findTableTitleLabel(in: $0) }
+    }
+
+    internal var firstTableExpandControlForTesting: NSView? {
+        embeddedTableViewsForTesting.first.flatMap { Self.findExpandControl(in: $0) }
+    }
+
+    internal var firstTableCopyControlForTesting: NSView? {
+        embeddedTableViewsForTesting.first.flatMap { Self.findTableControl(named: "copyControl", in: $0) }
+    }
+
+    internal var firstTableContentsForTesting: [[NSAttributedString]]? {
+        guard let tableView = embeddedTableViewsForTesting.first else { return nil }
+        for child in Mirror(reflecting: tableView).children where child.label == "contents" {
+            return child.value as? [[NSAttributedString]]
+        }
+        return nil
+    }
+
+    internal var firstCodeExpandButtonForTesting: NSButton? {
+        embeddedCodeViewsForTesting.first.flatMap { Self.findCodeButton(named: "expandButton", in: $0) }
+    }
+
+    internal var firstCodeCopyButtonForTesting: NSButton? {
+        embeddedCodeViewsForTesting.first.flatMap { Self.findCodeButton(named: "copyButton", in: $0) }
     }
 
     // MARK: - Content Building & Streaming Helpers
@@ -814,5 +1152,211 @@ private struct WeakNSViewBox: @unchecked Sendable {
     weak var value: NSView?
     init(_ value: NSView) {
         self.value = value
+    }
+}
+
+/// Window-level `@MainActor` coordinator managing sheet lifecycle notifications (`O(1)` observer
+/// pair per hosted `NSWindow`), monochrome/localized sheet styling, and real-UI double-sheet
+/// re-entry prevention across all `FairyMacMarkdownStreamView` instances in the same window.
+@MainActor
+internal final class FairyMacMarkdownSheetCoordinator {
+    static let shared = FairyMacMarkdownSheetCoordinator()
+
+    private final class WindowRegistration {
+        let views = NSHashTable<FairyMacMarkdownStreamView>.weakObjects()
+        nonisolated(unsafe) var willBeginObserver: NSObjectProtocol?
+        nonisolated(unsafe) var didEndObserver: NSObjectProtocol?
+        var isSheetActive: Bool = false
+
+        deinit {
+            if let willBeginObserver {
+                NotificationCenter.default.removeObserver(willBeginObserver)
+            }
+            if let didEndObserver {
+                NotificationCenter.default.removeObserver(didEndObserver)
+            }
+        }
+    }
+
+    private let registrations = NSMapTable<NSWindow, WindowRegistration>.weakToStrongObjects()
+
+    private init() {}
+
+    func register(_ view: FairyMacMarkdownStreamView, in window: NSWindow) {
+        let registration: WindowRegistration
+        if let existing = registrations.object(forKey: window) {
+            registration = existing
+        } else {
+            let created = WindowRegistration()
+            created.willBeginObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willBeginSheetNotification,
+                object: window,
+                queue: nil
+            ) { [weak window] _ in
+                Self.runOnMainSync {
+                    guard let window else { return }
+                    FairyMacMarkdownSheetCoordinator.shared.handleWillBeginSheet(for: window)
+                }
+            }
+            created.didEndObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didEndSheetNotification,
+                object: window,
+                queue: nil
+            ) { [weak window] _ in
+                Self.runOnMainSync {
+                    guard let window else { return }
+                    FairyMacMarkdownSheetCoordinator.shared.handleDidEndSheet(for: window)
+                }
+            }
+            registrations.setObject(created, forKey: window)
+            registration = created
+        }
+
+        registration.views.add(view)
+        view.setExpandControlsEnabled(window.attachedSheet == nil && !registration.isSheetActive)
+    }
+
+    func unregister(_ view: FairyMacMarkdownStreamView, from window: NSWindow) {
+        guard let registration = registrations.object(forKey: window) else { return }
+        registration.views.remove(view)
+        if registration.views.allObjects.isEmpty {
+            if let obs = registration.willBeginObserver {
+                NotificationCenter.default.removeObserver(obs)
+                registration.willBeginObserver = nil
+            }
+            if let obs = registration.didEndObserver {
+                NotificationCenter.default.removeObserver(obs)
+                registration.didEndObserver = nil
+            }
+            registrations.removeObject(forKey: window)
+        }
+    }
+
+    func observerPairCount(for window: NSWindow) -> Int {
+        guard let registration = registrations.object(forKey: window) else { return 0 }
+        return (registration.willBeginObserver != nil && registration.didEndObserver != nil) ? 1 : 0
+    }
+
+    private func handleWillBeginSheet(for window: NSWindow) {
+        guard let registration = registrations.object(forKey: window) else { return }
+        registration.isSheetActive = true
+
+        let liveViews = registration.views.allObjects
+        for view in liveViews {
+            view.setExpandControlsEnabled(false)
+        }
+
+        if let sheet = window.attachedSheet ?? window.sheets.last {
+            styleSheetIfSupported(sheet, in: window, liveViews: liveViews)
+        } else {
+            // AppKit posts `willBeginSheetNotification` before assigning `window.attachedSheet`;
+            // style the attached sheet on the immediate next main-queue turn before presentation completes.
+            DispatchQueue.main.async { [weak window] in
+                guard let window else { return }
+                FairyMacMarkdownSheetCoordinator.shared.styleActiveSheetIfPresent(in: window)
+            }
+        }
+    }
+
+    private func styleActiveSheetIfPresent(in window: NSWindow) {
+        guard let registration = registrations.object(forKey: window),
+              let sheet = window.attachedSheet ?? window.sheets.last else { return }
+        styleSheetIfSupported(sheet, in: window, liveViews: registration.views.allObjects)
+    }
+
+    private func styleSheetIfSupported(
+        _ sheet: NSWindow,
+        in window: NSWindow,
+        liveViews: [FairyMacMarkdownStreamView]
+    ) {
+        let typeName = String(describing: type(of: sheet))
+        if typeName.contains("TableSheetWindow") || typeName.contains("CodeSheetWindow") {
+            liveViews.first?.stylePresentedSheetWindow(sheet, parentAppearance: window.effectiveAppearance)
+        }
+    }
+
+    private func handleDidEndSheet(for window: NSWindow) {
+        guard let registration = registrations.object(forKey: window) else { return }
+        registration.isSheetActive = false
+
+        let liveViews = registration.views.allObjects
+        for view in liveViews {
+            view.setExpandControlsEnabled(true)
+        }
+    }
+
+    private nonisolated static func runOnMainSync(_ work: @MainActor @escaping () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                work()
+            }
+        } else {
+            Task { @MainActor in
+                work()
+            }
+        }
+    }
+}
+
+/// Strictly-scoped runtime guard applied ONLY to marked `TableView.expandControl` instances
+/// (`TableTapControl`) so rapid double-clicks or repeated accessibility presses while
+/// `window.attachedSheet != nil` can never queue a duplicate `TableSheetWindow`.
+@MainActor
+private enum TableTapControlSheetGuard {
+    private nonisolated(unsafe) static var expandMarkerKey: UInt8 = 0
+    private static var guardedClasses = Set<ObjectIdentifier>()
+
+    static func installAndMark(_ expandControl: NSView) {
+        objc_setAssociatedObject(
+            expandControl,
+            &expandMarkerKey,
+            NSNumber(value: true),
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
+        guard let cls: AnyClass = object_getClass(expandControl) else { return }
+        let id = ObjectIdentifier(cls)
+        guard guardedClasses.insert(id).inserted else { return }
+
+        guardAccessibilityPerformPress(on: cls)
+        guardMouseUp(on: cls)
+    }
+
+    private static func guardAccessibilityPerformPress(on cls: AnyClass) {
+        let selector = #selector(NSView.accessibilityPerformPress)
+        guard let method = class_getInstanceMethod(cls, selector) else { return }
+        typealias OriginalIMP = @convention(c) (AnyObject, Selector) -> ObjCBool
+        let original = unsafeBitCast(method_getImplementation(method), to: OriginalIMP.self)
+        let block: @convention(block) (AnyObject) -> ObjCBool = { target in
+            if Self.shouldBlockExpand(target) {
+                return ObjCBool(false)
+            }
+            return original(target, selector)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    private static func guardMouseUp(on cls: AnyClass) {
+        let selector = #selector(NSResponder.mouseUp(with:))
+        guard let method = class_getInstanceMethod(cls, selector) else { return }
+        typealias OriginalIMP = @convention(c) (AnyObject, Selector, NSEvent) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: OriginalIMP.self)
+        let block: @convention(block) (AnyObject, NSEvent) -> Void = { target, event in
+            if Self.shouldBlockExpand(target) {
+                return
+            }
+            original(target, selector, event)
+        }
+        method_setImplementation(method, imp_implementationWithBlock(block))
+    }
+
+    private nonisolated static func shouldBlockExpand(_ target: AnyObject) -> Bool {
+        guard (objc_getAssociatedObject(target, &expandMarkerKey) as? NSNumber)?.boolValue == true else {
+            return false
+        }
+        guard Thread.isMainThread else { return false }
+        nonisolated(unsafe) let unsafeTarget = target
+        return MainActor.assumeIsolated {
+            (unsafeTarget as? NSView)?.window?.attachedSheet != nil
+        }
     }
 }
