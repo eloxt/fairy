@@ -669,6 +669,7 @@ public struct UIWidgetCardView: View {
 public struct TodoWriteCardView: View {
     public let items: [TodoItemDTO]
     public let l10n: LanguageCoordinator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(items: [TodoItemDTO], l10n: LanguageCoordinator) {
         self.items = items
@@ -721,6 +722,8 @@ public struct TodoWriteCardView: View {
         }
         .padding(12)
         .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: progress)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: items.map(\.status))
     }
 
     @ViewBuilder
@@ -756,6 +759,7 @@ public struct AskUserQuestionCardView: View {
     @State private var selectedByQuestionID: [String: Set<String>] = [:]
     @State private var customTextByQuestionID: [String: String] = [:]
     @FocusState private var isCustomInputFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         question: QuestionDTO,
@@ -879,6 +883,9 @@ public struct AskUserQuestionCardView: View {
         }
         .padding(14)
         .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: question.status)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: currentIndex)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: selectedByQuestionID)
         .background(
             QuestionSafeHotkeyMonitor(
                 isEnabled: question.status == .pending && !isSubmitting,
@@ -1239,6 +1246,7 @@ public struct ToolApprovalCardView: View {
 
     @State private var rememberForTurn: Bool = false
     @State private var connectorIconImage: NSImage?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         approval: ToolApprovalDTO,
@@ -1386,6 +1394,7 @@ public struct ToolApprovalCardView: View {
         }
         .padding(14)
         .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: approval.status)
         .task(id: approval.resolvedConnectorIconURL) {
             await loadAuthenticatedConnectorIcon()
         }

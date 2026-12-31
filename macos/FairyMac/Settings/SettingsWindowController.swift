@@ -158,7 +158,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         window.toolbarStyle = .preference
         window.isMovableByWindowBackground = false
         window.tabbingMode = .disallowed
-        window.backgroundColor = .windowBackgroundColor
+        window.backgroundColor = FairyTheme.surfaceSettingsNS
         window.isReleasedWhenClosed = false
 
         let toolbar = NSToolbar(identifier: NSToolbar.Identifier("com.eloxt.fairy.settings.toolbar"))
@@ -577,6 +577,7 @@ private struct SettingsWindowRootView: View {
             }
         }
         .frame(width: SettingsWindowController.windowWidth)
+        .background(FairyTheme.surfaceSettings)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }

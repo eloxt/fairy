@@ -58,13 +58,19 @@ public final class AssistantBubbleRowView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func layout() {
+        super.layout()
+        refreshEmbeddedMarkdownContextViewsAppearance()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncMarkdownAppearanceUnderCurrentDrawingAppearance(relayout: lastLayoutMaxWidth > 0)
+    }
+
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyAppearanceColors()
-        markdownStreamView.handleAppearanceChange()
-        if lastLayoutMaxWidth > 0 {
-            layoutBubble(maxWidth: lastLayoutMaxWidth)
-        }
+        syncMarkdownAppearanceUnderCurrentDrawingAppearance(relayout: lastLayoutMaxWidth > 0)
     }
 
     public func configure(
@@ -109,19 +115,22 @@ public final class AssistantBubbleRowView: NSView {
         isInSynchronousConfigure = true
         defer { isInSynchronousConfigure = false }
 
-        markdownStreamView.configure(
-            markdown: markdown,
-            messageID: messageID,
-            isStreaming: isStreaming,
-            theme: FairyMacMarkdownTheme.default,
-            locale: locale,
-            precomputedResult: resolvedPrecomputed
-        )
-
-        layoutBubble(maxWidth: clampedMax)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            markdownStreamView.configure(
+                markdown: markdown,
+                messageID: messageID,
+                isStreaming: isStreaming,
+                theme: FairyMacMarkdownTheme.default,
+                locale: locale,
+                precomputedResult: resolvedPrecomputed
+            )
+            layoutBubble(maxWidth: clampedMax)
+            refreshEmbeddedMarkdownContextViewsAppearance()
+        }
     }
 
     private func handleStreamDocumentApplied() {
+        refreshEmbeddedMarkdownContextViewsAppearance()
         guard !isInSynchronousConfigure, lastLayoutMaxWidth > 0 else { return }
         let oldSize = measuredSize
         layoutBubble(maxWidth: lastLayoutMaxWidth)
@@ -157,6 +166,72 @@ public final class AssistantBubbleRowView: NSView {
         markdownStreamView.presentFirstTableExpandSheet()
     }
 
+    private func syncMarkdownAppearanceUnderCurrentDrawingAppearance(relayout: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            applyAppearanceColors()
+            markdownStreamView.handleAppearanceChange()
+            refreshEmbeddedMarkdownContextViewsAppearance()
+            if relayout && lastLayoutMaxWidth > 0 {
+                layoutBubble(maxWidth: lastLayoutMaxWidth)
+            }
+        }
+        // Mark needsLayout so layout() re-syncs CodeView.barView AFTER AppKit finishes its
+        // top-down viewDidChangeEffectiveAppearance() walk into child CodeView instances.
+        needsLayout = true
+        needsDisplay = true
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshEmbeddedMarkdownContextViewsAppearance()
+        }
+    }
+
+    private func refreshEmbeddedMarkdownContextViewsAppearance() {
+        let codeViews = markdownStreamView.embeddedCodeViewsForTesting
+        let tableViews = markdownStreamView.embeddedTableViewsForTesting
+        guard !codeViews.isEmpty || !tableViews.isEmpty else { return }
+
+        let appearance = effectiveAppearance
+        appearance.performAsCurrentDrawingAppearance {
+            let codeBg = FairyMacMarkdownTheme.codeBlockBackgroundNS.cgColor
+            let codeBarBg = FairyMacMarkdownTheme.codeBlockBarBackgroundNS.cgColor
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for codeView in codeViews {
+                codeView.wantsLayer = true
+                codeView.layer?.backgroundColor = codeBg
+                if let barView = Self.findEmbeddedCodeBarView(in: codeView) {
+                    barView.wantsLayer = true
+                    barView.layer?.backgroundColor = codeBarBg
+                    barView.needsDisplay = true
+                }
+                codeView.needsDisplay = true
+            }
+            CATransaction.commit()
+
+            for tableView in tableViews {
+                Self.notifyAppearanceRecursive(tableView)
+            }
+        }
+    }
+
+    private static func findEmbeddedCodeBarView(in codeView: NSView) -> NSView? {
+        for child in Mirror(reflecting: codeView).children {
+            if let label = child.label,
+               label == "barView" || label == "$__lazy_storage_$_barView",
+               let view = child.value as? NSView {
+                return view
+            }
+        }
+        return codeView.subviews.first(where: { type(of: $0) == NSView.self && $0.wantsLayer })
+    }
+
+    private static func notifyAppearanceRecursive(_ view: NSView) {
+        view.viewDidChangeEffectiveAppearance()
+        view.needsDisplay = true
+        for subview in view.subviews {
+            notifyAppearanceRecursive(subview)
+        }
+    }
+
     private func applyAppearanceColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             bubbleLayerView.layer?.backgroundColor = FairyTheme.assistantBubbleNS.cgColor
@@ -166,22 +241,25 @@ public final class AssistantBubbleRowView: NSView {
     }
 
     private func layoutBubble(maxWidth: CGFloat) {
-        applyAppearanceColors()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            applyAppearanceColors()
 
-        let innerMaxWidth = max(120, maxWidth - Self.bubblePaddingH * 2)
-        let contentSize = markdownStreamView.resolvedSize(for: innerMaxWidth)
-        markdownStreamView.frame = NSRect(
-            x: Self.bubblePaddingH,
-            y: Self.bubblePaddingV,
-            width: contentSize.width,
-            height: contentSize.height
-        )
-        markdownStreamView.layoutSubtreeIfNeeded()
+            let innerMaxWidth = max(120, maxWidth - Self.bubblePaddingH * 2)
+            let contentSize = markdownStreamView.resolvedSize(for: innerMaxWidth)
+            markdownStreamView.frame = NSRect(
+                x: Self.bubblePaddingH,
+                y: Self.bubblePaddingV,
+                width: contentSize.width,
+                height: contentSize.height
+            )
+            markdownStreamView.layoutSubtreeIfNeeded()
+            refreshEmbeddedMarkdownContextViewsAppearance()
 
-        let finalWidth = min(maxWidth, max(64, ceil(contentSize.width) + Self.bubblePaddingH * 2))
-        let finalHeight = max(36, ceil(contentSize.height) + Self.bubblePaddingV * 2)
-        bubbleLayerView.frame = NSRect(x: 0, y: 0, width: finalWidth, height: finalHeight)
-        measuredSize = NSSize(width: finalWidth, height: finalHeight)
+            let finalWidth = min(maxWidth, max(64, ceil(contentSize.width) + Self.bubblePaddingH * 2))
+            let finalHeight = max(36, ceil(contentSize.height) + Self.bubblePaddingV * 2)
+            bubbleLayerView.frame = NSRect(x: 0, y: 0, width: finalWidth, height: finalHeight)
+            measuredSize = NSSize(width: finalWidth, height: finalHeight)
+        }
     }
 }
 

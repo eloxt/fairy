@@ -199,6 +199,7 @@ public struct AccountSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .fairySettingsGroupedSurface()
         .fairyNativeAccentGuard()
         .task {
             await session.userAvatarStore.refreshIfNeeded(session: session)

@@ -96,17 +96,15 @@ final class V402UXPolishTests: XCTestCase {
         XCTAssertEqual(window.minSize, NSSize(width: 440, height: 520))
         XCTAssertEqual(window.maxSize, NSSize(width: 560, height: 720))
 
-        // Verify AuthChromeControlsBar reserves >= 78pt leading traffic-light clearance at 44pt height
-        // and aligns 26pt controls with standard macOS traffic-light vertical centerline (error <= 1pt).
-        XCTAssertGreaterThanOrEqual(AuthChromeControlsBar.leadingTrafficLightClearance, 78)
-        XCTAssertEqual(AuthChromeControlsBar.barHeight, 44)
+        // Verify AuthChromeControlsBar reserves >= 88pt leading traffic-light clearance at 52pt `.unified` toolbar height
+        // and aligns 26pt controls with `.unified` macOS traffic-light vertical centerline (error <= 1.5pt).
+        XCTAssertGreaterThanOrEqual(AuthChromeControlsBar.leadingTrafficLightClearance, 88)
+        XCTAssertEqual(AuthChromeControlsBar.barHeight, 52)
         if let closeBtn = window.standardWindowButton(.closeButton) {
             let btnInWin = closeBtn.convert(closeBtn.bounds, to: nil)
             let trafficLightMidYFromTop = window.frame.height - btnInWin.midY
             let authControlMidY = AuthChromeControlsBar.controlRowTopOffset + AuthChromeControlsBar.controlHeight * 0.5
-            let sidebarControlMidY = SidebarView.expandedTopBarButtonTopOffset + SidebarView.expandedTopBarButtonSize * 0.5
-            XCTAssertLessThanOrEqual(abs(authControlMidY - trafficLightMidYFromTop), 1.0)
-            XCTAssertLessThanOrEqual(abs(sidebarControlMidY - trafficLightMidYFromTop), 1.0)
+            XCTAssertLessThanOrEqual(abs(authControlMidY - trafficLightMidYFromTop), 1.5)
         }
 
         // [P1-4] Verify native `.disabled(true)` + `.borderedProminent` keeps clear contrast
@@ -256,7 +254,7 @@ final class V402UXPolishTests: XCTestCase {
         }
     }
 
-    // MARK: - Task 2: Narrow Main Window Adaptive Inspector (Auto-Expand + Restore + 300pt Overlay Drawer + Esc)
+    // MARK: - Task 2: Narrow Main Window Pure Inline Inspector (Auto-Narrow Sidebar 92pt, Zero Window Resize)
 
     @MainActor
     func testTask2_NarrowMainWindowAutoExpandsRestoresFallsBackTo300ptDrawerAndDismissesViaScrimAndEsc() throws {
@@ -273,8 +271,9 @@ final class V402UXPolishTests: XCTestCase {
         let splitVC = mainWC.splitViewController
         defer { mainWC.tearDownWorkspace() }
 
-        // Start as a narrow 900x720 main window (< 1080pt).
-        window.setFrame(NSRect(x: 100, y: 120, width: 900, height: 720), display: true)
+        // Start as a narrow 760x720 main window.
+        let initialFrame = NSRect(x: 100, y: 120, width: 760, height: 720)
+        window.setFrame(initialFrame, display: true)
         window.orderBack(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         pumpRunLoop(0.08)
@@ -282,102 +281,44 @@ final class V402UXPolishTests: XCTestCase {
         XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
         XCTAssertTrue(splitVC.isInspectorItemCollapsedForTesting)
 
-        // 1. Ample screen visibleFrame -> clicking top capsule / toggleInspector expands window rightward >= 1080pt.
-        splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        splitVC.isFullScreenOverrideForTesting = false
+        // 1. Opening Inspector on 760pt main window NEVER resizes window, auto-narrows sidebar to 92pt, and opens inline.
         splitVC.toggleInspector()
         pumpRunLoop(0.12)
 
-        guard case .splitExpanded(let savedFrame, let userResized) = splitVC.inspectorPresentationMode else {
-            return XCTFail("Expected .splitExpanded mode, got \(splitVC.inspectorPresentationMode)")
-        }
-        XCTAssertEqual(savedFrame.width, 900, accuracy: 1.0)
-        XCTAssertFalse(userResized)
-        XCTAssertGreaterThanOrEqual(window.frame.width, 1080)
+        XCTAssertEqual(splitVC.inspectorPresentationMode, .splitInline)
+        XCTAssertEqual(window.frame.width, initialFrame.width, accuracy: 0.5, "Opening Inspector must NEVER resize the window")
+        XCTAssertEqual(window.frame.origin.x, initialFrame.origin.x, accuracy: 0.5)
         XCTAssertFalse(splitVC.isInspectorItemCollapsedForTesting)
-        XCTAssertFalse(splitVC.isOverlayDrawerVisibleForTesting)
-        XCTAssertTrue(splitVC.inspectorViewController.view.isDescendant(of: splitVC.inlineSlotViewControllerForTesting.view))
-        XCTAssertTrue(splitVC.inlineSlotViewControllerForTesting.view.isDescendant(of: splitVC.splitView))
+        XCTAssertTrue(splitVC.layoutModel.isSidebarNarrow)
+        XCTAssertEqual(splitVC.layoutModel.sidebarWidth, MainSplitLayoutModel.sidebarNarrowWidth, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(splitVC.chatPaneController.view.frame.width, MainSplitLayoutModel.centerMinWidth - 1.0)
 
-        // Closing restores original 900pt width & origin.x.
+        // Closing Inspector preserves exact window frame.
         splitVC.toggleInspector()
         pumpRunLoop(0.12)
         XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
-        XCTAssertEqual(window.frame.width, 900, accuracy: 1.0)
-        XCTAssertEqual(window.frame.origin.x, 100, accuracy: 1.0)
+        XCTAssertTrue(splitVC.isInspectorItemCollapsedForTesting)
+        XCTAssertEqual(window.frame.width, initialFrame.width, accuracy: 0.5)
+        XCTAssertEqual(window.frame.origin.x, initialFrame.origin.x, accuracy: 0.5)
 
-        // 2. Constrained screen (cannot expand) -> opens 300pt right overlay drawer + translucent scrim while keeping center >= 424pt.
-        splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1000, height: 760)
-        splitVC.toggleInspector()
-        pumpRunLoop(0.12)
-
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
-        XCTAssertTrue(splitVC.isInspectorItemCollapsedForTesting, "Split item must stay collapsed in overlayDrawer mode")
-        XCTAssertTrue(splitVC.isOverlayDrawerVisibleForTesting)
-        XCTAssertTrue(splitVC.isOverlayScrimVisibleForTesting)
-        XCTAssertEqual(splitVC.overlayDrawerFrameForTesting.width, 300, accuracy: 1.0)
-        XCTAssertGreaterThanOrEqual(splitVC.chatPaneController.view.frame.width, MainSplitLayoutModel.centerMinWidth)
-        // AppKit view tree safety: inlineSlotViewController.view remains attached to splitView even while Inspector moves to drawer.
-        XCTAssertTrue(splitVC.inlineSlotViewControllerForTesting.view.isDescendant(of: splitVC.splitView))
-
-        // Verify Esc key dismisses overlay drawer via cancelOperation(_:).
-        window.cancelOperation(nil)
-        pumpRunLoop(0.08)
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
-        XCTAssertFalse(splitVC.isOverlayDrawerVisibleForTesting)
-        XCTAssertFalse(splitVC.isOverlayScrimVisibleForTesting)
-
-        // 3. Re-open overlay drawer via simulated full-screen, then dismiss by clicking scrim.
-        splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        splitVC.isFullScreenOverrideForTesting = true
-        splitVC.toggleInspector()
-        pumpRunLoop(0.1)
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
-        XCTAssertTrue(splitVC.isOverlayScrimVisibleForTesting)
-
-        // Appearance hot-switch refreshes scrim and drawer layers cleanly.
-        window.appearance = NSAppearance(named: .darkAqua)
-        splitVC.overlayScrimViewForTesting.viewDidChangeEffectiveAppearance()
-        window.appearance = NSAppearance(named: .aqua)
-        splitVC.overlayScrimViewForTesting.viewDidChangeEffectiveAppearance()
-
-        let clickEvent = try XCTUnwrap(
-            NSEvent.mouseEvent(
-                with: .leftMouseDown,
-                location: NSPoint(x: 100, y: 100),
-                modifierFlags: [],
-                timestamp: 0,
-                windowNumber: window.windowNumber,
-                context: nil,
-                eventNumber: 0,
-                clickCount: 1,
-                pressure: 1.0
-            )
-        )
-        splitVC.overlayScrimViewForTesting.mouseDown(with: clickEvent)
-        pumpRunLoop(0.08)
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
-        XCTAssertFalse(splitVC.isOverlayDrawerVisibleForTesting)
-
-        // 4. Resize crossing 1080pt seamlessly transitions overlayDrawer <-> splitInline.
-        splitVC.toggleInspector()
-        pumpRunLoop(0.08)
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
-
-        splitVC.isFullScreenOverrideForTesting = false
+        // 2. Widening back to 1180pt and opening Inspector stays pure inline with expanded sidebar.
+        splitVC.toggleSidebar() // restore expanded sidebar
         window.setFrame(NSRect(x: 100, y: 120, width: 1180, height: 720), display: true)
+        splitVC.handleWindowDidResize(window.frame)
+        pumpRunLoop(0.08)
+        splitVC.toggleInspector()
+        pumpRunLoop(0.08)
+        XCTAssertEqual(splitVC.inspectorPresentationMode, .splitInline)
+        XCTAssertFalse(splitVC.isInspectorItemCollapsedForTesting)
+        XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
+
+        // 3. Shrinking while Inspector is open auto-narrows sidebar to 92pt and keeps pure .splitInline.
+        window.setFrame(NSRect(x: 100, y: 120, width: 800, height: 720), display: true)
         splitVC.handleWindowDidResize(window.frame)
         pumpRunLoop(0.08)
         XCTAssertEqual(splitVC.inspectorPresentationMode, .splitInline)
         XCTAssertFalse(splitVC.isInspectorItemCollapsedForTesting)
-        XCTAssertFalse(splitVC.isOverlayDrawerVisibleForTesting)
-
-        window.setFrame(NSRect(x: 100, y: 120, width: 920, height: 720), display: true)
-        splitVC.handleWindowDidResize(window.frame)
-        pumpRunLoop(0.08)
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
-        XCTAssertTrue(splitVC.isInspectorItemCollapsedForTesting)
-        XCTAssertTrue(splitVC.isOverlayDrawerVisibleForTesting)
+        XCTAssertTrue(splitVC.layoutModel.isSidebarNarrow)
     }
 
     // MARK: - Task 3 & Task 4: Pinned Grid Centered Chunk Geometry & Compact Sidebar Top Bar
@@ -416,12 +357,10 @@ final class V402UXPolishTests: XCTestCase {
             XCTAssertEqual(geo.rowCounts, expectedRows)
         }
 
-        // Task 4 top-bar metrics: merged 44pt expanded bar with 78pt clearance, 38pt narrow rail safe area,
-        // and sidebarTopSafeArea preserved at 44pt for Settings alignment.
-        XCTAssertEqual(MainSplitLayoutModel.sidebarTopSafeArea, 44)
-        XCTAssertEqual(SidebarView.expandedTopBarHeight, 44)
-        XCTAssertEqual(SidebarView.expandedTopBarLeadingClearance, 78)
-        XCTAssertEqual(SidebarView.narrowRailTopSafeArea, 38)
+        // V4.2.1 `.unified` toolbar top-bar metrics: 52pt clearance for both expanded and narrow rail.
+        XCTAssertEqual(MainSplitLayoutModel.sidebarTopSafeArea, 52)
+        XCTAssertEqual(SidebarView.expandedTopBarHeight, 52)
+        XCTAssertEqual(SidebarView.narrowRailTopSafeArea, 52)
     }
 
     // MARK: - Task 5: Single-Line 48pt r24 Pill Composer Geometry, Counter, Multiline, Dark Mode & Bilingual
@@ -596,41 +535,31 @@ final class V402UXPolishTests: XCTestCase {
             XCTAssertEqual(initialSidebarW, MainSplitLayoutModel.sidebarDefaultWidth, accuracy: 1.0)
             XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
 
-            // 1. Open Inspector on narrow window with ample screen -> expands rightward without corrupting sidebar.
-            splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
-            splitVC.isFullScreenOverrideForTesting = false
+            // 1. Open Inspector on narrow window -> NEVER resizes window, stays pure inline.
             splitVC.toggleInspector()
             pumpRunLoop(0.08)
 
-            XCTAssertGreaterThanOrEqual(window.frame.width, 1080, "Width \(initialWidth) must expand >= 1080pt")
-            XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, initialSidebarW, accuracy: 1.5)
-            XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
+            XCTAssertEqual(window.frame.width, initialWidth, accuracy: 0.5, "Width \(initialWidth) must NEVER auto-expand")
+            XCTAssertEqual(window.frame.origin.x, 80, accuracy: 0.5)
+            XCTAssertEqual(splitVC.inspectorPresentationMode, .splitInline)
+            XCTAssertFalse(splitVC.isInspectorItemCollapsedForTesting)
+            // For 760 and 820 (< 264 + 340 + 260 + 1 = 865), sidebar auto-narrows to 92pt while preserving lastExpandedSidebarWidth.
+            if initialWidth < 865 {
+                XCTAssertTrue(splitVC.layoutModel.isSidebarNarrow)
+                XCTAssertEqual(splitVC.layoutModel.lastExpandedSidebarWidth, initialSidebarW, accuracy: 1.0)
+            } else {
+                XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
+            }
 
-            // 2. Close Inspector -> collapses split item FIRST then restores saved width, preserving sidebar >= 240pt & UserDefaults.
+            // 2. Close Inspector -> keeps exact window width & persists lastExpandedSidebarWidth cleanly.
             splitVC.toggleInspector()
             pumpRunLoop(0.08)
 
             XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
-            XCTAssertEqual(window.frame.width, initialWidth, accuracy: 1.5, "Window width must restore to \(initialWidth)")
-            XCTAssertEqual(window.frame.origin.x, 80, accuracy: 1.5)
-            XCTAssertGreaterThanOrEqual(splitVC.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
-            XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, initialSidebarW, accuracy: 1.5)
-            XCTAssertEqual(splitVC.layoutModel.sidebarWidth, initialSidebarW, accuracy: 1.0)
-            XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
-            XCTAssertEqual(splitVC.layoutModel.inspectorWidth, MainSplitLayoutModel.inspectorDefaultWidth, accuracy: 1.0)
+            XCTAssertEqual(window.frame.width, initialWidth, accuracy: 0.5)
+            XCTAssertEqual(window.frame.origin.x, 80, accuracy: 0.5)
             XCTAssertEqual(defaults.double(forKey: "com.eloxt.fairy.split.sidebarWidth"), Double(initialSidebarW), accuracy: 1.0)
-            XCTAssertFalse(defaults.bool(forKey: "com.eloxt.fairy.split.sidebarNarrow"))
-            XCTAssertEqual(defaults.double(forKey: "com.eloxt.fairy.split.inspectorWidth"), Double(MainSplitLayoutModel.inspectorDefaultWidth), accuracy: 1.0)
             XCTAssertTrue(defaults.bool(forKey: "com.eloxt.fairy.split.inspectorCollapsed"))
-
-            // 3. Re-open under constrained screen -> enters 300pt overlay drawer while sidebar remains >= 240pt.
-            splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 980, height: 760)
-            splitVC.toggleInspector()
-            pumpRunLoop(0.08)
-            XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
-            XCTAssertEqual(splitVC.overlayDrawerFrameForTesting.width, 300, accuracy: 1.0)
-            XCTAssertGreaterThanOrEqual(splitVC.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
-            XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, initialSidebarW, accuracy: 1.5)
         }
     }
 
@@ -658,55 +587,44 @@ final class V402UXPolishTests: XCTestCase {
         window.orderBack(nil)
         pumpRunLoop(0.06)
 
-        // Open under constrained screen -> .overlayDrawer hosted inside overlayDrawerContainer.
-        popoutWC.setInspectorOpen(true, screenVisibleFrameOverride: CGRect(x: 0, y: 0, width: 860, height: 720))
+        // Open on 760pt popout -> pure inline squeeze with zero window resize.
+        popoutWC.setInspectorOpen(true)
         pumpRunLoop(0.06)
-        XCTAssertEqual(popoutWC.inspectorLayoutModel.mode, .overlayDrawer)
-        XCTAssertTrue(popoutWC.inspectorViewController.view.superview === popoutWC.overlayDrawerContainerForTesting)
-
-        // Widen popout >= 820pt -> transitions to .splitInline, clears overlay hostedView, and keeps Inspector strictly right of chat.
-        window.setFrame(NSRect(x: 100, y: 120, width: 1040, height: 680), display: true)
-        popoutWC.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
-        popoutWC.contentRootViewForTesting.layoutSubtreeIfNeeded()
-        popoutWC.overlayDrawerContainerForTesting.layoutSubtreeIfNeeded()
-        pumpRunLoop(0.06)
-
         XCTAssertEqual(popoutWC.inspectorLayoutModel.mode, .splitInline)
-        XCTAssertTrue(popoutWC.inspectorViewController.view.superview !== popoutWC.overlayDrawerContainerForTesting)
+        XCTAssertEqual(window.frame.width, 760, accuracy: 0.5)
         XCTAssertTrue(popoutWC.inspectorViewController.view.superview === popoutWC.contentRootViewForTesting)
         XCTAssertGreaterThanOrEqual(
             popoutWC.inspectorViewController.view.frame.minX,
             popoutWC.chatPaneController.view.frame.maxX - 1.0,
-            "Inline Inspector must never jump over the left chat area after drawer layout"
+            "Inline Inspector must sit strictly to the right of chat"
+        )
+
+        // Widen popout to 1040pt -> stays pure inline right of chat.
+        window.setFrame(NSRect(x: 100, y: 120, width: 1040, height: 680), display: true)
+        popoutWC.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        popoutWC.contentRootViewForTesting.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.06)
+
+        XCTAssertEqual(popoutWC.inspectorLayoutModel.mode, .splitInline)
+        XCTAssertGreaterThanOrEqual(
+            popoutWC.inspectorViewController.view.frame.minX,
+            popoutWC.chatPaneController.view.frame.maxX - 1.0
         )
     }
 
     @MainActor
     func testR2_P2_StateMachineBoundariesOverlayBlockingFocusEvictionAndAccessibility() throws {
-        // [P2-4 #3] requiredWidth accounts for two 0.5pt split dividers (+1.0pt).
-        var model = MainSplitLayoutModel(sidebarWidth: 340, isSidebarNarrow: false, inspectorWidth: 320, isInspectorCollapsed: true)
-        let needed = 340 + MainSplitLayoutModel.centerMinWidth + 320 + 1.0 // 1085pt
-        let decision = model.openInspector(
-            currentFrame: CGRect(x: 100, y: 100, width: 760, height: 720),
-            screenVisibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 900)
-        )
-        XCTAssertEqual(decision.targetWindowFrame.width, needed, accuracy: 0.5)
+        // Pure inline model never mutates window frame even with a wide sidebar; auto-narrows sidebar instead.
+        var model = MainSplitLayoutModel(sidebarWidth: 340, isSidebarNarrow: false, inspectorWidth: 300, isInspectorCollapsed: true)
+        let narrowFrame = CGRect(x: 100, y: 100, width: 760, height: 720)
+        let decision = model.openInspector(currentFrame: narrowFrame)
+        XCTAssertEqual(decision.mode, .splitInline)
+        XCTAssertEqual(decision.targetWindowFrame, narrowFrame)
+        XCTAssertTrue(decision.didAutoNarrowSidebar)
+        XCTAssertTrue(model.isSidebarNarrow)
+        XCTAssertEqual(model.lastExpandedSidebarWidth, 340)
 
-        // [P2-4 #2] Height-only resize while .splitExpanded must NOT mark userResized = true.
-        _ = model.handleWindowResize(newFrame: CGRect(x: 100, y: 100, width: needed, height: 820), isProgrammatic: false)
-        guard case .splitExpanded(_, let afterHeightDrag) = model.inspectorPresentationMode else {
-            return XCTFail("Expected .splitExpanded after height-only resize")
-        }
-        XCTAssertFalse(afterHeightDrag, "Height-only drag must not mark userResized = true")
-
-        // Width resize (> 1pt) DOES mark userResized = true.
-        _ = model.handleWindowResize(newFrame: CGRect(x: 100, y: 100, width: needed + 40, height: 820), isProgrammatic: false)
-        guard case .splitExpanded(_, let afterWidthDrag) = model.inspectorPresentationMode else {
-            return XCTFail("Expected .splitExpanded after width resize")
-        }
-        XCTAssertTrue(afterWidthDrag, "Width drag must mark userResized = true")
-
-        // Full AppKit controller verification for P2-2, P2-3, P2-4 (#1/#4), P2-5, P2-6.
+        // Full AppKit controller verification for pure inline persistence & sidebar toolbar sync.
         let (session, defaults, suite) = makeSession(language: .en)
         defer { defaults.removePersistentDomain(forName: suite) }
 
@@ -720,50 +638,16 @@ final class V402UXPolishTests: XCTestCase {
         let splitVC = mainWC.splitViewController
         defer { mainWC.tearDownWorkspace() }
 
-        window.setFrame(NSRect(x: 80, y: 120, width: 900, height: 720), display: true)
+        window.setFrame(NSRect(x: 80, y: 120, width: 820, height: 720), display: true)
         window.orderBack(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         pumpRunLoop(0.06)
 
-        // [P2-4 #1] Simulate OS tiling / Stage Manager clamping window width below 1079pt -> auto-fallback to .overlayDrawer.
-        splitVC.windowFrameApplierOverrideForTesting = { win, requested in
-            var clamped = requested
-            clamped.size.width = min(requested.width, 960)
-            win.setFrame(clamped, display: true, animate: false)
-        }
-        splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        splitVC.isFullScreenOverrideForTesting = false
-        // Focus underlying composer before opening drawer to test P2-5 focus eviction.
-        window.makeFirstResponder(splitVC.chatPaneController.composerView.textView)
-        splitVC.toggleInspector()
-        pumpRunLoop(0.08)
-        splitVC.windowFrameApplierOverrideForTesting = nil
-
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer, "Clamped expansion < 1079pt must fall back to .overlayDrawer")
-        XCTAssertTrue(splitVC.isSplitViewOverlayActiveForTesting)
-        // [P2-5] First responder must have moved out of obscured composer textView.
-        XCTAssertFalse(window.firstResponder === splitVC.chatPaneController.composerView.textView)
-
-        // [P2-3] Hit-testing splitView at sidebar divider position routes to scrim (blocking divider drag).
-        let dividerPoint = NSPoint(x: splitVC.sidebarViewController.view.frame.maxX, y: 200)
-        let hitView = splitVC.splitView.hitTest(splitVC.splitView.convert(dividerPoint, to: splitVC.splitView.superview))
-        XCTAssertTrue(hitView === splitVC.overlayScrimViewForTesting)
-
-        // [P2-6] Scrim exposes button accessibility role and dismisses via accessibilityPerformPress().
-        XCTAssertTrue(splitVC.overlayScrimViewForTesting.isAccessibilityElement())
-        XCTAssertEqual(splitVC.overlayScrimViewForTesting.accessibilityRole(), .button)
-        XCTAssertFalse((splitVC.overlayScrimViewForTesting.accessibilityLabel() ?? "").isEmpty)
-        XCTAssertTrue(splitVC.overlayScrimViewForTesting.accessibilityPerformPress())
-        pumpRunLoop(0.06)
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
-        XCTAssertFalse(splitVC.isSplitViewOverlayActiveForTesting)
-
-        // [P2-4 #4] Crossing 1080pt while open persists collapsed state to UserDefaults.
-        splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 980, height: 760)
         splitVC.toggleInspector()
         pumpRunLoop(0.06)
-        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
-        XCTAssertTrue(defaults.bool(forKey: "com.eloxt.fairy.split.inspectorCollapsed"))
+        XCTAssertEqual(splitVC.inspectorPresentationMode, .splitInline)
+        XCTAssertFalse(defaults.bool(forKey: "com.eloxt.fairy.split.inspectorCollapsed"))
+        XCTAssertTrue(defaults.bool(forKey: "com.eloxt.fairy.split.sidebarNarrow"))
 
         window.setFrame(NSRect(x: 80, y: 120, width: 1180, height: 720), display: true)
         splitVC.handleWindowDidResize(window.frame)
@@ -1067,39 +951,21 @@ final class V402UXPolishTests: XCTestCase {
         fairyThread.draftText = ""
         fairyThread.bumpVersion()
 
-        // 06: Narrow 900x720 main window clicking top capsule -> auto-expands rightward >= 1080pt with inline Inspector.
-        mainWin.setFrame(NSRect(x: 80, y: 120, width: 900, height: 720), display: true)
-        mainWC.splitViewController.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        mainWC.splitViewController.isFullScreenOverrideForTesting = false
+        // 06: Narrow 760x720 main window clicking top capsule -> pure inline Inspector + auto-narrow 92pt sidebar, zero window resize.
+        mainWin.setFrame(NSRect(x: 80, y: 120, width: 760, height: 720), display: true)
         await settleAsyncUI(settleMs)
         mainWC.splitViewController.toggleInspector()
         await settleAsyncUI(settleMs)
-        XCTAssertGreaterThanOrEqual(mainWin.frame.width, 1080)
-        XCTAssertGreaterThanOrEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
+        XCTAssertEqual(mainWin.frame.width, 760, accuracy: 1.0)
+        XCTAssertEqual(mainWC.splitViewController.inspectorPresentationMode, .splitInline)
+        XCTAssertTrue(mainWC.splitViewController.layoutModel.isSidebarNarrow)
         if let dirURL {
-            try captureWindow(mainWin, to: dirURL.appendingPathComponent("06-narrow-main-900pt-auto-expand-inspector.png"))
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("06-narrow-main-760pt-inline-inspector.png"))
         }
 
-        // Close Inspector -> restores 900x720 automatically WITHOUT squishing sidebar (< 240pt).
-        mainWC.splitViewController.toggleInspector()
-        await settleAsyncUI(settleMs)
-        XCTAssertEqual(mainWin.frame.width, 900, accuracy: 2.0)
-        XCTAssertGreaterThanOrEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
-
-        // 07: Narrow 900x720 main window under constrained screen -> opens 300pt right overlay drawer + scrim while sidebar stays >= 240pt.
-        mainWC.splitViewController.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 980, height: 760)
-        mainWC.splitViewController.toggleInspector()
-        await settleAsyncUI(settleMs)
-        XCTAssertEqual(mainWC.splitViewController.inspectorPresentationMode, .overlayDrawer)
-        XCTAssertEqual(mainWC.splitViewController.overlayDrawerFrameForTesting.width, 300, accuracy: 1.0)
-        XCTAssertGreaterThanOrEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
-        if let dirURL {
-            try captureWindow(mainWin, to: dirURL.appendingPathComponent("07-narrow-main-900pt-overlay-drawer-inspector.png"))
-        }
-
-        // Close drawer & restore standard 1180x760 window for 08 & 09.
+        // Close Inspector & restore standard 1180x760 window for 08 & 09.
         mainWC.splitViewController.setInspectorOpen(false)
-        mainWC.splitViewController.screenVisibleFrameOverrideForTesting = nil
+        mainWC.splitViewController.toggleSidebar()
         mainWin.setFrame(NSRect(x: 100, y: 120, width: 1180, height: 760), display: true)
         await settleAsyncUI(settleMs)
 

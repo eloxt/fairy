@@ -70,18 +70,22 @@ public enum FairyAccessibility {
 /// Fairy macOS V1.0 four-layer native depth & Apple-calibrated monochrome visual foundation.
 /// Strictly zero non-semantic cobalt blue; user bubbles use the isolated `FairyCore.UserBubblePaletteV55` channel.
 public enum FairyTheme {
-    // MARK: - Four-Layer Native Depth Surfaces (NSColor)
+    // MARK: - Four-Layer Native Depth Surfaces (100% Pure Neutral Gray, R = G = B)
 
     /// Layer 1 solid fallback when `NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency` is enabled.
-    public static let surfaceSidebarFallbackNS = dynamicColor(name: "surfaceSidebarFallback", light: 0xF3F3F5, dark: 0x161618)
-    /// Layer 2 main chat canvas and authentication surface.
-    public static let surfaceCanvasNS = dynamicColor(name: "surfaceCanvas", light: 0xFFFFFF, dark: 0x141414)
-    /// Layer 3 right inspector, settings canvas, and modal scroll surface.
-    public static let surfaceInspectorNS = dynamicColor(name: "surfaceInspector", light: 0xF5F5F7, dark: 0x1C1C1E)
-    /// Layer 4 elevated cards, controls, inputs, popovers, and floating surfaces.
-    public static let surfaceElevatedNS = dynamicColor(name: "surfaceElevated", light: 0xFFFFFF, dark: 0x1F1F21)
+    public static let surfaceSidebarFallbackNS = dynamicColor(name: "surfaceSidebarFallback", light: 0xF2F2F2, dark: 0x161616)
+    /// Layer 2 main chat canvas and authentication surface (`#FCFCFC` Light / `#141414` Dark).
+    public static let surfaceCanvasNS = dynamicColor(name: "surfaceCanvas", light: 0xFCFCFC, dark: 0x141414)
+    /// Layer 3 right inspector and modal scroll surface (`#F3F3F3` Light / `#1C1C1C` Dark).
+    public static let surfaceInspectorNS = dynamicColor(name: "surfaceInspector", light: 0xF3F3F3, dark: 0x1C1C1C)
+    /// Settings window backdrop (`#F3F3F3` Light / `#1A1A1A` Dark) preventing macOS 26/27 stark-white window washout.
+    public static let surfaceSettingsNS = dynamicColor(name: "surfaceSettings", light: 0xF3F3F3, dark: 0x1A1A1A)
+    /// Settings grouped section card surface (`#FFFFFF` Light / `#242424` Dark).
+    public static let surfaceSettingsCardNS = dynamicColor(name: "surfaceSettingsCard", light: 0xFFFFFF, dark: 0x242424)
+    /// Layer 4 elevated cards, controls, inputs, popovers, and ReduceTransparency floating fallbacks.
+    public static let surfaceElevatedNS = dynamicColor(name: "surfaceElevated", light: 0xFFFFFF, dark: 0x1E1E1E)
     /// Recessed shallow well for sub-panels, shortcut keycaps, and gentle guidance strips.
-    public static let modalWellNS = dynamicColor(name: "modalWell", light: 0xF5F5F7, dark: 0x161617)
+    public static let modalWellNS = dynamicColor(name: "modalWell", light: 0xF3F3F3, dark: 0x181818)
 
     // MARK: - Hairline Borders (0.5pt = 1px @2x Retina)
 
@@ -121,21 +125,21 @@ public enum FairyTheme {
         dark: (1, 1, 1, 0.16)
     )
 
-    // MARK: - Three-Tier Monochrome Text
+    // MARK: - Three-Tier Monochrome Text (100% Pure Neutral Gray, R = G = B)
 
     public static let inkPrimaryNS = dynamicColor(name: "inkPrimary", light: 0x171717, dark: 0xF2F2F2)
-    public static let inkSecondaryNS = dynamicColor(name: "inkSecondary", light: 0x525257, dark: 0xAEAEB2)
-    public static let inkMutedNS = dynamicColor(name: "inkMuted", light: 0x86868B, dark: 0x7A7A80)
+    public static let inkSecondaryNS = dynamicColor(name: "inkSecondary", light: 0x666666, dark: 0xA0A0A0)
+    public static let inkMutedNS = dynamicColor(name: "inkMuted", light: 0x8E8E8E, dark: 0x707070)
 
     // MARK: - Primary Monochrome Accent & Inverted Text
 
     public static let accentPrimaryNS = dynamicColor(name: "accentPrimary", light: 0x171717, dark: 0xF2F2F2)
     public static let accentTextNS = dynamicColor(name: "accentText", light: 0xFFFFFF, dark: 0x141414)
 
-    // MARK: - Chat Bubbles & Code Surfaces
+    // MARK: - Chat Bubbles & Code Surfaces (100% Pure Neutral Gray, R = G = B)
 
-    public static let assistantBubbleNS = dynamicColor(name: "assistantBubble", light: 0xF3F3F5, dark: 0x202023)
-    public static let codeBlockBgNS = dynamicColor(name: "codeBlockBg", light: 0xFAFAFC, dark: 0x1B1B1E)
+    public static let assistantBubbleNS = dynamicColor(name: "assistantBubble", light: 0xF0F0F0, dark: 0x202020)
+    public static let codeBlockBgNS = dynamicColor(name: "codeBlockBg", light: 0xF5F5F5, dark: 0x1B1B1B)
     public static let inlineCodeNS = dynamicRGBA(
         name: "inlineCode",
         light: (0, 0, 0, 0.06),
@@ -180,6 +184,8 @@ public enum FairyTheme {
     public static var surfaceSidebarFallback: Color { Color(nsColor: surfaceSidebarFallbackNS) }
     public static var surfaceCanvas: Color { Color(nsColor: surfaceCanvasNS) }
     public static var surfaceInspector: Color { Color(nsColor: surfaceInspectorNS) }
+    public static var surfaceSettings: Color { Color(nsColor: surfaceSettingsNS) }
+    public static var surfaceSettingsCard: Color { Color(nsColor: surfaceSettingsCardNS) }
     public static var surfaceElevated: Color { Color(nsColor: surfaceElevatedNS) }
     public static var modalWell: Color { Color(nsColor: modalWellNS) }
 
@@ -424,17 +430,21 @@ public struct FairyProminentProgressView: View {
 
 // MARK: - Layer 1 Native Sidebar Material with Reduce Transparency Fallback
 
-/// Native AppKit `NSVisualEffectView(.sidebar, .behindWindow)` that dynamically reacts
-/// to `@Environment(\.accessibilityReduceTransparency)` and Light/Dark appearance switches
-/// without freezing a static `cgColor`.
+/// Native AppKit sidebar surface:
+/// - macOS 26+ (non-ReduceTransparency): transparent so `NSSplitViewItem(sidebarWithViewController:)`
+///   renders its native floating Liquid Glass sidebar chrome cleanly without double-blurring.
+/// - macOS 14/15: `NSVisualEffectView(.sidebar, .behindWindow)`.
+/// - Reduce Transparency (all macOS versions): pure-neutral `surfaceSidebarFallback` (`#F2F2F2 / #161616`).
 public struct FairySidebarVisualEffectBackground: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     public init() {}
 
     public var body: some View {
-        if reduceTransparency {
+        if reduceTransparency || FairyAccessibility.shouldReduceTransparency {
             FairyTheme.surfaceSidebarFallback
+        } else if #available(macOS 26.0, *) {
+            Color.clear
         } else {
             SidebarVisualEffectRepresentable()
         }
@@ -471,17 +481,231 @@ public extension FairyTheme {
     static let disabledButtonBackgroundNS: NSColor = dynamicColor(
         name: "disabledButtonBackground",
         light: 0xECECEC,
-        dark: 0x2C2C2E
+        dark: 0x2C2C2C
     )
     static var disabledButtonBackground: Color { Color(nsColor: disabledButtonBackgroundNS) }
 
     /// High-contrast disabled primary button foreground (never double-dimmed by SwiftUI `.disabled`).
     static let disabledButtonForegroundNS: NSColor = dynamicColor(
         name: "disabledButtonForeground",
-        light: 0x636368,
-        dark: 0x98989D
+        light: 0x636363,
+        dark: 0x9A9A9A
     )
     static var disabledButtonForeground: Color { Color(nsColor: disabledButtonForegroundNS) }
+
+    /// All non-semantic UI gray tokens that must strictly satisfy `R == G == B` in both Light and Dark modes.
+    static var allPureNeutralGrayTokensForTesting: [(name: String, color: NSColor)] {
+        [
+            ("surfaceSidebarFallback", surfaceSidebarFallbackNS),
+            ("surfaceCanvas", surfaceCanvasNS),
+            ("surfaceInspector", surfaceInspectorNS),
+            ("surfaceSettings", surfaceSettingsNS),
+            ("surfaceSettingsCard", surfaceSettingsCardNS),
+            ("surfaceElevated", surfaceElevatedNS),
+            ("modalWell", modalWellNS),
+            ("inkPrimary", inkPrimaryNS),
+            ("inkSecondary", inkSecondaryNS),
+            ("inkMuted", inkMutedNS),
+            ("accentPrimary", accentPrimaryNS),
+            ("accentText", accentTextNS),
+            ("assistantBubble", assistantBubbleNS),
+            ("codeBlockBg", codeBlockBgNS),
+            ("disabledButtonBackground", disabledButtonBackgroundNS),
+            ("disabledButtonForeground", disabledButtonForegroundNS),
+        ]
+    }
+}
+
+// MARK: - macOS 26+ Liquid Glass Dual-Track Helpers (macOS 14.0 Deployment Target)
+
+public extension View {
+    /// Applies native `.buttonStyle(.glass)` on macOS 26+ when Reduce Transparency is off,
+    /// gracefully falling back to `.buttonStyle(.borderless)` on macOS 14/15 or Reduce Transparency.
+    @ViewBuilder
+    func fairyAdaptiveGlassChromeButtonStyle() -> some View {
+        modifier(FairyAdaptiveGlassChromeButtonStyleModifier())
+    }
+
+    /// Applies native `.buttonStyle(.glass)` on macOS 26+ when Reduce Transparency is off for `Menu` chrome,
+    /// explicitly falling back to `.menuStyle(.borderlessButton)` on macOS 14/15 or Reduce Transparency so
+    /// top-bar menus never degrade into bordered gray system buttons.
+    @ViewBuilder
+    func fairyAdaptiveGlassChromeMenuStyle() -> some View {
+        modifier(FairyAdaptiveGlassChromeMenuStyleModifier())
+    }
+}
+
+private struct FairyAdaptiveGlassChromeButtonStyleModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            content.buttonStyle(.glass)
+        } else {
+            content.buttonStyle(.borderless)
+        }
+    }
+}
+
+private struct FairyAdaptiveGlassChromeMenuStyleModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            content
+                .buttonStyle(.glass)
+                .menuIndicator(.hidden)
+        } else {
+            content
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+        }
+    }
+}
+
+/// Applies macOS 26+ Liquid Glass-harmonized styling to `Settings` `Form(.grouped)` pages over `#F3F3F3 / #1A1A1A`
+/// so all 5 Settings tabs share crisp `#FFFFFF / #242424` grouped cards with zero stark-white washout
+/// and zero `#EBEBEB` inverted-polarity card dimming.
+public extension View {
+    func fairySettingsGroupedSurface() -> some View {
+        self
+            .listRowBackground(FairyTheme.surfaceSettingsCard)
+            .scrollContentBackground(.hidden)
+            .background(FairyTheme.surfaceSettings)
+            .overlay(
+                FairySettingsCardSurfaceBridge()
+                    .allowsHitTesting(false)
+            )
+    }
+}
+
+private struct FairySettingsCardSurfaceBridge: NSViewRepresentable {
+    func makeNSView(context: Context) -> FairySettingsCardSurfaceNSView {
+        FairySettingsCardSurfaceNSView()
+    }
+
+    func updateNSView(_ nsView: FairySettingsCardSurfaceNSView, context: Context) {
+        nsView.scheduleCardSync()
+    }
+}
+
+@MainActor
+private final class FairySettingsCardSurfaceNSView: NSView {
+    private var syncScheduled: Bool = false
+    private var observedContainers: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private nonisolated(unsafe) var frameObservers: [NSObjectProtocol] = []
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            tearDownObservers()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleCardSync()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyCardSurfaceToEnclosingForm()
+        scheduleCardSync()
+    }
+
+    override func layout() {
+        super.layout()
+        applyCardSurfaceToEnclosingForm()
+    }
+
+    deinit {
+        // NSKeyValueObservation invalidates automatically on deinit; NotificationCenter block tokens must be removed.
+        for token in frameObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func tearDownObservers() {
+        observedContainers.removeAll()
+        for token in frameObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        frameObservers.removeAll()
+    }
+
+    func scheduleCardSync() {
+        guard !syncScheduled else { return }
+        syncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.syncScheduled = false
+            self.applyCardSurfaceToEnclosingForm()
+        }
+    }
+
+    private func applyCardSurfaceToEnclosingForm() {
+        guard let root = window?.contentView ?? superview else { return }
+        let appearance = effectiveAppearance
+        paintGroupedFormCards(in: root, appearance: appearance)
+    }
+
+    private func observeContainerIfNeeded(_ view: NSView) {
+        let oid = ObjectIdentifier(view)
+        guard observedContainers[oid] == nil, let layer = view.layer else { return }
+        view.postsFrameChangedNotifications = true
+        let frameToken = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: view,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCardSync()
+            }
+        }
+        frameObservers.append(frameToken)
+        observedContainers[oid] = layer.observe(\.sublayers, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleCardSync()
+            }
+        }
+    }
+
+    private func paintGroupedFormCards(in view: NSView, appearance: NSAppearance) {
+        let typeName = String(describing: type(of: view))
+        if typeName.contains("PlatformGroupContainer"),
+           let sublayers = view.layer?.sublayers
+        {
+            observeContainerIfNeeded(view)
+            appearance.performAsCurrentDrawingAppearance {
+                let cardColor = FairyTheme.surfaceSettingsCardNS.cgColor
+                let borderColor = FairyTheme.hairlineSubtleNS.cgColor
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for layer in sublayers {
+                    // macOS 26 Form(.grouped) draws each section card box as a plain CALayer
+                    // with cornerRadius ~12pt behind all CGDrawingLayer text & control layers.
+                    if type(of: layer) == CALayer.self,
+                       layer.cornerRadius >= 8,
+                       layer.frame.width > 40,
+                       layer.frame.height > 16,
+                       layer.backgroundColor != nil
+                    {
+                        layer.backgroundColor = cardColor
+                        layer.borderWidth = FairyTheme.hairlineWidth
+                        layer.borderColor = borderColor
+                    }
+                }
+                CATransaction.commit()
+            }
+        }
+        for subview in view.subviews {
+            paintGroupedFormCards(in: subview, appearance: appearance)
+        }
+    }
 }
 
 // MARK: - Lightweight SwiftUI Window Titlebar Drag Surface
@@ -524,4 +748,37 @@ public final class WindowTitlebarDragNSView: NSView {
         }
         window.performDrag(with: event)
     }
+}
+
+/// Invisible, non-interactive AppKit geometry anchor attached via `.background(...)` to top-bar
+/// SwiftUI controls so tests can deterministically verify exact window-space vertical alignment
+/// against AppKit traffic lights (`standardWindowButton(.closeButton)`) across macOS 14/15/26.
+struct TopBarLayoutAnchorView: NSViewRepresentable {
+    let id: String
+
+    func makeNSView(context: Context) -> TopBarLayoutAnchorNSView {
+        TopBarLayoutAnchorNSView(anchorID: id)
+    }
+
+    func updateNSView(_ nsView: TopBarLayoutAnchorNSView, context: Context) {
+        nsView.anchorID = id
+    }
+}
+
+@MainActor
+final class TopBarLayoutAnchorNSView: NSView {
+    var anchorID: String
+
+    init(anchorID: String) {
+        self.anchorID = anchorID
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func isAccessibilityElement() -> Bool { false }
 }

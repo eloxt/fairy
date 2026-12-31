@@ -290,10 +290,19 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
         window.title = session.languageCoordinator.localized("connections.title")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.toolbarStyle = .unified
         window.isMovableByWindowBackground = false
         window.tabbingMode = .disallowed
         window.backgroundColor = FairyTheme.surfaceInspectorNS
         window.isReleasedWhenClosed = false
+
+        let chromeToolbar = NSToolbar(identifier: NSToolbar.Identifier("com.eloxt.fairy.connections.toolbar"))
+        chromeToolbar.displayMode = .iconOnly
+        chromeToolbar.showsBaselineSeparator = false
+        chromeToolbar.allowsUserCustomization = false
+        chromeToolbar.autosavesConfiguration = false
+        window.toolbar = chromeToolbar
 
         super.init(window: window)
         window.delegate = self
@@ -322,6 +331,7 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
         hosting.safeAreaRegions = []
         self.hostingControllerForTesting = hosting
         window.contentViewController = hosting
+        window.setContentSize(size)
 
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
             self?.window?.title = l10n.localized("connections.title")
@@ -516,15 +526,16 @@ private struct ConnectionsModalRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Fixed 44pt top header bar aligning title & refresh button vertically with macOS traffic lights.
-            ZStack(alignment: .top) {
+            // Fixed 52pt `.unified` top header bar centering title & refresh button on macOS traffic-light centerY (26pt).
+            ZStack(alignment: .center) {
                 WindowTitlebarDragOverlay()
 
-                HStack(spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(l10n.localized("connections.title"))
                         .font(FairyTheme.Typography.subhead15)
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .frame(height: Self.controlHeight, alignment: .center)
+                        .background(TopBarLayoutAnchorView(id: "connections.title"))
 
                     Spacer(minLength: 0)
 
@@ -536,12 +547,12 @@ private struct ConnectionsModalRootView: View {
                             .foregroundStyle(FairyTheme.inkSecondary)
                             .frame(width: Self.controlHeight, height: Self.controlHeight)
                     }
-                    .buttonStyle(.borderless)
+                    .fairyAdaptiveGlassChromeButtonStyle()
+                    .background(TopBarLayoutAnchorView(id: "connections.refresh"))
                     .disabled(viewModel.isLoading)
                     .help(l10n.localized("common.refresh"))
                     .accessibilityLabel(l10n.localized("common.refresh"))
                 }
-                .padding(.top, Self.controlRowTopOffset)
                 .padding(.leading, Self.leadingTrafficLightClearance)
                 .padding(.trailing, 16)
             }

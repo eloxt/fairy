@@ -66,17 +66,17 @@ final class LanguageAndThemeTests: XCTestCase {
     }
 
     func testFourLayerMonochromeThemeExactHexCalibration() {
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceSidebarFallbackNS, dark: false), "#F3F3F5")
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceSidebarFallbackNS, dark: true), "#161618")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceSidebarFallbackNS, dark: false), "#F2F2F2")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceSidebarFallbackNS, dark: true), "#161616")
 
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceCanvasNS, dark: false), "#FFFFFF")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceCanvasNS, dark: false), "#FCFCFC")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceCanvasNS, dark: true), "#141414")
 
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceInspectorNS, dark: false), "#F5F5F7")
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceInspectorNS, dark: true), "#1C1C1E")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceInspectorNS, dark: false), "#F3F3F3")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceInspectorNS, dark: true), "#1C1C1C")
 
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceElevatedNS, dark: false), "#FFFFFF")
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceElevatedNS, dark: true), "#1F1F21")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceElevatedNS, dark: true), "#1E1E1E")
 
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.accentPrimaryNS, dark: false), "#171717")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.accentPrimaryNS, dark: true), "#F2F2F2")

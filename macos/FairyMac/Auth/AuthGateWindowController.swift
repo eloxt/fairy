@@ -34,10 +34,19 @@ public final class AuthGateWindowController: NSWindowController {
         window.title = session.languageCoordinator.localized("app.name")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.toolbarStyle = .unified
         window.isMovableByWindowBackground = true
         window.tabbingMode = .disallowed
         window.backgroundColor = FairyTheme.surfaceCanvasNS
         window.isReleasedWhenClosed = false
+
+        let chromeToolbar = NSToolbar(identifier: NSToolbar.Identifier("com.eloxt.fairy.auth.toolbar"))
+        chromeToolbar.displayMode = .iconOnly
+        chromeToolbar.showsBaselineSeparator = false
+        chromeToolbar.allowsUserCustomization = false
+        chromeToolbar.autosavesConfiguration = false
+        window.toolbar = chromeToolbar
 
         let rootView = AuthGateRootContainerView(
             session: session,
@@ -53,7 +62,21 @@ public final class AuthGateWindowController: NSWindowController {
         window.contentViewController = hostingController
         window.setContentSize(Self.defaultWindowSize)
         window.minSize = Self.minimumWindowSize
+        let minDelta = window.minSize.height - Self.minimumWindowSize.height
+        if minDelta != 0 {
+            window.minSize = NSSize(
+                width: Self.minimumWindowSize.width,
+                height: max(0, Self.minimumWindowSize.height - minDelta)
+            )
+        }
         window.maxSize = Self.maximumWindowSize
+        let maxDelta = window.maxSize.height - Self.maximumWindowSize.height
+        if maxDelta != 0 {
+            window.maxSize = NSSize(
+                width: Self.maximumWindowSize.width,
+                height: max(0, Self.maximumWindowSize.height - maxDelta)
+            )
+        }
 
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
             self?.window?.title = l10n.localized("app.name")

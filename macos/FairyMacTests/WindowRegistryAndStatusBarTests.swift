@@ -94,76 +94,52 @@ final class WindowRegistryAndStatusBarTests: XCTestCase {
         XCTAssertEqual(popState.draftText, "Shared live draft")
     }
 
-    // MARK: - 2. UI&UX Q7 <820pt Popout Inspector Expansion, Restore & Overlay Drawer Fallback
+    // MARK: - 2. V4.2.1 Pure Inline Popout Inspector Squeeze (Zero Window Resize, Zero Overlay Drawer)
 
     func testPopoutInspectorQ7ExpansionRestoreAndOverlayDrawerFallback() {
-        // Case A: Window >= 820pt -> inline split without resizing window.
+        let bigScreen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+
+        // Case A: Wide window (900pt) -> pure inline 300pt inspector, 600pt chat, ZERO window resize.
         var wideModel = PopoutInspectorLayoutModel()
         let wideFrame = CGRect(x: 100, y: 100, width: 900, height: 680)
-        let bigScreen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
         let wideDecision = wideModel.openInspector(currentFrame: wideFrame, screenVisibleFrame: bigScreen)
         XCTAssertEqual(wideDecision.mode, .splitInline)
-        XCTAssertEqual(wideDecision.targetWindowFrame.width, 900)
+        XCTAssertEqual(wideDecision.targetWindowFrame, wideFrame)
+        XCTAssertEqual(wideDecision.inspectorWidth, 300)
         XCTAssertEqual(wideDecision.resultingChatWidth, 600)
 
-        // Case B: Default 760pt (<820pt) on wide screen -> auto-expands to 1060pt and restores 760pt on close.
-        var expandModel = PopoutInspectorLayoutModel()
-        let narrowFrame = CGRect(x: 100, y: 100, width: 760, height: 680)
-        let expandDecision = expandModel.openInspector(currentFrame: narrowFrame, screenVisibleFrame: bigScreen)
-        XCTAssertEqual(expandDecision.mode, .splitExpanded(savedFrame: narrowFrame, userResized: false))
-        XCTAssertEqual(expandDecision.targetWindowFrame.width, 1060)
-        XCTAssertGreaterThanOrEqual(expandDecision.resultingChatWidth, 424)
+        // Case B: Default 760pt popout -> pure inline 300pt inspector, 460pt chat, ZERO window resize.
+        var standardModel = PopoutInspectorLayoutModel()
+        let standardFrame = CGRect(x: 100, y: 100, width: 760, height: 680)
+        let standardDecision = standardModel.openInspector(currentFrame: standardFrame, screenVisibleFrame: bigScreen)
+        XCTAssertEqual(standardDecision.mode, .splitInline)
+        XCTAssertEqual(standardDecision.targetWindowFrame, standardFrame)
+        XCTAssertEqual(standardDecision.inspectorWidth, 300)
+        XCTAssertEqual(standardDecision.resultingChatWidth, 460)
 
-        let closeDecision = expandModel.closeInspector(
-            currentFrame: expandDecision.targetWindowFrame,
+        let closeDecision = standardModel.closeInspector(
+            currentFrame: standardFrame,
             screenVisibleFrame: bigScreen
         )
         XCTAssertEqual(closeDecision.mode, .closed)
-        XCTAssertEqual(closeDecision.targetWindowFrame.width, 760)
-        XCTAssertEqual(closeDecision.targetWindowFrame.origin.x, 100)
+        XCTAssertEqual(closeDecision.targetWindowFrame, standardFrame)
 
-        // Case C: Window < 820pt on constrained screen (e.g. 960pt wide) -> 300pt right Overlay Drawer; chat stays >= 424pt.
-        var drawerModel = PopoutInspectorLayoutModel()
-        let tightScreen = CGRect(x: 0, y: 0, width: 960, height: 700)
-        let drawerDecision = drawerModel.openInspector(currentFrame: narrowFrame, screenVisibleFrame: tightScreen)
-        XCTAssertEqual(drawerDecision.mode, .overlayDrawer)
-        XCTAssertEqual(drawerDecision.targetWindowFrame.width, 760)
-        XCTAssertEqual(drawerDecision.resultingChatWidth, 760)
-        XCTAssertEqual(drawerDecision.inspectorWidth, 300)
+        // Case C: Compact 540pt popout (520..599pt) -> proportionally tightened inline inspector (220..240pt), ZERO window resize.
+        var compactModel = PopoutInspectorLayoutModel()
+        let compactFrame = CGRect(x: 120, y: 100, width: 540, height: 680)
+        let compactDecision = compactModel.openInspector(currentFrame: compactFrame, screenVisibleFrame: bigScreen)
+        XCTAssertEqual(compactDecision.mode, .splitInline)
+        XCTAssertEqual(compactDecision.targetWindowFrame, compactFrame)
+        XCTAssertGreaterThanOrEqual(compactDecision.inspectorWidth, 220)
+        XCTAssertLessThanOrEqual(compactDecision.inspectorWidth, 240)
+        XCTAssertEqual(compactDecision.resultingChatWidth, compactFrame.width - compactDecision.inspectorWidth, accuracy: 0.5)
 
-        // R2 P1-3 Case D: Right-edge expansion restores BOTH origin.x and width on close (no left-drift).
-        var rightEdgeModel = PopoutInspectorLayoutModel()
-        let screen1440 = CGRect(x: 0, y: 0, width: 1440, height: 900)
-        let rightEdgeFrame = CGRect(x: 680, y: 100, width: 760, height: 680)
-        let rightExpanded = rightEdgeModel.openInspector(currentFrame: rightEdgeFrame, screenVisibleFrame: screen1440)
-        XCTAssertEqual(rightExpanded.targetWindowFrame.origin.x, 380)
-        XCTAssertEqual(rightExpanded.targetWindowFrame.width, 1060)
-        let rightRestored = rightEdgeModel.closeInspector(
-            currentFrame: rightExpanded.targetWindowFrame,
-            screenVisibleFrame: screen1440
-        )
-        XCTAssertEqual(rightRestored.targetWindowFrame.origin.x, 680)
-        XCTAssertEqual(rightRestored.targetWindowFrame.width, 760)
-
-        // R2 P1-3 Case E: Manual user drag-resize while expanded preserves user's new width on close,
-        // and dragging below 820pt transitions cleanly to .overlayDrawer (and back to .splitInline >= 820pt).
-        var resizeModel = PopoutInspectorLayoutModel()
-        let expanded = resizeModel.openInspector(currentFrame: rightEdgeFrame, screenVisibleFrame: screen1440)
-        let programmaticResult = resizeModel.handleWindowResize(newFrame: expanded.targetWindowFrame, isProgrammatic: true)
-        XCTAssertEqual(programmaticResult, .splitExpanded(savedFrame: rightEdgeFrame, userResized: false))
-
-        let userWiderFrame = CGRect(x: 380, y: 100, width: 980, height: 680)
-        let userResizedMode = resizeModel.handleWindowResize(newFrame: userWiderFrame, isProgrammatic: false)
-        XCTAssertEqual(userResizedMode, .splitExpanded(savedFrame: rightEdgeFrame, userResized: true))
-        let closeAfterUserResize = resizeModel.closeInspector(currentFrame: userWiderFrame, screenVisibleFrame: screen1440)
-        XCTAssertEqual(closeAfterUserResize.targetWindowFrame.width, 980)
-        XCTAssertEqual(closeAfterUserResize.targetWindowFrame.origin.x, 380)
-
+        // Case D: Dynamic resize always remains pure .splitInline (never flips to overlay drawer).
         var dynamicModel = PopoutInspectorLayoutModel()
         _ = dynamicModel.openInspector(currentFrame: wideFrame, screenVisibleFrame: bigScreen)
         XCTAssertEqual(dynamicModel.mode, .splitInline)
-        let narrowed = dynamicModel.handleWindowResize(newFrame: CGRect(x: 100, y: 100, width: 700, height: 680), isProgrammatic: false)
-        XCTAssertEqual(narrowed, .overlayDrawer)
+        let narrowed = dynamicModel.handleWindowResize(newFrame: CGRect(x: 100, y: 100, width: 560, height: 680), isProgrammatic: false)
+        XCTAssertEqual(narrowed, .splitInline)
         let widened = dynamicModel.handleWindowResize(newFrame: CGRect(x: 100, y: 100, width: 860, height: 680), isProgrammatic: false)
         XCTAssertEqual(widened, .splitInline)
     }
