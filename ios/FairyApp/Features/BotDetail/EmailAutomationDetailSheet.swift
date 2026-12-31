@@ -102,7 +102,7 @@ public struct EmailAutomationDetailSheet: View {
         return email.isEmpty ? automation.accountID : email
     }
 
-    public static func formattedLastTriggered(_ date: Date?, localeCode: String) -> String {
+    nonisolated public static func formattedLastTriggered(_ date: Date?, localeCode: String) -> String {
         guard let date else {
             return FairyL10n.string("email_automations.last_triggered_never", locale: localeCode)
         }
