@@ -918,6 +918,8 @@ public final class ThreadStore {
                         if let payload = try? envelope.decodeData(SSEBrowserHandoffRequiredPayload.self),
                            let handoff = payload.handoff {
                             applyBrowserHandoffUpdate(botID: botID, handoff: handoff)
+                        } else if let updated = try? envelope.decodeData(BrowserHandoffUpdatedEventData.self) {
+                            applyBrowserHandoffUpdate(botID: updated.botID.isEmpty ? botID : updated.botID, handoff: updated.handoff)
                         } else if let direct = try? envelope.decodeData(BrowserHandoffDTO.self) {
                             applyBrowserHandoffUpdate(botID: botID, handoff: direct)
                         }

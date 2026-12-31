@@ -192,6 +192,34 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertEqual(FairyToolLocalizer.confirmButtonTitle(for: uploadApproval, locale: "zh-Hans"), "确认上传")
         XCTAssertEqual(FairyToolLocalizer.confirmButtonTitle(for: uploadApproval, locale: "en"), "Confirm Upload")
         XCTAssertFalse(FairyL10n.containsHan(FairyToolLocalizer.title(for: uploadApproval, locale: "en")))
+        XCTAssertEqual(ApprovalCardView.systemIconName(for: uploadApproval), "arrow.up.doc")
+
+        let destructiveUpload = ToolApprovalDTO(
+            id: "apr-ios-upload-2",
+            botID: "bot-1",
+            messageID: "msg-1",
+            sourceKey: "client:browser",
+            serviceLabel: "Browser",
+            toolName: "browser_upload_file",
+            humanTitle: "",
+            riskLevel: .destructive,
+            allowRememberForTurn: false,
+            status: .pending
+        )
+        XCTAssertEqual(ApprovalCardView.systemIconName(for: destructiveUpload), "arrow.up.doc")
+
+        let browserClick = ToolApprovalDTO(
+            id: "apr-ios-click-1",
+            botID: "bot-1",
+            messageID: "msg-1",
+            sourceKey: "client:browser",
+            serviceLabel: "Browser",
+            toolName: "browser_click",
+            humanTitle: "",
+            riskLevel: .write,
+            status: .pending
+        )
+        XCTAssertEqual(ApprovalCardView.systemIconName(for: browserClick), "globe")
 
         let view = ApprovalCardView(approval: uploadApproval, apiClient: nil) { _, _ in nil }
         let host = UIHostingController(rootView: view)

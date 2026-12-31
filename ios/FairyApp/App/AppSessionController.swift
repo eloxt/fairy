@@ -1985,6 +1985,12 @@ public final class AppSessionController: ObservableObject {
                                 ledger.applyBrowserHandoffUpdate(handoff)
                                 self.ledgersByBotID[botID] = ledger
                                 self.updateMoodSignals(for: botID)
+                            } else if let updated = try? env.decodeData(BrowserHandoffUpdatedEventData.self) {
+                                let targetBotID = updated.botID.isEmpty ? botID : updated.botID
+                                var ledger = self.ledgersByBotID[targetBotID] ?? ThreadLedger(botID: targetBotID)
+                                ledger.applyBrowserHandoffUpdate(updated.handoff)
+                                self.ledgersByBotID[targetBotID] = ledger
+                                self.updateMoodSignals(for: targetBotID)
                             } else if let direct = try? env.decodeData(BrowserHandoffDTO.self) {
                                 var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
                                 ledger.applyBrowserHandoffUpdate(direct)

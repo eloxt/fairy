@@ -57,6 +57,21 @@ public struct ApprovalCardView: View {
         return approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("oauth")
     }
 
+    public static func systemIconName(for approval: ToolApprovalDTO) -> String {
+        let tool = approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sourceKey = approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if tool == "browser_upload_file" {
+            return "arrow.up.doc"
+        }
+        if tool.hasPrefix("browser_") || sourceKey == "client:browser" {
+            return "globe"
+        }
+        if sourceKey.hasPrefix("email:") || tool == "email_send" {
+            return "envelope"
+        }
+        return approval.riskLevel == .destructive ? "exclamationmark.triangle.fill" : "checkmark.shield"
+    }
+
     private var isEmailApproval: Bool {
         approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("email:")
             || approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "email_send"
@@ -108,12 +123,8 @@ public struct ApprovalCardView: View {
                         cornerRadius: 5,
                         client: apiClient
                     )
-                } else if isEmailApproval {
-                    Image(systemName: "envelope")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
                 } else {
-                    Image(systemName: approval.riskLevel == .destructive ? "exclamationmark.triangle.fill" : "checkmark.shield")
+                    Image(systemName: Self.systemIconName(for: approval))
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(approval.riskLevel == .destructive ? MonochromeTokens.semanticDanger : MonochromeTokens.inkPrimary)
                 }

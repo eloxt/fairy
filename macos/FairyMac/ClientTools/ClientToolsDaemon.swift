@@ -1139,21 +1139,31 @@ public actor ClientToolsDaemon {
             await executor.cancelCall(callID: targetCallID, approvalID: cancelPayload.approvalID)
 
         case .browserQRRequest:
-            guard let qrReq = try? envelope.decodePayload(WSBrowserQRRequestPayload.self),
-                  !qrReq.requestID.isEmpty
-            else {
+            guard var qrReq = try? envelope.decodePayload(WSBrowserQRRequestPayload.self) else {
                 return
+            }
+            let effectiveRequestID = !qrReq.requestID.isEmpty ? qrReq.requestID : (envelope.callID ?? "")
+            guard !effectiveRequestID.isEmpty else {
+                return
+            }
+            if qrReq.requestID.isEmpty {
+                qrReq = WSBrowserQRRequestPayload(
+                    requestID: effectiveRequestID,
+                    handoffID: qrReq.handoffID,
+                    tabID: qrReq.tabID,
+                    timeoutMs: qrReq.timeoutMs
+                )
             }
             let executor = self.executor
             Task {
                 var response = await executor.handleBrowserQRRequest(qrReq)
-                response.requestID = qrReq.requestID
+                response.requestID = effectiveRequestID
                 if response.handoffID == nil {
                     response.handoffID = qrReq.handoffID
                 }
                 if let encoded = try? ClientToolsWSEnvelope.encode(
                     type: .browserQRResponse,
-                    callID: nil,
+                    callID: effectiveRequestID,
                     payload: response
                 ), encoded.count <= ClientToolsProtocolConstants.maxOutboundPayloadBytes {
                     _ = queue.enqueue(OutboundFrame(type: .browserQRResponse, data: encoded))

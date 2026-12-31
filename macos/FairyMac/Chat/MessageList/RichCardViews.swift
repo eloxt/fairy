@@ -1641,15 +1641,26 @@ public struct ToolApprovalCardView: View {
         }
     }
 
-    private var fallbackConnectorGlyph: some View {
-        let symbolName: String
-        if isDestructive {
-            symbolName = "exclamationmark.triangle"
-        } else if isEmailApproval {
-            symbolName = "envelope"
-        } else {
-            symbolName = "terminal"
+    public static func fallbackIconSymbolName(for approval: ToolApprovalDTO) -> String {
+        let tool = approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sourceKey = approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if tool == "browser_upload_file" {
+            return "arrow.up.doc"
         }
+        if tool.hasPrefix("browser_") || sourceKey == "client:browser" {
+            return "globe"
+        }
+        if sourceKey.hasPrefix("email:") || tool == "email_send" {
+            return "envelope"
+        }
+        if approval.riskLevel == .destructive {
+            return "exclamationmark.triangle"
+        }
+        return "terminal"
+    }
+
+    private var fallbackConnectorGlyph: some View {
+        let symbolName = Self.fallbackIconSymbolName(for: approval)
         return RoundedRectangle(cornerRadius: 5, style: .continuous)
             .fill(FairyTheme.modalWell)
             .frame(width: 18, height: 18)

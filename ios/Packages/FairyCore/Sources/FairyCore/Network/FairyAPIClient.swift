@@ -510,6 +510,15 @@ public final class FairyAPIClient: Sendable {
             let apiErr = (try? FairyJSON.decoder.decode(APIResponse<EmptyResponseData>.self, from: response.body))?.error
             throw FairyAPIError.httpError(statusCode: response.statusCode, apiError: apiErr)
         }
+        let rawContentType = Self.headerValue(named: "Content-Type", in: response.headers) ?? ""
+        let mimeType = rawContentType
+            .split(separator: ";", maxSplits: 1)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        guard mimeType.hasPrefix("image/"), !response.body.isEmpty else {
+            throw FairyAPIError.decodingError("Invalid browser QR preview response (Content-Type: \(rawContentType))")
+        }
         return response.body
     }
 

@@ -729,6 +729,14 @@ public struct WSBrowserQRRequestPayload: Sendable, Codable, Equatable {
         self.tabID = tabID
         self.timeoutMs = timeoutMs
     }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.requestID = try c.decodeIfPresent(String.self, forKey: .requestID) ?? ""
+        self.handoffID = try c.decodeIfPresent(String.self, forKey: .handoffID) ?? ""
+        self.tabID = try c.decodeIfPresent(String.self, forKey: .tabID)
+        self.timeoutMs = try c.decodeIfPresent(Int.self, forKey: .timeoutMs)
+    }
 }
 
 public struct WSBrowserQRResponsePayload: Sendable, Codable, Equatable {

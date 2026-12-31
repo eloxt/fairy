@@ -1052,4 +1052,140 @@ final class V44BrowserPhase1Tests: XCTestCase {
         )
         XCTAssertEqual(countSystemBluePixels(in: rep06), 0, "PNG 06 must have 0 system-blue leak pixels")
     }
+
+    // MARK: - 8. Stage 2.5 Wire Parity & Approval Card Icon Tests
+
+    @MainActor
+    func testApprovalCardIconMappingForBrowserUploadAndTools() {
+        let uploadWrite = ToolApprovalDTO(
+            id: "apr-icon-1",
+            botID: "bot-1",
+            messageID: "msg-1",
+            sourceKey: "client:browser",
+            serviceLabel: "Browser",
+            toolName: "browser_upload_file",
+            humanTitle: "",
+            riskLevel: .write,
+            status: .pending
+        )
+        XCTAssertEqual(ToolApprovalCardView.fallbackIconSymbolName(for: uploadWrite), "arrow.up.doc")
+
+        let uploadDestructive = ToolApprovalDTO(
+            id: "apr-icon-2",
+            botID: "bot-1",
+            messageID: "msg-1",
+            sourceKey: "client:browser",
+            serviceLabel: "Browser",
+            toolName: "browser_upload_file",
+            humanTitle: "",
+            riskLevel: .destructive,
+            status: .pending
+        )
+        XCTAssertEqual(ToolApprovalCardView.fallbackIconSymbolName(for: uploadDestructive), "arrow.up.doc")
+
+        let browserNav = ToolApprovalDTO(
+            id: "apr-icon-3",
+            botID: "bot-1",
+            messageID: "msg-1",
+            sourceKey: "client:browser",
+            serviceLabel: "Browser",
+            toolName: "browser_navigate",
+            humanTitle: "",
+            riskLevel: .write,
+            status: .pending
+        )
+        XCTAssertEqual(ToolApprovalCardView.fallbackIconSymbolName(for: browserNav), "globe")
+
+        let shellExec = ToolApprovalDTO(
+            id: "apr-icon-4",
+            botID: "bot-1",
+            messageID: "msg-1",
+            sourceKey: "client_tools",
+            serviceLabel: "Local Tools",
+            toolName: "shell_exec",
+            humanTitle: "",
+            riskLevel: .write,
+            status: .pending
+        )
+        XCTAssertEqual(ToolApprovalCardView.fallbackIconSymbolName(for: shellExec), "terminal")
+    }
+
+    func testWSBrowserFramesMatchGoWireSchema() throws {
+        // 1. Outbound browser_session_event JSON matches Go protocol.WSBrowserSessionEventPayload
+        let sessionData = try ClientToolsWSEnvelope.encode(
+            type: .browserSessionEvent,
+            payload: WSBrowserSessionEventPayload(
+                handoffID: "bh_ws_1",
+                sessionEpoch: 4,
+                action: .humanCancelled,
+                currentURL: "https://portal.example.com",
+                tabID: "tab_1"
+            )
+        )
+        let sessionObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: sessionData) as? [String: Any])
+        XCTAssertEqual(sessionObj["type"] as? String, "browser_session_event")
+        let sessionPayload = try XCTUnwrap(sessionObj["payload"] as? [String: Any])
+        XCTAssertEqual(sessionPayload["handoff_id"] as? String, "bh_ws_1")
+        XCTAssertEqual(sessionPayload["session_epoch"] as? Int, 4)
+        XCTAssertEqual(sessionPayload["action"] as? String, "human_cancelled")
+        XCTAssertEqual(sessionPayload["current_url"] as? String, "https://portal.example.com")
+        XCTAssertEqual(sessionPayload["tab_id"] as? String, "tab_1")
+
+        // 2. Inbound Go browser_qr_request decodes both with explicit request_id and with call_id fallback
+        let goQRReqJSON = """
+        {
+          "type": "browser_qr_request",
+          "call_id": "qr_req_99",
+          "payload": {
+            "request_id": "qr_req_99",
+            "handoff_id": "bh_ws_1",
+            "tab_id": "tab_1",
+            "timeout_ms": 8000
+          }
+        }
+        """
+        let qrEnv = try FairyJSON.decoder.decode(ClientToolsWSEnvelope.self, from: Data(goQRReqJSON.utf8))
+        XCTAssertEqual(qrEnv.type, .browserQRRequest)
+        XCTAssertEqual(qrEnv.callID, "qr_req_99")
+        let qrReq = try qrEnv.decodePayload(WSBrowserQRRequestPayload.self)
+        XCTAssertEqual(qrReq.requestID, "qr_req_99")
+        XCTAssertEqual(qrReq.handoffID, "bh_ws_1")
+        XCTAssertEqual(qrReq.timeoutMs, 8000)
+
+        let goQRReqCallIDOnlyJSON = """
+        {
+          "type": "browser_qr_request",
+          "call_id": "qr_req_fallback",
+          "payload": {
+            "handoff_id": "bh_ws_1"
+          }
+        }
+        """
+        let qrFallbackEnv = try FairyJSON.decoder.decode(ClientToolsWSEnvelope.self, from: Data(goQRReqCallIDOnlyJSON.utf8))
+        let qrFallbackReq = try qrFallbackEnv.decodePayload(WSBrowserQRRequestPayload.self)
+        XCTAssertEqual(qrFallbackReq.requestID, "")
+        XCTAssertEqual(qrFallbackEnv.callID, "qr_req_fallback")
+
+        // 3. Outbound browser_qr_response carries call_id and exact Go payload keys
+        let qrRespData = try ClientToolsWSEnvelope.encode(
+            type: .browserQRResponse,
+            callID: "qr_req_99",
+            payload: WSBrowserQRResponsePayload(
+                requestID: "qr_req_99",
+                handoffID: "bh_ws_1",
+                ok: true,
+                mediaType: "image/jpeg",
+                imageBase64: "AQID"
+            )
+        )
+        let qrRespObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: qrRespData) as? [String: Any])
+        XCTAssertEqual(qrRespObj["type"] as? String, "browser_qr_response")
+        XCTAssertEqual(qrRespObj["call_id"] as? String, "qr_req_99")
+        let qrRespPayload = try XCTUnwrap(qrRespObj["payload"] as? [String: Any])
+        XCTAssertEqual(qrRespPayload["request_id"] as? String, "qr_req_99")
+        XCTAssertEqual(qrRespPayload["handoff_id"] as? String, "bh_ws_1")
+        XCTAssertEqual(qrRespPayload["ok"] as? Bool, true)
+        XCTAssertEqual(qrRespPayload["media_type"] as? String, "image/jpeg")
+        XCTAssertEqual(qrRespPayload["image_base64"] as? String, "AQID")
+    }
 }

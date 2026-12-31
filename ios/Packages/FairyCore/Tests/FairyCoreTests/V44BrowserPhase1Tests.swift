@@ -330,4 +330,209 @@ struct V44BrowserPhase1Tests {
         ledger.applyBrowserHandoffUpdate(waiting)
         #expect(ledger.orderedMessages.first?.browserHandoffs?.first?.status == .resumed)
     }
+
+    @Test("Go server Stage 1 exact wire JSON fixtures round-trip with byte-level key parity")
+    func goWireJSONFixtureParity() async throws {
+        // 1. BrowserHandoffStatus: Go canonical "cancelled" (double l) + compat "canceled" (single l)
+        #expect(BrowserHandoffStatus.cancelled.rawValue == "cancelled")
+        #expect(BrowserHandoffStatus(wireValue: "cancelled") == .cancelled)
+        #expect(BrowserHandoffStatus(wireValue: "canceled") == .cancelled)
+        let encodedStatus = try String(data: FairyJSON.encoder.encode(BrowserHandoffStatus.cancelled), encoding: .utf8)
+        #expect(encodedStatus == "\"cancelled\"")
+
+        // 2. Exact Go protocol.BrowserHandoffDTO (all 18 keys) with status="cancelled"
+        let goHandoffJSON = """
+        {
+          "id": "bh_go_01",
+          "bot_id": "bot_go_01",
+          "message_id": "msg_go_01",
+          "run_id": "run_go_01",
+          "resume_run_id": "run_go_02",
+          "tool_call_id": "tc_go_01",
+          "client_instance_id": "mac_go_01",
+          "device_name": "Zane MacBook Pro",
+          "kind": "login",
+          "reason": "Please complete login in your browser.",
+          "url_at_pause": "https://auth.example.com/sign-in",
+          "tab_id": "tab_42",
+          "session_epoch": 5,
+          "status": "cancelled",
+          "expires_at": "2027-01-01T00:15:00Z",
+          "resumed_at": "2027-01-01T00:05:00Z",
+          "created_at": "2027-01-01T00:00:00Z",
+          "updated_at": "2027-01-01T00:05:00Z"
+        }
+        """
+        let decodedHandoff = try FairyJSON.decoder.decode(BrowserHandoffDTO.self, from: Data(goHandoffJSON.utf8))
+        #expect(decodedHandoff.id == "bh_go_01")
+        #expect(decodedHandoff.resumeRunID == "run_go_02")
+        #expect(decodedHandoff.status == .cancelled)
+        #expect(decodedHandoff.sessionEpoch == 5)
+        #expect(decodedHandoff.resumedAt != nil)
+
+        // 3. Exact Go protocol.SSEBrowserHandoffRequiredPayload (run SSE)
+        let goSSEJSON = """
+        {
+          "handoff_id": "bh_go_01",
+          "call_id": "tc_go_01",
+          "message_id": "msg_go_01",
+          "kind": "captcha",
+          "reason": "Complete CAPTCHA verification.",
+          "url_at_pause": "https://portal.example.com/verify",
+          "session_epoch": 2,
+          "expires_at": "2027-01-01T00:15:00Z",
+          "handoff": \(goHandoffJSON)
+        }
+        """
+        let ssePayload = try FairyJSON.decoder.decode(SSEBrowserHandoffRequiredPayload.self, from: Data(goSSEJSON.utf8))
+        #expect(ssePayload.handoffID == "bh_go_01")
+        #expect(ssePayload.callID == "tc_go_01")
+        #expect(ssePayload.kind == .captcha)
+        #expect(ssePayload.handoff?.id == "bh_go_01")
+
+        // 4. Exact Go protocol.BrowserHandoffUpdatedEventData (user-level SSE "browser_handoff_updated", omits handoff_id)
+        let goUserEvtJSON = """
+        {
+          "bot_id": "bot_go_01",
+          "message_id": "msg_go_01",
+          "handoff": \(goHandoffJSON)
+        }
+        """
+        let userEvt = try FairyJSON.decoder.decode(BrowserHandoffUpdatedEventData.self, from: Data(goUserEvtJSON.utf8))
+        #expect(userEvt.botID == "bot_go_01")
+        #expect(userEvt.messageID == "msg_go_01")
+        #expect(userEvt.handoffID == nil)
+        #expect(userEvt.handoff.status == .cancelled)
+
+        // 5. Exact Go protocol.SyncEventDTO with entity_type="browser_handoff"
+        let goSyncEvtJSON = """
+        {
+          "change_seq": 9001,
+          "user_id": "usr_go_01",
+          "entity_type": "browser_handoff",
+          "entity_id": "bh_go_01",
+          "op": "upsert",
+          "payload": \(goHandoffJSON),
+          "created_at": "2027-01-01T00:05:00Z"
+        }
+        """
+        let syncEvt = try FairyJSON.decoder.decode(SyncEventDTO.self, from: Data(goSyncEvtJSON.utf8))
+        #expect(syncEvt.entityType == .browserHandoff)
+        let syncHandoff = try syncEvt.payload?.decode(BrowserHandoffDTO.self)
+        #expect(syncHandoff?.id == "bh_go_01")
+        #expect(syncHandoff?.status == .cancelled)
+
+        // 6. Exact Go protocol.ClientDeviceDTO without browser_runtime_version (Go omits it)
+        let goDeviceJSON = """
+        {
+          "instance_id": "mac_go_01",
+          "device_name": "Zane MacBook Pro",
+          "platform": "macos",
+          "app_version": "1.0.0",
+          "permission_mode": "tiered",
+          "connected_at": "2027-01-01T00:00:00Z",
+          "last_seen_at": "2027-01-01T00:04:00Z",
+          "authorized_dir_count": 2,
+          "capabilities": {
+            "ui_rich": true,
+            "browser_automation": true,
+            "browser_engine": "cft_pipe",
+            "browser_mode": "managed_cft",
+            "browser_runtime_installed": true
+          }
+        }
+        """
+        let device = try FairyJSON.decoder.decode(ClientDeviceDTO.self, from: Data(goDeviceJSON.utf8))
+        #expect(device.capabilities.browserAutomation == true)
+        #expect(device.capabilities.browserEngine == "cft_pipe")
+        #expect(device.capabilities.browserMode == "managed_cft")
+        #expect(device.capabilities.browserRuntimeInstalled == true)
+        #expect(device.capabilities.browserRuntimeVersion == nil)
+
+        // 7. Exact Go protocol.BrowserRuntimeConfigDTO with omitted mirror_base_url
+        let goRuntimeCfgJSON = """
+        {
+          "version": "135.0.7049.42",
+          "official_base_url": "https://storage.googleapis.com/chrome-for-testing-public",
+          "manifest_url": "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+        }
+        """
+        let runtimeCfg = try FairyJSON.decoder.decode(BrowserRuntimeConfigDTO.self, from: Data(goRuntimeCfgJSON.utf8))
+        #expect(runtimeCfg.version == "135.0.7049.42")
+        #expect(runtimeCfg.mirrorBaseURL == nil)
+
+        // 8. Exact Go protocol.BrowserHandoffResumeRequest snake_case wire keys
+        let resumeReq = BrowserHandoffResumeRequest(
+            sessionEpoch: 7,
+            note: "signed in",
+            currentURL: "https://app.example.com/home",
+            clientInstanceID: "mac_go_01"
+        )
+        let resumeObj = try JSONSerialization.jsonObject(with: FairyJSON.encoder.encode(resumeReq)) as? [String: Any]
+        #expect(resumeObj?["session_epoch"] as? Int == 7)
+        #expect(resumeObj?["note"] as? String == "signed in")
+        #expect(resumeObj?["current_url"] as? String == "https://app.example.com/home")
+        #expect(resumeObj?["client_instance_id"] as? String == "mac_go_01")
+
+        // 9. Exact Go APNs payload (empty approval_id/question_id + populated handoff_id/handoff_kind)
+        let goAPNsJSON = """
+        {
+          "aps": { "alert": { "title": "Fairy", "body": "Sign in required" }, "sound": "default" },
+          "fairy": {
+            "event_type": "browser_handoff_required",
+            "bot_id": "bot_go_01",
+            "message_id": "msg_go_01",
+            "approval_id": "",
+            "question_id": "",
+            "handoff_id": "bh_go_01",
+            "handoff_kind": "login"
+          }
+        }
+        """
+        let apns = try #require(FairyPushPayload.parse(apnsJSONData: Data(goAPNsJSON.utf8)))
+        #expect(apns.eventType == .browserHandoffRequired)
+        #expect(apns.approvalID == nil)
+        #expect(apns.questionID == nil)
+        #expect(apns.handoffID == "bh_go_01")
+        #expect(apns.handoffKind == .login)
+
+        // 10. QR binary endpoint content-type validation & non-2xx APIResponse error decoding
+        let qrValidationTransport = V44MockTransport { req in
+            switch req.url.path {
+            case "/v1/browser-handoffs/bh_bad_ct/qr":
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"error":{"code":"unexpected","message":"not an image"}}"#.utf8)
+                )
+            case "/v1/browser-handoffs/bh_conflict/qr":
+                return HTTPResponse(
+                    statusCode: 409,
+                    headers: ["Content-Type": "application/json"],
+                    body: Data(#"{"error":{"code":"conflict","message":"handoff is no longer waiting_human"}}"#.utf8)
+                )
+            default:
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "image/png; charset=binary", "Cache-Control": "no-store, no-cache, max-age=0"],
+                    body: Data([0x89, 0x50, 0x4E, 0x47])
+                )
+            }
+        }
+        let client = try makeClient(transport: qrValidationTransport)
+        let okPNG = try await client.fetchBrowserHandoffQRImageData(id: "bh_ok")
+        #expect(okPNG == Data([0x89, 0x50, 0x4E, 0x47]))
+
+        await #expect(throws: FairyAPIError.self) {
+            _ = try await client.fetchBrowserHandoffQRImageData(id: "bh_bad_ct")
+        }
+        do {
+            _ = try await client.fetchBrowserHandoffQRImageData(id: "bh_conflict")
+            Issue.record("Expected HTTP 409 conflict error")
+        } catch let FairyAPIError.httpError(statusCode, apiError) {
+            #expect(statusCode == 409)
+            #expect(apiError?.code.rawValue == "conflict")
+            #expect(apiError?.message.contains("waiting_human") == true)
+        }
+    }
 }

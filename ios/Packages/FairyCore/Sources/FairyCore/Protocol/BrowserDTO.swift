@@ -320,7 +320,7 @@ public struct BrowserHandoffUpdatedEventData: Sendable, Codable, Equatable {
 
     public init(botID: String, handoffID: String? = nil, messageID: String, handoff: BrowserHandoffDTO) {
         self.botID = botID
-        self.handoffID = handoffID ?? handoff.id
+        self.handoffID = handoffID
         self.messageID = messageID
         self.handoff = handoff
     }
