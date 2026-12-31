@@ -1,5 +1,6 @@
 import FairyCore
 import Foundation
+import MarkdownView
 import Network
 import SwiftUI
 import UIKit
@@ -936,7 +937,8 @@ public final class AppSessionController: ObservableObject {
         }
         sendOutbox = nil
         BotAvatarStaticCache.shared.clearAll()
-        ProseLayoutCache.shared.clearAll()
+        FairyMarkdownCache.shared.clearAll()
+        CodeHighlighter.current.renderCache.removeAll()
         AttachmentImageCache.shared.clearAll()
         UserAvatarCache.shared.clearAll()
         ConnectorIconCache.shared.clearAll()
@@ -2447,7 +2449,8 @@ public final class AppSessionController: ObservableObject {
         }
         threadCache.purgeMemory()
         BotAvatarStaticCache.shared.clearAll()
-        ProseLayoutCache.shared.clearAll()
+        FairyMarkdownCache.shared.clearAll()
+        CodeHighlighter.current.renderCache.removeAll()
         AttachmentImageCache.shared.clearAll()
         UserAvatarCache.shared.clearAll()
         ConnectorIconCache.shared.clearAll()

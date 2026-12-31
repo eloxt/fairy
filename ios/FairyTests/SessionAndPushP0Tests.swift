@@ -645,19 +645,9 @@ final class SessionAndPushP0Tests: XCTestCase {
         _ = try session.ensureAPIClient()
         session.pendingTargetAroundSeq["b1"] = 42
 
-        // Populate ProseLayoutCache so we can verify logout wipes it.
-        ProseLayoutCache.shared.resetStats()
-        let probeKey = ProseLeafCacheKey(
-            blockID: "logout-probe",
-            contentHash: 99,
-            width: 240,
-            isDark: false,
-            baseFontSize: 15,
-            roleTag: "p"
-        )
-        _ = ProseLayoutCache.shared.entry(for: probeKey, constrainedWidth: 240) {
-            NSAttributedString(string: "sensitive user text")
-        }
+        // Populate FairyMarkdownCache so we can verify logout wipes it.
+        FairyMarkdownCache.shared.resetStats()
+        _ = FairyMarkdownCache.shared.parseResult(for: "sensitive user text", isStreaming: false)
 
         // Enqueue two serialized bot updates, then immediately logout while the first is in flight.
         session.enqueueBotUpdate(botID: "b1", request: UpdateBotRequest(name: "First"))
@@ -671,12 +661,10 @@ final class SessionAndPushP0Tests: XCTestCase {
         XCTAssertFalse(session.isAuthenticated)
         XCTAssertLessThanOrEqual(patchCount.current, 1, "Queued second PATCH must be cancelled and never hit the network after logout")
 
-        // Verify ProseLayoutCache was wiped (re-querying probeKey is a cache miss).
-        let missesBefore = ProseLayoutCache.shared.misses
-        _ = ProseLayoutCache.shared.entry(for: probeKey, constrainedWidth: 240) {
-            NSAttributedString(string: "sensitive user text")
-        }
-        XCTAssertEqual(ProseLayoutCache.shared.misses, missesBefore + 1, "ProseLayoutCache must be cleared on logout")
+        // Verify FairyMarkdownCache was wiped (re-querying the same markdown is a cache miss).
+        let missesBefore = FairyMarkdownCache.shared.misses
+        _ = FairyMarkdownCache.shared.parseResult(for: "sensitive user text", isStreaming: false)
+        XCTAssertEqual(FairyMarkdownCache.shared.misses, missesBefore + 1, "FairyMarkdownCache must be cleared on logout")
     }
 
     // MARK: - P0-4: Cold-Launch DeepLink Buffer, SingleShotBackgroundCompletion & Coordinator Outcome

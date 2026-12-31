@@ -948,10 +948,12 @@ private struct ChatMessageRowView: View {
                         }
                         if !keyed.displayContent.isEmpty {
                             MarkdownMessageView(
+                                messageID: keyed.id,
                                 markdown: keyed.displayContent,
                                 isStreaming: message.status == .streaming,
                                 maxWidth: max(140, bubbleMaxWidth - 26),
-                                textColor: MonochromeTokens.inkPrimaryUI
+                                textColor: MonochromeTokens.inkPrimaryUI,
+                                onQuoteReply: onQuoteReply
                             )
                         }
                     }
@@ -977,19 +979,12 @@ private struct ChatMessageRowView: View {
                         )
                         .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: MonochromeTokens.hairlineWidth)
                     )
-                    .contextMenu {
-                        Button {
-                            UIPasteboard.general.string = keyed.displayContent
-                            FairyHaptics.selection()
-                        } label: {
-                            Label(FairyL10n.string("common.copy", locale: FairyLanguageStore.shared.resolvedBundleCode), systemImage: "doc.on.doc")
-                        }
-                        Button {
-                            onQuoteReply()
-                        } label: {
-                            Label(FairyL10n.string("chat.action.quote", locale: FairyLanguageStore.shared.resolvedBundleCode), systemImage: "arrowshape.turn.up.left")
-                        }
-                    }
+                    .modifier(
+                        AssistantNonTextContextMenuModifier(
+                            isEnabled: keyed.displayContent.isEmpty,
+                            onQuoteReply: onQuoteReply
+                        )
+                    )
                     Spacer(minLength: 16)
                 }
             }
@@ -1043,5 +1038,30 @@ private struct ChatMessageRowView: View {
                 .lineLimit(2)
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Attaches a SwiftUI context menu only to non-Markdown assistant bubbles (e.g. attachment-only
+/// bubbles) so `UIContextMenuInteraction` never hijacks `Litext` text selection on `MarkdownMessageView`.
+private struct AssistantNonTextContextMenuModifier: ViewModifier {
+    let isEnabled: Bool
+    let onQuoteReply: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.contextMenu {
+                Button {
+                    onQuoteReply()
+                } label: {
+                    Label(
+                        FairyL10n.string("chat.action.quote", locale: FairyLanguageStore.shared.resolvedBundleCode),
+                        systemImage: "arrowshape.turn.up.left"
+                    )
+                }
+            }
+        } else {
+            content
+        }
     }
 }

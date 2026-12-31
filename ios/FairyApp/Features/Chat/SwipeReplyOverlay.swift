@@ -1,6 +1,82 @@
 import FairyCore
+import Litext
 import SwiftUI
 import UIKit
+
+/// Gesture arbitration helpers ensuring `SwipeReplyRowWrapper` yields to horizontally scrollable
+/// embedded code blocks/tables and active `Litext` text selections / selection handles.
+@MainActor
+public enum SwipeReplyGesturePolicy {
+    /// Returns `true` when `touchView` resides inside a horizontally scrollable `UIScrollView`
+    /// nested within `hostCellView` (excluding the outer vertical `UICollectionView`).
+    public static func isInsideHorizontallyScrollableView(
+        _ touchView: UIView?,
+        in hostCellView: UIView?
+    ) -> Bool {
+        var cursor = touchView
+        while let current = cursor {
+            if let hostCellView, current === hostCellView {
+                break
+            }
+            if let scrollView = current as? UIScrollView, !(scrollView is UICollectionView) {
+                if scrollView.isScrollEnabled, scrollView.contentSize.width > scrollView.bounds.width + 1 {
+                    return true
+                }
+            }
+            cursor = current.superview
+        }
+        return false
+    }
+
+    /// Returns `true` when `touchView` is or sits inside a `Litext.SelectionHandle`.
+    public static func isInsideSelectionHandle(
+        _ touchView: UIView?,
+        in hostCellView: UIView?
+    ) -> Bool {
+        var cursor = touchView
+        while let current = cursor {
+            if current is SelectionHandle {
+                return true
+            }
+            if let hostCellView, current === hostCellView {
+                break
+            }
+            cursor = current.superview
+        }
+        return false
+    }
+
+    /// Recursively checks whether any `TextLabelView` inside `rootView` holds an active text selection.
+    public static func hasActiveTextSelection(in rootView: UIView?) -> Bool {
+        guard let rootView else { return false }
+        if let label = rootView as? TextLabelView, let range = label.selectionRange, range.length > 0 {
+            return true
+        }
+        for subview in rootView.subviews {
+            if hasActiveTextSelection(in: subview) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Master gate deciding whether `SwipeReplyOverlay` must reject a touch/pan inside `hostCellView`.
+    public static func shouldBlockSwipe(
+        for touchView: UIView?,
+        in hostCellView: UIView?
+    ) -> Bool {
+        if isInsideSelectionHandle(touchView, in: hostCellView) {
+            return true
+        }
+        if hasActiveTextSelection(in: hostCellView) {
+            return true
+        }
+        if isInsideHorizontallyScrollableView(touchView, in: hostCellView) {
+            return true
+        }
+        return false
+    }
+}
 
 /// Exact swipe-to-quote gesture metrics from `fairy-ios-ui-spec-v1-0.md` §三.2 & Alma `SwipeReply` pattern.
 public enum SwipeReplyMetrics {
@@ -175,12 +251,22 @@ private struct SwipeReplyGestureInstaller: UIViewRepresentable {
             attachedView = nil
         }
 
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            !SwipeReplyGesturePolicy.shouldBlockSwipe(for: touch.view, in: attachedView)
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else {
                 return false
             }
+            if SwipeReplyGesturePolicy.hasActiveTextSelection(in: view) {
+                return false
+            }
             let start = pan.location(in: view)
+            if SwipeReplyGesturePolicy.shouldBlockSwipe(for: view.hitTest(start, with: nil), in: view) {
+                return false
+            }
             let screenWidth = view.window?.bounds.width ?? view.bounds.width
             // Exclude left/right system edge swipes (back-swipe protection).
             if start.x < SwipeReplyMetrics.edgeExclusion || start.x > (screenWidth - SwipeReplyMetrics.edgeExclusion) {
@@ -195,7 +281,15 @@ private struct SwipeReplyGestureInstaller: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            !isTrackingHorizontal
+            if let otherScroll = otherGestureRecognizer.view as? UIScrollView,
+               !(otherScroll is UICollectionView),
+               SwipeReplyGesturePolicy.isInsideHorizontallyScrollableView(otherScroll, in: attachedView) {
+                return false
+            }
+            if SwipeReplyGesturePolicy.hasActiveTextSelection(in: attachedView) {
+                return false
+            }
+            return !isTrackingHorizontal
         }
 
         @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
