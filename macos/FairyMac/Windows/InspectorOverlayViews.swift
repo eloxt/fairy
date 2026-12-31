@@ -28,6 +28,23 @@ final class InspectorOverlayScrimView: NSView {
         onDismissTapped?()
     }
 
+    override func isAccessibilityElement() -> Bool {
+        true
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .button
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onDismissTapped?()
+        return true
+    }
+
+    func setDismissAccessibilityLabel(_ label: String) {
+        setAccessibilityLabel(label)
+    }
+
     private func applyAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
@@ -58,6 +75,8 @@ final class InspectorOverlayDrawerContainerView: NSView {
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
+
+    override var acceptsFirstResponder: Bool { true }
 
     override func layout() {
         super.layout()
@@ -94,7 +113,11 @@ final class InspectorOverlayDrawerContainerView: NSView {
     func layoutHostedView() {
         let hairlineW = FairyTheme.hairlineWidth
         leftHairline.frame = NSRect(x: 0, y: 0, width: hairlineW, height: bounds.height)
-        hostedView?.frame = NSRect(
+        guard let hostedView, hostedView.superview === self else {
+            self.hostedView = nil
+            return
+        }
+        hostedView.frame = NSRect(
             x: hairlineW,
             y: 0,
             width: max(0, bounds.width - hairlineW),

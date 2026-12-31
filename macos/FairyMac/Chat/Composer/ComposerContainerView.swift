@@ -193,6 +193,7 @@ public final class ComposerContainerView: NSView {
 
         let buttonRadius = Self.actionButtonSize * 0.5
         attachButton.isBordered = false
+        (attachButton.cell as? NSButtonCell)?.imageDimsWhenDisabled = false
         attachButton.wantsLayer = true
         attachButton.layer?.cornerRadius = buttonRadius
         attachButton.layer?.cornerCurve = .continuous
@@ -213,6 +214,7 @@ public final class ComposerContainerView: NSView {
         dockSurface.addSubview(counterLabel)
 
         sendOrStopButton.isBordered = false
+        (sendOrStopButton.cell as? NSButtonCell)?.imageDimsWhenDisabled = false
         sendOrStopButton.wantsLayer = true
         sendOrStopButton.layer?.cornerRadius = buttonRadius
         sendOrStopButton.layer?.cornerCurve = .continuous
@@ -536,6 +538,7 @@ private struct ComposerAccessoryHeaderView: View {
                     }
                     .buttonStyle(.plain)
                     .help(l10n.localized("chat.composer.clear_quote"))
+                    .accessibilityLabel(l10n.localized("chat.composer.clear_quote"))
                 }
                 .padding(.horizontal, 8)
                 .frame(height: 30)
@@ -592,6 +595,8 @@ private struct ComposerAccessoryHeaderView: View {
                                         .background(Circle().fill(FairyTheme.surfaceElevated))
                                 }
                                 .buttonStyle(.plain)
+                                .help(l10n.localized("chat.composer.remove_attachment"))
+                                .accessibilityLabel(l10n.localized("chat.composer.remove_attachment"))
                                 .offset(x: 4, y: -4)
                             }
                             .padding(.top, 4)

@@ -84,7 +84,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
         super.init(window: window)
         window.delegate = self
         window.onEscapeKey = { [weak self] in
-            guard let self else { return false }
+            guard let self, let window = self.window, window.attachedSheet == nil else { return false }
             if self.splitViewController.inspectorPresentationMode == .overlayDrawer {
                 self.splitViewController.setInspectorOpen(false)
                 return true

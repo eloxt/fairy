@@ -206,6 +206,10 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
     private let overlayScrimView = InspectorOverlayScrimView()
     private let overlayDrawerContainer = InspectorOverlayDrawerContainerView()
 
+    var contentRootViewForTesting: NSView { contentRootView }
+    var overlayDrawerContainerForTesting: NSView { overlayDrawerContainer }
+    var overlayScrimViewForTesting: NSView { overlayScrimView }
+
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
     private var isObservationActive: Bool = false
@@ -252,7 +256,7 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         super.init(window: window)
         window.delegate = self
         window.onEscapeKey = { [weak self] in
-            guard let self else { return false }
+            guard let self, let window = self.window, window.attachedSheet == nil else { return false }
             if self.inspectorLayoutModel.mode == .overlayDrawer {
                 self.setInspectorOpen(false)
                 return true
@@ -267,6 +271,7 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.popoutWindows) { [weak self] l10n in
             guard let self else { return }
             self.window?.title = self.workspaceStore.bot(for: self.botID)?.name ?? l10n.localized("app.name")
+            self.overlayScrimView.setDismissAccessibilityLabel(l10n.localized("inspector.close_tooltip"))
         }
 
         Task { @MainActor [weak self] in
@@ -305,6 +310,7 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         contentRootView.addSubview(splitDividerLine)
 
         overlayScrimView.isHidden = true
+        overlayScrimView.setDismissAccessibilityLabel(session.languageCoordinator.localized("inspector.close_tooltip"))
         overlayScrimView.onDismissTapped = { [weak self] in
             self?.setInspectorOpen(false)
         }
@@ -427,25 +433,34 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
     }
 
     private func attachInspectorForCurrentMode() {
-        inspectorViewController.view.removeFromSuperview()
-
         switch inspectorLayoutModel.mode {
         case .closed:
+            overlayDrawerContainer.clearHostedView(inspectorViewController.view)
+            inspectorViewController.view.removeFromSuperview()
             splitDividerLine.isHidden = true
             overlayScrimView.isHidden = true
             overlayDrawerContainer.isHidden = true
 
         case .splitInline, .splitExpanded:
+            overlayDrawerContainer.clearHostedView(inspectorViewController.view)
+            inspectorViewController.view.removeFromSuperview()
             splitDividerLine.isHidden = false
             overlayScrimView.isHidden = true
             overlayDrawerContainer.isHidden = true
             contentRootView.addSubview(inspectorViewController.view)
 
         case .overlayDrawer:
+            inspectorViewController.view.removeFromSuperview()
             splitDividerLine.isHidden = true
             overlayScrimView.isHidden = false
             overlayDrawerContainer.isHidden = false
             overlayDrawerContainer.hostInspectorView(inspectorViewController.view)
+            if let window,
+               let responderView = window.firstResponder as? NSView,
+               !responderView.isDescendant(of: overlayDrawerContainer)
+            {
+                window.makeFirstResponder(overlayDrawerContainer)
+            }
         }
     }
 

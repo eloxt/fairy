@@ -90,9 +90,60 @@ final class V402UXPolishTests: XCTestCase {
         XCTAssertEqual(window.minSize, NSSize(width: 440, height: 520))
         XCTAssertEqual(window.maxSize, NSSize(width: 560, height: 720))
 
-        // Verify AuthChromeControlsBar reserves >= 78pt leading traffic-light clearance at 44pt height.
+        // Verify AuthChromeControlsBar reserves >= 78pt leading traffic-light clearance at 44pt height
+        // and aligns 26pt controls with standard macOS traffic-light vertical centerline (error <= 1pt).
         XCTAssertGreaterThanOrEqual(AuthChromeControlsBar.leadingTrafficLightClearance, 78)
         XCTAssertEqual(AuthChromeControlsBar.barHeight, 44)
+        if let closeBtn = window.standardWindowButton(.closeButton) {
+            let btnInWin = closeBtn.convert(closeBtn.bounds, to: nil)
+            let trafficLightMidYFromTop = window.frame.height - btnInWin.midY
+            let authControlMidY = AuthChromeControlsBar.controlRowTopOffset + AuthChromeControlsBar.controlHeight * 0.5
+            let sidebarControlMidY = SidebarView.expandedTopBarButtonTopOffset + SidebarView.expandedTopBarButtonSize * 0.5
+            XCTAssertLessThanOrEqual(abs(authControlMidY - trafficLightMidYFromTop), 1.0)
+            XCTAssertLessThanOrEqual(abs(sidebarControlMidY - trafficLightMidYFromTop), 1.0)
+        }
+
+        // [P1-4] Verify native `.disabled(true)` + `AuthPrimaryButtonStyle` keeps zero system dimming
+        // and reports AXEnabled == false whenever SwiftUI materializes accessibility elements.
+        window.orderBack(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        pumpRunLoop(0.08)
+        if let contentView = window.contentView {
+            let signInTitle = session.languageCoordinator.localized("auth.sign_in.action")
+            let matchingButtons = findAccessibilityElements(in: contentView) { element in
+                (element.accessibilityRole() == .button)
+                    && ((element.accessibilityLabel() == signInTitle) || (element.accessibilityTitle() == signInTitle))
+            }
+            for btn in matchingButtons {
+                XCTAssertFalse(btn.isAccessibilityEnabled(), "Disabled primary Sign In button must report AXEnabled == false")
+            }
+        }
+        // Verify AuthPrimaryButtonStyle renders a `.disabled(true)` button with zero opacity dimming
+        // (comparing rendered background luminance of enabled vs disabled AuthPrimaryButtonStyle hosting views).
+        let disabledButtonHost = NSHostingView(
+            rootView: Button(action: {}) {
+                Text("Sign In")
+                    .foregroundStyle(FairyTheme.disabledButtonForeground)
+                    .frame(width: 240, height: 36)
+                    .background(FairyTheme.disabledButtonBackground)
+            }
+            .buttonStyle(AuthPrimaryButtonStyle())
+            .disabled(true)
+        )
+        disabledButtonHost.frame = NSRect(x: 0, y: 0, width: 240, height: 36)
+        disabledButtonHost.appearance = NSAppearance(named: .aqua)
+        disabledButtonHost.layoutSubtreeIfNeeded()
+        if let rep = disabledButtonHost.bitmapImageRepForCachingDisplay(in: disabledButtonHost.bounds) {
+            disabledButtonHost.cacheDisplay(in: disabledButtonHost.bounds, to: rep)
+            if let sampled = rep.colorAt(x: 12, y: 18)?.usingColorSpace(.sRGB),
+               let expected = FairyTheme.disabledButtonBackgroundNS.usingColorSpace(.sRGB)
+            {
+                XCTAssertEqual(sampled.redComponent, expected.redComponent, accuracy: 0.03, "AuthPrimaryButtonStyle must not wash out disabled background")
+                XCTAssertEqual(sampled.greenComponent, expected.greenComponent, accuracy: 0.03)
+                XCTAssertEqual(sampled.blueComponent, expected.blueComponent, accuracy: 0.03)
+            }
+        }
 
         // Simulate collapsed window below minSize -> presentWindow() must restore to 480x600 without foreground activation.
         window.minSize = NSSize(width: 120, height: 120)
@@ -334,6 +385,25 @@ final class V402UXPolishTests: XCTestCase {
         XCTAssertEqual(textScroll.frame.minX, 48, accuracy: 0.5)
         XCTAssertTrue(counter.isHidden)
         XCTAssertFalse(sendBtn.isEnabled)
+        // [P1-2] Prevent AppKit double-dimming on disabled circular buttons so WCAG AA contrast holds.
+        XCTAssertEqual((sendBtn.cell as? NSButtonCell)?.imageDimsWhenDisabled, false)
+        XCTAssertEqual((attachBtn.cell as? NSButtonCell)?.imageDimsWhenDisabled, false)
+        XCTAssertGreaterThanOrEqual(
+            wcagContrastRatio(
+                foreground: FairyTheme.disabledButtonForegroundNS,
+                background: FairyTheme.disabledButtonBackgroundNS,
+                dark: false
+            ),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            wcagContrastRatio(
+                foreground: FairyTheme.disabledButtonForegroundNS,
+                background: FairyTheme.disabledButtonBackgroundNS,
+                dark: true
+            ),
+            4.5
+        )
 
         // Single-line vertical centering: attachBtn, textScroll, placeholder draw rect, and sendBtn midY all within <= 1pt.
         XCTAssertLessThanOrEqual(abs(attachBtn.frame.midY - textScroll.frame.midY), 1.0)
@@ -419,21 +489,221 @@ final class V402UXPolishTests: XCTestCase {
         )
     }
 
-    // MARK: - Background Non-Intrusive @2x Visual Proof Capture (9 PNGs, Env-Gated, Zero Activation)
+    // MARK: - R2 Regressions: P1-1, P1-3, P2-2..P2-6
+
+    @MainActor
+    func testR2_P1_1_NarrowWindowAutoExpandClosePreservesSidebarAndUserDefaultsAcross760_820_900() throws {
+        for initialWidth: CGFloat in [760, 820, 900] {
+            let (session, defaults, suite) = makeSession(language: .en)
+            defer { defaults.removePersistentDomain(forName: suite) }
+
+            let now = Date()
+            let bot = BotDTO(id: "b-p11", userID: "u-1", name: "Fairy", isPinned: true, isDefault: true, createdAt: now, updatedAt: now)
+            let workspace = WorkspaceStore(session: session, defaults: defaults)
+            workspace.seedForPreviewOrTest(bots: [bot], selectedBotID: bot.id)
+
+            let mainWC = MainWindowController(session: session, workspaceStore: workspace, defaults: defaults)
+            let window = try XCTUnwrap(mainWC.window)
+            let splitVC = mainWC.splitViewController
+            defer { mainWC.tearDownWorkspace() }
+
+            window.setFrame(NSRect(x: 80, y: 120, width: initialWidth, height: 720), display: true)
+            window.orderBack(nil)
+            window.contentView?.layoutSubtreeIfNeeded()
+            pumpRunLoop(0.08)
+
+            let initialSidebarW = splitVC.layoutModel.sidebarWidth
+            XCTAssertEqual(initialSidebarW, MainSplitLayoutModel.sidebarDefaultWidth, accuracy: 1.0)
+            XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
+
+            // 1. Open Inspector on narrow window with ample screen -> expands rightward without corrupting sidebar.
+            splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
+            splitVC.isFullScreenOverrideForTesting = false
+            splitVC.toggleInspector()
+            pumpRunLoop(0.08)
+
+            XCTAssertGreaterThanOrEqual(window.frame.width, 1080, "Width \(initialWidth) must expand >= 1080pt")
+            XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, initialSidebarW, accuracy: 1.5)
+            XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
+
+            // 2. Close Inspector -> collapses split item FIRST then restores saved width, preserving sidebar >= 240pt & UserDefaults.
+            splitVC.toggleInspector()
+            pumpRunLoop(0.08)
+
+            XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
+            XCTAssertEqual(window.frame.width, initialWidth, accuracy: 1.5, "Window width must restore to \(initialWidth)")
+            XCTAssertEqual(window.frame.origin.x, 80, accuracy: 1.5)
+            XCTAssertGreaterThanOrEqual(splitVC.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
+            XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, initialSidebarW, accuracy: 1.5)
+            XCTAssertEqual(splitVC.layoutModel.sidebarWidth, initialSidebarW, accuracy: 1.0)
+            XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
+            XCTAssertEqual(splitVC.layoutModel.inspectorWidth, MainSplitLayoutModel.inspectorDefaultWidth, accuracy: 1.0)
+            XCTAssertEqual(defaults.double(forKey: "com.eloxt.fairy.split.sidebarWidth"), Double(initialSidebarW), accuracy: 1.0)
+            XCTAssertFalse(defaults.bool(forKey: "com.eloxt.fairy.split.sidebarNarrow"))
+            XCTAssertEqual(defaults.double(forKey: "com.eloxt.fairy.split.inspectorWidth"), Double(MainSplitLayoutModel.inspectorDefaultWidth), accuracy: 1.0)
+            XCTAssertTrue(defaults.bool(forKey: "com.eloxt.fairy.split.inspectorCollapsed"))
+
+            // 3. Re-open under constrained screen -> enters 300pt overlay drawer while sidebar remains >= 240pt.
+            splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 980, height: 760)
+            splitVC.toggleInspector()
+            pumpRunLoop(0.08)
+            XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
+            XCTAssertEqual(splitVC.overlayDrawerFrameForTesting.width, 300, accuracy: 1.0)
+            XCTAssertGreaterThanOrEqual(splitVC.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
+            XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, initialSidebarW, accuracy: 1.5)
+        }
+    }
+
+    @MainActor
+    func testR2_P1_3_PopoutOverlayDrawerToSplitInlineClearsHostedViewAndKeepsInspectorRightOfChat() throws {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let bot = BotDTO(id: "b-pop", userID: "u-1", name: "Popout Critic", isPinned: true, isDefault: true, createdAt: now, updatedAt: now)
+        let workspace = WorkspaceStore(session: session, defaults: defaults)
+        workspace.seedForPreviewOrTest(bots: [bot], selectedBotID: bot.id)
+
+        let popoutWC = PopoutBotWindowController(
+            botID: bot.id,
+            session: session,
+            workspaceStore: workspace,
+            initialFrame: CGRect(x: 100, y: 120, width: 760, height: 680)
+        )
+        let window = try XCTUnwrap(popoutWC.window)
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+        window.orderBack(nil)
+        pumpRunLoop(0.06)
+
+        // Open under constrained screen -> .overlayDrawer hosted inside overlayDrawerContainer.
+        popoutWC.setInspectorOpen(true, screenVisibleFrameOverride: CGRect(x: 0, y: 0, width: 860, height: 720))
+        pumpRunLoop(0.06)
+        XCTAssertEqual(popoutWC.inspectorLayoutModel.mode, .overlayDrawer)
+        XCTAssertTrue(popoutWC.inspectorViewController.view.superview === popoutWC.overlayDrawerContainerForTesting)
+
+        // Widen popout >= 820pt -> transitions to .splitInline, clears overlay hostedView, and keeps Inspector strictly right of chat.
+        window.setFrame(NSRect(x: 100, y: 120, width: 1040, height: 680), display: true)
+        popoutWC.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        popoutWC.contentRootViewForTesting.layoutSubtreeIfNeeded()
+        popoutWC.overlayDrawerContainerForTesting.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.06)
+
+        XCTAssertEqual(popoutWC.inspectorLayoutModel.mode, .splitInline)
+        XCTAssertTrue(popoutWC.inspectorViewController.view.superview !== popoutWC.overlayDrawerContainerForTesting)
+        XCTAssertTrue(popoutWC.inspectorViewController.view.superview === popoutWC.contentRootViewForTesting)
+        XCTAssertGreaterThanOrEqual(
+            popoutWC.inspectorViewController.view.frame.minX,
+            popoutWC.chatPaneController.view.frame.maxX - 1.0,
+            "Inline Inspector must never jump over the left chat area after drawer layout"
+        )
+    }
+
+    @MainActor
+    func testR2_P2_StateMachineBoundariesOverlayBlockingFocusEvictionAndAccessibility() throws {
+        // [P2-4 #3] requiredWidth accounts for two 0.5pt split dividers (+1.0pt).
+        var model = MainSplitLayoutModel(sidebarWidth: 340, isSidebarNarrow: false, inspectorWidth: 320, isInspectorCollapsed: true)
+        let needed = 340 + MainSplitLayoutModel.centerMinWidth + 320 + 1.0 // 1085pt
+        let decision = model.openInspector(
+            currentFrame: CGRect(x: 100, y: 100, width: 760, height: 720),
+            screenVisibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 900)
+        )
+        XCTAssertEqual(decision.targetWindowFrame.width, needed, accuracy: 0.5)
+
+        // [P2-4 #2] Height-only resize while .splitExpanded must NOT mark userResized = true.
+        _ = model.handleWindowResize(newFrame: CGRect(x: 100, y: 100, width: needed, height: 820), isProgrammatic: false)
+        guard case .splitExpanded(_, let afterHeightDrag) = model.inspectorPresentationMode else {
+            return XCTFail("Expected .splitExpanded after height-only resize")
+        }
+        XCTAssertFalse(afterHeightDrag, "Height-only drag must not mark userResized = true")
+
+        // Width resize (> 1pt) DOES mark userResized = true.
+        _ = model.handleWindowResize(newFrame: CGRect(x: 100, y: 100, width: needed + 40, height: 820), isProgrammatic: false)
+        guard case .splitExpanded(_, let afterWidthDrag) = model.inspectorPresentationMode else {
+            return XCTFail("Expected .splitExpanded after width resize")
+        }
+        XCTAssertTrue(afterWidthDrag, "Width drag must mark userResized = true")
+
+        // Full AppKit controller verification for P2-2, P2-3, P2-4 (#1/#4), P2-5, P2-6.
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let bot = BotDTO(id: "b-p2", userID: "u-1", name: "Fairy", isPinned: true, isDefault: true, createdAt: now, updatedAt: now)
+        let workspace = WorkspaceStore(session: session, defaults: defaults)
+        workspace.seedForPreviewOrTest(bots: [bot], selectedBotID: bot.id)
+
+        let mainWC = MainWindowController(session: session, workspaceStore: workspace, defaults: defaults)
+        let window = try XCTUnwrap(mainWC.window)
+        let splitVC = mainWC.splitViewController
+        defer { mainWC.tearDownWorkspace() }
+
+        window.setFrame(NSRect(x: 80, y: 120, width: 900, height: 720), display: true)
+        window.orderBack(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.06)
+
+        // [P2-4 #1] Simulate OS tiling / Stage Manager clamping window width below 1079pt -> auto-fallback to .overlayDrawer.
+        splitVC.windowFrameApplierOverrideForTesting = { win, requested in
+            var clamped = requested
+            clamped.size.width = min(requested.width, 960)
+            win.setFrame(clamped, display: true, animate: false)
+        }
+        splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        splitVC.isFullScreenOverrideForTesting = false
+        // Focus underlying composer before opening drawer to test P2-5 focus eviction.
+        window.makeFirstResponder(splitVC.chatPaneController.composerView.textView)
+        splitVC.toggleInspector()
+        pumpRunLoop(0.08)
+        splitVC.windowFrameApplierOverrideForTesting = nil
+
+        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer, "Clamped expansion < 1079pt must fall back to .overlayDrawer")
+        XCTAssertTrue(splitVC.isSplitViewOverlayActiveForTesting)
+        // [P2-5] First responder must have moved out of obscured composer textView.
+        XCTAssertFalse(window.firstResponder === splitVC.chatPaneController.composerView.textView)
+
+        // [P2-3] Hit-testing splitView at sidebar divider position routes to scrim (blocking divider drag).
+        let dividerPoint = NSPoint(x: splitVC.sidebarViewController.view.frame.maxX, y: 200)
+        let hitView = splitVC.splitView.hitTest(splitVC.splitView.convert(dividerPoint, to: splitVC.splitView.superview))
+        XCTAssertTrue(hitView === splitVC.overlayScrimViewForTesting)
+
+        // [P2-6] Scrim exposes button accessibility role and dismisses via accessibilityPerformPress().
+        XCTAssertTrue(splitVC.overlayScrimViewForTesting.isAccessibilityElement())
+        XCTAssertEqual(splitVC.overlayScrimViewForTesting.accessibilityRole(), .button)
+        XCTAssertFalse((splitVC.overlayScrimViewForTesting.accessibilityLabel() ?? "").isEmpty)
+        XCTAssertTrue(splitVC.overlayScrimViewForTesting.accessibilityPerformPress())
+        pumpRunLoop(0.06)
+        XCTAssertEqual(splitVC.inspectorPresentationMode, .closed)
+        XCTAssertFalse(splitVC.isSplitViewOverlayActiveForTesting)
+
+        // [P2-4 #4] Crossing 1080pt while open persists collapsed state to UserDefaults.
+        splitVC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 980, height: 760)
+        splitVC.toggleInspector()
+        pumpRunLoop(0.06)
+        XCTAssertEqual(splitVC.inspectorPresentationMode, .overlayDrawer)
+        XCTAssertTrue(defaults.bool(forKey: "com.eloxt.fairy.split.inspectorCollapsed"))
+
+        window.setFrame(NSRect(x: 80, y: 120, width: 1180, height: 720), display: true)
+        splitVC.handleWindowDidResize(window.frame)
+        pumpRunLoop(0.06)
+        XCTAssertEqual(splitVC.inspectorPresentationMode, .splitInline)
+        XCTAssertFalse(defaults.bool(forKey: "com.eloxt.fairy.split.inspectorCollapsed"))
+    }
+
+    // MARK: - Background Non-Intrusive @2x Visual Proof Capture (9 PNGs, Always-On Window Assertions, Zero Activation)
 
     @MainActor
     func testCaptureV402VisualProofScreenshotsIfRequested() async throws {
         let env = ProcessInfo.processInfo.environment
         let rawDir = env["FAIRY_CAPTURE_V402_DIR"] ?? env["TEST_RUNNER_FAIRY_CAPTURE_V402_DIR"]
-        guard let outputDir = rawDir, !outputDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            // Fast deterministic invariant check during regular xcodebuild test (0 XCTSkip).
-            XCTAssertEqual(ComposerContainerView.compactDockHeight, 48)
-            XCTAssertEqual(ComposerContainerView.compactPillCornerRadius, 24)
-            return
+        let outputDir = rawDir?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirURL: URL? = (outputDir?.isEmpty == false) ? URL(fileURLWithPath: outputDir!, isDirectory: true) : nil
+        if let dirURL {
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
         }
-
-        let dirURL = URL(fileURLWithPath: outputDir, isDirectory: true)
-        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        let settleMs: UInt64 = dirURL != nil ? 450 : 40
 
         let now = Date()
         let loginData = try FairyJSON.encoder.encode(
@@ -538,8 +808,12 @@ final class V402UXPolishTests: XCTestCase {
         loginWin.setFrameOrigin(NSPoint(x: 120, y: 180))
         loginWin.appearance = NSAppearance(named: .aqua)
         loginWin.orderBack(nil)
-        await settleAsyncUI(450)
-        try captureWindow(loginWin, to: dirURL.appendingPathComponent("01-login-window-light.png"))
+        await settleAsyncUI(settleMs)
+        XCTAssertEqual(loginWin.contentRect(forFrameRect: loginWin.frame).size.width, 480, accuracy: 1.0)
+        XCTAssertEqual(loginWin.contentRect(forFrameRect: loginWin.frame).size.height, 600, accuracy: 1.0)
+        if let dirURL {
+            try captureWindow(loginWin, to: dirURL.appendingPathComponent("01-login-window-light.png"))
+        }
         loginWin.orderOut(nil)
         loginWin.close()
 
@@ -549,8 +823,12 @@ final class V402UXPolishTests: XCTestCase {
         registerWin.setFrameOrigin(NSPoint(x: 140, y: 180))
         registerWin.appearance = NSAppearance(named: .darkAqua)
         registerWin.orderBack(nil)
-        await settleAsyncUI(450)
-        try captureWindow(registerWin, to: dirURL.appendingPathComponent("02-login-window-register-dark.png"))
+        await settleAsyncUI(settleMs)
+        XCTAssertEqual(registerWin.contentRect(forFrameRect: registerWin.frame).size.width, 480, accuracy: 1.0)
+        XCTAssertEqual(registerWin.contentRect(forFrameRect: registerWin.frame).size.height, 600, accuracy: 1.0)
+        if let dirURL {
+            try captureWindow(registerWin, to: dirURL.appendingPathComponent("02-login-window-register-dark.png"))
+        }
         registerWin.orderOut(nil)
         registerWin.close()
 
@@ -659,8 +937,11 @@ final class V402UXPolishTests: XCTestCase {
         mainWin.setFrame(NSRect(x: 100, y: 120, width: 1180, height: 760), display: true)
         mainWin.appearance = NSAppearance(named: .aqua)
         mainWin.orderBack(nil)
-        await settleAsyncUI(500)
-        try captureWindow(mainWin, to: dirURL.appendingPathComponent("03-main-light-pill-composer-and-1pinned.png"))
+        await settleAsyncUI(settleMs)
+        XCTAssertEqual(mainWC.splitViewController.chatPaneController.composerView.dockSurfaceForTesting.frame.height, 48, accuracy: 0.5)
+        if let dirURL {
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("03-main-light-pill-composer-and-1pinned.png"))
+        }
 
         // 04: Main Dark — 2 pinned bots strictly centered + empty dark 48pt r24 single-line pill composer.
         let botDesignPinned = BotDTO(
@@ -682,8 +963,10 @@ final class V402UXPolishTests: XCTestCase {
         workspace.seedForPreviewOrTest(bots: [botFairy, botDesignPinned, botOps], selectedBotID: botDesignPinned.id)
         mainWin.appearance = NSAppearance(named: .darkAqua)
         mainWin.contentView?.v402RefreshAppearanceSubtree()
-        await settleAsyncUI(500)
-        try captureWindow(mainWin, to: dirURL.appendingPathComponent("04-main-dark-pill-composer-and-2pinned.png"))
+        await settleAsyncUI(settleMs)
+        if let dirURL {
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("04-main-dark-pill-composer-and-2pinned.png"))
+        }
 
         // 05: Expanded composer with quote preview + multi-line draft (r = 20, bottom-anchored circular buttons).
         mainWin.appearance = NSAppearance(named: .aqua)
@@ -693,8 +976,11 @@ final class V402UXPolishTests: XCTestCase {
         fairyThread.quotedMessage = fairyMsgs[1]
         fairyThread.draftText = "Thanks! Let's verify how the capsule expands smoothly upward across multiple lines.\nSecond line stays cleanly separated from the bottom-anchored circular buttons.\nThird line confirms zero clipping."
         fairyThread.bumpVersion()
-        await settleAsyncUI(500)
-        try captureWindow(mainWin, to: dirURL.appendingPathComponent("05-main-composer-multiline-and-quote.png"))
+        await settleAsyncUI(settleMs)
+        XCTAssertEqual(mainWC.splitViewController.chatPaneController.composerView.currentCornerRadiusForTesting, 20, accuracy: 0.5)
+        if let dirURL {
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("05-main-composer-multiline-and-quote.png"))
+        }
 
         // Clear expanded draft for narrow-window Inspector proofs.
         fairyThread.quotedMessage = nil
@@ -705,46 +991,95 @@ final class V402UXPolishTests: XCTestCase {
         mainWin.setFrame(NSRect(x: 80, y: 120, width: 900, height: 720), display: true)
         mainWC.splitViewController.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
         mainWC.splitViewController.isFullScreenOverrideForTesting = false
-        await settleAsyncUI(350)
+        await settleAsyncUI(settleMs)
         mainWC.splitViewController.toggleInspector()
-        await settleAsyncUI(550)
+        await settleAsyncUI(settleMs)
         XCTAssertGreaterThanOrEqual(mainWin.frame.width, 1080)
-        try captureWindow(mainWin, to: dirURL.appendingPathComponent("06-narrow-main-900pt-auto-expand-inspector.png"))
+        XCTAssertGreaterThanOrEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
+        if let dirURL {
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("06-narrow-main-900pt-auto-expand-inspector.png"))
+        }
 
-        // Close Inspector -> restores 900x720 automatically.
+        // Close Inspector -> restores 900x720 automatically WITHOUT squishing sidebar (< 240pt).
         mainWC.splitViewController.toggleInspector()
-        await settleAsyncUI(350)
+        await settleAsyncUI(settleMs)
         XCTAssertEqual(mainWin.frame.width, 900, accuracy: 2.0)
+        XCTAssertGreaterThanOrEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
 
-        // 07: Narrow 900x720 main window under constrained screen -> opens 300pt right overlay drawer + scrim.
+        // 07: Narrow 900x720 main window under constrained screen -> opens 300pt right overlay drawer + scrim while sidebar stays >= 240pt.
         mainWC.splitViewController.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 980, height: 760)
         mainWC.splitViewController.toggleInspector()
-        await settleAsyncUI(550)
+        await settleAsyncUI(settleMs)
         XCTAssertEqual(mainWC.splitViewController.inspectorPresentationMode, .overlayDrawer)
         XCTAssertEqual(mainWC.splitViewController.overlayDrawerFrameForTesting.width, 300, accuracy: 1.0)
-        try captureWindow(mainWin, to: dirURL.appendingPathComponent("07-narrow-main-900pt-overlay-drawer-inspector.png"))
+        XCTAssertGreaterThanOrEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
+        if let dirURL {
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("07-narrow-main-900pt-overlay-drawer-inspector.png"))
+        }
 
         // Close drawer & restore standard 1180x760 window for 08 & 09.
         mainWC.splitViewController.setInspectorOpen(false)
         mainWC.splitViewController.screenVisibleFrameOverrideForTesting = nil
         mainWin.setFrame(NSRect(x: 100, y: 120, width: 1180, height: 760), display: true)
-        await settleAsyncUI(350)
+        await settleAsyncUI(settleMs)
 
         // 08: 92pt narrow sidebar rail (compact 38pt top clearance, zero top buttons, bottom centered tool stack).
         mainWC.splitViewController.toggleSidebar()
-        await settleAsyncUI(500)
+        await settleAsyncUI(settleMs)
         XCTAssertEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, 92, accuracy: 2.0)
-        try captureWindow(mainWin, to: dirURL.appendingPathComponent("08-main-narrow-sidebar-92pt.png"))
+        if let dirURL {
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("08-main-narrow-sidebar-92pt.png"))
+        }
 
         // 09: Simplified Chinese hot-switch with expanded sidebar and single-line Chinese pill placeholder.
         mainWC.splitViewController.toggleSidebar()
         session.languageCoordinator.setPreference(.zhCN)
-        await settleAsyncUI(500)
-        try captureWindow(mainWin, to: dirURL.appendingPathComponent("09-main-zh-cn-pill-composer.png"))
+        await settleAsyncUI(settleMs)
+        XCTAssertGreaterThanOrEqual(mainWC.splitViewController.sidebarViewController.view.frame.width, MainSplitLayoutModel.sidebarMinExpandedWidth)
+        if let dirURL {
+            try captureWindow(mainWin, to: dirURL.appendingPathComponent("09-main-zh-cn-pill-composer.png"))
+        }
         mainWin.orderOut(nil)
     }
 
     // MARK: - Helpers
+
+    @MainActor
+    private func findAccessibilityElements(
+        in root: AnyObject,
+        matching predicate: (any NSAccessibilityProtocol) -> Bool
+    ) -> [any NSAccessibilityProtocol] {
+        var results: [any NSAccessibilityProtocol] = []
+        var stack: [AnyObject] = [root]
+        var visited = Set<ObjectIdentifier>()
+
+        while let current = stack.popLast() {
+            let oid = ObjectIdentifier(current)
+            guard visited.insert(oid).inserted else { continue }
+
+            if let element = current as? any NSAccessibilityProtocol {
+                if predicate(element) {
+                    results.append(element)
+                }
+                if let children = element.accessibilityChildren() {
+                    for child in children {
+                        stack.append(child as AnyObject)
+                    }
+                }
+                if let navChildren = element.accessibilityChildrenInNavigationOrder() {
+                    for child in navChildren {
+                        stack.append(child as AnyObject)
+                    }
+                }
+            }
+            if let view = current as? NSView {
+                for sub in view.subviews {
+                    stack.append(sub)
+                }
+            }
+        }
+        return results
+    }
 
     private func wcagContrastRatio(foreground: NSColor, background: NSColor, dark: Bool) -> Double {
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!

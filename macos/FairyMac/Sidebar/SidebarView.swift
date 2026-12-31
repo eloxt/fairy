@@ -53,6 +53,9 @@ public struct SidebarPinnedGridGeometry: Sendable, Equatable {
 public struct SidebarView: View {
     public nonisolated static let expandedTopBarHeight: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
     public nonisolated static let expandedTopBarLeadingClearance: CGFloat = 78
+    /// Aligns 26pt icon buttons with standard non-toolbar traffic lights (center at y = 16.0pt -> 3.0 + 13.0 = 16.0pt).
+    public nonisolated static let expandedTopBarButtonTopOffset: CGFloat = 3
+    public nonisolated static let expandedTopBarButtonSize: CGFloat = 26
     public nonisolated static let narrowRailTopSafeArea: CGFloat = 38
 
     public let session: AppSessionController
@@ -112,8 +115,8 @@ public struct SidebarView: View {
 
     private var expandedSidebarBody: some View {
         VStack(spacing: 0) {
-            // Single merged 44pt top bar aligned with traffic lights (78pt leading safe zone).
-            ZStack {
+            // Single merged 44pt top bar with 26pt icon buttons aligned to traffic-light centerline (y = 16pt).
+            ZStack(alignment: .top) {
                 WindowTitlebarDragOverlay()
 
                 HStack(spacing: 4) {
@@ -121,7 +124,7 @@ public struct SidebarView: View {
 
                     SidebarBorderlessIconButton(
                         systemName: "magnifyingglass",
-                        size: 26,
+                        size: Self.expandedTopBarButtonSize,
                         cornerRadius: 7,
                         tooltip: l10n.localized("sidebar.search_tooltip"),
                         action: onSpotlightSearch
@@ -129,12 +132,13 @@ public struct SidebarView: View {
 
                     SidebarBorderlessIconButton(
                         systemName: "plus",
-                        size: 26,
+                        size: Self.expandedTopBarButtonSize,
                         cornerRadius: 7,
                         tooltip: l10n.localized("sidebar.new_assistant_tooltip"),
                         action: onNewAssistant
                     )
                 }
+                .padding(.top, Self.expandedTopBarButtonTopOffset)
                 .padding(.leading, Self.expandedTopBarLeadingClearance)
                 .padding(.trailing, 12)
             }
@@ -424,6 +428,7 @@ public struct SidebarView: View {
             }
             .buttonStyle(.plain)
             .help(l10n.localized("sidebar.settings_tooltip"))
+            .accessibilityLabel(l10n.localized("sidebar.settings_tooltip"))
 
             Spacer(minLength: 4)
 
@@ -505,6 +510,7 @@ public struct SidebarView: View {
                 }
                 .buttonStyle(.plain)
                 .help(l10n.localized("sidebar.settings_tooltip"))
+                .accessibilityLabel(l10n.localized("sidebar.settings_tooltip"))
             }
             .padding(.bottom, 12)
             .padding(.top, 6)
@@ -750,6 +756,7 @@ private struct SidebarBorderlessIconButton: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .help(tooltip)
+        .accessibilityLabel(tooltip)
     }
 }
 

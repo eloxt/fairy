@@ -34,6 +34,9 @@ struct AuthChromeControlsBar: View {
     static let leadingTrafficLightClearance: CGFloat = 78
     static let trailingPadding: CGFloat = 16
     static let barHeight: CGFloat = 44
+    /// Aligns 26pt controls with standard non-toolbar traffic lights (center at y = 16.0pt -> 3.0 + 13.0 = 16.0pt).
+    static let controlRowTopOffset: CGFloat = 3
+    static let controlHeight: CGFloat = 26
 
     let session: AppSessionController
     var leadingAction: (() -> Void)? = nil
@@ -48,7 +51,7 @@ struct AuthChromeControlsBar: View {
     }
 
     var body: some View {
-        ZStack {
+        ZStack(alignment: .top) {
             WindowTitlebarDragOverlay()
 
             HStack(spacing: 8) {
@@ -62,7 +65,7 @@ struct AuthChromeControlsBar: View {
                         }
                         .foregroundStyle(FairyTheme.inkSecondary)
                         .padding(.horizontal, 8)
-                        .frame(height: 26)
+                        .frame(height: Self.controlHeight)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -81,7 +84,7 @@ struct AuthChromeControlsBar: View {
                         }
                         .foregroundStyle(FairyTheme.inkMuted)
                         .padding(.horizontal, 8)
-                        .frame(height: 26)
+                        .frame(height: Self.controlHeight)
                         .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -109,7 +112,7 @@ struct AuthChromeControlsBar: View {
                     Image(systemName: appearanceSymbol)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(FairyTheme.inkSecondary)
-                        .frame(width: 26, height: 26)
+                        .frame(width: Self.controlHeight, height: Self.controlHeight)
                         .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -120,6 +123,7 @@ struct AuthChromeControlsBar: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help(l10n.localized("appearance.title"))
+                .accessibilityLabel(l10n.localized("appearance.title"))
 
                 Menu {
                     ForEach(FairyLanguagePreference.allCases) { option in
@@ -144,7 +148,7 @@ struct AuthChromeControlsBar: View {
                     }
                     .foregroundStyle(FairyTheme.inkSecondary)
                     .padding(.horizontal, 8)
-                    .frame(height: 26)
+                    .frame(height: Self.controlHeight)
                     .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -155,7 +159,9 @@ struct AuthChromeControlsBar: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help(l10n.localized("language.title"))
+                .accessibilityLabel(l10n.localized("language.title"))
             }
+            .padding(.top, Self.controlRowTopOffset)
             .padding(.leading, Self.leadingTrafficLightClearance)
             .padding(.trailing, Self.trailingPadding)
         }
@@ -396,8 +402,9 @@ public struct LoginRegisterView: View {
                     }
 
                     let isActionEnabled = canSubmit && !isSubmitting
-                    // Avoid SwiftUI `.disabled(!isActionEnabled)` opacity wash over our custom
-                    // monochrome disabled palette; enforce dual-layer guard + hit-testing instead.
+                    // Preserve native `.disabled(!isActionEnabled)` for AXEnabled == false and keyboard
+                    // Tab skipping while `AuthPrimaryButtonStyle` renders our monochrome disabled palette
+                    // at full WCAG AA contrast without AppKit/SwiftUI double-dimming.
                     Button {
                         guard isActionEnabled else { return }
                         Task { await submit() }
@@ -431,8 +438,8 @@ public struct LoginRegisterView: View {
                             )
                         )
                     }
-                    .buttonStyle(.plain)
-                    .allowsHitTesting(isActionEnabled)
+                    .buttonStyle(AuthPrimaryButtonStyle())
+                    .disabled(!isActionEnabled)
                     .accessibilityLabel(primaryButtonTitle)
                     .padding(.top, 16)
 
@@ -616,6 +623,15 @@ public struct LoginRegisterView: View {
         .background(FairyTheme.surfaceCanvas)
     }
     #endif
+}
+
+/// Zero-dimming primary button style so native `.disabled(true)` keeps `AXEnabled == false`
+/// and keyboard Tab skipping without washing out our high-contrast monochrome disabled tokens.
+struct AuthPrimaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+    }
 }
 
 /// `36pt r8` macOS password field with V6.3 `1.5pt` zero-jitter focus ring and embedded eye toggle.

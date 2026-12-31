@@ -416,6 +416,9 @@ public struct MemoryInspectorView: View {
                     .font(FairyTheme.Typography.body13)
                     .foregroundStyle(FairyTheme.inkPrimary)
                     .focused($isSearchFocused)
+                    .onExitCommand(perform: viewModel.searchQuery.isEmpty ? nil : {
+                        viewModel.searchQuery = ""
+                    })
 
                 if !viewModel.searchQuery.isEmpty {
                     Button {
@@ -426,6 +429,7 @@ public struct MemoryInspectorView: View {
                             .foregroundStyle(FairyTheme.inkMuted)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(l10n.localized("common.close"))
                 }
             }
             .padding(.horizontal, 9)
@@ -459,6 +463,7 @@ public struct MemoryInspectorView: View {
             }
             .buttonStyle(.plain)
             .help(l10n.localized("memory.history.tooltip"))
+            .accessibilityLabel(l10n.localized("memory.history.tooltip"))
         }
     }
 
