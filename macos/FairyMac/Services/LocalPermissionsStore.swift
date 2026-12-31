@@ -171,6 +171,24 @@ public final class LocalPermissionsStore {
     private let defaults: UserDefaults
     private let probe: any SystemPermissionProbing
     private var activeUserID: String
+    private var configObservers: [UUID: @MainActor (LocalToolsPermissionsConfig) -> Void] = [:]
+
+    public var currentUserID: String {
+        activeUserID
+    }
+
+    @discardableResult
+    public func addConfigObserver(
+        _ observer: @escaping @MainActor (LocalToolsPermissionsConfig) -> Void
+    ) -> UUID {
+        let id = UUID()
+        configObservers[id] = observer
+        return id
+    }
+
+    public func removeConfigObserver(id: UUID) {
+        configObservers.removeValue(forKey: id)
+    }
 
     public init(
         userID: String = "default",
@@ -191,11 +209,13 @@ public final class LocalPermissionsStore {
         activeUserID = resolved
         config = Self.loadConfig(forUserID: resolved, defaults: defaults)
         refreshSystemPermissionStatus()
+        notifyConfigObservers()
     }
 
     public func reloadForCurrentUser() {
         config = Self.loadConfig(forUserID: activeUserID, defaults: defaults)
         refreshSystemPermissionStatus()
+        notifyConfigObservers()
     }
 
     public func refreshSystemPermissionStatus() {
@@ -260,6 +280,14 @@ public final class LocalPermissionsStore {
     private func persist() {
         if let data = try? JSONEncoder().encode(config) {
             defaults.set(data, forKey: Self.storageKey(forUserID: activeUserID))
+        }
+        notifyConfigObservers()
+    }
+
+    private func notifyConfigObservers() {
+        let snapshot = config
+        for observer in configObservers.values {
+            observer(snapshot)
         }
     }
 

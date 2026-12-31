@@ -168,6 +168,12 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await shellManager.cancelForegroundSessions()
     }
 
+    /// Shuts down all active shell sessions (both foreground and background) without disconnecting
+    /// the WebSocket daemon. Invoked on runtime permission revocation (`allowShellExec` / `authorizedDirs`).
+    public func shutdownShellSessions() async {
+        await shellManager.shutdownAll()
+    }
+
     /// Shuts down all active tool invocations AND kills every foreground and background shell session.
     public func shutdown() async {
         let entries = Array(activeCalls.values)
@@ -178,6 +184,12 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             entry.task.cancel()
         }
         await shellManager.shutdownAll()
+    }
+
+    /// Synchronously terminates all tracked shell process groups for `applicationWillTerminate`
+    /// without waiting for an actor hop.
+    public nonisolated func terminateAllProcessGroupsSynchronously(gracePeriod: TimeInterval = 0.2) {
+        shellManager.terminateAllProcessGroupsSynchronously(gracePeriod: gracePeriod)
     }
 
     private func recordPreCancelTombstone(callID: String, approvalID: String) {

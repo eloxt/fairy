@@ -1018,12 +1018,21 @@ public struct AppBundleInstaller: Sendable {
                     let normalizedKey = normalizedComponents.joined(separator: "/")
                     declaredSymlinks[normalizedKey] = linkTarget
 
-                    // Re-validate ALL declared symlinks so order-independent chained escapes are caught immediately.
-                    for (symKey, symTarget) in declaredSymlinks {
-                        let symParent = Array(symKey.split(separator: "/").map(String.init).dropLast())
+                    // Re-validate ALL declared symlinks so order-independent chained and ancestor
+                    // symlink escapes are caught immediately during streaming pre-audit.
+                    for symKey in declaredSymlinks.keys.sorted() {
+                        guard let symTarget = declaredSymlinks[symKey] else { continue }
+                        let rawSymParent = Array(symKey.split(separator: "/").map(String.init).dropLast())
+                        let resolvedSymParent = try resolveVirtualPathInsideBundle(
+                            startingAt: [],
+                            traversing: rawSymParent,
+                            symlinks: declaredSymlinks,
+                            entryLabel: symKey,
+                            rawTarget: symTarget
+                        )
                         let targetParts = symTarget.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
                         try resolveVirtualPathInsideBundle(
-                            startingAt: symParent,
+                            startingAt: resolvedSymParent,
                             traversing: targetParts,
                             symlinks: declaredSymlinks,
                             entryLabel: symKey,
@@ -1051,14 +1060,16 @@ public struct AppBundleInstaller: Sendable {
     }
 
     /// Resolves a path lexically through `symlinks` up to `maxSymlinkExpansionDepth`, ensuring
-    /// every step and the final landing point stays strictly inside `expectedAppName`.
+    /// every step and the final landing point stays strictly inside `expectedAppName`, and returns
+    /// the expanded canonical path components inside the bundle.
+    @discardableResult
     private static func resolveVirtualPathInsideBundle(
         startingAt initialComponents: [String],
         traversing targetComponents: [String],
         symlinks: [String: String],
         entryLabel: String,
         rawTarget: String? = nil
-    ) throws {
+    ) throws -> [String] {
         var current = initialComponents
         var queue = targetComponents
         var expansions = 0
@@ -1108,6 +1119,7 @@ public struct AppBundleInstaller: Sendable {
                 target: rawTarget ?? targetComponents.joined(separator: "/")
             )
         }
+        return current
     }
 
     private static func verifyTarHeaderChecksum(_ header: [UInt8]) -> Bool {

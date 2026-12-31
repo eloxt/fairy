@@ -112,6 +112,15 @@ public final class AppSessionController {
         currentUser?.id ?? authenticatedUserID
     }
 
+    /// Read-only accessor for the persisted stable `client_instance_id` without mutating `defaults`.
+    public var clientInstanceID: String? {
+        ClientToolsCoordinator.existingValidClientInstanceID(defaults: defaults)
+    }
+
+    internal var defaultsStore: UserDefaults {
+        defaults
+    }
+
     public let languageCoordinator: LanguageCoordinator
     public let userAvatarStore = UserAvatarStore()
     public let connectorIconCache: ConnectorIconDiskCache
@@ -132,6 +141,43 @@ public final class AppSessionController {
     private var isRecoveringForeground: Bool = false
     private var sessionGeneration: UInt64 = 0
     private var cachedDeviceID: String?
+    private var sessionStateObservers: [UUID: @MainActor () -> Void] = [:]
+    private var willTeardownObservers: [UUID: @MainActor () async -> Void] = [:]
+
+    @discardableResult
+    public func addSessionStateObserver(_ observer: @escaping @MainActor () -> Void) -> UUID {
+        let id = UUID()
+        sessionStateObservers[id] = observer
+        return id
+    }
+
+    public func removeSessionStateObserver(id: UUID) {
+        sessionStateObservers.removeValue(forKey: id)
+    }
+
+    @discardableResult
+    public func addWillTeardownObserver(_ observer: @escaping @MainActor () async -> Void) -> UUID {
+        let id = UUID()
+        willTeardownObservers[id] = observer
+        return id
+    }
+
+    public func removeWillTeardownObserver(id: UUID) {
+        willTeardownObservers.removeValue(forKey: id)
+    }
+
+    private func notifySessionStateChanged() {
+        for observer in sessionStateObservers.values {
+            observer()
+        }
+    }
+
+    private func notifyWillTeardownObservers() async {
+        let observers = Array(willTeardownObservers.values)
+        for observer in observers {
+            await observer()
+        }
+    }
 
     public var deviceID: String {
         if let cachedDeviceID, !cachedDeviceID.isEmpty {
@@ -326,20 +372,51 @@ public final class AppSessionController {
         }
         let normalized = try ServerURLValidator.validateAndNormalize(raw)
         let previousURL = serverURLString
+        let didChangeServer = previousURL.lowercased() != normalized.absoluteString.lowercased()
+        let wasActiveOrGated = isAuthenticated || currentUser != nil || blockedAccountGateStatus != nil
+        let previousUserID = effectiveUserID
+
         serverURLString = normalized.absoluteString
         defaults.set(serverURLString, forKey: Self.serverURLDefaultsKey)
 
-        if !usesCustomTokenStore && previousURL.lowercased() != serverURLString.lowercased() {
-            let scopedStore = KeychainTokenStore(
-                service: KeychainTokenStore.primaryService,
-                legacyFallbackService: KeychainTokenStore.legacyService,
-                account: KeychainTokenStore.accountKey(forServerURL: serverURLString),
-                fallbackDeviceID: deviceID
-            )
-            self.tokenStore = scopedStore
-            self.authActor = AuthTokenActor(store: scopedStore)
+        if didChangeServer {
+            if wasActiveOrGated {
+                sessionGeneration &+= 1
+                isAuthenticated = false
+                isOfflineSession = false
+                currentUser = nil
+                authenticatedUserID = nil
+                blockedAccountGateStatus = nil
+                blockedAccountEmail = nil
+                activeModelSupportsVision = false
+
+                BotAvatarMacStaticCache.shared.clearAll()
+                userAvatarStore.clear()
+                URLCache.shared.removeAllCachedResponses()
+                if let previousUserID, !previousUserID.isEmpty {
+                    defaults.removeObject(forKey: Self.cachedUserEmailKey(forUserID: previousUserID))
+                }
+            }
+            if !usesCustomTokenStore {
+                let scopedStore = KeychainTokenStore(
+                    service: KeychainTokenStore.primaryService,
+                    legacyFallbackService: KeychainTokenStore.legacyService,
+                    account: KeychainTokenStore.accountKey(forServerURL: serverURLString),
+                    fallbackDeviceID: deviceID
+                )
+                self.tokenStore = scopedStore
+                self.authActor = AuthTokenActor(store: scopedStore)
+            }
         }
         apiClient = try buildAPIClient()
+        notifySessionStateChanged()
+        if didChangeServer && wasActiveOrGated {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.notifyWillTeardownObservers()
+                await self.purgeConnectorIconsCache()
+            }
+        }
         return normalized
     }
 
@@ -445,6 +522,7 @@ public final class AppSessionController {
                     authenticatedUserID = cached.id
                     isAuthenticated = true
                     isOfflineSession = true
+                    notifySessionStateChanged()
                 }
             }
         }
@@ -594,6 +672,30 @@ public final class AppSessionController {
         return me.user.status
     }
 
+    /// Handles a terminal authentication failure reported asynchronously by background services
+    /// (such as `ClientToolsCoordinator` when refresh returns HTTP 401 or HTTP 403 account gate).
+    public func handleTerminalAuthFailure(error: FairyAPIError) async {
+        if let gateStatus = Self.accountGateStatus(for: error) {
+            let preservedEmail = currentUser?.email ?? blockedAccountEmail ?? cachedUserEmail(for: effectiveUserID)
+            await routeToBlockedAccountGate(gateStatus, preservedEmail: preservedEmail)
+            notifySessionStateChanged()
+            return
+        }
+
+        switch error {
+        case .unauthorized, .missingCredentials:
+            guard isAuthenticated || currentUser != nil || blockedAccountGateStatus != nil else { return }
+            await performLocalCleanupOnAuthFailure()
+            notifySessionStateChanged()
+        case .httpError(let statusCode, _) where statusCode == 401:
+            guard isAuthenticated || currentUser != nil || blockedAccountGateStatus != nil else { return }
+            await performLocalCleanupOnAuthFailure()
+            notifySessionStateChanged()
+        default:
+            break
+        }
+    }
+
     /// Signs out of the current device (or all devices), clearing credentials, in-memory session state,
     /// static avatar cache, URL cache, and `~/Library/Caches/com.eloxt.fairy/connector_icons/`.
     public func logout(allDevices: Bool = false) async {
@@ -645,6 +747,7 @@ public final class AppSessionController {
         activeModelSupportsVision = supportsVision
         isAuthenticated = true
         persistCachedUser(user)
+        notifySessionStateChanged()
     }
 
     private func routeToBlockedAccountGate(_ gateStatus: UserStatus, preservedEmail: String?) async {
@@ -673,6 +776,8 @@ public final class AppSessionController {
         blockedAccountGateStatus = nil
         blockedAccountEmail = nil
         activeModelSupportsVision = false
+
+        await notifyWillTeardownObservers()
 
         defaults.removeObject(forKey: cachedUserDefaultsKey)
         if let userID, !userID.isEmpty {
