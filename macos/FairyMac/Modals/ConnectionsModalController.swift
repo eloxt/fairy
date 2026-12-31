@@ -266,8 +266,13 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
     public let viewModel: ConnectionsModalViewModel
 
     private var activeWebAuthSession: ASWebAuthenticationSession?
+    private weak var hostingControllerForTesting: NSHostingController<ConnectionsModalRootView>?
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
+
+    var hasEmptySafeAreaRegionsForTesting: Bool {
+        hostingControllerForTesting?.safeAreaRegions.isEmpty ?? false
+    }
 
     public init(session: AppSessionController) {
         self.session = session
@@ -312,7 +317,11 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
                 self?.window?.orderOut(nil)
             }
         )
-        window.contentViewController = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        self.hostingControllerForTesting = hosting
+        window.contentViewController = hosting
 
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
             self?.window?.title = l10n.localized("connections.title")
@@ -745,15 +754,15 @@ private struct ConnectionsModalRootView: View {
                         Spacer(minLength: 0)
 
                         Toggle(
-                            "",
+                            server.name,
                             isOn: Binding(
                                 get: { server.userEnabled ?? server.isEnabled },
                                 set: { enabled in Task { await viewModel.toggleSharedMCP(server, enabled: enabled) } }
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(server.name)
                     }
                     .padding(.vertical, 3)
                 }
@@ -848,15 +857,15 @@ private struct ConnectionsModalRootView: View {
                         .controlSize(.small)
 
                         Toggle(
-                            "",
+                            server.name,
                             isOn: Binding(
                                 get: { server.isEnabled },
                                 set: { enabled in Task { await viewModel.togglePersonalMCP(server, enabled: enabled) } }
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(server.name)
 
                         Button {
                             onConfirmDeletePersonalMCP(server)

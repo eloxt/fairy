@@ -57,6 +57,7 @@ public final class SidebarViewController: NSViewController {
     public override func loadView() {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: geometryModel.width, height: 760))
         container.autoresizingMask = [.width, .height]
+        container.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         self.view = container
 
         let rootView = SidebarView(
@@ -71,6 +72,9 @@ public final class SidebarViewController: NSViewController {
         )
 
         let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        hosting.view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         addChild(hosting)
         hosting.view.frame = container.bounds
         hosting.view.autoresizingMask = [.width, .height]

@@ -61,18 +61,49 @@ public enum SpotlightPanelLayout {
     public static let resultsHeight: CGFloat = 420
     public static let hintBarHeight: CGFloat = 28
     public static let totalHeight: CGFloat = inputHeight + resultsHeight + hintBarHeight // 500pt
+    public static let minPanelHeight: CGFloat = 240
+    public static let maxPanelHeight: CGFloat = 480
     public static let cornerRadius: CGFloat = 14
     public static let topOffsetRatio: CGFloat = 0.16
 
-    public static func panelFrame(relativeTo hostFrame: CGRect, screenVisibleFrame: CGRect) -> CGRect {
+    /// Dynamically adapts Spotlight panel height to the actual result count, clamped to `[240, 480pt]`
+    /// so sparse searches never display a large empty void below results.
+    public static func adaptiveHeight(
+        botCount: Int,
+        messageCount: Int,
+        actionCount: Int
+    ) -> CGFloat {
+        let chromeHeight = inputHeight + hintBarHeight + 2
+        let totalItems = botCount + messageCount + actionCount
+        guard totalItems > 0 else {
+            return minPanelHeight
+        }
+        var sections = 0
+        if botCount > 0 { sections += 1 }
+        if messageCount > 0 { sections += 1 }
+        if actionCount > 0 { sections += 1 }
+
+        let contentHeight: CGFloat = 16
+            + CGFloat(sections) * 28
+            + CGFloat(botCount) * 52
+            + CGFloat(messageCount) * 62
+            + CGFloat(actionCount) * 40
+        return min(maxPanelHeight, max(minPanelHeight, ceil(chromeHeight + contentHeight)))
+    }
+
+    public static func panelFrame(
+        relativeTo hostFrame: CGRect,
+        screenVisibleFrame: CGRect,
+        height: CGFloat = totalHeight
+    ) -> CGRect {
         let width = min(maxWidth, max(320, hostFrame.width - 32))
         let x = floor(hostFrame.midX - width * 0.5)
         // AppKit coordinates have origin at bottom-left, so 16% from top means top edge = maxY - height * 0.16.
         let desiredTopY = hostFrame.maxY - floor(hostFrame.height * topOffsetRatio)
-        let rawY = desiredTopY - totalHeight
+        let rawY = desiredTopY - height
         let clampedX = min(max(screenVisibleFrame.minX + 12, x), max(screenVisibleFrame.minX + 12, screenVisibleFrame.maxX - width - 12))
-        let clampedY = min(max(screenVisibleFrame.minY + 12, rawY), max(screenVisibleFrame.minY + 12, screenVisibleFrame.maxY - totalHeight - 12))
-        return CGRect(x: clampedX, y: clampedY, width: width, height: totalHeight)
+        let clampedY = min(max(screenVisibleFrame.minY + 12, rawY), max(screenVisibleFrame.minY + 12, screenVisibleFrame.maxY - height - 12))
+        return CGRect(x: clampedX, y: clampedY, width: width, height: height)
     }
 }
 
@@ -270,6 +301,19 @@ public final class SpotlightSearchEngine {
         return true
     }
 
+    /// Formats message search hit sender metadata distinguishing user-authored messages (`{bot} · You`, localized)
+    /// from assistant replies (`{bot}`), falling back cleanly to `"You"` / localized equivalent when `botName` is empty.
+    public static func senderTitle(for hit: MessageSearchHitDTO, l10n: LanguageCoordinator) -> String {
+        let trimmedBot = hit.botName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hit.message.role == .user {
+            if trimmedBot.isEmpty {
+                return l10n.localized("spotlight.sender.user_only")
+            }
+            return l10n.localized("spotlight.sender.user_format", args: ["bot": trimmedBot])
+        }
+        return trimmedBot
+    }
+
     /// Produces a cleaned plain-text snippet (via `PreviewMarkdownStripper`) with bold highlight
     /// spans matching the user's query.
     public static func highlightedSnippet(raw: String, query: String) -> AttributedString {
@@ -305,6 +349,8 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
     private let solidFallbackView = NSView()
     private let hostingController: NSHostingController<SpotlightPanelRootView>
     private weak var searchTextField: NSTextField?
+    private var lastHostFrame: CGRect?
+    private var lastScreenVisibleFrame: CGRect?
     private var focusRequestToken: Int = 0
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
@@ -316,8 +362,13 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         self.languageCoordinator = session.languageCoordinator
         self.engine = SpotlightSearchEngine(session: session, workspace: workspace)
 
+        let initialHeight = SpotlightPanelLayout.adaptiveHeight(
+            botCount: engine.botMatches.count,
+            messageCount: engine.messageHits.count,
+            actionCount: engine.quickActions.count
+        )
         let panel = SpotlightFloatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: SpotlightPanelLayout.maxWidth, height: SpotlightPanelLayout.totalHeight),
+            contentRect: NSRect(x: 0, y: 0, width: SpotlightPanelLayout.maxWidth, height: initialHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -336,9 +387,13 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
             focusRequestToken: 0,
             onTextFieldReady: { _ in },
             onCommitItem: { _ in },
-            onDismiss: {}
+            onDismiss: {},
+            onContentSignatureChanged: {}
         )
-        self.hostingController = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        self.hostingController = hosting
 
         super.init(window: panel)
         panel.delegate = self
@@ -353,12 +408,15 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
             return true
         }
 
-        let container = NSView(frame: panel.contentRect(forFrameRect: panel.frame))
+        let container = SpotlightAppearanceContainerView(frame: panel.contentRect(forFrameRect: panel.frame))
         container.wantsLayer = true
         container.layer?.cornerRadius = SpotlightPanelLayout.cornerRadius
         container.layer?.cornerCurve = .continuous
         container.layer?.masksToBounds = true
         container.layer?.borderWidth = FairyTheme.hairlineWidth
+        container.onEffectiveAppearanceChanged = { [weak self] in
+            self?.applyChrome()
+        }
 
         solidFallbackView.wantsLayer = true
         solidFallbackView.autoresizingMask = [.width, .height]
@@ -420,15 +478,41 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         let screen = hostWindow?.screen ?? NSScreen.main
         let visibleFrame = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let hostFrame = hostWindow?.frame ?? visibleFrame
-        let targetFrame = SpotlightPanelLayout.panelFrame(
-            relativeTo: hostFrame,
-            screenVisibleFrame: visibleFrame
-        )
-        panel.setFrame(targetFrame, display: true)
+        lastHostFrame = hostFrame
+        lastScreenVisibleFrame = visibleFrame
+        updateAdaptivePanelFrame()
         applyChrome()
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         focusSearchField()
+    }
+
+    public func updateAdaptivePanelFrame() {
+        guard let panel = window else { return }
+        let targetHeight = SpotlightPanelLayout.adaptiveHeight(
+            botCount: engine.botMatches.count,
+            messageCount: engine.messageHits.count,
+            actionCount: engine.quickActions.count
+        )
+        if let hostFrame = lastHostFrame, let visibleFrame = lastScreenVisibleFrame {
+            let targetFrame = SpotlightPanelLayout.panelFrame(
+                relativeTo: hostFrame,
+                screenVisibleFrame: visibleFrame,
+                height: targetHeight
+            )
+            if abs(panel.frame.height - targetFrame.height) > 0.5 || abs(panel.frame.width - targetFrame.width) > 0.5 || !panel.isVisible {
+                panel.setFrame(targetFrame, display: true)
+            }
+        } else {
+            let current = panel.frame
+            if abs(current.height - targetHeight) > 0.5 {
+                let topY = current.maxY
+                panel.setFrame(
+                    CGRect(x: current.minX, y: topY - targetHeight, width: current.width, height: targetHeight),
+                    display: true
+                )
+            }
+        }
     }
 
     public func focusSearchField() {
@@ -458,6 +542,9 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
             },
             onDismiss: { [weak self] in
                 self?.dismiss()
+            },
+            onContentSignatureChanged: { [weak self] in
+                self?.updateAdaptivePanelFrame()
             }
         )
     }
@@ -485,6 +572,16 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
                 : NSColor.clear.cgColor
             contentView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
         }
+    }
+}
+
+@MainActor
+private final class SpotlightAppearanceContainerView: NSView {
+    var onEffectiveAppearanceChanged: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChanged?()
     }
 }
 
@@ -528,9 +625,14 @@ private struct SpotlightPanelRootView: View {
     let onTextFieldReady: (NSTextField) -> Void
     let onCommitItem: (SpotlightResultItem) -> Void
     let onDismiss: () -> Void
+    let onContentSignatureChanged: () -> Void
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
+    }
+
+    private var contentCountSignature: String {
+        "\(engine.botMatches.count)-\(engine.messageHits.count)-\(engine.quickActions.count)"
     }
 
     var body: some View {
@@ -582,7 +684,7 @@ private struct SpotlightPanelRootView: View {
                 .fill(FairyTheme.hairlineSubtle)
                 .frame(height: FairyTheme.hairlineWidth)
 
-            // 420pt scrollable results body.
+            // Dynamically sized scrollable results body.
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
                     if items.isEmpty {
@@ -594,7 +696,7 @@ private struct SpotlightPanelRootView: View {
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkMuted)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 220)
+                        .frame(maxWidth: .infinity, minHeight: 140)
                     } else {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             resultSections(items: items)
@@ -603,12 +705,15 @@ private struct SpotlightPanelRootView: View {
                         .padding(.horizontal, 8)
                     }
                 }
-                .frame(height: SpotlightPanelLayout.resultsHeight)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .onChange(of: engine.selectedIndex) { _, newIndex in
                     if newIndex >= 0, newIndex < items.count {
                         proxy.scrollTo(items[newIndex].id, anchor: .center)
                     }
                 }
+            }
+            .onChange(of: contentCountSignature) { _, _ in
+                onContentSignatureChanged()
             }
 
             Rectangle()
@@ -711,7 +816,7 @@ private struct SpotlightPanelRootView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
-                            Text(hit.botName)
+                            Text(SpotlightSearchEngine.senderTitle(for: hit, l10n: l10n))
                                 .font(FairyTheme.Typography.caption12Medium)
                                 .foregroundStyle(FairyTheme.inkPrimary)
                             Text(hit.message.createdAt.formatted(date: .abbreviated, time: .shortened))

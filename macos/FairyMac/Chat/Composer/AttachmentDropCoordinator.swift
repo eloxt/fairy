@@ -30,6 +30,11 @@ public final class AttachmentDropCoordinatorView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateHighlightBorder()
+    }
+
     public override func hitTest(_ point: NSPoint) -> NSView? {
         // Strictly pass-through for mouse clicks & text selection; AppKit still routes draggingEntered/performDragOperation.
         nil

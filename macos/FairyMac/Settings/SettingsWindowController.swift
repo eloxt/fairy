@@ -116,11 +116,15 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             onConfirmSignOut: { _ in },
             onRequestUnifiedActionsWarning: { $0(false) }
         )
-        self.hostingController = NSHostingController(rootView: initialRoot)
+        let hosting = NSHostingController(rootView: initialRoot)
+        hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
+        self.hostingController = hosting
 
         super.init(window: window)
         window.delegate = self
         window.contentViewController = hostingController
+        window.setContentSize(Self.windowSize)
         window.onEscapeKey = { [weak self] in
             self?.handleEscapeKey() ?? false
         }
@@ -351,7 +355,7 @@ private struct SettingsRootView: View {
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 22)
-                .padding(.top, 20)
+                .padding(.top, 18)
                 .padding(.bottom, 12)
 
                 ScrollView(.vertical, showsIndicators: true) {

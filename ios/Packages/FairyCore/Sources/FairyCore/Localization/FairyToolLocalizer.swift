@@ -19,19 +19,190 @@ public enum FairyToolLocalizer {
 
         let rawTitle = approval.humanTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !rawTitle.isEmpty {
-            if bundleCode == "en" {
-                if !FairyL10n.containsHan(rawTitle) {
-                    return rawTitle
+            let formattedTitle = sanitizeMcpIdentifiers(in: rawTitle)
+            if !formattedTitle.isEmpty {
+                if bundleCode == "en" {
+                    if !FairyL10n.containsHan(formattedTitle) {
+                        return formattedTitle
+                    }
+                } else {
+                    return formattedTitle
                 }
-            } else {
-                return rawTitle
             }
         }
 
         if !tool.isEmpty {
-            return FairyL10n.string("tool.title.external_named", locale: bundleCode, args: ["tool": approval.toolName])
+            let readable = formatExternalToolName(approval.toolName)
+            if !readable.isEmpty {
+                return FairyL10n.string("tool.title.external_named", locale: bundleCode, args: ["tool": readable])
+            }
         }
         return FairyL10n.string("tool.title.external_fallback", locale: bundleCode)
+    }
+
+    /// Formats internal MCP/external tool identifiers such as `mcp_42b92d0d_buddy-cangdan_manifest_send_route`
+    /// into human-readable display names (`Buddy Cangdan · Manifest Send Route`) without exposing raw hex hashes.
+    public static func formatExternalToolName(_ rawToolName: String) -> String {
+        let trimmed = rawToolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if let stripped = stripMcpHexPrefix(trimmed) {
+            guard !stripped.isEmpty else { return "" }
+            return formatStrippedIdentifier(stripped)
+        }
+
+        let sanitized = sanitizeEmbeddedMcpIdentifiers(in: trimmed)
+        guard !sanitized.isEmpty else { return "" }
+        if sanitized != trimmed {
+            return sanitized
+        }
+        return formatStrippedIdentifier(trimmed)
+    }
+
+    private static func formatStrippedIdentifier(_ stripped: String) -> String {
+        let underscoreParts = stripped.split(separator: "_", omittingEmptySubsequences: true).map(String.init)
+        guard !underscoreParts.isEmpty else { return "" }
+
+        if underscoreParts.count >= 2, underscoreParts[0].contains("-") {
+            let serverName = formatSlugWords(underscoreParts[0])
+            let actionName = formatSlugWords(underscoreParts.dropFirst().joined(separator: " "))
+            if !serverName.isEmpty && !actionName.isEmpty {
+                return "\(serverName) · \(actionName)"
+            }
+        }
+
+        let formatted = formatSlugWords(stripped)
+        return formatted.isEmpty ? stripped : formatted
+    }
+
+    /// Tightened hex hash heuristic: matches `>= 8` ASCII hex chars, or `>= 6` ASCII hex chars
+    /// containing at least one decimal digit (so pure 6-letter English words like `facade` / `decade` / `coffee`
+    /// are never misidentified as internal MCP hex hashes).
+    private static func isLikelyMcpHexHash(_ token: Substring) -> Bool {
+        guard token.count >= 6 else { return false }
+        var hasDigit = false
+        for ch in token {
+            guard ch.isASCII && ch.isHexDigit else { return false }
+            if ch.isNumber {
+                hasDigit = true
+            }
+        }
+        return token.count >= 8 || hasDigit
+    }
+
+    /// If `raw` starts with `mcp_<hex>_`, returns the remaining tail (which may be `""` for trailing-less `mcp_<hex>_`).
+    /// Returns `nil` if `raw` does not start with an MCP hex prefix.
+    private static func stripMcpHexPrefix(_ raw: String) -> String? {
+        let lowered = raw.lowercased()
+        guard lowered.hasPrefix("mcp_") else { return nil }
+        let afterMcp = raw.dropFirst(4)
+        guard let underscoreIdx = afterMcp.firstIndex(of: "_") else { return nil }
+        let hashPart = afterMcp[..<underscoreIdx]
+        guard isLikelyMcpHexHash(hashPart) else { return nil }
+        return String(afterMcp[afterMcp.index(after: underscoreIdx)...])
+    }
+
+    private static func sanitizeMcpIdentifiers(in text: String) -> String {
+        if stripMcpHexPrefix(text) != nil {
+            return formatExternalToolName(text)
+        }
+        return sanitizeEmbeddedMcpIdentifiers(in: text)
+    }
+
+    /// Finds and cleans embedded `mcp_<hex>_<slug>` or trailing-less `mcp_<hex>_` tokens anywhere in text.
+    private static func sanitizeEmbeddedMcpIdentifiers(in text: String) -> String {
+        guard text.range(of: "mcp_", options: .caseInsensitive) != nil else {
+            return text
+        }
+        guard let regex = try? NSRegularExpression(pattern: #"(?i)(?<![A-Za-z0-9_])mcp_([0-9a-f]{6,})_([A-Za-z0-9._\-:/]*)"#) else {
+            return text
+        }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+
+        var result = ""
+        var cursor = 0
+        for match in matches {
+            let fullRange = match.range(at: 0)
+            let hashRange = match.range(at: 1)
+            let tailRange = match.range(at: 2)
+            let hashStr = ns.substring(with: hashRange)
+            guard isLikelyMcpHexHash(hashStr[...]) else {
+                continue
+            }
+            if fullRange.location > cursor {
+                result += ns.substring(with: NSRange(location: cursor, length: fullRange.location - cursor))
+            }
+            let tail = ns.substring(with: tailRange)
+            if !tail.isEmpty {
+                result += formatStrippedIdentifier(tail)
+            }
+            cursor = fullRange.location + fullRange.length
+        }
+        if cursor < ns.length {
+            result += ns.substring(from: cursor)
+        }
+
+        return result
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func formatSlugWords(_ raw: String) -> String {
+        let acronyms: Set<String> = ["mcp", "api", "url", "uri", "id", "ids", "sql", "csv", "pdf", "http", "https", "json", "xml", "ssh", "html"]
+        let tokens = raw
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "/", with: " ")
+            .replacingOccurrences(of: ".", with: " ")
+            .replacingOccurrences(of: ":", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+
+        return tokens.map { token in
+            let lowered = token.lowercased()
+            if acronyms.contains(lowered) {
+                return lowered.uppercased()
+            }
+            return splitCamelCaseWords(token)
+                .map { word in
+                    let lw = word.lowercased()
+                    if acronyms.contains(lw) { return lw.uppercased() }
+                    return lw.prefix(1).uppercased() + lw.dropFirst()
+                }
+                .joined(separator: " ")
+        }
+        .joined(separator: " ")
+    }
+
+    private static func splitCamelCaseWords(_ token: String) -> [String] {
+        guard !token.isEmpty else { return [] }
+        let chars = Array(token)
+        var words: [String] = []
+        var current = ""
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            if i > 0 {
+                let prev = chars[i - 1]
+                let next: Character? = (i + 1 < chars.count) ? chars[i + 1] : nil
+                let isLowerToUpper = prev.isLowercase && ch.isUppercase
+                let isAcronymEnd = prev.isUppercase && ch.isUppercase && (next?.isLowercase == true)
+                let isLetterDigitBoundary = (prev.isLetter && ch.isNumber) || (prev.isNumber && ch.isLetter)
+                if isLowerToUpper || isAcronymEnd || isLetterDigitBoundary {
+                    if !current.isEmpty {
+                        words.append(current)
+                        current = ""
+                    }
+                }
+            }
+            current.append(ch)
+        }
+        if !current.isEmpty {
+            words.append(current)
+        }
+        return words
     }
 
     /// Localized service/source badge for a `ToolApprovalDTO` (`Local Tools` / `External Extension` ↔ `本机工具` / `外部扩展`).
@@ -52,12 +223,15 @@ public enum FairyToolLocalizer {
             || loweredLabel == "desktop"
             || loweredLabel == "client_tools"
         if !isGenericPlaceholder {
-            if bundleCode == "en" {
-                if !FairyL10n.containsHan(label) {
-                    return label
+            let formattedLabel = sanitizeMcpIdentifiers(in: label)
+            if !formattedLabel.isEmpty {
+                if bundleCode == "en" {
+                    if !FairyL10n.containsHan(formattedLabel) {
+                        return formattedLabel
+                    }
+                } else {
+                    return formattedLabel
                 }
-            } else {
-                return label
             }
         }
         return FairyL10n.string("tool.source.external_extension", locale: bundleCode)
@@ -100,6 +274,12 @@ public enum FairyToolLocalizer {
         }
         if bundleCode == "en", FairyL10n.containsHan(trimmed) {
             return FairyL10n.string("tool.field.target", locale: bundleCode)
+        }
+        if !trimmed.contains(" ") && !FairyL10n.containsHan(trimmed) && (trimmed.contains("_") || trimmed.contains("-") || trimmed.contains(where: \.isUppercase)) {
+            let formatted = formatSlugWords(trimmed)
+            if !formatted.isEmpty {
+                return formatted
+            }
         }
         return trimmed
     }

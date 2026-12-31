@@ -275,12 +275,39 @@ private final class FlippedClipView: NSClipView {
     override var isFlipped: Bool { true }
 }
 
-/// Custom `NSScrollView` subclass intercepting upward wheel events to detach bottom anchoring immediately.
+/// Custom `NSScrollView` subclass intercepting upward wheel events to detach bottom anchoring immediately
+/// and notifying when pointer scrolls or exits the viewport so hover action bars never get stuck.
 @MainActor
 private final class StreamingNSScrollView: NSScrollView {
     var onScrollWheelUp: (() -> Void)?
+    var onAnyScrollWheel: (() -> Void)?
+    var onPointerExited: (() -> Void)?
+    private var viewportTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = viewportTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        viewportTrackingArea = area
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onPointerExited?()
+    }
 
     override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaY) > 0.5 || abs(event.scrollingDeltaX) > 0.5 {
+            onAnyScrollWheel?()
+        }
         // Positive scrollingDeltaY in natural/AppKit scroll coordinates moves content downward
         // (revealing earlier messages toward top).
         if event.scrollingDeltaY > 0.5 {
@@ -371,12 +398,15 @@ public final class MessageScrollController: NSViewController {
     private var offscreenReflowTask: Task<Void, Never>?
     private var pendingLoadOlderTriggered: Bool = false
     public private(set) var highlightedRowKey: String?
+    public private(set) var hoveredRowKey: String?
     private var highlightGeneration: UInt64 = 0
 
-    private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
     private nonisolated(unsafe) var willLiveScrollObserver: NSObjectProtocol?
     private nonisolated(unsafe) var didLiveScrollObserver: NSObjectProtocol?
     private nonisolated(unsafe) var frameObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var windowResignKeyObserver: NSObjectProtocol?
+
+    var clipViewForTesting: NSClipView { clipView }
 
     public init(
         session: AppSessionController,
@@ -395,10 +425,11 @@ public final class MessageScrollController: NSViewController {
     }
 
     deinit {
-        if let o = boundsObserver { NotificationCenter.default.removeObserver(o) }
+        NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
         if let o = willLiveScrollObserver { NotificationCenter.default.removeObserver(o) }
         if let o = didLiveScrollObserver { NotificationCenter.default.removeObserver(o) }
         if let o = frameObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = windowResignKeyObserver { NotificationCenter.default.removeObserver(o) }
     }
 
     public override func loadView() {
@@ -419,6 +450,12 @@ public final class MessageScrollController: NSViewController {
 
         scrollView.onScrollWheelUp = { [weak self] in
             self?.handleWheelUp()
+        }
+        scrollView.onAnyScrollWheel = { [weak self] in
+            self?.clearHoverState()
+        }
+        scrollView.onPointerExited = { [weak self] in
+            self?.clearHoverState()
         }
 
         self.view = scrollView
@@ -506,6 +543,7 @@ public final class MessageScrollController: NSViewController {
         pendingLoadOlderTriggered = false
 
         if botChanged {
+            clearHoverState()
             for row in retainedRows.values {
                 row.removeFromSuperview()
             }
@@ -523,6 +561,10 @@ public final class MessageScrollController: NSViewController {
 
         let liveKeys = Set(messages.map(\.id))
         for (key, row) in retainedRows where !liveKeys.contains(key) {
+            if hoveredRowKey == key {
+                hoveredRowKey = nil
+            }
+            row.setHoverActive(false)
             row.removeFromSuperview()
             retainedRows.removeValue(forKey: key)
         }
@@ -546,6 +588,9 @@ public final class MessageScrollController: NSViewController {
                 )
                 row.onRowHeightChanged = { [weak self] _ in
                     self?.handleAsyncRowHeightChanged()
+                }
+                row.onHoverChanged = { [weak self] key, isHovering in
+                    self?.handleRowHoverChanged(rowKey: key, isHovering: isHovering)
                 }
                 retainedRows[keyed.id] = row
                 documentView.addSubview(row)
@@ -660,6 +705,39 @@ public final class MessageScrollController: NSViewController {
         retainedRows[key]?.setHighlighted(false)
     }
 
+    /// Centrally enforces a single hovered row across the entire message list so hover action bars
+    /// never duplicate or get stuck after scrolling, bot switches, or window focus loss.
+    public func setHoveredRow(_ key: String?) {
+        if let previous = hoveredRowKey, previous != key {
+            retainedRows[previous]?.setHoverActive(false)
+        }
+        hoveredRowKey = key
+        if let key, let row = retainedRows[key] {
+            row.updateVisibleViewport(visibleRectInDocument: safeVisibleRectInDocument())
+            row.setHoverActive(true)
+        }
+    }
+
+    public func clearHoverState() {
+        if let current = hoveredRowKey {
+            hoveredRowKey = nil
+            retainedRows[current]?.setHoverActive(false)
+        }
+        for row in retainedRows.values where row.isHoverBarVisibleForTesting {
+            row.setHoverActive(false)
+        }
+    }
+
+    private func handleRowHoverChanged(rowKey: String, isHovering: Bool) {
+        if isHovering {
+            setHoveredRow(rowKey)
+        } else if hoveredRowKey == rowKey {
+            setHoveredRow(nil)
+        } else {
+            retainedRows[rowKey]?.setHoverActive(false)
+        }
+    }
+
     /// Returns row keys matching a case-insensitive search query in timeline order.
     public func matchingRowKeys(for query: String) -> [String] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -675,15 +753,14 @@ public final class MessageScrollController: NSViewController {
     // MARK: - Observers & Layout Engine
 
     private func installObservers() {
-        boundsObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: clipView,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleClipBoundsChanged()
-            }
-        }
+        // Synchronous main-thread selector observer ensures `handleClipBoundsChanged()` executes
+        // inside `performProgrammaticScroll(_:)` while `isProgrammaticScroll == true`.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleClipViewBoundsDidChangeNotification(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: clipView
+        )
 
         willLiveScrollObserver = NotificationCenter.default.addObserver(
             forName: NSScrollView.willStartLiveScrollNotification,
@@ -693,6 +770,7 @@ public final class MessageScrollController: NSViewController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isLiveScrolling = true
+                self.clearHoverState()
                 self.anchorStateMachine.handleWillStartLiveScroll(
                     distanceFromBottom: self.currentDistanceFromBottom()
                 )
@@ -728,6 +806,20 @@ public final class MessageScrollController: NSViewController {
                 }
             }
         }
+
+        windowResignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let resignedWindow = note.object as? NSWindow
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if resignedWindow == nil || resignedWindow === self.scrollView.window {
+                    self.clearHoverState()
+                }
+            }
+        }
     }
 
     private func handleWheelUp() {
@@ -735,8 +827,15 @@ public final class MessageScrollController: NSViewController {
         callbacks.onAnchorStateChanged(anchorStateMachine.mode)
     }
 
+    @objc private func handleClipViewBoundsDidChangeNotification(_ notification: Notification) {
+        handleClipBoundsChanged()
+    }
+
     private func handleClipBoundsChanged() {
         let dist = currentDistanceFromBottom()
+        if !isProgrammaticScroll {
+            clearHoverState()
+        }
         anchorStateMachine.handleScrollOffsetChanged(
             distanceFromBottom: dist,
             isLiveScrolling: isLiveScrolling,

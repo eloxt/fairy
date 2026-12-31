@@ -28,6 +28,9 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
     private nonisolated let languageCoordinator: LanguageCoordinator
 
     @ObservationIgnored private var hostingController: NSHostingController<QuickChatContentView>?
+    var hasEmptySafeAreaRegionsForTesting: Bool {
+        hostingController?.safeAreaRegions.isEmpty ?? false
+    }
     @ObservationIgnored private nonisolated(unsafe) var globalMouseMonitor: Any?
     @ObservationIgnored private nonisolated(unsafe) var localMouseMonitor: Any?
     @ObservationIgnored private nonisolated(unsafe) var resignActiveObserver: NSObjectProtocol?
@@ -81,6 +84,7 @@ public final class QuickChatPanelController: NSObject, NSWindowDelegate {
         )
         let host = NSHostingController(rootView: contentView)
         host.sizingOptions = []
+        host.safeAreaRegions = []
         host.view.wantsLayer = true
         host.view.layer?.backgroundColor = NSColor.clear.cgColor
         self.hostingController = host

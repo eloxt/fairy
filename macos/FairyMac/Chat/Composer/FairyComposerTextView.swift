@@ -230,16 +230,29 @@ public final class FairyComposerTextView: NSTextView {
         recomputePreferredHeight()
     }
 
+    func placeholderDrawRect() -> NSRect {
+        let insetX = textContainerInset.width + (textContainer?.lineFragmentPadding ?? 5)
+        let insetY = textContainerInset.height
+        let availableWidth = max(0, bounds.width - insetX * 2)
+        let resolvedFont = font ?? NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        let singleLineHeight = ceil(resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading + 4)
+        let availableHeight = min(max(0, bounds.height - insetY * 2), singleLineHeight)
+        return NSRect(x: insetX, y: insetY, width: availableWidth, height: availableHeight)
+    }
+
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if string.isEmpty && !hasMarkedText() && !placeholderText.isEmpty {
+            let drawRect = placeholderDrawRect()
+            guard drawRect.width > 0, drawRect.height > 0 else { return }
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingTail
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font ?? NSFont.systemFont(ofSize: 13.5, weight: .regular),
                 .foregroundColor: FairyTheme.inkMutedNS,
+                .paragraphStyle: paragraph,
             ]
-            let insetX = textContainerInset.width + (textContainer?.lineFragmentPadding ?? 5)
-            let insetY = textContainerInset.height
-            (placeholderText as NSString).draw(at: NSPoint(x: insetX, y: insetY), withAttributes: attrs)
+            (placeholderText as NSString).draw(in: drawRect, withAttributes: attrs)
         }
     }
 

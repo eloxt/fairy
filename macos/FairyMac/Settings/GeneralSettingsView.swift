@@ -168,15 +168,15 @@ public struct GeneralSettingsView: View {
                         }
                         Spacer(minLength: 12)
                         Toggle(
-                            "",
+                            l10n.localized("settings.general.launch_at_login_title"),
                             isOn: Binding(
                                 get: { launchAtLogin },
                                 set: { setLaunchAtLogin($0) }
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(l10n.localized("settings.general.launch_at_login_title"))
                     }
 
                     if let launchAtLoginError {
@@ -189,7 +189,9 @@ public struct GeneralSettingsView: View {
                         .fill(FairyTheme.hairlineSubtle)
                         .frame(height: FairyTheme.hairlineWidth)
 
-                    HStack {
+                    HStack(spacing: 12) {
+                        FairyBrandMarkView(size: 36, cornerRadius: 9)
+
                         VStack(alignment: .leading, spacing: 2) {
                             Text(l10n.localized("settings.general.about_title"))
                                 .font(FairyTheme.Typography.body13Medium)

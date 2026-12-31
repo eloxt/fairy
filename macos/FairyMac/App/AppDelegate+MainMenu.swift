@@ -156,6 +156,14 @@ public extension AppDelegate {
             keyEquivalent: key("i")
         )
         toggleInspectorItem.target = self
+
+        viewMenu.addItem(.separator())
+        let fullScreenItem = viewMenu.addItem(
+            withTitle: l10n.localized("menu.view.enter_full_screen"),
+            action: isRecording ? nil : #selector(NSWindow.toggleFullScreen(_:)),
+            keyEquivalent: key("f")
+        )
+        fullScreenItem.keyEquivalentModifierMask = isRecording ? [] : [.command, .control]
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 

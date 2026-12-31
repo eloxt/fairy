@@ -120,6 +120,12 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
         return isInspectorCollapsed
     }
 
+    /// Synchronizes `isInspectorCollapsed` with the real AppKit `NSSplitViewItem.isCollapsed`
+    /// state before handling a user toggle so the very first `Cmd+I` always flips visible state.
+    public mutating func syncInspectorCollapsed(_ collapsed: Bool) {
+        isInspectorCollapsed = collapsed
+    }
+
     /// User explicitly toggles the right inspector (`Cmd+I` or top floating pill click).
     @discardableResult
     public mutating func toggleInspector(forWindowWidth windowWidth: CGFloat) -> Bool {
@@ -154,11 +160,28 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
 
 /// Custom `NSSplitView` rendering a crisp `0.5pt` hairline divider and enforcing a
 /// `top = 32pt` drag hit-zone inset so top-left traffic lights are never occluded.
-/// Also handles double-click on a divider to smoothly restore default column width.
+/// Uses an `NSClickGestureRecognizer` (instead of overriding `mouseDown:`) to handle
+/// divider double-click reset without disabling AppKit's native SplitView gesture recognizers.
 @MainActor
 public final class FairySplitView: NSSplitView {
     public var onDoubleClickDivider: ((Int) -> Void)?
-    public var onDividerDragEnded: (() -> Void)?
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        installDoubleClickRecognizer()
+    }
+
+    public required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        installDoubleClickRecognizer()
+    }
+
+    private func installDoubleClickRecognizer() {
+        let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(handleDividerDoubleClickGesture(_:)))
+        doubleClick.numberOfClicksRequired = 2
+        doubleClick.delaysPrimaryMouseButtonEvents = false
+        addGestureRecognizer(doubleClick)
+    }
 
     public override var dividerThickness: CGFloat {
         FairyTheme.hairlineWidth
@@ -173,24 +196,11 @@ public final class FairySplitView: NSSplitView {
         rect.fill()
     }
 
-    public override func mouseDown(with event: NSEvent) {
-        let local = convert(event.locationInWindow, from: nil)
-
-        // Never intercept clicks in the top 32pt traffic-light safe strip.
-        if local.y < MainSplitLayoutModel.dividerHitTopInset {
-            nextResponder?.mouseDown(with: event)
-            return
-        }
-
-        if event.clickCount == 2, let dividerIdx = hitDividerIndex(at: local) {
+    @objc private func handleDividerDoubleClickGesture(_ gesture: NSClickGestureRecognizer) {
+        let local = gesture.location(in: self)
+        guard local.y >= MainSplitLayoutModel.dividerHitTopInset else { return }
+        if let dividerIdx = hitDividerIndex(at: local) {
             onDoubleClickDivider?(dividerIdx)
-            return
-        }
-
-        let startedOnDivider = hitDividerIndex(at: local) != nil
-        super.mouseDown(with: event)
-        if startedOnDivider {
-            onDividerDragEnded?()
         }
     }
 
@@ -262,8 +272,19 @@ public final class MainSplitViewController: NSSplitViewController {
     private var chatItem: NSSplitViewItem!
     private var inspectorItem: NSSplitViewItem!
     private var isDraggingDivider: Bool = false
-    private var isProgrammaticSplitUpdate: Bool = false
+    private var programmaticSplitUpdateDepth: Int = 0
+    private var sidebarAnimationGeneration: UInt64 = 0
+    private var inspectorAnimationGeneration: UInt64 = 0
+    private var dragPersistTask: Task<Void, Never>?
     private var hasAppliedInitialPositions: Bool = false
+
+    private var isProgrammaticSplitUpdate: Bool {
+        programmaticSplitUpdateDepth > 0
+    }
+
+    var isInspectorItemCollapsedForTesting: Bool { inspectorItem.isCollapsed }
+    var isSidebarItemCollapsedForTesting: Bool { sidebarItem.isCollapsed }
+    var programmaticSplitUpdateDepthForTesting: Int { programmaticSplitUpdateDepth }
 
     public init(
         session: AppSessionController,
@@ -316,9 +337,6 @@ public final class MainSplitViewController: NSSplitViewController {
         customSplit.onDoubleClickDivider = { [weak self] dividerIdx in
             self?.handleDividerDoubleClick(dividerIdx)
         }
-        customSplit.onDividerDragEnded = { [weak self] in
-            self?.persistLayoutToDefaults()
-        }
         self.splitView = customSplit
 
         configureSplitItems()
@@ -331,9 +349,13 @@ public final class MainSplitViewController: NSSplitViewController {
     }
 
     private func configureSplitItems() {
+        // Use priority 260 (> chatItem's 250 so center column absorbs window resize,
+        // yet < AppKit's 500 divider-positioning priority so programmatic setPosition & drags always win).
+        let sideColumnHoldingPriority = NSLayoutConstraint.Priority(260)
+
         sidebarItem = NSSplitViewItem(viewController: sidebarViewController)
         sidebarItem.canCollapse = false
-        sidebarItem.holdingPriority = .defaultHigh
+        sidebarItem.holdingPriority = sideColumnHoldingPriority
         sidebarItem.minimumThickness = MainSplitLayoutModel.sidebarNarrowWidth
         sidebarItem.maximumThickness = MainSplitLayoutModel.sidebarMaxExpandedWidth
         addSplitViewItem(sidebarItem)
@@ -346,7 +368,7 @@ public final class MainSplitViewController: NSSplitViewController {
 
         inspectorItem = NSSplitViewItem(viewController: inspectorViewController)
         inspectorItem.canCollapse = true
-        inspectorItem.holdingPriority = .defaultHigh
+        inspectorItem.holdingPriority = sideColumnHoldingPriority
         inspectorItem.minimumThickness = MainSplitLayoutModel.inspectorMinWidth
         inspectorItem.maximumThickness = MainSplitLayoutModel.inspectorMaxWidth
         inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
@@ -379,7 +401,14 @@ public final class MainSplitViewController: NSSplitViewController {
     }
 
     public func toggleInspector() {
-        let windowWidth = max(splitView.bounds.width, view.window?.contentLayoutRect.width ?? 0)
+        // Reconcile layoutModel with real AppKit split item state so the very first Cmd+I always flips visibly.
+        if inspectorItem.isCollapsed != layoutModel.isInspectorCollapsed {
+            layoutModel.syncInspectorCollapsed(inspectorItem.isCollapsed)
+        }
+        let windowWidth = max(
+            splitView.bounds.width,
+            max(view.bounds.width, view.window?.contentLayoutRect.width ?? 0)
+        )
         let shouldCollapse = layoutModel.toggleInspector(forWindowWidth: windowWidth)
         setInspectorCollapsed(shouldCollapse, userInitiated: false)
         persistLayoutToDefaults()
@@ -387,18 +416,44 @@ public final class MainSplitViewController: NSSplitViewController {
 
     public func setInspectorCollapsed(_ collapsed: Bool, userInitiated: Bool) {
         if userInitiated {
-            let windowWidth = max(splitView.bounds.width, view.window?.contentLayoutRect.width ?? 0)
+            let windowWidth = max(
+                splitView.bounds.width,
+                max(view.bounds.width, view.window?.contentLayoutRect.width ?? 0)
+            )
+            if inspectorItem.isCollapsed != layoutModel.isInspectorCollapsed {
+                layoutModel.syncInspectorCollapsed(inspectorItem.isCollapsed)
+            }
             if collapsed != layoutModel.isInspectorCollapsed {
                 _ = layoutModel.toggleInspector(forWindowWidth: windowWidth)
             }
             persistLayoutToDefaults()
         }
-        isProgrammaticSplitUpdate = true
-        defer { isProgrammaticSplitUpdate = false }
-        if FairyAccessibility.shouldReduceMotion {
-            inspectorItem.isCollapsed = collapsed
+        inspectorAnimationGeneration &+= 1
+        let gen = inspectorAnimationGeneration
+        if FairyAccessibility.shouldReduceMotion || splitView.window == nil {
+            withProgrammaticSplitUpdate {
+                inspectorItem.isCollapsed = collapsed
+                if !collapsed && splitView.bounds.width > 0 {
+                    applyInspectorWidthSynchronously(layoutModel.inspectorWidth)
+                }
+                splitView.layoutSubtreeIfNeeded()
+            }
         } else {
-            inspectorItem.animator().isCollapsed = collapsed
+            beginProgrammaticSplitUpdate()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                inspectorItem.animator().isCollapsed = collapsed
+            } completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.endProgrammaticSplitUpdate() }
+                    guard self.inspectorAnimationGeneration == gen else { return }
+                    if !collapsed && self.splitView.bounds.width > 0 {
+                        self.applyInspectorWidthSynchronously(self.layoutModel.inspectorWidth)
+                    }
+                }
+            }
         }
     }
 
@@ -406,9 +461,13 @@ public final class MainSplitViewController: NSSplitViewController {
         guard containerWidth > 0 else { return }
         let collapsed = layoutModel.evaluateWindowWidth(containerWidth)
         if inspectorItem.isCollapsed != collapsed {
-            isProgrammaticSplitUpdate = true
-            inspectorItem.isCollapsed = collapsed
-            isProgrammaticSplitUpdate = false
+            inspectorAnimationGeneration &+= 1
+            withProgrammaticSplitUpdate {
+                inspectorItem.isCollapsed = collapsed
+                if !collapsed && splitView.bounds.width > 0 {
+                    applyInspectorWidthSynchronously(layoutModel.inspectorWidth)
+                }
+            }
         }
     }
 
@@ -416,10 +475,19 @@ public final class MainSplitViewController: NSSplitViewController {
 
     public override func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
         // Strictly block native 0pt collapse for Sidebar and Center; only Inspector collapses.
-        if subview === sidebarViewController.view || subview === chatPaneController.view {
+        // Note: NSSplitViewController may wrap item views in an internal container view on macOS 26,
+        // so check both direct identity, descendant relationship, and arrangedSubviews index.
+        if subview === sidebarViewController.view
+            || sidebarViewController.view.isDescendant(of: subview)
+            || subview === chatPaneController.view
+            || chatPaneController.view.isDescendant(of: subview)
+        {
             return false
         }
-        return true
+        if let idx = splitView.arrangedSubviews.firstIndex(of: subview), idx < splitViewItems.count {
+            return splitViewItems[idx] === inspectorItem
+        }
+        return false
     }
 
     public override func splitView(
@@ -462,14 +530,28 @@ public final class MainSplitViewController: NSSplitViewController {
         if NSSplitViewController.instancesRespond(to: #selector(NSSplitViewDelegate.splitViewDidResizeSubviews(_:))) {
             super.splitViewDidResizeSubviews(notification)
         }
+        // Ignore intermediate animation frames triggered by programmatic Cmd+\ / Cmd+I updates.
+        guard !isProgrammaticSplitUpdate else { return }
+
         let actualSidebarWidth = sidebarViewController.view.frame.width
-        if actualSidebarWidth > 0 {
-            let previousWidth = layoutModel.sidebarWidth
-            let snapped = layoutModel.applyProposedSidebarWidth(actualSidebarWidth)
-            if !isProgrammaticSplitUpdate && abs(snapped - actualSidebarWidth) > 0.5 {
-                isProgrammaticSplitUpdate = true
+        let previousWidth = layoutModel.sidebarWidth
+        if actualSidebarWidth < MainSplitLayoutModel.sidebarNarrowWidth - 0.5 || sidebarItem.isCollapsed {
+            let snapped = layoutModel.applyProposedSidebarWidth(MainSplitLayoutModel.sidebarNarrowWidth)
+            withProgrammaticSplitUpdate {
+                sidebarItem.isCollapsed = false
                 splitView.setPosition(snapped, ofDividerAt: 0)
-                isProgrammaticSplitUpdate = false
+            }
+            sidebarViewController.updateSidebarGeometry(
+                width: snapped,
+                isNarrow: true,
+                disableAnimation: true
+            )
+        } else {
+            let snapped = layoutModel.applyProposedSidebarWidth(actualSidebarWidth)
+            if abs(snapped - actualSidebarWidth) > 0.5 {
+                withProgrammaticSplitUpdate {
+                    splitView.setPosition(snapped, ofDividerAt: 0)
+                }
             }
             let crossedQ3 = MainSplitLayoutModel.didCrossPinnedGridBreakpoint(from: previousWidth, to: snapped)
             if crossedQ3 {
@@ -494,16 +576,25 @@ public final class MainSplitViewController: NSSplitViewController {
             let actualInspectorWidth = inspectorViewController.view.frame.width
             if actualInspectorWidth > 0 {
                 let clampedInspector = layoutModel.applyProposedInspectorWidth(actualInspectorWidth)
-                if !isProgrammaticSplitUpdate && abs(clampedInspector - actualInspectorWidth) > 0.5 {
+                if abs(clampedInspector - actualInspectorWidth) > 0.5 {
                     applyInspectorWidth(clampedInspector, animated: false)
                 }
             }
         }
 
-        if !isDraggingDivider && !isProgrammaticSplitUpdate {
-            // Live resize from window frame; do not write UserDefaults during drag.
+        if isDraggingDivider {
+            isDraggingDivider = false
+            scheduleDebouncedPersist()
         }
-        isDraggingDivider = false
+    }
+
+    private func scheduleDebouncedPersist() {
+        dragPersistTask?.cancel()
+        dragPersistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.persistLayoutToDefaults()
+        }
     }
 
     // MARK: - Private Helpers
@@ -520,14 +611,28 @@ public final class MainSplitViewController: NSSplitViewController {
         }
     }
 
+    private func beginProgrammaticSplitUpdate() {
+        programmaticSplitUpdateDepth += 1
+    }
+
+    private func endProgrammaticSplitUpdate() {
+        programmaticSplitUpdateDepth = max(0, programmaticSplitUpdateDepth - 1)
+    }
+
+    private func withProgrammaticSplitUpdate(_ body: () -> Void) {
+        beginProgrammaticSplitUpdate()
+        defer { endProgrammaticSplitUpdate() }
+        body()
+    }
+
     private func applyCurrentLayout(animated: Bool) {
         let containerWidth = splitView.bounds.width > 0
             ? splitView.bounds.width
             : (view.window?.contentLayoutRect.width ?? MainWindowController.defaultWindowSize.width)
         _ = layoutModel.evaluateWindowWidth(containerWidth)
-        isProgrammaticSplitUpdate = true
-        inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
-        isProgrammaticSplitUpdate = false
+        withProgrammaticSplitUpdate {
+            inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
+        }
 
         applySidebarPosition(layoutModel.sidebarWidth, animated: animated)
         if !layoutModel.isInspectorCollapsed {
@@ -541,22 +646,61 @@ public final class MainSplitViewController: NSSplitViewController {
     }
 
     private func applySidebarPosition(_ width: CGFloat, animated: Bool) {
-        isProgrammaticSplitUpdate = true
-        defer { isProgrammaticSplitUpdate = false }
-        if animated {
+        let targetWidth = max(MainSplitLayoutModel.sidebarNarrowWidth, width)
+        let isNarrow = layoutModel.isSidebarNarrow
+
+        sidebarAnimationGeneration &+= 1
+        let gen = sidebarAnimationGeneration
+        beginProgrammaticSplitUpdate()
+        sidebarItem.canCollapse = false
+        sidebarItem.isCollapsed = false
+
+        // Update SwiftUI sidebar geometry BEFORE moving the divider so SwiftUI content
+        // never resists shrinking to 92pt or lags when restoring to expanded width.
+        sidebarViewController.updateSidebarGeometry(
+            width: targetWidth,
+            isNarrow: isNarrow,
+            disableAnimation: true
+        )
+
+        if animated && splitView.window != nil {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                splitView.animator().setPosition(width, ofDividerAt: 0)
+                ctx.allowsImplicitAnimation = true
+                splitView.setPosition(targetWidth, ofDividerAt: 0)
+                splitView.layoutSubtreeIfNeeded()
+            } completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.endProgrammaticSplitUpdate() }
+                    guard self.sidebarAnimationGeneration == gen else { return }
+                    self.sidebarItem.isCollapsed = false
+                    if abs(self.sidebarViewController.view.frame.width - targetWidth) > 0.5 {
+                        self.splitView.setPosition(targetWidth, ofDividerAt: 0)
+                        self.splitView.layoutSubtreeIfNeeded()
+                    }
+                    self.sidebarViewController.updateSidebarGeometry(
+                        width: targetWidth,
+                        isNarrow: isNarrow,
+                        disableAnimation: true
+                    )
+                }
             }
         } else {
-            splitView.setPosition(width, ofDividerAt: 0)
+            splitView.setPosition(targetWidth, ofDividerAt: 0)
+            splitView.layoutSubtreeIfNeeded()
+            endProgrammaticSplitUpdate()
         }
-        sidebarViewController.updateSidebarGeometry(
-            width: width,
-            isNarrow: layoutModel.isSidebarNarrow,
-            disableAnimation: !animated
+    }
+
+    private func applyInspectorWidthSynchronously(_ width: CGFloat) {
+        guard splitView.bounds.width > 0 else { return }
+        let targetDividerX = max(
+            layoutModel.sidebarWidth + splitView.dividerThickness + MainSplitLayoutModel.centerMinWidth,
+            splitView.bounds.width - width - splitView.dividerThickness
         )
+        splitView.setPosition(targetDividerX, ofDividerAt: 1)
     }
 
     private func applyInspectorWidth(_ width: CGFloat, animated: Bool) {
@@ -565,16 +709,25 @@ public final class MainSplitViewController: NSSplitViewController {
             layoutModel.sidebarWidth + splitView.dividerThickness + MainSplitLayoutModel.centerMinWidth,
             splitView.bounds.width - width - splitView.dividerThickness
         )
-        isProgrammaticSplitUpdate = true
-        defer { isProgrammaticSplitUpdate = false }
-        if animated {
+        inspectorAnimationGeneration &+= 1
+        let gen = inspectorAnimationGeneration
+        if animated && splitView.window != nil {
+            beginProgrammaticSplitUpdate()
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 splitView.animator().setPosition(targetDividerX, ofDividerAt: 1)
+            } completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.endProgrammaticSplitUpdate() }
+                    _ = (self.inspectorAnimationGeneration == gen)
+                }
             }
         } else {
-            splitView.setPosition(targetDividerX, ofDividerAt: 1)
+            withProgrammaticSplitUpdate {
+                splitView.setPosition(targetDividerX, ofDividerAt: 1)
+            }
         }
     }
 

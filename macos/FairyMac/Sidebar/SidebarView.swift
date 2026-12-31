@@ -465,8 +465,19 @@ public struct SidebarView: View {
         return result
     }
 
+    public static func narrowCapsuleAccessibilityLabel(for bot: BotDTO, l10n: LanguageCoordinator) -> String {
+        if bot.unreadCount > 0 {
+            return l10n.localized(
+                "sidebar.narrow.unread_accessibility",
+                args: ["name": bot.name, "count": "\(bot.unreadCount)"]
+            )
+        }
+        return bot.name
+    }
+
     private func narrowBotCapsule(_ bot: BotDTO) -> some View {
         let isSelected = workspace.selectedBot?.id == bot.id
+        let accessibilityTitle = Self.narrowCapsuleAccessibilityLabel(for: bot, l10n: l10n)
         return SidebarSelectableTile(isSelected: isSelected, cornerRadius: 13) {
             ZStack(alignment: .topTrailing) {
                 BotAvatarMacView(
@@ -490,6 +501,7 @@ public struct SidebarView: View {
         } onSelect: {
             workspace.selectBot(bot.id)
         }
+        .accessibilityLabel(accessibilityTitle)
         .frame(width: 58, height: 58)
         .help(bot.name)
         .overlay(
@@ -694,14 +706,16 @@ private struct SidebarSelectableTile<Content: View>: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
-        content()
-            .background(
-                backgroundFill,
-                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .onTapGesture(perform: onSelect)
-            .onHover { isHovered = $0 }
+        Button(action: onSelect) {
+            content()
+                .background(
+                    backgroundFill,
+                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 
     private var backgroundFill: Color {

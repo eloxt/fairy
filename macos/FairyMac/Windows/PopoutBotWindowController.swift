@@ -301,7 +301,6 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         contentRootView.addSubview(chatPaneController.view)
 
         splitDividerLine.wantsLayer = true
-        splitDividerLine.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
         splitDividerLine.isHidden = true
         contentRootView.addSubview(splitDividerLine)
 
@@ -317,7 +316,17 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         contentRootView.onLayout = { [weak self] in
             self?.layoutSubviews()
         }
+        contentRootView.onEffectiveAppearanceChanged = { [weak self] in
+            self?.applySplitDividerColor()
+        }
+        applySplitDividerColor()
         layoutSubviews()
+    }
+
+    private func applySplitDividerColor() {
+        contentRootView.effectiveAppearance.performAsCurrentDrawingAppearance {
+            splitDividerLine.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
+        }
     }
 
     private func wireCallbacks() {
@@ -444,7 +453,7 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         let bounds = contentRootView.bounds
         guard bounds.width > 0, bounds.height > 0 else { return }
 
-        splitDividerLine.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
+        applySplitDividerColor()
 
         switch inspectorLayoutModel.mode {
         case .closed:
@@ -515,10 +524,16 @@ private final class PopoutEscapeAwareWindow: NSWindow {
 @MainActor
 private final class PopoutContentContainerView: NSView {
     var onLayout: (() -> Void)?
+    var onEffectiveAppearanceChanged: (() -> Void)?
 
     override func layout() {
         super.layout()
         onLayout?()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChanged?()
     }
 }
 

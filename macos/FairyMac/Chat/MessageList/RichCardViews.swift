@@ -3,6 +3,182 @@ import Charts
 import FairyCore
 import SwiftUI
 
+/// Strips redundant leading/inline clock emojis (`🕒`, `⏰`, `🕐`–`🕧`) from `system_event` copy
+/// because `SystemEventRowSwiftUIView` already renders a single crisp SF Symbol `clock` icon.
+public enum SystemEventTextSanitizer {
+    public static func stripClockEmojis(_ text: String) -> String {
+        var scalars = String.UnicodeScalarView()
+        var previousWasClock = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let isClock = (v == 0x23F0 || v == 0x23F1 || v == 0x23F2 || (0x1F550...0x1F567).contains(v))
+            if isClock {
+                previousWasClock = true
+                continue
+            }
+            if previousWasClock && (v == 0xFE0F || v == 0xFE0E) {
+                previousWasClock = false
+                continue
+            }
+            previousWasClock = false
+            scalars.append(scalar)
+        }
+        let cleaned = String(scalars)
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned
+    }
+}
+
+/// Human-friendly formatter for `ToolApprovalDTO.humanFields` labels and values so raw JSON
+/// blobs and internal UUIDs (`fileId`, `id`, etc.) are never exposed directly in approval cards.
+public enum ToolApprovalFieldFormatter {
+    private static let preferredDisplayKeys = [
+        "fileName", "filename", "file_name",
+        "displayName", "display_name",
+        "name", "title", "label", "subject",
+        "path", "url", "route", "summary"
+    ]
+    private static let hiddenIdentifierKeys: Set<String> = [
+        "id", "uuid", "fileid", "file_id", "botid", "bot_id", "userid", "user_id",
+        "attachmentid", "attachment_id", "objectid", "object_id", "resourceid", "resource_id"
+    ]
+
+    private static let redactedPlaceholder = "—"
+    private static let uuidPattern = #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#
+    private static let hiddenKeyPairPattern = #""(?:id|uuid|file_?id|bot_?id|user_?id|attachment_?id|object_?id|resource_?id)"\s*:\s*"[^"]*"\s*,?"#
+    private static let preferredDisplayPairPattern = #""(?:fileName|filename|file_name|displayName|display_name|name|title|label|subject|path|url|route|summary)"\s*:\s*"([^"]+)""#
+
+    public static func formatLabel(_ raw: String, locale: String) -> String {
+        FairyToolLocalizer.fieldLabel(for: raw, locale: locale)
+    }
+
+    public static func formatValue(_ raw: String, locale: String = "en") -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        if looksLikeUUID(trimmed) {
+            return redactedPlaceholder
+        }
+
+        let looksLikeJSON = trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+        guard looksLikeJSON else {
+            return trimmed
+        }
+
+        if let data = trimmed.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            let formatted = summarizeJSON(json, locale: locale)
+            return formatted.isEmpty ? redactedPlaceholder : formatted
+        }
+
+        return formatTruncatedOrMalformedJSON(trimmed)
+    }
+
+    private static func summarizeJSON(_ value: Any, locale: String) -> String {
+        if let dict = value as? [String: Any] {
+            for key in preferredDisplayKeys {
+                if let str = dict[key] as? String {
+                    let clean = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty && !looksLikeUUID(clean) {
+                        return clean
+                    }
+                }
+            }
+            let pairs: [String] = dict.keys.sorted().compactMap { key in
+                guard !hiddenIdentifierKeys.contains(key.lowercased()) else { return nil }
+                guard let val = dict[key] else { return nil }
+                let str = summarizeScalarOrNested(val, locale: locale)
+                guard !str.isEmpty && !looksLikeUUID(str) else { return nil }
+                let label = FairyToolLocalizer.fieldLabel(for: key, locale: locale)
+                return "\(label): \(str)"
+            }
+            return pairs.joined(separator: " · ")
+        }
+        if let array = value as? [Any] {
+            let items = array.map { summarizeScalarOrNested($0, locale: locale) }.filter { !$0.isEmpty && !looksLikeUUID($0) }
+            return items.joined(separator: ", ")
+        }
+        return summarizeScalarOrNested(value, locale: locale)
+    }
+
+    private static func summarizeScalarOrNested(_ value: Any, locale: String) -> String {
+        if let str = value as? String {
+            return str.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let num = value as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return num.boolValue ? "true" : "false"
+            }
+            return num.stringValue
+        }
+        if value is [String: Any] || value is [Any] {
+            return summarizeJSON(value, locale: locale)
+        }
+        return ""
+    }
+
+    private static func formatTruncatedOrMalformedJSON(_ raw: String) -> String {
+        if let preferred = firstRegexCapture(pattern: preferredDisplayPairPattern, in: raw) {
+            let clean = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !looksLikeUUID(clean) {
+                return clean
+            }
+        }
+
+        // Strip hidden ID key-value pairs and bare UUID literals so truncated JSON never leaks UUIDs.
+        var scrubbed = replacingRegexMatches(pattern: hiddenKeyPairPattern, in: raw, with: "", caseInsensitive: true)
+        scrubbed = replacingRegexMatches(pattern: uuidPattern, in: scrubbed, with: "", caseInsensitive: false)
+
+        // Extract any remaining complete non-hidden string pairs `"key":"value"`.
+        let genericPairPattern = #""([A-Za-z0-9_\-]+)"\s*:\s*"([^"]+)""#
+        if let regex = try? NSRegularExpression(pattern: genericPairPattern) {
+            let ns = scrubbed as NSString
+            let matches = regex.matches(in: scrubbed, range: NSRange(location: 0, length: ns.length))
+            var parts: [String] = []
+            for m in matches where m.numberOfRanges >= 3 {
+                let key = ns.substring(with: m.range(at: 1))
+                let val = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !hiddenIdentifierKeys.contains(key.lowercased()), !val.isEmpty, !looksLikeUUID(val) {
+                    parts.append(val)
+                }
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: " · ")
+            }
+        }
+
+        return redactedPlaceholder
+    }
+
+    private static func firstRegexCapture(pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges >= 2 else {
+            return nil
+        }
+        return ns.substring(with: match.range(at: 1))
+    }
+
+    private static func replacingRegexMatches(
+        pattern: String,
+        in text: String,
+        with replacement: String,
+        caseInsensitive: Bool
+    ) -> String {
+        let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return text }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
+    }
+
+    private static func looksLikeUUID(_ value: String) -> Bool {
+        UUID(uuidString: value) != nil
+    }
+}
+
 /// V2.16 centered frameless system event line (`12pt` clock icon + localized event description).
 public struct SystemEventRowSwiftUIView: View {
     public let text: String
@@ -12,13 +188,14 @@ public struct SystemEventRowSwiftUIView: View {
     }
 
     public var body: some View {
+        let sanitizedText = SystemEventTextSanitizer.stripClockEmojis(text)
         HStack(spacing: 6) {
             Spacer(minLength: 0)
             Image(systemName: "clock")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(FairyTheme.inkMuted)
                 .frame(width: 12, height: 12)
-            Text(text)
+            Text(sanitizedText)
                 .font(FairyTheme.Typography.caption12)
                 .foregroundStyle(FairyTheme.inkMuted)
                 .lineLimit(2)
@@ -1153,11 +1330,11 @@ public struct ToolApprovalCardView: View {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { _, field in
                         HStack(alignment: .top, spacing: 8) {
-                            Text(FairyToolLocalizer.fieldLabel(for: field.label, locale: localeCode))
+                            Text(ToolApprovalFieldFormatter.formatLabel(field.label, locale: localeCode))
                                 .font(FairyTheme.Typography.caption12Medium)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .frame(maxWidth: 120, alignment: .leading)
-                            Text(field.value)
+                            Text(ToolApprovalFieldFormatter.formatValue(field.value, locale: localeCode))
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkPrimary)
                                 .textSelection(.enabled)

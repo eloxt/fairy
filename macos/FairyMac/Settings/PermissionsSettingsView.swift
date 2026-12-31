@@ -78,15 +78,15 @@ public struct PermissionsSettingsView: View {
                         }
                         Spacer(minLength: 12)
                         Toggle(
-                            "",
+                            l10n.localized("settings.permissions.confirm_high_risk_title"),
                             isOn: Binding(
                                 get: { store.config.confirmHighRiskShell },
                                 set: { store.setConfirmHighRiskShell($0) }
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(l10n.localized("settings.permissions.confirm_high_risk_title"))
                     }
                 }
             }
@@ -113,15 +113,15 @@ public struct PermissionsSettingsView: View {
                         }
                         Spacer(minLength: 12)
                         Toggle(
-                            "",
+                            l10n.localized("settings.permissions.quickchat_context_title"),
                             isOn: Binding(
                                 get: { store.config.quickChatAutoContext },
                                 set: { store.setQuickChatAutoContext($0) }
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(l10n.localized("settings.permissions.quickchat_context_title"))
                     }
 
                     if !store.isAccessibilityTrusted {
@@ -162,15 +162,15 @@ public struct PermissionsSettingsView: View {
                         }
                         Spacer(minLength: 12)
                         Toggle(
-                            "",
+                            l10n.localized("settings.permissions.screen_capture_title"),
                             isOn: Binding(
                                 get: { store.config.allowScreenCapture },
                                 set: { store.setAllowScreenCapture($0) }
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(l10n.localized("settings.permissions.screen_capture_title"))
                     }
 
                     if !store.isScreenRecordingGranted {
@@ -202,15 +202,15 @@ public struct PermissionsSettingsView: View {
                         }
                         Spacer(minLength: 12)
                         Toggle(
-                            "",
+                            l10n.localized("settings.permissions.clipboard_title"),
                             isOn: Binding(
                                 get: { store.config.allowClipboard },
                                 set: { store.setAllowClipboard($0) }
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(l10n.localized("settings.permissions.clipboard_title"))
                     }
                 }
             }
@@ -233,7 +233,7 @@ public struct PermissionsSettingsView: View {
                         }
                         Spacer(minLength: 12)
                         Toggle(
-                            "",
+                            l10n.localized("settings.permissions.actions_unified_title"),
                             isOn: Binding(
                                 get: { store.config.actionsUnifiedEnabled },
                                 set: { next in
@@ -250,8 +250,8 @@ public struct PermissionsSettingsView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
+                        .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(l10n.localized("settings.permissions.actions_unified_title"))
                     }
 
                     if store.config.hasLegacyPartialActions {

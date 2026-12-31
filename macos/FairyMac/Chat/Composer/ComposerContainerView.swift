@@ -28,7 +28,7 @@ public final class ComposerContainerView: NSView {
 
     public private(set) var currentTotalHeight: CGFloat = 86
 
-    private let dockSurface = NSView()
+    private let dockSurface = FlippedNSView()
     private let focusHaloLayer = CAShapeLayer()
     private let focusBorderLayer = CAShapeLayer()
     private let textScrollView = NSScrollView()
@@ -39,11 +39,19 @@ public final class ComposerContainerView: NSView {
 
     private var isEditorFocused: Bool = false
     private var isStreaming: Bool = false
+    private var currentBotName: String?
     private var quotedMessage: MessageDTO?
     private var attachments: [PendingAttachmentItem] = []
     private var textAreaHeight: CGFloat = FairyComposerTextView.minimumHeight
     private var accessoryHeight: CGFloat = 0
     private var lastTextLayoutWidth: CGFloat = 0
+
+    // Internal test hooks for verifying flipped layout & Dark Mode color updates.
+    var dockSurfaceForTesting: NSView { dockSurface }
+    var textScrollViewForTesting: NSScrollView { textScrollView }
+    var attachButtonForTesting: NSButton { attachButton }
+    var sendOrStopButtonForTesting: NSButton { sendOrStopButton }
+    var accessoryHostForTesting: NSView? { accessoryHost }
 
     public override var isFlipped: Bool { true }
 
@@ -63,6 +71,7 @@ public final class ComposerContainerView: NSView {
     public override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyAppearanceAndFocusRing(animated: false)
+        updateCounterAndButtons()
     }
 
     public override func layout() {
@@ -75,13 +84,19 @@ public final class ComposerContainerView: NSView {
         quotedMessage: MessageDTO?,
         attachments: [PendingAttachmentItem],
         isStreaming: Bool,
-        isSwitchingBot: Bool = false
+        isSwitchingBot: Bool = false,
+        botName: String? = nil
     ) {
         self.quotedMessage = quotedMessage
         self.attachments = attachments
         self.isStreaming = isStreaming
+        if let botName {
+            self.currentBotName = botName
+        } else if isSwitchingBot {
+            self.currentBotName = nil
+        }
 
-        textView.placeholderText = session.languageCoordinator.localized("chat.composer.placeholder")
+        textView.placeholderText = resolvedPlaceholder()
         if isSwitchingBot {
             if textView.hasMarkedText() {
                 textView.unmarkText()
@@ -95,6 +110,14 @@ public final class ComposerContainerView: NSView {
         updateCounterAndButtons()
         performInternalLayout()
         applyAppearanceAndFocusRing(animated: false)
+    }
+
+    private func resolvedPlaceholder() -> String {
+        let trimmed = currentBotName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty {
+            return session.languageCoordinator.localized("chat.composer.placeholder_named", args: ["name": trimmed])
+        }
+        return session.languageCoordinator.localized("chat.composer.placeholder")
     }
 
     // MARK: - Private Setup & Layout
@@ -272,18 +295,32 @@ public final class ComposerContainerView: NSView {
         let canSend = (hasText || hasReadyAttachment) && !isUploading
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let attachTitle = session.languageCoordinator.localized("chat.composer.attach")
+            attachButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: attachTitle)
+            attachButton.toolTip = attachTitle
+            attachButton.setAccessibilityLabel(attachTitle)
+            attachButton.contentTintColor = FairyTheme.inkSecondaryNS
             if isStreaming {
+                let stopTitle = session.languageCoordinator.localized("chat.composer.stop")
                 sendOrStopButton.isEnabled = true
-                sendOrStopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: session.languageCoordinator.localized("chat.composer.stop"))
+                sendOrStopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: stopTitle)
                 sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
                 sendOrStopButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
-                sendOrStopButton.toolTip = session.languageCoordinator.localized("chat.composer.stop")
+                sendOrStopButton.toolTip = stopTitle
+                sendOrStopButton.setAccessibilityLabel(stopTitle)
             } else {
+                let sendTitle = session.languageCoordinator.localized("chat.composer.send")
                 sendOrStopButton.isEnabled = canSend
-                sendOrStopButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: session.languageCoordinator.localized("chat.composer.send"))
-                sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
-                sendOrStopButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.withAlphaComponent(canSend ? 1.0 : 0.32).cgColor
-                sendOrStopButton.toolTip = session.languageCoordinator.localized("chat.composer.send")
+                sendOrStopButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: sendTitle)
+                if canSend {
+                    sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
+                    sendOrStopButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
+                } else {
+                    sendOrStopButton.contentTintColor = FairyTheme.inkMutedNS
+                    sendOrStopButton.layer?.backgroundColor = FairyTheme.inkFillSelectedNS.cgColor
+                }
+                sendOrStopButton.toolTip = sendTitle
+                sendOrStopButton.setAccessibilityLabel(sendTitle)
             }
         }
     }

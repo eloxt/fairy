@@ -24,13 +24,20 @@ public final class ChatSplitPaneController: NSViewController {
 
     public var onToggleInspector: (() -> Void)?
 
+    private let topScrollFadeView = TopScrollFadeView()
     private let titlebarDragView = FloatingTitlebarDragView()
     private let botCapsuleView = FloatingBotCapsuleView()
     private let scrollToBottomButton = ScrollToBottomFloatingButton()
     private let dropCoordinator = AttachmentDropCoordinatorView()
 
+    // Internal test hooks.
+    var botCapsuleViewForTesting: NSView { botCapsuleView }
+    var botCapsuleContentHostForTesting: NSView { botCapsuleView.contentHostForTesting }
+    var botCapsuleHasEmptySafeAreaRegionsForTesting: Bool { botCapsuleView.hasEmptySafeAreaRegionsForTesting }
+
     private var observedBotID: String?
     private var lastAppliedRevision: UInt64 = UInt64.max
+    private var lastAppliedLanguageRevision: UInt64 = UInt64.max
     private var isObservationActive: Bool = false
 
     private var activeBot: BotDTO? {
@@ -72,6 +79,9 @@ public final class ChatSplitPaneController: NSViewController {
         messageScrollController.view.frame = root.bounds
         messageScrollController.view.autoresizingMask = [.width, .height]
         root.addSubview(messageScrollController.view)
+
+        // 1.5 Soft top gradient fade mask so scrolled text never bleeds harshly through the floating capsule.
+        root.addSubview(topScrollFadeView)
 
         // 2. Titlebar drag & double-click zoom layer at top 44pt (left & right of centered capsule).
         root.addSubview(titlebarDragView)
@@ -319,9 +329,12 @@ public final class ChatSplitPaneController: NSViewController {
         let botChanged = observedBotID != bot?.id
         observedBotID = bot?.id
 
+        let languageChanged = lastAppliedLanguageRevision != session.languageCoordinator.revision
+        lastAppliedLanguageRevision = session.languageCoordinator.revision
+
         if let bot {
             let thread = workspaceStore.threadStore.state(for: bot.id)
-            if force || botChanged || lastAppliedRevision != thread.revision {
+            if force || botChanged || languageChanged || lastAppliedRevision != thread.revision {
                 lastAppliedRevision = thread.revision
                 messageScrollController.applySnapshot(
                     bot: bot,
@@ -337,7 +350,8 @@ public final class ChatSplitPaneController: NSViewController {
                 quotedMessage: thread.quotedMessage,
                 attachments: thread.pendingAttachments,
                 isStreaming: thread.isStreaming,
-                isSwitchingBot: botChanged
+                isSwitchingBot: botChanged,
+                botName: bot.name
             )
         } else {
             messageScrollController.applySnapshot(
@@ -353,7 +367,8 @@ public final class ChatSplitPaneController: NSViewController {
                 quotedMessage: nil,
                 attachments: [],
                 isStreaming: false,
-                isSwitchingBot: botChanged
+                isSwitchingBot: botChanged,
+                botName: nil
             )
         }
 
@@ -361,13 +376,14 @@ public final class ChatSplitPaneController: NSViewController {
     }
 
     private func syncComposerState() {
-        guard let botID = activeBot?.id else { return }
-        let thread = workspaceStore.threadStore.state(for: botID)
+        guard let bot = activeBot else { return }
+        let thread = workspaceStore.threadStore.state(for: bot.id)
         composerView.updateState(
             draft: thread.draftText,
             quotedMessage: thread.quotedMessage,
             attachments: thread.pendingAttachments,
-            isStreaming: thread.isStreaming
+            isStreaming: thread.isStreaming,
+            botName: bot.name
         )
         layoutOverlays()
     }
@@ -388,6 +404,9 @@ public final class ChatSplitPaneController: NSViewController {
         let h = view.bounds.height
         guard w > 0, h > 0 else { return }
 
+        // Top 56pt soft fade mask above the scroll view so scrolling text dissolves cleanly behind the top capsule.
+        topScrollFadeView.frame = NSRect(x: 0, y: 0, width: w, height: 56)
+
         // Top 44pt native drag strip.
         titlebarDragView.frame = NSRect(x: 0, y: 0, width: w, height: 44)
 
@@ -397,9 +416,9 @@ public final class ChatSplitPaneController: NSViewController {
         let pillX = floor((w - pillW) * 0.5)
         botCapsuleView.frame = NSRect(x: pillX, y: 10, width: pillW, height: 34)
 
-        // In-Chat Find capsule directly below top Bot capsule.
+        // In-Chat Find capsule directly below top Bot capsule (10pt vertical clearance).
         let findW: CGFloat = 320
-        findBarController.view.frame = NSRect(x: floor((w - findW) * 0.5), y: 52, width: findW, height: 34)
+        findBarController.view.frame = NSRect(x: floor((w - findW) * 0.5), y: 54, width: findW, height: 34)
 
         // Bottom Composer Dock.
         let compH = composerView.currentTotalHeight
@@ -419,6 +438,58 @@ public final class ChatSplitPaneController: NSViewController {
 @MainActor
 private final class FlippedCanvasView: NSView {
     override var isFlipped: Bool { true }
+}
+
+/// Pass-through top gradient scrim fading scrolled messages softly behind the floating Bot capsule.
+@MainActor
+private final class TopScrollFadeView: NSView {
+    private let gradientLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        gradientLayer.locations = [0.0, 0.45, 1.0]
+        layer?.addSublayer(gradientLayer)
+        applyColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradientLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColors()
+    }
+
+    private func applyColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let canvas = FairyTheme.surfaceCanvasNS
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            gradientLayer.colors = [
+                canvas.withAlphaComponent(0.96).cgColor,
+                canvas.withAlphaComponent(0.72).cgColor,
+                canvas.withAlphaComponent(0.0).cgColor,
+            ]
+            CATransaction.commit()
+        }
+    }
 }
 
 /// Handles native macOS window dragging and system-compliant titlebar double-click zoom/miniaturize
@@ -456,10 +527,14 @@ private final class FloatingBotCapsuleView: NSView {
 
     private let solidSurfaceView = NSView()
     private let effectView = NSVisualEffectView()
+    private let tintBackingView = NSView()
     private let topHighlight = NSView()
     private let contentHost = NSHostingView(rootView: CapsulePillContent(bot: nil, fallbackTitle: "Fairy"))
     private var cachedWidth: CGFloat = 144
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
+
+    var contentHostForTesting: NSView { contentHost }
+    var hasEmptySafeAreaRegionsForTesting: Bool { contentHost.safeAreaRegions.isEmpty }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: cachedWidth, height: 34)
@@ -490,9 +565,14 @@ private final class FloatingBotCapsuleView: NSView {
         effectView.autoresizingMask = [.width, .height]
         solidSurfaceView.addSubview(effectView)
 
+        tintBackingView.wantsLayer = true
+        tintBackingView.autoresizingMask = [.width, .height]
+        solidSurfaceView.addSubview(tintBackingView)
+
         topHighlight.wantsLayer = true
         solidSurfaceView.addSubview(topHighlight)
 
+        contentHost.safeAreaRegions = []
         contentHost.autoresizingMask = [.width, .height]
         solidSurfaceView.addSubview(contentHost)
 
@@ -524,6 +604,7 @@ private final class FloatingBotCapsuleView: NSView {
         super.layout()
         solidSurfaceView.frame = bounds
         effectView.frame = solidSurfaceView.bounds
+        tintBackingView.frame = solidSurfaceView.bounds
         topHighlight.frame = NSRect(x: 16, y: bounds.height - 1, width: max(0, bounds.width - 32), height: FairyTheme.hairlineWidth)
         contentHost.frame = solidSurfaceView.bounds
     }
@@ -556,6 +637,10 @@ private final class FloatingBotCapsuleView: NSView {
             solidSurfaceView.layer?.backgroundColor = reduceTrans
                 ? FairyTheme.surfaceElevatedNS.cgColor
                 : NSColor.clear.cgColor
+            tintBackingView.isHidden = reduceTrans
+            tintBackingView.layer?.backgroundColor = FairyTheme.surfaceElevatedNS
+                .withAlphaComponent(isDark ? 0.84 : 0.86)
+                .cgColor
             solidSurfaceView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
             topHighlight.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.70)).cgColor
 
@@ -588,7 +673,8 @@ private struct CapsulePillContent: View {
                 .truncationMode(.tail)
         }
         .padding(.horizontal, 12)
-        .frame(height: 34)
+        .frame(height: 34, alignment: .center)
+        .ignoresSafeArea()
     }
 }
 

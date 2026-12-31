@@ -5,6 +5,9 @@ import SwiftUI
 /// Native sheet controller for creating a new assistant (`Cmd+N`).
 @MainActor
 public final class NewBotSheetController {
+    public static let sheetWidth: CGFloat = 420
+    public static let minimumSheetHeight: CGFloat = 496
+
     private let session: AppSessionController
     private let workspaceStore: WorkspaceStore
     private weak var sheetWindow: NSWindow?
@@ -14,9 +17,9 @@ public final class NewBotSheetController {
         self.workspaceStore = workspaceStore
     }
 
-    public func makeSheetWindow() -> NSWindow {
+    public func makeSheetWindow(initialErrorMessage: String? = nil) -> NSWindow {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 470),
+            contentRect: NSRect(x: 0, y: 0, width: Self.sheetWidth, height: Self.minimumSheetHeight),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -28,13 +31,19 @@ public final class NewBotSheetController {
         let rootView = NewBotSheetView(
             session: session,
             workspace: workspaceStore,
+            initialErrorMessage: initialErrorMessage,
             onDismiss: { [weak self] in
                 guard let self, let sheet = self.sheetWindow else { return }
                 sheet.sheetParent?.endSheet(sheet)
                 sheet.orderOut(nil)
             }
         )
-        window.contentViewController = NSHostingController(rootView: rootView)
+        let hosting = NSHostingController(rootView: rootView)
+        hosting.sizingOptions = [.preferredContentSize]
+        window.contentViewController = hosting
+        hosting.view.layoutSubtreeIfNeeded()
+        let fittedHeight = max(Self.minimumSheetHeight, ceil(hosting.view.fittingSize.height))
+        window.setContentSize(NSSize(width: Self.sheetWidth, height: fittedHeight))
         self.sheetWindow = window
         return window
     }
@@ -45,6 +54,9 @@ public final class NewBotSheetController {
 /// - `2x7` shape picker grid (`36x36pt` tiles) + 11-color swatch strip
 /// - Name input with V6.3 `1.5pt` zero-jitter monochrome focus ring and `.focusEffectDisabled()`.
 public struct NewBotSheetView: View {
+    public static let verticalPadding: CGFloat = 22
+    public static let horizontalPadding: CGFloat = 22
+
     public let session: AppSessionController
     public let workspace: WorkspaceStore
     public let onDismiss: () -> Void
@@ -56,12 +68,24 @@ public struct NewBotSheetView: View {
     @State private var errorMessage: String?
     @FocusState private var isNameFocused: Bool
 
+    public init(
+        session: AppSessionController,
+        workspace: WorkspaceStore,
+        initialErrorMessage: String? = nil,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.session = session
+        self.workspace = workspace
+        self.onDismiss = onDismiss
+        _errorMessage = State(initialValue: initialErrorMessage)
+    }
+
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
     }
 
     public var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 14) {
             Text(l10n.localized("new_bot.title"))
                 .font(FairyTheme.Typography.heading17)
                 .foregroundStyle(FairyTheme.inkPrimary)
@@ -71,7 +95,7 @@ public struct NewBotSheetView: View {
                 color: selectedColor,
                 slot: .newBotPreview
             )
-            .padding(.vertical, 4)
+            .padding(.vertical, 2)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(l10n.localized("new_bot.name_label"))
@@ -83,8 +107,8 @@ public struct NewBotSheetView: View {
                     .focusEffectDisabled()
                     .font(FairyTheme.Typography.body14)
                     .foregroundStyle(FairyTheme.inkPrimary)
-                    .padding(.horizontal, 10)
-                    .frame(height: 34)
+                    .padding(.horizontal, 12)
+                    .frame(height: FairyTheme.Metrics.authInputHeight)
                     .background(
                         FairyTheme.surfaceCanvas,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -108,10 +132,11 @@ public struct NewBotSheetView: View {
                     .foregroundStyle(FairyTheme.inkSecondary)
 
                 LazyVGrid(
-                    columns: Array(repeating: GridItem(.fixed(44), spacing: 8), count: 7),
-                    spacing: 8
+                    columns: Array(repeating: GridItem(.fixed(44), spacing: 10), count: 7),
+                    spacing: 10
                 ) {
                     ForEach(BotAvatarShape.allCases, id: \.self) { shape in
+                        let isSelected = selectedShape == shape
                         Button {
                             selectedShape = shape
                         } label: {
@@ -119,9 +144,15 @@ public struct NewBotSheetView: View {
                                 shape: shape,
                                 color: selectedColor,
                                 slot: .pickerTile,
-                                ringState: selectedShape == shape ? .selected : .none
+                                ringState: isSelected ? .selected : .none,
+                                accessibilityLocale: l10n.resolvedBundleCode
                             )
                             .frame(width: 44, height: 44)
+                            .background(
+                                isSelected ? FairyTheme.inkFillSelected : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -161,6 +192,7 @@ public struct NewBotSheetView: View {
                 Text(errorMessage)
                     .font(FairyTheme.Typography.caption12)
                     .foregroundStyle(FairyTheme.semanticDanger)
+                    .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -185,23 +217,40 @@ public struct NewBotSheetView: View {
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
 
-                Button(action: submitCreate) {
+                // Avoid SwiftUI `.disabled(!canSubmit)` secondary opacity wash over our custom
+                // monochrome disabled palette; guard action and hit-testing explicitly instead.
+                Button {
+                    guard canSubmit else { return }
+                    submitCreate()
+                } label: {
                     Text(l10n.localized("new_bot.create_action"))
                         .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.accentText)
+                        .foregroundStyle(canSubmit ? FairyTheme.accentText : FairyTheme.disabledButtonForeground)
                         .padding(.horizontal, 16)
                         .frame(height: FairyTheme.Metrics.standardButtonHeight)
                         .background(
-                            FairyTheme.accentPrimary.opacity(canSubmit ? 1.0 : 0.45),
+                            canSubmit ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground,
                             in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
+                                .strokeBorder(
+                                    canSubmit ? Color.clear : FairyTheme.hairlineDefault,
+                                    lineWidth: FairyTheme.hairlineWidth
+                                )
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(!canSubmit)
+                .allowsHitTesting(canSubmit)
+                .accessibilityLabel(l10n.localized("new_bot.create_action"))
+                .accessibilityHint(canSubmit ? "" : l10n.localized("new_bot.name_placeholder"))
             }
+            .padding(.top, 4)
         }
-        .padding(22)
-        .frame(width: 420)
+        .padding(.horizontal, Self.horizontalPadding)
+        .padding(.vertical, Self.verticalPadding)
+        .frame(width: NewBotSheetController.sheetWidth)
+        .frame(minHeight: NewBotSheetController.minimumSheetHeight, alignment: .center)
         .background(FairyTheme.surfaceElevated)
         .environment(\.locale, l10n.locale)
         .onAppear {
