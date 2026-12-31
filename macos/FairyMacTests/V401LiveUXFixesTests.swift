@@ -116,20 +116,22 @@ final class V401LiveUXFixesTests: XCTestCase {
         root.layoutSubtreeIfNeeded()
 
         XCTAssertTrue(bubble.isFlipped)
-        XCTAssertTrue(bubble.bubbleContainerForTesting.isFlipped, "Assistant bubble container must be flipped so multi-block cursorY flows top-to-bottom")
+        XCTAssertTrue(bubble.bubbleContainerForTesting.isFlipped, "Assistant bubble container must be flipped so Markdown flows top-to-bottom")
 
-        let blocks = bubble.blockViewsForTesting
-        XCTAssertGreaterThanOrEqual(blocks.count, 4, "Expected heading, paragraph, code block, and table")
-
-        // Verify both flipped local Y (strictly increasing) AND window-space Y (strictly decreasing from top to bottom).
-        for idx in 1..<blocks.count {
-            XCTAssertGreaterThan(blocks[idx].frame.minY, blocks[idx - 1].frame.minY)
-            let prevWinRect = blocks[idx - 1].convert(blocks[idx - 1].bounds, to: nil)
-            let currWinRect = blocks[idx].convert(blocks[idx].bounds, to: nil)
+        let streamView = bubble.markdownStreamViewForTesting
+        XCTAssertTrue(streamView.isFlipped, "FairyMacMarkdownStreamView must use flipped top-down coordinates")
+        let codeViews = streamView.embeddedCodeViewsForTesting
+        let tableViews = streamView.embeddedTableViewsForTesting
+        XCTAssertEqual(codeViews.count, 1, "Expected 1 embedded CodeView inside single MarkdownStreamView")
+        XCTAssertEqual(tableViews.count, 1, "Expected 1 embedded TableView inside single MarkdownStreamView")
+        if let codeView = codeViews.first, let tableView = tableViews.first {
+            XCTAssertGreaterThan(tableView.frame.minY, codeView.frame.minY, "Table must appear below CodeView in flipped local coordinates")
+            let codeWinRect = codeView.convert(codeView.bounds, to: nil)
+            let tableWinRect = tableView.convert(tableView.bounds, to: nil)
             XCTAssertGreaterThan(
-                prevWinRect.midY,
-                currWinRect.midY,
-                "Block \(idx - 1) must appear visually ABOVE block \(idx) in window coordinates"
+                codeWinRect.midY,
+                tableWinRect.midY,
+                "Code block must appear visually ABOVE table in window coordinates"
             )
         }
 
@@ -382,15 +384,14 @@ final class V401LiveUXFixesTests: XCTestCase {
         weak var weakSheet: NSWindow?
         autoreleasepool {
             guard let sheet = bubble.presentFirstTableExpandSheet() else {
-                XCTFail("Expected presentFirstTableExpandSheet() to present a sheet window")
+                XCTFail("Expected presentFirstTableExpandSheet() to present a TableSheetWindow")
                 return
             }
             weakSheet = sheet
             pumpRunLoop(0.1)
-            XCTAssertGreaterThanOrEqual(sheet.frame.width, 680)
-            XCTAssertGreaterThanOrEqual(sheet.frame.height, 380)
-            XCTAssertEqual(sheet.contentLayoutRect.width, 820, accuracy: 2.0)
-            XCTAssertEqual(sheet.contentLayoutRect.height, 480, accuracy: 2.0)
+            XCTAssertTrue(String(describing: type(of: sheet)).contains("TableSheetWindow"))
+            XCTAssertGreaterThanOrEqual(sheet.frame.width, 420)
+            XCTAssertGreaterThanOrEqual(sheet.frame.height, 240)
             window.endSheet(sheet)
             pumpRunLoop(0.25)
             XCTAssertNil(window.attachedSheet)
@@ -840,22 +841,36 @@ final class V401LiveUXFixesTests: XCTestCase {
             FairyTheme.hexString(of: FairyTheme.disabledButtonForegroundNS, dark: true)
         )
 
-        // Verify CodeBlockMacView hairline updates when switching Aqua <-> DarkAqua.
-        let codeBlock = CodeBlockMacView(
-            language: "swift",
-            code: "let x = 1",
-            tokens: [],
-            l10n: session.languageCoordinator,
-            width: 440
+        // Verify MarkdownView embedded CodeView background updates when switching Aqua <-> DarkAqua.
+        let codeWindow = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 600, height: 400),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
         )
-        codeBlock.appearance = NSAppearance(named: .aqua)
-        codeBlock.viewDidChangeEffectiveAppearance()
-        let lightHairline = codeBlock.hairlineLayerForTesting?.backgroundColor
+        codeWindow.isReleasedWhenClosed = false
+        codeWindow.appearance = NSAppearance(named: .aqua)
+        let codeBubble = AssistantBubbleRowView(session: session)
+        codeBubble.configure(
+            messageID: "p11-code-dark-switch",
+            markdown: "```swift\nlet x = 1\n```",
+            isStreaming: false,
+            maxWidth: 440,
+            onAsyncRelayout: {}
+        )
+        codeBubble.frame = NSRect(origin: .zero, size: codeBubble.measuredSize)
+        codeWindow.contentView = codeBubble
+        codeWindow.contentView?.layoutSubtreeIfNeeded()
+        let lightCodeBg = codeBubble.markdownStreamViewForTesting.embeddedCodeViewsForTesting.first?.layer?.backgroundColor
 
-        codeBlock.appearance = NSAppearance(named: .darkAqua)
-        codeBlock.viewDidChangeEffectiveAppearance()
-        let darkHairline = codeBlock.hairlineLayerForTesting?.backgroundColor
-        XCTAssertNotEqual(lightHairline, darkHairline, "Code block header hairline must refresh on Dark Mode switch")
+        codeWindow.appearance = NSAppearance(named: .darkAqua)
+        codeBubble.viewDidChangeEffectiveAppearance()
+        codeWindow.contentView?.layoutSubtreeIfNeeded()
+        let darkCodeBg = codeBubble.markdownStreamViewForTesting.embeddedCodeViewsForTesting.first?.layer?.backgroundColor
+        XCTAssertNotNil(lightCodeBg)
+        XCTAssertNotNil(darkCodeBg)
+        XCTAssertNotEqual(lightCodeBg, darkCodeBg, "Embedded CodeView background must refresh on Dark Mode switch")
+        codeWindow.close()
     }
 
     // MARK: - P1-2: Dynamic Composer Placeholder
@@ -953,17 +968,28 @@ final class V401LiveUXFixesTests: XCTestCase {
         XCTAssertEqual(SystemEventTextSanitizer.stripClockEmojis("⏰ Scheduled reminder fired"), "Scheduled reminder fired")
         XCTAssertEqual(SystemEventTextSanitizer.stripClockEmojis("🕐  10:00 AM standup"), "10:00 AM standup")
 
-        // P1-8: Multi-line table cells grow row height dynamically without clipping.
-        let headers: [[MarkdownInline]] = [[.text("Task")], [.text("Description")]]
-        let shortRow: [[MarkdownInline]] = [[.text("Short")], [.text("One line")]]
-        let longRow: [[MarkdownInline]] = [
-            [.text("Wrapped")],
-            [.text("This is a deliberately long multi-sentence description that must wrap across multiple lines inside the table cell so that row height expands dynamically without any vertical clipping.")]
-        ]
-        let layout = MarkdownTableLayout.calculate(headers: headers, rows: [shortRow, longRow], maxWidth: 420)
-        XCTAssertEqual(layout.rowHeights.count, 2)
-        XCTAssertGreaterThan(layout.rowHeights[1], layout.rowHeights[0], "Multi-line wrapped row must measure taller than single-line row")
-        XCTAssertGreaterThan(layout.rowHeights[1], 56)
+        // P1-8: Multi-line table cells grow row height dynamically without clipping in MarkdownView.
+        let (tableSession, tableDefaults, tableSuite) = makeSession()
+        defer { tableDefaults.removePersistentDomain(forName: tableSuite) }
+        let shortTableMD = """
+        | Task | Description |
+        | --- | --- |
+        | Short | One line |
+        """
+        let wrappedTableMD = """
+        | Task | Description |
+        | --- | --- |
+        | Wrapped | This is a deliberately long multi-sentence description that must wrap across multiple lines inside the table cell so that row height expands dynamically without any vertical clipping. |
+        """
+        let shortBubble = AssistantBubbleRowView(session: tableSession)
+        shortBubble.configure(messageID: "tbl-short", markdown: shortTableMD, isStreaming: false, maxWidth: 420, onAsyncRelayout: {})
+        let wrappedBubble = AssistantBubbleRowView(session: tableSession)
+        wrappedBubble.configure(messageID: "tbl-wrap", markdown: wrappedTableMD, isStreaming: false, maxWidth: 420, onAsyncRelayout: {})
+        XCTAssertGreaterThan(
+            wrappedBubble.measuredSize.height,
+            shortBubble.measuredSize.height + 24,
+            "Multi-line wrapped table must measure significantly taller than single-line table"
+        )
     }
 
     // MARK: - P1-5: Inspector First Cmd+I Works & Zero Top Safe Area

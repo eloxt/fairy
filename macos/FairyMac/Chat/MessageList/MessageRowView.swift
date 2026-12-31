@@ -245,6 +245,15 @@ public final class MessageRowView: NSView {
 
     public func updateVisibleViewport(visibleRectInDocument: CGRect) {
         lastVisibleRectInDocument = visibleRectInDocument
+        if let assistantBubbleView, visibleRectInDocument.height > 0 {
+            let visibleInRow = CGRect(
+                x: visibleRectInDocument.minX - frame.minX,
+                y: visibleRectInDocument.minY - frame.minY,
+                width: visibleRectInDocument.width,
+                height: visibleRectInDocument.height
+            )
+            assistantBubbleView.updateVisibleRegionForLongContent(visibleRectInRow: visibleInRow)
+        }
         updateHoverBarVisibilityAndPosition()
     }
 

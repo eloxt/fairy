@@ -391,6 +391,7 @@ public final class AppSessionController {
                 activeModelSupportsVision = false
 
                 BotAvatarMacStaticCache.shared.clearAll()
+                FairyMacMarkdownCache.shared.clearAll()
                 userAvatarStore.clear()
                 URLCache.shared.removeAllCachedResponses()
                 if let previousUserID, !previousUserID.isEmpty {
@@ -414,6 +415,7 @@ public final class AppSessionController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.notifyWillTeardownObservers()
+                await MarkdownPrecomputeActor.shared.clearCache()
                 await self.purgeConnectorIconsCache()
             }
         }
@@ -785,6 +787,8 @@ public final class AppSessionController {
         }
 
         BotAvatarMacStaticCache.shared.clearAll()
+        FairyMacMarkdownCache.shared.clearAll()
+        await MarkdownPrecomputeActor.shared.clearCache()
         userAvatarStore.clear()
         URLCache.shared.removeAllCachedResponses()
         await purgeConnectorIconsCache()
