@@ -335,6 +335,7 @@ public struct MessageRowCallbacks {
     public var onStopTool: (String) -> Void
     public var onResumeBrowserHandoff: (String) -> Void
     public var onCancelBrowserHandoff: (String) -> Void
+    public var onOpenBrowserWindow: (() -> Void)?
     public var onRequestLoadOlder: () -> Void
     public var onAnchorStateChanged: (ScrollAnchorMode) -> Void
 
@@ -348,6 +349,7 @@ public struct MessageRowCallbacks {
         onStopTool: @escaping (String) -> Void = { _ in },
         onResumeBrowserHandoff: @escaping (String) -> Void = { _ in },
         onCancelBrowserHandoff: @escaping (String) -> Void = { _ in },
+        onOpenBrowserWindow: (() -> Void)? = nil,
         onRequestLoadOlder: @escaping () -> Void = {},
         onAnchorStateChanged: @escaping (ScrollAnchorMode) -> Void = { _ in }
     ) {
@@ -360,6 +362,7 @@ public struct MessageRowCallbacks {
         self.onStopTool = onStopTool
         self.onResumeBrowserHandoff = onResumeBrowserHandoff
         self.onCancelBrowserHandoff = onCancelBrowserHandoff
+        self.onOpenBrowserWindow = onOpenBrowserWindow
         self.onRequestLoadOlder = onRequestLoadOlder
         self.onAnchorStateChanged = onAnchorStateChanged
     }

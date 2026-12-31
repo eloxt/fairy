@@ -1973,6 +1973,57 @@
         }
       }
     },
+    "browser.guide.open_settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开设置"
+          }
+        }
+      }
+    },
+    "browser.guide.ready_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browser component is ready for interactive browsing."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器组件已准备就绪，可以继续操作网页。"
+          }
+        }
+      }
+    },
+    "browser.guide.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-only web mode active"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前仅支持只读网页浏览"
+          }
+        }
+      }
+    },
     "browser.handoff.action.cancel": {
       "extractionState": "manual",
       "localizations": {
@@ -2211,6 +2262,23 @@
         }
       }
     },
+    "browser.handoff.qr.close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭"
+          }
+        }
+      }
+    },
     "browser.handoff.qr.failed": {
       "extractionState": "manual",
       "localizations": {
@@ -2275,6 +2343,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "临时登录二维码"
+          }
+        }
+      }
+    },
+    "browser.handoff.qr.zoom_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinch to zoom"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "双指缩放可放大查看"
           }
         }
       }
@@ -2496,6 +2581,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "清除网站登录数据？"
+          }
+        }
+      }
+    },
+    "browser.settings.disk_usage": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Using {{size}}"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已占用 {{size}}"
           }
         }
       }
@@ -7477,6 +7579,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "主题含:"
+          }
+        }
+      }
+    },
+    "error.code.EPOCH_STALE": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The page state changed. Confirm your step is finished and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "网页状态已变化，请确认操作完成后重试。"
           }
         }
       }

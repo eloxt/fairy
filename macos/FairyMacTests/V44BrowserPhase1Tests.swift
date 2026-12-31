@@ -337,6 +337,8 @@ final class V44BrowserPhase1Tests: XCTestCase {
             "chrome://settings",
             "javascript:alert(1)",
             "data:text/html,<h1>hi</h1>",
+            "https://user:pass@example.com/",
+            "https://alice@example.com/path",
             "http://127.0.0.1/",
             "http://localhost:8080/admin",
             "http://169.254.169.254/latest/meta-data/",
@@ -347,7 +349,14 @@ final class V44BrowserPhase1Tests: XCTestCase {
             "http://[::1]/",
             "http://[fc00::1]/",
             "http://[fe80::1]/",
+            "http://[fec0::1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[64:ff9b:1::10.0.0.1]/",
+            "http://[2002:7f00:0001::1]/",
+            "http://[2001::1]/",
+            "http://[ff02::1]/",
             "http://0.0.0.0/",
         ]
 
@@ -356,6 +365,16 @@ final class V44BrowserPhase1Tests: XCTestCase {
                 try BrowserSSRFGuard.validateURLString(raw, dnsResolver: { _ in ["93.184.216.34"] }),
                 "Expected SSRF guard to block \(raw)"
             )
+        }
+
+        // Embedded credentials must emit forbidden_credentials specifically
+        do {
+            _ = try BrowserSSRFGuard.validateURLString("https://admin:secret@example.com/", dnsResolver: { _ in ["93.184.216.34"] })
+            XCTFail("Expected embedded credentials to be rejected")
+        } catch let err as BrowserSSRFError {
+            XCTAssertEqual(err.errorCode, "forbidden_credentials")
+        } catch {
+            XCTFail("Unexpected error: \(error)")
         }
 
         // DNS rebinding to private or metadata IP must be blocked
@@ -375,9 +394,9 @@ final class V44BrowserPhase1Tests: XCTestCase {
         )
     }
 
-    // MARK: - 2. CDPFraming & CDPPipeConnection Tests
+    // MARK: - 2. CDPFraming, CDPPipeConnection & POSIXPipeProcess Tests
 
-    func testCDPFramingHandlesSplitAndCoalescedChunks() {
+    func testCDPFramingHandlesSplitAndCoalescedChunksAndEnforcesMaxFrameCap() throws {
         let f1 = Data(#"{"id":1,"result":{"ok":true}}"#.utf8)
         let f2 = Data(#"{"method":"Page.loadEventFired","params":{}}"#.utf8)
         let wire = CDPFraming.encodeFrame(f1) + CDPFraming.encodeFrame(f2)
@@ -388,14 +407,82 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let split3 = wire.dropFirst(35)
 
         var extracted: [Data] = []
-        extracted.append(contentsOf: decoder.append(Data(split1)))
-        extracted.append(contentsOf: decoder.append(Data(split2)))
-        extracted.append(contentsOf: decoder.append(Data(split3)))
+        extracted.append(contentsOf: try decoder.append(Data(split1)))
+        extracted.append(contentsOf: try decoder.append(Data(split2)))
+        extracted.append(contentsOf: try decoder.append(Data(split3)))
 
         XCTAssertEqual(extracted.count, 2)
         XCTAssertEqual(extracted[0], f1)
         XCTAssertEqual(extracted[1], f2)
         XCTAssertEqual(decoder.bufferedByteCount, 0)
+
+        // Unterminated oversized frame must fail with CDPError.frameTooLarge
+        var cappedDecoder = CDPFraming.FrameDecoder(maxFrameBytes: 64)
+        XCTAssertThrowsError(try cappedDecoder.append(Data(repeating: 0x41, count: 65))) { error in
+            guard case CDPError.frameTooLarge(let limit) = error else {
+                XCTFail("Expected frameTooLarge, got \(error)")
+                return
+            }
+            XCTAssertEqual(limit, 64)
+        }
+    }
+
+    func testPOSIXPipeProcessFD34RoundTripAndConcurrentTerminationSafety() async throws {
+        // Spawn /bin/sh reading from FD 3 and echoing to FD 4, verifying FD 3/4 wiring and clean reaping.
+        let proc = try POSIXPipeProcess(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "dd bs=1 count=5 <&3 >&4 2>/dev/null; sleep 10"]
+        )
+        try proc.writeAll(Data("hello".utf8))
+        var received = Data()
+        while received.count < 5 {
+            let chunk = try proc.readChunk()
+            if chunk.isEmpty { break }
+            received.append(chunk)
+        }
+        XCTAssertEqual(String(data: received, encoding: .utf8), "hello")
+
+        // Start a concurrent blocked reader and immediately terminate the process group cleanly
+        let readerTask = Task.detached {
+            try? proc.readChunk()
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        proc.terminateProcessGroupSynchronously(gracePeriod: 0.2)
+        _ = await readerTask.value
+        XCTAssertFalse(proc.isRunning)
+    }
+
+    func testBrowserAXSnapshotBuilderRedactsProtectedFields() {
+        let axResult: JSONValue = .object([
+            "nodes": .array([
+                .object([
+                    "nodeId": .string("n1"),
+                    "backendDOMNodeId": .int(101),
+                    "role": .object(["value": .string("textbox")]),
+                    "name": .object(["value": .string("Password")]),
+                    "value": .object(["value": .string("SuperSecret123!")]),
+                    "properties": .array([
+                        .object([
+                            "name": .string("protected"),
+                            "value": .object(["value": .bool(true)]),
+                        ]),
+                    ]),
+                ]),
+                .object([
+                    "nodeId": .string("n2"),
+                    "backendDOMNodeId": .int(102),
+                    "role": .object(["value": .string("textbox")]),
+                    "name": .object(["value": .string("Username")]),
+                    "value": .object(["value": .string("alice@example.com")]),
+                ]),
+            ]),
+        ])
+
+        let nodes = BrowserAXSnapshotBuilder.parseCDPAXTree(axResult)
+        let built = BrowserAXSnapshotBuilder.build(nodes: nodes)
+        XCTAssertFalse(built.tree.contains("SuperSecret123!"))
+        XCTAssertTrue(built.tree.contains("[redacted]"))
+        XCTAssertTrue(built.tree.contains("alice@example.com"))
     }
 
     func testCDPPipeConnectionMultiplexingAutoDismissDialogAndTimeout() async throws {
@@ -576,6 +663,173 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let qrData = try XCTUnwrap(qrResp.imageBase64.flatMap { Data(base64Encoded: $0) })
         XCTAssertLessThanOrEqual(qrData.count, NativeCDPDriver.maxEphemeralQRBytes)
 
+        // 6. browser_upload_file rejects named pipe (FIFO / non-regular file)
+        let fifoPath = tmpRoot.appendingPathComponent("sneaky.fifo").path
+        XCTAssertEqual(mkfifo(fifoPath, 0o600), 0)
+        let fifoRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-fifo",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string(fifoPath)]),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(fifoRes.ok)
+        XCTAssertEqual(fifoRes.errorCode, "invalid_path")
+
+        // 7. browser_upload_file rejects site_origin mismatch against live tab origin
+        let regularFile = tmpRoot.appendingPathComponent("report.pdf")
+        try Data("pdf-data".utf8).write(to: regularFile)
+        let mismatchRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-origin",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string(regularFile.path)]),
+                    "site_origin": .string("https://other-site.example.com"),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(mismatchRes.ok)
+        XCTAssertEqual(mismatchRes.errorCode, "origin_mismatch")
+
+        // 8. FileSecurity blocks browser profile directories
+        XCTAssertTrue(FileSecurity.checkSensitivePath("/Users/tester/Library/Application Support/Google/Chrome/Default/Cookies").blocked)
+        XCTAssertTrue(FileSecurity.checkSensitivePath("/Users/tester/Library/Application Support/Fairy/browser-profile/Cookies").blocked)
+
+        await driver.shutdown()
+
+        // 9. captureEphemeralLoginQR refuses cold browser launch when no active session exists
+        let coldDriver = NativeCDPDriver(
+            executablePathProvider: { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+            profileDirProvider: { NSTemporaryDirectory() + "fairy-v44-cold-\(UUID().uuidString)" },
+            connectionFactory: { _, _ in
+                XCTFail("captureEphemeralLoginQR must never cold-launch a browser")
+                throw CDPError.closed
+            }
+        )
+        let coldQR = await coldDriver.captureEphemeralLoginQR(tabID: nil)
+        XCTAssertFalse(coldQR.ok)
+        XCTAssertEqual(coldQR.errorCode, "no_active_session")
+    }
+
+    func testNativeCDPDriverFetchRequestPausedBlocksSSRFAndTypeBlocksPassword() async throws {
+        let transportBox = OSAllocatedUnfairLock<MockCDPTransport?>(initialState: nil)
+        let driver = NativeCDPDriver(
+            executablePathProvider: { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+            profileDirProvider: { NSTemporaryDirectory() + "fairy-v44-ssrf-\(UUID().uuidString)" },
+            dnsResolver: { host in
+                if host == "example.com" { return ["93.184.216.34"] }
+                return ["169.254.169.254"]
+            },
+            connectionFactory: { _, _ in
+                let transport = MockCDPTransport { id, method, sessionId, params in
+                    var res: [String: Any] = [:]
+                    switch method {
+                    case "Target.getTargets":
+                        res = ["targetInfos": [["targetId": "t-1", "type": "page", "url": "https://example.com/", "title": "Login"]]]
+                    case "Target.attachToTarget":
+                        res = ["sessionId": "s-1"]
+                    case "Accessibility.getFullAXTree":
+                        res = [
+                            "nodes": [
+                                [
+                                    "nodeId": "n-pw",
+                                    "backendDOMNodeId": 77,
+                                    "role": ["value": "textbox"],
+                                    "name": ["value": "Password"],
+                                ],
+                            ],
+                        ]
+                    case "DOM.resolveNode":
+                        res = ["object": ["objectId": "obj-pw"]]
+                    case "Runtime.callFunctionOn":
+                        let fn = params["functionDeclaration"]?.stringValue ?? ""
+                        if fn.contains("autocomplete") {
+                            res = ["result": ["value": "password"]]
+                        } else {
+                            res = ["result": ["value": true]]
+                        }
+                    case "Runtime.evaluate":
+                        res = ["result": ["value": ["url": "https://example.com/login", "title": "Login"]]]
+                    default:
+                        res = [:]
+                    }
+                    var env: [String: Any] = ["id": id, "result": res]
+                    if let sessionId { env["sessionId"] = sessionId }
+                    return env
+                }
+                transportBox.withLock { $0 = transport }
+                let conn = CDPPipeConnection(transport: transport, autoDismissDialogs: true)
+                await conn.start()
+                return (conn, nil)
+            }
+        )
+
+        let policy = LocalToolsRuntimePolicy(
+            permissionMode: .tiered,
+            allowBrowserAutomation: true,
+            browserEngine: BrowserEngineID.systemChromiumPipe,
+            browserMode: BrowserModeID.systemChromium,
+            browserRuntimeInstalled: false
+        )
+
+        // Snapshot populates ref e1 -> backendDOMNodeId 77
+        let snapRes = await driver.execute(
+            WSToolInvokePayload(callID: "snap-pw", toolName: "browser_snapshot", arguments: .object([:])),
+            policy: policy
+        )
+        XCTAssertTrue(snapRes.ok, "Expected snapshot to succeed: \(snapRes.errorMessage ?? "")")
+
+        // Verify Fetch.enable was registered on target attach
+        let transport = try XCTUnwrap(transportBox.withLock { $0 })
+        XCTAssertTrue(transport.recordedMethods.contains("Fetch.enable"))
+
+        // Inject Fetch.requestPaused for metadata IP -> must respond with Fetch.failRequest (no deadlock)
+        let pausedBlocked = try JSONSerialization.data(withJSONObject: [
+            "method": "Fetch.requestPaused",
+            "sessionId": "s-1",
+            "params": [
+                "requestId": "req-ssrf-1",
+                "request": ["url": "http://169.254.169.254/latest/meta-data/"],
+            ],
+        ])
+        transport.enqueueIncomingChunk(CDPFraming.encodeFrame(pausedBlocked))
+
+        // Inject Fetch.requestPaused for public URL -> must respond with Fetch.continueRequest
+        let pausedAllowed = try JSONSerialization.data(withJSONObject: [
+            "method": "Fetch.requestPaused",
+            "sessionId": "s-1",
+            "params": [
+                "requestId": "req-ok-1",
+                "request": ["url": "https://example.com/api"],
+            ],
+        ])
+        transport.enqueueIncomingChunk(CDPFraming.encodeFrame(pausedAllowed))
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertTrue(transport.recordedMethods.contains("Fetch.failRequest"))
+        XCTAssertTrue(transport.recordedMethods.contains("Fetch.continueRequest"))
+
+        // browser_type into password field must be blocked with sensitive_input_requires_human
+        let typeRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "type-pw",
+                toolName: "browser_type",
+                arguments: .object(["ref": .string("e1"), "text": .string("hunter2")])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(typeRes.ok)
+        XCTAssertEqual(typeRes.errorCode, "sensitive_input_requires_human")
+
         await driver.shutdown()
     }
 
@@ -626,6 +880,42 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let qr = await fallback.captureEphemeralLoginQR(tabID: nil)
         XCTAssertFalse(qr.ok)
         XCTAssertEqual(qr.errorCode, ReadOnlyWebViewFallback.readOnlyErrorCode)
+
+        // Epoch fencing in ReadOnlyWebViewFallback
+        let bumped = await fallback.bumpSessionEpoch()
+        XCTAssertEqual(bumped, 2)
+        let staleNav = await fallback.execute(
+            WSToolInvokePayload(
+                callID: "ro-stale",
+                toolName: "browser_navigate",
+                arguments: .object(["url": .string("https://example.com"), "session_epoch": .int(1)])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(staleNav.ok)
+        XCTAssertEqual(staleNav.errorCode, "EPOCH_STALE")
+
+        // Main-frame AND iframe SSRF navigation policy both reject private/metadata URLs
+        let allowPublicMain = await fallback.evaluateNavigationPolicyForTesting(
+            url: URL(string: "https://example.com/page"),
+            isMainFrame: true
+        )
+        let allowPublicIframe = await fallback.evaluateNavigationPolicyForTesting(
+            url: URL(string: "https://example.com/embed"),
+            isMainFrame: false
+        )
+        let allowPrivateMain = await fallback.evaluateNavigationPolicyForTesting(
+            url: URL(string: "http://169.254.169.254/latest/meta-data/"),
+            isMainFrame: true
+        )
+        let allowPrivateIframe = await fallback.evaluateNavigationPolicyForTesting(
+            url: URL(string: "http://127.0.0.1:8080/internal"),
+            isMainFrame: false
+        )
+        XCTAssertTrue(allowPublicMain)
+        XCTAssertTrue(allowPublicIframe)
+        XCTAssertFalse(allowPrivateMain)
+        XCTAssertFalse(allowPrivateIframe)
     }
 
     // MARK: - 5. BrowserRuntimeManager 3-Tier Priority, Mirror Fallback & SHA-256
@@ -636,7 +926,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
             .appendingPathComponent("fairy-v44-rt-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: appSupport) }
 
-        // Tier 1: system Chromium takes priority
+        // Tier 1: system Chromium takes priority; runtimeInstalled is false because managed CfT is not active
         let sysMgr = BrowserRuntimeManager(
             appSupportRoot: appSupport,
             probe: FakeRuntimeProbe(
@@ -646,7 +936,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
         )
         XCTAssertEqual(sysMgr.status.mode, BrowserModeID.systemChromium)
         XCTAssertEqual(sysMgr.status.engine, BrowserEngineID.systemChromiumPipe)
-        XCTAssertTrue(sysMgr.status.runtimeInstalled)
+        XCTAssertFalse(sysMgr.status.runtimeInstalled)
 
         // Tier 2: managed CfT when no system browser
         let managedMgr = BrowserRuntimeManager(
@@ -655,10 +945,22 @@ final class V44BrowserPhase1Tests: XCTestCase {
         )
         XCTAssertEqual(managedMgr.status.mode, BrowserModeID.managedCfT)
         XCTAssertEqual(managedMgr.status.engine, BrowserEngineID.cftPipe)
+        XCTAssertTrue(managedMgr.status.runtimeInstalled)
         XCTAssertEqual(managedMgr.status.runtimeVersion, "131.0.6778.204")
 
         // Tier 3: readonly fallback + mirror->official download + SHA-256 failure & success
-        let archiveBytes = Data("fake-cft-zip-payload".utf8)
+        // Build a tiny valid ZIP archive (stored entry) so validateZipArchiveForExtraction passes
+        let zipRoot = appSupport.appendingPathComponent("zip-src", isDirectory: true)
+        try FileManager.default.createDirectory(at: zipRoot, withIntermediateDirectories: true)
+        try Data("ok".utf8).write(to: zipRoot.appendingPathComponent("readme.txt"))
+        let sampleZipURL = appSupport.appendingPathComponent("sample-cft.zip")
+        let zipProc = Process()
+        zipProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        zipProc.arguments = ["-c", "-k", "--keepParent", zipRoot.path, sampleZipURL.path]
+        try zipProc.run()
+        zipProc.waitUntilExit()
+        XCTAssertEqual(zipProc.terminationStatus, 0)
+        let archiveBytes = try Data(contentsOf: sampleZipURL)
         let goodSHA = SHA256.hash(data: archiveBytes).map { String(format: "%02x", $0) }.joined()
 
         let downloader = MockDownloader { url, dest, onProgress in
@@ -669,7 +971,30 @@ final class V44BrowserPhase1Tests: XCTestCase {
             onProgress(1.0, Int64(archiveBytes.count), Int64(archiveBytes.count))
         }
 
-        // 5a: Bad SHA-256 fails verification
+        // 5a: Missing SHA-256 (neither arg nor config) must fail closed
+        let missingSHAMgr = BrowserRuntimeManager(
+            appSupportRoot: appSupport,
+            probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil),
+            downloader: downloader,
+            extractor: FakeExtractor(shouldCreateExecutable: true),
+            configFetcher: {
+                BrowserRuntimeConfigDTO(
+                    version: "131.0.6778.204",
+                    mirrorBaseURL: "https://mirror.example.com/cft",
+                    officialBaseURL: "https://official.example.com/cft",
+                    manifestURL: ""
+                )
+            }
+        )
+        missingSHAMgr.startManagedInstall(expectedSHA256: nil)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        if case .failed = missingSHAMgr.installState {
+            // Expected fail-closed
+        } else {
+            XCTFail("Expected missing SHA-256 to fail closed, got \(missingSHAMgr.installState)")
+        }
+
+        // 5b: Bad SHA-256 fails verification
         let badSHAMgr = BrowserRuntimeManager(
             appSupportRoot: appSupport,
             probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil),
@@ -694,7 +1019,8 @@ final class V44BrowserPhase1Tests: XCTestCase {
         }
         XCTAssertEqual(downloader.requestedURLs.map { $0.host }, ["mirror.example.com", "official.example.com"])
 
-        // 5b: Good SHA-256 succeeds and transitions to managedReady, then removeManagedRuntime restores readonlyFallback
+        // 5c: Config-supplied sha256MacArm64 succeeds without explicit expectedSHA256 arg, then stop-first cleanup works
+        var beforeStopCalls = 0
         let goodMgr = BrowserRuntimeManager(
             appSupportRoot: appSupport,
             probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil),
@@ -705,25 +1031,126 @@ final class V44BrowserPhase1Tests: XCTestCase {
                     version: "131.0.6778.204",
                     mirrorBaseURL: "https://mirror.example.com/cft",
                     officialBaseURL: "https://official.example.com/cft",
-                    manifestURL: ""
+                    manifestURL: "",
+                    sha256MacArm64: goodSHA,
+                    sha256MacX64: goodSHA
                 )
             }
         )
-        goodMgr.startManagedInstall(expectedSHA256: goodSHA)
+        goodMgr.onBeforeStopBrowser = { beforeStopCalls += 1 }
+        goodMgr.startManagedInstall()
         try await Task.sleep(nanoseconds: 250_000_000)
         XCTAssertEqual(goodMgr.status.mode, BrowserModeID.managedCfT)
         XCTAssertTrue(goodMgr.installState.isReady)
+        XCTAssertGreaterThan(goodMgr.managedRuntimeDiskUsageBytes(), 0)
 
-        // Clear site data and remove managed component
+        // Clear site data and remove managed component via stop-first hooks
         try goodMgr.ensureIsolatedProfileDirectory()
         let marker = goodMgr.profileDirectory.appendingPathComponent("Cookies")
         try Data("cookie".utf8).write(to: marker)
-        try goodMgr.clearSiteData()
+        try await goodMgr.stopBrowserAndClearSiteData()
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertEqual(beforeStopCalls, 1)
 
-        try goodMgr.removeManagedRuntime()
+        try await goodMgr.stopBrowserAndRemoveManagedRuntime()
+        XCTAssertEqual(beforeStopCalls, 2)
         XCTAssertEqual(goodMgr.status.mode, BrowserModeID.readOnlyFallback)
         XCTAssertEqual(goodMgr.installState, BrowserRuntimeInstallState.notInstalled)
+    }
+
+    func testBrowserRuntimeSecurityValidationsZipSlipNumericVersionAndVivaldi() throws {
+        // Numeric version sorting: 135.0.10.0 > 135.0.2.0
+        XCTAssertGreaterThan(
+            DefaultBrowserRuntimeFileSystemProbe.compareVersionStrings("135.0.10.0", "135.0.2.0"),
+            0
+        )
+        XCTAssertEqual(DefaultBrowserRuntimeFileSystemProbe.compareVersionStrings("135.0.2.0", "135.0.2.0"), 0)
+        XCTAssertLessThan(DefaultBrowserRuntimeFileSystemProbe.compareVersionStrings("135.0.2.0", "135.0.10.0"), 0)
+
+        // Version traversal and non-HTTPS URLs rejected
+        XCTAssertTrue(BrowserRuntimeManager.isValidVersion("135.0.7049.42"))
+        XCTAssertFalse(BrowserRuntimeManager.isValidVersion("../evil"))
+        XCTAssertFalse(BrowserRuntimeManager.isValidVersion("135.0/../../etc"))
+
+        let httpCfg = BrowserRuntimeConfigDTO(
+            version: "135.0.7049.42",
+            mirrorBaseURL: "http://insecure.example.com/cft",
+            officialBaseURL: "https://official.example.com/cft",
+            manifestURL: ""
+        )
+        let urls = BrowserRuntimeManager.candidateDownloadURLs(config: httpCfg, architecture: "mac-arm64")
+        XCTAssertEqual(urls.count, 1)
+        XCTAssertEqual(urls.first?.url.scheme, "https")
+        XCTAssertEqual(urls.first?.url.host, "official.example.com")
+
+        // Path traversal & symlink safety checks
+        XCTAssertFalse(BrowserRuntimeManager.isSafeArchiveEntryPath("../escape.txt"))
+        XCTAssertFalse(BrowserRuntimeManager.isSafeArchiveEntryPath("/etc/passwd"))
+        XCTAssertTrue(BrowserRuntimeManager.isSafeArchiveEntryPath("chrome-mac-arm64/app/Info.plist"))
+        XCTAssertFalse(BrowserRuntimeManager.isSafeRelativeSymlink(entryPath: "a/link", target: "../../etc/passwd"))
+        XCTAssertTrue(BrowserRuntimeManager.isSafeRelativeSymlink(entryPath: "a/b/link", target: "../sibling"))
+
+        // Synthetic Zip-Slip archive (central directory containing "../pwn.txt") is rejected
+        func makeMinimalZip(entryName: String) -> Data {
+            let nameData = Data(entryName.utf8)
+            var local = Data()
+            func appendU16(_ d: inout Data, _ v: UInt16) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+            }
+            func appendU32(_ d: inout Data, _ v: UInt32) {
+                var le = v.littleEndian
+                withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+            }
+            appendU32(&local, 0x04034B50) // local header sig
+            appendU16(&local, 20); appendU16(&local, 0); appendU16(&local, 0)
+            appendU16(&local, 0); appendU16(&local, 0); appendU32(&local, 0)
+            appendU32(&local, 0); appendU32(&local, 0)
+            appendU16(&local, UInt16(nameData.count)); appendU16(&local, 0)
+            local.append(nameData)
+
+            let cdOffset = UInt32(local.count)
+            var cd = Data()
+            appendU32(&cd, 0x02014B50) // central directory sig
+            appendU16(&cd, (3 << 8) | 20); appendU16(&cd, 20)
+            appendU16(&cd, 0); appendU16(&cd, 0)
+            appendU16(&cd, 0); appendU16(&cd, 0); appendU32(&cd, 0)
+            appendU32(&cd, 0); appendU32(&cd, 0)
+            appendU16(&cd, UInt16(nameData.count)); appendU16(&cd, 0); appendU16(&cd, 0)
+            appendU16(&cd, 0); appendU16(&cd, 0)
+            appendU32(&cd, UInt32(0o100644) << 16)
+            appendU32(&cd, 0)
+            cd.append(nameData)
+
+            var eocd = Data()
+            appendU32(&eocd, 0x06054B50)
+            appendU16(&eocd, 0); appendU16(&eocd, 0)
+            appendU16(&eocd, 1); appendU16(&eocd, 1)
+            appendU32(&eocd, UInt32(cd.count))
+            appendU32(&eocd, cdOffset)
+            appendU16(&eocd, 0)
+
+            return local + cd + eocd
+        }
+
+        let tmpZip = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zipslip-\(UUID().uuidString).zip")
+        defer { try? FileManager.default.removeItem(at: tmpZip) }
+        try makeMinimalZip(entryName: "../pwn.txt").write(to: tmpZip)
+        XCTAssertThrowsError(try BrowserRuntimeManager.validateZipArchiveForExtraction(archiveURL: tmpZip))
+
+        // Vivaldi detection in DefaultBrowserRuntimeFileSystemProbe
+        let fakeApps = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fake-apps-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fakeApps) }
+        let vivaldiBin = fakeApps
+            .appendingPathComponent("Vivaldi.app/Contents/MacOS/Vivaldi")
+        try FileManager.default.createDirectory(at: vivaldiBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: vivaldiBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vivaldiBin.path)
+        let probe = DefaultBrowserRuntimeFileSystemProbe(searchRoots: [fakeApps.path])
+        let detected = probe.detectSystemChromium()
+        XCTAssertEqual(detected?.displayName, "Vivaldi")
     }
 
     // MARK: - 6. CapabilitiesBuilder, LocalPermissionsStore & ToolDispatcher Registration
@@ -742,6 +1169,18 @@ final class V44BrowserPhase1Tests: XCTestCase {
         store.setAllowBrowserAutomation(false)
         store.applyInitialBrowserDefaultIfUnset(systemBrowserDetected: true)
         XCTAssertFalse(store.config.allowBrowserAutomation)
+
+        // Pre-V4.4 upgrade payload (missing allow_browser_automation_set) auto-enables once when Chrome detected
+        let legacyKey = "fairy.client_tools.permissions.v1.u-legacy-upgrade"
+        let legacyJSON = Data(#"{"permission_mode":"tiered","authorized_dirs":[]}"#.utf8)
+        defaults.set(legacyJSON, forKey: legacyKey)
+        let upgradedStore = LocalPermissionsStore(userID: "u-legacy-upgrade", defaults: defaults)
+        XCTAssertFalse(upgradedStore.config.allowBrowserAutomation)
+        upgradedStore.applyInitialBrowserDefaultIfUnset(systemBrowserDetected: true)
+        XCTAssertTrue(upgradedStore.config.allowBrowserAutomation)
+        upgradedStore.setAllowBrowserAutomation(false)
+        upgradedStore.applyInitialBrowserDefaultIfUnset(systemBrowserDetected: true)
+        XCTAssertFalse(upgradedStore.config.allowBrowserAutomation)
 
         // CapabilitiesBuilder emits all 5 browser capability fields
         let policy = LocalToolsRuntimePolicy(
@@ -775,16 +1214,143 @@ final class V44BrowserPhase1Tests: XCTestCase {
             "browser_upload_file",
         ]
         XCTAssertTrue(expectedBrowserTools.isSubset(of: ToolDispatcher.supportedToolNames))
+
+        // BrowserRuntimeInstallGuideCardView triggers on BROWSER_READONLY_FALLBACK marker
+        let fallbackMsg = MessageDTO(
+            id: "msg-guide-1",
+            botID: "bot-1",
+            userID: "u-mac-1",
+            role: .assistant,
+            content: "Browser is in read-only mode (BROWSER_READONLY_FALLBACK).",
+            status: .completed,
+            createdAt: Date()
+        )
+        XCTAssertTrue(BrowserRuntimeInstallGuideCardView.shouldDisplay(for: fallbackMsg))
+        let normalMsg = MessageDTO(
+            id: "msg-guide-2",
+            botID: "bot-1",
+            userID: "u-mac-1",
+            role: .assistant,
+            content: "All done!",
+            status: .completed,
+            createdAt: Date()
+        )
+        XCTAssertFalse(BrowserRuntimeInstallGuideCardView.shouldDisplay(for: normalMsg))
+    }
+
+    func testToolDispatcherRoutesSystemChromiumWithoutManagedRuntimeAndCancelsBrowserCalls() async {
+        actor SpyBrowserBackend: BrowserDriverBackend {
+            let label: String
+            let delayNanoseconds: UInt64
+            private(set) var callCount = 0
+
+            init(label: String, delayNanoseconds: UInt64 = 0) {
+                self.label = label
+                self.delayNanoseconds = delayNanoseconds
+            }
+
+            func execute(_ request: WSToolInvokePayload, policy: LocalToolsRuntimePolicy) async -> WSToolResultPayload {
+                callCount += 1
+                if delayNanoseconds > 0 {
+                    do {
+                        try await Task.sleep(nanoseconds: delayNanoseconds)
+                    } catch {
+                        return .failure(for: request, code: "canceled", message: "canceled")
+                    }
+                }
+                return WSToolResultPayload(
+                    callID: request.callID,
+                    approvalID: request.approvalID,
+                    toolName: request.toolName,
+                    ok: true,
+                    content: label
+                )
+            }
+
+            func captureEphemeralLoginQR(tabID: String?) async -> WSBrowserQRResponsePayload {
+                WSBrowserQRResponsePayload(requestID: "", ok: false, errorCode: "not_implemented", errorMessage: "stub")
+            }
+
+            func currentSessionState() async -> (url: String, tabID: String, sessionEpoch: Int) {
+                ("https://example.com", "tab-1", 1)
+            }
+
+            func bumpSessionEpoch() async -> Int { 2 }
+            func activateBrowserWindow() async {}
+            func shutdown() async {}
+            nonisolated func terminateProcessGroupSynchronously(gracePeriod: TimeInterval) {}
+        }
+
+        let mainBackend = SpyBrowserBackend(label: "cdp")
+        let fallbackBackend = SpyBrowserBackend(label: "readonly")
+        let systemPolicy = LocalToolsRuntimePolicy(
+            permissionMode: .tiered,
+            allowBrowserAutomation: true,
+            browserEngine: BrowserEngineID.systemChromiumPipe,
+            browserMode: BrowserModeID.systemChromium,
+            browserRuntimeInstalled: false
+        )
+        let dispatcher = ToolDispatcher(
+            policyProvider: { systemPolicy },
+            browserBackend: mainBackend,
+            readOnlyBrowserFallback: fallbackBackend
+        )
+
+        let res = await dispatcher.execute(
+            WSToolInvokePayload(callID: "call-sys-1", toolName: "browser_navigate", arguments: .object(["url": .string("https://example.com")])),
+            onProgress: { _ in }
+        )
+        XCTAssertTrue(res.ok)
+        XCTAssertEqual(res.content, "cdp")
+        let mainCalls = await mainBackend.callCount
+        let fallbackCalls = await fallbackBackend.callCount
+        XCTAssertEqual(mainCalls, 1)
+        XCTAssertEqual(fallbackCalls, 0)
+
+        // cancelBrowserCalls cancels in-flight browser execution cleanly
+        let slowBackend = SpyBrowserBackend(label: "slow-cdp", delayNanoseconds: 5_000_000_000)
+        let cancelDispatcher = ToolDispatcher(
+            policyProvider: { systemPolicy },
+            browserBackend: slowBackend,
+            readOnlyBrowserFallback: fallbackBackend
+        )
+        let task = Task {
+            await cancelDispatcher.execute(
+                WSToolInvokePayload(callID: "call-slow-1", toolName: "browser_click", arguments: .object(["ref": .string("e1")])),
+                onProgress: { _ in }
+            )
+        }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        await cancelDispatcher.cancelBrowserCalls()
+        let canceledRes = await task.value
+        XCTAssertFalse(canceledRes.ok)
+        XCTAssertEqual(canceledRes.errorCode, "canceled")
     }
 
     // MARK: - 7. Offscreen @2x Visual Proof Generator (6 PNGs + Zero System-Blue Assertion)
 
     @MainActor
     func testGenerateV44Phase1VisualProofPNGs() async throws {
-        let proofDir = URL(
-            fileURLWithPath: "/Users/zane/Library/Application Support/orca/chat-scratch/cf93dd6f620dfbf32e34eb887f0148cd/v4-4-p1-visual-proof",
-            isDirectory: true
-        )
+        let env = ProcessInfo.processInfo.environment
+        let configuredProofPath = (env["TEST_RUNNER_FAIRY_V44_P1_VISUAL_PROOF_DIR"] ?? env["FAIRY_V44_P1_VISUAL_PROOF_DIR"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesTemporaryProofDir = configuredProofPath.isEmpty
+        let proofDir = usesTemporaryProofDir
+            ? FileManager.default.temporaryDirectory
+                .appendingPathComponent("fairy-v44-p1-visual-\(UUID().uuidString)", isDirectory: true)
+            : URL(fileURLWithPath: configuredProofPath, isDirectory: true)
+        let managedPreviewSupportRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-v44-p1-rt-preview-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: managedPreviewSupportRoot)
+            if usesTemporaryProofDir {
+                try? FileManager.default.removeItem(at: proofDir)
+            }
+        }
+        let dummyRuntimeFile = managedPreviewSupportRoot
+            .appendingPathComponent("browser-runtime/131.0.6778.204/chrome-mac-arm64/runtime.bin")
+        try FileManager.default.createDirectory(at: dummyRuntimeFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 0, count: 2_621_440).write(to: dummyRuntimeFile)
 
         let (zhSession, zhDefaults, zhSuite) = try await makeSession(language: .zhCN)
         let (enSession, enDefaults, enSuite) = try await makeSession(language: .en)
@@ -793,11 +1359,11 @@ final class V44BrowserPhase1Tests: XCTestCase {
             enDefaults.removePersistentDomain(forName: enSuite)
         }
 
-        // --- PNG 01 & 02: PermissionsSettingsView Section 5 (All 6 Runtime States) ---
+        // --- PNG 01 & 02: PermissionsSettingsView Section 5 (All 6 Runtime States, Unified ON Switches) ---
         func makeBrowserStatesGallery(session: AppSessionController, dark: Bool) -> some View {
             let states: [(String, BrowserRuntimeInstallState, Bool)] = [
                 ("1. systemReady", .systemReady(browserName: "Google Chrome", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"), true),
-                ("2. managedReady", .managedReady(version: "131.0.6778.204", executablePath: "/tmp/cft"), true),
+                ("2. managedReady", .managedReady(version: "131.0.6778.204", executablePath: dummyRuntimeFile.path), true),
                 ("3. notInstalled", .notInstalled, true),
                 ("4. downloading", .downloading(progress: 0.62, downloadedBytes: 88_000_000, totalBytes: 142_000_000), true),
                 ("5. verifying", .verifying, true),
@@ -812,14 +1378,17 @@ final class V44BrowserPhase1Tests: XCTestCase {
                         let permDefaults = UserDefaults(suiteName: permSuite)!
                         let store = LocalPermissionsStore(userID: "u-vis-\(idx)", defaults: permDefaults)
                         let _ = store.setAllowBrowserAutomation(item.2)
-                        let mgr = BrowserRuntimeManager(probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil))
+                        let mgr = BrowserRuntimeManager(
+                            appSupportRoot: managedPreviewSupportRoot,
+                            probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil)
+                        )
                         let _ = mgr.pinInstallStateForTesting(item.1)
                         PermissionsBrowserSectionPreviewView(
                             session: session,
                             store: store,
                             browserRuntimeManager: mgr
                         )
-                        .frame(height: 268)
+                        .frame(height: 292)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -833,7 +1402,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
         let rep01 = try renderOffscreenView(
             makeBrowserStatesGallery(session: zhSession, dark: false),
-            size: NSSize(width: 960, height: 870),
+            size: NSSize(width: 980, height: 940),
             dark: false,
             saveTo: proofDir.appendingPathComponent("01-permissions-browser-section-states-light-zh.png")
         )
@@ -841,7 +1410,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
         let rep02 = try renderOffscreenView(
             makeBrowserStatesGallery(session: enSession, dark: true),
-            size: NSSize(width: 960, height: 870),
+            size: NSSize(width: 980, height: 940),
             dark: true,
             saveTo: proofDir.appendingPathComponent("02-permissions-browser-section-states-dark-en.png")
         )
@@ -912,18 +1481,18 @@ final class V44BrowserPhase1Tests: XCTestCase {
                             mode: .controlling(siteHost: "portal.example.com"),
                             l10n: l10n
                         )
-                        .frame(width: 520, height: 28)
+                        .frame(width: 540, height: 28)
 
                         BrowserHandoffBarView(
                             mode: .waitingHuman(handoffID: "ho-login-1", kind: .login, siteHost: "portal.example.com"),
                             l10n: l10n
                         )
-                        .frame(width: 520, height: 28)
+                        .frame(width: 540, height: 28)
                     }
 
-                    // Active Handoff Cards
-                    BrowserHandoffCardView(handoff: activeLogin, l10n: l10n)
-                    BrowserHandoffCardView(handoff: activePayment, l10n: l10n)
+                    // Active Handoff Cards (with Open Browser Window button + high-contrast Monochrome CTA)
+                    BrowserHandoffCardView(handoff: activeLogin, l10n: l10n, onOpenBrowserWindow: {})
+                    BrowserHandoffCardView(handoff: activePayment, l10n: l10n, onOpenBrowserWindow: {})
 
                     // Compact Terminal Receipts
                     VStack(alignment: .leading, spacing: 6) {
@@ -939,7 +1508,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
         let rep03 = try renderOffscreenView(
             makeHandoffAndBarGallery(l10n: zhSession.languageCoordinator, dark: false),
-            size: NSSize(width: 560, height: 550),
+            size: NSSize(width: 580, height: 570),
             dark: false,
             saveTo: proofDir.appendingPathComponent("03-browser-handoff-card-and-bar-light-zh.png")
         )
@@ -947,7 +1516,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
         let rep04 = try renderOffscreenView(
             makeHandoffAndBarGallery(l10n: enSession.languageCoordinator, dark: true),
-            size: NSSize(width: 560, height: 550),
+            size: NSSize(width: 580, height: 570),
             dark: true,
             saveTo: proofDir.appendingPathComponent("04-browser-handoff-card-and-bar-dark-en.png")
         )
@@ -1187,5 +1756,47 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertEqual(qrRespPayload["ok"] as? Bool, true)
         XCTAssertEqual(qrRespPayload["media_type"] as? String, "image/jpeg")
         XCTAssertEqual(qrRespPayload["image_base64"] as? String, "AQID")
+    }
+
+    @MainActor
+    func testClientToolsCoordinatorBuffersPendingEpochBumpWhenOffline() async throws {
+        let (session, defaults, suite) = try await makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let runtimeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-v44-coord-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: runtimeDir) }
+
+        let runtimeMgr = BrowserRuntimeManager(
+            appSupportRoot: runtimeDir,
+            probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil)
+        )
+        final class FailingWSFactory: ClientToolsWebSocketFactory, @unchecked Sendable {
+            func connect(
+                request: URLRequest,
+                maximumMessageSize: Int
+            ) async throws -> any ClientToolsWebSocketConnection {
+                throw URLError(.notConnectedToInternet)
+            }
+        }
+
+        let coordinator = ClientToolsCoordinator(
+            session: session,
+            browserRuntimeManager: runtimeMgr,
+            defaults: defaults,
+            wsFactory: FailingWSFactory(),
+            installSystemWakeHooks: false,
+            autoManageSessionLifecycle: false
+        )
+        await coordinator.startIfAuthenticated()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertFalse(coordinator.hasPendingEpochBumpForTesting)
+
+        // While offline (WS failing to connect), human takeover bumps local epoch and buffers pendingEpochBump for reconnect flush
+        await coordinator.triggerHumanBrowserTakeOver()
+        XCTAssertTrue(coordinator.hasPendingEpochBumpForTesting)
+
+        await coordinator.stop()
+        XCTAssertFalse(coordinator.hasPendingEpochBumpForTesting)
     }
 }

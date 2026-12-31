@@ -23,12 +23,25 @@ public struct ChatView: View {
     @StateObject private var holdToTalk = HoldToTalkController()
     @StateObject private var attachmentUploader: AttachmentUploader
 
+    private enum ActiveChatSheet: Identifiable, Equatable {
+        case cameraPicker
+        case documentPicker
+        case browserHandoffQR(BrowserHandoffDTO)
+
+        var id: String {
+            switch self {
+            case .cameraPicker: return "cameraPicker"
+            case .documentPicker: return "documentPicker"
+            case .browserHandoffQR(let handoff): return "browserHandoffQR:\(handoff.id)"
+            }
+        }
+    }
+
     @State private var isVoiceMode = false
     @State private var quotePreview: QuoteReplyPreviewDTO?
     @State private var showPhotosPicker = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
-    @State private var showCameraPicker = false
-    @State private var showDocumentPicker = false
+    @State private var activeSheet: ActiveChatSheet?
     @State private var isAwayFromBottom = false
     @State private var unseenWhileAway = 0
     @State private var toastNotice: String?
@@ -230,6 +243,10 @@ public struct ChatView: View {
                                 resume: resume
                             )
                         },
+                        onOpenBrowserHandoffQR: { handoff in
+                            guard handoff.status == .waitingHuman, activeSheet == nil else { return }
+                            activeSheet = .browserHandoffQR(handoff)
+                        },
                         onSubmitQuestion: { questionID, answers in
                             await session.submitQuestionAnswers(
                                 botID: botID,
@@ -352,30 +369,44 @@ public struct ChatView: View {
                 await attachmentUploader.stagePhotoPickerItems(picked)
             }
         }
-        .sheet(isPresented: $showCameraPicker) {
-            CameraPickerSheet(
-                onCaptureFile: { stagedURL in
-                    showCameraPicker = false
-                    attachmentUploader.stageCameraFile(url: stagedURL)
-                },
-                onCancel: {
-                    showCameraPicker = false
-                }
-            )
-            .ignoresSafeArea()
-        }
-        .sheet(isPresented: $showDocumentPicker) {
-            DocumentPickerSheet(
-                allowsMultipleSelection: attachmentUploader.remainingSlots > 1,
-                onPickDocuments: { urls in
-                    showDocumentPicker = false
-                    attachmentUploader.stageDocumentURLs(urls)
-                },
-                onCancel: {
-                    showDocumentPicker = false
-                }
-            )
-            .ignoresSafeArea()
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .cameraPicker:
+                CameraPickerSheet(
+                    onCaptureFile: { stagedURL in
+                        activeSheet = nil
+                        attachmentUploader.stageCameraFile(url: stagedURL)
+                    },
+                    onCancel: {
+                        activeSheet = nil
+                    }
+                )
+                .ignoresSafeArea()
+            case .documentPicker:
+                DocumentPickerSheet(
+                    allowsMultipleSelection: attachmentUploader.remainingSlots > 1,
+                    onPickDocuments: { urls in
+                        activeSheet = nil
+                        attachmentUploader.stageDocumentURLs(urls)
+                    },
+                    onCancel: {
+                        activeSheet = nil
+                    }
+                )
+                .ignoresSafeArea()
+            case .browserHandoffQR(let handoff):
+                let liveStatus = liveHandoffStatus(for: handoff.id) ?? handoff.status
+                BrowserHandoffQRPreviewSheet(
+                    handoff: handoff,
+                    currentStatus: liveStatus,
+                    apiClient: session.apiClient,
+                    onDismiss: {
+                        if case .browserHandoffQR = activeSheet {
+                            activeSheet = nil
+                        }
+                    }
+                )
+            }
         }
         .alert(
             FairyL10n.string("chat.permission.alert_title", locale: localeCode),
@@ -412,11 +443,14 @@ public struct ChatView: View {
             Task {
                 await holdToTalk.handleSystemInterruption()
             }
-            if !showPhotosPicker && !showCameraPicker && !showDocumentPicker {
+            if !showPhotosPicker && activeSheet == nil {
                 attachmentUploader.cleanupPendingStagedFiles()
             }
         }
         .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active, case .browserHandoffQR = activeSheet {
+                activeSheet = nil
+            }
             if newPhase == .inactive || newPhase == .background {
                 Task {
                     await holdToTalk.handleSystemInterruption()
@@ -796,18 +830,38 @@ public struct ChatView: View {
         }
     }
 
-    private func deviceSubtitle(_ device: ClientDeviceDTO) -> String {
+    public static func formattedDeviceSubtitle(for device: ClientDeviceDTO, locale: String) -> String {
         let os = (device.platform ?? "desktop").uppercased()
         let mode = FairyL10n.string(
             device.permissionMode == .allowAll
                 ? "chat.desktop.permission.allow_all"
                 : "chat.desktop.permission.tiered",
-            locale: localeCode
+            locale: locale
         )
-        if let browserLabel = ConnectionsSheet.browserCapabilityPillText(for: device, locale: localeCode) {
-            return "\(os) · \(mode) · \(browserLabel)"
+        if device.capabilities.browserAutomation == true {
+            let bMode = device.capabilities.browserMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if bMode != "disabled" {
+                let key = (bMode == BrowserModeID.readOnlyFallback)
+                    ? "chat.desktop.subtitle.browser_readonly"
+                    : "chat.desktop.subtitle.browser"
+                let browserLabel = FairyL10n.string(key, locale: locale)
+                return "\(os) · \(mode) · \(browserLabel)"
+            }
         }
         return "\(os) · \(mode)"
+    }
+
+    private func deviceSubtitle(_ device: ClientDeviceDTO) -> String {
+        Self.formattedDeviceSubtitle(for: device, locale: localeCode)
+    }
+
+    private func liveHandoffStatus(for handoffID: String) -> BrowserHandoffStatus? {
+        for km in keyedMessages {
+            if let match = km.message.browserHandoffs?.first(where: { $0.id == handoffID }) {
+                return match.status
+            }
+        }
+        return nil
     }
 
     private var desktopIndicatorStyle: (dotColor: Color, iconName: String, title: String) {
@@ -1007,7 +1061,7 @@ public struct ChatView: View {
         case .photos:
             showPhotosPicker = true
         case .files:
-            showDocumentPicker = true
+            activeSheet = .documentPicker
         case .camera:
             guard CameraPickerSheet.isCameraAvailable else {
                 showTemporaryNotice(FairyL10n.string("chat.composer.camera_unavailable", locale: localeCode))
@@ -1016,12 +1070,12 @@ public struct ChatView: View {
             let status = CameraPermissionBridge.authorizationStatus()
             switch status {
             case .authorized:
-                showCameraPicker = true
+                activeSheet = .cameraPicker
             case .notDetermined:
                 Task {
                     let granted = await CameraPermissionBridge.requestAccessAsync()
                     if granted {
-                        showCameraPicker = true
+                        activeSheet = .cameraPicker
                     } else {
                         attachmentUploader.cameraPermissionDenied = true
                     }

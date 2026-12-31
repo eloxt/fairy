@@ -222,6 +222,7 @@ public struct MessageRichCardsStackView: View {
     public let onStopTool: (String) -> Void
     public let onResumeBrowserHandoff: (String) -> Void
     public let onCancelBrowserHandoff: (String) -> Void
+    public let onOpenBrowserWindow: (() -> Void)?
 
     public init(
         session: AppSessionController,
@@ -233,7 +234,8 @@ public struct MessageRichCardsStackView: View {
         onCancelTool: @escaping (String) -> Void,
         onStopTool: @escaping (String) -> Void,
         onResumeBrowserHandoff: @escaping (String) -> Void = { _ in },
-        onCancelBrowserHandoff: @escaping (String) -> Void = { _ in }
+        onCancelBrowserHandoff: @escaping (String) -> Void = { _ in },
+        onOpenBrowserWindow: (() -> Void)? = nil
     ) {
         self.session = session
         self.threadStore = threadStore
@@ -245,6 +247,7 @@ public struct MessageRichCardsStackView: View {
         self.onStopTool = onStopTool
         self.onResumeBrowserHandoff = onResumeBrowserHandoff
         self.onCancelBrowserHandoff = onCancelBrowserHandoff
+        self.onOpenBrowserWindow = onOpenBrowserWindow
     }
 
     public var body: some View {
@@ -298,16 +301,28 @@ public struct MessageRichCardsStackView: View {
             }
 
             if let handoffs = message.browserHandoffs, !handoffs.isEmpty {
+                let openWindowHandler = onOpenBrowserWindow ?? threadStore?.onOpenBrowserWindow
                 ForEach(handoffs) { handoff in
                     BrowserHandoffCardView(
                         handoff: handoff,
                         l10n: session.languageCoordinator,
                         isSubmitting: threadStore?.inFlightHandoffIDs.contains(handoff.id) ?? false,
                         inlineError: threadStore?.handoffErrorsByID[handoff.id],
+                        onOpenBrowserWindow: openWindowHandler,
                         onResume: { onResumeBrowserHandoff(handoff.id) },
                         onCancel: { onCancelBrowserHandoff(handoff.id) }
                     )
                 }
+            }
+
+            if BrowserRuntimeInstallGuideCardView.shouldDisplay(for: message),
+               let runtimeManager = threadStore?.browserRuntimeManager
+            {
+                BrowserRuntimeInstallGuideCardView(
+                    runtimeManager: runtimeManager,
+                    l10n: session.languageCoordinator,
+                    onOpenSettings: threadStore?.onOpenBrowserSettings
+                )
             }
         }
         .fairyNativeAccentGuard()
@@ -1315,7 +1330,7 @@ public struct ToolApprovalCardView: View {
     }
 
     private var canRememberForTurn: Bool {
-        !isDestructive && !isTaintedByWeb && (approval.allowRememberForTurn == true)
+        !isDestructive && !isTaintedByWeb && !isBrowserUploadApproval && (approval.allowRememberForTurn == true)
     }
 
     public var body: some View {
@@ -1603,6 +1618,10 @@ public struct ToolApprovalCardView: View {
         }
         .padding(14)
         .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: 1)
+        )
         .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: approval.status)
         .task(id: approval.resolvedConnectorIconURL) {
             await loadAuthenticatedConnectorIcon()

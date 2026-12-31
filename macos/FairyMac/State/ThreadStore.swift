@@ -99,6 +99,11 @@ public final class ThreadStore {
     public private(set) var inFlightHandoffIDs: Set<String> = []
     public private(set) var handoffErrorsByID: [String: String] = [:]
 
+    public var browserRuntimeManager: BrowserRuntimeManager?
+    public var onOpenBrowserWindow: (@MainActor () -> Void)?
+    public var onOpenBrowserSettings: (@MainActor () -> Void)?
+    public var onBrowserHandoffStateChanged: (@MainActor (BrowserHandoffDTO) -> Void)?
+
     private var runStreamTasks: [String: Task<Void, Never>] = [:]
     private var activeRunIDByBot: [String: String] = [:]
     private var runLastEventIDByKey: [String: String] = [:]
@@ -658,12 +663,25 @@ public final class ThreadStore {
                 currentURL: currentURL,
                 clientInstanceID: clientInstanceID
             )
-            thread.ledger.applyBrowserHandoffUpdate(resp.handoff)
-            thread.bumpVersion()
+            applyBrowserHandoffUpdate(botID: botID, handoff: resp.handoff)
             if let runID = resp.runID, !runID.isEmpty {
                 attachToActiveRunIfNeeded(botID: botID, runID: runID)
             }
         } catch {
+            if let apiErr = error as? FairyAPIError {
+                if let conflictHandoff = apiErr.conflictBrowserHandoff {
+                    applyBrowserHandoffUpdate(botID: botID, handoff: conflictHandoff)
+                    if conflictHandoff.status.isTerminal {
+                        return
+                    }
+                }
+                if apiErr.isBrowserEpochStale {
+                    let msg = session.languageCoordinator.localized("browser.handoff.epoch_stale")
+                    handoffErrorsByID[handoffID] = msg
+                    thread.lastError = msg
+                    return
+                }
+            }
             let localized = session.localizedError(error)
             handoffErrorsByID[handoffID] = localized
             thread.lastError = localized
@@ -683,12 +701,19 @@ public final class ThreadStore {
         guard let client = try? session.activeAPIClient() else { return }
         do {
             let resp = try await client.cancelBrowserHandoff(id: handoffID)
-            thread.ledger.applyBrowserHandoffUpdate(resp.handoff)
-            thread.bumpVersion()
+            applyBrowserHandoffUpdate(botID: botID, handoff: resp.handoff)
             if let runID = resp.runID, !runID.isEmpty {
                 attachToActiveRunIfNeeded(botID: botID, runID: runID)
             }
         } catch {
+            if let apiErr = error as? FairyAPIError,
+               let conflictHandoff = apiErr.conflictBrowserHandoff
+            {
+                applyBrowserHandoffUpdate(botID: botID, handoff: conflictHandoff)
+                if conflictHandoff.status.isTerminal {
+                    return
+                }
+            }
             let localized = session.localizedError(error)
             handoffErrorsByID[handoffID] = localized
             thread.lastError = localized
@@ -702,6 +727,7 @@ public final class ThreadStore {
         }
         thread.ledger.applyBrowserHandoffUpdate(handoff)
         thread.bumpVersion()
+        onBrowserHandoffStateChanged?(handoff)
     }
 
     // MARK: - Sync Helpers

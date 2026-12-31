@@ -103,6 +103,10 @@ struct V44BrowserPhase1Tests {
         #expect(SSEEventType(wireValue: "browser_handoff_updated") == .browserHandoffUpdated)
         #expect(SSEEventType(wireValue: "browser_handoff_resolved") == .browserHandoffResolved)
         #expect(UserEventType(wireValue: "browser_handoff_updated") == .browserHandoffUpdated)
+        #expect(UserEventType(wireValue: "browser_handoff_required") == .browserHandoffRequired)
+        #expect(UserEventType(wireValue: "browser_handoff_resolved") == .browserHandoffResolved)
+        #expect(UserEventType.browserHandoffRequired.rawValue == "browser_handoff_required")
+        #expect(UserEventType.browserHandoffResolved.rawValue == "browser_handoff_resolved")
         #expect(UserEventType(wireValue: "browser_handoff.required") == .browserHandoffRequired)
         #expect(UserEventType(wireValue: "browser_handoff.resolved") == .browserHandoffResolved)
         #expect(SyncEntityType(wireValue: "browser_handoff") == .browserHandoff)
@@ -454,12 +458,16 @@ struct V44BrowserPhase1Tests {
         {
           "version": "135.0.7049.42",
           "official_base_url": "https://storage.googleapis.com/chrome-for-testing-public",
-          "manifest_url": "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+          "manifest_url": "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json",
+          "sha256_mac_arm64": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sha256_mac_x64": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
         }
         """
         let runtimeCfg = try FairyJSON.decoder.decode(BrowserRuntimeConfigDTO.self, from: Data(goRuntimeCfgJSON.utf8))
         #expect(runtimeCfg.version == "135.0.7049.42")
         #expect(runtimeCfg.mirrorBaseURL == nil)
+        #expect(runtimeCfg.sha256MacArm64 == String(repeating: "a", count: 64))
+        #expect(runtimeCfg.sha256MacX64 == String(repeating: "b", count: 64))
 
         // 8. Exact Go protocol.BrowserHandoffResumeRequest snake_case wire keys
         let resumeReq = BrowserHandoffResumeRequest(
@@ -496,7 +504,7 @@ struct V44BrowserPhase1Tests {
         #expect(apns.handoffID == "bh_go_01")
         #expect(apns.handoffKind == .login)
 
-        // 10. QR binary endpoint content-type validation & non-2xx APIResponse error decoding
+        // 10. QR binary endpoint strict Content-Type whitelist (blocks SVG) & 409 conflict details decoding
         let qrValidationTransport = V44MockTransport { req in
             switch req.url.path {
             case "/v1/browser-handoffs/bh_bad_ct/qr":
@@ -505,11 +513,23 @@ struct V44BrowserPhase1Tests {
                     headers: ["Content-Type": "application/json"],
                     body: Data(#"{"error":{"code":"unexpected","message":"not an image"}}"#.utf8)
                 )
+            case "/v1/browser-handoffs/bh_svg/qr":
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "image/svg+xml"],
+                    body: Data(#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#.utf8)
+                )
+            case "/v1/browser-handoffs/bh_webp/qr":
+                return HTTPResponse(
+                    statusCode: 200,
+                    headers: ["Content-Type": "image/webp"],
+                    body: Data([0x52, 0x49, 0x46, 0x46])
+                )
             case "/v1/browser-handoffs/bh_conflict/qr":
                 return HTTPResponse(
                     statusCode: 409,
                     headers: ["Content-Type": "application/json"],
-                    body: Data(#"{"error":{"code":"conflict","message":"handoff is no longer waiting_human"}}"#.utf8)
+                    body: Data(#"{"error":{"code":"conflict","message":"handoff is no longer waiting_human","details":{"handoff":\#(goHandoffJSON)}}}"#.utf8)
                 )
             default:
                 return HTTPResponse(
@@ -523,16 +543,36 @@ struct V44BrowserPhase1Tests {
         let okPNG = try await client.fetchBrowserHandoffQRImageData(id: "bh_ok")
         #expect(okPNG == Data([0x89, 0x50, 0x4E, 0x47]))
 
+        let okWebP = try await client.fetchBrowserHandoffQRImageData(id: "bh_webp")
+        #expect(okWebP == Data([0x52, 0x49, 0x46, 0x46]))
+
         await #expect(throws: FairyAPIError.self) {
             _ = try await client.fetchBrowserHandoffQRImageData(id: "bh_bad_ct")
+        }
+        await #expect(throws: FairyAPIError.self) {
+            _ = try await client.fetchBrowserHandoffQRImageData(id: "bh_svg")
         }
         do {
             _ = try await client.fetchBrowserHandoffQRImageData(id: "bh_conflict")
             Issue.record("Expected HTTP 409 conflict error")
-        } catch let FairyAPIError.httpError(statusCode, apiError) {
-            #expect(statusCode == 409)
-            #expect(apiError?.code.rawValue == "conflict")
-            #expect(apiError?.message.contains("waiting_human") == true)
+        } catch let err as FairyAPIError {
+            #expect(err.statusCode == 409)
+            let conflictHandoff = try #require(err.conflictBrowserHandoff)
+            #expect(conflictHandoff.id == "bh_go_01")
+            #expect(conflictHandoff.status == .cancelled)
         }
+
+        // 11. EPOCH_STALE error detection & bilingual localization
+        let epochErr = FairyAPIError.httpError(
+            statusCode: 409,
+            apiError: APIErrorDTO(code: FairyErrorCode(rawValue: "EPOCH_STALE"), message: "Browser session epoch mismatch")
+        )
+        #expect(epochErr.isBrowserEpochStale)
+        let enEpochMsg = FairyErrorLocalizer.localize(epochErr, locale: "en")
+        let zhEpochMsg = FairyErrorLocalizer.localize(epochErr, locale: "zh-Hans")
+        #expect(!enEpochMsg.isEmpty && !FairyL10n.containsHan(enEpochMsg))
+        #expect(!zhEpochMsg.isEmpty)
+        #expect(enEpochMsg == FairyL10n.string("browser.handoff.epoch_stale", locale: "en"))
+        #expect(zhEpochMsg == FairyL10n.string("browser.handoff.epoch_stale", locale: "zh-Hans"))
     }
 }

@@ -278,6 +278,12 @@ internal struct BrowserPermissionsSectionView: View {
 
     @State private var browserDataClearedNotice: Bool = false
     @State private var browserActionError: String?
+    @State private var showClearDataConfirmAlert: Bool = false
+    @State private var showRemoveEngineConfirmAlert: Bool = false
+
+    private var hasInstalledBrowserEngine: Bool {
+        browserRuntimeManager.installState.isReady
+    }
 
     var body: some View {
         Section {
@@ -297,45 +303,73 @@ internal struct BrowserPermissionsSectionView: View {
             }
             .toggleStyle(.switch)
 
-            browserRuntimeStatusRow
+            if store.config.allowBrowserAutomation {
+                browserRuntimeStatusRow
 
-            HStack(spacing: 8) {
-                Button(l10n.localized("browser.settings.clear_data")) {
-                    clearBrowserSiteData()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                if hasInstalledBrowserEngine {
+                    HStack(spacing: 8) {
+                        Button(l10n.localized("browser.settings.clear_data")) {
+                            showClearDataConfirmAlert = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-                if case .managedReady = browserRuntimeManager.installState {
-                    Button(role: .destructive) {
-                        removeManagedBrowserComponent()
-                    } label: {
-                        Text(l10n.localized("browser.settings.remove_engine"))
+                        if case .managedReady = browserRuntimeManager.installState {
+                            Button(role: .destructive) {
+                                showRemoveEngineConfirmAlert = true
+                            } label: {
+                                Text(l10n.localized("browser.settings.remove_engine"))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        Spacer(minLength: 0)
+
+                        if browserDataClearedNotice {
+                            Text(l10n.localized("browser.settings.clear_data.done"))
+                                .font(FairyTheme.Typography.caption12)
+                                .foregroundStyle(FairyTheme.semanticSuccess)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
 
-                Spacer(minLength: 0)
-
-                if browserDataClearedNotice {
-                    Text(l10n.localized("browser.settings.clear_data.done"))
+                if let browserActionError, !browserActionError.isEmpty {
+                    Text(browserActionError)
                         .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.semanticSuccess)
+                        .foregroundStyle(FairyTheme.semanticDanger)
                 }
-            }
-
-            if let browserActionError, !browserActionError.isEmpty {
-                Text(browserActionError)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticDanger)
             }
         } header: {
             HStack {
                 Text(l10n.localized("browser.settings.section"))
                 Spacer(minLength: 0)
-                browserRuntimeStatusPill
+                if store.config.allowBrowserAutomation {
+                    browserRuntimeStatusPill
+                }
             }
+        }
+        .alert(
+            l10n.localized("browser.settings.clear_data.title"),
+            isPresented: $showClearDataConfirmAlert
+        ) {
+            Button(l10n.localized("browser.settings.clear_data"), role: .destructive) {
+                clearBrowserSiteData()
+            }
+            Button(l10n.localized("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(l10n.localized("browser.settings.clear_data.message"))
+        }
+        .alert(
+            l10n.localized("browser.settings.remove_engine.title"),
+            isPresented: $showRemoveEngineConfirmAlert
+        ) {
+            Button(l10n.localized("browser.settings.remove_engine"), role: .destructive) {
+                removeManagedBrowserComponent()
+            }
+            Button(l10n.localized("common.cancel"), role: .cancel) {}
+        } message: {
+            Text(l10n.localized("browser.settings.remove_engine.message"))
         }
     }
 
@@ -358,7 +392,8 @@ internal struct BrowserPermissionsSectionView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-        case .managedReady:
+        case .managedReady(let version, _):
+            let diskSizeText = formatDiskUsage(browserRuntimeManager.managedRuntimeDiskUsageBytes())
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Circle()
@@ -367,10 +402,17 @@ internal struct BrowserPermissionsSectionView: View {
                     Text(l10n.localized("browser.settings.status.managed_ready"))
                         .font(FairyTheme.Typography.caption12Medium)
                         .foregroundStyle(FairyTheme.inkPrimary)
+                    if !version.isEmpty {
+                        Text("v\(version)")
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                            .fairyMonospacedDigits()
+                    }
                 }
-                Text(l10n.localized("browser.settings.footer"))
+                Text(l10n.localized("browser.settings.disk_usage", args: ["size": diskSizeText]))
                     .font(FairyTheme.Typography.caption12)
                     .foregroundStyle(FairyTheme.inkMuted)
+                    .fairyMonospacedDigits()
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -401,6 +443,7 @@ internal struct BrowserPermissionsSectionView: View {
                     Text(formatDownloadProgress(progress: progress, downloaded: downloadedBytes, total: totalBytes))
                         .font(FairyTheme.Typography.micro11)
                         .foregroundStyle(FairyTheme.inkMuted)
+                        .fairyMonospacedDigits()
                 }
                 ProgressView(value: max(0.0, min(1.0, progress)))
                     .progressViewStyle(.linear)
@@ -485,26 +528,42 @@ internal struct BrowserPermissionsSectionView: View {
         return "\(pct)%"
     }
 
+    private func formatDiskUsage(_ bytes: Int64) -> String {
+        if bytes <= 0 {
+            return "< 1 MB"
+        }
+        let mb = Double(bytes) / (1024.0 * 1024.0)
+        if mb < 1.0 {
+            return "< 1 MB"
+        }
+        if mb >= 100.0 {
+            return String(format: "%.0f MB", mb)
+        }
+        return String(format: "%.1f MB", mb)
+    }
+
     private func clearBrowserSiteData() {
         browserActionError = nil
-        do {
-            try browserRuntimeManager.clearSiteData()
-            browserDataClearedNotice = true
-            Task { @MainActor in
+        Task { @MainActor in
+            do {
+                try await browserRuntimeManager.stopBrowserAndClearSiteData()
+                browserDataClearedNotice = true
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 browserDataClearedNotice = false
+            } catch {
+                browserActionError = error.localizedDescription
             }
-        } catch {
-            browserActionError = error.localizedDescription
         }
     }
 
     private func removeManagedBrowserComponent() {
         browserActionError = nil
-        do {
-            try browserRuntimeManager.removeManagedRuntime()
-        } catch {
-            browserActionError = error.localizedDescription
+        Task { @MainActor in
+            do {
+                try await browserRuntimeManager.stopBrowserAndRemoveManagedRuntime()
+            } catch {
+                browserActionError = error.localizedDescription
+            }
         }
     }
 }

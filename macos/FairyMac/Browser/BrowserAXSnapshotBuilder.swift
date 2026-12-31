@@ -63,6 +63,7 @@ public struct BrowserAXRawNode: Sendable, Equatable {
     public let name: String
     public let value: String?
     public let ignored: Bool
+    public let isProtected: Bool
     public let backendDOMNodeId: Int?
     public let selector: String?
     public let childIds: [String]
@@ -74,6 +75,7 @@ public struct BrowserAXRawNode: Sendable, Equatable {
         name: String,
         value: String? = nil,
         ignored: Bool = false,
+        isProtected: Bool = false,
         backendDOMNodeId: Int? = nil,
         selector: String? = nil,
         childIds: [String] = [],
@@ -84,6 +86,7 @@ public struct BrowserAXRawNode: Sendable, Equatable {
         self.name = name
         self.value = value
         self.ignored = ignored
+        self.isProtected = isProtected
         self.backendDOMNodeId = backendDOMNodeId
         self.selector = selector
         self.childIds = childIds
@@ -164,7 +167,11 @@ public enum BrowserAXSnapshotBuilder {
             let ignored = obj["ignored"]?.boolValue ?? false
             let role = extractAXValueString(obj["role"]).lowercased()
             let name = extractAXValueString(obj["name"])
-            let value = extractAXValueString(obj["value"])
+            let isProtected = extractProtectedFlag(obj["properties"])
+            let rawValue = extractAXValueString(obj["value"])
+            let sanitizedValue: String? = isProtected
+                ? (rawValue.isEmpty ? nil : "[redacted]")
+                : (rawValue.isEmpty ? nil : rawValue)
             let backendId = obj["backendDOMNodeId"]?.intValue
             var children: [String] = []
             if case .array(let arr) = obj["childIds"] {
@@ -180,8 +187,9 @@ public enum BrowserAXSnapshotBuilder {
                 nodeId: nodeId,
                 role: role,
                 name: name,
-                value: value.isEmpty ? nil : value,
+                value: sanitizedValue,
                 ignored: ignored,
+                isProtected: isProtected,
                 backendDOMNodeId: backendId,
                 childIds: children,
                 depth: 0
@@ -210,6 +218,7 @@ public enum BrowserAXSnapshotBuilder {
                     name: node.name,
                     value: node.value,
                     ignored: false,
+                    isProtected: node.isProtected,
                     backendDOMNodeId: node.backendDOMNodeId,
                     selector: node.selector,
                     childIds: node.childIds,
@@ -244,7 +253,8 @@ public enum BrowserAXSnapshotBuilder {
         for node in nodes where !node.ignored {
             let role = node.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let cleanName = collapseWhitespace(node.name)
-            let cleanValue = node.value.map(collapseWhitespace) ?? ""
+            let rawCleanValue = node.value.map(collapseWhitespace) ?? ""
+            let cleanValue = node.isProtected ? (rawCleanValue.isEmpty ? "" : "[redacted]") : rawCleanValue
 
             let isInteractive = interactiveRoles.contains(role)
             if interactiveOnly && !isInteractive {
@@ -318,6 +328,22 @@ public enum BrowserAXSnapshotBuilder {
     }
 
     // MARK: - Helpers
+
+    private static func extractProtectedFlag(_ properties: JSONValue?) -> Bool {
+        guard case .array(let props) = properties else { return false }
+        for prop in props {
+            guard case .object(let dict) = prop,
+                  dict["name"]?.stringValue?.lowercased() == "protected"
+            else { continue }
+            if dict["value"]?.boolValue == true {
+                return true
+            }
+            if case .object(let inner) = dict["value"], inner["value"]?.boolValue == true {
+                return true
+            }
+        }
+        return false
+    }
 
     private static func extractAXValueString(_ value: JSONValue?) -> String {
         guard let value else { return "" }

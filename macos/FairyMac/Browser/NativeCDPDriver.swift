@@ -1,3 +1,5 @@
+import AppKit
+import Darwin
 import FairyCore
 import Foundation
 import os
@@ -15,8 +17,13 @@ public protocol BrowserDriverBackend: Sendable {
     func captureEphemeralLoginQR(tabID: String?) async -> WSBrowserQRResponsePayload
     func currentSessionState() async -> (url: String, tabID: String, sessionEpoch: Int)
     func bumpSessionEpoch() async -> Int
+    func activateBrowserWindow() async
     func shutdown() async
     nonisolated func terminateProcessGroupSynchronously(gracePeriod: TimeInterval)
+}
+
+public extension BrowserDriverBackend {
+    func activateBrowserWindow() async {}
 }
 
 // MARK: - NativeCDPDriver
@@ -117,6 +124,22 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         return sessionEpoch
     }
 
+    public func activateBrowserWindow() async {
+        if let conn = connection, let tabID = activeTabID, !tabID.isEmpty {
+            _ = try? await conn.send(
+                method: "Target.activateTarget",
+                params: ["targetId": .string(tabID)],
+                timeoutSeconds: 3.0
+            )
+        }
+        let pid = activeProcessLock.withLock { $0?.pid ?? 0 }
+        if pid > 0 {
+            _ = await MainActor.run {
+                NSRunningApplication(processIdentifier: pid)?.activate()
+            }
+        }
+    }
+
     public func shutdown() async {
         let conn = connection
         connection = nil
@@ -149,8 +172,8 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             )
         }
 
-        if let requestedEpoch = request.arguments?["session_epoch"]?.intValue,
-           Int(requestedEpoch) < sessionEpoch
+        if let requestedEpoch = request.effectiveSessionEpoch,
+           requestedEpoch < sessionEpoch
         {
             return .failure(
                 for: request,
@@ -215,9 +238,35 @@ public actor NativeCDPDriver: BrowserDriverBackend {
     // MARK: - Ephemeral Memory-Only Login QR Capture
 
     public func captureEphemeralLoginQR(tabID: String?) async -> WSBrowserQRResponsePayload {
+        guard let conn = connection, !tabs.isEmpty else {
+            return WSBrowserQRResponsePayload(
+                requestID: "",
+                ok: false,
+                errorCode: "no_active_session",
+                errorMessage: "No active browser session is running."
+            )
+        }
+
+        let tab: TabSession
+        if let requested = tabID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !requested.isEmpty,
+           let existing = tabs[requested]
+        {
+            tab = existing
+        } else if let current = activeTabID, let existing = tabs[current] {
+            tab = existing
+        } else if let first = tabs.values.first {
+            tab = first
+        } else {
+            return WSBrowserQRResponsePayload(
+                requestID: "",
+                ok: false,
+                errorCode: "no_active_session",
+                errorMessage: "No active browser session is running."
+            )
+        }
+
         do {
-            let conn = try await ensureConnected()
-            let tab = try await resolveTab(requestedTabID: tabID, conn: conn)
             let result = try await conn.send(
                 method: "Page.captureScreenshot",
                 params: [
@@ -273,6 +322,54 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         let launched = try await connectionFactory(execPath, profileDir)
         activeProcessLock.withLock { $0 = launched.process }
         connection = launched.connection
+
+        let resolver = self.dnsResolver
+        let connRef = launched.connection
+        await connRef.addEventHandler { [weak connRef] event in
+            guard event.method == "Fetch.requestPaused",
+                  let conn = connRef,
+                  let requestId = event.params["requestId"]?.stringValue,
+                  !requestId.isEmpty
+            else { return }
+            let reqURLStr = event.params["request"]?["url"]?.stringValue ?? ""
+            let resourceType = event.params["resourceType"]?.stringValue ?? ""
+            let allowed: Bool
+            if reqURLStr == "about:blank" {
+                allowed = true
+            } else if (reqURLStr.hasPrefix("data:") || reqURLStr.hasPrefix("blob:"))
+                && resourceType != "Document"
+            {
+                allowed = true
+            } else if let parsed = URL(string: reqURLStr) {
+                do {
+                    try await BrowserSSRFGuard.validateURLAsync(parsed, resolveDNS: true, dnsResolver: resolver)
+                    allowed = true
+                } catch {
+                    allowed = false
+                }
+            } else {
+                allowed = false
+            }
+
+            if allowed {
+                _ = try? await conn.send(
+                    method: "Fetch.continueRequest",
+                    params: ["requestId": .string(requestId)],
+                    sessionId: event.sessionId,
+                    timeoutSeconds: 5.0
+                )
+            } else {
+                _ = try? await conn.send(
+                    method: "Fetch.failRequest",
+                    params: [
+                        "requestId": .string(requestId),
+                        "errorReason": .string("BlockedByClient"),
+                    ],
+                    sessionId: event.sessionId,
+                    timeoutSeconds: 5.0
+                )
+            }
+        }
 
         _ = try? await launched.connection.send(
             method: "Target.setDiscoverTargets",
@@ -333,6 +430,19 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         _ = try? await conn.send(method: "DOM.enable", sessionId: sessionId, timeoutSeconds: 5.0)
         _ = try? await conn.send(method: "Accessibility.enable", sessionId: sessionId, timeoutSeconds: 5.0)
         _ = try? await conn.send(method: "Runtime.enable", sessionId: sessionId, timeoutSeconds: 5.0)
+        _ = try? await conn.send(
+            method: "Fetch.enable",
+            params: [
+                "patterns": .array([
+                    .object([
+                        "urlPattern": .string("*"),
+                        "requestStage": .string("Request"),
+                    ])
+                ])
+            ],
+            sessionId: sessionId,
+            timeoutSeconds: 5.0
+        )
 
         let session = TabSession(
             targetId: targetId,
@@ -365,7 +475,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
 
     private func executeNavigate(request: WSToolInvokePayload, conn: CDPPipeConnection) async throws -> WSToolResultPayload {
         let rawURL = request.arguments?["url"]?.stringValue ?? ""
-        let safeURL = try BrowserSSRFGuard.validateURLString(rawURL, resolveDNS: true, dnsResolver: dnsResolver)
+        let safeURL = try await BrowserSSRFGuard.validateURLStringAsync(rawURL, resolveDNS: true, dnsResolver: dnsResolver)
         let tab = try await resolveTab(requestedTabID: request.arguments?["tab_id"]?.stringValue, conn: conn)
 
         _ = try await conn.send(
@@ -377,13 +487,8 @@ public actor NativeCDPDriver: BrowserDriverBackend {
 
         try? await Task.sleep(nanoseconds: 250_000_000)
 
-        // Verify post-redirect URL against SSRF guard as well.
-        let metadata = await readPageMetadata(sessionId: tab.sessionId, conn: conn)
-        if let finalURL = URL(string: metadata.url),
-           finalURL.scheme?.lowercased() == "http" || finalURL.scheme?.lowercased() == "https"
-        {
-            try BrowserSSRFGuard.validateURL(finalURL, resolveDNS: true, dnsResolver: dnsResolver)
-        }
+        // Verify post-redirect URL against SSRF guard and force about:blank on violation.
+        _ = try await verifyCurrentTabURLOrBlank(sessionId: tab.sessionId, conn: conn)
 
         return try await captureAndBuildSnapshotResult(
             request: request,
@@ -444,7 +549,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             imageData: rawBytes,
             maxBytes: Self.maxScreenshotBytes
         )
-        let metadata = await readPageMetadata(sessionId: tab.sessionId, conn: conn)
+        let metadata = try await verifyCurrentTabURLOrBlank(sessionId: tab.sessionId, conn: conn)
         let effectiveURL = metadata.url.isEmpty ? tab.url : metadata.url
         let origin = URL(string: effectiveURL).map(BrowserSSRFGuard.originString(for:)) ?? ""
 
@@ -594,6 +699,49 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             )
         }
 
+        // Refuse automated typing into password / OTP / payment fields so credentials remain human-only.
+        let resolvedNode = try? await conn.send(
+            method: "DOM.resolveNode",
+            params: ["backendNodeId": .int(Int64(backendId))],
+            sessionId: tab.sessionId,
+            timeoutSeconds: 5.0
+        )
+        let resolvedObjectId = resolvedNode?["object"]?["objectId"]?.stringValue
+        if let objectId = resolvedObjectId {
+            let sensitivityFn = """
+            function() {
+                const t = (this.type || '').toLowerCase();
+                if (t === 'password') return 'password';
+                const ac = (this.getAttribute && (this.getAttribute('autocomplete') || '') || '').toLowerCase();
+                const tokens = ac.split(/\\s+/).filter(Boolean);
+                const sensitive = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'];
+                for (const tok of tokens) {
+                    if (sensitive.includes(tok)) return tok;
+                }
+                return '';
+            }
+            """
+            if let inspectResp = try? await conn.send(
+                method: "Runtime.callFunctionOn",
+                params: [
+                    "objectId": .string(objectId),
+                    "functionDeclaration": .string(sensitivityFn),
+                    "returnByValue": .bool(true),
+                ],
+                sessionId: tab.sessionId,
+                timeoutSeconds: 5.0
+            ),
+               let sensitiveKind = inspectResp["result"]?["value"]?.stringValue,
+               !sensitiveKind.isEmpty
+            {
+                return .failure(
+                    for: request,
+                    code: "sensitive_input_requires_human",
+                    message: "Refusing to type into a sensitive field (\(sensitiveKind)). Request human handoff instead."
+                )
+            }
+        }
+
         _ = try await conn.send(
             method: "DOM.focus",
             params: ["backendNodeId": .int(Int64(backendId))],
@@ -601,25 +749,16 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             timeoutSeconds: 8.0
         )
 
-        if clear {
-            if let resolved = try? await conn.send(
-                method: "DOM.resolveNode",
-                params: ["backendNodeId": .int(Int64(backendId))],
+        if clear, let objectId = resolvedObjectId {
+            _ = try? await conn.send(
+                method: "Runtime.callFunctionOn",
+                params: [
+                    "objectId": .string(objectId),
+                    "functionDeclaration": .string("function(){ if ('value' in this) { this.value = ''; this.dispatchEvent(new Event('input', {bubbles:true})); } }"),
+                ],
                 sessionId: tab.sessionId,
                 timeoutSeconds: 5.0
-            ),
-               let objectId = resolved["object"]?["objectId"]?.stringValue
-            {
-                _ = try? await conn.send(
-                    method: "Runtime.callFunctionOn",
-                    params: [
-                        "objectId": .string(objectId),
-                        "functionDeclaration": .string("function(){ if ('value' in this) { this.value = ''; this.dispatchEvent(new Event('input', {bubbles:true})); } }"),
-                    ],
-                    sessionId: tab.sessionId,
-                    timeoutSeconds: 5.0
-                )
-            }
+            )
         }
 
         if !text.isEmpty {
@@ -825,7 +964,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
                let parsed = URL(string: targetURLStr),
                parsed.scheme?.lowercased() == "http" || parsed.scheme?.lowercased() == "https"
             {
-                try BrowserSSRFGuard.validateURL(parsed, resolveDNS: true, dnsResolver: dnsResolver)
+                try await BrowserSSRFGuard.validateURLAsync(parsed, resolveDNS: true, dnsResolver: dnsResolver)
             }
             _ = try await conn.send(
                 method: "Page.navigateToHistoryEntry",
@@ -885,7 +1024,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             let rawURL = request.arguments?["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let targetURL: String
             if !rawURL.isEmpty {
-                let safe = try BrowserSSRFGuard.validateURLString(rawURL, resolveDNS: true, dnsResolver: dnsResolver)
+                let safe = try await BrowserSSRFGuard.validateURLStringAsync(rawURL, resolveDNS: true, dnsResolver: dnsResolver)
                 targetURL = safe.absoluteString
             } else {
                 targetURL = "about:blank"
@@ -995,9 +1134,9 @@ public actor NativeCDPDriver: BrowserDriverBackend {
                     rawPath: rawFile,
                     options: ResolveOptions(allowNonExistent: false, requireDir: false)
                 )
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: resolved.realPath, isDirectory: &isDir),
-                      !isDir.boolValue
+                var st = stat()
+                guard Darwin.lstat(resolved.realPath, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFREG
                 else {
                     return .failure(
                         for: request,
@@ -1025,6 +1164,27 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         do {
             let conn = try await ensureConnected()
             let tab = try await resolveTab(requestedTabID: request.arguments?["tab_id"]?.stringValue, conn: conn)
+
+            // Re-verify live active tab URL against SSRF guard AND approved site_origin before touching DOM.
+            let liveMeta = try await verifyCurrentTabURLOrBlank(sessionId: tab.sessionId, conn: conn)
+            let liveURL = liveMeta.url.isEmpty ? tab.url : liveMeta.url
+            let liveOrigin = URL(string: liveURL).map(BrowserSSRFGuard.originString(for:)) ?? ""
+            if let rawApprovedOrigin = request.arguments?["site_origin"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawApprovedOrigin.isEmpty
+            {
+                let approvedOrigin = URL(string: rawApprovedOrigin).map(BrowserSSRFGuard.originString(for:))
+                    ?? rawApprovedOrigin.lowercased()
+                guard !liveOrigin.isEmpty,
+                      liveOrigin.lowercased() == approvedOrigin.lowercased()
+                else {
+                    return .failure(
+                        for: request,
+                        code: "origin_mismatch",
+                        message: "Active page origin '\(liveOrigin)' does not match approved upload origin '\(approvedOrigin)'."
+                    )
+                }
+            }
+
             guard let target = tab.refMap[ref], let backendId = target.backendDOMNodeId else {
                 return .failure(
                     for: request,
@@ -1043,11 +1203,10 @@ public actor NativeCDPDriver: BrowserDriverBackend {
                 timeoutSeconds: 15.0
             )
 
-            let origin = URL(string: tab.url).map(BrowserSSRFGuard.originString(for:)) ?? ""
             let payload: [String: JSONValue] = [
                 "ok": .bool(true),
-                "origin": .string(origin),
-                "url": .string(tab.url),
+                "origin": .string(liveOrigin),
+                "url": .string(liveURL),
                 "tab_id": .string(tab.targetId),
                 "session_epoch": .int(Int64(sessionEpoch)),
                 "uploaded_files": .int(Int64(validatedRealPaths.count)),
@@ -1060,6 +1219,8 @@ public actor NativeCDPDriver: BrowserDriverBackend {
                 ok: true,
                 content: encodeJSONString(payload)
             )
+        } catch let ssrf as BrowserSSRFError {
+            return .failure(for: request, code: ssrf.errorCode, message: ssrf.localizedDescription)
         } catch {
             return .failure(for: request, code: "browser_upload_failed", message: error.localizedDescription)
         }
@@ -1089,7 +1250,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             startLine: startLine,
             interactiveOnly: interactiveOnly
         )
-        let meta = await readPageMetadata(sessionId: sessionId, conn: conn)
+        let meta = try await verifyCurrentTabURLOrBlank(sessionId: sessionId, conn: conn)
         let effectiveURL = meta.url.isEmpty ? fallbackURL : meta.url
         let origin = URL(string: effectiveURL).map(BrowserSSRFGuard.originString(for:)) ?? ""
 
@@ -1127,6 +1288,32 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             ok: true,
             content: encodeJSONString(contentDict)
         )
+    }
+
+    private func verifyCurrentTabURLOrBlank(
+        sessionId: String,
+        conn: CDPPipeConnection
+    ) async throws -> (url: String, title: String, viewportWidth: Int, viewportHeight: Int, scrollY: Int) {
+        let meta = await readPageMetadata(sessionId: sessionId, conn: conn)
+        let trimmedURL = meta.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty && trimmedURL != "about:blank" {
+            do {
+                _ = try await BrowserSSRFGuard.validateURLStringAsync(
+                    trimmedURL,
+                    resolveDNS: true,
+                    dnsResolver: dnsResolver
+                )
+            } catch {
+                _ = try? await conn.send(
+                    method: "Page.navigate",
+                    params: ["url": .string("about:blank")],
+                    sessionId: sessionId,
+                    timeoutSeconds: 5.0
+                )
+                throw error
+            }
+        }
+        return meta
     }
 
     private func readPageMetadata(

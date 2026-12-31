@@ -64,6 +64,7 @@ public final class WindowRegistry {
 
         wireMainWindowCallbacks()
         wireUpdaterCallbacks()
+        wireBrowserThreadStoreHooks()
         installStatusBar()
         openConnectionsObserver = NotificationCenter.default.addObserver(
             forName: .fairyOpenConnectionsRequested,
@@ -79,6 +80,13 @@ public final class WindowRegistry {
     deinit {
         if let observer = openConnectionsObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func wireBrowserThreadStoreHooks() {
+        workspaceStore.threadStore.browserRuntimeManager = browserRuntimeManager
+        workspaceStore.threadStore.onOpenBrowserSettings = { [weak self] in
+            self?.openSettings(initialTab: .permissions)
         }
     }
 

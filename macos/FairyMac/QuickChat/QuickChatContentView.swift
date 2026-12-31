@@ -470,6 +470,8 @@ public struct QuickChatContentView: View {
                 || !(message.questions?.isEmpty ?? true)
                 || !(message.approvals?.isEmpty ?? true)
                 || !(message.browserHandoffs?.isEmpty ?? true)
+                || (BrowserRuntimeInstallGuideCardView.shouldDisplay(for: message)
+                    && controller.workspaceStore.threadStore.browserRuntimeManager != nil)
 
             if !cleanedText.isEmpty || hasRichCards {
                 VStack(alignment: .leading, spacing: 8) {

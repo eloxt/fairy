@@ -50,6 +50,13 @@ public enum FairyErrorLocalizer {
         let trimmedRaw = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let code {
+            if code.rawValue.uppercased() == "EPOCH_STALE" {
+                return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
+            }
+            if let message = trimmedRaw,
+               message.uppercased().contains("EPOCH_STALE") {
+                return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
+            }
             if contextPassthroughCodes.contains(code),
                let message = trimmedRaw,
                !message.isEmpty,

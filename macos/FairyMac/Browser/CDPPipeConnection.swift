@@ -15,34 +15,63 @@ public enum CDPFraming {
     }
 
     /// Stateful streaming NUL-delimited frame decoder handling arbitrary chunk splits and coalesced frames.
+    /// Uses a read cursor index (avoiding O(N^2) buffer slicing) and enforces a strict 32 MiB frame cap.
     public struct FrameDecoder: Sendable {
-        private var buffer = Data()
+        public static let defaultMaxFrameBytes = 32 * 1024 * 1024
 
-        public init() {}
+        private var buffer: [UInt8] = []
+        private var readOffset: Int = 0
+        public let maxFrameBytes: Int
+
+        public init(maxFrameBytes: Int = defaultMaxFrameBytes) {
+            self.maxFrameBytes = max(1, maxFrameBytes)
+        }
 
         /// Appends raw bytes read from FD 4 and extracts all complete JSON message payloads.
-        public mutating func append(_ chunk: Data) -> [Data] {
+        /// Throws `CDPError.frameTooLarge` if any frame (or unterminated buffered frame) exceeds `maxFrameBytes`.
+        public mutating func append(_ chunk: Data) throws -> [Data] {
             guard !chunk.isEmpty else { return [] }
-            buffer.append(chunk)
+            buffer.append(contentsOf: chunk)
 
             var frames: [Data] = []
-            while let nulIndex = buffer.firstIndex(of: 0x00) {
-                let frame = buffer.subdata(in: buffer.startIndex..<nulIndex)
-                let nextIndex = buffer.index(after: nulIndex)
-                if nextIndex < buffer.endIndex {
-                    buffer = Data(buffer[nextIndex...])
-                } else {
-                    buffer.removeAll(keepingCapacity: true)
+            while readOffset < buffer.count {
+                guard let nulIndex = buffer[readOffset...].firstIndex(of: 0x00) else {
+                    let pendingLength = buffer.count - readOffset
+                    if pendingLength > maxFrameBytes {
+                        buffer.removeAll(keepingCapacity: false)
+                        readOffset = 0
+                        throw CDPError.frameTooLarge(maxBytes: maxFrameBytes)
+                    }
+                    break
                 }
-                if !frame.isEmpty {
-                    frames.append(frame)
+
+                let frameLength = nulIndex - readOffset
+                if frameLength > maxFrameBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    readOffset = 0
+                    throw CDPError.frameTooLarge(maxBytes: maxFrameBytes)
                 }
+
+                if frameLength > 0 {
+                    frames.append(Data(buffer[readOffset..<nulIndex]))
+                }
+                readOffset = nulIndex + 1
             }
+
+            // Compact buffer amortized O(1) when consumed prefix is empty or large.
+            if readOffset == buffer.count {
+                buffer.removeAll(keepingCapacity: buffer.capacity <= 256 * 1024)
+                readOffset = 0
+            } else if readOffset >= 65_536 && readOffset * 2 >= buffer.count {
+                buffer.removeFirst(readOffset)
+                readOffset = 0
+            }
+
             return frames
         }
 
         public var bufferedByteCount: Int {
-            buffer.count
+            max(0, buffer.count - readOffset)
         }
     }
 }
@@ -55,6 +84,7 @@ public enum CDPError: Error, Sendable, Equatable, LocalizedError {
     case protocolError(code: Int, message: String)
     case invalidResponse(String)
     case transportError(String)
+    case frameTooLarge(maxBytes: Int)
 
     public var errorDescription: String? {
         switch self {
@@ -68,6 +98,8 @@ public enum CDPError: Error, Sendable, Equatable, LocalizedError {
             return "Invalid browser CDP response: \(detail)"
         case .transportError(let detail):
             return "Browser CDP transport error: \(detail)"
+        case .frameTooLarge(let maxBytes):
+            return "Browser CDP frame exceeded maximum size of \(maxBytes) bytes."
         }
     }
 }
@@ -287,7 +319,13 @@ public actor CDPPipeConnection {
             if chunk.isEmpty {
                 break
             }
-            let frames = decoder.append(chunk)
+            let frames: [Data]
+            do {
+                frames = try decoder.append(chunk)
+            } catch {
+                await close(with: error)
+                return
+            }
             for frame in frames {
                 await handleInboundFrame(frame)
             }
@@ -296,6 +334,24 @@ public actor CDPPipeConnection {
         if !isClosed {
             await close()
         }
+    }
+
+    private func close(with error: Error) async {
+        guard !isClosed else { return }
+        isClosed = true
+
+        let task = readLoopTask
+        readLoopTask = nil
+        task?.cancel()
+
+        let waiting = pending
+        pending.removeAll()
+        for (_, cont) in waiting {
+            cont.resume(throwing: error)
+        }
+        eventHandlers.removeAll()
+
+        await transport.close()
     }
 
     private func handleInboundFrame(_ frame: Data) async {
@@ -342,7 +398,11 @@ public actor CDPPipeConnection {
 
             let handlers = Array(eventHandlers.values)
             for handler in handlers {
-                await handler(event)
+                // Dispatch event handlers asynchronously so handlers can safely invoke CDP commands
+                // (e.g., Fetch.continueRequest / Fetch.failRequest) without deadlocking runReadLoop.
+                Task {
+                    await handler(event)
+                }
             }
         }
     }

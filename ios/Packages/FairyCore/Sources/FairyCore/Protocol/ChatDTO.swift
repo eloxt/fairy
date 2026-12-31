@@ -1163,8 +1163,8 @@ public enum UserEventType: FairyWireEnum {
         case "email_automation_updated": self = .emailAutomationUpdated
         case "desktop_devices_changed": self = .desktopDevicesChanged
         case "browser_handoff_updated": self = .browserHandoffUpdated
-        case "browser_handoff.required": self = .browserHandoffRequired
-        case "browser_handoff.resolved": self = .browserHandoffResolved
+        case "browser_handoff_required", "browser_handoff.required": self = .browserHandoffRequired
+        case "browser_handoff_resolved", "browser_handoff.resolved": self = .browserHandoffResolved
         default: self = .unknown(wireValue)
         }
     }
@@ -1189,8 +1189,8 @@ public enum UserEventType: FairyWireEnum {
         case .emailAutomationUpdated: return "email_automation_updated"
         case .desktopDevicesChanged: return "desktop_devices_changed"
         case .browserHandoffUpdated: return "browser_handoff_updated"
-        case .browserHandoffRequired: return "browser_handoff.required"
-        case .browserHandoffResolved: return "browser_handoff.resolved"
+        case .browserHandoffRequired: return "browser_handoff_required"
+        case .browserHandoffResolved: return "browser_handoff_resolved"
         case .unknown(let value): return value
         }
     }

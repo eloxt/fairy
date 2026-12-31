@@ -2195,6 +2195,18 @@ public final class AppSessionController: ObservableObject {
             return nil
         } catch let apiErr as FairyAPIError {
             guard sessionGeneration == expectedGen else { return nil }
+            if let latest = apiErr.conflictBrowserHandoff {
+                var ledger = ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
+                ledger.applyBrowserHandoffUpdate(latest)
+                ledgersByBotID[botID] = ledger
+                updateMoodSignals(for: botID)
+                if latest.status.isTerminal {
+                    return nil
+                }
+            }
+            if apiErr.isBrowserEpochStale {
+                return FairyL10n.string("browser.handoff.epoch_stale", locale: resolvedBundleCode)
+            }
             if let code = apiErr.statusCode, [404, 409, 410].contains(code) {
                 await loadInitialMessages(for: botID)
                 return FairyL10n.string("session.approval.synced", locale: resolvedBundleCode)

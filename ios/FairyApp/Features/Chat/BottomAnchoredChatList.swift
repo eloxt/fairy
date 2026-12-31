@@ -234,6 +234,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
     public let onRetryFailed: (MessageDTO) -> Void
     public let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
     public let onDecideBrowserHandoff: (_ handoffID: String, _ resume: Bool) async -> String?
+    public let onOpenBrowserHandoffQR: ((BrowserHandoffDTO) -> Void)?
     public let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     public let onSummaryAction: (UISummaryActionDTO) -> Void
     public let onOpenImageLightbox: ([AttachmentDTO], Int) -> Void
@@ -256,6 +257,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         onRetryFailed: @escaping (MessageDTO) -> Void,
         onDecideApproval: @escaping (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?,
         onDecideBrowserHandoff: @escaping (_ handoffID: String, _ resume: Bool) async -> String? = { _, _ in nil },
+        onOpenBrowserHandoffQR: ((BrowserHandoffDTO) -> Void)? = nil,
         onSubmitQuestion: @escaping (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?,
         onSummaryAction: @escaping (UISummaryActionDTO) -> Void,
         onOpenImageLightbox: @escaping ([AttachmentDTO], Int) -> Void = { _, _ in },
@@ -277,6 +279,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
         self.onRetryFailed = onRetryFailed
         self.onDecideApproval = onDecideApproval
         self.onDecideBrowserHandoff = onDecideBrowserHandoff
+        self.onOpenBrowserHandoffQR = onOpenBrowserHandoffQR
         self.onSubmitQuestion = onSubmitQuestion
         self.onSummaryAction = onSummaryAction
         self.onOpenImageLightbox = onOpenImageLightbox
@@ -285,6 +288,99 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
 
     public func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
+    }
+
+    public static func computeMessageHash(
+        keyed: KeyedMessage,
+        showTimestamp: Bool,
+        groupPosition: ChatTimelineHelper.BubbleGroupPosition,
+        botColorRaw: String,
+        localeCode: String
+    ) -> Int {
+        var hasher = Hasher()
+        let msg = keyed.message
+        hasher.combine(localeCode)
+        hasher.combine(keyed.id)
+        hasher.combine(msg.status.rawValue)
+        hasher.combine(keyed.displayContent)
+        hasher.combine(showTimestamp)
+        hasher.combine(String(describing: groupPosition))
+        hasher.combine(botColorRaw)
+        hasher.combine(msg.replyToPreview?.messageID)
+        hasher.combine(msg.replyToPreview?.snippet)
+        hasher.combine(msg.systemEvent?.type.rawValue)
+        hasher.combine(msg.systemEvent?.action?.rawValue)
+        hasher.combine(msg.systemEvent?.title)
+        hasher.combine(msg.systemEvent?.automationID)
+        hasher.combine(msg.systemEvent?.reason)
+        if let approvals = msg.approvals {
+            hasher.combine(approvals.count)
+            for a in approvals {
+                hasher.combine(a.id)
+                hasher.combine(a.status.rawValue)
+                hasher.combine(a.resultSummary)
+                hasher.combine(a.errorMessage)
+                hasher.combine(a.diffPreview)
+                hasher.combine(a.isTaintedByWeb)
+                hasher.combine(a.taintedOrigins)
+            }
+        }
+        if let handoffs = msg.browserHandoffs {
+            hasher.combine(handoffs.count)
+            for h in handoffs {
+                hasher.combine(h.id)
+                hasher.combine(h.status.rawValue)
+                hasher.combine(h.kind.rawValue)
+                hasher.combine(h.sessionEpoch)
+                hasher.combine(h.reason)
+                hasher.combine(h.urlAtPause)
+                hasher.combine(h.deviceName)
+                hasher.combine(h.updatedAt)
+            }
+        }
+        if let questions = msg.questions {
+            hasher.combine(questions.count)
+            for q in questions {
+                hasher.combine(q.id)
+                hasher.combine(q.status.rawValue)
+                hasher.combine(q.answers?.count ?? 0)
+                for ans in q.answers ?? [] {
+                    hasher.combine(ans.questionID)
+                    hasher.combine(ans.selectedOptionIDs)
+                    hasher.combine(ans.otherText)
+                }
+            }
+        }
+        if let todos = msg.todoItems {
+            hasher.combine(todos.count)
+            for t in todos {
+                hasher.combine(t.id)
+                hasher.combine(t.status.rawValue)
+                hasher.combine(t.title)
+                hasher.combine(t.activeForm)
+            }
+        }
+        if let blocks = msg.uiBlocks {
+            hasher.combine(blocks.count)
+            for b in blocks {
+                hasher.combine(b.blockID)
+                hasher.combine(b.type.rawValue)
+                hasher.combine(b.chart?.title)
+                hasher.combine(b.chart?.series.count)
+                hasher.combine(b.widget?.title)
+                hasher.combine(b.widget?.widgetType.rawValue)
+            }
+        }
+        if let attachments = msg.attachments {
+            hasher.combine(attachments.count)
+            for att in attachments {
+                hasher.combine(att.id)
+                hasher.combine(att.filename)
+                hasher.combine(att.status.rawValue)
+                hasher.combine(att.thumbnailURL)
+            }
+        }
+        return hasher.finalize()
     }
 
     public func makeUIView(context: Context) -> UICollectionView {
@@ -405,6 +501,7 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                             onRetryFailed: { self.parent.onRetryFailed(keyed.message) },
                             onDecideApproval: self.parent.onDecideApproval,
                             onDecideBrowserHandoff: self.parent.onDecideBrowserHandoff,
+                            onOpenBrowserHandoffQR: self.parent.onOpenBrowserHandoffQR,
                             onSubmitQuestion: self.parent.onSubmitQuestion,
                             onSummaryAction: self.parent.onSummaryAction,
                             onOpenImageLightbox: self.parent.onOpenImageLightbox
@@ -581,75 +678,13 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
             showTimestamp: Bool,
             groupPosition: ChatTimelineHelper.BubbleGroupPosition
         ) -> Int {
-            var hasher = Hasher()
-            let msg = keyed.message
-            hasher.combine(FairyLanguageStore.shared.resolvedBundleCode)
-            hasher.combine(keyed.id)
-            hasher.combine(msg.status.rawValue)
-            hasher.combine(keyed.displayContent)
-            hasher.combine(showTimestamp)
-            hasher.combine(String(describing: groupPosition))
-            hasher.combine(parent.bot.normalizedColor.rawValue)
-            hasher.combine(msg.replyToPreview?.messageID)
-            hasher.combine(msg.replyToPreview?.snippet)
-            hasher.combine(msg.systemEvent?.type.rawValue)
-            hasher.combine(msg.systemEvent?.action?.rawValue)
-            hasher.combine(msg.systemEvent?.title)
-            hasher.combine(msg.systemEvent?.automationID)
-            hasher.combine(msg.systemEvent?.reason)
-            if let approvals = msg.approvals {
-                hasher.combine(approvals.count)
-                for a in approvals {
-                    hasher.combine(a.id)
-                    hasher.combine(a.status.rawValue)
-                    hasher.combine(a.resultSummary)
-                    hasher.combine(a.errorMessage)
-                    hasher.combine(a.diffPreview)
-                }
-            }
-            if let questions = msg.questions {
-                hasher.combine(questions.count)
-                for q in questions {
-                    hasher.combine(q.id)
-                    hasher.combine(q.status.rawValue)
-                    hasher.combine(q.answers?.count ?? 0)
-                    for ans in q.answers ?? [] {
-                        hasher.combine(ans.questionID)
-                        hasher.combine(ans.selectedOptionIDs)
-                        hasher.combine(ans.otherText)
-                    }
-                }
-            }
-            if let todos = msg.todoItems {
-                hasher.combine(todos.count)
-                for t in todos {
-                    hasher.combine(t.id)
-                    hasher.combine(t.status.rawValue)
-                    hasher.combine(t.title)
-                    hasher.combine(t.activeForm)
-                }
-            }
-            if let blocks = msg.uiBlocks {
-                hasher.combine(blocks.count)
-                for b in blocks {
-                    hasher.combine(b.blockID)
-                    hasher.combine(b.type.rawValue)
-                    hasher.combine(b.chart?.title)
-                    hasher.combine(b.chart?.series.count)
-                    hasher.combine(b.widget?.title)
-                    hasher.combine(b.widget?.widgetType.rawValue)
-                }
-            }
-            if let attachments = msg.attachments {
-                hasher.combine(attachments.count)
-                for att in attachments {
-                    hasher.combine(att.id)
-                    hasher.combine(att.filename)
-                    hasher.combine(att.status.rawValue)
-                    hasher.combine(att.thumbnailURL)
-                }
-            }
-            return hasher.finalize()
+            BottomAnchoredChatList.computeMessageHash(
+                keyed: keyed,
+                showTimestamp: showTimestamp,
+                groupPosition: groupPosition,
+                botColorRaw: parent.bot.normalizedColor.rawValue,
+                localeCode: FairyLanguageStore.shared.resolvedBundleCode
+            )
         }
 
         private func hashForShimmer() -> Int {
@@ -814,6 +849,7 @@ internal struct ChatMessageRowView: View {
     let onRetryFailed: () -> Void
     let onDecideApproval: (_ approvalID: String, _ approve: Bool, _ remember: Bool) async -> String?
     var onDecideBrowserHandoff: (_ handoffID: String, _ resume: Bool) async -> String? = { _, _ in nil }
+    var onOpenBrowserHandoffQR: ((BrowserHandoffDTO) -> Void)? = nil
     let onSubmitQuestion: (_ questionID: String, _ answers: [ToolQuestionAnswerDTO]) async -> String?
     let onSummaryAction: (UISummaryActionDTO) -> Void
     let onOpenImageLightbox: ([AttachmentDTO], Int) -> Void
@@ -1080,7 +1116,11 @@ internal struct ChatMessageRowView: View {
 
             if let handoffs = message.browserHandoffs, !handoffs.isEmpty {
                 ForEach(handoffs) { handoff in
-                    BrowserHandoffCardView(handoff: handoff, apiClient: apiClient) { resume in
+                    BrowserHandoffCardView(
+                        handoff: handoff,
+                        apiClient: apiClient,
+                        onOpenQRSheet: onOpenBrowserHandoffQR
+                    ) { resume in
                         await onDecideBrowserHandoff(handoff.id, resume)
                     }
                     .frame(maxWidth: cardWidth, alignment: .leading)

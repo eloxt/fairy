@@ -81,6 +81,14 @@ public struct ApprovalCardView: View {
         approval.isTaintedByWeb == true
     }
 
+    public static func shouldShowAllowForTurn(for approval: ToolApprovalDTO) -> Bool {
+        let isBrowserUpload = approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "browser_upload_file"
+        return (approval.allowRememberForTurn == true)
+            && approval.isTaintedByWeb != true
+            && approval.riskLevel != .destructive
+            && !isBrowserUpload
+    }
+
     private var showsConnectorIcon: Bool {
         Self.shouldShowConnectorIcon(for: approval)
     }
@@ -311,7 +319,7 @@ public struct ApprovalCardView: View {
 
     @ViewBuilder
     private var actionButtonsBar: some View {
-        let showMiddle = (approval.allowRememberForTurn == true) && !isTaintedByWeb && approval.riskLevel != .destructive
+        let showMiddle = Self.shouldShowAllowForTurn(for: approval)
         let stacked = showMiddle && Self.shouldStackThreeButtonLayout(for: dynamicTypeSize)
 
         if stacked {

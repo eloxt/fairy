@@ -70,8 +70,14 @@ public final class ReadOnlyWebViewFallback: BrowserDriverBackend, @unchecked Sen
         await core.bumpSessionEpoch()
     }
 
+    public func activateBrowserWindow() async {}
+
     public func shutdown() async {
         await core.shutdown()
+    }
+
+    internal func evaluateNavigationPolicyForTesting(url: URL?, isMainFrame: Bool) async -> Bool {
+        await core.evaluateNavigationPolicy(url: url, isMainFrame: isMainFrame)
     }
 
     public nonisolated func terminateProcessGroupSynchronously(gracePeriod: TimeInterval = 0.2) {
@@ -102,9 +108,27 @@ private extension MainActor {
 private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
     private let dnsResolver: BrowserSSRFGuard.DNSResolver?
     private var webView: WKWebView?
+    private var compiledSSRFContentRuleList: WKContentRuleList?
     private var pendingNavigation: CheckedContinuation<Void, Error>?
     private var lastURL: String = ""
     private var sessionEpoch: Int = 1
+
+    private static let ssrfSubresourceBlockRulesJSON = #"""
+    [
+      {
+        "trigger": { "url-filter": "^file:" },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": { "url-filter": "^https?://(localhost|127\\.[0-9]+\\.[0-9]+\\.[0-9]+|0\\.0\\.0\\.0|\\[::1?\\]|10\\.[0-9]+\\.[0-9]+\\.[0-9]+|192\\.168\\.[0-9]+\\.[0-9]+|169\\.254\\.[0-9]+\\.[0-9]+|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+|100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\.[0-9]+\\.[0-9]+|[^/]*\\.(local|internal|localhost))(:[0-9]+)?(/|$)" },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": { "url-filter": "^https?://\\[?(fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe[89ab][0-9a-f]|fec[0-9a-f]|ff[0-9a-f]{2}|::ffff:|64:ff9b:|2002:|2001:0?:)" },
+        "action": { "type": "block" }
+      }
+    ]
+    """#
 
     init(dnsResolver: BrowserSSRFGuard.DNSResolver?) {
         self.dnsResolver = dnsResolver
@@ -129,27 +153,57 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
         lastURL = ""
     }
 
-    private func ensureWebView() -> WKWebView {
+    private func ensureWebView() async -> WKWebView {
         if let existing = webView {
             return existing
         }
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.isFraudulentWebsiteWarningEnabled = true
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        if compiledSSRFContentRuleList == nil {
+            compiledSSRFContentRuleList = await compileSSRFContentRuleList()
+        }
+        if let ruleList = compiledSSRFContentRuleList {
+            config.userContentController.add(ruleList)
+        }
+
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 860), configuration: config)
         view.navigationDelegate = self
         self.webView = view
         return view
     }
 
+    private func compileSSRFContentRuleList() async -> WKContentRuleList? {
+        await withCheckedContinuation { cont in
+            WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: "com.eloxt.fairy.readonly.ssrf.v1",
+                encodedContentRuleList: Self.ssrfSubresourceBlockRulesJSON
+            ) { list, _ in
+                cont.resume(returning: list)
+            }
+        }
+    }
+
     func executeReadOnly(_ request: WSToolInvokePayload) async -> WSToolResultPayload {
+        if let requestedEpoch = request.effectiveSessionEpoch,
+           requestedEpoch < sessionEpoch
+        {
+            return .failure(
+                for: request,
+                code: "EPOCH_STALE",
+                message: "Browser session epoch \(requestedEpoch) is stale (current epoch \(sessionEpoch)); human takeover occurred."
+            )
+        }
+
         let tool = request.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             switch tool {
             case "browser_navigate":
                 let rawURL = request.arguments?["url"]?.stringValue ?? ""
-                let safeURL = try BrowserSSRFGuard.validateURLString(rawURL, resolveDNS: true, dnsResolver: dnsResolver)
-                let view = ensureWebView()
+                let safeURL = try await BrowserSSRFGuard.validateURLStringAsync(rawURL, resolveDNS: true, dnsResolver: dnsResolver)
+                let view = await ensureWebView()
                 try await load(url: safeURL, in: view)
                 lastURL = view.url?.absoluteString ?? safeURL.absoluteString
                 return try await buildSnapshotResult(
@@ -161,7 +215,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                 )
 
             case "browser_snapshot":
-                let view = ensureWebView()
+                let view = await ensureWebView()
                 let maxLines = request.arguments?["max_lines"]?.intValue ?? BrowserAXSnapshotBuilder.defaultMaxLines
                 let startLine = request.arguments?["start_line"]?.intValue ?? 1
                 let interactiveOnly = request.arguments?["interactive_only"]?.boolValue ?? false
@@ -174,7 +228,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                 )
 
             case "browser_screenshot":
-                let view = ensureWebView()
+                let view = await ensureWebView()
                 let snapConfig = WKSnapshotConfiguration()
                 snapConfig.rect = view.bounds
                 let image = try await view.takeSnapshot(configuration: snapConfig)
@@ -211,7 +265,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                 )
 
             case "browser_scroll":
-                let view = ensureWebView()
+                let view = await ensureWebView()
                 let direction = (request.arguments?["direction"]?.stringValue ?? "down").lowercased()
                 let amount = max(50, min(4000, Int(request.arguments?["amount"]?.intValue ?? 600)))
                 var dx = 0
@@ -278,10 +332,16 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                 else if (tag === 'img') role = 'img';
                 else if (tag === 'li') role = 'listitem';
                 const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('placeholder') || '').trim();
-                const value = ('value' in el && typeof el.value === 'string') ? el.value.trim() : '';
+                const inputType = (el.type || '').toLowerCase();
+                const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                const acTokens = ac.split(/\\s+/).filter(Boolean);
+                const sensitiveTokens = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp'];
+                const isProtected = inputType === 'password' || acTokens.some(t => sensitiveTokens.includes(t));
+                const rawValue = ('value' in el && typeof el.value === 'string') ? el.value.trim() : '';
+                const value = isProtected ? (rawValue ? '[redacted]' : '') : rawValue;
                 if (!text && !value) continue;
                 idx += 1;
-                out.push({ id: String(idx), role: role, name: text.slice(0, 160), value: value.slice(0, 100) });
+                out.push({ id: String(idx), role: role, name: text.slice(0, 160), value: value.slice(0, 100), isProtected: isProtected });
             }
             return JSON.stringify({
                 url: String(window.location.href || ''),
@@ -304,7 +364,8 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                     nodeId: item["id"]?.stringValue ?? UUID().uuidString,
                     role: item["role"]?.stringValue ?? "statictext",
                     name: item["name"]?.stringValue ?? "",
-                    value: item["value"]?.stringValue
+                    value: item["value"]?.stringValue,
+                    isProtected: item["isProtected"]?.boolValue ?? false
                 ))
             }
         }
@@ -348,32 +409,47 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
         )
     }
 
-    // MARK: - WKNavigationDelegate (SSRF Redirect Gate)
+    // MARK: - WKNavigationDelegate (SSRF Redirect & Subframe Gate)
+
+    func evaluateNavigationPolicy(url: URL?, isMainFrame: Bool) async -> Bool {
+        guard let url else {
+            if isMainFrame {
+                failPendingNavigation(BrowserSSRFError.invalidURL(""))
+            }
+            return false
+        }
+        if url.absoluteString == "about:blank" {
+            return true
+        }
+        do {
+            try await BrowserSSRFGuard.validateURLAsync(url, resolveDNS: true, dnsResolver: dnsResolver)
+            return true
+        } catch {
+            if isMainFrame {
+                failPendingNavigation(error)
+            }
+            return false
+        }
+    }
 
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
     ) {
-        guard navigationAction.targetFrame?.isMainFrame != false else {
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame != false
+        let url = navigationAction.request.url
+        if let url, url.absoluteString == "about:blank" {
             decisionHandler(.allow)
             return
         }
-        guard let url = navigationAction.request.url else {
-            decisionHandler(.cancel)
-            failPendingNavigation(BrowserSSRFError.invalidURL(""))
-            return
-        }
-        if url.absoluteString == "about:blank" {
-            decisionHandler(.allow)
-            return
-        }
-        do {
-            try BrowserSSRFGuard.validateURL(url, resolveDNS: true, dnsResolver: dnsResolver)
-            decisionHandler(.allow)
-        } catch {
-            decisionHandler(.cancel)
-            failPendingNavigation(error)
+        Task { @MainActor [weak self] in
+            guard let self else {
+                decisionHandler(.cancel)
+                return
+            }
+            let allowed = await self.evaluateNavigationPolicy(url: url, isMainFrame: isMainFrame)
+            decisionHandler(allowed ? .allow : .cancel)
         }
     }
 

@@ -52,6 +52,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
 
     private struct ActiveCallEntry {
         let token: UUID
+        let toolName: String
         let approvalID: String?
         let task: Task<WSToolResultPayload, Never>
     }
@@ -61,11 +62,13 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     private let openResourceTool: OpenResourceTool
     private let fileTools: FileTools
     private let shellConfig: ShellToolManagerConfig
+    private let onBrowserToolActivityChanged: (@Sendable (Bool) -> Void)?
     public let shellManager: ShellToolManager
     public let browserBackend: (any BrowserDriverBackend)?
     public let readOnlyBrowserFallback: (any BrowserDriverBackend)?
 
     private var activeCalls: [String: ActiveCallEntry] = [:]
+    private var activeBrowserCallCount: Int = 0
     private var preCanceledCallIDs: [String: Date] = [:]
     private var preCanceledApprovalIDs: [String: Date] = [:]
 
@@ -76,7 +79,8 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         workspaceOpener: any ClientToolsWorkspaceOpener = NativeWorkspaceResourceOpener(),
         shellConfig: ShellToolManagerConfig = ShellToolManagerConfig(),
         browserBackend: (any BrowserDriverBackend)? = nil,
-        readOnlyBrowserFallback: (any BrowserDriverBackend)? = nil
+        readOnlyBrowserFallback: (any BrowserDriverBackend)? = nil,
+        onBrowserToolActivityChanged: (@Sendable (Bool) -> Void)? = nil
     ) {
         self.policyProvider = policyProvider
         self.screenClipboardTools = ScreenClipboardTools(
@@ -86,6 +90,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         self.openResourceTool = OpenResourceTool(opener: workspaceOpener)
         self.fileTools = FileTools()
         self.shellConfig = shellConfig
+        self.onBrowserToolActivityChanged = onBrowserToolActivityChanged
         self.shellManager = ShellToolManager(config: shellConfig)
         self.browserBackend = browserBackend
         self.readOnlyBrowserFallback = readOnlyBrowserFallback
@@ -146,8 +151,22 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             return result
         }
 
+        let trimmedTool = request.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isBrowserTool = trimmedTool.hasPrefix("browser_")
+        if isBrowserTool {
+            activeBrowserCallCount += 1
+            if activeBrowserCallCount == 1 {
+                onBrowserToolActivityChanged?(true)
+            }
+        }
+
         if !callID.isEmpty {
-            activeCalls[callID] = ActiveCallEntry(token: executionToken, approvalID: request.approvalID, task: task)
+            activeCalls[callID] = ActiveCallEntry(
+                token: executionToken,
+                toolName: trimmedTool,
+                approvalID: request.approvalID,
+                task: task
+            )
         }
 
         let result = await withTaskCancellationHandler {
@@ -158,6 +177,12 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
 
         if !callID.isEmpty, activeCalls[callID]?.token == executionToken {
             activeCalls.removeValue(forKey: callID)
+        }
+        if isBrowserTool && activeBrowserCallCount > 0 {
+            activeBrowserCallCount -= 1
+            if activeBrowserCallCount == 0 {
+                onBrowserToolActivityChanged?(false)
+            }
         }
         return result
     }
@@ -194,11 +219,35 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await shellManager.shutdownAll()
     }
 
+    /// Cancels all in-flight `browser_*` tool calls immediately (e.g. when human clicks "Take Over").
+    public func cancelBrowserCalls() async {
+        for (_, entry) in activeCalls where entry.toolName.hasPrefix("browser_") {
+            entry.task.cancel()
+        }
+    }
+
+    /// Shuts down active browser calls and terminates running browser engines without tearing down the daemon.
+    public func shutdownBrowserSession() async {
+        await cancelBrowserCalls()
+        await browserBackend?.shutdown()
+        await readOnlyBrowserFallback?.shutdown()
+    }
+
+    /// Brings the active controlled browser window/tab to the foreground.
+    public func activateBrowserWindow() async {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        await activeBrowserBackend(for: policy)?.activateBrowserWindow()
+    }
+
     /// Shuts down all active tool invocations AND kills every foreground and background shell session
     /// as well as any spawned browser engine process group.
     public func shutdown() async {
         let entries = Array(activeCalls.values)
         activeCalls.removeAll()
+        if activeBrowserCallCount > 0 {
+            activeBrowserCallCount = 0
+            onBrowserToolActivityChanged?(false)
+        }
         preCanceledCallIDs.removeAll()
         preCanceledApprovalIDs.removeAll()
         for entry in entries {
@@ -249,10 +298,10 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     }
 
     private func activeBrowserBackend(for policy: LocalToolsRuntimePolicy) -> (any BrowserDriverBackend)? {
-        if policy.browserMode == BrowserModeID.readOnlyFallback || !policy.browserRuntimeInstalled {
-            return readOnlyBrowserFallback ?? browserBackend
+        if policy.browserMode == BrowserModeID.systemChromium || policy.browserMode == BrowserModeID.managedCfT {
+            return browserBackend ?? readOnlyBrowserFallback
         }
-        return browserBackend ?? readOnlyBrowserFallback
+        return readOnlyBrowserFallback ?? browserBackend
     }
 
     private func recordPreCancelTombstone(callID: String, approvalID: String) {

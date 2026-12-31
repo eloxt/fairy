@@ -10,6 +10,7 @@ public struct BrowserHandoffCardView: View {
     public let l10n: LanguageCoordinator
     public let isSubmitting: Bool
     public let inlineError: String?
+    public let onOpenBrowserWindow: (() -> Void)?
     public let onResume: () -> Void
     public let onCancel: () -> Void
 
@@ -18,6 +19,7 @@ public struct BrowserHandoffCardView: View {
         l10n: LanguageCoordinator,
         isSubmitting: Bool = false,
         inlineError: String? = nil,
+        onOpenBrowserWindow: (() -> Void)? = nil,
         onResume: @escaping () -> Void = {},
         onCancel: @escaping () -> Void = {}
     ) {
@@ -25,6 +27,7 @@ public struct BrowserHandoffCardView: View {
         self.l10n = l10n
         self.isSubmitting = isSubmitting
         self.inlineError = inlineError
+        self.onOpenBrowserWindow = onOpenBrowserWindow
         self.onResume = onResume
         self.onCancel = onCancel
     }
@@ -111,19 +114,53 @@ public struct BrowserHandoffCardView: View {
             }
 
             HStack(spacing: 8) {
+                if let onOpenBrowserWindow {
+                    Button {
+                        guard !isSubmitting else { return }
+                        onOpenBrowserWindow()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "macwindow")
+                                .font(.system(size: 11, weight: .medium))
+                            Text(l10n.localized("browser.handoff.action.open_window"))
+                                .font(FairyTheme.Typography.caption12Medium)
+                        }
+                        .foregroundStyle(FairyTheme.inkSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isSubmitting)
+                }
+
                 if isSubmitting {
                     ProgressView()
                         .controlSize(.small)
                 }
 
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
 
-                Button(l10n.localized("browser.handoff.action.cancel")) {
+                Button {
                     guard !isSubmitting else { return }
                     onCancel()
+                } label: {
+                    Text(l10n.localized("browser.handoff.action.cancel"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                        )
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(.plain)
                 .disabled(isSubmitting)
 
                 Button {
@@ -131,11 +168,18 @@ public struct BrowserHandoffCardView: View {
                     onResume()
                 } label: {
                     Text(l10n.localized("browser.handoff.action.resume"))
-                        .fairyProminentButtonLabel(isDestructive: false)
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(
+                            isSubmitting ? FairyTheme.disabledButtonForeground : FairyTheme.accentText
+                        )
+                        .padding(.horizontal, 12)
+                        .frame(height: 26)
+                        .background(
+                            isSubmitting ? FairyTheme.disabledButtonBackground : FairyTheme.accentPrimary,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(isSubmitting ? FairyTheme.disabledButtonBackground : FairyTheme.accentPrimary)
+                .buttonStyle(.plain)
                 .disabled(isSubmitting)
             }
         }

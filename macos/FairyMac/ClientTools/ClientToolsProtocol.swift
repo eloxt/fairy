@@ -400,6 +400,7 @@ public struct WSToolInvokePayload: Sendable, Codable, Equatable {
     public let arguments: JSONValue?
     public let timeoutMs: Int?
     public let permissionMode: ClientPermissionMode?
+    public let sessionEpoch: Int?
 
     enum CodingKeys: String, CodingKey {
         case callID = "call_id"
@@ -413,6 +414,7 @@ public struct WSToolInvokePayload: Sendable, Codable, Equatable {
         case arguments
         case timeoutMs = "timeout_ms"
         case permissionMode = "permission_mode"
+        case sessionEpoch = "session_epoch"
     }
 
     public init(
@@ -426,7 +428,8 @@ public struct WSToolInvokePayload: Sendable, Codable, Equatable {
         expectedHash: String? = nil,
         arguments: JSONValue? = nil,
         timeoutMs: Int? = nil,
-        permissionMode: ClientPermissionMode? = nil
+        permissionMode: ClientPermissionMode? = nil,
+        sessionEpoch: Int? = nil
     ) {
         self.callID = callID
         self.approvalID = approvalID
@@ -439,6 +442,7 @@ public struct WSToolInvokePayload: Sendable, Codable, Equatable {
         self.arguments = arguments
         self.timeoutMs = timeoutMs
         self.permissionMode = permissionMode
+        self.sessionEpoch = sessionEpoch
     }
 
     public init(from decoder: any Decoder) throws {
@@ -454,6 +458,19 @@ public struct WSToolInvokePayload: Sendable, Codable, Equatable {
         self.arguments = try c.decodeIfPresent(JSONValue.self, forKey: .arguments)
         self.timeoutMs = try c.decodeIfPresent(Int.self, forKey: .timeoutMs)
         self.permissionMode = try c.decodeIfPresent(ClientPermissionMode.self, forKey: .permissionMode)
+        self.sessionEpoch = try c.decodeIfPresent(Int.self, forKey: .sessionEpoch)
+    }
+
+    /// Resolves the authoritative browser `session_epoch` from the top-level WS invoke field
+    /// first, falling back to `arguments["session_epoch"]` when present.
+    public var effectiveSessionEpoch: Int? {
+        if let sessionEpoch {
+            return sessionEpoch
+        }
+        if let argEpoch = arguments?["session_epoch"]?.intValue {
+            return Int(argEpoch)
+        }
+        return nil
     }
 
     public var isDryRunDiff: Bool {

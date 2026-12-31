@@ -141,6 +141,7 @@ public final class BrowserHandoffBarController {
     private var panel: NSPanel?
     private var hostingView: NSHostingView<BrowserHandoffBarView>?
     private var currentMode: BrowserHandoffBarMode?
+    private nonisolated(unsafe) var screenParametersObserver: NSObjectProtocol?
 
     public var onTakeOver: (() -> Void)?
     public var onResume: ((String) -> Void)?
@@ -150,6 +151,12 @@ public final class BrowserHandoffBarController {
         self.l10n = l10n
     }
 
+    deinit {
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
     public var isVisible: Bool {
         panel?.isVisible ?? false
     }
@@ -157,9 +164,11 @@ public final class BrowserHandoffBarController {
     public func show(mode: BrowserHandoffBarMode) {
         currentMode = mode
         let view = makeView(for: mode)
+        installScreenParametersObserverIfNeeded()
 
         if let existingPanel = panel, let existingHost = hostingView {
             existingHost.rootView = view
+            repositionPanel(existingPanel)
             existingPanel.orderFront(nil)
             return
         }
@@ -184,12 +193,7 @@ public final class BrowserHandoffBarController {
         host.frame = NSRect(origin: .zero, size: barSize)
         newPanel.contentView = host
 
-        if let screen = NSScreen.main ?? NSScreen.screens.first {
-            let visible = screen.visibleFrame
-            let x = visible.midX - (barSize.width / 2.0)
-            let y = visible.maxY - barSize.height - 10.0
-            newPanel.setFrameOrigin(NSPoint(x: x, y: y))
-        }
+        repositionPanel(newPanel)
 
         self.panel = newPanel
         self.hostingView = host
@@ -198,9 +202,38 @@ public final class BrowserHandoffBarController {
 
     public func hide() {
         currentMode = nil
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParametersObserver = nil
+        }
         panel?.orderOut(nil)
         panel = nil
         hostingView = nil
+    }
+
+    private func installScreenParametersObserverIfNeeded() {
+        guard screenParametersObserver == nil else { return }
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.panel else { return }
+                self.repositionPanel(panel)
+            }
+        }
+    }
+
+    private func repositionPanel(_ targetPanel: NSPanel) {
+        guard let screen = NSApp.keyWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first else {
+            return
+        }
+        let visible = screen.visibleFrame
+        let barSize = targetPanel.frame.size
+        let x = visible.midX - (barSize.width / 2.0)
+        let y = visible.maxY - barSize.height - 10.0
+        targetPanel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
     private func makeView(for mode: BrowserHandoffBarMode) -> BrowserHandoffBarView {

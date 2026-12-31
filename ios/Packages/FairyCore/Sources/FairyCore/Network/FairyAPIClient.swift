@@ -494,13 +494,20 @@ public final class FairyAPIClient: Sendable {
         )
     }
 
+    /// Strictly allowed raster image MIME types for ephemeral login QR previews (blocks SVG/HTML).
+    private static let allowedBrowserQRImageMIMETypes: Set<String> = [
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    ]
+
     /// Fetches an ephemeral, memory-only login QR preview frame for a waiting `login` browser handoff.
     /// Uses `Cache-Control: no-store` and `.reloadIgnoringLocalAndRemoteCacheData`; never writes to `URLCache` or disk.
     public func fetchBrowserHandoffQRImageData(id: String) async throws -> Data {
         let escapedID = try escapePathSegment(id)
         let url = try Self.makeEndpointURL(baseURL: baseURL, path: "/v1/browser-handoffs/\(escapedID)/qr")
         let response = try await executeWithAuthRetry(authenticated: true) { token in
-            var headers = self.baseHeaders(accessToken: token, accept: "image/jpeg, image/png, */*")
+            var headers = self.baseHeaders(accessToken: token, accept: "image/jpeg, image/png, image/webp")
             headers["Cache-Control"] = "no-store, no-cache, max-age=0"
             headers["Pragma"] = "no-cache"
             let req = HTTPRequest(method: "GET", url: url, headers: headers, timeoutInterval: 20)
@@ -516,7 +523,7 @@ public final class FairyAPIClient: Sendable {
             .first?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
-        guard mimeType.hasPrefix("image/"), !response.body.isEmpty else {
+        guard Self.allowedBrowserQRImageMIMETypes.contains(mimeType), !response.body.isEmpty else {
             throw FairyAPIError.decodingError("Invalid browser QR preview response (Content-Type: \(rawContentType))")
         }
         return response.body

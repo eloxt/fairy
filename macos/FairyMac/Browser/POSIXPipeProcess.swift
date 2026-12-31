@@ -29,15 +29,28 @@ public enum POSIXPipeProcessError: Error, Sendable, LocalizedError {
 /// Manages a Chromium-family child process launched via `posix_spawn` with:
 /// - Inherited FD 3 (`--remote-debugging-pipe` child read end, parent writes commands)
 /// - Inherited FD 4 (`--remote-debugging-pipe` child write end, parent reads responses/events)
-/// - Isolated process group (`POSIX_SPAWN_SETPGROUP`, `pgid == pid`) so `terminateProcessGroupSynchronously`
-///   can reap the entire browser tree (`kill(-pid, SIGTERM)` -> grace -> `SIGKILL`) with zero orphan helpers.
+/// - Child-side descriptors duplicated to `>= 5` (`F_DUPFD_CLOEXEC`) before `posix_spawn` +
+///   `POSIX_SPAWN_CLOEXEC_DEFAULT` so low FDs (0/1/2/3/4) are never clobbered or leaked.
+/// - `F_SETNOSIGPIPE` passed by integer value `Int32(1)` + process-wide `SIGPIPE` ignore.
+/// - Reference-counted FD lifecycle with a wakeup pipe and `poll()` so `terminateProcessGroupSynchronously`
+///   never closes descriptors concurrently with in-flight `readChunk` / `writeAll` calls.
+/// - Isolated process group (`POSIX_SPAWN_SETPGROUP`, `pgid == pid`) so termination reaps the
+///   entire browser tree (`kill(-pid, SIGTERM)` -> grace -> `SIGKILL`) with zero orphan helpers.
 /// - Zero open TCP localhost ports (no `--remote-debugging-port`).
 public final class POSIXPipeProcess: @unchecked Sendable {
+    private static let installSigPipeIgnoreOnce: Void = {
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    }()
+
     private struct State {
         var pid: pid_t = 0
         var parentWriteFD: Int32 = -1 // Connected to child FD 3
         var parentReadFD: Int32 = -1  // Connected to child FD 4
-        var terminated: Bool = false
+        var wakeupReadFD: Int32 = -1
+        var wakeupWriteFD: Int32 = -1
+        var activeWriteOps: Int = 0
+        var activeReadOps: Int = 0
+        var closing: Bool = false
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -46,75 +59,113 @@ public final class POSIXPipeProcess: @unchecked Sendable {
     public let arguments: [String]
 
     public init(executablePath: String, arguments: [String]) throws {
+        _ = Self.installSigPipeIgnoreOnce
         self.executablePath = executablePath
         self.arguments = arguments
 
         var toChildPipe: [Int32] = [-1, -1]   // [0] = child reads (FD 3), [1] = parent writes
         var fromChildPipe: [Int32] = [-1, -1] // [0] = parent reads, [1] = child writes (FD 4)
+        var wakeupPipe: [Int32] = [-1, -1]    // [0] = poll wakeup read, [1] = wakeup write
+
+        func closeIfValid(_ fd: inout Int32) {
+            if fd >= 0 {
+                Darwin.close(fd)
+                fd = -1
+            }
+        }
+
+        var highChildRead: Int32 = -1
+        var highChildWrite: Int32 = -1
+
+        func cleanupAllPipes() {
+            closeIfValid(&toChildPipe[0])
+            closeIfValid(&toChildPipe[1])
+            closeIfValid(&fromChildPipe[0])
+            closeIfValid(&fromChildPipe[1])
+            closeIfValid(&wakeupPipe[0])
+            closeIfValid(&wakeupPipe[1])
+            closeIfValid(&highChildRead)
+            closeIfValid(&highChildWrite)
+        }
 
         guard Darwin.pipe(&toChildPipe) == 0 else {
             throw POSIXPipeProcessError.pipeCreationFailed(errno)
         }
         guard Darwin.pipe(&fromChildPipe) == 0 else {
             let err = errno
-            Darwin.close(toChildPipe[0])
-            Darwin.close(toChildPipe[1])
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.pipeCreationFailed(err)
+        }
+        guard Darwin.pipe(&wakeupPipe) == 0 else {
+            let err = errno
+            cleanupAllPipes()
             throw POSIXPipeProcessError.pipeCreationFailed(err)
         }
 
-        // Prevent parent pipe ends from leaking into the child process.
-        _ = fcntl(toChildPipe[1], F_SETFD, FD_CLOEXEC)
-        _ = fcntl(fromChildPipe[0], F_SETFD, FD_CLOEXEC)
-        // Prevent SIGPIPE crashes if the child exits while parent writes.
-        var noSigPipe: Int32 = 1
-        _ = fcntl(toChildPipe[1], F_SETNOSIGPIPE, &noSigPipe)
+        // Set FD_CLOEXEC on all pipe descriptors immediately.
+        for fd in [toChildPipe[0], toChildPipe[1], fromChildPipe[0], fromChildPipe[1], wakeupPipe[0], wakeupPipe[1]] {
+            if fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 {
+                let err = errno
+                cleanupAllPipes()
+                throw POSIXPipeProcessError.pipeCreationFailed(err)
+            }
+        }
+
+        // Pass integer value Int32(1) to F_SETNOSIGPIPE (NEVER a pointer) and verify return code.
+        if fcntl(toChildPipe[1], F_SETNOSIGPIPE, Int32(1)) == -1 {
+            let err = errno
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.pipeCreationFailed(err)
+        }
+        _ = fcntl(wakeupPipe[1], F_SETNOSIGPIPE, Int32(1))
+
+        // Configure wakeup pipe and parentReadFD non-blocking so poll()-driven reads never stall on close.
+        for fd in [fromChildPipe[0], wakeupPipe[0], wakeupPipe[1]] {
+            let currentFlags = fcntl(fd, F_GETFL, Int32(0))
+            if currentFlags == -1 || fcntl(fd, F_SETFL, currentFlags | O_NONBLOCK) == -1 {
+                let err = errno
+                cleanupAllPipes()
+                throw POSIXPipeProcessError.pipeCreationFailed(err)
+            }
+        }
+
+        // Relocate child-side pipe ends to FDs >= 5 with CLOEXEC before spawning so dup2(->3/4)
+        // can never collide with or clobber stdin(0)/stdout(1)/stderr(2)/FD 3/FD 4.
+        highChildRead = fcntl(toChildPipe[0], F_DUPFD_CLOEXEC, Int32(5))
+        if highChildRead < 0 {
+            let err = errno
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.pipeCreationFailed(err)
+        }
+        closeIfValid(&toChildPipe[0])
+
+        highChildWrite = fcntl(fromChildPipe[1], F_DUPFD_CLOEXEC, Int32(5))
+        if highChildWrite < 0 {
+            let err = errno
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.pipeCreationFailed(err)
+        }
+        closeIfValid(&fromChildPipe[1])
 
         var fileActions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fileActions)
         defer { posix_spawn_file_actions_destroy(&fileActions) }
 
-        // Map pipes safely to child FD 3 (read) and FD 4 (write), handling any FD collision.
-        let childReadSrc = toChildPipe[0]
-        let childWriteSrc = fromChildPipe[1]
-
-        // Close parent ends in child explicitly as belt-and-suspenders alongside FD_CLOEXEC.
-        posix_spawn_file_actions_addclose(&fileActions, toChildPipe[1])
-        posix_spawn_file_actions_addclose(&fileActions, fromChildPipe[0])
-
-        // Redirect child stdin/stdout/stderr to /dev/null so browser logs never block stdio pipes.
+        // Redirect child stdin/stdout/stderr to /dev/null first, then map high child ends to FD 3 & FD 4.
         posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
         posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
-
-        if childReadSrc == 4 && childWriteSrc == 3 {
-            // Rare swap case: move FD 4 to a temporary high FD first.
-            let tempFD: Int32 = 99
-            posix_spawn_file_actions_adddup2(&fileActions, childReadSrc, tempFD)
-            posix_spawn_file_actions_adddup2(&fileActions, childWriteSrc, 4)
-            posix_spawn_file_actions_adddup2(&fileActions, tempFD, 3)
-            posix_spawn_file_actions_addclose(&fileActions, tempFD)
-        } else if childWriteSrc == 3 {
-            posix_spawn_file_actions_adddup2(&fileActions, childWriteSrc, 4)
-            posix_spawn_file_actions_adddup2(&fileActions, childReadSrc, 3)
-            if childReadSrc != 3 && childReadSrc != 4 {
-                posix_spawn_file_actions_addclose(&fileActions, childReadSrc)
-            }
-        } else {
-            posix_spawn_file_actions_adddup2(&fileActions, childReadSrc, 3)
-            posix_spawn_file_actions_adddup2(&fileActions, childWriteSrc, 4)
-            if childReadSrc != 3 && childReadSrc != 4 {
-                posix_spawn_file_actions_addclose(&fileActions, childReadSrc)
-            }
-            if childWriteSrc != 3 && childWriteSrc != 4 {
-                posix_spawn_file_actions_addclose(&fileActions, childWriteSrc)
-            }
-        }
+        posix_spawn_file_actions_adddup2(&fileActions, highChildRead, 3)
+        posix_spawn_file_actions_adddup2(&fileActions, highChildWrite, 4)
+        posix_spawn_file_actions_addclose(&fileActions, highChildRead)
+        posix_spawn_file_actions_addclose(&fileActions, highChildWrite)
 
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
 
-        let flags: Int16 = Int16(POSIX_SPAWN_SETPGROUP)
+        // Isolate child process group AND close all descriptors not explicitly acted upon by fileActions.
+        let flags: Int16 = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
         posix_spawnattr_setflags(&attr, flags)
         posix_spawnattr_setpgroup(&attr, 0)
 
@@ -137,24 +188,27 @@ public final class POSIXPipeProcess: @unchecked Sendable {
             environ
         )
 
-        // Parent closes child-side FDs unconditionally.
-        Darwin.close(toChildPipe[0])
-        Darwin.close(fromChildPipe[1])
+        // Parent closes relocated child-side descriptors unconditionally.
+        closeIfValid(&highChildRead)
+        closeIfValid(&highChildWrite)
 
         guard spawnStatus == 0, childPID > 0 else {
-            Darwin.close(toChildPipe[1])
-            Darwin.close(fromChildPipe[0])
+            cleanupAllPipes()
             throw POSIXPipeProcessError.spawnFailed(spawnStatus)
         }
 
         let spawnedPID = childPID
         let parentWriteFD = toChildPipe[1]
         let parentReadFD = fromChildPipe[0]
+        let wakeupReadFD = wakeupPipe[0]
+        let wakeupWriteFD = wakeupPipe[1]
         self.state.withLock { s in
             s.pid = spawnedPID
             s.parentWriteFD = parentWriteFD
             s.parentReadFD = parentReadFD
-            s.terminated = false
+            s.wakeupReadFD = wakeupReadFD
+            s.wakeupWriteFD = wakeupWriteFD
+            s.closing = false
         }
     }
 
@@ -168,27 +222,43 @@ public final class POSIXPipeProcess: @unchecked Sendable {
 
     public var isRunning: Bool {
         let currentPID = state.withLock { s -> pid_t in
-            guard !s.terminated, s.pid > 0 else { return 0 }
+            guard !s.closing, s.pid > 0 else { return 0 }
             return s.pid
         }
         guard currentPID > 0 else { return false }
         var status: Int32 = 0
         let waited = waitpid(currentPID, &status, WNOHANG)
         if waited == currentPID {
-            markTerminatedAndCloseFDs()
+            markTerminatedAndRequestClose()
             return false
         }
         return kill(currentPID, 0) == 0
     }
 
-    /// Writes all bytes to the child's FD 3 pipe synchronously.
+    /// Writes all bytes to the child's FD 3 pipe synchronously with refcounted FD protection.
     public func writeAll(_ data: Data) throws {
-        let fd = state.withLock { s -> Int32 in
-            guard !s.terminated else { return -1 }
+        let fd: Int32 = state.withLock { s in
+            guard !s.closing, s.parentWriteFD >= 0 else { return -1 }
+            s.activeWriteOps += 1
             return s.parentWriteFD
         }
         guard fd >= 0 else {
             throw POSIXPipeProcessError.processNotRunning
+        }
+
+        defer {
+            let fdToClose: Int32 = state.withLock { s in
+                s.activeWriteOps -= 1
+                if s.closing && s.activeWriteOps == 0 && s.parentWriteFD >= 0 {
+                    let closingFD = s.parentWriteFD
+                    s.parentWriteFD = -1
+                    return closingFD
+                }
+                return -1
+            }
+            if fdToClose >= 0 {
+                Darwin.close(fdToClose)
+            }
         }
 
         try data.withUnsafeBytes { rawBuf in
@@ -196,6 +266,9 @@ public final class POSIXPipeProcess: @unchecked Sendable {
             var offset = 0
             let total = rawBuf.count
             while offset < total {
+                if state.withLock({ $0.closing }) {
+                    throw POSIXPipeProcessError.processNotRunning
+                }
                 let written = Darwin.write(fd, base.advanced(by: offset), total - offset)
                 if written > 0 {
                     offset += written
@@ -210,48 +283,94 @@ public final class POSIXPipeProcess: @unchecked Sendable {
         }
     }
 
-    /// Reads up to `maxBytes` from the child's FD 4 pipe. Returns empty `Data` on EOF.
+    /// Reads up to `maxBytes` from the child's FD 4 pipe using `poll()` with a wakeup pipe
+    /// so concurrent termination wakes cleanly without racing `close(fd)`. Returns empty `Data` on EOF/close.
     public func readChunk(maxBytes: Int = 65_536) throws -> Data {
-        let fd = state.withLock { s -> Int32 in
-            guard !s.terminated else { return -1 }
-            return s.parentReadFD
+        let pair: (readFD: Int32, wakeFD: Int32) = state.withLock { s in
+            guard !s.closing, s.parentReadFD >= 0, s.wakeupReadFD >= 0 else { return (-1, -1) }
+            s.activeReadOps += 1
+            return (s.parentReadFD, s.wakeupReadFD)
         }
-        guard fd >= 0 else {
+        guard pair.readFD >= 0, pair.wakeFD >= 0 else {
             return Data()
+        }
+
+        defer {
+            let toClose: (Int32, Int32) = state.withLock { s in
+                s.activeReadOps -= 1
+                if s.closing && s.activeReadOps == 0 {
+                    let r = s.parentReadFD
+                    let w = s.wakeupReadFD
+                    s.parentReadFD = -1
+                    s.wakeupReadFD = -1
+                    return (r, w)
+                }
+                return (-1, -1)
+            }
+            if toClose.0 >= 0 { Darwin.close(toClose.0) }
+            if toClose.1 >= 0 { Darwin.close(toClose.1) }
         }
 
         var buffer = [UInt8](repeating: 0, count: max(1024, maxBytes))
         while true {
-            let count = Darwin.read(fd, &buffer, buffer.count)
-            if count > 0 {
-                return Data(buffer[0..<count])
-            } else if count == 0 {
+            if state.withLock({ $0.closing }) {
                 return Data()
-            } else {
+            }
+
+            var fds = [
+                pollfd(fd: pair.readFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: pair.wakeFD, events: Int16(POLLIN), revents: 0),
+            ]
+            let pollResult = Darwin.poll(&fds, nfds_t(fds.count), -1)
+            if pollResult < 0 {
                 let err = errno
                 if err == EINTR { continue }
-                if err == EBADF { return Data() }
                 throw POSIXPipeProcessError.readFailed(err)
+            }
+
+            // Termination wakeup signaled -> exit cleanly with EOF.
+            if (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return Data()
+            }
+
+            if (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+                let count = Darwin.read(pair.readFD, &buffer, buffer.count)
+                if count > 0 {
+                    return Data(buffer[0..<count])
+                } else if count == 0 {
+                    return Data()
+                } else {
+                    let err = errno
+                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
+                    if err == EBADF { return Data() }
+                    throw POSIXPipeProcessError.readFailed(err)
+                }
+            }
+
+            if (fds[0].revents & Int16(POLLNVAL)) != 0 {
+                return Data()
             }
         }
     }
 
-    /// Closes FDs and synchronously terminates the entire child process group (`SIGTERM` -> grace -> `SIGKILL`).
+    /// Signals wakeup pipe, releases unused FDs safely (deferring busy FDs to their owning I/O call),
+    /// and synchronously terminates the entire child process group (`SIGTERM` -> grace -> `SIGKILL`).
     public func terminateProcessGroupSynchronously(gracePeriod: TimeInterval = 0.25) {
-        let snapshot: (pid: pid_t, writeFD: Int32, readFD: Int32) = state.withLock { s in
-            let out = (s.pid, s.parentWriteFD, s.parentReadFD)
-            s.parentWriteFD = -1
-            s.parentReadFD = -1
-            s.terminated = true
-            s.pid = 0
-            return out
-        }
+        let snapshot = beginCloseAndTakeSnapshot()
 
-        if snapshot.writeFD >= 0 {
-            Darwin.close(snapshot.writeFD)
+        if snapshot.wakeupWriteFD >= 0 {
+            var byte: UInt8 = 1
+            _ = Darwin.write(snapshot.wakeupWriteFD, &byte, 1)
+            Darwin.close(snapshot.wakeupWriteFD)
         }
-        if snapshot.readFD >= 0 {
-            Darwin.close(snapshot.readFD)
+        if snapshot.writeFDToClose >= 0 {
+            Darwin.close(snapshot.writeFDToClose)
+        }
+        if snapshot.readFDToClose >= 0 {
+            Darwin.close(snapshot.readFDToClose)
+        }
+        if snapshot.wakeupReadFDToClose >= 0 {
+            Darwin.close(snapshot.wakeupReadFDToClose)
         }
 
         guard snapshot.pid > 0 else { return }
@@ -279,16 +398,53 @@ public final class POSIXPipeProcess: @unchecked Sendable {
         }
     }
 
-    private func markTerminatedAndCloseFDs() {
-        let fds: (Int32, Int32) = state.withLock { s in
-            let out = (s.parentWriteFD, s.parentReadFD)
-            s.parentWriteFD = -1
-            s.parentReadFD = -1
-            s.terminated = true
-            s.pid = 0
-            return out
+    private func markTerminatedAndRequestClose() {
+        let snapshot = beginCloseAndTakeSnapshot()
+        if snapshot.wakeupWriteFD >= 0 {
+            var byte: UInt8 = 1
+            _ = Darwin.write(snapshot.wakeupWriteFD, &byte, 1)
+            Darwin.close(snapshot.wakeupWriteFD)
         }
-        if fds.0 >= 0 { Darwin.close(fds.0) }
-        if fds.1 >= 0 { Darwin.close(fds.1) }
+        if snapshot.writeFDToClose >= 0 { Darwin.close(snapshot.writeFDToClose) }
+        if snapshot.readFDToClose >= 0 { Darwin.close(snapshot.readFDToClose) }
+        if snapshot.wakeupReadFDToClose >= 0 { Darwin.close(snapshot.wakeupReadFDToClose) }
+    }
+
+    private func beginCloseAndTakeSnapshot() -> (
+        pid: pid_t,
+        wakeupWriteFD: Int32,
+        writeFDToClose: Int32,
+        readFDToClose: Int32,
+        wakeupReadFDToClose: Int32
+    ) {
+        state.withLock { s in
+            s.closing = true
+            let pid = s.pid
+            s.pid = 0
+
+            let wakeWrite = s.wakeupWriteFD
+            s.wakeupWriteFD = -1
+
+            var writeToClose: Int32 = -1
+            if s.activeWriteOps == 0 && s.parentWriteFD >= 0 {
+                writeToClose = s.parentWriteFD
+                s.parentWriteFD = -1
+            }
+
+            var readToClose: Int32 = -1
+            var wakeReadToClose: Int32 = -1
+            if s.activeReadOps == 0 {
+                if s.parentReadFD >= 0 {
+                    readToClose = s.parentReadFD
+                    s.parentReadFD = -1
+                }
+                if s.wakeupReadFD >= 0 {
+                    wakeReadToClose = s.wakeupReadFD
+                    s.wakeupReadFD = -1
+                }
+            }
+
+            return (pid, wakeWrite, writeToClose, readToClose, wakeReadToClose)
+        }
     }
 }

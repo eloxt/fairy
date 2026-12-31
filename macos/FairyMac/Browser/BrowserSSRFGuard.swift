@@ -5,6 +5,7 @@ import Foundation
 public enum BrowserSSRFError: Error, Sendable, Equatable, LocalizedError {
     case invalidURL(String)
     case forbiddenScheme(String)
+    case embeddedCredentials(String)
     case forbiddenHost(String)
     case blockedPrivateIP(host: String, ip: String)
     case dnsResolutionFailed(String)
@@ -15,6 +16,8 @@ public enum BrowserSSRFError: Error, Sendable, Equatable, LocalizedError {
             return "invalid_url"
         case .forbiddenScheme:
             return "forbidden_scheme"
+        case .embeddedCredentials:
+            return "forbidden_credentials"
         case .forbiddenHost, .blockedPrivateIP:
             return "ssrf_blocked"
         case .dnsResolutionFailed:
@@ -28,6 +31,8 @@ public enum BrowserSSRFError: Error, Sendable, Equatable, LocalizedError {
             return "Invalid browser URL: \(raw)"
         case .forbiddenScheme(let scheme):
             return "Blocked browser URL scheme '\(scheme)': only http and https are allowed."
+        case .embeddedCredentials:
+            return "Blocked browser URL containing embedded username or password credentials."
         case .forbiddenHost(let host):
             return "Blocked browser target host '\(host)'."
         case .blockedPrivateIP(let host, let ip):
@@ -85,6 +90,28 @@ public enum BrowserSSRFGuard {
         return url
     }
 
+    /// Async wrapper performing URL + DNS validation off the caller's actor (never blocking `@MainActor`).
+    public static func validateURLStringAsync(
+        _ raw: String,
+        resolveDNS: Bool = true,
+        dnsResolver: DNSResolver? = nil
+    ) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            try validateURLString(raw, resolveDNS: resolveDNS, dnsResolver: dnsResolver)
+        }.value
+    }
+
+    /// Async wrapper performing parsed URL + DNS validation off the caller's actor (never blocking `@MainActor`).
+    public static func validateURLAsync(
+        _ url: URL,
+        resolveDNS: Bool = true,
+        dnsResolver: DNSResolver? = nil
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try validateURL(url, resolveDNS: resolveDNS, dnsResolver: dnsResolver)
+        }.value
+    }
+
     /// Validates an already-parsed `URL` (used for redirect validation in `WKNavigationDelegate` and CDP).
     public static func validateURL(
         _ url: URL,
@@ -96,6 +123,15 @@ public enum BrowserSSRFGuard {
         }
         guard scheme == "http" || scheme == "https" else {
             throw BrowserSSRFError.forbiddenScheme(scheme)
+        }
+
+        if url.user != nil || url.password != nil {
+            throw BrowserSSRFError.embeddedCredentials(url.host ?? "")
+        }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           comps.user != nil || comps.password != nil
+        {
+            throw BrowserSSRFError.embeddedCredentials(url.host ?? "")
         }
 
         guard let rawHost = url.host, !rawHost.isEmpty else {
@@ -197,19 +233,19 @@ public enum BrowserSSRFGuard {
         return false
     }
 
-    /// Checks IPv6 address against `::`, `::1`, `fc00::/7`, `fe80::/10`, `ff00::/8`, and `::ffff:0:0/96`.
+    /// Checks IPv6 address against `::`, `::1`, `::/96` (IPv4-compatible), `::ffff:0:0/96` (IPv4-mapped),
+    /// `64:ff9b::/96` & `64:ff9b:1::/48` (NAT64), `2002::/16` (6to4), `2001::/32` (Teredo),
+    /// `fc00::/7` (ULA), `fe80::/10` (link-local), `fec0::/10` (site-local), and `ff00::/8` (multicast).
     public static func isBlockedIPv6(_ addr: in6_addr) -> Bool {
         let bytes: [UInt8] = withUnsafeBytes(of: addr) { Array($0) }
         guard bytes.count == 16 else { return true }
 
-        let allZero = bytes.allSatisfy { $0 == 0 }
-        if allZero { return true } // ::
-
-        let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
-        if isLoopback { return true } // ::1
+        // ::/96 (unspecified ::, loopback ::1, and IPv4-compatible IPv6 ::a.b.c.d)
+        if bytes[0..<12].allSatisfy({ $0 == 0 }) { return true }
 
         if (bytes[0] & 0xFE) == 0xFC { return true } // fc00::/7 (ULA)
         if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true } // fe80::/10 (link-local)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return true } // fec0::/10 (deprecated site-local)
         if bytes[0] == 0xFF { return true } // ff00::/8 (multicast)
 
         // ::ffff:0:0/96 (IPv4-mapped IPv6 — unconditionally blocked per SSRF defense-in-depth policy)
@@ -217,6 +253,29 @@ public enum BrowserSSRFGuard {
             && bytes[10] == 0xFF
             && bytes[11] == 0xFF
         if isIPv4Mapped { return true }
+
+        // 64:ff9b::/96 (RFC 6052 well-known NAT64 prefix)
+        let isNAT64WellKnown = bytes[0] == 0x00
+            && bytes[1] == 0x64
+            && bytes[2] == 0xFF
+            && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy { $0 == 0 }
+        if isNAT64WellKnown { return true }
+
+        // 64:ff9b:1::/48 (RFC 8215 local-use NAT64 prefix)
+        let isNAT64Local = bytes[0] == 0x00
+            && bytes[1] == 0x64
+            && bytes[2] == 0xFF
+            && bytes[3] == 0x9B
+            && bytes[4] == 0x00
+            && bytes[5] == 0x01
+        if isNAT64Local { return true }
+
+        // 2002::/16 (6to4 tunneling)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 { return true }
+
+        // 2001::/32 (Teredo tunneling)
+        if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 { return true }
 
         return false
     }

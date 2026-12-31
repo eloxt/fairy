@@ -185,9 +185,14 @@ public final class ClientToolsCoordinator {
     private var inFlightLifecycleTask: Task<Void, Never>?
     private var retiringDispatchers: [ObjectIdentifier: ToolDispatcher] = [:]
     private var lastAppliedAllowShellExec: Bool
+    private var lastAppliedAllowBrowserAutomation: Bool
     private var lastAppliedAuthorizedDirs: Set<String>
     private var capabilitiesPushRevision: UInt64 = 0
     private var capabilitiesPushTask: Task<Void, Never>?
+    private var activeHandoffBarID: String?
+    private var isHumanTakeoverPaused: Bool = false
+    private var isBrowserToolActive: Bool = false
+    private var pendingEpochBump: WSBrowserSessionEventPayload?
 
     public init(
         session: AppSessionController,
@@ -253,6 +258,7 @@ public final class ClientToolsCoordinator {
             browserStatus: initialBrowserStatus
         ).normalizedWithoutEscalation()
         self.lastAppliedAllowShellExec = initialPolicy.allowShellExec
+        self.lastAppliedAllowBrowserAutomation = initialPolicy.allowBrowserAutomation
         self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: initialPolicy)
         self.policyLock = OSAllocatedUnfairLock(initialState: initialPolicy)
         self.latestCapabilities = CapabilitiesBuilder.build(
@@ -267,6 +273,9 @@ public final class ClientToolsCoordinator {
         }
         self.browserStatusObserverID = resolvedBrowserRuntime.addStatusObserver { [weak self] nextStatus in
             self?.handleBrowserRuntimeStatusChanged(nextStatus)
+        }
+        resolvedBrowserRuntime.onBeforeStopBrowser = { [weak self] in
+            await self?.stopRunningBrowserSession()
         }
         wireHandoffBarCallbacks()
 
@@ -433,6 +442,11 @@ public final class ClientToolsCoordinator {
         isRunning = false
         isConnected = false
         lastHelloAck = nil
+        activeHandoffBarID = nil
+        isHumanTakeoverPaused = false
+        isBrowserToolActive = false
+        pendingEpochBump = nil
+        handoffBarController.hide()
 
         for dispatcher in allDispatchers {
             dispatcher.terminateAllProcessGroupsSynchronously(gracePeriod: 0.2)
@@ -491,30 +505,49 @@ public final class ClientToolsCoordinator {
         }
         handoffBarController.onResume = { [weak self] handoffID in
             Task { @MainActor [weak self] in
-                await self?.emitBrowserSessionEvent(handoffID: handoffID, action: .humanResumed)
-                self?.handoffBarController.hide()
+                guard let self else { return }
+                self.activeHandoffBarID = nil
+                self.isHumanTakeoverPaused = false
+                await self.emitBrowserSessionEvent(handoffID: handoffID, action: .humanResumed)
+                self.handoffBarController.hide()
             }
         }
         handoffBarController.onCancel = { [weak self] handoffID in
             Task { @MainActor [weak self] in
-                await self?.emitBrowserSessionEvent(handoffID: handoffID, action: .humanCancelled)
-                self?.handoffBarController.hide()
+                guard let self else { return }
+                self.activeHandoffBarID = nil
+                self.isHumanTakeoverPaused = false
+                await self.emitBrowserSessionEvent(handoffID: handoffID, action: .humanCancelled)
+                self.handoffBarController.hide()
             }
         }
     }
 
     public func triggerHumanBrowserTakeOver() async {
-        guard let dispatcher = activeToolDispatcher,
-              let state = await dispatcher.bumpBrowserSessionEpoch()
-        else { return }
+        guard let dispatcher = activeToolDispatcher else { return }
+        isHumanTakeoverPaused = true
+        await dispatcher.cancelBrowserCalls()
+        guard let state = await dispatcher.bumpBrowserSessionEpoch() else { return }
+
+        let event = WSBrowserSessionEventPayload(
+            handoffID: activeHandoffBarID,
+            sessionEpoch: state.sessionEpoch,
+            action: .epochBumped,
+            currentURL: state.url,
+            tabID: state.tabID
+        )
+        if activeHandoffBarID == nil {
+            handoffBarController.hide()
+        }
         if let daemon = activeDaemon {
-            _ = await daemon.sendBrowserSessionEvent(WSBrowserSessionEventPayload(
-                handoffID: nil,
-                sessionEpoch: state.sessionEpoch,
-                action: .epochBumped,
-                currentURL: state.url,
-                tabID: state.tabID
-            ))
+            let sent = await daemon.sendBrowserSessionEvent(event)
+            if !sent {
+                pendingEpochBump = event
+            } else {
+                pendingEpochBump = nil
+            }
+        } else {
+            pendingEpochBump = event
         }
     }
 
@@ -528,6 +561,79 @@ public final class ClientToolsCoordinator {
             currentURL: state?.url,
             tabID: state?.tabID
         ))
+    }
+
+    public func presentBrowserHandoffBar(handoff: BrowserHandoffDTO) {
+        if handoff.status == .waitingHuman {
+            activeHandoffBarID = handoff.id
+            let host = handoff.urlAtPause.flatMap { URL(string: $0)?.host }
+            handoffBarController.show(mode: .waitingHuman(
+                handoffID: handoff.id,
+                kind: handoff.kind,
+                siteHost: host
+            ))
+        } else {
+            dismissBrowserHandoffBarIfNeeded(handoffID: handoff.id)
+        }
+    }
+
+    public func dismissBrowserHandoffBarIfNeeded(handoffID: String? = nil) {
+        if let handoffID, let active = activeHandoffBarID, active != handoffID {
+            return
+        }
+        activeHandoffBarID = nil
+        isHumanTakeoverPaused = false
+        if !isBrowserToolActive {
+            handoffBarController.hide()
+        }
+    }
+
+    public func activateControlledBrowserWindow() {
+        guard let dispatcher = activeToolDispatcher else { return }
+        Task {
+            await dispatcher.activateBrowserWindow()
+        }
+    }
+
+    public func stopRunningBrowserSession() async {
+        activeHandoffBarID = nil
+        isHumanTakeoverPaused = false
+        isBrowserToolActive = false
+        handoffBarController.hide()
+        await activeToolDispatcher?.shutdownBrowserSession()
+    }
+
+    private func handleBrowserToolActivityChanged(_ active: Bool) {
+        isBrowserToolActive = active
+        if active {
+            isHumanTakeoverPaused = false
+            guard activeHandoffBarID == nil else { return }
+            let dispatcher = activeToolDispatcher
+            Task { @MainActor [weak self] in
+                guard let self, self.isBrowserToolActive, self.activeHandoffBarID == nil, !self.isHumanTakeoverPaused else {
+                    return
+                }
+                let state = await dispatcher?.currentBrowserSessionState()
+                let host = state.flatMap { URL(string: $0.url)?.host }
+                self.handoffBarController.show(mode: .controlling(siteHost: host))
+            }
+        } else {
+            if activeHandoffBarID == nil {
+                handoffBarController.hide()
+            }
+        }
+    }
+
+    private func flushPendingEpochBumpIfNeeded() async {
+        guard let pending = pendingEpochBump, let daemon = activeDaemon else { return }
+        let sent = await daemon.sendBrowserSessionEvent(pending)
+        if sent {
+            pendingEpochBump = nil
+        }
+    }
+
+    internal var hasPendingEpochBumpForTesting: Bool {
+        pendingEpochBump != nil
     }
 
     // MARK: - Live Capabilities Synchronization
@@ -547,10 +653,12 @@ public final class ClientToolsCoordinator {
 
         let nextAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
         let shellRevoked = lastAppliedAllowShellExec && !policy.allowShellExec
+        let browserRevoked = lastAppliedAllowBrowserAutomation && !policy.allowBrowserAutomation
         let dirsBecameEmpty = !lastAppliedAuthorizedDirs.isEmpty && nextAuthorizedDirs.isEmpty
         let removedAnyAuthorizedDir = !lastAppliedAuthorizedDirs.subtracting(nextAuthorizedDirs).isEmpty
 
         lastAppliedAllowShellExec = policy.allowShellExec
+        lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
         lastAppliedAuthorizedDirs = nextAuthorizedDirs
 
         if (shellRevoked || dirsBecameEmpty || removedAnyAuthorizedDir),
@@ -558,6 +666,12 @@ public final class ClientToolsCoordinator {
         {
             Task {
                 await dispatcher.shutdownShellSessions()
+            }
+        }
+
+        if browserRevoked {
+            Task { @MainActor [weak self] in
+                await self?.stopRunningBrowserSession()
             }
         }
 
@@ -674,12 +788,16 @@ public final class ClientToolsCoordinator {
             // Load/isolate per-user local permissions strictly before publishing capabilities.
             self.permissionsStore.switchUser(userID: userID)
             let browserStatus = self.browserRuntimeManager.status
+            self.permissionsStore.applyInitialBrowserDefaultIfUnset(
+                systemBrowserDetected: browserStatus.mode == BrowserModeID.systemChromium
+            )
             self.browserStatusLock.withLock { $0 = browserStatus }
             let policy = LocalToolsRuntimePolicy(
                 permissionsConfig: self.permissionsStore.config,
                 browserStatus: browserStatus
             ).normalizedWithoutEscalation()
             self.lastAppliedAllowShellExec = policy.allowShellExec
+            self.lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
             self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
             self.policyLock.withLock { $0 = policy }
 
@@ -710,7 +828,13 @@ public final class ClientToolsCoordinator {
                 workspaceOpener: self.workspaceOpener,
                 shellConfig: self.shellConfig,
                 browserBackend: cdpDriver,
-                readOnlyBrowserFallback: readOnlyFallback
+                readOnlyBrowserFallback: readOnlyFallback,
+                onBrowserToolActivityChanged: { [weak self] active in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.lifecycleGeneration == gen else { return }
+                        self.handleBrowserToolActivityChanged(active)
+                    }
+                }
             )
 
             let daemonConfig = ClientToolsDaemonConfig(
@@ -764,6 +888,7 @@ public final class ClientToolsCoordinator {
                     Task { @MainActor [weak self] in
                         guard let self, self.lifecycleGeneration == gen else { return }
                         self.lastHelloAck = ack
+                        await self.flushPendingEpochBumpIfNeeded()
                     }
                 }
             )
@@ -794,6 +919,11 @@ public final class ClientToolsCoordinator {
         isRunning = false
         isConnected = false
         lastHelloAck = nil
+        activeHandoffBarID = nil
+        isHumanTakeoverPaused = false
+        isBrowserToolActive = false
+        pendingEpochBump = nil
+        handoffBarController.hide()
 
         let task = Task { @MainActor [weak self] in
             await previousTask?.value

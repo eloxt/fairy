@@ -449,6 +449,7 @@ public final class MessageRowView: NSView {
                 || !(msg.questions?.isEmpty ?? true)
                 || !(msg.approvals?.isEmpty ?? true)
                 || !(msg.browserHandoffs?.isEmpty ?? true)
+                || (BrowserRuntimeInstallGuideCardView.shouldDisplay(for: msg) && threadStore?.browserRuntimeManager != nil)
 
             if hasRichCards {
                 let root = MessageRichCardsStackView(
@@ -461,7 +462,8 @@ public final class MessageRowView: NSView {
                     onCancelTool: callbacks.onCancelTool,
                     onStopTool: callbacks.onStopTool,
                     onResumeBrowserHandoff: callbacks.onResumeBrowserHandoff,
-                    onCancelBrowserHandoff: callbacks.onCancelBrowserHandoff
+                    onCancelBrowserHandoff: callbacks.onCancelBrowserHandoff,
+                    onOpenBrowserWindow: callbacks.onOpenBrowserWindow
                 )
                 if let existing = cardsStackHost {
                     existing.rootView = root

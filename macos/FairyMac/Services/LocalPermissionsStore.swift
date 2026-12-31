@@ -18,6 +18,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
     public var allowOpenResource: Bool
     public var allowShellExec: Bool
     public var allowBrowserAutomation: Bool
+    public var allowBrowserAutomationSet: Bool
     public var quickChatAutoContext: Bool
     public var actionsUnifiedV220: Bool
 
@@ -31,6 +32,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         case allowOpenResource = "allow_open_resource"
         case allowShellExec = "allow_shell_exec"
         case allowBrowserAutomation = "allow_browser_automation"
+        case allowBrowserAutomationSet = "allow_browser_automation_set"
         case quickChatAutoContext = "quickchat_auto_context"
         case actionsUnifiedV220 = "actions_unified_v220"
     }
@@ -45,6 +47,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         allowOpenResource: Bool = false,
         allowShellExec: Bool = false,
         allowBrowserAutomation: Bool = false,
+        allowBrowserAutomationSet: Bool? = nil,
         quickChatAutoContext: Bool = true,
         actionsUnifiedV220: Bool = false
     ) {
@@ -57,6 +60,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         self.allowOpenResource = allowOpenResource
         self.allowShellExec = allowShellExec
         self.allowBrowserAutomation = allowBrowserAutomation
+        self.allowBrowserAutomationSet = allowBrowserAutomationSet ?? allowBrowserAutomation
         self.quickChatAutoContext = quickChatAutoContext
         self.actionsUnifiedV220 = actionsUnifiedV220
     }
@@ -72,6 +76,12 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         self.allowOpenResource = try c.decodeIfPresent(Bool.self, forKey: .allowOpenResource) ?? false
         self.allowShellExec = try c.decodeIfPresent(Bool.self, forKey: .allowShellExec) ?? false
         self.allowBrowserAutomation = try c.decodeIfPresent(Bool.self, forKey: .allowBrowserAutomation) ?? false
+        if let explicit = try c.decodeIfPresent(Bool.self, forKey: .allowBrowserAutomationSet) {
+            self.allowBrowserAutomationSet = explicit
+        } else {
+            // Upgraded pre-V4.4 configs lack both keys -> remains unset so first-run auto-enable applies once.
+            self.allowBrowserAutomationSet = self.allowBrowserAutomation
+        }
         self.quickChatAutoContext = try c.decodeIfPresent(Bool.self, forKey: .quickChatAutoContext) ?? true
         self.actionsUnifiedV220 = try c.decodeIfPresent(Bool.self, forKey: .actionsUnifiedV220) ?? false
     }
@@ -273,17 +283,19 @@ public final class LocalPermissionsStore {
 
     public func setAllowBrowserAutomation(_ enabled: Bool) {
         config.allowBrowserAutomation = enabled
+        config.allowBrowserAutomationSet = true
         persist()
     }
 
-    /// Initializes `allowBrowserAutomation` to `true` on first run when a system browser is detected
-    /// and the user has not explicitly saved a preference yet.
+    /// Initializes `allowBrowserAutomation` to `true` when a system browser is detected
+    /// and this user has never explicitly set a browser automation preference (including upgrades
+    /// from pre-V4.4 configs and newly switched users).
     public func applyInitialBrowserDefaultIfUnset(systemBrowserDetected: Bool) {
-        let key = Self.storageKey(forUserID: activeUserID)
-        guard defaults.data(forKey: key) == nil, systemBrowserDetected, !config.allowBrowserAutomation else {
+        guard !config.allowBrowserAutomationSet, systemBrowserDetected, !config.allowBrowserAutomation else {
             return
         }
         config.allowBrowserAutomation = true
+        config.allowBrowserAutomationSet = true
         persist()
     }
 

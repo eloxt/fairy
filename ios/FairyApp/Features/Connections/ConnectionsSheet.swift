@@ -642,7 +642,11 @@ public struct ConnectionsSheet: View {
         guard device.capabilities.browserAutomation == true else {
             return nil
         }
-        if device.capabilities.browserMode == BrowserModeID.readOnlyFallback {
+        let mode = device.capabilities.browserMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode == "disabled" {
+            return nil
+        }
+        if mode == BrowserModeID.readOnlyFallback {
             return FairyL10n.string("connections.desktop.cap.browser_readonly", locale: locale)
         }
         return FairyL10n.string("connections.desktop.cap.browser", locale: locale)

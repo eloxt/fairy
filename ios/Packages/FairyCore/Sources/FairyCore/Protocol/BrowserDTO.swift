@@ -236,24 +236,65 @@ public struct BrowserRuntimeConfigDTO: Sendable, Codable, Equatable {
     public let mirrorBaseURL: String?
     public let officialBaseURL: String
     public let manifestURL: String
+    public let sha256MacArm64: String?
+    public let sha256MacX64: String?
 
     enum CodingKeys: String, CodingKey {
         case version
         case mirrorBaseURL = "mirror_base_url"
         case officialBaseURL = "official_base_url"
         case manifestURL = "manifest_url"
+        case sha256MacArm64 = "sha256_mac_arm64"
+        case sha256MacX64 = "sha256_mac_x64"
     }
 
     public init(
         version: String,
         mirrorBaseURL: String? = nil,
         officialBaseURL: String,
-        manifestURL: String
+        manifestURL: String,
+        sha256MacArm64: String? = nil,
+        sha256MacX64: String? = nil
     ) {
         self.version = version
         self.mirrorBaseURL = mirrorBaseURL
         self.officialBaseURL = officialBaseURL
         self.manifestURL = manifestURL
+        self.sha256MacArm64 = sha256MacArm64
+        self.sha256MacX64 = sha256MacX64
+    }
+}
+
+public extension FairyAPIError {
+    /// Extracts the authoritative `BrowserHandoffDTO` returned inside `error.details.handoff`
+    /// on HTTP 409 Conflict responses so desktop and iOS cards converge immediately.
+    var conflictBrowserHandoff: BrowserHandoffDTO? {
+        guard case .httpError(let statusCode, let apiError) = self,
+              statusCode == 409,
+              case .object(let details) = apiError?.details,
+              let handoffValue = details["handoff"],
+              let encoded = try? FairyJSON.encoder.encode(handoffValue) else {
+            return nil
+        }
+        return try? FairyJSON.decoder.decode(BrowserHandoffDTO.self, from: encoded)
+    }
+
+    /// Reports whether this API error represents a stale browser session epoch (`EPOCH_STALE`).
+    var isBrowserEpochStale: Bool {
+        guard case .httpError(_, let apiError) = self, let apiError else {
+            return false
+        }
+        if apiError.code.rawValue.uppercased() == "EPOCH_STALE" {
+            return true
+        }
+        let lower = apiError.message.lowercased()
+        if lower.contains("epoch_stale")
+            || (lower.contains("epoch") && (lower.contains("stale") || lower.contains("changed")))
+            || apiError.message.contains("会话状态已更新")
+        {
+            return true
+        }
+        return false
     }
 }
 
