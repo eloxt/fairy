@@ -102,11 +102,17 @@ public struct EmailAutomationDetailSheet: View {
         return email.isEmpty ? automation.accountID : email
     }
 
-    private var lastTriggeredDisplayText: String {
-        guard let ts = automation.lastTriggeredAt else {
+    public static func formattedLastTriggered(_ date: Date?, localeCode: String) -> String {
+        guard let date else {
             return FairyL10n.string("email_automations.last_triggered_never", locale: localeCode)
         }
-        return ChatTimelineHelper.formattedTimestamp(ts)
+        return date.formatted(
+            Date.FormatStyle(date: .abbreviated, time: .shortened, locale: Locale(identifier: localeCode))
+        )
+    }
+
+    private var lastTriggeredDisplayText: String {
+        Self.formattedLastTriggered(automation.lastTriggeredAt, localeCode: localeCode)
     }
 
     private var canSave: Bool {
@@ -126,7 +132,6 @@ public struct EmailAutomationDetailSheet: View {
                             if let onOpenConnections,
                                err.contains("email_account_not_connected") {
                                 Button(FairyL10n.string("email_automations.open_connections", locale: localeCode)) {
-                                    dismiss()
                                     onOpenConnections()
                                 }
                                 .font(.system(size: 13, weight: .semibold))
@@ -154,7 +159,6 @@ public struct EmailAutomationDetailSheet: View {
                             }
                             if isAccountErrorPause, let onOpenConnections {
                                 Button {
-                                    dismiss()
                                     onOpenConnections()
                                 } label: {
                                     Text(FairyL10n.string("email_automations.open_connections", locale: localeCode))

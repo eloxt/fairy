@@ -1,6 +1,42 @@
 import FairyCore
 import SwiftUI
 
+/// Pure sequential transition state machine for presenting `ConnectionsSheet`
+/// only after `EmailAutomationDetailSheet` finishes dismissing, preventing UIKit
+/// from silently dropping a same-tick modal presentation on the shared `NavigationStack` host.
+public struct EmailAutomationSheetTransitionState: Equatable, Sendable {
+    public var editingEmailAutomation: EmailAutomationDTO?
+    public var pendingOpenConnections: Bool
+    public var showConnectionsSheet: Bool
+
+    public init(
+        editingEmailAutomation: EmailAutomationDTO? = nil,
+        pendingOpenConnections: Bool = false,
+        showConnectionsSheet: Bool = false
+    ) {
+        self.editingEmailAutomation = editingEmailAutomation
+        self.pendingOpenConnections = pendingOpenConnections
+        self.showConnectionsSheet = showConnectionsSheet
+    }
+
+    public mutating func presentEditor(_ automation: EmailAutomationDTO) {
+        pendingOpenConnections = false
+        editingEmailAutomation = automation
+    }
+
+    public mutating func requestOpenConnections() {
+        pendingOpenConnections = true
+        editingEmailAutomation = nil
+    }
+
+    public mutating func handleEditorDismissed() {
+        if pendingOpenConnections {
+            pendingOpenConnections = false
+            showConnectionsSheet = true
+        }
+    }
+}
+
 /// Per-Bot detail sheet (`fairy-ios-ui-spec-v2-0.md` §三.7):
 /// - `64pt` Hero 3D avatar + `20×20` pencil badge -> `2×7` + 11-color picker (FIFO `enqueueBotUpdate`)
 /// - Inline-editable `17pt Semibold` name (FIFO `enqueueBotUpdate`)
@@ -53,10 +89,8 @@ public struct BotDetailSheet: View {
 
     // Email trigger automation state (V4.3 Phase 2, strictly locked to current bot, no "+ new" button)
     @State private var emailAutomations: [EmailAutomationDTO] = []
-    @State private var hasConnectedEmailAccount = false
     @State private var togglingEmailAutomationIDs: Set<String> = []
-    @State private var editingEmailAutomation: EmailAutomationDTO?
-    @State private var showConnectionsSheet = false
+    @State private var emailSheetTransition = EmailAutomationSheetTransitionState()
 
     // Bot MCP state
     @State private var botMCPServers: [UserMCPServerDTO] = []
@@ -185,7 +219,12 @@ public struct BotDetailSheet: View {
                     }
                 )
             }
-            .sheet(item: $editingEmailAutomation) { automation in
+            .sheet(
+                item: $emailSheetTransition.editingEmailAutomation,
+                onDismiss: {
+                    emailSheetTransition.handleEditorDismissed()
+                }
+            ) { automation in
                 EmailAutomationDetailSheet(
                     automation: automation,
                     localeCode: localeCode,
@@ -199,12 +238,11 @@ public struct BotDetailSheet: View {
                         await deleteEmailAutomation(automation)
                     },
                     onOpenConnections: {
-                        editingEmailAutomation = nil
-                        showConnectionsSheet = true
+                        emailSheetTransition.requestOpenConnections()
                     }
                 )
             }
-            .sheet(isPresented: $showConnectionsSheet, onDismiss: {
+            .sheet(isPresented: $emailSheetTransition.showConnectionsSheet, onDismiss: {
                 Task { await loadEmailAutomations() }
             }) {
                 ConnectionsSheet(session: session)
@@ -559,7 +597,7 @@ public struct BotDetailSheet: View {
         let isActive = automation.status == .active
         return HStack(spacing: 10) {
             Button {
-                editingEmailAutomation = automation
+                emailSheetTransition.presentEditor(automation)
             } label: {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "envelope")
@@ -918,11 +956,6 @@ public struct BotDetailSheet: View {
         guard let client = session.apiClient else { return }
         if let resp = try? await client.listEmailAutomations(botID: botID, includePaused: true) {
             emailAutomations = resp.active + resp.paused
-        }
-        if let accountsResp = try? await client.listEmailAccounts() {
-            hasConnectedEmailAccount = !accountsResp.emailAccounts.isEmpty
-        } else {
-            hasConnectedEmailAccount = !emailAutomations.isEmpty
         }
     }
 
