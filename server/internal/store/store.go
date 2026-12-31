@@ -629,4 +629,15 @@ type Store interface {
 	DeletePushTokensByUserID(ctx context.Context, userID string) (int64, error)
 	DeletePushTokensByUserExceptSession(ctx context.Context, userID, keepSessionID string) (int64, error)
 	CountTotalUnreadByUser(ctx context.Context, userID string) (int, error)
+
+	// V4.3 Phase 1: Hosted email accounts and send idempotency receipts.
+	CreateEmailAccount(ctx context.Context, acct UserEmailAccount) (UserEmailAccount, error)
+	GetEmailAccountByID(ctx context.Context, userID, accountID string) (UserEmailAccount, error)
+	ListEmailAccounts(ctx context.Context, userID string) ([]UserEmailAccount, error)
+	UpdateEmailAccount(ctx context.Context, acct UserEmailAccount) (UserEmailAccount, error)
+	UpdateEmailAccountStatus(ctx context.Context, userID, accountID string, status protocol.EmailAccountStatus, lastError string, consecutiveFailures int, testedAt *time.Time) error
+	DeleteEmailAccount(ctx context.Context, userID, accountID string) error
+	EnsureDefaultEmailAccount(ctx context.Context, userID, preferredAccountID string) error
+	TryBeginEmailSendReceipt(ctx context.Context, receipt EmailSendReceipt) (EmailSendReceipt, bool, error)
+	FinishEmailSendReceipt(ctx context.Context, operationID string, status EmailSendReceiptStatus, errorMsg string) error
 }

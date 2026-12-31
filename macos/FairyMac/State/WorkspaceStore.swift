@@ -525,6 +525,9 @@ public final class WorkspaceStore {
             await session.handleForegroundRecovery()
             await refreshPendingAdminUserCount()
 
+        case .connectionUpdated:
+            NotificationCenter.default.post(name: .fairyConnectionsDidUpdate, object: nil)
+
         default:
             break
         }
@@ -668,4 +671,8 @@ public final class WorkspaceStore {
         }
         return trimmed
     }
+}
+
+public extension Notification.Name {
+    static let fairyConnectionsDidUpdate = Notification.Name("FairyConnectionsDidUpdate")
 }

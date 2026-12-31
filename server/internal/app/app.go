@@ -21,6 +21,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/connector"
 	chatctx "github.com/eloxt/fairy/server/internal/context"
+	"github.com/eloxt/fairy/server/internal/email"
 	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/memory"
@@ -46,6 +47,7 @@ type Options struct {
 	DiscoveryHTTPClient *http.Client
 	ConnectorOAuthHTTP  *http.Client
 	ConnectorMCPSafety  *connector.MCPSafetyOverride
+	EmailDialerHooks    *email.DialerHooks
 	WebSearchHTTPClient *http.Client
 	WebFetchHTTPClient  *http.Client
 	DecisionClient      llm.DecisionClient
@@ -69,6 +71,7 @@ type App struct {
 	AttachmentRouter  *attachment.StorageRouter
 	AttachmentSvc     *attachment.Service
 	ConnectorSvc      *connector.Service
+	EmailSvc          *email.Service
 	WebToolsSvc       *webtools.Service
 	ClientToolsHub    *clienttools.Hub
 	AuthSvc           *auth.Service
@@ -299,6 +302,16 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		OAuthHTTPClient:             opts.ConnectorOAuthHTTP,
 		MCPSafetyOverride:           opts.ConnectorMCPSafety,
 	})
+	var emailHooks email.DialerHooks
+	if opts.EmailDialerHooks != nil {
+		emailHooks = *opts.EmailDialerHooks
+	}
+	emailSvc := email.NewService(st, bus, email.ServiceConfig{
+		SecretKey:     cfg.JWTSecret,
+		DialerHooks:   emailHooks,
+		AttachmentSvc: attSvc,
+	})
+	connectorSvc.SetEmailAccountsProvider(emailSvc.ListAccountDTOs)
 	chatSvc := chat.NewService(st, bus, cache, router, memSvc, usageSvc, assembler)
 	chatSvc.SetSecretKey(cfg.JWTSecret)
 	chatSvc.SetLegacyEagerTools(opts.LegacyEagerTools)
@@ -371,13 +384,20 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	chatSvc.RegisterToolProvider(webToolsSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(attToolProv)
 	chatSvc.RegisterToolProvider(schedulerSvc.NewToolProvider())
+	chatSvc.RegisterToolProvider(emailSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(uiToolProv)
 	chatSvc.RegisterToolProvider(clientToolProv)
 	chatSvc.RegisterToolProvider(connectorSvc.NewToolProvider())
-	chatSvc.SetApprovedToolExecutor(connectorSvc)
+	chatSvc.SetApprovedToolExecutor(approvedToolRouter{
+		email:     emailSvc,
+		connector: connectorSvc,
+	})
 	chatSvc.SetClientToolsHub(clientToolsHub)
 	chatSvc.SetClientApprovedToolExecutor(clientToolProv)
 	connectorSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
+		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
+	})
+	emailSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
 		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
 	})
 	schedulerSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
@@ -436,6 +456,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	bot.NewHandler(botSvc, authSvc).RegisterRoutes(mux)
 	attachment.NewHandler(attSvc, authSvc).RegisterRoutes(mux)
 	connector.NewHandler(connectorSvc, authSvc).RegisterRoutes(mux)
+	email.NewHandler(emailSvc, authSvc).RegisterRoutes(mux)
 	usage.NewHandler(usageSvc, authSvc).RegisterRoutes(mux)
 	admin.NewHandler(adminSvc, authSvc).RegisterRoutes(mux)
 	memory.NewHandler(memSvc, authSvc).RegisterRoutes(mux)
@@ -468,6 +489,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		AttachmentRouter:  attRouter,
 		AttachmentSvc:     attSvc,
 		ConnectorSvc:      connectorSvc,
+		EmailSvc:          emailSvc,
 		WebToolsSvc:       webToolsSvc,
 		ClientToolsHub:    clientToolsHub,
 		AuthSvc:           authSvc,
@@ -912,4 +934,21 @@ func startAttachmentStorageSyncListener(
 	}()
 
 	return done
+}
+
+type approvedToolRouter struct {
+	email     chat.ApprovedToolExecutor
+	connector chat.ApprovedToolExecutor
+}
+
+func (r approvedToolRouter) ExecuteApprovedTool(
+	ctx context.Context,
+	userID, botID, sourceKey, toolName string,
+	rawArgs json.RawMessage,
+	operationID string,
+) (string, string, bool, error) {
+	if strings.HasPrefix(strings.TrimSpace(sourceKey), "email:") && r.email != nil {
+		return r.email.ExecuteApprovedTool(ctx, userID, botID, sourceKey, toolName, rawArgs, operationID)
+	}
+	return r.connector.ExecuteApprovedTool(ctx, userID, botID, sourceKey, toolName, rawArgs, operationID)
 }

@@ -265,6 +265,18 @@ public enum FairyToolLocalizer {
             key = "tool.field.scope"
         case "device", "target_device_name", "设备":
             key = "tool.field.device"
+        case "to", "收件人":
+            key = "tool.field.to"
+        case "cc", "抄送":
+            key = "tool.field.cc"
+        case "bcc", "密送":
+            key = "tool.field.bcc"
+        case "subject", "主题":
+            key = "tool.field.subject"
+        case "attachments", "附件":
+            key = "tool.field.attachments"
+        case "body", "正文":
+            key = "tool.field.body"
         default:
             key = nil
         }
@@ -288,11 +300,14 @@ public enum FairyToolLocalizer {
     /// and `riskLevel` (never parsing Chinese `humanTitle` text).
     public static func confirmButtonTitle(for approval: ToolApprovalDTO, locale: String? = nil) -> String {
         let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
+        let tool = approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if tool == "email_send" {
+            return FairyL10n.string("tool.approval.confirm_send", locale: bundleCode)
+        }
         guard approval.riskLevel == .destructive else {
             return FairyL10n.string("tool.approval.allow", locale: bundleCode)
         }
 
-        let tool = approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let opKind = approval.uiMeta?["operation_kind"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() ?? ""
@@ -443,6 +458,16 @@ public enum FairyToolLocalizer {
             return "tool.title.schedule_update"
         case "schedule_delete", "delete_schedule":
             return "tool.title.schedule_delete"
+        case "email_list_folders":
+            return "tool.title.email_list_folders"
+        case "email_search":
+            return "tool.title.email_search"
+        case "email_read":
+            return "tool.title.email_read"
+        case "email_download_attachment":
+            return "tool.title.email_download_attachment"
+        case "email_send":
+            return "tool.title.email_send"
         default:
             return nil
         }

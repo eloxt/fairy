@@ -657,6 +657,59 @@ public final class FairyAPIClient: Sendable {
         )
     }
 
+    // MARK: - Hosted Email Connections (V4.3 Phase 1)
+
+    public func listEmailPresets() async throws -> ListEmailPresetsResponse {
+        try await requestJSON(method: "GET", path: "/v1/connections/email-presets", authenticated: true)
+    }
+
+    public func listEmailAccounts() async throws -> ListEmailAccountsResponse {
+        try await requestJSON(method: "GET", path: "/v1/connections/email-accounts", authenticated: true)
+    }
+
+    public func createEmailAccount(_ request: CreateEmailAccountRequest) async throws -> EmailAccountDTO {
+        try await requestJSON(
+            method: "POST",
+            path: "/v1/connections/email-accounts",
+            body: request,
+            authenticated: true
+        )
+    }
+
+    public func updateEmailAccount(id: String, _ request: UpdateEmailAccountRequest) async throws -> EmailAccountDTO {
+        try await requestJSON(
+            method: "PATCH",
+            path: "/v1/connections/email-accounts/\(try escapePathSegment(id))",
+            body: request,
+            authenticated: true
+        )
+    }
+
+    public func deleteEmailAccount(id: String) async throws -> DeletedResponse {
+        try await requestJSON(
+            method: "DELETE",
+            path: "/v1/connections/email-accounts/\(try escapePathSegment(id))",
+            authenticated: true
+        )
+    }
+
+    public func testEmailAccountConfig(_ request: TestEmailAccountRequest) async throws -> TestEmailAccountResponse {
+        try await requestJSON(
+            method: "POST",
+            path: "/v1/connections/email-accounts/test",
+            body: request,
+            authenticated: true
+        )
+    }
+
+    public func testEmailAccount(id: String) async throws -> TestEmailAccountResponse {
+        try await requestJSON(
+            method: "POST",
+            path: "/v1/connections/email-accounts/\(try escapePathSegment(id))/test",
+            authenticated: true
+        )
+    }
+
     public func listBotMCPServers(botID: String) async throws -> BotMCPServersResponse {
         try await requestJSON(method: "GET", path: "/v1/bots/\(try escapePathSegment(botID))/mcp-servers", authenticated: true)
     }

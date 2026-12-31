@@ -257,7 +257,7 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		RiskLevel:    a.RiskLevel,
 		AllowRememberForTurn: a.RiskLevel == protocol.ToolApprovalRiskWrite &&
 			a.Source != protocol.ToolApprovalSourceScheduled &&
-			a.ToolName != "shell_exec",
+			!protocol.ToolDisallowsRememberForTurn(a.ToolName),
 		Status:             a.Status,
 		ResultSummary:      a.ResultSummary,
 		ErrorMessage:       a.ErrorMessage,
