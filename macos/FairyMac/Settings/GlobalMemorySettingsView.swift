@@ -11,18 +11,11 @@ public struct GlobalMemorySettingsView: View {
         self.session = session
     }
 
-    private var l10n: LanguageCoordinator {
-        session.languageCoordinator
-    }
-
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(l10n.localized("settings.memory.subtitle"))
-                .font(FairyTheme.Typography.caption12)
-                .foregroundStyle(FairyTheme.inkMuted)
-                .fixedSize(horizontal: false, vertical: true)
-
+        ScrollView(.vertical, showsIndicators: true) {
             MemoryInspectorView(session: session, scope: .global, botID: nil)
+                .padding(18)
         }
+        .fairyNativeAccentGuard()
     }
 }

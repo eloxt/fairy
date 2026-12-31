@@ -81,28 +81,25 @@ public struct AccountSettingsView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        Form {
             if let statusMessage, !statusMessage.isEmpty {
-                Text(statusMessage)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticSuccess)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(FairyTheme.semanticSuccessSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Section {
+                    Text(statusMessage)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticSuccess)
+                }
             }
 
             if let errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticDanger)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Section {
+                    Text(errorMessage)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                }
             }
 
-            // Card 1: Profile & Avatar
-            settingsCard {
-                HStack(spacing: 16) {
+            Section {
+                HStack(spacing: 14) {
                     avatarPreview
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -144,106 +141,74 @@ public struct AccountSettingsView: View {
                                 .disabled(isUploadingAvatar)
                             }
                         }
-                        .padding(.top, 4)
+                        .padding(.top, 2)
                     }
 
                     Spacer(minLength: 0)
                 }
             }
 
-            // Card 2: Change Password (8-128 chars with Show/Hide)
-            settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(l10n.localized("settings.account.change_password_title"))
-                        .font(FairyTheme.Typography.body14)
-                        .foregroundStyle(FairyTheme.inkPrimary)
+            Section(l10n.localized("settings.account.change_password_title")) {
+                passwordFieldRow(
+                    label: l10n.localized("settings.account.current_password"),
+                    text: $currentPassword,
+                    isRevealed: $showCurrentPassword,
+                    field: .current
+                )
 
-                    passwordFieldRow(
-                        label: l10n.localized("settings.account.current_password"),
-                        text: $currentPassword,
-                        isRevealed: $showCurrentPassword,
-                        field: .current
-                    )
+                passwordFieldRow(
+                    label: l10n.localized("settings.account.new_password"),
+                    text: $newPassword,
+                    isRevealed: $showNewPassword,
+                    field: .new
+                )
 
-                    passwordFieldRow(
-                        label: l10n.localized("settings.account.new_password"),
-                        text: $newPassword,
-                        isRevealed: $showNewPassword,
-                        field: .new
-                    )
+                passwordFieldRow(
+                    label: l10n.localized("settings.account.confirm_password"),
+                    text: $confirmPassword,
+                    isRevealed: $showConfirmPassword,
+                    field: .confirm
+                )
 
-                    passwordFieldRow(
-                        label: l10n.localized("settings.account.confirm_password"),
-                        text: $confirmPassword,
-                        isRevealed: $showConfirmPassword,
-                        field: .confirm
-                    )
-
-                    HStack {
+                HStack {
+                    if !newPassword.isEmpty && !canSubmitPassword {
                         Text(l10n.localized("settings.account.password_hint"))
                             .font(FairyTheme.Typography.micro11)
                             .foregroundStyle(FairyTheme.inkMuted)
-
-                        Spacer(minLength: 0)
-
-                        Button {
-                            submitPasswordChange()
-                        } label: {
-                            Text(l10n.localized("settings.account.update_password_action"))
-                                .font(FairyTheme.Typography.caption12Medium)
-                                .foregroundStyle(FairyTheme.accentText)
-                                .padding(.horizontal, 14)
-                                .frame(height: 30)
-                                .background(
-                                    FairyTheme.accentPrimary.opacity(canSubmitPassword ? 1.0 : 0.4),
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!canSubmitPassword || isChangingPassword)
                     }
+
+                    Spacer(minLength: 0)
+
+                    Button {
+                        submitPasswordChange()
+                    } label: {
+                        Text(l10n.localized("settings.account.update_password_action"))
+                            .fairyProminentButtonLabel()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint((canSubmitPassword && !isChangingPassword) ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
+                    .disabled(!canSubmitPassword || isChangingPassword)
                 }
             }
 
-            // Card 3: Sessions & Sign Out
-            settingsCard {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(l10n.localized("settings.account.sessions_title"))
-                        .font(FairyTheme.Typography.body14)
-                        .foregroundStyle(FairyTheme.inkPrimary)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            onConfirmSignOut(false)
-                        } label: {
-                            Text(l10n.localized("settings.account.sign_out_device"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                                .padding(.horizontal, 14)
-                                .frame(height: 30)
-                                .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                                )
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            onConfirmSignOut(true)
-                        } label: {
-                            Text(l10n.localized("settings.account.sign_out_all"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.semanticDanger)
-                                .padding(.horizontal, 14)
-                                .frame(height: 30)
-                                .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
+            Section(l10n.localized("settings.account.sessions_title")) {
+                HStack(spacing: 10) {
+                    Button(l10n.localized("settings.account.sign_out_device")) {
+                        onConfirmSignOut(false)
                     }
+                    .buttonStyle(.bordered)
+
+                    Button(role: .destructive) {
+                        onConfirmSignOut(true)
+                    } label: {
+                        Text(l10n.localized("settings.account.sign_out_all"))
+                    }
+                    .buttonStyle(.bordered)
                 }
             }
         }
+        .formStyle(.grouped)
+        .fairyNativeAccentGuard()
         .task {
             await session.userAvatarStore.refreshIfNeeded(session: session)
         }
@@ -256,16 +221,15 @@ public struct AccountSettingsView: View {
                 Image(nsImage: img)
                     .resizable()
                     .scaledToFill()
-                    .frame(width: 56, height: 56)
+                    .frame(width: 52, height: 52)
                     .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth))
             } else {
                 Circle()
                     .fill(FairyTheme.accentPrimary)
-                    .frame(width: 56, height: 56)
+                    .frame(width: 52, height: 52)
                     .overlay(
                         Text(initial.isEmpty ? "F" : initial)
-                            .font(.system(size: 22, weight: .semibold))
+                            .font(.system(size: 20, weight: .semibold))
                             .foregroundStyle(FairyTheme.accentText)
                     )
             }
@@ -294,25 +258,17 @@ public struct AccountSettingsView: View {
         isRevealed: Binding<Bool>,
         field: PasswordField
     ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(label)
-                .font(FairyTheme.Typography.caption12Medium)
-                .foregroundStyle(FairyTheme.inkSecondary)
-
+        LabeledContent(label) {
             HStack(spacing: 6) {
                 if isRevealed.wrappedValue {
-                    TextField("", text: text)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
-                        .font(FairyTheme.Typography.body13)
-                        .foregroundStyle(FairyTheme.inkPrimary)
+                    TextField(label, text: text)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
                         .focused($focusedField, equals: field)
                 } else {
-                    SecureField("", text: text)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
-                        .font(FairyTheme.Typography.body13)
-                        .foregroundStyle(FairyTheme.inkPrimary)
+                    SecureField(label, text: text)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
                         .focused($focusedField, equals: field)
                 }
 
@@ -323,16 +279,10 @@ public struct AccountSettingsView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(FairyTheme.inkMuted)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
+                .accessibilityLabel(label)
             }
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-            )
-            .fairyFocusRing(isFocused: focusedField == field, cornerRadius: 8)
+            .frame(width: 240)
         }
     }
 
@@ -420,16 +370,5 @@ public struct AccountSettingsView: View {
                 errorMessage = session.localizedError(error)
             }
         }
-    }
-
-    private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
     }
 }

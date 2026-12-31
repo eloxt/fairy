@@ -131,9 +131,9 @@ final class InspectorOverlayDrawerContainerView: NSView {
             layer?.backgroundColor = FairyTheme.surfaceInspectorNS.cgColor
             leftHairline.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.42 : 0.18)
-            shadow.shadowBlurRadius = 16
-            shadow.shadowOffset = NSSize(width: -4, height: 0)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.28 : 0.14)
+            shadow.shadowBlurRadius = 12
+            shadow.shadowOffset = NSSize(width: -3, height: 0)
             self.shadow = shadow
         }
     }

@@ -103,7 +103,7 @@ final class V402UXPolishTests: XCTestCase {
             XCTAssertLessThanOrEqual(abs(sidebarControlMidY - trafficLightMidYFromTop), 1.0)
         }
 
-        // [P1-4] Verify native `.disabled(true)` + `AuthPrimaryButtonStyle` keeps zero system dimming
+        // [P1-4] Verify native `.disabled(true)` + `.borderedProminent` keeps clear contrast
         // and reports AXEnabled == false whenever SwiftUI materializes accessibility elements.
         window.orderBack(nil)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -119,29 +119,27 @@ final class V402UXPolishTests: XCTestCase {
                 XCTAssertFalse(btn.isAccessibilityEnabled(), "Disabled primary Sign In button must report AXEnabled == false")
             }
         }
-        // Verify AuthPrimaryButtonStyle renders a `.disabled(true)` button with zero opacity dimming
-        // (comparing rendered background luminance of enabled vs disabled AuthPrimaryButtonStyle hosting views).
-        let disabledButtonHost = NSHostingView(
+        // Verify native `.borderedProminent` button under `.fairyNativeAccentGuard()` renders cleanly
+        // with zero system-blue leakage in Light mode.
+        let prominentHost = NSHostingView(
             rootView: Button(action: {}) {
                 Text("Sign In")
-                    .foregroundStyle(FairyTheme.disabledButtonForeground)
-                    .frame(width: 240, height: 36)
-                    .background(FairyTheme.disabledButtonBackground)
+                    .foregroundStyle(FairyTheme.accentText)
+                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(AuthPrimaryButtonStyle())
-            .disabled(true)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .fairyNativeAccentGuard()
+            .frame(width: 240, height: 36)
         )
-        disabledButtonHost.frame = NSRect(x: 0, y: 0, width: 240, height: 36)
-        disabledButtonHost.appearance = NSAppearance(named: .aqua)
-        disabledButtonHost.layoutSubtreeIfNeeded()
-        if let rep = disabledButtonHost.bitmapImageRepForCachingDisplay(in: disabledButtonHost.bounds) {
-            disabledButtonHost.cacheDisplay(in: disabledButtonHost.bounds, to: rep)
-            if let sampled = rep.colorAt(x: 12, y: 18)?.usingColorSpace(.sRGB),
-               let expected = FairyTheme.disabledButtonBackgroundNS.usingColorSpace(.sRGB)
-            {
-                XCTAssertEqual(sampled.redComponent, expected.redComponent, accuracy: 0.03, "AuthPrimaryButtonStyle must not wash out disabled background")
-                XCTAssertEqual(sampled.greenComponent, expected.greenComponent, accuracy: 0.03)
-                XCTAssertEqual(sampled.blueComponent, expected.blueComponent, accuracy: 0.03)
+        prominentHost.frame = NSRect(x: 0, y: 0, width: 240, height: 36)
+        prominentHost.appearance = NSAppearance(named: .aqua)
+        prominentHost.layoutSubtreeIfNeeded()
+        if let rep = prominentHost.bitmapImageRepForCachingDisplay(in: prominentHost.bounds) {
+            prominentHost.cacheDisplay(in: prominentHost.bounds, to: rep)
+            if let sampled = rep.colorAt(x: 12, y: 18)?.usingColorSpace(.sRGB) {
+                let blueExcess = sampled.blueComponent - max(sampled.redComponent, sampled.greenComponent)
+                XCTAssertLessThanOrEqual(blueExcess, 0.08, "Native .borderedProminent must stay monochrome with zero blue leak")
             }
         }
 
@@ -304,7 +302,7 @@ final class V402UXPolishTests: XCTestCase {
 
     @MainActor
     func testTask3_Task4_PinnedBotChunkGeometryAndSidebarTopBarMetrics() {
-        // 3-column breakpoint (>= 248pt, default 268pt): available = 268 - 20 = 248; tileW = floor((248 - 12) / 3) = 78.
+        // 3-column breakpoint (>= 248pt, default 264pt): available = 264 - 20 = 244; tileW = floor((244 - 12) / 3) = 77.
         let threeColExpectedRows: [(Int, [Int])] = [
             (1, [1]),
             (2, [2]),
@@ -313,10 +311,10 @@ final class V402UXPolishTests: XCTestCase {
             (5, [3, 2]),
         ]
         for (count, expectedRows) in threeColExpectedRows {
-            let geo = SidebarPinnedGridGeometry.compute(sidebarWidth: 268, itemCount: count)
+            let geo = SidebarPinnedGridGeometry.compute(sidebarWidth: 264, itemCount: count)
             XCTAssertEqual(geo.columns, 3)
             XCTAssertEqual(geo.avatarSize, 54)
-            XCTAssertEqual(geo.tileWidth, 78)
+            XCTAssertEqual(geo.tileWidth, 77)
             XCTAssertEqual(geo.rowCounts, expectedRows)
         }
 

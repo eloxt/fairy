@@ -97,111 +97,74 @@ public struct UsageSettingsView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Picker("", selection: $selectedPeriod) {
-                    ForEach(UsagePeriodTab.allCases) { tab in
-                        Text(l10n.localized(tab.localizationKey)).tag(tab)
+        Form {
+            Section {
+                HStack {
+                    Picker(l10n.localized("settings.tab.usage"), selection: $selectedPeriod) {
+                        ForEach(UsagePeriodTab.allCases) { tab in
+                            Text(l10n.localized(tab.localizationKey)).tag(tab)
+                        }
                     }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .frame(width: 280)
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 280)
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
 
-                Button {
-                    Task { await loadUsage() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                        .frame(width: 28, height: 28)
-                        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                        )
+                    Button {
+                        Task { await loadUsage() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isLoading)
+                    .accessibilityLabel(l10n.localized("settings.tab.usage"))
                 }
-                .buttonStyle(.plain)
-                .disabled(isLoading)
             }
 
             if let errorMessage, !errorMessage.isEmpty {
-                Text(errorMessage)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticDanger)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Section {
+                    Text(errorMessage)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                }
             }
 
             if isLoading && usageSummary == nil {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(l10n.localized("common.loading"))
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.inkMuted)
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(l10n.localized("common.loading"))
+                            .font(FairyTheme.Typography.caption12)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                    }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             } else if let period = activePeriodSummary {
                 let projection = UsageDisplayProjection.build(from: period)
 
-                // Card 1: Pure USD Totals
-                VStack(alignment: .leading, spacing: 14) {
-                    Text(l10n.localized("settings.usage.total_spend_title"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.inkMuted)
-
+                Section(l10n.localized("settings.usage.total_spend_title")) {
                     Text(projection.totalFormattedUSD)
-                        .font(.system(size: 30, weight: .semibold))
+                        .font(.system(size: 28, weight: .semibold))
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .fairyMonospacedDigits()
 
-                    Rectangle()
-                        .fill(FairyTheme.hairlineSubtle)
-                        .frame(height: FairyTheme.hairlineWidth)
+                    LabeledContent(l10n.localized("settings.usage.chat_spend_label")) {
+                        Text(projection.chatFormattedUSD)
+                            .font(FairyTheme.Typography.body13Medium)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                            .fairyMonospacedDigits()
+                    }
 
-                    HStack(spacing: 24) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(l10n.localized("settings.usage.chat_spend_label"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                            Text(projection.chatFormattedUSD)
-                                .font(FairyTheme.Typography.body14)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                                .fairyMonospacedDigits()
-                        }
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(l10n.localized("settings.usage.background_spend_label"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                            Text(projection.backgroundFormattedUSD)
-                                .font(FairyTheme.Typography.body14)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                                .fairyMonospacedDigits()
-                        }
-
-                        Spacer(minLength: 0)
+                    LabeledContent(l10n.localized("settings.usage.background_spend_label")) {
+                        Text(projection.backgroundFormattedUSD)
+                            .font(FairyTheme.Typography.body13Medium)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                            .fairyMonospacedDigits()
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                )
 
-                // Card 2: Per-Bot Share Breakdown
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(l10n.localized("settings.usage.by_bot_title"))
-                        .font(FairyTheme.Typography.body14)
-                        .foregroundStyle(FairyTheme.inkPrimary)
-
+                Section(l10n.localized("settings.usage.by_bot_title")) {
                     if projection.botRows.isEmpty {
                         Text(l10n.localized("settings.usage.empty_period"))
                             .font(FairyTheme.Typography.caption12)
@@ -245,15 +208,10 @@ public struct UsageSettingsView: View {
                         }
                     }
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                )
             }
         }
+        .formStyle(.grouped)
+        .fairyNativeAccentGuard()
         .task {
             await loadUsage()
         }

@@ -9,8 +9,8 @@ import SwiftUI
 ///   optional `>= 350`-char counter, and right `32x32` circular Send/Stop button (`POST /v1/runs/{run_id}/stop`).
 /// - Expanding upward for multi-line drafts or quote/attachment strips transitions corner radius smoothly from `24pt` to `20pt`,
 ///   keeping both `32x32` circular buttons anchored to the bottom edge.
-/// - Pure monochrome V6.3 `1.5pt` zero-jitter focus ring (Light `#171717` / Dark `#F2F2F2` + halo `0.10/0.14`
-///   + `elevation2Shadow` + `0.14s easeOut`, ZERO system blue accent, `0pt` displacement).
+/// - Restrained focus state: keeps `0.5pt` hairline border with a subtle neutral contrast lift on focus,
+///   zero outer glow/halo, zero thick border, zero system blue accent, `0pt` displacement.
 @MainActor
 public final class ComposerContainerView: NSView {
     public static let compactPillCornerRadius: CGFloat = 24
@@ -19,7 +19,7 @@ public final class ComposerContainerView: NSView {
     public static let compactDockHeight: CGFloat = 48
     public static let actionButtonSize: CGFloat = 32
     public static let counterVisibilityThreshold: Int = 350
-    public static let maxDockWidth: CGFloat = 700
+    public static let maxDockWidth: CGFloat = 720
 
     public let session: AppSessionController
     public let textView = FairyComposerTextView()
@@ -36,8 +36,6 @@ public final class ComposerContainerView: NSView {
     public private(set) var currentTotalHeight: CGFloat = 62
 
     private let dockSurface = FlippedNSView()
-    private let focusHaloLayer = CAShapeLayer()
-    private let focusBorderLayer = CAShapeLayer()
     private let textScrollView = NSScrollView()
     private let attachButton = ComposerCircularActionButton()
     private let sendOrStopButton = ComposerCircularActionButton()
@@ -141,16 +139,6 @@ public final class ComposerContainerView: NSView {
         dockSurface.layer?.borderWidth = FairyTheme.hairlineWidth
         dockSurface.layer?.masksToBounds = false
         addSubview(dockSurface)
-
-        focusHaloLayer.fillColor = NSColor.clear.cgColor
-        focusHaloLayer.lineWidth = 4.0
-        focusHaloLayer.opacity = 0
-        dockSurface.layer?.addSublayer(focusHaloLayer)
-
-        focusBorderLayer.fillColor = NSColor.clear.cgColor
-        focusBorderLayer.lineWidth = FairyTheme.Metrics.focusRingLineWidth
-        focusBorderLayer.opacity = 0
-        dockSurface.layer?.addSublayer(focusBorderLayer)
 
         textScrollView.drawsBackground = false
         textScrollView.hasVerticalScroller = false
@@ -320,32 +308,14 @@ public final class ComposerContainerView: NSView {
         let cornerRadiusChanged = abs(targetCornerRadius - currentCornerRadius) > 0.5
         currentCornerRadius = targetCornerRadius
 
-        let inset = FairyTheme.Metrics.focusRingLineWidth * 0.5
-        let ringRect = dockSurface.bounds.insetBy(dx: inset, dy: inset)
-        let ringPath = CGPath(
-            roundedRect: ringRect,
-            cornerWidth: max(0, targetCornerRadius - inset),
-            cornerHeight: max(0, targetCornerRadius - inset),
-            transform: nil
-        )
-        let haloRect = dockSurface.bounds.insetBy(dx: -1.0, dy: -1.0)
-        let haloPath = CGPath(
-            roundedRect: haloRect,
-            cornerWidth: targetCornerRadius + 1.0,
-            cornerHeight: targetCornerRadius + 1.0,
-            transform: nil
-        )
-
         CATransaction.begin()
         if cornerRadiusChanged && window != nil && !FairyAccessibility.shouldReduceMotion {
-            CATransaction.setAnimationDuration(FairyTheme.Metrics.focusRingAnimationDuration)
+            CATransaction.setAnimationDuration(FairyTheme.Metrics.subtleTransitionDuration)
             CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         } else {
             CATransaction.setDisableActions(true)
         }
         dockSurface.layer?.cornerRadius = targetCornerRadius
-        focusBorderLayer.path = ringPath
-        focusHaloLayer.path = haloPath
         CATransaction.commit()
 
         let totalH = dockH + 14
@@ -420,32 +390,26 @@ public final class ComposerContainerView: NSView {
     }
 
     private func applyAppearanceAndFocusRing(animated: Bool) {
-        let showRing = isEditorFocused
-
         effectiveAppearance.performAsCurrentDrawingAppearance {
             dockSurface.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
-            dockSurface.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+            dockSurface.layer?.borderWidth = FairyTheme.hairlineWidth
 
-            // Always preserve elevation2Shadow; render V6.3 focus halo on dedicated `focusHaloLayer`.
+            // Preserve subtle floating ambient shadow; zero outer focus halo or thick border.
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(FairyTheme.isDarkAppearance(effectiveAppearance) ? 0.28 : 0.08)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(FairyTheme.isDarkAppearance(effectiveAppearance) ? 0.24 : 0.08)
             shadow.shadowBlurRadius = 10
             shadow.shadowOffset = NSSize(width: 0, height: -3)
             dockSurface.shadow = shadow
 
-            let strokeColor = FairyTheme.focusRingStrokeNS.cgColor
-            let haloColor = FairyTheme.focusRingHaloNS.cgColor
+            let targetBorderColor = (isEditorFocused ? FairyTheme.composerFocusedBorderNS : FairyTheme.hairlineSubtleNS).cgColor
             CATransaction.begin()
             if animated {
-                CATransaction.setAnimationDuration(FairyTheme.Metrics.focusRingAnimationDuration)
+                CATransaction.setAnimationDuration(FairyTheme.Metrics.subtleTransitionDuration)
                 CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
             } else {
                 CATransaction.setDisableActions(true)
             }
-            focusHaloLayer.strokeColor = haloColor
-            focusHaloLayer.opacity = showRing ? 1.0 : 0.0
-            focusBorderLayer.strokeColor = strokeColor
-            focusBorderLayer.opacity = showRing ? 1.0 : 0.0
+            dockSurface.layer?.borderColor = targetBorderColor
             CATransaction.commit()
         }
     }
@@ -536,7 +500,7 @@ private struct ComposerAccessoryHeaderView: View {
                             .foregroundStyle(FairyTheme.inkMuted)
                             .frame(width: 20, height: 20)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .help(l10n.localized("chat.composer.clear_quote"))
                     .accessibilityLabel(l10n.localized("chat.composer.clear_quote"))
                 }
@@ -571,11 +535,8 @@ private struct ComposerAccessoryHeaderView: View {
                                     }
                                 }
                                 .frame(width: 56, height: 56)
+                                .background(FairyTheme.modalWell)
                                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                                )
                                 .overlay {
                                     if item.isUploading {
                                         ZStack {
@@ -594,7 +555,7 @@ private struct ComposerAccessoryHeaderView: View {
                                         .foregroundStyle(FairyTheme.inkPrimary)
                                         .background(Circle().fill(FairyTheme.surfaceElevated))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.borderless)
                                 .help(l10n.localized("chat.composer.remove_attachment"))
                                 .accessibilityLabel(l10n.localized("chat.composer.remove_attachment"))
                                 .offset(x: 4, y: -4)
@@ -607,5 +568,6 @@ private struct ComposerAccessoryHeaderView: View {
                 .frame(height: 64)
             }
         }
+        .fairyNativeAccentGuard()
     }
 }

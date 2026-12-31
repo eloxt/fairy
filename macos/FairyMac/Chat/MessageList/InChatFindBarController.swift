@@ -129,7 +129,6 @@ private struct InChatFindCapsuleView: View {
                 )
             )
             .textFieldStyle(.plain)
-            .focusEffectDisabled()
             .font(FairyTheme.Typography.body13)
             .foregroundStyle(FairyTheme.inkPrimary)
             .focused($isSearchFocused)
@@ -154,7 +153,7 @@ private struct InChatFindCapsuleView: View {
                     .foregroundStyle(FairyTheme.inkSecondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .disabled(state.matchedRowKeys.isEmpty)
 
             Button(action: onNext) {
@@ -163,7 +162,7 @@ private struct InChatFindCapsuleView: View {
                     .foregroundStyle(FairyTheme.inkSecondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .disabled(state.matchedRowKeys.isEmpty)
 
             Button(action: onDismiss) {
@@ -172,7 +171,7 @@ private struct InChatFindCapsuleView: View {
                     .foregroundStyle(FairyTheme.inkSecondary)
                     .frame(width: 22, height: 22)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
             .keyboardShortcut(.escape, modifiers: [])
         }
         .padding(.horizontal, 12)
@@ -181,21 +180,13 @@ private struct InChatFindCapsuleView: View {
             FairyTheme.surfaceElevated,
             in: RoundedRectangle(cornerRadius: 17, style: .continuous)
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 17, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
-        .shadow(color: Color.black.opacity(0.08), radius: 8, x: 0, y: 3)
-        .fairyFocusRing(
-            isFocused: isSearchFocused,
-            cornerRadius: 17,
-            isFloatingCapsule: true
-        )
+        .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
         .onChange(of: state.isVisible) { _, visible in
             if visible {
                 isSearchFocused = true
             }
         }
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }
 }

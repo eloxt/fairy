@@ -197,10 +197,6 @@ public struct ReminderInspectorView: View {
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                )
             } else {
                 VStack(spacing: 8) {
                     ForEach(viewModel.schedules) { schedule in
@@ -265,21 +261,15 @@ private struct ReminderRowCard: View {
                 )
             )
             .labelsHidden()
-            .toggleStyle(FairySwitchToggleStyle())
+            .toggleStyle(.switch)
+            .controlSize(.small)
             .accessibilityLabel(schedule.title)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(
-            FairyTheme.surfaceElevated,
+            isHovered ? FairyTheme.inkFillHover : FairyTheme.surfaceElevated,
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    isHovered ? FairyTheme.hairlineDefault : FairyTheme.hairlineSubtle,
-                    lineWidth: FairyTheme.hairlineWidth
-                )
         )
         .onHover { isHovered = $0 }
     }
@@ -358,10 +348,6 @@ private struct ReminderDetailSheetView: View {
             }
             .padding(12)
             .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(l10n.localized("reminders.detail.instruction_label"))
@@ -372,18 +358,12 @@ private struct ReminderDetailSheetView: View {
                     .font(FairyTheme.Typography.body13)
                     .foregroundStyle(FairyTheme.inkPrimary)
                     .scrollContentBackground(.hidden)
-                    .focusEffectDisabled()
                     .padding(8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(
-                        FairyTheme.surfaceCanvas,
+                        FairyTheme.modalWell,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                    )
-                    .fairyFocusRing(isFocused: isInstructionFocused, cornerRadius: 8)
                     .focused($isInstructionFocused)
             }
 
@@ -392,14 +372,13 @@ private struct ReminderDetailSheetView: View {
                     showDeleteConfirm = true
                 } label: {
                     Text(l10n.localized("common.delete"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.semanticDanger)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
 
                 Spacer(minLength: 0)
 
                 Button(l10n.localized("common.cancel"), action: onDismiss)
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
 
                 Button {
@@ -409,22 +388,17 @@ private struct ReminderDetailSheetView: View {
                     }
                 } label: {
                     Text(l10n.localized("common.save"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.accentText)
-                        .padding(.horizontal, 14)
-                        .frame(height: FairyTheme.Metrics.standardButtonHeight)
-                        .background(
-                            FairyTheme.accentPrimary.opacity(canSave ? 1.0 : 0.4),
-                            in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                        )
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(canSave ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
                 .disabled(!canSave)
             }
         }
         .padding(20)
         .frame(width: 400, height: 440)
         .background(FairyTheme.surfaceElevated)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .alert(l10n.localized("reminders.delete.confirm_title"), isPresented: $showDeleteConfirm) {
             Button(l10n.localized("common.cancel"), role: .cancel) {}

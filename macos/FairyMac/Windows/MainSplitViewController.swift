@@ -22,7 +22,7 @@ public struct MainInspectorLayoutDecision: Sendable, Equatable {
 /// Deterministic layout & threshold model for Fairy's three-column `MainSplitViewController`.
 /// Extracted as a pure value type so unit tests can assert every UI&UX Q1/Q3/split invariant directly.
 public struct MainSplitLayoutModel: Sendable, Equatable {
-    public static let sidebarDefaultWidth: CGFloat = 268
+    public static let sidebarDefaultWidth: CGFloat = 264
     public static let sidebarMinExpandedWidth: CGFloat = 240
     public static let sidebarMaxExpandedWidth: CGFloat = 400
     public static let sidebarNarrowWidth: CGFloat = 92
@@ -35,7 +35,7 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
 
     public static let inspectorDefaultWidth: CGFloat = 320
     public static let inspectorMinWidth: CGFloat = 280
-    public static let inspectorMaxWidth: CGFloat = 420
+    public static let inspectorMaxWidth: CGFloat = 400
     public static let inspectorAutoCollapseWindowWidth: CGFloat = 1080
     public static let inspectorOverlayDrawerWidth: CGFloat = 300
 
@@ -110,7 +110,7 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
         return sidebarWidth
     }
 
-    /// Double-click sidebar divider resets to default `268pt` expanded width.
+    /// Double-click sidebar divider resets to default `264pt` expanded width.
     @discardableResult
     public mutating func resetSidebarToDefault() -> CGFloat {
         isSidebarNarrow = false

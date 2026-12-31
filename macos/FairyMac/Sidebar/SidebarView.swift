@@ -87,6 +87,7 @@ public struct SidebarView: View {
                 expandedSidebarBody
             }
         }
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .task(id: "\(session.currentUser?.id ?? "")-\(session.currentUser?.avatarUpdatedAt?.timeIntervalSince1970 ?? 0)") {
             await session.userAvatarStore.refreshIfNeeded(session: session)
@@ -111,7 +112,7 @@ public struct SidebarView: View {
         }
     }
 
-    // MARK: - Expanded Sidebar (`[240, 400pt]`, default `268pt`)
+    // MARK: - Expanded Sidebar (`[240, 400pt]`, default `264pt`)
 
     private var expandedSidebarBody: some View {
         VStack(spacing: 0) {
@@ -622,10 +623,6 @@ public struct SidebarView: View {
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                    )
             } else {
                 Circle()
                     .fill(FairyTheme.accentPrimary)

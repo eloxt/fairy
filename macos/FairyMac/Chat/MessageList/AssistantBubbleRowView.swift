@@ -42,7 +42,8 @@ public final class AssistantBubbleRowView: NSView {
         bubbleLayerView.wantsLayer = true
         bubbleLayerView.layer?.cornerRadius = Self.bubbleCornerRadius
         bubbleLayerView.layer?.cornerCurve = .continuous
-        bubbleLayerView.layer?.borderWidth = FairyTheme.hairlineWidth
+        bubbleLayerView.layer?.borderWidth = 0
+        bubbleLayerView.layer?.borderColor = nil
         addSubview(bubbleLayerView)
 
         markdownStreamView.onDocumentApplied = { [weak self] in
@@ -159,7 +160,8 @@ public final class AssistantBubbleRowView: NSView {
     private func applyAppearanceColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             bubbleLayerView.layer?.backgroundColor = FairyTheme.assistantBubbleNS.cgColor
-            bubbleLayerView.layer?.borderColor = FairyTheme.hairlineSubtleNS.cgColor
+            bubbleLayerView.layer?.borderWidth = 0
+            bubbleLayerView.layer?.borderColor = nil
         }
     }
 

@@ -211,7 +211,8 @@ public final class QuickChatGlassContainerView: NSView {
         layer?.cornerRadius = QuickChatLayoutCalculator.cornerRadius
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.borderWidth = FairyTheme.hairlineWidth
+        layer?.borderWidth = 0
+        layer?.borderColor = nil
 
         visualEffectView.material = .hudWindow
         visualEffectView.blendingMode = .behindWindow
@@ -285,7 +286,8 @@ public final class QuickChatGlassContainerView: NSView {
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             solidFallbackView.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
-            layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
         }
     }
 }

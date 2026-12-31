@@ -19,7 +19,7 @@ public enum ShortcutKeyCaptureGuard {
     }
 }
 
-/// Native macOS shortcut recorder control (`MinWidth 136pt`, `Height 30pt`, `r7`) with V6.3 monochrome focus ring,
+/// Native macOS shortcut recorder control (`MinWidth 136pt`) with restrained monochrome recording state,
 /// hover `x` clear button, `Backspace`/`Delete` clear, and `ShortcutCoordinator` recording-mode mutual exclusion.
 public struct ShortcutRecorderControl: View {
     public let slot: GlobalShortcutSlot
@@ -62,24 +62,33 @@ public struct ShortcutRecorderControl: View {
             )
             .allowsHitTesting(false)
 
-            HStack(spacing: 6) {
-                Button {
-                    if isRecording {
+            HStack(spacing: 4) {
+                if isRecording {
+                    Button {
                         coordinator.endRecording(slot: slot)
-                    } else {
-                        coordinator.beginRecording(slot: slot)
+                    } label: {
+                        Text(displayLabel)
+                            .font(FairyTheme.Typography.body13Medium)
+                            .fairyProminentButtonLabel()
+                            .lineLimit(1)
+                            .fairyMonospacedDigits()
+                            .frame(minWidth: 112)
                     }
-                } label: {
-                    Text(displayLabel)
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(labelColor)
-                        .lineLimit(1)
-                        .fairyMonospacedDigits()
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .frame(height: 30)
-                        .contentShape(Rectangle())
+                    .buttonStyle(.borderedProminent)
+                    .tint(FairyTheme.accentPrimary)
+                } else {
+                    Button {
+                        coordinator.beginRecording(slot: slot)
+                    } label: {
+                        Text(displayLabel)
+                            .font(FairyTheme.Typography.body13Medium)
+                            .foregroundStyle(labelColor)
+                            .lineLimit(1)
+                            .fairyMonospacedDigits()
+                            .frame(minWidth: 112)
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.plain)
 
                 if !isRecording, currentCombo != nil, isHovered {
                     Button {
@@ -89,22 +98,12 @@ public struct ShortcutRecorderControl: View {
                             .font(.system(size: 12))
                             .foregroundStyle(FairyTheme.inkMuted)
                     }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 7)
+                    .buttonStyle(.borderless)
                     .help(l10n.localized("settings.shortcuts.clear_tooltip"))
+                    .accessibilityLabel(l10n.localized("settings.shortcuts.clear_tooltip"))
                 }
             }
         }
-        .frame(minWidth: 136, idealWidth: 148, maxWidth: 180, minHeight: 30, maxHeight: 30)
-        .background(
-            FairyTheme.surfaceCanvas,
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
-        .fairyFocusRing(isFocused: isRecording, cornerRadius: 7)
         .onHover { isHovered = $0 }
         .onDisappear {
             if isRecording {

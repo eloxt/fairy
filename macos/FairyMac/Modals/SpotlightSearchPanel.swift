@@ -413,7 +413,8 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         container.layer?.cornerRadius = SpotlightPanelLayout.cornerRadius
         container.layer?.cornerCurve = .continuous
         container.layer?.masksToBounds = true
-        container.layer?.borderWidth = FairyTheme.hairlineWidth
+        container.layer?.borderWidth = 0
+        container.layer?.borderColor = nil
         container.onEffectiveAppearanceChanged = { [weak self] in
             self?.applyChrome()
         }
@@ -570,7 +571,8 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
             solidFallbackView.layer?.backgroundColor = reduceTrans
                 ? FairyTheme.surfaceElevatedNS.cgColor
                 : NSColor.clear.cgColor
-            contentView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+            contentView.layer?.borderWidth = 0
+            contentView.layer?.borderColor = nil
         }
     }
 }
@@ -674,7 +676,7 @@ private struct SpotlightPanelRootView: View {
                             .font(.system(size: 13))
                             .foregroundStyle(FairyTheme.inkMuted)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                 }
             }
             .padding(.horizontal, 16)
@@ -731,6 +733,7 @@ private struct SpotlightPanelRootView: View {
             .frame(height: SpotlightPanelLayout.hintBarHeight)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }
 

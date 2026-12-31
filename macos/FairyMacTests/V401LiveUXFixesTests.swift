@@ -295,7 +295,7 @@ final class V401LiveUXFixesTests: XCTestCase {
         pumpRunLoop(0.1)
 
         XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
-        XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, 268, accuracy: 2.0)
+        XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, 264, accuracy: 2.0)
 
         // Toggle to 92pt narrow rail (never 0pt collapse).
         splitVC.toggleSidebar()
@@ -306,13 +306,13 @@ final class V401LiveUXFixesTests: XCTestCase {
         XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, 92, accuracy: 2.0)
         XCTAssertTrue(splitVC.sidebarViewController.geometryModel.isNarrow)
 
-        // Toggle again to restore expanded 268pt width cleanly.
+        // Toggle again to restore expanded 264pt width cleanly.
         splitVC.toggleSidebar()
         pumpRunLoop(0.32)
         XCTAssertFalse(splitVC.layoutModel.isSidebarNarrow)
         XCTAssertFalse(splitVC.isSidebarItemCollapsedForTesting)
-        XCTAssertEqual(splitVC.layoutModel.sidebarWidth, 268, accuracy: 0.5)
-        XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, 268, accuracy: 2.0)
+        XCTAssertEqual(splitVC.layoutModel.sidebarWidth, 264, accuracy: 0.5)
+        XCTAssertEqual(splitVC.sidebarViewController.view.frame.width, 264, accuracy: 2.0)
         XCTAssertFalse(splitVC.sidebarViewController.geometryModel.isNarrow)
 
         window.close()
@@ -560,8 +560,7 @@ final class V401LiveUXFixesTests: XCTestCase {
             updatedAt: now
         )
 
-        // P1-3: FairySwitchToggleStyle uses .isToggle trait + Sidebar narrow capsule bilingual accessibility label.
-        XCTAssertEqual(FairySwitchToggleStyle.accessibilityTraitsForTesting, .isToggle)
+        // P1-3: Sidebar narrow capsule bilingual accessibility label + native macOS .switch geometry.
         XCTAssertEqual(SidebarView.narrowCapsuleAccessibilityLabel(for: readBot, l10n: session.languageCoordinator), "Fairy")
         XCTAssertEqual(
             SidebarView.narrowCapsuleAccessibilityLabel(for: unreadBot, l10n: session.languageCoordinator),
@@ -574,20 +573,24 @@ final class V401LiveUXFixesTests: XCTestCase {
         )
         session.languageCoordinator.setPreference(.en)
 
-        // P1-3: FairySwitchToggleStyle renders compact switch-only geometry by default (no duplicate
-        // text beside rows using .labelsHidden()) while preserving VoiceOver accessibility label.
+        // P1-3: Native .toggleStyle(.switch) with .labelsHidden() renders compact switch-only geometry
+        // while preserving VoiceOver accessibility label and monochrome tint.
         let switchHost = NSHostingView(
             rootView: Toggle("Launch at Login", isOn: .constant(true))
                 .labelsHidden()
-                .toggleStyle(FairySwitchToggleStyle())
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .fairyNativeAccentGuard()
                 .accessibilityLabel("Launch at Login")
         )
         let switchSize = switchHost.fittingSize
-        XCTAssertLessThanOrEqual(switchSize.width, 40, "Default FairySwitchToggleStyle must not render duplicate visible label text")
-        XCTAssertGreaterThanOrEqual(switchSize.width, 30)
+        XCTAssertLessThanOrEqual(switchSize.width, 60, "Hidden-label native switch must not render duplicate visible label text")
+        XCTAssertGreaterThanOrEqual(switchSize.width, 24)
         let labeledSwitchHost = NSHostingView(
             rootView: Toggle("Launch at Login", isOn: .constant(true))
-                .toggleStyle(FairySwitchToggleStyle(showsLabel: true))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .fairyNativeAccentGuard()
         )
         XCTAssertGreaterThan(labeledSwitchHost.fittingSize.width, switchSize.width + 40)
 
@@ -1056,13 +1059,14 @@ final class V401LiveUXFixesTests: XCTestCase {
         let pickerAvatar = BotAvatarMacView(shape: .clover, color: .graphite, slot: .pickerTile)
         XCTAssertTrue(pickerAvatar.exposeAccessibilityLabel)
 
-        // P1-7: Settings window exact 760x620 full-size content view + zero safeAreaRegions.
+        // P1-7: Settings window exact 560x460 General tab under native NSToolbar (.preference).
         let settingsVC = SettingsWindowController(session: session)
         guard let settingsWin = settingsVC.window else {
             return XCTFail("Expected Settings window")
         }
-        XCTAssertEqual(settingsWin.contentView?.bounds.width ?? 0, 760, accuracy: 1.0)
-        XCTAssertEqual(settingsWin.contentView?.bounds.height ?? 0, 620, accuracy: 1.0)
+        XCTAssertEqual(settingsWin.contentView?.bounds.width ?? 0, SettingsWindowController.windowWidth, accuracy: 1.0)
+        XCTAssertEqual(settingsWin.contentView?.bounds.height ?? 0, SettingsTab.general.preferredContentHeight, accuracy: 1.0)
+        XCTAssertEqual(settingsWin.toolbarStyle, .preference)
         settingsVC.closeWindow()
 
         // P1-10: Inspector MCP count badge reflects current assistant's attached count (0 when empty).

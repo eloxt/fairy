@@ -108,13 +108,15 @@ public struct MCPServerEditorSheetView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             Text(l10n.localized(existingServer == nil ? "mcp.editor.add_title" : "mcp.editor.edit_title"))
                 .font(FairyTheme.Typography.heading17)
                 .foregroundStyle(FairyTheme.inkPrimary)
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
 
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 12) {
+            Form {
+                Section {
                     formField(
                         label: l10n.localized("mcp.editor.name_label"),
                         placeholder: l10n.localized("mcp.editor.name_placeholder"),
@@ -135,20 +137,15 @@ public struct MCPServerEditorSheetView: View {
                         text: $descriptionText,
                         field: .description
                     )
+                }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(l10n.localized("mcp.editor.auth_type_label"))
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.inkSecondary)
-
-                        Picker("", selection: $authType) {
-                            Text(l10n.localized("mcp.auth.none")).tag(MCPAuthType.none)
-                            Text(l10n.localized("mcp.auth.bearer")).tag(MCPAuthType.bearer)
-                            Text(l10n.localized("mcp.auth.api_key")).tag(MCPAuthType.apiKey)
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
+                Section {
+                    Picker(l10n.localized("mcp.editor.auth_type_label"), selection: $authType) {
+                        Text(l10n.localized("mcp.auth.none")).tag(MCPAuthType.none)
+                        Text(l10n.localized("mcp.auth.bearer")).tag(MCPAuthType.bearer)
+                        Text(l10n.localized("mcp.auth.api_key")).tag(MCPAuthType.apiKey)
                     }
+                    .pickerStyle(.segmented)
 
                     if authType == .apiKey {
                         formField(
@@ -160,44 +157,30 @@ public struct MCPServerEditorSheetView: View {
                     }
 
                     if authType == .bearer || authType == .apiKey {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(l10n.localized("mcp.editor.secret_label"))
-                                .font(FairyTheme.Typography.caption12Medium)
-                                .foregroundStyle(FairyTheme.inkSecondary)
-
-                            SecureField(
+                        SecureField(
+                            l10n.localized("mcp.editor.secret_label"),
+                            text: $authSecret,
+                            prompt: Text(
                                 existingServer?.hasAuthSecret == true
                                     ? l10n.localized("mcp.editor.secret_keep_placeholder")
-                                    : l10n.localized("mcp.editor.secret_placeholder"),
-                                text: $authSecret
+                                    : l10n.localized("mcp.editor.secret_placeholder")
                             )
-                            .textFieldStyle(.plain)
-                            .focusEffectDisabled()
-                            .font(FairyTheme.Typography.body13)
-                            .foregroundStyle(FairyTheme.inkPrimary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 32)
-                            .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                            )
-                            .fairyFocusRing(isFocused: focusedField == .secret, cornerRadius: 8)
-                            .focused($focusedField, equals: .secret)
-                        }
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focusedField, equals: .secret)
                     }
+                }
 
+                Section {
                     Toggle(l10n.localized("mcp.editor.force_read_only"), isOn: $forceReadOnly)
                         .toggleStyle(.checkbox)
-                        .font(FairyTheme.Typography.body13)
-                        .foregroundStyle(FairyTheme.inkPrimary)
 
                     Toggle(l10n.localized("mcp.editor.allow_private_ip"), isOn: $allowPrivateIP)
                         .toggleStyle(.checkbox)
-                        .font(FairyTheme.Typography.body13)
-                        .foregroundStyle(FairyTheme.inkPrimary)
                 }
             }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
 
             if let testStatusMessage {
                 Text(testStatusMessage)
@@ -209,12 +192,14 @@ public struct MCPServerEditorSheetView: View {
                         testSucceeded ? FairyTheme.semanticSuccessSoft : FairyTheme.semanticDangerSoft,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                     )
+                    .padding(.horizontal, 20)
             }
 
             if let errorMessage {
                 Text(errorMessage)
                     .font(FairyTheme.Typography.caption12)
                     .foregroundStyle(FairyTheme.semanticDanger)
+                    .padding(.horizontal, 20)
             }
 
             HStack(spacing: 8) {
@@ -226,45 +211,37 @@ public struct MCPServerEditorSheetView: View {
                             ProgressView().controlSize(.mini)
                         }
                         Text(l10n.localized("mcp.editor.test_action"))
-                            .font(FairyTheme.Typography.body13Medium)
-                            .foregroundStyle(FairyTheme.inkPrimary)
                     }
-                    .padding(.horizontal, 12)
-                    .frame(height: FairyTheme.Metrics.standardButtonHeight)
-                    .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                    )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
                 .disabled(!canSubmit || isTesting)
 
                 Spacer(minLength: 0)
 
                 Button(l10n.localized("common.cancel"), action: onDismiss)
+                    .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
 
                 Button {
                     runSave()
                 } label: {
                     Text(l10n.localized("common.save"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.accentText)
-                        .padding(.horizontal, 14)
-                        .frame(height: FairyTheme.Metrics.standardButtonHeight)
-                        .background(
-                            FairyTheme.accentPrimary.opacity(canSubmit ? 1.0 : 0.4),
-                            in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                        )
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(
+                    (canSubmit && !isSaving)
+                        ? FairyTheme.accentPrimary
+                        : FairyTheme.disabledButtonBackground
+                )
                 .disabled(!canSubmit || isSaving)
             }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 16)
         }
-        .padding(20)
         .frame(width: 460, height: 470)
         .background(FairyTheme.surfaceElevated)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {
             focusedField = .name
@@ -277,26 +254,9 @@ public struct MCPServerEditorSheetView: View {
         text: Binding<String>,
         field: Field
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label)
-                .font(FairyTheme.Typography.caption12Medium)
-                .foregroundStyle(FairyTheme.inkSecondary)
-
-            TextField(placeholder, text: text)
-                .textFieldStyle(.plain)
-                .focusEffectDisabled()
-                .font(FairyTheme.Typography.body13)
-                .foregroundStyle(FairyTheme.inkPrimary)
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                )
-                .fairyFocusRing(isFocused: focusedField == field, cornerRadius: 8)
-                .focused($focusedField, equals: field)
-        }
+        TextField(label, text: text, prompt: Text(placeholder))
+            .textFieldStyle(.roundedBorder)
+            .focused($focusedField, equals: field)
     }
 
     private var canSubmit: Bool {

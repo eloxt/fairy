@@ -168,6 +168,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
             workspaceStore: workspaceStore
         )
         let sheetWindow = sheetController.makeSheetWindow()
+        sheetWindow.appearance = window.effectiveAppearance
         window.beginSheet(sheetWindow) { _ in
             _ = sheetController
         }

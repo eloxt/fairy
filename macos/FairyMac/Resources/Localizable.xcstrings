@@ -4469,23 +4469,6 @@
         }
       }
     },
-    "settings.general.appearance_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose Light, Dark, or follow macOS system appearance."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "选择浅色、深色或跟随 macOS 系统外观。"
-          }
-        }
-      }
-    },
     "settings.general.appearance_title": {
       "extractionState": "manual",
       "localizations": {
@@ -4503,23 +4486,6 @@
         }
       }
     },
-    "settings.general.language_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switches immediately across all windows and menus without restarting."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "立即在所有窗口与菜单中热切换，无需重启应用。"
-          }
-        }
-      }
-    },
     "settings.general.language_title": {
       "extractionState": "manual",
       "localizations": {
@@ -4533,23 +4499,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "语言"
-          }
-        }
-      }
-    },
-    "settings.general.launch_at_login_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Start Fairy automatically in the menu bar when you sign in to macOS."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "登录 macOS 时自动在状态栏启动 Fairy。"
           }
         }
       }
@@ -4605,23 +4554,6 @@
         }
       }
     },
-    "settings.memory.subtitle": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Shared across all assistants. Changes sync immediately."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "对所有助手生效，修改后立即同步。"
-          }
-        }
-      }
-    },
     "settings.permissions.accessibility_hint": {
       "extractionState": "manual",
       "localizations": {
@@ -4652,23 +4584,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "本地操作与授权目录"
-          }
-        }
-      }
-    },
-    "settings.permissions.actions_unified_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow assistants to open files, URLs, and run approved local commands."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许助手打开本地文件、链接并执行经确认的本地命令。"
           }
         }
       }
@@ -4792,23 +4707,6 @@
         }
       }
     },
-    "settings.permissions.clipboard_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow reading clipboard text when explicitly requested."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅在你明确请求时允许读取剪贴板文本。"
-          }
-        }
-      }
-    },
     "settings.permissions.clipboard_title": {
       "extractionState": "manual",
       "localizations": {
@@ -4822,23 +4720,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "读取剪贴板"
-          }
-        }
-      }
-    },
-    "settings.permissions.confirm_high_risk_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ask for confirmation before running potentially destructive commands."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "执行可能产生破坏性影响的命令前弹出确认提示。"
           }
         }
       }
@@ -4911,23 +4792,6 @@
         }
       }
     },
-    "settings.permissions.mode_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Control whether local tools ask before running sensitive actions."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "控制本地工具在执行敏感操作前是否需要你确认。"
-          }
-        }
-      }
-    },
     "settings.permissions.mode_label": {
       "extractionState": "manual",
       "localizations": {
@@ -4979,23 +4843,6 @@
         }
       }
     },
-    "settings.permissions.quickchat_context_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Include frontmost app title and selection when opening Quick Chat."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "唤起快速问答时附带当前前台应用标题与选中内容。"
-          }
-        }
-      }
-    },
     "settings.permissions.quickchat_context_title": {
       "extractionState": "manual",
       "localizations": {
@@ -5026,23 +4873,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "快速问答上下文"
-          }
-        }
-      }
-    },
-    "settings.permissions.screen_capture_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow capturing the screen when you ask an assistant to inspect what is visible."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "当你要求助手查看屏幕内容时允许截取画面。"
           }
         }
       }
@@ -5234,23 +5064,6 @@
         }
       }
     },
-    "settings.shortcuts.quick_chat_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open Quick Chat from anywhere on your Mac."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在任意应用界面全局唤起快速问答。"
-          }
-        }
-      }
-    },
     "settings.shortcuts.quick_chat_title": {
       "extractionState": "manual",
       "localizations": {
@@ -5281,23 +5094,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "全局快捷键"
-          }
-        }
-      }
-    },
-    "settings.shortcuts.toggle_main_desc": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show or hide the main Fairy window."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "显示或隐藏 Fairy 主窗口。"
           }
         }
       }

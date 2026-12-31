@@ -27,8 +27,8 @@ final class SidebarAndShellTests: XCTestCase {
         XCTAssertEqual(model.applyProposedSidebarWidth(180), 240)
         XCTAssertEqual(model.applyProposedSidebarWidth(480), 400)
 
-        // Double-click reset restores exact 268pt default.
-        XCTAssertEqual(model.resetSidebarToDefault(), 268)
+        // Double-click reset restores exact 264pt default.
+        XCTAssertEqual(model.resetSidebarToDefault(), 264)
     }
 
     func testPinnedGridExact248ptQ3Breakpoint() {

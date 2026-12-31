@@ -173,6 +173,7 @@ public struct QuickChatContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onChange(of: controller.activeThread?.revision ?? 0) { _, _ in
             controller.evaluateExpansionLatch()
@@ -290,7 +291,7 @@ public struct QuickChatContentView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(FairyTheme.inkMuted)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 5)
@@ -328,17 +329,13 @@ public struct QuickChatContentView: View {
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .frame(width: 14, height: 14)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                         .accessibilityLabel(l10n.localized("quickchat.chip.remove"))
                     }
                     .padding(.leading, 8)
                     .padding(.trailing, 5)
                     .frame(height: 22)
                     .background(FairyTheme.inkFillHover, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                    )
                     .help(chip.tooltip)
                 }
             }
@@ -490,10 +487,6 @@ public struct QuickChatContentView: View {
                             .background(
                                 FairyTheme.assistantBubble,
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
                             )
                     }
 

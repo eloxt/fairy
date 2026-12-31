@@ -110,10 +110,6 @@ public struct AccountStatusGateView: View {
                                 FairyTheme.modalWell,
                                 in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                            )
                     }
 
                     Text(bodyText)
@@ -145,19 +141,12 @@ public struct AccountStatusGateView: View {
                                 }
                                 Text(l10n.localized("auth.refresh_status"))
                                     .font(FairyTheme.Typography.body14)
+                                    .fairyProminentButtonLabel()
                             }
-                            .foregroundStyle(FairyTheme.accentText)
                             .frame(maxWidth: .infinity)
-                            .frame(height: FairyTheme.Metrics.authInputHeight)
-                            .background(
-                                FairyTheme.accentPrimary,
-                                in: RoundedRectangle(
-                                    cornerRadius: FairyTheme.Metrics.authInputRadius,
-                                    style: .continuous
-                                )
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .disabled(isRefreshing || isSigningOut)
 
                         Button {
@@ -171,25 +160,10 @@ public struct AccountStatusGateView: View {
                                 Text(l10n.localized("auth.sign_out"))
                                     .font(FairyTheme.Typography.body13Medium)
                             }
-                            .foregroundStyle(FairyTheme.inkSecondary)
                             .frame(maxWidth: .infinity)
-                            .frame(height: FairyTheme.Metrics.authInputHeight)
-                            .background(
-                                FairyTheme.modalWell,
-                                in: RoundedRectangle(
-                                    cornerRadius: FairyTheme.Metrics.authInputRadius,
-                                    style: .continuous
-                                )
-                            )
-                            .overlay(
-                                RoundedRectangle(
-                                    cornerRadius: FairyTheme.Metrics.authInputRadius,
-                                    style: .continuous
-                                )
-                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
                         .disabled(isRefreshing || isSigningOut)
                     } else {
                         Button {
@@ -202,19 +176,12 @@ public struct AccountStatusGateView: View {
                                 }
                                 Text(l10n.localized("auth.sign_out"))
                                     .font(FairyTheme.Typography.body14)
+                                    .fairyProminentButtonLabel()
                             }
-                            .foregroundStyle(FairyTheme.accentText)
                             .frame(maxWidth: .infinity)
-                            .frame(height: FairyTheme.Metrics.authInputHeight)
-                            .background(
-                                FairyTheme.accentPrimary,
-                                in: RoundedRectangle(
-                                    cornerRadius: FairyTheme.Metrics.authInputRadius,
-                                    style: .continuous
-                                )
-                            )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                         .disabled(isSigningOut)
                     }
                 }

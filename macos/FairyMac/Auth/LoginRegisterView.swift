@@ -20,10 +20,6 @@ public struct FairyBrandMarkView: View {
             .scaledToFill()
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
             .accessibilityHidden(true)
     }
 }
@@ -68,7 +64,7 @@ struct AuthChromeControlsBar: View {
                         .frame(height: Self.controlHeight)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                 }
 
                 Spacer(minLength: 0)
@@ -83,15 +79,10 @@ struct AuthChromeControlsBar: View {
                                 .font(FairyTheme.Typography.caption12Medium)
                         }
                         .foregroundStyle(FairyTheme.inkMuted)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 6)
                         .frame(height: Self.controlHeight)
-                        .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                        )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                 }
                 #endif
 
@@ -113,11 +104,6 @@ struct AuthChromeControlsBar: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(FairyTheme.inkSecondary)
                         .frame(width: Self.controlHeight, height: Self.controlHeight)
-                        .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                        )
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -147,13 +133,8 @@ struct AuthChromeControlsBar: View {
                             .lineLimit(1)
                     }
                     .foregroundStyle(FairyTheme.inkSecondary)
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 6)
                     .frame(height: Self.controlHeight)
-                    .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                    )
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -178,7 +159,7 @@ struct AuthChromeControlsBar: View {
 }
 
 /// Minimalist authentication screen (Sign In / Sign Up / Reset Password) centered on Layer 2 `surfaceCanvas`.
-/// Uses V6.3 `1.5pt` zero-jitter focus rings on all inputs and hides server URL completely in Release builds.
+/// Uses native macOS `.roundedBorder` inputs, `.borderedProminent` primary CTA, and hides server URL in Release builds.
 public struct LoginRegisterView: View {
     public enum Mode: Equatable, Hashable {
         case login
@@ -402,9 +383,6 @@ public struct LoginRegisterView: View {
                     }
 
                     let isActionEnabled = canSubmit && !isSubmitting
-                    // Preserve native `.disabled(!isActionEnabled)` for AXEnabled == false and keyboard
-                    // Tab skipping while `AuthPrimaryButtonStyle` renders our monochrome disabled palette
-                    // at full WCAG AA contrast without AppKit/SwiftUI double-dimming.
                     Button {
                         guard isActionEnabled else { return }
                         Task { await submit() }
@@ -416,29 +394,13 @@ public struct LoginRegisterView: View {
                             }
                             Text(primaryButtonTitle)
                                 .font(FairyTheme.Typography.body14)
+                                .fairyProminentButtonLabel()
                         }
-                        .foregroundStyle(isActionEnabled ? FairyTheme.accentText : FairyTheme.disabledButtonForeground)
                         .frame(maxWidth: .infinity)
-                        .frame(height: FairyTheme.Metrics.authInputHeight)
-                        .background(
-                            isActionEnabled ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground,
-                            in: RoundedRectangle(
-                                cornerRadius: FairyTheme.Metrics.authInputRadius,
-                                style: .continuous
-                            )
-                        )
-                        .overlay(
-                            RoundedRectangle(
-                                cornerRadius: FairyTheme.Metrics.authInputRadius,
-                                style: .continuous
-                            )
-                            .strokeBorder(
-                                isActionEnabled ? Color.clear : FairyTheme.hairlineDefault,
-                                lineWidth: FairyTheme.hairlineWidth
-                            )
-                        )
                     }
-                    .buttonStyle(AuthPrimaryButtonStyle())
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .tint(isActionEnabled ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
                     .disabled(!isActionEnabled)
                     .accessibilityLabel(primaryButtonTitle)
                     .padding(.top, 16)
@@ -452,7 +414,7 @@ public struct LoginRegisterView: View {
                                     .font(FairyTheme.Typography.body13Medium)
                                     .foregroundStyle(FairyTheme.inkSecondary)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.link)
 
                             Button {
                                 switchMode(.resetPassword)
@@ -461,7 +423,7 @@ public struct LoginRegisterView: View {
                                     .font(FairyTheme.Typography.caption12)
                                     .foregroundStyle(FairyTheme.inkMuted)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.link)
                         }
                         .padding(.top, 18)
                     }
@@ -485,32 +447,16 @@ public struct LoginRegisterView: View {
         field: FocusField,
         monospaced: Bool
     ) -> some View {
-        let isFocused = focusedField == field
-        return TextField(placeholder, text: text)
-            .textFieldStyle(.plain)
-            .focusEffectDisabled()
+        TextField(placeholder, text: text)
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.large)
             .font(monospaced ? FairyTheme.Typography.codeMono : FairyTheme.Typography.body13)
-            .foregroundStyle(FairyTheme.inkPrimary)
             .focused($focusedField, equals: field)
             .onSubmit {
                 if canSubmit && !isSubmitting {
                     Task { await submit() }
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: FairyTheme.Metrics.authInputHeight)
-            .background(
-                FairyTheme.surfaceElevated,
-                in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.authInputRadius, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: FairyTheme.Metrics.authInputRadius, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-            )
-            .fairyFocusRing(
-                isFocused: isFocused,
-                cornerRadius: FairyTheme.Metrics.authInputRadius
-            )
     }
 
     private func switchMode(_ target: Mode) {
@@ -573,25 +519,10 @@ public struct LoginRegisterView: View {
                 .foregroundStyle(FairyTheme.inkPrimary)
 
             TextField(AppSessionController.defaultServerURLString, text: $debugServerURLDraft)
-                .textFieldStyle(.plain)
-                .focusEffectDisabled()
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
                 .font(FairyTheme.Typography.codeMono)
-                .foregroundStyle(FairyTheme.inkPrimary)
                 .focused($isDebugServerFieldFocused)
-                .padding(.horizontal, 12)
-                .frame(height: FairyTheme.Metrics.authInputHeight)
-                .background(
-                    FairyTheme.surfaceElevated,
-                    in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.authInputRadius, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: FairyTheme.Metrics.authInputRadius, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                )
-                .fairyFocusRing(
-                    isFocused: isDebugServerFieldFocused,
-                    cornerRadius: FairyTheme.Metrics.authInputRadius
-                )
 
             Text(l10n.localized("auth.debug.server_hint"))
                 .font(FairyTheme.Typography.caption12)
@@ -602,9 +533,10 @@ public struct LoginRegisterView: View {
                 Button(l10n.localized("common.cancel")) {
                     showDebugServerSheet = false
                 }
+                .buttonStyle(.bordered)
                 .keyboardShortcut(.cancelAction)
 
-                Button(l10n.localized("common.save")) {
+                Button {
                     do {
                         _ = try session.updateServerURL(debugServerURLDraft)
                         infoMessage = l10n.localized("auth.debug.server_updated")
@@ -614,27 +546,23 @@ public struct LoginRegisterView: View {
                         errorMessage = session.localizedError(error)
                         showDebugServerSheet = false
                     }
+                } label: {
+                    Text(l10n.localized("common.save"))
+                        .fairyProminentButtonLabel()
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(20)
         .frame(width: 400)
         .background(FairyTheme.surfaceCanvas)
+        .fairyNativeAccentGuard()
     }
     #endif
 }
 
-/// Zero-dimming primary button style so native `.disabled(true)` keeps `AXEnabled == false`
-/// and keyboard Tab skipping without washing out our high-contrast monochrome disabled tokens.
-struct AuthPrimaryButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.88 : 1.0)
-    }
-}
-
-/// `36pt r8` macOS password field with V6.3 `1.5pt` zero-jitter focus ring and embedded eye toggle.
+/// Native macOS rounded-bezel password field with trailing borderless show/hide eye toggle.
 public struct FairyPasswordField: View {
     public let placeholder: String
     @Binding public var text: String
@@ -668,27 +596,24 @@ public struct FairyPasswordField: View {
     }
 
     public var body: some View {
-        HStack(spacing: 0) {
-            ZStack {
+        ZStack(alignment: .trailing) {
+            Group {
                 if isRevealed {
                     TextField(placeholder, text: $text)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
                         .font(FairyTheme.Typography.body13)
-                        .foregroundStyle(FairyTheme.inkPrimary)
                         .focused($activeKind, equals: .plain)
                         .onSubmit(onSubmit)
                 } else {
                     SecureField(placeholder, text: $text)
-                        .textFieldStyle(.plain)
-                        .focusEffectDisabled()
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
                         .font(FairyTheme.Typography.body13)
-                        .foregroundStyle(FairyTheme.inkPrimary)
                         .focused($activeKind, equals: .secure)
                         .onSubmit(onSubmit)
                 }
             }
-            .padding(.leading, 12)
 
             Button {
                 let wasFocused = activeKind != nil
@@ -703,25 +628,12 @@ public struct FairyPasswordField: View {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(FairyTheme.inkMuted)
-                    .frame(width: 34, height: FairyTheme.Metrics.authInputHeight)
+                    .frame(width: 28, height: 24)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
+            .padding(.trailing, 4)
             .accessibilityLabel(isRevealed ? hideLabel : showLabel)
         }
-        .frame(height: FairyTheme.Metrics.authInputHeight)
-        .background(
-            FairyTheme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.authInputRadius, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: FairyTheme.Metrics.authInputRadius, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
-        .fairyFocusRing(
-            isFocused: activeKind != nil,
-            cornerRadius: FairyTheme.Metrics.authInputRadius,
-            isError: isError
-        )
     }
 }

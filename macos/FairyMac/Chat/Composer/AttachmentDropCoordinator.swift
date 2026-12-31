@@ -101,7 +101,7 @@ public final class AttachmentDropCoordinatorView: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if isDragTargeted {
                 layer?.borderWidth = 1.5
-                layer?.borderColor = FairyTheme.focusRingStrokeNS.cgColor
+                layer?.borderColor = FairyTheme.accentPrimaryNS.cgColor
                 layer?.backgroundColor = FairyTheme.inkFillHoverNS.cgColor
             } else {
                 layer?.borderWidth = 0
