@@ -1,6 +1,8 @@
 import AppKit
 import FairyCore
 import Foundation
+import MarkdownParser
+import MarkdownView
 
 /// Pure deterministic throttle engine for high-frequency SSE streaming:
 /// - Text delta batching at `16ms` (60Hz)
@@ -57,203 +59,115 @@ public struct StreamingThrottleState: Sendable, Equatable {
     }
 }
 
-/// Cache key for precomputed Markdown blocks keyed by
-/// `(messageID, blockIndex, contentHash, isStreaming, widthBucket, isDark)`.
-public struct MarkdownBlockCacheKey: Hashable, Sendable {
-    public let messageID: String
-    public let blockIndex: Int
-    public let contentHash: UInt64
+/// Cache key for precomputed `MarkdownParser.ParseResult` snapshots keyed by settled Markdown text.
+public struct MarkdownParseCacheKey: Hashable, Sendable {
+    public let markdown: String
     public let isStreaming: Bool
-    public let widthBucket: Int
-    public let isDark: Bool
 
-    public init(
-        messageID: String,
-        blockIndex: Int,
-        contentHash: UInt64,
-        isStreaming: Bool,
-        width: CGFloat,
-        isDark: Bool
-    ) {
-        self.messageID = messageID
-        self.blockIndex = blockIndex
-        self.contentHash = contentHash
+    public init(markdown: String, isStreaming: Bool) {
+        self.markdown = markdown
         self.isStreaming = isStreaming
-        self.widthBucket = max(1, Int((width / 4.0).rounded()))
-        self.isDark = isDark
     }
 }
 
-/// Precomputed render block delivered from the background `MarkdownPrecomputeActor` to AppKit rows.
-public struct PrecomputedMarkdownBlock: Sendable, Equatable, Identifiable {
-    public let id: String
-    public let blockIndex: Int
-    public let block: MarkdownBlock
-    public let estimatedHeight: CGFloat
-    public let highlightedCodeTokens: [HighlightToken]?
-
-    public init(
-        id: String,
-        blockIndex: Int,
-        block: MarkdownBlock,
-        estimatedHeight: CGFloat,
-        highlightedCodeTokens: [HighlightToken]? = nil
-    ) {
-        self.id = id
-        self.blockIndex = blockIndex
-        self.block = block
-        self.estimatedHeight = estimatedHeight
-        self.highlightedCodeTokens = highlightedCodeTokens
-    }
-}
-
-/// Background actor consuming `FairyCore.MarkdownBlockParser` and `FairyCore.NativeHighlighter`
-/// with block-level LRU caching so closed historical blocks require zero re-parsing and
-/// streaming bubbles incrementally update only the active trailing block.
+/// Background actor parsing Markdown off the main thread via `FairyMacMarkdownParser`
+/// (`cmark-gfm` + LaTeX) with bounded LRU caching for settled messages.
+/// Streaming parses (`isStreaming == true`) intentionally bypass the historical LRU cache
+/// so active token streams never evict settled conversation history.
 public actor MarkdownPrecomputeActor {
     public static let shared = MarkdownPrecomputeActor()
 
-    private var blockCache: [MarkdownBlockCacheKey: PrecomputedMarkdownBlock] = [:]
-    private var incrementalStates: [String: IncrementalMarkdownState] = [:]
-    private var incrementalStateOrder: [String] = []
-    private var lruKeys: [MarkdownBlockCacheKey] = []
+    private var parseCache: [MarkdownParseCacheKey: MarkdownParser.ParseResult] = [:]
+    private var lruOrder: [MarkdownParseCacheKey] = []
     private let maxCacheEntries: Int
-    private let maxIncrementalStates: Int
 
-    public init(maxCacheEntries: Int = 1024, maxIncrementalStates: Int = 64) {
-        self.maxCacheEntries = max(64, maxCacheEntries)
-        self.maxIncrementalStates = max(8, maxIncrementalStates)
+    public private(set) var cacheHits: Int = 0
+    public private(set) var cacheMisses: Int = 0
+
+    public init(maxCacheEntries: Int = 256) {
+        self.maxCacheEntries = max(16, maxCacheEntries)
     }
 
+    /// Parses Markdown into a `Sendable` `MarkdownParser.ParseResult`.
+    /// Settled messages (`isStreaming == false`) are cached in bounded LRU storage;
+    /// streaming messages bypass the historical cache.
     public func precompute(
-        messageID: String,
         markdown: String,
-        isStreaming: Bool,
-        width: CGFloat,
-        isDark: Bool
-    ) -> [PrecomputedMarkdownBlock] {
-        var state = incrementalStates[messageID] ?? IncrementalMarkdownState()
-        state.update(fullText: markdown)
-        if !isStreaming {
-            state.finalize()
-        }
-        let blocks = state.allBlocks
+        isStreaming: Bool
+    ) -> MarkdownParser.ParseResult {
         if isStreaming {
-            storeIncrementalState(state, for: messageID)
-        } else {
-            evictIncrementalState(for: messageID)
-        }
-        var results: [PrecomputedMarkdownBlock] = []
-        results.reserveCapacity(blocks.count)
-
-        for (index, block) in blocks.enumerated() {
-            let blockIsStreaming = isStreaming && (index == blocks.count - 1)
-            let key = MarkdownBlockCacheKey(
-                messageID: messageID,
-                blockIndex: index,
-                contentHash: block.contentHash,
-                isStreaming: blockIsStreaming,
-                width: width,
-                isDark: isDark
-            )
-            if let hit = blockCache[key] {
-                results.append(hit)
-                continue
-            }
-
-            let tokens: [HighlightToken]?
-            if case .codeBlock(let lang, let code, _) = block.kind {
-                tokens = NativeHighlighter.highlight(code, language: lang)
-            } else {
-                tokens = nil
-            }
-
-            let estimated = Self.estimateHeight(for: block, width: max(120, width))
-            let computed = PrecomputedMarkdownBlock(
-                id: block.id,
-                blockIndex: index,
-                block: block,
-                estimatedHeight: estimated,
-                highlightedCodeTokens: tokens
-            )
-            store(computed, forKey: key)
-            results.append(computed)
+            cacheMisses += 1
+            return FairyMacMarkdownParser.parse(markdown, isStreaming: true)
         }
 
-        return results
+        let key = MarkdownParseCacheKey(markdown: markdown, isStreaming: false)
+        if let hit = parseCache[key] {
+            cacheHits += 1
+            promote(key)
+            return hit
+        }
+
+        cacheMisses += 1
+        let parsed = FairyMacMarkdownParser.parse(markdown, isStreaming: false)
+        store(parsed, forKey: key)
+        return parsed
     }
 
-    public func clearCache() {
-        blockCache.removeAll()
-        incrementalStates.removeAll()
-        incrementalStateOrder.removeAll()
-        lruKeys.removeAll()
+    /// Prewarms settled Markdown messages off the main thread and populates `FairyMacMarkdownCache`
+    /// so subsequent `AssistantBubbleRowView.configure` calls render with zero main-thread parse work.
+    public func prewarmSettled(markdowns: [String]) async {
+        var prepared: [(String, MarkdownParser.ParseResult)] = []
+        prepared.reserveCapacity(markdowns.count)
+        for markdown in markdowns {
+            if Task.isCancelled { return }
+            let trimmed = markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let result = precompute(markdown: markdown, isStreaming: false)
+            prepared.append((markdown, result))
+        }
+        guard !prepared.isEmpty, !Task.isCancelled else { return }
+        await MainActor.run {
+            for (markdown, result) in prepared {
+                FairyMacMarkdownCache.shared.storeSettled(result, for: markdown)
+            }
+        }
+    }
+
+    public func resetStats() {
+        cacheHits = 0
+        cacheMisses = 0
+    }
+
+    public func clearCache() async {
+        parseCache.removeAll(keepingCapacity: false)
+        lruOrder.removeAll(keepingCapacity: false)
+        cacheHits = 0
+        cacheMisses = 0
+        await MainActor.run {
+            FairyMacMarkdownCache.shared.clearAll()
+        }
     }
 
     public func cacheCount() -> Int {
-        blockCache.count
+        parseCache.count
     }
 
-    public func incrementalStateCount() -> Int {
-        incrementalStates.count
-    }
-
-    public func evictIncrementalState(for messageID: String) {
-        incrementalStates.removeValue(forKey: messageID)
-        incrementalStateOrder.removeAll { $0 == messageID }
-    }
-
-    private func storeIncrementalState(_ state: IncrementalMarkdownState, for messageID: String) {
-        incrementalStates[messageID] = state
-        incrementalStateOrder.removeAll { $0 == messageID }
-        incrementalStateOrder.append(messageID)
-        if incrementalStateOrder.count > maxIncrementalStates {
-            let overflow = incrementalStateOrder.count - maxIncrementalStates
-            for evictedID in incrementalStateOrder.prefix(overflow) {
-                incrementalStates.removeValue(forKey: evictedID)
-            }
-            incrementalStateOrder.removeFirst(overflow)
+    private func promote(_ key: MarkdownParseCacheKey) {
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
         }
+        lruOrder.append(key)
     }
 
-    private func store(_ value: PrecomputedMarkdownBlock, forKey key: MarkdownBlockCacheKey) {
-        blockCache[key] = value
-        lruKeys.append(key)
-        if lruKeys.count > maxCacheEntries {
-            let overflow = lruKeys.count - maxCacheEntries
-            for oldKey in lruKeys.prefix(overflow) {
-                blockCache.removeValue(forKey: oldKey)
+    private func store(_ value: MarkdownParser.ParseResult, forKey key: MarkdownParseCacheKey) {
+        parseCache[key] = value
+        promote(key)
+        if lruOrder.count > maxCacheEntries {
+            let overflow = lruOrder.count - maxCacheEntries
+            for oldKey in lruOrder.prefix(overflow) {
+                parseCache.removeValue(forKey: oldKey)
             }
-            lruKeys.removeFirst(overflow)
-        }
-    }
-
-    private static func estimateHeight(for block: MarkdownBlock, width: CGFloat) -> CGFloat {
-        let charsPerLine = max(18.0, Double(width) / 7.5)
-        switch block.kind {
-        case .heading(let level, _):
-            let lines = max(1, Int(ceil(Double(block.rawSlice.count) / charsPerLine)))
-            let lineHeight: CGFloat = level <= 2 ? 26 : 22
-            return CGFloat(lines) * lineHeight + 6
-        case .paragraph:
-            let lines = max(1, Int(ceil(Double(block.rawSlice.count) / charsPerLine)))
-            return CGFloat(lines) * 20 + 4
-        case .list(_, _, let items):
-            let totalLines = items.reduce(0) { acc, item in
-                let textCount = max(1, item.inlines.count * 12)
-                return acc + max(1, Int(ceil(Double(textCount) / charsPerLine)))
-            }
-            return CGFloat(max(1, totalLines)) * 20 + 6
-        case .blockquote(let inner):
-            let innerH = inner.reduce(CGFloat(0)) { $0 + estimateHeight(for: $1, width: max(100, width - 20)) }
-            return max(24, innerH + 8)
-        case .codeBlock(_, let code, _):
-            let lineCount = max(1, code.split(separator: "\n", omittingEmptySubsequences: false).count)
-            return 34 + CGFloat(lineCount) * 19 + 16
-        case .table(_, _, let rows):
-            return 36 + CGFloat(max(1, rows.count)) * 30 + 16
-        case .thematicBreak:
-            return 16
+            lruOrder.removeFirst(overflow)
         }
     }
 }

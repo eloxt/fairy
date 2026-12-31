@@ -30,6 +30,9 @@ settings:
 packages:
   FairyCore:
     path: ../ios/Packages/FairyCore
+  MarkdownView:
+    url: https://github.com/Lakr233/MarkdownView
+    exactVersion: "4.9.4"
 
 targets:
   Fairy:
@@ -50,6 +53,10 @@ targets:
             destination: resources
     dependencies:
       - package: FairyCore
+      - package: MarkdownView
+        product: MarkdownView
+      - package: MarkdownView
+        product: MarkdownParser
       - sdk: AppKit.framework
       - sdk: SwiftUI.framework
       - sdk: Metal.framework
