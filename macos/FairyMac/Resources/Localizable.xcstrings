@@ -970,6 +970,23 @@
         }
       }
     },
+    "chat.composer.remove_attachment": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Attachment"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除附件"
+          }
+        }
+      }
+    },
     "chat.composer.send": {
       "extractionState": "manual",
       "localizations": {

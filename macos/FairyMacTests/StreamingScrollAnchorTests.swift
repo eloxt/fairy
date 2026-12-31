@@ -752,11 +752,13 @@ final class StreamingScrollAnchorTests: XCTestCase {
         XCTAssertEqual(submitCount, 0)
         XCTAssertTrue(textView.string.contains("\n"))
 
-        // Empty text clamps to minimum 36pt; 30 lines clamp strictly to maximum 180pt.
+        // Empty text clamps to minimum 32pt; 30 lines clamp strictly to maximum 160pt.
         textView.setTextProgrammatically("")
-        XCTAssertEqual(textView.recomputePreferredHeight(), 36)
+        XCTAssertEqual(textView.recomputePreferredHeight(), FairyComposerTextView.minimumHeight)
+        XCTAssertEqual(textView.recomputePreferredHeight(), 32)
         textView.setTextProgrammatically(Array(repeating: "Line of text", count: 30).joined(separator: "\n"))
-        XCTAssertEqual(textView.recomputePreferredHeight(), 180)
+        XCTAssertEqual(textView.recomputePreferredHeight(), FairyComposerTextView.maximumHeight)
+        XCTAssertEqual(textView.recomputePreferredHeight(), 160)
 
         // P1-9: Pasteboard carrying BOTH TIFF image AND image URL string (Browser "Copy Image") resolves to .image.
         let pb = NSPasteboard(name: NSPasteboard.Name("com.eloxt.fairy.test.pb.\(UUID().uuidString)"))

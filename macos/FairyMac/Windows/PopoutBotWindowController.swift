@@ -203,8 +203,12 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
 
     private let contentRootView = PopoutContentContainerView()
     private let splitDividerLine = NSView()
-    private let overlayScrimView = PopoutOverlayScrimView()
-    private let overlayDrawerContainer = PopoutOverlayDrawerContainerView()
+    private let overlayScrimView = InspectorOverlayScrimView()
+    private let overlayDrawerContainer = InspectorOverlayDrawerContainerView()
+
+    var contentRootViewForTesting: NSView { contentRootView }
+    var overlayDrawerContainerForTesting: NSView { overlayDrawerContainer }
+    var overlayScrimViewForTesting: NSView { overlayScrimView }
 
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
@@ -252,7 +256,7 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         super.init(window: window)
         window.delegate = self
         window.onEscapeKey = { [weak self] in
-            guard let self else { return false }
+            guard let self, let window = self.window, window.attachedSheet == nil else { return false }
             if self.inspectorLayoutModel.mode == .overlayDrawer {
                 self.setInspectorOpen(false)
                 return true
@@ -267,6 +271,7 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.popoutWindows) { [weak self] l10n in
             guard let self else { return }
             self.window?.title = self.workspaceStore.bot(for: self.botID)?.name ?? l10n.localized("app.name")
+            self.overlayScrimView.setDismissAccessibilityLabel(l10n.localized("inspector.close_tooltip"))
         }
 
         Task { @MainActor [weak self] in
@@ -305,6 +310,7 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
         contentRootView.addSubview(splitDividerLine)
 
         overlayScrimView.isHidden = true
+        overlayScrimView.setDismissAccessibilityLabel(session.languageCoordinator.localized("inspector.close_tooltip"))
         overlayScrimView.onDismissTapped = { [weak self] in
             self?.setInspectorOpen(false)
         }
@@ -427,25 +433,34 @@ public final class PopoutBotWindowController: NSWindowController, NSWindowDelega
     }
 
     private func attachInspectorForCurrentMode() {
-        inspectorViewController.view.removeFromSuperview()
-
         switch inspectorLayoutModel.mode {
         case .closed:
+            overlayDrawerContainer.clearHostedView(inspectorViewController.view)
+            inspectorViewController.view.removeFromSuperview()
             splitDividerLine.isHidden = true
             overlayScrimView.isHidden = true
             overlayDrawerContainer.isHidden = true
 
         case .splitInline, .splitExpanded:
+            overlayDrawerContainer.clearHostedView(inspectorViewController.view)
+            inspectorViewController.view.removeFromSuperview()
             splitDividerLine.isHidden = false
             overlayScrimView.isHidden = true
             overlayDrawerContainer.isHidden = true
             contentRootView.addSubview(inspectorViewController.view)
 
         case .overlayDrawer:
+            inspectorViewController.view.removeFromSuperview()
             splitDividerLine.isHidden = true
             overlayScrimView.isHidden = false
             overlayDrawerContainer.isHidden = false
             overlayDrawerContainer.hostInspectorView(inspectorViewController.view)
+            if let window,
+               let responderView = window.firstResponder as? NSView,
+               !responderView.isDescendant(of: overlayDrawerContainer)
+            {
+                window.makeFirstResponder(overlayDrawerContainer)
+            }
         }
     }
 
@@ -534,75 +549,5 @@ private final class PopoutContentContainerView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onEffectiveAppearanceChanged?()
-    }
-}
-
-@MainActor
-private final class PopoutOverlayScrimView: NSView {
-    var onDismissTapped: (() -> Void)?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.08).cgColor
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        onDismissTapped?()
-    }
-}
-
-@MainActor
-private final class PopoutOverlayDrawerContainerView: NSView {
-    private let leftHairline = NSView()
-    private weak var hostedView: NSView?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.masksToBounds = false
-
-        leftHairline.wantsLayer = true
-        addSubview(leftHairline)
-        applyChrome()
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        applyChrome()
-    }
-
-    func hostInspectorView(_ view: NSView) {
-        hostedView = view
-        addSubview(view, positioned: .below, relativeTo: leftHairline)
-        layoutHostedView()
-    }
-
-    func layoutHostedView() {
-        let hairlineW = FairyTheme.hairlineWidth
-        leftHairline.frame = NSRect(x: 0, y: 0, width: hairlineW, height: bounds.height)
-        hostedView?.frame = NSRect(x: hairlineW, y: 0, width: max(0, bounds.width - hairlineW), height: bounds.height)
-    }
-
-    private func applyChrome() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = FairyTheme.surfaceInspectorNS.cgColor
-            leftHairline.layer?.backgroundColor = FairyTheme.hairlineDefaultNS.cgColor
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.18)
-            shadow.shadowBlurRadius = 16
-            shadow.shadowOffset = NSSize(width: -4, height: 0)
-            self.shadow = shadow
-        }
     }
 }

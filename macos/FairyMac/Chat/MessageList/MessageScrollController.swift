@@ -488,6 +488,7 @@ public final class MessageScrollController: NSViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         scrollView.contentInsets = NSEdgeInsets(top: topContentInset, left: 0, bottom: bottomContentInset, right: 0)
+        relayoutFramesOnly(containerWidth: max(320, scrollView.contentSize.width))
         if anchorStateMachine.completeResizeOrInsetTransition() {
             scrollToBottomImmediately()
         }

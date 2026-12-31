@@ -586,3 +586,45 @@ public extension FairyTheme {
     )
     static var disabledButtonForeground: Color { Color(nsColor: disabledButtonForegroundNS) }
 }
+
+// MARK: - Lightweight SwiftUI Window Titlebar Drag Surface
+
+/// Transparent AppKit backdrop placed behind SwiftUI top chrome bars so dragging empty titlebar
+/// space moves the window and double-clicking honors macOS `AppleActionOnDoubleClick`, without
+/// ever intercepting clicks on foreground buttons or menus.
+public struct WindowTitlebarDragOverlay: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> WindowTitlebarDragNSView {
+        WindowTitlebarDragNSView()
+    }
+
+    public func updateNSView(_ nsView: WindowTitlebarDragNSView, context: Context) {}
+}
+
+@MainActor
+public final class WindowTitlebarDragNSView: NSView {
+    public override var mouseDownCanMoveWindow: Bool { true }
+
+    public override func mouseDown(with event: NSEvent) {
+        guard let window else {
+            super.mouseDown(with: event)
+            return
+        }
+        if event.clickCount == 2 {
+            let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize"
+            switch action {
+            case "Minimize":
+                window.miniaturize(nil)
+            case "None":
+                break
+            default:
+                if window.styleMask.contains(.resizable) {
+                    window.zoom(nil)
+                }
+            }
+            return
+        }
+        window.performDrag(with: event)
+    }
+}
