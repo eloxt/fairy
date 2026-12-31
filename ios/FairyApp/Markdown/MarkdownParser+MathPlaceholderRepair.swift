@@ -1,4 +1,5 @@
 import Foundation
+import LRUCache
 import MarkdownParser
 import MarkdownView
 import UIKit
@@ -14,6 +15,14 @@ public enum FairyMarkdownParser {
     /// Parses Markdown and repairs inline math placeholders that `cmark` misclassified as `.code` nodes.
     public static func repairedBlocks(from markdown: String, isStreaming: Bool = false) -> [MarkdownBlockNode] {
         parse(markdown, isStreaming: isStreaming).documentByRepairingInlineMathPlaceholders()
+    }
+
+    /// Repairs inline math placeholders in an arbitrary block tree against the provided `mathContext`.
+    public static func repairInlineMathPlaceholders(
+        in blocks: [MarkdownBlockNode],
+        mathContext: [Int: String]
+    ) -> [MarkdownBlockNode] {
+        MarkdownParser.ParseResult.repairingInlineMathPlaceholders(in: blocks, mathContext: mathContext)
     }
 
     /// Builds a `MarkdownContent` instance with inline math placeholders repaired.
@@ -49,42 +58,49 @@ public extension MarkdownContent {
 public extension MarkdownParser.ParseResult {
     /// Repairs inline math placeholders that `cmark` emitted as `.code` nodes inside nested or streamed blocks.
     func documentByRepairingInlineMathPlaceholders() -> [MarkdownBlockNode] {
-        document.map(repair(block:))
+        Self.repairingInlineMathPlaceholders(in: document, mathContext: mathContext)
     }
 
-    private func repairListItems(_ items: [RawListItem]) -> [RawListItem] {
-        items.map { RawListItem(children: $0.children.map(repair(block:))) }
+    static func repairingInlineMathPlaceholders(
+        in blocks: [MarkdownBlockNode],
+        mathContext: [Int: String]
+    ) -> [MarkdownBlockNode] {
+        blocks.map { repair(block: $0, mathContext: mathContext) }
     }
 
-    private func repair(block: MarkdownBlockNode) -> MarkdownBlockNode {
+    private static func repairListItems(_ items: [RawListItem], mathContext: [Int: String]) -> [RawListItem] {
+        items.map { RawListItem(children: $0.children.map { repair(block: $0, mathContext: mathContext) }) }
+    }
+
+    private static func repair(block: MarkdownBlockNode, mathContext: [Int: String]) -> MarkdownBlockNode {
         switch block {
         case let .blockquote(children):
-            return .blockquote(children: children.map(repair(block:)))
+            return .blockquote(children: children.map { repair(block: $0, mathContext: mathContext) })
         case let .bulletedList(isTight, items):
-            return .bulletedList(isTight: isTight, items: repairListItems(items))
+            return .bulletedList(isTight: isTight, items: repairListItems(items, mathContext: mathContext))
         case let .numberedList(isTight, start, items):
-            return .numberedList(isTight: isTight, start: start, items: repairListItems(items))
+            return .numberedList(isTight: isTight, start: start, items: repairListItems(items, mathContext: mathContext))
         case let .taskList(isTight, items):
             return .taskList(
                 isTight: isTight,
                 items: items.map {
                     RawTaskListItem(
                         isCompleted: $0.isCompleted,
-                        children: $0.children.map(repair(block:))
+                        children: $0.children.map { repair(block: $0, mathContext: mathContext) }
                     )
                 }
             )
         case let .paragraph(content):
-            return .paragraph(content: content.map(repair(inlineNode:)))
+            return .paragraph(content: content.map { repair(inlineNode: $0, mathContext: mathContext) })
         case let .heading(level, content):
-            return .heading(level: level, content: content.map(repair(inlineNode:)))
+            return .heading(level: level, content: content.map { repair(inlineNode: $0, mathContext: mathContext) })
         case let .table(columnAlignments, rows):
             return .table(
                 columnAlignments: columnAlignments,
                 rows: rows.map {
                     RawTableRow(
                         cells: $0.cells.map {
-                            RawTableCell(content: $0.content.map(repair(inlineNode:)))
+                            RawTableCell(content: $0.content.map { repair(inlineNode: $0, mathContext: mathContext) })
                         }
                     )
                 }
@@ -94,7 +110,7 @@ public extension MarkdownParser.ParseResult {
         }
     }
 
-    private func repair(inlineNode: MarkdownInlineNode) -> MarkdownInlineNode {
+    private static func repair(inlineNode: MarkdownInlineNode, mathContext: [Int: String]) -> MarkdownInlineNode {
         switch inlineNode {
         case let .code(content):
             guard MarkdownParser.typeForReplacementText(content) == .math,
@@ -107,23 +123,24 @@ public extension MarkdownParser.ParseResult {
                 replacementIdentifier: MarkdownParser.replacementText(for: .math, identifier: id)
             )
         case let .emphasis(children):
-            return .emphasis(children: children.map(repair(inlineNode:)))
+            return .emphasis(children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
         case let .strong(children):
-            return .strong(children: children.map(repair(inlineNode:)))
+            return .strong(children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
         case let .strikethrough(children):
-            return .strikethrough(children: children.map(repair(inlineNode:)))
+            return .strikethrough(children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
         case let .link(destination, children):
-            return .link(destination: destination, children: children.map(repair(inlineNode:)))
+            return .link(destination: destination, children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
         case let .image(source, children):
-            return .image(source: source, children: children.map(repair(inlineNode:)))
+            return .image(source: source, children: children.map { repair(inlineNode: $0, mathContext: mathContext) })
         default:
             return inlineNode
         }
     }
 }
 
-/// Main-actor LRU cache for parsed `MarkdownParser.ParseResult` values.
-/// Cleared on memory pressure, logout, and explicit local-cache purge.
+/// Main-actor `LRUCache`-backed cache for historical `MarkdownParser.ParseResult` values.
+/// Streaming parses (`isStreaming == true`) bypass the historical cache so long streamed replies
+/// never evict settled messages. Cleared on memory pressure, logout, and local-cache purge.
 @MainActor
 public final class FairyMarkdownCache {
     public static let shared = FairyMarkdownCache(capacity: 256)
@@ -138,16 +155,19 @@ public final class FairyMarkdownCache {
         }
     }
 
-    private let capacity: Int
-    private var storage: [Key: MarkdownParser.ParseResult] = [:]
-    private var order: [Key] = []
+    private let cache: LRUCache<Key, MarkdownParser.ParseResult>
 
     public private(set) var hits: Int = 0
     public private(set) var misses: Int = 0
+    public var count: Int { cache.count }
+
     private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
     public init(capacity: Int = 256) {
-        self.capacity = max(16, capacity)
+        self.cache = LRUCache<Key, MarkdownParser.ParseResult>(
+            countLimit: max(16, capacity),
+            clearsOnMemoryPressure: true
+        )
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -166,15 +186,18 @@ public final class FairyMarkdownCache {
     }
 
     public func parseResult(for markdown: String, isStreaming: Bool = false) -> MarkdownParser.ParseResult {
-        let key = Key(markdown: markdown, isStreaming: isStreaming)
-        if let existing = storage[key] {
+        if isStreaming {
+            misses += 1
+            return FairyMarkdownParser.parse(markdown, isStreaming: true)
+        }
+        let key = Key(markdown: markdown, isStreaming: false)
+        if let existing = cache.value(forKey: key) {
             hits += 1
-            touch(key)
             return existing
         }
         misses += 1
-        let parsed = FairyMarkdownParser.parse(markdown, isStreaming: isStreaming)
-        insert(parsed, for: key)
+        let parsed = FairyMarkdownParser.parse(markdown, isStreaming: false)
+        cache.setValue(parsed, forKey: key)
         return parsed
     }
 
@@ -184,26 +207,7 @@ public final class FairyMarkdownCache {
     }
 
     public func clearAll() {
-        storage.removeAll()
-        order.removeAll()
-    }
-
-    private func touch(_ key: Key) {
-        if let idx = order.firstIndex(of: key) {
-            order.remove(at: idx)
-            order.append(key)
-        }
-    }
-
-    private func insert(_ result: MarkdownParser.ParseResult, for key: Key) {
-        if storage[key] == nil, order.count >= capacity, let evicted = order.first {
-            order.removeFirst()
-            storage.removeValue(forKey: evicted)
-        }
-        storage[key] = result
-        if let idx = order.firstIndex(of: key) {
-            order.remove(at: idx)
-        }
-        order.append(key)
+        cache.removeAll()
+        CodeHighlighter.current.renderCache.removeAll()
     }
 }

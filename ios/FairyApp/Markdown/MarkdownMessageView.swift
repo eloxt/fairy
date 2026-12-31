@@ -1,3 +1,4 @@
+import CoreText
 import FairyCore
 import Litext
 import LitextAnimation
@@ -10,16 +11,25 @@ import UIKit
 /// - Sets explicit monochrome `selectionBackground` and `textLabelView.linkHighlightColor`.
 /// - Overrides `decorate(inlineText:theme:)` (with stable `inlineDecorationCacheKey`) and
 ///   `applyDocument(_:newContextViews:animated:)` to style `.link` with a single `inkMuted` underline,
-///   replace `*emphasis*` thick underline with true `theme.fonts.italic`, and trim trailing newlines.
+///   replace `*emphasis*` thick underline with true italic typography (preserving monospace & heading
+///   font families via an affine oblique transform when needed), trim trailing newlines, and apply
+///   the exact same typography + monochrome highlight styling to embedded `TableView` cells and
+///   expanded `TableSheetViewController` sheets.
+/// - Provides native `Litext` selection edit menu actions (`Copy` and `Quote Reply`) so outer
+///   SwiftUI `.contextMenu` interactions do not hijack text selection or handle drags.
 /// - Enables `textLabelView.tiledDrawing` (`4096pt` threshold) for memory-safe long replies.
-/// - Rebuilds `MarkdownContent` and invalidates render cache on `UITraitUserInterfaceStyle` and
-///   `WindowAppearanceAnchor` updates so `SwiftMath` `MTMathImage` bitmaps re-bake for Light/Dark.
+/// - Deduplicates `UITraitUserInterfaceStyle`, SwiftUI `colorScheme`, and `WindowAppearanceAnchor`
+///   updates so each Light/Dark transition performs a single SwiftMath-safe `MarkdownContent` rebuild.
 /// - Disables `LTXFadeInAnimator` and `contextViewFadeDuration` when Reduce Motion is enabled,
-///   and routes all historical messages directly through `setContentImmediately`.
+///   routes historical messages through `setContentImmediately`, preserves end-of-stream fade-in for
+///   final streamed chunks, and cancels pending work on cell reuse without flushing stale messages.
 /// - Enforces `FairyMarkdownLinkPolicy` on every link tap.
 @MainActor
 public final class FairyMarkdownStreamView: MarkdownStreamView {
     private enum InlineDecorationCacheKey: Hashable { case fairyIOS }
+
+    private static let obliqueSkewMatrix = CGAffineTransform(a: 1, b: 0, c: 0.2, d: 1, tx: 0, ty: 0)
+    private static let tableExpandActionIdentifier = UIAction.Identifier("com.fairy.markdown.tableExpandStyleSync")
 
     public static let revealDuration: TimeInterval = 0.35
     public static let revealConfiguration = LTXFadeInAnimator.Configuration(
@@ -35,6 +45,9 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
 
     /// Optional hook used by tests or callers to intercept safe link openings.
     public var onOpenSafeURL: ((URL) -> Void)?
+
+    /// Optional quote-reply callback surfaced in the native `Litext` selection edit menu.
+    public var onQuoteReply: (() -> Void)?
 
     /// Injectable Reduce Motion provider (defaults to `UIAccessibility.isReduceMotionEnabled`).
     public var reduceMotionProvider: () -> Bool = { UIAccessibility.isReduceMotionEnabled } {
@@ -53,12 +66,21 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
     /// Count of SwiftMath / appearance-driven `MarkdownContent` rebuilds (exposed for tests).
     public private(set) var appearanceRebuildCount: Int = 0
 
+    /// Total number of `applyDocument(_:newContextViews:animated:)` invocations (exposed for tests).
+    public private(set) var documentApplyCount: Int = 0
+
+    /// Last `animated` flag passed to `applyDocument(_:newContextViews:animated:)` (exposed for tests).
+    public private(set) var lastAppliedAnimated: Bool = false
+
     private var representedIdentity: AnyHashable?
     private var representedMarkdown: String?
     private var representedTheme: MarkdownTheme?
     private var representedLocaleIdentifier: String?
     private var representedParseResult: MarkdownParser.ParseResult?
     private var representedUserInterfaceStyle: UIUserInterfaceStyle = .unspecified
+    private var hasPendingFinalStreamDelivery: Bool = false
+    private var trackedTableViews: [WeakViewBox] = []
+    private var tableSheetObserver: TableSheetStyleObserver?
     private var revealObservation: NSKeyValueObservation?
     private nonisolated(unsafe) var appearanceObserver: NSObjectProtocol?
     private nonisolated(unsafe) var reduceMotionObserver: NSObjectProtocol?
@@ -74,8 +96,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         throttleInterval = 1.0 / 60.0
         defersLayoutDuringContentUpdate = true
         textLabelView.tiledDrawing = .init()
-        textLabelView.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
-        textLabelView.selectionBackgroundColor = FairyIOSMarkdownTheme.selectionBackgroundUI
+        configureMonochromeInteractionColors()
         applyReduceMotionPreference()
 
         setContentHuggingPriority(.required, for: .vertical)
@@ -144,6 +165,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
             animator = nil
             contextViewFadeDuration = 0
             finishesStreamWhenStill = false
+            hasPendingFinalStreamDelivery = false
             isStreaming = false
         } else {
             if animator == nil {
@@ -153,7 +175,8 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         }
     }
 
-    /// Configures content, streaming identity, Reduce Motion behavior, and end-of-stream fade-in guard.
+    /// Configures content, streaming identity, Reduce Motion behavior, cell-reuse cancellation,
+    /// and end-of-stream fade-in guard.
     public func configure(
         markdown: String,
         messageID: AnyHashable,
@@ -163,26 +186,20 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         interfaceStyleOverride: UIUserInterfaceStyle? = nil
     ) {
         applyReduceMotionPreference()
-        textLabelView.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+        configureMonochromeInteractionColors()
 
         let isFirstFill = representedIdentity != messageID
         let animates = !reduceMotionProvider()
-        streamIdentity = messageID
-
-        if !isStreaming, animates, !isFirstFill, self.isStreaming {
-            finishesStreamWhenStill = true
-        } else {
-            finishesStreamWhenStill = false
-            self.isStreaming = isStreaming && animates
-        }
-
         let effectiveStyle = resolvedInterfaceStyle(override: interfaceStyleOverride)
-        let themeChanged = representedTheme != theme
-        let localeChanged = representedLocaleIdentifier != locale.identifier
-        let markdownChanged = representedMarkdown != markdown
-        let styleChanged = representedUserInterfaceStyle != .unspecified && representedUserInterfaceStyle != effectiveStyle
 
-        if isFirstFill || markdownChanged || themeChanged || localeChanged || styleChanged {
+        // Cell reuse (messageID changed): cancel any pending coalesced chunk of the previous message
+        // via `setContentImmediately` BEFORE toggling `self.isStreaming`, so `MarkdownStreamView.isStreaming.didSet`
+        // never flushes a stale message into the recycled cell.
+        if isFirstFill {
+            finishesStreamWhenStill = false
+            hasPendingFinalStreamDelivery = false
+            streamIdentity = messageID
+
             let result = FairyMarkdownCache.shared.parseResult(for: markdown, isStreaming: isStreaming)
             let repairedContent = buildContent(
                 from: result,
@@ -199,34 +216,74 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
             representedUserInterfaceStyle = effectiveStyle
             hasFullWidthBlock = Self.containsFullWidthBlock(in: repairedContent.blocks)
 
+            setContentImmediately(repairedContent, theme: theme)
+            self.isStreaming = isStreaming && animates
+            return
+        }
+
+        // Same messageID update: preserve end-of-stream fade-in when transitioning streaming -> settled.
+        streamIdentity = messageID
+        if !isStreaming, animates, self.isStreaming {
+            finishesStreamWhenStill = true
+        } else if isStreaming || !animates {
+            finishesStreamWhenStill = false
+            hasPendingFinalStreamDelivery = false
+            self.isStreaming = isStreaming && animates
+        }
+
+        let themeChanged = representedTheme != theme
+        let localeChanged = representedLocaleIdentifier != locale.identifier
+        let markdownChanged = representedMarkdown != markdown
+        let styleChanged = representedUserInterfaceStyle != .unspecified && representedUserInterfaceStyle != effectiveStyle
+
+        if markdownChanged || themeChanged || localeChanged || styleChanged {
+            let result = FairyMarkdownCache.shared.parseResult(for: markdown, isStreaming: isStreaming)
+            let repairedContent = buildContent(
+                from: result,
+                theme: theme,
+                locale: locale,
+                interfaceStyle: effectiveStyle
+            )
+
+            representedMarkdown = markdown
+            representedTheme = theme
+            representedLocaleIdentifier = locale.identifier
+            representedParseResult = result
+            representedUserInterfaceStyle = effectiveStyle
+            hasFullWidthBlock = Self.containsFullWidthBlock(in: repairedContent.blocks)
+
             if styleChanged {
-                invalidateInlineDecoration()
                 appearanceRebuildCount += 1
             }
 
-            if !isStreaming || isFirstFill || !self.isStreaming || themeChanged || localeChanged || styleChanged {
+            let mustReplaceImmediately = themeChanged || localeChanged || styleChanged || !self.isStreaming
+            if mustReplaceImmediately {
+                hasPendingFinalStreamDelivery = false
                 setContentImmediately(repairedContent, theme: theme)
             } else {
+                if finishesStreamWhenStill {
+                    hasPendingFinalStreamDelivery = true
+                }
                 setContent(repairedContent)
             }
         }
 
-        if finishesStreamWhenStill, !streamLabel.isAnimating {
+        if finishesStreamWhenStill, !hasPendingFinalStreamDelivery, !streamLabel.isAnimating {
             finishStream()
         }
     }
 
-    /// Forces a SwiftMath-safe render-cache invalidation and full `MarkdownContent` rebuild
-    /// for the given `UIUserInterfaceStyle` (or current view `traitCollection.userInterfaceStyle`).
+    /// Forces a deduplicated, SwiftMath-safe single `MarkdownContent` rebuild when
+    /// `UIUserInterfaceStyle` changes across trait changes, SwiftUI `colorScheme`, or `WindowAppearanceAnchor`.
     public func handleAppearanceChange(targetStyle: UIUserInterfaceStyle? = nil) {
         let effectiveStyle = resolvedInterfaceStyle(override: targetStyle)
+        guard effectiveStyle != representedUserInterfaceStyle else { return }
         guard let result = representedParseResult else {
             representedUserInterfaceStyle = effectiveStyle
             return
         }
         let activeTheme = representedTheme ?? theme
         let locale = representedLocaleIdentifier.map(Locale.init(identifier:)) ?? .autoupdatingCurrent
-        invalidateInlineDecoration()
         let rebuilt = buildContent(
             from: result,
             theme: activeTheme,
@@ -236,7 +293,8 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         representedUserInterfaceStyle = effectiveStyle
         appearanceRebuildCount += 1
         setContentImmediately(rebuilt, theme: activeTheme)
-        textLabelView.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+        configureMonochromeInteractionColors()
+        styleEmbeddedTableViews(in: [])
         updateTilesAfterListLayout()
     }
 
@@ -251,6 +309,7 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
     override public func layoutSubviews() {
         super.layoutSubviews()
         trackedScrollView = nearestEnclosingScrollView()
+        styleEmbeddedTableViews(in: [])
         updateTilesAfterListLayout()
     }
 
@@ -260,8 +319,42 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         updateSpokenText()
     }
 
+    /// Native `Litext` selection edit menu providing Copy and Quote Reply alongside system actions.
+    override public func textLabelView(
+        _ label: TextLabelView,
+        editMenuForSelection selection: NSRange,
+        suggestedActions: [UIMenuElement]
+    ) -> UIMenu? {
+        let localeCode = FairyLanguageStore.shared.resolvedBundleCode
+        var fairyActions: [UIMenuElement] = []
+
+        let selectedText = Self.selectedPlainText(in: label, range: selection, fallback: representedMarkdown ?? "")
+        let copyAction = UIAction(
+            title: FairyL10n.string("common.copy", locale: localeCode),
+            image: UIImage(systemName: "doc.on.doc")
+        ) { _ in
+            UIPasteboard.general.string = selectedText
+            FairyHaptics.selection()
+        }
+        fairyActions.append(copyAction)
+
+        if let quoteHandler = onQuoteReply {
+            let quoteAction = UIAction(
+                title: FairyL10n.string("chat.action.quote", locale: localeCode),
+                image: UIImage(systemName: "arrowshape.turn.up.left")
+            ) { _ in
+                quoteHandler()
+            }
+            fairyActions.append(quoteAction)
+        }
+
+        let filteredSuggested = Self.removingDuplicateCopyCommands(from: suggestedActions)
+        return UIMenu(children: fairyActions + filteredSuggested)
+    }
+
     /// Applies Fairy inline typography rules to inline attributed text:
-    /// - Replaces MarkdownView's default thick-underline `*emphasis*` with true `theme.fonts.italic`.
+    /// - Replaces MarkdownView's default thick-underline `*emphasis*` with true italic typography
+    ///   (preserving monospace and heading font families/sizes).
     /// - Adds a subtle single underline tinted with `MonochromeTokens.inkMutedUI` to `.link` runs.
     override public func decorate(
         inlineText text: NSAttributedString,
@@ -275,6 +368,10 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         newContextViews: [UIView],
         animated: Bool
     ) {
+        hasPendingFinalStreamDelivery = false
+        documentApplyCount += 1
+        lastAppliedAnimated = animated
+
         let styled = Self.applyInlineTypographyStyling(to: document, theme: theme)
         let text = NSMutableAttributedString(attributedString: styled)
         while text.length > 0, [10, 13].contains((text.string as NSString).character(at: text.length - 1)) {
@@ -292,12 +389,19 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         }
 
         super.applyDocument(text, newContextViews: newContextViews, animated: animated)
+        styleEmbeddedTableViews(in: newContextViews)
         spokenTextIsCurrent = false
         updateSpokenText()
+
+        if finishesStreamWhenStill, !streamLabel.isAnimating {
+            Task { @MainActor [weak self] in
+                self?.handleStreamAnimationStateChange()
+            }
+        }
     }
 
-    /// Shared idempotent inline typography pass used by both `decorate(inlineText:theme:)` and
-    /// `applyDocument(_:newContextViews:animated:)`.
+    /// Shared idempotent inline typography pass used by `decorate(inlineText:theme:)`,
+    /// `applyDocument(_:newContextViews:animated:)`, and embedded `TableView` / `TableSheetViewController` cells.
     public static func applyInlineTypographyStyling(
         to input: NSAttributedString,
         theme: MarkdownTheme
@@ -326,28 +430,15 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
 
         let mutable = NSMutableAttributedString(attributedString: input)
 
-        // 1. Convert MarkdownView's default thick-underline emphasis into true italic typography.
+        // 1. Convert MarkdownView's default thick-underline emphasis into true italic typography
+        // while preserving monospace and heading font families and exact point sizes.
         mutable.enumerateAttribute(.underlineStyle, in: fullRange, options: []) { value, range, _ in
             guard let style = value as? Int, style == NSUnderlineStyle.thick.rawValue else { return }
             mutable.removeAttribute(.underlineStyle, range: range)
             mutable.removeAttribute(.underlineColor, range: range)
 
             mutable.enumerateAttribute(.font, in: range, options: []) { fontVal, fontRange, _ in
-                let italicFont: UIFont
-                if let existingFont = fontVal as? UIFont {
-                    if existingFont == theme.fonts.body {
-                        italicFont = theme.fonts.italic
-                    } else {
-                        let combinedTraits = existingFont.fontDescriptor.symbolicTraits.union(.traitItalic)
-                        if let descriptor = existingFont.fontDescriptor.withSymbolicTraits(combinedTraits) {
-                            italicFont = UIFont(descriptor: descriptor, size: existingFont.pointSize)
-                        } else {
-                            italicFont = theme.fonts.italic
-                        }
-                    }
-                } else {
-                    italicFont = theme.fonts.italic
-                }
+                let italicFont = Self.italicVariant(of: fontVal as? UIFont, theme: theme)
                 mutable.addAttribute(.font, value: italicFont, range: fontRange)
             }
         }
@@ -366,6 +457,258 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
 
         return mutable
     }
+
+    private static func italicVariant(of existingFont: UIFont?, theme: MarkdownTheme) -> UIFont {
+        guard let existingFont else {
+            return theme.fonts.italic
+        }
+        if existingFont == theme.fonts.body {
+            return theme.fonts.italic
+        }
+        let traits = existingFont.fontDescriptor.symbolicTraits
+        let isMonospace = existingFont == theme.fonts.codeInline
+            || existingFont == theme.fonts.code
+            || traits.contains(.traitMonoSpace)
+        if isMonospace {
+            return obliqueVariant(of: existingFont)
+        }
+
+        let combinedTraits = traits.union(.traitItalic)
+        if let descriptor = existingFont.fontDescriptor.withSymbolicTraits(combinedTraits) {
+            let candidate = UIFont(descriptor: descriptor, size: existingFont.pointSize)
+            if candidate.fontDescriptor.symbolicTraits.contains(.traitItalic),
+               abs(candidate.pointSize - existingFont.pointSize) < 0.01 {
+                return candidate
+            }
+        }
+
+        // Preserve original font family and point size using an affine oblique transform
+        // instead of ever downgrading to `theme.fonts.italic`.
+        return obliqueVariant(of: existingFont)
+    }
+
+    private static func obliqueVariant(of font: UIFont) -> UIFont {
+        var matrix = obliqueSkewMatrix
+        let descriptor = font.fontDescriptor.withMatrix(matrix)
+        return CTFontCreateWithFontDescriptor(descriptor as CTFontDescriptor, font.pointSize, &matrix) as UIFont
+    }
+
+    // MARK: - Embedded TableView & TableSheet Styling
+
+    private func configureMonochromeInteractionColors() {
+        textLabelView.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+        textLabelView.selectionBackgroundColor = FairyIOSMarkdownTheme.selectionBackgroundUI
+    }
+
+    private static func isTableView(_ view: UIView) -> Bool {
+        String(describing: type(of: view)) == "TableView"
+    }
+
+    private static func isCodeView(_ view: UIView) -> Bool {
+        String(describing: type(of: view)) == "CodeView"
+    }
+
+    private func styleEmbeddedTableViews(in newContextViews: [UIView]) {
+        for view in newContextViews where Self.isTableView(view) {
+            if !trackedTableViews.contains(where: { $0.value === view }) {
+                trackedTableViews.append(WeakViewBox(view))
+            }
+        }
+        trackedTableViews.removeAll { $0.value == nil }
+
+        var candidates: [UIView] = []
+        var seen = Set<ObjectIdentifier>()
+
+        func appendIfTable(_ view: UIView) {
+            guard Self.isTableView(view) else { return }
+            let id = ObjectIdentifier(view)
+            if seen.insert(id).inserted {
+                candidates.append(view)
+            }
+        }
+
+        for box in trackedTableViews {
+            if let table = box.value { appendIfTable(table) }
+        }
+        for subview in subviews {
+            appendIfTable(subview)
+        }
+
+        for tableView in candidates {
+            styleTableView(tableView)
+        }
+    }
+
+    private func styleTableView(_ tableView: UIView) {
+        let activeTheme = representedTheme ?? theme
+
+        // 1. Style stored `TableView.contents` mutable attributed strings in place so
+        // `TableSheetContent(tableView)` -> `TableSheetViewController` inherits styled links
+        // and true italic emphasis across all rows (including sorted and >100-row sheets).
+        for child in Mirror(reflecting: tableView).children where child.label == "contents" {
+            if let rows = child.value as? [[NSAttributedString]] {
+                for row in rows {
+                    for cellText in row {
+                        guard let mutableCell = cellText as? NSMutableAttributedString else { continue }
+                        let styled = Self.applyInlineTypographyStyling(to: mutableCell, theme: activeTheme)
+                        if styled !== mutableCell && !styled.isEqual(to: mutableCell) {
+                            mutableCell.setAttributedString(styled)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Style all inline `TextLabelView` cells inside `tableView` (strictly skipping
+        // `self.textLabelView` and any `CodeView` descendants).
+        var mutatedCellText = false
+        for label in Self.tableCellLabels(in: tableView, excluding: textLabelView) {
+            let styled = Self.applyInlineTypographyStyling(to: label.attributedText, theme: activeTheme)
+            if styled !== label.attributedText && !styled.isEqual(to: label.attributedText) {
+                label.attributedText = styled
+                mutatedCellText = true
+            }
+            label.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+            label.selectionBackgroundColor = FairyIOSMarkdownTheme.selectionBackgroundUI
+        }
+        if mutatedCellText {
+            tableView.setNeedsLayout()
+        }
+
+        // 3. Hook the inline table's expand control so the presented `TableSheetViewController`
+        // also receives monochrome `linkHighlightColor` / `selectionBackgroundColor` and styled cells.
+        installTableExpandHookIfNeeded(on: tableView)
+    }
+
+    private func installTableExpandHookIfNeeded(on tableView: UIView) {
+        let controls = tableView.subviews.compactMap { $0 as? UIControl }
+        guard let expandControl = controls.last else { return }
+        expandControl.removeAction(identifiedBy: Self.tableExpandActionIdentifier, for: .touchUpInside)
+        let action = UIAction(identifier: Self.tableExpandActionIdentifier) { [weak self, weak tableView] _ in
+            Task { @MainActor [weak self, weak tableView] in
+                guard let self, let tableView else { return }
+                await Task.yield()
+                self.syncPresentedTableSheet(from: tableView)
+            }
+        }
+        expandControl.addAction(action, for: .touchUpInside)
+    }
+
+    private func syncPresentedTableSheet(from anchorView: UIView) {
+        guard var presenter = sequence(first: anchorView as UIResponder, next: \.next)
+            .first(where: { $0 is UIViewController }) as? UIViewController else {
+            return
+        }
+        while let presented = presenter.presentedViewController, !presented.isBeingDismissed {
+            presenter = presented
+        }
+        let targetController: UIViewController
+        if let nav = presenter as? UINavigationController, let top = nav.topViewController {
+            targetController = top
+        } else {
+            targetController = presenter
+        }
+        stylePresentedTableSheetViewController(targetController)
+    }
+
+    /// Styles `TableSheetViewController` cell labels (monochrome `linkHighlightColor`,
+    /// `selectionBackgroundColor`, and inline link/emphasis typography) and keeps them styled on scroll.
+    internal func stylePresentedTableSheetViewController(_ viewController: UIViewController) {
+        let activeTheme = representedTheme ?? theme
+        Self.applyTableSheetCellStyling(in: viewController.view, theme: activeTheme)
+        if let collectionView = Self.findFirstCollectionView(in: viewController.view) {
+            tableSheetObserver = TableSheetStyleObserver(collectionView: collectionView, theme: activeTheme)
+        }
+    }
+
+    private static func applyTableSheetCellStyling(in rootView: UIView, theme: MarkdownTheme) {
+        for label in tableCellLabels(in: rootView, excluding: nil) {
+            let styled = applyInlineTypographyStyling(to: label.attributedText, theme: theme)
+            if styled !== label.attributedText && !styled.isEqual(to: label.attributedText) {
+                label.attributedText = styled
+            }
+            label.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+            label.selectionBackgroundColor = FairyIOSMarkdownTheme.selectionBackgroundUI
+        }
+    }
+
+    private static func findFirstCollectionView(in rootView: UIView) -> UICollectionView? {
+        if let cv = rootView as? UICollectionView { return cv }
+        for subview in rootView.subviews {
+            if let found = findFirstCollectionView(in: subview) { return found }
+        }
+        return nil
+    }
+
+    private static func tableCellLabels(in rootView: UIView, excluding mainLabel: TextLabelView?) -> [TextLabelView] {
+        var result: [TextLabelView] = []
+        func walk(_ view: UIView) {
+            if isCodeView(view) { return }
+            if let label = view as? TextLabelView {
+                if mainLabel == nil || label !== mainLabel {
+                    result.append(label)
+                }
+                return
+            }
+            for subview in view.subviews {
+                walk(subview)
+            }
+        }
+        walk(rootView)
+        return result
+    }
+
+    /// Exposed for tests inspecting inline embedded table views inside this stream view.
+    internal var embeddedTableViewsForTesting: [UIView] {
+        var tables: [UIView] = []
+        var seen = Set<ObjectIdentifier>()
+        for box in trackedTableViews {
+            if let view = box.value, Self.isTableView(view), seen.insert(ObjectIdentifier(view)).inserted {
+                tables.append(view)
+            }
+        }
+        for view in subviews where Self.isTableView(view) {
+            if seen.insert(ObjectIdentifier(view)).inserted {
+                tables.append(view)
+            }
+        }
+        return tables
+    }
+
+    /// Exposed for tests inspecting inline embedded `TextLabelView` table cells.
+    internal var embeddedTableCellLabelsForTesting: [TextLabelView] {
+        embeddedTableViewsForTesting.flatMap { Self.tableCellLabels(in: $0, excluding: textLabelView) }
+    }
+
+    // MARK: - Edit Menu Helpers
+
+    private static func selectedPlainText(in label: TextLabelView, range: NSRange, fallback: String) -> String {
+        let text = label.attributedText
+        guard range.location != NSNotFound,
+              range.length > 0,
+              range.location >= 0,
+              range.location + range.length <= text.length else {
+            return fallback
+        }
+        let substring = text.attributedSubstring(from: range)
+        let plain = spokenText(substring)
+        return plain.isEmpty ? fallback : plain
+    }
+
+    private static func removingDuplicateCopyCommands(from elements: [UIMenuElement]) -> [UIMenuElement] {
+        elements.compactMap { element in
+            if let command = element as? UICommand, command.action == #selector(UIResponderStandardEditActions.copy(_:)) {
+                return nil
+            }
+            if let menu = element as? UIMenu {
+                let filtered = removingDuplicateCopyCommands(from: menu.children)
+                return filtered.isEmpty ? nil : menu.replacingChildren(filtered)
+            }
+            return element
+        }
+    }
+
+    // MARK: - Content Building & Streaming Helpers
 
     private func buildContent(
         from result: MarkdownParser.ParseResult,
@@ -406,13 +749,14 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
     }
 
     private func handleStreamAnimationStateChange() {
-        if finishesStreamWhenStill, !streamLabel.isAnimating {
+        if finishesStreamWhenStill, !hasPendingFinalStreamDelivery, !streamLabel.isAnimating {
             finishStream()
         }
     }
 
     private func finishStream() {
         finishesStreamWhenStill = false
+        hasPendingFinalStreamDelivery = false
         isStreaming = false
     }
 
@@ -467,107 +811,13 @@ public final class FairyMarkdownStreamView: MarkdownStreamView {
         }
         return false
     }
-}
 
-private struct WeakStreamViewBox: @unchecked Sendable {
-    weak var value: FairyMarkdownStreamView?
-    init(_ value: FairyMarkdownStreamView) {
-        self.value = value
-    }
-}
-
-/// SwiftUI bridge hosting `FairyMarkdownStreamView` inside `BottomAnchoredChatList` cells,
-/// powered by `Lakr233/MarkdownView` (`cmark-gfm` + `Litext` CoreText + `SwiftMath` LaTeX).
-public struct MarkdownMessageView: View {
-    public let messageID: String
-    public let markdown: String
-    public let isStreaming: Bool
-    public let maxWidth: CGFloat
-    public let textColor: UIColor
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.locale) private var locale
-
-    public init(
-        messageID: String = "",
-        markdown: String,
-        isStreaming: Bool = false,
+    /// Deterministic size calculation shared by `MarkdownMessageRepresentable.sizeThatFits` and tests.
+    internal static func resolvedSize(
+        proposal: ProposedViewSize,
         maxWidth: CGFloat,
-        textColor: UIColor = MonochromeTokens.inkPrimaryUI
-    ) {
-        self.messageID = messageID
-        self.markdown = markdown
-        self.isStreaming = isStreaming
-        self.maxWidth = max(120, maxWidth)
-        self.textColor = textColor
-    }
-
-    private var effectiveIdentity: String {
-        messageID.isEmpty ? markdown : messageID
-    }
-
-    private var effectiveTheme: MarkdownTheme {
-        textColor == FairyIOSMarkdownTheme.bodyTextUI
-            ? FairyIOSMarkdownTheme.default
-            : FairyIOSMarkdownTheme.makeTheme(bodyTextColor: textColor)
-    }
-
-    public var body: some View {
-        MarkdownMessageRepresentable(
-            messageID: effectiveIdentity,
-            markdown: markdown,
-            isStreaming: isStreaming,
-            maxWidth: maxWidth,
-            theme: effectiveTheme,
-            colorScheme: colorScheme,
-            locale: locale
-        )
-    }
-}
-
-private struct MarkdownMessageRepresentable: UIViewRepresentable {
-    let messageID: String
-    let markdown: String
-    let isStreaming: Bool
-    let maxWidth: CGFloat
-    let theme: MarkdownTheme
-    let colorScheme: ColorScheme
-    let locale: Locale
-
-    private var interfaceStyle: UIUserInterfaceStyle {
-        colorScheme == .dark ? .dark : .light
-    }
-
-    func makeUIView(context: Context) -> FairyMarkdownStreamView {
-        let view = FairyMarkdownStreamView()
-        view.configure(
-            markdown: markdown,
-            messageID: messageID,
-            isStreaming: isStreaming,
-            theme: theme,
-            locale: locale,
-            interfaceStyleOverride: interfaceStyle
-        )
-        return view
-    }
-
-    func updateUIView(_ uiView: FairyMarkdownStreamView, context: Context) {
-        uiView.configure(
-            markdown: markdown,
-            messageID: messageID,
-            isStreaming: isStreaming,
-            theme: theme,
-            locale: locale,
-            interfaceStyleOverride: interfaceStyle
-        )
-        uiView.updateTilesAfterListLayout()
-    }
-
-    func sizeThatFits(
-        _ proposal: ProposedViewSize,
-        uiView: FairyMarkdownStreamView,
-        context: Context
-    ) -> CGSize? {
+        uiView: FairyMarkdownStreamView
+    ) -> CGSize {
         if proposal.width == 0 {
             return .zero
         }
@@ -588,5 +838,164 @@ private struct MarkdownMessageRepresentable: UIViewRepresentable {
             width: resolvedWidth,
             height: ceil(max(1, measured.height))
         )
+    }
+}
+
+private struct WeakStreamViewBox: @unchecked Sendable {
+    weak var value: FairyMarkdownStreamView?
+    init(_ value: FairyMarkdownStreamView) {
+        self.value = value
+    }
+}
+
+private struct WeakViewBox {
+    weak var value: UIView?
+    init(_ value: UIView) {
+        self.value = value
+    }
+}
+
+@MainActor
+private final class TableSheetStyleObserver {
+    private var contentOffsetObservation: NSKeyValueObservation?
+    private weak var collectionView: UICollectionView?
+    private let theme: MarkdownTheme
+
+    init(collectionView: UICollectionView, theme: MarkdownTheme) {
+        self.collectionView = collectionView
+        self.theme = theme
+        let box = WeakObserverBox(self)
+        contentOffsetObservation = collectionView.observe(\.contentOffset, options: [.new]) { _, _ in
+            Task { @MainActor in
+                box.value?.restyleVisibleCells()
+            }
+        }
+        restyleVisibleCells()
+    }
+
+    private func restyleVisibleCells() {
+        guard let collectionView else { return }
+        for cell in collectionView.visibleCells {
+            for subview in cell.contentView.subviews {
+                if let label = subview as? TextLabelView {
+                    let styled = FairyMarkdownStreamView.applyInlineTypographyStyling(to: label.attributedText, theme: theme)
+                    if styled !== label.attributedText && !styled.isEqual(to: label.attributedText) {
+                        label.attributedText = styled
+                    }
+                    label.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+                    label.selectionBackgroundColor = FairyIOSMarkdownTheme.selectionBackgroundUI
+                }
+            }
+        }
+    }
+}
+
+private struct WeakObserverBox: @unchecked Sendable {
+    weak var value: TableSheetStyleObserver?
+    init(_ value: TableSheetStyleObserver) {
+        self.value = value
+    }
+}
+
+/// SwiftUI bridge hosting `FairyMarkdownStreamView` inside `BottomAnchoredChatList` cells,
+/// powered by `Lakr233/MarkdownView` (`cmark-gfm` + `Litext` CoreText + `SwiftMath` LaTeX).
+public struct MarkdownMessageView: View {
+    public let messageID: String
+    public let markdown: String
+    public let isStreaming: Bool
+    public let maxWidth: CGFloat
+    public let textColor: UIColor
+    public let onQuoteReply: (() -> Void)?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
+
+    public init(
+        messageID: String = "",
+        markdown: String,
+        isStreaming: Bool = false,
+        maxWidth: CGFloat,
+        textColor: UIColor = MonochromeTokens.inkPrimaryUI,
+        onQuoteReply: (() -> Void)? = nil
+    ) {
+        self.messageID = messageID
+        self.markdown = markdown
+        self.isStreaming = isStreaming
+        self.maxWidth = max(120, maxWidth)
+        self.textColor = textColor
+        self.onQuoteReply = onQuoteReply
+    }
+
+    private var effectiveIdentity: String {
+        messageID.isEmpty ? markdown : messageID
+    }
+
+    private var effectiveTheme: MarkdownTheme {
+        textColor == FairyIOSMarkdownTheme.bodyTextUI
+            ? FairyIOSMarkdownTheme.default
+            : FairyIOSMarkdownTheme.makeTheme(bodyTextColor: textColor)
+    }
+
+    public var body: some View {
+        MarkdownMessageRepresentable(
+            messageID: effectiveIdentity,
+            markdown: markdown,
+            isStreaming: isStreaming,
+            maxWidth: maxWidth,
+            theme: effectiveTheme,
+            colorScheme: colorScheme,
+            locale: locale,
+            onQuoteReply: onQuoteReply
+        )
+    }
+}
+
+private struct MarkdownMessageRepresentable: UIViewRepresentable {
+    let messageID: String
+    let markdown: String
+    let isStreaming: Bool
+    let maxWidth: CGFloat
+    let theme: MarkdownTheme
+    let colorScheme: ColorScheme
+    let locale: Locale
+    let onQuoteReply: (() -> Void)?
+
+    private var interfaceStyle: UIUserInterfaceStyle {
+        colorScheme == .dark ? .dark : .light
+    }
+
+    func makeUIView(context: Context) -> FairyMarkdownStreamView {
+        let view = FairyMarkdownStreamView()
+        view.onQuoteReply = onQuoteReply
+        view.configure(
+            markdown: markdown,
+            messageID: messageID,
+            isStreaming: isStreaming,
+            theme: theme,
+            locale: locale,
+            interfaceStyleOverride: interfaceStyle
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: FairyMarkdownStreamView, context: Context) {
+        uiView.onQuoteReply = onQuoteReply
+        uiView.configure(
+            markdown: markdown,
+            messageID: messageID,
+            isStreaming: isStreaming,
+            theme: theme,
+            locale: locale,
+            interfaceStyleOverride: interfaceStyle
+        )
+        uiView.updateTilesAfterListLayout()
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: FairyMarkdownStreamView,
+        context: Context
+    ) -> CGSize? {
+        FairyMarkdownStreamView.resolvedSize(proposal: proposal, maxWidth: maxWidth, uiView: uiView)
     }
 }

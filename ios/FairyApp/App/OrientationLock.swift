@@ -2,8 +2,6 @@ import UIKit
 
 /// Controls interface orientation locking across Fairy iOS:
 /// - Default on iPhone: `.portrait`
-/// - Temporary unlock/rotation to `.landscape` for fullscreen media/table sheets,
-///   automatically restoring `.portrait` upon dismissal.
 /// - iPad remains free to rotate in all orientations.
 @MainActor
 public enum OrientationLock {
@@ -27,14 +25,6 @@ public enum OrientationLock {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
             }
         }
-    }
-
-    public static func enterFullscreenLandscape() {
-        setAllowedMask([.landscapeLeft, .landscapeRight], requestRotation: true)
-    }
-
-    public static func restoreDefaultPortrait() {
-        setAllowedMask(defaultPhoneMask, requestRotation: true)
     }
 
     private static func notifyControllers(in scene: UIWindowScene) {
