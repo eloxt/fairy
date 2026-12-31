@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/eloxt/fairy/shared/protocol"
 )
@@ -415,6 +416,38 @@ func (s *PostgresStore) EnsureEmailFolderCursor(ctx context.Context, accountID, 
 	return scanEmailFolderCursor(row)
 }
 
+func (s *PostgresStore) ResetEmailFolderCursor(ctx context.Context, accountID, folder string, nextPollAt time.Time, pollIntervalSec int) (EmailFolderCursor, error) {
+	if !isValidUUIDString(accountID) {
+		return EmailFolderCursor{}, ErrNotFound
+	}
+	cleanFolder := strings.TrimSpace(folder)
+	if cleanFolder == "" {
+		cleanFolder = "INBOX"
+	}
+	interval := clampPollIntervalSec(pollIntervalSec)
+	if nextPollAt.IsZero() {
+		nextPollAt = time.Now().UTC()
+	}
+	row := s.db.QueryRow(ctx, `
+		INSERT INTO email_folder_cursors (
+			id, account_id, folder, poll_interval_seconds, next_poll_at
+		)
+		VALUES ($1::uuid, $2::uuid, $3, $4, $5)
+		ON CONFLICT (account_id, folder) DO UPDATE
+		SET initialized = FALSE,
+		    poll_interval_seconds = EXCLUDED.poll_interval_seconds,
+		    next_poll_at = EXCLUDED.next_poll_at,
+		    locked_until = NULL,
+		    locked_by = '',
+		    consecutive_errors = 0,
+		    last_error = '',
+		    updated_at = now()
+		RETURNING `+emailFolderCursorCols,
+		uuid.NewString(), accountID, cleanFolder, interval, nextPollAt.UTC(),
+	)
+	return scanEmailFolderCursor(row)
+}
+
 func (s *PostgresStore) ClaimDueEmailFolderCursors(ctx context.Context, workerID string, now time.Time, lockDuration time.Duration, limit int) ([]EmailFolderCursor, error) {
 	if limit <= 0 {
 		limit = 10
@@ -471,41 +504,96 @@ func (s *PostgresStore) ClaimDueEmailFolderCursors(ctx context.Context, workerID
 	return out, rows.Err()
 }
 
+func (s *PostgresStore) RenewEmailFolderCursorLease(ctx context.Context, cursorID, workerID string, lockedUntil time.Time) (bool, error) {
+	if !isValidUUIDString(cursorID) || strings.TrimSpace(workerID) == "" {
+		return false, nil
+	}
+	ct, err := s.db.Exec(ctx, `
+		UPDATE email_folder_cursors
+		SET locked_until = $3,
+		    updated_at = now()
+		WHERE id = $1::uuid AND locked_by = $2`,
+		cursorID, strings.TrimSpace(workerID), lockedUntil.UTC(),
+	)
+	if err != nil {
+		return false, err
+	}
+	return ct.RowsAffected() > 0, nil
+}
+
 func (s *PostgresStore) UpdateEmailFolderCursor(ctx context.Context, cursor EmailFolderCursor) error {
 	if !isValidUUIDString(cursor.ID) {
 		return ErrNotFound
 	}
 	interval := clampPollIntervalSec(cursor.PollIntervalSeconds)
-	ct, err := s.db.Exec(ctx, `
-		UPDATE email_folder_cursors
-		SET uid_validity = $2,
-		    last_seen_uid = $3,
-		    initialized = $4,
-		    poll_interval_seconds = $5,
-		    next_poll_at = $6,
-		    locked_until = NULL,
-		    locked_by = '',
-		    consecutive_errors = $7,
-		    last_error = $8,
-		    last_polled_at = $9,
-		    last_new_mail_at = $10,
-		    updated_at = now()
-		WHERE id = $1::uuid`,
-		cursor.ID,
-		cursor.UIDValidity,
-		cursor.LastSeenUID,
-		cursor.Initialized,
-		interval,
-		cursor.NextPollAt.UTC(),
-		cursor.ConsecutiveErrors,
-		cursor.LastError,
-		cursor.LastPolledAt,
-		cursor.LastNewMailAt,
+	owner := strings.TrimSpace(cursor.LockedBy)
+	var (
+		ct  pgconn.CommandTag
+		err error
 	)
+	if owner != "" {
+		ct, err = s.db.Exec(ctx, `
+			UPDATE email_folder_cursors
+			SET uid_validity = $2,
+			    last_seen_uid = CASE WHEN uid_validity = $2 THEN GREATEST(last_seen_uid, $3) ELSE $3 END,
+			    initialized = $4,
+			    poll_interval_seconds = $5,
+			    next_poll_at = $6,
+			    locked_until = NULL,
+			    locked_by = '',
+			    consecutive_errors = $7,
+			    last_error = $8,
+			    last_polled_at = $9,
+			    last_new_mail_at = $10,
+			    updated_at = now()
+			WHERE id = $1::uuid AND locked_by = $11`,
+			cursor.ID,
+			cursor.UIDValidity,
+			cursor.LastSeenUID,
+			cursor.Initialized,
+			interval,
+			cursor.NextPollAt.UTC(),
+			cursor.ConsecutiveErrors,
+			cursor.LastError,
+			cursor.LastPolledAt,
+			cursor.LastNewMailAt,
+			owner,
+		)
+	} else {
+		ct, err = s.db.Exec(ctx, `
+			UPDATE email_folder_cursors
+			SET uid_validity = $2,
+			    last_seen_uid = CASE WHEN uid_validity = $2 THEN GREATEST(last_seen_uid, $3) ELSE $3 END,
+			    initialized = $4,
+			    poll_interval_seconds = $5,
+			    next_poll_at = $6,
+			    locked_until = NULL,
+			    locked_by = '',
+			    consecutive_errors = $7,
+			    last_error = $8,
+			    last_polled_at = $9,
+			    last_new_mail_at = $10,
+			    updated_at = now()
+			WHERE id = $1::uuid`,
+			cursor.ID,
+			cursor.UIDValidity,
+			cursor.LastSeenUID,
+			cursor.Initialized,
+			interval,
+			cursor.NextPollAt.UTC(),
+			cursor.ConsecutiveErrors,
+			cursor.LastError,
+			cursor.LastPolledAt,
+			cursor.LastNewMailAt,
+		)
+	}
 	if err != nil {
 		return err
 	}
 	if ct.RowsAffected() == 0 {
+		if owner != "" {
+			return ErrConflict
+		}
 		return ErrNotFound
 	}
 	return nil
@@ -918,11 +1006,10 @@ func (s *PostgresStore) PauseActiveEmailAutomationsByAccount(ctx context.Context
 			    pause_reason = $3,
 			    updated_at = now()
 			WHERE user_id = $1::uuid AND account_id = $2::uuid AND status = 'active'
-			RETURNING id
+			RETURNING *
 		)
 		SELECT `+emailAutomationSelectCols+`
-		FROM email_automations ea
-		JOIN updated u ON u.id = ea.id
+		FROM updated ea
 		LEFT JOIN bots b ON b.id = ea.bot_id
 		LEFT JOIN user_email_accounts a ON a.id = ea.account_id
 		ORDER BY ea.created_at DESC, ea.id ASC`,

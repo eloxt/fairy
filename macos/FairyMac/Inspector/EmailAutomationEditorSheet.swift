@@ -47,11 +47,7 @@ public struct EmailAutomationEditorDraft: Equatable, Sendable {
     }
 
     public static func splitCommaList(_ raw: String) -> [String] {
-        raw
-            .replacingOccurrences(of: "，", with: ",")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        EmailAutomationFilterParser.parse(raw)
     }
 
     public func toUpdateRequest(status: EmailAutomationStatus? = nil) -> UpdateEmailAutomationRequest {
@@ -79,22 +75,29 @@ public struct EmailAutomationEditorSheetView: View {
     public let automation: EmailAutomationDTO
     public let viewModel: ReminderInspectorViewModel
     public let l10n: LanguageCoordinator
+    public let onOpenConnections: (() -> Void)?
     public let onDismiss: () -> Void
 
+    private let initialDraft: EmailAutomationEditorDraft
     @State private var draft: EmailAutomationEditorDraft
+    @State private var saveErrorMessage: String?
     @State private var showDeleteConfirm: Bool = false
 
     public init(
         automation: EmailAutomationDTO,
         viewModel: ReminderInspectorViewModel,
         l10n: LanguageCoordinator,
+        onOpenConnections: (() -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         self.automation = automation
         self.viewModel = viewModel
         self.l10n = l10n
+        self.onOpenConnections = onOpenConnections
         self.onDismiss = onDismiss
-        _draft = State(initialValue: EmailAutomationEditorDraft(automation: automation))
+        let initial = EmailAutomationEditorDraft(automation: automation)
+        self.initialDraft = initial
+        _draft = State(initialValue: initial)
     }
 
     private var autoPauseBannerKey: String? {
@@ -106,14 +109,34 @@ public struct EmailAutomationEditorSheetView: View {
             return "email_automations.pause_banner.consecutive_failures"
         case .accountError:
             return "email_automations.pause_banner.account_error"
-        case .manual, .none, .unknown:
+        case .userPaused, .none, .unknown:
             return nil
         }
+    }
+
+    private var isAccountErrorPause: Bool {
+        automation.status == .paused && automation.pauseReason == .accountError
     }
 
     private var mailboxDisplayText: String {
         let email = (automation.accountEmail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return email.isEmpty ? automation.accountID : email
+    }
+
+    private var lastTriggeredDisplayText: String {
+        guard let ts = automation.lastTriggeredAt else {
+            return l10n.localized("email_automations.last_triggered_never")
+        }
+        return ts.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: l10n.locale))
+    }
+
+    private func triggerOpenConnections() {
+        onDismiss()
+        if let onOpenConnections {
+            onOpenConnections()
+        } else {
+            NotificationCenter.default.post(name: .fairyOpenConnectionsRequested, object: nil)
+        }
     }
 
     public var body: some View {
@@ -144,18 +167,35 @@ public struct EmailAutomationEditorSheetView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Button {
-                        Task {
-                            let ok = await viewModel.setEmailAutomationActive(automation, isActive: true)
-                            if ok { onDismiss() }
+                    if isAccountErrorPause {
+                        Button {
+                            triggerOpenConnections()
+                        } label: {
+                            Text(l10n.localized("email_automations.open_connections"))
+                                .font(FairyTheme.Typography.caption12Medium)
                         }
-                    } label: {
-                        Text(l10n.localized("email_automations.resume_now"))
-                            .font(FairyTheme.Typography.caption12Medium)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                    } else {
+                        Button {
+                            Task {
+                                saveErrorMessage = nil
+                                if let err = await viewModel.setEmailAutomationActiveError(automation, isActive: true) {
+                                    saveErrorMessage = err
+                                } else {
+                                    onDismiss()
+                                }
+                            }
+                        } label: {
+                            Text(l10n.localized("email_automations.resume_now"))
+                                .font(FairyTheme.Typography.caption12Medium)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .disabled(viewModel.isMutating)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(viewModel.isMutating)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -171,13 +211,24 @@ public struct EmailAutomationEditorSheetView: View {
                 .padding(.bottom, 8)
             }
 
-            if let err = viewModel.errorMessage, !err.isEmpty {
-                Text(err)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticDanger)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 6)
+            if let err = saveErrorMessage, !err.isEmpty {
+                HStack(alignment: .center, spacing: 8) {
+                    Text(err)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if err.contains("email_account_not_connected") {
+                        Button(l10n.localized("email_automations.open_connections")) {
+                            triggerOpenConnections()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 6)
             }
 
             Form {
@@ -192,6 +243,12 @@ public struct EmailAutomationEditorSheetView: View {
                             .foregroundStyle(FairyTheme.inkSecondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                    }
+                    LabeledContent(l10n.localized("email_automations.field.last_triggered")) {
+                        Text(lastTriggeredDisplayText)
+                            .font(FairyTheme.Typography.body13)
+                            .foregroundStyle(FairyTheme.inkSecondary)
+                            .fairyMonospacedDigits()
                     }
                     TextField(
                         l10n.localized("email_automations.field.folder"),
@@ -213,8 +270,10 @@ public struct EmailAutomationEditorSheetView: View {
                     TextField(
                         l10n.localized("email_automations.field.condition_prompt"),
                         text: $draft.conditionPrompt,
-                        prompt: Text(l10n.localized("email_automations.field.condition_prompt_placeholder"))
+                        prompt: Text(l10n.localized("email_automations.field.condition_prompt_placeholder")),
+                        axis: .vertical
                     )
+                    .lineLimit(2...4)
                 }
 
                 Section {
@@ -266,11 +325,15 @@ public struct EmailAutomationEditorSheetView: View {
 
                 Button {
                     Task {
-                        let ok = await viewModel.updateEmailAutomation(
+                        saveErrorMessage = nil
+                        if let err = await viewModel.updateEmailAutomationError(
                             automation,
                             request: draft.toUpdateRequest()
-                        )
-                        if ok { onDismiss() }
+                        ) {
+                            saveErrorMessage = err
+                        } else {
+                            onDismiss()
+                        }
                     }
                 } label: {
                     Text(l10n.localized("common.save"))
@@ -283,7 +346,7 @@ public struct EmailAutomationEditorSheetView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
-        .frame(width: 440, height: autoPauseBannerKey != nil ? 612 : 544)
+        .frame(width: 440, height: autoPauseBannerKey != nil ? 656 : 588)
         .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
@@ -294,8 +357,12 @@ public struct EmailAutomationEditorSheetView: View {
             Button(l10n.localized("common.cancel"), role: .cancel) {}
             Button(l10n.localized("common.delete"), role: .destructive) {
                 Task {
-                    let ok = await viewModel.deleteEmailAutomation(automation)
-                    if ok { onDismiss() }
+                    saveErrorMessage = nil
+                    if let err = await viewModel.deleteEmailAutomationError(automation) {
+                        saveErrorMessage = err
+                    } else {
+                        onDismiss()
+                    }
                 }
             }
         } message: {
@@ -304,6 +371,6 @@ public struct EmailAutomationEditorSheetView: View {
     }
 
     private var canSave: Bool {
-        draft.canSave && !viewModel.isMutating
+        draft.canSave && draft != initialDraft && !viewModel.isMutating
     }
 }

@@ -525,10 +525,15 @@ func (s *Service) OrganizeBot(ctx context.Context, userID, botID string, req pro
 // bot memories, and bot blocklist entries. Global personal profile memories (bot_id IS NULL) are strictly untouched.
 // The default Fairy assistant cannot be deleted.
 func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
+	type deletedAutoSync struct {
+		id  string
+		seq int64
+	}
 	var (
-		changeSeq     int64
-		hadBotMCP     bool
-		connChangeSeq int64
+		changeSeq            int64
+		hadBotMCP            bool
+		connChangeSeq        int64
+		deletedEmailAutoSync []deletedAutoSync
 	)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		existing, err := tx.GetBotByID(ctx, userID, botID)
@@ -546,6 +551,15 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 			return mcpErr
 		}
 		hadBotMCP = len(botMCPs) > 0
+		botIDCopy := botID
+		botEmailAutos, eaErr := tx.ListEmailAutomations(ctx, store.EmailAutomationFilter{
+			UserID:        userID,
+			BotID:         &botIDCopy,
+			IncludePaused: true,
+		})
+		if eaErr != nil {
+			return eaErr
+		}
 		if err := tx.DeleteBotIsolated(ctx, userID, botID); err != nil {
 			if errors.Is(err, store.ErrDefaultBotProtected) {
 				return httpx.NewError(http.StatusForbidden, protocol.ErrDefaultBotProtected, httpx.LocaleText(ctx, "默认 Fairy 助手不可删除", "The default Fairy assistant cannot be deleted"))
@@ -585,6 +599,25 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 				return seqErr
 			}
 		}
+		for _, ea := range botEmailAutos {
+			eaData := protocol.EmailAutomationUpdatedEventData{
+				AutomationID: ea.ID,
+				BotID:        botID,
+				Deleted:      true,
+			}
+			eaPayload, _ := json.Marshal(eaData)
+			eaSeq, eaSeqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     userID,
+				EntityType: protocol.SyncEntityEmailAutomation,
+				EntityID:   ea.ID,
+				Op:         protocol.SyncOpDelete,
+				Payload:    eaPayload,
+			})
+			if eaSeqErr != nil {
+				return eaSeqErr
+			}
+			deletedEmailAutoSync = append(deletedEmailAutoSync, deletedAutoSync{id: ea.ID, seq: eaSeq})
+		}
 		return nil
 	})
 	if err != nil {
@@ -613,6 +646,18 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 				Kind:      "mcp_bot",
 				SourceKey: "bot:" + botID,
 				BotID:     botID,
+			},
+		})
+	}
+	for _, deletedAuto := range deletedEmailAutoSync {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventEmailAutomationUpdated,
+			UserID:    userID,
+			ChangeSeq: deletedAuto.seq,
+			Data: protocol.EmailAutomationUpdatedEventData{
+				AutomationID: deletedAuto.id,
+				BotID:        botID,
+				Deleted:      true,
 			},
 		})
 	}

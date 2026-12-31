@@ -1,47 +1,82 @@
 import FairyCore
 import SwiftUI
 
+/// Pure editable draft & request mapper for `EmailAutomationDetailSheet`,
+/// unit-testable without presenting UIKit/SwiftUI view hierarchies.
+public struct EmailAutomationDetailDraft: Equatable, Sendable {
+    public var title: String
+    public var folder: String
+    public var fromFiltersText: String
+    public var subjectContainsText: String
+    public var conditionPrompt: String
+    public var instruction: String
+    public var silentIfNoChange: Bool
+
+    public init(automation: EmailAutomationDTO) {
+        self.title = automation.title
+        self.folder = automation.folder.isEmpty ? "INBOX" : automation.folder
+        self.fromFiltersText = automation.fromFilters.joined(separator: ", ")
+        self.subjectContainsText = automation.subjectContains.joined(separator: ", ")
+        self.conditionPrompt = automation.conditionPrompt
+        self.instruction = automation.instruction
+        self.silentIfNoChange = automation.silentIfNoChange
+    }
+
+    public var isValid: Bool {
+        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public func toUpdateRequest() -> UpdateEmailAutomationRequest {
+        let trimmedFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        return UpdateEmailAutomationRequest(
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            folder: trimmedFolder.isEmpty ? "INBOX" : trimmedFolder,
+            fromFilters: EmailAutomationFilterParser.parse(fromFiltersText),
+            subjectContains: EmailAutomationFilterParser.parse(subjectContainsText),
+            conditionPrompt: conditionPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
+            instruction: instruction.trimmingCharacters(in: .whitespacesAndNewlines),
+            silentIfNoChange: silentIfNoChange
+        )
+    }
+}
+
 /// Native iOS detail/edit sheet for a hosted Email Trigger automation rule (`V4.3 Phase 2`).
-/// Displays a soft amber auto-pause banner with one-tap Resume whenever Spend Guard,
-/// consecutive failures, or account errors paused the rule.
+/// Displays a soft amber auto-pause banner with one-tap Resume (or Open Connections on account errors)
+/// and keeps inline sheet-local error feedback visible without dismissing on failure.
 public struct EmailAutomationDetailSheet: View {
     public let automation: EmailAutomationDTO
     public let localeCode: String
-    public let onSave: (UpdateEmailAutomationRequest) async -> Bool
-    public let onResume: () async -> Bool
-    public let onDelete: () async -> Bool
+    public let onSave: (UpdateEmailAutomationRequest) async -> String?
+    public let onResume: () async -> String?
+    public let onDelete: () async -> String?
+    public let onOpenConnections: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
 
-    @State private var title: String
-    @State private var folder: String
-    @State private var fromFiltersText: String
-    @State private var subjectContainsText: String
-    @State private var conditionPrompt: String
-    @State private var instruction: String
-    @State private var silentIfNoChange: Bool
+    private let initialDraft: EmailAutomationDetailDraft
+    @State private var draft: EmailAutomationDetailDraft
     @State private var isMutating = false
+    @State private var saveErrorMessage: String?
     @State private var showDeleteConfirm = false
 
     public init(
         automation: EmailAutomationDTO,
         localeCode: String,
-        onSave: @escaping (UpdateEmailAutomationRequest) async -> Bool,
-        onResume: @escaping () async -> Bool,
-        onDelete: @escaping () async -> Bool
+        onSave: @escaping (UpdateEmailAutomationRequest) async -> String?,
+        onResume: @escaping () async -> String?,
+        onDelete: @escaping () async -> String?,
+        onOpenConnections: (() -> Void)? = nil
     ) {
         self.automation = automation
         self.localeCode = localeCode
         self.onSave = onSave
         self.onResume = onResume
         self.onDelete = onDelete
-        _title = State(initialValue: automation.title)
-        _folder = State(initialValue: automation.folder.isEmpty ? "INBOX" : automation.folder)
-        _fromFiltersText = State(initialValue: automation.fromFilters.joined(separator: ", "))
-        _subjectContainsText = State(initialValue: automation.subjectContains.joined(separator: ", "))
-        _conditionPrompt = State(initialValue: automation.conditionPrompt)
-        _instruction = State(initialValue: automation.instruction)
-        _silentIfNoChange = State(initialValue: automation.silentIfNoChange)
+        self.onOpenConnections = onOpenConnections
+        let initial = EmailAutomationDetailDraft(automation: automation)
+        self.initialDraft = initial
+        _draft = State(initialValue: initial)
     }
 
     private var autoPauseBannerKey: String? {
@@ -53,9 +88,13 @@ public struct EmailAutomationDetailSheet: View {
             return "email_automations.pause_banner.consecutive_failures"
         case .accountError:
             return "email_automations.pause_banner.account_error"
-        case .manual, .none, .unknown:
+        case .userPaused, .none, .unknown:
             return nil
         }
+    }
+
+    private var isAccountErrorPause: Bool {
+        automation.status == .paused && automation.pauseReason == .accountError
     }
 
     private var mailboxDisplayText: String {
@@ -63,23 +102,43 @@ public struct EmailAutomationDetailSheet: View {
         return email.isEmpty ? automation.accountID : email
     }
 
-    private var canSave: Bool {
-        !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !isMutating
+    private var lastTriggeredDisplayText: String {
+        guard let ts = automation.lastTriggeredAt else {
+            return FairyL10n.string("email_automations.last_triggered_never", locale: localeCode)
+        }
+        return ChatTimelineHelper.formattedTimestamp(ts)
     }
 
-    private static func splitCommaList(_ raw: String) -> [String] {
-        raw
-            .replacingOccurrences(of: "，", with: ",")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+    private var canSave: Bool {
+        draft.isValid && draft != initialDraft && !isMutating
     }
 
     public var body: some View {
         NavigationStack {
             Form {
+                if let err = saveErrorMessage, !err.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(err)
+                                .font(.system(size: 13))
+                                .foregroundStyle(MonochromeTokens.semanticDanger)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let onOpenConnections,
+                               err.contains("email_account_not_connected") {
+                                Button(FairyL10n.string("email_automations.open_connections", locale: localeCode)) {
+                                    dismiss()
+                                    onOpenConnections()
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(MonochromeTokens.inkPrimary)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 if let bannerKey = autoPauseBannerKey {
                     Section {
                         VStack(alignment: .leading, spacing: 10) {
@@ -93,25 +152,43 @@ public struct EmailAutomationDetailSheet: View {
                                     .foregroundStyle(MonochromeTokens.inkPrimary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
-                            Button {
-                                Task {
-                                    isMutating = true
-                                    let ok = await onResume()
-                                    isMutating = false
-                                    if ok {
-                                        FairyHaptics.success()
-                                        dismiss()
-                                    }
+                            if isAccountErrorPause, let onOpenConnections {
+                                Button {
+                                    dismiss()
+                                    onOpenConnections()
+                                } label: {
+                                    Text(FairyL10n.string("email_automations.open_connections", locale: localeCode))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .frame(maxWidth: .infinity)
                                 }
-                            } label: {
-                                Text(FairyL10n.string("email_automations.resume_now", locale: localeCode))
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .frame(maxWidth: .infinity)
+                                .buttonStyle(.borderedProminent)
+                                .tint(MonochromeTokens.accentPrimary)
+                                .foregroundStyle(MonochromeTokens.accentText)
+                            } else {
+                                Button {
+                                    Task {
+                                        isMutating = true
+                                        saveErrorMessage = nil
+                                        let err = await onResume()
+                                        isMutating = false
+                                        if let err {
+                                            FairyHaptics.error()
+                                            saveErrorMessage = err
+                                        } else {
+                                            FairyHaptics.success()
+                                            dismiss()
+                                        }
+                                    }
+                                } label: {
+                                    Text(FairyL10n.string("email_automations.resume_now", locale: localeCode))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(MonochromeTokens.accentPrimary)
+                                .foregroundStyle(MonochromeTokens.accentText)
+                                .disabled(isMutating)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(MonochromeTokens.accentPrimary)
-                            .foregroundStyle(MonochromeTokens.accentText)
-                            .disabled(isMutating)
                         }
                         .padding(.vertical, 4)
                     }
@@ -121,7 +198,7 @@ public struct EmailAutomationDetailSheet: View {
                 Section {
                     TextField(
                         FairyL10n.string("email_automations.field.title", locale: localeCode),
-                        text: $title
+                        text: $draft.title
                     )
                     HStack {
                         Text(FairyL10n.string("email_automations.field.account", locale: localeCode))
@@ -132,9 +209,18 @@ public struct EmailAutomationDetailSheet: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
+                    HStack {
+                        Text(FairyL10n.string("email_automations.field.last_triggered", locale: localeCode))
+                            .foregroundStyle(MonochromeTokens.inkSecondary)
+                        Spacer()
+                        Text(lastTriggeredDisplayText)
+                            .foregroundStyle(MonochromeTokens.inkMuted)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
                     TextField(
                         FairyL10n.string("email_automations.field.folder", locale: localeCode),
-                        text: $folder
+                        text: $draft.folder
                     )
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
@@ -143,7 +229,7 @@ public struct EmailAutomationDetailSheet: View {
                 Section {
                     TextField(
                         FairyL10n.string("email_automations.field.from_filters", locale: localeCode),
-                        text: $fromFiltersText,
+                        text: $draft.fromFiltersText,
                         prompt: Text(FairyL10n.string("email_automations.field.from_filters_placeholder", locale: localeCode))
                     )
                     .autocorrectionDisabled()
@@ -151,13 +237,13 @@ public struct EmailAutomationDetailSheet: View {
 
                     TextField(
                         FairyL10n.string("email_automations.field.subject_contains", locale: localeCode),
-                        text: $subjectContainsText,
+                        text: $draft.subjectContainsText,
                         prompt: Text(FairyL10n.string("email_automations.field.subject_contains_placeholder", locale: localeCode))
                     )
 
                     TextField(
                         FairyL10n.string("email_automations.field.condition_prompt", locale: localeCode),
-                        text: $conditionPrompt,
+                        text: $draft.conditionPrompt,
                         prompt: Text(FairyL10n.string("email_automations.field.condition_prompt_placeholder", locale: localeCode)),
                         axis: .vertical
                     )
@@ -165,13 +251,13 @@ public struct EmailAutomationDetailSheet: View {
                 }
 
                 Section(FairyL10n.string("email_automations.field.instruction", locale: localeCode)) {
-                    TextEditor(text: $instruction)
+                    TextEditor(text: $draft.instruction)
                         .font(.system(size: 14.5))
                         .frame(minHeight: 96)
 
                     Toggle(
                         FairyL10n.string("email_automations.field.silent_if_no_change", locale: localeCode),
-                        isOn: $silentIfNoChange
+                        isOn: $draft.silentIfNoChange
                     )
                 }
 
@@ -198,19 +284,13 @@ public struct EmailAutomationDetailSheet: View {
                     Button(FairyL10n.string("common.save", locale: localeCode)) {
                         Task {
                             isMutating = true
-                            let trimmedFolder = folder.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let req = UpdateEmailAutomationRequest(
-                                title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                                folder: trimmedFolder.isEmpty ? "INBOX" : trimmedFolder,
-                                fromFilters: Self.splitCommaList(fromFiltersText),
-                                subjectContains: Self.splitCommaList(subjectContainsText),
-                                conditionPrompt: conditionPrompt.trimmingCharacters(in: .whitespacesAndNewlines),
-                                instruction: instruction.trimmingCharacters(in: .whitespacesAndNewlines),
-                                silentIfNoChange: silentIfNoChange
-                            )
-                            let ok = await onSave(req)
+                            saveErrorMessage = nil
+                            let err = await onSave(draft.toUpdateRequest())
                             isMutating = false
-                            if ok {
+                            if let err {
+                                FairyHaptics.error()
+                                saveErrorMessage = err
+                            } else {
                                 FairyHaptics.success()
                                 dismiss()
                             }
@@ -229,9 +309,13 @@ public struct EmailAutomationDetailSheet: View {
                 Button(FairyL10n.string("common.delete", locale: localeCode), role: .destructive) {
                     Task {
                         isMutating = true
-                        let ok = await onDelete()
+                        saveErrorMessage = nil
+                        let err = await onDelete()
                         isMutating = false
-                        if ok {
+                        if let err {
+                            FairyHaptics.error()
+                            saveErrorMessage = err
+                        } else {
                             FairyHaptics.warning()
                             dismiss()
                         }

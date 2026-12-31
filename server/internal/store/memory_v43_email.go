@@ -230,7 +230,9 @@ func (m *MemoryStore) UpdateEmailAccount(_ context.Context, acct UserEmailAccoun
 	acct.CreatedAt = cur.CreatedAt
 	acct.UpdatedAt = now
 	m.state.emailAccounts[acct.ID] = cloneEmailAccount(acct)
-	return cloneEmailAccount(acct), nil
+	out := cloneEmailAccount(acct)
+	out.AutomationCount = m.countAutomationsForAccountLocked(out.ID)
+	return out, nil
 }
 
 func (m *MemoryStore) UpdateEmailAccountStatus(_ context.Context, userID, accountID string, status protocol.EmailAccountStatus, lastError string, consecutiveFailures int, testedAt *time.Time) error {
@@ -400,6 +402,49 @@ func (m *MemoryStore) EnsureEmailFolderCursor(_ context.Context, accountID, fold
 	return cloneEmailFolderCursor(c), nil
 }
 
+func (m *MemoryStore) ResetEmailFolderCursor(_ context.Context, accountID, folder string, nextPollAt time.Time, pollIntervalSec int) (EmailFolderCursor, error) {
+	unlock := m.lock()
+	defer unlock()
+
+	if _, ok := m.state.emailAccounts[accountID]; !ok {
+		return EmailFolderCursor{}, ErrNotFound
+	}
+	cleanFolder := strings.TrimSpace(folder)
+	if cleanFolder == "" {
+		cleanFolder = "INBOX"
+	}
+	now := time.Now().UTC()
+	if nextPollAt.IsZero() {
+		nextPollAt = now
+	}
+	interval := clampPollIntervalSec(pollIntervalSec)
+	for id, existing := range m.state.emailFolderCursors {
+		if existing.AccountID == accountID && existing.Folder == cleanFolder {
+			existing.Initialized = false
+			existing.PollIntervalSeconds = interval
+			existing.NextPollAt = nextPollAt.UTC()
+			existing.LockedUntil = nil
+			existing.LockedBy = ""
+			existing.ConsecutiveErrors = 0
+			existing.LastError = ""
+			existing.UpdatedAt = now
+			m.state.emailFolderCursors[id] = cloneEmailFolderCursor(existing)
+			return cloneEmailFolderCursor(existing), nil
+		}
+	}
+	c := EmailFolderCursor{
+		ID:                  uuid.NewString(),
+		AccountID:           accountID,
+		Folder:              cleanFolder,
+		PollIntervalSeconds: interval,
+		NextPollAt:          nextPollAt.UTC(),
+		CreatedAt:           now,
+		UpdatedAt:           now,
+	}
+	m.state.emailFolderCursors[c.ID] = cloneEmailFolderCursor(c)
+	return cloneEmailFolderCursor(c), nil
+}
+
 func (m *MemoryStore) ClaimDueEmailFolderCursors(_ context.Context, workerID string, now time.Time, lockDuration time.Duration, limit int) ([]EmailFolderCursor, error) {
 	unlock := m.lock()
 	defer unlock()
@@ -457,6 +502,25 @@ func (m *MemoryStore) ClaimDueEmailFolderCursors(_ context.Context, workerID str
 	return out, nil
 }
 
+func (m *MemoryStore) RenewEmailFolderCursorLease(_ context.Context, cursorID, workerID string, lockedUntil time.Time) (bool, error) {
+	unlock := m.lock()
+	defer unlock()
+
+	owner := strings.TrimSpace(workerID)
+	if owner == "" {
+		return false, nil
+	}
+	cur, ok := m.state.emailFolderCursors[cursorID]
+	if !ok || cur.LockedBy != owner {
+		return false, nil
+	}
+	lu := lockedUntil.UTC()
+	cur.LockedUntil = &lu
+	cur.UpdatedAt = time.Now().UTC()
+	m.state.emailFolderCursors[cur.ID] = cloneEmailFolderCursor(cur)
+	return true, nil
+}
+
 func (m *MemoryStore) UpdateEmailFolderCursor(_ context.Context, cursor EmailFolderCursor) error {
 	unlock := m.lock()
 	defer unlock()
@@ -465,8 +529,18 @@ func (m *MemoryStore) UpdateEmailFolderCursor(_ context.Context, cursor EmailFol
 	if !ok {
 		return ErrNotFound
 	}
+	owner := strings.TrimSpace(cursor.LockedBy)
+	if owner != "" && cur.LockedBy != owner {
+		return ErrConflict
+	}
+	if cur.UIDValidity == cursor.UIDValidity {
+		if cursor.LastSeenUID > cur.LastSeenUID {
+			cur.LastSeenUID = cursor.LastSeenUID
+		}
+	} else {
+		cur.LastSeenUID = cursor.LastSeenUID
+	}
 	cur.UIDValidity = cursor.UIDValidity
-	cur.LastSeenUID = cursor.LastSeenUID
 	cur.Initialized = cursor.Initialized
 	cur.PollIntervalSeconds = clampPollIntervalSec(cursor.PollIntervalSeconds)
 	cur.NextPollAt = cursor.NextPollAt.UTC()

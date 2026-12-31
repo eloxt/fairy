@@ -78,6 +78,60 @@ func (s *Service) ListAutomations(ctx context.Context, userID, botID string, inc
 	return resp, nil
 }
 
+func emailAccountNotConnectedError(ctx context.Context) error {
+	return httpx.NewError(
+		http.StatusConflict,
+		protocol.ErrConflict,
+		httpx.LocaleText(
+			ctx,
+			"关联邮箱当前未连接或需要重新授权，请先在「外部连接」修复后再启用邮件触发 (email_account_not_connected)",
+			"Linked email account is not connected or needs re-authentication. Fix it in Connections before enabling this email trigger (email_account_not_connected).",
+		),
+	)
+}
+
+func (s *Service) resolveConnectedAccountForAutomation(ctx context.Context, userID, accountID string) (store.UserEmailAccount, error) {
+	if id := strings.TrimSpace(accountID); id != "" {
+		acct, err := s.store.GetEmailAccountByID(ctx, userID, id)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return store.UserEmailAccount{}, httpx.NewError(
+					http.StatusBadRequest,
+					protocol.ErrValidation,
+					httpx.LocaleText(ctx, "请先在「外部连接」中添加并启用至少一个邮箱账号", "Please connect and enable an email account in Connections first"),
+				)
+			}
+			return store.UserEmailAccount{}, err
+		}
+		if acct.Status != protocol.EmailAccountStatusConnected {
+			return store.UserEmailAccount{}, emailAccountNotConnectedError(ctx)
+		}
+		return acct, nil
+	}
+	all, err := s.store.ListEmailAccounts(ctx, userID)
+	if err != nil {
+		return store.UserEmailAccount{}, err
+	}
+	if len(all) == 0 {
+		return store.UserEmailAccount{}, httpx.NewError(
+			http.StatusBadRequest,
+			protocol.ErrValidation,
+			httpx.LocaleText(ctx, "请先在「外部连接」中添加并启用至少一个邮箱账号", "Please connect and enable an email account in Connections first"),
+		)
+	}
+	for _, a := range all {
+		if a.Status == protocol.EmailAccountStatusConnected && a.IsDefault {
+			return a, nil
+		}
+	}
+	for _, a := range all {
+		if a.Status == protocol.EmailAccountStatusConnected {
+			return a, nil
+		}
+	}
+	return store.UserEmailAccount{}, emailAccountNotConnectedError(ctx)
+}
+
 func (s *Service) CreateAutomation(ctx context.Context, userID string, req protocol.CreateEmailAutomationRequest) (protocol.EmailAutomationDTO, error) {
 	botID := strings.TrimSpace(req.BotID)
 	if botID == "" {
@@ -90,16 +144,9 @@ func (s *Service) CreateAutomation(ctx context.Context, userID string, req proto
 		return protocol.EmailAutomationDTO{}, err
 	}
 
-	acct, err := s.resolveActiveAccount(ctx, userID, req.AccountID)
+	acct, err := s.resolveConnectedAccountForAutomation(ctx, userID, req.AccountID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return protocol.EmailAutomationDTO{}, httpx.NewError(
-				http.StatusBadRequest,
-				protocol.ErrValidation,
-				httpx.LocaleText(ctx, "请先在「外部连接」中添加并启用至少一个邮箱账号", "Please connect and enable an email account in Connections first"),
-			)
-		}
-		return protocol.EmailAutomationDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, err.Error())
+		return protocol.EmailAutomationDTO{}, err
 	}
 
 	title := strings.TrimSpace(req.Title)
@@ -141,21 +188,6 @@ func (s *Service) CreateAutomation(ctx context.Context, userID string, req proto
 	}
 
 	pol := s.getPolicy(ctx)
-	activeCount, err := s.store.CountActiveEmailAutomationsByUser(ctx, userID)
-	if err != nil {
-		return protocol.EmailAutomationDTO{}, err
-	}
-	if activeCount >= pol.MaxActiveAutomationsPerUser {
-		return protocol.EmailAutomationDTO{}, httpx.NewError(
-			http.StatusConflict,
-			protocol.ErrConflict,
-			fmt.Sprintf(
-				httpx.LocaleText(ctx, "最多可同时启用 %d 条邮件触发规则", "You can have up to %d active email triggers"),
-				pol.MaxActiveAutomationsPerUser,
-			),
-		)
-	}
-
 	createdBy := "chat"
 	if strings.EqualFold(strings.TrimSpace(req.CreatedBy), "ui") {
 		createdBy = "ui"
@@ -164,8 +196,36 @@ func (s *Service) CreateAutomation(ctx context.Context, userID string, req proto
 	now := s.now()
 	var created store.EmailAutomation
 	err = s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
-		if _, cErr := tx.EnsureEmailFolderCursor(txCtx, acct.ID, folder, now, pol.PollNormalSeconds); cErr != nil {
-			return cErr
+		txAcct, aLookupErr := tx.GetEmailAccountByID(txCtx, userID, acct.ID)
+		if aLookupErr != nil || txAcct.Status != protocol.EmailAccountStatusConnected {
+			return emailAccountNotConnectedError(ctx)
+		}
+		activeCount, countErr := tx.CountActiveEmailAutomationsByUser(txCtx, userID)
+		if countErr != nil {
+			return countErr
+		}
+		if activeCount >= pol.MaxActiveAutomationsPerUser {
+			return httpx.NewError(
+				http.StatusConflict,
+				protocol.ErrConflict,
+				fmt.Sprintf(
+					httpx.LocaleText(ctx, "最多可同时启用 %d 条邮件触发规则", "You can have up to %d active email triggers"),
+					pol.MaxActiveAutomationsPerUser,
+				),
+			)
+		}
+		existingActive, listErr := tx.ListActiveEmailAutomationsByAccountFolder(txCtx, acct.ID, folder)
+		if listErr != nil {
+			return listErr
+		}
+		if len(existingActive) == 0 {
+			if _, cErr := tx.ResetEmailFolderCursor(txCtx, acct.ID, folder, now, pol.PollNormalSeconds); cErr != nil {
+				return cErr
+			}
+		} else {
+			if _, cErr := tx.EnsureEmailFolderCursor(txCtx, acct.ID, folder, now, pol.PollNormalSeconds); cErr != nil {
+				return cErr
+			}
 		}
 		var aErr error
 		created, aErr = tx.CreateEmailAutomation(txCtx, store.EmailAutomation{
@@ -266,31 +326,18 @@ func (s *Service) UpdateAutomation(ctx context.Context, userID, automationID str
 
 	action := protocol.ScheduleEventUpdated
 	eventReason := ""
+	resuming := false
 	if req.Status != nil {
 		switch *req.Status {
 		case protocol.EmailAutomationStatusActive:
 			if cur.Status != protocol.EmailAutomationStatusActive {
-				pol := s.getPolicy(ctx)
-				activeCount, cErr := s.store.CountActiveEmailAutomationsByUser(ctx, userID)
-				if cErr != nil {
-					return protocol.EmailAutomationDTO{}, cErr
-				}
-				if activeCount >= pol.MaxActiveAutomationsPerUser {
-					return protocol.EmailAutomationDTO{}, httpx.NewError(
-						http.StatusConflict,
-						protocol.ErrConflict,
-						fmt.Sprintf(
-							httpx.LocaleText(ctx, "最多可同时启用 %d 条邮件触发规则", "You can have up to %d active email triggers"),
-							pol.MaxActiveAutomationsPerUser,
-						),
-					)
-				}
 				// Resuming paused -> active clears spend guard streak, failures, and pause reason.
 				next.Status = protocol.EmailAutomationStatusActive
 				next.PauseReason = protocol.EmailAutomationPauseNone
 				next.UnreadStreak = 0
 				next.ConsecutiveFailures = 0
 				action = protocol.ScheduleEventResumed
+				resuming = true
 			}
 		case protocol.EmailAutomationStatusPaused:
 			if cur.Status != protocol.EmailAutomationStatusPaused {
@@ -305,11 +352,48 @@ func (s *Service) UpdateAutomation(ctx context.Context, userID, automationID str
 
 	pol := s.getPolicy(ctx)
 	now := s.now()
+	folderChanged := cur.Folder != next.Folder
 	var updated store.EmailAutomation
 	err = s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
-		if next.Status == protocol.EmailAutomationStatusActive {
-			if _, cErr := tx.EnsureEmailFolderCursor(txCtx, next.AccountID, next.Folder, now, pol.PollNormalSeconds); cErr != nil {
+		if resuming {
+			acct, aErr := tx.GetEmailAccountByID(txCtx, userID, next.AccountID)
+			if aErr != nil || acct.Status != protocol.EmailAccountStatusConnected {
+				return emailAccountNotConnectedError(ctx)
+			}
+			activeCount, cErr := tx.CountActiveEmailAutomationsByUser(txCtx, userID)
+			if cErr != nil {
 				return cErr
+			}
+			if activeCount >= pol.MaxActiveAutomationsPerUser {
+				return httpx.NewError(
+					http.StatusConflict,
+					protocol.ErrConflict,
+					fmt.Sprintf(
+						httpx.LocaleText(ctx, "最多可同时启用 %d 条邮件触发规则", "You can have up to %d active email triggers"),
+						pol.MaxActiveAutomationsPerUser,
+					),
+				)
+			}
+		}
+		if next.Status == protocol.EmailAutomationStatusActive {
+			if resuming || folderChanged {
+				existingActive, lErr := tx.ListActiveEmailAutomationsByAccountFolder(txCtx, next.AccountID, next.Folder)
+				if lErr != nil {
+					return lErr
+				}
+				if len(existingActive) == 0 {
+					if _, cErr := tx.ResetEmailFolderCursor(txCtx, next.AccountID, next.Folder, now, pol.PollNormalSeconds); cErr != nil {
+						return cErr
+					}
+				} else {
+					if _, cErr := tx.EnsureEmailFolderCursor(txCtx, next.AccountID, next.Folder, now, pol.PollNormalSeconds); cErr != nil {
+						return cErr
+					}
+				}
+			} else {
+				if _, cErr := tx.EnsureEmailFolderCursor(txCtx, next.AccountID, next.Folder, now, pol.PollNormalSeconds); cErr != nil {
+					return cErr
+				}
 			}
 		}
 		var uErr error

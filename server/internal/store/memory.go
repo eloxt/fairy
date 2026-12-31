@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -1333,6 +1334,18 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	for id, sc := range m.state.schedules {
 		if sc.UserID == userID && sc.BotID == botID {
 			delete(m.state.schedules, id)
+		}
+	}
+	for id, run := range m.state.emailAutomationRuns {
+		if run.UserID == userID && run.BotID == botID {
+			dedupeKey := fmt.Sprintf("%s|%d|%d", run.AutomationID, run.UIDValidity, run.EmailUID)
+			delete(m.state.emailRunDedupe, dedupeKey)
+			delete(m.state.emailAutomationRuns, id)
+		}
+	}
+	for id, ea := range m.state.emailAutomations {
+		if ea.UserID == userID && ea.BotID == botID {
+			delete(m.state.emailAutomations, id)
 		}
 	}
 	b.DeletedAt = &now

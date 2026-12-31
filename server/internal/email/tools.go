@@ -964,8 +964,7 @@ func (p *ToolProvider) execDownloadAttachment(ctx context.Context, execCtx agent
 
 func (p *ToolProvider) recordRuntimeError(ctx context.Context, userID string, acct store.UserEmailAccount, code, safeMsg string) {
 	if code == "auth_failed" {
-		_ = p.svc.store.UpdateEmailAccountStatus(ctx, userID, acct.ID, protocol.EmailAccountStatusNeedsReauth, safeMsg, acct.ConsecutiveFailures+1, nil)
-		p.svc.broadcastEmailConnectionUpdated(ctx, userID, acct.ID, protocol.SyncOpUpsert, string(protocol.EmailAccountStatusNeedsReauth))
+		p.svc.markAccountNeedsReauthAndPauseAutomations(ctx, userID, acct.ID, safeMsg, acct.ConsecutiveFailures+1, nil)
 	}
 }
 

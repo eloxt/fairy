@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/store"
 	"github.com/eloxt/fairy/server/internal/usage"
@@ -72,11 +73,13 @@ type SemanticGateEvaluator interface {
 //   3. Lightweight semantic gate (only when condition_prompt != "", wrapped in random nonce boundary)
 //   4. Unattended agent trigger + Spend Guard (unread_streak >= limit -> auto-pause) & failure circuit breaker
 type FunnelEngine struct {
-	svc          *Service
-	store        store.Store
-	gateEval     SemanticGateEvaluator
-	turnExec     EmailTurnExecutor
-	pushNotifier EmailPushNotifier
+	svc            *Service
+	store          store.Store
+	gateEval       SemanticGateEvaluator
+	turnExec       EmailTurnExecutor
+	pushNotifier   EmailPushNotifier
+	busyMaxRetries int
+	busyRetryDelay time.Duration
 }
 
 func NewFunnelEngine(
@@ -87,12 +90,39 @@ func NewFunnelEngine(
 	pushNotifier EmailPushNotifier,
 ) *FunnelEngine {
 	return &FunnelEngine{
-		svc:          svc,
-		store:        st,
-		gateEval:     gateEval,
-		turnExec:     turnExec,
-		pushNotifier: pushNotifier,
+		svc:            svc,
+		store:          st,
+		gateEval:       gateEval,
+		turnExec:       turnExec,
+		pushNotifier:   pushNotifier,
+		busyMaxRetries: 2,
+		busyRetryDelay: 2 * time.Second,
 	}
+}
+
+func (f *FunnelEngine) SetBusyRetryPolicy(maxRetries int, baseDelay time.Duration) {
+	if f == nil {
+		return
+	}
+	if maxRetries >= 0 {
+		f.busyMaxRetries = maxRetries
+	}
+	if baseDelay > 0 {
+		f.busyRetryDelay = baseDelay
+	}
+}
+
+func isBotBusyError(turnErr error, errMsg string) bool {
+	if turnErr != nil {
+		var appErr *httpx.AppError
+		if errors.As(turnErr, &appErr) && appErr.Code == protocol.ErrBotBusy {
+			return true
+		}
+	}
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	return strings.Contains(lower, strings.ToLower(string(protocol.ErrBotBusy))) ||
+		strings.Contains(lower, "bot is busy") ||
+		strings.Contains(lower, "already has an active run")
 }
 
 // HardFilterResult indicates whether an incoming email passed Step 1 hard filtering.
@@ -312,8 +342,11 @@ func (f *FunnelEngine) processSingleRule(
 				DecisionConfidence: gateConf,
 				FinishedAt:         &fin,
 			})
-			rule.LastCheckStatus = "filtered"
-			_, _ = f.store.UpdateEmailAutomation(ctx, rule)
+			if latest, lErr := f.store.GetEmailAutomation(ctx, rule.UserID, rule.ID); lErr == nil {
+				latest.LastCheckedAt = &fin
+				latest.LastCheckStatus = "filtered"
+				_, _ = f.store.UpdateEmailAutomation(ctx, latest)
+			}
 			return
 		}
 	}
@@ -342,17 +375,69 @@ func (f *FunnelEngine) processSingleRule(
 			ErrorMessage:       "bot not found",
 			FinishedAt:         &fin,
 		})
+		if errors.Is(botErr, store.ErrNotFound) {
+			if latest, lErr := f.store.GetEmailAutomation(ctx, rule.UserID, rule.ID); lErr == nil && latest.Status == protocol.EmailAutomationStatusActive {
+				latest.Status = protocol.EmailAutomationStatusPaused
+				latest.PauseReason = protocol.EmailAutomationPauseConsecutiveFailures
+				latest.LastCheckedAt = &fin
+				latest.LastCheckStatus = "failed"
+				if updated, uErr := f.store.UpdateEmailAutomation(ctx, latest); uErr == nil && f.svc != nil {
+					dto := updated.ToDTO()
+					f.svc.broadcastEmailAutomationUpdated(ctx, updated.UserID, updated.BotID, updated.ID, false, &dto)
+				}
+			}
+		}
 		return
 	}
 
-	turnRes, turnErr := f.turnExec.ExecuteEmailAutomationTurn(ctx, EmailAutomationTurnInput{
-		UserID:          rule.UserID,
-		Bot:             bot,
-		Automation:      rule,
-		AccountEmail:    acct.EmailAddress,
-		Email:           msg,
-		AutomationRunID: runRow.ID,
-	})
+	var (
+		turnRes EmailAutomationTurnResult
+		turnErr error
+	)
+	for attempt := 0; ; attempt++ {
+		turnRes, turnErr = f.turnExec.ExecuteEmailAutomationTurn(ctx, EmailAutomationTurnInput{
+			UserID:          rule.UserID,
+			Bot:             bot,
+			Automation:      rule,
+			AccountEmail:    acct.EmailAddress,
+			Email:           msg,
+			AutomationRunID: runRow.ID,
+		})
+		if !isBotBusyError(turnErr, turnRes.ErrorMessage) {
+			break
+		}
+		if attempt >= f.busyMaxRetries {
+			fin := f.now()
+			_ = f.store.FinishEmailAutomationRun(ctx, store.EmailAutomationRun{
+				ID:                 runRow.ID,
+				StageReached:       store.EmailRunStageFailed,
+				DecisionConfidence: gateConf,
+				ErrorMessage:       "bot busy; retries exhausted",
+				FinishedAt:         &fin,
+			})
+			return
+		}
+		delay := f.busyRetryDelay * time.Duration(attempt+1)
+		if delay <= 0 {
+			delay = 50 * time.Millisecond
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			fin := f.now()
+			_ = f.store.FinishEmailAutomationRun(ctx, store.EmailAutomationRun{
+				ID:                 runRow.ID,
+				StageReached:       store.EmailRunStageFailed,
+				DecisionConfidence: gateConf,
+				ErrorMessage:       "bot busy; canceled",
+				FinishedAt:         &fin,
+			})
+			return
+		case <-timer.C:
+		}
+	}
+
 	fin := f.now()
 	if turnErr != nil || turnRes.Status == protocol.MessageStatusFailed {
 		errText := turnRes.ErrorMessage
@@ -378,9 +463,12 @@ func (f *FunnelEngine) processSingleRule(
 			DecisionConfidence: gateConf,
 			FinishedAt:         &fin,
 		})
-		rule.ConsecutiveFailures = 0
-		rule.LastCheckStatus = "silent_no_output"
-		_, _ = f.store.UpdateEmailAutomation(ctx, rule)
+		if latest, lErr := f.store.GetEmailAutomation(ctx, rule.UserID, rule.ID); lErr == nil {
+			latest.LastCheckedAt = &fin
+			latest.ConsecutiveFailures = 0
+			latest.LastCheckStatus = "silent_no_output"
+			_, _ = f.store.UpdateEmailAutomation(ctx, latest)
+		}
 		return
 	}
 

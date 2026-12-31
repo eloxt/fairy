@@ -772,7 +772,7 @@ func (c *MailClient) PollFolder(
 		// Fallback when server omits UIDNEXT: find max existing UID without fetching bodies.
 		sd, sErr := client.UIDSearch(&imap.SearchCriteria{}, nil).Wait()
 		if sErr != nil {
-			return 0, nil
+			return 0, fmt.Errorf("imap uid search baseline: %w", sErr)
 		}
 		var maxU imap.UID
 		for _, u := range sd.AllUIDs() {

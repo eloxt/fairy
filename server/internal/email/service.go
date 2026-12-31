@@ -54,7 +54,7 @@ func defaultEmailPolicy() EmailPolicy {
 		MaxAccountsPerUser:          10,
 		MaxActiveAutomationsPerUser: 20,
 		SpendGuardUnreadLimit:       3,
-		MaxConsecutiveFailures:      3,
+		MaxConsecutiveFailures:      5,
 		PollActiveSeconds:           15,
 		PollNormalSeconds:           60,
 		PollIdleSeconds:             300,
@@ -530,8 +530,12 @@ func (s *Service) TestAccountByID(ctx context.Context, userID, accountID string)
 			nextStatus = protocol.EmailAccountStatusError
 		}
 	}
-	_ = s.store.UpdateEmailAccountStatus(ctx, userID, acct.ID, nextStatus, nextErr, nextFailures, &now)
-	s.broadcastEmailConnectionUpdated(ctx, userID, acct.ID, protocol.SyncOpUpsert, string(nextStatus))
+	if nextStatus == protocol.EmailAccountStatusNeedsReauth {
+		s.markAccountNeedsReauthAndPauseAutomations(ctx, userID, acct.ID, nextErr, nextFailures, &now)
+	} else {
+		_ = s.store.UpdateEmailAccountStatus(ctx, userID, acct.ID, nextStatus, nextErr, nextFailures, &now)
+		s.broadcastEmailConnectionUpdated(ctx, userID, acct.ID, protocol.SyncOpUpsert, string(nextStatus))
+	}
 	return res, nil
 }
 
@@ -976,6 +980,47 @@ func (s *Service) notifyCanceledApprovals(ctx context.Context, rows []store.Tool
 	}
 }
 
+func (s *Service) markAccountNeedsReauthAndPauseAutomations(
+	ctx context.Context,
+	userID, accountID, safeMsg string,
+	consecutiveFailures int,
+	testedAt *time.Time,
+) {
+	if s == nil || s.store == nil {
+		return
+	}
+	var pausedAutomations []store.EmailAutomation
+	err := s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+		if uErr := tx.UpdateEmailAccountStatus(txCtx, userID, accountID, protocol.EmailAccountStatusNeedsReauth, safeMsg, consecutiveFailures, testedAt); uErr != nil {
+			return uErr
+		}
+		paused, pErr := tx.PauseActiveEmailAutomationsByAccount(txCtx, userID, accountID, protocol.EmailAutomationPauseAccountError)
+		if pErr != nil {
+			return pErr
+		}
+		pausedAutomations = paused
+		return nil
+	})
+	if err != nil {
+		slog.Warn("email_mark_needs_reauth_failed", "user_id", userID, "account_id", accountID, "error", err)
+		return
+	}
+	s.broadcastEmailConnectionUpdated(ctx, userID, accountID, protocol.SyncOpUpsert, string(protocol.EmailAccountStatusNeedsReauth))
+	for _, pausedRule := range pausedAutomations {
+		dto := pausedRule.ToDTO()
+		s.broadcastEmailAutomationUpdated(ctx, userID, pausedRule.BotID, pausedRule.ID, false, &dto)
+		s.postEmailAutomationSystemEvent(
+			ctx,
+			userID,
+			pausedRule.BotID,
+			protocol.ScheduleEventPaused,
+			pausedRule.ID,
+			pausedRule.Title,
+			string(protocol.EmailAutomationPauseAccountError),
+		)
+	}
+}
+
 func (s *Service) broadcastEmailConnectionUpdated(ctx context.Context, userID, accountID string, op protocol.SyncOp, status string) {
 	sourceKey := "email:" + accountID
 	data := protocol.ConnectionUpdatedEventData{
@@ -1237,8 +1282,7 @@ func (s *Service) ExecuteApprovedTool(
 		s.finishReceiptDurable(ctx, operationID, receiptStatus, safeMsg)
 		if code == "auth_failed" {
 			uCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = s.store.UpdateEmailAccountStatus(uCtx, userID, acct.ID, protocol.EmailAccountStatusNeedsReauth, safeMsg, acct.ConsecutiveFailures+1, nil)
-			s.broadcastEmailConnectionUpdated(uCtx, userID, acct.ID, protocol.SyncOpUpsert, string(protocol.EmailAccountStatusNeedsReauth))
+			s.markAccountNeedsReauthAndPauseAutomations(uCtx, userID, acct.ID, safeMsg, acct.ConsecutiveFailures+1, nil)
 			cancel()
 		}
 		return safeMsg, safeMsg, true, errors.New(safeMsg)

@@ -644,7 +644,9 @@ type Store interface {
 
 	// V4.3 Phase 2: IMAP folder polling cursors, email automations, and deduplicated runs.
 	EnsureEmailFolderCursor(ctx context.Context, accountID, folder string, nextPollAt time.Time, pollIntervalSec int) (EmailFolderCursor, error)
+	ResetEmailFolderCursor(ctx context.Context, accountID, folder string, nextPollAt time.Time, pollIntervalSec int) (EmailFolderCursor, error)
 	ClaimDueEmailFolderCursors(ctx context.Context, workerID string, now time.Time, lockDuration time.Duration, limit int) ([]EmailFolderCursor, error)
+	RenewEmailFolderCursorLease(ctx context.Context, cursorID, workerID string, lockedUntil time.Time) (bool, error)
 	UpdateEmailFolderCursor(ctx context.Context, cursor EmailFolderCursor) error
 	CreateEmailAutomation(ctx context.Context, rule EmailAutomation) (EmailAutomation, error)
 	GetEmailAutomation(ctx context.Context, userID, automationID string) (EmailAutomation, error)

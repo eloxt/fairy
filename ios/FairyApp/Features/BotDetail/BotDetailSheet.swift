@@ -193,14 +193,20 @@ public struct BotDetailSheet: View {
                         await updateEmailAutomation(automation, request: req)
                     },
                     onResume: {
-                        await setEmailAutomationActive(automation, active: true)
+                        await setEmailAutomationActiveError(automation, active: true)
                     },
                     onDelete: {
                         await deleteEmailAutomation(automation)
+                    },
+                    onOpenConnections: {
+                        editingEmailAutomation = nil
+                        showConnectionsSheet = true
                     }
                 )
             }
-            .sheet(isPresented: $showConnectionsSheet) {
+            .sheet(isPresented: $showConnectionsSheet, onDismiss: {
+                Task { await loadEmailAutomations() }
+            }) {
                 ConnectionsSheet(session: session)
             }
             .sheet(isPresented: $showAddMCP) {
@@ -476,84 +482,68 @@ public struct BotDetailSheet: View {
         }
     }
 
-    // MARK: - Tab 2: Reminders (Dual Section: Scheduled + Email Triggers, Strictly NO "+ New" Button)
+    // MARK: - Tab 2: Reminders (4-State Progressive Disclosure: Scheduled + Email Triggers, Strictly NO "+ New" Button)
 
     private var reminderTabContent: some View {
         let openSchedules = activeSchedules + pausedSchedules
+        let hasSchedules = !openSchedules.isEmpty || !completedSchedules.isEmpty
+        let hasEmailAutomations = !emailAutomations.isEmpty
         return List {
-            Section(FairyL10n.string("inspector.reminders.section.scheduled", locale: localeCode)) {
-                if openSchedules.isEmpty && completedSchedules.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(FairyL10n.string("bot_detail.reminders.empty_title", locale: localeCode))
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(MonochromeTokens.inkPrimary)
-                        Text(FairyL10n.string("bot_detail.reminders.empty_desc", locale: localeCode))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(MonochromeTokens.inkMuted)
-                    }
-                    .padding(.vertical, 4)
-                } else {
-                    ForEach(openSchedules) { schedule in
-                        scheduleRow(schedule)
-                    }
-                    if !completedSchedules.isEmpty {
-                        DisclosureGroup(
-                            FairyL10n.string(
-                                "bot_detail.reminders.completed_section",
-                                locale: localeCode,
-                                args: ["count": "\(completedSchedules.count)"]
-                            ),
-                            isExpanded: $isCompletedSchedulesExpanded
-                        ) {
-                            ForEach(completedSchedules) { schedule in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(schedule.title)
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(MonochromeTokens.inkMuted)
-                                    Text(schedule.instruction)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(MonochromeTokens.inkMuted)
-                                        .lineLimit(2)
-                                }
-                                .padding(.vertical, 2)
-                            }
+            if !hasSchedules && !hasEmailAutomations {
+                // State 1: both empty -> original single ContentUnavailableView (0px delta).
+                Section {
+                    ContentUnavailableView(
+                        FairyL10n.string("bot_detail.reminders.empty_title", locale: localeCode),
+                        systemImage: "bell.badge",
+                        description: Text(FairyL10n.string("bot_detail.reminders.empty_desc", locale: localeCode))
+                    )
+                    .listRowBackground(Color.clear)
+                }
+            } else {
+                // State 2 / 4: show Scheduled section strictly when schedules exist.
+                if hasSchedules {
+                    Section(
+                        hasEmailAutomations
+                            ? FairyL10n.string("inspector.reminders.section.scheduled", locale: localeCode)
+                            : ""
+                    ) {
+                        ForEach(openSchedules) { schedule in
+                            scheduleRow(schedule)
                         }
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(MonochromeTokens.inkSecondary)
+                        if !completedSchedules.isEmpty {
+                            DisclosureGroup(
+                                FairyL10n.string(
+                                    "bot_detail.reminders.completed_section",
+                                    locale: localeCode,
+                                    args: ["count": "\(completedSchedules.count)"]
+                                ),
+                                isExpanded: $isCompletedSchedulesExpanded
+                            ) {
+                                ForEach(completedSchedules) { schedule in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(schedule.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(MonochromeTokens.inkMuted)
+                                        Text(schedule.instruction)
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(MonochromeTokens.inkMuted)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(MonochromeTokens.inkSecondary)
+                        }
                     }
                 }
-            }
 
-            Section(FairyL10n.string("inspector.reminders.section.email_triggers", locale: localeCode)) {
-                if !hasConnectedEmailAccount && emailAutomations.isEmpty {
-                    HStack(spacing: 10) {
-                        Image(systemName: "envelope")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(MonochromeTokens.inkMuted)
-                        Text(FairyL10n.string("email_automations.connect_email_prompt", locale: localeCode))
-                            .font(.system(size: 13))
-                            .foregroundStyle(MonochromeTokens.inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 4)
-                        Button(FairyL10n.string("email_automations.connect_email_action", locale: localeCode)) {
-                            FairyHaptics.selection()
-                            showConnectionsSheet = true
+                // State 3 / 4: show Email Triggers section strictly when automations exist.
+                if hasEmailAutomations {
+                    Section(FairyL10n.string("inspector.reminders.section.email_triggers", locale: localeCode)) {
+                        ForEach(emailAutomations) { automation in
+                            emailAutomationRow(automation)
                         }
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .fixedSize()
-                    }
-                    .padding(.vertical, 4)
-                } else if emailAutomations.isEmpty {
-                    Text(FairyL10n.string("email_automations.empty", locale: localeCode))
-                        .font(.system(size: 13))
-                        .foregroundStyle(MonochromeTokens.inkMuted)
-                        .padding(.vertical, 4)
-                } else {
-                    ForEach(emailAutomations) { automation in
-                        emailAutomationRow(automation)
                     }
                 }
             }
@@ -590,16 +580,13 @@ public struct BotDetailSheet: View {
 
                         if let badge = automation.pauseBadgeText(locale: localeCode) {
                             HStack(spacing: 4) {
-                                Image(systemName: "pause.circle.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text(badge)
+                                Image(systemName: "pause.circle")
                                     .font(.system(size: 11, weight: .medium))
+                                Text(badge)
+                                    .font(.system(size: 11.5, weight: .medium))
                                     .lineLimit(1)
                             }
                             .foregroundStyle(MonochromeTokens.semanticWarning)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(MonochromeTokens.semanticWarningSoft, in: Capsule())
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -941,10 +928,17 @@ public struct BotDetailSheet: View {
 
     @discardableResult
     private func setEmailAutomationActive(_ automation: EmailAutomationDTO, active: Bool) async -> Bool {
-        guard !togglingEmailAutomationIDs.contains(automation.id) else { return false }
-        guard let client = session.apiClient else {
-            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
+        if let err = await setEmailAutomationActiveError(automation, active: active) {
+            setStatusBanner(err, isError: true)
             return false
+        }
+        return true
+    }
+
+    private func setEmailAutomationActiveError(_ automation: EmailAutomationDTO, active: Bool) async -> String? {
+        guard !togglingEmailAutomationIDs.contains(automation.id) else { return nil }
+        guard let client = session.apiClient else {
+            return FairyL10n.string("session.error.not_connected", locale: localeCode)
         }
         togglingEmailAutomationIDs.insert(automation.id)
         defer { togglingEmailAutomationIDs.remove(automation.id) }
@@ -954,43 +948,40 @@ public struct BotDetailSheet: View {
                 UpdateEmailAutomationRequest(status: active ? .active : .paused)
             )
             await loadEmailAutomations()
-            return true
+            return nil
         } catch {
             FairyHaptics.error()
-            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
-            return false
+            return FairyErrorLocalizer.localize(error, locale: localeCode)
         }
     }
 
-    private func updateEmailAutomation(_ automation: EmailAutomationDTO, request: UpdateEmailAutomationRequest) async -> Bool {
+    private func updateEmailAutomation(_ automation: EmailAutomationDTO, request: UpdateEmailAutomationRequest) async -> String? {
         guard let client = session.apiClient else {
-            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
-            return false
+            return FairyL10n.string("session.error.not_connected", locale: localeCode)
         }
         do {
             _ = try await client.updateEmailAutomation(id: automation.id, request)
             await loadEmailAutomations()
-            return true
+            return nil
         } catch {
             FairyHaptics.error()
-            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
-            return false
+            return FairyErrorLocalizer.localize(error, locale: localeCode)
         }
     }
 
-    private func deleteEmailAutomation(_ automation: EmailAutomationDTO) async -> Bool {
+    private func deleteEmailAutomation(_ automation: EmailAutomationDTO) async -> String? {
         guard let client = session.apiClient else {
-            setStatusBanner(FairyL10n.string("session.error.not_connected", locale: localeCode), isError: true)
-            return false
+            return FairyL10n.string("session.error.not_connected", locale: localeCode)
         }
         do {
             _ = try await client.deleteEmailAutomation(id: automation.id)
             await loadEmailAutomations()
-            return true
+            return nil
         } catch {
             FairyHaptics.error()
-            setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
-            return false
+            let err = FairyErrorLocalizer.localize(error, locale: localeCode)
+            setStatusBanner(err, isError: true)
+            return err
         }
     }
 

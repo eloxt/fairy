@@ -191,16 +191,21 @@ final class V43EmailPhase2Tests: XCTestCase {
             pauseReason: .unreadSpendGuard
         )
         var draft = EmailAutomationEditorDraft(automation: sample)
+        let initialDraft = draft
         XCTAssertTrue(draft.canSave)
-        draft.fromFiltersText = " @vip.com，finance@partner.com , "
-        draft.subjectContainsText = "发票, 付款，"
+        XCTAssertEqual(draft, initialDraft)
+        draft.fromFiltersText = " @vip.com，finance@partner.com;\n@VIP.COM；ops@partner.com , "
+        draft.subjectContainsText = "发票, 付款；合同\n发票"
         draft.folder = "  "
+        XCTAssertNotEqual(draft, initialDraft)
         let req = draft.toUpdateRequest()
         XCTAssertEqual(req.title, "VIP 客户报价单")
         XCTAssertEqual(req.folder, "INBOX")
-        XCTAssertEqual(req.fromFilters, ["@vip.com", "finance@partner.com"])
-        XCTAssertEqual(req.subjectContains, ["发票", "付款"])
+        XCTAssertEqual(req.fromFilters, ["@vip.com", "finance@partner.com", "ops@partner.com"])
+        XCTAssertEqual(req.subjectContains, ["发票", "付款", "合同"])
         XCTAssertEqual(req.silentIfNoChange, true)
+        XCTAssertEqual(EmailAutomationPauseReason(wireValue: "user_paused"), .userPaused)
+        XCTAssertEqual(EmailAutomationPauseReason(wireValue: "manual"), .userPaused)
 
         draft.title = "   "
         XCTAssertFalse(draft.canSave)
@@ -302,7 +307,7 @@ final class V43EmailPhase2Tests: XCTestCase {
                 "silent_if_no_change": true,
                 "status": "paused",
                 "pause_reason": "unread_spend_guard",
-                "consecutive_unread": 5,
+                "unread_streak": 3,
                 "created_at": "2026-12-31T08:00:00Z",
                 "updated_at": "2026-12-31T08:00:00Z"
               }
@@ -355,7 +360,7 @@ final class V43EmailPhase2Tests: XCTestCase {
             "silent_if_no_change": true,
             "status": "active",
             "pause_reason": "",
-            "consecutive_unread": 0,
+            "unread_streak": 0,
             "created_at": "2026-12-31T08:00:00Z",
             "updated_at": "2026-12-31T09:00:00Z"
           }
@@ -500,7 +505,7 @@ final class V43EmailPhase2Tests: XCTestCase {
                 "silent_if_no_change": true,
                 "status": "paused",
                 "pause_reason": "unread_spend_guard",
-                "consecutive_unread": 5,
+                "unread_streak": 3,
                 "created_at": "2026-12-31T08:00:00Z",
                 "updated_at": "2026-12-31T08:00:00Z"
               }
@@ -570,7 +575,7 @@ final class V43EmailPhase2Tests: XCTestCase {
                 "silent_if_no_change": true,
                 "status": "paused",
                 "pause_reason": "unread_spend_guard",
-                "consecutive_unread": 5,
+                "unread_streak": 3,
                 "created_at": "2026-12-31T08:00:00Z",
                 "updated_at": "2026-12-31T08:00:00Z"
               }
@@ -607,6 +612,7 @@ final class V43EmailPhase2Tests: XCTestCase {
           }
         }
         """.utf8)
+        let emptySchedulesJSON = Data(#"{"data":{"active":[],"paused":[],"completed":[]}}"#.utf8)
         let emptyAccountsJSON = Data(#"{"data":{"email_accounts":[],"max_per_user":10}}"#.utf8)
         let emptyAutomationsJSON = Data(#"{"data":{"active":[],"paused":[]}}"#.utf8)
 
@@ -672,9 +678,12 @@ final class V43EmailPhase2Tests: XCTestCase {
             XCTAssertEqual(countSystemBluePixels(in: rep), 0, "02 leaked system blue")
         }
 
-        // 3. 03-inspector-reminders-no-email-guide-light-zh.png
+        // 3. 03-inspector-reminders-progressive-disclosure-light-zh.png
+        // Proves 4-state progressive disclosure:
+        // Left: schedules only (no Email Triggers section, no Connect Email bar -> 0px delta).
+        // Right: email triggers only (empty Scheduled section hidden).
         do {
-            let (session, _, suite) = try await makeSession(language: .zhCN) { req in
+            let (sessionSchedOnly, _, suiteA) = try await makeSession(language: .zhCN) { req in
                 switch req.url.path {
                 case "/v1/schedules": return HTTPResponse(statusCode: 200, body: dualSchedulesZH)
                 case "/v1/email-automations": return HTTPResponse(statusCode: 200, body: emptyAutomationsJSON)
@@ -682,23 +691,56 @@ final class V43EmailPhase2Tests: XCTestCase {
                 default: return HTTPResponse(statusCode: 200, body: Data(#"{"data":{}}"#.utf8))
                 }
             }
-            defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+            defer { UserDefaults(suiteName: suiteA)?.removePersistentDomain(forName: suiteA) }
 
-            let vm = ReminderInspectorViewModel(session: session, botID: "bot-1")
-            await vm.loadAll()
-            XCTAssertEqual(vm.schedules.count, 1)
-            XCTAssertTrue(vm.emailAutomations.isEmpty)
-            XCTAssertFalse(vm.hasConnectedEmailAccount)
+            let (sessionEmailOnly, _, suiteB) = try await makeSession(language: .zhCN) { req in
+                switch req.url.path {
+                case "/v1/schedules": return HTTPResponse(statusCode: 200, body: emptySchedulesJSON)
+                case "/v1/email-automations": return HTTPResponse(statusCode: 200, body: dualAutomationsZH)
+                case "/v1/connections/email-accounts": return HTTPResponse(statusCode: 200, body: connectedAccountsJSON)
+                default: return HTTPResponse(statusCode: 200, body: Data(#"{"data":{}}"#.utf8))
+                }
+            }
+            defer { UserDefaults(suiteName: suiteB)?.removePersistentDomain(forName: suiteB) }
 
-            let view = ReminderInspectorView(session: session, botID: "bot-1", viewModel: vm)
-                .frame(width: 320, height: 420)
-                .background(FairyTheme.surfaceInspector)
-                .environment(\.locale, session.languageCoordinator.locale)
+            let vmSchedOnly = ReminderInspectorViewModel(session: sessionSchedOnly, botID: "bot-1")
+            await vmSchedOnly.loadAll()
+            XCTAssertEqual(vmSchedOnly.schedules.count, 1)
+            XCTAssertTrue(vmSchedOnly.emailAutomations.isEmpty)
+
+            let vmEmailOnly = ReminderInspectorViewModel(session: sessionEmailOnly, botID: "bot-1")
+            await vmEmailOnly.loadAll()
+            XCTAssertTrue(vmEmailOnly.schedules.isEmpty)
+            XCTAssertEqual(vmEmailOnly.emailAutomations.count, 2)
+
+            let combined = HStack(spacing: 12) {
+                ReminderInspectorView(session: sessionSchedOnly, botID: "bot-1", viewModel: vmSchedOnly)
+                    .frame(width: 310, height: 420)
+                    .background(FairyTheme.surfaceInspector, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                    )
+                    .environment(\.locale, sessionSchedOnly.languageCoordinator.locale)
+
+                ReminderInspectorView(session: sessionEmailOnly, botID: "bot-1", viewModel: vmEmailOnly)
+                    .frame(width: 310, height: 420)
+                    .background(FairyTheme.surfaceInspector, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                    )
+                    .environment(\.locale, sessionEmailOnly.languageCoordinator.locale)
+            }
+            .padding(14)
+            .frame(width: 660, height: 448)
+            .background(FairyTheme.surfaceCanvas)
+
             let rep = try renderOffscreenView(
-                view,
-                size: NSSize(width: 320, height: 420),
+                combined,
+                size: NSSize(width: 660, height: 448),
                 dark: false,
-                saveTo: outputDir?.appendingPathComponent("03-inspector-reminders-no-email-guide-light-zh.png")
+                saveTo: outputDir?.appendingPathComponent("03-inspector-reminders-progressive-disclosure-light-zh.png")
             )
             XCTAssertEqual(countSystemBluePixels(in: rep), 0, "03 leaked system blue")
         }
@@ -721,7 +763,9 @@ final class V43EmailPhase2Tests: XCTestCase {
                 instruction: "提取客户诉求、涉及产品及截止时间，并起草 3 条回复要点。",
                 silentIfNoChange: true,
                 status: .paused,
-                pauseReason: .unreadSpendGuard
+                pauseReason: .unreadSpendGuard,
+                unreadStreak: 3,
+                lastTriggeredAt: Date(timeIntervalSince1970: 1_767_168_000)
             )
             let editor = EmailAutomationEditorSheetView(
                 automation: autoZH,
@@ -731,7 +775,7 @@ final class V43EmailPhase2Tests: XCTestCase {
             )
             let rep = try renderOffscreenView(
                 editor,
-                size: NSSize(width: 440, height: 612),
+                size: NSSize(width: 440, height: 656),
                 dark: false,
                 saveTo: outputDir?.appendingPathComponent("04-email-automation-editor-spend-guard-light-zh.png")
             )
@@ -756,7 +800,9 @@ final class V43EmailPhase2Tests: XCTestCase {
                 instruction: "Summarize customer impact, affected services, and draft a concise triage reply.",
                 silentIfNoChange: true,
                 status: .paused,
-                pauseReason: .unreadSpendGuard
+                pauseReason: .unreadSpendGuard,
+                unreadStreak: 3,
+                lastTriggeredAt: Date(timeIntervalSince1970: 1_767_168_000)
             )
             let editor = EmailAutomationEditorSheetView(
                 automation: autoEN,
@@ -766,7 +812,7 @@ final class V43EmailPhase2Tests: XCTestCase {
             )
             let rep = try renderOffscreenView(
                 editor,
-                size: NSSize(width: 440, height: 612),
+                size: NSSize(width: 440, height: 656),
                 dark: true,
                 saveTo: outputDir?.appendingPathComponent("05-email-automation-editor-spend-guard-dark-en.png")
             )

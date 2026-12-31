@@ -907,7 +907,7 @@ public enum EmailAutomationStatus: FairyWireEnum {
 
 public enum EmailAutomationPauseReason: FairyWireEnum {
     case none
-    case manual
+    case userPaused
     case unreadSpendGuard
     case consecutiveFailures
     case accountError
@@ -916,7 +916,7 @@ public enum EmailAutomationPauseReason: FairyWireEnum {
     public init(wireValue: String) {
         switch wireValue.lowercased() {
         case "": self = .none
-        case "manual": self = .manual
+        case "user_paused", "manual": self = .userPaused
         case "unread_spend_guard": self = .unreadSpendGuard
         case "consecutive_failures": self = .consecutiveFailures
         case "account_error": self = .accountError
@@ -927,12 +927,30 @@ public enum EmailAutomationPauseReason: FairyWireEnum {
     public var rawValue: String {
         switch self {
         case .none: return ""
-        case .manual: return "manual"
+        case .userPaused: return "user_paused"
         case .unreadSpendGuard: return "unread_spend_guard"
         case .consecutiveFailures: return "consecutive_failures"
         case .accountError: return "account_error"
         case .unknown(let value): return value
         }
+    }
+}
+
+public enum EmailAutomationFilterParser {
+    /// Splits filter lists across ASCII/CJK commas, semicolons, and newlines, trimming whitespace
+    /// and deduplicating case-insensitively while preserving first-seen order.
+    public static func parse(_ raw: String) -> [String] {
+        let delimiters = CharacterSet(charactersIn: ",，\n\r;；")
+        var seen: Set<String> = []
+        var out: [String] = []
+        for piece in raw.components(separatedBy: delimiters) {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            out.append(trimmed)
+        }
+        return out
     }
 }
 
@@ -1094,7 +1112,7 @@ public struct EmailAutomationDTO: Sendable, Codable, Equatable, Identifiable {
             return FairyL10n.string("email_automations.pause_badge.consecutive_failures", locale: locale)
         case .accountError:
             return FairyL10n.string("email_automations.pause_badge.account_error", locale: locale)
-        case .manual, .none, .unknown:
+        case .userPaused, .none, .unknown:
             return nil
         }
     }

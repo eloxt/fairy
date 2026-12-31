@@ -67,6 +67,14 @@ func WithPollerTickInterval(d time.Duration) PollerOption {
 	}
 }
 
+func WithPollerLockDuration(d time.Duration) PollerOption {
+	return func(p *Poller) {
+		if d > 0 {
+			p.lockDuration = d
+		}
+	}
+}
+
 func WithPollerWorkerID(id string) PollerOption {
 	return func(p *Poller) {
 		if id != "" {
@@ -198,6 +206,48 @@ func (p *Poller) PollOnce(ctx context.Context) int {
 }
 
 func (p *Poller) pollCursor(ctx context.Context, cursor store.EmailFolderCursor) {
+	cursor.LockedBy = p.workerID
+	renewCtx, stopRenew := context.WithCancel(ctx)
+	var renewWG sync.WaitGroup
+	renewInterval := p.lockDuration / 3
+	if renewInterval < 10*time.Millisecond {
+		renewInterval = 10 * time.Millisecond
+	}
+	renewWG.Add(1)
+	go func() {
+		defer renewWG.Done()
+		ticker := time.NewTicker(renewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				renewed, rErr := p.store.RenewEmailFolderCursorLease(renewCtx, cursor.ID, p.workerID, p.now().Add(p.lockDuration))
+				if rErr != nil {
+					if renewCtx.Err() == nil && p.logger != nil {
+						p.logger.Warn("email_poller_lease_renew_failed", "cursor_id", cursor.ID, "worker_id", p.workerID, "error", rErr)
+					}
+					return
+				}
+				if !renewed {
+					if p.logger != nil {
+						p.logger.Warn("email_poller_lease_lost", "cursor_id", cursor.ID, "worker_id", p.workerID)
+					}
+					return
+				}
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	stopLeaseRenewal := func() {
+		stopOnce.Do(func() {
+			stopRenew()
+			renewWG.Wait()
+		})
+	}
+	defer stopLeaseRenewal()
+
 	now := p.now()
 	pol := defaultEmailPolicy()
 	if p.svc != nil {
@@ -210,6 +260,7 @@ func (p *Poller) pollCursor(ctx context.Context, cursor store.EmailFolderCursor)
 	}
 	if acct.Status != protocol.EmailAccountStatusConnected && acct.Status != protocol.EmailAccountStatusError {
 		// Release lock without polling disabled or needs_reauth accounts.
+		stopLeaseRenewal()
 		cursor.NextPollAt = now.Add(time.Duration(pol.PollIdleSeconds) * time.Second)
 		cursor.PollIntervalSeconds = pol.PollIdleSeconds
 		_ = p.store.UpdateEmailFolderCursor(ctx, cursor)
@@ -218,6 +269,7 @@ func (p *Poller) pollCursor(ctx context.Context, cursor store.EmailFolderCursor)
 
 	rules, err := p.store.ListActiveEmailAutomationsByAccountFolder(ctx, cursor.AccountID, cursor.Folder)
 	if err != nil || len(rules) == 0 {
+		stopLeaseRenewal()
 		cursor.NextPollAt = now.Add(time.Duration(pol.PollIdleSeconds) * time.Second)
 		cursor.PollIntervalSeconds = pol.PollIdleSeconds
 		_ = p.store.UpdateEmailFolderCursor(ctx, cursor)
@@ -226,6 +278,7 @@ func (p *Poller) pollCursor(ctx context.Context, cursor store.EmailFolderCursor)
 
 	creds, err := p.svc.accountCredentials(acct)
 	if err != nil {
+		stopLeaseRenewal()
 		p.handlePollError(ctx, acct, cursor, pol, now, err)
 		return
 	}
@@ -242,6 +295,7 @@ func (p *Poller) pollCursor(ctx context.Context, cursor store.EmailFolderCursor)
 	)
 	cancel()
 	if pollErr != nil {
+		stopLeaseRenewal()
 		p.handlePollError(ctx, acct, cursor, pol, now, pollErr)
 		return
 	}
@@ -262,6 +316,7 @@ func (p *Poller) pollCursor(ctx context.Context, cursor store.EmailFolderCursor)
 
 	if snap.BaselineReset {
 		// Strict UIDNEXT-1 anchor (initial sync or UIDVALIDITY rotation): zero historical replay.
+		stopLeaseRenewal()
 		cursor.Initialized = true
 		cursor.LastSeenUID = snap.BaselineUID
 		cursor.PollIntervalSeconds = pol.PollNormalSeconds
@@ -291,6 +346,7 @@ func (p *Poller) pollCursor(ctx context.Context, cursor store.EmailFolderCursor)
 	nextInterval := computeAdaptivePollInterval(pol, now, cursor.LastNewMailAt, len(snap.Messages) > 0, snap.HasMore)
 	cursor.PollIntervalSeconds = nextInterval
 	cursor.NextPollAt = now.Add(time.Duration(nextInterval) * time.Second)
+	stopLeaseRenewal()
 	_ = p.store.UpdateEmailFolderCursor(ctx, cursor)
 }
 
@@ -315,13 +371,20 @@ func (p *Poller) handlePollError(
 
 	if code == "auth_failed" {
 		nextFailures := acct.ConsecutiveFailures + 1
-		nextStatus := acct.Status
 		if nextFailures >= defaultAuthFailReauthThreshold {
-			nextStatus = protocol.EmailAccountStatusNeedsReauth
-		}
-		_ = p.store.UpdateEmailAccountStatus(ctx, acct.UserID, acct.ID, nextStatus, safeMsg, nextFailures, nil)
-		if p.svc != nil && nextStatus == protocol.EmailAccountStatusNeedsReauth && acct.Status != protocol.EmailAccountStatusNeedsReauth {
-			p.svc.broadcastEmailConnectionUpdated(ctx, acct.UserID, acct.ID, protocol.SyncOpUpsert, string(nextStatus))
+			if p.svc != nil {
+				p.svc.markAccountNeedsReauthAndPauseAutomations(ctx, acct.UserID, acct.ID, safeMsg, nextFailures, nil)
+			} else {
+				_ = p.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+					if uErr := tx.UpdateEmailAccountStatus(txCtx, acct.UserID, acct.ID, protocol.EmailAccountStatusNeedsReauth, safeMsg, nextFailures, nil); uErr != nil {
+						return uErr
+					}
+					_, pErr := tx.PauseActiveEmailAutomationsByAccount(txCtx, acct.UserID, acct.ID, protocol.EmailAutomationPauseAccountError)
+					return pErr
+				})
+			}
+		} else {
+			_ = p.store.UpdateEmailAccountStatus(ctx, acct.UserID, acct.ID, acct.Status, safeMsg, nextFailures, nil)
 		}
 		return
 	}

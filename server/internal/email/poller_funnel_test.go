@@ -18,6 +18,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/auth"
 	"github.com/eloxt/fairy/server/internal/config"
+	"github.com/eloxt/fairy/server/internal/httpx"
 	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -536,6 +537,27 @@ func TestPhase2_FailureCircuitBreaker_AuthNeedsReauth_AndConcurrentDedupe(t *tes
 	if acctAfter.Status != protocol.EmailAccountStatusNeedsReauth {
 		t.Fatalf("expected account status needs_reauth after 3 auth failures, got %s", acctAfter.Status)
 	}
+	// [R1-P1-1]: Transition to needs_reauth must also pause active automations with reason=account_error
+	// and emit a timeline system_event(reason=account_error).
+	pausedOnAuth, _ := st.GetEmailAutomation(ctx, user.ID, rule.ID)
+	if pausedOnAuth.Status != protocol.EmailAutomationStatusPaused || pausedOnAuth.PauseReason != protocol.EmailAutomationPauseAccountError {
+		t.Fatalf("expected rule paused with account_error on needs_reauth, got status=%s reason=%s", pausedOnAuth.Status, pausedOnAuth.PauseReason)
+	}
+	foundAccountErrEvent := false
+	for _, ev := range sysPoster.events {
+		if ev.Event.Action == protocol.ScheduleEventPaused && ev.Event.Reason == string(protocol.EmailAutomationPauseAccountError) && ev.Event.AutomationID == rule.ID {
+			foundAccountErrEvent = true
+		}
+	}
+	if !foundAccountErrEvent {
+		t.Fatalf("expected account_error paused system_event on needs_reauth")
+	}
+
+	// Recover account back to connected and resume rule for concurrent deduplication test.
+	_ = st.UpdateEmailAccountStatus(ctx, user.ID, acct.ID, protocol.EmailAccountStatusConnected, "", 0, nil)
+	if _, err := svc.UpdateAutomation(ctx, user.ID, rule.ID, protocol.UpdateEmailAutomationRequest{Status: &activeStatus}); err != nil {
+		t.Fatalf("resume after account recovery: %v", err)
+	}
 
 	// Concurrent atomic deduplication test under -race: 8 goroutines racing on the same (automation, uid_validity, email_uid).
 	var executed atomic.Int32
@@ -804,4 +826,344 @@ func TestPhase2_LegacySystemEventCompatUnmarshal(t *testing.T) {
 	if dto.Type != protocol.SystemEventEmailAutomationChanged || dto.Action != protocol.ScheduleEventCreated || dto.AutomationID != "auto-123" {
 		t.Fatalf("unexpected normalized SystemEventDTO: %+v", dto)
 	}
+}
+
+// TestPhase2_R2_DormantCursorReset_ZeroBacklogReplay verifies [R1-P1-3]:
+// When all rules on (account, folder) are paused/deleted, 50 emails arrive while dormant,
+// and a rule is later resumed or created, the cursor resets to initialized=false so the
+// first poll re-anchors at UIDNEXT-1 with ZERO replay of those 50 dormant emails,
+// and subsequent new mail #51 triggers normally.
+func TestPhase2_R2_DormantCursorReset_ZeroBacklogReplay(t *testing.T) {
+	ctx := context.Background()
+	st, _, svc, _, user, bot, acct := setupPhase2Fixture(t)
+
+	now := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	svc.SetNowFunc(func() time.Time { return now })
+
+	ruleDTO, err := svc.CreateAutomation(ctx, user.ID, protocol.CreateEmailAutomationRequest{
+		BotID:       bot.ID,
+		AccountID:   acct.ID,
+		Title:       "Dormant Reset Rule",
+		Instruction: "Summarize",
+	})
+	if err != nil {
+		t.Fatalf("CreateAutomation: %v", err)
+	}
+
+	fp := &fakeFolderPoller{uidValidity: 42, uidNext: 101}
+	turnExec := &fakeTurnExecutor{}
+	funnel := NewFunnelEngine(svc, st, nil, turnExec, nil)
+	poller := NewPoller(svc, st, funnel,
+		WithPollerFolderPoller(fp),
+		WithPollerNowFunc(func() time.Time { return now }),
+	)
+
+	// Poll 1: initial baseline anchor at UID 100.
+	if claimed := poller.PollOnce(ctx); claimed != 1 {
+		t.Fatalf("initial poll expected 1 claimed, got %d", claimed)
+	}
+
+	// Pause the only active rule -> folder becomes dormant.
+	pausedStatus := protocol.EmailAutomationStatusPaused
+	if _, err := svc.UpdateAutomation(ctx, user.ID, ruleDTO.ID, protocol.UpdateEmailAutomationRequest{Status: &pausedStatus}); err != nil {
+		t.Fatalf("pause rule: %v", err)
+	}
+
+	// While dormant, 50 backlog emails arrive (UIDs 101..150, UIDNEXT=151).
+	backlog := make([]PolledEmailMessage, 0, 50)
+	for uid := uint32(101); uid <= 150; uid++ {
+		backlog = append(backlog, PolledEmailMessage{
+			UID:         uid,
+			FromAddress: "sender@partner.com",
+			Subject:     fmt.Sprintf("Backlog #%d", uid),
+			BodyText:    "Old dormant email",
+		})
+	}
+	fp.mu.Lock()
+	fp.uidNext = 151
+	fp.messages = backlog
+	fp.mu.Unlock()
+
+	// Advance time and resume rule -> cursor MUST reset initialized=false.
+	now = now.Add(24 * time.Hour)
+	activeStatus := protocol.EmailAutomationStatusActive
+	if _, err := svc.UpdateAutomation(ctx, user.ID, ruleDTO.ID, protocol.UpdateEmailAutomationRequest{Status: &activeStatus}); err != nil {
+		t.Fatalf("resume rule: %v", err)
+	}
+
+	// First poll after resume must re-anchor at UID 150 with ZERO triggers for the 50 dormant mails!
+	if claimed := poller.PollOnce(ctx); claimed != 1 {
+		t.Fatalf("post-resume baseline poll expected 1 claimed, got %d", claimed)
+	}
+	if len(turnExec.calls) != 0 {
+		t.Fatalf("expected 0 triggers during dormant backlog baseline re-anchor, got %d", len(turnExec.calls))
+	}
+
+	// New email #51 (UID 151) arrives AFTER resume -> MUST trigger!
+	fp.mu.Lock()
+	fp.uidNext = 152
+	fp.messages = append(fp.messages, PolledEmailMessage{
+		UID:         151,
+		FromAddress: "sender@partner.com",
+		Subject:     "Fresh After Resume",
+		BodyText:    "Brand new message",
+	})
+	fp.mu.Unlock()
+
+	now = now.Add(2 * time.Minute)
+	if claimed := poller.PollOnce(ctx); claimed != 1 {
+		t.Fatalf("post-resume new mail poll expected 1 claimed, got %d", claimed)
+	}
+	if len(turnExec.calls) != 1 || turnExec.calls[0].Email.UID != 151 {
+		t.Fatalf("expected exactly 1 trigger for UID 151, got %+v", turnExec.calls)
+	}
+}
+
+// TestPhase2_R2_LeaseRenewal_AndLockedByFencing verifies [R1-P1-2]:
+// 1. A slow poll renews its cursor lease automatically so a second replica cannot steal it mid-flight.
+// 2. If a stale worker tries to UpdateEmailFolderCursor after losing ownership, store returns ErrConflict.
+// 3. Same-UIDValidity updates never regress last_seen_uid.
+func TestPhase2_R2_LeaseRenewal_AndLockedByFencing(t *testing.T) {
+	ctx := context.Background()
+	st, _, svc, _, user, bot, acct := setupPhase2Fixture(t)
+
+	_, err := svc.CreateAutomation(ctx, user.ID, protocol.CreateEmailAutomationRequest{
+		BotID:       bot.ID,
+		AccountID:   acct.ID,
+		Title:       "Lease Fencing Rule",
+		Instruction: "Process",
+	})
+	if err != nil {
+		t.Fatalf("CreateAutomation: %v", err)
+	}
+
+	// Slow folder poller holds poll for 180ms while lockDuration is 90ms (renew every 30ms).
+	slowStarted := make(chan struct{})
+	slowPoller := &blockingFolderPoller{
+		started: slowStarted,
+		delay:   180 * time.Millisecond,
+		snap: FolderPollSnapshot{
+			UIDValidity:        77,
+			UIDNext:            201,
+			BaselineUID:        200,
+			BaselineReset:      true,
+			HighestObservedUID: 200,
+		},
+	}
+
+	workerA := NewPoller(svc, st, nil,
+		WithPollerWorkerID("worker-A"),
+		WithPollerLockDuration(90*time.Millisecond),
+		WithPollerFolderPoller(slowPoller),
+	)
+	workerB := NewPoller(svc, st, nil,
+		WithPollerWorkerID("worker-B"),
+		WithPollerLockDuration(90*time.Millisecond),
+		WithPollerFolderPoller(&fakeFolderPoller{uidValidity: 77, uidNext: 201}),
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		workerA.PollOnce(ctx)
+	}()
+
+	<-slowStarted
+	// Wait past initial 90ms lease: worker-A's lease renewal goroutine MUST have extended locked_until,
+	// so worker-B claiming at +120ms MUST get 0 cursors!
+	time.Sleep(120 * time.Millisecond)
+	if stolen := workerB.PollOnce(ctx); stolen != 0 {
+		t.Fatalf("worker-B stole cursor despite lease renewal: stolen=%d", stolen)
+	}
+	wg.Wait()
+
+	// Now explicitly verify locked_by fencing and monotonic last_seen_uid directly at store layer.
+	future := time.Now().UTC().Add(10 * time.Minute)
+	claimed, err := st.ClaimDueEmailFolderCursors(ctx, "worker-owner", future, time.Minute, 10)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("ClaimDueEmailFolderCursors: len=%d err=%v", len(claimed), err)
+	}
+	staleCursor := claimed[0]
+	staleCursor.LockedBy = "worker-stale"
+	staleCursor.LastSeenUID = 50
+	if err := st.UpdateEmailFolderCursor(ctx, staleCursor); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict for stale worker locked_by fencing, got %v", err)
+	}
+
+	// Owner updates with a lower UID on same UIDValidity -> last_seen_uid MUST NOT regress below 200.
+	ownerCursor := claimed[0]
+	ownerCursor.LastSeenUID = 150
+	ownerCursor.NextPollAt = future
+	if err := st.UpdateEmailFolderCursor(ctx, ownerCursor); err != nil {
+		t.Fatalf("owner UpdateEmailFolderCursor: %v", err)
+	}
+	reclaimed, err := st.ClaimDueEmailFolderCursors(ctx, "worker-check", future.Add(time.Minute), time.Minute, 10)
+	if err != nil || len(reclaimed) != 1 {
+		t.Fatalf("reclaim cursor: len=%d err=%v", len(reclaimed), err)
+	}
+	if reclaimed[0].LastSeenUID != 200 {
+		t.Fatalf("expected monotonic last_seen_uid=200 (no regression to 150), got %d", reclaimed[0].LastSeenUID)
+	}
+}
+
+type blockingFolderPoller struct {
+	started chan struct{}
+	once    sync.Once
+	delay   time.Duration
+	snap    FolderPollSnapshot
+}
+
+func (b *blockingFolderPoller) PollFolder(
+	_ context.Context,
+	_ MailCredentials,
+	_ string,
+	_ bool,
+	_ int64,
+	_ int64,
+	_ int,
+) (FolderPollSnapshot, error) {
+	b.once.Do(func() { close(b.started) })
+	time.Sleep(b.delay)
+	return b.snap, nil
+}
+
+// TestPhase2_R2_AccountHealth409_IDOR_AndErrBotBusy verifies [R1-P1-7], [R1-P2-4], [R1-P2-5].
+func TestPhase2_R2_AccountHealth409_IDOR_AndErrBotBusy(t *testing.T) {
+	ctx := context.Background()
+	st, bus, svc, _, user, bot, acct := setupPhase2Fixture(t)
+
+	// Verify default policy aligns MaxConsecutiveFailures == 5 ([R1-P2-5]).
+	if def := defaultEmailPolicy(); def.MaxConsecutiveFailures != 5 {
+		t.Fatalf("expected default MaxConsecutiveFailures=5, got %d", def.MaxConsecutiveFailures)
+	}
+
+	// Create a second user for cross-user IDOR isolation tests.
+	userB, err := st.CreateUser(ctx, store.User{
+		ID:     uuid.NewString(),
+		Email:  "other-r2@example.com",
+		Role:   protocol.RoleUser,
+		Status: protocol.UserStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser B: %v", err)
+	}
+
+	authSvc := auth.NewService(st, realtime.NewMemoryStateCache(), bus, auth.ServiceConfig{
+		JWTSecret:       "test-phase2-r2-secret-key-0123456789",
+		AccessTokenTTL:  time.Hour,
+		RefreshTokenTTL: 24 * time.Hour,
+	})
+	tokA, _, _ := authSvc.Signer().SignAccessToken(user.ID, user.Role, user.TokenVersion, time.Hour)
+	tokB, _, _ := authSvc.Signer().SignAccessToken(userB.ID, userB.Role, userB.TokenVersion, time.Hour)
+
+	mux := http.NewServeMux()
+	NewHandler(svc, authSvc).RegisterRoutes(mux)
+
+	doReq := func(tok, method, target, body string) *httptest.ResponseRecorder {
+		var r *http.Request
+		if body != "" {
+			r = httptest.NewRequest(method, target, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+		} else {
+			r = httptest.NewRequest(method, target, nil)
+		}
+		r.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Create an active automation while account is connected.
+	ruleDTO, err := svc.CreateAutomation(ctx, user.ID, protocol.CreateEmailAutomationRequest{
+		BotID:       bot.ID,
+		AccountID:   acct.ID,
+		Title:       "Account Health Guard Rule",
+		Instruction: "Summarize",
+	})
+	if err != nil {
+		t.Fatalf("CreateAutomation: %v", err)
+	}
+
+	// Cross-user IDOR: User B cannot PATCH or DELETE User A's automation (must return 404).
+	if rec := doReq(tokB, http.MethodPatch, "/v1/email-automations/"+ruleDTO.ID, `{"title":"Pwned"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("cross-user PATCH expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(tokB, http.MethodDelete, "/v1/email-automations/"+ruleDTO.ID, ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("cross-user DELETE expected 404, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// [R1-P1-7]: Account disabled -> rule paused -> attempting to resume via PATCH or create via POST returns 409 Conflict!
+	disabledStatus := protocol.EmailAccountStatusDisabled
+	if _, err := svc.UpdateAccount(ctx, user.ID, acct.ID, protocol.UpdateEmailAccountRequest{Status: &disabledStatus}); err != nil {
+		t.Fatalf("disable account: %v", err)
+	}
+	if rec := doReq(tokA, http.MethodPatch, "/v1/email-automations/"+ruleDTO.ID, `{"status":"active"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("PATCH resume on disabled account expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+	createBody := fmt.Sprintf(`{"bot_id":%q,"account_id":%q,"title":"Should Fail","instruction":"Nope"}`, bot.ID, acct.ID)
+	if rec := doReq(tokA, http.MethodPost, "/v1/email-automations", createBody); rec.Code != http.StatusConflict {
+		t.Fatalf("POST create on disabled account expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Also verify needs_reauth returns 409 on resume.
+	_ = st.UpdateEmailAccountStatus(ctx, user.ID, acct.ID, protocol.EmailAccountStatusNeedsReauth, "auth failed", 3, nil)
+	if rec := doReq(tokA, http.MethodPatch, "/v1/email-automations/"+ruleDTO.ID, `{"status":"active"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("PATCH resume on needs_reauth account expected 409, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Recover account to connected -> PATCH resume succeeds with 200 OK!
+	_ = st.UpdateEmailAccountStatus(ctx, user.ID, acct.ID, protocol.EmailAccountStatusConnected, "", 0, nil)
+	if rec := doReq(tokA, http.MethodPatch, "/v1/email-automations/"+ruleDTO.ID, `{"status":"active"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH resume after recovery expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// [R1-P2-4]: ErrBotBusy retries with bounded backoff and does NOT increment consecutive_failures.
+	busyExec := &busyTurnExecutor{busyUntilAttempt: 10} // always busy
+	funnel := NewFunnelEngine(svc, st, nil, busyExec, nil)
+	funnel.SetBusyRetryPolicy(2, 5*time.Millisecond)
+
+	ruleRow, _ := st.GetEmailAutomation(ctx, user.ID, ruleDTO.ID)
+	funnel.ProcessEmail(ctx, acct, []store.EmailAutomation{ruleRow}, 99, PolledEmailMessage{
+		UID: 1, FromAddress: "boss@partner.com", Subject: "Busy Check",
+	})
+	if busyExec.attempts != 3 { // initial + 2 retries
+		t.Fatalf("expected 3 attempts (1 initial + 2 retries) for ErrBotBusy, got %d", busyExec.attempts)
+	}
+	afterBusy, _ := st.GetEmailAutomation(ctx, user.ID, ruleDTO.ID)
+	if afterBusy.ConsecutiveFailures != 0 || afterBusy.Status != protocol.EmailAutomationStatusActive {
+		t.Fatalf("ErrBotBusy must NOT increment consecutive_failures or pause rule, got fails=%d status=%s", afterBusy.ConsecutiveFailures, afterBusy.Status)
+	}
+
+	// [R1-P0-2] Funnel defense-in-depth: if a bot is missing, FunnelEngine auto-pauses the orphaned rule.
+	orphanFunnel := NewFunnelEngine(svc, &missingBotStore{Store: st}, nil, busyExec, nil)
+	orphanFunnel.ProcessEmail(ctx, acct, []store.EmailAutomation{afterBusy}, 99, PolledEmailMessage{
+		UID: 2, FromAddress: "boss@partner.com", Subject: "Orphan Check",
+	})
+	orphanAfter, _ := st.GetEmailAutomation(ctx, user.ID, ruleDTO.ID)
+	if orphanAfter.Status != protocol.EmailAutomationStatusPaused {
+		t.Fatalf("expected orphaned bot rule to be auto-paused, got status=%s", orphanAfter.Status)
+	}
+}
+
+type missingBotStore struct {
+	store.Store
+}
+
+func (m *missingBotStore) GetBotByID(_ context.Context, _, _ string) (store.Bot, error) {
+	return store.Bot{}, store.ErrNotFound
+}
+
+type busyTurnExecutor struct {
+	busyUntilAttempt int
+	attempts         int
+}
+
+func (b *busyTurnExecutor) ExecuteEmailAutomationTurn(_ context.Context, _ EmailAutomationTurnInput) (EmailAutomationTurnResult, error) {
+	b.attempts++
+	if b.attempts <= b.busyUntilAttempt {
+		return EmailAutomationTurnResult{Status: protocol.MessageStatusFailed, ErrorMessage: "bot is busy"},
+			httpx.NewError(http.StatusConflict, protocol.ErrBotBusy, "bot is busy")
+	}
+	return EmailAutomationTurnResult{Status: protocol.MessageStatusCompleted, AssistantMessageID: uuid.NewString()}, nil
 }

@@ -57,6 +57,15 @@ final class V43EmailPhase2Tests: XCTestCase {
         XCTAssertEqual(paused.unreadStreak, 3)
         XCTAssertEqual(paused.pauseBadgeText(locale: "zh-Hans"), "连续未读已自动暂停")
         XCTAssertEqual(paused.pauseBadgeText(locale: "en"), "Auto-paused (unread)")
+
+        // [R1-P1-4]: Canonical Go wire value "user_paused" and legacy "manual" both decode to .userPaused.
+        XCTAssertEqual(EmailAutomationPauseReason(wireValue: "user_paused"), .userPaused)
+        XCTAssertEqual(EmailAutomationPauseReason(wireValue: "manual"), .userPaused)
+        XCTAssertEqual(EmailAutomationPauseReason.userPaused.rawValue, "user_paused")
+
+        // [R1-P2-7]: Multi-delimiter filter parser supports ASCII/CJK commas, semicolons, newlines, and deduplicates.
+        let parsed = EmailAutomationFilterParser.parse(" @vip.com，alice@acme.io;\n@VIP.COM；bob@acme.io, ")
+        XCTAssertEqual(parsed, ["@vip.com", "alice@acme.io", "bob@acme.io"])
     }
 
     func testSystemEventFormatterEmailAutomationBilingualAndIconSelection() throws {
@@ -83,8 +92,8 @@ final class V43EmailPhase2Tests: XCTestCase {
             systemEvent: legacyEvt
         )
         XCTAssertEqual(SystemEventFormatter.systemImageName(for: createdMsg), "envelope")
-        XCTAssertEqual(SystemEventFormatter.displayText(for: createdMsg, locale: "zh-Hans"), "已创建邮件规则「Boss Mail」")
-        XCTAssertEqual(SystemEventFormatter.displayText(for: createdMsg, locale: "en"), "Created email rule \"Boss Mail\"")
+        XCTAssertEqual(SystemEventFormatter.displayText(for: createdMsg, locale: "zh-Hans"), "已创建邮件触发「Boss Mail」")
+        XCTAssertEqual(SystemEventFormatter.displayText(for: createdMsg, locale: "en"), "Created email trigger \"Boss Mail\"")
 
         // Spend Guard Anchor 3 exact bilingual copy check.
         let spendGuardMsg = MessageDTO(
@@ -105,11 +114,11 @@ final class V43EmailPhase2Tests: XCTestCase {
         XCTAssertEqual(SystemEventFormatter.systemImageName(for: spendGuardMsg), "envelope")
         XCTAssertEqual(
             SystemEventFormatter.displayText(for: spendGuardMsg, locale: "zh-Hans"),
-            "已自动暂停邮件规则「VIP 客户」（连续多次未读）"
+            "已自动暂停邮件触发「VIP 客户」（连续多次未读）"
         )
         XCTAssertEqual(
             SystemEventFormatter.displayText(for: spendGuardMsg, locale: "en"),
-            "Auto-paused email rule \"VIP 客户\" after consecutive unread triggers"
+            "Auto-paused email trigger \"VIP 客户\" after consecutive unread triggers"
         )
 
         // Scheduled reminder still uses "clock" icon.
@@ -147,7 +156,7 @@ final class V43EmailPhase2Tests: XCTestCase {
             from: Data(#"{"call_id":"call-1","tool_name":"email_automation_create","succeeded":true}"#.utf8)
         )
         XCTAssertTrue(
-            FairyToolLocalizer.traceSummary(for: createTrace, locale: "zh-Hans").contains("创建邮件触发规则")
+            FairyToolLocalizer.traceSummary(for: createTrace, locale: "zh-Hans").contains("创建邮件触发")
         )
         XCTAssertTrue(
             FairyToolLocalizer.traceSummary(for: createTrace, locale: "en").contains("Create email trigger")

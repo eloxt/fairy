@@ -5878,7 +5878,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "删除邮件规则"
+            "value": "删除邮件触发"
           }
         }
       }
@@ -5929,7 +5929,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "编辑邮件触发规则"
+            "value": "编辑邮件触发"
           }
         }
       }
@@ -5946,7 +5946,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "暂无邮件触发规则。直接在对话中告诉助手需要关注哪些新邮件即可创建。"
+            "value": "暂无邮件触发。直接在对话中告诉助手需要关注哪些新邮件即可创建。"
           }
         }
       }
@@ -6042,13 +6042,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Comma-separated addresses or domains, e.g. @vip.com"
+            "value": "Separate addresses or domains with commas, semicolons, or newlines"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "多个地址或域名用逗号分隔，如 @vip.com"
+            "value": "多个地址或域名用逗号、分号或换行分隔，如 @vip.com"
           }
         }
       }
@@ -6110,13 +6110,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Comma-separated keywords, e.g. invoice, receipt"
+            "value": "Separate keywords with commas, semicolons, or newlines"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "多个关键词用逗号分隔，如 发票, 账单"
+            "value": "多个关键词用逗号、分号或换行分隔，如 发票, 账单"
           }
         }
       }
@@ -6127,13 +6127,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rule Title"
+            "value": "Trigger Title"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "规则名称"
+            "value": "触发名称"
           }
         }
       }
@@ -6218,7 +6218,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "该规则连续多次执行失败，系统已自动暂停。检查邮箱连接后可重新启用。"
+            "value": "该触发连续多次执行失败，系统已自动暂停。检查邮箱连接后可重新启用。"
           }
         }
       }
@@ -6235,7 +6235,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "该规则连续多次触发后消息未被查看，系统已自动暂停以节省额度。"
+            "value": "该触发连续多次执行后消息未被查看，系统已自动暂停以节省额度。"
           }
         }
       }
@@ -9323,13 +9323,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Email rule updated"
+            "value": "Email trigger updated"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "邮件规则已变更"
+            "value": "邮件触发已变更"
           }
         }
       }
@@ -9340,13 +9340,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Created email rule \"{{title}}\""
+            "value": "Created email trigger \"{{title}}\""
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已创建邮件规则「{{title}}」"
+            "value": "已创建邮件触发「{{title}}」"
           }
         }
       }
@@ -9357,13 +9357,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Created email rule"
+            "value": "Created email trigger"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已创建邮件规则"
+            "value": "已创建邮件触发"
           }
         }
       }
@@ -9374,13 +9374,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Deleted email rule \"{{title}}\""
+            "value": "Deleted email trigger \"{{title}}\""
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已删除邮件规则「{{title}}」"
+            "value": "已删除邮件触发「{{title}}」"
           }
         }
       }
@@ -9391,13 +9391,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Deleted email rule"
+            "value": "Deleted email trigger"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已删除邮件规则"
+            "value": "已删除邮件触发"
           }
         }
       }
@@ -9408,13 +9408,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paused email rule \"{{title}}\" due to email account issue"
+            "value": "Paused email trigger \"{{title}}\" due to email account issue"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已暂停邮件规则「{{title}}」（邮箱账号异常）"
+            "value": "已暂停邮件触发「{{title}}」（关联邮箱异常）"
           }
         }
       }
@@ -9425,13 +9425,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paused email rule due to email account issue"
+            "value": "Paused email trigger due to email account issue"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已暂停邮件规则（邮箱账号异常）"
+            "value": "已暂停邮件触发（关联邮箱异常）"
           }
         }
       }
@@ -9442,13 +9442,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-paused email rule \"{{title}}\" after consecutive failures"
+            "value": "Auto-paused email trigger \"{{title}}\" after consecutive failures"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已自动暂停邮件规则「{{title}}」（连续失败过多）"
+            "value": "已自动暂停邮件触发「{{title}}」（连续失败过多）"
           }
         }
       }
@@ -9459,13 +9459,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-paused email rule after consecutive failures"
+            "value": "Auto-paused email trigger after consecutive failures"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已自动暂停邮件规则（连续失败过多）"
+            "value": "已自动暂停邮件触发（连续失败过多）"
           }
         }
       }
@@ -9476,13 +9476,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paused email rule \"{{title}}\""
+            "value": "Paused email trigger \"{{title}}\""
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已暂停邮件规则「{{title}}」"
+            "value": "已暂停邮件触发「{{title}}」"
           }
         }
       }
@@ -9493,13 +9493,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Paused email rule"
+            "value": "Paused email trigger"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已暂停邮件规则"
+            "value": "已暂停邮件触发"
           }
         }
       }
@@ -9510,13 +9510,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-paused email rule \"{{title}}\" after consecutive unread triggers"
+            "value": "Auto-paused email trigger \"{{title}}\" after consecutive unread triggers"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已自动暂停邮件规则「{{title}}」（连续多次未读）"
+            "value": "已自动暂停邮件触发「{{title}}」（连续多次未读）"
           }
         }
       }
@@ -9527,13 +9527,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-paused email rule after consecutive unread triggers"
+            "value": "Auto-paused email trigger after consecutive unread triggers"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已自动暂停邮件规则（连续多次未读）"
+            "value": "已自动暂停邮件触发（连续多次未读）"
           }
         }
       }
@@ -9544,13 +9544,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Resumed email rule \"{{title}}\""
+            "value": "Resumed email trigger \"{{title}}\""
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已恢复邮件规则「{{title}}」"
+            "value": "已恢复邮件触发「{{title}}」"
           }
         }
       }
@@ -9561,13 +9561,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Resumed email rule"
+            "value": "Resumed email trigger"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已恢复邮件规则"
+            "value": "已恢复邮件触发"
           }
         }
       }
@@ -9578,13 +9578,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Updated email rule \"{{title}}\""
+            "value": "Updated email trigger \"{{title}}\""
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已更新邮件规则「{{title}}」"
+            "value": "已更新邮件触发「{{title}}」"
           }
         }
       }
@@ -9595,13 +9595,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Updated email rule"
+            "value": "Updated email trigger"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已更新邮件规则"
+            "value": "已更新邮件触发"
           }
         }
       }
@@ -10264,7 +10264,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "创建邮件触发规则"
+            "value": "创建邮件触发"
           }
         }
       }
@@ -10281,7 +10281,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "删除邮件触发规则"
+            "value": "删除邮件触发"
           }
         }
       }
@@ -10298,7 +10298,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "查看邮件触发规则"
+            "value": "查看邮件触发"
           }
         }
       }
@@ -10315,7 +10315,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "更新邮件触发规则"
+            "value": "更新邮件触发"
           }
         }
       }
@@ -11438,6 +11438,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "说话时间太短"
+          }
+        }
+      }
+    },
+    "email_automations.field.last_triggered": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last Triggered"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次触发"
+          }
+        }
+      }
+    },
+    "email_automations.last_triggered_never": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Never"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未触发"
+          }
+        }
+      }
+    },
+    "email_automations.open_connections": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Connections"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往连接邮箱"
           }
         }
       }

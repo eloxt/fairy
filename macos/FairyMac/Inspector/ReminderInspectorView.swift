@@ -161,8 +161,14 @@ public final class ReminderInspectorViewModel {
 
     @discardableResult
     public func setEmailAutomationActive(_ automation: EmailAutomationDTO, isActive: Bool) async -> Bool {
-        guard !togglingAutomationIDs.contains(automation.id) else { return false }
-        guard let client = try? session.activeAPIClient() else { return false }
+        await setEmailAutomationActiveError(automation, isActive: isActive) == nil
+    }
+
+    public func setEmailAutomationActiveError(_ automation: EmailAutomationDTO, isActive: Bool) async -> String? {
+        guard !togglingAutomationIDs.contains(automation.id) else { return nil }
+        guard let client = try? session.activeAPIClient() else {
+            return session.languageCoordinator.localized("session.error.not_connected")
+        }
         togglingAutomationIDs.insert(automation.id)
         isMutating = true
         defer {
@@ -176,10 +182,11 @@ public final class ReminderInspectorViewModel {
             )
             upsertAutomation(updated)
             errorMessage = nil
-            return true
+            return nil
         } catch {
-            errorMessage = session.localizedError(error)
-            return false
+            let msg = session.localizedError(error)
+            errorMessage = msg
+            return msg
         }
     }
 
@@ -188,33 +195,46 @@ public final class ReminderInspectorViewModel {
         _ automation: EmailAutomationDTO,
         request: UpdateEmailAutomationRequest
     ) async -> Bool {
-        guard let client = try? session.activeAPIClient() else { return false }
+        await updateEmailAutomationError(automation, request: request) == nil
+    }
+
+    public func updateEmailAutomationError(
+        _ automation: EmailAutomationDTO,
+        request: UpdateEmailAutomationRequest
+    ) async -> String? {
+        guard let client = try? session.activeAPIClient() else {
+            return session.languageCoordinator.localized("session.error.not_connected")
+        }
         isMutating = true
         defer { isMutating = false }
         do {
             let updated = try await client.updateEmailAutomation(id: automation.id, request)
             upsertAutomation(updated)
             errorMessage = nil
-            return true
+            return nil
         } catch {
-            errorMessage = session.localizedError(error)
-            return false
+            return session.localizedError(error)
         }
     }
 
     @discardableResult
     public func deleteEmailAutomation(_ automation: EmailAutomationDTO) async -> Bool {
-        guard let client = try? session.activeAPIClient() else { return false }
+        await deleteEmailAutomationError(automation) == nil
+    }
+
+    public func deleteEmailAutomationError(_ automation: EmailAutomationDTO) async -> String? {
+        guard let client = try? session.activeAPIClient() else {
+            return session.languageCoordinator.localized("session.error.not_connected")
+        }
         isMutating = true
         defer { isMutating = false }
         do {
             _ = try await client.deleteEmailAutomation(id: automation.id)
             emailAutomations.removeAll { $0.id == automation.id }
             errorMessage = nil
-            return true
+            return nil
         } catch {
-            errorMessage = session.localizedError(error)
-            return false
+            return session.localizedError(error)
         }
     }
 
@@ -282,21 +302,29 @@ public struct ReminderInspectorView: View {
                             .foregroundStyle(FairyTheme.inkMuted)
                     }
                 }
+            } else if viewModel.schedules.isEmpty && viewModel.emailAutomations.isEmpty {
+                // State 1 (Progressive Disclosure): both empty -> original single empty state (0px delta).
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.localized("inspector.reminders.empty_title"))
+                            .font(FairyTheme.Typography.body13Medium)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                        Text(l10n.localized("inspector.reminders.empty_body"))
+                            .font(FairyTheme.Typography.caption12)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             } else {
-                Section(l10n.localized("inspector.reminders.section.scheduled")) {
-                    if viewModel.schedules.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(l10n.localized("inspector.reminders.empty_title"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                            Text(l10n.localized("inspector.reminders.empty_body"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.vertical, 4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
+                // State 2 / 4: show Scheduled section only when schedules exist.
+                if !viewModel.schedules.isEmpty {
+                    Section(
+                        viewModel.emailAutomations.isEmpty
+                            ? ""
+                            : l10n.localized("inspector.reminders.section.scheduled")
+                    ) {
                         ForEach(viewModel.schedules) { schedule in
                             ReminderRowCard(
                                 schedule: schedule,
@@ -310,37 +338,9 @@ public struct ReminderInspectorView: View {
                     }
                 }
 
-                Section(l10n.localized("inspector.reminders.section.email_triggers")) {
-                    if !viewModel.hasConnectedEmailAccount && viewModel.emailAutomations.isEmpty {
-                        HStack(spacing: 8) {
-                            Image(systemName: "envelope")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(FairyTheme.inkMuted)
-                            Text(l10n.localized("email_automations.connect_email_prompt"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Button(l10n.localized("email_automations.connect_email_action")) {
-                                if let onOpenConnections {
-                                    onOpenConnections()
-                                } else {
-                                    NotificationCenter.default.post(name: .fairyOpenConnectionsRequested, object: nil)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .fixedSize()
-                        }
-                        .padding(.vertical, 4)
-                    } else if viewModel.emailAutomations.isEmpty {
-                        Text(l10n.localized("email_automations.empty"))
-                            .font(FairyTheme.Typography.caption12)
-                            .foregroundStyle(FairyTheme.inkMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.vertical, 4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
+                // State 3 / 4: show Email Triggers section strictly when automations exist.
+                if !viewModel.emailAutomations.isEmpty {
+                    Section(l10n.localized("inspector.reminders.section.email_triggers")) {
                         ForEach(viewModel.emailAutomations) { automation in
                             EmailAutomationRowCard(
                                 automation: automation,
@@ -386,6 +386,7 @@ public struct ReminderInspectorView: View {
                 automation: automation,
                 viewModel: viewModel,
                 l10n: l10n,
+                onOpenConnections: onOpenConnections,
                 onDismiss: { selectedEmailAutomation = nil }
             )
         }
@@ -402,40 +403,38 @@ private struct EmailAutomationRowCard: View {
     var body: some View {
         let isActive = automation.status == .active
         HStack(alignment: .center, spacing: 8) {
-            Image(systemName: "envelope")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isActive ? FairyTheme.inkSecondary : FairyTheme.inkMuted)
-                .frame(width: 16, alignment: .center)
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "envelope")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isActive ? FairyTheme.inkSecondary : FairyTheme.inkMuted)
+                    .frame(width: 16, alignment: .center)
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(automation.title)
-                    .font(FairyTheme.Typography.body13Medium)
-                    .foregroundStyle(isActive ? FairyTheme.inkPrimary : FairyTheme.inkMuted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(automation.title)
+                        .font(FairyTheme.Typography.body13Medium)
+                        .foregroundStyle(isActive ? FairyTheme.inkPrimary : FairyTheme.inkMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                Text(automation.matchSummary(locale: l10n.resolvedBundleCode))
-                    .font(FairyTheme.Typography.micro11)
-                    .foregroundStyle(FairyTheme.inkMuted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    Text(automation.matchSummary(locale: l10n.resolvedBundleCode))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                if let badge = automation.pauseBadgeText(locale: l10n.resolvedBundleCode) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "pause.circle.fill")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(badge)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .lineLimit(1)
+                    if let badge = automation.pauseBadgeText(locale: l10n.resolvedBundleCode) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pause.circle")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(badge)
+                                .font(FairyTheme.Typography.micro11)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(FairyTheme.semanticWarning)
                     }
-                    .foregroundStyle(FairyTheme.semanticWarning)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(FairyTheme.semanticWarningSoft, in: Capsule())
-                    .padding(.top, 1)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture(perform: onSelect)
 

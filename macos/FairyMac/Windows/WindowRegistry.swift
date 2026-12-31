@@ -29,7 +29,7 @@ public final class WindowRegistry {
     private let installSystemStatusItem: Bool
     private let contextProbeService: ContextProbeService
     private let screenCaptureService: ScreenCaptureService
-    private var openConnectionsObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var openConnectionsObserver: NSObjectProtocol?
 
     public var workspaceStore: WorkspaceStore {
         mainWindowController.workspaceStore
@@ -70,6 +70,12 @@ public final class WindowRegistry {
             Task { @MainActor [weak self] in
                 self?.openConnections()
             }
+        }
+    }
+
+    deinit {
+        if let observer = openConnectionsObserver {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
