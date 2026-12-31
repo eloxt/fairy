@@ -60,14 +60,13 @@ public enum MarkdownBlockParser {
         // 2. Require at least 2 lines: header row + delimiter row (body rows >= 0).
         guard lines.count >= 2 else { return false }
 
-        // CommonMark indented code block on line 0 (4+ leading spaces or leading tab) is not a table.
-        if hasIndentedCodePrefix(lines[firstIndex]) {
-            return false
-        }
-
-        // 3 & 4. Forbid internal blank lines and non-table block prefixes on every line.
+        // 3 & 4. Forbid internal blank lines, CommonMark indented code prefixes (4+ spaces or leading tab),
+        // and non-table block prefixes on EVERY line (header, delimiter, and all body rows).
         for line in lines {
             if isBlankLine(line) {
+                return false
+            }
+            if hasIndentedCodePrefix(line) {
                 return false
             }
             if hasForbiddenNonTableBlockPrefix(line) {
@@ -78,7 +77,13 @@ public enum MarkdownBlockParser {
         let headerIndex = lines.startIndex
         let delimiterIndex = lines.index(after: headerIndex)
 
-        // 5. Valid header row (line 0).
+        // 5. Reject headers containing pipe-crossing delimited LaTeX math (e.g. \(P(A | B)\), $$a | b$$, \[a | b\])
+        // before parsing header cells so upstream MathContext placeholder substitution cannot diverge from cmark-gfm.
+        if containsDelimitedMathWithPipe(in: lines[headerIndex]) {
+            return false
+        }
+
+        // Valid header row (line 0).
         guard let header = parseTableRowCells(lines[headerIndex]), !header.cells.isEmpty else {
             return false
         }
@@ -103,7 +108,7 @@ public enum MarkdownBlockParser {
         // 7. Valid body rows (lines 2..<count): every body row must contain at least one unescaped `|`.
         var bodyIndex = lines.index(after: delimiterIndex)
         while bodyIndex < lines.endIndex {
-            if unescapedPipeIndices(in: lines[bodyIndex]).isEmpty {
+            if !containsUnescapedPipe(in: lines[bodyIndex]) {
                 return false
             }
             bodyIndex = lines.index(after: bodyIndex)
@@ -118,7 +123,7 @@ public enum MarkdownBlockParser {
     }
 
     private static func isBlankLine(_ line: Substring) -> Bool {
-        line.allSatisfy { $0.isWhitespace }
+        line.allSatisfy { $0 == " " || $0 == "\t" }
     }
 
     private static func trimASCIIWhitespace(_ line: Substring) -> Substring {
@@ -225,6 +230,172 @@ public enum MarkdownBlockParser {
         }
 
         return false
+    }
+
+    private static func containsUnescapedPipe(in slice: Substring) -> Bool {
+        var consecutiveBackslashes = 0
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            let ch = slice[idx]
+            if ch == "\\" {
+                consecutiveBackslashes += 1
+            } else {
+                if ch == "|" && (consecutiveBackslashes % 2 == 0) {
+                    return true
+                }
+                consecutiveBackslashes = 0
+            }
+            idx = slice.index(after: idx)
+        }
+        return false
+    }
+
+    private static func containsDelimitedMathWithPipe(in line: Substring) -> Bool {
+        var idx = line.startIndex
+        var consecutiveBackslashes = 0
+
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == "\\" {
+                let next = line.index(after: idx)
+                if (consecutiveBackslashes % 2 == 0), next < line.endIndex {
+                    let delimiter = line[next]
+                    if delimiter == "(" || delimiter == "[" {
+                        let closingChar: Character = (delimiter == "(") ? ")" : "]"
+                        let contentStart = line.index(after: next)
+                        if let closeStart = findClosingEscapedMathDelimiter(
+                            closingChar,
+                            in: line,
+                            from: contentStart
+                        ) {
+                            if containsUnescapedPipe(in: line[contentStart ..< closeStart]) {
+                                return true
+                            }
+                            idx = line.index(closeStart, offsetBy: 2)
+                            consecutiveBackslashes = 0
+                            continue
+                        }
+                    }
+                }
+                consecutiveBackslashes += 1
+                idx = next
+                continue
+            }
+
+            if ch == "$" && (consecutiveBackslashes % 2 == 0) {
+                let next = line.index(after: idx)
+                if next < line.endIndex && line[next] == "$" {
+                    let contentStart = line.index(after: next)
+                    if let closeStart = findClosingDoubleDollar(in: line, from: contentStart) {
+                        if containsUnescapedPipe(in: line[contentStart ..< closeStart]) {
+                            return true
+                        }
+                        idx = line.index(closeStart, offsetBy: 2)
+                        consecutiveBackslashes = 0
+                        continue
+                    }
+                } else if next < line.endIndex, line[next] != " " && line[next] != "\t" {
+                    if let closeIdx = findClosingSingleDollar(in: line, from: next) {
+                        if containsUnescapedPipe(in: line[next ..< closeIdx]) {
+                            return true
+                        }
+                        idx = line.index(after: closeIdx)
+                        consecutiveBackslashes = 0
+                        continue
+                    }
+                }
+            }
+
+            consecutiveBackslashes = 0
+            idx = line.index(after: idx)
+        }
+
+        return false
+    }
+
+    private static func findClosingEscapedMathDelimiter(
+        _ closingChar: Character,
+        in line: Substring,
+        from start: Substring.Index
+    ) -> Substring.Index? {
+        var cursor = start
+        var backslashes = 0
+        while cursor < line.endIndex {
+            let ch = line[cursor]
+            if ch == "\\" {
+                let next = line.index(after: cursor)
+                if (backslashes % 2 == 0), next < line.endIndex, line[next] == closingChar {
+                    return cursor
+                }
+                backslashes += 1
+                cursor = next
+                continue
+            }
+            backslashes = 0
+            cursor = line.index(after: cursor)
+        }
+        return nil
+    }
+
+    private static func findClosingDoubleDollar(
+        in line: Substring,
+        from start: Substring.Index
+    ) -> Substring.Index? {
+        var cursor = start
+        var backslashes = 0
+        while cursor < line.endIndex {
+            let ch = line[cursor]
+            if ch == "\\" {
+                backslashes += 1
+                cursor = line.index(after: cursor)
+                continue
+            }
+            if ch == "$" && (backslashes % 2 == 0) {
+                let next = line.index(after: cursor)
+                if next < line.endIndex && line[next] == "$" {
+                    return cursor
+                }
+            }
+            backslashes = 0
+            cursor = line.index(after: cursor)
+        }
+        return nil
+    }
+
+    private static func findClosingSingleDollar(
+        in line: Substring,
+        from start: Substring.Index
+    ) -> Substring.Index? {
+        var cursor = start
+        var backslashes = 0
+        while cursor < line.endIndex {
+            let ch = line[cursor]
+            if ch == "\\" {
+                backslashes += 1
+                cursor = line.index(after: cursor)
+                continue
+            }
+            if ch == "$" && (backslashes % 2 == 0) {
+                let next = line.index(after: cursor)
+                let isDouble = (next < line.endIndex && line[next] == "$")
+                if !isDouble, cursor > start {
+                    let prev = line[line.index(before: cursor)]
+                    let prevIsSpace = (prev == " " || prev == "\t")
+                    let nextIsDigit = (next < line.endIndex && line[next].isASCII && line[next].isNumber)
+                    if !prevIsSpace && !nextIsDigit {
+                        return cursor
+                    }
+                }
+                if isDouble {
+                    backslashes = 0
+                    cursor = line.index(after: next)
+                    continue
+                }
+            }
+            backslashes = 0
+            cursor = line.index(after: cursor)
+        }
+        return nil
     }
 
     private static func unescapedPipeIndices(in slice: Substring) -> [Substring.Index] {

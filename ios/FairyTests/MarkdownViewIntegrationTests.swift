@@ -1535,4 +1535,203 @@ final class MarkdownViewIntegrationTests: XCTestCase {
         XCTAssertFalse(mixedStream.isSingleTableDocument)
         XCTAssertLessThanOrEqual(mixedStream.bounds.width, 302.0, "Hosted mixed prose+table row must stay within standard bubble inner width")
     }
+
+    func testPureTableReuseFromDoubleTableAndPlainTextAlignsActiveTitleBarStrip() throws {
+        let container = UIView(frame: CGRect(x: 0, y: 0, width: 362, height: 420))
+        let streamView = FairyMarkdownStreamView()
+        streamView.reduceMotionProvider = { true }
+        streamView.onQuoteReply = {}
+        streamView.frame = CGRect(x: 0, y: 0, width: 362, height: 300)
+        container.addSubview(streamView)
+
+        let doubleTables = """
+        | First A | First B |
+        | --- | --- |
+        | 1 | 2 |
+
+        | Second A | Second B |
+        | --- | --- |
+        | 3 | 4 |
+        """
+        let singleTable = """
+        | Region | P50 | P99 |
+        | :--- | ---: | ---: |
+        | us-west-2 | 18ms | 42ms |
+        | eu-central-1 | 24ms | 57ms |
+        """
+
+        // 1. Two tables -> 2 mounted visible tables, title-bar strip disabled.
+        streamView.configure(
+            markdown: doubleTables,
+            messageID: "msg-r2-double",
+            isStreaming: false,
+            theme: FairyIOSMarkdownTheme.default
+        )
+        let doubleSize = FairyMarkdownStreamView.resolvedSize(
+            proposal: ProposedViewSize(width: 362, height: nil),
+            maxWidth: 362,
+            uiView: streamView
+        )
+        streamView.frame = CGRect(origin: .zero, size: doubleSize)
+        streamView.layoutIfNeeded()
+        XCTAssertFalse(streamView.isSingleTableDocument)
+        XCTAssertEqual(streamView.embeddedTableViewsForTesting.count, 2)
+        for tv in streamView.embeddedTableViewsForTesting {
+            XCTAssertTrue(tv.superview === streamView)
+            XCTAssertFalse(tv.isHidden)
+        }
+        XCTAssertNil(streamView.tableTitleContextMenuViewForTesting)
+
+        // 2. Reuse for plain text -> 0 mounted visible tables (stashed pool views excluded), strip hidden.
+        streamView.configure(
+            markdown: "Plain text message after double tables.",
+            messageID: "msg-r2-plain",
+            isStreaming: false,
+            theme: FairyIOSMarkdownTheme.default
+        )
+        let plainSize = FairyMarkdownStreamView.resolvedSize(
+            proposal: ProposedViewSize(width: 362, height: nil),
+            maxWidth: 362,
+            uiView: streamView
+        )
+        streamView.frame = CGRect(origin: .zero, size: plainSize)
+        streamView.layoutIfNeeded()
+        XCTAssertFalse(streamView.isSingleTableDocument)
+        XCTAssertTrue(streamView.embeddedTableViewsForTesting.isEmpty, "Stashed pool TableViews must never appear in embeddedTableViewsForTesting")
+        XCTAssertNil(streamView.tableTitleContextMenuViewForTesting)
+
+        // 3. Reuse for pure single table -> strictly 1 mounted visible TableView, strip frame matches its exact title bar.
+        streamView.configure(
+            markdown: singleTable,
+            messageID: "msg-r2-single",
+            isStreaming: false,
+            theme: FairyIOSMarkdownTheme.default
+        )
+        let singleSize = FairyMarkdownStreamView.resolvedSize(
+            proposal: ProposedViewSize(width: 362, height: nil),
+            maxWidth: 362,
+            uiView: streamView
+        )
+        streamView.frame = CGRect(origin: .zero, size: singleSize)
+        streamView.layoutIfNeeded()
+
+        XCTAssertTrue(streamView.isSingleTableDocument)
+        let activeTables = streamView.embeddedTableViewsForTesting
+        XCTAssertEqual(activeTables.count, 1, "Reused single table must report exactly 1 mounted visible TableView")
+        let activeTable = try XCTUnwrap(activeTables.first)
+        XCTAssertTrue(activeTable.superview === streamView)
+        XCTAssertFalse(activeTable.isHidden)
+
+        let activeScroller = try XCTUnwrap(activeTable.subviews.first(where: { $0 is UIScrollView }) as? UIScrollView)
+        let strip = try XCTUnwrap(streamView.tableTitleContextMenuViewForTesting)
+        let controlsMinX = activeTable.subviews
+            .compactMap { $0 as? UIControl }
+            .filter { !$0.isHidden }
+            .map(\.frame.minX)
+            .min() ?? activeTable.bounds.width
+        let expectedLocalTitleRect = CGRect(x: 0, y: 0, width: max(0, controlsMinX - 4), height: activeScroller.frame.minY)
+        let expectedFrameInStream = activeTable.convert(expectedLocalTitleRect, to: streamView)
+
+        XCTAssertEqual(strip.frame.minX, expectedFrameInStream.minX, accuracy: 0.5)
+        XCTAssertEqual(strip.frame.minY, expectedFrameInStream.minY, accuracy: 0.5)
+        XCTAssertEqual(strip.frame.width, expectedFrameInStream.width, accuracy: 0.5)
+        XCTAssertEqual(strip.frame.height, expectedFrameInStream.height, accuracy: 0.5)
+    }
+
+    func testPureTableQuoteReplyClosureHotUpdatesWithoutReconfigureAndReleasesOnPlainTextReuse() throws {
+        final class ClosureSentinel {}
+
+        let streamView = FairyMarkdownStreamView()
+        streamView.reduceMotionProvider = { true }
+
+        let pureTable = """
+        | Key | Value |
+        | --- | --- |
+        | Mode | Standalone |
+        """
+        let localeCode = FairyLanguageStore.shared.resolvedBundleCode
+        let quoteTitle = FairyL10n.string("chat.action.quote", locale: localeCode)
+
+        var oldCalls = 0
+        var newCalls = 0
+        weak var weakOldSentinel: ClosureSentinel?
+        weak var weakNewSentinel: ClosureSentinel?
+
+        do {
+            let oldSentinel = ClosureSentinel()
+            weakOldSentinel = oldSentinel
+            streamView.onQuoteReply = {
+                _ = oldSentinel
+                oldCalls += 1
+            }
+        }
+
+        streamView.configure(
+            markdown: pureTable,
+            messageID: "msg-r2-closure",
+            isStreaming: false,
+            theme: FairyIOSMarkdownTheme.default
+        )
+        let cardSize = FairyMarkdownStreamView.resolvedSize(
+            proposal: ProposedViewSize(width: 340, height: nil),
+            maxWidth: 340,
+            uiView: streamView
+        )
+        streamView.frame = CGRect(origin: .zero, size: cardSize)
+        streamView.layoutIfNeeded()
+
+        try autoreleasepool {
+            let initialMenu = try XCTUnwrap(streamView.tableTitleContextMenuForTesting())
+            let initialQuoteAction = try XCTUnwrap(
+                initialMenu.children.compactMap { $0 as? UIAction }.first(where: { $0.title == quoteTitle })
+            )
+            initialQuoteAction.performWithSender(nil, target: nil)
+        }
+        XCTAssertEqual(oldCalls, 1)
+        XCTAssertEqual(newCalls, 0)
+
+        // Metadata-only update: mutate ONLY streamView.onQuoteReply without changing markdown/bounds or calling configure.
+        do {
+            let newSentinel = ClosureSentinel()
+            weakNewSentinel = newSentinel
+            streamView.onQuoteReply = {
+                _ = newSentinel
+                newCalls += 1
+            }
+        }
+        // Old closure must be released immediately (not retained by TableTitleContextMenuHitView).
+        XCTAssertNil(weakOldSentinel, "Replacing onQuoteReply must release the previous table closure immediately")
+
+        try autoreleasepool {
+            let updatedMenu = try XCTUnwrap(streamView.tableTitleContextMenuForTesting())
+            let updatedQuoteAction = try XCTUnwrap(
+                updatedMenu.children.compactMap { $0 as? UIAction }.first(where: { $0.title == quoteTitle })
+            )
+            updatedQuoteAction.performWithSender(nil, target: nil)
+        }
+        XCTAssertEqual(oldCalls, 1, "Context menu must NOT fire stale previous onQuoteReply closure")
+        XCTAssertEqual(newCalls, 1, "Context menu must dynamically invoke updated onQuoteReply closure")
+
+        // Reuse as plain text and clear external callback -> hidden strip must neither retain old closure nor accept hits.
+        streamView.onQuoteReply = nil
+        streamView.configure(
+            markdown: "Reused as plain prose.",
+            messageID: "msg-r2-closure-plain",
+            isStreaming: false,
+            theme: FairyIOSMarkdownTheme.default
+        )
+        streamView.layoutIfNeeded()
+
+        XCTAssertFalse(streamView.isSingleTableDocument)
+        XCTAssertNil(streamView.tableTitleContextMenuViewForTesting)
+        XCTAssertNil(streamView.tableTitleContextMenuForTesting())
+        XCTAssertNil(weakNewSentinel, "Hidden TableTitleContextMenuHitView must not retain previous table's onQuoteReply closure")
+
+        if let rawStrip = streamView.rawTableTitleContextMenuViewForTesting {
+            XCTAssertTrue(rawStrip.isHidden)
+            XCTAssertFalse(rawStrip.isUserInteractionEnabled)
+            XCTAssertEqual(rawStrip.frame, .zero)
+            XCTAssertNil(rawStrip.hitTest(CGPoint(x: 10, y: 10), with: nil))
+        }
+    }
 }

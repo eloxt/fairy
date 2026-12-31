@@ -273,4 +273,106 @@ struct MarkdownTests {
         prose with \\| escaped pipe only
         """) == false)
     }
+
+    @Test("isPureSingleMarkdownTable R2 hardening: indented delimiter/body rows, non-ASCII blank lines, pipe-crossing LaTeX headers, escaped backslashes, Setext disguise, and unequal-column body rows")
+    func pureSingleMarkdownTableR2HardeningMatrix() {
+        // R1-P1-1: Indented delimiter row (4 spaces or leading tab) must be rejected.
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n    | --- | --- |\n| 1 | 2 |"
+        ) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n\t| --- | --- |\n| 1 | 2 |"
+        ) == false)
+
+        // R1-P1-1: Indented body row (4 spaces or leading tab) must be rejected.
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n| --- | --- |\n    | 1 | 2 |"
+        ) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n| --- | --- |\n\t| 1 | 2 |"
+        ) == false)
+
+        // R1-P2-2: Non-ASCII whitespace lines (\u{3000} full-width space, \u{00A0} NBSP) are NOT blank lines in cmark-gfm.
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "\u{3000}\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+        ) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\u{3000}"
+        ) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "\u{00A0}\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+        ) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\u{00A0}"
+        ) == false)
+
+        // R1-P2-1: Headers with pipe-crossing delimited LaTeX formulas must be rejected (2-col & 3-col delimiters).
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | \\(P(A | B)\\) | B |
+        | --- | --- |
+        | 1 | 2 |
+        """) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | \\(P(A | B)\\) | B |
+        | --- | --- | --- |
+        | 1 | 2 | 3 |
+        """) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | $$a | b$$ | B |
+        | --- | --- | --- |
+        | 1 | 2 | 3 |
+        """) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | \\[a | b\\] | B |
+        | --- | --- | --- |
+        | 1 | 2 | 3 |
+        """) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | $P(A | B)$ | B |
+        | --- | --- | --- |
+        | 1 | 2 | 3 |
+        """) == false)
+
+        // Positive controls: non-pipe LaTeX header & currency amounts in header remain valid pure tables.
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | \\(E = mc^2\\) | Value |
+        | --- | --- |
+        | Energy | 42 |
+        """) == true)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | $10 | $20 |
+        | --- | --- |
+        | 1 | 2 |
+        """) == true)
+
+        // Escaped pipe with odd vs even preceding backslashes (`\\\|` = escaped backslash + escaped pipe; `\\|` = escaped backslash + unescaped pipe).
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n| --- | --- |\nprose with \\\\\\| only"
+        ) == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| A | B |\n| --- | --- |\n| x\\\\\\|y | z |"
+        ) == true)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable(
+            "| a\\\\|b |\n| --- | --- |\n| 1 | 2 |"
+        ) == true)
+
+        // Setext heading disguises must be rejected.
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("a | b\n---") == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("| a |\n---") == false)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("a | b\n===") == false)
+
+        // GFM unequal-column body rows remain part of the single table when they contain an unescaped pipe.
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | A | B |
+        | --- | --- |
+        | 1 |
+        | 1 | 2 | 3 |
+        """) == true)
+        #expect(MarkdownBlockParser.isPureSingleMarkdownTable("""
+        | A | B |
+        | --- | --- |
+        | 1 | 2 |
+        unpiped trailing line
+        """) == false)
+    }
 }
