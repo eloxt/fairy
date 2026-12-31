@@ -173,7 +173,12 @@ func WriteTarGzArchive(destPath, baseDir string, entries []string, executables .
 			hdr.Gid = 0
 			hdr.Uname = ""
 			hdr.Gname = ""
-			if !d.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
+			switch {
+			case d.IsDir():
+				hdr.Mode = 0o755
+			case info.Mode()&fs.ModeSymlink != 0:
+				hdr.Mode &= 0o777
+			default:
 				if slices.Contains(executables, relSlash) {
 					hdr.Mode = 0o755
 				} else if hdr.Mode&0o111 != 0 {

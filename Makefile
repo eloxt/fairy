@@ -165,3 +165,23 @@ tidy:
 	cd shared && go mod tidy
 	cd server && go mod tidy
 	cd desktop && go mod tidy
+
+.PHONY: admin-web-dev admin-web-build macos-generate macos-test macos-build-universal macos-release-dryrun
+
+admin-web-dev:
+	cd web/admin && npm run dev
+
+admin-web-build:
+	cd web/admin && npm run build
+
+macos-generate:
+	cd macos && xcodegen generate
+
+macos-test:
+	cd macos && xcodegen generate && xcodebuild test -project FairyMac.xcodeproj -scheme FairyMac -destination 'platform=macOS'
+
+macos-build-universal:
+	cd macos && xcodegen generate && xcodebuild build -project FairyMac.xcodeproj -scheme FairyMac -configuration Release -destination 'generic/platform=macOS' ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
+
+macos-release-dryrun:
+	./scripts/release-macos.sh --version "$(VERSION)" --channel "$${CHANNEL:-beta}" --dry-run
