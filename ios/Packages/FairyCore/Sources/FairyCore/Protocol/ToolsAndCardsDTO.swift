@@ -191,9 +191,9 @@ public enum ToolApprovalStatus: FairyWireEnum {
 
     public var isTerminal: Bool {
         switch self {
-        case .succeeded, .failed, .canceled, .expired, .stopped:
+        case .succeeded, .failed, .canceled, .expired, .stopped, .unknown:
             return true
-        case .pending, .executing, .unknown:
+        case .pending, .executing:
             return false
         }
     }

@@ -836,8 +836,8 @@ func TestEmbeddedMigration0021V214ContextPolishing(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 29 {
-		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 30 {
+		t.Fatalf("expected exactly 30 continuous embedded SQL migrations (0001..0030), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0021_v214_context_polishing.sql")
@@ -1008,8 +1008,8 @@ func TestEmbeddedMigration0025V218ExaWebSearch(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 29 {
-		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 30 {
+		t.Fatalf("expected exactly 30 continuous embedded SQL migrations (0001..0030), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0025_v218_exa_web_search.sql")
@@ -1056,8 +1056,8 @@ func TestEmbeddedMigration0026V30MobileFoundation(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 29 {
-		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 30 {
+		t.Fatalf("expected exactly 30 continuous embedded SQL migrations (0001..0030), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0026_v30_mobile_foundation.sql")
@@ -1129,8 +1129,8 @@ func TestEmbeddedMigration0028V220OAuthConnectorIcons(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 29 {
-		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 30 {
+		t.Fatalf("expected exactly 30 continuous embedded SQL migrations (0001..0030), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0028_v220_oauth_connector_icons.sql")
@@ -1174,8 +1174,8 @@ func TestEmbeddedMigration0029V32PushTokenLocale(t *testing.T) {
 			sqlFiles = append(sqlFiles, e.Name())
 		}
 	}
-	if len(sqlFiles) != 29 {
-		t.Fatalf("expected exactly 29 continuous embedded SQL migrations (0001..0029), got %d: %v", len(sqlFiles), sqlFiles)
+	if len(sqlFiles) != 30 {
+		t.Fatalf("expected exactly 30 continuous embedded SQL migrations (0001..0030), got %d: %v", len(sqlFiles), sqlFiles)
 	}
 
 	raw, err := Files.ReadFile("0029_v32_push_token_locale.sql")
@@ -1196,6 +1196,76 @@ func TestEmbeddedMigration0029V32PushTokenLocale(t *testing.T) {
 	for _, needle := range required {
 		if !strings.Contains(sql, needle) {
 			t.Errorf("0029_v32_push_token_locale.sql missing expected fragment: %s", needle)
+		}
+	}
+}
+
+func TestEmbeddedMigration0030V43EmailAccountsAndAutomations(t *testing.T) {
+	entries, err := fs.ReadDir(Files, ".")
+	if err != nil {
+		t.Fatalf("read embedded migrations dir: %v", err)
+	}
+	sqlFiles := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			sqlFiles = append(sqlFiles, e.Name())
+		}
+	}
+	if len(sqlFiles) != 30 {
+		t.Fatalf("expected exactly 30 continuous embedded SQL migrations (0001..0030), got %d: %v", len(sqlFiles), sqlFiles)
+	}
+
+	raw, err := Files.ReadFile("0030_v43_email_accounts_and_automations.sql")
+	if err != nil {
+		t.Fatalf("read 0030_v43_email_accounts_and_automations.sql: %v", err)
+	}
+	sql := string(raw)
+	upper := strings.ToUpper(sql)
+	for _, forbidden := range []string{
+		"CREATE EXTENSION",
+		"CONCURRENTLY",
+		"DROP COLUMN",
+		"DROP TABLE",
+		"TABLE_SCHEMA = 'PUBLIC'",
+		"NSPNAME = 'PUBLIC'",
+		"LOCKED_UNTIL <= NOW()",
+	} {
+		if strings.Contains(upper, forbidden) {
+			t.Errorf("0030_v43_email_accounts_and_automations.sql must not contain %q", forbidden)
+		}
+	}
+	normalized := strings.Join(strings.Fields(sql), " ")
+	required := []string{
+		"CREATE TABLE IF NOT EXISTS user_email_accounts",
+		"uq_user_email_accounts_user_addr",
+		"idx_user_email_accounts_single_default",
+		"imap_port <> 25",
+		"smtp_port <> 25",
+		"CREATE TABLE IF NOT EXISTS email_folder_cursors",
+		"ON email_folder_cursors (next_poll_at ASC, locked_until)",
+		"CREATE TABLE IF NOT EXISTS email_automations",
+		"unread_spend_guard",
+		"CREATE TABLE IF NOT EXISTS email_automation_runs",
+		"uq_email_automation_runs_dedupe",
+		"CREATE TABLE IF NOT EXISTS email_send_receipts",
+		"sync_events_entity_type_check",
+		"'email_automation'",
+		"usage_ledger_call_type_check",
+		"'email_gate'",
+		"'email_trigger'",
+		"current_schema()::regnamespace",
+		"'email_policy'",
+		"ON CONFLICT (key) DO NOTHING",
+		"send_enabled BOOLEAN NOT NULL DEFAULT TRUE",
+		"smtp_username TEXT NOT NULL DEFAULT ''",
+		"smtp_password_enc TEXT NOT NULL DEFAULT ''",
+		"'unknown'",
+		"'gmail'", "'icloud'", "'outlook'", "'qq'", "'qq_exmail'", "'netease_163'", "'netease_126'",
+		"'netease_yeah'", "'netease_qiye'", "'aliyun'", "'feishu'", "'sina'", "'fastmail'", "'custom'",
+	}
+	for _, needle := range required {
+		if !strings.Contains(normalized, needle) {
+			t.Errorf("0030_v43_email_accounts_and_automations.sql missing expected fragment: %s", needle)
 		}
 	}
 }

@@ -36,6 +36,8 @@ public final class ComposerContainerView: NSView {
     public private(set) var currentTotalHeight: CGFloat = 62
 
     private let dockSurface = FlippedNSView()
+    private let dockContentHost = FlippedNSView()
+    private var glassEffectView: NSView?
     private let textScrollView = NSScrollView()
     private let attachButton = ComposerCircularActionButton()
     private let sendOrStopButton = ComposerCircularActionButton()
@@ -44,6 +46,7 @@ public final class ComposerContainerView: NSView {
 
     private var isEditorFocused: Bool = false
     private var isStreaming: Bool = false
+    private var lastStreamingIconState: Bool = false
     private var isAttachHovered: Bool = false
     private var isSendHovered: Bool = false
     private var currentBotName: String?
@@ -53,9 +56,11 @@ public final class ComposerContainerView: NSView {
     private var accessoryHeight: CGFloat = 0
     private var lastTextLayoutWidth: CGFloat = 0
     private var currentCornerRadius: CGFloat = ComposerContainerView.compactPillCornerRadius
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     // Internal test hooks for verifying pill geometry, alignment, counter & Dark Mode color updates.
     var dockSurfaceForTesting: NSView { dockSurface }
+    var glassEffectViewForTesting: NSView? { glassEffectView }
     var textScrollViewForTesting: NSScrollView { textScrollView }
     var attachButtonForTesting: NSButton { attachButton }
     var sendOrStopButtonForTesting: NSButton { sendOrStopButton }
@@ -70,7 +75,22 @@ public final class ComposerContainerView: NSView {
         super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 62))
         wantsLayer = true
         setupSubviews()
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyAppearanceAndFocusRing(animated: false)
+            }
+        }
         applyAppearanceAndFocusRing(animated: false)
+    }
+
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     @available(*, unavailable)
@@ -140,6 +160,21 @@ public final class ComposerContainerView: NSView {
         dockSurface.layer?.masksToBounds = false
         addSubview(dockSurface)
 
+        dockContentHost.wantsLayer = true
+        dockContentHost.layer?.backgroundColor = NSColor.clear.cgColor
+        dockContentHost.autoresizingMask = [.width, .height]
+        dockSurface.addSubview(dockContentHost)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = Self.compactPillCornerRadius
+            glass.style = .regular
+            glass.autoresizingMask = [.width, .height]
+            dockSurface.addSubview(glass)
+            self.glassEffectView = glass
+        }
+
+        textScrollView.frame = NSRect(x: 0, y: 0, width: 400, height: FairyComposerTextView.minimumHeight)
         textScrollView.drawsBackground = false
         textScrollView.hasVerticalScroller = false
         textScrollView.hasHorizontalScroller = false
@@ -147,7 +182,7 @@ public final class ComposerContainerView: NSView {
         textScrollView.scrollerStyle = .overlay
         textScrollView.documentView = textView
         textScrollView.focusRingType = .none
-        dockSurface.addSubview(textScrollView)
+        dockContentHost.addSubview(textScrollView)
 
         textView.onSubmitRequested = { [weak self] in
             self?.handlePrimaryAction()
@@ -165,7 +200,7 @@ public final class ComposerContainerView: NSView {
             guard let self else { return }
             self.textAreaHeight = nextH
             self.textScrollView.hasVerticalScroller = nextH >= FairyComposerTextView.maximumHeight
-            self.performInternalLayout()
+            self.performInternalLayout(animated: !FairyAccessibility.shouldReduceMotion && self.window != nil)
         }
         textView.onFocusChanged = { [weak self] focused in
             guard let self else { return }
@@ -193,13 +228,13 @@ public final class ComposerContainerView: NSView {
             self.isAttachHovered = hovered
             self.updateCounterAndButtons()
         }
-        dockSurface.addSubview(attachButton)
+        dockContentHost.addSubview(attachButton)
 
         counterLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
         counterLabel.textColor = FairyTheme.inkMutedNS
         counterLabel.alignment = .right
         counterLabel.isHidden = true
-        dockSurface.addSubview(counterLabel)
+        dockContentHost.addSubview(counterLabel)
 
         sendOrStopButton.isBordered = false
         (sendOrStopButton.cell as? NSButtonCell)?.imageDimsWhenDisabled = false
@@ -214,7 +249,7 @@ public final class ComposerContainerView: NSView {
             self.isSendHovered = hovered
             self.updateCounterAndButtons()
         }
-        dockSurface.addSubview(sendOrStopButton)
+        dockContentHost.addSubview(sendOrStopButton)
 
         updateCounterAndButtons()
     }
@@ -240,14 +275,22 @@ public final class ComposerContainerView: NSView {
             existing.rootView = root
         } else {
             let host = NSHostingView(rootView: root)
-            dockSurface.addSubview(host)
+            dockContentHost.addSubview(host)
             accessoryHost = host
+            if !FairyAccessibility.shouldReduceMotion && window != nil {
+                host.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.18
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    host.animator().alphaValue = 1
+                }
+            }
         }
         accessoryHeight = (hasQuote ? 34 : 0) + (hasAttachments ? 68 : 0) + (hasQuote && hasAttachments ? 6 : 0)
     }
 
-    private func performInternalLayout() {
-        let dockW = min(Self.maxDockWidth, max(280, bounds.width - 36))
+    private func performInternalLayout(animated: Bool = false) {
+        let dockW = min(Self.maxDockWidth, max(260, bounds.width - 28))
         let dockX = floor((bounds.width - dockW) * 0.5)
         let pad: CGFloat = 8
         let btnSize = Self.actionButtonSize
@@ -272,34 +315,58 @@ public final class ComposerContainerView: NSView {
 
         if abs(textWidth - lastTextLayoutWidth) > 0.5 {
             lastTextLayoutWidth = textWidth
-            textView.frame.size.width = textWidth
             textView.textContainer?.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
             let recomputed = textView.recomputePreferredHeight()
             textAreaHeight = recomputed
             textScrollView.hasVerticalScroller = recomputed >= FairyComposerTextView.maximumHeight
-        } else {
-            textView.frame.size.width = textWidth
         }
 
         let effectiveTextH = max(FairyComposerTextView.minimumHeight, textAreaHeight)
-        textScrollView.frame = NSRect(x: leftInset, y: cursorY, width: textWidth, height: effectiveTextH)
+        let nextTextFrame = NSRect(x: leftInset, y: cursorY, width: textWidth, height: effectiveTextH)
 
         let dockH = ceil(cursorY + effectiveTextH + pad)
         let buttonY = dockH - pad - btnSize // 8pt in compact 48pt mode; bottom-anchored when expanded.
-        attachButton.frame = NSRect(x: pad, y: buttonY, width: btnSize, height: btnSize)
-        sendOrStopButton.frame = NSRect(x: dockW - pad - btnSize, y: buttonY, width: btnSize, height: btnSize)
+        let nextAttachFrame = NSRect(x: pad, y: buttonY, width: btnSize, height: btnSize)
+        let nextSendFrame = NSRect(x: dockW - pad - btnSize, y: buttonY, width: btnSize, height: btnSize)
+        let nextDockFrame = NSRect(x: dockX, y: 0, width: dockW, height: dockH)
+        let nextInnerBounds = NSRect(origin: .zero, size: nextDockFrame.size)
+
+        let shouldAnimateFrames = animated
+            && !FairyAccessibility.shouldReduceMotion
+            && window != nil
+            && abs(dockSurface.frame.height - dockH) > 0.5
+
+        if shouldAnimateFrames {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                dockSurface.animator().frame = nextDockFrame
+                glassEffectView?.animator().frame = nextInnerBounds
+                dockContentHost.animator().frame = nextInnerBounds
+                textScrollView.animator().frame = nextTextFrame
+                attachButton.animator().frame = nextAttachFrame
+                sendOrStopButton.animator().frame = nextSendFrame
+            }
+        } else {
+            dockSurface.frame = nextDockFrame
+            glassEffectView?.frame = nextInnerBounds
+            dockContentHost.frame = nextInnerBounds
+            textScrollView.frame = nextTextFrame
+            attachButton.frame = nextAttachFrame
+            sendOrStopButton.frame = nextSendFrame
+        }
+        textView.frame.size.width = textWidth
+
         if counterVisible {
             let counterH: CGFloat = 16
-            let counterY = floor(sendOrStopButton.frame.midY - counterH * 0.5)
+            let counterY = floor(nextSendFrame.midY - counterH * 0.5)
             counterLabel.frame = NSRect(
-                x: sendOrStopButton.frame.minX - 6 - counterWidth,
+                x: nextSendFrame.minX - 6 - counterWidth,
                 y: counterY,
                 width: counterWidth,
                 height: counterH
             )
         }
-
-        dockSurface.frame = NSRect(x: dockX, y: 0, width: dockW, height: dockH)
 
         let isCompactSingleLine = accessoryHeight == 0 && effectiveTextH <= FairyComposerTextView.minimumHeight + 0.5
         let targetCornerRadius: CGFloat = isCompactSingleLine
@@ -310,12 +377,15 @@ public final class ComposerContainerView: NSView {
 
         CATransaction.begin()
         if cornerRadiusChanged && window != nil && !FairyAccessibility.shouldReduceMotion {
-            CATransaction.setAnimationDuration(FairyTheme.Metrics.subtleTransitionDuration)
+            CATransaction.setAnimationDuration(0.18)
             CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
         } else {
             CATransaction.setDisableActions(true)
         }
         dockSurface.layer?.cornerRadius = targetCornerRadius
+        if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+            glass.cornerRadius = targetCornerRadius
+        }
         CATransaction.commit()
 
         let totalH = dockH + 14
@@ -385,32 +455,84 @@ public final class ComposerContainerView: NSView {
                 sendOrStopButton.toolTip = sendTitle
                 sendOrStopButton.setAccessibilityLabel(sendTitle)
             }
+            if isStreaming != lastStreamingIconState {
+                lastStreamingIconState = isStreaming
+                if !FairyAccessibility.shouldReduceMotion && window != nil, let layer = sendOrStopButton.layer {
+                    let scale = CABasicAnimation(keyPath: "transform.scale")
+                    scale.fromValue = 0.86
+                    scale.toValue = 1.0
+                    scale.duration = 0.18
+                    scale.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    layer.add(scale, forKey: "sendStopIconSwap")
+                }
+            }
         }
         return counterLayoutChanged
     }
 
     private func applyAppearanceAndFocusRing(animated: Bool) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            dockSurface.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
+            let reduceTrans = FairyAccessibility.shouldReduceTransparency
+            let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+
             dockSurface.layer?.borderWidth = FairyTheme.hairlineWidth
 
-            // Preserve subtle floating ambient shadow; zero outer focus halo or thick border.
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(FairyTheme.isDarkAppearance(effectiveAppearance) ? 0.24 : 0.08)
-            shadow.shadowBlurRadius = 10
-            shadow.shadowOffset = NSSize(width: 0, height: -3)
-            dockSurface.shadow = shadow
+            if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
+                glass.isHidden = false
+                glass.cornerRadius = currentCornerRadius
+                glass.tintColor = nil
+                if glass.contentView !== dockContentHost {
+                    dockContentHost.removeFromSuperview()
+                    dockContentHost.frame = glass.bounds
+                    glass.contentView = dockContentHost
+                }
+                dockSurface.layer?.backgroundColor = NSColor.clear.cgColor
+                dockSurface.shadow = nil
 
-            let targetBorderColor = (isEditorFocused ? FairyTheme.composerFocusedBorderNS : FairyTheme.hairlineSubtleNS).cgColor
-            CATransaction.begin()
-            if animated {
-                CATransaction.setAnimationDuration(FairyTheme.Metrics.subtleTransitionDuration)
-                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+                // Zero hard border unfocused on Liquid Glass; subtle contour lift only when focused.
+                let targetBorderColor = isEditorFocused
+                    ? FairyTheme.composerFocusedBorderNS.withAlphaComponent(isDark ? 0.55 : 0.45).cgColor
+                    : NSColor.clear.cgColor
+                CATransaction.begin()
+                if animated {
+                    CATransaction.setAnimationDuration(0.18)
+                    CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+                } else {
+                    CATransaction.setDisableActions(true)
+                }
+                dockSurface.layer?.borderColor = targetBorderColor
+                CATransaction.commit()
             } else {
-                CATransaction.setDisableActions(true)
+                if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                    if glass.contentView === dockContentHost {
+                        glass.contentView = nil
+                    }
+                    glass.isHidden = true
+                }
+                if dockContentHost.superview !== dockSurface {
+                    dockContentHost.frame = dockSurface.bounds
+                    dockSurface.addSubview(dockContentHost)
+                }
+                dockSurface.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
+
+                // Preserve subtle floating ambient shadow; zero outer focus halo or thick border.
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.08)
+                shadow.shadowBlurRadius = 10
+                shadow.shadowOffset = NSSize(width: 0, height: -3)
+                dockSurface.shadow = shadow
+
+                let targetBorderColor = (isEditorFocused ? FairyTheme.composerFocusedBorderNS : FairyTheme.hairlineSubtleNS).cgColor
+                CATransaction.begin()
+                if animated {
+                    CATransaction.setAnimationDuration(0.18)
+                    CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+                } else {
+                    CATransaction.setDisableActions(true)
+                }
+                dockSurface.layer?.borderColor = targetBorderColor
+                CATransaction.commit()
             }
-            dockSurface.layer?.borderColor = targetBorderColor
-            CATransaction.commit()
         }
     }
 

@@ -49,11 +49,19 @@ public final class WorkspaceStore {
         hasAppUpdateAvailable = available
     }
 
+    private struct BotOrderingSnapshot {
+        let isPinned: Bool
+        let pinnedOrder: Int
+        let sortOrder: Int
+        let sectionID: String?
+    }
+
     private let defaults: UserDefaults
     private let externalURLOpener: @MainActor (URL) -> Bool
     private var syncTask: Task<Void, Never>?
     private var lastChangeSeq: Int64 = 0
     private var lastSyncEventID: String?
+    private var reorderGeneration: UInt64 = 0
 
     public init(
         session: AppSessionController,
@@ -269,6 +277,10 @@ public final class WorkspaceStore {
         }
     }
 
+    /// Reorders / pins / moves a bot with immediate local optimistic state update,
+    /// monotonic generation guarding against stale out-of-order responses, and
+    /// ordering-only rollback (preserving concurrent SSE unread/preview updates) on failure.
+    @discardableResult
     public func reorderBot(
         _ botID: String,
         isPinned: Bool? = nil,
@@ -276,8 +288,37 @@ public final class WorkspaceStore {
         clearSection: Bool? = nil,
         targetIndex: Int? = nil,
         orderedBotIDs: [String]? = nil
-    ) async {
-        guard let client = try? session.activeAPIClient() else { return }
+    ) async -> Bool {
+        let previousOrdering: [String: BotOrderingSnapshot] = Dictionary(
+            uniqueKeysWithValues: bots.map {
+                (
+                    $0.id,
+                    BotOrderingSnapshot(
+                        isPinned: $0.isPinned,
+                        pinnedOrder: $0.pinnedOrder,
+                        sortOrder: $0.sortOrder,
+                        sectionID: $0.sectionID
+                    )
+                )
+            }
+        )
+        reorderGeneration &+= 1
+        let gen = reorderGeneration
+
+        applyOptimisticBotReorder(
+            botID: botID,
+            isPinned: isPinned,
+            sectionID: sectionID,
+            clearSection: clearSection,
+            orderedBotIDs: orderedBotIDs
+        )
+
+        guard let client = try? session.activeAPIClient() else {
+            if gen == reorderGeneration {
+                restoreBotOrdering(from: previousOrdering)
+            }
+            return false
+        }
         let req = OrganizeBotRequest(
             isPinned: isPinned,
             sectionID: sectionID,
@@ -287,10 +328,125 @@ public final class WorkspaceStore {
         )
         do {
             let resp = try await client.organizeBot(id: botID, req)
+            guard gen == reorderGeneration else {
+                return true
+            }
             applyOrganizedBots(resp)
+            return true
         } catch {
+            guard gen == reorderGeneration else {
+                return false
+            }
+            restoreBotOrdering(from: previousOrdering)
             lastError = session.localizedError(error)
+            return false
         }
+    }
+
+    private func restoreBotOrdering(from snapshot: [String: BotOrderingSnapshot]) {
+        bots = bots.map { existing in
+            guard let prior = snapshot[existing.id] else { return existing }
+            if existing.isPinned == prior.isPinned
+                && existing.pinnedOrder == prior.pinnedOrder
+                && existing.sortOrder == prior.sortOrder
+                && existing.sectionID == prior.sectionID
+            {
+                return existing
+            }
+            return BotDTO(
+                id: existing.id,
+                userID: existing.userID,
+                name: existing.name,
+                avatarIcon: existing.avatarIcon,
+                avatarColor: existing.avatarColor,
+                sectionID: prior.sectionID,
+                sortOrder: prior.sortOrder,
+                pinnedOrder: prior.pinnedOrder,
+                isPinned: prior.isPinned,
+                isDefault: existing.isDefault,
+                allowClientTools: existing.allowClientTools,
+                lastMessageSeq: existing.lastMessageSeq,
+                lastMessageAt: existing.lastMessageAt,
+                lastMessagePreview: existing.lastMessagePreview,
+                lastReadSeq: existing.lastReadSeq,
+                unreadCount: existing.unreadCount,
+                activeRunID: existing.activeRunID,
+                createdAt: existing.createdAt,
+                updatedAt: existing.updatedAt
+            )
+        }
+        ensureValidSelection()
+    }
+
+    private func applyOptimisticBotReorder(
+        botID: String,
+        isPinned: Bool?,
+        sectionID: String?,
+        clearSection: Bool?,
+        orderedBotIDs: [String]?
+    ) {
+        guard let targetIdx = bots.firstIndex(where: { $0.id == botID }) else { return }
+        let target = bots[targetIdx]
+        let nextPinned = isPinned ?? target.isPinned
+        let nextSectionID: String?
+        if nextPinned {
+            nextSectionID = nil
+        } else if clearSection == true {
+            nextSectionID = nil
+        } else if let sectionID {
+            nextSectionID = normalizedSectionID(sectionID)
+        } else {
+            nextSectionID = normalizedSectionID(target.sectionID)
+        }
+
+        let orderMap: [String: Int]
+        if let orderedBotIDs, !orderedBotIDs.isEmpty {
+            orderMap = Dictionary(uniqueKeysWithValues: orderedBotIDs.enumerated().map { ($1, $0) })
+        } else {
+            orderMap = [:]
+        }
+
+        bots = bots.map { existing in
+            let isMoved = (existing.id == botID)
+            let resolvedPinned = isMoved ? nextPinned : existing.isPinned
+            let resolvedSection = isMoved ? nextSectionID : normalizedSectionID(existing.sectionID)
+
+            var nextSortOrder = existing.sortOrder
+            var nextPinnedOrder = existing.pinnedOrder
+            if let mappedOrder = orderMap[existing.id] {
+                if resolvedPinned {
+                    nextPinnedOrder = mappedOrder
+                } else {
+                    nextSortOrder = mappedOrder
+                }
+            }
+
+            if !isMoved && nextSortOrder == existing.sortOrder && nextPinnedOrder == existing.pinnedOrder {
+                return existing
+            }
+            return BotDTO(
+                id: existing.id,
+                userID: existing.userID,
+                name: existing.name,
+                avatarIcon: existing.avatarIcon,
+                avatarColor: existing.avatarColor,
+                sectionID: resolvedSection,
+                sortOrder: nextSortOrder,
+                pinnedOrder: nextPinnedOrder,
+                isPinned: resolvedPinned,
+                isDefault: existing.isDefault,
+                allowClientTools: existing.allowClientTools,
+                lastMessageSeq: existing.lastMessageSeq,
+                lastMessageAt: existing.lastMessageAt,
+                lastMessagePreview: existing.lastMessagePreview,
+                lastReadSeq: existing.lastReadSeq,
+                unreadCount: existing.unreadCount,
+                activeRunID: existing.activeRunID,
+                createdAt: existing.createdAt,
+                updatedAt: existing.updatedAt
+            )
+        }
+        ensureValidSelection()
     }
 
     @discardableResult
@@ -525,6 +681,9 @@ public final class WorkspaceStore {
             await session.handleForegroundRecovery()
             await refreshPendingAdminUserCount()
 
+        case .connectionUpdated:
+            NotificationCenter.default.post(name: .fairyConnectionsDidUpdate, object: nil)
+
         default:
             break
         }
@@ -668,4 +827,8 @@ public final class WorkspaceStore {
         }
         return trimmed
     }
+}
+
+public extension Notification.Name {
+    static let fairyConnectionsDidUpdate = Notification.Name("FairyConnectionsDidUpdate")
 }

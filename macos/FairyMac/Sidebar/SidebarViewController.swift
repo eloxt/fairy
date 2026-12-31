@@ -11,6 +11,8 @@ public final class SidebarGeometryModel {
     public var width: CGFloat
     public var isNarrow: Bool
     public var disableNextGridAnimation: Bool = false
+    /// Testing/visual-proof hook to preview a monochrome drag insertion indicator without simulating live AppKit drag sessions.
+    public var previewDropTargetForTesting: SidebarDropTarget? = nil
 
     public init(width: CGFloat = MainSplitLayoutModel.sidebarDefaultWidth, isNarrow: Bool = false) {
         self.width = width

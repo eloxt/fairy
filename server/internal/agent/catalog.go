@@ -809,6 +809,45 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 			d.ActionLabel = "删除了定时提醒"
 			d.CapsuleMode = CapsuleModeHidden
 		}
+	case "email_list_folders", "email_search", "email_read", "email_download_attachment", "email_send":
+		d.AlwaysLoaded = false
+		d.Source = ToolSourceBuiltinServer
+		d.SourceKey = "builtin:email"
+		d.DomainGroup = "Email"
+		switch def.Name {
+		case "email_list_folders":
+			d.DisplayLabel = "list email folders"
+			d.RunningLabel = "正在查看邮箱文件夹…"
+			d.ActionLabel = "查看了邮箱文件夹"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "folder", "mailbox", "inbox", "imap", "邮箱", "邮件", "文件夹", "收件箱"}
+		case "email_search":
+			d.DisplayLabel = "search emails"
+			d.RunningLabel = "正在检索邮件…"
+			d.ActionLabel = "检索了邮件"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "search", "inbox", "unread", "imap", "邮件", "邮箱", "搜索邮件", "查邮件", "未读"}
+		case "email_read":
+			d.DisplayLabel = "read email"
+			d.RunningLabel = "正在阅读邮件…"
+			d.ActionLabel = "阅读了邮件"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "read", "message", "body", "邮件", "阅读邮件", "查看邮件", "正文"}
+		case "email_download_attachment":
+			d.DisplayLabel = "download email attachment"
+			d.RunningLabel = "正在下载邮件附件…"
+			d.ActionLabel = "下载了邮件附件"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "attachment", "download", "file", "pdf", "邮件", "附件", "下载附件"}
+		case "email_send":
+			d.RiskLevel = RiskL2Write
+			d.RequiresApproval = true
+			d.DisplayLabel = "send email"
+			d.RunningLabel = "正在发送邮件…"
+			d.ActionLabel = "发送了邮件"
+			d.CapsuleMode = CapsuleModeApproval
+			d.SearchKeywords = []string{"email", "mail", "send", "reply", "compose", "smtp", "发邮件", "发送邮件", "回复邮件", "写邮件"}
+		}
 	default:
 		d.AlwaysLoaded = false
 		d.DisplayLabel = def.Name

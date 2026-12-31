@@ -35,7 +35,7 @@ public final class MessageRowView: NSView {
     public private(set) var contentConfigureCount: Int = 0
 
     // Internal test hooks.
-    var isHoverBarVisibleForTesting: Bool { !(hoverActionBar?.isHidden ?? true) }
+    var isHoverBarVisibleForTesting: Bool { isHovered && !(hoverActionBar?.isHidden ?? true) }
     var assistantBubbleViewForTesting: AssistantBubbleRowView? { assistantBubbleView }
     var userBubbleContainerForTesting: NSView? { userBubbleView?.containerForTesting }
     var userBubbleQuoteLabelForTesting: NSTextField? { userBubbleView?.quoteLabelForTesting }
@@ -61,6 +61,7 @@ public final class MessageRowView: NSView {
     private var cardsStackHost: NSHostingView<MessageRichCardsStackView>?
     private var retryButton: NSButton?
     private var hoverActionBar: HoverActionBarView?
+    private var hoverBarFadeGeneration: UInt64 = 0
     private var trackingArea: NSTrackingArea?
     private var bubbleFrameInRow: CGRect = .zero
 
@@ -129,6 +130,40 @@ public final class MessageRowView: NSView {
         updateHoverBarVisibilityAndPosition()
     }
 
+    /// Subtle `0.20s` live entrance (`translateY(6pt -> 0) + alpha(0 -> 1)`) for newly sent/received
+    /// messages. Never invoked on bot switch, initial history hydration, or `before_seq` pagination.
+    public func animateLiveEntrance() {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.20
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+        let slide = CABasicAnimation(keyPath: "transform.translation.y")
+        slide.fromValue = 6.0
+        slide.toValue = 0.0
+        slide.duration = 0.20
+        slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+        layer.add(fade, forKey: "fairyLiveEntranceOpacity")
+        layer.add(slide, forKey: "fairyLiveEntranceSlide")
+    }
+
+    private static func resolvedColumnAndBubbleWidths(for containerWidth: CGFloat) -> (columnWidth: CGFloat, maxBubbleWidth: CGFloat) {
+        let horizontalMargin: CGFloat = containerWidth < 320 ? 24 : 40
+        let bubbleInset: CGFloat = containerWidth < 320 ? 20 : 48
+        let columnWidth = min(
+            MessageScrollController.readingColumnMaxWidth,
+            max(200, containerWidth - horizontalMargin)
+        )
+        let maxBubbleWidth = min(
+            AssistantBubbleRowView.maxBubbleWidth,
+            max(180, columnWidth - bubbleInset)
+        )
+        return (columnWidth, maxBubbleWidth)
+    }
+
     /// Configures the row only when message content/state or container width actually changed.
     /// Returns `true` if content or layout changed, `false` on a zero-work equality short-circuit.
     @discardableResult
@@ -139,7 +174,7 @@ public final class MessageRowView: NSView {
         isHighlighted: Bool,
         containerWidth: CGFloat
     ) -> Bool {
-        let clampedWidth = max(320, containerWidth)
+        let clampedWidth = max(240, containerWidth)
         let signature = RowRenderSignature(
             message: keyedMessage.message,
             displayContent: keyedMessage.displayContent,
@@ -176,11 +211,11 @@ public final class MessageRowView: NSView {
     }
 
     public func relayoutForWidth(_ width: CGFloat) {
-        containerWidth = max(320, width)
+        containerWidth = max(240, width)
         guard let km = keyedMessage else { return }
         let msg = km.message
 
-        let columnWidth = min(MessageScrollController.readingColumnMaxWidth, max(280, containerWidth - 40))
+        let (columnWidth, maxBubbleW) = Self.resolvedColumnAndBubbleWidths(for: containerWidth)
         let columnOriginX = floor((containerWidth - columnWidth) * 0.5)
         var cursorY: CGFloat = 0
 
@@ -197,7 +232,6 @@ public final class MessageRowView: NSView {
 
         if msg.role == .user {
             if let ub = userBubbleView {
-                let maxBubbleW = min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
                 ub.relayout(maxWidth: maxBubbleW)
                 let size = ub.measuredSize
                 let bx = columnOriginX + columnWidth - size.width
@@ -206,7 +240,6 @@ public final class MessageRowView: NSView {
                 cursorY += size.height
             }
         } else {
-            let maxBubbleW = min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
             if let ab = assistantBubbleView {
                 ab.relayout(maxWidth: maxBubbleW)
                 let size = ab.measuredSize
@@ -353,12 +386,12 @@ public final class MessageRowView: NSView {
                     addSubview(ab)
                     assistantBubbleView = ab
                 }
-                let columnWidth = min(MessageScrollController.readingColumnMaxWidth, max(280, containerWidth - 40))
+                let (_, maxBubbleW) = Self.resolvedColumnAndBubbleWidths(for: containerWidth)
                 ab.configure(
                     messageID: msg.id,
                     markdown: km.displayContent,
                     isStreaming: msg.status == .streaming,
-                    maxWidth: min(AssistantBubbleRowView.maxBubbleWidth, columnWidth - 48)
+                    maxWidth: maxBubbleW
                 ) { [weak self] in
                     guard let self else { return }
                     let oldHeight = self.measuredHeight
@@ -462,12 +495,31 @@ public final class MessageRowView: NSView {
               let km = keyedMessage,
               km.message.role != .systemEvent,
               bubbleFrameInRow.width > 0 else {
+            hoverBarFadeGeneration &+= 1
+            hoverActionBar?.alphaValue = 0
             hoverActionBar?.isHidden = true
             return
         }
 
+        let shouldAnimate = !FairyAccessibility.shouldReduceMotion && window != nil
         guard isHovered else {
-            bar.isHidden = true
+            hoverBarFadeGeneration &+= 1
+            let gen = hoverBarFadeGeneration
+            if shouldAnimate && !bar.isHidden {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    bar.animator().alphaValue = 0
+                } completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.hoverBarFadeGeneration == gen, !self.isHovered else { return }
+                        self.hoverActionBar?.isHidden = true
+                    }
+                }
+            } else {
+                bar.alphaValue = 0
+                bar.isHidden = true
+            }
             return
         }
 
@@ -491,9 +543,23 @@ public final class MessageRowView: NSView {
             isUserMessage: km.message.role == .user,
             containerWidth: containerWidth
         ) {
+            hoverBarFadeGeneration &+= 1
+            let wasHidden = bar.isHidden || bar.alphaValue < 0.05
             bar.frame = NSRect(origin: layout.origin, size: barSize)
             bar.isHidden = false
+            if wasHidden && shouldAnimate {
+                bar.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    bar.animator().alphaValue = 1
+                }
+            } else {
+                bar.alphaValue = 1
+            }
         } else {
+            hoverBarFadeGeneration &+= 1
+            bar.alphaValue = 0
             bar.isHidden = true
         }
     }
@@ -706,6 +772,18 @@ private final class HoverActionBarView: NSView {
         let copyTitle = l10n.localized("chat.action.copy")
         copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: copyTitle)
         copyButton.contentTintColor = FairyTheme.semanticSuccessNS
+
+        if !FairyAccessibility.shouldReduceMotion, window != nil {
+            copyButton.wantsLayer = true
+            if let btnLayer = copyButton.layer {
+                let bounce = CABasicAnimation(keyPath: "transform.scale")
+                bounce.fromValue = 0.85
+                bounce.toValue = 1.0
+                bounce.duration = 0.16
+                bounce.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                btnLayer.add(bounce, forKey: "fairyCopyCheckBounce")
+            }
+        }
 
         copyFeedbackTask?.cancel()
         copyFeedbackTask = Task { @MainActor [weak self] in

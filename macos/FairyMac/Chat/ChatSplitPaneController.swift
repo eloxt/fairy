@@ -40,6 +40,7 @@ public final class ChatSplitPaneController: NSViewController {
     private var lastAppliedRevision: UInt64 = UInt64.max
     private var lastAppliedLanguageRevision: UInt64 = UInt64.max
     private var isObservationActive: Bool = false
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     private var activeBot: BotDTO? {
         if let fixedBotID {
@@ -65,6 +66,12 @@ public final class ChatSplitPaneController: NSViewController {
         super.init(nibName: nil, bundle: nil)
     }
 
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -81,8 +88,20 @@ public final class ChatSplitPaneController: NSViewController {
         messageScrollController.view.autoresizingMask = [.width, .height]
         root.addSubview(messageScrollController.view)
 
-        // 1.5 Soft top gradient fade mask so scrolled text never bleeds harshly through the floating capsule.
+        // 1.5 Soft top gradient fade mask fallback (ONLY on macOS 14/15 or Reduce Transparency;
+        // macOS 26+ uses native Liquid Glass scroll edge effect).
         root.addSubview(topScrollFadeView)
+        updateTopScrollFadeVisibility()
+
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateTopScrollFadeVisibility()
+            }
+        }
 
         // 2. Titlebar drag & double-click zoom layer at top 44pt (left & right of centered capsule).
         root.addSubview(titlebarDragView)
@@ -343,6 +362,7 @@ public final class ChatSplitPaneController: NSViewController {
                     isStreaming: thread.isStreaming,
                     statusText: thread.activeStatusText,
                     hasMoreBefore: thread.hasMoreBefore,
+                    hasLoadedInitial: thread.hasLoadedInitial,
                     resetScrollToBottom: botChanged
                 )
             }
@@ -389,14 +409,24 @@ public final class ChatSplitPaneController: NSViewController {
         layoutOverlays()
     }
 
+    private func updateTopScrollFadeVisibility() {
+        if #available(macOS 26.0, *) {
+            // Native macOS 26+ Liquid Glass scroll edge replaces the handmade 56pt CAGradientLayer;
+            // retain a gentle fade only when Reduce Transparency disables native glass edge effects.
+            topScrollFadeView.isHidden = !FairyAccessibility.shouldReduceTransparency
+        } else {
+            topScrollFadeView.isHidden = false
+        }
+    }
+
     private func updateScrollToBottomBadge(for mode: ScrollAnchorMode) {
         switch mode {
         case .userDetached(let unread):
-            scrollToBottomButton.isHidden = false
             scrollToBottomButton.setUnreadCount(unread)
+            scrollToBottomButton.setFloatingVisible(true)
         default:
-            scrollToBottomButton.isHidden = true
             scrollToBottomButton.setUnreadCount(0)
+            scrollToBottomButton.setFloatingVisible(false)
         }
     }
 
@@ -405,21 +435,36 @@ public final class ChatSplitPaneController: NSViewController {
         let h = view.bounds.height
         guard w > 0, h > 0 else { return }
 
-        // Top 56pt soft fade mask above the scroll view so scrolling text dissolves cleanly behind the top capsule.
+        // Top 56pt soft fade mask fallback (hidden on macOS 26+ when Liquid Glass is active).
         topScrollFadeView.frame = NSRect(x: 0, y: 0, width: w, height: 56)
 
-        // Top 44pt native drag strip.
-        titlebarDragView.frame = NSRect(x: 0, y: 0, width: w, height: 44)
+        // Top 52pt native drag strip matching `.unified` toolbar titlebar band.
+        titlebarDragView.frame = NSRect(x: 0, y: 0, width: w, height: 52)
 
-        // Centered 34pt floating Bot capsule (top 10pt clearance).
+        // Centered 34pt floating Bot capsule at y = 9pt -> centerY = 26.0pt (aligns 1:1 with `.unified` traffic lights).
+        // In Popout mode (`fixedBotID != nil`, no sidebar), enforce `>= 88pt` leading clearance so the capsule
+        // never overlaps the green zoom traffic light even when a 520pt Popout window opens its inline Inspector.
         let pillSize = botCapsuleView.intrinsicContentSize
-        let pillW = min(max(120, pillSize.width), max(120, w - 96))
-        let pillX = floor((w - pillW) * 0.5)
-        botCapsuleView.frame = NSRect(x: pillX, y: 10, width: pillW, height: 34)
+        let pillW: CGFloat
+        let pillX: CGFloat
+        if fixedBotID != nil {
+            let leadingClearance: CGFloat = 88
+            let trailingMargin: CGFloat = 16
+            let maxPillW = max(118, w - leadingClearance - trailingMargin)
+            pillW = min(max(118, pillSize.width), maxPillW)
+            let centeredX = floor((w - pillW) * 0.5)
+            let maxPillX = max(leadingClearance, w - trailingMargin - pillW)
+            pillX = min(max(leadingClearance, centeredX), maxPillX)
+        } else {
+            let maxPillW = max(118, w - 48)
+            pillW = min(max(118, pillSize.width), maxPillW)
+            pillX = floor((w - pillW) * 0.5)
+        }
+        botCapsuleView.frame = NSRect(x: pillX, y: 9, width: pillW, height: 34)
 
         // In-Chat Find capsule directly below top Bot capsule (10pt vertical clearance).
-        let findW: CGFloat = 320
-        findBarController.view.frame = NSRect(x: floor((w - findW) * 0.5), y: 54, width: findW, height: 34)
+        let findW = min(320, max(200, w - 32))
+        findBarController.view.frame = NSRect(x: floor((w - findW) * 0.5), y: 53, width: findW, height: 34)
 
         // Bottom Composer Dock.
         let compH = composerView.currentTotalHeight
@@ -518,17 +563,19 @@ private final class FloatingTitlebarDragView: NSView {
     }
 }
 
-/// UI&UX Q2 signed top centered `34pt` floating Bot capsule:
-/// - `NSVisualEffectView(.hudWindow)` + light ambient shadow (zero outer border, zero top highlight stroke)
-/// - Automatically falls back to solid surface when `ReduceTransparency` is enabled
-/// - Houses `22pt` static 3D avatar (`.topCapsule`) + `13.5pt Semibold` name; click toggles Inspector.
+/// UI&UX V2.1 top centered `34pt` floating Bot capsule (`y = 9pt`, `centerY = 26.0pt`):
+/// - macOS 26+: native `NSGlassEffectView(cornerRadius: 17)` (macOS 27 `effectIsInteractive = true`),
+///   zero opaque `0.84-0.86` backing plate, zero hard border, spring press micro-scale `0.97`
+/// - macOS 14/15: `NSVisualEffectView(.hudWindow)` + soft ambient shadow
+/// - Reduce Transparency: high-contrast pure neutral solid `surfaceElevatedNS`
+/// - Houses `22pt` static 3D avatar (`.topCapsule`) + `13.5pt Semibold` name (zero subtitle); click toggles Inspector.
 @MainActor
 private final class FloatingBotCapsuleView: NSView {
     var onTapped: (() -> Void)?
 
     private let solidSurfaceView = NSView()
     private let effectView = NSVisualEffectView()
-    private let tintBackingView = NSView()
+    private var glassEffectView: NSView?
     private let contentHost = NSHostingView(rootView: CapsulePillContent(bot: nil, fallbackTitle: "Fairy"))
     private var cachedWidth: CGFloat = 144
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
@@ -567,13 +614,21 @@ private final class FloatingBotCapsuleView: NSView {
         effectView.autoresizingMask = [.width, .height]
         solidSurfaceView.addSubview(effectView)
 
-        tintBackingView.wantsLayer = true
-        tintBackingView.autoresizingMask = [.width, .height]
-        solidSurfaceView.addSubview(tintBackingView)
-
         contentHost.safeAreaRegions = []
         contentHost.autoresizingMask = [.width, .height]
         solidSurfaceView.addSubview(contentHost)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = 17
+            glass.style = .regular
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            glass.autoresizingMask = [.width, .height]
+            solidSurfaceView.addSubview(glass)
+            self.glassEffectView = glass
+        }
 
         accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
@@ -603,8 +658,12 @@ private final class FloatingBotCapsuleView: NSView {
         super.layout()
         solidSurfaceView.frame = bounds
         effectView.frame = solidSurfaceView.bounds
-        tintBackingView.frame = solidSurfaceView.bounds
-        contentHost.frame = solidSurfaceView.bounds
+        glassEffectView?.frame = solidSurfaceView.bounds
+        if let glass = glassEffectView, !glass.isHidden {
+            contentHost.frame = glass.bounds
+        } else {
+            contentHost.frame = solidSurfaceView.bounds
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -613,7 +672,48 @@ private final class FloatingBotCapsuleView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        onTapped?()
+        animatePressScale(pressed: true)
+        guard let window else {
+            animatePressScale(pressed: false)
+            onTapped?()
+            return
+        }
+        // Track until mouseUp so press micro-scale springs back naturally.
+        var inside = true
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let local = convert(next.locationInWindow, from: nil)
+            inside = bounds.contains(local)
+            if next.type == .leftMouseUp {
+                break
+            }
+        }
+        animatePressScale(pressed: false)
+        if inside {
+            onTapped?()
+        }
+    }
+
+    private func animatePressScale(pressed: Bool) {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        let anchorBounds = bounds
+        let target: CATransform3D
+        if pressed {
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, anchorBounds.midX, anchorBounds.midY, 0)
+            t = CATransform3DScale(t, 0.97, 0.97, 1.0)
+            t = CATransform3DTranslate(t, -anchorBounds.midX, -anchorBounds.midY, 0)
+            target = t
+        } else {
+            target = CATransform3DIdentity
+        }
+        let anim = CASpringAnimation(keyPath: "transform")
+        anim.fromValue = layer.presentation()?.transform ?? layer.transform
+        anim.toValue = target
+        anim.damping = 18
+        anim.stiffness = 380
+        anim.duration = pressed ? 0.12 : 0.22
+        layer.transform = target
+        layer.add(anim, forKey: "pressScale")
     }
 
     func configure(bot: BotDTO?, fallbackTitle: String) {
@@ -630,23 +730,45 @@ private final class FloatingBotCapsuleView: NSView {
             let reduceTrans = FairyAccessibility.shouldReduceTransparency
             let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
 
-            effectView.isHidden = reduceTrans
-            effectView.state = reduceTrans ? .inactive : .active
-            solidSurfaceView.layer?.backgroundColor = reduceTrans
-                ? FairyTheme.surfaceElevatedNS.cgColor
-                : NSColor.clear.cgColor
-            tintBackingView.isHidden = reduceTrans
-            tintBackingView.layer?.backgroundColor = FairyTheme.surfaceElevatedNS
-                .withAlphaComponent(isDark ? 0.84 : 0.86)
-                .cgColor
-            solidSurfaceView.layer?.borderWidth = 0
-            solidSurfaceView.layer?.borderColor = nil
+            if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
+                effectView.isHidden = true
+                effectView.state = .inactive
+                glass.isHidden = false
+                glass.cornerRadius = 17
+                glass.tintColor = nil
+                if glass.contentView !== contentHost {
+                    contentHost.removeFromSuperview()
+                    glass.contentView = contentHost
+                }
+                solidSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                solidSurfaceView.layer?.borderWidth = 0
+                solidSurfaceView.layer?.borderColor = nil
+                self.shadow = nil
+            } else {
+                if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                    if glass.contentView === contentHost {
+                        glass.contentView = nil
+                    }
+                    glass.isHidden = true
+                }
+                if contentHost.superview !== solidSurfaceView {
+                    solidSurfaceView.addSubview(contentHost)
+                }
+                effectView.isHidden = reduceTrans
+                effectView.state = reduceTrans ? .inactive : .active
+                solidSurfaceView.layer?.backgroundColor = reduceTrans
+                    ? FairyTheme.surfaceElevatedNS.cgColor
+                    : NSColor.clear.cgColor
+                solidSurfaceView.layer?.borderWidth = 0
+                solidSurfaceView.layer?.borderColor = nil
 
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.08)
-            shadow.shadowBlurRadius = isDark ? 12 : 10
-            shadow.shadowOffset = NSSize(width: 0, height: -2)
-            self.shadow = shadow
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.08)
+                shadow.shadowBlurRadius = isDark ? 12 : 10
+                shadow.shadowOffset = NSSize(width: 0, height: -2)
+                self.shadow = shadow
+            }
+            needsLayout = true
         }
     }
 }
@@ -678,13 +800,19 @@ private struct CapsulePillContent: View {
 }
 
 /// Floating `36x36pt` circular scroll-to-bottom button with optional unread badge.
+/// Upgrades to `NSGlassEffectView(cornerRadius: 18)` on macOS 26+ (removing opaque backing)
+/// and animates visibility with `0.18s` spring (`scale 0.86 -> 1.0 + alpha 0 -> 1`).
 @MainActor
 private final class ScrollToBottomFloatingButton: NSView {
     var onTapped: (() -> Void)?
 
     private let effectView = NSVisualEffectView()
+    private var glassEffectView: NSView?
     private let button = NSButton()
     private let badgeLabel = NSTextField(labelWithString: "")
+    private var targetVisible: Bool = false
+    private var visibilityGeneration: UInt64 = 0
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: 36, height: 36))
@@ -699,6 +827,17 @@ private final class ScrollToBottomFloatingButton: NSView {
         effectView.layer?.masksToBounds = true
         effectView.frame = NSRect(x: 0, y: 0, width: 36, height: 36)
         addSubview(effectView)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 36, height: 36))
+            glass.cornerRadius = 18
+            glass.style = .regular
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            addSubview(glass)
+            self.glassEffectView = glass
+        }
 
         button.isBordered = false
         button.wantsLayer = true
@@ -720,7 +859,23 @@ private final class ScrollToBottomFloatingButton: NSView {
         badgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
         addSubview(badgeLabel)
 
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyColors()
+            }
+        }
+
         applyColors()
+    }
+
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     @available(*, unavailable)
@@ -731,6 +886,79 @@ private final class ScrollToBottomFloatingButton: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyColors()
+    }
+
+    func setFloatingVisible(_ visible: Bool) {
+        guard visible != targetVisible || (visible && isHidden) || (!visible && !isHidden) else {
+            return
+        }
+        targetVisible = visible
+        visibilityGeneration &+= 1
+        let gen = visibilityGeneration
+        let shouldAnimate = !FairyAccessibility.shouldReduceMotion && window != nil
+
+        if visible {
+            isHidden = false
+            if shouldAnimate, let layer {
+                let scaleDown = centeredScaleTransform(0.86)
+                layer.removeAllAnimations()
+                alphaValue = 0
+                layer.transform = scaleDown
+                let spring = CASpringAnimation(keyPath: "transform")
+                spring.fromValue = scaleDown
+                spring.toValue = CATransform3DIdentity
+                spring.damping = 18
+                spring.stiffness = 340
+                spring.duration = 0.18
+                layer.transform = CATransform3DIdentity
+                layer.add(spring, forKey: "floatingEntranceScale")
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.18
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    animator().alphaValue = 1
+                }
+            } else {
+                layer?.transform = CATransform3DIdentity
+                alphaValue = 1
+            }
+        } else {
+            if shouldAnimate, let layer {
+                let scaleDown = centeredScaleTransform(0.86)
+                let spring = CABasicAnimation(keyPath: "transform")
+                spring.fromValue = layer.presentation()?.transform ?? layer.transform
+                spring.toValue = scaleDown
+                spring.duration = 0.16
+                spring.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                layer.transform = scaleDown
+                layer.add(spring, forKey: "floatingExitScale")
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                    animator().alphaValue = 0
+                } completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.visibilityGeneration == gen, !self.targetVisible else { return }
+                        self.isHidden = true
+                        self.layer?.transform = CATransform3DIdentity
+                        self.alphaValue = 1
+                    }
+                }
+            } else {
+                layer?.transform = CATransform3DIdentity
+                alphaValue = 1
+                isHidden = true
+            }
+        }
+    }
+
+    private func centeredScaleTransform(_ scale: CGFloat) -> CATransform3D {
+        let midX = bounds.width > 0 ? bounds.midX : 18
+        let midY = bounds.height > 0 ? bounds.midY : 18
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, midX, midY, 0)
+        t = CATransform3DScale(t, scale, scale, 1.0)
+        t = CATransform3DTranslate(t, -midX, -midY, 0)
+        return t
     }
 
     func setUnreadCount(_ count: Int) {
@@ -749,23 +977,53 @@ private final class ScrollToBottomFloatingButton: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let reduceTrans = FairyAccessibility.shouldReduceTransparency
             let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
-            effectView.isHidden = reduceTrans
-            effectView.state = reduceTrans ? .inactive : .active
-            button.layer?.backgroundColor = (
-                reduceTrans
-                    ? FairyTheme.surfaceElevatedNS
-                    : FairyTheme.surfaceElevatedNS.withAlphaComponent(isDark ? 0.80 : 0.84)
-            ).cgColor
-            button.layer?.borderWidth = 0
-            button.layer?.borderColor = nil
+
+            button.contentTintColor = FairyTheme.inkPrimaryNS
             badgeLabel.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
             badgeLabel.textColor = FairyTheme.accentTextNS
 
-            let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.10)
-            shadow.shadowBlurRadius = 10
-            shadow.shadowOffset = NSSize(width: 0, height: -2)
-            self.shadow = shadow
+            if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
+                effectView.isHidden = true
+                effectView.state = .inactive
+                glass.isHidden = false
+                glass.cornerRadius = 18
+                glass.tintColor = nil
+                if glass.contentView !== button {
+                    button.removeFromSuperview()
+                    button.frame = glass.bounds
+                    glass.contentView = button
+                }
+                button.layer?.backgroundColor = NSColor.clear.cgColor
+                button.layer?.borderWidth = 0
+                button.layer?.borderColor = nil
+                self.shadow = nil
+            } else {
+                if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                    if glass.contentView === button {
+                        glass.contentView = nil
+                    }
+                    glass.isHidden = true
+                }
+                if button.superview !== self {
+                    button.frame = NSRect(x: 0, y: 0, width: 36, height: 36)
+                    addSubview(button, positioned: .below, relativeTo: badgeLabel)
+                }
+                effectView.isHidden = reduceTrans
+                effectView.state = reduceTrans ? .inactive : .active
+                button.layer?.backgroundColor = (
+                    reduceTrans
+                        ? FairyTheme.surfaceElevatedNS
+                        : NSColor.clear
+                ).cgColor
+                button.layer?.borderWidth = 0
+                button.layer?.borderColor = nil
+
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.10)
+                shadow.shadowBlurRadius = 10
+                shadow.shadowOffset = NSSize(width: 0, height: -2)
+                self.shadow = shadow
+            }
         }
     }
 

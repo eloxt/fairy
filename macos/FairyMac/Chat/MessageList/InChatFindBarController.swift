@@ -38,6 +38,7 @@ public final class InChatFindBarController: NSViewController {
     public var onDismiss: (() -> Void)?
 
     private var hostingController: NSHostingController<InChatFindCapsuleView>?
+    private var visibilityGeneration: UInt64 = 0
 
     public init(session: AppSessionController) {
         self.session = session
@@ -63,23 +64,62 @@ public final class InChatFindBarController: NSViewController {
         host.safeAreaRegions = []
         self.hostingController = host
         self.view = host.view
+        self.view.wantsLayer = true
         self.view.isHidden = true
     }
 
     public func present() {
+        visibilityGeneration &+= 1
+        let wasHidden = view.isHidden
         state.isVisible = true
         state.focusNonce &+= 1
         view.isHidden = false
+        if wasHidden && !FairyAccessibility.shouldReduceMotion && view.window != nil {
+            view.alphaValue = 0
+            view.layer?.transform = CATransform3DMakeTranslation(0, -6, 0)
+            let slide = CABasicAnimation(keyPath: "transform")
+            slide.fromValue = CATransform3DMakeTranslation(0, -6, 0)
+            slide.toValue = CATransform3DIdentity
+            slide.duration = 0.20
+            slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            view.layer?.transform = CATransform3DIdentity
+            view.layer?.add(slide, forKey: "findBarPresent")
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.20
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                view.animator().alphaValue = 1
+            }
+        } else {
+            view.layer?.transform = CATransform3DIdentity
+            view.alphaValue = 1
+        }
         if !state.query.isEmpty {
             handleQueryChanged(state.query)
         }
     }
 
     public func dismiss() {
+        visibilityGeneration &+= 1
+        let gen = visibilityGeneration
         state.isVisible = false
         state.matchedRowKeys = []
         state.currentMatchIndex = 0
-        view.isHidden = true
+        if !view.isHidden && !FairyAccessibility.shouldReduceMotion && view.window != nil {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+                view.animator().alphaValue = 0
+            } completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.visibilityGeneration == gen, !self.state.isVisible else { return }
+                    self.view.isHidden = true
+                    self.view.alphaValue = 1
+                }
+            }
+        } else {
+            view.alphaValue = 1
+            view.isHidden = true
+        }
         onDismiss?()
     }
 
@@ -169,26 +209,52 @@ private struct InChatFindCapsuleView: View {
             .keyboardShortcut(.escape, modifiers: [])
         }
         .padding(.horizontal, 12)
-        .frame(width: 320, height: 34)
-        .background(InChatFindGlassBackdrop())
-        .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-        .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
+        .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
+        .modifier(InChatFindSurfaceChromeModifier())
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }
 }
 
-/// Native `.hudWindow` material backdrop with automatic `Reduce Transparency` solid fallback,
-/// matching `FloatingBotCapsuleView`.
-private struct InChatFindGlassBackdrop: View {
+/// Applies native Liquid Glass (`NSGlassEffectView`, r17) without redundant `clipShape` or outer shadow
+/// on macOS 26+ (preserving glass edge highlights and avoiding double shadows), while keeping
+/// rounded clip + ambient shadow on macOS 14/15 `.hudWindow` and Reduce Transparency solid fallback.
+private struct InChatFindSurfaceChromeModifier: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    var body: some View {
-        if reduceTransparency || FairyAccessibility.shouldReduceTransparency {
-            FairyTheme.surfaceElevated
+    func body(content: Content) -> some View {
+        if !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            if #available(macOS 26.0, *) {
+                content
+                    .background(InChatFindLiquidGlassRepresentable())
+            } else {
+                content
+                    .background(InChatFindHUDVisualEffectRepresentable())
+                    .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
+            }
         } else {
-            InChatFindHUDVisualEffectRepresentable()
+            content
+                .background(FairyTheme.surfaceElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
         }
+    }
+}
+
+@available(macOS 26.0, *)
+private struct InChatFindLiquidGlassRepresentable: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSGlassEffectView {
+        let view = NSGlassEffectView()
+        view.cornerRadius = 17
+        view.style = .regular
+        view.contentView = NSView()
+        return view
+    }
+
+    func updateNSView(_ nsView: NSGlassEffectView, context: Context) {
+        nsView.cornerRadius = 17
+        nsView.style = .regular
     }
 }
 

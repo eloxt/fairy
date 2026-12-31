@@ -751,7 +751,7 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	if opts.RememberForTurnScope == protocol.RememberForTurnScopeSameTool &&
 		completedRow.RiskLevel != protocol.ToolApprovalRiskDestructive &&
 		completedRow.Source != protocol.ToolApprovalSourceScheduled &&
-		completedRow.ToolName != "shell_exec" &&
+		!protocol.ToolDisallowsRememberForTurn(completedRow.ToolName) &&
 		finalStatus == protocol.ToolApprovalSucceeded {
 		allowedTurnToolID = completedRow.ToolName
 		rememberedApprovalIDs = map[string]string{

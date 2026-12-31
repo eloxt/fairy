@@ -659,10 +659,10 @@ final class V401LiveUXFixesTests: XCTestCase {
 
         splitVC.toggleInspector()
         splitVC.toggleSidebar()
-        splitVC.handleContainerWidthChanged(960) // Crosses < 1080pt mid-animation
+        splitVC.handleContainerWidthChanged(960) // V4.2.1 pure inline Inspector stays open at 960pt (92 + 340 + 300 <= 960)
         pumpRunLoop(0.32)
         XCTAssertEqual(splitVC.programmaticSplitUpdateDepthForTesting, 0)
-        XCTAssertTrue(splitVC.isInspectorItemCollapsedForTesting)
+        XCTAssertFalse(splitVC.isInspectorItemCollapsedForTesting)
         XCTAssertTrue(splitVC.layoutModel.isSidebarNarrow)
         splitWindow.close()
 

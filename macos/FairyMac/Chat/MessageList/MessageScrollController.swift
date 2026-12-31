@@ -397,6 +397,9 @@ public final class MessageScrollController: NSViewController {
     private var offscreenReflowQueue: [String] = []
     private var offscreenReflowTask: Task<Void, Never>?
     private var pendingLoadOlderTriggered: Bool = false
+    private var hasPopulatedCurrentBot: Bool = false
+    private var shimmerFadeGeneration: UInt64 = 0
+    public private(set) var liveEntranceAnimationCountForTesting: Int = 0
     public private(set) var highlightedRowKey: String?
     public private(set) var hoveredRowKey: String?
     private var highlightGeneration: UInt64 = 0
@@ -407,6 +410,9 @@ public final class MessageScrollController: NSViewController {
     private nonisolated(unsafe) var windowResignKeyObserver: NSObjectProtocol?
 
     var clipViewForTesting: NSClipView { clipView }
+    var isShimmerTailHiddenForTesting: Bool { shimmerTailView?.isHidden ?? true }
+    var shimmerTailAlphaForTesting: CGFloat { shimmerTailView?.alphaValue ?? 0 }
+    var documentHeightForTesting: CGFloat { documentView.frame.height }
 
     public init(
         session: AppSessionController,
@@ -488,7 +494,7 @@ public final class MessageScrollController: NSViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         scrollView.contentInsets = NSEdgeInsets(top: topContentInset, left: 0, bottom: bottomContentInset, right: 0)
-        relayoutFramesOnly(containerWidth: max(320, scrollView.contentSize.width))
+        relayoutFramesOnly(containerWidth: max(240, scrollView.contentSize.width))
         if anchorStateMachine.completeResizeOrInsetTransition() {
             scrollToBottomImmediately()
         }
@@ -530,11 +536,19 @@ public final class MessageScrollController: NSViewController {
         isStreaming: Bool,
         statusText: String?,
         hasMoreBefore: Bool,
+        hasLoadedInitial: Bool = true,
         resetScrollToBottom: Bool = false
     ) {
         let botChanged = currentBot?.id != bot?.id
         let previousCount = currentMessages.count
         let previousLastKey = currentMessages.last?.id
+        let previousKeys = Set(currentMessages.map(\.id))
+        let wasPrependingHistory: Bool
+        if case .prependingHistory = anchorStateMachine.mode {
+            wasPrependingHistory = true
+        } else {
+            wasPrependingHistory = false
+        }
 
         currentBot = bot
         currentMessages = messages
@@ -544,6 +558,7 @@ public final class MessageScrollController: NSViewController {
         pendingLoadOlderTriggered = false
 
         if botChanged {
+            hasPopulatedCurrentBot = false
             clearHoverState()
             for row in retainedRows.values {
                 row.removeFromSuperview()
@@ -570,10 +585,11 @@ public final class MessageScrollController: NSViewController {
             retainedRows.removeValue(forKey: key)
         }
 
-        let viewportWidth = max(320, scrollView.contentSize.width)
+        let viewportWidth = max(240, scrollView.contentSize.width)
         let widthChanged = abs(viewportWidth - lastKnownWidth) > 0.5
         lastKnownWidth = viewportWidth
         let bubbleColor = bot?.normalizedColor ?? .graphite
+        var newlyInsertedLiveRows: [MessageRowView] = []
 
         for (index, keyed) in messages.enumerated() {
             let showRetry = shouldShowGroupRetry(at: index, in: messages)
@@ -595,6 +611,9 @@ public final class MessageScrollController: NSViewController {
                 }
                 retainedRows[keyed.id] = row
                 documentView.addSubview(row)
+                if !botChanged && hasPopulatedCurrentBot && !wasPrependingHistory && !previousKeys.contains(keyed.id) {
+                    newlyInsertedLiveRows.append(row)
+                }
             }
 
             _ = row.configure(
@@ -606,11 +625,30 @@ public final class MessageScrollController: NSViewController {
             )
         }
 
-        updateShimmerTail(bot: bot, isStreaming: isStreaming, statusText: statusText)
+        updateShimmerTail(bot: bot, isStreaming: isStreaming, statusText: statusText, immediate: botChanged)
         if widthChanged {
             relayoutAllRows(containerWidth: viewportWidth)
         } else {
             relayoutFramesOnly(containerWidth: viewportWidth)
+        }
+
+        // Subtle live bubble entrance ONLY for newly appended live messages (<= 2 rows);
+        // strictly ZERO animation on bot switch, initial history hydration, or before_seq pagination.
+        if !botChanged
+            && hasPopulatedCurrentBot
+            && !wasPrependingHistory
+            && !newlyInsertedLiveRows.isEmpty
+            && newlyInsertedLiveRows.count <= 2
+            && !FairyAccessibility.shouldReduceMotion
+            && scrollView.window != nil
+        {
+            for row in newlyInsertedLiveRows {
+                row.animateLiveEntrance()
+            }
+            liveEntranceAnimationCountForTesting += newlyInsertedLiveRows.count
+        }
+        if !messages.isEmpty || hasLoadedInitial {
+            hasPopulatedCurrentBot = true
         }
 
         // Post-layout scroll anchoring.
@@ -855,7 +893,7 @@ public final class MessageScrollController: NSViewController {
     }
 
     private func handleAsyncRowHeightChanged() {
-        let width = max(320, scrollView.contentSize.width)
+        let width = max(240, scrollView.contentSize.width)
         let wasPinned = anchorStateMachine.isPinnedToBottom
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -996,22 +1034,67 @@ public final class MessageScrollController: NSViewController {
         documentView.frame = NSRect(x: 0, y: 0, width: containerWidth, height: max(cursorY, clipView.bounds.height - topContentInset - bottomContentInset))
     }
 
-    private func updateShimmerTail(bot: BotDTO?, isStreaming: Bool, statusText: String?) {
+    private func updateShimmerTail(bot: BotDTO?, isStreaming: Bool, statusText: String?, immediate: Bool = false) {
         let shouldShow = isStreaming || (statusText != nil && !(statusText?.isEmpty ?? true))
+        let shouldAnimate = !immediate && !FairyAccessibility.shouldReduceMotion && scrollView.window != nil
         if shouldShow {
+            shimmerFadeGeneration &+= 1
+            let wasHidden: Bool
             if shimmerTailView == nil {
                 let tail = ShimmerStatusTailView(session: session)
+                tail.wantsLayer = true
+                tail.isHidden = true
+                tail.alphaValue = 0
                 documentView.addSubview(tail)
                 shimmerTailView = tail
+                wasHidden = true
+            } else {
+                wasHidden = shimmerTailView?.isHidden ?? true
             }
-            shimmerTailView?.isHidden = false
             shimmerTailView?.configure(
                 shape: bot?.normalizedShape ?? .clover,
                 color: bot?.normalizedColor ?? .graphite,
                 statusText: statusText
             )
-        } else {
-            shimmerTailView?.isHidden = true
+            shimmerTailView?.isHidden = false
+            if wasHidden && shouldAnimate {
+                shimmerTailView?.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    shimmerTailView?.animator().alphaValue = 1
+                }
+            } else {
+                shimmerTailView?.alphaValue = 1
+            }
+        } else if let tail = shimmerTailView, !tail.isHidden {
+            shimmerFadeGeneration &+= 1
+            let gen = shimmerFadeGeneration
+            if shouldAnimate {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    tail.animator().alphaValue = 0
+                } completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.shimmerFadeGeneration == gen else { return }
+                        self.shimmerTailView?.isHidden = true
+                        let width = max(240, self.scrollView.contentSize.width)
+                        let wasPinned = self.anchorStateMachine.isPinnedToBottom
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        self.relayoutFramesOnly(containerWidth: width)
+                        if wasPinned {
+                            self.scrollToBottomImmediately()
+                        }
+                        CATransaction.commit()
+                        self.updateHoverClampingForVisibleRows()
+                    }
+                }
+            } else {
+                tail.alphaValue = 0
+                tail.isHidden = true
+            }
         }
     }
 

@@ -18,15 +18,21 @@ public protocol MainWorkspaceWindowPresenting: AnyObject {
 }
 
 /// Pure AppKit three-column main window controller replacing `PlaceholderMainWindowController`.
-/// - `NSWindow`: full-size content view, transparent hidden titlebar, `minSize = 760x600`,
+/// - `NSWindow`: full-size content view, transparent hidden titlebar with `.unified` `NSToolbar`
+///   (placing macOS 26/27 traffic lights at native `(19, 19) / centerY 26.0pt` and hosting sidebar
+///   `🔍` / `+` buttons inside native Liquid Glass toolbar chrome), `minSize = 760x600`,
 ///   initial default `1180x760` centered once on first presentation, `tabbingMode = .disallowed`.
 /// - Resident close protection: `windowShouldClose(_:)` calls `window.orderOut(nil)` and returns `false`
 ///   so only `Cmd+Q` exits the app.
 @MainActor
-public final class MainWindowController: NSWindowController, NSWindowDelegate, MainWorkspaceWindowPresenting {
+public final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, MainWorkspaceWindowPresenting {
     public static let defaultWindowSize = NSSize(width: 1180, height: 760)
     public static let minimumWindowSize = NSSize(width: 760, height: 600)
     public static let windowFrameAutosaveName = "com.eloxt.fairy.mainWindow.frame"
+
+    public static let toolbarIdentifier = NSToolbar.Identifier("com.eloxt.fairy.main.toolbar")
+    public static let searchToolbarItemIdentifier = NSToolbarItem.Identifier("com.eloxt.fairy.main.toolbar.search")
+    public static let newAssistantToolbarItemIdentifier = NSToolbarItem.Identifier("com.eloxt.fairy.main.toolbar.newAssistant")
 
     public let session: AppSessionController
     public let workspaceStore: WorkspaceStore
@@ -41,6 +47,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
     private var hasPresentedOnce: Bool = false
     private let restoredSavedFrame: Bool
     private nonisolated(unsafe) var languageObserverID: UUID?
+    private var isShowingSidebarToolbarActions: Bool = true
+    private var searchToolbarItem: NSToolbarItem?
+    private var newAssistantToolbarItem: NSToolbarItem?
+
+    var toolbarItemIdentifiersForTesting: [NSToolbarItem.Identifier] {
+        window?.toolbar?.items.map(\.itemIdentifier) ?? []
+    }
 
     public init(
         session: AppSessionController,
@@ -57,7 +70,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
             defaults: defaults
         )
 
-        let window = MainEscapeAwareWindow(
+        let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultWindowSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -66,9 +79,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
         window.title = session.languageCoordinator.localized("window.main.title")
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
         window.isMovableByWindowBackground = false
         window.tabbingMode = .disallowed
-        window.minSize = Self.minimumWindowSize
         window.backgroundColor = FairyTheme.surfaceCanvasNS
         window.isReleasedWhenClosed = false
         window.contentViewController = splitViewController
@@ -83,15 +97,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
 
         super.init(window: window)
         window.delegate = self
-        window.onEscapeKey = { [weak self] in
-            guard let self, let window = self.window, window.attachedSheet == nil else { return false }
-            if self.splitViewController.inspectorPresentationMode == .overlayDrawer {
-                self.splitViewController.setInspectorOpen(false)
-                return true
-            }
-            return false
-        }
 
+        self.isShowingSidebarToolbarActions = !splitViewController.layoutModel.isSidebarNarrow
+        window.toolbar = makeToolbar()
+        applyCalibratedMinSize(to: window)
+
+        splitViewController.onSidebarNarrowStateChanged = { [weak self] isNarrow in
+            self?.syncSidebarToolbarActions(isNarrow: isNarrow)
+        }
         splitViewController.onRequestNewAssistant = { [weak self] in
             self?.openNewAssistantSheet()
         }
@@ -109,7 +122,9 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
         }
 
         languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
-            self?.window?.title = l10n.localized("window.main.title")
+            guard let self else { return }
+            self.window?.title = l10n.localized("window.main.title")
+            self.refreshToolbarLocalization(l10n: l10n)
         }
     }
 
@@ -186,6 +201,127 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
         }
     }
 
+    // MARK: - NSToolbarDelegate (Unified Sidebar Liquid Glass Chrome)
+
+    public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        if isShowingSidebarToolbarActions {
+            return [
+                .flexibleSpace,
+                Self.searchToolbarItemIdentifier,
+                Self.newAssistantToolbarItemIdentifier,
+                .sidebarTrackingSeparator,
+            ]
+        }
+        return [
+            .sidebarTrackingSeparator,
+        ]
+    }
+
+    public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [
+            .flexibleSpace,
+            Self.searchToolbarItemIdentifier,
+            Self.newAssistantToolbarItemIdentifier,
+            .sidebarTrackingSeparator,
+        ]
+    }
+
+    public func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        let l10n = session.languageCoordinator
+        switch itemIdentifier {
+        case Self.searchToolbarItemIdentifier:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            let label = l10n.localized("sidebar.search_tooltip")
+            item.label = label
+            item.paletteLabel = label
+            item.toolTip = label
+            item.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: label)
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(handleToolbarSearch)
+            searchToolbarItem = item
+            return item
+
+        case Self.newAssistantToolbarItemIdentifier:
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            let label = l10n.localized("sidebar.new_assistant_tooltip")
+            item.label = label
+            item.paletteLabel = label
+            item.toolTip = label
+            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: label)
+            item.isBordered = true
+            item.target = self
+            item.action = #selector(handleToolbarNewAssistant)
+            newAssistantToolbarItem = item
+            return item
+
+        default:
+            return nil
+        }
+    }
+
+    private func makeToolbar() -> NSToolbar {
+        let toolbar = NSToolbar(identifier: Self.toolbarIdentifier)
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.showsBaselineSeparator = false
+        return toolbar
+    }
+
+    private func applyCalibratedMinSize(to window: NSWindow) {
+        window.minSize = Self.minimumWindowSize
+        let delta = window.minSize.height - Self.minimumWindowSize.height
+        if delta != 0 {
+            window.minSize = NSSize(
+                width: Self.minimumWindowSize.width,
+                height: max(0, Self.minimumWindowSize.height - delta)
+            )
+        }
+    }
+
+    private func syncSidebarToolbarActions(isNarrow: Bool) {
+        let shouldShow = !isNarrow
+        guard shouldShow != isShowingSidebarToolbarActions else { return }
+        isShowingSidebarToolbarActions = shouldShow
+        if !shouldShow {
+            searchToolbarItem = nil
+            newAssistantToolbarItem = nil
+        }
+        guard let window else { return }
+        // Rebuilding a fresh NSToolbar avoids AppKit macOS 26/27 `_currentItems` index
+        // desynchronization when dynamically removing items around `.sidebarTrackingSeparator`.
+        window.toolbar = makeToolbar()
+        applyCalibratedMinSize(to: window)
+    }
+
+    private func refreshToolbarLocalization(l10n: LanguageCoordinator) {
+        let searchLabel = l10n.localized("sidebar.search_tooltip")
+        searchToolbarItem?.label = searchLabel
+        searchToolbarItem?.paletteLabel = searchLabel
+        searchToolbarItem?.toolTip = searchLabel
+        searchToolbarItem?.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: searchLabel)
+
+        let newLabel = l10n.localized("sidebar.new_assistant_tooltip")
+        newAssistantToolbarItem?.label = newLabel
+        newAssistantToolbarItem?.paletteLabel = newLabel
+        newAssistantToolbarItem?.toolTip = newLabel
+        newAssistantToolbarItem?.image = NSImage(systemSymbolName: "plus", accessibilityDescription: newLabel)
+    }
+
+    @objc private func handleToolbarSearch() {
+        openSpotlightSearch()
+    }
+
+    @objc private func handleToolbarNewAssistant() {
+        openNewAssistantSheet()
+    }
+
     // MARK: - NSWindowDelegate (Resident Close Protection)
 
     public func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -196,19 +332,5 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
     public func windowDidResize(_ notification: Notification) {
         guard let window else { return }
         splitViewController.handleWindowDidResize(window.frame)
-    }
-}
-
-/// Main window subclass that consumes `Esc` solely to dismiss the Inspector overlay drawer
-/// without interfering with In-Chat Find or other existing responder-chain `Esc` handlers.
-@MainActor
-private final class MainEscapeAwareWindow: NSWindow {
-    var onEscapeKey: (() -> Bool)?
-
-    override func cancelOperation(_ sender: Any?) {
-        if onEscapeKey?() == true {
-            return
-        }
-        super.cancelOperation(sender)
     }
 }

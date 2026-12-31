@@ -16,6 +16,7 @@ public struct ApprovalCardView: View {
 
     @Environment(\.locale) private var environmentLocale
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var expandedFieldIndices: Set<Int> = []
     @State private var isExpanded = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
@@ -56,6 +57,11 @@ public struct ApprovalCardView: View {
         return approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("oauth")
     }
 
+    private var isEmailApproval: Bool {
+        approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("email:")
+            || approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "email_send"
+    }
+
     private var showsConnectorIcon: Bool {
         Self.shouldShowConnectorIcon(for: approval)
     }
@@ -75,6 +81,12 @@ public struct ApprovalCardView: View {
             }
         }
         .animation(.easeInOut(duration: 0.26), value: approval.status)
+        .onChange(of: approval.id) { _, _ in
+            expandedFieldIndices.removeAll()
+            isExpanded = false
+            isSubmitting = false
+            errorMessage = nil
+        }
         .onChange(of: approval.status) { _, _ in
             isSubmitting = false
             errorMessage = nil
@@ -92,6 +104,10 @@ public struct ApprovalCardView: View {
                         cornerRadius: 5,
                         client: apiClient
                     )
+                } else if isEmailApproval {
+                    Image(systemName: "envelope")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(MonochromeTokens.inkPrimary)
                 } else {
                     Image(systemName: approval.riskLevel == .destructive ? "exclamationmark.triangle.fill" : "checkmark.shield")
                         .font(.system(size: 14, weight: .semibold))
@@ -108,11 +124,6 @@ public struct ApprovalCardView: View {
                 }
 
                 Spacer(minLength: 6)
-
-                if approval.status == .executing {
-                    ProgressView()
-                        .controlSize(.small)
-                }
             }
 
             if let targetDevice = approval.targetDeviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -132,25 +143,51 @@ public struct ApprovalCardView: View {
 
             if !approval.humanFields.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { _, field in
-                        VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { idx, field in
+                        let isExpandableField = field.expandable == true
+                        let fieldExpanded = expandedFieldIndices.contains(idx)
+                        let needsExpansionToggle = isExpandableField && FairyToolLocalizer.shouldShowExpandToggle(for: field.value)
+                        let isSubject = Self.isSubjectField(field.label)
+                        let isAttachments = Self.isAttachmentsField(field.label)
+                        VStack(alignment: .leading, spacing: 3) {
                             Text(FairyToolLocalizer.fieldLabel(for: field.label, locale: localeCode))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(MonochromeTokens.inkMuted)
-                            Text(field.value)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundStyle(MonochromeTokens.inkPrimary)
-                                .lineLimit(isExpanded ? nil : 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                if isAttachments {
+                                    Image(systemName: "paperclip")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(MonochromeTokens.inkMuted)
+                                }
+                                Text(field.value)
+                                    .font(.system(size: 13, weight: isSubject ? .medium : .regular))
+                                    .foregroundStyle(MonochromeTokens.inkPrimary)
+                                    .lineLimit(isExpandableField ? (fieldExpanded ? nil : 5) : (isExpanded ? nil : 6))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if needsExpansionToggle {
+                                Button(
+                                    FairyL10n.string(
+                                        fieldExpanded ? "chat.approval.show_less" : "chat.approval.show_more",
+                                        locale: localeCode
+                                    )
+                                ) {
+                                    withAnimation(MonochromeTokens.interactiveSpring) {
+                                        if fieldExpanded {
+                                            expandedFieldIndices.remove(idx)
+                                        } else {
+                                            expandedFieldIndices.insert(idx)
+                                        }
+                                    }
+                                }
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(MonochromeTokens.inkSecondary)
+                            }
                         }
                     }
                 }
                 .padding(10)
                 .background(MonochromeTokens.codeBlockBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: MonochromeTokens.hairlineWidth)
-                )
             }
 
             if let diff = approval.diffPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !diff.isEmpty {
@@ -191,6 +228,21 @@ public struct ApprovalCardView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(MonochromeTokens.semanticDanger)
                 }
+            } else if approval.status == .executing {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(
+                        FairyL10n.string(
+                            isEmailApproval ? "chat.approval.sending" : "chat.approval.executing",
+                            locale: localeCode
+                        )
+                    )
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(MonochromeTokens.inkSecondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
             }
         }
         .padding(14)
@@ -282,43 +334,87 @@ public struct ApprovalCardView: View {
         .disabled(isSubmitting)
     }
 
+    /// Frameless compact terminal receipt (V4.3): zero card border, zero retry button on failed.
+    /// Failed receipts render full SMTP/tool failure details on a wrapping second line so reasons never truncate.
     private var terminalReceiptRow: some View {
-        HStack(spacing: 8) {
-            Image(systemName: receiptIconName)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(receiptIconColor)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: receiptIconName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(receiptIconColor)
 
-            Text(localizedTitle)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(MonochromeTokens.inkSecondary)
-                .lineLimit(1)
+                Text(terminalReceiptPrimaryText)
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundStyle(approval.status == .failed ? MonochromeTokens.semanticDanger : MonochromeTokens.inkMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-            Spacer(minLength: 6)
+                Spacer(minLength: 4)
 
-            Text(receiptStatusText)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(MonochromeTokens.inkMuted)
-                .lineLimit(1)
-                .fixedSize()
+                if approval.status != .succeeded {
+                    Text(receiptStatusText)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(approval.status == .failed ? MonochromeTokens.semanticDanger : MonochromeTokens.inkMuted)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+
+            if let detail = Self.terminalReceiptDetail(for: approval, locale: localeCode) {
+                Text(detail)
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(approval.status == .failed ? MonochromeTokens.semanticDanger : MonochromeTokens.semanticWarning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 18.5)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(MonochromeTokens.surfaceElevated)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: MonochromeTokens.hairlineWidth)
-        )
+        .padding(.vertical, 3)
+        .padding(.horizontal, 2)
+    }
+
+    private var terminalReceiptPrimaryText: String {
+        if approval.status == .succeeded,
+           let summary = approval.resultSummary?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !summary.isEmpty,
+           !(localeCode == "en" && FairyL10n.containsHan(summary)) {
+            return summary
+        }
+        return localizedTitle
+    }
+
+    public static func terminalReceiptDetail(for approval: ToolApprovalDTO, locale: String) -> String? {
+        let candidate: String?
+        switch approval.status {
+        case .failed:
+            candidate = approval.errorMessage
+        case .unknown:
+            let err = approval.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let err, !err.isEmpty {
+                candidate = err
+            } else {
+                candidate = approval.resultSummary
+            }
+        default:
+            return nil
+        }
+        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !(locale == "en" && FairyL10n.containsHan(trimmed)) else {
+            return nil
+        }
+        return trimmed
     }
 
     private var receiptIconName: String {
+        if isEmailApproval {
+            return "envelope"
+        }
         switch approval.status {
         case .succeeded: return "checkmark.circle.fill"
         case .failed: return "xmark.circle.fill"
         case .canceled, .stopped: return "slash.circle"
         case .expired: return "clock.badge.exclamationmark"
+        case .unknown: return "questionmark.circle"
         default: return "circle"
         }
     }
@@ -338,8 +434,19 @@ public struct ApprovalCardView: View {
         case .canceled: return FairyL10n.string("chat.approval.status.canceled", locale: localeCode)
         case .stopped: return FairyL10n.string("chat.approval.status.stopped", locale: localeCode)
         case .expired: return FairyL10n.string("chat.approval.status.expired", locale: localeCode)
+        case .unknown: return FairyL10n.string("chat.approval.status_unknown", locale: localeCode)
         default: return approval.status.rawValue
         }
+    }
+
+    private static func isSubjectField(_ label: String) -> Bool {
+        let key = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return key == "subject" || key == "主题"
+    }
+
+    private static func isAttachmentsField(_ label: String) -> Bool {
+        let key = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return key == "attachments" || key == "附件"
     }
 
     private func submit(approve: Bool, remember: Bool) {

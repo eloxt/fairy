@@ -12,13 +12,24 @@ final class SidebarAndShellTests: XCTestCase {
         XCTAssertEqual(model.sidebarWidth, 280)
         XCTAssertFalse(model.isSidebarNarrow)
 
-        // Dragging below 148pt snaps directly to 92pt icon-only narrow rail (never 0pt).
-        let snapped = model.applyProposedSidebarWidth(147.5)
+        // Dragging below collapse threshold (156pt) snaps directly to 92pt icon-only narrow rail (never 0pt).
+        let snapped = model.applyProposedSidebarWidth(155.5)
         XCTAssertEqual(snapped, 92)
         XCTAssertTrue(model.isSidebarNarrow)
         XCTAssertEqual(model.lastExpandedSidebarWidth, 280)
 
-        // Cmd+\ restores lastExpandedSidebarWidth cleanly.
+        // Asymmetric hysteresis: while narrow, dragging into [156, 172pt] stays locked at 92pt (no bounce).
+        XCTAssertEqual(model.applyProposedSidebarWidth(164), 92)
+        XCTAssertTrue(model.isSidebarNarrow)
+
+        // Dragging above expand threshold (> 172pt) expands cleanly into [240, 400pt].
+        XCTAssertEqual(model.applyProposedSidebarWidth(180), 240)
+        XCTAssertFalse(model.isSidebarNarrow)
+
+        // Restore 280pt then verify Cmd+\ toggles narrow and restores lastExpandedSidebarWidth cleanly.
+        _ = model.applyProposedSidebarWidth(280)
+        XCTAssertEqual(model.toggleSidebar(), 92)
+        XCTAssertTrue(model.isSidebarNarrow)
         let expanded = model.toggleSidebar()
         XCTAssertEqual(expanded, 280)
         XCTAssertFalse(model.isSidebarNarrow)
@@ -53,82 +64,54 @@ final class SidebarAndShellTests: XCTestCase {
         XCTAssertFalse(model.isInspectorOpen)
         XCTAssertEqual(model.inspectorPresentationMode, .closed)
 
-        // 1. Wide window (>= 1080pt) opens inline without resizing.
+        // 1. Wide window opens purely inline without resizing window or collapsing sidebar.
         let wideFrame = CGRect(x: 100, y: 80, width: 1180, height: 760)
         let wideOpen = model.openInspector(currentFrame: wideFrame, screenVisibleFrame: wideScreen)
         XCTAssertEqual(wideOpen.mode, .splitInline)
         XCTAssertEqual(wideOpen.targetWindowFrame, wideFrame)
         XCTAssertFalse(wideOpen.isSplitItemCollapsed)
+        XCTAssertFalse(wideOpen.didAutoNarrowSidebar)
         XCTAssertFalse(model.isInspectorCollapsed)
+        XCTAssertFalse(model.isSidebarNarrow)
 
-        // Narrowing below 1080pt while open seamlessly transitions to overlayDrawer (keeping split item collapsed).
+        // Narrowing below sidebar + 340 + 260 + 1 while open automatically collapses sidebar to 92pt
+        // and stays strictly .splitInline (ZERO overlay drawer, ZERO window resize).
         XCTAssertEqual(
-            model.handleWindowResize(newFrame: CGRect(x: 100, y: 80, width: 960, height: 760), isProgrammatic: false),
-            .overlayDrawer
-        )
-        XCTAssertTrue(model.isInspectorCollapsed)
-        XCTAssertTrue(model.isInspectorOpen)
-
-        // Widening back >= 1080pt transitions seamlessly back to splitInline.
-        XCTAssertEqual(
-            model.handleWindowResize(newFrame: CGRect(x: 100, y: 80, width: 1120, height: 760), isProgrammatic: false),
+            model.handleWindowResize(newFrame: CGRect(x: 100, y: 80, width: 820, height: 760), isProgrammatic: false),
             .splitInline
         )
         XCTAssertFalse(model.isInspectorCollapsed)
+        XCTAssertTrue(model.isInspectorOpen)
+        XCTAssertTrue(model.isSidebarNarrow)
+        XCTAssertEqual(model.sidebarWidth, MainSplitLayoutModel.sidebarNarrowWidth)
 
-        // Close from splitInline.
+        // Close from splitInline preserves exact window frame.
         let closedFromInline = model.closeInspector(currentFrame: wideFrame, screenVisibleFrame: wideScreen)
         XCTAssertEqual(closedFromInline.mode, .closed)
+        XCTAssertEqual(closedFromInline.targetWindowFrame, wideFrame)
         XCTAssertTrue(closedFromInline.isSplitItemCollapsed)
 
-        // 2. Narrow window (< 1080pt) on ample screen auto-expands rightward and restores on close.
-        let narrowFrame = CGRect(x: 120, y: 80, width: 900, height: 720)
-        let expandedOpen = model.openInspector(currentFrame: narrowFrame, screenVisibleFrame: wideScreen)
-        XCTAssertEqual(expandedOpen.mode, .splitExpanded(savedFrame: narrowFrame, userResized: false))
-        XCTAssertGreaterThanOrEqual(expandedOpen.targetWindowFrame.width, 1080)
-        XCTAssertEqual(expandedOpen.targetWindowFrame.width, 1220, accuracy: 0.5)
-        XCTAssertFalse(expandedOpen.isSplitItemCollapsed)
+        // 2. Narrow 760pt window opening Inspector auto-narrows sidebar to 92pt and opens inline with ZERO window resize.
+        var narrowModel = MainSplitLayoutModel(sidebarWidth: 264, isSidebarNarrow: false, isInspectorCollapsed: true)
+        let narrowFrame = CGRect(x: 120, y: 80, width: 760, height: 720)
+        let narrowOpen = narrowModel.openInspector(currentFrame: narrowFrame, screenVisibleFrame: constrainedScreen)
+        XCTAssertEqual(narrowOpen.mode, .splitInline)
+        XCTAssertEqual(narrowOpen.targetWindowFrame, narrowFrame)
+        XCTAssertFalse(narrowOpen.isSplitItemCollapsed)
+        XCTAssertTrue(narrowOpen.didAutoNarrowSidebar)
+        XCTAssertTrue(narrowModel.isSidebarNarrow)
+        XCTAssertEqual(narrowModel.lastExpandedSidebarWidth, 264)
+        XCTAssertGreaterThanOrEqual(narrowFrame.width - narrowModel.sidebarWidth - narrowOpen.inspectorWidth, MainSplitLayoutModel.centerMinWidth)
 
-        let restoredClose = model.closeInspector(
-            currentFrame: expandedOpen.targetWindowFrame,
-            screenVisibleFrame: wideScreen
-        )
-        XCTAssertEqual(restoredClose.mode, .closed)
-        XCTAssertEqual(restoredClose.targetWindowFrame.width, 900, accuracy: 0.5)
-        XCTAssertEqual(restoredClose.targetWindowFrame.origin.x, 120, accuracy: 0.5)
+        // Closing on narrow window keeps exact original window frame.
+        let closedNarrow = narrowModel.closeInspector(currentFrame: narrowFrame, screenVisibleFrame: constrainedScreen)
+        XCTAssertEqual(closedNarrow.mode, .closed)
+        XCTAssertEqual(closedNarrow.targetWindowFrame, narrowFrame)
 
-        // 3. Manual user resize while splitExpanded marks userResized=true and prevents forced shrink on close.
-        let expandedAgain = model.openInspector(currentFrame: narrowFrame, screenVisibleFrame: wideScreen)
-        let userWidenedFrame = CGRect(x: 120, y: 80, width: 1300, height: 720)
-        XCTAssertEqual(
-            model.handleWindowResize(newFrame: userWidenedFrame, isProgrammatic: false),
-            .splitExpanded(savedFrame: narrowFrame, userResized: true)
-        )
-        let closeAfterUserResize = model.closeInspector(currentFrame: userWidenedFrame, screenVisibleFrame: wideScreen)
-        XCTAssertEqual(closeAfterUserResize.targetWindowFrame.width, 1300, accuracy: 0.5)
-        _ = expandedAgain
-
-        // 4. Constrained screen or full-screen falls back to 300pt overlay drawer.
-        let drawerDecision = model.openInspector(currentFrame: narrowFrame, screenVisibleFrame: constrainedScreen)
-        XCTAssertEqual(drawerDecision.mode, .overlayDrawer)
-        XCTAssertEqual(drawerDecision.targetWindowFrame, narrowFrame)
-        XCTAssertTrue(drawerDecision.isSplitItemCollapsed)
-        XCTAssertEqual(drawerDecision.inspectorWidth, 300)
-        _ = model.closeInspector(currentFrame: narrowFrame, screenVisibleFrame: constrainedScreen)
-
-        let fullScreenDecision = model.openInspector(
-            currentFrame: narrowFrame,
-            screenVisibleFrame: wideScreen,
-            isFullScreen: true
-        )
-        XCTAssertEqual(fullScreenDecision.mode, .overlayDrawer)
-        XCTAssertEqual(fullScreenDecision.inspectorWidth, 300)
-        _ = model.closeInspector(currentFrame: narrowFrame, screenVisibleFrame: wideScreen)
-
-        // Double-click inspector divider resets to 320pt.
+        // Double-click inspector divider resets to 300pt default.
         _ = model.applyProposedInspectorWidth(390)
         XCTAssertEqual(model.inspectorWidth, 390)
-        XCTAssertEqual(model.resetInspectorToDefault(), 320)
+        XCTAssertEqual(model.resetInspectorToDefault(), 300)
     }
 
     // MARK: - 2. PreviewMarkdownStripper Full Edge Cases

@@ -148,6 +148,7 @@ public struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .fairySettingsGroupedSurface()
         .fairyNativeAccentGuard()
         .onAppear {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)

@@ -25,8 +25,8 @@ public enum FairyMacMarkdownTheme {
     public static let codeBlockBackgroundNS: NSColor = FairyTheme.codeBlockBgNS
     public static let codeBlockBarBackgroundNS: NSColor = dynamicColor(
         name: "markdown.codeBlockBar",
-        light: 0xF0F0F3,
-        dark: 0x252529
+        light: 0xEAEAEA,
+        dark: 0x252525
     )
 
     public static let selectionBackgroundNS: NSColor = dynamicRGBA(
@@ -46,13 +46,13 @@ public enum FairyMacMarkdownTheme {
     public static let tableBorderNS: NSColor = FairyTheme.hairlineDefaultNS
     public static let tableHeaderBackgroundNS: NSColor = dynamicColor(
         name: "markdown.tableHeader",
-        light: 0xF0F0F3,
-        dark: 0x27272B
+        light: 0xEFEFEF,
+        dark: 0x272727
     )
     public static let tableCellBackgroundNS: NSColor = dynamicColor(
         name: "markdown.tableCell",
-        light: 0xFFFFFF,
-        dark: 0x1B1B1E
+        light: 0xFAFAFA,
+        dark: 0x1B1B1B
     )
     public static let tableStripeCellBackgroundNS: NSColor = dynamicRGBA(
         name: "markdown.tableStripe",

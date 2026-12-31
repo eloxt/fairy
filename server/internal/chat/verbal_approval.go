@@ -173,7 +173,7 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 					}
 				}
 			}
-		} else if row.RiskLevel == protocol.ToolApprovalRiskDestructive {
+		} else if row.RiskLevel == protocol.ToolApprovalRiskDestructive || protocol.ToolDisallowsRememberForTurn(row.ToolName) {
 			blockVerbalApprove = true
 		}
 

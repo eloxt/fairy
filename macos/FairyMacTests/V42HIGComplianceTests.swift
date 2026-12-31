@@ -896,12 +896,10 @@ final class V42HIGComplianceTests: XCTestCase {
         fairyThread.bumpVersion()
         mainWC.splitViewController.chatPaneController.composerView.textView.onFocusChanged?(false)
 
-        // --- 05: Narrow 900x720 Light — 92pt Narrow Sidebar Rail + 300pt Overlay Drawer ---
+        // --- 05: Narrow 900x720 Light — 92pt Narrow Sidebar Rail + Inline Inspector ---
         mainWin.appearance = NSAppearance(named: .aqua)
         mainWin.contentView?.v42RefreshAppearanceSubtree()
         mainWin.setFrame(NSRect(x: 80, y: 120, width: 900, height: 720), display: true)
-        mainWC.splitViewController.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 980, height: 760)
-        mainWC.splitViewController.isFullScreenOverrideForTesting = false
         mainWC.splitViewController.toggleSidebar()
         await settleAsyncUI(260)
         mainWC.splitViewController.inspectorViewController.selectSegment(.settings)
@@ -909,7 +907,7 @@ final class V42HIGComplianceTests: XCTestCase {
         await settleAsyncUI(200)
         try captureWindow(mainWin, to: dirURL.appendingPathComponent("05-narrow-92pt-rail-and-drawer-light.png"))
 
-        // --- 06: Narrow 900x720 Dark — Overlay Drawer with Light Shadow ---
+        // --- 06: Narrow 900x720 Dark — Inline Inspector ---
         mainWin.appearance = NSAppearance(named: .darkAqua)
         mainWin.contentView?.v42RefreshAppearanceSubtree()
         await settleAsyncUI(200)
@@ -917,7 +915,6 @@ final class V42HIGComplianceTests: XCTestCase {
 
         mainWC.splitViewController.setInspectorOpen(false)
         mainWC.splitViewController.toggleSidebar()
-        mainWC.splitViewController.screenVisibleFrameOverrideForTesting = nil
         mainWin.orderOut(nil)
 
         // --- 07 & 08: Non-Modal NSToolbar Settings Window (General Light & Permissions Dark) ---

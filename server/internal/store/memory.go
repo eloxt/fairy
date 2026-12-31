@@ -80,6 +80,8 @@ type memState struct {
 	messageTurnContexts  map[string]MessageTurnContext // key: message_id
 	messageToolSteps     map[string]MessageToolStep    // key: step id
 	pushTokens           map[string]UserPushToken      // key: id
+	emailAccounts        map[string]UserEmailAccount   // key: id
+	emailSendReceipts    map[string]EmailSendReceipt   // key: operation_id
 }
 
 func newMemState() *memState {
@@ -126,6 +128,11 @@ func newMemState() *memState {
 				ValueJSON: []byte(`{"enabled":true,"idle_minutes":30,"long_idle_hours":24,"min_turns":4,"min_tokens":2000,"timeout_ms":1000,"circuit_failures":3,"circuit_cooldown_minutes":30,"preheat_idle_minutes":10,"carryover_max_tokens":300,"decision_related_threshold":0.7}`),
 				UpdatedAt: now,
 			},
+			SettingKeyEmailPolicy: {
+				Key:       SettingKeyEmailPolicy,
+				ValueJSON: []byte(`{"max_accounts_per_user":10,"max_active_automations_per_user":20,"spend_guard_unread_limit":3,"max_consecutive_failures":5,"poll_active_seconds":15,"poll_normal_seconds":60,"poll_idle_seconds":300,"poll_max_backoff_seconds":900,"gate_confidence_threshold":0.65,"run_retention_days":30}`),
+				UpdatedAt: now,
+			},
 		},
 		bots:                 make(map[string]Bot),
 		botSections:          make(map[string]BotSection),
@@ -159,6 +166,8 @@ func newMemState() *memState {
 		messageTurnContexts:  make(map[string]MessageTurnContext),
 		messageToolSteps:     make(map[string]MessageToolStep),
 		pushTokens:           make(map[string]UserPushToken),
+		emailAccounts:        make(map[string]UserEmailAccount),
+		emailSendReceipts:    make(map[string]EmailSendReceipt),
 	}
 }
 
@@ -202,6 +211,8 @@ func (s *memState) clone() *memState {
 		messageTurnContexts:  make(map[string]MessageTurnContext, len(s.messageTurnContexts)),
 		messageToolSteps:     make(map[string]MessageToolStep, len(s.messageToolSteps)),
 		pushTokens:           make(map[string]UserPushToken, len(s.pushTokens)),
+		emailAccounts:        make(map[string]UserEmailAccount, len(s.emailAccounts)),
+		emailSendReceipts:    make(map[string]EmailSendReceipt, len(s.emailSendReceipts)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -344,6 +355,12 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.pushTokens {
 		cp.pushTokens[k] = v
+	}
+	for k, v := range s.emailAccounts {
+		cp.emailAccounts[k] = cloneEmailAccount(v)
+	}
+	for k, v := range s.emailSendReceipts {
+		cp.emailSendReceipts[k] = cloneEmailSendReceipt(v)
 	}
 	return cp
 }
