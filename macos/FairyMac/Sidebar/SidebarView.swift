@@ -3,15 +3,58 @@ import FairyCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Pure geometry calculator for centered chunked pinned-bot rows in `SidebarView`.
+public struct SidebarPinnedGridGeometry: Sendable, Equatable {
+    public static let horizontalPadding: CGFloat = 10
+    public static let spacing: CGFloat = 6
+    public static let minimumTileWidth: CGFloat = 56
+
+    public let columns: Int
+    public let avatarSize: CGFloat
+    public let tileWidth: CGFloat
+    public let rowCounts: [Int]
+
+    public static func compute(sidebarWidth: CGFloat, itemCount: Int) -> SidebarPinnedGridGeometry {
+        let layout = MainSplitLayoutModel.pinnedGridLayout(forSidebarWidth: sidebarWidth)
+        let cols = layout.columns
+        let availableWidth = max(0, sidebarWidth - horizontalPadding * 2)
+        let tileWidth = max(
+            minimumTileWidth,
+            floor((availableWidth - spacing * CGFloat(cols - 1)) / CGFloat(cols))
+        )
+
+        var counts: [Int] = []
+        var remaining = max(0, itemCount)
+        while remaining > 0 {
+            let take = min(cols, remaining)
+            counts.append(take)
+            remaining -= take
+        }
+
+        return SidebarPinnedGridGeometry(
+            columns: cols,
+            avatarSize: layout.avatarSize,
+            tileWidth: tileWidth,
+            rowCounts: counts
+        )
+    }
+}
+
 /// Native macOS left sidebar strictly adhering to UI&UX Q1 & Q3 signed decisions:
 /// - Background: `FairySidebarVisualEffectBackground` (`.sidebar`, `.behindWindow`, Reduce Transparency fallback).
-/// - Top `44pt` traffic-light safe area in both expanded and `92pt` narrow rail modes.
-/// - Expanded top bar (`36pt`): borderless `26x26 r7` Search (`Cmd+K`) and New Assistant (`Cmd+N`) on the right (zero inline search box).
-/// - Pinned avatar grid (Q3): `>= 248pt` -> 3 cols (`54pt`), `< 248pt` -> 2 cols (`58pt`), `pad 10 / gap 6`, zero animation across the `248pt` breakpoint.
-/// - `92pt` narrow rail (Q1): ZERO top tool buttons below the `44pt` safe area; ALL tools stacked horizontally centered at the bottom (`32x32 r8`, `Gap 4pt`):
+/// - Expanded mode merges Search (`Cmd+K`) and New Assistant (`Cmd+N`) into the single `44pt` traffic-light row
+///   (`78pt` leading traffic-light clearance, draggable empty background, zero inline search box).
+/// - Pinned avatar rows (Q3): `>= 248pt` -> 3 cols (`54pt`), `< 248pt` -> 2 cols (`58pt`), `pad 10 / gap 6`,
+///   horizontally centered per chunked row, zero animation across the `248pt` breakpoint.
+/// - `92pt` narrow rail (Q1): ZERO top tool buttons below the compact `38pt` traffic-light clearance; ALL tools
+///   stacked horizontally centered at the bottom (`32x32 r8`, `Gap 4pt`):
 ///   - Regular (4 items): `+ -> Search -> Connections -> 36pt User Avatar`
 ///   - Admin (5 items): `+ -> Search -> Connections -> Admin Shield (7pt amber dot) -> 36pt User Avatar`
 public struct SidebarView: View {
+    public nonisolated static let expandedTopBarHeight: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
+    public nonisolated static let expandedTopBarLeadingClearance: CGFloat = 78
+    public nonisolated static let narrowRailTopSafeArea: CGFloat = 38
+
     public let session: AppSessionController
     public let workspace: WorkspaceStore
     public let geometry: SidebarGeometryModel
@@ -69,34 +112,35 @@ public struct SidebarView: View {
 
     private var expandedSidebarBody: some View {
         VStack(spacing: 0) {
-            // Mandatory 44pt traffic-light safe clearance.
-            Spacer()
-                .frame(height: MainSplitLayoutModel.sidebarTopSafeArea)
+            // Single merged 44pt top bar aligned with traffic lights (78pt leading safe zone).
+            ZStack {
+                WindowTitlebarDragOverlay()
 
-            // 36pt top bar: right-aligned Search & New Assistant only (zero inline search bar).
-            HStack(spacing: 4) {
-                Spacer(minLength: 0)
+                HStack(spacing: 4) {
+                    Spacer(minLength: 0)
 
-                SidebarBorderlessIconButton(
-                    systemName: "magnifyingglass",
-                    size: 26,
-                    cornerRadius: 7,
-                    tooltip: l10n.localized("sidebar.search_tooltip"),
-                    action: onSpotlightSearch
-                )
+                    SidebarBorderlessIconButton(
+                        systemName: "magnifyingglass",
+                        size: 26,
+                        cornerRadius: 7,
+                        tooltip: l10n.localized("sidebar.search_tooltip"),
+                        action: onSpotlightSearch
+                    )
 
-                SidebarBorderlessIconButton(
-                    systemName: "plus",
-                    size: 26,
-                    cornerRadius: 7,
-                    tooltip: l10n.localized("sidebar.new_assistant_tooltip"),
-                    action: onNewAssistant
-                )
+                    SidebarBorderlessIconButton(
+                        systemName: "plus",
+                        size: 26,
+                        cornerRadius: 7,
+                        tooltip: l10n.localized("sidebar.new_assistant_tooltip"),
+                        action: onNewAssistant
+                    )
+                }
+                .padding(.leading, Self.expandedTopBarLeadingClearance)
+                .padding(.trailing, 12)
             }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
+            .frame(height: Self.expandedTopBarHeight)
 
-            // Scrollable bot list (Pinned Grid + Collapsible Sections + Ungrouped Rows).
+            // Scrollable bot list (Pinned Centered Rows + Collapsible Sections + Ungrouped Rows).
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     if !workspace.pinnedBots.isEmpty || draggedBotID != nil {
@@ -117,7 +161,8 @@ public struct SidebarView: View {
                         .padding(.horizontal, 8)
                     }
                 }
-                .padding(.vertical, 4)
+                .padding(.top, 2)
+                .padding(.bottom, 6)
             }
 
             // Expanded bottom bar (zero top divider, zero gear icon for regular users).
@@ -125,14 +170,17 @@ public struct SidebarView: View {
         }
     }
 
-    // MARK: - Pinned Grid (UI&UX Q3 Exact 248pt Breakpoint)
+    // MARK: - Pinned Grid (UI&UX Q3 Exact 248pt Breakpoint, Horizontally Centered Chunked Rows)
 
     private var pinnedSectionView: some View {
-        let gridConfig = geometry.pinnedGridLayout
-        let columns = Array(
-            repeating: GridItem(.flexible(minimum: 56), spacing: 6, alignment: .top),
-            count: gridConfig.columns
+        let pinnedGeo = SidebarPinnedGridGeometry.compute(
+            sidebarWidth: geometry.width,
+            itemCount: workspace.pinnedBots.count
         )
+        let cols = pinnedGeo.columns
+        let rows: [[BotDTO]] = stride(from: 0, to: workspace.pinnedBots.count, by: cols).map { start in
+            Array(workspace.pinnedBots[start..<min(start + cols, workspace.pinnedBots.count)])
+        }
 
         return VStack(spacing: 0) {
             if workspace.pinnedBots.isEmpty {
@@ -151,15 +199,22 @@ public struct SidebarView: View {
                             .font(FairyTheme.Typography.caption12)
                             .foregroundStyle(FairyTheme.inkMuted)
                     )
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, SidebarPinnedGridGeometry.horizontalPadding)
             } else {
-                LazyVGrid(columns: columns, alignment: .center, spacing: 6) {
-                    ForEach(workspace.pinnedBots) { bot in
-                        pinnedBotTile(bot, columns: gridConfig.columns)
+                VStack(alignment: .center, spacing: SidebarPinnedGridGeometry.spacing) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, rowBots in
+                        HStack(alignment: .top, spacing: SidebarPinnedGridGeometry.spacing) {
+                            ForEach(rowBots) { bot in
+                                pinnedBotTile(bot, columns: cols)
+                                    .frame(width: pinnedGeo.tileWidth)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, SidebarPinnedGridGeometry.horizontalPadding)
+                .padding(.top, 2)
+                .padding(.bottom, 6)
                 .transaction { transaction in
                     // Q3 mandate: disable layout animation across the 248pt column breakpoint to eliminate flicker.
                     transaction.animation = nil
@@ -396,18 +451,19 @@ public struct SidebarView: View {
 
     private var narrowRailBody: some View {
         VStack(spacing: 0) {
-            // Mandatory 44pt traffic-light safe clearance. ZERO tool buttons here!
+            // Compact 38pt traffic-light safe clearance. ZERO tool buttons here!
             Spacer()
-                .frame(height: MainSplitLayoutModel.sidebarTopSafeArea)
+                .frame(height: Self.narrowRailTopSafeArea)
 
-            // Middle scrollable bot capsule list directly beneath the 44pt safe zone.
+            // Middle scrollable bot capsule list directly beneath the 38pt safe zone.
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 6) {
                     ForEach(narrowOrderedBots) { bot in
                         narrowBotCapsule(bot)
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
                 .frame(maxWidth: .infinity)
             }
 

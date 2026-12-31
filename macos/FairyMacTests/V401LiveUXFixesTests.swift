@@ -195,6 +195,30 @@ final class V401LiveUXFixesTests: XCTestCase {
         composer.frame = NSRect(x: 0, y: 0, width: 720, height: 140)
         window.contentView = composer
 
+        // 1. Compact single-line pill state: dockH == 48, cornerRadius == 24, three-segment midY aligned <= 1pt.
+        composer.updateState(
+            draft: "",
+            quotedMessage: nil,
+            attachments: [],
+            isStreaming: false,
+            botName: "Design Critic"
+        )
+        composer.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(composer.dockSurfaceForTesting.isFlipped, "dockSurface must be flipped for top-down layout")
+        XCTAssertEqual(composer.dockSurfaceForTesting.frame.height, 48, accuracy: 0.5)
+        XCTAssertEqual(composer.currentCornerRadiusForTesting, 24, accuracy: 0.5)
+        XCTAssertNil(composer.accessoryHostForTesting)
+
+        let compactText = composer.textScrollViewForTesting
+        let compactAttach = composer.attachButtonForTesting
+        let compactSend = composer.sendOrStopButtonForTesting
+        XCTAssertLessThanOrEqual(abs(compactAttach.frame.midY - compactText.frame.midY), 1.0)
+        XCTAssertLessThanOrEqual(abs(compactSend.frame.midY - compactText.frame.midY), 1.0)
+        XCTAssertLessThanOrEqual(compactAttach.frame.maxX, compactText.frame.minX)
+        XCTAssertLessThanOrEqual(compactText.frame.maxX, compactSend.frame.minX)
+
+        // 2. Expanded state with quote preview & multi-line text: r = 20, quote above text, bottom-anchored buttons.
         let now = Date()
         let quote = MessageDTO(
             id: "q-1",
@@ -208,7 +232,7 @@ final class V401LiveUXFixesTests: XCTestCase {
             updatedAt: now
         )
         composer.updateState(
-            draft: "Draft message",
+            draft: "Draft line one\nDraft line two\nDraft line three",
             quotedMessage: quote,
             attachments: [],
             isStreaming: false,
@@ -216,7 +240,6 @@ final class V401LiveUXFixesTests: XCTestCase {
         )
         composer.layoutSubtreeIfNeeded()
 
-        XCTAssertTrue(composer.dockSurfaceForTesting.isFlipped, "dockSurface must be flipped so text sits above bottom buttons")
         guard let accessory = composer.accessoryHostForTesting else {
             return XCTFail("Expected accessoryHost when quote preview is active")
         }
@@ -224,16 +247,17 @@ final class V401LiveUXFixesTests: XCTestCase {
         let attachBtn = composer.attachButtonForTesting
         let sendBtn = composer.sendOrStopButtonForTesting
 
+        XCTAssertEqual(composer.currentCornerRadiusForTesting, 20, accuracy: 0.5)
         XCTAssertLessThanOrEqual(accessory.frame.maxY, textScroll.frame.minY)
-        XCTAssertLessThanOrEqual(textScroll.frame.maxY, attachBtn.frame.minY)
-        XCTAssertLessThanOrEqual(textScroll.frame.maxY, sendBtn.frame.minY)
+        XCTAssertLessThanOrEqual(attachBtn.frame.maxX, textScroll.frame.minX)
+        XCTAssertLessThanOrEqual(textScroll.frame.maxX, sendBtn.frame.minX)
+        XCTAssertEqual(attachBtn.frame.maxY, composer.dockSurfaceForTesting.frame.height - 8, accuracy: 0.5)
+        XCTAssertEqual(sendBtn.frame.maxY, composer.dockSurfaceForTesting.frame.height - 8, accuracy: 0.5)
 
         // Verify in window coordinates (higher Y = visually higher on screen).
         let accWinY = accessory.convert(accessory.bounds, to: nil).midY
         let textWinY = textScroll.convert(textScroll.bounds, to: nil).midY
-        let btnWinY = sendBtn.convert(sendBtn.bounds, to: nil).midY
         XCTAssertGreaterThan(accWinY, textWinY)
-        XCTAssertGreaterThan(textWinY, btnWinY)
 
         window.close()
     }
@@ -806,14 +830,14 @@ final class V401LiveUXFixesTests: XCTestCase {
         let darkEnabledColor = composer.sendOrStopButtonForTesting.layer?.backgroundColor
         XCTAssertNotEqual(lightEnabledColor, darkEnabledColor, "Send button background must hot-switch on Dark Mode transition")
 
-        // Verify disabled state in Dark Mode has visible contrast (uses inkFillSelected + inkMuted, not dark transparent fill).
+        // Verify disabled state in Dark Mode uses high-contrast monochrome disabled tokens.
         composer.updateState(draft: "", quotedMessage: nil, attachments: [], isStreaming: false)
         composer.viewDidChangeEffectiveAppearance()
         XCTAssertFalse(composer.sendOrStopButtonForTesting.isEnabled)
         XCTAssertNotNil(composer.sendOrStopButtonForTesting.layer?.backgroundColor)
         XCTAssertEqual(
             FairyTheme.hexString(of: composer.sendOrStopButtonForTesting.contentTintColor ?? .clear, dark: true),
-            FairyTheme.hexString(of: FairyTheme.inkMutedNS, dark: true)
+            FairyTheme.hexString(of: FairyTheme.disabledButtonForegroundNS, dark: true)
         )
 
         // Verify CodeBlockMacView hairline updates when switching Aqua <-> DarkAqua.

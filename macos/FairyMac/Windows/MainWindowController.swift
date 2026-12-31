@@ -57,7 +57,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
             defaults: defaults
         )
 
-        let window = NSWindow(
+        let window = MainEscapeAwareWindow(
             contentRect: NSRect(origin: .zero, size: Self.defaultWindowSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -83,6 +83,14 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
 
         super.init(window: window)
         window.delegate = self
+        window.onEscapeKey = { [weak self] in
+            guard let self else { return false }
+            if self.splitViewController.inspectorPresentationMode == .overlayDrawer {
+                self.splitViewController.setInspectorOpen(false)
+                return true
+            }
+            return false
+        }
 
         splitViewController.onRequestNewAssistant = { [weak self] in
             self?.openNewAssistantSheet()
@@ -186,6 +194,20 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate, M
 
     public func windowDidResize(_ notification: Notification) {
         guard let window else { return }
-        splitViewController.handleContainerWidthChanged(window.contentLayoutRect.width)
+        splitViewController.handleWindowDidResize(window.frame)
+    }
+}
+
+/// Main window subclass that consumes `Esc` solely to dismiss the Inspector overlay drawer
+/// without interfering with In-Chat Find or other existing responder-chain `Esc` handlers.
+@MainActor
+private final class MainEscapeAwareWindow: NSWindow {
+    var onEscapeKey: (() -> Bool)?
+
+    override func cancelOperation(_ sender: Any?) {
+        if onEscapeKey?() == true {
+            return
+        }
+        super.cancelOperation(sender)
     }
 }

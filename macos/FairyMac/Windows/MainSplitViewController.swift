@@ -3,6 +3,22 @@ import FairyCore
 import Foundation
 import QuartzCore
 
+/// Four-state adaptive Inspector presentation mode for `MainWindowController` / `MainSplitViewController`.
+public enum MainInspectorPresentationMode: Sendable, Equatable {
+    case closed
+    case splitInline
+    case splitExpanded(savedFrame: CGRect, userResized: Bool)
+    case overlayDrawer
+}
+
+/// Deterministic decision returned by `MainSplitLayoutModel` when opening or closing the Inspector.
+public struct MainInspectorLayoutDecision: Sendable, Equatable {
+    public let mode: MainInspectorPresentationMode
+    public let targetWindowFrame: CGRect
+    public let isSplitItemCollapsed: Bool
+    public let inspectorWidth: CGFloat
+}
+
 /// Deterministic layout & threshold model for Fairy's three-column `MainSplitViewController`.
 /// Extracted as a pure value type so unit tests can assert every UI&UX Q1/Q3/split invariant directly.
 public struct MainSplitLayoutModel: Sendable, Equatable {
@@ -15,11 +31,13 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
     public static let dividerHitTopInset: CGFloat = 32
 
     public static let centerMinWidth: CGFloat = 424
+    public static let minimumWindowWidth: CGFloat = 760
 
     public static let inspectorDefaultWidth: CGFloat = 320
     public static let inspectorMinWidth: CGFloat = 280
     public static let inspectorMaxWidth: CGFloat = 420
     public static let inspectorAutoCollapseWindowWidth: CGFloat = 1080
+    public static let inspectorOverlayDrawerWidth: CGFloat = 300
 
     /// UI&UX Q3 signed exact breakpoint for pinned avatar grid:
     /// `>= 248pt` -> 3 columns (`54pt` avatar); `< 248pt` -> 2 columns (`58pt` avatar).
@@ -31,6 +49,11 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
     public private(set) var inspectorWidth: CGFloat
     public private(set) var isInspectorCollapsed: Bool
     public private(set) var userPrefersInspectorOpen: Bool
+    public private(set) var inspectorPresentationMode: MainInspectorPresentationMode
+
+    public var isInspectorOpen: Bool {
+        inspectorPresentationMode != .closed
+    }
 
     public init(
         sidebarWidth: CGFloat = MainSplitLayoutModel.sidebarDefaultWidth,
@@ -45,6 +68,7 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
         self.inspectorWidth = Self.clampInspectorWidth(inspectorWidth)
         self.isInspectorCollapsed = isInspectorCollapsed
         self.userPrefersInspectorOpen = !isInspectorCollapsed
+        self.inspectorPresentationMode = isInspectorCollapsed ? .closed : .splitInline
     }
 
     public static func clampExpandedSidebarWidth(_ width: CGFloat) -> CGFloat {
@@ -107,39 +131,170 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
         return inspectorWidth
     }
 
-    /// Evaluates automatic inspector collapse whenever the window container width changes.
-    /// Strictly collapses the right inspector when `windowWidth < 1080pt` to guarantee
-    /// the center chat column stays `>= 424pt`.
+    /// Opens the Inspector adaptively based on window width, screen visible area, and full-screen status:
+    /// 1. `>= 1080pt` -> `.splitInline` in place without resizing the window.
+    /// 2. `< 1080pt`, non-fullscreen, and `screenVisibleFrame` fits `requiredWidth` -> `.splitExpanded`
+    ///    expanding rightward (clamping inside `screenVisibleFrame`) and recording `savedFrame`.
+    /// 3. Constrained screen or full-screen -> `.overlayDrawer` (`300pt` right drawer keeping center `>= 424pt`).
+    public mutating func openInspector(
+        currentFrame: CGRect,
+        screenVisibleFrame: CGRect,
+        isFullScreen: Bool = false
+    ) -> MainInspectorLayoutDecision {
+        let inlineThreshold = Self.inspectorAutoCollapseWindowWidth
+        if currentFrame.width >= inlineThreshold {
+            inspectorPresentationMode = .splitInline
+            userPrefersInspectorOpen = true
+            isInspectorCollapsed = false
+            return MainInspectorLayoutDecision(
+                mode: .splitInline,
+                targetWindowFrame: currentFrame,
+                isSplitItemCollapsed: false,
+                inspectorWidth: inspectorWidth
+            )
+        }
+
+        let requiredWidth = max(
+            inlineThreshold,
+            max(currentFrame.width + inspectorWidth, sidebarWidth + Self.centerMinWidth + inspectorWidth)
+        )
+        if !isFullScreen && screenVisibleFrame.width >= requiredWidth {
+            var expandedFrame = currentFrame
+            expandedFrame.size.width = requiredWidth
+            if expandedFrame.maxX > screenVisibleFrame.maxX {
+                expandedFrame.origin.x = max(
+                    screenVisibleFrame.minX,
+                    screenVisibleFrame.maxX - requiredWidth
+                )
+            }
+            inspectorPresentationMode = .splitExpanded(savedFrame: currentFrame, userResized: false)
+            userPrefersInspectorOpen = true
+            isInspectorCollapsed = false
+            return MainInspectorLayoutDecision(
+                mode: inspectorPresentationMode,
+                targetWindowFrame: expandedFrame,
+                isSplitItemCollapsed: false,
+                inspectorWidth: inspectorWidth
+            )
+        }
+
+        inspectorPresentationMode = .overlayDrawer
+        userPrefersInspectorOpen = true
+        isInspectorCollapsed = true
+        return MainInspectorLayoutDecision(
+            mode: .overlayDrawer,
+            targetWindowFrame: currentFrame,
+            isSplitItemCollapsed: true,
+            inspectorWidth: Self.inspectorOverlayDrawerWidth
+        )
+    }
+
+    /// Closes the Inspector and restores `savedFrame` (`origin.x` and `width`) when auto-expanded
+    /// and not manually resized by the user.
+    public mutating func closeInspector(
+        currentFrame: CGRect,
+        screenVisibleFrame: CGRect
+    ) -> MainInspectorLayoutDecision {
+        var restoredFrame = currentFrame
+        if case .splitExpanded(let savedFrame, let userResized) = inspectorPresentationMode, !userResized {
+            let clampedWidth = max(
+                Self.minimumWindowWidth,
+                min(savedFrame.width, screenVisibleFrame.width)
+            )
+            let minX = screenVisibleFrame.minX
+            let maxX = max(minX, screenVisibleFrame.maxX - clampedWidth)
+            let clampedX = min(maxX, max(minX, savedFrame.origin.x))
+            restoredFrame.size.width = clampedWidth
+            restoredFrame.origin.x = clampedX
+        }
+        inspectorPresentationMode = .closed
+        userPrefersInspectorOpen = false
+        isInspectorCollapsed = true
+        return MainInspectorLayoutDecision(
+            mode: .closed,
+            targetWindowFrame: restoredFrame,
+            isSplitItemCollapsed: true,
+            inspectorWidth: 0
+        )
+    }
+
+    /// Reacts to window resize events while the Inspector is open:
+    /// - Non-programmatic resize while `.splitExpanded` and still `>= 1080pt` marks `userResized = true`.
+    /// - Narrowing below `1080pt` while open seamlessly transitions to `.overlayDrawer`.
+    /// - Widening back to `>= 1080pt` while in `.overlayDrawer` seamlessly transitions to `.splitInline`.
+    @discardableResult
+    public mutating func handleWindowResize(
+        newFrame: CGRect,
+        isProgrammatic: Bool
+    ) -> MainInspectorPresentationMode {
+        guard !isProgrammatic else { return inspectorPresentationMode }
+        switch inspectorPresentationMode {
+        case .closed:
+            return .closed
+        case .splitExpanded(let savedFrame, _):
+            if newFrame.width < Self.inspectorAutoCollapseWindowWidth {
+                inspectorPresentationMode = .overlayDrawer
+            } else {
+                inspectorPresentationMode = .splitExpanded(savedFrame: savedFrame, userResized: true)
+            }
+        case .splitInline:
+            if newFrame.width < Self.inspectorAutoCollapseWindowWidth {
+                inspectorPresentationMode = .overlayDrawer
+            }
+        case .overlayDrawer:
+            if newFrame.width >= Self.inspectorAutoCollapseWindowWidth {
+                inspectorPresentationMode = .splitInline
+            }
+        }
+        isInspectorCollapsed = (inspectorPresentationMode == .closed || inspectorPresentationMode == .overlayDrawer)
+        return inspectorPresentationMode
+    }
+
+    /// Evaluates initial or container-width-driven inspector layout.
+    /// When closed on startup with persisted `userPrefersInspectorOpen`, opens inline at `>= 1080pt`;
+    /// when already open, delegates to `handleWindowResize` to transition seamlessly between inline and drawer.
     @discardableResult
     public mutating func evaluateWindowWidth(_ windowWidth: CGFloat) -> Bool {
-        if windowWidth < Self.inspectorAutoCollapseWindowWidth {
-            isInspectorCollapsed = true
-        } else if userPrefersInspectorOpen {
-            isInspectorCollapsed = false
+        if inspectorPresentationMode == .closed {
+            if windowWidth >= Self.inspectorAutoCollapseWindowWidth && userPrefersInspectorOpen {
+                inspectorPresentationMode = .splitInline
+                isInspectorCollapsed = false
+            } else {
+                isInspectorCollapsed = true
+            }
+            return isInspectorCollapsed
         }
+        _ = handleWindowResize(
+            newFrame: CGRect(x: 0, y: 0, width: windowWidth, height: 760),
+            isProgrammatic: false
+        )
         return isInspectorCollapsed
     }
 
     /// Synchronizes `isInspectorCollapsed` with the real AppKit `NSSplitViewItem.isCollapsed`
-    /// state before handling a user toggle so the very first `Cmd+I` always flips visible state.
+    /// state when not presenting in `.overlayDrawer`.
     public mutating func syncInspectorCollapsed(_ collapsed: Bool) {
+        guard inspectorPresentationMode != .overlayDrawer else { return }
         isInspectorCollapsed = collapsed
+        if collapsed {
+            inspectorPresentationMode = .closed
+        } else if inspectorPresentationMode == .closed {
+            inspectorPresentationMode = .splitInline
+        }
     }
 
-    /// User explicitly toggles the right inspector (`Cmd+I` or top floating pill click).
+    /// Convenience toggle for pure value-type callers & unit tests without an active screen frame.
     @discardableResult
-    public mutating func toggleInspector(forWindowWidth windowWidth: CGFloat) -> Bool {
-        if isInspectorCollapsed {
-            guard windowWidth >= Self.inspectorAutoCollapseWindowWidth else {
-                userPrefersInspectorOpen = true
-                isInspectorCollapsed = true
-                return isInspectorCollapsed
-            }
-            userPrefersInspectorOpen = true
-            isInspectorCollapsed = false
+    public mutating func toggleInspector(
+        forWindowWidth windowWidth: CGFloat,
+        screenVisibleFrame: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900),
+        isFullScreen: Bool = false
+    ) -> Bool {
+        let frame = CGRect(x: 100, y: 100, width: windowWidth, height: 760)
+        if isInspectorOpen {
+            _ = closeInspector(currentFrame: frame, screenVisibleFrame: screenVisibleFrame)
         } else {
-            userPrefersInspectorOpen = false
-            isInspectorCollapsed = true
+            _ = openInspector(currentFrame: frame, screenVisibleFrame: screenVisibleFrame, isFullScreen: isFullScreen)
         }
         return isInspectorCollapsed
     }
@@ -165,6 +320,7 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
 @MainActor
 public final class FairySplitView: NSSplitView {
     public var onDoubleClickDivider: ((Int) -> Void)?
+    public var onLayout: (() -> Void)?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -181,6 +337,11 @@ public final class FairySplitView: NSSplitView {
         doubleClick.numberOfClicksRequired = 2
         doubleClick.delaysPrimaryMouseButtonEvents = false
         addGestureRecognizer(doubleClick)
+    }
+
+    public override func layout() {
+        super.layout()
+        onLayout?()
     }
 
     public override var dividerThickness: CGFloat {
@@ -207,8 +368,8 @@ public final class FairySplitView: NSSplitView {
     public override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         if local.y < MainSplitLayoutModel.dividerHitTopInset {
-            // Pass through to child subviews inside the top 32pt strip so dividers never block traffic lights.
-            // AppKit's subview.hitTest(_:) takes coordinates in the subview's superview (FairySplitView's `local`).
+            // Pass through to child subviews inside the top 32pt strip so dividers never block traffic lights
+            // or frontmost overlay drawer/scrim controls.
             for subview in subviews.reversed() where !subview.isHidden {
                 if subview.frame.contains(local), let hit = subview.hitTest(local) {
                     return hit
@@ -235,7 +396,9 @@ public final class FairySplitView: NSSplitView {
 /// Pure AppKit three-column `NSSplitViewController` coordinating:
 /// - Column 0: `SidebarViewController` (`268pt` default, `[240, 400pt]`, `<148pt` snap to `92pt`)
 /// - Column 1: `ChatSplitPaneController` (`>= 424pt`, `.defaultLow` holding priority)
-/// - Column 2: `InspectorShellViewController` (`320pt` default, `[280, 420pt]`, auto-collapse `< 1080pt`)
+/// - Column 2: `InspectorInlineSlotViewController` hosting `InspectorShellViewController` (`320pt` default,
+///   `[280, 420pt]` inline at `>= 1080pt`; on `< 1080pt`, auto-expands window rightward or opens a `300pt`
+///   right-edge overlay drawer with translucent scrim and click-outside/`Esc` dismissal).
 @MainActor
 public final class MainSplitViewController: NSSplitViewController {
     private static let sidebarWidthDefaultsKey = "com.eloxt.fairy.split.sidebarWidth"
@@ -250,6 +413,14 @@ public final class MainSplitViewController: NSSplitViewController {
     public let inspectorViewController: InspectorShellViewController
 
     public private(set) var layoutModel: MainSplitLayoutModel
+
+    public var inspectorPresentationMode: MainInspectorPresentationMode {
+        layoutModel.inspectorPresentationMode
+    }
+
+    /// Optional testing overrides to deterministically exercise screen-constrained and full-screen drawer fallback.
+    public var screenVisibleFrameOverrideForTesting: CGRect?
+    public var isFullScreenOverrideForTesting: Bool?
 
     public var onRequestNewAssistant: (() -> Void)? {
         didSet { sidebarViewController.onRequestNewAssistant = onRequestNewAssistant }
@@ -268,11 +439,16 @@ public final class MainSplitViewController: NSSplitViewController {
     }
 
     private let defaults: UserDefaults
+    private let inlineSlotViewController = InspectorInlineSlotViewController()
+    private let overlayScrimView = InspectorOverlayScrimView()
+    private let overlayDrawerContainer = InspectorOverlayDrawerContainerView()
+
     private var sidebarItem: NSSplitViewItem!
     private var chatItem: NSSplitViewItem!
     private var inspectorItem: NSSplitViewItem!
     private var isDraggingDivider: Bool = false
     private var programmaticSplitUpdateDepth: Int = 0
+    private var programmaticWindowResizeDepth: Int = 0
     private var sidebarAnimationGeneration: UInt64 = 0
     private var inspectorAnimationGeneration: UInt64 = 0
     private var dragPersistTask: Task<Void, Never>?
@@ -285,6 +461,11 @@ public final class MainSplitViewController: NSSplitViewController {
     var isInspectorItemCollapsedForTesting: Bool { inspectorItem.isCollapsed }
     var isSidebarItemCollapsedForTesting: Bool { sidebarItem.isCollapsed }
     var programmaticSplitUpdateDepthForTesting: Int { programmaticSplitUpdateDepth }
+    var isOverlayDrawerVisibleForTesting: Bool { !overlayDrawerContainer.isHidden }
+    var isOverlayScrimVisibleForTesting: Bool { !overlayScrimView.isHidden }
+    var overlayDrawerFrameForTesting: NSRect { overlayDrawerContainer.frame }
+    var overlayScrimViewForTesting: NSView { overlayScrimView }
+    var inlineSlotViewControllerForTesting: NSViewController { inlineSlotViewController }
 
     public init(
         session: AppSessionController,
@@ -334,12 +515,17 @@ public final class MainSplitViewController: NSSplitViewController {
         let customSplit = FairySplitView()
         customSplit.isVertical = true
         customSplit.dividerStyle = .thin
+        customSplit.arrangesAllSubviews = false
         customSplit.onDoubleClickDivider = { [weak self] dividerIdx in
             self?.handleDividerDoubleClick(dividerIdx)
+        }
+        customSplit.onLayout = { [weak self] in
+            self?.layoutOverlayViewsIfNeeded()
         }
         self.splitView = customSplit
 
         configureSplitItems()
+        configureOverlayViews()
         wireCallbacks()
     }
 
@@ -366,13 +552,30 @@ public final class MainSplitViewController: NSSplitViewController {
         chatItem.minimumThickness = MainSplitLayoutModel.centerMinWidth
         addSplitViewItem(chatItem)
 
-        inspectorItem = NSSplitViewItem(viewController: inspectorViewController)
+        // Inspector item permanently owns the lightweight slot controller so its root view is
+        // never detached from NSSplitView when reparenting the Inspector into the overlay drawer.
+        inspectorItem = NSSplitViewItem(viewController: inlineSlotViewController)
         inspectorItem.canCollapse = true
         inspectorItem.holdingPriority = sideColumnHoldingPriority
         inspectorItem.minimumThickness = MainSplitLayoutModel.inspectorMinWidth
         inspectorItem.maximumThickness = MainSplitLayoutModel.inspectorMaxWidth
         inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
         addSplitViewItem(inspectorItem)
+
+        if !layoutModel.isInspectorCollapsed {
+            inlineSlotViewController.attach(inspectorViewController)
+        }
+    }
+
+    private func configureOverlayViews() {
+        overlayScrimView.isHidden = true
+        overlayScrimView.onDismissTapped = { [weak self] in
+            self?.setInspectorOpen(false)
+        }
+        splitView.addSubview(overlayScrimView)
+
+        overlayDrawerContainer.isHidden = true
+        splitView.addSubview(overlayDrawerContainer)
     }
 
     private func wireCallbacks() {
@@ -380,7 +583,7 @@ public final class MainSplitViewController: NSSplitViewController {
             self?.toggleInspector()
         }
         inspectorViewController.onCloseRequested = { [weak self] in
-            self?.setInspectorCollapsed(true, userInitiated: true)
+            self?.setInspectorOpen(false)
         }
     }
 
@@ -390,6 +593,7 @@ public final class MainSplitViewController: NSSplitViewController {
             hasAppliedInitialPositions = true
             applyCurrentLayout(animated: false)
         }
+        layoutOverlayViewsIfNeeded()
     }
 
     // MARK: - Public Split Commands
@@ -401,36 +605,189 @@ public final class MainSplitViewController: NSSplitViewController {
     }
 
     public func toggleInspector() {
-        // Reconcile layoutModel with real AppKit split item state so the very first Cmd+I always flips visibly.
-        if inspectorItem.isCollapsed != layoutModel.isInspectorCollapsed {
+        // Reconcile layoutModel with real AppKit split item state when not in overlayDrawer mode
+        // so the very first Cmd+I or pill click always flips visible state.
+        if layoutModel.inspectorPresentationMode != .overlayDrawer
+            && inspectorItem.isCollapsed != layoutModel.isInspectorCollapsed
+        {
             layoutModel.syncInspectorCollapsed(inspectorItem.isCollapsed)
         }
-        let windowWidth = max(
-            splitView.bounds.width,
-            max(view.bounds.width, view.window?.contentLayoutRect.width ?? 0)
+        setInspectorOpen(!layoutModel.isInspectorOpen)
+    }
+
+    public func setInspectorOpen(
+        _ open: Bool,
+        screenVisibleFrameOverride: CGRect? = nil,
+        isFullScreenOverride: Bool? = nil
+    ) {
+        if layoutModel.inspectorPresentationMode != .overlayDrawer
+            && inspectorItem.isCollapsed != layoutModel.isInspectorCollapsed
+        {
+            layoutModel.syncInspectorCollapsed(inspectorItem.isCollapsed)
+        }
+
+        let currentFrame: CGRect
+        if let window = view.window {
+            currentFrame = window.frame
+        } else {
+            let fallbackW = max(splitView.bounds.width, view.bounds.width)
+            let fallbackH = max(splitView.bounds.height, view.bounds.height)
+            currentFrame = CGRect(x: 0, y: 0, width: fallbackW, height: max(600, fallbackH))
+        }
+
+        let visibleFrame = screenVisibleFrameOverride
+            ?? screenVisibleFrameOverrideForTesting
+            ?? view.window?.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let isFullScreen = isFullScreenOverride
+            ?? isFullScreenOverrideForTesting
+            ?? (view.window?.styleMask.contains(.fullScreen) ?? false)
+
+        let decision: MainInspectorLayoutDecision
+        if open {
+            guard !layoutModel.isInspectorOpen else { return }
+            decision = layoutModel.openInspector(
+                currentFrame: currentFrame,
+                screenVisibleFrame: visibleFrame,
+                isFullScreen: isFullScreen
+            )
+        } else {
+            guard layoutModel.isInspectorOpen else { return }
+            decision = layoutModel.closeInspector(
+                currentFrame: currentFrame,
+                screenVisibleFrame: visibleFrame
+            )
+        }
+
+        let didResizeWindow = applyWindowFrameIfNeeded(decision.targetWindowFrame)
+        attachInspectorForCurrentMode()
+        applySplitInspectorCollapsed(
+            decision.isSplitItemCollapsed,
+            animated: !didResizeWindow && decision.mode != .overlayDrawer
         )
-        let shouldCollapse = layoutModel.toggleInspector(forWindowWidth: windowWidth)
-        setInspectorCollapsed(shouldCollapse, userInitiated: false)
+        layoutOverlayViewsIfNeeded()
         persistLayoutToDefaults()
     }
 
     public func setInspectorCollapsed(_ collapsed: Bool, userInitiated: Bool) {
-        if userInitiated {
-            let windowWidth = max(
-                splitView.bounds.width,
-                max(view.bounds.width, view.window?.contentLayoutRect.width ?? 0)
-            )
-            if inspectorItem.isCollapsed != layoutModel.isInspectorCollapsed {
-                layoutModel.syncInspectorCollapsed(inspectorItem.isCollapsed)
-            }
-            if collapsed != layoutModel.isInspectorCollapsed {
-                _ = layoutModel.toggleInspector(forWindowWidth: windowWidth)
-            }
-            persistLayoutToDefaults()
+        _ = userInitiated
+        setInspectorOpen(!collapsed)
+    }
+
+    public func handleWindowDidResize(_ newFrame: CGRect) {
+        guard newFrame.width > 0 else { return }
+        guard programmaticWindowResizeDepth == 0 else {
+            layoutOverlayViewsIfNeeded()
+            return
         }
+
+        let previousMode = layoutModel.inspectorPresentationMode
+        let updatedMode = layoutModel.handleWindowResize(newFrame: newFrame, isProgrammatic: false)
+        if updatedMode != previousMode {
+            attachInspectorForCurrentMode()
+            let shouldCollapseSplitItem = (updatedMode == .closed || updatedMode == .overlayDrawer)
+            if inspectorItem.isCollapsed != shouldCollapseSplitItem {
+                inspectorAnimationGeneration &+= 1
+                withProgrammaticSplitUpdate {
+                    inspectorItem.isCollapsed = shouldCollapseSplitItem
+                    if !shouldCollapseSplitItem && splitView.bounds.width > 0 {
+                        applyInspectorWidthSynchronously(layoutModel.inspectorWidth)
+                    }
+                    splitView.layoutSubtreeIfNeeded()
+                }
+            }
+        }
+        layoutOverlayViewsIfNeeded()
+    }
+
+    public func handleContainerWidthChanged(_ containerWidth: CGFloat) {
+        guard containerWidth > 0 else { return }
+        let frame = view.window?.frame ?? CGRect(x: 0, y: 0, width: containerWidth, height: 760)
+        handleWindowDidResize(CGRect(x: frame.origin.x, y: frame.origin.y, width: containerWidth, height: frame.height))
+    }
+
+    private func applyWindowFrameIfNeeded(_ targetFrame: CGRect) -> Bool {
+        guard let window = view.window else { return false }
+        let deltaX = abs(targetFrame.origin.x - window.frame.origin.x)
+        let deltaW = abs(targetFrame.size.width - window.frame.size.width)
+        guard deltaX > 0.5 || deltaW > 0.5 else { return false }
+
+        programmaticWindowResizeDepth += 1
+        defer { programmaticWindowResizeDepth = max(0, programmaticWindowResizeDepth - 1) }
+
+        let isRunningUnitTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let shouldAnimate = !FairyAccessibility.shouldReduceMotion && !isRunningUnitTests
+        window.setFrame(targetFrame, display: true, animate: shouldAnimate)
+        return true
+    }
+
+    private func attachInspectorForCurrentMode() {
+        switch layoutModel.inspectorPresentationMode {
+        case .closed:
+            overlayDrawerContainer.clearHostedView(inspectorViewController.view)
+            inlineSlotViewController.detach(inspectorViewController)
+            if inspectorViewController.parent === self {
+                inspectorViewController.removeFromParent()
+            }
+            overlayScrimView.isHidden = true
+            overlayDrawerContainer.isHidden = true
+
+        case .splitInline, .splitExpanded:
+            overlayDrawerContainer.clearHostedView(inspectorViewController.view)
+            overlayScrimView.isHidden = true
+            overlayDrawerContainer.isHidden = true
+            inlineSlotViewController.attach(inspectorViewController)
+
+        case .overlayDrawer:
+            inlineSlotViewController.detach(inspectorViewController)
+            if inspectorViewController.parent !== self {
+                inspectorViewController.removeFromParent()
+                addChild(inspectorViewController)
+            }
+            _ = inspectorViewController.view
+            overlayDrawerContainer.hostInspectorView(inspectorViewController.view)
+            overlayScrimView.isHidden = false
+            overlayDrawerContainer.isHidden = false
+            ensureOverlayViewsFrontmost()
+        }
+    }
+
+    private func ensureOverlayViewsFrontmost() {
+        // Keep scrim and drawer ordered strictly above all split columns while remaining non-arranged.
+        if overlayScrimView.superview !== splitView {
+            splitView.addSubview(overlayScrimView)
+        } else {
+            splitView.addSubview(overlayScrimView, positioned: .above, relativeTo: nil)
+        }
+        if overlayDrawerContainer.superview !== splitView {
+            splitView.addSubview(overlayDrawerContainer)
+        } else {
+            splitView.addSubview(overlayDrawerContainer, positioned: .above, relativeTo: overlayScrimView)
+        }
+    }
+
+    private func layoutOverlayViewsIfNeeded() {
+        guard layoutModel.inspectorPresentationMode == .overlayDrawer else { return }
+        let bounds = splitView.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+
+        ensureOverlayViewsFrontmost()
+        overlayScrimView.frame = bounds
+        let drawerW = min(MainSplitLayoutModel.inspectorOverlayDrawerWidth, max(240, bounds.width - 40))
+        overlayDrawerContainer.frame = NSRect(
+            x: bounds.width - drawerW,
+            y: 0,
+            width: drawerW,
+            height: bounds.height
+        )
+        overlayDrawerContainer.layoutHostedView()
+    }
+
+    private func applySplitInspectorCollapsed(_ collapsed: Bool, animated: Bool) {
         inspectorAnimationGeneration &+= 1
         let gen = inspectorAnimationGeneration
-        if FairyAccessibility.shouldReduceMotion || splitView.window == nil {
+        if !animated || FairyAccessibility.shouldReduceMotion || splitView.window == nil {
             withProgrammaticSplitUpdate {
                 inspectorItem.isCollapsed = collapsed
                 if !collapsed && splitView.bounds.width > 0 {
@@ -452,20 +809,6 @@ public final class MainSplitViewController: NSSplitViewController {
                     if !collapsed && self.splitView.bounds.width > 0 {
                         self.applyInspectorWidthSynchronously(self.layoutModel.inspectorWidth)
                     }
-                }
-            }
-        }
-    }
-
-    public func handleContainerWidthChanged(_ containerWidth: CGFloat) {
-        guard containerWidth > 0 else { return }
-        let collapsed = layoutModel.evaluateWindowWidth(containerWidth)
-        if inspectorItem.isCollapsed != collapsed {
-            inspectorAnimationGeneration &+= 1
-            withProgrammaticSplitUpdate {
-                inspectorItem.isCollapsed = collapsed
-                if !collapsed && splitView.bounds.width > 0 {
-                    applyInspectorWidthSynchronously(layoutModel.inspectorWidth)
                 }
             }
         }
@@ -530,6 +873,7 @@ public final class MainSplitViewController: NSSplitViewController {
         if NSSplitViewController.instancesRespond(to: #selector(NSSplitViewDelegate.splitViewDidResizeSubviews(_:))) {
             super.splitViewDidResizeSubviews(notification)
         }
+        layoutOverlayViewsIfNeeded()
         // Ignore intermediate animation frames triggered by programmatic Cmd+\ / Cmd+I updates.
         guard !isProgrammaticSplitUpdate else { return }
 
@@ -572,8 +916,8 @@ public final class MainSplitViewController: NSSplitViewController {
             }
         }
 
-        if !inspectorItem.isCollapsed {
-            let actualInspectorWidth = inspectorViewController.view.frame.width
+        if !inspectorItem.isCollapsed && layoutModel.inspectorPresentationMode != .overlayDrawer {
+            let actualInspectorWidth = inlineSlotViewController.view.frame.width
             if actualInspectorWidth > 0 {
                 let clampedInspector = layoutModel.applyProposedInspectorWidth(actualInspectorWidth)
                 if abs(clampedInspector - actualInspectorWidth) > 0.5 {
@@ -630,6 +974,7 @@ public final class MainSplitViewController: NSSplitViewController {
             ? splitView.bounds.width
             : (view.window?.contentLayoutRect.width ?? MainWindowController.defaultWindowSize.width)
         _ = layoutModel.evaluateWindowWidth(containerWidth)
+        attachInspectorForCurrentMode()
         withProgrammaticSplitUpdate {
             inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
         }
@@ -643,6 +988,7 @@ public final class MainSplitViewController: NSSplitViewController {
             isNarrow: layoutModel.isSidebarNarrow,
             disableAnimation: true
         )
+        layoutOverlayViewsIfNeeded()
     }
 
     private func applySidebarPosition(_ width: CGFloat, animated: Bool) {

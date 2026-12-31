@@ -31,6 +31,10 @@ public struct FairyBrandMarkView: View {
 /// Subtle top-right appearance & language controls shared across Auth and Gate views
 /// so dual-mode and 0-restart bilingual hot switching can be verified immediately.
 struct AuthChromeControlsBar: View {
+    static let leadingTrafficLightClearance: CGFloat = 78
+    static let trailingPadding: CGFloat = 16
+    static let barHeight: CGFloat = 44
+
     let session: AppSessionController
     var leadingAction: (() -> Void)? = nil
     var leadingTitle: String? = nil
@@ -44,35 +48,101 @@ struct AuthChromeControlsBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
-            if let leadingAction, let leadingTitle {
-                Button(action: leadingAction) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(leadingTitle)
-                            .font(FairyTheme.Typography.caption12Medium)
+        ZStack {
+            WindowTitlebarDragOverlay()
+
+            HStack(spacing: 8) {
+                if let leadingAction, let leadingTitle {
+                    Button(action: leadingAction) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(leadingTitle)
+                                .font(FairyTheme.Typography.caption12Medium)
+                        }
+                        .foregroundStyle(FairyTheme.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(FairyTheme.inkSecondary)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-            }
 
-            Spacer(minLength: 0)
+                Spacer(minLength: 0)
 
-            #if DEBUG
-            if let onTapDebugServer {
-                Button(action: onTapDebugServer) {
+                #if DEBUG
+                if let onTapDebugServer {
+                    Button(action: onTapDebugServer) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "server.rack")
+                                .font(.system(size: 11, weight: .medium))
+                            Text(l10n.localized("auth.debug.server_action"))
+                                .font(FairyTheme.Typography.caption12Medium)
+                        }
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .padding(.horizontal, 8)
+                        .frame(height: 26)
+                        .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+                #endif
+
+                Menu {
+                    ForEach(FairyAppearancePreference.allCases) { option in
+                        Button {
+                            session.appearancePreference = option
+                        } label: {
+                            HStack {
+                                Text(l10n.localized(option.localizationKey))
+                                if session.appearancePreference == option {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: appearanceSymbol)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(FairyTheme.inkSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                        )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(l10n.localized("appearance.title"))
+
+                Menu {
+                    ForEach(FairyLanguagePreference.allCases) { option in
+                        Button {
+                            l10n.setPreference(option)
+                        } label: {
+                            HStack {
+                                Text(l10n.displayTitle(for: option))
+                                if l10n.preference == option {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "server.rack")
+                        Image(systemName: "globe")
                             .font(.system(size: 11, weight: .medium))
-                        Text(l10n.localized("auth.debug.server_action"))
+                        Text(l10n.displayTitle(for: l10n.preference))
                             .font(FairyTheme.Typography.caption12Medium)
+                            .lineLimit(1)
                     }
-                    .foregroundStyle(FairyTheme.inkMuted)
+                    .foregroundStyle(FairyTheme.inkSecondary)
                     .padding(.horizontal, 8)
                     .frame(height: 26)
                     .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -81,76 +151,15 @@ struct AuthChromeControlsBar: View {
                             .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
                     )
                 }
-                .buttonStyle(.plain)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(l10n.localized("language.title"))
             }
-            #endif
-
-            Menu {
-                ForEach(FairyAppearancePreference.allCases) { option in
-                    Button {
-                        session.appearancePreference = option
-                    } label: {
-                        HStack {
-                            Text(l10n.localized(option.localizationKey))
-                            if session.appearancePreference == option {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: appearanceSymbol)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(FairyTheme.inkSecondary)
-                    .frame(width: 26, height: 26)
-                    .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                    )
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(l10n.localized("appearance.title"))
-
-            Menu {
-                ForEach(FairyLanguagePreference.allCases) { option in
-                    Button {
-                        l10n.setPreference(option)
-                    } label: {
-                        HStack {
-                            Text(l10n.displayTitle(for: option))
-                            if l10n.preference == option {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 11, weight: .medium))
-                    Text(l10n.displayTitle(for: l10n.preference))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .lineLimit(1)
-                }
-                .foregroundStyle(FairyTheme.inkSecondary)
-                .padding(.horizontal, 8)
-                .frame(height: 26)
-                .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                )
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help(l10n.localized("language.title"))
+            .padding(.leading, Self.leadingTrafficLightClearance)
+            .padding(.trailing, Self.trailingPadding)
         }
-        .padding(.horizontal, 16)
-        .frame(height: 44)
+        .frame(height: Self.barHeight)
     }
 
     private var appearanceSymbol: String {
@@ -198,8 +207,9 @@ public struct LoginRegisterView: View {
     @FocusState private var isDebugServerFieldFocused: Bool
     #endif
 
-    public init(session: AppSessionController) {
+    public init(session: AppSessionController, initialMode: Mode = .login) {
         self.session = session
+        self._mode = State(initialValue: initialMode)
     }
 
     private var l10n: LanguageCoordinator {
@@ -385,7 +395,11 @@ public struct LoginRegisterView: View {
                             .padding(.top, 8)
                     }
 
+                    let isActionEnabled = canSubmit && !isSubmitting
+                    // Avoid SwiftUI `.disabled(!isActionEnabled)` opacity wash over our custom
+                    // monochrome disabled palette; enforce dual-layer guard + hit-testing instead.
                     Button {
+                        guard isActionEnabled else { return }
                         Task { await submit() }
                     } label: {
                         HStack(spacing: 8) {
@@ -396,19 +410,30 @@ public struct LoginRegisterView: View {
                             Text(primaryButtonTitle)
                                 .font(FairyTheme.Typography.body14)
                         }
-                        .foregroundStyle(FairyTheme.accentText)
+                        .foregroundStyle(isActionEnabled ? FairyTheme.accentText : FairyTheme.disabledButtonForeground)
                         .frame(maxWidth: .infinity)
                         .frame(height: FairyTheme.Metrics.authInputHeight)
                         .background(
-                            FairyTheme.accentPrimary.opacity(canSubmit ? 1.0 : 0.42),
+                            isActionEnabled ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground,
                             in: RoundedRectangle(
                                 cornerRadius: FairyTheme.Metrics.authInputRadius,
                                 style: .continuous
                             )
                         )
+                        .overlay(
+                            RoundedRectangle(
+                                cornerRadius: FairyTheme.Metrics.authInputRadius,
+                                style: .continuous
+                            )
+                            .strokeBorder(
+                                isActionEnabled ? Color.clear : FairyTheme.hairlineDefault,
+                                lineWidth: FairyTheme.hairlineWidth
+                            )
+                        )
                     }
                     .buttonStyle(.plain)
-                    .disabled(isSubmitting || !canSubmit)
+                    .allowsHitTesting(isActionEnabled)
+                    .accessibilityLabel(primaryButtonTitle)
                     .padding(.top, 16)
 
                     if mode == .login {

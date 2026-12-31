@@ -3,15 +3,22 @@ import FairyCore
 import QuartzCore
 import SwiftUI
 
-/// Pure AppKit floating Composer Dock strictly adhering to UI&UX Q5:
+/// Pure AppKit floating single-line pill Composer Dock strictly adhering to UI&UX Q5 & V4.0.2:
+/// - Default compact single-line capsule: `48pt` height (`totalH = 62pt`), full-pill `r = 24pt` (`.continuous`),
+///   left `32x32` circular `+` attachment button, vertically centered auto-growing `FairyComposerTextView` (`[32pt, 160pt]`),
+///   optional `>= 350`-char counter, and right `32x32` circular Send/Stop button (`POST /v1/runs/{run_id}/stop`).
+/// - Expanding upward for multi-line drafts or quote/attachment strips transitions corner radius smoothly from `24pt` to `20pt`,
+///   keeping both `32x32` circular buttons anchored to the bottom edge.
 /// - Pure monochrome V6.3 `1.5pt` zero-jitter focus ring (Light `#171717` / Dark `#F2F2F2` + halo `0.10/0.14`
 ///   + `elevation2Shadow` + `0.14s easeOut`, ZERO system blue accent, `0pt` displacement).
-/// - Hosts `FairyComposerTextView` auto-growing in `[36pt, 180pt]` with internal vertical scroll beyond `180pt`.
-/// - Displays quote preview bar, `56x56pt r10` attachment thumbnail chips + remove `×`,
-///   and Send / Stop-Generation button (`POST /v1/runs/{run_id}/stop`) with no artificial 1,000-char block.
 @MainActor
 public final class ComposerContainerView: NSView {
-    public static let cornerRadius: CGFloat = 16
+    public static let compactPillCornerRadius: CGFloat = 24
+    public static let expandedCornerRadius: CGFloat = 20
+    public static let cornerRadius: CGFloat = compactPillCornerRadius
+    public static let compactDockHeight: CGFloat = 48
+    public static let actionButtonSize: CGFloat = 32
+    public static let counterVisibilityThreshold: Int = 350
     public static let maxDockWidth: CGFloat = 700
 
     public let session: AppSessionController
@@ -26,38 +33,43 @@ public final class ComposerContainerView: NSView {
     public var onRemoveAttachment: ((UUID) -> Void)?
     public var onTotalHeightChanged: ((CGFloat) -> Void)?
 
-    public private(set) var currentTotalHeight: CGFloat = 86
+    public private(set) var currentTotalHeight: CGFloat = 62
 
     private let dockSurface = FlippedNSView()
     private let focusHaloLayer = CAShapeLayer()
     private let focusBorderLayer = CAShapeLayer()
     private let textScrollView = NSScrollView()
-    private let attachButton = NSButton()
-    private let sendOrStopButton = NSButton()
+    private let attachButton = ComposerCircularActionButton()
+    private let sendOrStopButton = ComposerCircularActionButton()
     private let counterLabel = NSTextField(labelWithString: "")
     private var accessoryHost: NSHostingView<ComposerAccessoryHeaderView>?
 
     private var isEditorFocused: Bool = false
     private var isStreaming: Bool = false
+    private var isAttachHovered: Bool = false
+    private var isSendHovered: Bool = false
     private var currentBotName: String?
     private var quotedMessage: MessageDTO?
     private var attachments: [PendingAttachmentItem] = []
     private var textAreaHeight: CGFloat = FairyComposerTextView.minimumHeight
     private var accessoryHeight: CGFloat = 0
     private var lastTextLayoutWidth: CGFloat = 0
+    private var currentCornerRadius: CGFloat = ComposerContainerView.compactPillCornerRadius
 
-    // Internal test hooks for verifying flipped layout & Dark Mode color updates.
+    // Internal test hooks for verifying pill geometry, alignment, counter & Dark Mode color updates.
     var dockSurfaceForTesting: NSView { dockSurface }
     var textScrollViewForTesting: NSScrollView { textScrollView }
     var attachButtonForTesting: NSButton { attachButton }
     var sendOrStopButtonForTesting: NSButton { sendOrStopButton }
+    var counterLabelForTesting: NSTextField { counterLabel }
     var accessoryHostForTesting: NSView? { accessoryHost }
+    var currentCornerRadiusForTesting: CGFloat { currentCornerRadius }
 
     public override var isFlipped: Bool { true }
 
     public init(session: AppSessionController) {
         self.session = session
-        super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 86))
+        super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 62))
         wantsLayer = true
         setupSubviews()
         applyAppearanceAndFocusRing(animated: false)
@@ -124,7 +136,7 @@ public final class ComposerContainerView: NSView {
 
     private func setupSubviews() {
         dockSurface.wantsLayer = true
-        dockSurface.layer?.cornerRadius = Self.cornerRadius
+        dockSurface.layer?.cornerRadius = Self.compactPillCornerRadius
         dockSurface.layer?.cornerCurve = .continuous
         dockSurface.layer?.borderWidth = FairyTheme.hairlineWidth
         dockSurface.layer?.masksToBounds = false
@@ -155,7 +167,10 @@ public final class ComposerContainerView: NSView {
         textView.onTextChanged = { [weak self] text in
             guard let self else { return }
             self.onDraftChanged?(text)
-            self.updateCounterAndButtons()
+            let counterChanged = self.updateCounterAndButtons()
+            if counterChanged {
+                self.performInternalLayout()
+            }
             self.applyAppearanceAndFocusRing(animated: false)
         }
         textView.onPreferredHeightChanged = { [weak self] nextH in
@@ -176,12 +191,19 @@ public final class ComposerContainerView: NSView {
             self?.onPasteImage?(img)
         }
 
+        let buttonRadius = Self.actionButtonSize * 0.5
         attachButton.isBordered = false
-        attachButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: session.languageCoordinator.localized("chat.composer.attach"))
-        attachButton.contentTintColor = FairyTheme.inkSecondaryNS
-        attachButton.toolTip = session.languageCoordinator.localized("chat.composer.attach")
+        attachButton.wantsLayer = true
+        attachButton.layer?.cornerRadius = buttonRadius
+        attachButton.layer?.cornerCurve = .continuous
+        attachButton.imagePosition = .imageOnly
         attachButton.target = self
         attachButton.action = #selector(handleAttachClicked)
+        attachButton.onHoverChanged = { [weak self] hovered in
+            guard let self else { return }
+            self.isAttachHovered = hovered
+            self.updateCounterAndButtons()
+        }
         dockSurface.addSubview(attachButton)
 
         counterLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
@@ -192,10 +214,19 @@ public final class ComposerContainerView: NSView {
 
         sendOrStopButton.isBordered = false
         sendOrStopButton.wantsLayer = true
-        sendOrStopButton.layer?.cornerRadius = 14
+        sendOrStopButton.layer?.cornerRadius = buttonRadius
+        sendOrStopButton.layer?.cornerCurve = .continuous
+        sendOrStopButton.imagePosition = .imageOnly
         sendOrStopButton.target = self
         sendOrStopButton.action = #selector(handlePrimaryAction)
+        sendOrStopButton.onHoverChanged = { [weak self] hovered in
+            guard let self else { return }
+            self.isSendHovered = hovered
+            self.updateCounterAndButtons()
+        }
         dockSurface.addSubview(sendOrStopButton)
+
+        updateCounterAndButtons()
     }
 
     private func rebuildAccessoryHeader() {
@@ -228,17 +259,27 @@ public final class ComposerContainerView: NSView {
     private func performInternalLayout() {
         let dockW = min(Self.maxDockWidth, max(280, bounds.width - 36))
         let dockX = floor((bounds.width - dockW) * 0.5)
-        let topPad: CGFloat = 8
-        let toolbarH: CGFloat = 34
-        let bottomPad: CGFloat = 8
+        let pad: CGFloat = 8
+        let btnSize = Self.actionButtonSize
+        let leftInset: CGFloat = pad + btnSize + pad // 48pt
 
-        var cursorY = topPad
+        var cursorY = pad
         if let acc = accessoryHost, accessoryHeight > 0 {
-            acc.frame = NSRect(x: 12, y: cursorY, width: dockW - 24, height: accessoryHeight)
-            cursorY += accessoryHeight + 4
+            acc.frame = NSRect(x: 10, y: cursorY, width: dockW - 20, height: accessoryHeight)
+            cursorY += accessoryHeight + 6
         }
 
-        let textWidth = max(100, dockW - 24)
+        let counterVisible = !counterLabel.isHidden && !counterLabel.stringValue.isEmpty
+        let counterWidth: CGFloat
+        if counterVisible {
+            counterLabel.sizeToFit()
+            counterWidth = ceil(counterLabel.frame.width)
+        } else {
+            counterWidth = 0
+        }
+        let rightReserved: CGFloat = pad + btnSize + pad + (counterVisible ? counterWidth + 6 : 0)
+        let textWidth = max(100, dockW - leftInset - rightReserved)
+
         if abs(textWidth - lastTextLayoutWidth) > 0.5 {
             lastTextLayoutWidth = textWidth
             textView.frame.size.width = textWidth
@@ -250,33 +291,60 @@ public final class ComposerContainerView: NSView {
             textView.frame.size.width = textWidth
         }
 
-        textScrollView.frame = NSRect(x: 12, y: cursorY, width: textWidth, height: textAreaHeight)
-        cursorY += textAreaHeight + 4
+        let effectiveTextH = max(FairyComposerTextView.minimumHeight, textAreaHeight)
+        textScrollView.frame = NSRect(x: leftInset, y: cursorY, width: textWidth, height: effectiveTextH)
 
-        let barY = cursorY
-        attachButton.frame = NSRect(x: 10, y: barY + 3, width: 28, height: 28)
-        sendOrStopButton.frame = NSRect(x: dockW - 38, y: barY + 3, width: 28, height: 28)
-        counterLabel.frame = NSRect(x: dockW - 126, y: barY + 9, width: 82, height: 16)
+        let dockH = ceil(cursorY + effectiveTextH + pad)
+        let buttonY = dockH - pad - btnSize // 8pt in compact 48pt mode; bottom-anchored when expanded.
+        attachButton.frame = NSRect(x: pad, y: buttonY, width: btnSize, height: btnSize)
+        sendOrStopButton.frame = NSRect(x: dockW - pad - btnSize, y: buttonY, width: btnSize, height: btnSize)
+        if counterVisible {
+            let counterH: CGFloat = 16
+            let counterY = floor(sendOrStopButton.frame.midY - counterH * 0.5)
+            counterLabel.frame = NSRect(
+                x: sendOrStopButton.frame.minX - 6 - counterWidth,
+                y: counterY,
+                width: counterWidth,
+                height: counterH
+            )
+        }
 
-        let dockH = ceil(barY + toolbarH + bottomPad)
         dockSurface.frame = NSRect(x: dockX, y: 0, width: dockW, height: dockH)
+
+        let isCompactSingleLine = accessoryHeight == 0 && effectiveTextH <= FairyComposerTextView.minimumHeight + 0.5
+        let targetCornerRadius: CGFloat = isCompactSingleLine
+            ? Self.compactPillCornerRadius
+            : Self.expandedCornerRadius
+        let cornerRadiusChanged = abs(targetCornerRadius - currentCornerRadius) > 0.5
+        currentCornerRadius = targetCornerRadius
 
         let inset = FairyTheme.Metrics.focusRingLineWidth * 0.5
         let ringRect = dockSurface.bounds.insetBy(dx: inset, dy: inset)
         let ringPath = CGPath(
             roundedRect: ringRect,
-            cornerWidth: Self.cornerRadius - inset,
-            cornerHeight: Self.cornerRadius - inset,
+            cornerWidth: max(0, targetCornerRadius - inset),
+            cornerHeight: max(0, targetCornerRadius - inset),
             transform: nil
         )
-        focusBorderLayer.path = ringPath
         let haloRect = dockSurface.bounds.insetBy(dx: -1.0, dy: -1.0)
-        focusHaloLayer.path = CGPath(
+        let haloPath = CGPath(
             roundedRect: haloRect,
-            cornerWidth: Self.cornerRadius + 1.0,
-            cornerHeight: Self.cornerRadius + 1.0,
+            cornerWidth: targetCornerRadius + 1.0,
+            cornerHeight: targetCornerRadius + 1.0,
             transform: nil
         )
+
+        CATransaction.begin()
+        if cornerRadiusChanged && window != nil && !FairyAccessibility.shouldReduceMotion {
+            CATransaction.setAnimationDuration(FairyTheme.Metrics.focusRingAnimationDuration)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        dockSurface.layer?.cornerRadius = targetCornerRadius
+        focusBorderLayer.path = ringPath
+        focusHaloLayer.path = haloPath
+        CATransaction.commit()
 
         let totalH = dockH + 14
         if abs(totalH - currentTotalHeight) > 0.5 {
@@ -285,9 +353,14 @@ public final class ComposerContainerView: NSView {
         }
     }
 
-    private func updateCounterAndButtons() {
-        counterLabel.isHidden = true
-        counterLabel.stringValue = ""
+    @discardableResult
+    private func updateCounterAndButtons() -> Bool {
+        let charCount = textView.string.count
+        let shouldShowCounter = charCount >= Self.counterVisibilityThreshold
+        let nextCounterText = shouldShowCounter ? "\(charCount)" : ""
+        let counterLayoutChanged = (counterLabel.isHidden == shouldShowCounter) || (counterLabel.stringValue != nextCounterText)
+        counterLabel.isHidden = !shouldShowCounter
+        counterLabel.stringValue = nextCounterText
 
         let hasText = !textView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasReadyAttachment = attachments.contains(where: { $0.uploadedDTO != nil })
@@ -295,34 +368,53 @@ public final class ComposerContainerView: NSView {
         let canSend = (hasText || hasReadyAttachment) && !isUploading
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            counterLabel.textColor = FairyTheme.inkMutedNS
+
             let attachTitle = session.languageCoordinator.localized("chat.composer.attach")
-            attachButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: attachTitle)
+            let plusConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+            attachButton.image = NSImage(systemSymbolName: "plus", accessibilityDescription: attachTitle)?
+                .withSymbolConfiguration(plusConfig)
             attachButton.toolTip = attachTitle
             attachButton.setAccessibilityLabel(attachTitle)
-            attachButton.contentTintColor = FairyTheme.inkSecondaryNS
+            attachButton.contentTintColor = isAttachHovered ? FairyTheme.inkPrimaryNS : FairyTheme.inkSecondaryNS
+            attachButton.layer?.backgroundColor = (isAttachHovered ? FairyTheme.inkFillSelectedNS : FairyTheme.inkFillHoverNS).cgColor
+
             if isStreaming {
                 let stopTitle = session.languageCoordinator.localized("chat.composer.stop")
+                let stopConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
                 sendOrStopButton.isEnabled = true
-                sendOrStopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: stopTitle)
+                sendOrStopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: stopTitle)?
+                    .withSymbolConfiguration(stopConfig)
                 sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
-                sendOrStopButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
+                sendOrStopButton.layer?.backgroundColor = (
+                    isSendHovered
+                        ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.86)
+                        : FairyTheme.accentPrimaryNS
+                ).cgColor
                 sendOrStopButton.toolTip = stopTitle
                 sendOrStopButton.setAccessibilityLabel(stopTitle)
             } else {
                 let sendTitle = session.languageCoordinator.localized("chat.composer.send")
+                let sendConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
                 sendOrStopButton.isEnabled = canSend
-                sendOrStopButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: sendTitle)
+                sendOrStopButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: sendTitle)?
+                    .withSymbolConfiguration(sendConfig)
                 if canSend {
                     sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
-                    sendOrStopButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
+                    sendOrStopButton.layer?.backgroundColor = (
+                        isSendHovered
+                            ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.86)
+                            : FairyTheme.accentPrimaryNS
+                    ).cgColor
                 } else {
-                    sendOrStopButton.contentTintColor = FairyTheme.inkMutedNS
-                    sendOrStopButton.layer?.backgroundColor = FairyTheme.inkFillSelectedNS.cgColor
+                    sendOrStopButton.contentTintColor = FairyTheme.disabledButtonForegroundNS
+                    sendOrStopButton.layer?.backgroundColor = FairyTheme.disabledButtonBackgroundNS.cgColor
                 }
                 sendOrStopButton.toolTip = sendTitle
                 sendOrStopButton.setAccessibilityLabel(sendTitle)
             }
         }
+        return counterLayoutChanged
     }
 
     private func applyAppearanceAndFocusRing(animated: Bool) {
@@ -377,6 +469,39 @@ public final class ComposerContainerView: NSView {
                 }
             }
         }
+    }
+}
+
+/// Circular AppKit action button with live `NSTrackingArea` hover state for the pill composer's
+/// left `+` and right Send/Stop controls.
+@MainActor
+private final class ComposerCircularActionButton: NSButton {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
     }
 }
 

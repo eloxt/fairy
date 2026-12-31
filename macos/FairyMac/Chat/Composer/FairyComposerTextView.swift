@@ -7,12 +7,28 @@ import Foundation
 /// - Non-composition `Enter` submits; `Shift+Enter` and `Option+Enter` insert a newline.
 /// - `paste(_:)` checks file URLs first, then `NSImage` for attachment upload, and routes plain text
 ///   through `pasteAsPlainText(_:)` to prevent rich-text style pollution.
-/// - Auto-grows cleanly between `[36pt, 180pt]` and activates internal scrolling above `180pt`.
+/// - Auto-grows cleanly between `[32pt, 160pt]` and activates internal scrolling above `160pt`.
 /// - Strictly disables macOS system blue `focusRingType = .none`.
 @MainActor
 public final class FairyComposerTextView: NSTextView {
-    public static let minimumHeight: CGFloat = 36
-    public static let maximumHeight: CGFloat = 180
+    public static let minimumHeight: CGFloat = 32
+    public static let maximumHeight: CGFloat = 160
+    public static let defaultFontSize: CGFloat = 13.5
+
+    /// Computes exact single-line vertical inset so 1-line text and placeholder align
+    /// symmetrically inside the `32pt` compact pill input row.
+    public static func singleLineLineHeight(for font: NSFont, layoutManager: NSLayoutManager? = nil) -> CGFloat {
+        let metricHeight = ceil(font.ascender - font.descender + font.leading)
+        if let layoutManager {
+            return max(metricHeight, ceil(layoutManager.defaultLineHeight(for: font)))
+        }
+        return metricHeight
+    }
+
+    public static func singleLineVerticalInset(for font: NSFont, layoutManager: NSLayoutManager? = nil) -> CGFloat {
+        let lineH = singleLineLineHeight(for: font, layoutManager: layoutManager)
+        return max(0, floor((minimumHeight - lineH) * 0.5))
+    }
 
     public var onSubmitRequested: (() -> Void)?
     public var onTextChanged: ((String) -> Void)?
@@ -63,8 +79,10 @@ public final class FairyComposerTextView: NSTextView {
         isVerticallyResizable = true
         isHorizontallyResizable = false
         autoresizingMask = [.width]
-        textContainerInset = NSSize(width: 2, height: 8)
-        font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        let resolvedFont = NSFont.systemFont(ofSize: Self.defaultFontSize, weight: .regular)
+        font = resolvedFont
+        let insetY = Self.singleLineVerticalInset(for: resolvedFont, layoutManager: layoutManager)
+        textContainerInset = NSSize(width: 2, height: insetY)
         textColor = FairyTheme.inkPrimaryNS
         insertionPointColor = FairyTheme.inkPrimaryNS
         registerForDraggedTypes([.fileURL, .png, .tiff])
@@ -234,8 +252,8 @@ public final class FairyComposerTextView: NSTextView {
         let insetX = textContainerInset.width + (textContainer?.lineFragmentPadding ?? 5)
         let insetY = textContainerInset.height
         let availableWidth = max(0, bounds.width - insetX * 2)
-        let resolvedFont = font ?? NSFont.systemFont(ofSize: 13.5, weight: .regular)
-        let singleLineHeight = ceil(resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading + 4)
+        let resolvedFont = font ?? NSFont.systemFont(ofSize: Self.defaultFontSize, weight: .regular)
+        let singleLineHeight = ceil(resolvedFont.ascender - resolvedFont.descender + resolvedFont.leading)
         let availableHeight = min(max(0, bounds.height - insetY * 2), singleLineHeight)
         return NSRect(x: insetX, y: insetY, width: availableWidth, height: availableHeight)
     }
@@ -248,7 +266,7 @@ public final class FairyComposerTextView: NSTextView {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: font ?? NSFont.systemFont(ofSize: 13.5, weight: .regular),
+                .font: font ?? NSFont.systemFont(ofSize: Self.defaultFontSize, weight: .regular),
                 .foregroundColor: FairyTheme.inkMutedNS,
                 .paragraphStyle: paragraph,
             ]
@@ -263,7 +281,7 @@ public final class FairyComposerTextView: NSTextView {
         recomputePreferredHeight()
     }
 
-    /// Computes desired scroll container height clamped to `[36pt, 180pt]`.
+    /// Computes desired scroll container height clamped to `[32pt, 160pt]`.
     @discardableResult
     public func recomputePreferredHeight() -> CGFloat {
         guard let layoutManager, let textContainer else {
