@@ -948,6 +948,7 @@ private struct ChatMessageRowView: View {
                         }
                         if !keyed.displayContent.isEmpty {
                             MarkdownMessageView(
+                                messageID: keyed.id,
                                 markdown: keyed.displayContent,
                                 isStreaming: message.status == .streaming,
                                 maxWidth: max(140, bubbleMaxWidth - 26),

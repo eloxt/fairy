@@ -5,55 +5,22 @@ import XCTest
 
 @MainActor
 final class ProseLayoutAndChatTests: XCTestCase {
-    func testTextKit2ProseLayoutCacheReusesFinalizedPrefixLeavesDuringStreaming() {
-        let cache = ProseLayoutCache(capacity: 64)
+    func testFairyMarkdownCacheReusesParsedResultAndClearsCleanly() {
+        let cache = FairyMarkdownCache(capacity: 64)
         cache.resetStats()
 
-        var state = IncrementalMarkdownState()
-        let font = UIFont.systemFont(ofSize: 15.5)
-        let style = MarkdownInlineRenderer.Style(baseFont: font, textColor: MonochromeTokens.inkPrimaryUI)
-
-        state.update(fullText: "# 标题\n\n第一段完整内容。\n\n第二段正在流")
-        for block in state.allBlocks {
-            if case .paragraph(let inlines) = block.kind {
-                let key = ProseLeafCacheKey(
-                    blockID: block.id,
-                    contentHash: block.contentHash,
-                    width: 280,
-                    isDark: false,
-                    baseFontSize: font.pointSize,
-                    roleTag: "p"
-                )
-                _ = cache.entry(for: key, constrainedWidth: 280) {
-                    MarkdownInlineRenderer.attributedString(from: inlines, style: style)
-                }
-            }
-        }
-        let initialMisses = cache.misses
-        XCTAssertEqual(initialMisses, 2)
+        let sample = "# Heading\n\nFirst paragraph.\n\nSecond paragraph with `code`."
+        _ = cache.parseResult(for: sample, isStreaming: false)
+        XCTAssertEqual(cache.misses, 1)
         XCTAssertEqual(cache.hits, 0)
 
-        // Append streaming delta to the trailing paragraph only.
-        state.update(fullText: "# 标题\n\n第一段完整内容。\n\n第二段正在流式输出更多文字")
-        for block in state.allBlocks {
-            if case .paragraph(let inlines) = block.kind {
-                let key = ProseLeafCacheKey(
-                    blockID: block.id,
-                    contentHash: block.contentHash,
-                    width: 280,
-                    isDark: false,
-                    baseFontSize: font.pointSize,
-                    roleTag: "p"
-                )
-                _ = cache.entry(for: key, constrainedWidth: 280) {
-                    MarkdownInlineRenderer.attributedString(from: inlines, style: style)
-                }
-            }
-        }
-
-        // First finalized paragraph must be a cache HIT, only trailing paragraph misses.
+        _ = cache.parseResult(for: sample, isStreaming: false)
         XCTAssertEqual(cache.hits, 1)
-        XCTAssertEqual(cache.misses, initialMisses + 1)
+        XCTAssertEqual(cache.misses, 1)
+
+        cache.clearAll()
+        _ = cache.parseResult(for: sample, isStreaming: false)
+        XCTAssertEqual(cache.misses, 2)
     }
 
     func testListHoldFreezesReorderingUntilReleased() {

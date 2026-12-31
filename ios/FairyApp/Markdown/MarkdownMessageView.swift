@@ -1,427 +1,592 @@
 import FairyCore
+import Litext
+import LitextAnimation
+import MarkdownParser
+import MarkdownView
 import SwiftUI
 import UIKit
 
-/// Reference-backed incremental Markdown parser cache avoiding `@State` mutations during `body`
-/// evaluation while preserving O(1) finalized prefix blocks across streaming SSE deltas (P1-6).
+/// Production UIKit `MarkdownStreamView` subclass for Fairy iOS assistant messages.
+/// - Sets explicit monochrome `selectionBackground` and `textLabelView.linkHighlightColor`.
+/// - Overrides `decorate(inlineText:theme:)` (with stable `inlineDecorationCacheKey`) and
+///   `applyDocument(_:newContextViews:animated:)` to style `.link` with a single `inkMuted` underline,
+///   replace `*emphasis*` thick underline with true `theme.fonts.italic`, and trim trailing newlines.
+/// - Enables `textLabelView.tiledDrawing` (`4096pt` threshold) for memory-safe long replies.
+/// - Rebuilds `MarkdownContent` and invalidates render cache on `UITraitUserInterfaceStyle` and
+///   `WindowAppearanceAnchor` updates so `SwiftMath` `MTMathImage` bitmaps re-bake for Light/Dark.
+/// - Disables `LTXFadeInAnimator` and `contextViewFadeDuration` when Reduce Motion is enabled,
+///   and routes all historical messages directly through `setContentImmediately`.
+/// - Enforces `FairyMarkdownLinkPolicy` on every link tap.
 @MainActor
-private final class IncrementalMarkdownController: ObservableObject {
-    private var state = IncrementalMarkdownState()
-    private var isFinalized = false
+public final class FairyMarkdownStreamView: MarkdownStreamView {
+    private enum InlineDecorationCacheKey: Hashable { case fairyIOS }
 
-    func blocks(for markdown: String, isStreaming: Bool) -> [MarkdownBlock] {
-        if state.sourceText != markdown {
-            state.update(fullText: markdown)
-            isFinalized = false
+    public static let revealDuration: TimeInterval = 0.35
+    public static let revealConfiguration = LTXFadeInAnimator.Configuration(
+        duration: revealDuration,
+        stagger: LTXStaggerSchedule(interval: 0.018, maxTotalDelay: 0.20),
+        curve: .linear,
+        maxBatches: 32
+    )
+
+    override public var inlineDecorationCacheKey: AnyHashable? {
+        AnyHashable(InlineDecorationCacheKey.fairyIOS)
+    }
+
+    /// Optional hook used by tests or callers to intercept safe link openings.
+    public var onOpenSafeURL: ((URL) -> Void)?
+
+    /// Injectable Reduce Motion provider (defaults to `UIAccessibility.isReduceMotionEnabled`).
+    public var reduceMotionProvider: () -> Bool = { UIAccessibility.isReduceMotionEnabled } {
+        didSet {
+            applyReduceMotionPreference()
         }
-        if !isStreaming && !isFinalized {
-            state.finalize()
-            isFinalized = true
+    }
+
+    /// Exposed for regression testing of the end-of-stream animation guard.
+    public private(set) var finishesStreamWhenStill: Bool = false
+
+    /// Indicates whether the current rendered document contains full-width embedded blocks
+    /// (code blocks, tables, or thematic breaks) that should expand to the available width.
+    public private(set) var hasFullWidthBlock: Bool = false
+
+    /// Count of SwiftMath / appearance-driven `MarkdownContent` rebuilds (exposed for tests).
+    public private(set) var appearanceRebuildCount: Int = 0
+
+    private var representedIdentity: AnyHashable?
+    private var representedMarkdown: String?
+    private var representedTheme: MarkdownTheme?
+    private var representedLocaleIdentifier: String?
+    private var representedParseResult: MarkdownParser.ParseResult?
+    private var representedUserInterfaceStyle: UIUserInterfaceStyle = .unspecified
+    private var revealObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var appearanceObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var reduceMotionObserver: NSObjectProtocol?
+    private var spokenTextIsCurrent = false
+
+    public convenience init() {
+        self.init(viewProvider: ReusableViewProvider())
+    }
+
+    override public init(viewProvider: ReusableViewProvider) {
+        super.init(viewProvider: viewProvider)
+        theme = FairyIOSMarkdownTheme.default
+        throttleInterval = 1.0 / 60.0
+        defersLayoutDuringContentUpdate = true
+        textLabelView.tiledDrawing = .init()
+        textLabelView.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+        textLabelView.selectionBackgroundColor = FairyIOSMarkdownTheme.selectionBackgroundUI
+        applyReduceMotionPreference()
+
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        linkHandler = { [weak self] payload, _, _ in
+            guard let self else { return }
+            FairyMarkdownLinkPolicy.open(payload, opener: self.onOpenSafeURL)
         }
-        return state.allBlocks
+
+        let weakSelf = WeakStreamViewBox(self)
+        revealObservation = streamLabel.observe(\.isAnimating, options: [.new]) { _, _ in
+            Task { @MainActor in
+                weakSelf.value?.handleStreamAnimationStateChange()
+            }
+        }
+
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: FairyMarkdownStreamView, _) in
+            view.handleAppearanceChange(targetStyle: view.traitCollection.userInterfaceStyle)
+        }
+
+        appearanceObserver = NotificationCenter.default.addObserver(
+            forName: .fairyWindowAppearanceDidChange,
+            object: nil,
+            queue: .main
+        ) { notification in
+            let rawStyle = notification.userInfo?["style"] as? Int
+            Task { @MainActor in
+                guard let view = weakSelf.value else { return }
+                let requested = rawStyle.flatMap(UIUserInterfaceStyle.init(rawValue:)) ?? view.traitCollection.userInterfaceStyle
+                let effective = requested == .unspecified ? view.traitCollection.userInterfaceStyle : requested
+                view.handleAppearanceChange(targetStyle: effective)
+            }
+        }
+
+        reduceMotionObserver = NotificationCenter.default.addObserver(
+            forName: UIAccessibility.reduceMotionStatusDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                weakSelf.value?.applyReduceMotionPreference()
+            }
+        }
+    }
+
+    deinit {
+        if let appearanceObserver {
+            NotificationCenter.default.removeObserver(appearanceObserver)
+        }
+        if let reduceMotionObserver {
+            NotificationCenter.default.removeObserver(reduceMotionObserver)
+        }
+    }
+
+    @available(*, unavailable)
+    public required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// Synchronizes `LTXFadeInAnimator` and `contextViewFadeDuration` with the current Reduce Motion setting.
+    public func applyReduceMotionPreference() {
+        if reduceMotionProvider() {
+            animator = nil
+            contextViewFadeDuration = 0
+            finishesStreamWhenStill = false
+            isStreaming = false
+        } else {
+            if animator == nil {
+                animator = LTXFadeInAnimator(configuration: Self.revealConfiguration)
+            }
+            contextViewFadeDuration = Self.revealDuration
+        }
+    }
+
+    /// Configures content, streaming identity, Reduce Motion behavior, and end-of-stream fade-in guard.
+    public func configure(
+        markdown: String,
+        messageID: AnyHashable,
+        isStreaming: Bool,
+        theme: MarkdownTheme = FairyIOSMarkdownTheme.default,
+        locale: Locale = .autoupdatingCurrent,
+        interfaceStyleOverride: UIUserInterfaceStyle? = nil
+    ) {
+        applyReduceMotionPreference()
+        textLabelView.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+
+        let isFirstFill = representedIdentity != messageID
+        let animates = !reduceMotionProvider()
+        streamIdentity = messageID
+
+        if !isStreaming, animates, !isFirstFill, self.isStreaming {
+            finishesStreamWhenStill = true
+        } else {
+            finishesStreamWhenStill = false
+            self.isStreaming = isStreaming && animates
+        }
+
+        let effectiveStyle = resolvedInterfaceStyle(override: interfaceStyleOverride)
+        let themeChanged = representedTheme != theme
+        let localeChanged = representedLocaleIdentifier != locale.identifier
+        let markdownChanged = representedMarkdown != markdown
+        let styleChanged = representedUserInterfaceStyle != .unspecified && representedUserInterfaceStyle != effectiveStyle
+
+        if isFirstFill || markdownChanged || themeChanged || localeChanged || styleChanged {
+            let result = FairyMarkdownCache.shared.parseResult(for: markdown, isStreaming: isStreaming)
+            let repairedContent = buildContent(
+                from: result,
+                theme: theme,
+                locale: locale,
+                interfaceStyle: effectiveStyle
+            )
+
+            representedIdentity = messageID
+            representedMarkdown = markdown
+            representedTheme = theme
+            representedLocaleIdentifier = locale.identifier
+            representedParseResult = result
+            representedUserInterfaceStyle = effectiveStyle
+            hasFullWidthBlock = Self.containsFullWidthBlock(in: repairedContent.blocks)
+
+            if styleChanged {
+                invalidateInlineDecoration()
+                appearanceRebuildCount += 1
+            }
+
+            if !isStreaming || isFirstFill || !self.isStreaming || themeChanged || localeChanged || styleChanged {
+                setContentImmediately(repairedContent, theme: theme)
+            } else {
+                setContent(repairedContent)
+            }
+        }
+
+        if finishesStreamWhenStill, !streamLabel.isAnimating {
+            finishStream()
+        }
+    }
+
+    /// Forces a SwiftMath-safe render-cache invalidation and full `MarkdownContent` rebuild
+    /// for the given `UIUserInterfaceStyle` (or current view `traitCollection.userInterfaceStyle`).
+    public func handleAppearanceChange(targetStyle: UIUserInterfaceStyle? = nil) {
+        let effectiveStyle = resolvedInterfaceStyle(override: targetStyle)
+        guard let result = representedParseResult else {
+            representedUserInterfaceStyle = effectiveStyle
+            return
+        }
+        let activeTheme = representedTheme ?? theme
+        let locale = representedLocaleIdentifier.map(Locale.init(identifier:)) ?? .autoupdatingCurrent
+        invalidateInlineDecoration()
+        let rebuilt = buildContent(
+            from: result,
+            theme: activeTheme,
+            locale: locale,
+            interfaceStyle: effectiveStyle
+        )
+        representedUserInterfaceStyle = effectiveStyle
+        appearanceRebuildCount += 1
+        setContentImmediately(rebuilt, theme: activeTheme)
+        textLabelView.linkHighlightColor = FairyIOSMarkdownTheme.linkHighlightBackgroundUI
+        updateTilesAfterListLayout()
+    }
+
+    /// Triggers tile repositioning for `>4096pt` documents after collection-view layout changes.
+    public func updateTilesAfterListLayout() {
+        let label = textLabelView
+        if let tiles = label.tiledDrawing, label.bounds.height > tiles.threshold {
+            label.setNeedsLayout()
+        }
+    }
+
+    override public func layoutSubviews() {
+        super.layoutSubviews()
+        trackedScrollView = nearestEnclosingScrollView()
+        updateTilesAfterListLayout()
+    }
+
+    override public func didMoveToWindow() {
+        super.didMoveToWindow()
+        trackedScrollView = nearestEnclosingScrollView()
+        updateSpokenText()
+    }
+
+    /// Applies Fairy inline typography rules to inline attributed text:
+    /// - Replaces MarkdownView's default thick-underline `*emphasis*` with true `theme.fonts.italic`.
+    /// - Adds a subtle single underline tinted with `MonochromeTokens.inkMutedUI` to `.link` runs.
+    override public func decorate(
+        inlineText text: NSAttributedString,
+        theme: MarkdownTheme
+    ) -> NSAttributedString {
+        Self.applyInlineTypographyStyling(to: text, theme: theme)
+    }
+
+    override public func applyDocument(
+        _ document: NSAttributedString,
+        newContextViews: [UIView],
+        animated: Bool
+    ) {
+        let styled = Self.applyInlineTypographyStyling(to: document, theme: theme)
+        let text = NSMutableAttributedString(attributedString: styled)
+        while text.length > 0, [10, 13].contains((text.string as NSString).character(at: text.length - 1)) {
+            text.deleteCharacters(in: NSRange(location: text.length - 1, length: 1))
+        }
+
+        if text.length > 0 {
+            let nsString = text.string as NSString
+            let lastRange = nsString.paragraphRange(for: NSRange(location: text.length - 1, length: 1))
+            if let existingStyle = text.attribute(.paragraphStyle, at: lastRange.location, effectiveRange: nil) as? NSParagraphStyle,
+               let mutableStyle = existingStyle.mutableCopy() as? NSMutableParagraphStyle {
+                mutableStyle.paragraphSpacing = 0
+                text.addAttribute(.paragraphStyle, value: mutableStyle, range: lastRange)
+            }
+        }
+
+        super.applyDocument(text, newContextViews: newContextViews, animated: animated)
+        spokenTextIsCurrent = false
+        updateSpokenText()
+    }
+
+    /// Shared idempotent inline typography pass used by both `decorate(inlineText:theme:)` and
+    /// `applyDocument(_:newContextViews:animated:)`.
+    public static func applyInlineTypographyStyling(
+        to input: NSAttributedString,
+        theme: MarkdownTheme
+    ) -> NSAttributedString {
+        let fullRange = NSRange(location: 0, length: input.length)
+        guard fullRange.length > 0 else { return input }
+
+        var needsMutation = false
+        input.enumerateAttributes(in: fullRange, options: []) { attrs, _, stop in
+            if attrs[.link] != nil {
+                let currentStyle = attrs[.underlineStyle] as? Int
+                let currentColor = attrs[.underlineColor] as? UIColor
+                if currentStyle != NSUnderlineStyle.single.rawValue || currentColor != FairyIOSMarkdownTheme.linkUnderlineUI {
+                    needsMutation = true
+                    stop.pointee = true
+                    return
+                }
+            }
+            if let underline = attrs[.underlineStyle] as? Int,
+               underline == NSUnderlineStyle.thick.rawValue {
+                needsMutation = true
+                stop.pointee = true
+            }
+        }
+        guard needsMutation else { return input }
+
+        let mutable = NSMutableAttributedString(attributedString: input)
+
+        // 1. Convert MarkdownView's default thick-underline emphasis into true italic typography.
+        mutable.enumerateAttribute(.underlineStyle, in: fullRange, options: []) { value, range, _ in
+            guard let style = value as? Int, style == NSUnderlineStyle.thick.rawValue else { return }
+            mutable.removeAttribute(.underlineStyle, range: range)
+            mutable.removeAttribute(.underlineColor, range: range)
+
+            mutable.enumerateAttribute(.font, in: range, options: []) { fontVal, fontRange, _ in
+                let italicFont: UIFont
+                if let existingFont = fontVal as? UIFont {
+                    if existingFont == theme.fonts.body {
+                        italicFont = theme.fonts.italic
+                    } else {
+                        let combinedTraits = existingFont.fontDescriptor.symbolicTraits.union(.traitItalic)
+                        if let descriptor = existingFont.fontDescriptor.withSymbolicTraits(combinedTraits) {
+                            italicFont = UIFont(descriptor: descriptor, size: existingFont.pointSize)
+                        } else {
+                            italicFont = theme.fonts.italic
+                        }
+                    }
+                } else {
+                    italicFont = theme.fonts.italic
+                }
+                mutable.addAttribute(.font, value: italicFont, range: fontRange)
+            }
+        }
+
+        // 2. Style all `.link` runs with a restrained single `inkMuted` underline.
+        mutable.enumerateAttribute(.link, in: fullRange, options: []) { value, range, _ in
+            guard value != nil else { return }
+            mutable.addAttributes(
+                [
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    .underlineColor: FairyIOSMarkdownTheme.linkUnderlineUI,
+                ],
+                range: range
+            )
+        }
+
+        return mutable
+    }
+
+    private func buildContent(
+        from result: MarkdownParser.ParseResult,
+        theme: MarkdownTheme,
+        locale: Locale,
+        interfaceStyle: UIUserInterfaceStyle
+    ) -> MarkdownContent {
+        let effectiveTraits: UITraitCollection
+        if interfaceStyle != .unspecified {
+            effectiveTraits = traitCollection.modifyingTraits { mutable in
+                mutable.userInterfaceStyle = interfaceStyle
+            }
+        } else {
+            effectiveTraits = traitCollection
+        }
+        // Perform within the resolved trait collection and bake a concrete body ink color
+        // for SwiftMath's `MTMathImage.asImage()` so Light/Dark switches always invert formula pixels.
+        var mathTheme = theme
+        mathTheme.colors.body = theme.colors.body.resolvedColor(with: effectiveTraits)
+        var builtContent: MarkdownContent?
+        effectiveTraits.performAsCurrent {
+            builtContent = MarkdownContent(repairing: result, theme: mathTheme, locale: locale)
+        }
+        return builtContent ?? MarkdownContent(repairing: result, theme: mathTheme, locale: locale)
+    }
+
+    private func resolvedInterfaceStyle(override: UIUserInterfaceStyle?) -> UIUserInterfaceStyle {
+        if let override, override != .unspecified {
+            return override
+        }
+        if traitCollection.userInterfaceStyle != .unspecified {
+            return traitCollection.userInterfaceStyle
+        }
+        if WindowAppearanceController.currentStyle != .unspecified {
+            return WindowAppearanceController.currentStyle
+        }
+        return .light
+    }
+
+    private func handleStreamAnimationStateChange() {
+        if finishesStreamWhenStill, !streamLabel.isAnimating {
+            finishStream()
+        }
+    }
+
+    private func finishStream() {
+        finishesStreamWhenStill = false
+        isStreaming = false
+    }
+
+    private func updateSpokenText() {
+        guard window != nil, !spokenTextIsCurrent else { return }
+        spokenTextIsCurrent = true
+        let spoken = Self.spokenText(textLabelView.attributedText)
+        textLabelView.isAccessibilityElement = !spoken.isEmpty
+        textLabelView.accessibilityLabel = spoken.isEmpty ? nil : spoken
+        textLabelView.accessibilityTraits = .staticText
+    }
+
+    private func nearestEnclosingScrollView() -> UIScrollView? {
+        var current = superview
+        while let view = current {
+            if let scrollView = view as? UIScrollView {
+                return scrollView
+            }
+            current = view.superview
+        }
+        return nil
+    }
+
+    public static func spokenText(_ document: NSAttributedString) -> String {
+        let text = NSMutableAttributedString(attributedString: document)
+        text.enumerateAttribute(
+            .litextAttachment,
+            in: NSRange(location: 0, length: text.length),
+            options: .reverse
+        ) { value, range, _ in
+            if let attachment = value as? TextLabel.Attachment {
+                text.replaceCharacters(in: range, with: attachment.attributedStringRepresentation())
+            }
+        }
+        return text.string.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func containsFullWidthBlock(in blocks: [MarkdownBlockNode]) -> Bool {
+        for block in blocks {
+            switch block {
+            case .codeBlock, .table, .thematicBreak:
+                return true
+            case let .blockquote(children):
+                if containsFullWidthBlock(in: children) { return true }
+            case let .bulletedList(_, items), let .numberedList(_, _, items):
+                if items.contains(where: { containsFullWidthBlock(in: $0.children) }) { return true }
+            case let .taskList(_, items):
+                if items.contains(where: { containsFullWidthBlock(in: $0.children) }) { return true }
+            case .paragraph, .heading:
+                break
+            }
+        }
+        return false
     }
 }
 
-/// Pure-Swift GFM Markdown message renderer backed by `FairyCore.IncrementalMarkdownState`,
-/// TextKit 2 leaf caching (`ProseLayoutCache`), and zero-JSC 14-language `NativeHighlighter`.
+private struct WeakStreamViewBox: @unchecked Sendable {
+    weak var value: FairyMarkdownStreamView?
+    init(_ value: FairyMarkdownStreamView) {
+        self.value = value
+    }
+}
+
+/// SwiftUI bridge hosting `FairyMarkdownStreamView` inside `BottomAnchoredChatList` cells,
+/// powered by `Lakr233/MarkdownView` (`cmark-gfm` + `Litext` CoreText + `SwiftMath` LaTeX).
 public struct MarkdownMessageView: View {
+    public let messageID: String
     public let markdown: String
     public let isStreaming: Bool
     public let maxWidth: CGFloat
     public let textColor: UIColor
 
-    @StateObject private var controller = IncrementalMarkdownController()
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.locale) private var locale
 
     public init(
+        messageID: String = "",
         markdown: String,
         isStreaming: Bool = false,
         maxWidth: CGFloat,
         textColor: UIColor = MonochromeTokens.inkPrimaryUI
     ) {
+        self.messageID = messageID
         self.markdown = markdown
         self.isStreaming = isStreaming
         self.maxWidth = max(120, maxWidth)
         self.textColor = textColor
     }
 
+    private var effectiveIdentity: String {
+        messageID.isEmpty ? markdown : messageID
+    }
+
+    private var effectiveTheme: MarkdownTheme {
+        textColor == FairyIOSMarkdownTheme.bodyTextUI
+            ? FairyIOSMarkdownTheme.default
+            : FairyIOSMarkdownTheme.makeTheme(bodyTextColor: textColor)
+    }
+
     public var body: some View {
-        let blocks = controller.blocks(for: markdown, isStreaming: isStreaming)
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(blocks) { block in
-                MarkdownBlockNodeView(
-                    block: block,
-                    maxWidth: maxWidth,
-                    textColor: textColor
-                )
-            }
-        }
+        MarkdownMessageRepresentable(
+            messageID: effectiveIdentity,
+            markdown: markdown,
+            isStreaming: isStreaming,
+            maxWidth: maxWidth,
+            theme: effectiveTheme,
+            colorScheme: colorScheme,
+            locale: locale
+        )
     }
 }
 
-private struct MarkdownBlockNodeView: View {
-    let block: MarkdownBlock
+private struct MarkdownMessageRepresentable: UIViewRepresentable {
+    let messageID: String
+    let markdown: String
+    let isStreaming: Bool
     let maxWidth: CGFloat
-    let textColor: UIColor
+    let theme: MarkdownTheme
+    let colorScheme: ColorScheme
+    let locale: Locale
 
-    var body: some View {
-        switch block.kind {
-        case .heading(let level, let inlines):
-            let size: CGFloat = switch level {
-            case 1: 20
-            case 2: 18
-            case 3: 16.5
-            default: 15.5
-            }
-            TextKit2ProseLeafView(
-                blockID: block.id,
-                contentHash: block.contentHash,
-                inlines: inlines,
-                baseFont: UIFont.systemFont(ofSize: size, weight: .semibold),
-                textColor: textColor,
-                lineSpacing: 3,
-                roleTag: "h\(level)",
-                maxWidth: maxWidth
-            )
-            .padding(.top, level <= 2 ? 4 : 2)
-
-        case .paragraph(let inlines):
-            TextKit2ProseLeafView(
-                blockID: block.id,
-                contentHash: block.contentHash,
-                inlines: inlines,
-                baseFont: UIFont.systemFont(ofSize: 15.5, weight: .regular),
-                textColor: textColor,
-                lineSpacing: 4,
-                roleTag: "p",
-                maxWidth: maxWidth
-            )
-
-        case .list(let ordered, let startNumber, let items):
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
-                    let indent = CGFloat(min(item.indentLevel, 4)) * 14
-                    let markerWidth: CGFloat = ordered ? 22 : 16
-                    HStack(alignment: .top, spacing: 6) {
-                        listMarker(ordered: ordered, index: startNumber + idx, checked: item.checked)
-                            .frame(width: markerWidth, alignment: .trailing)
-                            .padding(.top, 2)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            TextKit2ProseLeafView(
-                                blockID: "\(block.id)-i\(idx)",
-                                contentHash: block.contentHash ^ UInt64(idx &* 31),
-                                inlines: item.inlines,
-                                baseFont: UIFont.systemFont(ofSize: 15.5, weight: .regular),
-                                textColor: textColor,
-                                lineSpacing: 3.5,
-                                roleTag: "li",
-                                maxWidth: max(80, maxWidth - indent - markerWidth - 6)
-                            )
-                            ForEach(item.children) { child in
-                                MarkdownBlockNodeView(
-                                    block: child,
-                                    maxWidth: max(80, maxWidth - indent - markerWidth - 6),
-                                    textColor: textColor
-                                )
-                            }
-                        }
-                    }
-                    .padding(.leading, indent)
-                }
-            }
-
-        case .blockquote(let innerBlocks):
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(MonochromeTokens.hairlineDefault)
-                    .frame(width: 2.5)
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(innerBlocks) { inner in
-                        MarkdownBlockNodeView(
-                            block: inner,
-                            maxWidth: max(80, maxWidth - 14),
-                            textColor: MonochromeTokens.inkSecondaryUI
-                        )
-                    }
-                }
-            }
-            .padding(.vertical, 2)
-
-        case .codeBlock(let language, let code, _):
-            MarkdownCodeBlockView(language: language, code: code)
-                .frame(maxWidth: maxWidth, alignment: .leading)
-
-        case .table(let headers, let alignments, let rows):
-            MarkdownInlineTableView(
-                payload: MarkdownTablePayload(
-                    id: block.id,
-                    headers: headers,
-                    alignments: alignments,
-                    rows: rows
-                ),
-                maxWidth: maxWidth
-            )
-
-        case .thematicBreak:
-            Rectangle()
-                .fill(MonochromeTokens.hairlineDefault)
-                .frame(height: MonochromeTokens.hairlineWidth)
-                .padding(.vertical, 4)
-        }
+    private var interfaceStyle: UIUserInterfaceStyle {
+        colorScheme == .dark ? .dark : .light
     }
 
-    @ViewBuilder
-    private func listMarker(ordered: Bool, index: Int, checked: Bool?) -> some View {
-        if let checked {
-            Image(systemName: checked ? "checkmark.square.fill" : "square")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(checked ? MonochromeTokens.accentPrimary : MonochromeTokens.inkMuted)
-        } else if ordered {
-            Text("\(index).")
-                .font(.system(size: 14, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(MonochromeTokens.inkSecondary)
+    func makeUIView(context: Context) -> FairyMarkdownStreamView {
+        let view = FairyMarkdownStreamView()
+        view.configure(
+            markdown: markdown,
+            messageID: messageID,
+            isStreaming: isStreaming,
+            theme: theme,
+            locale: locale,
+            interfaceStyleOverride: interfaceStyle
+        )
+        return view
+    }
+
+    func updateUIView(_ uiView: FairyMarkdownStreamView, context: Context) {
+        uiView.configure(
+            markdown: markdown,
+            messageID: messageID,
+            isStreaming: isStreaming,
+            theme: theme,
+            locale: locale,
+            interfaceStyleOverride: interfaceStyle
+        )
+        uiView.updateTilesAfterListLayout()
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: FairyMarkdownStreamView,
+        context: Context
+    ) -> CGSize? {
+        if proposal.width == 0 {
+            return .zero
+        }
+        let proposedWidth: CGFloat
+        if let width = proposal.width, width.isFinite, width > 0 {
+            proposedWidth = min(maxWidth, width)
         } else {
-            Text("•")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(MonochromeTokens.inkSecondary)
+            proposedWidth = maxWidth
         }
-    }
-}
-
-/// Syntax-highlighted code block using pure-Swift `FairyCore.NativeHighlighter` (14 languages, zero JSC).
-/// Copy button flashes `1.2s` semantic green checkmark per UI&UX V1.0.
-private struct MarkdownCodeBlockView: View {
-    let language: String?
-    let code: String
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.locale) private var environmentLocale
-    @State private var copied = false
-
-    private var localeCode: String {
-        let _ = environmentLocale
-        return FairyLanguageStore.shared.resolvedBundleCode
-    }
-
-    private var normalizedLanguage: HighlightLanguage {
-        HighlightLanguage.normalize(language)
-    }
-
-    private var languageLabel: String {
-        let raw = language?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? "text" : raw.lowercased()
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(languageLabel)
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                    .foregroundStyle(MonochromeTokens.inkMuted)
-                Spacer()
-                Button {
-                    UIPasteboard.general.string = code
-                    FairyHaptics.success()
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        copied = true
-                    }
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_200_000_000)
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            copied = false
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text(FairyL10n.string(copied ? "common.copied" : "common.copy", locale: localeCode))
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(copied ? MonochromeTokens.semanticSuccess : MonochromeTokens.inkSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(MonochromeTokens.surfaceSecondary.opacity(0.7), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-
-            Rectangle()
-                .fill(MonochromeTokens.hairlineSubtle)
-                .frame(height: MonochromeTokens.hairlineWidth)
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(highlightedAttributedString())
-                    .font(.system(size: 13, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-            }
+        let measured = uiView.boundingSize(for: proposedWidth)
+        let resolvedWidth: CGFloat
+        if uiView.hasFullWidthBlock {
+            resolvedWidth = proposedWidth
+        } else {
+            resolvedWidth = min(proposedWidth, ceil(max(1, measured.width)))
         }
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(MonochromeTokens.codeBlockBg)
+        return CGSize(
+            width: resolvedWidth,
+            height: ceil(max(1, measured.height))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: MonochromeTokens.hairlineWidth)
-        )
-    }
-
-    private func highlightedAttributedString() -> AttributedString {
-        let tokens = NativeHighlighter.highlight(code, language: normalizedLanguage)
-        var result = AttributedString()
-        let isDark = colorScheme == .dark
-        for token in tokens {
-            let slice = String(code[token.range])
-            var part = AttributedString(slice)
-            part.foregroundColor = color(for: token.kind, isDark: isDark)
-            if token.kind == .keyword {
-                part.font = .system(size: 13, weight: .semibold, design: .monospaced)
-            }
-            result.append(part)
-        }
-        return result
-    }
-
-    private func color(for kind: HighlightTokenKind, isDark: Bool) -> Color {
-        switch kind {
-        case .plain, .punctuation, .operator:
-            return MonochromeTokens.inkPrimary
-        case .keyword:
-            return isDark ? Color(red: 0.96, green: 0.96, blue: 0.98) : Color(red: 0.08, green: 0.08, blue: 0.10)
-        case .type, .function:
-            return isDark ? Color(red: 0.78, green: 0.84, blue: 0.96) : Color(red: 0.22, green: 0.30, blue: 0.48)
-        case .string:
-            return isDark ? Color(red: 0.56, green: 0.86, blue: 0.68) : Color(red: 0.11, green: 0.46, blue: 0.28)
-        case .number:
-            return isDark ? Color(red: 0.96, green: 0.78, blue: 0.42) : Color(red: 0.66, green: 0.38, blue: 0.05)
-        case .property:
-            return isDark ? Color(red: 0.78, green: 0.72, blue: 0.96) : Color(red: 0.38, green: 0.26, blue: 0.62)
-        case .comment:
-            return MonochromeTokens.inkMuted
-        case .diffAdded:
-            return MonochromeTokens.semanticSuccess
-        case .diffRemoved:
-            return MonochromeTokens.semanticDanger
-        case .diffHeader:
-            return MonochromeTokens.inkSecondary
-        }
-    }
-}
-
-/// Inline wide GFM table with `minColWidth: 72pt`, `32pt` header bar, and `28x24pt` fullscreen expand button.
-private struct MarkdownInlineTableView: View {
-    let payload: MarkdownTablePayload
-    let maxWidth: CGFloat
-
-    @Environment(\.locale) private var environmentLocale
-    private let minColWidth: CGFloat = 72
-
-    private var localeCode: String {
-        let _ = environmentLocale
-        return FairyLanguageStore.shared.resolvedBundleCode
-    }
-
-    var body: some View {
-        let colCount = max(1, payload.columnCount)
-        let colWidth = max(minColWidth, floor((maxWidth - 2) / CGFloat(colCount)))
-
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(
-                    FairyL10n.string(
-                        "chat.markdown.table_rows",
-                        locale: localeCode,
-                        args: ["rows": "\(payload.rows.count)"]
-                    )
-                )
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(MonochromeTokens.inkMuted)
-                Spacer()
-                Button {
-                    FairyHaptics.selection()
-                    TableFullscreenPresenter.present(table: payload)
-                } label: {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(MonochromeTokens.inkSecondary)
-                        .frame(width: 28, height: 24)
-                        .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(FairyL10n.string("chat.markdown.table_fullscreen", locale: localeCode))
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 32)
-            .background(MonochromeTokens.surfaceSecondary.opacity(0.65))
-
-            Rectangle()
-                .fill(MonochromeTokens.hairlineSubtle)
-                .frame(height: MonochromeTokens.hairlineWidth)
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 0) {
-                        ForEach(0..<colCount, id: \.self) { colIdx in
-                            let label = colIdx < payload.headers.count
-                                ? MarkdownInlineRenderer.plainText(from: payload.headers[colIdx])
-                                : ""
-                            Text(label)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(MonochromeTokens.inkPrimary)
-                                .frame(width: colWidth, alignment: cellAlignment(for: colIdx))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 7)
-                        }
-                    }
-                    .background(MonochromeTokens.surfaceSecondary.opacity(0.35))
-
-                    ForEach(Array(payload.rows.enumerated()), id: \.offset) { rowIdx, row in
-                        Rectangle()
-                            .fill(MonochromeTokens.hairlineSubtle)
-                            .frame(height: MonochromeTokens.hairlineWidth)
-                        HStack(spacing: 0) {
-                            ForEach(0..<colCount, id: \.self) { colIdx in
-                                let label = colIdx < row.count
-                                    ? MarkdownInlineRenderer.plainText(from: row[colIdx])
-                                    : ""
-                                Text(label)
-                                    .font(.system(size: 13, weight: .regular))
-                                    .monospacedDigit()
-                                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                                    .frame(width: colWidth, alignment: cellAlignment(for: colIdx))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 7)
-                            }
-                        }
-                        .background(rowIdx.isMultiple(of: 2) ? Color.clear : MonochromeTokens.surfaceGrouped.opacity(0.35))
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: maxWidth, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(MonochromeTokens.surfaceElevated)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(MonochromeTokens.hairlineDefault, lineWidth: MonochromeTokens.hairlineWidth)
-        )
-    }
-
-    private func cellAlignment(for column: Int) -> Alignment {
-        let align = column < payload.alignments.count ? payload.alignments[column] : .none
-        switch align {
-        case .center: return .center
-        case .right: return .trailing
-        case .left, .none: return .leading
-        }
     }
 }

@@ -936,7 +936,7 @@ public final class AppSessionController: ObservableObject {
         }
         sendOutbox = nil
         BotAvatarStaticCache.shared.clearAll()
-        ProseLayoutCache.shared.clearAll()
+        FairyMarkdownCache.shared.clearAll()
         AttachmentImageCache.shared.clearAll()
         UserAvatarCache.shared.clearAll()
         ConnectorIconCache.shared.clearAll()
@@ -2447,7 +2447,7 @@ public final class AppSessionController: ObservableObject {
         }
         threadCache.purgeMemory()
         BotAvatarStaticCache.shared.clearAll()
-        ProseLayoutCache.shared.clearAll()
+        FairyMarkdownCache.shared.clearAll()
         AttachmentImageCache.shared.clearAll()
         UserAvatarCache.shared.clearAll()
         ConnectorIconCache.shared.clearAll()

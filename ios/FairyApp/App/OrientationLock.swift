@@ -2,7 +2,7 @@ import UIKit
 
 /// Controls interface orientation locking across Fairy iOS:
 /// - Default on iPhone: `.portrait`
-/// - Temporary unlock/rotation to `.landscape` while `TableFullscreenViewer` is presented,
+/// - Temporary unlock/rotation to `.landscape` for fullscreen media/table sheets,
 ///   automatically restoring `.portrait` upon dismissal.
 /// - iPad remains free to rotate in all orientations.
 @MainActor

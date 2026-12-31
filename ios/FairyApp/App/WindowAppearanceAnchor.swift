@@ -29,6 +29,12 @@ public enum FairyAppearancePreference: String, CaseIterable, Sendable, Codable, 
     }
 }
 
+public extension Notification.Name {
+    /// Posted on the main actor whenever `WindowAppearanceController.apply(_:to:)` updates
+    /// window `overrideUserInterfaceStyle` so SwiftMath-backed views can invalidate and rebuild.
+    static let fairyWindowAppearanceDidChange = Notification.Name("com.fairy.app.windowAppearanceDidChange")
+}
+
 /// Applies `FairyAppearancePreference` directly to `UIWindow.overrideUserInterfaceStyle`
 /// across all connected `UIWindowScene` windows (Alma `PM-354`).
 @MainActor
@@ -37,6 +43,7 @@ public enum WindowAppearanceController {
 
     public static func apply(_ preference: FairyAppearancePreference, to window: UIWindow? = nil) {
         let style = preference.userInterfaceStyle
+        let changed = currentStyle != style
         currentStyle = style
         if let window {
             window.overrideUserInterfaceStyle = style
@@ -46,6 +53,13 @@ public enum WindowAppearanceController {
             for sceneWindow in windowScene.windows {
                 sceneWindow.overrideUserInterfaceStyle = style
             }
+        }
+        if changed {
+            NotificationCenter.default.post(
+                name: .fairyWindowAppearanceDidChange,
+                object: nil,
+                userInfo: ["style": style.rawValue]
+            )
         }
     }
 }

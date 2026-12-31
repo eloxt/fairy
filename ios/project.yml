@@ -25,6 +25,9 @@ settings:
 packages:
   FairyCore:
     path: Packages/FairyCore
+  MarkdownView:
+    url: https://github.com/Lakr233/MarkdownView
+    exactVersion: "4.9.4"
 
 targets:
   Fairy:
@@ -42,6 +45,10 @@ targets:
             destination: resources
     dependencies:
       - package: FairyCore
+      - package: MarkdownView
+        product: MarkdownView
+      - package: MarkdownView
+        product: MarkdownParser
       - target: FairyShare
         embed: true
       - sdk: Metal.framework
