@@ -191,10 +191,10 @@ final class V41MarkdownViewMacTests: XCTestCase {
         XCTAssertEqual(FairyTheme.hexString(of: theme.colors.highlight, dark: true), "#F2F2F2")
         XCTAssertEqual(FairyTheme.hexString(of: theme.colors.code, dark: false), "#171717")
         XCTAssertEqual(FairyTheme.hexString(of: theme.colors.code, dark: true), "#F2F2F2")
-        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBackground, dark: false), "#FAFAFC")
-        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBackground, dark: true), "#1B1B1E")
-        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBarBackground, dark: false), "#F0F0F3")
-        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBarBackground, dark: true), "#252529")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBackground, dark: false), "#F5F5F5")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBackground, dark: true), "#1B1B1B")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBarBackground, dark: false), "#EAEAEA")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.colors.codeBlockBarBackground, dark: true), "#252525")
 
         // Selection & link highlight MUST be explicit monochrome (never nil, never cobalt blue)
         guard let selection = theme.colors.selectionBackground else {
@@ -219,10 +219,10 @@ final class V41MarkdownViewMacTests: XCTestCase {
         // Table tokens
         XCTAssertEqual(theme.table.cornerRadius, 10, accuracy: 0.01)
         XCTAssertEqual(theme.table.borderWidth, 0.5, accuracy: 0.01)
-        XCTAssertEqual(FairyTheme.hexString(of: theme.table.headerBackgroundColor, dark: false), "#F0F0F3")
-        XCTAssertEqual(FairyTheme.hexString(of: theme.table.headerBackgroundColor, dark: true), "#27272B")
-        XCTAssertEqual(FairyTheme.hexString(of: theme.table.cellBackgroundColor, dark: false), "#FFFFFF")
-        XCTAssertEqual(FairyTheme.hexString(of: theme.table.cellBackgroundColor, dark: true), "#1B1B1E")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.table.headerBackgroundColor, dark: false), "#EFEFEF")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.table.headerBackgroundColor, dark: true), "#272727")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.table.cellBackgroundColor, dark: false), "#FAFAFA")
+        XCTAssertEqual(FairyTheme.hexString(of: theme.table.cellBackgroundColor, dark: true), "#1B1B1B")
 
         // All 8 syntax tokens Light / Dark exact hex
         XCTAssertEqual(FairyTheme.hexString(of: theme.syntax.comment, dark: false), "#86868B")

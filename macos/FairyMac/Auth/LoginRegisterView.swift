@@ -27,11 +27,11 @@ public struct FairyBrandMarkView: View {
 /// Subtle top-right appearance & language controls shared across Auth and Gate views
 /// so dual-mode and 0-restart bilingual hot switching can be verified immediately.
 struct AuthChromeControlsBar: View {
-    static let leadingTrafficLightClearance: CGFloat = 78
+    static let leadingTrafficLightClearance: CGFloat = 88
     static let trailingPadding: CGFloat = 16
-    static let barHeight: CGFloat = 44
-    /// Aligns 26pt controls with standard non-toolbar traffic lights (center at y = 16.0pt -> 3.0 + 13.0 = 16.0pt).
-    static let controlRowTopOffset: CGFloat = 3
+    static let barHeight: CGFloat = 52
+    /// Aligns 26pt controls with `.unified` NSToolbar traffic lights (center at y = 26.0pt -> 13.0 + 13.0 = 26.0pt).
+    static let controlRowTopOffset: CGFloat = 13
     static let controlHeight: CGFloat = 26
 
     let session: AppSessionController
@@ -64,7 +64,7 @@ struct AuthChromeControlsBar: View {
                         .frame(height: Self.controlHeight)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderless)
+                    .fairyAdaptiveGlassChromeButtonStyle()
                 }
 
                 Spacer(minLength: 0)
@@ -82,7 +82,7 @@ struct AuthChromeControlsBar: View {
                         .padding(.horizontal, 6)
                         .frame(height: Self.controlHeight)
                     }
-                    .buttonStyle(.borderless)
+                    .fairyAdaptiveGlassChromeButtonStyle()
                 }
                 #endif
 
@@ -105,7 +105,7 @@ struct AuthChromeControlsBar: View {
                         .foregroundStyle(FairyTheme.inkSecondary)
                         .frame(width: Self.controlHeight, height: Self.controlHeight)
                 }
-                .menuStyle(.borderlessButton)
+                .fairyAdaptiveGlassChromeButtonStyle()
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help(l10n.localized("appearance.title"))
@@ -136,7 +136,7 @@ struct AuthChromeControlsBar: View {
                     .padding(.horizontal, 6)
                     .frame(height: Self.controlHeight)
                 }
-                .menuStyle(.borderlessButton)
+                .fairyAdaptiveGlassChromeButtonStyle()
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .help(l10n.localized("language.title"))

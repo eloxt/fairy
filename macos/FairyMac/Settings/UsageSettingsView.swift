@@ -211,6 +211,7 @@ public struct UsageSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .fairySettingsGroupedSurface()
         .fairyNativeAccentGuard()
         .task {
             await loadUsage()

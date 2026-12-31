@@ -269,6 +269,9 @@ public final class WorkspaceStore {
         }
     }
 
+    /// Reorders / pins / moves a bot with immediate local optimistic state update
+    /// and automatic rollback to the prior `bots` snapshot if the API request fails.
+    @discardableResult
     public func reorderBot(
         _ botID: String,
         isPinned: Bool? = nil,
@@ -276,8 +279,21 @@ public final class WorkspaceStore {
         clearSection: Bool? = nil,
         targetIndex: Int? = nil,
         orderedBotIDs: [String]? = nil
-    ) async {
-        guard let client = try? session.activeAPIClient() else { return }
+    ) async -> Bool {
+        let previousBots = bots
+        applyOptimisticBotReorder(
+            botID: botID,
+            isPinned: isPinned,
+            sectionID: sectionID,
+            clearSection: clearSection,
+            orderedBotIDs: orderedBotIDs
+        )
+
+        guard let client = try? session.activeAPIClient() else {
+            bots = previousBots
+            ensureValidSelection()
+            return false
+        }
         let req = OrganizeBotRequest(
             isPinned: isPinned,
             sectionID: sectionID,
@@ -288,9 +304,84 @@ public final class WorkspaceStore {
         do {
             let resp = try await client.organizeBot(id: botID, req)
             applyOrganizedBots(resp)
+            return true
         } catch {
+            bots = previousBots
+            ensureValidSelection()
             lastError = session.localizedError(error)
+            return false
         }
+    }
+
+    private func applyOptimisticBotReorder(
+        botID: String,
+        isPinned: Bool?,
+        sectionID: String?,
+        clearSection: Bool?,
+        orderedBotIDs: [String]?
+    ) {
+        guard let targetIdx = bots.firstIndex(where: { $0.id == botID }) else { return }
+        let target = bots[targetIdx]
+        let nextPinned = isPinned ?? target.isPinned
+        let nextSectionID: String?
+        if nextPinned {
+            nextSectionID = nil
+        } else if clearSection == true {
+            nextSectionID = nil
+        } else if let sectionID {
+            nextSectionID = normalizedSectionID(sectionID)
+        } else {
+            nextSectionID = normalizedSectionID(target.sectionID)
+        }
+
+        let orderMap: [String: Int]
+        if let orderedBotIDs, !orderedBotIDs.isEmpty {
+            orderMap = Dictionary(uniqueKeysWithValues: orderedBotIDs.enumerated().map { ($1, $0) })
+        } else {
+            orderMap = [:]
+        }
+
+        bots = bots.map { existing in
+            let isMoved = (existing.id == botID)
+            let resolvedPinned = isMoved ? nextPinned : existing.isPinned
+            let resolvedSection = isMoved ? nextSectionID : normalizedSectionID(existing.sectionID)
+
+            var nextSortOrder = existing.sortOrder
+            var nextPinnedOrder = existing.pinnedOrder
+            if let mappedOrder = orderMap[existing.id] {
+                if resolvedPinned {
+                    nextPinnedOrder = mappedOrder
+                } else {
+                    nextSortOrder = mappedOrder
+                }
+            }
+
+            if !isMoved && nextSortOrder == existing.sortOrder && nextPinnedOrder == existing.pinnedOrder {
+                return existing
+            }
+            return BotDTO(
+                id: existing.id,
+                userID: existing.userID,
+                name: existing.name,
+                avatarIcon: existing.avatarIcon,
+                avatarColor: existing.avatarColor,
+                sectionID: resolvedSection,
+                sortOrder: nextSortOrder,
+                pinnedOrder: nextPinnedOrder,
+                isPinned: resolvedPinned,
+                isDefault: existing.isDefault,
+                allowClientTools: existing.allowClientTools,
+                lastMessageSeq: existing.lastMessageSeq,
+                lastMessageAt: existing.lastMessageAt,
+                lastMessagePreview: existing.lastMessagePreview,
+                lastReadSeq: existing.lastReadSeq,
+                unreadCount: existing.unreadCount,
+                activeRunID: existing.activeRunID,
+                createdAt: existing.createdAt,
+                updatedAt: existing.updatedAt
+            )
+        }
+        ensureValidSelection()
     }
 
     @discardableResult

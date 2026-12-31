@@ -195,6 +195,7 @@ public struct PermissionsSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .fairySettingsGroupedSurface()
         .fairyNativeAccentGuard()
         .onAppear {
             store.refreshSystemPermissionStatus()

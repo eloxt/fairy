@@ -274,22 +274,32 @@ public final class BotAvatarMacMetalRenderer: @unchecked Sendable {
     }
 
     @MainActor
+    @discardableResult
     public func encodeLiveFrame(
         into view: MTKView,
         params: BotAvatarRenderParams,
-        displayScale: CGFloat
-    ) {
-        guard let drawable = view.currentDrawable,
+        displayScale: CGFloat,
+        onScheduled: (@Sendable () -> Void)? = nil
+    ) -> Bool {
+        guard view.drawableSize.width > 0,
+              view.drawableSize.height > 0,
+              let drawable = view.currentDrawable,
               let passDesc = view.currentRenderPassDescriptor,
               let queue = commandQueue,
               let buffer = queue.makeCommandBuffer(),
               let encoder = buffer.makeRenderCommandEncoder(descriptor: passDesc) else {
-            return
+            return false
         }
         encode(into: encoder, params: params, pixelScale: max(1.0, displayScale))
         encoder.endEncoding()
+        if let onScheduled {
+            buffer.addScheduledHandler { _ in
+                onScheduled()
+            }
+        }
         buffer.present(drawable)
         buffer.commit()
+        return true
     }
 
     public func renderOffscreenCGImage(params: BotAvatarRenderParams, displayScale: CGFloat) -> CGImage {

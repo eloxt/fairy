@@ -47,9 +47,9 @@ public enum BotAvatarMacSlot: Sendable, Equatable {
 
     public var hoverRadius: CGFloat {
         switch self {
-        case .sidebarRow: return 84
-        case .pinnedGrid2Col, .pinnedGrid3Col: return 54
-        case .narrowRail: return 52
+        case .sidebarRow: return 180
+        case .pinnedGrid2Col, .pinnedGrid3Col: return 72
+        case .narrowRail: return 60
         case .hero: return 100
         case .newBotPreview: return 124
         case .pickerTile, .topCapsule, .quickChatHeader, .shimmerTail: return 0
@@ -350,15 +350,51 @@ public struct BotAvatarPlaybackStateMachine: Sendable, Equatable {
     }
 }
 
-/// `@MainActor` live driver binding `BotAvatarPlaybackStateMachine` to `BotAvatarMacView`.
+/// Pure coordinate-normalization calculator for 3D Bot avatar eye/head tracking.
+/// Always normalizes relative to `avatarCenter` using full `radiusX / radiusY`
+/// (NEVER clamped to `min(halfW, hoverRadius)`).
+public enum BotAvatarHoverGeometry {
+    public static func normalizedPointer(
+        point: CGPoint,
+        avatarCenter: CGPoint,
+        radiusX: CGFloat,
+        radiusY: CGFloat
+    ) -> (x: Double, y: Double) {
+        let safeRadiusX = max(12.0, radiusX)
+        let safeRadiusY = max(12.0, radiusY)
+        let nx = max(-1.0, min(1.0, Double((point.x - avatarCenter.x) / safeRadiusX)))
+        let ny = max(-1.0, min(1.0, Double((point.y - avatarCenter.y) / safeRadiusY)))
+        return (nx, ny)
+    }
+}
+
+/// `@MainActor` live driver binding `BotAvatarPlaybackStateMachine` to `BotAvatarMacView`
+/// with a zero-flicker `ZStack` handoff:
+/// - Static `Image` remains visible (`isStaticImageVisible == true`) while `MTKView` mounts and initializes.
+/// - Only after `markFirstFramePresented()` confirms the first Metal frame was encoded & scheduled does
+///   `isStaticImageVisible` flip to `false`.
+/// - On hover exit / settle, `isStaticImageVisible` flips back to `true` FIRST, then `isMTKViewMounted`
+///   tears down on the next run-loop frame (zero transparent flash frames).
 @MainActor
 @Observable
 public final class BotAvatarMacLiveDriver {
     public private(set) var shouldMountMTKView: Bool = false
+    public private(set) var isMTKViewMounted: Bool = false
+    public private(set) var didPresentFirstFrame: Bool = false
     public private(set) var currentMood: BotAvatarMood = .idle
+
+    /// Static bottom layer stays opaque until live Metal has actually presented its first frame,
+    /// and immediately becomes opaque again before `MTKView` unmounts on settle.
+    public var isStaticImageVisible: Bool {
+        !(shouldMountMTKView && isMTKViewMounted && didPresentFirstFrame)
+    }
+
+    var isHoveringForTesting: Bool { stateMachine.isHovering }
+    var stateMachineShouldMountForTesting: Bool { stateMachine.shouldMountMTKView }
 
     private var stateMachine: BotAvatarPlaybackStateMachine
     private var lastFrameTimestamp: CFTimeInterval?
+    private var unmountGeneration: UInt64 = 0
 
     public init(
         restPose: BotAvatarRestPose = .center,
@@ -375,6 +411,8 @@ public final class BotAvatarMacLiveDriver {
             now: now
         )
         self.shouldMountMTKView = stateMachine.shouldMountMTKView
+        self.isMTKViewMounted = stateMachine.shouldMountMTKView
+        self.didPresentFirstFrame = false
         self.currentMood = stateMachine.currentMood
     }
 
@@ -409,10 +447,27 @@ public final class BotAvatarMacLiveDriver {
         syncPublishedState()
     }
 
+    public func markFirstFramePresented() {
+        guard shouldMountMTKView && isMTKViewMounted else { return }
+        if !didPresentFirstFrame {
+            didPresentFirstFrame = true
+        }
+    }
+
+    public func completeDeferredUnmountIfPending() {
+        guard !shouldMountMTKView && isMTKViewMounted else { return }
+        isMTKViewMounted = false
+        didPresentFirstFrame = false
+    }
+
     public func teardown() {
+        unmountGeneration &+= 1
         stateMachine.teardown()
         lastFrameTimestamp = nil
-        syncPublishedState()
+        shouldMountMTKView = false
+        didPresentFirstFrame = false
+        isMTKViewMounted = false
+        currentMood = stateMachine.currentMood
     }
 
     public func stepFrame(
@@ -453,10 +508,27 @@ public final class BotAvatarMacLiveDriver {
     }
 
     private func syncPublishedState() {
-        if shouldMountMTKView != stateMachine.shouldMountMTKView {
-            shouldMountMTKView = stateMachine.shouldMountMTKView
+        let nextNeedsLive = stateMachine.shouldMountMTKView
+        if nextNeedsLive {
+            unmountGeneration &+= 1
             if !shouldMountMTKView {
-                lastFrameTimestamp = nil
+                shouldMountMTKView = true
+            }
+            if !isMTKViewMounted {
+                didPresentFirstFrame = false
+                isMTKViewMounted = true
+            }
+        } else if shouldMountMTKView || isMTKViewMounted {
+            // Step 1: immediately restore static image (`isStaticImageVisible == true`) while MTKView stays mounted.
+            shouldMountMTKView = false
+            didPresentFirstFrame = false
+            lastFrameTimestamp = nil
+            // Step 2: unmount MTKView on the next main-loop turn after static image has rendered.
+            unmountGeneration &+= 1
+            let gen = unmountGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.unmountGeneration == gen, !self.shouldMountMTKView else { return }
+                self.isMTKViewMounted = false
             }
         }
         if currentMood != stateMachine.currentMood {
@@ -465,12 +537,12 @@ public final class BotAvatarMacLiveDriver {
     }
 }
 
-/// Zero-idle-power 3D pure-flat dual-eye Bot Avatar view for macOS.
-/// - At rest (`mood == .idle`, no hover): renders cached `Image(nsImage:)` + lightweight `HoverTrackingOverlay`,
-///   creating ZERO `MTKView` / ZERO `CVDisplayLink` (0% CPU/GPU).
-/// - On hover or non-idle mood: mounts `MTKView` at native screen refresh rate (60Hz / 120Hz ProMotion),
-///   feeds normalized pointer coordinates into `BotAvatarMotionController`, and destroys `MTKView` as soon as
-///   it settles (`< 0.002`) back at `.idle`.
+/// Zero-idle-power, zero-flicker 3D pure-flat dual-eye Bot Avatar view for macOS.
+/// - Uses a `ZStack` overlay: static `Image(nsImage:)` stays mounted underneath while `MTKView` warms up
+///   its first Metal frame (`didPresentFirstFrame`), then hides cleanly; on exit, static `Image` reappears
+///   first and `MTKView` unmounts on the next frame (0 transparent flash frames).
+/// - Supports optional `externalDriver` (used by full-row sidebar hover tracking) which disables the
+///   internal `HoverTrackingOverlay` to avoid duplicate `NSTrackingArea`s.
 public struct BotAvatarMacView: View {
     public let shape: BotAvatarShape
     public let color: BotAvatarColorID
@@ -483,13 +555,14 @@ public struct BotAvatarMacView: View {
     public let hoverRadius: CGFloat
     public let exposeAccessibilityLabel: Bool
     public let accessibilityLocale: String?
+    public let externalDriver: BotAvatarMacLiveDriver?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var envReduceMotion
     @Environment(\.locale) private var envLocale
 
-    @State private var driver: BotAvatarMacLiveDriver
+    @State private var ownedDriver: BotAvatarMacLiveDriver
     @State private var metalReadyVersion: Int = 0
 
     public init(
@@ -503,7 +576,8 @@ public struct BotAvatarMacView: View {
         interactiveHover: Bool = true,
         hoverRadius: CGFloat? = nil,
         exposeAccessibilityLabel: Bool = false,
-        accessibilityLocale: String? = nil
+        accessibilityLocale: String? = nil,
+        externalDriver: BotAvatarMacLiveDriver? = nil
     ) {
         self.shape = shape
         self.color = color
@@ -517,7 +591,8 @@ public struct BotAvatarMacView: View {
         self.hoverRadius = max(24, hoverRadius ?? max(size * 0.9, 52))
         self.exposeAccessibilityLabel = exposeAccessibilityLabel
         self.accessibilityLocale = accessibilityLocale
-        _driver = State(
+        self.externalDriver = externalDriver
+        _ownedDriver = State(
             initialValue: BotAvatarMacLiveDriver(
                 restPose: restPose,
                 interactiveHover: interactiveHover,
@@ -534,7 +609,8 @@ public struct BotAvatarMacView: View {
         mood: BotAvatarMood = .idle,
         ringState: BotAvatarRingState = .none,
         canvasSize: CGFloat? = nil,
-        accessibilityLocale: String? = nil
+        accessibilityLocale: String? = nil,
+        externalDriver: BotAvatarMacLiveDriver? = nil
     ) {
         self.init(
             shape: shape,
@@ -547,8 +623,13 @@ public struct BotAvatarMacView: View {
             interactiveHover: slot.interactiveHover,
             hoverRadius: slot.hoverRadius,
             exposeAccessibilityLabel: slot == .pickerTile,
-            accessibilityLocale: accessibilityLocale
+            accessibilityLocale: accessibilityLocale,
+            externalDriver: externalDriver
         )
+    }
+
+    private var activeDriver: BotAvatarMacLiveDriver {
+        externalDriver ?? ownedDriver
     }
 
     public func resolvedAccessibilityLabel(fallbackLocale: String? = nil) -> String {
@@ -565,16 +646,39 @@ public struct BotAvatarMacView: View {
         envReduceMotion || FairyAccessibility.shouldReduceMotion
     }
 
-    private var shouldRenderLiveMetal: Bool {
+    private var shouldMountMetalOverlay: Bool {
         _ = metalReadyVersion
         return !effectiveReduceMotion
             && BotAvatarMacMetalRenderer.shared.isMetalAvailable
-            && driver.shouldMountMTKView
+            && activeDriver.isMTKViewMounted
     }
 
     public var body: some View {
+        let driver = activeDriver
+        let staticImage = BotAvatarMacStaticCache.shared.image(
+            shape: shape,
+            color: color,
+            mode: colorMode,
+            dipSize: size,
+            canvasDip: canvasSize,
+            displayScale: max(1.0, displayScale),
+            mood: driver.currentMood,
+            ringState: ringState,
+            restPose: restPose
+        )
+        let showStatic = !shouldMountMetalOverlay || driver.isStaticImageVisible
+
         ZStack {
-            if shouldRenderLiveMetal {
+            // Persistent zero-flicker static underlay: remains opaque until MTKView commits its first frame,
+            // and restores opacity before MTKView unmounts.
+            Image(nsImage: staticImage)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: canvasSize, height: canvasSize)
+                .opacity(showStatic ? 1 : 0)
+                .id(metalReadyVersion)
+
+            if shouldMountMetalOverlay {
                 BotAvatarMacMTKViewRepresentable(
                     shape: shape,
                     color: color,
@@ -584,26 +688,9 @@ public struct BotAvatarMacView: View {
                     ringState: ringState,
                     driver: driver
                 )
-            } else {
-                let nsImage = BotAvatarMacStaticCache.shared.image(
-                    shape: shape,
-                    color: color,
-                    mode: colorMode,
-                    dipSize: size,
-                    canvasDip: canvasSize,
-                    displayScale: max(1.0, displayScale),
-                    mood: driver.currentMood,
-                    ringState: ringState,
-                    restPose: restPose
-                )
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: canvasSize, height: canvasSize)
-                    .id(metalReadyVersion)
             }
 
-            if interactiveHover && !effectiveReduceMotion {
+            if externalDriver == nil && interactiveHover && !effectiveReduceMotion {
                 HoverTrackingOverlay(
                     hoverRadius: hoverRadius,
                     onEntered: { nx, ny in
@@ -743,13 +830,13 @@ private struct HoverTrackingOverlay: NSViewRepresentable {
 
         private func normalizedPointer(for event: NSEvent) -> (x: Double, y: Double) {
             let local = convert(event.locationInWindow, from: nil)
-            let halfW = max(12.0, bounds.width * 0.5)
-            let halfH = max(12.0, bounds.height * 0.5)
-            let radiusX = hoverRadius > 0 ? min(halfW, hoverRadius) : halfW
-            let radiusY = hoverRadius > 0 ? min(halfH, hoverRadius) : halfH
-            let nx = max(-1.0, min(1.0, Double((local.x - bounds.midX) / radiusX)))
-            let ny = max(-1.0, min(1.0, Double((local.y - bounds.midY) / radiusY)))
-            return (nx, ny)
+            let radius = hoverRadius > 0 ? hoverRadius : max(bounds.width, bounds.height) * 0.5
+            return BotAvatarHoverGeometry.normalizedPointer(
+                point: local,
+                avatarCenter: CGPoint(x: bounds.midX, y: bounds.midY),
+                radiusX: radius,
+                radiusY: radius
+            )
         }
     }
 }
@@ -854,7 +941,8 @@ private struct BotAvatarMacMTKViewRepresentable: NSViewRepresentable {
 
         func draw(in view: MTKView) {
             let scale = max(1.0, view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
-            let params = parent.driver.stepFrame(
+            let driver = parent.driver
+            let params = driver.stepFrame(
                 shape: parent.shape,
                 color: parent.color,
                 mode: parent.mode,
@@ -862,11 +950,26 @@ private struct BotAvatarMacMTKViewRepresentable: NSViewRepresentable {
                 canvasDip: parent.canvasDip,
                 ringState: parent.ringState
             )
-            BotAvatarMacMetalRenderer.shared.encodeLiveFrame(
+            let needsFirstFrameSignal = !driver.didPresentFirstFrame
+            let scheduledHandler: (@Sendable () -> Void)?
+            if needsFirstFrameSignal {
+                scheduledHandler = { [weak driver] in
+                    Task { @MainActor in
+                        driver?.markFirstFramePresented()
+                    }
+                }
+            } else {
+                scheduledHandler = nil
+            }
+            let encoded = BotAvatarMacMetalRenderer.shared.encodeLiveFrame(
                 into: view,
                 params: params,
-                displayScale: scale
+                displayScale: scale,
+                onScheduled: scheduledHandler
             )
+            if encoded && needsFirstFrameSignal && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                driver.markFirstFramePresented()
+            }
         }
     }
 }

@@ -1,7 +1,235 @@
 import AppKit
 import FairyCore
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
+
+// MARK: - Custom Drag Payload & Pure Drop Calculator
+
+public extension UTType {
+    /// Fairy-internal dynamic UTType for sidebar bot drag-and-drop so external plain text drops are strictly rejected
+    /// without requiring Info.plist exported-type mutations.
+    static let fairyBotDragItem = UTType(filenameExtension: "fairybotdrag", conformingTo: .data) ?? .data
+}
+
+public struct BotDragPayload: Codable, Sendable, Equatable, Transferable {
+    public static let payloadMagic = "fairy.bot.v1"
+
+    public let magic: String
+    public let botID: String
+
+    public init(botID: String) {
+        self.magic = Self.payloadMagic
+        self.botID = botID
+    }
+
+    public var isValid: Bool {
+        magic == Self.payloadMagic && !botID.isEmpty
+    }
+
+    public static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: .fairyBotDragItem)
+    }
+}
+
+public enum SidebarDropEdge: Sendable, Equatable {
+    case before
+    case after
+}
+
+public enum SidebarDropTarget: Sendable, Equatable {
+    case pinnedTile(botID: String, edge: SidebarDropEdge)
+    case pinnedSectionEnd
+    case sectionHeader(sectionID: String)
+    case regularRow(botID: String, sectionID: String?, edge: SidebarDropEdge)
+    case ungroupedEnd
+    case narrowRow(botID: String, edge: SidebarDropEdge)
+}
+
+public struct SidebarReorderPlan: Sendable, Equatable {
+    public let draggedBotID: String
+    public let isPinned: Bool
+    public let sectionID: String?
+    public let clearSection: Bool?
+    public let targetIndex: Int
+    public let orderedBotIDs: [String]
+}
+
+/// Pure, unit-testable calculator for all sidebar bot drag-and-drop reorder targets.
+/// Correctly handles adjacent-row bottom-half drops, end-of-section/list drops, empty ungrouped
+/// drop zones, and `92pt` narrow rail drag reorder.
+public enum SidebarBotDropCalculator {
+    public static func edge(forLocalY localY: CGFloat, height: CGFloat) -> SidebarDropEdge {
+        guard height > 0 else { return .before }
+        return localY < height * 0.5 ? .before : .after
+    }
+
+    public static func edge(forLocalX localX: CGFloat, width: CGFloat) -> SidebarDropEdge {
+        guard width > 0 else { return .before }
+        return localX < width * 0.5 ? .before : .after
+    }
+
+    public static func computePlan(
+        draggedBotID: String,
+        pinnedBots: [BotDTO],
+        unpinnedBotsBySection: [String?: [BotDTO]],
+        target: SidebarDropTarget
+    ) -> SidebarReorderPlan? {
+        guard !draggedBotID.isEmpty else { return nil }
+
+        switch target {
+        case .pinnedTile(let targetBotID, let edge):
+            guard draggedBotID != targetBotID else { return nil }
+            var ordered = pinnedBots.map(\.id).filter { $0 != draggedBotID }
+            guard let targetIdx = ordered.firstIndex(of: targetBotID) else { return nil }
+            let insertIdx = (edge == .before) ? targetIdx : (targetIdx + 1)
+            ordered.insert(draggedBotID, at: insertIdx)
+            return SidebarReorderPlan(
+                draggedBotID: draggedBotID,
+                isPinned: true,
+                sectionID: nil,
+                clearSection: nil,
+                targetIndex: insertIdx,
+                orderedBotIDs: ordered
+            )
+
+        case .pinnedSectionEnd:
+            var ordered = pinnedBots.map(\.id).filter { $0 != draggedBotID }
+            ordered.append(draggedBotID)
+            return SidebarReorderPlan(
+                draggedBotID: draggedBotID,
+                isPinned: true,
+                sectionID: nil,
+                clearSection: nil,
+                targetIndex: ordered.count - 1,
+                orderedBotIDs: ordered
+            )
+
+        case .sectionHeader(let sectionID):
+            let current = unpinnedBotsBySection[sectionID] ?? []
+            var ordered = current.map(\.id).filter { $0 != draggedBotID }
+            ordered.append(draggedBotID)
+            return SidebarReorderPlan(
+                draggedBotID: draggedBotID,
+                isPinned: false,
+                sectionID: sectionID,
+                clearSection: nil,
+                targetIndex: ordered.count - 1,
+                orderedBotIDs: ordered
+            )
+
+        case .regularRow(let targetBotID, let sectionID, let edge):
+            guard draggedBotID != targetBotID else { return nil }
+            let current = unpinnedBotsBySection[sectionID] ?? []
+            var ordered = current.map(\.id).filter { $0 != draggedBotID }
+            guard let targetIdx = ordered.firstIndex(of: targetBotID) else { return nil }
+            let insertIdx = (edge == .before) ? targetIdx : (targetIdx + 1)
+            ordered.insert(draggedBotID, at: insertIdx)
+            return SidebarReorderPlan(
+                draggedBotID: draggedBotID,
+                isPinned: false,
+                sectionID: sectionID,
+                clearSection: (sectionID == nil) ? true : nil,
+                targetIndex: insertIdx,
+                orderedBotIDs: ordered
+            )
+
+        case .ungroupedEnd:
+            let current = unpinnedBotsBySection[nil] ?? []
+            var ordered = current.map(\.id).filter { $0 != draggedBotID }
+            ordered.append(draggedBotID)
+            return SidebarReorderPlan(
+                draggedBotID: draggedBotID,
+                isPinned: false,
+                sectionID: nil,
+                clearSection: true,
+                targetIndex: ordered.count - 1,
+                orderedBotIDs: ordered
+            )
+
+        case .narrowRow(let targetBotID, let edge):
+            guard draggedBotID != targetBotID else { return nil }
+            if pinnedBots.contains(where: { $0.id == targetBotID }) {
+                return computePlan(
+                    draggedBotID: draggedBotID,
+                    pinnedBots: pinnedBots,
+                    unpinnedBotsBySection: unpinnedBotsBySection,
+                    target: .pinnedTile(botID: targetBotID, edge: edge)
+                )
+            }
+            for (secID, bots) in unpinnedBotsBySection where bots.contains(where: { $0.id == targetBotID }) {
+                return computePlan(
+                    draggedBotID: draggedBotID,
+                    pinnedBots: pinnedBots,
+                    unpinnedBotsBySection: unpinnedBotsBySection,
+                    target: .regularRow(botID: targetBotID, sectionID: secID, edge: edge)
+                )
+            }
+            return nil
+        }
+    }
+}
+
+// MARK: - Full-Row Hover Coordinator (Single Active MTKView Invariant)
+
+/// Coordinates full-row hover tracking across all sidebar bot rows/tiles so at most ONE
+/// `BotAvatarMacLiveDriver` is actively hovered at any moment (zero-idle GPU/CPU invariant).
+@MainActor
+@Observable
+public final class SidebarRowHoverCoordinator {
+    public private(set) var activeBotID: String?
+    private var drivers: [String: BotAvatarMacLiveDriver] = [:]
+
+    public init() {}
+
+    public func driver(for botID: String) -> BotAvatarMacLiveDriver {
+        if let existing = drivers[botID] {
+            return existing
+        }
+        let created = BotAvatarMacLiveDriver(
+            restPose: .lookUpRight,
+            interactiveHover: true,
+            mood: .idle,
+            reduceMotion: FairyAccessibility.shouldReduceMotion
+        )
+        drivers[botID] = created
+        return created
+    }
+
+    public func handlePointerEntered(botID: String, normalizedX: Double, normalizedY: Double) {
+        if let previous = activeBotID, previous != botID {
+            drivers[previous]?.handleMouseExited()
+        }
+        activeBotID = botID
+        driver(for: botID).handleMouseEntered(normalizedX: normalizedX, normalizedY: normalizedY)
+    }
+
+    public func handlePointerMoved(botID: String, normalizedX: Double, normalizedY: Double) {
+        if let previous = activeBotID, previous != botID {
+            drivers[previous]?.handleMouseExited()
+        }
+        activeBotID = botID
+        driver(for: botID).handleMouseMoved(normalizedX: normalizedX, normalizedY: normalizedY)
+    }
+
+    public func handlePointerExited(botID: String) {
+        drivers[botID]?.handleMouseExited()
+        if activeBotID == botID {
+            activeBotID = nil
+        }
+    }
+
+    public func exitAll() {
+        if let previous = activeBotID {
+            drivers[previous]?.handleMouseExited()
+            activeBotID = nil
+        }
+    }
+
+    public var activeLiveDriverCountForTesting: Int {
+        drivers.values.filter { $0.shouldMountMTKView }.count
+    }
+}
 
 /// Pure geometry calculator for centered chunked pinned-bot rows in `SidebarView`.
 public struct SidebarPinnedGridGeometry: Sendable, Equatable {
@@ -40,23 +268,43 @@ public struct SidebarPinnedGridGeometry: Sendable, Equatable {
     }
 }
 
-/// Native macOS left sidebar strictly adhering to UI&UX Q1 & Q3 signed decisions:
-/// - Background: `FairySidebarVisualEffectBackground` (`.sidebar`, `.behindWindow`, Reduce Transparency fallback).
-/// - Expanded mode merges Search (`Cmd+K`) and New Assistant (`Cmd+N`) into the single `44pt` traffic-light row
-///   (`78pt` leading traffic-light clearance, draggable empty background, zero inline search box).
+/// Pure monochrome `2pt` horizontal insertion indicator line with a `5pt` left circle dot (zero system blue).
+public struct SidebarDropInsertionLine: View {
+    public init() {}
+
+    public var body: some View {
+        HStack(spacing: 0) {
+            Circle()
+                .fill(FairyTheme.inkPrimary)
+                .frame(width: 5, height: 5)
+            Rectangle()
+                .fill(FairyTheme.inkPrimary)
+                .frame(height: 2)
+        }
+        .frame(height: 5)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Native macOS left sidebar adhering to V4.2.1 Liquid Glass + UI&UX Q1 & Q3 decisions:
+/// - Background: `FairySidebarVisualEffectBackground` (transparent on macOS 26+ so native
+///   `NSSplitViewItem(sidebarWithViewController:)` provides pure Liquid Glass; `.sidebar` on macOS 14/15;
+///   solid `surfaceSidebarFallback` under Reduce Transparency).
+/// - Expanded top actions (`🔍` Search & `+` New Assistant) live natively inside `MainWindowController`'s
+///   `.unified` `NSToolbar` (sidebar tracking zone); `SidebarView` reserves clean `52pt` top safe clearance.
 /// - Pinned avatar rows (Q3): `>= 248pt` -> 3 cols (`54pt`), `< 248pt` -> 2 cols (`58pt`), `pad 10 / gap 6`,
 ///   horizontally centered per chunked row, zero animation across the `248pt` breakpoint.
-/// - `92pt` narrow rail (Q1): ZERO top tool buttons below the compact `38pt` traffic-light clearance; ALL tools
-///   stacked horizontally centered at the bottom (`32x32 r8`, `Gap 4pt`):
-///   - Regular (4 items): `+ -> Search -> Connections -> 36pt User Avatar`
-///   - Admin (5 items): `+ -> Search -> Connections -> Admin Shield (7pt amber dot) -> 36pt User Avatar`
+/// - Full-row AppKit `NSTrackingArea` pointer tracking drives each bot's 3D Metal avatar eye-gaze smoothly
+///   across the entire row width while enforcing at most 1 active `MTKView`.
+/// - Zero-jump custom `UTType.fairyBotDragItem` drag-and-drop with `2pt` monochrome insertion indicator line
+///   + `5pt` left dot, empty ungrouped drop zone, and `92pt` narrow rail reorder.
+/// - `92pt` narrow rail (Q1): ZERO top tool buttons below the `52pt` traffic-light clearance; ALL tools
+///   stacked horizontally centered at the bottom (`32x32 r8`, `Gap 4pt`).
 public struct SidebarView: View {
     public nonisolated static let expandedTopBarHeight: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
-    public nonisolated static let expandedTopBarLeadingClearance: CGFloat = 78
-    /// Aligns 26pt icon buttons with standard non-toolbar traffic lights (center at y = 16.0pt -> 3.0 + 13.0 = 16.0pt).
-    public nonisolated static let expandedTopBarButtonTopOffset: CGFloat = 3
-    public nonisolated static let expandedTopBarButtonSize: CGFloat = 26
-    public nonisolated static let narrowRailTopSafeArea: CGFloat = 38
+    public nonisolated static let narrowRailTopSafeArea: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
+    private static let regularRowHeight: CGFloat = 60
+    private static let narrowCapsuleSize: CGFloat = 58
 
     public let session: AppSessionController
     public let workspace: WorkspaceStore
@@ -68,13 +316,16 @@ public struct SidebarView: View {
     public let onOpenConnections: () -> Void
     public let onOpenBotInNewWindow: (String) -> Void
 
-    @State private var draggedBotID: String?
-    @State private var isPinnedDropTargeted: Bool = false
-    @State private var dragCleanupTask: Task<Void, Never>?
+    @State private var hoverCoordinator = SidebarRowHoverCoordinator()
+    @State private var activeDropTarget: SidebarDropTarget?
     @State private var adminErrorMessage: String?
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
+    }
+
+    private var effectiveDropTarget: SidebarDropTarget? {
+        geometry.previewDropTargetForTesting ?? activeDropTarget
     }
 
     public var body: some View {
@@ -93,9 +344,8 @@ public struct SidebarView: View {
             await session.userAvatarStore.refreshIfNeeded(session: session)
         }
         .onDisappear {
-            cancelDragCleanup()
-            draggedBotID = nil
-            isPinnedDropTargeted = false
+            hoverCoordinator.exitAll()
+            activeDropTarget = nil
         }
         .alert(
             l10n.localized("sidebar.admin_console_error_title"),
@@ -116,40 +366,18 @@ public struct SidebarView: View {
 
     private var expandedSidebarBody: some View {
         VStack(spacing: 0) {
-            // Single merged 44pt top bar with 26pt icon buttons aligned to traffic-light centerline (y = 16pt).
-            ZStack(alignment: .top) {
-                WindowTitlebarDragOverlay()
+            // 52pt `.unified` toolbar clearance (traffic lights + native Liquid Glass Search / New buttons).
+            WindowTitlebarDragOverlay()
+                .frame(height: Self.expandedTopBarHeight)
 
-                HStack(spacing: 4) {
-                    Spacer(minLength: 0)
-
-                    SidebarBorderlessIconButton(
-                        systemName: "magnifyingglass",
-                        size: Self.expandedTopBarButtonSize,
-                        cornerRadius: 7,
-                        tooltip: l10n.localized("sidebar.search_tooltip"),
-                        action: onSpotlightSearch
-                    )
-
-                    SidebarBorderlessIconButton(
-                        systemName: "plus",
-                        size: Self.expandedTopBarButtonSize,
-                        cornerRadius: 7,
-                        tooltip: l10n.localized("sidebar.new_assistant_tooltip"),
-                        action: onNewAssistant
-                    )
-                }
-                .padding(.top, Self.expandedTopBarButtonTopOffset)
-                .padding(.leading, Self.expandedTopBarLeadingClearance)
-                .padding(.trailing, 12)
-            }
-            .frame(height: Self.expandedTopBarHeight)
-
-            // Scrollable bot list (Pinned Centered Rows + Collapsible Sections + Ungrouped Rows).
+            // Scrollable bot list (Top Pin Strip + Pinned Centered Rows + Collapsible Sections + Ungrouped Rows + Bottom Ungrouped Drop Zone).
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if !workspace.pinnedBots.isEmpty || draggedBotID != nil {
+                    if !workspace.pinnedBots.isEmpty {
                         pinnedSectionView
+                    } else {
+                        // Zero-jump 6pt top strip so dragging a bot to the top pins it without any 58pt layout shift.
+                        emptyPinnedTopDropStrip
                     }
 
                     ForEach(workspace.orderedSections) { section in
@@ -165,6 +393,10 @@ public struct SidebarView: View {
                         }
                         .padding(.horizontal, 8)
                     }
+
+                    // Persistent bottom drop receiver so pinned/sectioned bots can always be dropped back into ungrouped
+                    // (even when the ungrouped list is currently empty).
+                    ungroupedBottomDropZone
                 }
                 .padding(.top, 2)
                 .padding(.bottom, 6)
@@ -177,6 +409,29 @@ public struct SidebarView: View {
 
     // MARK: - Pinned Grid (UI&UX Q3 Exact 248pt Breakpoint, Horizontally Centered Chunked Rows)
 
+    private var emptyPinnedTopDropStrip: some View {
+        let isTargeted = effectiveDropTarget == .pinnedSectionEnd
+        return VStack(spacing: 0) {
+            if isTargeted {
+                SidebarDropInsertionLine()
+                    .padding(.horizontal, 12)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 8)
+        .contentShape(Rectangle())
+        .onDrop(
+            of: [.fairyBotDragItem],
+            delegate: SidebarTargetedDropDelegate(
+                targetResolver: { _ in .pinnedSectionEnd },
+                onTargetChanged: { activeDropTarget = $0 },
+                onPerformDrop: { providers, target in
+                    handleDrop(providers: providers, target: target)
+                }
+            )
+        )
+    }
+
     private var pinnedSectionView: some View {
         let pinnedGeo = SidebarPinnedGridGeometry.compute(
             sidebarWidth: geometry.width,
@@ -186,70 +441,78 @@ public struct SidebarView: View {
         let rows: [[BotDTO]] = stride(from: 0, to: workspace.pinnedBots.count, by: cols).map { start in
             Array(workspace.pinnedBots[start..<min(start + cols, workspace.pinnedBots.count)])
         }
+        let isSectionEndTargeted = effectiveDropTarget == .pinnedSectionEnd
 
-        return VStack(spacing: 0) {
-            if workspace.pinnedBots.isEmpty {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        FairyTheme.hairlineStrong,
-                        style: StrokeStyle(lineWidth: 1, dash: [4, 4])
-                    )
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(isPinnedDropTargeted ? FairyTheme.inkFillHover : Color.clear)
-                    )
-                    .frame(height: 58)
-                    .overlay(
-                        Text(l10n.localized("sidebar.pin_drop_hint"))
-                            .font(FairyTheme.Typography.caption12)
-                            .foregroundStyle(FairyTheme.inkMuted)
-                    )
-                    .padding(.horizontal, SidebarPinnedGridGeometry.horizontalPadding)
-            } else {
-                VStack(alignment: .center, spacing: SidebarPinnedGridGeometry.spacing) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { _, rowBots in
-                        HStack(alignment: .top, spacing: SidebarPinnedGridGeometry.spacing) {
-                            ForEach(rowBots) { bot in
-                                pinnedBotTile(bot, columns: cols)
-                                    .frame(width: pinnedGeo.tileWidth)
-                            }
+        return VStack(spacing: 4) {
+            VStack(alignment: .center, spacing: SidebarPinnedGridGeometry.spacing) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, rowBots in
+                    HStack(alignment: .top, spacing: SidebarPinnedGridGeometry.spacing) {
+                        ForEach(rowBots) { bot in
+                            pinnedBotTile(bot, columns: cols, tileWidth: pinnedGeo.tileWidth, avatarSize: pinnedGeo.avatarSize)
+                                .frame(width: pinnedGeo.tileWidth)
                         }
-                        .frame(maxWidth: .infinity, alignment: .center)
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .padding(.horizontal, SidebarPinnedGridGeometry.horizontalPadding)
-                .padding(.top, 2)
-                .padding(.bottom, 6)
-                .transaction { transaction in
-                    // Q3 mandate: disable layout animation across the 248pt column breakpoint to eliminate flicker.
-                    transaction.animation = nil
-                }
+            }
+            .padding(.horizontal, SidebarPinnedGridGeometry.horizontalPadding)
+            .padding(.top, 2)
+            .padding(.bottom, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSectionEndTargeted ? FairyTheme.inkFillHover : Color.clear)
+                    .padding(.horizontal, 6)
+            )
+            .transaction { transaction in
+                // Q3 mandate: disable layout animation across the 248pt column breakpoint to eliminate flicker.
+                transaction.animation = nil
             }
         }
         .onDrop(
-            of: [UTType.plainText],
-            delegate: SidebarBotDropDelegate(
-                isTargeted: $isPinnedDropTargeted,
-                onExited: {
-                    isPinnedDropTargeted = false
-                },
-                onPerformDrop: { providers in
-                    handleDrop(providers: providers, isPinned: true, sectionID: nil, beforeBotID: nil)
+            of: [.fairyBotDragItem],
+            delegate: SidebarTargetedDropDelegate(
+                targetResolver: { _ in .pinnedSectionEnd },
+                onTargetChanged: { activeDropTarget = $0 },
+                onPerformDrop: { providers, target in
+                    handleDrop(providers: providers, target: target)
                 }
             )
         )
     }
 
-    private func pinnedBotTile(_ bot: BotDTO, columns: Int) -> some View {
+    private func pinnedBotTile(_ bot: BotDTO, columns: Int, tileWidth: CGFloat, avatarSize: CGFloat) -> some View {
         let isSelected = workspace.selectedBot?.id == bot.id
         let slot: BotAvatarMacSlot = columns == 3 ? .pinnedGrid3Col : .pinnedGrid2Col
-        return SidebarSelectableTile(isSelected: isSelected, cornerRadius: 11) {
+        let driver = hoverCoordinator.driver(for: bot.id)
+        let isTargetedBefore = effectiveDropTarget == .pinnedTile(botID: bot.id, edge: .before)
+        let isTargetedAfter = effectiveDropTarget == .pinnedTile(botID: bot.id, edge: .after)
+
+        return SidebarSelectableTile(
+            isSelected: isSelected,
+            cornerRadius: 11,
+            avatarCenterProvider: { size in
+                CGPoint(x: size.width * 0.5, y: 6 + avatarSize * 0.5)
+            },
+            hoverRadiusProvider: { size in
+                CGSize(width: max(72, size.width * 0.8), height: max(72, size.height * 0.8))
+            },
+            onPointerEntered: { x, y in
+                hoverCoordinator.handlePointerEntered(botID: bot.id, normalizedX: x, normalizedY: y)
+            },
+            onPointerMoved: { x, y in
+                hoverCoordinator.handlePointerMoved(botID: bot.id, normalizedX: x, normalizedY: y)
+            },
+            onPointerExited: {
+                hoverCoordinator.handlePointerExited(botID: bot.id)
+            }
+        ) {
             VStack(spacing: 4) {
                 ZStack(alignment: .topTrailing) {
                     BotAvatarMacView(
                         shape: bot.normalizedShape,
                         color: bot.normalizedColor,
-                        slot: slot
+                        slot: slot,
+                        externalDriver: driver
                     )
 
                     if bot.unreadCount > 0 {
@@ -276,6 +539,26 @@ public struct SidebarView: View {
         } onSelect: {
             workspace.selectBot(bot.id)
         }
+        .overlay(alignment: .leading) {
+            if isTargetedBefore {
+                Capsule()
+                    .fill(FairyTheme.inkPrimary)
+                    .frame(width: 2)
+                    .padding(.vertical, 6)
+                    .offset(x: -3)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if isTargetedAfter {
+                Capsule()
+                    .fill(FairyTheme.inkPrimary)
+                    .frame(width: 2)
+                    .padding(.vertical, 6)
+                    .offset(x: 3)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(
             BotContextMenuBridge(
                 bot: bot,
@@ -288,13 +571,20 @@ public struct SidebarView: View {
                 onDelete: { Task { try? await workspace.deleteBot(id: bot.id) } }
             )
         )
-        .onDrag {
-            beginDraggingBot(bot.id)
-            return NSItemProvider(object: bot.id as NSString)
-        }
-        .onDrop(of: [UTType.plainText], isTargeted: nil) { providers in
-            handleDrop(providers: providers, isPinned: true, sectionID: nil, beforeBotID: bot.id)
-        }
+        .draggable(BotDragPayload(botID: bot.id))
+        .onDrop(
+            of: [.fairyBotDragItem],
+            delegate: SidebarTargetedDropDelegate(
+                targetResolver: { location in
+                    let edge = SidebarBotDropCalculator.edge(forLocalX: location.x, width: tileWidth)
+                    return .pinnedTile(botID: bot.id, edge: edge)
+                },
+                onTargetChanged: { activeDropTarget = $0 },
+                onPerformDrop: { providers, target in
+                    handleDrop(providers: providers, target: target)
+                }
+            )
+        )
     }
 
     // MARK: - Collapsible Custom Sections & Regular Bot Rows
@@ -302,6 +592,7 @@ public struct SidebarView: View {
     private func collapsibleSectionView(_ section: BotSectionDTO) -> some View {
         let isCollapsed = workspace.isSectionCollapsed(section.id)
         let botsInSection = workspace.unpinnedBots(inSectionID: section.id)
+        let isHeaderTargeted = effectiveDropTarget == .sectionHeader(sectionID: section.id)
 
         return VStack(alignment: .leading, spacing: 2) {
             Button {
@@ -320,12 +611,24 @@ public struct SidebarView: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isHeaderTargeted ? FairyTheme.inkFillHover : Color.clear)
+                        .padding(.horizontal, 8)
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .onDrop(of: [UTType.plainText], isTargeted: nil) { providers in
-                handleDrop(providers: providers, isPinned: false, sectionID: section.id, beforeBotID: nil)
-            }
+            .onDrop(
+                of: [.fairyBotDragItem],
+                delegate: SidebarTargetedDropDelegate(
+                    targetResolver: { _ in .sectionHeader(sectionID: section.id) },
+                    onTargetChanged: { activeDropTarget = $0 },
+                    onPerformDrop: { providers, target in
+                        handleDrop(providers: providers, target: target)
+                    }
+                )
+            )
 
             if !isCollapsed {
                 VStack(spacing: 2) {
@@ -341,13 +644,36 @@ public struct SidebarView: View {
     private func regularBotRow(_ bot: BotDTO, sectionID: String?) -> some View {
         let isSelected = workspace.selectedBot?.id == bot.id
         let cleanPreview = PreviewMarkdownStripper.strip(bot.lastMessagePreview)
+        let driver = hoverCoordinator.driver(for: bot.id)
+        let showTopLine = effectiveDropTarget == .regularRow(botID: bot.id, sectionID: sectionID, edge: .before)
+        let showBottomLine = effectiveDropTarget == .regularRow(botID: bot.id, sectionID: sectionID, edge: .after)
 
-        return SidebarSelectableTile(isSelected: isSelected, cornerRadius: 10) {
+        return SidebarSelectableTile(
+            isSelected: isSelected,
+            cornerRadius: 10,
+            avatarCenterProvider: { size in
+                // Avatar sits at padding(.leading, 10) with diameter 44pt -> centerX = 32, centerY = midY.
+                CGPoint(x: 10 + 22, y: size.height * 0.5)
+            },
+            hoverRadiusProvider: { size in
+                CGSize(width: min(200, max(160, size.width - 32)), height: max(48, size.height))
+            },
+            onPointerEntered: { x, y in
+                hoverCoordinator.handlePointerEntered(botID: bot.id, normalizedX: x, normalizedY: y)
+            },
+            onPointerMoved: { x, y in
+                hoverCoordinator.handlePointerMoved(botID: bot.id, normalizedX: x, normalizedY: y)
+            },
+            onPointerExited: {
+                hoverCoordinator.handlePointerExited(botID: bot.id)
+            }
+        ) {
             HStack(spacing: 11) {
                 BotAvatarMacView(
                     shape: bot.normalizedShape,
                     color: bot.normalizedColor,
-                    slot: .sidebarRow
+                    slot: .sidebarRow,
+                    externalDriver: driver
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -387,9 +713,23 @@ public struct SidebarView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .frame(height: 60)
+            .frame(height: Self.regularRowHeight)
         } onSelect: {
             workspace.selectBot(bot.id)
+        }
+        .overlay(alignment: .top) {
+            if showTopLine {
+                SidebarDropInsertionLine()
+                    .padding(.horizontal, 4)
+                    .offset(y: -2.5)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if showBottomLine {
+                SidebarDropInsertionLine()
+                    .padding(.horizontal, 4)
+                    .offset(y: 2.5)
+            }
         }
         .overlay(
             BotContextMenuBridge(
@@ -403,13 +743,44 @@ public struct SidebarView: View {
                 onDelete: { Task { try? await workspace.deleteBot(id: bot.id) } }
             )
         )
-        .onDrag {
-            beginDraggingBot(bot.id)
-            return NSItemProvider(object: bot.id as NSString)
+        .draggable(BotDragPayload(botID: bot.id))
+        .onDrop(
+            of: [.fairyBotDragItem],
+            delegate: SidebarTargetedDropDelegate(
+                targetResolver: { location in
+                    let edge = SidebarBotDropCalculator.edge(forLocalY: location.y, height: Self.regularRowHeight)
+                    return .regularRow(botID: bot.id, sectionID: sectionID, edge: edge)
+                },
+                onTargetChanged: { activeDropTarget = $0 },
+                onPerformDrop: { providers, target in
+                    handleDrop(providers: providers, target: target)
+                }
+            )
+        )
+    }
+
+    private var ungroupedBottomDropZone: some View {
+        let isTargeted = effectiveDropTarget == .ungroupedEnd
+        return VStack(alignment: .leading, spacing: 0) {
+            if isTargeted {
+                SidebarDropInsertionLine()
+                    .padding(.horizontal, 12)
+            }
+            Spacer(minLength: 0)
         }
-        .onDrop(of: [UTType.plainText], isTargeted: nil) { providers in
-            handleDrop(providers: providers, isPinned: false, sectionID: sectionID, beforeBotID: bot.id)
-        }
+        .frame(maxWidth: .infinity)
+        .frame(minHeight: 36)
+        .contentShape(Rectangle())
+        .onDrop(
+            of: [.fairyBotDragItem],
+            delegate: SidebarTargetedDropDelegate(
+                targetResolver: { _ in .ungroupedEnd },
+                onTargetChanged: { activeDropTarget = $0 },
+                onPerformDrop: { providers, target in
+                    handleDrop(providers: providers, target: target)
+                }
+            )
+        )
     }
 
     // MARK: - Expanded Bottom Bar
@@ -457,11 +828,11 @@ public struct SidebarView: View {
 
     private var narrowRailBody: some View {
         VStack(spacing: 0) {
-            // Compact 38pt traffic-light safe clearance. ZERO tool buttons here!
-            Spacer()
+            // 52pt `.unified` toolbar traffic-light clearance. ZERO top tool buttons here!
+            WindowTitlebarDragOverlay()
                 .frame(height: Self.narrowRailTopSafeArea)
 
-            // Middle scrollable bot capsule list directly beneath the 38pt safe zone.
+            // Middle scrollable bot capsule list with full drag-and-drop reorder support.
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(spacing: 6) {
                     ForEach(narrowOrderedBots) { bot in
@@ -541,14 +912,37 @@ public struct SidebarView: View {
     private func narrowBotCapsule(_ bot: BotDTO) -> some View {
         let isSelected = workspace.selectedBot?.id == bot.id
         let accessibilityTitle = Self.narrowCapsuleAccessibilityLabel(for: bot, l10n: l10n)
-        return SidebarSelectableTile(isSelected: isSelected, cornerRadius: 13) {
+        let driver = hoverCoordinator.driver(for: bot.id)
+        let showTopLine = effectiveDropTarget == .narrowRow(botID: bot.id, edge: .before)
+        let showBottomLine = effectiveDropTarget == .narrowRow(botID: bot.id, edge: .after)
+
+        return SidebarSelectableTile(
+            isSelected: isSelected,
+            cornerRadius: 13,
+            avatarCenterProvider: { size in
+                CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+            },
+            hoverRadiusProvider: { _ in
+                CGSize(width: 60, height: 60)
+            },
+            onPointerEntered: { x, y in
+                hoverCoordinator.handlePointerEntered(botID: bot.id, normalizedX: x, normalizedY: y)
+            },
+            onPointerMoved: { x, y in
+                hoverCoordinator.handlePointerMoved(botID: bot.id, normalizedX: x, normalizedY: y)
+            },
+            onPointerExited: {
+                hoverCoordinator.handlePointerExited(botID: bot.id)
+            }
+        ) {
             ZStack(alignment: .topTrailing) {
                 BotAvatarMacView(
                     shape: bot.normalizedShape,
                     color: bot.normalizedColor,
-                    slot: .narrowRail
+                    slot: .narrowRail,
+                    externalDriver: driver
                 )
-                .frame(width: 58, height: 58)
+                .frame(width: Self.narrowCapsuleSize, height: Self.narrowCapsuleSize)
 
                 if bot.unreadCount > 0 {
                     Circle()
@@ -565,8 +959,20 @@ public struct SidebarView: View {
             workspace.selectBot(bot.id)
         }
         .accessibilityLabel(accessibilityTitle)
-        .frame(width: 58, height: 58)
+        .frame(width: Self.narrowCapsuleSize, height: Self.narrowCapsuleSize)
         .help(bot.name)
+        .overlay(alignment: .top) {
+            if showTopLine {
+                SidebarDropInsertionLine()
+                    .offset(y: -4)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if showBottomLine {
+                SidebarDropInsertionLine()
+                    .offset(y: 4)
+            }
+        }
         .overlay(
             BotContextMenuBridge(
                 bot: bot,
@@ -577,6 +983,20 @@ public struct SidebarView: View {
                 onMoveToSection: { secID in Task { await workspace.moveBot(bot.id, toSectionID: secID) } },
                 onOpenInNewWindow: { onOpenBotInNewWindow(bot.id) },
                 onDelete: { Task { try? await workspace.deleteBot(id: bot.id) } }
+            )
+        )
+        .draggable(BotDragPayload(botID: bot.id))
+        .onDrop(
+            of: [.fairyBotDragItem],
+            delegate: SidebarTargetedDropDelegate(
+                targetResolver: { location in
+                    let edge = SidebarBotDropCalculator.edge(forLocalY: location.y, height: Self.narrowCapsuleSize)
+                    return .narrowRow(botID: bot.id, edge: edge)
+                },
+                onTargetChanged: { activeDropTarget = $0 },
+                onPerformDrop: { providers, target in
+                    handleDrop(providers: providers, target: target)
+                }
             )
         )
     }
@@ -655,71 +1075,39 @@ public struct SidebarView: View {
         return session.currentUser?.email ?? l10n.localized("app.name")
     }
 
-    // MARK: - Drag & Drop Reorder
+    // MARK: - Drag & Drop Execution (Custom UTType, Optimistic Local Reorder)
 
-    private func beginDraggingBot(_ botID: String) {
-        draggedBotID = botID
-        dragCleanupTask?.cancel()
-        dragCleanupTask = Task { @MainActor in
-            // Wait briefly for the AppKit drag session to begin, then clear the transient
-            // dashed drop indicator once the mouse button is released or the drag is cancelled.
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            while !Task.isCancelled && draggedBotID == botID {
-                if NSEvent.pressedMouseButtons == 0 {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    if !Task.isCancelled && draggedBotID == botID {
-                        draggedBotID = nil
-                        isPinnedDropTargeted = false
-                    }
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 120_000_000)
-            }
+    private func handleDrop(providers: [NSItemProvider], target: SidebarDropTarget) -> Bool {
+        activeDropTarget = nil
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fairyBotDragItem.identifier) }) else {
+            return false
         }
-    }
-
-    private func cancelDragCleanup() {
-        dragCleanupTask?.cancel()
-        dragCleanupTask = nil
-    }
-
-    private func handleDrop(
-        providers: [NSItemProvider],
-        isPinned: Bool,
-        sectionID: String?,
-        beforeBotID: String?
-    ) -> Bool {
-        cancelDragCleanup()
-        draggedBotID = nil
-        isPinnedDropTargeted = false
-        guard let provider = providers.first else { return false }
-        provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let rawID = object as? String else { return }
+        provider.loadDataRepresentation(forTypeIdentifier: UTType.fairyBotDragItem.identifier) { data, _ in
+            guard let data,
+                  let payload = try? JSONDecoder().decode(BotDragPayload.self, from: data),
+                  payload.isValid else {
+                return
+            }
             Task { @MainActor in
-                self.draggedBotID = nil
-                self.isPinnedDropTargeted = false
-                guard rawID != beforeBotID else { return }
-
-                let currentGroup: [BotDTO] = isPinned
-                    ? workspace.pinnedBots
-                    : workspace.unpinnedBots(inSectionID: sectionID)
-                var orderedIDs = currentGroup.map(\.id).filter { $0 != rawID }
-                let targetIdx: Int
-                if let beforeBotID, let idx = orderedIDs.firstIndex(of: beforeBotID) {
-                    orderedIDs.insert(rawID, at: idx)
-                    targetIdx = idx
-                } else {
-                    orderedIDs.append(rawID)
-                    targetIdx = orderedIDs.count - 1
+                var unpinnedBySection: [String?: [BotDTO]] = [nil: workspace.unpinnedBots(inSectionID: nil)]
+                for section in workspace.orderedSections {
+                    unpinnedBySection[section.id] = workspace.unpinnedBots(inSectionID: section.id)
                 }
-
+                guard let plan = SidebarBotDropCalculator.computePlan(
+                    draggedBotID: payload.botID,
+                    pinnedBots: workspace.pinnedBots,
+                    unpinnedBotsBySection: unpinnedBySection,
+                    target: target
+                ) else {
+                    return
+                }
                 await workspace.reorderBot(
-                    rawID,
-                    isPinned: isPinned,
-                    sectionID: isPinned ? nil : sectionID,
-                    clearSection: (!isPinned && sectionID == nil) ? true : nil,
-                    targetIndex: targetIdx,
-                    orderedBotIDs: orderedIDs
+                    plan.draggedBotID,
+                    isPinned: plan.isPinned,
+                    sectionID: plan.sectionID,
+                    clearSection: plan.clearSection,
+                    targetIndex: plan.targetIndex,
+                    orderedBotIDs: plan.orderedBotIDs
                 )
             }
         }
@@ -727,7 +1115,7 @@ public struct SidebarView: View {
     }
 }
 
-// MARK: - Supporting Components & Native AppKit NSMenu Right-Click Bridge
+// MARK: - Supporting Components, Full-Row Pointer Tracking & Native AppKit NSMenu Bridge
 
 private struct SidebarBorderlessIconButton: View {
     let systemName: String
@@ -760,6 +1148,11 @@ private struct SidebarBorderlessIconButton: View {
 private struct SidebarSelectableTile<Content: View>: View {
     let isSelected: Bool
     let cornerRadius: CGFloat
+    let avatarCenterProvider: (CGSize) -> CGPoint
+    let hoverRadiusProvider: (CGSize) -> CGSize
+    let onPointerEntered: @MainActor (Double, Double) -> Void
+    let onPointerMoved: @MainActor (Double, Double) -> Void
+    let onPointerExited: @MainActor () -> Void
     @ViewBuilder let content: () -> Content
     let onSelect: () -> Void
 
@@ -775,13 +1168,126 @@ private struct SidebarSelectableTile<Content: View>: View {
                 .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .overlay(
+            SidebarRowPointerTrackingOverlay(
+                avatarCenterProvider: avatarCenterProvider,
+                hoverRadiusProvider: hoverRadiusProvider,
+                onEntered: { x, y in
+                    isHovered = true
+                    onPointerEntered(x, y)
+                },
+                onMoved: { x, y in
+                    if !isHovered { isHovered = true }
+                    onPointerMoved(x, y)
+                },
+                onExited: {
+                    isHovered = false
+                    onPointerExited()
+                }
+            )
+        )
     }
 
     private var backgroundFill: Color {
         if isSelected { return FairyTheme.inkFillSelected }
         if isHovered { return FairyTheme.inkFillHover }
         return Color.clear
+    }
+}
+
+/// Pass-through AppKit `NSTrackingArea` overlay spanning an entire sidebar row/tile so 3D Metal avatars
+/// track mouse gaze smoothly across the full row width without blocking clicks, menus, or drag gestures.
+private struct SidebarRowPointerTrackingOverlay: NSViewRepresentable {
+    let avatarCenterProvider: (CGSize) -> CGPoint
+    let hoverRadiusProvider: (CGSize) -> CGSize
+    let onEntered: @MainActor (Double, Double) -> Void
+    let onMoved: @MainActor (Double, Double) -> Void
+    let onExited: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> TrackingNSView {
+        let view = TrackingNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: TrackingNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: TrackingNSView) {
+        view.avatarCenterProvider = avatarCenterProvider
+        view.hoverRadiusProvider = hoverRadiusProvider
+        view.onEntered = onEntered
+        view.onMoved = onMoved
+        view.onExited = onExited
+    }
+
+    final class TrackingNSView: NSView {
+        var avatarCenterProvider: ((CGSize) -> CGPoint)?
+        var hoverRadiusProvider: ((CGSize) -> CGSize)?
+        var onEntered: (@MainActor (Double, Double) -> Void)?
+        var onMoved: (@MainActor (Double, Double) -> Void)?
+        var onExited: (@MainActor () -> Void)?
+
+        private var activeTrackingArea: NSTrackingArea?
+        private var isPointerInside: Bool = false
+
+        override var isFlipped: Bool { true }
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            nil
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window == nil && isPointerInside {
+                isPointerInside = false
+                onExited?()
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = activeTrackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            activeTrackingArea = area
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            isPointerInside = true
+            let norm = normalizedPointer(for: event)
+            onEntered?(norm.x, norm.y)
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            let norm = normalizedPointer(for: event)
+            onMoved?(norm.x, norm.y)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isPointerInside = false
+            onExited?()
+        }
+
+        private func normalizedPointer(for event: NSEvent) -> (x: Double, y: Double) {
+            let local = convert(event.locationInWindow, from: nil)
+            let center = avatarCenterProvider?(bounds.size) ?? CGPoint(x: bounds.midX, y: bounds.midY)
+            let radii = hoverRadiusProvider?(bounds.size) ?? CGSize(width: max(60, bounds.width), height: max(48, bounds.height))
+            return BotAvatarHoverGeometry.normalizedPointer(
+                point: local,
+                avatarCenter: center,
+                radiusX: radii.width,
+                radiusY: radii.height
+            )
+        }
     }
 }
 
@@ -924,26 +1430,38 @@ private enum SidebarTimestampFormatter {
     }
 }
 
-private struct SidebarBotDropDelegate: DropDelegate {
-    @Binding var isTargeted: Bool
-    let onExited: () -> Void
-    let onPerformDrop: ([NSItemProvider]) -> Bool
+/// Custom `DropDelegate` handling precise `.before`/`.after` drop-edge resolution and cleanup
+/// without any polling loop.
+private struct SidebarTargetedDropDelegate: DropDelegate {
+    let targetResolver: (CGPoint) -> SidebarDropTarget
+    let onTargetChanged: (SidebarDropTarget?) -> Void
+    let onPerformDrop: ([NSItemProvider], SidebarDropTarget) -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.fairyBotDragItem])
+    }
 
     func dropEntered(info: DropInfo) {
-        isTargeted = true
+        guard validateDrop(info: info) else { return }
+        onTargetChanged(targetResolver(info.location))
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
+        guard validateDrop(info: info) else {
+            onTargetChanged(nil)
+            return DropProposal(operation: .forbidden)
+        }
+        onTargetChanged(targetResolver(info.location))
+        return DropProposal(operation: .move)
     }
 
     func dropExited(info: DropInfo) {
-        isTargeted = false
-        onExited()
+        onTargetChanged(nil)
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        isTargeted = false
-        return onPerformDrop(info.itemProviders(for: [UTType.plainText]))
+        let target = targetResolver(info.location)
+        onTargetChanged(nil)
+        return onPerformDrop(info.itemProviders(for: [.fairyBotDragItem]), target)
     }
 }

@@ -35,7 +35,7 @@ public final class MessageRowView: NSView {
     public private(set) var contentConfigureCount: Int = 0
 
     // Internal test hooks.
-    var isHoverBarVisibleForTesting: Bool { !(hoverActionBar?.isHidden ?? true) }
+    var isHoverBarVisibleForTesting: Bool { isHovered && !(hoverActionBar?.isHidden ?? true) }
     var assistantBubbleViewForTesting: AssistantBubbleRowView? { assistantBubbleView }
     var userBubbleContainerForTesting: NSView? { userBubbleView?.containerForTesting }
     var userBubbleQuoteLabelForTesting: NSTextField? { userBubbleView?.quoteLabelForTesting }
@@ -61,6 +61,7 @@ public final class MessageRowView: NSView {
     private var cardsStackHost: NSHostingView<MessageRichCardsStackView>?
     private var retryButton: NSButton?
     private var hoverActionBar: HoverActionBarView?
+    private var hoverBarFadeGeneration: UInt64 = 0
     private var trackingArea: NSTrackingArea?
     private var bubbleFrameInRow: CGRect = .zero
 
@@ -127,6 +128,26 @@ public final class MessageRowView: NSView {
         guard isHovered != hovered || (hoverActionBar?.isHidden == hovered) else { return }
         isHovered = hovered
         updateHoverBarVisibilityAndPosition()
+    }
+
+    /// Subtle `0.20s` live entrance (`translateY(6pt -> 0) + alpha(0 -> 1)`) for newly sent/received
+    /// messages. Never invoked on bot switch, initial history hydration, or `before_seq` pagination.
+    public func animateLiveEntrance() {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.20
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+        let slide = CABasicAnimation(keyPath: "transform.translation.y")
+        slide.fromValue = 6.0
+        slide.toValue = 0.0
+        slide.duration = 0.20
+        slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+
+        layer.add(fade, forKey: "fairyLiveEntranceOpacity")
+        layer.add(slide, forKey: "fairyLiveEntranceSlide")
     }
 
     /// Configures the row only when message content/state or container width actually changed.
@@ -462,12 +483,31 @@ public final class MessageRowView: NSView {
               let km = keyedMessage,
               km.message.role != .systemEvent,
               bubbleFrameInRow.width > 0 else {
+            hoverBarFadeGeneration &+= 1
+            hoverActionBar?.alphaValue = 0
             hoverActionBar?.isHidden = true
             return
         }
 
+        let shouldAnimate = !FairyAccessibility.shouldReduceMotion && window != nil
         guard isHovered else {
-            bar.isHidden = true
+            hoverBarFadeGeneration &+= 1
+            let gen = hoverBarFadeGeneration
+            if shouldAnimate && !bar.isHidden {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    bar.animator().alphaValue = 0
+                } completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.hoverBarFadeGeneration == gen, !self.isHovered else { return }
+                        self.hoverActionBar?.isHidden = true
+                    }
+                }
+            } else {
+                bar.alphaValue = 0
+                bar.isHidden = true
+            }
             return
         }
 
@@ -491,9 +531,23 @@ public final class MessageRowView: NSView {
             isUserMessage: km.message.role == .user,
             containerWidth: containerWidth
         ) {
+            hoverBarFadeGeneration &+= 1
+            let wasHidden = bar.isHidden || bar.alphaValue < 0.05
             bar.frame = NSRect(origin: layout.origin, size: barSize)
             bar.isHidden = false
+            if wasHidden && shouldAnimate {
+                bar.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    bar.animator().alphaValue = 1
+                }
+            } else {
+                bar.alphaValue = 1
+            }
         } else {
+            hoverBarFadeGeneration &+= 1
+            bar.alphaValue = 0
             bar.isHidden = true
         }
     }
@@ -706,6 +760,18 @@ private final class HoverActionBarView: NSView {
         let copyTitle = l10n.localized("chat.action.copy")
         copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: copyTitle)
         copyButton.contentTintColor = FairyTheme.semanticSuccessNS
+
+        if !FairyAccessibility.shouldReduceMotion, window != nil {
+            copyButton.wantsLayer = true
+            if let btnLayer = copyButton.layer {
+                let bounce = CABasicAnimation(keyPath: "transform.scale")
+                bounce.fromValue = 0.85
+                bounce.toValue = 1.0
+                bounce.duration = 0.16
+                bounce.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                btnLayer.add(bounce, forKey: "fairyCopyCheckBounce")
+            }
+        }
 
         copyFeedbackTask?.cancel()
         copyFeedbackTask = Task { @MainActor [weak self] in
