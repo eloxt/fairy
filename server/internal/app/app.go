@@ -399,6 +399,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	})
 	chatSvc.SetClientToolsHub(clientToolsHub)
 	chatSvc.SetClientApprovedToolExecutor(clientToolProv)
+	clientToolsHub.SetBrowserSessionEventHandler(chatSvc.HandleDesktopBrowserSessionEvent)
 	connectorSvc.SetOnApprovalCanceled(func(ctx context.Context, row store.ToolApproval) {
 		chatSvc.FinalizeAwaitingMessageIfNoPending(ctx, row.UserID, row.BotID, row.MessageID)
 	})
@@ -427,6 +428,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 			return err
 		}
 		_, err = chatSvc.ExpirePendingQuestions(ctx, now)
+		if err != nil {
+			return err
+		}
+		_, err = chatSvc.ExpirePendingBrowserHandoffs(ctx, now)
 		return err
 	})
 	bgWorker.SetScheduleReclaim(func(ctx context.Context, now time.Time) error {

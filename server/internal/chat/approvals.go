@@ -744,11 +744,18 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 	}
 
 	// PM-6: remember_for_turn_scope="same_tool" is strictly limited to interactive L2_WRITE
-	// (non-destructive, non-scheduled, non-shell_exec) within this single resumed run chain.
-	// Red L3_EXEC / destructive, shell_exec, and scheduled/unattended cards ALWAYS ignore it.
+	// (non-destructive, non-scheduled, non-shell_exec, non-web-tainted) within this single resumed run chain.
+	// Red L3_EXEC / destructive, shell_exec, browser_upload_file, web-tainted, and scheduled/unattended cards ALWAYS ignore it.
 	allowedTurnToolID := ""
 	var rememberedApprovalIDs map[string]string
+	taintedByWeb := false
+	if completedRow.UIMeta != nil {
+		if v, ok := completedRow.UIMeta["tainted_by_web"].(bool); ok && v {
+			taintedByWeb = true
+		}
+	}
 	if opts.RememberForTurnScope == protocol.RememberForTurnScopeSameTool &&
+		!taintedByWeb &&
 		completedRow.RiskLevel != protocol.ToolApprovalRiskDestructive &&
 		completedRow.Source != protocol.ToolApprovalSourceScheduled &&
 		!protocol.ToolDisallowsRememberForTurn(completedRow.ToolName) &&
@@ -1412,6 +1419,8 @@ func (s *Service) executeApprovalResumeRun(
 		LegacyEagerTools:      s.legacyEagerTools,
 		AllowedTurnToolID:     allowedTurnToolID,
 		RememberedApprovalIDs: rememberedApprovalIDs,
+		TaintedByWeb:          cont.Pending.TaintedByWeb,
+		TaintedOrigins:        append([]string(nil), cont.Pending.TaintedOrigins...),
 	}
 	execRunCtx := attachment.WithAttachmentToolContext(runCtx, attachment.AttachmentToolContext{
 		UserID:         bot.UserID,
@@ -1453,10 +1462,13 @@ func (s *Service) executeApprovalResumeRun(
 		NextToolSeq:                nextToolSeq,
 		PrefixDiagCache:            s.prefixDiagCache,
 		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
+		PruneBrowserSnapshots:      s.makeBrowserSnapshotPruner(),
 		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
 		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
 		SendMessageMode:            tracker.sendMessageMode,
 		InitialSentBubbleCount:     priorBubbleCount,
+		InitialTaintedByWeb:        cont.Pending.TaintedByWeb,
+		InitialTaintedOrigins:      append([]string(nil), cont.Pending.TaintedOrigins...),
 		OnSendMessage:              onSendMessage,
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if segID != "" {

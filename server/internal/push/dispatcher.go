@@ -379,3 +379,30 @@ func (d *Dispatcher) NotifyQuestionRequired(userID, botID, botName string, quest
 		},
 	})
 }
+
+func (d *Dispatcher) NotifyBrowserHandoffRequired(userID, botID, botName string, handoff protocol.BrowserHandoffDTO) {
+	if d == nil || !d.active {
+		return
+	}
+	var exp *time.Time
+	if !handoff.ExpiresAt.IsZero() {
+		t := handoff.ExpiresAt.UTC()
+		exp = &t
+	}
+	d.Enqueue(Notification{
+		UserID:      userID,
+		EventType:   EventBrowserHandoffRequired,
+		BotID:       botID,
+		BotName:     botName,
+		MessageID:   handoff.MessageID,
+		HandoffID:   handoff.ID,
+		HandoffKind: string(handoff.Kind),
+		Title:       resolvePushTitleForLocale(botName, protocol.DefaultLocale),
+		Body:        FormatBrowserHandoffPushBodyForLocale(handoff, protocol.DefaultLocale),
+		CollapseID:  "browser_handoff:" + handoff.ID,
+		Expiration:  exp,
+		renderForLocale: func(locale string) (string, string) {
+			return resolvePushTitleForLocale(botName, locale), FormatBrowserHandoffPushBodyForLocale(handoff, locale)
+		},
+	})
+}

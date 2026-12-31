@@ -128,11 +128,15 @@ func defaultStableClientCaps() *protocol.ClientCapabilitiesDTO {
 		FileRead:           true,
 		FileWrite:          true,
 		ShellExec:          true,
+		BrowserAutomation:  true,
 		AuthorizedDirCount: 1,
 	}
 }
 
 func isKnownClientLocalTool(toolName string) bool {
+	if IsBrowserTool(toolName) {
+		return true
+	}
 	switch strings.TrimSpace(toolName) {
 	case "screen_capture", "clipboard_read", "clipboard_write", "open_resource",
 		"file_glob", "file_grep", "file_read", "file_write", "file_edit",
@@ -146,6 +150,9 @@ func isKnownClientLocalTool(toolName string) bool {
 func isClientToolEnabledByPresence(toolName string, caps *protocol.ClientCapabilitiesDTO) bool {
 	if caps == nil {
 		return false
+	}
+	if IsBrowserTool(toolName) {
+		return caps.BrowserAutomation
 	}
 	switch strings.TrimSpace(toolName) {
 	case "screen_capture":
@@ -200,6 +207,12 @@ func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitie
 		return ClientOfflineToolError, "桌面客户端当前离线", true
 	}
 	name := strings.TrimSpace(toolName)
+	if IsBrowserTool(name) {
+		if !caps.BrowserAutomation {
+			return fmt.Sprintf("Desktop client has disabled browser automation permission (%s). Ask the user to enable Browser Automation in desktop settings before retrying.", name), "桌面端已关闭浏览器自动化权限", true
+		}
+		return "", "", false
+	}
 	switch name {
 	case "screen_capture":
 		if !caps.ScreenCapture {
@@ -387,6 +400,7 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 	}
 
 	out = append(out, v24cDescriptors(caps)...)
+	out = append(out, browserToolsDescriptors()...)
 	return out
 }
 
@@ -423,6 +437,9 @@ func (p *ClientToolProvider) InspectTool(ctx context.Context, execCtx agent.Exec
 		return agent.ToolCallInspection{}
 	}
 	if insp, handled := p.inspectV24CTool(ctx, execCtx, caps, call); handled {
+		return insp
+	}
+	if insp, handled := p.inspectBrowserTool(ctx, execCtx, caps, call); handled {
 		return insp
 	}
 	allowAll := caps.PermissionMode.Normalize() == protocol.ClientPermissionAllowAll
@@ -642,6 +659,9 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 	if res, err, handled := p.executeV24CTool(ctx, execCtx, liveCaps, rememberedApprovalID, call, onProgress); handled {
 		return res, err
 	}
+	if res, err, handled := p.executeBrowserTool(ctx, execCtx, liveCaps, call, onProgress); handled {
+		return res, err
+	}
 
 	switch call.Name {
 	case "screen_capture":
@@ -720,6 +740,9 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 	}
 
 	if res, err, handled := p.executeApprovedV24CTool(ctx, approval, runID, instanceID, callID, rawArgs, onProgress); handled {
+		return res, err
+	}
+	if res, err, handled := p.executeApprovedBrowserTool(ctx, approval, runID, instanceID, callID, rawArgs, onProgress); handled {
 		return res, err
 	}
 

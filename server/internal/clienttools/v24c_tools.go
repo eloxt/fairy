@@ -665,10 +665,12 @@ func (p *ClientToolProvider) inspectFileMutation(
 
 	// PM-6: If this L2_WRITE tool was remembered for the current single Run chain,
 	// or if client is in allow_all mode, skip confirmation card and run directly in Execute.
+	// V4.4 Taint Guard: When tainted by untrusted web content, NEVER skip dry_run_diff/confirmation.
 	l2Remembered := !allowAll &&
+		!execCtx.TaintedByWeb &&
 		!execCtx.IsScheduled && !execCtx.Unattended &&
 		execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == call.Name
-	if allowAll || l2Remembered {
+	if !execCtx.TaintedByWeb && (allowAll || l2Remembered) {
 		return agent.ToolCallInspection{
 			Found:            true,
 			SourceKey:        ClientToolSourceKey,
@@ -876,7 +878,8 @@ func (p *ClientToolProvider) inspectShellExec(
 
 	// Hard Red Line #3: Even in allow_all mode, when confirm_high_risk_shell is true (default),
 	// high_risk commands MUST still force a red physical confirmation card!
-	requiresApproval := !allowAll || (analysis.Tier == shellrisk.TierHighRisk && caps.ConfirmHighRiskShell)
+	// V4.4 Taint Guard: When tainted by untrusted web content, ALWAYS require physical confirmation.
+	requiresApproval := !allowAll || execCtx.TaintedByWeb || (analysis.Tier == shellrisk.TierHighRisk && caps.ConfirmHighRiskShell)
 
 	humanTitle := "执行本机命令"
 	switch analysis.Tier {

@@ -61,10 +61,11 @@ func (s *SystemEventDTO) UnmarshalJSON(data []byte) error {
 type MessageStatus string
 
 const (
-	MessageStatusStreaming        MessageStatus = "streaming"
-	MessageStatusAwaitingApproval MessageStatus = "awaiting_approval"
-	MessageStatusAwaitingQuestion MessageStatus = "awaiting_question"
-	MessageStatusCompleted        MessageStatus = "completed"
+	MessageStatusStreaming            MessageStatus = "streaming"
+	MessageStatusAwaitingApproval     MessageStatus = "awaiting_approval"
+	MessageStatusAwaitingQuestion     MessageStatus = "awaiting_question"
+	MessageStatusAwaitingBrowserHuman MessageStatus = "awaiting_browser_human"
+	MessageStatusCompleted            MessageStatus = "completed"
 	MessageStatusStopped          MessageStatus = "stopped"
 	MessageStatusFailed           MessageStatus = "failed"
 	MessageStatusSuperseded       MessageStatus = "superseded"
@@ -169,6 +170,7 @@ type MessageDTO struct {
 	Attachments         []AttachmentDTO       `json:"attachments,omitempty"`
 	Approvals           []ToolApprovalDTO     `json:"approvals,omitempty"`
 	Questions           []ToolQuestionDTO     `json:"questions,omitempty"`
+	BrowserHandoffs     []BrowserHandoffDTO   `json:"browser_handoffs,omitempty"`
 	SystemEvent         *SystemEventDTO       `json:"system_event,omitempty"`
 	TokenCount          int                   `json:"token_count"`
 	CreatedAt           time.Time             `json:"created_at"`

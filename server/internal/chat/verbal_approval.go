@@ -176,6 +176,12 @@ func (p *VerbalApprovalToolProvider) Execute(ctx context.Context, execCtx agent.
 		} else if row.RiskLevel == protocol.ToolApprovalRiskDestructive || protocol.ToolDisallowsRememberForTurn(row.ToolName) {
 			blockVerbalApprove = true
 		}
+		// V4.4 Taint Guard: Any approval card tainted by untrusted web content MUST be physically clicked.
+		if row.UIMeta != nil {
+			if tainted, ok := row.UIMeta["tainted_by_web"].(bool); ok && tainted {
+				blockVerbalApprove = true
+			}
+		}
 
 		if blockVerbalApprove {
 			raw, _ := json.Marshal(map[string]any{

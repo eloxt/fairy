@@ -171,11 +171,12 @@ func (r *runState) snapshotAndSubscribe(afterSeq int64) ([]bufferedEvent, <-chan
 	return backlog, ch, unsub, false
 }
 
-// ClientToolsHub resolves live desktop presence and dispatches cancel signals over WS/PubSub.
+// ClientToolsHub resolves live desktop presence and dispatches cancel/QR signals over WS/PubSub.
 type ClientToolsHub interface {
 	GetPresence(ctx context.Context, userID, clientInstanceID string) (*clienttools.PresenceRecord, error)
 	ListUserDevices(ctx context.Context, userID string) ([]protocol.ClientDeviceDTO, error)
 	CancelTool(ctx context.Context, userID, clientInstanceID, callID, approvalID, reason string) error
+	RequestBrowserQR(ctx context.Context, userID, clientInstanceID string, req protocol.WSBrowserQRRequestPayload, timeout time.Duration) (protocol.WSBrowserQRResponsePayload, error)
 }
 
 // ClientApprovedToolExecutor executes approved client-targeted write tools via Hub.
@@ -927,9 +928,16 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 		messageID string
 		dto       protocol.ToolQuestionDTO
 	}
+	type canceledHandoffEvent struct {
+		seq       int64
+		botID     string
+		messageID string
+		dto       protocol.BrowserHandoffDTO
+	}
 	var supersededEvents []supersededEvent
 	var canceledApprovalEvents []canceledApprovalEvent
 	var canceledQuestionEvents []canceledQuestionEvent
+	var canceledHandoffEvents []canceledHandoffEvent
 	var supersededIDs []string
 
 	now := s.now()
@@ -996,6 +1004,32 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 								botID:     canceledQ.BotID,
 								messageID: canceledQ.MessageID,
 								dto:       qDTO,
+							})
+						}
+					}
+				}
+			}
+
+			if bhMap, bhErr := tx.ListBrowserHandoffsByMessageIDs(ctx, userID, []string{prev.ID}); bhErr == nil {
+				for _, hRow := range bhMap[prev.ID] {
+					if hRow.Status != protocol.BrowserHandoffWaitingHuman {
+						continue
+					}
+					if canceledH, ok, cErr := tx.CancelBrowserHandoff(ctx, userID, hRow.ID, now); cErr == nil && ok {
+						hDTO := canceledH.ToDTO()
+						rawH, _ := json.Marshal(hDTO)
+						if hSeq, sErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+							UserID:     userID,
+							EntityType: protocol.SyncEntityBrowserHandoff,
+							EntityID:   canceledH.ID,
+							Op:         protocol.SyncOpUpsert,
+							Payload:    rawH,
+						}); sErr == nil {
+							canceledHandoffEvents = append(canceledHandoffEvents, canceledHandoffEvent{
+								seq:       hSeq,
+								botID:     canceledH.BotID,
+								messageID: canceledH.MessageID,
+								dto:       hDTO,
 							})
 						}
 					}
@@ -1096,6 +1130,18 @@ func (s *Service) RetryMessage(ctx context.Context, userID, botID, targetMsgID s
 				BotID:     ev.botID,
 				MessageID: ev.messageID,
 				Question:  ev.dto,
+			},
+		})
+	}
+	for _, ev := range canceledHandoffEvents {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventBrowserHandoffUpdated,
+			UserID:    userID,
+			ChangeSeq: ev.seq,
+			Data: protocol.BrowserHandoffUpdatedEventData{
+				BotID:     ev.botID,
+				MessageID: ev.messageID,
+				Handoff:   ev.dto,
 			},
 		})
 	}
@@ -1711,6 +1757,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		ReanchorReason:             asmOut.ReanchorReason,
 		CompactionState:            asmOut.CompactionState,
 		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
+		PruneBrowserSnapshots:      s.makeBrowserSnapshotPruner(),
 		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
 		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
 		SendMessageMode:            model.SupportsTools,
@@ -2093,6 +2140,18 @@ func (s *Service) finishTurnResult(
 		s.persistMessageToolSteps(bot.UserID, bot.ID, anchorMsg.ID, result.ToolSteps)
 		s.finalizeAwaitingQuestion(bgCtx, rs, bot, userMsgID, tracker, anchorMsg, result, recallMeta, allMemEvents, topicSwitched, clientInstanceID, releaseLock, publishEvent)
 
+	case protocol.MessageStatusAwaitingBrowserHuman:
+		anchorMsg, err := tracker.ensureAnchor(bgCtx, protocol.MessageStatusAwaitingBrowserHuman)
+		if err != nil {
+			s.finalizeFailed(bgCtx, rs, bot, tracker, result, recallMeta, allMemEvents, err, deferredErrPayload, releaseLock, publishEvent)
+			return
+		}
+		if tracker.sendMessageMode && !anchorMsg.IsCarrier {
+			tracker.finalizeDanglingCarrier(bgCtx, &anchorMsg)
+		}
+		s.persistMessageToolSteps(bot.UserID, bot.ID, anchorMsg.ID, result.ToolSteps)
+		s.finalizeAwaitingBrowserHuman(bgCtx, rs, bot, userMsgID, tracker, anchorMsg, result, recallMeta, allMemEvents, topicSwitched, clientInstanceID, releaseLock, publishEvent)
+
 	case protocol.MessageStatusStopped:
 		if tracker.sendMessageMode {
 			totalBubbles := tracker.totalBubbleCount()
@@ -2103,7 +2162,8 @@ func (s *Service) finishTurnResult(
 					if anchorID := tracker.currentAnchorID(); anchorID != "" {
 						appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
 						qMap, qErr := s.store.ListToolQuestionsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
-						if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+						bhMap, bhErr := s.store.ListBrowserHandoffsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
+						if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) || (bhErr == nil && len(bhMap[anchorID]) > 0) {
 							hasRetained = true
 						}
 					}
@@ -2249,7 +2309,8 @@ func (s *Service) finishTurnResult(
 			if anchorID := tracker.currentAnchorID(); anchorID != "" {
 				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
 				qMap, qErr := s.store.ListToolQuestionsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
-				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+				bhMap, bhErr := s.store.ListBrowserHandoffsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
+				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) || (bhErr == nil && len(bhMap[anchorID]) > 0) {
 					hasCards = true
 				}
 			}
@@ -2672,7 +2733,8 @@ func (s *Service) finalizeFailed(
 			if anchorID := tracker.currentAnchorID(); anchorID != "" {
 				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{anchorID})
 				qMap, qErr := s.store.ListToolQuestionsByMessageIDs(ctx, bot.UserID, []string{anchorID})
-				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+				bhMap, bhErr := s.store.ListBrowserHandoffsByMessageIDs(ctx, bot.UserID, []string{anchorID})
+				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) || (bhErr == nil && len(bhMap[anchorID]) > 0) {
 					hasRetained = true
 				}
 			}
@@ -2760,7 +2822,8 @@ func (s *Service) finalizeFailed(
 			if anchorID := tracker.currentAnchorID(); anchorID != "" {
 				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{anchorID})
 				qMap, qErr := s.store.ListToolQuestionsByMessageIDs(ctx, bot.UserID, []string{anchorID})
-				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) {
+				bhMap, bhErr := s.store.ListBrowserHandoffsByMessageIDs(ctx, bot.UserID, []string{anchorID})
+				if (appErr == nil && len(appMap[anchorID]) > 0) || (qErr == nil && len(qMap[anchorID]) > 0) || (bhErr == nil && len(bhMap[anchorID]) > 0) {
 					hasCards = true
 				}
 			}
@@ -3025,6 +3088,7 @@ func (s *Service) enrichMessageDTOs(ctx context.Context, st store.Store, userID 
 	attMap, _ := st.ListAttachmentsByMessageIDs(ctx, userID, msgIDs)
 	approvalMap, _ := st.ListToolApprovalsByMessageIDs(ctx, userID, msgIDs)
 	questionMap, _ := st.ListToolQuestionsByMessageIDs(ctx, userID, msgIDs)
+	handoffMap, _ := st.ListBrowserHandoffsByMessageIDs(ctx, userID, msgIDs)
 
 	dtos := make([]protocol.MessageDTO, 0, len(msgs))
 	for _, m := range msgs {
@@ -3049,6 +3113,13 @@ func (s *Service) enrichMessageDTOs(ctx context.Context, st store.Store, userID 
 				qDTOs = append(qDTOs, q.ToDTO())
 			}
 			dto.Questions = qDTOs
+		}
+		if hs := handoffMap[m.ID]; len(hs) > 0 {
+			hDTOs := make([]protocol.BrowserHandoffDTO, 0, len(hs))
+			for _, h := range hs {
+				hDTOs = append(hDTOs, h.ToDTO())
+			}
+			dto.BrowserHandoffs = hDTOs
 		}
 		if m.ReplyToMessageID != nil && *m.ReplyToMessageID != "" {
 			if quoted, err := st.GetMessageByID(ctx, m.UserID, m.BotID, *m.ReplyToMessageID); err == nil {

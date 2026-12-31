@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -118,9 +119,10 @@ type HubOptions struct {
 }
 
 type brokerCommand struct {
-	Kind   string                        `json:"kind"` // "invoke" | "cancel"
-	Invoke *protocol.WSToolInvokePayload `json:"invoke,omitempty"`
-	Cancel *protocol.WSToolCancelPayload `json:"cancel,omitempty"`
+	Kind      string                           `json:"kind"` // "invoke" | "cancel" | "browser_qr"
+	Invoke    *protocol.WSToolInvokePayload    `json:"invoke,omitempty"`
+	Cancel    *protocol.WSToolCancelPayload    `json:"cancel,omitempty"`
+	BrowserQR *protocol.WSBrowserQRRequestPayload `json:"browser_qr,omitempty"`
 }
 
 type brokerCallEvent struct {
@@ -128,6 +130,13 @@ type brokerCallEvent struct {
 	Progress *protocol.WSToolProgressPayload `json:"progress,omitempty"`
 	Result   *protocol.WSToolResultPayload   `json:"result,omitempty"`
 }
+
+type localQRWaiter struct {
+	ch chan protocol.WSBrowserQRResponsePayload
+}
+
+// BrowserSessionEventHandler receives real-time desktop browser handoff bar / epoch events.
+type BrowserSessionEventHandler func(ctx context.Context, userID, instanceID string, evt protocol.WSBrowserSessionEventPayload)
 
 type localWaiter struct {
 	ch               chan protocol.WSToolResultPayload
@@ -152,6 +161,7 @@ type clientConn struct {
 	lastSeenAt      time.Time
 	capabilities    protocol.ClientCapabilitiesDTO
 	remoteCalls     map[string]struct{} // callIDs dispatched via local or cross-replica RPC
+	remoteQRCalls   map[string]struct{} // ephemeral QR request IDs dispatched via local or cross-replica RPC
 	presenceMu      sync.Mutex
 	lastPresenceRaw []byte
 }
@@ -203,12 +213,14 @@ type Hub struct {
 	callResultTTL     time.Duration
 	progressThrottle  time.Duration
 
-	mu          sync.RWMutex
-	conns       map[string]*clientConn // key: userID + ":" + instanceID
-	waiters     map[string]*localWaiter
-	closed      bool
-	shutdownCtx context.Context
-	shutdownFn  context.CancelFunc
+	mu                    sync.RWMutex
+	conns                 map[string]*clientConn // key: userID + ":" + instanceID
+	waiters               map[string]*localWaiter
+	qrWaiters             map[string]*localQRWaiter
+	onBrowserSessionEvent BrowserSessionEventHandler
+	closed                bool
+	shutdownCtx           context.Context
+	shutdownFn            context.CancelFunc
 }
 
 func NewHub(authSvc *auth.Service, bus realtime.RealtimeBus, cache realtime.StateCache, opts HubOptions) *Hub {
@@ -259,6 +271,7 @@ func NewHub(authSvc *auth.Service, bus realtime.RealtimeBus, cache realtime.Stat
 		progressThrottle:  progressThrottle,
 		conns:             make(map[string]*clientConn),
 		waiters:           make(map[string]*localWaiter),
+		qrWaiters:         make(map[string]*localQRWaiter),
 		shutdownCtx:       sCtx,
 		shutdownFn:        sCancel,
 	}
@@ -307,7 +320,23 @@ func callEventsChannel(userID, instanceID, callID string) string {
 	return fmt.Sprintf("fairy:client:call:%s:%s:%s:events", userID, instanceID, callID)
 }
 
-// RegisterRoutes mounts GET /v1/client-tools/ws on mux.
+func qrEventsChannel(userID, instanceID, requestID string) string {
+	return fmt.Sprintf("fairy:client:qr:%s:%s:%s:res", userID, instanceID, requestID)
+}
+
+// SetBrowserSessionEventHandler registers a callback invoked when a connected desktop
+// emits a browser_session_event (epoch_bumped, human_resumed, human_cancelled).
+func (h *Hub) SetBrowserSessionEventHandler(fn BrowserSessionEventHandler) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.onBrowserSessionEvent = fn
+	h.mu.Unlock()
+}
+
+// RegisterRoutes mounts GET /v1/client-tools/ws, GET /v1/client-tools/devices,
+// and GET /v1/client-tools/browser-runtime-config on mux.
 func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
 	// Wrap query-token rejection BEFORE Authenticate so query tokens are always refused explicitly.
 	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -322,6 +351,36 @@ func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
 	})
 	mux.Handle("GET /v1/client-tools/ws", wsHandler)
 	mux.Handle("GET /v1/client-tools/devices", h.authSvc.Authenticate(false, http.HandlerFunc(h.handleListDevices)))
+	mux.Handle("GET /v1/client-tools/browser-runtime-config", h.authSvc.Authenticate(false, http.HandlerFunc(h.handleBrowserRuntimeConfig)))
+}
+
+const (
+	defaultBrowserRuntimeVersion     = "135.0.7049.84"
+	defaultBrowserRuntimeMirrorBase  = "https://storage.googleapis.com/chrome-for-testing-public"
+	defaultBrowserRuntimeManifestURL = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+)
+
+func (h *Hub) handleBrowserRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok || strings.TrimSpace(p.UserID) == "" {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "unauthorized"))
+		return
+	}
+	mirrorBase := strings.TrimSpace(os.Getenv("FAIRY_BROWSER_RUNTIME_MIRROR_BASE_URL"))
+	version := strings.TrimSpace(os.Getenv("FAIRY_BROWSER_RUNTIME_VERSION"))
+	if version == "" {
+		version = defaultBrowserRuntimeVersion
+	}
+	manifestURL := strings.TrimSpace(os.Getenv("FAIRY_BROWSER_RUNTIME_MANIFEST_URL"))
+	if manifestURL == "" {
+		manifestURL = defaultBrowserRuntimeManifestURL
+	}
+	httpx.WriteOK(w, http.StatusOK, protocol.BrowserRuntimeConfigDTO{
+		Version:         version,
+		MirrorBaseURL:   strings.TrimRight(mirrorBase, "/"),
+		OfficialBaseURL: defaultBrowserRuntimeMirrorBase,
+		ManifestURL:     manifestURL,
+	})
 }
 
 func (h *Hub) handleListDevices(w http.ResponseWriter, r *http.Request) {
@@ -351,6 +410,8 @@ func SanitizeCapabilities(in protocol.ClientCapabilitiesDTO, instanceID string) 
 	out.DeviceName = sanitizeDeviceNameRaw(in.DeviceName)
 	out.PermissionMode = in.PermissionMode.Normalize()
 	out.AppVersion = truncateRunes(strings.TrimSpace(in.AppVersion), 32)
+	out.BrowserEngine = protocol.SanitizeBrowserEngine(in.BrowserEngine)
+	out.BrowserMode = protocol.SanitizeBrowserMode(in.BrowserMode)
 	switch strings.ToLower(strings.TrimSpace(in.Platform)) {
 	case "macos", "darwin":
 		out.Platform = "macos"
@@ -497,7 +558,8 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 			PermissionMode:       protocol.ClientPermissionTiered,
 			ConfirmHighRiskShell: true,
 		}, instanceID),
-		remoteCalls: make(map[string]struct{}),
+		remoteCalls:   make(map[string]struct{}),
+		remoteQRCalls: make(map[string]struct{}),
 	}
 
 	h.registerConn(cc)
@@ -674,6 +736,11 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 		remoteCallIDs = append(remoteCallIDs, callID)
 	}
 	cc.remoteCalls = make(map[string]struct{})
+	remoteQRIDs := make([]string, 0, len(cc.remoteQRCalls))
+	for reqID := range cc.remoteQRCalls {
+		remoteQRIDs = append(remoteQRIDs, reqID)
+	}
+	cc.remoteQRCalls = make(map[string]struct{})
 	cc.mu.Unlock()
 	h.mu.Unlock()
 
@@ -704,6 +771,14 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 	for _, callID := range remoteCallIDs {
 		h.deliverToolResult(context.Background(), cc.userID, cc.instanceID, protocol.WSToolResultPayload{
 			CallID:       callID,
+			OK:           false,
+			ErrorCode:    "client_disconnected",
+			ErrorMessage: disconnectMsg,
+		})
+	}
+	for _, reqID := range remoteQRIDs {
+		h.deliverBrowserQRResponse(context.Background(), cc.userID, cc.instanceID, protocol.WSBrowserQRResponsePayload{
+			RequestID:    reqID,
 			OK:           false,
 			ErrorCode:    "client_disconnected",
 			ErrorMessage: disconnectMsg,
@@ -851,6 +926,44 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 			return
 		}
 		h.deliverToolResult(ctx, cc.userID, cc.instanceID, res)
+
+	case protocol.WSMsgBrowserSessionEvent:
+		var evt protocol.WSBrowserSessionEventPayload
+		if err := json.Unmarshal(env.Payload, &evt); err != nil {
+			return
+		}
+		h.mu.RLock()
+		handler := h.onBrowserSessionEvent
+		h.mu.RUnlock()
+		if handler != nil {
+			go func(userID, instID string, payload protocol.WSBrowserSessionEventPayload) {
+				evtCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				handler(evtCtx, userID, instID, payload)
+			}(cc.userID, cc.instanceID, evt)
+		}
+
+	case protocol.WSMsgBrowserQRResponse:
+		var qrRes protocol.WSBrowserQRResponsePayload
+		if err := json.Unmarshal(env.Payload, &qrRes); err != nil {
+			return
+		}
+		if qrRes.RequestID == "" {
+			qrRes.RequestID = env.CallID
+		}
+		if qrRes.RequestID == "" {
+			return
+		}
+		cc.mu.Lock()
+		_, owned := cc.remoteQRCalls[qrRes.RequestID]
+		if owned {
+			delete(cc.remoteQRCalls, qrRes.RequestID)
+		}
+		cc.mu.Unlock()
+		if !owned {
+			return
+		}
+		h.deliverBrowserQRResponse(ctx, cc.userID, cc.instanceID, qrRes)
 	}
 }
 
@@ -910,6 +1023,170 @@ func (h *Hub) handleBrokerCommand(ctx context.Context, cc *clientConn, raw []byt
 		delete(cc.remoteCalls, cmd.Cancel.CallID)
 		cc.mu.Unlock()
 		_ = h.sendEnvelope(cc, protocol.WSMsgToolCancel, cmd.Cancel.CallID, cmd.Cancel)
+	case "browser_qr":
+		if cmd.BrowserQR == nil || cmd.BrowserQR.RequestID == "" {
+			return
+		}
+		cc.mu.Lock()
+		cc.remoteQRCalls[cmd.BrowserQR.RequestID] = struct{}{}
+		cc.mu.Unlock()
+		if err := h.sendEnvelope(cc, protocol.WSMsgBrowserQRRequest, cmd.BrowserQR.RequestID, cmd.BrowserQR); err != nil {
+			cc.mu.Lock()
+			delete(cc.remoteQRCalls, cmd.BrowserQR.RequestID)
+			cc.mu.Unlock()
+			h.deliverBrowserQRResponse(ctx, cc.userID, cc.instanceID, protocol.WSBrowserQRResponsePayload{
+				RequestID:    cmd.BrowserQR.RequestID,
+				HandoffID:    cmd.BrowserQR.HandoffID,
+				OK:           false,
+				ErrorCode:    err.Error(),
+				ErrorMessage: "failed to dispatch QR screenshot request to desktop client",
+			})
+		}
+	}
+}
+
+// deliverBrowserQRResponse forwards an ephemeral QR screenshot strictly in-memory or over Pub/Sub.
+// It NEVER writes QR image bytes into StateCache/Redis or any persistent storage.
+func (h *Hub) deliverBrowserQRResponse(ctx context.Context, userID, instanceID string, res protocol.WSBrowserQRResponsePayload) {
+	key := scopedCallKey(userID, instanceID, res.RequestID)
+	h.mu.RLock()
+	w := h.qrWaiters[key]
+	h.mu.RUnlock()
+	if w != nil {
+		select {
+		case w.ch <- res:
+		default:
+		}
+		return
+	}
+	if h.bus != nil && res.RequestID != "" {
+		if raw, err := json.Marshal(res); err == nil {
+			_ = h.bus.Publish(ctx, qrEventsChannel(userID, instanceID, res.RequestID), raw)
+		}
+	}
+}
+
+// RequestBrowserQR asks the bound desktop client for a fresh ephemeral login QR screenshot.
+// Zero-persistence contract: QR bytes are streamed strictly in memory and never cached or stored.
+func (h *Hub) RequestBrowserQR(
+	ctx context.Context,
+	userID, clientInstanceID string,
+	req protocol.WSBrowserQRRequestPayload,
+	timeout time.Duration,
+) (protocol.WSBrowserQRResponsePayload, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
+		return protocol.WSBrowserQRResponsePayload{}, ErrClientOffline
+	}
+	if strings.TrimSpace(req.RequestID) == "" {
+		req.RequestID = "qr_" + uuid.NewString()
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	if req.TimeoutMs <= 0 {
+		req.TimeoutMs = int(timeout.Milliseconds())
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Local fast path
+	h.mu.RLock()
+	localCC := h.conns[connMapKey(userID, clientInstanceID)]
+	h.mu.RUnlock()
+
+	if localCC != nil {
+		waitKey := scopedCallKey(userID, clientInstanceID, req.RequestID)
+		w := &localQRWaiter{ch: make(chan protocol.WSBrowserQRResponsePayload, 1)}
+		h.mu.Lock()
+		h.qrWaiters[waitKey] = w
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.qrWaiters, waitKey)
+			h.mu.Unlock()
+		}()
+
+		localCC.mu.Lock()
+		localCC.remoteQRCalls[req.RequestID] = struct{}{}
+		localCC.mu.Unlock()
+		defer func() {
+			localCC.mu.Lock()
+			delete(localCC.remoteQRCalls, req.RequestID)
+			localCC.mu.Unlock()
+		}()
+
+		if err := h.sendEnvelope(localCC, protocol.WSMsgBrowserQRRequest, req.RequestID, req); err != nil {
+			return protocol.WSBrowserQRResponsePayload{}, err
+		}
+
+		select {
+		case res := <-w.ch:
+			if !res.OK && res.ErrorCode == "client_disconnected" {
+				return res, ErrClientDisconnected
+			}
+			return res, nil
+		case <-localCC.doneCh:
+			return protocol.WSBrowserQRResponsePayload{
+				RequestID:    req.RequestID,
+				HandoffID:    req.HandoffID,
+				OK:           false,
+				ErrorCode:    "client_disconnected",
+				ErrorMessage: "desktop client disconnected",
+			}, ErrClientDisconnected
+		case <-callCtx.Done():
+			if ctx.Err() != nil {
+				return protocol.WSBrowserQRResponsePayload{}, ErrClientCanceled
+			}
+			return protocol.WSBrowserQRResponsePayload{}, ErrClientTimeout
+		}
+	}
+
+	// Cross-replica routing via RealtimeBus Pub/Sub (zero StateCache persistence).
+	presence, err := h.GetPresence(callCtx, userID, clientInstanceID)
+	if err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+	if presence == nil || h.bus == nil {
+		return protocol.WSBrowserQRResponsePayload{}, ErrClientOffline
+	}
+
+	evtSub, err := h.bus.Subscribe(callCtx, qrEventsChannel(userID, clientInstanceID, req.RequestID))
+	if err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+	defer evtSub.Close()
+	evtCh := evtSub.Messages()
+
+	cmdRaw, err := json.Marshal(brokerCommand{
+		Kind:      "browser_qr",
+		BrowserQR: &req,
+	})
+	if err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+	if err := h.bus.Publish(callCtx, instanceCmdChannel(userID, clientInstanceID), cmdRaw); err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+
+	select {
+	case raw, ok := <-evtCh:
+		if !ok {
+			return protocol.WSBrowserQRResponsePayload{}, ErrClientDisconnected
+		}
+		var res protocol.WSBrowserQRResponsePayload
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return protocol.WSBrowserQRResponsePayload{}, err
+		}
+		if !res.OK && res.ErrorCode == "client_disconnected" {
+			return res, ErrClientDisconnected
+		}
+		return res, nil
+	case <-callCtx.Done():
+		if ctx.Err() != nil {
+			return protocol.WSBrowserQRResponsePayload{}, ErrClientCanceled
+		}
+		return protocol.WSBrowserQRResponsePayload{}, ErrClientTimeout
 	}
 }
 
@@ -1076,9 +1353,13 @@ func (h *Hub) ListUserDevices(ctx context.Context, userID string) ([]protocol.Cl
 				ClipboardRead:   caps.ClipboardRead,
 				ClipboardWrite:  caps.ClipboardWrite,
 				OpenResource:    caps.OpenResource,
-				FileRead:        caps.FileRead,
-				FileWrite:       caps.FileWrite,
-				ShellExec:       caps.ShellExec,
+				FileRead:                caps.FileRead,
+				FileWrite:               caps.FileWrite,
+				ShellExec:               caps.ShellExec,
+				BrowserAutomation:       caps.BrowserAutomation,
+				BrowserEngine:           caps.BrowserEngine,
+				BrowserMode:             caps.BrowserMode,
+				BrowserRuntimeInstalled: caps.BrowserRuntimeInstalled,
 			},
 		})
 	}

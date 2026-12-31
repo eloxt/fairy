@@ -207,6 +207,53 @@ func FormatQuestionPushBodyForLocale(firstPrompt string, locale string) string {
 	return SanitizePushBodyForLocale("需要你选择："+prompt, maxPushBodyRunesForLocale(locale), locale)
 }
 
+// FormatBrowserHandoffPushBody builds a lock-screen-safe summary for a browser human handoff
+// using DefaultLocale ("zh-CN"). Never includes full URLs, query tokens, or secrets.
+func FormatBrowserHandoffPushBody(handoff protocol.BrowserHandoffDTO) string {
+	return FormatBrowserHandoffPushBodyForLocale(handoff, protocol.DefaultLocale)
+}
+
+// FormatBrowserHandoffPushBodyForLocale builds a lock-screen-safe localized summary for a browser handoff.
+func FormatBrowserHandoffPushBodyForLocale(handoff protocol.BrowserHandoffDTO, locale string) string {
+	isEn := protocol.IsEnglishLocale(locale)
+	dev := localizeFallbackDeviceName(strings.TrimSpace(handoff.DeviceName), locale)
+	var action string
+	if isEn {
+		switch handoff.Kind {
+		case protocol.BrowserHandoffKindLogin:
+			action = "Browser sign-in needed"
+		case protocol.BrowserHandoffKindCaptcha:
+			action = "Security check needed"
+		case protocol.BrowserHandoffKindPayment:
+			action = "Payment confirmation needed"
+		case protocol.BrowserHandoffKindConfirm:
+			action = "Browser confirmation needed"
+		default:
+			action = "Browser assistance needed"
+		}
+		if dev != "" {
+			return SanitizePushBodyForLocale(action+" ("+dev+")", maxPushBodyRunesForLocale(locale), locale)
+		}
+		return SanitizePushBodyForLocale(action, maxPushBodyRunesForLocale(locale), locale)
+	}
+	switch handoff.Kind {
+	case protocol.BrowserHandoffKindLogin:
+		action = "需要你在浏览器完成登录"
+	case protocol.BrowserHandoffKindCaptcha:
+		action = "需要你完成人机验证"
+	case protocol.BrowserHandoffKindPayment:
+		action = "需要你确认支付操作"
+	case protocol.BrowserHandoffKindConfirm:
+		action = "需要你在浏览器确认操作"
+	default:
+		action = "需要你在浏览器协助处理"
+	}
+	if dev != "" {
+		return SanitizePushBodyForLocale(action+"（"+dev+"）", maxPushBodyRunesForLocale(locale), locale)
+	}
+	return SanitizePushBodyForLocale(action, maxPushBodyRunesForLocale(locale), locale)
+}
+
 func formatSchedulePushBody(preview string, locale string) string {
 	body := SanitizePushBodyForLocale(preview, maxPushBodyRunesForLocale(locale), locale)
 	if body != "" {

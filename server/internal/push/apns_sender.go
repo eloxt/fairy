@@ -145,11 +145,13 @@ type apnsAlert struct {
 }
 
 type apnsFairy struct {
-	EventType  string `json:"event_type"`
-	BotID      string `json:"bot_id"`
-	MessageID  string `json:"message_id"`
-	ApprovalID string `json:"approval_id"`
-	QuestionID string `json:"question_id"`
+	EventType   string `json:"event_type"`
+	BotID       string `json:"bot_id"`
+	MessageID   string `json:"message_id"`
+	ApprovalID  string `json:"approval_id"`
+	QuestionID  string `json:"question_id"`
+	HandoffID   string `json:"handoff_id,omitempty"`
+	HandoffKind string `json:"handoff_kind,omitempty"`
 }
 
 type apnsErrorBody struct {
@@ -177,11 +179,13 @@ func (s *APNsSender) Send(ctx context.Context, tok store.UserPushToken, msg Noti
 			Category: msg.Category,
 		},
 		Fairy: apnsFairy{
-			EventType:  msg.EventType,
-			BotID:      msg.BotID,
-			MessageID:  msg.MessageID,
-			ApprovalID: msg.ApprovalID,
-			QuestionID: msg.QuestionID,
+			EventType:   msg.EventType,
+			BotID:       msg.BotID,
+			MessageID:   msg.MessageID,
+			ApprovalID:  msg.ApprovalID,
+			QuestionID:  msg.QuestionID,
+			HandoffID:   msg.HandoffID,
+			HandoffKind: msg.HandoffKind,
 		},
 	}
 	bodyBytes, err := json.Marshal(payload)

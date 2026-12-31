@@ -87,6 +87,7 @@ type memState struct {
 	emailAutomations     map[string]EmailAutomation    // key: id
 	emailAutomationRuns  map[string]EmailAutomationRun // key: id
 	emailRunDedupe       map[string]string             // key: automationID|uidValidity|emailUID -> runID
+	browserHandoffs      map[string]BrowserHandoff     // key: id
 }
 
 func newMemState() *memState {
@@ -177,6 +178,7 @@ func newMemState() *memState {
 		emailAutomations:     make(map[string]EmailAutomation),
 		emailAutomationRuns:  make(map[string]EmailAutomationRun),
 		emailRunDedupe:       make(map[string]string),
+		browserHandoffs:      make(map[string]BrowserHandoff),
 	}
 }
 
@@ -226,6 +228,7 @@ func (s *memState) clone() *memState {
 		emailAutomations:     make(map[string]EmailAutomation, len(s.emailAutomations)),
 		emailAutomationRuns:  make(map[string]EmailAutomationRun, len(s.emailAutomationRuns)),
 		emailRunDedupe:       make(map[string]string, len(s.emailRunDedupe)),
+		browserHandoffs:      make(map[string]BrowserHandoff, len(s.browserHandoffs)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -353,6 +356,9 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.toolQuestions {
 		cp.toolQuestions[k] = cloneToolQuestion(v)
+	}
+	for k, v := range s.browserHandoffs {
+		cp.browserHandoffs[k] = cloneBrowserHandoff(v)
 	}
 	for k, v := range s.memorySleepRuns {
 		cp.memorySleepRuns[k] = cloneMemorySleepRun(v)
@@ -1270,6 +1276,11 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	for id, q := range m.state.toolQuestions {
 		if q.UserID == userID && q.BotID == botID {
 			delete(m.state.toolQuestions, id)
+		}
+	}
+	for id, h := range m.state.browserHandoffs {
+		if h.UserID == userID && h.BotID == botID {
+			delete(m.state.browserHandoffs, id)
 		}
 	}
 	for id, seg := range m.state.topicSegments {

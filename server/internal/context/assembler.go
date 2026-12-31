@@ -684,6 +684,9 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		if len(openSeg.ToolClearMarks) > 0 && len(flat) > 0 {
 			flat, _ = ReplayToolClearMarks(flat, openSeg.ToolClearMarks, refIDByCallID)
 		}
+		if len(flat) > 0 {
+			flat, _ = PruneBrowserSnapshots(flat, BrowserSnapshotPruneOptions{})
+		}
 		return flat, flatSeqs, metas
 	}
 

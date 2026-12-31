@@ -47,6 +47,11 @@ type ClientCapabilitiesDTO struct {
 	FileWrite       bool `json:"file_write,omitempty"`
 	ShellExec       bool `json:"shell_exec,omitempty"`
 
+	BrowserAutomation       bool   `json:"browser_automation,omitempty"`
+	BrowserEngine           string `json:"browser_engine,omitempty"`
+	BrowserMode             string `json:"browser_mode,omitempty"`
+	BrowserRuntimeInstalled bool   `json:"browser_runtime_installed,omitempty"`
+
 	AuthorizedDirCount   int      `json:"authorized_dir_count,omitempty"`
 	AuthorizedDirAliases []string `json:"authorized_dir_aliases,omitempty"`
 }
@@ -64,6 +69,11 @@ type ClientDeviceCapabilitiesDTO struct {
 	FileRead        bool `json:"file_read,omitempty"`
 	FileWrite       bool `json:"file_write,omitempty"`
 	ShellExec       bool `json:"shell_exec,omitempty"`
+
+	BrowserAutomation       bool   `json:"browser_automation,omitempty"`
+	BrowserEngine           string `json:"browser_engine,omitempty"`
+	BrowserMode             string `json:"browser_mode,omitempty"`
+	BrowserRuntimeInstalled bool   `json:"browser_runtime_installed,omitempty"`
 }
 
 // ClientDeviceDTO is a sanitized online desktop device descriptor for cross-device discovery.
@@ -97,6 +107,9 @@ const (
 	WSMsgToolProgress       WSMessageType = "tool_progress"
 	WSMsgToolResult         WSMessageType = "tool_result"
 	WSMsgToolCancel         WSMessageType = "tool_cancel"
+	WSMsgBrowserSessionEvent WSMessageType = "browser_session_event"
+	WSMsgBrowserQRRequest    WSMessageType = "browser_qr_request"
+	WSMsgBrowserQRResponse   WSMessageType = "browser_qr_response"
 )
 
 // WSClientEnvelope is the JSON frame exchanged over the cloud-client WebSocket channel.

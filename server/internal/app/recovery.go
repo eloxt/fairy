@@ -187,7 +187,8 @@ func RunStartupRecovery(
 			if isZeroBody {
 				appMap, appErr := st.ListToolApprovalsByMessageIDs(ctx, msg.UserID, []string{msg.ID})
 				qMap, qErr := st.ListToolQuestionsByMessageIDs(ctx, msg.UserID, []string{msg.ID})
-				if appErr == nil && len(appMap[msg.ID]) == 0 && qErr == nil && len(qMap[msg.ID]) == 0 {
+				bhMap, bhErr := st.ListBrowserHandoffsByMessageIDs(ctx, msg.UserID, []string{msg.ID})
+				if appErr == nil && len(appMap[msg.ID]) == 0 && qErr == nil && len(qMap[msg.ID]) == 0 && bhErr == nil && len(bhMap[msg.ID]) == 0 {
 					deleted, delErr := st.DeleteStreamingMessageIfEmpty(ctx, msg.UserID, msg.BotID, msg.ID)
 					if delErr == nil && deleted {
 						progressed++

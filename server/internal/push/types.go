@@ -13,6 +13,7 @@ const (
 	EventRunFinished              = "run_finished"
 	EventApprovalRequired         = "approval_required"
 	EventQuestionRequired         = "question_required"
+	EventBrowserHandoffRequired   = "browser_handoff_required"
 
 	CategoryApproval = "FAIRY_APPROVAL"
 )
@@ -23,10 +24,12 @@ type Notification struct {
 	EventType  string
 	BotID      string
 	BotName    string
-	MessageID  string
-	ApprovalID string
-	QuestionID string
-	Title      string
+	MessageID   string
+	ApprovalID  string
+	QuestionID  string
+	HandoffID   string
+	HandoffKind string
+	Title       string
 	Body       string
 	Category        string
 	CollapseID      string

@@ -145,8 +145,18 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 			return agent.ToolExecutionResult{Content: "invalid arguments: " + err.Error(), IsError: true}, err
 		}
 		out, err := p.svc.Fetch(ctx, args.URL, args.Focus, execCtx.Model)
+		browserUpgradeAvailable := canUpgradeWebFetchToBrowser(execCtx)
 		if err != nil {
-			return agent.ToolExecutionResult{Content: sanitizeWebToolErrorCtx(ctx, err), IsError: true}, err
+			errMsg := sanitizeWebToolErrorCtx(ctx, err)
+			var statusErr *HTTPStatusError
+			if browserUpgradeAvailable && errors.As(err, &statusErr) && isBrowserUpgradeHTTPStatus(statusErr.StatusCode) {
+				errMsg = errMsg + "\n" + browserUpgradeHintJSON
+			}
+			return agent.ToolExecutionResult{Content: errMsg, IsError: true}, err
+		}
+		content := out.Content
+		if out.SPADetected && browserUpgradeAvailable {
+			content = content + "\n" + browserUpgradeHintJSON
 		}
 		domain := extractDomain(out.FinalURL)
 		label := domain
@@ -154,7 +164,7 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 			label = args.URL
 		}
 		return agent.ToolExecutionResult{
-			Content:         out.Content,
+			Content:         content,
 			Summary:         fmt.Sprintf(httpx.LocaleText(ctx, "已读取网页 %s", "Read webpage %s"), label),
 			OutputTruncated: out.Truncated,
 			CapsuleMode:     agent.CapsuleModeHidden,
@@ -169,6 +179,24 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 
 func sanitizeWebToolError(err error) string {
 	return sanitizeWebToolErrorCtx(context.Background(), err)
+}
+
+const browserUpgradeHintJSON = `{"hint":"SPA_OR_AUTH_REQUIRED_USE_BROWSER","suggestion":"Desktop browser automation is online. Call tool_search to load browser_navigate and browser_snapshot to inspect this page in the real browser."}`
+
+func canUpgradeWebFetchToBrowser(execCtx agent.ExecutionContext) bool {
+	return !execCtx.IsScheduled && !execCtx.Unattended &&
+		execCtx.ClientOnline &&
+		execCtx.ClientCapabilities != nil &&
+		execCtx.ClientCapabilities.BrowserAutomation
+}
+
+func isBrowserUpgradeHTTPStatus(code int) bool {
+	switch code {
+	case 401, 403, 429, 503:
+		return true
+	default:
+		return false
+	}
 }
 
 func sanitizeWebToolErrorCtx(ctx context.Context, err error) string {

@@ -22,9 +22,11 @@ const (
 	SSEEventToolProgress     SSEEventType = "tool_progress"
 	SSEEventToolEnd          SSEEventType = "tool_end"
 	SSEEventApprovalRequired SSEEventType = "approval_required"
-	SSEEventUIBlockAdded     SSEEventType = "ui_block_added"
-	SSEEventTodoUpdated      SSEEventType = "todo_updated"
-	SSEEventQuestionRequired SSEEventType = "question_required"
+	SSEEventUIBlockAdded          SSEEventType = "ui_block_added"
+	SSEEventTodoUpdated           SSEEventType = "todo_updated"
+	SSEEventQuestionRequired      SSEEventType = "question_required"
+	SSEEventBrowserHandoffRequired SSEEventType = "browser_handoff_required"
+	SSEEventBrowserHandoffUpdated  SSEEventType = "browser_handoff_updated"
 )
 
 type SSEEnvelope struct {
@@ -167,4 +169,16 @@ type SSEQuestionRequiredPayload struct {
 	MessageID  string           `json:"message_id,omitempty"`
 	ExpiresAt  *time.Time       `json:"expires_at,omitempty"`
 	Question   *ToolQuestionDTO `json:"question,omitempty"`
+}
+
+type SSEBrowserHandoffRequiredPayload struct {
+	HandoffID    string             `json:"handoff_id"`
+	CallID       string             `json:"call_id"`
+	MessageID    string             `json:"message_id,omitempty"`
+	Kind         BrowserHandoffKind `json:"kind"`
+	Reason       string             `json:"reason,omitempty"`
+	URLAtPause   string             `json:"url_at_pause,omitempty"`
+	SessionEpoch int                `json:"session_epoch"`
+	ExpiresAt    *time.Time         `json:"expires_at,omitempty"`
+	Handoff      *BrowserHandoffDTO `json:"handoff,omitempty"`
 }

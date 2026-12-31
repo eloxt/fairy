@@ -238,6 +238,12 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 			targetDeviceName = v
 		}
 	}
+	taintedByWeb := false
+	if a.UIMeta != nil {
+		if v, ok := a.UIMeta["tainted_by_web"].(bool); ok && v {
+			taintedByWeb = true
+		}
+	}
 	return protocol.ToolApprovalDTO{
 		ID:               a.ID,
 		OperationID:      a.OperationID,
@@ -257,7 +263,8 @@ func (a ToolApproval) ToDTO() protocol.ToolApprovalDTO {
 		RiskLevel:    a.RiskLevel,
 		AllowRememberForTurn: a.RiskLevel == protocol.ToolApprovalRiskWrite &&
 			a.Source != protocol.ToolApprovalSourceScheduled &&
-			!protocol.ToolDisallowsRememberForTurn(a.ToolName),
+			!protocol.ToolDisallowsRememberForTurn(a.ToolName) &&
+			!taintedByWeb,
 		Status:             a.Status,
 		ResultSummary:      a.ResultSummary,
 		ErrorMessage:       a.ErrorMessage,
