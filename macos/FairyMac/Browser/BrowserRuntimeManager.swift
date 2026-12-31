@@ -204,9 +204,14 @@ public final class URLSessionBrowserRuntimeDownloader: BrowserRuntimeDownloading
     public static let defaultMaxArchiveBytes: Int64 = 512 * 1024 * 1024 // 512 MiB
 
     private let maxArchiveBytes: Int64
+    private let dnsResolver: BrowserSSRFGuard.DNSResolver?
 
-    public init(maxArchiveBytes: Int64 = URLSessionBrowserRuntimeDownloader.defaultMaxArchiveBytes) {
+    public init(
+        maxArchiveBytes: Int64 = URLSessionBrowserRuntimeDownloader.defaultMaxArchiveBytes,
+        dnsResolver: BrowserSSRFGuard.DNSResolver? = nil
+    ) {
         self.maxArchiveBytes = max(1024, maxArchiveBytes)
+        self.dnsResolver = dnsResolver
     }
 
     public func downloadArchive(
@@ -221,6 +226,7 @@ public final class URLSessionBrowserRuntimeDownloader: BrowserRuntimeDownloading
                 userInfo: [NSLocalizedDescriptionKey: "Only HTTPS download sources are permitted."]
             )
         }
+        try await BrowserSSRFGuard.validateURLAsync(url, resolveDNS: true, dnsResolver: dnsResolver)
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
@@ -228,6 +234,7 @@ public final class URLSessionBrowserRuntimeDownloader: BrowserRuntimeDownloading
         let delegate = DownloadDelegate(
             destinationFile: destinationFile,
             maxBytes: maxArchiveBytes,
+            dnsResolver: dnsResolver,
             onProgress: onProgress
         )
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
@@ -251,16 +258,19 @@ public final class URLSessionBrowserRuntimeDownloader: BrowserRuntimeDownloading
 
         private let destinationFile: URL
         private let maxBytes: Int64
+        private let dnsResolver: BrowserSSRFGuard.DNSResolver?
         private let onProgress: @Sendable (Double, Int64, Int64) -> Void
         private let state = OSAllocatedUnfairLock(initialState: State())
 
         init(
             destinationFile: URL,
             maxBytes: Int64,
+            dnsResolver: BrowserSSRFGuard.DNSResolver?,
             onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
         ) {
             self.destinationFile = destinationFile
             self.maxBytes = maxBytes
+            self.dnsResolver = dnsResolver
             self.onProgress = onProgress
         }
 
@@ -299,11 +309,24 @@ public final class URLSessionBrowserRuntimeDownloader: BrowserRuntimeDownloading
             newRequest request: URLRequest,
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
-            guard request.url?.scheme?.lowercased() == "https" else {
+            guard let nextURL = request.url, nextURL.scheme?.lowercased() == "https" else {
                 let err = NSError(
                     domain: "BrowserRuntimeDownloader",
                     code: -11,
                     userInfo: [NSLocalizedDescriptionKey: "Blocked non-HTTPS redirect during component download."]
+                )
+                state.withLock { $0.customError = err }
+                completionHandler(nil)
+                task.cancel()
+                return
+            }
+            do {
+                try BrowserSSRFGuard.validateURL(nextURL, resolveDNS: true, dnsResolver: dnsResolver)
+            } catch {
+                let err = NSError(
+                    domain: "BrowserRuntimeDownloader",
+                    code: -13,
+                    userInfo: [NSLocalizedDescriptionKey: "Blocked unsafe redirect during component download."]
                 )
                 state.withLock { $0.customError = err }
                 completionHandler(nil)
@@ -765,8 +788,18 @@ public final class BrowserRuntimeManager {
             )
         }
 
-        let cdSize = UInt64(readUInt32LE(tail, offset: eocdIdx + 12))
-        let cdOffset = UInt64(readUInt32LE(tail, offset: eocdIdx + 16))
+        let totalEntries = readUInt16LE(tail, offset: eocdIdx + 10)
+        let cdSize32 = readUInt32LE(tail, offset: eocdIdx + 12)
+        let cdOffset32 = readUInt32LE(tail, offset: eocdIdx + 16)
+        guard totalEntries != 0xFFFF, cdSize32 != 0xFFFF_FFFF, cdOffset32 != 0xFFFF_FFFF else {
+            throw NSError(
+                domain: "BrowserArchiveValidator",
+                code: -12,
+                userInfo: [NSLocalizedDescriptionKey: "Unsupported ZIP64 archive format."]
+            )
+        }
+        let cdSize = UInt64(cdSize32)
+        let cdOffset = UInt64(cdOffset32)
         guard cdOffset <= fileSize, cdSize <= fileSize - cdOffset, cdSize <= 64 * 1024 * 1024 else {
             throw NSError(
                 domain: "BrowserArchiveValidator",
@@ -777,6 +810,13 @@ public final class BrowserRuntimeManager {
 
         try handle.seek(toOffset: cdOffset)
         let cdData = try handle.read(upToCount: Int(cdSize)) ?? Data()
+        guard cdData.count == Int(cdSize) else {
+            throw NSError(
+                domain: "BrowserArchiveValidator",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "Truncated ZIP central directory."]
+            )
+        }
         var pos = 0
         var entryCount = 0
         while pos + 46 <= cdData.count {
@@ -792,12 +832,25 @@ public final class BrowserRuntimeManager {
 
             let versionMadeBy = readUInt16LE(cdData, offset: pos + 4)
             let compressionMethod = readUInt16LE(cdData, offset: pos + 10)
-            let compressedSize = UInt64(readUInt32LE(cdData, offset: pos + 20))
+            let compressedSize32 = readUInt32LE(cdData, offset: pos + 20)
+            let uncompressedSize32 = readUInt32LE(cdData, offset: pos + 24)
             let nameLen = Int(readUInt16LE(cdData, offset: pos + 28))
             let extraLen = Int(readUInt16LE(cdData, offset: pos + 30))
             let commentLen = Int(readUInt16LE(cdData, offset: pos + 32))
             let externalAttr = readUInt32LE(cdData, offset: pos + 38)
-            let localHeaderOffset = UInt64(readUInt32LE(cdData, offset: pos + 42))
+            let localHeaderOffset32 = readUInt32LE(cdData, offset: pos + 42)
+            guard compressedSize32 != 0xFFFF_FFFF,
+                  uncompressedSize32 != 0xFFFF_FFFF,
+                  localHeaderOffset32 != 0xFFFF_FFFF
+            else {
+                throw NSError(
+                    domain: "BrowserArchiveValidator",
+                    code: -12,
+                    userInfo: [NSLocalizedDescriptionKey: "Unsupported ZIP64 entry sentinel."]
+                )
+            }
+            let compressedSize = UInt64(compressedSize32)
+            let localHeaderOffset = UInt64(localHeaderOffset32)
 
             guard pos + 46 + nameLen + extraLen + commentLen <= cdData.count else {
                 throw NSError(
@@ -818,9 +871,50 @@ public final class BrowserRuntimeManager {
                 )
             }
 
-            // Detect Unix symlinks (versionMadeBy upper byte == 3, mode S_IFLNK == 0o120000).
+            // Validate EVERY entry's Local File Header (LFH) and verify exact LFH vs CD filename equality
+            // so dual-parser discrepancies (e.g., ditto reading LFH while validator reads CD) cannot bypass path checks.
+            guard localHeaderOffset + 30 <= fileSize else {
+                throw NSError(
+                    domain: "BrowserArchiveValidator",
+                    code: -8,
+                    userInfo: [NSLocalizedDescriptionKey: "Malformed ZIP local file header offset."]
+                )
+            }
+            try handle.seek(toOffset: localHeaderOffset)
+            let localHeader = try handle.read(upToCount: 30) ?? Data()
+            guard localHeader.count == 30,
+                  localHeader[0] == 0x50 && localHeader[1] == 0x4B
+                  && localHeader[2] == 0x03 && localHeader[3] == 0x04
+            else {
+                throw NSError(
+                    domain: "BrowserArchiveValidator",
+                    code: -8,
+                    userInfo: [NSLocalizedDescriptionKey: "Invalid ZIP local file header signature."]
+                )
+            }
+            let localNameLen = UInt64(readUInt16LE(localHeader, offset: 26))
+            let localExtraLen = UInt64(readUInt16LE(localHeader, offset: 28))
+            guard localHeaderOffset + 30 + localNameLen <= fileSize else {
+                throw NSError(
+                    domain: "BrowserArchiveValidator",
+                    code: -8,
+                    userInfo: [NSLocalizedDescriptionKey: "Truncated ZIP local file header name."]
+                )
+            }
+            let localNameData = try handle.read(upToCount: Int(localNameLen)) ?? Data()
+            guard localNameData.count == Int(localNameLen), localNameData == nameSlice else {
+                throw NSError(
+                    domain: "BrowserArchiveValidator",
+                    code: -13,
+                    userInfo: [NSLocalizedDescriptionKey: "ZIP local file header filename does not match central directory."]
+                )
+            }
+
+            // Detect POSIX symlinks for Unix (creator OS == 3), Darwin/macOS (creator OS == 19),
+            // and any entry whose external attributes carry S_IFLNK (0o120000).
+            let creatorOS = versionMadeBy >> 8
             let unixMode = (externalAttr >> 16) & 0o170000
-            if (versionMadeBy >> 8) == 3 && unixMode == 0o120000 {
+            if unixMode == 0o120000 || ((creatorOS == 3 || creatorOS == 19) && unixMode == 0o120000) {
                 guard compressionMethod == 0, compressedSize <= 4096 else {
                     throw NSError(
                         domain: "BrowserArchiveValidator",
@@ -828,27 +922,6 @@ public final class BrowserRuntimeManager {
                         userInfo: [NSLocalizedDescriptionKey: "Archive contains an unsupported symlink entry."]
                     )
                 }
-                guard localHeaderOffset + 30 <= fileSize else {
-                    throw NSError(
-                        domain: "BrowserArchiveValidator",
-                        code: -8,
-                        userInfo: [NSLocalizedDescriptionKey: "Malformed symlink local header."]
-                    )
-                }
-                try handle.seek(toOffset: localHeaderOffset)
-                let localHeader = try handle.read(upToCount: 30) ?? Data()
-                guard localHeader.count == 30,
-                      localHeader[0] == 0x50 && localHeader[1] == 0x4B
-                      && localHeader[2] == 0x03 && localHeader[3] == 0x04
-                else {
-                    throw NSError(
-                        domain: "BrowserArchiveValidator",
-                        code: -8,
-                        userInfo: [NSLocalizedDescriptionKey: "Invalid symlink local header signature."]
-                    )
-                }
-                let localNameLen = UInt64(readUInt16LE(localHeader, offset: 26))
-                let localExtraLen = UInt64(readUInt16LE(localHeader, offset: 28))
                 let payloadOffset = localHeaderOffset + 30 + localNameLen + localExtraLen
                 guard payloadOffset + compressedSize <= fileSize else {
                     throw NSError(
@@ -859,7 +932,8 @@ public final class BrowserRuntimeManager {
                 }
                 try handle.seek(toOffset: payloadOffset)
                 let targetData = try handle.read(upToCount: Int(compressedSize)) ?? Data()
-                guard let linkTarget = String(data: targetData, encoding: .utf8),
+                guard targetData.count == Int(compressedSize),
+                      let linkTarget = String(data: targetData, encoding: .utf8),
                       isSafeRelativeSymlink(entryPath: entryPath, target: linkTarget)
                 else {
                     throw NSError(
@@ -872,6 +946,14 @@ public final class BrowserRuntimeManager {
 
             entryCount += 1
             pos += 46 + nameLen + extraLen + commentLen
+        }
+
+        guard pos == cdData.count else {
+            throw NSError(
+                domain: "BrowserArchiveValidator",
+                code: -5,
+                userInfo: [NSLocalizedDescriptionKey: "Trailing malformed bytes in ZIP central directory."]
+            )
         }
 
         guard entryCount > 0 else {
@@ -918,13 +1000,58 @@ public final class BrowserRuntimeManager {
 
         guard let enumerator = fm.enumerator(
             at: directory,
-            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            includingPropertiesForKeys: nil,
             options: []
-        ) else { return }
+        ) else {
+            throw NSError(
+                domain: "BrowserArchiveValidator",
+                code: -11,
+                userInfo: [NSLocalizedDescriptionKey: "Unable to enumerate extracted directory for safety verification."]
+            )
+        }
 
         for case let itemURL as URL in enumerator {
-            let isSym = (try? itemURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
-            if isSym {
+            var st = stat()
+            guard Darwin.lstat(itemURL.path, &st) == 0 else {
+                throw NSError(
+                    domain: "BrowserArchiveValidator",
+                    code: -11,
+                    userInfo: [NSLocalizedDescriptionKey: "Unable to stat extracted archive entry."]
+                )
+            }
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                var buf = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+                let len = Darwin.readlink(itemURL.path, &buf, Int(PATH_MAX))
+                guard len > 0 else {
+                    throw NSError(
+                        domain: "BrowserArchiveValidator",
+                        code: -11,
+                        userInfo: [NSLocalizedDescriptionKey: "Extracted archive contains an unreadable symlink."]
+                    )
+                }
+                let linkTarget = String(
+                    decoding: buf.prefix(Int(len)).map { UInt8(bitPattern: $0) },
+                    as: UTF8.self
+                )
+                guard !linkTarget.isEmpty,
+                      !linkTarget.hasPrefix("/"),
+                      !linkTarget.contains("\0")
+                else {
+                    throw NSError(
+                        domain: "BrowserArchiveValidator",
+                        code: -11,
+                        userInfo: [NSLocalizedDescriptionKey: "Extracted archive contains an absolute or invalid symlink."]
+                    )
+                }
+                let parentResolved = itemURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+                let lexicalTarget = parentResolved.appendingPathComponent(linkTarget).standardizedFileURL.path
+                guard lexicalTarget == canonicalRoot || lexicalTarget.hasPrefix(rootPrefix) else {
+                    throw NSError(
+                        domain: "BrowserArchiveValidator",
+                        code: -11,
+                        userInfo: [NSLocalizedDescriptionKey: "Extracted archive contains a symlink escaping target directory."]
+                    )
+                }
                 let resolvedPath = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
                 guard resolvedPath == canonicalRoot || resolvedPath.hasPrefix(rootPrefix) else {
                     throw NSError(
@@ -977,7 +1104,7 @@ public final class BrowserRuntimeManager {
         defer { activeInstallTask = nil }
 
         guard let fetcher = configFetcher else {
-            installState = .failed(message: "Unable to load component configuration.")
+            installState = .failed(message: "browser.runtime.error.config_unavailable")
             return
         }
 
@@ -989,14 +1116,14 @@ public final class BrowserRuntimeManager {
             refreshDetection()
             return
         } catch {
-            installState = .failed(message: error.localizedDescription)
+            installState = .failed(message: "browser.runtime.error.config_unavailable")
             return
         }
 
         let arch = probe.currentArchitectureFolder()
         let version = config.version.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidVersion(version) else {
-            installState = .failed(message: "Invalid browser component version.")
+            installState = .failed(message: "browser.runtime.error.invalid_version")
             return
         }
 
@@ -1005,7 +1132,7 @@ public final class BrowserRuntimeManager {
         let rawExpected = (expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
             ?? configSHA256?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidSHA256Hex(rawExpected), let verifiedExpectedSHA256 = rawExpected?.lowercased() else {
-            installState = .failed(message: "Missing verified checksum for browser component.")
+            installState = .failed(message: "browser.runtime.error.checksum_missing")
             return
         }
 
@@ -1013,13 +1140,13 @@ public final class BrowserRuntimeManager {
         let canonicalRoot = runtimeRootDirectory.standardizedFileURL.path
         let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
         guard targetVersionDir.standardizedFileURL.path.hasPrefix(rootPrefix) else {
-            installState = .failed(message: "Invalid browser component install path.")
+            installState = .failed(message: "browser.runtime.error.invalid_path")
             return
         }
 
         let candidates = Self.candidateDownloadURLs(config: config, architecture: arch)
         guard !candidates.isEmpty else {
-            installState = .failed(message: "No download source available.")
+            installState = .failed(message: "browser.runtime.error.no_source")
             return
         }
 
@@ -1032,7 +1159,6 @@ public final class BrowserRuntimeManager {
 
         let archiveFile = tempDir.appendingPathComponent("runtime.zip")
         var downloadSucceeded = false
-        var lastError: Error?
 
         for candidate in candidates {
             if Task.isCancelled {
@@ -1056,13 +1182,12 @@ public final class BrowserRuntimeManager {
                 refreshDetection()
                 return
             } catch {
-                lastError = error
                 continue
             }
         }
 
         guard downloadSucceeded else {
-            installState = .failed(message: lastError?.localizedDescription ?? "Download failed.")
+            installState = .failed(message: "browser.runtime.error.download_failed")
             return
         }
 
@@ -1078,11 +1203,11 @@ public final class BrowserRuntimeManager {
         do {
             let actual = try Self.sha256Hex(ofFile: archiveFile)
             guard actual == verifiedExpectedSHA256 else {
-                installState = .failed(message: "Downloaded package verification failed.")
+                installState = .failed(message: "browser.runtime.error.checksum_mismatch")
                 return
             }
         } catch {
-            installState = .failed(message: error.localizedDescription)
+            installState = .failed(message: "browser.runtime.error.checksum_mismatch")
             return
         }
 
@@ -1104,14 +1229,14 @@ public final class BrowserRuntimeManager {
             refreshDetection()
             return
         } catch {
-            installState = .failed(message: error.localizedDescription)
+            installState = .failed(message: "browser.runtime.error.extract_failed")
             return
         }
 
         installState = .notInstalled
         refreshDetection()
         if !installState.isReady {
-            installState = .failed(message: "Installed browser component could not be verified.")
+            installState = .failed(message: "browser.runtime.error.verify_failed")
         }
     }
 

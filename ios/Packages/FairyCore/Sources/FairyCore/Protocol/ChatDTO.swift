@@ -300,6 +300,7 @@ public struct ToolTraceDTO: Sendable, Codable, Equatable {
     public let actionLabel: String?
     public let stepIndex: Int?
     public let succeeded: Bool
+    public let errorCode: String?
     public let summary: String?
     public let durationMs: Int64?
     public let exitCode: Int?
@@ -311,6 +312,50 @@ public struct ToolTraceDTO: Sendable, Codable, Equatable {
     public let revealPath: String?
     public let citations: [CitationDTO]?
 
+    public init(
+        callID: String,
+        toolName: String? = nil,
+        sourceKey: String? = nil,
+        riskLevel: String? = nil,
+        capsuleMode: String? = nil,
+        runningLabel: String? = nil,
+        actionLabel: String? = nil,
+        stepIndex: Int? = nil,
+        succeeded: Bool,
+        errorCode: String? = nil,
+        summary: String? = nil,
+        durationMs: Int64? = nil,
+        exitCode: Int? = nil,
+        linesAdded: Int? = nil,
+        linesRemoved: Int? = nil,
+        diffPreview: String? = nil,
+        outputPreview: String? = nil,
+        outputTruncated: Bool? = nil,
+        revealPath: String? = nil,
+        citations: [CitationDTO]? = nil
+    ) {
+        self.callID = callID
+        self.toolName = toolName
+        self.sourceKey = sourceKey
+        self.riskLevel = riskLevel
+        self.capsuleMode = capsuleMode
+        self.runningLabel = runningLabel
+        self.actionLabel = actionLabel
+        self.stepIndex = stepIndex
+        self.succeeded = succeeded
+        self.errorCode = errorCode
+        self.summary = summary
+        self.durationMs = durationMs
+        self.exitCode = exitCode
+        self.linesAdded = linesAdded
+        self.linesRemoved = linesRemoved
+        self.diffPreview = diffPreview
+        self.outputPreview = outputPreview
+        self.outputTruncated = outputTruncated
+        self.revealPath = revealPath
+        self.citations = citations
+    }
+
     enum CodingKeys: String, CodingKey {
         case callID = "call_id"
         case toolName = "tool_name"
@@ -321,6 +366,7 @@ public struct ToolTraceDTO: Sendable, Codable, Equatable {
         case actionLabel = "action_label"
         case stepIndex = "step_index"
         case succeeded
+        case errorCode = "error_code"
         case summary
         case durationMs = "duration_ms"
         case exitCode = "exit_code"

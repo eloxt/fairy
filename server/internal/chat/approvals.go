@@ -575,24 +575,32 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			}
 		}
 	} else if isBuiltinWebTaintApprovedTool(claimedRow.SourceKey, claimedRow.ToolName) {
-		toolCtx, cancel := context.WithTimeout(httpx.WithLocale(context.Background(), execLocale), agent.DefaultToolCallTimeout)
-		callID := strings.TrimSpace(claimedRow.ToolCallID)
-		if callID == "" {
-			callID = "appr_" + claimedRow.OperationID
+		if s.registry == nil {
+			execIsErr = true
+			execErr = errors.New("tool registry is not configured")
+			llmOutput = execErr.Error()
+		} else {
+			toolCtx, cancel := context.WithTimeout(httpx.WithLocale(context.Background(), execLocale), agent.DefaultToolCallTimeout)
+			callID := strings.TrimSpace(claimedRow.ToolCallID)
+			if callID == "" {
+				callID = "appr_" + claimedRow.OperationID
+			}
+			execTimezone := s.resolveApprovalTimezone(claimedRow.ContinuationStateEnc)
+			_, execRes, rErr := s.registry.Execute(toolCtx, agent.ExecutionContext{
+				UserID:   userID,
+				BotID:    claimedRow.BotID,
+				Timezone: execTimezone,
+			}, llm.ToolCall{
+				ID:        callID,
+				Name:      claimedRow.ToolName,
+				Arguments: json.RawMessage(rawArgsPlain),
+			})
+			cancel()
+			llmOutput = execRes.Content
+			resultSummary = execRes.Summary
+			execIsErr = execRes.IsError
+			execErr = rErr
 		}
-		_, execRes, rErr := s.registry.Execute(toolCtx, agent.ExecutionContext{
-			UserID: userID,
-			BotID:  claimedRow.BotID,
-		}, llm.ToolCall{
-			ID:        callID,
-			Name:      claimedRow.ToolName,
-			Arguments: json.RawMessage(rawArgsPlain),
-		})
-		cancel()
-		llmOutput = execRes.Content
-		resultSummary = execRes.Summary
-		execIsErr = execRes.IsError
-		execErr = rErr
 	} else if s.approvedToolExec == nil {
 		execIsErr = true
 		execErr = errors.New("external connector executor is not configured")
@@ -749,6 +757,7 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			CapsuleMode:     agent.CapsuleModeReceipt,
 			ActionLabel:     actionLabel,
 			Succeeded:       finalStatus == protocol.ToolApprovalSucceeded,
+			ErrorCode:       clientRes.ErrorCode,
 			Summary:         resultSummary,
 			DurationMs:      execDurMs,
 			ExitCode:        clientRes.ExitCode,
@@ -1272,6 +1281,18 @@ func (s *Service) maybeLaunchApprovalResume(
 
 	go s.executeApprovalResumeRun(runCtx, rs, bot, model, assistantMsg, cont, resumedMsgs, remaining, approval.Source, allowedTurnToolID, rememberedApprovalIDs)
 	return resumeRunID
+}
+
+func (s *Service) resolveApprovalTimezone(continuationStateEnc string) string {
+	if strings.TrimSpace(continuationStateEnc) != "" {
+		if plain, err := config.DecryptSecret(s.secretKey, continuationStateEnc); err == nil {
+			var cont approvalContinuation
+			if json.Unmarshal([]byte(plain), &cont) == nil && strings.TrimSpace(cont.Pending.Timezone) != "" {
+				return strings.TrimSpace(cont.Pending.Timezone)
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Service) resolveApprovalLocale(ctx context.Context, continuationStateEnc string) string {

@@ -861,9 +861,12 @@ func browserReadOnlyErrorResult(toolName string) agent.ToolExecutionResult {
 		"error":      fmt.Sprintf("Browser is currently in read-only fallback mode (%s). Tool %q requires a full browser engine (local Chrome/Edge or managed Chrome for Testing). Only browser_navigate, browser_snapshot, browser_screenshot, and browser_scroll are available until the user enables or installs a full browser runtime.", protocol.BrowserModeReadOnlyFallback, toolName),
 	})
 	return agent.ToolExecutionResult{
-		Content: string(payload),
-		Summary: "当前仅支持只读网页浏览",
-		IsError: true,
+		Content:     string(payload),
+		Summary:     "当前仅支持只读网页浏览",
+		IsError:     true,
+		ErrorCode:   BrowserReadOnlyErrorCode,
+		CapsuleMode: agent.CapsuleModeReceipt,
+		ActionLabel: "浏览器操作",
 	}
 }
 
@@ -1129,6 +1132,18 @@ func (p *ClientToolProvider) execBrowserScreenshot(
 	if !res.OK {
 		origin := extractOriginFromBrowserPayload(res.Content, "")
 		msg := firstNonEmpty(res.ErrorMessage, "browser screenshot failed")
+		if res.ErrorCode == BrowserReadOnlyErrorCode {
+			return agent.ToolExecutionResult{
+				Content:       WrapBrowserResult(origin, msg),
+				Summary:       "当前仅支持只读网页浏览",
+				IsError:       true,
+				ErrorCode:     BrowserReadOnlyErrorCode,
+				CapsuleMode:   agent.CapsuleModeReceipt,
+				ActionLabel:   "浏览器操作",
+				TaintsWeb:     true,
+				TaintedOrigin: origin,
+			}, nil
+		}
 		return agent.ToolExecutionResult{
 			Content:       WrapBrowserResult(origin, msg),
 			Summary:       "网页截图失败",
@@ -1205,6 +1220,18 @@ func (p *ClientToolProvider) execBrowserUploadFile(
 	if !res.OK {
 		origin := extractOriginFromBrowserPayload(res.Content, args.SiteOrigin)
 		msg := firstNonEmpty(res.ErrorMessage, "browser_upload_file failed")
+		if res.ErrorCode == BrowserReadOnlyErrorCode {
+			return agent.ToolExecutionResult{
+				Content:       WrapBrowserResult(origin, msg),
+				Summary:       "当前仅支持只读网页浏览",
+				IsError:       true,
+				ErrorCode:     BrowserReadOnlyErrorCode,
+				CapsuleMode:   agent.CapsuleModeReceipt,
+				ActionLabel:   "上传文件到网页",
+				TaintsWeb:     true,
+				TaintedOrigin: origin,
+			}, nil
+		}
 		return agent.ToolExecutionResult{
 			Content:       WrapBrowserResult(origin, msg),
 			Summary:       firstNonEmpty(res.Summary, msg),
@@ -1255,6 +1282,18 @@ func (p *ClientToolProvider) execGenericBrowserAction(
 	if !res.OK {
 		origin := extractOriginFromBrowserPayload(res.Content, fallbackURL)
 		msg := firstNonEmpty(res.ErrorMessage, fmt.Sprintf("%s failed", call.Name))
+		if res.ErrorCode == BrowserReadOnlyErrorCode {
+			return agent.ToolExecutionResult{
+				Content:       WrapBrowserResult(origin, msg),
+				Summary:       "当前仅支持只读网页浏览",
+				IsError:       true,
+				ErrorCode:     BrowserReadOnlyErrorCode,
+				CapsuleMode:   agent.CapsuleModeReceipt,
+				ActionLabel:   "浏览器操作",
+				TaintsWeb:     true,
+				TaintedOrigin: origin,
+			}, nil
+		}
 		return agent.ToolExecutionResult{
 			Content:       WrapBrowserResult(origin, msg),
 			Summary:       firstNonEmpty(res.Summary, msg),

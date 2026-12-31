@@ -374,12 +374,23 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
     func testAppSessionControllerDecideBrowserHandoffConverges409AndMapsEpochStale() async throws {
         final class StubTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _resumeBodies: [String: Data] = [:]
             private let handler: @Sendable (HTTPRequest) throws -> HTTPResponse
             init(_ handler: @escaping @Sendable (HTTPRequest) throws -> HTTPResponse) {
                 self.handler = handler
             }
+            func resumeBody(for path: String) -> Data? {
+                lock.withLock { _resumeBodies[path] }
+            }
+            private func recordResumeBody(_ body: Data, for path: String) {
+                lock.withLock { _resumeBodies[path] = body }
+            }
             func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-                try handler(request)
+                if request.url.path.hasSuffix("/resume"), let body = request.body {
+                    recordResumeBody(body, for: request.url.path)
+                }
+                return try handler(request)
             }
             func upload(_ request: HTTPRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
                 HTTPResponse(statusCode: 200, body: Data())
@@ -527,6 +538,11 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let conflictErr = await session.decideBrowserHandoff(botID: "bot-1", handoffID: "ho-409", resume: true)
         XCTAssertNil(conflictErr)
         XCTAssertEqual(session.ledgersByBotID["bot-1"]?.orderedMessages.first?.browserHandoffs?.first?.status, .resumed)
+
+        // Verify iOS AppSessionController automatically forwarded session_epoch=1 from ledger!
+        let capturedBody = try XCTUnwrap(transport.resumeBody(for: "/v1/browser-handoffs/ho-409/resume"))
+        let capturedJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: capturedBody) as? [String: Any])
+        XCTAssertEqual(capturedJSON["session_epoch"] as? Int, 1)
 
         // 409 EPOCH_STALE returns localized epoch_stale banner copy
         let staleErr = await session.decideBrowserHandoff(botID: "bot-1", handoffID: "ho-stale", resume: true)

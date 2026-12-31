@@ -279,22 +279,30 @@ public extension FairyAPIError {
         return try? FairyJSON.decoder.decode(BrowserHandoffDTO.self, from: encoded)
     }
 
+    /// Reports whether the given code/message pair represents a stale browser session epoch (`EPOCH_STALE`).
+    static func isBrowserEpochStale(code: FairyErrorCode?, message: String?) -> Bool {
+        if let code, code.rawValue.uppercased() == "EPOCH_STALE" {
+            return true
+        }
+        guard let message, !message.isEmpty else {
+            return false
+        }
+        let lower = message.lowercased()
+        if lower.contains("epoch_stale")
+            || (lower.contains("epoch") && (lower.contains("stale") || lower.contains("changed")))
+            || message.contains("会话状态已更新")
+        {
+            return true
+        }
+        return false
+    }
+
     /// Reports whether this API error represents a stale browser session epoch (`EPOCH_STALE`).
     var isBrowserEpochStale: Bool {
         guard case .httpError(_, let apiError) = self, let apiError else {
             return false
         }
-        if apiError.code.rawValue.uppercased() == "EPOCH_STALE" {
-            return true
-        }
-        let lower = apiError.message.lowercased()
-        if lower.contains("epoch_stale")
-            || (lower.contains("epoch") && (lower.contains("stale") || lower.contains("changed")))
-            || apiError.message.contains("会话状态已更新")
-        {
-            return true
-        }
-        return false
+        return Self.isBrowserEpochStale(code: apiError.code, message: apiError.message)
     }
 }
 

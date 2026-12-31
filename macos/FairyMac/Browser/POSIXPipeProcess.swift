@@ -148,26 +148,48 @@ public final class POSIXPipeProcess: @unchecked Sendable {
         closeIfValid(&fromChildPipe[1])
 
         var fileActions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&fileActions)
+        let initActionsStatus = posix_spawn_file_actions_init(&fileActions)
+        guard initActionsStatus == 0 else {
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.spawnFailed(initActionsStatus)
+        }
         defer { posix_spawn_file_actions_destroy(&fileActions) }
 
         // Redirect child stdin/stdout/stderr to /dev/null first, then map high child ends to FD 3 & FD 4.
-        posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
-        posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0)
-        posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)
-        posix_spawn_file_actions_adddup2(&fileActions, highChildRead, 3)
-        posix_spawn_file_actions_adddup2(&fileActions, highChildWrite, 4)
-        posix_spawn_file_actions_addclose(&fileActions, highChildRead)
-        posix_spawn_file_actions_addclose(&fileActions, highChildWrite)
+        let fileActionStatuses: [Int32] = [
+            posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0),
+            posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0),
+            posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, "/dev/null", O_WRONLY, 0),
+            posix_spawn_file_actions_adddup2(&fileActions, highChildRead, 3),
+            posix_spawn_file_actions_adddup2(&fileActions, highChildWrite, 4),
+            posix_spawn_file_actions_addclose(&fileActions, highChildRead),
+            posix_spawn_file_actions_addclose(&fileActions, highChildWrite),
+        ]
+        if let failedAction = fileActionStatuses.first(where: { $0 != 0 }) {
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.spawnFailed(failedAction)
+        }
 
         var attr: posix_spawnattr_t?
-        posix_spawnattr_init(&attr)
+        let initAttrStatus = posix_spawnattr_init(&attr)
+        guard initAttrStatus == 0 else {
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.spawnFailed(initAttrStatus)
+        }
         defer { posix_spawnattr_destroy(&attr) }
 
         // Isolate child process group AND close all descriptors not explicitly acted upon by fileActions.
         let flags: Int16 = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
-        posix_spawnattr_setflags(&attr, flags)
-        posix_spawnattr_setpgroup(&attr, 0)
+        let setFlagsStatus = posix_spawnattr_setflags(&attr, flags)
+        let setPgroupStatus = posix_spawnattr_setpgroup(&attr, 0)
+        if setFlagsStatus != 0 {
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.spawnFailed(setFlagsStatus)
+        }
+        if setPgroupStatus != 0 {
+            cleanupAllPipes()
+            throw POSIXPipeProcessError.spawnFailed(setPgroupStatus)
+        }
 
         let argvStrings = [executablePath] + arguments
         var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
@@ -328,12 +350,8 @@ public final class POSIXPipeProcess: @unchecked Sendable {
                 throw POSIXPipeProcessError.readFailed(err)
             }
 
-            // Termination wakeup signaled -> exit cleanly with EOF.
-            if (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
-                return Data()
-            }
-
-            if (fds[0].revents & Int16(POLLIN | POLLHUP | POLLERR)) != 0 {
+            // Drain any readable bytes from FD 4 BEFORE acting on wakeup pipe EOF so final buffered frames are not lost.
+            if (fds[0].revents & Int16(POLLIN)) != 0 {
                 let count = Darwin.read(pair.readFD, &buffer, buffer.count)
                 if count > 0 {
                     return Data(buffer[0..<count])
@@ -341,10 +359,28 @@ public final class POSIXPipeProcess: @unchecked Sendable {
                     return Data()
                 } else {
                     let err = errno
-                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
+                    if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
+                        if (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                            return Data()
+                        }
+                        continue
+                    }
                     if err == EBADF { return Data() }
                     throw POSIXPipeProcessError.readFailed(err)
                 }
+            }
+
+            // Termination wakeup signaled -> exit cleanly with EOF.
+            if (fds[1].revents & Int16(POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return Data()
+            }
+
+            if (fds[0].revents & Int16(POLLHUP | POLLERR)) != 0 {
+                let count = Darwin.read(pair.readFD, &buffer, buffer.count)
+                if count > 0 {
+                    return Data(buffer[0..<count])
+                }
+                return Data()
             }
 
             if (fds[0].revents & Int16(POLLNVAL)) != 0 {
@@ -394,7 +430,13 @@ public final class POSIXPipeProcess: @unchecked Sendable {
         if !reaped {
             _ = Darwin.kill(-snapshot.pid, SIGKILL)
             _ = Darwin.kill(snapshot.pid, SIGKILL)
-            _ = waitpid(snapshot.pid, &status, 0)
+            while true {
+                let res = waitpid(snapshot.pid, &status, 0)
+                if res < 0 && errno == EINTR {
+                    continue
+                }
+                break
+            }
         }
     }
 

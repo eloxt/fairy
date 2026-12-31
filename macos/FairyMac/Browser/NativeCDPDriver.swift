@@ -172,13 +172,19 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             )
         }
 
-        if let requestedEpoch = request.effectiveSessionEpoch,
-           requestedEpoch < sessionEpoch
-        {
+        if let requestedEpoch = request.effectiveSessionEpoch {
+            if requestedEpoch < sessionEpoch {
+                return .failure(
+                    for: request,
+                    code: "EPOCH_STALE",
+                    message: "Browser session epoch \(requestedEpoch) is stale (current epoch \(sessionEpoch)); human takeover occurred."
+                )
+            }
+        } else if sessionEpoch > 1 {
             return .failure(
                 for: request,
                 code: "EPOCH_STALE",
-                message: "Browser session epoch \(requestedEpoch) is stale (current epoch \(sessionEpoch)); human takeover occurred."
+                message: "Missing browser session_epoch while current session epoch is \(sessionEpoch); human takeover occurred."
             )
         }
 
@@ -371,9 +377,63 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             }
         }
 
+        // Auto-attach fail-closed handler for popups, iframes, and workers: enable Fetch interception
+        // BEFORE releasing paused execution; if Fetch.enable fails, close the target immediately.
+        await connRef.addEventHandler { [weak connRef] event in
+            guard event.method == "Target.attachedToTarget",
+                  let conn = connRef,
+                  let childSessionId = event.params["sessionId"]?.stringValue,
+                  !childSessionId.isEmpty
+            else { return }
+            let targetInfo = event.params["targetInfo"]
+            let targetId = targetInfo?["targetId"]?.stringValue ?? ""
+            let waitingForDebugger = event.params["waitingForDebugger"]?.boolValue ?? false
+
+            do {
+                _ = try await conn.send(
+                    method: "Fetch.enable",
+                    params: [
+                        "patterns": .array([
+                            .object([
+                                "urlPattern": .string("*"),
+                                "requestStage": .string("Request"),
+                            ])
+                        ])
+                    ],
+                    sessionId: childSessionId,
+                    timeoutSeconds: 5.0
+                )
+                if waitingForDebugger {
+                    _ = try? await conn.send(
+                        method: "Runtime.runIfWaitingForDebugger",
+                        sessionId: childSessionId,
+                        timeoutSeconds: 5.0
+                    )
+                }
+            } catch {
+                // Fail-closed: never resume a child target whose SSRF Fetch interception could not be armed.
+                if !targetId.isEmpty {
+                    _ = try? await conn.send(
+                        method: "Target.closeTarget",
+                        params: ["targetId": .string(targetId)],
+                        timeoutSeconds: 5.0
+                    )
+                }
+            }
+        }
+
         _ = try? await launched.connection.send(
             method: "Target.setDiscoverTargets",
             params: ["discover": .bool(true)],
+            timeoutSeconds: 10.0
+        )
+        _ = try await launched.connection.send(
+            method: "Target.setAutoAttach",
+            params: [
+                "autoAttach": .bool(true),
+                "waitForDebuggerOnStart": .bool(true),
+                "flatten": .bool(true),
+            ],
             timeoutSeconds: 10.0
         )
 
@@ -430,19 +490,29 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         _ = try? await conn.send(method: "DOM.enable", sessionId: sessionId, timeoutSeconds: 5.0)
         _ = try? await conn.send(method: "Accessibility.enable", sessionId: sessionId, timeoutSeconds: 5.0)
         _ = try? await conn.send(method: "Runtime.enable", sessionId: sessionId, timeoutSeconds: 5.0)
-        _ = try? await conn.send(
-            method: "Fetch.enable",
-            params: [
-                "patterns": .array([
-                    .object([
-                        "urlPattern": .string("*"),
-                        "requestStage": .string("Request"),
+        // Fail-closed: SSRF Fetch interception MUST be armed on every attached target before any navigation.
+        do {
+            _ = try await conn.send(
+                method: "Fetch.enable",
+                params: [
+                    "patterns": .array([
+                        .object([
+                            "urlPattern": .string("*"),
+                            "requestStage": .string("Request"),
+                        ])
                     ])
-                ])
-            ],
-            sessionId: sessionId,
-            timeoutSeconds: 5.0
-        )
+                ],
+                sessionId: sessionId,
+                timeoutSeconds: 5.0
+            )
+        } catch {
+            _ = try? await conn.send(
+                method: "Target.closeTarget",
+                params: ["targetId": .string(targetId)],
+                timeoutSeconds: 5.0
+            )
+            throw error
+        }
 
         let session = TabSession(
             targetId: targetId,
@@ -699,47 +769,67 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             )
         }
 
-        // Refuse automated typing into password / OTP / payment fields so credentials remain human-only.
-        let resolvedNode = try? await conn.send(
+        if target.isProtected {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to type into a protected field. Request human handoff instead."
+            )
+        }
+
+        // Fail-closed sensitivity check BEFORE focus: refuse automated typing into password / OTP / payment fields.
+        let resolvedNode = try await conn.send(
             method: "DOM.resolveNode",
             params: ["backendNodeId": .int(Int64(backendId))],
             sessionId: tab.sessionId,
             timeoutSeconds: 5.0
         )
-        let resolvedObjectId = resolvedNode?["object"]?["objectId"]?.stringValue
-        if let objectId = resolvedObjectId {
-            let sensitivityFn = """
-            function() {
-                const t = (this.type || '').toLowerCase();
-                if (t === 'password') return 'password';
-                const ac = (this.getAttribute && (this.getAttribute('autocomplete') || '') || '').toLowerCase();
-                const tokens = ac.split(/\\s+/).filter(Boolean);
-                const sensitive = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'];
-                for (const tok of tokens) {
-                    if (sensitive.includes(tok)) return tok;
-                }
-                return '';
+        guard let resolvedObjectId = resolvedNode["object"]?["objectId"]?.stringValue,
+              !resolvedObjectId.isEmpty
+        else {
+            return .failure(
+                for: request,
+                code: "sensitive_check_failed",
+                message: "Unable to resolve input element to verify field sensitivity."
+            )
+        }
+
+        let sensitivityFn = """
+        function() {
+            const t = (this.type || '').toLowerCase();
+            if (t === 'password') return 'password';
+            const ac = (this.getAttribute && (this.getAttribute('autocomplete') || '') || '').toLowerCase();
+            const tokens = ac.split(/\\s+/).filter(Boolean);
+            const sensitive = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'];
+            for (const tok of tokens) {
+                if (sensitive.includes(tok)) return tok;
             }
-            """
-            if let inspectResp = try? await conn.send(
-                method: "Runtime.callFunctionOn",
-                params: [
-                    "objectId": .string(objectId),
-                    "functionDeclaration": .string(sensitivityFn),
-                    "returnByValue": .bool(true),
-                ],
-                sessionId: tab.sessionId,
-                timeoutSeconds: 5.0
-            ),
-               let sensitiveKind = inspectResp["result"]?["value"]?.stringValue,
-               !sensitiveKind.isEmpty
-            {
-                return .failure(
-                    for: request,
-                    code: "sensitive_input_requires_human",
-                    message: "Refusing to type into a sensitive field (\(sensitiveKind)). Request human handoff instead."
-                )
-            }
+            return '';
+        }
+        """
+        let inspectResp = try await conn.send(
+            method: "Runtime.callFunctionOn",
+            params: [
+                "objectId": .string(resolvedObjectId),
+                "functionDeclaration": .string(sensitivityFn),
+                "returnByValue": .bool(true),
+            ],
+            sessionId: tab.sessionId,
+            timeoutSeconds: 5.0
+        )
+        guard let preSensitiveKind = inspectResp["result"]?["value"]?.stringValue else {
+            return .failure(
+                for: request,
+                code: "sensitive_check_failed",
+                message: "Unable to verify input element sensitivity before typing."
+            )
+        }
+        if !preSensitiveKind.isEmpty {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to type into a sensitive field (\(preSensitiveKind)). Request human handoff instead."
+            )
         }
 
         _ = try await conn.send(
@@ -749,11 +839,20 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             timeoutSeconds: 8.0
         )
 
-        if clear, let objectId = resolvedObjectId {
+        // Post-focus fail-closed check on document.activeElement to block <label for="pw"> focus-forwarding bypasses.
+        if let activeSensitive = try await checkActiveElementSensitivity(sessionId: tab.sessionId, conn: conn) {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to type into focused sensitive field (\(activeSensitive)). Request human handoff instead."
+            )
+        }
+
+        if clear {
             _ = try? await conn.send(
                 method: "Runtime.callFunctionOn",
                 params: [
-                    "objectId": .string(objectId),
+                    "objectId": .string(resolvedObjectId),
                     "functionDeclaration": .string("function(){ if ('value' in this) { this.value = ''; this.dispatchEvent(new Event('input', {bubbles:true})); } }"),
                 ],
                 sessionId: tab.sessionId,
@@ -786,22 +885,83 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         )
     }
 
+    private static let allowedSensitiveNavigationKeys: Set<String> = [
+        "escape",
+        "tab",
+        "shift+tab",
+    ]
+
+    private func checkActiveElementSensitivity(
+        sessionId: String,
+        conn: CDPPipeConnection
+    ) async throws -> String? {
+        let expr = """
+        (function() {
+            const el = document.activeElement;
+            if (!el) return '';
+            const t = (el.type || '').toLowerCase();
+            if (t === 'password') return 'password';
+            const ac = (el.getAttribute && (el.getAttribute('autocomplete') || '') || '').toLowerCase();
+            const tokens = ac.split(/\\s+/).filter(Boolean);
+            const sensitive = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'];
+            for (const tok of tokens) {
+                if (sensitive.includes(tok)) return tok;
+            }
+            return '';
+        })()
+        """
+        let eval = try await conn.send(
+            method: "Runtime.evaluate",
+            params: [
+                "expression": .string(expr),
+                "returnByValue": .bool(true),
+            ],
+            sessionId: sessionId,
+            timeoutSeconds: 5.0
+        )
+        guard let result = eval["result"]?["value"]?.stringValue else {
+            throw CDPError.invalidResponse("Failed to inspect document.activeElement sensitivity.")
+        }
+        return result.isEmpty ? nil : result
+    }
+
     private func executePressKey(request: WSToolInvokePayload, conn: CDPPipeConnection) async throws -> WSToolResultPayload {
         let tab = try await resolveTab(requestedTabID: request.arguments?["tab_id"]?.stringValue, conn: conn)
         let key = (request.arguments?["key"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else {
             return .failure(for: request, code: "invalid_arguments", message: "browser_press_key requires a non-empty 'key'.")
         }
+        let isAllowedNavKey = Self.allowedSensitiveNavigationKeys.contains(key.lowercased())
 
         if let ref = request.arguments?["ref"]?.stringValue,
            !ref.isEmpty,
-           let backendId = tab.refMap[ref]?.backendDOMNodeId
+           let target = tab.refMap[ref]
         {
-            _ = try? await conn.send(
-                method: "DOM.focus",
-                params: ["backendNodeId": .int(Int64(backendId))],
-                sessionId: tab.sessionId,
-                timeoutSeconds: 5.0
+            if target.isProtected && !isAllowedNavKey {
+                return .failure(
+                    for: request,
+                    code: "sensitive_input_requires_human",
+                    message: "Refusing to send key '\(key)' into a protected field. Request human handoff instead."
+                )
+            }
+            if let backendId = target.backendDOMNodeId {
+                _ = try? await conn.send(
+                    method: "DOM.focus",
+                    params: ["backendNodeId": .int(Int64(backendId))],
+                    sessionId: tab.sessionId,
+                    timeoutSeconds: 5.0
+                )
+            }
+        }
+
+        // Fail-closed activeElement sensitivity guard: only Escape / Tab / Shift+Tab are permitted on sensitive inputs.
+        if let activeSensitive = try await checkActiveElementSensitivity(sessionId: tab.sessionId, conn: conn),
+           !isAllowedNavKey
+        {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to send key '\(key)' into focused sensitive field (\(activeSensitive)). Request human handoff instead."
             )
         }
 
@@ -1029,15 +1189,26 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             } else {
                 targetURL = "about:blank"
             }
+            // Create blank tab first, attach & arm Fetch.enable fail-closed, then navigate to targetURL.
             let created = try await conn.send(
                 method: "Target.createTarget",
-                params: ["url": .string(targetURL)],
+                params: ["url": .string("about:blank")],
                 timeoutSeconds: 10.0
             )
             guard let targetId = created["targetId"]?.stringValue, !targetId.isEmpty else {
                 return .failure(for: request, code: "tab_create_failed", message: "Failed to create new browser tab.")
             }
-            let session = try await attachTarget(targetId: targetId, url: targetURL, title: "", conn: conn)
+            let session = try await attachTarget(targetId: targetId, url: "about:blank", title: "", conn: conn)
+            if targetURL != "about:blank" {
+                _ = try await conn.send(
+                    method: "Page.navigate",
+                    params: ["url": .string(targetURL)],
+                    sessionId: session.sessionId,
+                    timeoutSeconds: 25.0
+                )
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                _ = try await verifyCurrentTabURLOrBlank(sessionId: session.sessionId, conn: conn)
+            }
             return try await captureAndBuildSnapshotResult(
                 request: request,
                 tabID: session.targetId,
@@ -1161,28 +1332,47 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             }
         }
 
+        // Fail-closed: browser_upload_file MUST specify the approved site_origin.
+        guard let rawApprovedOrigin = request.arguments?["site_origin"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawApprovedOrigin.isEmpty
+        else {
+            return .failure(
+                for: request,
+                code: "origin_mismatch",
+                message: "browser_upload_file requires a non-empty approved site_origin."
+            )
+        }
+        let approvedOrigin = URL(string: rawApprovedOrigin).map(BrowserSSRFGuard.originString(for:))
+            ?? rawApprovedOrigin.lowercased()
+        guard !approvedOrigin.isEmpty else {
+            return .failure(
+                for: request,
+                code: "origin_mismatch",
+                message: "Invalid approved site_origin '\(rawApprovedOrigin)'."
+            )
+        }
+
         do {
             let conn = try await ensureConnected()
             let tab = try await resolveTab(requestedTabID: request.arguments?["tab_id"]?.stringValue, conn: conn)
 
-            // Re-verify live active tab URL against SSRF guard AND approved site_origin before touching DOM.
+            // Read authoritative browser-process URL via Page.getFrameTree / Target.getTargetInfo (not spoofable page JS)
+            // and re-verify against SSRF guard AND approved site_origin before touching DOM.
+            let authURL = await readAuthoritativeTabURL(targetId: tab.targetId, sessionId: tab.sessionId, conn: conn)
             let liveMeta = try await verifyCurrentTabURLOrBlank(sessionId: tab.sessionId, conn: conn)
-            let liveURL = liveMeta.url.isEmpty ? tab.url : liveMeta.url
+            let liveURL = !authURL.isEmpty ? authURL : (liveMeta.url.isEmpty ? tab.url : liveMeta.url)
+            if !liveURL.isEmpty && liveURL != "about:blank" {
+                _ = try await BrowserSSRFGuard.validateURLStringAsync(liveURL, resolveDNS: true, dnsResolver: dnsResolver)
+            }
             let liveOrigin = URL(string: liveURL).map(BrowserSSRFGuard.originString(for:)) ?? ""
-            if let rawApprovedOrigin = request.arguments?["site_origin"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !rawApprovedOrigin.isEmpty
-            {
-                let approvedOrigin = URL(string: rawApprovedOrigin).map(BrowserSSRFGuard.originString(for:))
-                    ?? rawApprovedOrigin.lowercased()
-                guard !liveOrigin.isEmpty,
-                      liveOrigin.lowercased() == approvedOrigin.lowercased()
-                else {
-                    return .failure(
-                        for: request,
-                        code: "origin_mismatch",
-                        message: "Active page origin '\(liveOrigin)' does not match approved upload origin '\(approvedOrigin)'."
-                    )
-                }
+            guard !liveOrigin.isEmpty,
+                  liveOrigin.lowercased() == approvedOrigin.lowercased()
+            else {
+                return .failure(
+                    for: request,
+                    code: "origin_mismatch",
+                    message: "Active page origin '\(liveOrigin)' does not match approved upload origin '\(approvedOrigin)'."
+                )
             }
 
             guard let target = tab.refMap[ref], let backendId = target.backendDOMNodeId else {
@@ -1288,6 +1478,34 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             ok: true,
             content: encodeJSONString(contentDict)
         )
+    }
+
+    private func readAuthoritativeTabURL(
+        targetId: String,
+        sessionId: String,
+        conn: CDPPipeConnection
+    ) async -> String {
+        if let tree = try? await conn.send(
+            method: "Page.getFrameTree",
+            sessionId: sessionId,
+            timeoutSeconds: 5.0
+        ),
+           let frameURL = tree["frameTree"]?["frame"]?["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !frameURL.isEmpty
+        {
+            return frameURL
+        }
+        if let info = try? await conn.send(
+            method: "Target.getTargetInfo",
+            params: ["targetId": .string(targetId)],
+            timeoutSeconds: 5.0
+        ),
+           let targetURL = info["targetInfo"]?["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !targetURL.isEmpty
+        {
+            return targetURL
+        }
+        return ""
     }
 
     private func verifyCurrentTabURLOrBlank(

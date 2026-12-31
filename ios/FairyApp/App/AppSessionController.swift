@@ -2171,16 +2171,18 @@ public final class AppSessionController: ObservableObject {
     public func decideBrowserHandoff(
         botID: String,
         handoffID: String,
-        resume: Bool
+        resume: Bool,
+        sessionEpoch: Int? = nil
     ) async -> String? {
         guard let client = apiClient else {
             return FairyL10n.string("session.error.not_connected", locale: resolvedBundleCode)
         }
         let expectedGen = sessionGeneration
+        let effectiveEpoch = sessionEpoch ?? ledgersByBotID[botID]?.browserHandoff(id: handoffID)?.sessionEpoch
         do {
             let resp: BrowserHandoffDecisionResponse
             if resume {
-                resp = try await client.resumeBrowserHandoff(id: handoffID)
+                resp = try await client.resumeBrowserHandoff(id: handoffID, sessionEpoch: effectiveEpoch)
             } else {
                 resp = try await client.cancelBrowserHandoff(id: handoffID)
             }

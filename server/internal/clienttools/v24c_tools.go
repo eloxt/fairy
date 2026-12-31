@@ -1028,6 +1028,18 @@ func (p *ClientToolProvider) executeApprovedV24CTool(
 	case "shell_exec":
 		res, err := p.execShellExec(ctx, approval.UserID, approval.BotID, runID, instanceID, approval.ID, approval.OperationID, callID, rawArgs, protocol.ClientPermissionTiered, onProgress)
 		return res, err, true
+	case "shell_kill":
+		res, err := p.execShellKill(ctx, agent.ExecutionContext{
+			UserID:           approval.UserID,
+			BotID:            approval.BotID,
+			RunID:            runID,
+			ClientInstanceID: instanceID,
+		}, llm.ToolCall{
+			ID:        callID,
+			Name:      approval.ToolName,
+			Arguments: rawArgs,
+		})
+		return res, err, true
 	}
 	return agent.ToolExecutionResult{}, nil, false
 }

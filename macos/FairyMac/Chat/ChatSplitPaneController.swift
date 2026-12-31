@@ -233,8 +233,13 @@ public final class ChatSplitPaneController: NSViewController {
             },
             onResumeBrowserHandoff: { [weak self] handoffID in
                 guard let self, let botID = self.activeBot?.id else { return }
+                let epoch = self.workspaceStore.threadStore.state(for: botID).ledger.browserHandoff(id: handoffID)?.sessionEpoch
                 Task { @MainActor in
-                    await self.workspaceStore.threadStore.resumeBrowserHandoff(botID: botID, handoffID: handoffID)
+                    await self.workspaceStore.threadStore.resumeBrowserHandoff(
+                        botID: botID,
+                        handoffID: handoffID,
+                        sessionEpoch: epoch
+                    )
                 }
             },
             onCancelBrowserHandoff: { [weak self] handoffID in

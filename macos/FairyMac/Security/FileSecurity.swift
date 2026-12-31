@@ -155,12 +155,15 @@ public enum FileSecurity {
         "bravesoftware",
         "safari",
         "firefox",
-        "arc",
     ]
 
     private static let blockedDirSegmentPairs: [(String, String)] = [
         ("google", "chrome"),
+        ("google", "chrome canary"),
         ("application support", "fairy"),
+        ("application support", "arc"),
+        ("application support", "vivaldi"),
+        ("application support", "chromium"),
     ]
 
     private static let blockedExactFiles: Set<String> = [

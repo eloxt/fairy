@@ -427,7 +427,7 @@ public actor ClientToolsDaemon {
     private var preCanceledCallIDs: [String: Date] = [:]
     private var preCanceledApprovalIDs: [String: Date] = [:]
     private var inFlightCallTasks: [String: Task<Void, Never>] = [:]
-    private var inFlightQRTasks: [String: Task<Void, Never>] = [:]
+    private var inFlightQRTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var approvalToCallID: [String: String] = [:]
 
     private var backoffWakeContinuation: CheckedContinuation<Bool, Never>?
@@ -1141,7 +1141,7 @@ public actor ClientToolsDaemon {
             await executor.cancelCall(callID: targetCallID, approvalID: cancelPayload.approvalID)
 
         case .browserQRRequest:
-            guard var qrReq = try? envelope.decodePayload(WSBrowserQRRequestPayload.self) else {
+            guard let qrReq = try? envelope.decodePayload(WSBrowserQRRequestPayload.self) else {
                 return
             }
             let effectiveRequestID = !qrReq.requestID.isEmpty ? qrReq.requestID : (envelope.callID ?? "")
@@ -1162,10 +1162,11 @@ public actor ClientToolsDaemon {
             )
 
             let executor = self.executor
+            let qrTaskToken = UUID()
             let qrTask = Task { [weak self] in
                 defer {
                     Task { [weak self] in
-                        await self?.finishInFlightQRTask(requestID: effectiveRequestID)
+                        await self?.finishInFlightQRTask(requestID: effectiveRequestID, token: qrTaskToken)
                     }
                 }
                 let timeoutNs = UInt64(clampedTimeoutMs) * 1_000_000
@@ -1216,7 +1217,7 @@ public actor ClientToolsDaemon {
                     connection: connection
                 )
             }
-            inFlightQRTasks[effectiveRequestID] = qrTask
+            inFlightQRTasks[effectiveRequestID] = (token: qrTaskToken, task: qrTask)
 
         case .hello, .capabilitiesUpdate, .heartbeat, .toolProgress, .toolResult, .browserSessionEvent, .browserQRResponse, .unknown:
             break
@@ -1353,8 +1354,10 @@ public actor ClientToolsDaemon {
         }
     }
 
-    private func finishInFlightQRTask(requestID: String) {
-        inFlightQRTasks.removeValue(forKey: requestID)
+    private func finishInFlightQRTask(requestID: String, token: UUID) {
+        if inFlightQRTasks[requestID]?.token == token {
+            inFlightQRTasks.removeValue(forKey: requestID)
+        }
     }
 
     private func recordPreCancelTombstone(callID: String, approvalID: String?) {
@@ -1418,13 +1421,13 @@ public actor ClientToolsDaemon {
         let tasks = Array(inFlightCallTasks.values)
         inFlightCallTasks.removeAll()
         approvalToCallID.removeAll()
-        let qrTasks = Array(inFlightQRTasks.values)
+        let qrEntries = Array(inFlightQRTasks.values)
         inFlightQRTasks.removeAll()
         for task in tasks {
             task.cancel()
         }
-        for task in qrTasks {
-            task.cancel()
+        for entry in qrEntries {
+            entry.task.cancel()
         }
     }
 

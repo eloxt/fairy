@@ -537,10 +537,12 @@ public struct QuickChatContentView: View {
                                 }
                             },
                             onResumeBrowserHandoff: { handoffID in
+                                let epoch = controller.workspaceStore.threadStore.state(for: botID).ledger.browserHandoff(id: handoffID)?.sessionEpoch
                                 Task {
                                     await controller.workspaceStore.threadStore.resumeBrowserHandoff(
                                         botID: botID,
-                                        handoffID: handoffID
+                                        handoffID: handoffID,
+                                        sessionEpoch: epoch
                                     )
                                 }
                             },

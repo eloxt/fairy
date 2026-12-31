@@ -399,6 +399,16 @@ public struct ThreadLedger: Sendable, Equatable {
         messagesByKey[key] = msg
     }
 
+    /// Looks up a `BrowserHandoffDTO` by ID across messages currently stored in the ledger.
+    public func browserHandoff(id: String) -> BrowserHandoffDTO? {
+        for msg in messagesByKey.values {
+            if let found = msg.browserHandoffs?.first(where: { $0.id == id }) {
+                return found
+            }
+        }
+        return nil
+    }
+
     /// Updates or inserts a `BrowserHandoffDTO` on its owning message, enforcing terminal monotonicity.
     public mutating func applyBrowserHandoffUpdate(_ handoff: BrowserHandoffDTO) {
         guard let key = findKey(messageID: handoff.messageID), var msg = messagesByKey[key] else {

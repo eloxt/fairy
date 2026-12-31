@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ const (
 	DefaultHeartbeatInterval = 45 * time.Second
 	DefaultPresenceTTL       = 90 * time.Second
 	DefaultCallResultTTL     = 90 * time.Second // 60-120s finite TTL per OPS-2 / arch §5.4
+	DefaultBrowserEpochTTL   = 24 * time.Hour   // Finite TTL for cross-replica browser session_epoch tracking (Valkey noeviction safe)
 	DefaultProgressThrottle  = 250 * time.Millisecond
 	DefaultWSReadLimitBytes  = 4 << 20 // 4 MiB
 	DefaultOutboundQueueSize = 64
@@ -315,6 +317,11 @@ func CallResultCacheKey(callID string) string {
 	return fmt.Sprintf("fairy:client:call:%s:res", callID)
 }
 
+// BrowserEpochCacheKey returns the finite-TTL StateCache key tracking monotonic browser session_epoch.
+func BrowserEpochCacheKey(userID, instanceID string) string {
+	return fmt.Sprintf("fairy:client:browser_epoch:%s:%s", userID, instanceID)
+}
+
 func scopedCallKey(userID, instanceID, callID string) string {
 	return userID + ":" + instanceID + ":" + callID
 }
@@ -335,24 +342,44 @@ func qrEventsChannel(userID, instanceID, requestID string) string {
 	return fmt.Sprintf("fairy:client:qr:%s:%s:%s:res", userID, instanceID, requestID)
 }
 
-// GetBrowserSessionEpoch returns the latest tracked monotonic browser session epoch for (userID, clientInstanceID).
+// GetBrowserSessionEpoch returns the latest tracked monotonic browser session epoch for (userID, clientInstanceID),
+// checking both local memory and the cross-replica finite-TTL StateCache.
 func (h *Hub) GetBrowserSessionEpoch(userID, clientInstanceID string) int {
 	if h == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
 		return 0
 	}
-	key := connMapKey(strings.TrimSpace(userID), strings.TrimSpace(clientInstanceID))
+	uid := strings.TrimSpace(userID)
+	iid := strings.TrimSpace(clientInstanceID)
+	key := connMapKey(uid, iid)
 	h.mu.RLock()
 	ep := h.browserEpochs[key]
 	h.mu.RUnlock()
+
+	if h.cache != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		raw, ok, err := h.cache.GetKV(ctx, BrowserEpochCacheKey(uid, iid))
+		cancel()
+		if err == nil && ok {
+			if cached, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && cached > ep {
+				ep = cached
+			}
+		}
+	}
 	return ep
 }
 
-// UpdateBrowserSessionEpoch monotonically advances the tracked browser session epoch for (userID, clientInstanceID).
+// UpdateBrowserSessionEpoch monotonically advances the tracked browser session epoch for (userID, clientInstanceID)
+// in local memory and in the cross-replica finite-TTL StateCache.
 func (h *Hub) UpdateBrowserSessionEpoch(userID, clientInstanceID string, epoch int) int {
 	if h == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
 		return 0
 	}
-	key := connMapKey(strings.TrimSpace(userID), strings.TrimSpace(clientInstanceID))
+	if epoch <= 0 {
+		return h.GetBrowserSessionEpoch(userID, clientInstanceID)
+	}
+	uid := strings.TrimSpace(userID)
+	iid := strings.TrimSpace(clientInstanceID)
+	key := connMapKey(uid, iid)
 	h.mu.Lock()
 	cur := h.browserEpochs[key]
 	if epoch > cur {
@@ -360,6 +387,27 @@ func (h *Hub) UpdateBrowserSessionEpoch(userID, clientInstanceID string, epoch i
 		cur = epoch
 	}
 	h.mu.Unlock()
+
+	if h.cache != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		cached := 0
+		if raw, ok, err := h.cache.GetKV(ctx, BrowserEpochCacheKey(uid, iid)); err == nil && ok {
+			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil {
+				cached = parsed
+			}
+		}
+		if cur > cached {
+			_ = h.cache.SetKV(ctx, BrowserEpochCacheKey(uid, iid), []byte(strconv.Itoa(cur)), DefaultBrowserEpochTTL)
+		} else if cached > cur {
+			cur = cached
+			h.mu.Lock()
+			if cached > h.browserEpochs[key] {
+				h.browserEpochs[key] = cached
+			}
+			h.mu.Unlock()
+		}
+		cancel()
+	}
 	return cur
 }
 
@@ -428,6 +476,29 @@ func (h *Hub) cancelLocalBrowserCalls(ctx context.Context, cc *clientConn, reaso
 		})
 	}
 	return len(targets)
+}
+
+func extractSessionEpochFromArgs(raw json.RawMessage) *int {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil
+	}
+	v, ok := obj["session_epoch"]
+	if !ok || v == nil {
+		return nil
+	}
+	switch n := v.(type) {
+	case float64:
+		ep := int(n)
+		return &ep
+	case int:
+		ep := n
+		return &ep
+	}
+	return nil
 }
 
 func injectSessionEpochIntoArgs(raw json.RawMessage, epoch int) json.RawMessage {
@@ -862,7 +933,14 @@ func (h *Hub) registerConn(cc *clientConn) {
 	h.mu.Lock()
 	prev := h.conns[key]
 	h.conns[key] = cc
+	// Fresh desktop connection resets its local browser session_epoch to 1; clear stale server-tracked epoch.
+	delete(h.browserEpochs, key)
 	h.mu.Unlock()
+	if h.cache != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = h.cache.DeleteKV(ctx, BrowserEpochCacheKey(cc.userID, cc.instanceID))
+		cancel()
+	}
 	if prev != nil && prev.id != cc.id {
 		prev.closeOnce.Do(func() { close(prev.doneCh) })
 		// P2-7: close replaced connection asynchronously with short timeout so half-open TCP
@@ -879,6 +957,7 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 	h.mu.Lock()
 	if cur, ok := h.conns[key]; ok && cur.id == cc.id {
 		delete(h.conns, key)
+		delete(h.browserEpochs, key)
 		isCurrent = true
 	}
 	// Collect any active remote calls on this connection to fail immediately.
@@ -908,7 +987,12 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 			deleted, delErr := h.cache.CompareAndDeleteKV(ctx, PresenceCacheKey(cc.userID, cc.instanceID), expectedRaw)
 			if delErr == nil && deleted {
 				_ = h.cache.RemoveSetMember(ctx, UserPresenceIndexKey(cc.userID), cc.instanceID)
+				_ = h.cache.DeleteKV(ctx, BrowserEpochCacheKey(cc.userID, cc.instanceID))
 			}
+			cancel()
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = h.cache.DeleteKV(ctx, BrowserEpochCacheKey(cc.userID, cc.instanceID))
 			cancel()
 		}
 	}
@@ -1563,15 +1647,13 @@ func (h *Hub) InvokeTool(
 		req.TimeoutMs = int(timeout.Milliseconds())
 	}
 	if IsBrowserTool(req.ToolName) {
-		tracked := h.GetBrowserSessionEpoch(userID, clientInstanceID)
-		if req.SessionEpoch == nil {
-			if tracked > 0 {
+		// Only backfill tracked epoch when the caller omitted session_epoch; NEVER overwrite an explicit
+		// smaller session_epoch upward so client-side EPOCH_STALE fencing remains intact.
+		if req.SessionEpoch == nil && extractSessionEpochFromArgs(req.Arguments) == nil {
+			if tracked := h.GetBrowserSessionEpoch(userID, clientInstanceID); tracked > 0 {
 				ep := tracked
 				req.SessionEpoch = &ep
 			}
-		} else if tracked > *req.SessionEpoch {
-			ep := tracked
-			req.SessionEpoch = &ep
 		}
 		if req.SessionEpoch != nil && *req.SessionEpoch > 0 {
 			req.Arguments = injectSessionEpochIntoArgs(req.Arguments, *req.SessionEpoch)

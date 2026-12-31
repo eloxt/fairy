@@ -80,6 +80,14 @@ public final class ReadOnlyWebViewFallback: BrowserDriverBackend, @unchecked Sen
         await core.evaluateNavigationPolicy(url: url, isMainFrame: isMainFrame)
     }
 
+    internal static var ssrfSubresourceBlockRulesJSONForTesting: String {
+        ReadOnlyWebViewCore.ssrfSubresourceBlockRulesJSON
+    }
+
+    internal static func compileSSRFContentRuleListForTesting() async throws -> WKContentRuleList {
+        try await ReadOnlyWebViewCore.compileSSRFContentRuleList()
+    }
+
     public nonisolated func terminateProcessGroupSynchronously(gracePeriod: TimeInterval = 0.2) {
         // WKWebView is in-process / XPC-managed by WebKit with no spawned POSIX process group.
     }
@@ -113,20 +121,48 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
     private var lastURL: String = ""
     private var sessionEpoch: Int = 1
 
-    private static let ssrfSubresourceBlockRulesJSON = #"""
+    /// WebKit Content Blocker rules for blocking private/loopback/link-local/CGNAT/file subresources.
+    /// Strictly conforms to WebKit's Content Blocker regex subset: ZERO `|` alternations and ZERO `{n}` quantifiers.
+    /// All IPv6 patterns are bracket-anchored (`\\[`) so public domains like `fc00.org` and `fe80.com` are never blocked.
+    nonisolated static let ssrfSubresourceBlockRulesJSON = #"""
     [
-      {
-        "trigger": { "url-filter": "^file:" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": "^https?://(localhost|127\\.[0-9]+\\.[0-9]+\\.[0-9]+|0\\.0\\.0\\.0|\\[::1?\\]|10\\.[0-9]+\\.[0-9]+\\.[0-9]+|192\\.168\\.[0-9]+\\.[0-9]+|169\\.254\\.[0-9]+\\.[0-9]+|172\\.(1[6-9]|2[0-9]|3[0-1])\\.[0-9]+\\.[0-9]+|100\\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\\.[0-9]+\\.[0-9]+|[^/]*\\.(local|internal|localhost))(:[0-9]+)?(/|$)" },
-        "action": { "type": "block" }
-      },
-      {
-        "trigger": { "url-filter": "^https?://\\[?(fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe[89ab][0-9a-f]|fec[0-9a-f]|ff[0-9a-f]{2}|::ffff:|64:ff9b:|2002:|2001:0?:)" },
-        "action": { "type": "block" }
-      }
+      { "trigger": { "url-filter": "^file:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://localhost[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://localhost$" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://[^/?#]*\\.localhost[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://[^/?#]*\\.local[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://[^/?#]*\\.internal[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://[^/?#]*\\.localdomain[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://ip6-localhost[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://ip6-loopback[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://metadata\\.goog[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://instance-data[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://metadata[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://0\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://127\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://10\\.[0-9]+\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://169\\.254\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://192\\.168\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://172\\.1[6-9]\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://172\\.2[0-9]\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://172\\.3[0-1]\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://100\\.6[4-9]\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://100\\.[7-9][0-9]\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://100\\.1[0-1][0-9]\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://100\\.12[0-7]\\.[0-9]+\\.[0-9]+[:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[::\\][:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[::1\\][:/?#]" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[::ffff:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[::[0-9]+\\." }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[0*:0*:0*:0*:0*:0*:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[fc[0-9a-f][0-9a-f]:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[fd[0-9a-f][0-9a-f]:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[fe[89ab][0-9a-f]:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[fe[cdef][0-9a-f]:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[ff[0-9a-f][0-9a-f]:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[64:ff9b:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[2002:" }, "action": { "type": "block" } },
+      { "trigger": { "url-filter": "^https?://\\[2001:0*:" }, "action": { "type": "block" } }
     ]
     """#
 
@@ -153,21 +189,27 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
         lastURL = ""
     }
 
-    private func ensureWebView() async -> WKWebView {
+    private func ensureWebView() async throws -> WKWebView {
         if let existing = webView {
             return existing
         }
+        // Fail-closed: compile SSRF content blocker rule list BEFORE creating any WKWebView.
+        if compiledSSRFContentRuleList == nil {
+            compiledSSRFContentRuleList = try await Self.compileSSRFContentRuleList()
+        }
+        guard let ruleList = compiledSSRFContentRuleList else {
+            throw NSError(
+                domain: "ReadOnlyWebViewFallback",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to initialize read-only web SSRF protection rules."]
+            )
+        }
+
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.isFraudulentWebsiteWarningEnabled = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-
-        if compiledSSRFContentRuleList == nil {
-            compiledSSRFContentRuleList = await compileSSRFContentRuleList()
-        }
-        if let ruleList = compiledSSRFContentRuleList {
-            config.userContentController.add(ruleList)
-        }
+        config.userContentController.add(ruleList)
 
         let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 860), configuration: config)
         view.navigationDelegate = self
@@ -175,25 +217,41 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
         return view
     }
 
-    private func compileSSRFContentRuleList() async -> WKContentRuleList? {
-        await withCheckedContinuation { cont in
+    static func compileSSRFContentRuleList() async throws -> WKContentRuleList {
+        try await withCheckedThrowingContinuation { cont in
             WKContentRuleListStore.default().compileContentRuleList(
-                forIdentifier: "com.eloxt.fairy.readonly.ssrf.v1",
+                forIdentifier: "com.eloxt.fairy.readonly.ssrf.v2",
                 encodedContentRuleList: Self.ssrfSubresourceBlockRulesJSON
-            ) { list, _ in
-                cont.resume(returning: list)
+            ) { list, error in
+                if let error {
+                    cont.resume(throwing: error)
+                } else if let list {
+                    cont.resume(returning: list)
+                } else {
+                    cont.resume(throwing: NSError(
+                        domain: "ReadOnlyWebViewFallback",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "WebKit returned nil SSRF content rule list."]
+                    ))
+                }
             }
         }
     }
 
     func executeReadOnly(_ request: WSToolInvokePayload) async -> WSToolResultPayload {
-        if let requestedEpoch = request.effectiveSessionEpoch,
-           requestedEpoch < sessionEpoch
-        {
+        if let requestedEpoch = request.effectiveSessionEpoch {
+            if requestedEpoch < sessionEpoch {
+                return .failure(
+                    for: request,
+                    code: "EPOCH_STALE",
+                    message: "Browser session epoch \(requestedEpoch) is stale (current epoch \(sessionEpoch)); human takeover occurred."
+                )
+            }
+        } else if sessionEpoch > 1 {
             return .failure(
                 for: request,
                 code: "EPOCH_STALE",
-                message: "Browser session epoch \(requestedEpoch) is stale (current epoch \(sessionEpoch)); human takeover occurred."
+                message: "Missing browser session_epoch while current session epoch is \(sessionEpoch); human takeover occurred."
             )
         }
 
@@ -203,7 +261,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
             case "browser_navigate":
                 let rawURL = request.arguments?["url"]?.stringValue ?? ""
                 let safeURL = try await BrowserSSRFGuard.validateURLStringAsync(rawURL, resolveDNS: true, dnsResolver: dnsResolver)
-                let view = await ensureWebView()
+                let view = try await ensureWebView()
                 try await load(url: safeURL, in: view)
                 lastURL = view.url?.absoluteString ?? safeURL.absoluteString
                 return try await buildSnapshotResult(
@@ -215,7 +273,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                 )
 
             case "browser_snapshot":
-                let view = await ensureWebView()
+                let view = try await ensureWebView()
                 let maxLines = request.arguments?["max_lines"]?.intValue ?? BrowserAXSnapshotBuilder.defaultMaxLines
                 let startLine = request.arguments?["start_line"]?.intValue ?? 1
                 let interactiveOnly = request.arguments?["interactive_only"]?.boolValue ?? false
@@ -228,7 +286,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                 )
 
             case "browser_screenshot":
-                let view = await ensureWebView()
+                let view = try await ensureWebView()
                 let snapConfig = WKSnapshotConfiguration()
                 snapConfig.rect = view.bounds
                 let image = try await view.takeSnapshot(configuration: snapConfig)
@@ -265,7 +323,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
                 )
 
             case "browser_scroll":
-                let view = await ensureWebView()
+                let view = try await ensureWebView()
                 let direction = (request.arguments?["direction"]?.stringValue ?? "down").lowercased()
                 let amount = max(50, min(4000, Int(request.arguments?["amount"]?.intValue ?? 600)))
                 var dx = 0

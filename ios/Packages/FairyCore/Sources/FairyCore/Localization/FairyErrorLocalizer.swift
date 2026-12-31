@@ -49,14 +49,11 @@ public enum FairyErrorLocalizer {
         let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
         let trimmedRaw = rawMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        if FairyAPIError.isBrowserEpochStale(code: code, message: trimmedRaw) {
+            return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
+        }
+
         if let code {
-            if code.rawValue.uppercased() == "EPOCH_STALE" {
-                return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
-            }
-            if let message = trimmedRaw,
-               message.uppercased().contains("EPOCH_STALE") {
-                return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
-            }
             if contextPassthroughCodes.contains(code),
                let message = trimmedRaw,
                !message.isEmpty,
@@ -87,6 +84,9 @@ public enum FairyErrorLocalizer {
     /// Localizes a structured `FairyAPIError`.
     public static func localize(_ error: FairyAPIError, locale: String? = nil) -> String {
         let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
+        if error.isBrowserEpochStale {
+            return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
+        }
         switch error {
         case .invalidServerURL:
             return FairyL10n.string("error.invalid_server_url", locale: bundleCode)

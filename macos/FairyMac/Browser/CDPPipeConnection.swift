@@ -184,6 +184,7 @@ public actor CDPPipeConnection {
     private var isClosed: Bool = false
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var eventHandlers: [UUID: EventHandler] = [:]
+    private var activeEventTasks: [UUID: Task<Void, Never>] = [:]
     private var readLoopTask: Task<Void, Never>?
     private let autoDismissDialogs: Bool
 
@@ -295,6 +296,12 @@ public actor CDPPipeConnection {
         readLoopTask = nil
         task?.cancel()
 
+        let spawned = activeEventTasks
+        activeEventTasks.removeAll()
+        for (_, eventTask) in spawned {
+            eventTask.cancel()
+        }
+
         let waiting = pending
         pending.removeAll()
         for (_, cont) in waiting {
@@ -344,6 +351,12 @@ public actor CDPPipeConnection {
         readLoopTask = nil
         task?.cancel()
 
+        let spawned = activeEventTasks
+        activeEventTasks.removeAll()
+        for (_, eventTask) in spawned {
+            eventTask.cancel()
+        }
+
         let waiting = pending
         pending.removeAll()
         for (_, cont) in waiting {
@@ -386,7 +399,7 @@ public actor CDPPipeConnection {
             if autoDismissDialogs && method == "Page.javascriptDialogOpening" {
                 let dialogType = params["type"]?.stringValue ?? "alert"
                 let accept = (dialogType == "alert")
-                Task { [weak self] in
+                spawnTrackedEventTask { [weak self] in
                     _ = try? await self?.send(
                         method: "Page.handleJavaScriptDialog",
                         params: ["accept": .bool(accept)],
@@ -399,12 +412,31 @@ public actor CDPPipeConnection {
             let handlers = Array(eventHandlers.values)
             for handler in handlers {
                 // Dispatch event handlers asynchronously so handlers can safely invoke CDP commands
-                // (e.g., Fetch.continueRequest / Fetch.failRequest) without deadlocking runReadLoop.
-                Task {
+                // (e.g., Fetch.continueRequest / Fetch.failRequest) without deadlocking runReadLoop,
+                // while tracking every spawned Task so close() cancels all in-flight handlers cleanly.
+                spawnTrackedEventTask {
                     await handler(event)
                 }
             }
         }
+    }
+
+    private func spawnTrackedEventTask(_ operation: @escaping @Sendable () async -> Void) {
+        guard !isClosed else { return }
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            defer {
+                Task { [weak self] in
+                    await self?.removeTrackedEventTask(id: taskID)
+                }
+            }
+            await operation()
+        }
+        activeEventTasks[taskID] = task
+    }
+
+    private func removeTrackedEventTask(id: UUID) {
+        activeEventTasks.removeValue(forKey: id)
     }
 
     private func failPending(id: Int, error: Error) {

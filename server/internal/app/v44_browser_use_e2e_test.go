@@ -251,6 +251,33 @@ func TestV44_E2E_BrowserTools_ReadOnlyFallback_SSRF_AndRuntimeConfig(t *testing.
 	if wsInvocations.Load() != 0 {
 		t.Fatalf("expected 0 WS tool invocations for blocked readonly/SSRF calls, got %d", wsInvocations.Load())
 	}
+
+	// Verify persisted ToolTraceDTO carries structured error_code="BROWSER_READONLY_FALLBACK"
+	// and natural-language summary (no raw error code leaked to user-facing text).
+	mResp, mRaw := env.doJSON(t, http.MethodGet, "/v1/bots/"+bot.ID+"/messages?limit=20", token, nil)
+	if mResp.StatusCode != http.StatusOK {
+		t.Fatalf("list messages status=%d body=%s", mResp.StatusCode, string(mRaw))
+	}
+	msgPage := decodeEnvelope[struct {
+		Messages []protocol.MessageDTO `json:"messages"`
+	}](t, mRaw).Data
+	foundReadOnlyTrace := false
+	for _, msg := range msgPage.Messages {
+		for _, tr := range msg.ToolTraces {
+			if tr.ToolName == "browser_click" && tr.ErrorCode == "BROWSER_READONLY_FALLBACK" {
+				foundReadOnlyTrace = true
+				if tr.CapsuleMode != "receipt" {
+					t.Fatalf("expected receipt capsule_mode on readonly fallback trace, got %+v", tr)
+				}
+				if strings.Contains(tr.Summary, "BROWSER_READONLY_FALLBACK") || strings.TrimSpace(tr.Summary) == "" {
+					t.Fatalf("expected natural-language summary without raw error code, got %q", tr.Summary)
+				}
+			}
+		}
+	}
+	if !foundReadOnlyTrace {
+		t.Fatalf("expected persisted ToolTraceDTO with error_code=BROWSER_READONLY_FALLBACK, got messages=%s", string(mRaw))
+	}
 }
 
 func TestV44_E2E_TaintGuard_AllowAll_VerbalBlock_AndUploadRedaction(t *testing.T) {
@@ -733,6 +760,18 @@ func TestV44_E2E_BrowserHandoff_QR_Resume_DesktopEvents_AndExpiry(t *testing.T) 
 	idorResResp, _ := env.doJSON(t, http.MethodPost, "/v1/browser-handoffs/"+h1.ID+"/resume", otherToken, protocol.BrowserHandoffResumeRequest{})
 	if idorResResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for cross-user resume, got %d", idorResResp.StatusCode)
+	}
+
+	// Optimistic lock guard: omitted SessionEpoch (nil) when waiting_human has session_epoch > 0
+	// MUST return 409 Conflict with latest handoff!
+	omittedResp, omittedRaw := env.doJSON(t, http.MethodPost, "/v1/browser-handoffs/"+h1.ID+"/resume", token, protocol.BrowserHandoffResumeRequest{
+		CurrentURL: "https://app.example.com/dashboard",
+	})
+	if omittedResp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on omitted session_epoch, got status=%d body=%s", omittedResp.StatusCode, string(omittedRaw))
+	}
+	if !strings.Contains(string(omittedRaw), `"session_epoch":1`) || !strings.Contains(string(omittedRaw), `"waiting_human"`) {
+		t.Fatalf("expected latest handoff in 409 Conflict response for omitted session_epoch, got %s", string(omittedRaw))
 	}
 
 	// Optimistic lock guard: stale/mismatched SessionEpoch MUST return 409 Conflict with latest handoff!

@@ -1293,6 +1293,159 @@
         }
       }
     },
+    "browser.runtime.error.checksum_mismatch": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloaded package failed safety verification. Please try downloading again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下载的组件安全校验未通过，请重试下载。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.checksum_missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Missing verification data for the browser component. Installation stopped."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少有效的组件安全校验信息，已停止安装。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.config_unavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to load browser component settings. Please try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法获取内置组件配置，请稍后重试。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.download_failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to download the browser component. Check your network and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置组件下载失败，请检查网络后重试。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.extract_failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to unpack or verify the browser component. Please try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置组件解压或校验失败，请重试下载。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.invalid_path": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid installation path for the browser component."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组件安装路径无效，已取消安装。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.invalid_version": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid browser component version. Unable to install."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "组件版本信息无效，无法继续安装。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.no_source": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No download source is currently available. Please try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前暂无可用的组件下载地址，请稍后重试。"
+          }
+        }
+      }
+    },
+    "browser.runtime.error.verify_failed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The installed browser component could not be verified. Please download it again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已安装的浏览器组件未能通过验证，请重新下载。"
+          }
+        }
+      }
+    },
     "browser.settings.cancel_download": {
       "extractionState": "manual",
       "localizations": {

@@ -20,20 +20,10 @@ public struct BrowserRuntimeInstallGuideCardView: View {
     }
 
     public static func shouldDisplay(for message: MessageDTO) -> Bool {
-        if message.content.contains(ReadOnlyWebViewFallback.readOnlyErrorCode) {
-            return true
+        guard let traces = message.toolTraces else {
+            return false
         }
-        if let traces = message.toolTraces {
-            for trace in traces {
-                if let summary = trace.summary, summary.contains(ReadOnlyWebViewFallback.readOnlyErrorCode) {
-                    return true
-                }
-                if let output = trace.outputPreview, output.contains(ReadOnlyWebViewFallback.readOnlyErrorCode) {
-                    return true
-                }
-            }
-        }
-        return false
+        return traces.contains { $0.errorCode == ReadOnlyWebViewFallback.readOnlyErrorCode }
     }
 
     public var body: some View {
@@ -164,7 +154,7 @@ public struct BrowserRuntimeInstallGuideCardView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(FairyTheme.semanticWarning)
                         .padding(.top, 1)
-                    Text(message.isEmpty ? l10n.localized("browser.settings.status.failed") : message)
+                    Text(localizedRuntimeError(message))
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -217,6 +207,20 @@ public struct BrowserRuntimeInstallGuideCardView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
             .background(bg, in: Capsule())
+    }
+
+    private func localizedRuntimeError(_ message: String) -> String {
+        Self.localizedRuntimeError(message, l10n: l10n)
+    }
+
+    internal static func localizedRuntimeError(_ message: String, l10n: LanguageCoordinator) -> String {
+        if message.isEmpty {
+            return l10n.localized("browser.settings.status.failed")
+        }
+        if FairyL10nCatalog.lookup(message, bundleCode: l10n.resolvedBundleCode) != nil {
+            return l10n.localized(message)
+        }
+        return message
     }
 
     private func formatDownloadProgress(progress: Double, downloaded: Int64, total: Int64) -> String {

@@ -656,10 +656,11 @@ public final class ThreadStore {
             thread.bumpVersion()
         }
         guard let client = try? session.activeAPIClient() else { return }
+        let effectiveEpoch = sessionEpoch ?? thread.ledger.browserHandoff(id: handoffID)?.sessionEpoch
         do {
             let resp = try await client.resumeBrowserHandoff(
                 id: handoffID,
-                sessionEpoch: sessionEpoch,
+                sessionEpoch: effectiveEpoch,
                 currentURL: currentURL,
                 clientInstanceID: clientInstanceID
             )

@@ -139,7 +139,11 @@ func (m *MemoryStore) ResumeBrowserHandoff(_ context.Context, userID, handoffID 
 		m.state.browserHandoffs[id] = h
 		return cloneBrowserHandoff(h), false, nil
 	}
-	if expectedEpoch != nil && h.SessionEpoch != *expectedEpoch {
+	if expectedEpoch == nil {
+		if h.SessionEpoch > 0 {
+			return cloneBrowserHandoff(h), false, ErrConflict
+		}
+	} else if h.SessionEpoch != *expectedEpoch {
 		return cloneBrowserHandoff(h), false, ErrConflict
 	}
 	h.Status = protocol.BrowserHandoffResumed

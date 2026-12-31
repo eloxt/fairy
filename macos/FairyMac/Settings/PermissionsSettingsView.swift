@@ -474,7 +474,7 @@ internal struct BrowserPermissionsSectionView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(FairyTheme.semanticWarning)
                         .padding(.top, 1)
-                    Text(message.isEmpty ? l10n.localized("browser.settings.status.failed") : message)
+                    Text(localizedRuntimeError(message))
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -490,6 +490,16 @@ internal struct BrowserPermissionsSectionView: View {
                 .tint(FairyTheme.accentPrimary)
             }
         }
+    }
+
+    private func localizedRuntimeError(_ message: String) -> String {
+        if message.isEmpty {
+            return l10n.localized("browser.settings.status.failed")
+        }
+        if FairyL10nCatalog.lookup(message, bundleCode: l10n.resolvedBundleCode) != nil {
+            return l10n.localized(message)
+        }
+        return message
     }
 
     private var browserRuntimeStatusPill: some View {

@@ -35,6 +35,7 @@ func TestV44BrowserHandoffsSQLContracts(t *testing.T) {
 		"status = 'resumed'",
 		"session_epoch = session_epoch + 1",
 		"session_epoch = $3",
+		"AND session_epoch = 0",
 		"status = 'waiting_human'",
 		"expires_at > $5",
 		"expires_at <= $3",
@@ -186,11 +187,16 @@ func TestMemoryStore_BrowserHandoffLifecycleAndCascade(t *testing.T) {
 		t.Fatalf("unexpected DTO: %+v", dto)
 	}
 
-	// Optimistic lock guard: stale/mismatched expectedEpoch returns ErrConflict with latest row.
+	// Optimistic lock guard: stale/mismatched expectedEpoch OR omitted expectedEpoch (nil) when session_epoch > 0
+	// returns ErrConflict with latest row.
 	staleEp := 1
 	conflictRow, conflictTrans, conflictErr := st.ResumeBrowserHandoff(ctx, user.ID, hA.ID, &staleEp, nil, now.Add(30*time.Second))
 	if conflictErr != ErrConflict || conflictTrans || conflictRow.SessionEpoch != 2 || conflictRow.Status != protocol.BrowserHandoffWaitingHuman {
 		t.Fatalf("expected ErrConflict with latest waiting row (epoch=2), got trans=%v err=%v row=%+v", conflictTrans, conflictErr, conflictRow)
+	}
+	nilConflictRow, nilConflictTrans, nilConflictErr := st.ResumeBrowserHandoff(ctx, user.ID, hA.ID, nil, nil, now.Add(35*time.Second))
+	if nilConflictErr != ErrConflict || nilConflictTrans || nilConflictRow.SessionEpoch != 2 || nilConflictRow.Status != protocol.BrowserHandoffWaitingHuman {
+		t.Fatalf("expected ErrConflict when expectedEpoch is nil on epoch=2 row, got trans=%v err=%v row=%+v", nilConflictTrans, nilConflictErr, nilConflictRow)
 	}
 
 	// Batch bump waiting handoffs by (userID, clientInstanceID) advances waiting row from 2 -> 4.

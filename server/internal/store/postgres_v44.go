@@ -227,6 +227,7 @@ func (s *PostgresStore) ResumeBrowserHandoff(ctx context.Context, userID, handof
 			  AND user_id = $2::uuid
 			  AND status = 'waiting_human'
 			  AND expires_at > $4
+			  AND session_epoch = 0
 			RETURNING `+browserHandoffCols,
 			handoffID, userID, runPtr, now,
 		)
@@ -263,7 +264,8 @@ func (s *PostgresStore) ResumeBrowserHandoff(ctx context.Context, userID, handof
 	if curErr != nil {
 		return BrowserHandoff{}, false, curErr
 	}
-	if current.Status == protocol.BrowserHandoffWaitingHuman && expectedEpoch != nil && current.SessionEpoch != *expectedEpoch {
+	if current.Status == protocol.BrowserHandoffWaitingHuman &&
+		((expectedEpoch == nil && current.SessionEpoch > 0) || (expectedEpoch != nil && current.SessionEpoch != *expectedEpoch)) {
 		return current, false, ErrConflict
 	}
 	return current, false, nil

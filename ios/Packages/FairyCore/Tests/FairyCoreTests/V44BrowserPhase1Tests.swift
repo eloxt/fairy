@@ -562,7 +562,7 @@ struct V44BrowserPhase1Tests {
             #expect(conflictHandoff.status == .cancelled)
         }
 
-        // 11. EPOCH_STALE error detection & bilingual localization
+        // 11. EPOCH_STALE error detection & bilingual localization (both FairyAPIError & raw localize(code:status:rawMessage:))
         let epochErr = FairyAPIError.httpError(
             statusCode: 409,
             apiError: APIErrorDTO(code: FairyErrorCode(rawValue: "EPOCH_STALE"), message: "Browser session epoch mismatch")
@@ -574,5 +574,54 @@ struct V44BrowserPhase1Tests {
         #expect(!zhEpochMsg.isEmpty)
         #expect(enEpochMsg == FairyL10n.string("browser.handoff.epoch_stale", locale: "en"))
         #expect(zhEpochMsg == FairyL10n.string("browser.handoff.epoch_stale", locale: "zh-Hans"))
+
+        #expect(
+            FairyErrorLocalizer.localize(code: FairyErrorCode(rawValue: "CONFLICT"), status: 409, rawMessage: "会话状态已更新，请刷新", locale: "en")
+                == FairyL10n.string("browser.handoff.epoch_stale", locale: "en")
+        )
+        #expect(
+            FairyErrorLocalizer.localize(code: FairyErrorCode(rawValue: "CONFLICT"), status: 409, rawMessage: "browser session epoch changed", locale: "zh-Hans")
+                == FairyL10n.string("browser.handoff.epoch_stale", locale: "zh-Hans")
+        )
+
+        // 12. ToolTraceDTO decodes Go structured error_code="BROWSER_READONLY_FALLBACK" without leaking raw code into summary
+        let goReadOnlyTraceJSON = """
+        {
+          "call_id": "bc_ro_1",
+          "tool_name": "browser_click",
+          "source_key": "client:browser",
+          "risk_level": "L2_WRITE",
+          "capsule_mode": "receipt",
+          "action_label": "只读网页模式",
+          "succeeded": false,
+          "error_code": "BROWSER_READONLY_FALLBACK",
+          "summary": "当前仅支持只读网页浏览",
+          "duration_ms": 0
+        }
+        """
+        let decodedTrace = try FairyJSON.decoder.decode(ToolTraceDTO.self, from: Data(goReadOnlyTraceJSON.utf8))
+        #expect(decodedTrace.errorCode == "BROWSER_READONLY_FALLBACK")
+        #expect(decodedTrace.capsuleMode == "receipt")
+        #expect(decodedTrace.summary == "当前仅支持只读网页浏览")
+
+        // 13. All 9 browser.runtime.error.* keys exist in both EN & ZH with 0 EN Han and 0 technical jargon
+        let runtimeErrorKeys = [
+            "browser.runtime.error.config_unavailable",
+            "browser.runtime.error.invalid_version",
+            "browser.runtime.error.no_source",
+            "browser.runtime.error.checksum_missing",
+            "browser.runtime.error.download_failed",
+            "browser.runtime.error.checksum_mismatch",
+            "browser.runtime.error.extract_failed",
+            "browser.runtime.error.invalid_path",
+            "browser.runtime.error.verify_failed"
+        ]
+        for key in runtimeErrorKeys {
+            let zhVal = try #require(FairyL10nCatalog.zhHans[key])
+            let enVal = try #require(FairyL10nCatalog.en[key])
+            #expect(!zhVal.isEmpty)
+            #expect(!enVal.isEmpty)
+            #expect(!FairyL10n.containsHan(enVal))
+        }
     }
 }

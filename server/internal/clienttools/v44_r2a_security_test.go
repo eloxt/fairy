@@ -280,8 +280,11 @@ func TestBrowserTools_ErrorBranchesFencedAndTainted_AndReadOnlyApprovedUploadBlo
 		ToolName:         "browser_upload_file",
 		ClientInstanceID: "desk-err",
 	}, json.RawMessage(`{"ref":"e9","files":["docs/report.pdf"],"site_origin":"https://upload.example"}`), nil)
-	if apprErr != nil || !apprRes.IsError || !strings.Contains(apprRes.Content, BrowserReadOnlyErrorCode) {
+	if apprErr != nil || !apprRes.IsError || apprRes.ErrorCode != BrowserReadOnlyErrorCode || !strings.Contains(apprRes.Content, BrowserReadOnlyErrorCode) {
 		t.Fatalf("expected BROWSER_READONLY_FALLBACK hard block on approved upload, got res=%+v err=%v", apprRes, apprErr)
+	}
+	if strings.Contains(apprRes.Summary, BrowserReadOnlyErrorCode) {
+		t.Fatalf("expected natural-language summary without raw error code, got %q", apprRes.Summary)
 	}
 	if invokeCount.Load() != beforeCount {
 		t.Fatalf("expected 0 WS dispatches for blocked readonly_fallback upload, got %d", invokeCount.Load()-beforeCount)
@@ -406,5 +409,157 @@ func TestHub_SessionEpochPropagationAndEpochBumpedInFlightCancel(t *testing.T) {
 
 	if got := hub.GetBrowserSessionEpoch(user.ID, "desk-ep"); got != 4 {
 		t.Fatalf("expected hub tracked epoch updated to 4, got %d", got)
+	}
+}
+
+func TestR3_HubEpochLifecycle_ExplicitSmallerPreserved_AndApprovedShellKill(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	authSvc, user, tok := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	hub := NewHub(authSvc, bus, cache, HubOptions{})
+	peerHub := NewHub(authSvc, bus, cache, HubOptions{})
+
+	mux := http.NewServeMux()
+	hub.RegisterRoutes(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	botA, err := st.CreateBot(ctx, store.Bot{UserID: user.ID, Name: "BotA", AllowClientTools: true})
+	if err != nil {
+		t.Fatalf("CreateBot A: %v", err)
+	}
+	botB, err := st.CreateBot(ctx, store.Bot{UserID: user.ID, Name: "BotB", AllowClientTools: true})
+	if err != nil {
+		t.Fatalf("CreateBot B: %v", err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/client-tools/ws"
+	dialClient := func() *websocket.Conn {
+		c, _, dErr := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Authorization":                      []string{"Bearer " + tok},
+				protocol.HeaderFairyClientInstanceID: []string{"desk-r3"},
+			},
+		})
+		if dErr != nil {
+			t.Fatalf("dial ws: %v", dErr)
+		}
+		helloRaw, _ := json.Marshal(protocol.WSClientEnvelope{
+			Type:    protocol.WSMsgHello,
+			Payload: json.RawMessage(`{"capabilities":{"platform":"macos","shell_exec":true,"authorized_dir_count":1,"browser_automation":true,"browser_mode":"system_chromium"}}`),
+		})
+		if wErr := c.Write(ctx, websocket.MessageText, helloRaw); wErr != nil {
+			t.Fatalf("write hello: %v", wErr)
+		}
+		_, _, _ = c.Read(ctx) // hello_ack
+		return c
+	}
+
+	conn1 := dialClient()
+	invokedCh := make(chan protocol.WSToolInvokePayload, 4)
+	go func() {
+		for {
+			_, data, rErr := conn1.Read(context.Background())
+			if rErr != nil {
+				return
+			}
+			var env protocol.WSClientEnvelope
+			if json.Unmarshal(data, &env) != nil || env.Type != protocol.WSMsgToolInvoke {
+				continue
+			}
+			var inv protocol.WSToolInvokePayload
+			_ = json.Unmarshal(env.Payload, &inv)
+			invokedCh <- inv
+			resPayload, _ := json.Marshal(protocol.WSToolResultPayload{
+				CallID:   inv.CallID,
+				ToolName: inv.ToolName,
+				OK:       true,
+				Content:  `{"ok":true}`,
+			})
+			out, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, CallID: inv.CallID, Payload: resPayload})
+			_ = conn1.Write(context.Background(), websocket.MessageText, out)
+		}
+	}()
+
+	// 1. UpdateBrowserSessionEpoch syncs to StateCache so a peer Hub sees it.
+	hub.UpdateBrowserSessionEpoch(user.ID, "desk-r3", 5)
+	if got := peerHub.GetBrowserSessionEpoch(user.ID, "desk-r3"); got != 5 {
+		t.Fatalf("expected peer hub to observe cached epoch 5, got %d", got)
+	}
+
+	// 2. InvokeTool MUST NOT overwrite an explicit smaller SessionEpoch upward to tracked epoch 5.
+	explicitSmall := 2
+	_, err = hub.InvokeTool(ctx, user.ID, "desk-r3", protocol.WSToolInvokePayload{
+		CallID:       "call-explicit-small",
+		ToolName:     "browser_click",
+		Arguments:    json.RawMessage(`{"ref":"e1"}`),
+		SessionEpoch: &explicitSmall,
+	}, 2*time.Second, nil)
+	if err != nil {
+		t.Fatalf("InvokeTool explicit small: %v", err)
+	}
+	invSmall := <-invokedCh
+	if invSmall.SessionEpoch == nil || *invSmall.SessionEpoch != 2 {
+		t.Fatalf("expected explicit SessionEpoch=2 preserved (not overwritten to 5), got %v", invSmall.SessionEpoch)
+	}
+	var argMap map[string]any
+	if err := json.Unmarshal(invSmall.Arguments, &argMap); err != nil || int(argMap["session_epoch"].(float64)) != 2 {
+		t.Fatalf("expected arguments.session_epoch=2, got %s", string(invSmall.Arguments))
+	}
+
+	// 3. ExecuteApprovedClientTool supports web-tainted shell_kill with strict owner verification & cleanup.
+	prov := NewClientToolProvider(hub, st)
+	prov.registerShellSessionOwner("sess-r3-1", user.ID, botA.ID, "desk-r3")
+
+	// Cross-bot shell_kill MUST fail owner verification with zero WS invoke.
+	crossRes, crossErr := prov.ExecuteApprovedClientTool(ctx, store.ToolApproval{
+		ID:               "appr-shkill-cross",
+		UserID:           user.ID,
+		BotID:            botB.ID,
+		ToolName:         "shell_kill",
+		ClientInstanceID: "desk-r3",
+	}, json.RawMessage(`{"session_id":"sess-r3-1"}`), nil)
+	if crossErr != nil || !crossRes.IsError {
+		t.Fatalf("expected cross-bot approved shell_kill rejected, got res=%+v err=%v", crossRes, crossErr)
+	}
+
+	// Same-bot shell_kill succeeds via WS and cleans up shell session owner.
+	okRes, okErr := prov.ExecuteApprovedClientTool(ctx, store.ToolApproval{
+		ID:               "appr-shkill-ok",
+		UserID:           user.ID,
+		BotID:            botA.ID,
+		ToolName:         "shell_kill",
+		ClientInstanceID: "desk-r3",
+	}, json.RawMessage(`{"session_id":"sess-r3-1"}`), nil)
+	if okErr != nil || okRes.IsError {
+		t.Fatalf("expected owning-bot approved shell_kill to succeed, got res=%+v err=%v", okRes, okErr)
+	}
+	invKill := <-invokedCh
+	if invKill.ToolName != "shell_kill" {
+		t.Fatalf("expected WS invoke for shell_kill, got %q", invKill.ToolName)
+	}
+	prov.shellOwnersMu.Lock()
+	_, stillOwned := prov.shellOwners["sess-r3-1"]
+	prov.shellOwnersMu.Unlock()
+	if stillOwned {
+		t.Fatal("expected shell_kill to remove session from shellOwners map")
+	}
+
+	// 4. Closing the desktop WS connection clears tracked epoch in both memory and StateCache.
+	_ = conn1.CloseNow()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if hub.GetBrowserSessionEpoch(user.ID, "desk-r3") == 0 && peerHub.GetBrowserSessionEpoch(user.ID, "desk-r3") == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := hub.GetBrowserSessionEpoch(user.ID, "desk-r3"); got != 0 {
+		t.Fatalf("expected tracked epoch reset to 0 on disconnect, got %d", got)
+	}
+	if got := peerHub.GetBrowserSessionEpoch(user.ID, "desk-r3"); got != 0 {
+		t.Fatalf("expected cached epoch cleared on disconnect, got %d", got)
 	}
 }

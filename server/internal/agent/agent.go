@@ -76,6 +76,7 @@ type PendingBrowserHandoffSpec struct {
 type ToolExecutionResult struct {
 	Content               string
 	IsError               bool
+	ErrorCode             string
 	Summary               string
 	MemoryEvents          []protocol.MemoryEventDTO
 	Images                []llm.ContentPart
@@ -1701,6 +1702,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ToolName:        tc.Name,
 					SourceKey:       sourceKey,
 					Succeeded:       succeeded,
+					ErrorCode:       res.ErrorCode,
 					Summary:         res.Summary,
 					DurationMs:      durMs,
 					ExitCode:        res.ExitCode,
@@ -1730,6 +1732,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ActionLabel:     actionLabel,
 					StepIndex:       stepCounter,
 					Succeeded:       succeeded,
+					ErrorCode:       res.ErrorCode,
 					Summary:         res.Summary,
 					DurationMs:      durMs,
 					ExitCode:        res.ExitCode,

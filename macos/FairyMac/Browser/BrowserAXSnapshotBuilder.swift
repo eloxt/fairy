@@ -11,19 +11,22 @@ public struct BrowserElementRefTarget: Sendable, Equatable {
     public let name: String
     public let backendDOMNodeId: Int?
     public let selector: String?
+    public let isProtected: Bool
 
     public init(
         ref: String,
         role: String,
         name: String,
         backendDOMNodeId: Int? = nil,
-        selector: String? = nil
+        selector: String? = nil,
+        isProtected: Bool = false
     ) {
         self.ref = ref
         self.role = role
         self.name = name
         self.backendDOMNodeId = backendDOMNodeId
         self.selector = selector
+        self.isProtected = isProtected
     }
 }
 
@@ -279,7 +282,8 @@ public enum BrowserAXSnapshotBuilder {
                     role: role,
                     name: cleanName,
                     backendDOMNodeId: node.backendDOMNodeId,
-                    selector: node.selector
+                    selector: node.selector,
+                    isProtected: node.isProtected
                 )
                 line += "[\(ref)] \(role)"
             } else {

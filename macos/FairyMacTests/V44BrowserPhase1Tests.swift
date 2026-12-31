@@ -567,6 +567,10 @@ final class V44BrowserPhase1Tests: XCTestCase {
                         res = ["sessionId": "s-1"]
                     case "Page.navigate":
                         res = ["frameId": "f-1"]
+                    case "Page.getFrameTree":
+                        res = ["frameTree": ["frame": ["url": "https://example.com/"]]]
+                    case "Target.getTargetInfo":
+                        res = ["targetInfo": ["targetId": "t-1", "url": "https://example.com/"]]
                     case "Runtime.evaluate":
                         res = ["result": ["value": ["url": "https://example.com/", "title": "Example"]]]
                     case "Page.captureScreenshot":
@@ -610,7 +614,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let navRes = await driver.execute(navReq, policy: policy)
         XCTAssertTrue(navRes.ok, "Expected navigation to succeed: \(navRes.errorMessage ?? "")")
 
-        // 2. Bump session epoch -> stale epoch 1 must return EPOCH_STALE
+        // 2. Bump session epoch -> stale epoch 1 AND omitted session_epoch must return EPOCH_STALE
         let nextEpoch = await driver.bumpSessionEpoch()
         XCTAssertEqual(nextEpoch, 2)
         let staleReq = WSToolInvokePayload(
@@ -622,13 +626,41 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertFalse(staleRes.ok)
         XCTAssertEqual(staleRes.errorCode, "EPOCH_STALE")
 
-        // 3. browser_upload_file rejects sensitive .env file even inside authorized directory
+        let omittedEpochReq = WSToolInvokePayload(
+            callID: "req-stale-nil",
+            toolName: "browser_click",
+            arguments: .object(["ref": .string("e1")])
+        )
+        let omittedEpochRes = await driver.execute(omittedEpochReq, policy: policy)
+        XCTAssertFalse(omittedEpochRes.ok)
+        XCTAssertEqual(omittedEpochRes.errorCode, "EPOCH_STALE")
+
+        // 3. browser_upload_file rejects omitted site_origin (mandatory origin binding)
+        let regularFileForOrigin = tmpRoot.appendingPathComponent("origin-check.pdf")
+        try Data("pdf-data".utf8).write(to: regularFileForOrigin)
+        let missingOriginRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-no-origin",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string(regularFileForOrigin.path)]),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(missingOriginRes.ok)
+        XCTAssertEqual(missingOriginRes.errorCode, "origin_mismatch")
+
+        // 3b. browser_upload_file rejects sensitive .env file even inside authorized directory
         let uploadSensitiveReq = WSToolInvokePayload(
             callID: "req-upload-env",
             toolName: "browser_upload_file",
             arguments: .object([
                 "ref": .string("e1"),
                 "files": .array([.string(envFile.path)]),
+                "site_origin": .string("https://example.com"),
                 "session_epoch": .int(2),
             ])
         )
@@ -650,6 +682,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
             arguments: .object([
                 "ref": .string("e1"),
                 "files": .array([.string(outsideFile.path)]),
+                "site_origin": .string("https://example.com"),
                 "session_epoch": .int(2),
             ])
         )
@@ -673,6 +706,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
                 arguments: .object([
                     "ref": .string("e1"),
                     "files": .array([.string(fifoPath)]),
+                    "site_origin": .string("https://example.com"),
                     "session_epoch": .int(2),
                 ])
             ),
@@ -1215,17 +1249,43 @@ final class V44BrowserPhase1Tests: XCTestCase {
         ]
         XCTAssertTrue(expectedBrowserTools.isSubset(of: ToolDispatcher.supportedToolNames))
 
-        // BrowserRuntimeInstallGuideCardView triggers on BROWSER_READONLY_FALLBACK marker
+        // BrowserRuntimeInstallGuideCardView triggers ONLY on structured ToolTraceDTO.errorCode
+        // (never on raw plain-text message content).
+        let fallbackTrace = ToolTraceDTO(
+            callID: "tc-ro-1",
+            toolName: "browser_click",
+            sourceKey: "client:browser",
+            riskLevel: "L2_WRITE",
+            capsuleMode: "receipt",
+            actionLabel: "Read-only web mode",
+            succeeded: false,
+            errorCode: ReadOnlyWebViewFallback.readOnlyErrorCode,
+            summary: "Only read-only web browsing is currently available"
+        )
         let fallbackMsg = MessageDTO(
             id: "msg-guide-1",
             botID: "bot-1",
             userID: "u-mac-1",
             role: .assistant,
-            content: "Browser is in read-only mode (BROWSER_READONLY_FALLBACK).",
+            content: "Only read-only browsing is available right now.",
             status: .completed,
+            toolTraces: [fallbackTrace],
             createdAt: Date()
         )
         XCTAssertTrue(BrowserRuntimeInstallGuideCardView.shouldDisplay(for: fallbackMsg))
+
+        // Plain-text mention of BROWSER_READONLY_FALLBACK in content MUST NOT trigger the card!
+        let plainTextOnlyMsg = MessageDTO(
+            id: "msg-guide-plain",
+            botID: "bot-1",
+            userID: "u-mac-1",
+            role: .assistant,
+            content: "Documentation mentions BROWSER_READONLY_FALLBACK as an error code.",
+            status: .completed,
+            createdAt: Date()
+        )
+        XCTAssertFalse(BrowserRuntimeInstallGuideCardView.shouldDisplay(for: plainTextOnlyMsg))
+
         let normalMsg = MessageDTO(
             id: "msg-guide-2",
             botID: "bot-1",
@@ -1798,5 +1858,486 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
         await coordinator.stop()
         XCTAssertFalse(coordinator.hasPendingEpochBumpForTesting)
+    }
+
+    // MARK: - 9. R3 Security Hardening & Regression Tests
+
+    @MainActor
+    func testR3ReadOnlyWebViewContentRuleListCompilesPrecisionMatchesAndEpochNilFailsClosed() async throws {
+        // 1. Real WebKit WKContentRuleListStore compilation MUST succeed with zero errors!
+        let compiled = try await ReadOnlyWebViewFallback.compileSSRFContentRuleListForTesting()
+        XCTAssertEqual(compiled.identifier, "com.eloxt.fairy.readonly.ssrf.v2")
+
+        // 2. Rules JSON must contain ZERO `|` alternations and ZERO `{n}` quantifiers in url-filter strings
+        let rulesJSON = ReadOnlyWebViewFallback.ssrfSubresourceBlockRulesJSONForTesting
+        let parsed = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(rulesJSON.utf8)) as? [[String: Any]]
+        )
+        XCTAssertFalse(parsed.isEmpty)
+        var regexes: [NSRegularExpression] = []
+        for rule in parsed {
+            let trigger = try XCTUnwrap(rule["trigger"] as? [String: Any])
+            let pattern = try XCTUnwrap(trigger["url-filter"] as? String)
+            XCTAssertFalse(pattern.contains("|"), "WebKit Content Blocker forbids alternation '|': \(pattern)")
+            XCTAssertFalse(pattern.contains("{"), "WebKit Content Blocker forbids '{n}' quantifier: \(pattern)")
+            regexes.append(try NSRegularExpression(pattern: pattern, options: [.caseInsensitive]))
+        }
+
+        func matchesAny(_ urlString: String) -> Bool {
+            let range = NSRange(urlString.startIndex..<urlString.endIndex, in: urlString)
+            return regexes.contains { $0.firstMatch(in: urlString, options: [], range: range) != nil }
+        }
+
+        // Private / loopback / metadata / file / CGNAT / bracketed IPv6 MUST match
+        for blocked in [
+            "file:///etc/passwd",
+            "http://localhost:8080/admin",
+            "http://127.0.0.1/api",
+            "http://0.0.0.0:3000/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://172.16.5.4/internal",
+            "http://192.168.1.1/router",
+            "http://100.64.0.1/cgnat",
+            "http://100.127.255.254/cgnat",
+            "http://[::1]/",
+            "http://[fc00::1]/secret",
+            "http://[fe80::1]/link",
+            "http://[::ffff:127.0.0.1]/v4",
+        ] {
+            XCTAssertTrue(matchesAny(blocked), "Expected content blocker rules to match \(blocked)")
+        }
+
+        // Public hosts (including fc00.org, fe80.com, 100.128.0.1) MUST NOT match!
+        for allowed in [
+            "https://fc00.org/",
+            "https://fe80.com/docs",
+            "https://100.128.0.1/api",
+            "https://172.15.0.1/ok",
+            "https://172.32.0.1/ok",
+            "https://example.com/page",
+        ] {
+            XCTAssertFalse(matchesAny(allowed), "Content blocker rules must NOT over-block public host \(allowed)")
+        }
+
+        // 3. ReadOnlyWebViewFallback fails closed with EPOCH_STALE when sessionEpoch > 1 and request omits session_epoch
+        let fallback = ReadOnlyWebViewFallback(dnsResolver: { _ in ["93.184.216.34"] })
+        let policy = LocalToolsRuntimePolicy(
+            permissionMode: .tiered,
+            allowBrowserAutomation: true,
+            browserEngine: BrowserEngineID.wkWebViewReadOnly,
+            browserMode: BrowserModeID.readOnlyFallback,
+            browserRuntimeInstalled: false
+        )
+        let bumped = await fallback.bumpSessionEpoch()
+        XCTAssertEqual(bumped, 2)
+        let nilEpochRes = await fallback.execute(
+            WSToolInvokePayload(
+                callID: "ro-nil-ep",
+                toolName: "browser_navigate",
+                arguments: .object(["url": .string("https://example.com")])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(nilEpochRes.ok)
+        XCTAssertEqual(nilEpochRes.errorCode, "EPOCH_STALE")
+    }
+
+    func testR3NativeCDPDriverAutoAttachPopupFailClosedProtectedInputAndPressKey() async throws {
+        let stateLock = OSAllocatedUnfairLock(initialState: (
+            transport: MockCDPTransport?.none,
+            failFetchOnSession: String?.none,
+            activeElementKind: "",
+            methodLog: [(method: String, sessionId: String?, url: String?)]()
+        ))
+
+        let driver = NativeCDPDriver(
+            executablePathProvider: { "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" },
+            profileDirProvider: { NSTemporaryDirectory() + "fairy-v44-r3-cdp-\(UUID().uuidString)" },
+            dnsResolver: { _ in ["93.184.216.34"] },
+            connectionFactory: { _, _ in
+                let transport = MockCDPTransport { id, method, sessionId, params in
+                    let urlArg = params["url"]?.stringValue
+                    let (failSess, activeKind) = stateLock.withLock { s -> (String?, String) in
+                        s.methodLog.append((method, sessionId, urlArg))
+                        return (s.failFetchOnSession, s.activeElementKind)
+                    }
+                    if method == "Fetch.enable", let failSess, sessionId == failSess {
+                        var errEnv: [String: Any] = ["id": id, "error": ["code": -32000, "message": "Fetch.enable failed"]]
+                        if let sessionId { errEnv["sessionId"] = sessionId }
+                        return errEnv
+                    }
+                    var res: [String: Any] = [:]
+                    switch method {
+                    case "Target.getTargets":
+                        res = ["targetInfos": [["targetId": "t-1", "type": "page", "url": "https://example.com/login", "title": "Login"]]]
+                    case "Target.attachToTarget":
+                        let tid = params["targetId"]?.stringValue ?? "t-1"
+                        res = ["sessionId": "sess-\(tid)"]
+                    case "Target.createTarget":
+                        res = ["targetId": "t-new"]
+                    case "Accessibility.getFullAXTree":
+                        res = [
+                            "nodes": [
+                                [
+                                    "nodeId": "n-prot",
+                                    "backendDOMNodeId": 101,
+                                    "role": ["value": "textbox"],
+                                    "name": ["value": "PIN"],
+                                    "properties": [
+                                        ["name": "protected", "value": ["value": true]],
+                                    ],
+                                ],
+                                [
+                                    "nodeId": "n-label",
+                                    "backendDOMNodeId": 102,
+                                    "role": ["value": "button"],
+                                    "name": ["value": "Password Label"],
+                                ],
+                            ],
+                        ]
+                    case "DOM.resolveNode":
+                        res = ["object": ["objectId": "obj-102"]]
+                    case "Runtime.callFunctionOn":
+                        let fn = params["functionDeclaration"]?.stringValue ?? ""
+                        if fn.contains("autocomplete") {
+                            // <label> itself is not sensitive, but focusing/clicking it moves focus to password input
+                            res = ["result": ["value": ""]]
+                        } else {
+                            res = ["result": ["value": true]]
+                        }
+                    case "Runtime.evaluate":
+                        let expr = params["expression"]?.stringValue ?? ""
+                        if expr.contains("document.activeElement") {
+                            res = ["result": ["value": activeKind]]
+                        } else {
+                            res = ["result": ["value": ["url": "https://example.com/login", "title": "Login"]]]
+                        }
+                    default:
+                        res = [:]
+                    }
+                    var env: [String: Any] = ["id": id, "result": res]
+                    if let sessionId { env["sessionId"] = sessionId }
+                    return env
+                }
+                stateLock.withLock { $0.transport = transport }
+                let conn = CDPPipeConnection(transport: transport, autoDismissDialogs: true)
+                await conn.start()
+                return (conn, nil)
+            }
+        )
+
+        let policy = LocalToolsRuntimePolicy(
+            permissionMode: .tiered,
+            allowBrowserAutomation: true,
+            browserEngine: BrowserEngineID.systemChromiumPipe,
+            browserMode: BrowserModeID.systemChromium,
+            browserRuntimeInstalled: true
+        )
+
+        // 1. Snapshot initializes connection (Target.setAutoAttach) and populates e1 (isProtected=true) and e2 (label)
+        let snapRes = await driver.execute(
+            WSToolInvokePayload(callID: "r3-snap", toolName: "browser_snapshot", arguments: .object([:])),
+            policy: policy
+        )
+        XCTAssertTrue(snapRes.ok, "Expected snapshot ok: \(snapRes.errorMessage ?? "")")
+        let transport = try XCTUnwrap(stateLock.withLock { $0.transport })
+        XCTAssertTrue(transport.recordedMethods.contains("Target.setAutoAttach"))
+
+        // 2. Child popup Target.attachedToTarget: Fetch.enable MUST precede Runtime.runIfWaitingForDebugger
+        let popupAttachOK = try JSONSerialization.data(withJSONObject: [
+            "method": "Target.attachedToTarget",
+            "params": [
+                "sessionId": "sess-popup-ok",
+                "waitingForDebugger": true,
+                "targetInfo": ["targetId": "t-popup-ok", "type": "page", "url": "https://example.com/popup"],
+            ],
+        ])
+        transport.enqueueIncomingChunk(CDPFraming.encodeFrame(popupAttachOK))
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        let popupMethods = stateLock.withLock { s in
+            s.methodLog.filter { $0.sessionId == "sess-popup-ok" }.map(\.method)
+        }
+        let fetchIdx = try XCTUnwrap(popupMethods.firstIndex(of: "Fetch.enable"))
+        let runIdx = try XCTUnwrap(popupMethods.firstIndex(of: "Runtime.runIfWaitingForDebugger"))
+        XCTAssertLessThan(fetchIdx, runIdx, "Fetch.enable must complete before resuming child target")
+
+        // 3. Child popup where Fetch.enable fails MUST close the target fail-closed (never resume it)
+        stateLock.withLock { $0.failFetchOnSession = "sess-popup-fail" }
+        let popupAttachFail = try JSONSerialization.data(withJSONObject: [
+            "method": "Target.attachedToTarget",
+            "params": [
+                "sessionId": "sess-popup-fail",
+                "waitingForDebugger": true,
+                "targetInfo": ["targetId": "t-popup-fail", "type": "page", "url": "http://169.254.169.254/"],
+            ],
+        ])
+        transport.enqueueIncomingChunk(CDPFraming.encodeFrame(popupAttachFail))
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        let failPopupMethods = stateLock.withLock { s in
+            s.methodLog.filter { $0.sessionId == "sess-popup-fail" }.map(\.method)
+        }
+        XCTAssertFalse(failPopupMethods.contains("Runtime.runIfWaitingForDebugger"))
+        XCTAssertTrue(transport.recordedMethods.contains("Target.closeTarget"))
+
+        // 4. browser_tabs new MUST create about:blank first, attach (Fetch.enable), then Page.navigate
+        stateLock.withLock { $0.methodLog.removeAll() }
+        let newTabRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "r3-newtab",
+                toolName: "browser_tabs",
+                arguments: .object(["action": .string("new"), "url": .string("https://example.com/tab2")])
+            ),
+            policy: policy
+        )
+        XCTAssertTrue(newTabRes.ok, "Expected new tab ok: \(newTabRes.errorMessage ?? "")")
+        let newTabLog = stateLock.withLock { $0.methodLog }
+        let createEntry = try XCTUnwrap(newTabLog.first(where: { $0.method == "Target.createTarget" }))
+        XCTAssertEqual(createEntry.url, "about:blank", "browser_tabs new must create about:blank before attaching Fetch")
+        let navEntry = try XCTUnwrap(newTabLog.first(where: { $0.method == "Page.navigate" }))
+        XCTAssertEqual(navEntry.url, "https://example.com/tab2")
+
+        // Re-snapshot on active tab to test input protections
+        _ = await driver.execute(
+            WSToolInvokePayload(callID: "r3-snap2", toolName: "browser_snapshot", arguments: .object([:])),
+            policy: policy
+        )
+
+        // 5. browser_type into AX-protected ref e1 is blocked immediately
+        let protTypeRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "r3-type-prot",
+                toolName: "browser_type",
+                arguments: .object(["ref": .string("e1"), "text": .string("1234")])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(protTypeRes.ok)
+        XCTAssertEqual(protTypeRes.errorCode, "sensitive_input_requires_human")
+
+        // 6. browser_type into <label> e2 that shifts document.activeElement to a password field is blocked post-focus!
+        stateLock.withLock { $0.activeElementKind = "password" }
+        let labelBypassRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "r3-type-label-bypass",
+                toolName: "browser_type",
+                arguments: .object(["ref": .string("e2"), "text": .string("hunter2")])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(labelBypassRes.ok)
+        XCTAssertEqual(labelBypassRes.errorCode, "sensitive_input_requires_human")
+
+        // 7. browser_press_key blocks typing/Enter while password field is focused, but allows Escape & Tab
+        let blockedKeyRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "r3-key-enter",
+                toolName: "browser_press_key",
+                arguments: .object(["key": .string("Enter")])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(blockedKeyRes.ok)
+        XCTAssertEqual(blockedKeyRes.errorCode, "sensitive_input_requires_human")
+
+        let escKeyRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "r3-key-esc",
+                toolName: "browser_press_key",
+                arguments: .object(["key": .string("Escape")])
+            ),
+            policy: policy
+        )
+        XCTAssertTrue(escKeyRes.ok, "Escape should remain allowed on sensitive input: \(escKeyRes.errorMessage ?? "")")
+
+        let tabKeyRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "r3-key-tab",
+                toolName: "browser_press_key",
+                arguments: .object(["key": .string("Tab")])
+            ),
+            policy: policy
+        )
+        XCTAssertTrue(tabKeyRes.ok, "Tab should remain allowed on sensitive input: \(tabKeyRes.errorMessage ?? "")")
+
+        await driver.shutdown()
+    }
+
+    func testR3BrowserRuntimeZipHardeningDanglingSymlinkSSRFAndFileSecurity() async throws {
+        func appendU16(_ d: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func appendU32(_ d: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func buildCustomZip(
+            lfhName: String,
+            cdName: String,
+            payload: Data,
+            versionMadeByHigh: UInt16 = 3,
+            mode: UInt32 = 0o100644,
+            eocdTotalEntriesOverride: UInt16? = nil
+        ) -> Data {
+            let lfhNameData = Data(lfhName.utf8)
+            let cdNameData = Data(cdName.utf8)
+            var local = Data()
+            appendU32(&local, 0x04034B50)
+            appendU16(&local, 20); appendU16(&local, 0); appendU16(&local, 0)
+            appendU16(&local, 0); appendU16(&local, 0); appendU32(&local, 0)
+            appendU32(&local, UInt32(payload.count)); appendU32(&local, UInt32(payload.count))
+            appendU16(&local, UInt16(lfhNameData.count)); appendU16(&local, 0)
+            local.append(lfhNameData)
+            local.append(payload)
+
+            let cdOffset = UInt32(local.count)
+            var cd = Data()
+            appendU32(&cd, 0x02014B50)
+            appendU16(&cd, (versionMadeByHigh << 8) | 20); appendU16(&cd, 20)
+            appendU16(&cd, 0); appendU16(&cd, 0)
+            appendU16(&cd, 0); appendU16(&cd, 0); appendU32(&cd, 0)
+            appendU32(&cd, UInt32(payload.count)); appendU32(&cd, UInt32(payload.count))
+            appendU16(&cd, UInt16(cdNameData.count)); appendU16(&cd, 0); appendU16(&cd, 0)
+            appendU16(&cd, 0); appendU16(&cd, 0)
+            appendU32(&cd, mode << 16)
+            appendU32(&cd, 0)
+            cd.append(cdNameData)
+
+            var eocd = Data()
+            appendU32(&eocd, 0x06054B50)
+            appendU16(&eocd, 0); appendU16(&eocd, 0)
+            let count = eocdTotalEntriesOverride ?? 1
+            appendU16(&eocd, count); appendU16(&eocd, count)
+            appendU32(&eocd, UInt32(cd.count))
+            appendU32(&eocd, cdOffset)
+            appendU16(&eocd, 0)
+            return local + cd + eocd
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-v44-r3-zip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // 1. Darwin (versionMadeByHigh == 19) escaping symlink ZIP MUST be rejected
+        let darwinSymZip = tmpDir.appendingPathComponent("darwin-sym.zip")
+        try buildCustomZip(
+            lfhName: "a/escape-link",
+            cdName: "a/escape-link",
+            payload: Data("../../etc/passwd".utf8),
+            versionMadeByHigh: 19,
+            mode: 0o120777
+        ).write(to: darwinSymZip)
+        XCTAssertThrowsError(try BrowserRuntimeManager.validateZipArchiveForExtraction(archiveURL: darwinSymZip))
+
+        // 2. LFH vs Central Directory filename mismatch MUST be rejected
+        let mismatchZip = tmpDir.appendingPathComponent("lfh-cd-mismatch.zip")
+        try buildCustomZip(
+            lfhName: "../evil.sh",
+            cdName: "safe/readme.txt",
+            payload: Data("ok".utf8)
+        ).write(to: mismatchZip)
+        XCTAssertThrowsError(try BrowserRuntimeManager.validateZipArchiveForExtraction(archiveURL: mismatchZip))
+
+        // 3. ZIP64 sentinel (0xFFFF) MUST be rejected
+        let zip64Sentinel = tmpDir.appendingPathComponent("zip64-sentinel.zip")
+        try buildCustomZip(
+            lfhName: "safe/file.txt",
+            cdName: "safe/file.txt",
+            payload: Data("ok".utf8),
+            eocdTotalEntriesOverride: 0xFFFF
+        ).write(to: zip64Sentinel)
+        XCTAssertThrowsError(try BrowserRuntimeManager.validateZipArchiveForExtraction(archiveURL: zip64Sentinel))
+
+        // 4. Dangling escaping symlink in extracted directory MUST fail verifyExtractedDirectoryContainment (lstat/readlink)
+        let extractedDir = tmpDir.appendingPathComponent("extracted", isDirectory: true)
+        try FileManager.default.createDirectory(at: extractedDir, withIntermediateDirectories: true)
+        let danglingLink = extractedDir.appendingPathComponent("dangling-escape")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingLink.path,
+            withDestinationPath: "../../nonexistent-outside-target"
+        )
+        XCTAssertThrowsError(try BrowserRuntimeManager.verifyExtractedDirectoryContainment(directory: extractedDir))
+
+        // 5. URLSessionBrowserRuntimeDownloader rejects SSRF URL (private/metadata DNS) before download
+        let ssrfDownloader = URLSessionBrowserRuntimeDownloader(dnsResolver: { _ in ["169.254.169.254"] })
+        let destFile = tmpDir.appendingPathComponent("ssrf-dl.zip")
+        do {
+            try await ssrfDownloader.downloadArchive(
+                from: URL(string: "https://evil-mirror.example.com/131.0/mac-arm64/chrome-mac-arm64.zip")!,
+                destinationFile: destFile,
+                onProgress: { _, _, _ in }
+            )
+            XCTFail("Expected SSRF download URL to be blocked")
+        } catch {
+            // Expected BrowserSSRFError
+        }
+
+        // 6. FileSecurity: allows normal project directory `src/arc/main.go`, blocks Arc/Vivaldi/Chromium/Chrome Canary profiles
+        XCTAssertFalse(FileSecurity.checkSensitivePath("/Users/tester/workspace/src/arc/main.go").blocked)
+        XCTAssertTrue(FileSecurity.checkSensitivePath("/Users/tester/Library/Application Support/Arc/User Data/Default/Cookies").blocked)
+        XCTAssertTrue(FileSecurity.checkSensitivePath("/Users/tester/Library/Application Support/Vivaldi/Default/Cookies").blocked)
+        XCTAssertTrue(FileSecurity.checkSensitivePath("/Users/tester/Library/Application Support/Chromium/Default/Cookies").blocked)
+        XCTAssertTrue(FileSecurity.checkSensitivePath("/Users/tester/Library/Application Support/Google/Chrome Canary/Default/Cookies").blocked)
+    }
+
+    @MainActor
+    func testR3BrowserRuntimeInstallGuideCardZeroSystemBlueAndLocalizedErrors() async throws {
+        let (zhSession, zhDefaults, zhSuite) = try await makeSession(language: .zhCN)
+        let (enSession, enDefaults, enSuite) = try await makeSession(language: .en)
+        defer {
+            zhDefaults.removePersistentDomain(forName: zhSuite)
+            enDefaults.removePersistentDomain(forName: enSuite)
+        }
+
+        let zhErr = BrowserRuntimeInstallGuideCardView.localizedRuntimeError(
+            "browser.runtime.error.checksum_mismatch",
+            l10n: zhSession.languageCoordinator
+        )
+        let enErr = BrowserRuntimeInstallGuideCardView.localizedRuntimeError(
+            "browser.runtime.error.checksum_mismatch",
+            l10n: enSession.languageCoordinator
+        )
+        XCTAssertFalse(zhErr.isEmpty)
+        XCTAssertFalse(enErr.isEmpty)
+        XCTAssertFalse(FairyL10n.containsHan(enErr))
+        XCTAssertNotEqual(enErr, "browser.runtime.error.checksum_mismatch")
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-v44-r3-guide-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let mgr = BrowserRuntimeManager(
+            appSupportRoot: tmpDir,
+            probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil)
+        )
+        mgr.pinInstallStateForTesting(.failed(message: "browser.runtime.error.checksum_mismatch"))
+
+        let repZH = try renderOffscreenView(
+            BrowserRuntimeInstallGuideCardView(
+                runtimeManager: mgr,
+                l10n: zhSession.languageCoordinator
+            )
+            .padding(16),
+            size: NSSize(width: 520, height: 180),
+            dark: false,
+            saveTo: tmpDir.appendingPathComponent("guide-light-zh.png")
+        )
+        XCTAssertEqual(countSystemBluePixels(in: repZH), 0, "Install guide card light ZH must have 0 system-blue pixels")
+
+        let repEN = try renderOffscreenView(
+            BrowserRuntimeInstallGuideCardView(
+                runtimeManager: mgr,
+                l10n: enSession.languageCoordinator
+            )
+            .padding(16),
+            size: NSSize(width: 520, height: 180),
+            dark: true,
+            saveTo: tmpDir.appendingPathComponent("guide-dark-en.png")
+        )
+        XCTAssertEqual(countSystemBluePixels(in: repEN), 0, "Install guide card dark EN must have 0 system-blue pixels")
     }
 }

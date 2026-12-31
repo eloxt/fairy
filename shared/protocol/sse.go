@@ -128,6 +128,7 @@ type SSEToolEndPayload struct {
 	ActionLabel     string        `json:"action_label,omitempty"`
 	StepIndex       int           `json:"step_index,omitempty"`
 	Succeeded       bool          `json:"succeeded"`
+	ErrorCode       string        `json:"error_code,omitempty"`
 	Summary         string        `json:"summary,omitempty"`
 	Output          any           `json:"output,omitempty"`
 	DurationMs      int64         `json:"duration_ms,omitempty"`
