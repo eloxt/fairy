@@ -2,9 +2,8 @@ import FairyCore
 import ServiceManagement
 import SwiftUI
 
-/// Tab 1 of Settings: General (Appearance, Endonym Language dropdown directly beneath 0.5pt divider,
-/// Global Shortcuts with mutual-exclusion recorder, Launch at Login via `SMAppService.mainApp`,
-/// Check for Updates & About).
+/// Tab 1 of Settings: General (Appearance, Endonym Language dropdown, Global Shortcuts with
+/// mutual-exclusion recorder, Launch at Login via `SMAppService.mainApp`, Check for Updates & About).
 public struct GeneralSettingsView: View {
     public let session: AppSessionController
     public let shortcutCoordinator: ShortcutCoordinator
@@ -31,215 +30,125 @@ public struct GeneralSettingsView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Card 1: Appearance + Endonym Language Dropdown (directly below 0.5pt line).
-            settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l10n.localized("settings.general.appearance_title"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                            Text(l10n.localized("settings.general.appearance_desc"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                        }
-                        Spacer(minLength: 12)
-                        Picker(
-                            "",
-                            selection: Binding(
-                                get: { session.appearancePreference },
-                                set: { session.appearancePreference = $0 }
-                            )
-                        ) {
-                            ForEach(FairyAppearancePreference.allCases) { pref in
-                                Text(l10n.localized(pref.localizationKey)).tag(pref)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(width: 210)
+        Form {
+            Section {
+                Picker(
+                    l10n.localized("settings.general.appearance_title"),
+                    selection: Binding(
+                        get: { session.appearancePreference },
+                        set: { session.appearancePreference = $0 }
+                    )
+                ) {
+                    ForEach(FairyAppearancePreference.allCases) { pref in
+                        Text(l10n.localized(pref.localizationKey)).tag(pref)
                     }
+                }
+                .pickerStyle(.segmented)
 
-                    Rectangle()
-                        .fill(FairyTheme.hairlineSubtle)
-                        .frame(height: FairyTheme.hairlineWidth)
-
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l10n.localized("settings.general.language_title"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                            Text(l10n.localized("settings.general.language_desc"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                        }
-                        Spacer(minLength: 12)
-                        Picker(
-                            "",
-                            selection: Binding(
-                                get: { l10n.preference },
-                                set: { l10n.setPreference($0) }
-                            )
-                        ) {
-                            ForEach(FairyLanguagePreference.allCases, id: \.self) { option in
-                                Text(l10n.displayTitle(for: option)).tag(option)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .frame(minWidth: 160)
+                Picker(
+                    l10n.localized("settings.general.language_title"),
+                    selection: Binding(
+                        get: { l10n.preference },
+                        set: { l10n.setPreference($0) }
+                    )
+                ) {
+                    ForEach(FairyLanguagePreference.allCases, id: \.self) { option in
+                        Text(l10n.displayTitle(for: option)).tag(option)
                     }
+                }
+                .pickerStyle(.menu)
+
+                Toggle(
+                    l10n.localized("settings.general.launch_at_login_title"),
+                    isOn: Binding(
+                        get: { launchAtLogin },
+                        set: { setLaunchAtLogin($0) }
+                    )
+                )
+                .toggleStyle(.switch)
+
+                if let launchAtLoginError {
+                    Text(launchAtLoginError)
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.semanticWarning)
                 }
             }
 
-            // Card 2: Global Shortcuts
-            settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(l10n.localized("settings.shortcuts.section_title"))
-                        .font(FairyTheme.Typography.body14)
-                        .foregroundStyle(FairyTheme.inkPrimary)
+            Section(l10n.localized("settings.shortcuts.section_title")) {
+                LabeledContent(l10n.localized("settings.shortcuts.quick_chat_title")) {
+                    ShortcutRecorderControl(
+                        slot: .quickChat,
+                        coordinator: shortcutCoordinator,
+                        l10n: l10n
+                    )
+                }
 
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l10n.localized("settings.shortcuts.quick_chat_title"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                            Text(l10n.localized("settings.shortcuts.quick_chat_desc"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                        }
-                        Spacer(minLength: 12)
-                        ShortcutRecorderControl(
-                            slot: .quickChat,
-                            coordinator: shortcutCoordinator,
-                            l10n: l10n
-                        )
-                    }
+                if let quickChatErrorKey = shortcutCoordinator.slotErrorKeys[.quickChat] {
+                    Text(l10n.localized(quickChatErrorKey))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                    if let quickChatErrorKey = shortcutCoordinator.slotErrorKeys[.quickChat] {
-                        Text(l10n.localized(quickChatErrorKey))
-                            .font(FairyTheme.Typography.micro11)
-                            .foregroundStyle(FairyTheme.semanticDanger)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                LabeledContent(l10n.localized("settings.shortcuts.toggle_main_title")) {
+                    ShortcutRecorderControl(
+                        slot: .toggleMainWindow,
+                        coordinator: shortcutCoordinator,
+                        l10n: l10n
+                    )
+                }
 
-                    Rectangle()
-                        .fill(FairyTheme.hairlineSubtle)
-                        .frame(height: FairyTheme.hairlineWidth)
-
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l10n.localized("settings.shortcuts.toggle_main_title"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                            Text(l10n.localized("settings.shortcuts.toggle_main_desc"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                        }
-                        Spacer(minLength: 12)
-                        ShortcutRecorderControl(
-                            slot: .toggleMainWindow,
-                            coordinator: shortcutCoordinator,
-                            l10n: l10n
-                        )
-                    }
-
-                    if let toggleMainErrorKey = shortcutCoordinator.slotErrorKeys[.toggleMainWindow] {
-                        Text(l10n.localized(toggleMainErrorKey))
-                            .font(FairyTheme.Typography.micro11)
-                            .foregroundStyle(FairyTheme.semanticDanger)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if let toggleMainErrorKey = shortcutCoordinator.slotErrorKeys[.toggleMainWindow] {
+                    Text(l10n.localized(toggleMainErrorKey))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            // Card 3: Startup, Updates & About
-            settingsCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l10n.localized("settings.general.launch_at_login_title"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                            Text(l10n.localized("settings.general.launch_at_login_desc"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                        }
-                        Spacer(minLength: 12)
-                        Toggle(
-                            l10n.localized("settings.general.launch_at_login_title"),
-                            isOn: Binding(
-                                get: { launchAtLogin },
-                                set: { setLaunchAtLogin($0) }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(FairySwitchToggleStyle())
-                        .accessibilityLabel(l10n.localized("settings.general.launch_at_login_title"))
+            Section(l10n.localized("settings.general.about_title")) {
+                HStack(spacing: 12) {
+                    FairyBrandMarkView(size: 36, cornerRadius: 9)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.localized("app.name"))
+                            .font(FairyTheme.Typography.body13Medium)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                        Text(appVersionDescription)
+                            .font(FairyTheme.Typography.caption12)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                            .fairyMonospacedDigits()
                     }
 
-                    if let launchAtLoginError {
-                        Text(launchAtLoginError)
-                            .font(FairyTheme.Typography.micro11)
-                            .foregroundStyle(FairyTheme.semanticWarning)
-                    }
+                    Spacer(minLength: 12)
 
-                    Rectangle()
-                        .fill(FairyTheme.hairlineSubtle)
-                        .frame(height: FairyTheme.hairlineWidth)
-
-                    HStack(spacing: 12) {
-                        FairyBrandMarkView(size: 36, cornerRadius: 9)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(l10n.localized("settings.general.about_title"))
-                                .font(FairyTheme.Typography.body13Medium)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                            Text(appVersionDescription)
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
-                                .fairyMonospacedDigits()
+                    Button {
+                        if let coordinator = updateCoordinator {
+                            Task { await coordinator.checkForUpdates() }
+                        } else {
+                            onCheckForUpdates()
                         }
-                        Spacer(minLength: 12)
-                        Button {
-                            if let coordinator = updateCoordinator {
-                                Task { await coordinator.checkForUpdates() }
-                            } else {
-                                onCheckForUpdates()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if updateCoordinator?.state == .checking {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .frame(width: 12, height: 12)
                             }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if updateCoordinator?.state == .checking {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .frame(width: 12, height: 12)
-                                }
-                                Text(l10n.localized("statusbar.check_updates"))
-                                    .font(FairyTheme.Typography.caption12Medium)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(height: 28)
-                            .background(
-                                FairyTheme.surfaceCanvas,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                            )
+                            Text(l10n.localized("statusbar.check_updates"))
                         }
-                        .buttonStyle(.plain)
-                        .disabled(updateCoordinator?.isBusy == true)
                     }
+                    .buttonStyle(.bordered)
+                    .disabled(updateCoordinator?.isBusy == true)
+                }
 
-                    if let coordinator = updateCoordinator {
-                        updaterStatusSection(coordinator)
-                    }
+                if let coordinator = updateCoordinator {
+                    updaterStatusSection(coordinator)
                 }
             }
         }
+        .formStyle(.grouped)
+        .fairyNativeAccentGuard()
         .onAppear {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
             updateCoordinator?.refreshEnvironmentStatus()
@@ -306,32 +215,22 @@ public struct GeneralSettingsView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await coordinator.downloadAvailableUpdate() }
-                    } label: {
-                        Text(
-                            l10n.localized(
-                                coordinator.isReadOnlyEnvironment
-                                    ? "updates.action.download_dmg"
-                                    : "updates.action.download_and_install"
-                            )
+                Button {
+                    Task { await coordinator.downloadAvailableUpdate() }
+                } label: {
+                    Text(
+                        l10n.localized(
+                            coordinator.isReadOnlyEnvironment
+                                ? "updates.action.download_dmg"
+                                : "updates.action.download_and_install"
                         )
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.accentText)
-                        .padding(.horizontal, 12)
-                        .frame(height: 28)
-                        .background(
-                            FairyTheme.accentPrimary,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                    }
-                    .buttonStyle(.plain)
+                    )
+                    .fairyProminentButtonLabel()
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
+                .controlSize(.small)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
         case .downloading(let progress):
             VStack(alignment: .leading, spacing: 6) {
@@ -353,8 +252,6 @@ public struct GeneralSettingsView: View {
                 ProgressView(value: min(max(progress, 0), 1))
                     .progressViewStyle(.linear)
             }
-            .padding(10)
-            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
         case .verifying:
             HStack(spacing: 8) {
@@ -374,20 +271,12 @@ public struct GeneralSettingsView: View {
                     _ = coordinator.installPreparedUpdateAndRestart()
                 } label: {
                     Text(l10n.localized("updates.action.restart_to_install"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.accentText)
-                        .padding(.horizontal, 12)
-                        .frame(height: 28)
-                        .background(
-                            FairyTheme.accentPrimary,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
+                .controlSize(.small)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.semanticSuccessSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
         case .requiresManualInstaller(let dmgInfo):
             VStack(alignment: .leading, spacing: 8) {
@@ -399,20 +288,12 @@ public struct GeneralSettingsView: View {
                     _ = coordinator.openManualDMG(dmgInfo)
                 } label: {
                     Text(l10n.localized("updates.action.open_dmg"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.accentText)
-                        .padding(.horizontal, 12)
-                        .frame(height: 28)
-                        .background(
-                            FairyTheme.accentPrimary,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
+                .controlSize(.small)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.semanticWarningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
         case .installing:
             HStack(spacing: 8) {
@@ -434,8 +315,6 @@ public struct GeneralSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            .padding(10)
-            .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 
@@ -462,16 +341,5 @@ public struct GeneralSettingsView: View {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
             launchAtLoginError = error.localizedDescription
         }
-    }
-
-    private func settingsCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        content()
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
     }
 }

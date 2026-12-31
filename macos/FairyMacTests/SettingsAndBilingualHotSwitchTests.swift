@@ -18,14 +18,15 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
         }
     }
 
-    // MARK: - 1. Strictly 5 Settings Tabs, Fixed 760x620pt & Layered Esc with Shortcut Recording Mutual Exclusion
+    // MARK: - 1. Strictly 5 Settings Tabs, NSToolbar (.preference), 560pt Width & Layered Esc with Shortcut Recording Mutual Exclusion
 
     @MainActor
     func testSettingsWindowStrictlyFiveTabsFixedSizeAndRecordingMutualExclusion() {
         XCTAssertEqual(SettingsTab.allCases, [.general, .account, .memory, .usage, .permissions])
         XCTAssertEqual(SettingsTab.allCases.count, 5, "Settings must have strictly 5 tabs (zero Connections/Admin tabs)")
-        XCTAssertEqual(SettingsWindowController.windowSize, NSSize(width: 760, height: 620))
-        XCTAssertEqual(SettingsWindowController.sidebarWidth, 208)
+        XCTAssertEqual(SettingsWindowController.windowWidth, 560)
+        XCTAssertEqual(SettingsWindowController.minContentHeight, 320)
+        XCTAssertEqual(SettingsWindowController.maxContentHeight, 680)
 
         let suite = "com.eloxt.fairy.tests.settings.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -48,6 +49,11 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
             shortcutCoordinator: shortcuts,
             permissionsStore: permStore
         )
+
+        XCTAssertEqual(settingsVC.window?.toolbarStyle, .preference)
+        XCTAssertEqual(settingsVC.window?.toolbar?.items.count, 5)
+        XCTAssertEqual(settingsVC.window?.titleVisibility, .visible)
+        XCTAssertEqual(settingsVC.window?.titlebarAppearsTransparent, false)
 
         // Start recording shortcut -> Escape cancels recording ONLY without closing Settings window.
         shortcuts.beginRecording(slot: .quickChat)
@@ -301,8 +307,9 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
         let connections = ConnectionsModalController(session: session)
         let delegate = AppDelegate(session: session, shortcutCoordinator: shortcuts)
 
-        // Verify English across all surfaces initially.
-        XCTAssertEqual(settings.window?.title, "Settings")
+        // Verify English across all surfaces initially (Settings window title tracks active NSToolbar tab).
+        XCTAssertEqual(settings.window?.title, "General")
+        XCTAssertEqual(settings.window?.toolbar?.items.map(\.label), ["General", "Account", "Memory", "Usage", "Permissions"])
         XCTAssertEqual(connections.window?.title, "Connections")
         XCTAssertEqual(registry.statusBarController?.lastSnapshot?.showMainWindowTitle, "Show Main Window (4)")
         let enMenuTitles = delegate.buildMainMenu().items.compactMap { $0.submenu?.title }
@@ -316,8 +323,11 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
         XCTAssertEqual(mainVC.workspaceStore.threadStore.state(for: bot.id).draftText, "Unsent bilingual draft")
         XCTAssertEqual(popout.workspaceStore.threadStore.state(for: bot.id).draftText, "Unsent bilingual draft")
 
-        // Surface 3: Settings & Connections window titles switched immediately to Chinese.
+        // Surface 3: Settings title + all 5 NSToolbar items & Connections window title switched immediately to Chinese.
         XCTAssertTrue(FairyL10n.containsHan(settings.window?.title ?? ""))
+        for item in settings.window?.toolbar?.items ?? [] {
+            XCTAssertTrue(FairyL10n.containsHan(item.label), "Toolbar item \(item.itemIdentifier.rawValue) must hot-switch to Chinese")
+        }
         XCTAssertTrue(FairyL10n.containsHan(connections.window?.title ?? ""))
 
         // Surface 4: Native Main Menu switched immediately to Chinese.
@@ -331,7 +341,8 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
 
         // Switch back to English cleanly.
         l10n.setPreference(.en)
-        XCTAssertEqual(settings.window?.title, "Settings")
+        XCTAssertEqual(settings.window?.title, "General")
+        XCTAssertEqual(settings.window?.toolbar?.items.map(\.label), ["General", "Account", "Memory", "Usage", "Permissions"])
         XCTAssertEqual(connections.window?.title, "Connections")
         XCTAssertEqual(registry.statusBarController?.lastSnapshot?.showMainWindowTitle, "Show Main Window (4)")
         XCTAssertEqual(mainVC.workspaceStore.threadStore.state(for: bot.id).draftText, "Unsent bilingual draft")

@@ -126,6 +126,7 @@ private struct AuthGateRootContainerView: View {
             idealHeight: AuthGateWindowController.defaultWindowSize.height,
             maxHeight: .infinity
         )
+        .fairyNativeAccentGuard()
         .environment(\.locale, session.languageCoordinator.locale)
     }
 }

@@ -172,22 +172,17 @@ public struct BotSettingsInspectorView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        Form {
             if let err = viewModel.errorMessage ?? deleteErrorMessage, !err.isEmpty {
-                Text(err)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticDanger)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                Section {
+                    Text(err)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                }
             }
 
-            // Card 1: Per-bot Connectors
-            VStack(alignment: .leading, spacing: 8) {
-                Text(l10n.localized("inspector.settings.connectors_title"))
-                    .font(FairyTheme.Typography.body13Medium)
-                    .foregroundStyle(FairyTheme.inkPrimary)
-
+            // Section 1: Per-bot Connectors
+            Section(l10n.localized("inspector.settings.connectors_title")) {
                 if viewModel.isLoading && viewModel.connectors.isEmpty {
                     ProgressView().controlSize(.small)
                 } else if viewModel.connectors.isEmpty {
@@ -196,7 +191,12 @@ public struct BotSettingsInspectorView: View {
                         .foregroundStyle(FairyTheme.inkMuted)
                 } else {
                     ForEach(viewModel.connectors, id: \.sourceKey) { item in
-                        HStack(spacing: 8) {
+                        Toggle(
+                            isOn: Binding(
+                                get: { item.isEnabled },
+                                set: { next in Task { await viewModel.setConnectorEnabled(item, enabled: next) } }
+                            )
+                        ) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.displayName)
                                     .font(FairyTheme.Typography.body13)
@@ -209,59 +209,16 @@ public struct BotSettingsInspectorView: View {
                                         .lineLimit(1)
                                 }
                             }
-                            Spacer(minLength: 0)
-                            Toggle(
-                                item.displayName,
-                                isOn: Binding(
-                                    get: { item.isEnabled },
-                                    set: { next in Task { await viewModel.setConnectorEnabled(item, enabled: next) } }
-                                )
-                            )
-                            .labelsHidden()
-                            .toggleStyle(FairySwitchToggleStyle())
-                            .accessibilityLabel(item.displayName)
                         }
-                        .padding(.vertical, 2)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .accessibilityLabel(item.displayName)
                     }
                 }
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
 
-            // Card 2: Per-bot MCP Servers
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(l10n.localized("inspector.settings.mcp_title"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.inkPrimary)
-
-                    Spacer(minLength: 0)
-
-                    Text(Self.mcpCountBadgeText(attachedCount: viewModel.mcpServers.count))
-                        .font(FairyTheme.Typography.micro11)
-                        .foregroundStyle(FairyTheme.inkMuted)
-                        .fairyMonospacedDigits()
-
-                    Button {
-                        editingMCPServer = nil
-                        isPresentingMCPEditor = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(FairyTheme.inkPrimary)
-                            .frame(width: 22, height: 22)
-                            .background(FairyTheme.inkFillHover, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!viewModel.canAddBotMCP)
-                    .help(l10n.localized("mcp.editor.add_title"))
-                }
-
+            // Section 2: Per-bot MCP Servers
+            Section {
                 if viewModel.mcpServers.isEmpty {
                     Text(l10n.localized("inspector.settings.mcp_empty"))
                         .font(FairyTheme.Typography.caption12)
@@ -296,66 +253,66 @@ public struct BotSettingsInspectorView: View {
                                 )
                             )
                             .labelsHidden()
-                            .toggleStyle(FairySwitchToggleStyle())
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                             .accessibilityLabel(server.name)
 
-                            Button {
+                            Button(role: .destructive) {
                                 pendingDeleteMCPServer = server
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.system(size: 11))
                                     .foregroundStyle(FairyTheme.semanticDanger)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(l10n.localized("common.delete"))
                         }
-                        .padding(.vertical, 2)
                     }
                 }
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
+            } header: {
+                HStack {
+                    Text(l10n.localized("inspector.settings.mcp_title"))
+                    Spacer(minLength: 0)
+                    Text(Self.mcpCountBadgeText(attachedCount: viewModel.mcpServers.count))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fairyMonospacedDigits()
 
-            // Card 3: Danger Zone (Default Fairy strictly protected)
-            VStack(alignment: .leading, spacing: 8) {
+                    Button {
+                        editingMCPServer = nil
+                        isPresentingMCPEditor = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!viewModel.canAddBotMCP)
+                    .help(l10n.localized("mcp.editor.add_title"))
+                    .accessibilityLabel(l10n.localized("mcp.editor.add_title"))
+                }
+            }
+
+            // Section 3: Danger Zone (Default Fairy strictly protected)
+            Section {
                 if bot.isDefault {
                     Text(l10n.localized("inspector.settings.default_bot_protected"))
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Button {
+                    Button(role: .destructive) {
                         showDeleteBotAlert = true
                     } label: {
-                        HStack {
-                            Image(systemName: "trash")
-                                .font(.system(size: 12, weight: .medium))
-                            Text(l10n.localized("inspector.settings.delete_bot_action"))
-                                .font(FairyTheme.Typography.body13Medium)
-                        }
-                        .foregroundStyle(FairyTheme.semanticDanger)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 32)
-                        .background(
-                            FairyTheme.semanticDangerSoft,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        )
+                        Label(l10n.localized("inspector.settings.delete_bot_action"), systemImage: "trash")
+                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
                 }
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
         }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .fairyNativeAccentGuard()
         .task(id: bot.id) {
             await viewModel.loadAll()
         }

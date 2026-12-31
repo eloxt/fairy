@@ -67,13 +67,13 @@ final class LanguageAndThemeTests: XCTestCase {
 
     func testFourLayerMonochromeThemeExactHexCalibration() {
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceSidebarFallbackNS, dark: false), "#F3F3F5")
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceSidebarFallbackNS, dark: true), "#0F0F10")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceSidebarFallbackNS, dark: true), "#161618")
 
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceCanvasNS, dark: false), "#FFFFFF")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceCanvasNS, dark: true), "#141414")
 
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceInspectorNS, dark: false), "#F5F5F7")
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceInspectorNS, dark: true), "#161617")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceInspectorNS, dark: true), "#1C1C1E")
 
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceElevatedNS, dark: false), "#FFFFFF")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.surfaceElevatedNS, dark: true), "#1F1F21")

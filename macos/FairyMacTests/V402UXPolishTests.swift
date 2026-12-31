@@ -30,6 +30,12 @@ private actor V402MockTransport: HTTPTransport {
 
 final class V402UXPolishTests: XCTestCase {
     @MainActor
+    private final class ActiveKeyTestWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+        override var canBecomeKey: Bool { true }
+    }
+
+    @MainActor
     private func makeSession(
         language: FairyLanguagePreference = .en,
         transportHandler: (@Sendable (HTTPRequest) async throws -> HTTPResponse)? = nil
@@ -103,7 +109,7 @@ final class V402UXPolishTests: XCTestCase {
             XCTAssertLessThanOrEqual(abs(sidebarControlMidY - trafficLightMidYFromTop), 1.0)
         }
 
-        // [P1-4] Verify native `.disabled(true)` + `AuthPrimaryButtonStyle` keeps zero system dimming
+        // [P1-4] Verify native `.disabled(true)` + `.borderedProminent` keeps clear contrast
         // and reports AXEnabled == false whenever SwiftUI materializes accessibility elements.
         window.orderBack(nil)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -119,29 +125,27 @@ final class V402UXPolishTests: XCTestCase {
                 XCTAssertFalse(btn.isAccessibilityEnabled(), "Disabled primary Sign In button must report AXEnabled == false")
             }
         }
-        // Verify AuthPrimaryButtonStyle renders a `.disabled(true)` button with zero opacity dimming
-        // (comparing rendered background luminance of enabled vs disabled AuthPrimaryButtonStyle hosting views).
-        let disabledButtonHost = NSHostingView(
+        // Verify native `.borderedProminent` button under `.fairyNativeAccentGuard()` renders cleanly
+        // with zero system-blue leakage in Light mode.
+        let prominentHost = NSHostingView(
             rootView: Button(action: {}) {
                 Text("Sign In")
-                    .foregroundStyle(FairyTheme.disabledButtonForeground)
-                    .frame(width: 240, height: 36)
-                    .background(FairyTheme.disabledButtonBackground)
+                    .foregroundStyle(FairyTheme.accentText)
+                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(AuthPrimaryButtonStyle())
-            .disabled(true)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .fairyNativeAccentGuard()
+            .frame(width: 240, height: 36)
         )
-        disabledButtonHost.frame = NSRect(x: 0, y: 0, width: 240, height: 36)
-        disabledButtonHost.appearance = NSAppearance(named: .aqua)
-        disabledButtonHost.layoutSubtreeIfNeeded()
-        if let rep = disabledButtonHost.bitmapImageRepForCachingDisplay(in: disabledButtonHost.bounds) {
-            disabledButtonHost.cacheDisplay(in: disabledButtonHost.bounds, to: rep)
-            if let sampled = rep.colorAt(x: 12, y: 18)?.usingColorSpace(.sRGB),
-               let expected = FairyTheme.disabledButtonBackgroundNS.usingColorSpace(.sRGB)
-            {
-                XCTAssertEqual(sampled.redComponent, expected.redComponent, accuracy: 0.03, "AuthPrimaryButtonStyle must not wash out disabled background")
-                XCTAssertEqual(sampled.greenComponent, expected.greenComponent, accuracy: 0.03)
-                XCTAssertEqual(sampled.blueComponent, expected.blueComponent, accuracy: 0.03)
+        prominentHost.frame = NSRect(x: 0, y: 0, width: 240, height: 36)
+        prominentHost.appearance = NSAppearance(named: .aqua)
+        prominentHost.layoutSubtreeIfNeeded()
+        if let rep = prominentHost.bitmapImageRepForCachingDisplay(in: prominentHost.bounds) {
+            prominentHost.cacheDisplay(in: prominentHost.bounds, to: rep)
+            if let sampled = rep.colorAt(x: 12, y: 18)?.usingColorSpace(.sRGB) {
+                let blueExcess = sampled.blueComponent - max(sampled.redComponent, sampled.greenComponent)
+                XCTAssertLessThanOrEqual(blueExcess, 0.08, "Native .borderedProminent must stay monochrome with zero blue leak")
             }
         }
 
@@ -161,19 +165,95 @@ final class V402UXPolishTests: XCTestCase {
         window.orderOut(nil)
         window.close()
 
-        // Verify disabled submit button tokens achieve >= 4.5:1 WCAG AA contrast in both Light and Dark.
-        let lightContrast = wcagContrastRatio(
-            foreground: FairyTheme.disabledButtonForegroundNS,
-            background: FairyTheme.disabledButtonBackgroundNS,
-            dark: false
-        )
-        let darkContrast = wcagContrastRatio(
-            foreground: FairyTheme.disabledButtonForegroundNS,
-            background: FairyTheme.disabledButtonBackgroundNS,
-            dark: true
-        )
-        XCTAssertGreaterThanOrEqual(lightContrast, 4.5, "Light disabled submit contrast must be >= 4.5:1")
-        XCTAssertGreaterThanOrEqual(darkContrast, 4.5, "Dark disabled submit contrast must be >= 4.5:1")
+        // [P1-7] Verify real rendered bitmap pixel contrast (>= 4.5:1 WCAG AA) for disabled Login primary CTA
+        // (.buttonStyle(.borderedProminent) + .fairyProminentButtonLabel() + .disabled(true))
+        // inside an active headless test window (`isKeyWindow == true`) in BOTH Light & Dark modes.
+        for dark in [false, true] {
+            let disabledButton = VStack {
+                Button(action: {}) {
+                    Text(session.languageCoordinator.localized("auth.sign_in.action"))
+                        .font(FairyTheme.Typography.body14)
+                        .fairyProminentButtonLabel()
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .tint(FairyTheme.disabledButtonBackground)
+                .disabled(true)
+                .frame(width: 240)
+            }
+            .frame(width: 280, height: 72)
+            .background(FairyTheme.surfaceCanvas)
+            .fairyNativeAccentGuard()
+
+            let activeWin = ActiveKeyTestWindow(
+                contentRect: NSRect(x: -2400, y: 200, width: 280, height: 72),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            activeWin.isReleasedWhenClosed = false
+            activeWin.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let host = NSHostingView(rootView: disabledButton)
+            host.frame = NSRect(x: 0, y: 0, width: 280, height: 72)
+            activeWin.contentView = host
+            activeWin.orderBack(nil)
+            host.layoutSubtreeIfNeeded()
+            activeWin.displayIfNeeded()
+            pumpRunLoop(0.08)
+
+            let scale: CGFloat = 2.0
+            let rep = try XCTUnwrap(
+                NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: Int(host.bounds.width * scale),
+                    pixelsHigh: Int(host.bounds.height * scale),
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                )
+            )
+            rep.size = host.bounds.size
+            host.cacheDisplay(in: host.bounds, to: rep)
+            activeWin.orderOut(nil)
+            activeWin.close()
+
+            let midY = rep.pixelsHigh / 2
+            var bezelLums: [Double] = []
+            for y in (midY - 6)...(midY + 6) {
+                for x in 68...96 {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        bezelLums.append(relativeLuminance(of: c))
+                    }
+                }
+            }
+            bezelLums.sort()
+            let bezelLum = bezelLums[bezelLums.count / 2]
+
+            var glyphContrasts: [Double] = []
+            for y in (midY - 14)...(midY + 14) {
+                for x in (rep.pixelsWide / 2 - 120)...(rep.pixelsWide / 2 + 120) {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                    let lum = relativeLuminance(of: c)
+                    let ratio = (max(lum, bezelLum) + 0.05) / (min(lum, bezelLum) + 0.05)
+                    if ratio > 1.2 {
+                        glyphContrasts.append(ratio)
+                    }
+                }
+            }
+            XCTAssertGreaterThan(glyphContrasts.count, 16, "Disabled Login CTA must render visible glyph pixels")
+            glyphContrasts.sort()
+            let measuredRatio = glyphContrasts[min(glyphContrasts.count - 1, Int(Double(glyphContrasts.count) * 0.90))]
+            XCTAssertGreaterThanOrEqual(
+                measuredRatio,
+                4.5,
+                "Rendered \(dark ? "Dark" : "Light") disabled Login primary CTA contrast must be >= 4.5:1 (measured \(String(format: "%.2f", measuredRatio)):1)"
+            )
+        }
     }
 
     // MARK: - Task 2: Narrow Main Window Adaptive Inspector (Auto-Expand + Restore + 300pt Overlay Drawer + Esc)
@@ -304,7 +384,7 @@ final class V402UXPolishTests: XCTestCase {
 
     @MainActor
     func testTask3_Task4_PinnedBotChunkGeometryAndSidebarTopBarMetrics() {
-        // 3-column breakpoint (>= 248pt, default 268pt): available = 268 - 20 = 248; tileW = floor((248 - 12) / 3) = 78.
+        // 3-column breakpoint (>= 248pt, default 264pt): available = 264 - 20 = 244; tileW = floor((244 - 12) / 3) = 77.
         let threeColExpectedRows: [(Int, [Int])] = [
             (1, [1]),
             (2, [2]),
@@ -313,10 +393,10 @@ final class V402UXPolishTests: XCTestCase {
             (5, [3, 2]),
         ]
         for (count, expectedRows) in threeColExpectedRows {
-            let geo = SidebarPinnedGridGeometry.compute(sidebarWidth: 268, itemCount: count)
+            let geo = SidebarPinnedGridGeometry.compute(sidebarWidth: 264, itemCount: count)
             XCTAssertEqual(geo.columns, 3)
             XCTAssertEqual(geo.avatarSize, 54)
-            XCTAssertEqual(geo.tileWidth, 78)
+            XCTAssertEqual(geo.tileWidth, 77)
             XCTAssertEqual(geo.rowCounts, expectedRows)
         }
 

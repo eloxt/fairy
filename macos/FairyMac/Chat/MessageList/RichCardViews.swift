@@ -203,6 +203,7 @@ public struct SystemEventRowSwiftUIView: View {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 4)
+        .fairyNativeAccentGuard()
     }
 }
 
@@ -287,6 +288,7 @@ public struct MessageRichCardsStackView: View {
                 }
             }
         }
+        .fairyNativeAccentGuard()
         .environment(\.locale, session.languageCoordinator.locale)
     }
 }
@@ -356,11 +358,7 @@ public struct UIChartCardView: View {
                 .frame(height: 196)
         }
         .padding(14)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
+        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var pieColorDomain: [String] {
@@ -654,11 +652,7 @@ public struct UIWidgetCardView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
+        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func trendColor(_ trend: String?) -> Color {
@@ -726,11 +720,7 @@ public struct TodoWriteCardView: View {
             }
         }
         .padding(12)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
+        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     @ViewBuilder
@@ -840,12 +830,8 @@ public struct AskUserQuestionCardView: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                             .background(
-                                isSelected ? FairyTheme.inkFillSelected : FairyTheme.surfaceCanvas,
+                                isSelected ? FairyTheme.inkFillSelected : FairyTheme.surfaceElevated,
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
                             )
                         }
                         .buttonStyle(.plain)
@@ -861,18 +847,8 @@ public struct AskUserQuestionCardView: View {
                         set: { customTextByQuestionID[item.id] = $0 }
                     )
                 )
-                .textFieldStyle(.plain)
-                .focusEffectDisabled()
+                .textFieldStyle(.roundedBorder)
                 .font(FairyTheme.Typography.body13)
-                .foregroundStyle(FairyTheme.inkPrimary)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                )
-                .fairyFocusRing(isFocused: isCustomInputFocused, cornerRadius: 7)
                 .focused($isCustomInputFocused)
                 .disabled(isSubmitting)
 
@@ -885,40 +861,24 @@ public struct AskUserQuestionCardView: View {
 
                     Spacer(minLength: 4)
 
-                    Button(action: handleSkip) {
-                        Text(l10n.localized("chat.question.skip"))
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.inkSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(minWidth: 0)
-                            .frame(height: 26)
-                            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isSubmitting)
-                    .opacity(isSubmitting ? 0.5 : 1.0)
+                    Button(l10n.localized("chat.question.skip"), action: handleSkip)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isSubmitting)
 
                     Button(action: handleAdvanceOrSubmit) {
                         Text(primaryActionLabel)
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.accentText)
-                            .padding(.horizontal, 12)
-                            .frame(minWidth: 0)
-                            .frame(height: 26)
-                            .background(FairyTheme.accentPrimary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .fairyProminentButtonLabel()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint((hasValidAnswerForActiveItem && !isSubmitting) ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
                     .disabled(!hasValidAnswerForActiveItem || isSubmitting)
-                    .opacity((!hasValidAnswerForActiveItem || isSubmitting) ? 0.45 : 1.0)
                 }
             }
         }
         .padding(14)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
+        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .background(
             QuestionSafeHotkeyMonitor(
                 isEnabled: question.status == .pending && !isSubmitting,
@@ -1364,10 +1324,6 @@ public struct ToolApprovalCardView: View {
                 }
                 .frame(maxHeight: 160)
                 .background(FairyTheme.codeBlockBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                )
             }
 
             if approval.status == .pending {
@@ -1384,42 +1340,29 @@ public struct ToolApprovalCardView: View {
                 HStack(spacing: 8) {
                     Spacer(minLength: 0)
 
-                    Button {
+                    Button(l10n.localized("chat.approval.reject")) {
                         guard !isSubmittingDecision else { return }
                         onCancel()
-                    } label: {
-                        Text(l10n.localized("chat.approval.reject"))
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.inkPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 28)
-                            .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isSubmittingDecision)
-                    .opacity(isSubmittingDecision ? 0.5 : 1.0)
 
                     Button {
                         guard !isSubmittingDecision else { return }
                         onApprove(!isDestructive && rememberForTurn)
                     } label: {
                         Text(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: localeCode))
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(isDestructive ? Color.white : FairyTheme.accentText)
-                            .padding(.horizontal, 14)
-                            .frame(height: 28)
-                            .background(
-                                isDestructive ? FairyTheme.semanticDanger : FairyTheme.accentPrimary,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            )
+                            .fairyProminentButtonLabel(isDestructive: isDestructive)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .tint(
+                        isSubmittingDecision
+                            ? FairyTheme.disabledButtonBackground
+                            : (isDestructive ? FairyTheme.destructiveButtonFill : FairyTheme.accentPrimary)
+                    )
                     .disabled(isSubmittingDecision)
-                    .opacity(isSubmittingDecision ? 0.5 : 1.0)
                 }
             } else if approval.status == .executing {
                 HStack {
@@ -1429,26 +1372,20 @@ public struct ToolApprovalCardView: View {
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkSecondary)
                     Spacer()
-                    Button(l10n.localized("chat.approval.stop")) {
+                    Button(role: .destructive) {
                         guard !isSubmittingDecision else { return }
                         onStop()
+                    } label: {
+                        Text(l10n.localized("chat.approval.stop"))
                     }
-                    .buttonStyle(.plain)
-                    .font(FairyTheme.Typography.caption12Medium)
-                    .foregroundStyle(FairyTheme.semanticDanger)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isSubmittingDecision)
                 }
             }
         }
         .padding(14)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(
-                    isDestructive ? FairyTheme.semanticDanger.opacity(0.45) : FairyTheme.hairlineDefault,
-                    lineWidth: FairyTheme.hairlineWidth
-                )
-        )
+        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .task(id: approval.resolvedConnectorIconURL) {
             await loadAuthenticatedConnectorIcon()
         }

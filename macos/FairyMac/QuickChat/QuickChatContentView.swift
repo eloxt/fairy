@@ -173,6 +173,7 @@ public struct QuickChatContentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onChange(of: controller.activeThread?.revision ?? 0) { _, _ in
             controller.evaluateExpansionLatch()
@@ -251,15 +252,11 @@ public struct QuickChatContentView: View {
                         .font(.system(size: 11.5, weight: .medium))
                 }
                 Text(l10n.localized("quickchat.attach_screen"))
-                    .font(FairyTheme.Typography.caption12Medium)
                     .lineLimit(1)
             }
-            .foregroundStyle(FairyTheme.inkSecondary)
-            .padding(.horizontal, 9)
-            .frame(height: 24)
-            .background(FairyTheme.inkFillHover, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.bordered)
+        .controlSize(.small)
         .disabled(controller.isCapturingScreen)
         .help(l10n.localized("quickchat.attach_screen"))
     }
@@ -290,7 +287,7 @@ public struct QuickChatContentView: View {
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(FairyTheme.inkMuted)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 5)
@@ -328,17 +325,13 @@ public struct QuickChatContentView: View {
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .frame(width: 14, height: 14)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                         .accessibilityLabel(l10n.localized("quickchat.chip.remove"))
                     }
                     .padding(.leading, 8)
                     .padding(.trailing, 5)
                     .frame(height: 22)
                     .background(FairyTheme.inkFillHover, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                    )
                     .help(chip.tooltip)
                 }
             }
@@ -491,10 +484,6 @@ public struct QuickChatContentView: View {
                                 FairyTheme.assistantBubble,
                                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                             )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                            )
                     }
 
                     if hasRichCards, let botID = controller.resolvedBotID {
@@ -589,67 +578,48 @@ public struct QuickChatContentView: View {
             Button {
                 _ = controller.copyLastAssistantAnswer()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: controller.copyFeedbackActive ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(
-                        l10n.localized(
-                            controller.copyFeedbackActive
-                                ? "quickchat.action.copied"
-                                : "quickchat.action.copy_answer"
-                        )
-                    )
-                    .font(FairyTheme.Typography.caption12Medium)
-                    .lineLimit(1)
-                }
+                Label(
+                    l10n.localized(
+                        controller.copyFeedbackActive
+                            ? "quickchat.action.copied"
+                            : "quickchat.action.copy_answer"
+                    ),
+                    systemImage: controller.copyFeedbackActive ? "checkmark" : "doc.on.doc"
+                )
                 .foregroundStyle(
                     controller.copyFeedbackActive ? FairyTheme.semanticSuccess : FairyTheme.inkPrimary
                 )
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(
-                    controller.copyFeedbackActive ? FairyTheme.semanticSuccessSoft : FairyTheme.inkFillHover,
-                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                )
+                .lineLimit(1)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
             .disabled(controller.lastAssistantAnswerText == nil)
 
             Button {
                 controller.triggerFollowUp()
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "arrow.turn.down.left")
-                        .font(.system(size: 11, weight: .medium))
-                    Text(l10n.localized("quickchat.action.follow_up"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .lineLimit(1)
-                }
-                .foregroundStyle(FairyTheme.inkSecondary)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(FairyTheme.inkFillHover, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Label(
+                    l10n.localized("quickchat.action.follow_up"),
+                    systemImage: "arrow.turn.down.left"
+                )
+                .lineLimit(1)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
 
             Spacer(minLength: 8)
 
             Button {
                 onOpenInMainWindow(controller.resolvedBotID)
             } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "macwindow")
-                        .font(.system(size: 11, weight: .medium))
-                    Text(l10n.localized("quickchat.action.open_in_main"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .lineLimit(1)
-                }
-                .foregroundStyle(FairyTheme.inkPrimary)
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(FairyTheme.inkFillHover, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                Label(
+                    l10n.localized("quickchat.action.open_in_main"),
+                    systemImage: "macwindow"
+                )
+                .lineLimit(1)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .padding(.horizontal, 14)
         .frame(height: 40)

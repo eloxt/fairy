@@ -1,5 +1,6 @@
 import AppKit
 import FairyCore
+import Observation
 import SwiftUI
 
 /// Strictly 5 native Settings tabs in signed UI&UX order:
@@ -33,6 +34,25 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .permissions: return "settings.tab.permissions"
         }
     }
+
+    public var toolbarItemIdentifier: NSToolbarItem.Identifier {
+        NSToolbarItem.Identifier("com.eloxt.fairy.settings.tab.\(rawValue)")
+    }
+
+    public static func from(toolbarItemIdentifier: NSToolbarItem.Identifier) -> SettingsTab? {
+        allCases.first { $0.toolbarItemIdentifier == toolbarItemIdentifier }
+    }
+
+    /// Preferred baseline content height per tab for classic macOS `.preference` Settings resizing.
+    public var preferredContentHeight: CGFloat {
+        switch self {
+        case .general: return 460
+        case .account: return 510
+        case .memory: return 440
+        case .usage: return 430
+        case .permissions: return 640
+        }
+    }
 }
 
 /// Pure factory for the V2.20 unified Actions first-enable Warning alert,
@@ -56,12 +76,24 @@ public enum UnifiedActionsWarningAlertFactory {
     }
 }
 
-/// Fixed `760x620pt` native 5-Tab Settings window with `208pt` `.sidebar` left navigation rail,
-/// Layer 3 right scroll canvas (`maxWidth 720pt`), layered `Esc` dismiss, and zero click-outside dismiss.
+/// Persistent observable state driving the single mounted SwiftUI root view inside `SettingsWindowController`
+/// so bilingual hot-switches update labels in place without recreating tab views or discarding unsaved `@State`.
 @MainActor
-public final class SettingsWindowController: NSWindowController, NSWindowDelegate {
-    public static let windowSize = NSSize(width: 760, height: 620)
-    public static let sidebarWidth: CGFloat = 208
+@Observable
+final class SettingsWindowState {
+    var selectedTab: SettingsTab = .general
+}
+
+/// Native non-modal `Cmd+,` macOS Preferences window (`NSToolbar` with `.preference` style,
+/// 5 selectable SF Symbol tabs, fixed classic `560pt` width, top-left anchored dynamic per-tab height
+/// clamped to `visibleFrame`, autosaved window position preservation, 0-restart bilingual hot-switch
+/// preserving tab `@State`, and layered `Esc` dismiss).
+@MainActor
+public final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+    public static let windowWidth: CGFloat = 560
+    public static let minContentHeight: CGFloat = 320
+    public static let maxContentHeight: CGFloat = 680
+    public static let frameAutosaveName = "com.eloxt.fairy.settingsWindow.frame"
 
     public let session: AppSessionController
     public let shortcutCoordinator: ShortcutCoordinator
@@ -71,9 +103,23 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public var onCheckForUpdates: (() -> Void)?
     public var onDidSignOut: (() -> Void)?
 
-    public private(set) var selectedTab: SettingsTab = .general
+    /// Deterministic screen visibleFrame override for unit testing top-left resize clamping.
+    public var screenVisibleFrameOverrideForTesting: CGRect?
+    /// Tracks how many times the SwiftUI root container was mounted (strictly `1` across hot-switches).
+    public private(set) var rootViewMountCountForTesting: Int = 0
+    /// Internal test hook exposing whether the window has already established a user/autosaved position.
+    var hasPositionedOnceForTesting: Bool { hasPositionedOnce }
 
-    private let hostingController: NSHostingController<SettingsRootView>
+    public var selectedTab: SettingsTab {
+        windowState.selectedTab
+    }
+
+    private let windowState = SettingsWindowState()
+    private let settingsToolbar: NSToolbar
+    private var toolbarItemsByTab: [SettingsTab: NSToolbarItem] = [:]
+    private let hostingController: NSHostingController<SettingsWindowRootView>
+    private let resolvedAutosaveName: String?
+    private var hasPositionedOnce: Bool = false
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
 
@@ -81,7 +127,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         session: AppSessionController,
         shortcutCoordinator: ShortcutCoordinator = .shared,
         permissionsStore: LocalPermissionsStore? = nil,
-        updateCoordinator: UpdateCoordinator? = nil
+        updateCoordinator: UpdateCoordinator? = nil,
+        autosaveNameOverrideForTesting: String? = nil
     ) {
         self.session = session
         self.shortcutCoordinator = shortcutCoordinator
@@ -91,48 +138,85 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         )
         self.updateCoordinator = updateCoordinator
 
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        self.resolvedAutosaveName = autosaveNameOverrideForTesting
+            ?? (isRunningTests ? nil : Self.frameAutosaveName)
+
+        let initialContentSize = NSSize(
+            width: Self.windowWidth,
+            height: Self.clampedContentHeight(SettingsTab.general.preferredContentHeight)
+        )
         let window = SettingsEscapeAwareWindow(
-            contentRect: NSRect(origin: .zero, size: Self.windowSize),
-            styleMask: [.titled, .closable, .fullSizeContentView],
+            contentRect: NSRect(origin: .zero, size: initialContentSize),
+            styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = session.languageCoordinator.localized("settings.window.title")
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
+        window.title = session.languageCoordinator.localized(SettingsTab.general.titleKey)
+        window.titleVisibility = .visible
+        window.titlebarAppearsTransparent = false
+        window.toolbarStyle = .preference
         window.isMovableByWindowBackground = false
         window.tabbingMode = .disallowed
-        window.backgroundColor = FairyTheme.surfaceInspectorNS
+        window.backgroundColor = .windowBackgroundColor
         window.isReleasedWhenClosed = false
 
-        let initialRoot = SettingsRootView(
+        let toolbar = NSToolbar(identifier: NSToolbar.Identifier("com.eloxt.fairy.settings.toolbar"))
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        self.settingsToolbar = toolbar
+
+        let actionBox = SettingsWindowActionBox()
+        let rootView = SettingsWindowRootView(
             session: session,
             shortcutCoordinator: shortcutCoordinator,
             permissionsStore: self.permissionsStore,
             updateCoordinator: updateCoordinator,
-            selectedTab: .general,
-            onSelectTab: { _ in },
-            onCheckForUpdates: {},
-            onConfirmSignOut: { _ in },
-            onRequestUnifiedActionsWarning: { $0(false) }
+            windowState: windowState,
+            actionBox: actionBox
         )
-        let hosting = NSHostingController(rootView: initialRoot)
+        let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = []
-        hosting.safeAreaRegions = []
         self.hostingController = hosting
+        self.rootViewMountCountForTesting = 1
 
         super.init(window: window)
+
+        actionBox.onCheckForUpdates = { [weak self] in
+            self?.onCheckForUpdates?()
+        }
+        actionBox.onConfirmSignOut = { [weak self] allDevices in
+            self?.presentSignOutAlert(allDevices: allDevices)
+        }
+        actionBox.onRequestUnifiedActionsWarning = { [weak self] completion in
+            self?.presentUnifiedActionsWarningAlert(completion: completion)
+        }
+        actionBox.hostWindowProvider = { [weak self] in
+            self?.window
+        }
+
+        toolbar.delegate = self
+        window.toolbar = toolbar
+        toolbar.selectedItemIdentifier = selectedTab.toolbarItemIdentifier
+
         window.delegate = self
         window.contentViewController = hostingController
-        window.setContentSize(Self.windowSize)
+        window.setContentSize(initialContentSize)
+
+        if let autosaveName = resolvedAutosaveName {
+            if window.setFrameUsingName(autosaveName) {
+                hasPositionedOnce = true
+            }
+            window.setFrameAutosaveName(autosaveName)
+        }
+
         window.onEscapeKey = { [weak self] in
             self?.handleEscapeKey() ?? false
         }
 
-        rebuildRootView()
-
-        languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] l10n in
-            self?.window?.title = l10n.localized("settings.window.title")
+        languageObserverID = session.languageCoordinator.registerSurfaceObserver(.mainWindow) { [weak self] _ in
+            self?.refreshLocalizedChrome()
         }
     }
 
@@ -150,30 +234,123 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         fatalError("init(coder:) has not been implemented")
     }
 
+    public static func clampedContentHeight(_ height: CGFloat) -> CGFloat {
+        min(maxContentHeight, max(minContentHeight, ceil(height)))
+    }
+
+    /// Computes a top-left anchored frame (`minX`, `maxY` preserved when room permits) clamped
+    /// strictly inside `visibleFrame` so expanding into tall tabs never clips off-screen.
+    public static func clampedTopLeftAnchoredFrame(
+        oldFrame: NSRect,
+        targetFrameSize: NSSize,
+        visibleFrame: NSRect?
+    ) -> NSRect {
+        var clampedSize = targetFrameSize
+        if let visible = visibleFrame, visible.width > 0, visible.height > 0 {
+            clampedSize.width = min(clampedSize.width, visible.width)
+            clampedSize.height = min(clampedSize.height, visible.height)
+        }
+
+        var originX = oldFrame.origin.x
+        var originY = oldFrame.maxY - clampedSize.height
+
+        if let visible = visibleFrame, visible.width > 0, visible.height > 0 {
+            if originY < visible.minY {
+                originY = visible.minY
+            }
+            if originY + clampedSize.height > visible.maxY {
+                originY = visible.maxY - clampedSize.height
+            }
+
+            if originX + clampedSize.width > visible.maxX {
+                originX = visible.maxX - clampedSize.width
+            }
+            if originX < visible.minX {
+                originX = visible.minX
+            }
+        }
+
+        return NSRect(
+            origin: NSPoint(x: floor(originX), y: floor(originY)),
+            size: clampedSize
+        )
+    }
+
+    /// Presents the non-modal Settings window (never runs modal or attaches as a blocking sheet).
     public func present(initialTab: SettingsTab? = nil, relativeTo hostWindow: NSWindow? = nil) {
+        prepareForPresentation(initialTab: initialTab, relativeTo: hostWindow)
+        guard let window else { return }
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            window.orderBack(nil)
+        } else {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    /// Performs tab sync, localized chrome refresh, first-open positioning (preserving autosaved
+    /// or user-dragged position on subsequent opens), and clamped top-left resize.
+    func prepareForPresentation(initialTab: SettingsTab? = nil, relativeTo hostWindow: NSWindow? = nil) {
         permissionsStore.switchUser(userID: session.effectiveUserID)
         permissionsStore.refreshSystemPermissionStatus()
         if let initialTab {
-            selectedTab = initialTab
+            windowState.selectedTab = initialTab
         }
-        rebuildRootView()
+        settingsToolbar.selectedItemIdentifier = selectedTab.toolbarItemIdentifier
+        refreshLocalizedChrome()
 
         guard let window else { return }
-        if let host = hostWindow, !window.isVisible {
-            let x = floor(host.frame.midX - Self.windowSize.width * 0.5)
-            let y = floor(host.frame.midY - Self.windowSize.height * 0.5)
-            window.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: Self.windowSize), display: true)
-        } else if !window.isVisible {
-            window.center()
+
+        let targetContentSize = NSSize(
+            width: Self.windowWidth,
+            height: resolveTargetContentHeight(for: selectedTab)
+        )
+
+        if !hasPositionedOnce {
+            if let autosaveName = resolvedAutosaveName, window.setFrameUsingName(autosaveName) {
+                hasPositionedOnce = true
+                applyTopLeftAnchoredContentSize(targetContentSize, animated: false)
+            } else {
+                let targetFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetContentSize)).size
+                let visible = resolvedVisibleFrame(for: window, hostWindow: hostWindow)
+                let initialOrigin: NSPoint
+                if let host = hostWindow {
+                    let x = floor(host.frame.midX - targetFrameSize.width * 0.5)
+                    let y = floor(host.frame.midY - targetFrameSize.height * 0.5)
+                    initialOrigin = NSPoint(x: x, y: y)
+                } else if let visible {
+                    let x = floor(visible.midX - targetFrameSize.width * 0.5)
+                    let y = floor(visible.midY - targetFrameSize.height * 0.5)
+                    initialOrigin = NSPoint(x: x, y: y)
+                } else {
+                    window.setContentSize(targetContentSize)
+                    window.center()
+                    hasPositionedOnce = true
+                    return
+                }
+                let rawFrame = NSRect(origin: initialOrigin, size: targetFrameSize)
+                let clamped = Self.clampedTopLeftAnchoredFrame(
+                    oldFrame: rawFrame,
+                    targetFrameSize: targetFrameSize,
+                    visibleFrame: visible
+                )
+                window.setFrame(clamped, display: true, animate: false)
+                hasPositionedOnce = true
+            }
+        } else {
+            applyTopLeftAnchoredContentSize(targetContentSize, animated: false)
         }
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
-    public func selectTab(_ tab: SettingsTab) {
+    public func selectTab(_ tab: SettingsTab, animated: Bool = true) {
         shortcutCoordinator.endRecording()
-        selectedTab = tab
-        rebuildRootView()
+        windowState.selectedTab = tab
+        settingsToolbar.selectedItemIdentifier = tab.toolbarItemIdentifier
+        window?.title = session.languageCoordinator.localized(tab.titleKey)
+        applyTopLeftAnchoredContentSize(
+            NSSize(width: Self.windowWidth, height: resolveTargetContentHeight(for: tab)),
+            animated: animated
+        )
     }
 
     public func closeWindow() {
@@ -197,26 +374,97 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         return true
     }
 
-    private func rebuildRootView() {
-        hostingController.rootView = SettingsRootView(
-            session: session,
-            shortcutCoordinator: shortcutCoordinator,
-            permissionsStore: permissionsStore,
-            updateCoordinator: updateCoordinator,
-            selectedTab: selectedTab,
-            onSelectTab: { [weak self] next in
-                self?.selectTab(next)
-            },
-            onCheckForUpdates: { [weak self] in
-                self?.onCheckForUpdates?()
-            },
-            onConfirmSignOut: { [weak self] allDevices in
-                self?.presentSignOutAlert(allDevices: allDevices)
-            },
-            onRequestUnifiedActionsWarning: { [weak self] completion in
-                self?.presentUnifiedActionsWarningAlert(completion: completion)
+    // MARK: - NSToolbarDelegate
+
+    public func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsTab.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    public func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsTab.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    public func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        SettingsTab.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    public func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard let tab = SettingsTab.from(toolbarItemIdentifier: itemIdentifier) else {
+            return nil
+        }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        applyLocalizedMetadata(to: item, tab: tab)
+        item.target = self
+        item.action = #selector(handleToolbarItemClicked(_:))
+        toolbarItemsByTab[tab] = item
+        return item
+    }
+
+    @objc private func handleToolbarItemClicked(_ sender: NSToolbarItem) {
+        guard let tab = SettingsTab.from(toolbarItemIdentifier: sender.itemIdentifier) else {
+            return
+        }
+        selectTab(tab, animated: true)
+    }
+
+    // MARK: - Localization & Dynamic Top-Left Anchored Resizing
+
+    private func applyLocalizedMetadata(to item: NSToolbarItem, tab: SettingsTab) {
+        let title = session.languageCoordinator.localized(tab.titleKey)
+        item.label = title
+        item.paletteLabel = title
+        item.toolTip = title
+        item.image = NSImage(systemSymbolName: tab.iconName, accessibilityDescription: title)
+    }
+
+    /// Updates `window.title` and all 5 `NSToolbarItem` labels/tooltips in place WITHOUT replacing
+    /// `hostingController.rootView`, so active tab `@State` is strictly preserved across hot-switches.
+    private func refreshLocalizedChrome() {
+        window?.title = session.languageCoordinator.localized(selectedTab.titleKey)
+        for tab in SettingsTab.allCases {
+            if let item = toolbarItemsByTab[tab] {
+                applyLocalizedMetadata(to: item, tab: tab)
             }
+        }
+        if let items = window?.toolbar?.items {
+            for item in items {
+                if let tab = SettingsTab.from(toolbarItemIdentifier: item.itemIdentifier) {
+                    applyLocalizedMetadata(to: item, tab: tab)
+                }
+            }
+        }
+    }
+
+    private func resolveTargetContentHeight(for tab: SettingsTab) -> CGFloat {
+        // Grouped `Form` embeds an expanding `NSScrollView` whose `sizeThatFits` greedily fills
+        // the proposed height; use curated per-tab baseline heights clamped to `[320, 680]`.
+        Self.clampedContentHeight(tab.preferredContentHeight)
+    }
+
+    private func resolvedVisibleFrame(for window: NSWindow, hostWindow: NSWindow? = nil) -> NSRect? {
+        if let override = screenVisibleFrameOverrideForTesting {
+            return override
+        }
+        return (hostWindow?.screen ?? window.screen ?? NSScreen.main)?.visibleFrame
+    }
+
+    /// Resizes the window while keeping its top-left corner (`frame.minX`, `frame.maxY`) pinned
+    /// and clamping cleanly inside `visibleFrame` so tall tabs never clip past screen edges.
+    private func applyTopLeftAnchoredContentSize(_ contentSize: NSSize, animated: Bool) {
+        guard let window else { return }
+        let oldFrame = window.frame
+        let targetFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        let targetFrame = Self.clampedTopLeftAnchoredFrame(
+            oldFrame: oldFrame,
+            targetFrameSize: targetFrameSize,
+            visibleFrame: resolvedVisibleFrame(for: window)
         )
+        let shouldAnimate = animated && window.isVisible && !FairyAccessibility.shouldReduceMotion
+        window.setFrame(targetFrame, display: true, animate: shouldAnimate)
     }
 
     private func presentSignOutAlert(allDevices: Bool) {
@@ -259,6 +507,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
     }
 
+    public func windowDidMove(_ notification: Notification) {
+        hasPositionedOnce = true
+    }
+
     public func windowDidResignKey(_ notification: Notification) {
         shortcutCoordinator.endRecording()
     }
@@ -271,6 +523,66 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 }
 
 @MainActor
+private final class SettingsWindowActionBox {
+    var onCheckForUpdates: (() -> Void)?
+    var onConfirmSignOut: ((Bool) -> Void)?
+    var onRequestUnifiedActionsWarning: ((@escaping @MainActor (Bool) -> Void) -> Void)?
+    var hostWindowProvider: (() -> NSWindow?)?
+}
+
+/// Single persistent root SwiftUI container mounted once inside `SettingsWindowController`.
+private struct SettingsWindowRootView: View {
+    let session: AppSessionController
+    let shortcutCoordinator: ShortcutCoordinator
+    let permissionsStore: LocalPermissionsStore
+    let updateCoordinator: UpdateCoordinator?
+    @Bindable var windowState: SettingsWindowState
+    let actionBox: SettingsWindowActionBox
+
+    private var l10n: LanguageCoordinator {
+        session.languageCoordinator
+    }
+
+    var body: some View {
+        Group {
+            switch windowState.selectedTab {
+            case .general:
+                GeneralSettingsView(
+                    session: session,
+                    shortcutCoordinator: shortcutCoordinator,
+                    updateCoordinator: updateCoordinator,
+                    onCheckForUpdates: { actionBox.onCheckForUpdates?() }
+                )
+            case .account:
+                AccountSettingsView(
+                    session: session,
+                    hostWindowProvider: { actionBox.hostWindowProvider?() },
+                    onConfirmSignOut: { allDevices in
+                        actionBox.onConfirmSignOut?(allDevices)
+                    }
+                )
+            case .memory:
+                GlobalMemorySettingsView(session: session)
+            case .usage:
+                UsageSettingsView(session: session)
+            case .permissions:
+                PermissionsSettingsView(
+                    session: session,
+                    store: permissionsStore,
+                    hostWindowProvider: { actionBox.hostWindowProvider?() },
+                    onRequestUnifiedActionsWarning: { completion in
+                        actionBox.onRequestUnifiedActionsWarning?(completion)
+                    }
+                )
+            }
+        }
+        .frame(width: SettingsWindowController.windowWidth)
+        .fairyNativeAccentGuard()
+        .environment(\.locale, l10n.locale)
+    }
+}
+
+@MainActor
 private final class SettingsEscapeAwareWindow: NSWindow {
     var onEscapeKey: (() -> Bool)?
 
@@ -279,121 +591,5 @@ private final class SettingsEscapeAwareWindow: NSWindow {
             return
         }
         super.cancelOperation(sender)
-    }
-}
-
-private struct SettingsRootView: View {
-    let session: AppSessionController
-    let shortcutCoordinator: ShortcutCoordinator
-    let permissionsStore: LocalPermissionsStore
-    let updateCoordinator: UpdateCoordinator?
-    let selectedTab: SettingsTab
-    let onSelectTab: (SettingsTab) -> Void
-    let onCheckForUpdates: () -> Void
-    let onConfirmSignOut: (Bool) -> Void
-    let onRequestUnifiedActionsWarning: (@escaping @MainActor (Bool) -> Void) -> Void
-
-    private var l10n: LanguageCoordinator {
-        session.languageCoordinator
-    }
-
-    var body: some View {
-        HStack(spacing: 0) {
-            // Left 208pt native `.sidebar` navigation rail (strictly 5 SingleLine items).
-            ZStack {
-                FairySidebarVisualEffectBackground()
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Spacer().frame(height: MainSplitLayoutModel.sidebarTopSafeArea)
-
-                    ForEach(SettingsTab.allCases) { tab in
-                        let isSelected = tab == selectedTab
-                        Button {
-                            onSelectTab(tab)
-                        } label: {
-                            HStack(spacing: 9) {
-                                Image(systemName: tab.iconName)
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(isSelected ? FairyTheme.inkPrimary : FairyTheme.inkSecondary)
-                                    .frame(width: 18)
-
-                                Text(l10n.localized(tab.titleKey))
-                                    .font(FairyTheme.Typography.body13Medium)
-                                    .foregroundStyle(isSelected ? FairyTheme.inkPrimary : FairyTheme.inkSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(height: 32)
-                            .background(
-                                isSelected ? FairyTheme.inkFillSelected : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-            }
-            .frame(width: SettingsWindowController.sidebarWidth)
-
-            Rectangle()
-                .fill(FairyTheme.hairlineDefault)
-                .frame(width: FairyTheme.hairlineWidth)
-
-            // Right Layer 3 scrollable settings canvas.
-            VStack(alignment: .leading, spacing: 0) {
-                HStack {
-                    Text(l10n.localized(selectedTab.titleKey))
-                        .font(FairyTheme.Typography.heading17)
-                        .foregroundStyle(FairyTheme.inkPrimary)
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 22)
-                .padding(.top, 18)
-                .padding(.bottom, 12)
-
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        switch selectedTab {
-                        case .general:
-                            GeneralSettingsView(
-                                session: session,
-                                shortcutCoordinator: shortcutCoordinator,
-                                updateCoordinator: updateCoordinator,
-                                onCheckForUpdates: onCheckForUpdates
-                            )
-                        case .account:
-                            AccountSettingsView(
-                                session: session,
-                                onConfirmSignOut: onConfirmSignOut
-                            )
-                        case .memory:
-                            GlobalMemorySettingsView(session: session)
-                        case .usage:
-                            UsageSettingsView(session: session)
-                        case .permissions:
-                            PermissionsSettingsView(
-                                session: session,
-                                store: permissionsStore,
-                                onRequestUnifiedActionsWarning: onRequestUnifiedActionsWarning
-                            )
-                        }
-                    }
-                    .frame(maxWidth: 720, alignment: .leading)
-                    .padding(.horizontal, 22)
-                    .padding(.bottom, 22)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(FairyTheme.surfaceInspector)
-        }
-        .frame(width: SettingsWindowController.windowSize.width, height: SettingsWindowController.windowSize.height)
-        .environment(\.locale, l10n.locale)
     }
 }

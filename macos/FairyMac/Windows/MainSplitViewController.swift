@@ -22,7 +22,7 @@ public struct MainInspectorLayoutDecision: Sendable, Equatable {
 /// Deterministic layout & threshold model for Fairy's three-column `MainSplitViewController`.
 /// Extracted as a pure value type so unit tests can assert every UI&UX Q1/Q3/split invariant directly.
 public struct MainSplitLayoutModel: Sendable, Equatable {
-    public static let sidebarDefaultWidth: CGFloat = 268
+    public static let sidebarDefaultWidth: CGFloat = 264
     public static let sidebarMinExpandedWidth: CGFloat = 240
     public static let sidebarMaxExpandedWidth: CGFloat = 400
     public static let sidebarNarrowWidth: CGFloat = 92
@@ -35,7 +35,7 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
 
     public static let inspectorDefaultWidth: CGFloat = 320
     public static let inspectorMinWidth: CGFloat = 280
-    public static let inspectorMaxWidth: CGFloat = 420
+    public static let inspectorMaxWidth: CGFloat = 400
     public static let inspectorAutoCollapseWindowWidth: CGFloat = 1080
     public static let inspectorOverlayDrawerWidth: CGFloat = 300
 
@@ -110,7 +110,7 @@ public struct MainSplitLayoutModel: Sendable, Equatable {
         return sidebarWidth
     }
 
-    /// Double-click sidebar divider resets to default `268pt` expanded width.
+    /// Double-click sidebar divider resets to default `264pt` expanded width.
     @discardableResult
     public mutating func resetSidebarToDefault() -> CGFloat {
         isSidebarNarrow = false
@@ -446,10 +446,10 @@ public final class FairySplitView: NSSplitView {
 }
 
 /// Pure AppKit three-column `NSSplitViewController` coordinating:
-/// - Column 0: `SidebarViewController` (`268pt` default, `[240, 400pt]`, `<148pt` snap to `92pt`)
+/// - Column 0: `SidebarViewController` (`264pt` default, `[240, 400pt]`, `<148pt` snap to `92pt`)
 /// - Column 1: `ChatSplitPaneController` (`>= 424pt`, `.defaultLow` holding priority)
 /// - Column 2: `InspectorInlineSlotViewController` hosting `InspectorShellViewController` (`320pt` default,
-///   `[280, 420pt]` inline at `>= 1080pt`; on `< 1080pt`, auto-expands window rightward or opens a `300pt`
+///   `[280, 400pt]` inline at `>= 1080pt`; on `< 1080pt`, auto-expands window rightward or opens a `300pt`
 ///   right-edge overlay drawer with translucent scrim and click-outside/`Esc` dismissal).
 @MainActor
 public final class MainSplitViewController: NSSplitViewController {

@@ -788,6 +788,7 @@ private struct ShimmerTailSwiftUIView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 20)
+        .fairyNativeAccentGuard()
         .onAppear {
             guard !reduceMotion && !FairyAccessibility.shouldReduceMotion else { return }
             withAnimation(.linear(duration: 1.4).repeatForever(autoreverses: false)) {

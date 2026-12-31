@@ -52,7 +52,7 @@ public final class NewBotSheetController {
 /// Minimalist native New Assistant Sheet (`Cmd+N`):
 /// - `96x96pt` 3D avatar preview (`.newBotPreview`, `.center` rest pose + interactive hover)
 /// - `2x7` shape picker grid (`36x36pt` tiles) + 11-color swatch strip
-/// - Name input with V6.3 `1.5pt` zero-jitter monochrome focus ring and `.focusEffectDisabled()`.
+/// - Native macOS `.roundedBorder` name input and `.bordered` / `.borderedProminent` actions.
 public struct NewBotSheetView: View {
     public static let verticalPadding: CGFloat = 22
     public static let horizontalPadding: CGFloat = 22
@@ -103,25 +103,9 @@ public struct NewBotSheetView: View {
                     .foregroundStyle(FairyTheme.inkSecondary)
 
                 TextField(l10n.localized("new_bot.name_placeholder"), text: $name)
-                    .textFieldStyle(.plain)
-                    .focusEffectDisabled()
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
                     .font(FairyTheme.Typography.body14)
-                    .foregroundStyle(FairyTheme.inkPrimary)
-                    .padding(.horizontal, 12)
-                    .frame(height: FairyTheme.Metrics.authInputHeight)
-                    .background(
-                        FairyTheme.surfaceCanvas,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                    )
-                    .fairyFocusRing(
-                        isFocused: isNameFocused,
-                        cornerRadius: 8,
-                        isError: errorMessage != nil
-                    )
                     .focused($isNameFocused)
                     .onSubmit(submitCreate)
             }
@@ -176,10 +160,10 @@ public struct NewBotSheetView: View {
                                 .overlay(
                                     Circle()
                                         .strokeBorder(
-                                            selectedColor == colorID ? FairyTheme.inkPrimary : FairyTheme.hairlineDefault,
-                                            lineWidth: selectedColor == colorID ? 2.0 : 0.5
+                                            selectedColor == colorID ? FairyTheme.accentPrimary : Color.clear,
+                                            lineWidth: 2.0
                                         )
-                                        .padding(-2)
+                                        .padding(-2.5)
                                 )
                         }
                         .buttonStyle(.plain)
@@ -199,49 +183,20 @@ public struct NewBotSheetView: View {
             HStack(spacing: 10) {
                 Spacer(minLength: 0)
 
-                Button(action: onDismiss) {
-                    Text(l10n.localized("common.cancel"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.inkPrimary)
-                        .padding(.horizontal, 14)
-                        .frame(height: FairyTheme.Metrics.standardButtonHeight)
-                        .background(
-                            FairyTheme.surfaceCanvas,
-                            in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                        )
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
+                Button(l10n.localized("common.cancel"), action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
 
-                // Avoid SwiftUI `.disabled(!canSubmit)` secondary opacity wash over our custom
-                // monochrome disabled palette; guard action and hit-testing explicitly instead.
                 Button {
                     guard canSubmit else { return }
                     submitCreate()
                 } label: {
                     Text(l10n.localized("new_bot.create_action"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(canSubmit ? FairyTheme.accentText : FairyTheme.disabledButtonForeground)
-                        .padding(.horizontal, 16)
-                        .frame(height: FairyTheme.Metrics.standardButtonHeight)
-                        .background(
-                            canSubmit ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground,
-                            in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                                .strokeBorder(
-                                    canSubmit ? Color.clear : FairyTheme.hairlineDefault,
-                                    lineWidth: FairyTheme.hairlineWidth
-                                )
-                        )
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
-                .allowsHitTesting(canSubmit)
+                .buttonStyle(.borderedProminent)
+                .tint(canSubmit ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
+                .disabled(!canSubmit)
                 .accessibilityLabel(l10n.localized("new_bot.create_action"))
                 .accessibilityHint(canSubmit ? "" : l10n.localized("new_bot.name_placeholder"))
             }
@@ -252,6 +207,7 @@ public struct NewBotSheetView: View {
         .frame(width: NewBotSheetController.sheetWidth)
         .frame(minHeight: NewBotSheetController.minimumSheetHeight, alignment: .center)
         .background(FairyTheme.surfaceElevated)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {
             isNameFocused = true

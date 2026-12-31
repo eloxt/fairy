@@ -5,13 +5,13 @@ import QuartzCore
 import SwiftUI
 
 /// Pure AppKit center chat pane (`Column 1` of `MainSplitViewController`) coordinating:
-/// - UI&UX Q2 top centered `34pt` floating Bot capsule (`NSVisualEffectView(.hudWindow)` + `0.5pt hairlineDefault`
-///   + dual shadow + top `0.5pt` inner highlight + ReduceTransparency fallback; click toggles Inspector)
+/// - UI&UX Q2 top centered `34pt` floating Bot capsule (`NSVisualEffectView(.hudWindow)` + light ambient shadow
+///   + ReduceTransparency fallback; click toggles Inspector)
 /// - Native drag & double-click zoom titlebar strips flanking the floating capsule (honoring `AppleActionOnDoubleClick`)
 /// - `InChatFindBarController` (`Cmd+F`) floating directly beneath the Bot capsule
 /// - `MessageScrollController` (pure AppKit retained-row streaming engine)
 /// - Floating `36x36pt` scroll-to-bottom `⌄` button + unread pill (`12pt` above Composer)
-/// - `ComposerContainerView` (IME-safe `NSTextView` + V6.3 monochrome focus ring)
+/// - `ComposerContainerView` (IME-safe `NSTextView` + subtle 0.5pt neutral focus lift)
 /// - `AttachmentDropCoordinatorView` (transparent pass-through Finder drop overlay).
 @MainActor
 public final class ChatSplitPaneController: NSViewController {
@@ -32,6 +32,7 @@ public final class ChatSplitPaneController: NSViewController {
 
     // Internal test hooks.
     var botCapsuleViewForTesting: NSView { botCapsuleView }
+    var botCapsuleSolidSurfaceForTesting: NSView { botCapsuleView.solidSurfaceViewForTesting }
     var botCapsuleContentHostForTesting: NSView { botCapsuleView.contentHostForTesting }
     var botCapsuleHasEmptySafeAreaRegionsForTesting: Bool { botCapsuleView.hasEmptySafeAreaRegionsForTesting }
 
@@ -518,7 +519,7 @@ private final class FloatingTitlebarDragView: NSView {
 }
 
 /// UI&UX Q2 signed top centered `34pt` floating Bot capsule:
-/// - `NSVisualEffectView(.hudWindow)` + `0.5pt hairlineDefault` + dual light shadow + `0.5pt` top inner highlight
+/// - `NSVisualEffectView(.hudWindow)` + light ambient shadow (zero outer border, zero top highlight stroke)
 /// - Automatically falls back to solid surface when `ReduceTransparency` is enabled
 /// - Houses `22pt` static 3D avatar (`.topCapsule`) + `13.5pt Semibold` name; click toggles Inspector.
 @MainActor
@@ -528,12 +529,12 @@ private final class FloatingBotCapsuleView: NSView {
     private let solidSurfaceView = NSView()
     private let effectView = NSVisualEffectView()
     private let tintBackingView = NSView()
-    private let topHighlight = NSView()
     private let contentHost = NSHostingView(rootView: CapsulePillContent(bot: nil, fallbackTitle: "Fairy"))
     private var cachedWidth: CGFloat = 144
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     var contentHostForTesting: NSView { contentHost }
+    var solidSurfaceViewForTesting: NSView { solidSurfaceView }
     var hasEmptySafeAreaRegionsForTesting: Bool { contentHost.safeAreaRegions.isEmpty }
 
     override var intrinsicContentSize: NSSize {
@@ -551,7 +552,8 @@ private final class FloatingBotCapsuleView: NSView {
         solidSurfaceView.layer?.cornerRadius = 17
         solidSurfaceView.layer?.cornerCurve = .continuous
         solidSurfaceView.layer?.masksToBounds = true
-        solidSurfaceView.layer?.borderWidth = FairyTheme.hairlineWidth
+        solidSurfaceView.layer?.borderWidth = 0
+        solidSurfaceView.layer?.borderColor = nil
         solidSurfaceView.autoresizingMask = [.width, .height]
         addSubview(solidSurfaceView)
 
@@ -568,9 +570,6 @@ private final class FloatingBotCapsuleView: NSView {
         tintBackingView.wantsLayer = true
         tintBackingView.autoresizingMask = [.width, .height]
         solidSurfaceView.addSubview(tintBackingView)
-
-        topHighlight.wantsLayer = true
-        solidSurfaceView.addSubview(topHighlight)
 
         contentHost.safeAreaRegions = []
         contentHost.autoresizingMask = [.width, .height]
@@ -605,7 +604,6 @@ private final class FloatingBotCapsuleView: NSView {
         solidSurfaceView.frame = bounds
         effectView.frame = solidSurfaceView.bounds
         tintBackingView.frame = solidSurfaceView.bounds
-        topHighlight.frame = NSRect(x: 16, y: bounds.height - 1, width: max(0, bounds.width - 32), height: FairyTheme.hairlineWidth)
         contentHost.frame = solidSurfaceView.bounds
     }
 
@@ -641,13 +639,13 @@ private final class FloatingBotCapsuleView: NSView {
             tintBackingView.layer?.backgroundColor = FairyTheme.surfaceElevatedNS
                 .withAlphaComponent(isDark ? 0.84 : 0.86)
                 .cgColor
-            solidSurfaceView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
-            topHighlight.layer?.backgroundColor = (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.70)).cgColor
+            solidSurfaceView.layer?.borderWidth = 0
+            solidSurfaceView.layer?.borderColor = nil
 
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.30 : 0.09)
-            shadow.shadowBlurRadius = 10
-            shadow.shadowOffset = NSSize(width: 0, height: -3)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.08)
+            shadow.shadowBlurRadius = isDark ? 12 : 10
+            shadow.shadowOffset = NSSize(width: 0, height: -2)
             self.shadow = shadow
         }
     }
@@ -675,6 +673,7 @@ private struct CapsulePillContent: View {
         .padding(.horizontal, 12)
         .frame(height: 34, alignment: .center)
         .ignoresSafeArea()
+        .fairyNativeAccentGuard()
     }
 }
 
@@ -683,17 +682,29 @@ private struct CapsulePillContent: View {
 private final class ScrollToBottomFloatingButton: NSView {
     var onTapped: (() -> Void)?
 
+    private let effectView = NSVisualEffectView()
     private let button = NSButton()
     private let badgeLabel = NSTextField(labelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: NSRect(x: 0, y: 0, width: 36, height: 36))
         wantsLayer = true
+        layer?.masksToBounds = false
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .withinWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 18
+        effectView.layer?.masksToBounds = true
+        effectView.frame = NSRect(x: 0, y: 0, width: 36, height: 36)
+        addSubview(effectView)
 
         button.isBordered = false
         button.wantsLayer = true
         button.layer?.cornerRadius = 18
-        button.layer?.borderWidth = FairyTheme.hairlineWidth
+        button.layer?.borderWidth = 0
+        button.layer?.borderColor = nil
         button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
         button.contentTintColor = FairyTheme.inkPrimaryNS
         button.target = self
@@ -736,16 +747,25 @@ private final class ScrollToBottomFloatingButton: NSView {
 
     private func applyColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            button.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
-            button.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+            let reduceTrans = FairyAccessibility.shouldReduceTransparency
+            let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+            effectView.isHidden = reduceTrans
+            effectView.state = reduceTrans ? .inactive : .active
+            button.layer?.backgroundColor = (
+                reduceTrans
+                    ? FairyTheme.surfaceElevatedNS
+                    : FairyTheme.surfaceElevatedNS.withAlphaComponent(isDark ? 0.80 : 0.84)
+            ).cgColor
+            button.layer?.borderWidth = 0
+            button.layer?.borderColor = nil
             badgeLabel.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
             badgeLabel.textColor = FairyTheme.accentTextNS
 
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.14)
-            shadow.shadowBlurRadius = 8
+            shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.10)
+            shadow.shadowBlurRadius = 10
             shadow.shadowOffset = NSSize(width: 0, height: -2)
-            button.shadow = shadow
+            self.shadow = shadow
         }
     }
 

@@ -73,11 +73,11 @@ public enum FairyTheme {
     // MARK: - Four-Layer Native Depth Surfaces (NSColor)
 
     /// Layer 1 solid fallback when `NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency` is enabled.
-    public static let surfaceSidebarFallbackNS = dynamicColor(name: "surfaceSidebarFallback", light: 0xF3F3F5, dark: 0x0F0F10)
+    public static let surfaceSidebarFallbackNS = dynamicColor(name: "surfaceSidebarFallback", light: 0xF3F3F5, dark: 0x161618)
     /// Layer 2 main chat canvas and authentication surface.
     public static let surfaceCanvasNS = dynamicColor(name: "surfaceCanvas", light: 0xFFFFFF, dark: 0x141414)
     /// Layer 3 right inspector, settings canvas, and modal scroll surface.
-    public static let surfaceInspectorNS = dynamicColor(name: "surfaceInspector", light: 0xF5F5F7, dark: 0x161617)
+    public static let surfaceInspectorNS = dynamicColor(name: "surfaceInspector", light: 0xF5F5F7, dark: 0x1C1C1E)
     /// Layer 4 elevated cards, controls, inputs, popovers, and floating surfaces.
     public static let surfaceElevatedNS = dynamicColor(name: "surfaceElevated", light: 0xFFFFFF, dark: 0x1F1F21)
     /// Recessed shallow well for sub-panels, shortcut keycaps, and gentle guidance strips.
@@ -145,6 +145,8 @@ public enum FairyTheme {
     // MARK: - Strict Semantic Whitelist (Danger / Warning / Success)
 
     public static let semanticDangerNS = dynamicColor(name: "semanticDanger", light: 0xDC2626, dark: 0xFF6961)
+    /// High-contrast destructive `.borderedProminent` fill (`#C81E1E`, ~5.7:1 WCAG AA with `#FFFFFF` in both Light & Dark).
+    public static let destructiveButtonFillNS = dynamicColor(name: "destructiveButtonFill", light: 0xC81E1E, dark: 0xC81E1E)
     public static let semanticDangerSoftNS = dynamicRGBA(
         name: "semanticDangerSoft",
         light: (0xDC / 255.0, 0x26 / 255.0, 0x26 / 255.0, 0.09),
@@ -165,18 +167,12 @@ public enum FairyTheme {
         dark: (0x34 / 255.0, 0xD3 / 255.0, 0x99 / 255.0, 0.14)
     )
 
-    // MARK: - V6.3 Focus Ring Tokens (Pure Monochrome + Danger)
+    // MARK: - Subtle Neutral Composer Focus Contrast Line
 
-    public static let focusRingStrokeNS = dynamicColor(name: "focusRingStroke", light: 0x171717, dark: 0xF2F2F2)
-    public static let focusRingHaloNS = dynamicRGBA(
-        name: "focusRingHalo",
-        light: (23.0 / 255.0, 23.0 / 255.0, 23.0 / 255.0, 0.10),
-        dark: (242.0 / 255.0, 242.0 / 255.0, 242.0 / 255.0, 0.14)
-    )
-    public static let focusRingDangerHaloNS = dynamicRGBA(
-        name: "focusRingDangerHalo",
-        light: (0xDC / 255.0, 0x26 / 255.0, 0x26 / 255.0, 0.14),
-        dark: (0xFF / 255.0, 0x69 / 255.0, 0x61 / 255.0, 0.18)
+    public static let composerFocusedBorderNS = dynamicRGBA(
+        name: "composerFocusedBorder",
+        light: (0, 0, 0, 0.22),
+        dark: (1, 1, 1, 0.26)
     )
 
     // MARK: - SwiftUI Color Bridge
@@ -207,15 +203,12 @@ public enum FairyTheme {
     public static var inlineCode: Color { Color(nsColor: inlineCodeNS) }
 
     public static var semanticDanger: Color { Color(nsColor: semanticDangerNS) }
+    public static var destructiveButtonFill: Color { Color(nsColor: destructiveButtonFillNS) }
     public static var semanticDangerSoft: Color { Color(nsColor: semanticDangerSoftNS) }
     public static var semanticWarning: Color { Color(nsColor: semanticWarningNS) }
     public static var semanticWarningSoft: Color { Color(nsColor: semanticWarningSoftNS) }
     public static var semanticSuccess: Color { Color(nsColor: semanticSuccessNS) }
     public static var semanticSuccessSoft: Color { Color(nsColor: semanticSuccessSoftNS) }
-
-    public static var focusRingStroke: Color { Color(nsColor: focusRingStrokeNS) }
-    public static var focusRingHalo: Color { Color(nsColor: focusRingHaloNS) }
-    public static var focusRingDangerHalo: Color { Color(nsColor: focusRingDangerHaloNS) }
 
     // MARK: - Isolated 11-Color WCAG AA User Bubble Channel
 
@@ -284,9 +277,7 @@ public enum FairyTheme {
         public static let standardButtonRadius: CGFloat = 7
         public static let authInputHeight: CGFloat = 36
         public static let authInputRadius: CGFloat = 8
-        public static let focusRingLineWidth: CGFloat = 1.5
-        public static let focusRingHaloRadius: CGFloat = 2.75
-        public static let focusRingAnimationDuration: Double = 0.14
+        public static let subtleTransitionDuration: Double = 0.14
     }
 
     // MARK: - Color Resolution & Inspection Utilities
@@ -333,93 +324,101 @@ public enum FairyTheme {
     }
 }
 
-// MARK: - V6.3 Pure Monochrome 1.5pt Zero-Jitter Focus Ring
-
-public struct FairyFocusRingModifier: ViewModifier {
-    public let isFocused: Bool
-    public let cornerRadius: CGFloat
-    public let isError: Bool
-    public let isFloatingCapsule: Bool
-
-    @Environment(\.accessibilityReduceMotion) private var envReduceMotion
-
-    private var strokeColor: Color {
-        if isError {
-            return FairyTheme.semanticDanger
-        }
-        return FairyTheme.focusRingStroke
-    }
-
-    private var haloColor: Color {
-        if isError {
-            return FairyTheme.focusRingDangerHalo
-        }
-        return FairyTheme.focusRingHalo
-    }
-
-    private var reduceMotion: Bool {
-        envReduceMotion || FairyAccessibility.shouldReduceMotion
-    }
-
-    public func body(content: Content) -> some View {
-        let showRing = isFocused || isError
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-
-        content
-            .focusEffectDisabled()
-            .overlay(
-                shape
-                    .strokeBorder(strokeColor, lineWidth: FairyTheme.Metrics.focusRingLineWidth)
-                    .opacity(showRing ? 1.0 : 0.0)
-                    .allowsHitTesting(false)
-            )
-            .shadow(
-                color: showRing ? haloColor : .clear,
-                radius: showRing ? FairyTheme.Metrics.focusRingHaloRadius : 0,
-                x: 0,
-                y: 0
-            )
-            .shadow(
-                color: isFloatingCapsule ? Color.black.opacity(0.08) : .clear,
-                radius: isFloatingCapsule ? 10 : 0,
-                x: 0,
-                y: isFloatingCapsule ? 4 : 0
-            )
-            .shadow(
-                color: isFloatingCapsule ? Color.black.opacity(0.05) : .clear,
-                radius: isFloatingCapsule ? 2 : 0,
-                x: 0,
-                y: isFloatingCapsule ? 1 : 0
-            )
-            .animation(
-                reduceMotion ? nil : .easeOut(duration: FairyTheme.Metrics.focusRingAnimationDuration),
-                value: showRing
-            )
-    }
-}
+// MARK: - Global Monochrome Accent Guardrail & Typography Helpers
 
 public extension View {
-    /// Applies Fairy V6.3 pure monochrome `1.5pt` zero-jitter focus ring.
-    /// Never modifies layout dimensions or padding (`0pt` displacement).
-    func fairyFocusRing(
-        isFocused: Bool,
-        cornerRadius: CGFloat,
-        isError: Bool = false,
-        isFloatingCapsule: Bool = false
-    ) -> some View {
-        modifier(
-            FairyFocusRingModifier(
-                isFocused: isFocused,
-                cornerRadius: cornerRadius,
-                isError: isError,
-                isFloatingCapsule: isFloatingCapsule
-            )
-        )
+    /// Enforces Fairy's monochrome accent (`#171717` Light / `#F2F2F2` Dark) across all native
+    /// SwiftUI controls (`Toggle(.switch)`, `Picker(.segmented)`, `.borderedProminent`, links,
+    /// selection highlights) so macOS system blue never leaks regardless of user System Settings.
+    func fairyNativeAccentGuard() -> some View {
+        self
+            .tint(FairyTheme.accentPrimary)
+            .accentColor(FairyTheme.accentPrimary)
+    }
+
+    /// Adaptive foreground color for native `.borderedProminent` button labels:
+    /// - Active window + enabled: `accentText` (`#FFFFFF` Light on `#171717`, `#141414` Dark on `#F2F2F2`)
+    ///   or `#FFFFFF` for destructive red prominent buttons.
+    /// - Inactive window (`controlActiveState == .inactive`): `inkPrimary` so labels remain
+    ///   crisp and readable on macOS's neutral inactive button bezel in both Light and Dark modes.
+    /// - Disabled: `disabledButtonForeground` (WCAG AA >= 4.5:1).
+    func fairyProminentButtonLabel(isDestructive: Bool = false) -> some View {
+        modifier(FairyProminentButtonLabelModifier(isDestructive: isDestructive))
     }
 
     /// Enforces tabular monospaced digits across all numeric readouts.
     func fairyMonospacedDigits() -> some View {
         self.monospacedDigit()
+    }
+}
+
+private enum FairyProminentForegroundResolver {
+    static func color(
+        isEnabled: Bool,
+        controlActiveState: ControlActiveState,
+        isDestructive: Bool
+    ) -> Color {
+        if !isEnabled {
+            return FairyTheme.disabledButtonForeground
+        }
+        if controlActiveState == .inactive {
+            return FairyTheme.inkPrimary
+        }
+        return isDestructive ? Color.white : FairyTheme.accentText
+    }
+}
+
+private struct FairyProminentButtonLabelModifier: ViewModifier {
+    let isDestructive: Bool
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.isEnabled) private var isEnabled
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(
+            FairyProminentForegroundResolver.color(
+                isEnabled: isEnabled,
+                controlActiveState: controlActiveState,
+                isDestructive: isDestructive
+            )
+        )
+    }
+}
+
+/// High-contrast `ProgressView` spinner sized and tinted for native `.borderedProminent` buttons
+/// so spinner spokes remain clearly visible on inverted monochrome and destructive fills.
+public struct FairyProminentProgressView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.isEnabled) private var isEnabled
+    public let isDestructive: Bool
+
+    public init(isDestructive: Bool = false) {
+        self.isDestructive = isDestructive
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        if !isEnabled || controlActiveState == .inactive {
+            return colorScheme
+        }
+        if isDestructive {
+            return .dark
+        }
+        return colorScheme == .dark ? .light : .dark
+    }
+
+    private var resolvedTint: Color {
+        FairyProminentForegroundResolver.color(
+            isEnabled: isEnabled,
+            controlActiveState: controlActiveState,
+            isDestructive: isDestructive
+        )
+    }
+
+    public var body: some View {
+        ProgressView()
+            .controlSize(.small)
+            .tint(resolvedTint)
+            .environment(\.colorScheme, effectiveColorScheme)
     }
 }
 
@@ -467,109 +466,7 @@ public final class FlippedNSView: NSView {
     public override var isFlipped: Bool { true }
 }
 
-// MARK: - Unified Monochrome Switch Style
-
-/// Crisp pure-monochrome switch replacing inconsistent macOS 26 system `AccentColor` toggle rendering.
-/// Delivers unmistakable ON vs OFF contrast in both Light and Dark appearances across Inspector,
-/// Connections, and Settings, while honoring `ReduceMotion`.
-public struct FairySwitchToggleStyle: ToggleStyle {
-    @Environment(\.accessibilityReduceMotion) private var envReduceMotion
-    @Environment(\.isEnabled) private var isEnabled
-
-    public static let accessibilityTraitsForTesting: AccessibilityTraits = .isToggle
-
-    /// When `false` (default), renders only the compact monochrome switch capsule so rows that
-    /// render their own left-aligned title + `.labelsHidden()` + `.accessibilityLabel(...)` never
-    /// duplicate text beside the toggle. Set `true` for standalone labeled toggles.
-    public let showsLabel: Bool
-
-    public init(showsLabel: Bool = false) {
-        self.showsLabel = showsLabel
-    }
-
-    private var reduceMotion: Bool {
-        envReduceMotion || FairyAccessibility.shouldReduceMotion
-    }
-
-    public func makeBody(configuration: Configuration) -> some View {
-        let isOn = configuration.isOn
-        let toggleAction: () -> Void = {
-            guard isEnabled else { return }
-            if reduceMotion {
-                configuration.isOn.toggle()
-            } else {
-                withAnimation(.easeOut(duration: 0.15)) {
-                    configuration.isOn.toggle()
-                }
-            }
-        }
-
-        let switchCapsule = ZStack(alignment: isOn ? .trailing : .leading) {
-            Capsule(style: .continuous)
-                .fill(isOn ? FairyTheme.accentPrimary : FairyTheme.switchOffTrack)
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            isOn ? Color.clear : FairyTheme.hairlineDefault,
-                            lineWidth: FairyTheme.hairlineWidth
-                        )
-                )
-                .frame(width: 32, height: 18)
-
-            Circle()
-                .fill(isOn ? FairyTheme.accentText : FairyTheme.switchOffThumb)
-                .shadow(color: Color.black.opacity(0.16), radius: 1.5, x: 0, y: 0.5)
-                .frame(width: 14, height: 14)
-                .padding(2)
-        }
-        .contentShape(Rectangle())
-        .opacity(isEnabled ? 1.0 : 0.45)
-
-        Group {
-            if showsLabel {
-                HStack(spacing: 8) {
-                    configuration.label
-                    Button(action: toggleAction) {
-                        switchCapsule
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHidden(true)
-                }
-                .accessibilityElement(children: .combine)
-            } else {
-                Button(action: toggleAction) {
-                    switchCapsule
-                }
-                .buttonStyle(.plain)
-                .accessibilityElement(children: .ignore)
-            }
-        }
-        .accessibilityRemoveTraits(.isButton)
-        .accessibilityAddTraits(.isToggle)
-        .accessibilityValue(isOn ? "1" : "0")
-        .accessibilityAction {
-            toggleAction()
-        }
-    }
-}
-
 public extension FairyTheme {
-    /// Off-state capsule track for `FairySwitchToggleStyle` (clear silhouette in Light & Dark).
-    static let switchOffTrackNS: NSColor = dynamicRGBA(
-        name: "switchOffTrack",
-        light: (0.0, 0.0, 0.0, 0.16),
-        dark: (1.0, 1.0, 1.0, 0.22)
-    )
-    static var switchOffTrack: Color { Color(nsColor: switchOffTrackNS) }
-
-    /// Off-state thumb color for `FairySwitchToggleStyle`.
-    static let switchOffThumbNS: NSColor = dynamicColor(
-        name: "switchOffThumb",
-        light: 0xFFFFFF,
-        dark: 0xE5E5E7
-    )
-    static var switchOffThumb: Color { Color(nsColor: switchOffThumbNS) }
-
     /// High-contrast disabled primary button surface (`>= 4.5:1` with `disabledButtonForegroundNS` in Light & Dark).
     static let disabledButtonBackgroundNS: NSColor = dynamicColor(
         name: "disabledButtonBackground",

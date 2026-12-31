@@ -321,37 +321,37 @@ public struct MemoryInspectorView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            searchAndHistoryBar
+        Form {
+            Section {
+                searchAndHistoryBar
+            }
 
             if let err = viewModel.errorMessage, !err.isEmpty {
-                Text(err)
-                    .font(FairyTheme.Typography.caption12)
-                    .foregroundStyle(FairyTheme.semanticDanger)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        FairyTheme.semanticDangerSoft,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
+                Section {
+                    Text(err)
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.semanticDanger)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
 
             if viewModel.isLoading && viewModel.memories.isEmpty {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(l10n.localized("common.loading"))
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.inkMuted)
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(l10n.localized("common.loading"))
+                            .font(FairyTheme.Typography.caption12)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                    }
                 }
-                .padding(14)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else if viewModel.filteredHotMemories.isEmpty && viewModel.filteredColdMemories.isEmpty {
-                emptyStateCard
+                Section {
+                    emptyStateContent
+                }
             } else {
                 if !viewModel.filteredHotMemories.isEmpty {
-                    VStack(spacing: 8) {
+                    Section {
                         ForEach(viewModel.filteredHotMemories) { memory in
                             MemoryRowCard(
                                 memory: memory,
@@ -366,10 +366,35 @@ public struct MemoryInspectorView: View {
                 }
 
                 if !viewModel.filteredColdMemories.isEmpty {
-                    coldMemoriesDisclosure
+                    Section {
+                        DisclosureGroup(isExpanded: $showColdSection) {
+                            ForEach(viewModel.filteredColdMemories) { memory in
+                                MemoryRowCard(
+                                    memory: memory,
+                                    l10n: l10n,
+                                    onEdit: { viewModel.beginEditing(memory) },
+                                    onTogglePin: nil,
+                                    onRestore: { Task { await viewModel.restoreColdMemory(memory) } },
+                                    onForget: { pendingForgetMemory = memory }
+                                )
+                            }
+                        } label: {
+                            Text(
+                                l10n.localized(
+                                    "memory.cold_section_title",
+                                    args: ["count": "\(viewModel.filteredColdMemories.count)"]
+                                )
+                            )
+                            .font(FairyTheme.Typography.caption12Medium)
+                            .foregroundStyle(FairyTheme.inkSecondary)
+                        }
+                    }
                 }
             }
         }
+        .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .fairyNativeAccentGuard()
         .task(id: "\(scope.rawValue)-\(botID ?? "global")") {
             await viewModel.loadMemories()
         }
@@ -405,70 +430,52 @@ public struct MemoryInspectorView: View {
 
     private var searchAndHistoryBar: some View {
         HStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(FairyTheme.inkMuted)
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(FairyTheme.inkMuted)
+                .accessibilityHidden(true)
 
-                TextField(l10n.localized("memory.search_placeholder"), text: $viewModel.searchQuery)
-                    .textFieldStyle(.plain)
-                    .focusEffectDisabled()
-                    .font(FairyTheme.Typography.body13)
-                    .foregroundStyle(FairyTheme.inkPrimary)
-                    .focused($isSearchFocused)
-                    .onExitCommand(perform: viewModel.searchQuery.isEmpty ? nil : {
-                        viewModel.searchQuery = ""
-                    })
+            TextField(
+                l10n.localized("memory.search_placeholder"),
+                text: $viewModel.searchQuery,
+                prompt: Text(l10n.localized("memory.search_placeholder"))
+            )
+            .labelsHidden()
+            .textFieldStyle(.roundedBorder)
+            .font(FairyTheme.Typography.body13)
+            .frame(maxWidth: .infinity)
+            .focused($isSearchFocused)
+            .onExitCommand(perform: viewModel.searchQuery.isEmpty ? nil : {
+                viewModel.searchQuery = ""
+            })
 
-                if !viewModel.searchQuery.isEmpty {
-                    Button {
-                        viewModel.searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(FairyTheme.inkMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(l10n.localized("common.close"))
+            if !viewModel.searchQuery.isEmpty {
+                Button {
+                    viewModel.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(FairyTheme.inkMuted)
                 }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(l10n.localized("common.close"))
             }
-            .padding(.horizontal, 9)
-            .frame(height: 30)
-            .background(
-                FairyTheme.surfaceElevated,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-            )
-            .fairyFocusRing(isFocused: isSearchFocused, cornerRadius: 8)
 
             Button {
                 showHistorySheet = true
                 Task { await viewModel.loadRevisions() }
             } label: {
                 Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(FairyTheme.inkSecondary)
-                    .frame(width: 30, height: 30)
-                    .background(
-                        FairyTheme.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                    )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
             .help(l10n.localized("memory.history.tooltip"))
             .accessibilityLabel(l10n.localized("memory.history.tooltip"))
         }
     }
 
-    private var emptyStateCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private var emptyStateContent: some View {
+        VStack(alignment: .leading, spacing: 4) {
             Text(
                 viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? l10n.localized("inspector.memory.empty_title")
@@ -486,53 +493,8 @@ public struct MemoryInspectorView: View {
             .foregroundStyle(FairyTheme.inkMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
+        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            FairyTheme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-        )
-    }
-
-    private var coldMemoriesDisclosure: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                showColdSection.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: showColdSection ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(FairyTheme.inkMuted)
-                    Text(l10n.localized("memory.cold_section_title", args: ["count": "\(viewModel.filteredColdMemories.count)"]))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showColdSection {
-                VStack(spacing: 8) {
-                    ForEach(viewModel.filteredColdMemories) { memory in
-                        MemoryRowCard(
-                            memory: memory,
-                            l10n: l10n,
-                            onEdit: { viewModel.beginEditing(memory) },
-                            onTogglePin: nil,
-                            onRestore: { Task { await viewModel.restoreColdMemory(memory) } },
-                            onForget: { pendingForgetMemory = memory }
-                        )
-                    }
-                }
-            }
-        }
-        .padding(.top, 4)
     }
 }
 
@@ -576,15 +538,9 @@ private struct MemoryRowCard: View {
                 if isHovered || memory.tier == .cold {
                     HStack(spacing: 4) {
                         if let onRestore {
-                            Button(action: onRestore) {
-                                Text(l10n.localized("memory.restore_action"))
-                                    .font(FairyTheme.Typography.micro11)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(FairyTheme.inkFillHover, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
+                            Button(l10n.localized("memory.restore_action"), action: onRestore)
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                         }
 
                         if let onTogglePin {
@@ -593,39 +549,28 @@ private struct MemoryRowCard: View {
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(FairyTheme.inkSecondary)
                                     .frame(width: 22, height: 22)
-                                    .background(FairyTheme.inkFillHover, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
                             .help(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
+                            .accessibilityLabel(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
                         }
 
-                        Button(action: onForget) {
+                        Button(role: .destructive, action: onForget) {
                             Image(systemName: "trash")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(FairyTheme.semanticDanger)
                                 .frame(width: 22, height: 22)
-                                .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                         .help(l10n.localized("memory.forget.action"))
+                        .accessibilityLabel(l10n.localized("memory.forget.action"))
                     }
                 }
             }
         }
-        .padding(12)
+        .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            FairyTheme.surfaceElevated,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    isHovered ? FairyTheme.hairlineDefault : FairyTheme.hairlineSubtle,
-                    lineWidth: FairyTheme.hairlineWidth
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(Rectangle())
         .onTapGesture(perform: onEdit)
         .onHover { isHovered = $0 }
     }
@@ -648,21 +593,11 @@ private struct MemoryEditorSheetView: View {
                 .font(FairyTheme.Typography.body13)
                 .foregroundStyle(FairyTheme.inkPrimary)
                 .scrollContentBackground(.hidden)
-                .focusEffectDisabled()
                 .padding(8)
                 .frame(minHeight: 150, maxHeight: 220)
                 .background(
-                    FairyTheme.surfaceCanvas,
+                    FairyTheme.modalWell,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                )
-                .fairyFocusRing(
-                    isFocused: isEditorFocused,
-                    cornerRadius: 8,
-                    isError: guardState.isSaveBlocked
                 )
                 .focused($isEditorFocused)
 
@@ -728,11 +663,18 @@ private struct MemoryEditorSheetView: View {
                         .buttonStyle(.bordered)
                         .disabled(viewModel.isLoading || viewModel.isMutating)
 
-                        Button(l10n.localized("memory.conflict.overwrite")) {
+                        Button {
                             Task { _ = await viewModel.overwriteConflictWithDraft() }
+                        } label: {
+                            Text(l10n.localized("memory.conflict.overwrite"))
+                                .fairyProminentButtonLabel()
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(FairyTheme.accentPrimary)
+                        .tint(
+                            (viewModel.isLoading || viewModel.isMutating)
+                                ? FairyTheme.disabledButtonBackground
+                                : FairyTheme.accentPrimary
+                        )
                         .disabled(viewModel.isLoading || viewModel.isMutating)
                     }
                 }
@@ -748,28 +690,24 @@ private struct MemoryEditorSheetView: View {
                 Button(l10n.localized("common.cancel")) {
                     viewModel.cancelEditing()
                 }
+                .buttonStyle(.bordered)
                 .keyboardShortcut(.cancelAction)
 
                 Button {
                     Task { _ = await viewModel.saveEdit() }
                 } label: {
                     Text(l10n.localized("common.save"))
-                        .font(FairyTheme.Typography.body13Medium)
-                        .foregroundStyle(FairyTheme.accentText)
-                        .padding(.horizontal, 14)
-                        .frame(height: FairyTheme.Metrics.standardButtonHeight)
-                        .background(
-                            FairyTheme.accentPrimary.opacity(viewModel.canSaveEdit ? 1.0 : 0.4),
-                            in: RoundedRectangle(cornerRadius: FairyTheme.Metrics.standardButtonRadius, style: .continuous)
-                        )
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(viewModel.canSaveEdit ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
                 .disabled(!viewModel.canSaveEdit)
             }
         }
         .padding(20)
         .frame(width: 440)
         .background(FairyTheme.surfaceElevated)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {
             isEditorFocused = true
@@ -840,11 +778,7 @@ private struct MemoryRevisionsSheetView: View {
                             }
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(FairyTheme.surfaceCanvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-                            )
+                            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                     }
                 }
@@ -854,6 +788,7 @@ private struct MemoryRevisionsSheetView: View {
         .padding(20)
         .frame(width: 460)
         .background(FairyTheme.surfaceElevated)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }
 

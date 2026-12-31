@@ -425,6 +425,7 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
         )
         sheetWindow.isReleasedWhenClosed = false
         sheetWindow.backgroundColor = FairyTheme.surfaceElevatedNS
+        sheetWindow.appearance = parentWindow.effectiveAppearance
 
         let editor = MCPServerEditorSheetView(
             existingServer: existing,
@@ -496,6 +497,11 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
 }
 
 private struct ConnectionsModalRootView: View {
+    static let barHeight: CGFloat = AuthChromeControlsBar.barHeight
+    static let leadingTrafficLightClearance: CGFloat = AuthChromeControlsBar.leadingTrafficLightClearance
+    static let controlRowTopOffset: CGFloat = AuthChromeControlsBar.controlRowTopOffset
+    static let controlHeight: CGFloat = AuthChromeControlsBar.controlHeight
+
     let session: AppSessionController
     let viewModel: ConnectionsModalViewModel
     let onStartOAuth: (String) -> Void
@@ -510,74 +516,78 @@ private struct ConnectionsModalRootView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Fixed 52pt top header bar (respecting left traffic light clearance).
-            HStack {
-                Spacer().frame(width: 66)
-                Text(l10n.localized("connections.title"))
-                    .font(FairyTheme.Typography.subhead15)
-                    .foregroundStyle(FairyTheme.inkPrimary)
-                Spacer(minLength: 0)
-                Button {
-                    Task { await viewModel.loadOverview() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                        .frame(width: 26, height: 26)
+            // Fixed 44pt top header bar aligning title & refresh button vertically with macOS traffic lights.
+            ZStack(alignment: .top) {
+                WindowTitlebarDragOverlay()
+
+                HStack(spacing: 8) {
+                    Text(l10n.localized("connections.title"))
+                        .font(FairyTheme.Typography.subhead15)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                        .frame(height: Self.controlHeight, alignment: .center)
+
+                    Spacer(minLength: 0)
+
+                    Button {
+                        Task { await viewModel.loadOverview() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(FairyTheme.inkSecondary)
+                            .frame(width: Self.controlHeight, height: Self.controlHeight)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(viewModel.isLoading)
+                    .help(l10n.localized("common.refresh"))
+                    .accessibilityLabel(l10n.localized("common.refresh"))
                 }
-                .buttonStyle(.plain)
-                .disabled(viewModel.isLoading)
-                .help(l10n.localized("common.refresh"))
+                .padding(.top, Self.controlRowTopOffset)
+                .padding(.leading, Self.leadingTrafficLightClearance)
+                .padding(.trailing, 16)
             }
-            .padding(.horizontal, 16)
-            .frame(height: 52)
+            .frame(height: Self.barHeight)
             .background(FairyTheme.surfaceElevated)
 
             Rectangle()
                 .fill(FairyTheme.hairlineSubtle)
                 .frame(height: FairyTheme.hairlineWidth)
 
-            // Layer 3 scroll canvas hosting 3 Layer 4 white cards.
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let banner = viewModel.statusBannerMessage, !banner.isEmpty {
+            Form {
+                if let banner = viewModel.statusBannerMessage, !banner.isEmpty {
+                    Section {
                         Text(banner)
                             .font(FairyTheme.Typography.caption12)
                             .foregroundStyle(FairyTheme.semanticSuccess)
-                            .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(FairyTheme.semanticSuccessSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
+                }
 
-                    if let err = viewModel.errorMessage, !err.isEmpty {
+                if let err = viewModel.errorMessage, !err.isEmpty {
+                    Section {
                         Text(err)
                             .font(FairyTheme.Typography.caption12)
                             .foregroundStyle(FairyTheme.semanticDanger)
-                            .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(FairyTheme.semanticDangerSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
-
-                    oauthConnectorsCard
-                    sharedMCPCard
-                    personalMCPCard
                 }
-                .padding(18)
+
+                oauthConnectorsSection
+                sharedMCPSection
+                personalMCPSection
             }
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
             .background(FairyTheme.surfaceInspector)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }
 
-    // MARK: - Card 1: OAuth Connectors
+    // MARK: - Section 1: OAuth Connectors
 
-    private var oauthConnectorsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(l10n.localized("connections.oauth.section_title"))
-                .font(FairyTheme.Typography.body14)
-                .foregroundStyle(FairyTheme.inkPrimary)
-
+    private var oauthConnectorsSection: some View {
+        Section(l10n.localized("connections.oauth.section_title")) {
             if viewModel.isLoading && !viewModel.hasLoadedOnce {
                 ProgressView().controlSize(.small)
             } else if viewModel.oauthConnectors.isEmpty {
@@ -616,17 +626,10 @@ private struct ConnectionsModalRootView: View {
                             oauthActionButtons(for: app)
                         }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
                 }
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-        )
     }
 
     private func connectorIconTile(for app: ConnectorAppDTO) -> some View {
@@ -646,10 +649,6 @@ private struct ConnectionsModalRootView: View {
         }
         .frame(width: 36, height: 36)
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-        )
     }
 
     @ViewBuilder
@@ -708,24 +707,18 @@ private struct ConnectionsModalRootView: View {
                             : "connections.oauth.connect_action"
                     )
                 )
-                .font(FairyTheme.Typography.caption12Medium)
-                .foregroundStyle(FairyTheme.accentText)
-                .padding(.horizontal, 12)
-                .frame(height: 26)
-                .background(FairyTheme.accentPrimary, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .fairyProminentButtonLabel()
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderedProminent)
+            .tint(FairyTheme.accentPrimary)
+            .controlSize(.small)
         }
     }
 
-    // MARK: - Card 2: Shared MCP
+    // MARK: - Section 2: Shared MCP
 
-    private var sharedMCPCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(l10n.localized("connections.shared_mcp.section_title"))
-                .font(FairyTheme.Typography.body14)
-                .foregroundStyle(FairyTheme.inkPrimary)
-
+    private var sharedMCPSection: some View {
+        Section(l10n.localized("connections.shared_mcp.section_title")) {
             if viewModel.sharedMCPServers.isEmpty {
                 Text(l10n.localized("connections.shared_mcp.empty"))
                     .font(FairyTheme.Typography.caption12)
@@ -761,61 +754,20 @@ private struct ConnectionsModalRootView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(FairySwitchToggleStyle())
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                         .accessibilityLabel(server.name)
                     }
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2)
                 }
             }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-        )
     }
 
-    // MARK: - Card 3: Personal MCP
+    // MARK: - Section 3: Personal MCP
 
-    private var personalMCPCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(l10n.localized("connections.personal_mcp.section_title"))
-                    .font(FairyTheme.Typography.body14)
-                    .foregroundStyle(FairyTheme.inkPrimary)
-
-                if let maxPerUser = viewModel.personalPolicy?.maxPerUser, maxPerUser > 0 {
-                    Text("\(viewModel.effectivePersonalCount)/\(maxPerUser)")
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.inkMuted)
-                        .fairyMonospacedDigits()
-                }
-
-                Spacer(minLength: 0)
-
-                Button {
-                    onPresentPersonalMCPEditor(nil)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(l10n.localized("connections.personal_mcp.add_action"))
-                            .font(FairyTheme.Typography.caption12Medium)
-                    }
-                    .foregroundStyle(FairyTheme.accentText)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(
-                        FairyTheme.accentPrimary.opacity(viewModel.canAddPersonalMCP ? 1.0 : 0.4),
-                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(!viewModel.canAddPersonalMCP)
-            }
-
+    private var personalMCPSection: some View {
+        Section {
             if viewModel.personalMCPServers.isEmpty {
                 Text(l10n.localized("connections.personal_mcp.empty"))
                     .font(FairyTheme.Typography.caption12)
@@ -864,29 +816,51 @@ private struct ConnectionsModalRootView: View {
                             )
                         )
                         .labelsHidden()
-                        .toggleStyle(FairySwitchToggleStyle())
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                         .accessibilityLabel(server.name)
 
-                        Button {
+                        Button(role: .destructive) {
                             onConfirmDeletePersonalMCP(server)
                         } label: {
                             Image(systemName: "trash")
                                 .font(.system(size: 12))
                                 .foregroundStyle(FairyTheme.semanticDanger)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
                     }
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2)
                 }
             }
+        } header: {
+            HStack {
+                Text(l10n.localized("connections.personal_mcp.section_title"))
+
+                if let maxPerUser = viewModel.personalPolicy?.maxPerUser, maxPerUser > 0 {
+                    Text("\(viewModel.effectivePersonalCount)/\(maxPerUser)")
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fairyMonospacedDigits()
+                }
+
+                Spacer(minLength: 0)
+
+                Button {
+                    onPresentPersonalMCPEditor(nil)
+                } label: {
+                    Label(l10n.localized("connections.personal_mcp.add_action"), systemImage: "plus")
+                        .fairyProminentButtonLabel()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(
+                    viewModel.canAddPersonalMCP
+                        ? FairyTheme.accentPrimary
+                        : FairyTheme.disabledButtonBackground
+                )
+                .controlSize(.small)
+                .disabled(!viewModel.canAddPersonalMCP)
+            }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-        )
     }
 
     private func badgePill(_ text: String) -> some View {
