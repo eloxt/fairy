@@ -30,6 +30,12 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("DELETE /v1/connections/email-accounts/{id}", activeUser(h.handleDeleteAccount))
 	mux.Handle("POST /v1/connections/email-accounts/test", activeUser(h.handleTestAccountConfig))
 	mux.Handle("POST /v1/connections/email-accounts/{id}/test", activeUser(h.handleTestAccountByID))
+
+	// V4.3 Phase 2: Email-arrival automation rules
+	mux.Handle("GET /v1/email-automations", activeUser(h.handleListAutomations))
+	mux.Handle("POST /v1/email-automations", activeUser(h.handleCreateAutomation))
+	mux.Handle("PATCH /v1/email-automations/{id}", activeUser(h.handleUpdateAutomation))
+	mux.Handle("DELETE /v1/email-automations/{id}", activeUser(h.handleDeleteAutomation))
 }
 
 func (h *Handler) handleListPresets(w http.ResponseWriter, r *http.Request) {
@@ -108,4 +114,61 @@ func (h *Handler) handleTestAccountByID(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleListAutomations(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	botID := strings.TrimSpace(r.URL.Query().Get("bot_id"))
+	includePaused := true
+	if raw := strings.TrimSpace(r.URL.Query().Get("include_paused")); raw != "" {
+		includePaused = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	resp, err := h.svc.ListAutomations(r.Context(), p.UserID, botID, includePaused)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleCreateAutomation(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.CreateEmailAutomationRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	if strings.TrimSpace(req.CreatedBy) == "" {
+		req.CreatedBy = "ui"
+	}
+	resp, err := h.svc.CreateAutomation(r.Context(), p.UserID, req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) handleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	var req protocol.UpdateEmailAutomationRequest
+	if err := httpx.DecodeJSON(r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := h.svc.UpdateAutomation(r.Context(), p.UserID, strings.TrimSpace(r.PathValue("id")), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleDeleteAutomation(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.PrincipalFromContext(r.Context())
+	if err := h.svc.DeleteAutomation(r.Context(), p.UserID, strings.TrimSpace(r.PathValue("id"))); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, map[string]bool{"deleted": true})
 }

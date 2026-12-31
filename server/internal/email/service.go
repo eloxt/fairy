@@ -37,13 +37,36 @@ type ServiceConfig struct {
 }
 
 type EmailPolicy struct {
-	MaxAccountsPerUser int `json:"max_accounts_per_user"`
+	MaxAccountsPerUser          int     `json:"max_accounts_per_user"`
+	MaxActiveAutomationsPerUser int     `json:"max_active_automations_per_user"`
+	SpendGuardUnreadLimit       int     `json:"spend_guard_unread_limit"`
+	MaxConsecutiveFailures      int     `json:"max_consecutive_failures"`
+	PollActiveSeconds           int     `json:"poll_active_seconds"`
+	PollNormalSeconds           int     `json:"poll_normal_seconds"`
+	PollIdleSeconds             int     `json:"poll_idle_seconds"`
+	PollMaxBackoffSeconds       int     `json:"poll_max_backoff_seconds"`
+	GateConfidenceThreshold     float64 `json:"gate_confidence_threshold"`
+	RunRetentionDays            int     `json:"run_retention_days"`
 }
 
 func defaultEmailPolicy() EmailPolicy {
 	return EmailPolicy{
-		MaxAccountsPerUser: 10,
+		MaxAccountsPerUser:          10,
+		MaxActiveAutomationsPerUser: 20,
+		SpendGuardUnreadLimit:       3,
+		MaxConsecutiveFailures:      5,
+		PollActiveSeconds:           15,
+		PollNormalSeconds:           60,
+		PollIdleSeconds:             300,
+		PollMaxBackoffSeconds:       900,
+		GateConfidenceThreshold:     0.65,
+		RunRetentionDays:            30,
 	}
+}
+
+// SystemEventPoster inserts centered system_event messages into a bot timeline without disturbing unread counts.
+type SystemEventPoster interface {
+	PostScheduleSystemEvent(ctx context.Context, userID, botID string, evt protocol.SystemEventDTO) (protocol.MessageDTO, error)
 }
 
 type Service struct {
@@ -52,6 +75,7 @@ type Service struct {
 	secretKey          string
 	client             *MailClient
 	attSvc             AttachmentBridge
+	sysEventPoster     SystemEventPoster
 	onApprovalCanceled func(ctx context.Context, row store.ToolApproval)
 	nowFn              func() time.Time
 }
@@ -71,6 +95,16 @@ func (s *Service) SetOnApprovalCanceled(fn func(ctx context.Context, row store.T
 	s.onApprovalCanceled = fn
 }
 
+func (s *Service) SetSystemEventPoster(p SystemEventPoster) {
+	s.sysEventPoster = p
+}
+
+func (s *Service) SetNowFunc(fn func() time.Time) {
+	if fn != nil {
+		s.nowFn = fn
+	}
+}
+
 func (s *Service) now() time.Time {
 	if s.nowFn != nil {
 		return s.nowFn().UTC()
@@ -83,8 +117,37 @@ func (s *Service) getPolicy(ctx context.Context) EmailPolicy {
 	rec, ok, err := s.store.GetSetting(ctx, store.SettingKeyEmailPolicy)
 	if err == nil && ok && len(rec.ValueJSON) > 0 {
 		var parsed EmailPolicy
-		if json.Unmarshal(rec.ValueJSON, &parsed) == nil && parsed.MaxAccountsPerUser > 0 {
-			pol.MaxAccountsPerUser = parsed.MaxAccountsPerUser
+		if json.Unmarshal(rec.ValueJSON, &parsed) == nil {
+			if parsed.MaxAccountsPerUser > 0 {
+				pol.MaxAccountsPerUser = parsed.MaxAccountsPerUser
+			}
+			if parsed.MaxActiveAutomationsPerUser > 0 {
+				pol.MaxActiveAutomationsPerUser = parsed.MaxActiveAutomationsPerUser
+			}
+			if parsed.SpendGuardUnreadLimit > 0 {
+				pol.SpendGuardUnreadLimit = parsed.SpendGuardUnreadLimit
+			}
+			if parsed.MaxConsecutiveFailures > 0 {
+				pol.MaxConsecutiveFailures = parsed.MaxConsecutiveFailures
+			}
+			if parsed.PollActiveSeconds >= 15 {
+				pol.PollActiveSeconds = parsed.PollActiveSeconds
+			}
+			if parsed.PollNormalSeconds >= 15 {
+				pol.PollNormalSeconds = parsed.PollNormalSeconds
+			}
+			if parsed.PollIdleSeconds >= 15 {
+				pol.PollIdleSeconds = parsed.PollIdleSeconds
+			}
+			if parsed.PollMaxBackoffSeconds >= 60 {
+				pol.PollMaxBackoffSeconds = parsed.PollMaxBackoffSeconds
+			}
+			if parsed.GateConfidenceThreshold > 0 && parsed.GateConfidenceThreshold <= 1 {
+				pol.GateConfidenceThreshold = parsed.GateConfidenceThreshold
+			}
+			if parsed.RunRetentionDays > 0 {
+				pol.RunRetentionDays = parsed.RunRetentionDays
+			}
 		}
 	}
 	return pol
@@ -467,8 +530,12 @@ func (s *Service) TestAccountByID(ctx context.Context, userID, accountID string)
 			nextStatus = protocol.EmailAccountStatusError
 		}
 	}
-	_ = s.store.UpdateEmailAccountStatus(ctx, userID, acct.ID, nextStatus, nextErr, nextFailures, &now)
-	s.broadcastEmailConnectionUpdated(ctx, userID, acct.ID, protocol.SyncOpUpsert, string(nextStatus))
+	if nextStatus == protocol.EmailAccountStatusNeedsReauth {
+		s.markAccountNeedsReauthAndPauseAutomations(ctx, userID, acct.ID, nextErr, nextFailures, &now)
+	} else {
+		_ = s.store.UpdateEmailAccountStatus(ctx, userID, acct.ID, nextStatus, nextErr, nextFailures, &now)
+		s.broadcastEmailConnectionUpdated(ctx, userID, acct.ID, protocol.SyncOpUpsert, string(nextStatus))
+	}
 	return res, nil
 }
 
@@ -772,6 +839,7 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	var (
 		updated           store.UserEmailAccount
 		canceledApprovals []store.ToolApproval
+		pausedAutomations []store.EmailAutomation
 	)
 	err = s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
 		if disabling || disablingSend {
@@ -781,6 +849,13 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 				return cErr
 			}
 			canceledApprovals = rows
+		}
+		if disabling {
+			pausedRows, pErr := tx.PauseActiveEmailAutomationsByAccount(txCtx, userID, acctID, protocol.EmailAutomationPauseAccountError)
+			if pErr != nil {
+				return pErr
+			}
+			pausedAutomations = pausedRows
 		}
 		var uErr error
 		updated, uErr = tx.UpdateEmailAccount(txCtx, store.UserEmailAccount{
@@ -824,14 +899,32 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	}
 
 	s.notifyCanceledApprovals(ctx, canceledApprovals)
+	for _, pausedRule := range pausedAutomations {
+		dto := pausedRule.ToDTO()
+		s.broadcastEmailAutomationUpdated(ctx, userID, pausedRule.BotID, pausedRule.ID, false, &dto)
+		s.postEmailAutomationSystemEvent(ctx, userID, pausedRule.BotID, protocol.ScheduleEventPaused, pausedRule.ID, pausedRule.Title, string(protocol.EmailAutomationPauseAccountError))
+	}
 	s.broadcastEmailConnectionUpdated(ctx, userID, updated.ID, protocol.SyncOpUpsert, string(updated.Status))
 	return updated.ToDTO(), nil
 }
 
 func (s *Service) DeleteAccount(ctx context.Context, userID, accountID string) error {
 	acctID := strings.TrimSpace(accountID)
-	var canceledApprovals []store.ToolApproval
+	var (
+		canceledApprovals []store.ToolApproval
+		deletedAutomations []store.EmailAutomation
+	)
 	err := s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+		acctIDCopy := acctID
+		existingAutos, aErr := tx.ListEmailAutomations(txCtx, store.EmailAutomationFilter{
+			UserID:        userID,
+			AccountID:     &acctIDCopy,
+			IncludePaused: true,
+		})
+		if aErr != nil {
+			return aErr
+		}
+		deletedAutomations = existingAutos
 		uid := userID
 		rows, cErr := tx.CancelPendingToolApprovalsBySourceKey(txCtx, &uid, "email:"+acctID, s.now())
 		if cErr != nil {
@@ -851,6 +944,9 @@ func (s *Service) DeleteAccount(ctx context.Context, userID, accountID string) e
 	}
 
 	s.notifyCanceledApprovals(ctx, canceledApprovals)
+	for _, deletedRule := range deletedAutomations {
+		s.broadcastEmailAutomationUpdated(ctx, userID, deletedRule.BotID, deletedRule.ID, true, nil)
+	}
 	s.broadcastEmailConnectionUpdated(ctx, userID, acctID, protocol.SyncOpDelete, "deleted")
 	return nil
 }
@@ -881,6 +977,47 @@ func (s *Service) notifyCanceledApprovals(ctx context.Context, rows []store.Tool
 		if s.onApprovalCanceled != nil {
 			s.onApprovalCanceled(ctx, row)
 		}
+	}
+}
+
+func (s *Service) markAccountNeedsReauthAndPauseAutomations(
+	ctx context.Context,
+	userID, accountID, safeMsg string,
+	consecutiveFailures int,
+	testedAt *time.Time,
+) {
+	if s == nil || s.store == nil {
+		return
+	}
+	var pausedAutomations []store.EmailAutomation
+	err := s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
+		if uErr := tx.UpdateEmailAccountStatus(txCtx, userID, accountID, protocol.EmailAccountStatusNeedsReauth, safeMsg, consecutiveFailures, testedAt); uErr != nil {
+			return uErr
+		}
+		paused, pErr := tx.PauseActiveEmailAutomationsByAccount(txCtx, userID, accountID, protocol.EmailAutomationPauseAccountError)
+		if pErr != nil {
+			return pErr
+		}
+		pausedAutomations = paused
+		return nil
+	})
+	if err != nil {
+		slog.Warn("email_mark_needs_reauth_failed", "user_id", userID, "account_id", accountID, "error", err)
+		return
+	}
+	s.broadcastEmailConnectionUpdated(ctx, userID, accountID, protocol.SyncOpUpsert, string(protocol.EmailAccountStatusNeedsReauth))
+	for _, pausedRule := range pausedAutomations {
+		dto := pausedRule.ToDTO()
+		s.broadcastEmailAutomationUpdated(ctx, userID, pausedRule.BotID, pausedRule.ID, false, &dto)
+		s.postEmailAutomationSystemEvent(
+			ctx,
+			userID,
+			pausedRule.BotID,
+			protocol.ScheduleEventPaused,
+			pausedRule.ID,
+			pausedRule.Title,
+			string(protocol.EmailAutomationPauseAccountError),
+		)
 	}
 }
 
@@ -1145,8 +1282,7 @@ func (s *Service) ExecuteApprovedTool(
 		s.finishReceiptDurable(ctx, operationID, receiptStatus, safeMsg)
 		if code == "auth_failed" {
 			uCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = s.store.UpdateEmailAccountStatus(uCtx, userID, acct.ID, protocol.EmailAccountStatusNeedsReauth, safeMsg, acct.ConsecutiveFailures+1, nil)
-			s.broadcastEmailConnectionUpdated(uCtx, userID, acct.ID, protocol.SyncOpUpsert, string(protocol.EmailAccountStatusNeedsReauth))
+			s.markAccountNeedsReauthAndPauseAutomations(uCtx, userID, acct.ID, safeMsg, acct.ConsecutiveFailures+1, nil)
 			cancel()
 		}
 		return safeMsg, safeMsg, true, errors.New(safeMsg)

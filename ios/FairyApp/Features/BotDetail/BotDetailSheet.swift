@@ -1,6 +1,42 @@
 import FairyCore
 import SwiftUI
 
+/// Pure sequential transition state machine for presenting `ConnectionsSheet`
+/// only after `EmailAutomationDetailSheet` finishes dismissing, preventing UIKit
+/// from silently dropping a same-tick modal presentation on the shared `NavigationStack` host.
+public struct EmailAutomationSheetTransitionState: Equatable, Sendable {
+    public var editingEmailAutomation: EmailAutomationDTO?
+    public var pendingOpenConnections: Bool
+    public var showConnectionsSheet: Bool
+
+    public init(
+        editingEmailAutomation: EmailAutomationDTO? = nil,
+        pendingOpenConnections: Bool = false,
+        showConnectionsSheet: Bool = false
+    ) {
+        self.editingEmailAutomation = editingEmailAutomation
+        self.pendingOpenConnections = pendingOpenConnections
+        self.showConnectionsSheet = showConnectionsSheet
+    }
+
+    public mutating func presentEditor(_ automation: EmailAutomationDTO) {
+        pendingOpenConnections = false
+        editingEmailAutomation = automation
+    }
+
+    public mutating func requestOpenConnections() {
+        pendingOpenConnections = true
+        editingEmailAutomation = nil
+    }
+
+    public mutating func handleEditorDismissed() {
+        if pendingOpenConnections {
+            pendingOpenConnections = false
+            showConnectionsSheet = true
+        }
+    }
+}
+
 /// Per-Bot detail sheet (`fairy-ios-ui-spec-v2-0.md` §三.7):
 /// - `64pt` Hero 3D avatar + `20×20` pencil badge -> `2×7` + 11-color picker (FIFO `enqueueBotUpdate`)
 /// - Inline-editable `17pt Semibold` name (FIFO `enqueueBotUpdate`)
@@ -50,6 +86,11 @@ public struct BotDetailSheet: View {
     @State private var completedSchedules: [ScheduleDTO] = []
     @State private var isCompletedSchedulesExpanded = false
     @State private var editingSchedule: ScheduleDTO?
+
+    // Email trigger automation state (V4.3 Phase 2, strictly locked to current bot, no "+ new" button)
+    @State private var emailAutomations: [EmailAutomationDTO] = []
+    @State private var togglingEmailAutomationIDs: Set<String> = []
+    @State private var emailSheetTransition = EmailAutomationSheetTransitionState()
 
     // Bot MCP state
     @State private var botMCPServers: [UserMCPServerDTO] = []
@@ -178,6 +219,34 @@ public struct BotDetailSheet: View {
                     }
                 )
             }
+            .sheet(
+                item: $emailSheetTransition.editingEmailAutomation,
+                onDismiss: {
+                    emailSheetTransition.handleEditorDismissed()
+                }
+            ) { automation in
+                EmailAutomationDetailSheet(
+                    automation: automation,
+                    localeCode: localeCode,
+                    onSave: { req in
+                        await updateEmailAutomation(automation, request: req)
+                    },
+                    onResume: {
+                        await setEmailAutomationActiveError(automation, active: true)
+                    },
+                    onDelete: {
+                        await deleteEmailAutomation(automation)
+                    },
+                    onOpenConnections: {
+                        emailSheetTransition.requestOpenConnections()
+                    }
+                )
+            }
+            .sheet(isPresented: $emailSheetTransition.showConnectionsSheet, onDismiss: {
+                Task { await loadEmailAutomations() }
+            }) {
+                ConnectionsSheet(session: session)
+            }
             .sheet(isPresented: $showAddMCP) {
                 MCPServerFormSheet(
                     title: FairyL10n.string("bot_detail.mcp.add_title", locale: localeCode),
@@ -238,7 +307,17 @@ public struct BotDetailSheet: View {
             .task(id: botID) {
                 await loadMemories()
                 await loadSchedules()
+                await loadEmailAutomations()
                 await loadBotMCPServers()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("FairyEmailAutomationsDidUpdate"))) { note in
+                if let noteBotID = note.userInfo?["bot_id"] as? String, !noteBotID.isEmpty, noteBotID != botID {
+                    return
+                }
+                Task { await loadEmailAutomations() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("FairyConnectionsDidUpdate"))) { _ in
+                Task { await loadEmailAutomations() }
             }
         }
     }
@@ -441,60 +520,140 @@ public struct BotDetailSheet: View {
         }
     }
 
-    // MARK: - Tab 2: Reminders (Strictly Locked to Current Bot, NO "+ New" Button)
+    // MARK: - Tab 2: Reminders (4-State Progressive Disclosure: Scheduled + Email Triggers, Strictly NO "+ New" Button)
 
     private var reminderTabContent: some View {
         let openSchedules = activeSchedules + pausedSchedules
+        let hasSchedules = !openSchedules.isEmpty || !completedSchedules.isEmpty
+        let hasEmailAutomations = !emailAutomations.isEmpty
         return List {
-            if openSchedules.isEmpty && completedSchedules.isEmpty {
+            if !hasSchedules && !hasEmailAutomations {
+                // State 1: both empty -> original single ContentUnavailableView (0px delta).
                 Section {
                     ContentUnavailableView(
                         FairyL10n.string("bot_detail.reminders.empty_title", locale: localeCode),
-                        systemImage: "clock",
+                        systemImage: "bell.badge",
                         description: Text(FairyL10n.string("bot_detail.reminders.empty_desc", locale: localeCode))
                     )
                     .listRowBackground(Color.clear)
                 }
             } else {
-                if !openSchedules.isEmpty {
-                    Section(FairyL10n.string("bot_detail.reminders.active_section", locale: localeCode)) {
+                // State 2 / 4: show Scheduled section strictly when schedules exist.
+                if hasSchedules {
+                    Section(
+                        hasEmailAutomations
+                            ? FairyL10n.string("inspector.reminders.section.scheduled", locale: localeCode)
+                            : ""
+                    ) {
                         ForEach(openSchedules) { schedule in
                             scheduleRow(schedule)
+                        }
+                        if !completedSchedules.isEmpty {
+                            DisclosureGroup(
+                                FairyL10n.string(
+                                    "bot_detail.reminders.completed_section",
+                                    locale: localeCode,
+                                    args: ["count": "\(completedSchedules.count)"]
+                                ),
+                                isExpanded: $isCompletedSchedulesExpanded
+                            ) {
+                                ForEach(completedSchedules) { schedule in
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(schedule.title)
+                                            .font(.system(size: 14, weight: .medium))
+                                            .foregroundStyle(MonochromeTokens.inkMuted)
+                                        Text(schedule.instruction)
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(MonochromeTokens.inkMuted)
+                                            .lineLimit(2)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(MonochromeTokens.inkSecondary)
                         }
                     }
                 }
 
-                if !completedSchedules.isEmpty {
-                    Section {
-                        DisclosureGroup(
-                            FairyL10n.string(
-                                "bot_detail.reminders.completed_section",
-                                locale: localeCode,
-                                args: ["count": "\(completedSchedules.count)"]
-                            ),
-                            isExpanded: $isCompletedSchedulesExpanded
-                        ) {
-                            ForEach(completedSchedules) { schedule in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(schedule.title)
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(MonochromeTokens.inkMuted)
-                                    Text(schedule.instruction)
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(MonochromeTokens.inkMuted)
-                                        .lineLimit(2)
-                                }
-                                .padding(.vertical, 2)
-                            }
+                // State 3 / 4: show Email Triggers section strictly when automations exist.
+                if hasEmailAutomations {
+                    Section(FairyL10n.string("inspector.reminders.section.email_triggers", locale: localeCode)) {
+                        ForEach(emailAutomations) { automation in
+                            emailAutomationRow(automation)
                         }
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(MonochromeTokens.inkSecondary)
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
-        .refreshable { await loadSchedules() }
+        .refreshable {
+            await loadSchedules()
+            await loadEmailAutomations()
+        }
+    }
+
+    private func emailAutomationRow(_ automation: EmailAutomationDTO) -> some View {
+        let isActive = automation.status == .active
+        return HStack(spacing: 10) {
+            Button {
+                emailSheetTransition.presentEditor(automation)
+            } label: {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "envelope")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isActive ? MonochromeTokens.inkSecondary : MonochromeTokens.inkMuted)
+                        .frame(width: 18)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(automation.title)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(isActive ? MonochromeTokens.inkPrimary : MonochromeTokens.inkMuted)
+                            .lineLimit(1)
+
+                        Text(automation.matchSummary(locale: localeCode))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(MonochromeTokens.inkMuted)
+                            .lineLimit(1)
+
+                        if let badge = automation.pauseBadgeText(locale: localeCode) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "pause.circle")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text(badge)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(MonochromeTokens.semanticWarning)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { automation.status == .active },
+                    set: { active in
+                        FairyHaptics.selection()
+                        Task { _ = await setEmailAutomationActive(automation, active: active) }
+                    }
+                )
+            )
+            .labelsHidden()
+            .disabled(togglingEmailAutomationIDs.contains(automation.id))
+        }
+        .padding(.vertical, 2)
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                Task { _ = await deleteEmailAutomation(automation) }
+            } label: {
+                Label(FairyL10n.string("common.delete", locale: localeCode), systemImage: "trash")
+            }
+        }
     }
 
     private func scheduleRow(_ schedule: ScheduleDTO) -> some View {
@@ -790,6 +949,72 @@ public struct BotDetailSheet: View {
         } catch {
             setStatusBanner(FairyErrorLocalizer.localize(error, locale: localeCode), isError: true)
             return false
+        }
+    }
+
+    private func loadEmailAutomations() async {
+        guard let client = session.apiClient else { return }
+        if let resp = try? await client.listEmailAutomations(botID: botID, includePaused: true) {
+            emailAutomations = resp.active + resp.paused
+        }
+    }
+
+    @discardableResult
+    private func setEmailAutomationActive(_ automation: EmailAutomationDTO, active: Bool) async -> Bool {
+        if let err = await setEmailAutomationActiveError(automation, active: active) {
+            setStatusBanner(err, isError: true)
+            return false
+        }
+        return true
+    }
+
+    private func setEmailAutomationActiveError(_ automation: EmailAutomationDTO, active: Bool) async -> String? {
+        guard !togglingEmailAutomationIDs.contains(automation.id) else { return nil }
+        guard let client = session.apiClient else {
+            return FairyL10n.string("session.error.not_connected", locale: localeCode)
+        }
+        togglingEmailAutomationIDs.insert(automation.id)
+        defer { togglingEmailAutomationIDs.remove(automation.id) }
+        do {
+            _ = try await client.updateEmailAutomation(
+                id: automation.id,
+                UpdateEmailAutomationRequest(status: active ? .active : .paused)
+            )
+            await loadEmailAutomations()
+            return nil
+        } catch {
+            FairyHaptics.error()
+            return FairyErrorLocalizer.localize(error, locale: localeCode)
+        }
+    }
+
+    private func updateEmailAutomation(_ automation: EmailAutomationDTO, request: UpdateEmailAutomationRequest) async -> String? {
+        guard let client = session.apiClient else {
+            return FairyL10n.string("session.error.not_connected", locale: localeCode)
+        }
+        do {
+            _ = try await client.updateEmailAutomation(id: automation.id, request)
+            await loadEmailAutomations()
+            return nil
+        } catch {
+            FairyHaptics.error()
+            return FairyErrorLocalizer.localize(error, locale: localeCode)
+        }
+    }
+
+    private func deleteEmailAutomation(_ automation: EmailAutomationDTO) async -> String? {
+        guard let client = session.apiClient else {
+            return FairyL10n.string("session.error.not_connected", locale: localeCode)
+        }
+        do {
+            _ = try await client.deleteEmailAutomation(id: automation.id)
+            await loadEmailAutomations()
+            return nil
+        } catch {
+            FairyHaptics.error()
+            let err = FairyErrorLocalizer.localize(error, locale: localeCode)
+            setStatusBanner(err, isError: true)
+            return err
         }
     }
 

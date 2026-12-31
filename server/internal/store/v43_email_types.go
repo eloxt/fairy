@@ -92,3 +92,128 @@ type EmailSendReceipt struct {
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
 }
+
+// --- V4.3 Phase 2: Folder Cursors, Email Automations & Run Deduplication ---
+
+type EmailFolderCursor struct {
+	ID                  string
+	AccountID           string
+	Folder              string
+	UIDValidity         int64
+	LastSeenUID         int64
+	Initialized         bool
+	PollIntervalSeconds int
+	NextPollAt          time.Time
+	LockedUntil         *time.Time
+	LockedBy            string
+	ConsecutiveErrors   int
+	LastError           string
+	LastPolledAt        *time.Time
+	LastNewMailAt       *time.Time
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+type EmailAutomation struct {
+	ID                  string
+	UserID              string
+	BotID               string
+	BotName             string
+	AccountID           string
+	AccountEmail        string
+	Title               string
+	Folder              string
+	FromFilters         []string
+	SubjectContains     []string
+	ConditionPrompt     string
+	Instruction         string
+	SilentIfNoChange    bool
+	Status              protocol.EmailAutomationStatus
+	PauseReason         protocol.EmailAutomationPauseReason
+	UnreadStreak        int
+	ConsecutiveFailures int
+	LastCheckStatus     string
+	LastTriggeredAt     *time.Time
+	LastCheckedAt       *time.Time
+	CreatedBy           string
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+}
+
+func (a EmailAutomation) ToDTO() protocol.EmailAutomationDTO {
+	fromFilters := make([]string, len(a.FromFilters))
+	copy(fromFilters, a.FromFilters)
+	subjFilters := make([]string, len(a.SubjectContains))
+	copy(subjFilters, a.SubjectContains)
+	var lastTrig, lastChk *time.Time
+	if a.LastTriggeredAt != nil {
+		t := a.LastTriggeredAt.UTC()
+		lastTrig = &t
+	}
+	if a.LastCheckedAt != nil {
+		t := a.LastCheckedAt.UTC()
+		lastChk = &t
+	}
+	return protocol.EmailAutomationDTO{
+		ID:                  a.ID,
+		BotID:               a.BotID,
+		BotName:             a.BotName,
+		AccountID:           a.AccountID,
+		AccountEmail:        a.AccountEmail,
+		Title:               a.Title,
+		Folder:              a.Folder,
+		FromFilters:         fromFilters,
+		SubjectContains:     subjFilters,
+		ConditionPrompt:     a.ConditionPrompt,
+		Instruction:         a.Instruction,
+		SilentIfNoChange:    a.SilentIfNoChange,
+		Status:              a.Status,
+		PauseReason:         a.PauseReason,
+		UnreadStreak:        a.UnreadStreak,
+		ConsecutiveFailures: a.ConsecutiveFailures,
+		LastCheckStatus:     a.LastCheckStatus,
+		LastTriggeredAt:     lastTrig,
+		LastCheckedAt:       lastChk,
+		CreatedBy:           a.CreatedBy,
+		CreatedAt:           a.CreatedAt,
+		UpdatedAt:           a.UpdatedAt,
+	}
+}
+
+type EmailAutomationFilter struct {
+	UserID        string
+	BotID         *string
+	AccountID     *string
+	IncludePaused bool
+}
+
+type EmailAutomationRunStage string
+
+const (
+	EmailRunStageClaimed        EmailAutomationRunStage = "claimed"
+	EmailRunStageHardFiltered   EmailAutomationRunStage = "hard_filtered"
+	EmailRunStageGateRejected   EmailAutomationRunStage = "gate_rejected"
+	EmailRunStageAgentRunning   EmailAutomationRunStage = "agent_running"
+	EmailRunStageTriggered      EmailAutomationRunStage = "triggered"
+	EmailRunStageSilentNoOutput EmailAutomationRunStage = "silent_no_output"
+	EmailRunStageFailed         EmailAutomationRunStage = "failed"
+)
+
+type EmailAutomationRun struct {
+	ID                 string
+	AutomationID       string
+	UserID             string
+	BotID              string
+	AccountID          string
+	UIDValidity        int64
+	EmailUID           int64
+	MessageIDHeader    string
+	SenderAddress      string
+	SubjectPreview     string
+	StageReached       EmailAutomationRunStage
+	DecisionConfidence *float64
+	AssistantMessageID *string
+	ErrorMessage       string
+	CreatedAt          time.Time
+	FinishedAt         *time.Time
+}

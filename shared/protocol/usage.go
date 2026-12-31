@@ -17,6 +17,8 @@ const (
 	CallTypeMemoryEmbedding UsageCallType = "memory_embedding"
 	CallTypeScheduledRun    UsageCallType = "scheduled_run"
 	CallTypeToolSearch      UsageCallType = "tool_search"
+	CallTypeEmailGate       UsageCallType = "email_gate"
+	CallTypeEmailTrigger    UsageCallType = "email_trigger"
 )
 
 func (c UsageCallType) IsValid() bool {
@@ -29,7 +31,9 @@ func (c UsageCallType) IsValid() bool {
 		CallTypeContextCompact,
 		CallTypeMemoryEmbedding,
 		CallTypeScheduledRun,
-		CallTypeToolSearch:
+		CallTypeToolSearch,
+		CallTypeEmailGate,
+		CallTypeEmailTrigger:
 		return true
 	default:
 		return false
@@ -49,11 +53,11 @@ func CallTypeToGroup(c UsageCallType) UsageCallGroup {
 	switch c {
 	case CallTypeChatMain:
 		return CallGroupChat
-	case CallTypeMemoryExtract, CallTypeMemorySleep, CallTypeMemoryRewrite, CallTypeTopicRouting, CallTypeContextCompact, CallTypeToolSearch:
+	case CallTypeMemoryExtract, CallTypeMemorySleep, CallTypeMemoryRewrite, CallTypeTopicRouting, CallTypeContextCompact, CallTypeToolSearch, CallTypeEmailGate:
 		return CallGroupBackgroundMemory
 	case CallTypeMemoryEmbedding:
 		return CallGroupEmbedding
-	case CallTypeScheduledRun:
+	case CallTypeScheduledRun, CallTypeEmailTrigger:
 		return CallGroupScheduled
 	default:
 		return CallGroupBackgroundMemory

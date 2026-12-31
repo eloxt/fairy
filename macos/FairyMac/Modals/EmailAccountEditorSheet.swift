@@ -97,7 +97,7 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
             smtpTLSMode: smtpTLSMode,
             smtpUsername: sendEnabled ? smtpUsername : "",
             smtpPassword: (sendEnabled && !clearSMTPPassword && !smtpPassword.isEmpty) ? smtpPassword : nil,
-            clearSMTPPassword: clearSMTPPassword ? true : nil,
+            clearSMTPPassword: (sendEnabled && clearSMTPPassword) ? true : nil,
             allowPrivateIP: allowPrivateIP,
             isDefault: isDefault
         )
@@ -215,12 +215,14 @@ public struct EmailAccountEditorSheetView: View {
                 isEditingExisting: existingAccount != nil,
                 initialPresetID: initialPresetID,
                 initialSnapshot: EmailFormPresetGuard.ServerSnapshot(
+                    username: existingAccount?.username ?? "",
                     imapHost: initialIMAPHost,
                     imapPort: initialIMAPPort,
                     imapTLSMode: initialIMAPTLS,
                     smtpHost: initialSMTPHost,
                     smtpPort: initialSMTPPort,
-                    smtpTLSMode: initialSMTPTLS
+                    smtpTLSMode: initialSMTPTLS,
+                    smtpUsername: existingAccount?.smtpUsername ?? ""
                 )
             )
         )
@@ -228,12 +230,14 @@ public struct EmailAccountEditorSheetView: View {
 
     private var currentServerSnapshot: EmailFormPresetGuard.ServerSnapshot {
         EmailFormPresetGuard.ServerSnapshot(
+            username: username,
             imapHost: imapHost,
             imapPort: imapPort,
             imapTLSMode: imapTLSMode,
             smtpHost: smtpHost,
             smtpPort: smtpPort,
-            smtpTLSMode: smtpTLSMode
+            smtpTLSMode: smtpTLSMode,
+            smtpUsername: smtpUsername
         )
     }
 
@@ -380,11 +384,19 @@ public struct EmailAccountEditorSheetView: View {
 
                 Section {
                     Toggle(l10n.localized("connections.email.send_enabled"), isOn: $sendEnabled)
+                        .onChange(of: sendEnabled) { _, newValue in
+                            if !newValue {
+                                clearSMTPPassword = false
+                            }
+                        }
                     Toggle(l10n.localized("connections.email.set_default"), isOn: $isDefault)
 
                     DisclosureGroup(l10n.localized("connections.email.advanced"), isExpanded: $showAdvanced) {
                         TextField(l10n.localized("connections.email.username"), text: $username)
                             .textFieldStyle(.roundedBorder)
+                            .onChange(of: username) { _, _ in
+                                presetGuard.handleServerFieldChange(current: currentServerSnapshot)
+                            }
 
                         HStack(spacing: 8) {
                             TextField(l10n.localized("connections.email.imap_host"), text: $imapHost)
@@ -437,6 +449,9 @@ public struct EmailAccountEditorSheetView: View {
 
                             TextField(l10n.localized("connections.email.smtp_username"), text: $smtpUsername)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: smtpUsername) { _, _ in
+                                    presetGuard.handleServerFieldChange(current: currentServerSnapshot)
+                                }
 
                             LabeledContent(l10n.localized("connections.email.smtp_password")) {
                                 HStack(spacing: 6) {
@@ -583,7 +598,7 @@ public struct EmailAccountEditorSheetView: View {
             smtpTLSMode: smtpTLSMode,
             smtpUsername: sendEnabled ? smtpUsername.trimmingCharacters(in: .whitespacesAndNewlines) : "",
             smtpPassword: (sendEnabled && !clearSMTPPassword) ? smtpPassword : "",
-            clearSMTPPassword: clearSMTPPassword,
+            clearSMTPPassword: sendEnabled && clearSMTPPassword,
             allowPrivateIP: allowPrivateIP,
             isDefault: isDefault
         )
@@ -609,8 +624,8 @@ public struct EmailAccountEditorSheetView: View {
 
     /// Pure submit coordinator: creating a new account relies on `createEmailAccount(skipTest: false)`
     /// for a single IMAP+SMTP handshake (matching iOS) instead of double-testing via `/test` + `/create`.
-    public static func shouldPreTestBeforeSave(existingAccount: EmailAccountDTO?, submission: EmailAccountFormSubmission) -> Bool {
-        existingAccount != nil && !submission.clearSMTPPassword
+    nonisolated public static func shouldPreTestBeforeSave(existingAccount: EmailAccountDTO?, submission: EmailAccountFormSubmission) -> Bool {
+        existingAccount != nil && !(submission.sendEnabled && submission.clearSMTPPassword)
     }
 
     private func testAndSave() async {

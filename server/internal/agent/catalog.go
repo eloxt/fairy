@@ -809,7 +809,8 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 			d.ActionLabel = "删除了定时提醒"
 			d.CapsuleMode = CapsuleModeHidden
 		}
-	case "email_list_folders", "email_search", "email_read", "email_download_attachment", "email_send":
+	case "email_list_folders", "email_search", "email_read", "email_download_attachment", "email_send",
+		"email_automation_create", "email_automation_list", "email_automation_update", "email_automation_delete":
 		d.AlwaysLoaded = false
 		d.Source = ToolSourceBuiltinServer
 		d.SourceKey = "builtin:email"
@@ -847,6 +848,30 @@ func synthesizeDescriptor(providerName string, def llm.ToolDefinition) ToolDescr
 			d.ActionLabel = "发送了邮件"
 			d.CapsuleMode = CapsuleModeApproval
 			d.SearchKeywords = []string{"email", "mail", "send", "reply", "compose", "smtp", "发邮件", "发送邮件", "回复邮件", "写邮件"}
+		case "email_automation_create":
+			d.DisplayLabel = "create email trigger"
+			d.RunningLabel = "正在创建邮件触发规则…"
+			d.ActionLabel = "创建了邮件触发规则"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "watch", "monitor", "notify", "alert", "邮件触发", "邮件提醒", "监控邮件", "自动提醒", "新邮件"}
+		case "email_automation_list":
+			d.DisplayLabel = "list email triggers"
+			d.RunningLabel = "正在查看邮件触发规则…"
+			d.ActionLabel = "查看了邮件触发规则"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "list", "邮件触发", "邮件规则", "查看邮件提醒"}
+		case "email_automation_update":
+			d.DisplayLabel = "update email trigger"
+			d.RunningLabel = "正在更新邮件触发规则…"
+			d.ActionLabel = "更新了邮件触发规则"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "update", "pause", "resume", "修改邮件规则", "暂停邮件触发", "恢复邮件触发"}
+		case "email_automation_delete":
+			d.DisplayLabel = "delete email trigger"
+			d.RunningLabel = "正在删除邮件触发规则…"
+			d.ActionLabel = "删除了邮件触发规则"
+			d.CapsuleMode = CapsuleModeHidden
+			d.SearchKeywords = []string{"email", "mail", "automation", "trigger", "rule", "delete", "remove", "删除邮件规则", "取消邮件触发"}
 		}
 	default:
 		d.AlwaysLoaded = false

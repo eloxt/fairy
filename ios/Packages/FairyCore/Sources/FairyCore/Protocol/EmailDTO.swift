@@ -182,103 +182,103 @@ public struct EmailProviderPresetDTO: Sendable, Codable, Equatable, Identifiable
             presetID: "gmail", nameZh: "Gmail", nameEn: "Gmail", domains: ["gmail.com", "googlemail.com"],
             imapHost: "imap.gmail.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.gmail.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往 Google 账号 → 安全性 → 两步验证 → 应用专用密码生成 16 位密码。",
-            authHintEN: "Generate a 16-character App Password in Google Account → Security → 2-Step Verification."
+            authHintZH: "请在 Google 账号中开启两步验证，并生成 16 位「应用专用密码」作为密码填写。",
+            authHintEN: "Enable 2-Step Verification in your Google Account and enter a 16-character App Password."
         ),
         EmailProviderPresetDTO(
             presetID: "icloud", nameZh: "iCloud 邮件", nameEn: "iCloud Mail", domains: ["icloud.com", "me.com", "mac.com"],
             imapHost: "imap.mail.me.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.mail.me.com", smtpPort: 587, smtpTLSMode: .starttls,
-            authHintZH: "请前往 account.apple.com → 登录与安全 → App 专用密码生成专用密码。",
-            authHintEN: "Generate an App-Specific Password at account.apple.com → Sign-In and Security."
+            authHintZH: "请前往 account.apple.com 生成「App 专用密码」并填入密码框。",
+            authHintEN: "Generate an App-Specific Password at account.apple.com and paste it here."
         ),
         EmailProviderPresetDTO(
             presetID: "outlook", nameZh: "Outlook / Microsoft 365", nameEn: "Outlook / Microsoft 365", domains: ["outlook.com", "hotmail.com", "live.com", "msn.com"],
             imapHost: "outlook.office365.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.office365.com", smtpPort: 587, smtpTLSMode: .starttls,
-            authHintZH: "请使用开启 IMAP 后的应用密码或 Microsoft 账户安全凭证。",
-            authHintEN: "Use an app password or enabled IMAP credentials from your Microsoft account security settings."
+            authHintZH: "请确认邮箱已开启 IMAP / SMTP AUTH 并填写应用密码或对应登录凭证。",
+            authHintEN: "Ensure IMAP / SMTP AUTH is enabled and enter your app password or credentials."
         ),
         EmailProviderPresetDTO(
             presetID: "qq", nameZh: "QQ 邮箱", nameEn: "QQ Mail", domains: ["qq.com", "foxmail.com"],
             imapHost: "imap.qq.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.qq.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往 QQ 邮箱网页版 → 设置 → 账号 → 开启 IMAP/SMTP 服务，并填写生成的 16 位授权码（非登录密码）。",
-            authHintEN: "Enable IMAP/SMTP in QQ Mail Web → Settings → Account and enter the 16-character authorization code."
+            authHintZH: "请在 QQ 邮箱网页端「设置 → 账号」开启 IMAP/SMTP 服务，并填写生成的 16 位授权码（非 QQ 登录密码）。",
+            authHintEN: "Enable IMAP/SMTP in QQ Mail Settings and use the 16-character authorization code (not your QQ password)."
         ),
         EmailProviderPresetDTO(
             presetID: "qq_exmail", nameZh: "腾讯企业邮", nameEn: "Tencent Exmail", domains: [],
             imapHost: "imap.exmail.qq.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.exmail.qq.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往腾讯企业邮网页版 → 设置 → 客户端设置 → 生成客户端专用密码（若开启安全登录）。",
-            authHintEN: "Generate a client-specific password in Tencent Exmail Web → Settings → Client Settings."
+            authHintZH: "请在企业微信/腾讯企业邮「邮箱设置 → 微信绑定/安全设置」开启客户端专用密码并填入。",
+            authHintEN: "Generate a client-specific password in Tencent Exmail Security Settings and paste it here."
         ),
         EmailProviderPresetDTO(
             presetID: "netease_163", nameZh: "网易 163 邮箱", nameEn: "NetEase 163 Mail", domains: ["163.com"],
             imapHost: "imap.163.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.163.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往网易 163 邮箱网页版 → 设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务并填写客户端授权密码。",
-            authHintEN: "Enable IMAP/SMTP in NetEase 163 Webmail → Settings → POP3/SMTP/IMAP and use the client authorization password.",
+            authHintZH: "请在 163 邮箱网页端「设置 → POP3/SMTP/IMAP」开启 IMAP/SMTP 服务并填写客户端授权密码。",
+            authHintEN: "Enable IMAP/SMTP in 163 Mail Settings and enter the client authorization password.",
             requiresIMAPID: true
         ),
         EmailProviderPresetDTO(
             presetID: "netease_126", nameZh: "网易 126 邮箱", nameEn: "NetEase 126 Mail", domains: ["126.com"],
             imapHost: "imap.126.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.126.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往网易 126 邮箱网页版 → 设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务并填写客户端授权密码。",
-            authHintEN: "Enable IMAP/SMTP in NetEase 126 Webmail → Settings → POP3/SMTP/IMAP and use the client authorization password.",
+            authHintZH: "请在 126 邮箱网页端「设置 → POP3/SMTP/IMAP」开启 IMAP/SMTP 服务并填写客户端授权密码。",
+            authHintEN: "Enable IMAP/SMTP in 126 Mail Settings and enter the client authorization password.",
             requiresIMAPID: true
         ),
         EmailProviderPresetDTO(
             presetID: "netease_yeah", nameZh: "网易 Yeah 邮箱", nameEn: "NetEase Yeah Mail", domains: ["yeah.net"],
             imapHost: "imap.yeah.net", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.yeah.net", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往网易 yeah.net 邮箱网页版 → 设置 → POP3/SMTP/IMAP → 开启 IMAP/SMTP 服务并填写客户端授权密码。",
-            authHintEN: "Enable IMAP/SMTP in NetEase yeah.net Webmail → Settings → POP3/SMTP/IMAP and use the client authorization password.",
+            authHintZH: "请在 yeah.net 网页端「设置 → POP3/SMTP/IMAP」开启 IMAP/SMTP 服务并填写客户端授权密码。",
+            authHintEN: "Enable IMAP/SMTP in Yeah.net Mail Settings and enter the client authorization password.",
             requiresIMAPID: true
         ),
         EmailProviderPresetDTO(
             presetID: "netease_qiye", nameZh: "网易企业邮箱", nameEn: "NetEase Enterprise Mail", domains: [],
             imapHost: "imaphz.qiye.163.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtphz.qiye.163.com", smtpPort: 994, smtpTLSMode: .tls,
-            authHintZH: "请前往网易企业邮网页版 → 设置 → 客户端设置 → 生成客户端授权码。",
-            authHintEN: "Generate a client authorization password in NetEase Enterprise Mail → Settings → Client Settings.",
+            authHintZH: "请在网易企业邮「设置 → 客户端设置」生成客户端授权码并填写（默认端口 IMAP 993 / SMTP 994）。",
+            authHintEN: "Create a client authorization password in NetEase Enterprise Mail Client Settings (IMAP 993 / SMTP 994).",
             requiresIMAPID: true
         ),
         EmailProviderPresetDTO(
             presetID: "aliyun", nameZh: "阿里企业邮 / 阿里云邮箱", nameEn: "Alibaba Mail", domains: ["aliyun.com"],
             imapHost: "imap.qiye.aliyun.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.qiye.aliyun.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往阿里邮箱网页版 → 设置 → 账户与安全 → 开启三方客户端安全密码并填入该专用密码。",
-            authHintEN: "Enable third-party client password in Alibaba Mail Web → Settings → Account & Security."
+            authHintZH: "请在阿里邮箱「设置 → 账户与安全」开启三方客户端安全密码并填入（个人 @aliyun.com 如需独立主机可在高级区调整为 imap.aliyun.com）。",
+            authHintEN: "Enable a third-party client password in Alibaba Mail Account & Security Settings."
         ),
         EmailProviderPresetDTO(
             presetID: "feishu", nameZh: "飞书邮箱", nameEn: "Feishu Mail", domains: [],
             imapHost: "imap.feishu.cn", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.feishu.cn", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往飞书邮箱 → 设置 → 第三方邮箱客户端登录 → 生成专用密码。",
-            authHintEN: "Generate a dedicated password in Feishu Mail → Settings → Third-Party Email Clients."
+            authHintZH: "请在飞书邮箱「设置 → 第三方邮箱客户端登录」生成专用密码并填入。",
+            authHintEN: "Generate a dedicated password in Feishu Mail Settings → Third-Party Client Login."
         ),
         EmailProviderPresetDTO(
             presetID: "sina", nameZh: "新浪邮箱", nameEn: "Sina Mail", domains: ["sina.com", "sina.cn", "vip.sina.com"],
             imapHost: "imap.sina.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.sina.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往新浪邮箱网页版 → 设置 → 客户端 POP/IMAP/SMTP → 开启服务并使用客户端授权码。",
-            authHintEN: "Enable IMAP/SMTP in Sina Mail Web → Settings → Client POP/IMAP/SMTP and use the authorization code."
+            authHintZH: "请在新浪邮箱网页端「设置 → 客户端 POP/IMAP/SMTP」开启服务并填写客户端授权码。",
+            authHintEN: "Enable IMAP/SMTP in Sina Mail Settings and enter your client authorization code."
         ),
         EmailProviderPresetDTO(
             presetID: "fastmail", nameZh: "Fastmail", nameEn: "Fastmail", domains: ["fastmail.com", "fastmail.fm"],
             imapHost: "imap.fastmail.com", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "smtp.fastmail.com", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "请前往 Fastmail Settings → Privacy & Security → Third-party apps 生成 IMAP/SMTP App Password。",
-            authHintEN: "Create an App Password with Mail (IMAP & SMTP) access in Fastmail Settings → Privacy & Security."
+            authHintZH: "请在 Fastmail「Settings → Privacy & Security → Integrations」中生成专用 App Password。",
+            authHintEN: "Create an App Password in Fastmail Settings → Privacy & Security → Integrations."
         ),
         EmailProviderPresetDTO(
             presetID: "custom", nameZh: "自定义邮箱 (IMAP/SMTP)", nameEn: "Custom IMAP / SMTP", domains: [],
             imapHost: "", imapPort: 993, imapTLSMode: .tls,
             smtpHost: "", smtpPort: 465, smtpTLSMode: .tls,
-            authHintZH: "手动填写邮件服务商提供的 IMAP 与 SMTP 主机、端口及加密模式。",
-            authHintEN: "Manually configure your mail provider's IMAP and SMTP hosts, ports, and TLS security mode."
+            authHintZH: "请向邮箱管理员或服务商确认 IMAP/SMTP 主机、TLS/STARTTLS 端口及登录密码。内网自建邮局可勾选允许私网地址。",
+            authHintEN: "Enter your IMAP/SMTP host, TLS/STARTTLS port, and password. Enable private network access for self-hosted LAN mail servers."
         ),
     ]
 
@@ -299,36 +299,44 @@ public struct EmailProviderPresetDTO: Sendable, Codable, Equatable, Identifiable
 /// never falsely lock subsequent auto-inference while genuine user edits remain protected.
 public struct EmailFormPresetGuard: Sendable, Equatable {
     public struct ServerSnapshot: Sendable, Equatable {
+        public var username: String
         public var imapHost: String
         public var imapPort: String
         public var imapTLSMode: EmailTLSMode
         public var smtpHost: String
         public var smtpPort: String
         public var smtpTLSMode: EmailTLSMode
+        public var smtpUsername: String
 
         public init(
+            username: String = "",
             imapHost: String,
             imapPort: String,
             imapTLSMode: EmailTLSMode,
             smtpHost: String,
             smtpPort: String,
-            smtpTLSMode: EmailTLSMode
+            smtpTLSMode: EmailTLSMode,
+            smtpUsername: String = ""
         ) {
+            self.username = username
             self.imapHost = imapHost
             self.imapPort = imapPort
             self.imapTLSMode = imapTLSMode
             self.smtpHost = smtpHost
             self.smtpPort = smtpPort
             self.smtpTLSMode = smtpTLSMode
+            self.smtpUsername = smtpUsername
         }
 
-        public init(preset: EmailProviderPresetDTO) {
+        public init(preset: EmailProviderPresetDTO, username: String = "", smtpUsername: String = "") {
+            self.username = username
             self.imapHost = preset.imapHost
             self.imapPort = String(preset.imapPort)
             self.imapTLSMode = preset.imapTLSMode
             self.smtpHost = preset.smtpHost
             self.smtpPort = String(preset.smtpPort)
             self.smtpTLSMode = preset.smtpTLSMode
+            self.smtpUsername = smtpUsername
         }
     }
 
@@ -870,5 +878,381 @@ public struct TestEmailAccountResponse: Sendable, Codable, Equatable {
         self.folderCount = try c.decodeIfPresent(Int.self, forKey: .folderCount)
         self.errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
         self.message = try c.decodeIfPresent(String.self, forKey: .message)
+    }
+}
+
+// MARK: - Email Arrival Automations (V4.3 Phase 2)
+
+public enum EmailAutomationStatus: FairyWireEnum {
+    case active
+    case paused
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue.lowercased() {
+        case "active": self = .active
+        case "paused": self = .paused
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .active: return "active"
+        case .paused: return "paused"
+        case .unknown(let value): return value
+        }
+    }
+}
+
+public enum EmailAutomationPauseReason: FairyWireEnum {
+    case none
+    case userPaused
+    case unreadSpendGuard
+    case consecutiveFailures
+    case accountError
+    case unknown(String)
+
+    public init(wireValue: String) {
+        switch wireValue.lowercased() {
+        case "": self = .none
+        case "user_paused", "manual": self = .userPaused
+        case "unread_spend_guard": self = .unreadSpendGuard
+        case "consecutive_failures": self = .consecutiveFailures
+        case "account_error": self = .accountError
+        default: self = .unknown(wireValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .none: return ""
+        case .userPaused: return "user_paused"
+        case .unreadSpendGuard: return "unread_spend_guard"
+        case .consecutiveFailures: return "consecutive_failures"
+        case .accountError: return "account_error"
+        case .unknown(let value): return value
+        }
+    }
+}
+
+public enum EmailAutomationFilterParser {
+    /// Splits filter lists across ASCII/CJK commas, semicolons, and newlines, trimming whitespace
+    /// and deduplicating case-insensitively while preserving first-seen order.
+    public static func parse(_ raw: String) -> [String] {
+        let delimiters = CharacterSet(charactersIn: ",，\n\r;；")
+        var seen: Set<String> = []
+        var out: [String] = []
+        for piece in raw.components(separatedBy: delimiters) {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            out.append(trimmed)
+        }
+        return out
+    }
+}
+
+public struct EmailAutomationDTO: Sendable, Codable, Equatable, Identifiable {
+    public let id: String
+    public let botID: String
+    public let botName: String?
+    public let accountID: String
+    public let accountEmail: String?
+    public let title: String
+    public let folder: String
+    @NullSafeArray public var fromFilters: [String]
+    @NullSafeArray public var subjectContains: [String]
+    public let conditionPrompt: String
+    public let instruction: String
+    public let silentIfNoChange: Bool
+    public let status: EmailAutomationStatus
+    public let pauseReason: EmailAutomationPauseReason
+    public let unreadStreak: Int
+    public let consecutiveFailures: Int
+    public let lastCheckedAt: Date?
+    public let lastTriggeredAt: Date?
+    public let lastCheckStatus: String?
+    public let createdBy: String
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case botID = "bot_id"
+        case botName = "bot_name"
+        case accountID = "account_id"
+        case accountEmail = "account_email"
+        case title
+        case folder
+        case fromFilters = "from_filters"
+        case subjectContains = "subject_contains"
+        case conditionPrompt = "condition_prompt"
+        case instruction
+        case silentIfNoChange = "silent_if_no_change"
+        case status
+        case pauseReason = "pause_reason"
+        case unreadStreak = "unread_streak"
+        case consecutiveFailures = "consecutive_failures"
+        case lastCheckedAt = "last_checked_at"
+        case lastTriggeredAt = "last_triggered_at"
+        case lastCheckStatus = "last_check_status"
+        case createdBy = "created_by"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        id: String,
+        botID: String,
+        botName: String? = nil,
+        accountID: String,
+        accountEmail: String? = nil,
+        title: String,
+        folder: String = "INBOX",
+        fromFilters: [String] = [],
+        subjectContains: [String] = [],
+        conditionPrompt: String = "",
+        instruction: String,
+        silentIfNoChange: Bool = false,
+        status: EmailAutomationStatus = .active,
+        pauseReason: EmailAutomationPauseReason = .none,
+        unreadStreak: Int = 0,
+        consecutiveFailures: Int = 0,
+        lastCheckedAt: Date? = nil,
+        lastTriggeredAt: Date? = nil,
+        lastCheckStatus: String? = nil,
+        createdBy: String = "chat",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.botID = botID
+        self.botName = botName
+        self.accountID = accountID
+        self.accountEmail = accountEmail
+        self.title = title
+        self.folder = folder
+        self._fromFilters = NullSafeArray(wrappedValue: fromFilters)
+        self._subjectContains = NullSafeArray(wrappedValue: subjectContains)
+        self.conditionPrompt = conditionPrompt
+        self.instruction = instruction
+        self.silentIfNoChange = silentIfNoChange
+        self.status = status
+        self.pauseReason = pauseReason
+        self.unreadStreak = unreadStreak
+        self.consecutiveFailures = consecutiveFailures
+        self.lastCheckedAt = lastCheckedAt
+        self.lastTriggeredAt = lastTriggeredAt
+        self.lastCheckStatus = lastCheckStatus
+        self.createdBy = createdBy
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.botID = try c.decodeIfPresent(String.self, forKey: .botID) ?? ""
+        self.botName = try c.decodeIfPresent(String.self, forKey: .botName)
+        self.accountID = try c.decodeIfPresent(String.self, forKey: .accountID) ?? ""
+        self.accountEmail = try c.decodeIfPresent(String.self, forKey: .accountEmail)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.folder = try c.decodeIfPresent(String.self, forKey: .folder) ?? "INBOX"
+        self._fromFilters = try c.decodeIfPresent(NullSafeArray<String>.self, forKey: .fromFilters) ?? NullSafeArray(wrappedValue: [])
+        self._subjectContains = try c.decodeIfPresent(NullSafeArray<String>.self, forKey: .subjectContains) ?? NullSafeArray(wrappedValue: [])
+        self.conditionPrompt = try c.decodeIfPresent(String.self, forKey: .conditionPrompt) ?? ""
+        self.instruction = try c.decodeIfPresent(String.self, forKey: .instruction) ?? ""
+        self.silentIfNoChange = try c.decodeIfPresent(Bool.self, forKey: .silentIfNoChange) ?? false
+        self.status = try c.decodeIfPresent(EmailAutomationStatus.self, forKey: .status) ?? .active
+        self.pauseReason = try c.decodeIfPresent(EmailAutomationPauseReason.self, forKey: .pauseReason) ?? .none
+        self.unreadStreak = try c.decodeIfPresent(Int.self, forKey: .unreadStreak) ?? 0
+        self.consecutiveFailures = try c.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0
+        self.lastCheckedAt = try c.decodeIfPresent(Date.self, forKey: .lastCheckedAt)
+        self.lastTriggeredAt = try c.decodeIfPresent(Date.self, forKey: .lastTriggeredAt)
+        self.lastCheckStatus = try c.decodeIfPresent(String.self, forKey: .lastCheckStatus)
+        self.createdBy = try c.decodeIfPresent(String.self, forKey: .createdBy) ?? "chat"
+        self.createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? self.createdAt
+    }
+
+    /// Compact single-line match condition summary displayed under the automation title.
+    public func matchSummary(locale: String? = nil) -> String {
+        var parts: [String] = []
+        if !fromFilters.isEmpty {
+            let prefix = FairyL10n.string("email_automations.summary.from", locale: locale)
+            parts.append("\(prefix) \(fromFilters.joined(separator: ", "))")
+        }
+        if !subjectContains.isEmpty {
+            let prefix = FairyL10n.string("email_automations.summary.subject", locale: locale)
+            parts.append("\(prefix) \(subjectContains.joined(separator: ", "))")
+        }
+        let cond = conditionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cond.isEmpty {
+            parts.append(cond)
+        }
+        if parts.isEmpty {
+            return FairyL10n.string(
+                "email_automations.summary.all_in_folder",
+                locale: locale,
+                args: ["folder": folder.isEmpty ? "INBOX" : folder]
+            )
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Localized amber pause badge text when the rule was auto-paused by the server.
+    public func pauseBadgeText(locale: String? = nil) -> String? {
+        guard status == .paused else { return nil }
+        switch pauseReason {
+        case .unreadSpendGuard:
+            return FairyL10n.string("email_automations.pause_badge.unread_spend_guard", locale: locale)
+        case .consecutiveFailures:
+            return FairyL10n.string("email_automations.pause_badge.consecutive_failures", locale: locale)
+        case .accountError:
+            return FairyL10n.string("email_automations.pause_badge.account_error", locale: locale)
+        case .userPaused, .none, .unknown:
+            return nil
+        }
+    }
+}
+
+public struct ListEmailAutomationsResponse: Sendable, Codable, Equatable {
+    @NullSafeArray public var active: [EmailAutomationDTO]
+    @NullSafeArray public var paused: [EmailAutomationDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case paused
+    }
+
+    public init(active: [EmailAutomationDTO] = [], paused: [EmailAutomationDTO] = []) {
+        self._active = NullSafeArray(wrappedValue: active)
+        self._paused = NullSafeArray(wrappedValue: paused)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self._active = try c.decodeIfPresent(NullSafeArray<EmailAutomationDTO>.self, forKey: .active) ?? NullSafeArray(wrappedValue: [])
+        self._paused = try c.decodeIfPresent(NullSafeArray<EmailAutomationDTO>.self, forKey: .paused) ?? NullSafeArray(wrappedValue: [])
+    }
+
+    public var allItems: [EmailAutomationDTO] {
+        active + paused
+    }
+}
+
+public struct CreateEmailAutomationRequest: Sendable, Codable, Equatable {
+    public let botID: String
+    public let accountID: String?
+    public let title: String
+    public let folder: String?
+    public let fromFilters: [String]?
+    public let subjectContains: [String]?
+    public let conditionPrompt: String?
+    public let instruction: String
+    public let silentIfNoChange: Bool?
+    public let createdBy: String?
+
+    enum CodingKeys: String, CodingKey {
+        case botID = "bot_id"
+        case accountID = "account_id"
+        case title
+        case folder
+        case fromFilters = "from_filters"
+        case subjectContains = "subject_contains"
+        case conditionPrompt = "condition_prompt"
+        case instruction
+        case silentIfNoChange = "silent_if_no_change"
+        case createdBy = "created_by"
+    }
+
+    public init(
+        botID: String,
+        accountID: String? = nil,
+        title: String,
+        folder: String? = nil,
+        fromFilters: [String]? = nil,
+        subjectContains: [String]? = nil,
+        conditionPrompt: String? = nil,
+        instruction: String,
+        silentIfNoChange: Bool? = nil,
+        createdBy: String? = nil
+    ) {
+        self.botID = botID
+        self.accountID = accountID
+        self.title = title
+        self.folder = folder
+        self.fromFilters = fromFilters
+        self.subjectContains = subjectContains
+        self.conditionPrompt = conditionPrompt
+        self.instruction = instruction
+        self.silentIfNoChange = silentIfNoChange
+        self.createdBy = createdBy
+    }
+}
+
+public struct UpdateEmailAutomationRequest: Sendable, Codable, Equatable {
+    public let title: String?
+    public let folder: String?
+    public let fromFilters: [String]?
+    public let subjectContains: [String]?
+    public let conditionPrompt: String?
+    public let instruction: String?
+    public let silentIfNoChange: Bool?
+    public let status: EmailAutomationStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case folder
+        case fromFilters = "from_filters"
+        case subjectContains = "subject_contains"
+        case conditionPrompt = "condition_prompt"
+        case instruction
+        case silentIfNoChange = "silent_if_no_change"
+        case status
+    }
+
+    public init(
+        title: String? = nil,
+        folder: String? = nil,
+        fromFilters: [String]? = nil,
+        subjectContains: [String]? = nil,
+        conditionPrompt: String? = nil,
+        instruction: String? = nil,
+        silentIfNoChange: Bool? = nil,
+        status: EmailAutomationStatus? = nil
+    ) {
+        self.title = title
+        self.folder = folder
+        self.fromFilters = fromFilters
+        self.subjectContains = subjectContains
+        self.conditionPrompt = conditionPrompt
+        self.instruction = instruction
+        self.silentIfNoChange = silentIfNoChange
+        self.status = status
+    }
+}
+
+public struct EmailAutomationUpdatedEventData: Sendable, Codable, Equatable {
+    public let automationID: String
+    public let botID: String
+    public let deleted: Bool
+    public let automation: EmailAutomationDTO?
+
+    enum CodingKeys: String, CodingKey {
+        case automationID = "automation_id"
+        case botID = "bot_id"
+        case deleted
+        case automation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.automationID = try c.decodeIfPresent(String.self, forKey: .automationID) ?? ""
+        self.botID = try c.decodeIfPresent(String.self, forKey: .botID) ?? ""
+        self.deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+        self.automation = try c.decodeIfPresent(EmailAutomationDTO.self, forKey: .automation)
     }
 }

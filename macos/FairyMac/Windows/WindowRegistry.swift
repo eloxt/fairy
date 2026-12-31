@@ -29,6 +29,7 @@ public final class WindowRegistry {
     private let installSystemStatusItem: Bool
     private let contextProbeService: ContextProbeService
     private let screenCaptureService: ScreenCaptureService
+    private nonisolated(unsafe) var openConnectionsObserver: NSObjectProtocol?
 
     public var workspaceStore: WorkspaceStore {
         mainWindowController.workspaceStore
@@ -61,6 +62,21 @@ public final class WindowRegistry {
         wireMainWindowCallbacks()
         wireUpdaterCallbacks()
         installStatusBar()
+        openConnectionsObserver = NotificationCenter.default.addObserver(
+            forName: .fairyOpenConnectionsRequested,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.openConnections()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = openConnectionsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     private func wireUpdaterCallbacks() {
@@ -343,6 +359,10 @@ public final class WindowRegistry {
     // MARK: - Teardown (Sign Out / Account Revocation)
 
     public func tearDownForLogout() {
+        if let observer = openConnectionsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            openConnectionsObserver = nil
+        }
         shortcutCoordinator.endRecording()
 
         quickChatPanelController?.dismiss(force: true)

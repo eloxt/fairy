@@ -370,7 +370,8 @@ public final class MessageRowView: NSView {
                 locale: session.languageCoordinator.resolvedBundleCode
             )
             let text = SystemEventTextSanitizer.stripClockEmojis(rawText)
-            let root = SystemEventRowSwiftUIView(text: text)
+            let iconName = SystemEventFormatter.systemImageName(for: msg)
+            let root = SystemEventRowSwiftUIView(text: text, iconName: iconName)
             if let existing = systemEventHost {
                 existing.rootView = root
             } else {

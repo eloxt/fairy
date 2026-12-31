@@ -684,6 +684,22 @@ public final class WorkspaceStore {
         case .connectionUpdated:
             NotificationCenter.default.post(name: .fairyConnectionsDidUpdate, object: nil)
 
+        case .emailAutomationUpdated:
+            var userInfo: [AnyHashable: Any] = [:]
+            if let decoded = try? envelope.data?.decode(EmailAutomationUpdatedEventData.self) {
+                if !decoded.botID.isEmpty {
+                    userInfo["bot_id"] = decoded.botID
+                }
+                if !decoded.automationID.isEmpty {
+                    userInfo["automation_id"] = decoded.automationID
+                }
+            }
+            NotificationCenter.default.post(
+                name: .fairyEmailAutomationsDidUpdate,
+                object: nil,
+                userInfo: userInfo.isEmpty ? nil : userInfo
+            )
+
         default:
             break
         }
@@ -831,4 +847,6 @@ public final class WorkspaceStore {
 
 public extension Notification.Name {
     static let fairyConnectionsDidUpdate = Notification.Name("FairyConnectionsDidUpdate")
+    static let fairyEmailAutomationsDidUpdate = Notification.Name("FairyEmailAutomationsDidUpdate")
+    static let fairyOpenConnectionsRequested = Notification.Name("FairyOpenConnectionsRequested")
 }

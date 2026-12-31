@@ -367,6 +367,8 @@ type ParsedEmail struct {
 	MessageID     string
 	InReplyTo     string
 	References    []string
+	AutoSubmitted string
+	Precedence    string
 	BodyText      string
 	FreshBody     string
 	QuotedHistory string
@@ -432,6 +434,8 @@ func ParseMIMEMessage(raw []byte, captureAttachments bool) (*ParsedEmail, error)
 	if refs := strings.Fields(ent.Header.Get("References")); len(refs) > 0 {
 		out.References = refs
 	}
+	out.AutoSubmitted = strings.ToLower(strings.TrimSpace(ent.Header.Get("Auto-Submitted")))
+	out.Precedence = strings.ToLower(strings.TrimSpace(ent.Header.Get("Precedence")))
 
 	var plainParts []string
 	var htmlParts []string

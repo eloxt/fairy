@@ -58,6 +58,9 @@ public final class ReminderInspectorViewModel {
     public let botID: String
 
     public private(set) var schedules: [ScheduleDTO] = []
+    public private(set) var emailAutomations: [EmailAutomationDTO] = []
+    public private(set) var hasConnectedEmailAccount: Bool = false
+    public private(set) var togglingAutomationIDs: Set<String> = []
     public private(set) var isLoading: Bool = false
     public private(set) var isMutating: Bool = false
     public var errorMessage: String?
@@ -67,7 +70,7 @@ public final class ReminderInspectorViewModel {
         self.botID = botID
     }
 
-    public func loadSchedules() async {
+    public func loadAll() async {
         guard let client = try? session.activeAPIClient() else { return }
         isLoading = true
         defer { isLoading = false }
@@ -77,6 +80,27 @@ public final class ReminderInspectorViewModel {
             errorMessage = nil
         } catch {
             errorMessage = session.localizedError(error)
+        }
+        await loadEmailAutomationsAndAccountState(using: client)
+    }
+
+    public func loadSchedules() async {
+        await loadAll()
+    }
+
+    public func loadEmailAutomations() async {
+        guard let client = try? session.activeAPIClient() else { return }
+        await loadEmailAutomationsAndAccountState(using: client)
+    }
+
+    private func loadEmailAutomationsAndAccountState(using client: FairyAPIClient) async {
+        if let autoResp = try? await client.listEmailAutomations(botID: botID, includePaused: true) {
+            emailAutomations = autoResp.active + autoResp.paused
+        }
+        if let accountsResp = try? await client.listEmailAccounts() {
+            hasConnectedEmailAccount = !accountsResp.emailAccounts.isEmpty
+        } else {
+            hasConnectedEmailAccount = !emailAutomations.isEmpty
         }
     }
 
@@ -135,6 +159,85 @@ public final class ReminderInspectorViewModel {
         }
     }
 
+    @discardableResult
+    public func setEmailAutomationActive(_ automation: EmailAutomationDTO, isActive: Bool) async -> Bool {
+        await setEmailAutomationActiveError(automation, isActive: isActive) == nil
+    }
+
+    public func setEmailAutomationActiveError(_ automation: EmailAutomationDTO, isActive: Bool) async -> String? {
+        guard !togglingAutomationIDs.contains(automation.id) else { return nil }
+        guard let client = try? session.activeAPIClient() else {
+            return session.languageCoordinator.localized("session.error.not_connected")
+        }
+        togglingAutomationIDs.insert(automation.id)
+        isMutating = true
+        defer {
+            togglingAutomationIDs.remove(automation.id)
+            isMutating = false
+        }
+        do {
+            let updated = try await client.updateEmailAutomation(
+                id: automation.id,
+                UpdateEmailAutomationRequest(status: isActive ? .active : .paused)
+            )
+            upsertAutomation(updated)
+            errorMessage = nil
+            return nil
+        } catch {
+            let msg = session.localizedError(error)
+            errorMessage = msg
+            return msg
+        }
+    }
+
+    @discardableResult
+    public func updateEmailAutomation(
+        _ automation: EmailAutomationDTO,
+        request: UpdateEmailAutomationRequest
+    ) async -> Bool {
+        await updateEmailAutomationError(automation, request: request) == nil
+    }
+
+    public func updateEmailAutomationError(
+        _ automation: EmailAutomationDTO,
+        request: UpdateEmailAutomationRequest
+    ) async -> String? {
+        guard let client = try? session.activeAPIClient() else {
+            return session.languageCoordinator.localized("session.error.not_connected")
+        }
+        isMutating = true
+        defer { isMutating = false }
+        do {
+            let updated = try await client.updateEmailAutomation(id: automation.id, request)
+            upsertAutomation(updated)
+            errorMessage = nil
+            return nil
+        } catch {
+            return session.localizedError(error)
+        }
+    }
+
+    @discardableResult
+    public func deleteEmailAutomation(_ automation: EmailAutomationDTO) async -> Bool {
+        await deleteEmailAutomationError(automation) == nil
+    }
+
+    public func deleteEmailAutomationError(_ automation: EmailAutomationDTO) async -> String? {
+        guard let client = try? session.activeAPIClient() else {
+            return session.languageCoordinator.localized("session.error.not_connected")
+        }
+        isMutating = true
+        defer { isMutating = false }
+        do {
+            _ = try await client.deleteEmailAutomation(id: automation.id)
+            emailAutomations.removeAll { $0.id == automation.id }
+            errorMessage = nil
+            return nil
+        } catch {
+            return session.localizedError(error)
+        }
+    }
+
     private func upsert(_ item: ScheduleDTO) {
         if let idx = schedules.firstIndex(where: { $0.id == item.id }) {
             schedules[idx] = item
@@ -142,21 +245,37 @@ public final class ReminderInspectorViewModel {
             schedules.append(item)
         }
     }
+
+    private func upsertAutomation(_ item: EmailAutomationDTO) {
+        if let idx = emailAutomations.firstIndex(where: { $0.id == item.id }) {
+            emailAutomations[idx] = item
+        } else {
+            emailAutomations.append(item)
+        }
+    }
 }
 
-/// Tab 2 of Right Inspector: minimal single-line Reminder rows with instant active/paused switch,
-/// clicking a row opens the `400x440pt` native Detail Sheet where only instruction/delete are editable.
+/// Tab 2 of Right Inspector: dual-section Reminders panel (Scheduled + Email Triggers) with
+/// instant active/paused toggles and native detail/edit sheets. No "+ New" button (created via chat).
 public struct ReminderInspectorView: View {
     public let session: AppSessionController
     public let botID: String
+    public let onOpenConnections: (() -> Void)?
 
     @State private var viewModel: ReminderInspectorViewModel
     @State private var selectedSchedule: ScheduleDTO?
+    @State private var selectedEmailAutomation: EmailAutomationDTO?
 
-    public init(session: AppSessionController, botID: String) {
+    public init(
+        session: AppSessionController,
+        botID: String,
+        viewModel: ReminderInspectorViewModel? = nil,
+        onOpenConnections: (() -> Void)? = nil
+    ) {
         self.session = session
         self.botID = botID
-        _viewModel = State(initialValue: ReminderInspectorViewModel(session: session, botID: botID))
+        self.onOpenConnections = onOpenConnections
+        _viewModel = State(initialValue: viewModel ?? ReminderInspectorViewModel(session: session, botID: botID))
     }
 
     private var l10n: LanguageCoordinator {
@@ -174,7 +293,7 @@ public struct ReminderInspectorView: View {
                 }
             }
 
-            if viewModel.isLoading && viewModel.schedules.isEmpty {
+            if viewModel.isLoading && viewModel.schedules.isEmpty && viewModel.emailAutomations.isEmpty {
                 Section {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -183,7 +302,8 @@ public struct ReminderInspectorView: View {
                             .foregroundStyle(FairyTheme.inkMuted)
                     }
                 }
-            } else if viewModel.schedules.isEmpty {
+            } else if viewModel.schedules.isEmpty && viewModel.emailAutomations.isEmpty {
+                // State 1 (Progressive Disclosure): both empty -> original single empty state (0px delta).
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(l10n.localized("inspector.reminders.empty_title"))
@@ -198,16 +318,42 @@ public struct ReminderInspectorView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                Section {
-                    ForEach(viewModel.schedules) { schedule in
-                        ReminderRowCard(
-                            schedule: schedule,
-                            l10n: l10n,
-                            onSelect: { selectedSchedule = schedule },
-                            onToggleActive: { isActive in
-                                Task { await viewModel.setScheduleActive(schedule, isActive: isActive) }
-                            }
-                        )
+                // State 2 / 4: show Scheduled section only when schedules exist.
+                if !viewModel.schedules.isEmpty {
+                    Section(
+                        viewModel.emailAutomations.isEmpty
+                            ? ""
+                            : l10n.localized("inspector.reminders.section.scheduled")
+                    ) {
+                        ForEach(viewModel.schedules) { schedule in
+                            ReminderRowCard(
+                                schedule: schedule,
+                                l10n: l10n,
+                                onSelect: { selectedSchedule = schedule },
+                                onToggleActive: { isActive in
+                                    Task { await viewModel.setScheduleActive(schedule, isActive: isActive) }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // State 3 / 4: show Email Triggers section strictly when automations exist.
+                if !viewModel.emailAutomations.isEmpty {
+                    Section(l10n.localized("inspector.reminders.section.email_triggers")) {
+                        ForEach(viewModel.emailAutomations) { automation in
+                            EmailAutomationRowCard(
+                                automation: automation,
+                                l10n: l10n,
+                                isToggling: viewModel.togglingAutomationIDs.contains(automation.id),
+                                onSelect: { selectedEmailAutomation = automation },
+                                onToggleActive: { isActive in
+                                    Task {
+                                        _ = await viewModel.setEmailAutomationActive(automation, isActive: isActive)
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -216,7 +362,16 @@ public struct ReminderInspectorView: View {
         .scrollContentBackground(.hidden)
         .fairyNativeAccentGuard()
         .task(id: botID) {
-            await viewModel.loadSchedules()
+            await viewModel.loadAll()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fairyEmailAutomationsDidUpdate)) { note in
+            if let noteBotID = note.userInfo?["bot_id"] as? String, !noteBotID.isEmpty, noteBotID != botID {
+                return
+            }
+            Task { await viewModel.loadEmailAutomations() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fairyConnectionsDidUpdate)) { _ in
+            Task { await viewModel.loadEmailAutomations() }
         }
         .sheet(item: $selectedSchedule) { schedule in
             ReminderDetailSheetView(
@@ -226,6 +381,77 @@ public struct ReminderInspectorView: View {
                 onDismiss: { selectedSchedule = nil }
             )
         }
+        .sheet(item: $selectedEmailAutomation) { automation in
+            EmailAutomationEditorSheetView(
+                automation: automation,
+                viewModel: viewModel,
+                l10n: l10n,
+                onOpenConnections: onOpenConnections,
+                onDismiss: { selectedEmailAutomation = nil }
+            )
+        }
+    }
+}
+
+private struct EmailAutomationRowCard: View {
+    let automation: EmailAutomationDTO
+    let l10n: LanguageCoordinator
+    let isToggling: Bool
+    let onSelect: () -> Void
+    let onToggleActive: (Bool) -> Void
+
+    var body: some View {
+        let isActive = automation.status == .active
+        HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "envelope")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isActive ? FairyTheme.inkSecondary : FairyTheme.inkMuted)
+                    .frame(width: 16, alignment: .center)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(automation.title)
+                        .font(FairyTheme.Typography.body13Medium)
+                        .foregroundStyle(isActive ? FairyTheme.inkPrimary : FairyTheme.inkMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(automation.matchSummary(locale: l10n.resolvedBundleCode))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let badge = automation.pauseBadgeText(locale: l10n.resolvedBundleCode) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pause.circle")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text(badge)
+                                .font(FairyTheme.Typography.micro11)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(FairyTheme.semanticWarning)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+
+            Toggle(
+                automation.title,
+                isOn: Binding(
+                    get: { automation.status == .active },
+                    set: { onToggleActive($0) }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(isToggling)
+            .accessibilityLabel(automation.title)
+        }
+        .padding(.vertical, 2)
     }
 }
 

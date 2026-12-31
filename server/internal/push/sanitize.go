@@ -218,6 +218,21 @@ func formatSchedulePushBody(preview string, locale string) string {
 	return "收到一条定时提醒"
 }
 
+func formatEmailAutomationPushBody(preview string, locale string) string {
+	maxRunes := 40
+	if protocol.IsEnglishLocale(locale) {
+		maxRunes = 60
+	}
+	body := SanitizePushBodyForLocale(preview, maxRunes, locale)
+	if body != "" {
+		return body
+	}
+	if protocol.IsEnglishLocale(locale) {
+		return "New matching email arrived"
+	}
+	return "收到一封匹配的邮件提醒"
+}
+
 func formatRunFinishedPushBody(summary string, locale string) string {
 	body := SanitizePushBodyForLocale(summary, maxPushBodyRunesForLocale(locale), locale)
 	if body != "" {

@@ -252,11 +252,11 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		case string(protocol.CallGroupChat):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeChatMain}
 		case string(protocol.CallGroupBackgroundMemory):
-			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryExtract, protocol.CallTypeContextCompact, store.CallTypeMemorySleep, store.CallTypeMemoryRewrite, store.CallTypeTopicRouting}
+			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryExtract, protocol.CallTypeContextCompact, store.CallTypeMemorySleep, store.CallTypeMemoryRewrite, store.CallTypeTopicRouting, protocol.CallTypeEmailGate}
 		case string(protocol.CallGroupEmbedding):
 			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeMemoryEmbedding}
 		case string(protocol.CallGroupScheduled):
-			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeScheduledRun}
+			filter.CallTypes = []protocol.UsageCallType{protocol.CallTypeScheduledRun, protocol.CallTypeEmailTrigger}
 		default:
 			parsed := protocol.UsageCallType(ct)
 			if !isValidUsageCallType(parsed) {
@@ -296,6 +296,8 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		store.CallTypeTopicRouting:      newSummaryAcc(),
 		protocol.CallTypeMemoryEmbedding: newSummaryAcc(),
 		protocol.CallTypeScheduledRun:    newSummaryAcc(),
+		protocol.CallTypeEmailGate:       newSummaryAcc(),
+		protocol.CallTypeEmailTrigger:    newSummaryAcc(),
 	}
 	userAccs := make(map[string]*summaryAcc)
 
@@ -350,6 +352,8 @@ func (s *Service) GetAdminUsage(ctx context.Context, q AdminQuery) (protocol.Adm
 		{CallType: store.CallTypeTopicRouting, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[store.CallTypeTopicRouting].build()},
 		{CallType: protocol.CallTypeMemoryEmbedding, Group: protocol.CallGroupEmbedding, Summary: typeAccs[protocol.CallTypeMemoryEmbedding].build()},
 		{CallType: protocol.CallTypeScheduledRun, Group: protocol.CallGroupScheduled, Summary: typeAccs[protocol.CallTypeScheduledRun].build()},
+		{CallType: protocol.CallTypeEmailGate, Group: protocol.CallGroupBackgroundMemory, Summary: typeAccs[protocol.CallTypeEmailGate].build()},
+		{CallType: protocol.CallTypeEmailTrigger, Group: protocol.CallGroupScheduled, Summary: typeAccs[protocol.CallTypeEmailTrigger].build()},
 	}
 
 	byUser := make([]protocol.AdminUserUsageRow, 0, len(userAccs))

@@ -1261,6 +1261,22 @@ public final class AppSessionController: ObservableObject {
         case .connectionUpdated:
             NotificationCenter.default.post(name: Notification.Name("FairyConnectionsDidUpdate"), object: nil)
 
+        case .emailAutomationUpdated:
+            var userInfo: [AnyHashable: Any] = [:]
+            if let decoded = try? envelope.data?.decode(EmailAutomationUpdatedEventData.self) {
+                if !decoded.botID.isEmpty {
+                    userInfo["bot_id"] = decoded.botID
+                }
+                if !decoded.automationID.isEmpty {
+                    userInfo["automation_id"] = decoded.automationID
+                }
+            }
+            NotificationCenter.default.post(
+                name: Notification.Name("FairyEmailAutomationsDidUpdate"),
+                object: nil,
+                userInfo: userInfo.isEmpty ? nil : userInfo
+            )
+
         case .accountRevoked:
             Task { await performLocalCleanupOnAuthFailure() }
 

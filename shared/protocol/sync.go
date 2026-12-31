@@ -13,8 +13,9 @@ const (
 	SyncEntityUserState  SyncEntityType = "user_state"
 	SyncEntityConnection SyncEntityType = "connection"
 	SyncEntityApproval   SyncEntityType = "approval"
-	SyncEntityQuestion   SyncEntityType = "question"
-	SyncEntitySchedule   SyncEntityType = "schedule"
+	SyncEntityQuestion        SyncEntityType = "question"
+	SyncEntitySchedule        SyncEntityType = "schedule"
+	SyncEntityEmailAutomation SyncEntityType = "email_automation"
 )
 
 type SyncOp string
@@ -73,9 +74,10 @@ const (
 	UserEventApprovalUpdated       UserEventType = "approval_updated"
 	UserEventApprovalProgress      UserEventType = "approval_progress"
 	UserEventQuestionUpdated       UserEventType = "question_updated"
-	UserEventScheduleUpdated       UserEventType = "schedule_updated"
-	UserEventScheduleTriggered     UserEventType = "schedule_triggered"
-	UserEventDesktopDevicesChanged UserEventType = "desktop_devices_changed"
+	UserEventScheduleUpdated        UserEventType = "schedule_updated"
+	UserEventScheduleTriggered      UserEventType = "schedule_triggered"
+	UserEventEmailAutomationUpdated UserEventType = "email_automation_updated"
+	UserEventDesktopDevicesChanged  UserEventType = "desktop_devices_changed"
 )
 
 type UserEventEnvelope struct {

@@ -710,6 +710,48 @@ public final class FairyAPIClient: Sendable {
         )
     }
 
+    // MARK: - Email Arrival Automations (V4.3 Phase 2)
+
+    public func listEmailAutomations(botID: String? = nil, includePaused: Bool = true) async throws -> ListEmailAutomationsResponse {
+        var queryItems: [URLQueryItem] = []
+        if let botID = botID?.trimmingCharacters(in: .whitespacesAndNewlines), !botID.isEmpty {
+            queryItems.append(URLQueryItem(name: "bot_id", value: botID))
+        }
+        queryItems.append(URLQueryItem(name: "include_paused", value: includePaused ? "true" : "false"))
+        return try await requestJSON(
+            method: "GET",
+            path: "/v1/email-automations",
+            queryItems: queryItems,
+            authenticated: true
+        )
+    }
+
+    public func createEmailAutomation(_ request: CreateEmailAutomationRequest) async throws -> EmailAutomationDTO {
+        try await requestJSON(
+            method: "POST",
+            path: "/v1/email-automations",
+            body: request,
+            authenticated: true
+        )
+    }
+
+    public func updateEmailAutomation(id: String, _ request: UpdateEmailAutomationRequest) async throws -> EmailAutomationDTO {
+        try await requestJSON(
+            method: "PATCH",
+            path: "/v1/email-automations/\(try escapePathSegment(id))",
+            body: request,
+            authenticated: true
+        )
+    }
+
+    public func deleteEmailAutomation(id: String) async throws -> DeletedResponse {
+        try await requestJSON(
+            method: "DELETE",
+            path: "/v1/email-automations/\(try escapePathSegment(id))",
+            authenticated: true
+        )
+    }
+
     public func listBotMCPServers(botID: String) async throws -> BotMCPServersResponse {
         try await requestJSON(method: "GET", path: "/v1/bots/\(try escapePathSegment(botID))/mcp-servers", authenticated: true)
     }

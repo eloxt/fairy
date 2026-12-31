@@ -153,3 +153,83 @@ type TestEmailAccountResponse struct {
 	ErrorCode     string `json:"error_code,omitempty"`
 	Message       string `json:"message,omitempty"`
 }
+
+// --- V4.3 Phase 2: Email-Arrival Automation DTOs ---
+
+type EmailAutomationStatus string
+
+const (
+	EmailAutomationStatusActive EmailAutomationStatus = "active"
+	EmailAutomationStatusPaused EmailAutomationStatus = "paused"
+)
+
+type EmailAutomationPauseReason string
+
+const (
+	EmailAutomationPauseNone                EmailAutomationPauseReason = ""
+	EmailAutomationPauseUserPaused          EmailAutomationPauseReason = "user_paused"
+	EmailAutomationPauseUnreadSpendGuard    EmailAutomationPauseReason = "unread_spend_guard"
+	EmailAutomationPauseConsecutiveFailures EmailAutomationPauseReason = "consecutive_failures"
+	EmailAutomationPauseAccountError        EmailAutomationPauseReason = "account_error"
+)
+
+type EmailAutomationDTO struct {
+	ID                  string                     `json:"id"`
+	BotID               string                     `json:"bot_id"`
+	BotName             string                     `json:"bot_name,omitempty"`
+	AccountID           string                     `json:"account_id"`
+	AccountEmail        string                     `json:"account_email,omitempty"`
+	Title               string                     `json:"title"`
+	Folder              string                     `json:"folder"`
+	FromFilters         []string                   `json:"from_filters"`
+	SubjectContains     []string                   `json:"subject_contains"`
+	ConditionPrompt     string                     `json:"condition_prompt,omitempty"`
+	Instruction         string                     `json:"instruction"`
+	SilentIfNoChange    bool                       `json:"silent_if_no_change"`
+	Status              EmailAutomationStatus      `json:"status"`
+	PauseReason         EmailAutomationPauseReason `json:"pause_reason,omitempty"`
+	UnreadStreak        int                        `json:"unread_streak"`
+	ConsecutiveFailures int                        `json:"consecutive_failures"`
+	LastCheckStatus     string                     `json:"last_check_status,omitempty"`
+	LastTriggeredAt     *time.Time                 `json:"last_triggered_at,omitempty"`
+	LastCheckedAt       *time.Time                 `json:"last_checked_at,omitempty"`
+	CreatedBy           string                     `json:"created_by,omitempty"`
+	CreatedAt           time.Time                  `json:"created_at"`
+	UpdatedAt           time.Time                  `json:"updated_at"`
+}
+
+type CreateEmailAutomationRequest struct {
+	BotID            string   `json:"bot_id"`
+	AccountID        string   `json:"account_id,omitempty"`
+	Title            string   `json:"title"`
+	Folder           string   `json:"folder,omitempty"`
+	FromFilters      []string `json:"from_filters,omitempty"`
+	SubjectContains  []string `json:"subject_contains,omitempty"`
+	ConditionPrompt  string   `json:"condition_prompt,omitempty"`
+	Instruction      string   `json:"instruction"`
+	SilentIfNoChange bool     `json:"silent_if_no_change,omitempty"`
+	CreatedBy        string   `json:"created_by,omitempty"`
+}
+
+type UpdateEmailAutomationRequest struct {
+	Title            *string                `json:"title,omitempty"`
+	Folder           *string                `json:"folder,omitempty"`
+	FromFilters      *[]string              `json:"from_filters,omitempty"`
+	SubjectContains  *[]string              `json:"subject_contains,omitempty"`
+	ConditionPrompt  *string                `json:"condition_prompt,omitempty"`
+	Instruction      *string                `json:"instruction,omitempty"`
+	SilentIfNoChange *bool                  `json:"silent_if_no_change,omitempty"`
+	Status           *EmailAutomationStatus `json:"status,omitempty"`
+}
+
+type ListEmailAutomationsResponse struct {
+	Active []EmailAutomationDTO `json:"active"`
+	Paused []EmailAutomationDTO `json:"paused"`
+}
+
+type EmailAutomationUpdatedEventData struct {
+	AutomationID string              `json:"automation_id"`
+	BotID        string              `json:"bot_id"`
+	Deleted      bool                `json:"deleted,omitempty"`
+	Automation   *EmailAutomationDTO `json:"automation,omitempty"`
+}

@@ -8,10 +8,11 @@ import (
 )
 
 const (
-	EventScheduleTriggered = "schedule_triggered"
-	EventRunFinished       = "run_finished"
-	EventApprovalRequired  = "approval_required"
-	EventQuestionRequired  = "question_required"
+	EventScheduleTriggered        = "schedule_triggered"
+	EventEmailAutomationTriggered = "email_automation_triggered"
+	EventRunFinished              = "run_finished"
+	EventApprovalRequired         = "approval_required"
+	EventQuestionRequired         = "question_required"
 
 	CategoryApproval = "FAIRY_APPROVAL"
 )

@@ -591,6 +591,8 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
             hasher.combine(msg.systemEvent?.type.rawValue)
             hasher.combine(msg.systemEvent?.action?.rawValue)
             hasher.combine(msg.systemEvent?.title)
+            hasher.combine(msg.systemEvent?.automationID)
+            hasher.combine(msg.systemEvent?.reason)
             if let approvals = msg.approvals {
                 hasher.combine(approvals.count)
                 for a in approvals {
@@ -860,10 +862,10 @@ internal struct ChatMessageRowView: View {
 
     private var systemEventRow: some View {
         HStack(spacing: 5) {
-            Image(systemName: "clock")
+            Image(systemName: SystemEventFormatter.systemImageName(for: message))
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(MonochromeTokens.inkMuted)
-            Text(SystemEventFormatter.displayText(for: message))
+            Text(SystemEventFormatter.displayText(for: message, locale: FairyLanguageStore.shared.resolvedBundleCode))
                 .font(.system(size: 12.5, weight: .regular))
                 .foregroundStyle(MonochromeTokens.inkMuted)
                 .multilineTextAlignment(.center)
