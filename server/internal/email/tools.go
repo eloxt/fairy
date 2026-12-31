@@ -64,18 +64,65 @@ type emailDownloadAttachmentArgs struct {
 }
 
 type emailSendArgs struct {
-	AccountID     string   `json:"account_id,omitempty"`
-	To            []string `json:"to"`
-	Cc            []string `json:"cc,omitempty"`
-	Bcc           []string `json:"bcc,omitempty"`
-	Subject       string   `json:"subject"`
-	Body          string   `json:"body"`
-	InReplyTo     string   `json:"in_reply_to,omitempty"`
-	References    []string `json:"references,omitempty"`
-	AttachmentIDs []string `json:"attachment_ids,omitempty"`
+	AccountID       string   `json:"account_id,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	SourceMessageID string   `json:"source_message_id,omitempty"`
+	To              []string `json:"to"`
+	Cc              []string `json:"cc,omitempty"`
+	Bcc             []string `json:"bcc,omitempty"`
+	Subject         string   `json:"subject"`
+	Body            string   `json:"body"`
+	InReplyTo       string   `json:"in_reply_to,omitempty"`
+	References      []string `json:"references,omitempty"`
+	AttachmentIDs   []string `json:"attachment_ids,omitempty"`
+}
+
+func normalizeSendMode(raw string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	if m == "" {
+		return "new", nil
+	}
+	switch m {
+	case "new", "reply", "reply_all", "forward":
+		return m, nil
+	default:
+		return "", fmt.Errorf("unsupported email send mode %q", raw)
+	}
+}
+
+func resolveThreadingHeaders(args emailSendArgs) (inReplyTo string, references []string) {
+	mode, _ := normalizeSendMode(args.Mode)
+	inReplyTo = strings.TrimSpace(args.InReplyTo)
+	srcID := strings.TrimSpace(args.SourceMessageID)
+	if srcID != "" {
+		if valid, err := ValidateMessageIDHeader("source_message_id", srcID); err == nil {
+			srcID = valid
+		}
+	}
+	seen := make(map[string]struct{}, len(args.References)+1)
+	for _, r := range args.References {
+		if valid, err := ValidateMessageIDHeader("references", r); err == nil && valid != "" {
+			if _, ok := seen[valid]; !ok {
+				seen[valid] = struct{}{}
+				references = append(references, valid)
+			}
+		}
+	}
+	if srcID != "" && (mode == "reply" || mode == "reply_all" || mode == "forward") {
+		if inReplyTo == "" && (mode == "reply" || mode == "reply_all") {
+			inReplyTo = srcID
+		}
+		if _, ok := seen[srcID]; !ok {
+			references = append(references, srcID)
+		}
+	}
+	return inReplyTo, references
 }
 
 func validateSendArgs(args emailSendArgs) (toAddrs, ccAddrs, bccAddrs []mail.Address, err error) {
+	if _, err := normalizeSendMode(args.Mode); err != nil {
+		return nil, nil, nil, err
+	}
 	if len(args.To) == 0 {
 		return nil, nil, nil, errors.New("at least one recipient in 'to' is required")
 	}
@@ -118,6 +165,11 @@ func validateSendArgs(args emailSendArgs) (toAddrs, ccAddrs, bccAddrs []mail.Add
 		return nil, nil, nil, fmt.Errorf("body exceeds maximum size of %d bytes", maxSendBodyBytes)
 	}
 
+	if strings.TrimSpace(args.SourceMessageID) != "" {
+		if _, err := ValidateMessageIDHeader("source_message_id", args.SourceMessageID); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	if strings.TrimSpace(args.InReplyTo) != "" {
 		if _, err := ValidateMessageIDHeader("in_reply_to", args.InReplyTo); err != nil {
 			return nil, nil, nil, err
@@ -262,7 +314,7 @@ func FixedEmailToolDefinitions() []llm.ToolDefinition {
 					},
 					"part_id": {
 						"type": "string",
-						"description": "Attachment part_id returned by email_read (for example, '1' or '2')."
+						"description": "Attachment part_id returned by email_read (for example, 'att_1' or 'att_2')."
 					}
 				},
 				"required": ["uid", "part_id"],
@@ -278,6 +330,15 @@ func FixedEmailToolDefinitions() []llm.ToolDefinition {
 					"account_id": {
 						"type": "string",
 						"description": "Optional connected email account ID. Omit to use the default email account."
+					},
+					"mode": {
+						"type": "string",
+						"enum": ["new", "reply", "reply_all", "forward"],
+						"description": "Compose mode: 'new' (default), 'reply', 'reply_all', or 'forward'."
+					},
+					"source_message_id": {
+						"type": "string",
+						"description": "Optional RFC 5322 Message-ID of the original email when mode is reply, reply_all, or forward; automatically populates In-Reply-To and References headers."
 					},
 					"to": {
 						"type": "array",
@@ -497,6 +558,13 @@ func (p *ToolProvider) inspectEmailSend(ctx context.Context, execCtx agent.Execu
 		}
 	}
 
+	if !acct.SendEnabled {
+		return agent.ToolCallInspection{
+			Found:         true,
+			PrecheckError: "This email account is configured as receive-only (send_enabled=false) and cannot send emails.",
+		}
+	}
+
 	toAddrs, ccAddrs, bccAddrs, err := validateSendArgs(args)
 	if err != nil {
 		return agent.ToolCallInspection{
@@ -505,6 +573,7 @@ func (p *ToolProvider) inspectEmailSend(ctx context.Context, execCtx agent.Execu
 		}
 	}
 
+	mode, _ := normalizeSendMode(args.Mode)
 	var attLabels []string
 	for _, attID := range args.AttachmentIDs {
 		att, aErr := p.svc.store.GetAttachmentByID(ctx, execCtx.UserID, strings.TrimSpace(attID))
@@ -517,7 +586,12 @@ func (p *ToolProvider) inspectEmailSend(ctx context.Context, execCtx agent.Execu
 		attLabels = append(attLabels, fmt.Sprintf("%s (%s)", att.Filename, formatHumanBytes(att.SizeBytes)))
 	}
 
+	// Canonical field order per V4.3 micro-spec: From -> To -> Cc -> Bcc -> Subject -> Body -> Attachments.
 	fields := []protocol.ToolApprovalFieldDTO{
+		{
+			Label: httpx.LocaleText(ctx, "发件箱", "From"),
+			Value: acct.EmailAddress,
+		},
 		{
 			Label: httpx.LocaleText(ctx, "收件人", "To"),
 			Value: formatAddressList(toAddrs),
@@ -539,17 +613,27 @@ func (p *ToolProvider) inspectEmailSend(ctx context.Context, execCtx agent.Execu
 		Label: httpx.LocaleText(ctx, "主题", "Subject"),
 		Value: strings.TrimSpace(args.Subject),
 	})
+	fields = append(fields, protocol.ToolApprovalFieldDTO{
+		Label:      httpx.LocaleText(ctx, "正文", "Body"),
+		Value:      truncateRunes(strings.TrimSpace(args.Body), 4000),
+		Expandable: true,
+	})
 	if len(attLabels) > 0 {
 		fields = append(fields, protocol.ToolApprovalFieldDTO{
 			Label: httpx.LocaleText(ctx, "附件", "Attachments"),
 			Value: strings.Join(attLabels, ", "),
 		})
 	}
-	fields = append(fields, protocol.ToolApprovalFieldDTO{
-		Label:      httpx.LocaleText(ctx, "正文", "Body"),
-		Value:      truncateRunes(strings.TrimSpace(args.Body), 4000),
-		Expandable: true,
-	})
+
+	humanTitle := httpx.LocaleText(ctx, "发送邮件", "Send Email")
+	switch mode {
+	case "reply":
+		humanTitle = httpx.LocaleText(ctx, "回复邮件", "Reply to Email")
+	case "reply_all":
+		humanTitle = httpx.LocaleText(ctx, "全部回复", "Reply All")
+	case "forward":
+		humanTitle = httpx.LocaleText(ctx, "转发邮件", "Forward Email")
+	}
 
 	return agent.ToolCallInspection{
 		Found:            true,
@@ -562,10 +646,11 @@ func (p *ToolProvider) inspectEmailSend(ctx context.Context, execCtx agent.Execu
 		RequiresApproval: true,
 		RiskLevel:        protocol.ToolApprovalRiskWrite,
 		ExecutionTarget:  string(agent.ExecutionTargetServer),
-		HumanTitle:       httpx.LocaleText(ctx, "发送邮件", "Send email"),
+		HumanTitle:       humanTitle,
 		HumanFields:      fields,
 		UIMeta: map[string]any{
 			"connector_icon":    "envelope",
+			"mode":              mode,
 			"recipient_summary": buildRecipientSummary(toAddrs),
 			"email_account_id":  acct.ID,
 			"sender_address":    acct.EmailAddress,
@@ -723,14 +808,14 @@ func (p *ToolProvider) execRead(ctx context.Context, execCtx agent.ExecutionCont
 
 	// Build untrusted content block so external email data can never hijack assistant instructions.
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "From: %s\n", parsed.From)
+	fmt.Fprintf(&sb, "From: %s\n", NeutralizeUntrustedEmailTags(parsed.From))
 	if len(parsed.To) > 0 {
-		fmt.Fprintf(&sb, "To: %s\n", strings.Join(parsed.To, ", "))
+		fmt.Fprintf(&sb, "To: %s\n", NeutralizeUntrustedEmailTags(strings.Join(parsed.To, ", ")))
 	}
 	if len(parsed.Cc) > 0 {
-		fmt.Fprintf(&sb, "Cc: %s\n", strings.Join(parsed.Cc, ", "))
+		fmt.Fprintf(&sb, "Cc: %s\n", NeutralizeUntrustedEmailTags(strings.Join(parsed.Cc, ", ")))
 	}
-	fmt.Fprintf(&sb, "Subject: %s\n", parsed.Subject)
+	fmt.Fprintf(&sb, "Subject: %s\n", NeutralizeUntrustedEmailTags(parsed.Subject))
 	if parsed.Date != nil && !parsed.Date.IsZero() {
 		fmt.Fprintf(&sb, "Date: %s\n", parsed.Date.UTC().Format(time.RFC3339))
 	}
@@ -739,10 +824,7 @@ func (p *ToolProvider) execRead(ctx context.Context, execCtx agent.ExecutionCont
 
 	wrappedContent := WrapUntrustedEmailContent(sb.String())
 
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(map[string]any{
+	payload := map[string]any{
 		"account_id":     acct.ID,
 		"email_address":  acct.EmailAddress,
 		"folder":         folder,
@@ -753,7 +835,18 @@ func (p *ToolProvider) execRead(ctx context.Context, execCtx agent.ExecutionCont
 		"body_truncated": parsed.Truncated,
 		"attachments":    parsed.Attachments,
 		"content":        wrappedContent,
-	})
+	}
+	if parsed.FreshBody != "" {
+		payload["fresh_body"] = WrapUntrustedEmailContent(parsed.FreshBody)
+	}
+	if parsed.QuotedHistory != "" {
+		payload["quoted_history"] = WrapUntrustedEmailContent(parsed.QuotedHistory)
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
 	return agent.ToolExecutionResult{
 		Content:          strings.TrimSpace(buf.String()),
 		Summary:          "Read email",
@@ -790,7 +883,7 @@ func (p *ToolProvider) execDownloadAttachment(ctx context.Context, execCtx agent
 		p.recordRuntimeError(ctx, execCtx.UserID, acct, code, safeMsg)
 		return agent.ToolExecutionResult{Content: safeMsg, IsError: true}, nil
 	}
-	uploaded, err := p.svc.attSvc.Upload(ctx, execCtx.UserID, execCtx.BotID, part.Meta.Filename, part.Meta.MIMEType, part.Data)
+	uploaded, err := p.svc.attSvc.SaveInternalAttached(ctx, execCtx.UserID, execCtx.BotID, part.Meta.Filename, part.Meta.MIMEType, part.Data)
 	if err != nil {
 		return agent.ToolExecutionResult{Content: "failed to save attachment: " + err.Error(), IsError: true}, nil
 	}

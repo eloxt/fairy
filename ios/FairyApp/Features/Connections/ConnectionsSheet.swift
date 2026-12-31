@@ -95,11 +95,15 @@ public struct ConnectionsSheet: View {
                     title: FairyL10n.string("connections.email.edit_title", locale: localeCode),
                     existing: account,
                     apiClient: session.apiClient,
-                    localeCode: localeCode
-                ) {
-                    setStatus(FairyL10n.string("connections.email.saved_toast", locale: localeCode), isError: false)
-                    await load()
-                }
+                    localeCode: localeCode,
+                    onSaved: {
+                        setStatus(FairyL10n.string("connections.email.saved_toast", locale: localeCode), isError: false)
+                        await load()
+                    },
+                    onDelete: { deleted in
+                        await deleteEmailAccount(deleted)
+                    }
+                )
             }
             .confirmationDialog(
                 FairyL10n.string(
@@ -123,7 +127,11 @@ public struct ConnectionsSheet: View {
                     pendingDeleteEmail = nil
                 }
             } message: {
-                Text(FairyL10n.string("connections.email.delete_message", locale: localeCode))
+                if let account = pendingDeleteEmail {
+                    Text(EmailAccountFormSheet.deleteConfirmationMessage(for: account, locale: localeCode))
+                } else {
+                    Text(FairyL10n.string("connections.email.delete_message", locale: localeCode))
+                }
             }
             .sheet(isPresented: $showAddMCP) {
                 MCPServerFormSheet(
@@ -341,28 +349,29 @@ public struct ConnectionsSheet: View {
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 6) {
-                                    Text(account.displayName.isEmpty ? account.emailAddress : account.displayName)
+                                    Text(account.primaryTitle)
                                         .font(.system(size: 15, weight: .medium))
                                         .foregroundStyle(MonochromeTokens.inkPrimary)
                                         .lineLimit(1)
                                     if account.isDefault {
                                         capabilityPill(FairyL10n.string("connections.email.default_badge", locale: localeCode))
                                     }
+                                    if !account.sendEnabled {
+                                        capabilityPill(FairyL10n.string("connections.email.receive_only_badge", locale: localeCode))
+                                    }
                                     if account.allowPrivateIP {
                                         capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
                                     }
                                 }
                                 HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(emailStatusColor(account.status))
-                                        .frame(width: 7, height: 7)
+                                    if account.status == .needsReauth || account.status == .error {
+                                        Circle()
+                                            .fill(emailStatusColor(account.status))
+                                            .frame(width: 6, height: 6)
+                                    }
                                     Text(emailAccountSubtitle(account))
                                         .font(.system(size: 12))
-                                        .foregroundStyle(
-                                            account.status == .error || account.status == .needsReauth
-                                                ? MonochromeTokens.semanticDanger
-                                                : MonochromeTokens.inkMuted
-                                        )
+                                        .foregroundStyle(emailStatusForeground(account.status))
                                         .lineLimit(1)
                                 }
                             }
@@ -405,8 +414,17 @@ public struct ConnectionsSheet: View {
     private func emailStatusColor(_ status: EmailAccountStatus) -> Color {
         switch status {
         case .connected: return MonochromeTokens.semanticSuccess
-        case .needsReauth, .error: return MonochromeTokens.semanticDanger
+        case .needsReauth: return MonochromeTokens.semanticWarning
+        case .error: return MonochromeTokens.semanticDanger
         case .disabled, .unknown: return MonochromeTokens.inkMuted
+        }
+    }
+
+    private func emailStatusForeground(_ status: EmailAccountStatus) -> Color {
+        switch status {
+        case .needsReauth: return MonochromeTokens.semanticWarning
+        case .error: return MonochromeTokens.semanticDanger
+        case .connected, .disabled, .unknown: return MonochromeTokens.inkMuted
         }
     }
 
@@ -418,13 +436,14 @@ public struct ConnectionsSheet: View {
         case .needsReauth:
             statusLabel = FairyL10n.string("connections.email.status.needs_reauth", locale: localeCode)
         case .error:
-            statusLabel = account.lastError?.isEmpty == false
-                ? account.lastError!
-                : FairyL10n.string("connections.email.status.error", locale: localeCode)
+            statusLabel = FairyL10n.string("connections.email.status.error", locale: localeCode)
         case .disabled, .unknown:
             statusLabel = FairyL10n.string("connections.email.status.disabled", locale: localeCode)
         }
-        return "\(account.emailAddress) · \(statusLabel)"
+        if let secondary = account.secondarySubtitle {
+            return "\(secondary) · \(statusLabel)"
+        }
+        return statusLabel
     }
 
     // MARK: - Section 2: Shared Tools
@@ -791,17 +810,28 @@ public struct ConnectionsSheet: View {
             let res = try await client.testEmailAccount(id: account.id)
             if res.ok {
                 FairyHaptics.success()
-                setStatus(
-                    FairyL10n.string(
-                        "connections.email.test_success",
-                        locale: localeCode,
-                        args: [
-                            "imap_ms": "\(res.imapLatencyMs ?? 0)",
-                            "smtp_ms": "\(res.smtpLatencyMs ?? 0)",
-                        ]
-                    ),
-                    isError: false
-                )
+                if res.smtpSkipped {
+                    setStatus(
+                        FairyL10n.string(
+                            "connections.email.test_success_imap_only",
+                            locale: localeCode,
+                            args: ["imap_ms": "\(res.imapLatencyMs ?? 0)"]
+                        ),
+                        isError: false
+                    )
+                } else {
+                    setStatus(
+                        FairyL10n.string(
+                            "connections.email.test_success",
+                            locale: localeCode,
+                            args: [
+                                "imap_ms": "\(res.imapLatencyMs ?? 0)",
+                                "smtp_ms": "\(res.smtpLatencyMs ?? 0)",
+                            ]
+                        ),
+                        isError: false
+                    )
+                }
             } else {
                 FairyHaptics.error()
                 setStatus(res.message ?? FairyL10n.string("connections.email.test_failed", locale: localeCode), isError: true)

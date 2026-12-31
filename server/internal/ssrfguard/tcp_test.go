@@ -58,6 +58,26 @@ func TestValidateMailTargetPort(t *testing.T) {
 	}
 }
 
+func TestP21_MailHostStaticBlocklistAndNonCanonicalIPv4(t *testing.T) {
+	blockedHosts := []string{
+		"localhost",
+		"localhost.localdomain",
+		"ip6-localhost",
+		"ip6-loopback",
+		"metadata.google.internal",
+		"instance-data",
+		"2130706433",     // decimal 127.0.0.1
+		"0x7f000001",     // hex 127.0.0.1
+		"0177.0.0.1",     // octal 127.0.0.1
+		"127.1",          // shorthand 127.0.0.1
+	}
+	for _, h := range blockedHosts {
+		if _, err := normalizeMailHost(h); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("normalizeMailHost(%q) = %v, want ErrSSRFBlocked", h, err)
+		}
+	}
+}
+
 func TestIsMailBlockedIP_Matrix(t *testing.T) {
 	strictPolicy := DefaultOutboundPolicy()
 	proxyPolicy, err := NewOutboundPolicy(protocol.OutboundSSRFModeTransparentProxy, "198.18.0.0/15")
@@ -102,6 +122,13 @@ func TestIsMailBlockedIP_Matrix(t *testing.T) {
 		{"ipv6 ula private allowed", "fc00::1", true, strictPolicy, false, false},
 		{"ipv4-mapped rfc1918 private allowed", "::ffff:10.0.0.8", true, strictPolicy, false, false},
 		{"ipv4-mapped rfc1918 public blocked", "::ffff:10.0.0.8", false, strictPolicy, false, true},
+
+		// IETF documentation & reserved ranges MUST ALWAYS be blocked (P2-1)
+		{"ietf test-net-1 blocked", "192.0.2.1", true, strictPolicy, false, true},
+		{"ietf test-net-2 blocked", "198.51.100.42", true, strictPolicy, false, true},
+		{"ietf test-net-3 blocked", "203.0.113.7", true, strictPolicy, false, true},
+		{"ietf ipv6 doc blocked", "2001:db8::1", true, strictPolicy, false, true},
+		{"ietf protocol assignments blocked", "192.0.0.1", true, strictPolicy, false, true},
 
 		// Public IPs allowed
 		{"public ipv4 allowed", "93.184.216.34", false, strictPolicy, false, false},

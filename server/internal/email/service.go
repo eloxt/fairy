@@ -26,7 +26,7 @@ import (
 
 // AttachmentBridge decouples email from the concrete attachment.Service package.
 type AttachmentBridge interface {
-	Upload(ctx context.Context, userID, botID, filename, declaredContentType string, data []byte) (protocol.AttachmentDTO, error)
+	SaveInternalAttached(ctx context.Context, userID, botID, filename, declaredContentType string, data []byte) (protocol.AttachmentDTO, error)
 	OpenContentForAttachment(ctx context.Context, att store.Attachment) (io.ReadCloser, error)
 }
 
@@ -118,9 +118,12 @@ func (s *Service) ListAccounts(ctx context.Context, userID string) (protocol.Lis
 }
 
 func (s *Service) normalizeAndValidateAccountFields(
+	ctx context.Context,
 	presetID, displayName, emailAddr, username, imapHost string,
 	imapPort int, imapTLS protocol.EmailTLSMode,
+	sendEnabled bool,
 	smtpHost string, smtpPort int, smtpTLS protocol.EmailTLSMode,
+	smtpUsername string,
 	allowPrivateIP bool,
 ) (MailCredentials, string, error) {
 	addrStr := strings.TrimSpace(emailAddr)
@@ -154,20 +157,29 @@ func (s *Service) normalizeAndValidateAccountFields(
 	if imapTLS == "" {
 		imapTLS = preset.IMAPTLSMode
 	}
-	if strings.TrimSpace(smtpHost) == "" {
-		smtpHost = preset.SMTPHost
-	}
-	if smtpPort == 0 {
-		smtpPort = preset.SMTPPort
+	if sendEnabled {
+		if strings.TrimSpace(smtpHost) == "" {
+			smtpHost = preset.SMTPHost
+		}
+		if smtpPort == 0 {
+			smtpPort = preset.SMTPPort
+		}
 	}
 	if smtpTLS == "" {
-		smtpTLS = preset.SMTPTLSMode
+		if preset.SMTPTLSMode != "" {
+			smtpTLS = preset.SMTPTLSMode
+		} else {
+			smtpTLS = protocol.EmailTLSModeTLS
+		}
 	}
 
 	imapHost = strings.TrimSpace(imapHost)
 	smtpHost = strings.TrimSpace(smtpHost)
-	if imapHost == "" || smtpHost == "" {
-		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "imap_host and smtp_host are required")
+	if imapHost == "" {
+		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "imap_host is required")
+	}
+	if sendEnabled && smtpHost == "" {
+		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "smtp_host is required when send_enabled is true")
 	}
 	if imapTLS != protocol.EmailTLSModeTLS && imapTLS != protocol.EmailTLSModeStartTLS {
 		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "imap_tls_mode must be tls or starttls")
@@ -178,10 +190,12 @@ func (s *Service) normalizeAndValidateAccountFields(
 
 	// Enforce SSRF port policy eagerly (rejects port 25 and sensitive ports before persisting).
 	if err := ssrfguard.ValidateMailTargetPort(ssrfguard.MailProtocolIMAP, imapPort, allowPrivateIP); err != nil {
-		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, ssrfguard.UserMessageForLocale(err, httpx.LocaleFromContext(context.Background())))
+		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, ssrfguard.UserMessageForLocale(err, httpx.LocaleFromContext(ctx)))
 	}
-	if err := ssrfguard.ValidateMailTargetPort(ssrfguard.MailProtocolSMTP, smtpPort, allowPrivateIP); err != nil {
-		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, ssrfguard.UserMessageForLocale(err, httpx.LocaleFromContext(context.Background())))
+	if sendEnabled || smtpHost != "" || smtpPort != 0 {
+		if err := ssrfguard.ValidateMailTargetPort(ssrfguard.MailProtocolSMTP, smtpPort, allowPrivateIP); err != nil {
+			return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, ssrfguard.UserMessageForLocale(err, httpx.LocaleFromContext(ctx)))
+		}
 	}
 
 	user := strings.TrimSpace(username)
@@ -190,6 +204,12 @@ func (s *Service) normalizeAndValidateAccountFields(
 	}
 	if err := ValidateHeaderValue("username", user); err != nil {
 		return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid username")
+	}
+	cleanSMTPUser := strings.TrimSpace(smtpUsername)
+	if cleanSMTPUser != "" {
+		if err := ValidateHeaderValue("smtp_username", cleanSMTPUser); err != nil {
+			return MailCredentials{}, "", httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid smtp_username")
+		}
 	}
 
 	disp := strings.TrimSpace(displayName)
@@ -211,11 +231,28 @@ func (s *Service) normalizeAndValidateAccountFields(
 		IMAPHost:       imapHost,
 		IMAPPort:       imapPort,
 		IMAPTLSMode:    imapTLS,
+		SendEnabled:    sendEnabled,
 		SMTPHost:       smtpHost,
 		SMTPPort:       smtpPort,
 		SMTPTLSMode:    smtpTLS,
+		SMTPUsername:   cleanSMTPUser,
 		AllowPrivateIP: allowPrivateIP,
 	}, disp, nil
+}
+
+func sameMailEndpoints(existing store.UserEmailAccount, creds MailCredentials) bool {
+	return strings.EqualFold(strings.TrimSpace(existing.IMAPHost), strings.TrimSpace(creds.IMAPHost)) &&
+		existing.IMAPPort == creds.IMAPPort &&
+		existing.IMAPTLSMode == creds.IMAPTLSMode &&
+		strings.EqualFold(strings.TrimSpace(existing.SMTPHost), strings.TrimSpace(creds.SMTPHost)) &&
+		existing.SMTPPort == creds.SMTPPort &&
+		existing.SMTPTLSMode == creds.SMTPTLSMode
+}
+
+func sameSMTPEndpoint(existing store.UserEmailAccount, creds MailCredentials) bool {
+	return strings.EqualFold(strings.TrimSpace(existing.SMTPHost), strings.TrimSpace(creds.SMTPHost)) &&
+		existing.SMTPPort == creds.SMTPPort &&
+		existing.SMTPTLSMode == creds.SMTPTLSMode
 }
 
 // sanitizeMailError maps raw IMAP/SMTP/TCP/SSRF errors into safe, credential-free and internal-IP-free error codes & messages.
@@ -275,6 +312,16 @@ func (s *Service) runConnectivityTest(ctx context.Context, creds MailCredentials
 			Message:       "IMAP: " + msg,
 		}
 	}
+	if !creds.SendEnabled {
+		return protocol.TestEmailAccountResponse{
+			OK:            true,
+			IMAPOK:        true,
+			SMTPOK:        true,
+			SMTPSkipped:   true,
+			IMAPLatencyMs: imapMs,
+			FolderCount:   folderCount,
+		}
+	}
 	smtpMs, smtpErr := s.client.TestSMTP(ctx, creds)
 	if smtpErr != nil {
 		code, msg := sanitizeMailError(ctx, smtpErr)
@@ -300,14 +347,55 @@ func (s *Service) runConnectivityTest(ctx context.Context, creds MailCredentials
 }
 
 func (s *Service) TestAccountConfig(ctx context.Context, userID string, req protocol.TestEmailAccountRequest) (protocol.TestEmailAccountResponse, error) {
-	password := req.Password
-	if password == "" && strings.TrimSpace(req.AccountID) != "" {
-		existing, err := s.store.GetEmailAccountByID(ctx, userID, strings.TrimSpace(req.AccountID))
+	var existing *store.UserEmailAccount
+	if strings.TrimSpace(req.AccountID) != "" {
+		acct, err := s.store.GetEmailAccountByID(ctx, userID, strings.TrimSpace(req.AccountID))
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return protocol.TestEmailAccountResponse{}, httpx.NewError(http.StatusNotFound, protocol.ErrNotFound, "email account not found")
 			}
 			return protocol.TestEmailAccountResponse{}, err
+		}
+		existing = &acct
+	}
+
+	sendEnabled := true
+	if req.SendEnabled != nil {
+		sendEnabled = *req.SendEnabled
+	} else if existing != nil {
+		sendEnabled = existing.SendEnabled
+	}
+
+	creds, _, err := s.normalizeAndValidateAccountFields(
+		ctx,
+		req.ProviderPreset, "", req.EmailAddress, req.Username,
+		req.IMAPHost, req.IMAPPort, req.IMAPTLSMode,
+		sendEnabled,
+		req.SMTPHost, req.SMTPPort, req.SMTPTLSMode,
+		req.SMTPUsername,
+		req.AllowPrivateIP,
+	)
+	if err != nil {
+		return protocol.TestEmailAccountResponse{}, err
+	}
+
+	password := req.Password
+	if password == "" && existing != nil {
+		// P0-1 SSRF / credential-exfiltration guard: never send stored credentials to changed hosts/ports/TLS
+		// or when elevating allow_private_ip from false to true.
+		if !sameMailEndpoints(*existing, creds) {
+			return protocol.TestEmailAccountResponse{}, httpx.NewError(
+				http.StatusBadRequest,
+				protocol.ErrValidation,
+				httpx.LocaleText(ctx, "修改服务器地址、端口或加密模式后请重新输入密码，禁止将已保存凭据发送至新主机", "Please re-enter your password after changing server host, port, or TLS mode; saved credentials cannot be reused across hosts"),
+			)
+		}
+		if !existing.AllowPrivateIP && creds.AllowPrivateIP {
+			return protocol.TestEmailAccountResponse{}, httpx.NewError(
+				http.StatusBadRequest,
+				protocol.ErrValidation,
+				httpx.LocaleText(ctx, "开启允许内网访问后请重新输入密码，禁止将已保存凭据直接复用至内网地址", "Please re-enter your password after enabling private network access; saved credentials cannot be reused for private endpoints"),
+			)
 		}
 		plain, decErr := config.DecryptSecret(s.secretKey, existing.PasswordEnc)
 		if decErr != nil {
@@ -319,16 +407,24 @@ func (s *Service) TestAccountConfig(ctx context.Context, userID string, req prot
 		return protocol.TestEmailAccountResponse{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "password is required")
 	}
 
-	creds, _, err := s.normalizeAndValidateAccountFields(
-		req.ProviderPreset, "", req.EmailAddress, req.Username,
-		req.IMAPHost, req.IMAPPort, req.IMAPTLSMode,
-		req.SMTPHost, req.SMTPPort, req.SMTPTLSMode,
-		req.AllowPrivateIP,
-	)
-	if err != nil {
-		return protocol.TestEmailAccountResponse{}, err
+	smtpPassword := req.SMTPPassword
+	if sendEnabled && smtpPassword == "" && existing != nil && existing.SMTPPasswordEnc != "" {
+		if !sameSMTPEndpoint(*existing, creds) || (!existing.AllowPrivateIP && creds.AllowPrivateIP) {
+			return protocol.TestEmailAccountResponse{}, httpx.NewError(
+				http.StatusBadRequest,
+				protocol.ErrValidation,
+				httpx.LocaleText(ctx, "修改 SMTP 配置或内网访问策略后请重新输入 SMTP 密码", "Please re-enter the SMTP password after changing SMTP server settings or private network access"),
+			)
+		}
+		plainSMTP, decErr := config.DecryptSecret(s.secretKey, existing.SMTPPasswordEnc)
+		if decErr != nil {
+			return protocol.TestEmailAccountResponse{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "failed to load stored smtp credential")
+		}
+		smtpPassword = plainSMTP
 	}
+
 	creds.Password = password
+	creds.SMTPPassword = smtpPassword
 	return s.runConnectivityTest(ctx, creds), nil
 }
 
@@ -377,16 +473,25 @@ func (s *Service) CreateAccount(ctx context.Context, userID string, req protocol
 			fmt.Sprintf(httpx.LocaleText(ctx, "最多可绑定 %d 个邮箱账号", "You can connect up to %d email accounts"), maxAccounts))
 	}
 
+	sendEnabled := true
+	if req.SendEnabled != nil {
+		sendEnabled = *req.SendEnabled
+	}
+
 	creds, displayName, err := s.normalizeAndValidateAccountFields(
+		ctx,
 		req.ProviderPreset, req.DisplayName, req.EmailAddress, req.Username,
 		req.IMAPHost, req.IMAPPort, req.IMAPTLSMode,
+		sendEnabled,
 		req.SMTPHost, req.SMTPPort, req.SMTPTLSMode,
+		req.SMTPUsername,
 		req.AllowPrivateIP,
 	)
 	if err != nil {
 		return protocol.EmailAccountDTO{}, err
 	}
 	creds.Password = req.Password
+	creds.SMTPPassword = req.SMTPPassword
 
 	var testedAt *time.Time
 	if !req.SkipTest {
@@ -402,29 +507,39 @@ func (s *Service) CreateAccount(ctx context.Context, userID string, req protocol
 	if err != nil {
 		return protocol.EmailAccountDTO{}, fmt.Errorf("encrypt email credential: %w", err)
 	}
+	var encSMTPPass string
+	if strings.TrimSpace(req.SMTPPassword) != "" {
+		encSMTPPass, err = config.EncryptSecret(s.secretKey, req.SMTPPassword)
+		if err != nil {
+			return protocol.EmailAccountDTO{}, fmt.Errorf("encrypt smtp credential: %w", err)
+		}
+	}
 
 	isDefault := req.IsDefault || len(existing) == 0
 	var created store.UserEmailAccount
 	err = s.store.InTx(ctx, func(txCtx context.Context, tx store.Store) error {
 		var cErr error
 		created, cErr = tx.CreateEmailAccount(txCtx, store.UserEmailAccount{
-			ID:             uuid.NewString(),
-			UserID:         userID,
-			ProviderPreset: creds.ProviderPreset,
-			DisplayName:    displayName,
-			EmailAddress:   creds.EmailAddress,
-			Username:       creds.Username,
-			PasswordEnc:    encPass,
-			IMAPHost:       creds.IMAPHost,
-			IMAPPort:       creds.IMAPPort,
-			IMAPTLSMode:    creds.IMAPTLSMode,
-			SMTPHost:       creds.SMTPHost,
-			SMTPPort:       creds.SMTPPort,
-			SMTPTLSMode:    creds.SMTPTLSMode,
-			AllowPrivateIP: creds.AllowPrivateIP,
-			IsDefault:      isDefault,
-			Status:         protocol.EmailAccountStatusConnected,
-			LastTestedAt:   testedAt,
+			ID:              uuid.NewString(),
+			UserID:          userID,
+			ProviderPreset:  creds.ProviderPreset,
+			DisplayName:     displayName,
+			EmailAddress:    creds.EmailAddress,
+			Username:        creds.Username,
+			PasswordEnc:     encPass,
+			IMAPHost:        creds.IMAPHost,
+			IMAPPort:        creds.IMAPPort,
+			IMAPTLSMode:     creds.IMAPTLSMode,
+			SendEnabled:     creds.SendEnabled,
+			SMTPHost:        creds.SMTPHost,
+			SMTPPort:        creds.SMTPPort,
+			SMTPTLSMode:     creds.SMTPTLSMode,
+			SMTPUsername:    creds.SMTPUsername,
+			SMTPPasswordEnc: encSMTPPass,
+			AllowPrivateIP:  creds.AllowPrivateIP,
+			IsDefault:       isDefault,
+			Status:          protocol.EmailAccountStatusConnected,
+			LastTestedAt:    testedAt,
 		})
 		return cErr
 	})
@@ -478,6 +593,10 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	if req.IMAPTLSMode != nil {
 		imapTLS = *req.IMAPTLSMode
 	}
+	sendEnabled := cur.SendEnabled
+	if req.SendEnabled != nil {
+		sendEnabled = *req.SendEnabled
+	}
 	smtpHost := cur.SMTPHost
 	if req.SMTPHost != nil {
 		smtpHost = *req.SMTPHost
@@ -490,30 +609,75 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	if req.SMTPTLSMode != nil {
 		smtpTLS = *req.SMTPTLSMode
 	}
+	smtpUsername := cur.SMTPUsername
+	if req.SMTPUsername != nil {
+		smtpUsername = *req.SMTPUsername
+	}
 	allowPrivate := cur.AllowPrivateIP
 	if req.AllowPrivateIP != nil {
 		allowPrivate = *req.AllowPrivateIP
 	}
 
 	creds, cleanDisplayName, err := s.normalizeAndValidateAccountFields(
+		ctx,
 		presetID, displayName, emailAddr, username,
 		imapHost, imapPort, imapTLS,
+		sendEnabled,
 		smtpHost, smtpPort, smtpTLS,
+		smtpUsername,
 		allowPrivate,
 	)
 	if err != nil {
 		return protocol.EmailAccountDTO{}, err
 	}
 
+	passwordChanged := req.Password != nil && strings.TrimSpace(*req.Password) != ""
+	smtpPasswordChanged := req.SMTPPassword != nil && strings.TrimSpace(*req.SMTPPassword) != ""
+
+	endpointOrIdentityChanged := !strings.EqualFold(strings.TrimSpace(cur.EmailAddress), creds.EmailAddress) ||
+		!strings.EqualFold(strings.TrimSpace(cur.Username), creds.Username) ||
+		!sameMailEndpoints(cur, creds)
+	privateIPElevated := !cur.AllowPrivateIP && creds.AllowPrivateIP
+
+	// P0-1 guard: forbid reusing stored primary password when identity, endpoints, or private-IP scope change.
+	if !passwordChanged && (endpointOrIdentityChanged || privateIPElevated) {
+		return protocol.EmailAccountDTO{}, httpx.NewError(
+			http.StatusBadRequest,
+			protocol.ErrValidation,
+			httpx.LocaleText(ctx, "修改邮箱、用户名、服务器配置或允许内网访问后请重新输入密码", "Please re-enter your password after changing email address, username, server endpoints, or private network access"),
+		)
+	}
+	// Guard independent SMTP credential reuse as well.
+	if sendEnabled && cur.SMTPPasswordEnc != "" && !smtpPasswordChanged {
+		smtpChanged := !sameSMTPEndpoint(cur, creds) || !strings.EqualFold(strings.TrimSpace(cur.SMTPUsername), creds.SMTPUsername)
+		if smtpChanged || privateIPElevated {
+			return protocol.EmailAccountDTO{}, httpx.NewError(
+				http.StatusBadRequest,
+				protocol.ErrValidation,
+				httpx.LocaleText(ctx, "修改 SMTP 配置或允许内网访问后请重新输入 SMTP 密码", "Please re-enter the SMTP password after changing SMTP settings or private network access"),
+			)
+		}
+	}
+
 	passwordEnc := cur.PasswordEnc
-	passwordChanged := false
-	if req.Password != nil && strings.TrimSpace(*req.Password) != "" {
-		enc, encErr := config.EncryptSecret(s.secretKey, *req.Password)
+	plainPassword := ""
+	if passwordChanged {
+		plainPassword = *req.Password
+		enc, encErr := config.EncryptSecret(s.secretKey, plainPassword)
 		if encErr != nil {
 			return protocol.EmailAccountDTO{}, fmt.Errorf("encrypt email credential: %w", encErr)
 		}
 		passwordEnc = enc
-		passwordChanged = true
+	}
+	smtpPasswordEnc := cur.SMTPPasswordEnc
+	plainSMTPPassword := ""
+	if smtpPasswordChanged {
+		plainSMTPPassword = *req.SMTPPassword
+		enc, encErr := config.EncryptSecret(s.secretKey, plainSMTPPassword)
+		if encErr != nil {
+			return protocol.EmailAccountDTO{}, fmt.Errorf("encrypt smtp credential: %w", encErr)
+		}
+		smtpPasswordEnc = enc
 	}
 
 	isDefault := cur.IsDefault
@@ -523,6 +687,8 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 	status := cur.Status
 	lastErr := cur.LastError
 	failures := cur.ConsecutiveFailures
+	lastTestedAt := cur.LastTestedAt
+
 	if req.Status != nil {
 		switch *req.Status {
 		case protocol.EmailAccountStatusConnected, protocol.EmailAccountStatusDisabled:
@@ -534,7 +700,34 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 		default:
 			return protocol.EmailAccountDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "invalid status")
 		}
-	} else if passwordChanged && (status == protocol.EmailAccountStatusNeedsReauth || status == protocol.EmailAccountStatusError) {
+	}
+
+	// P2-4: Verify connectivity before persisting credential/endpoint changes or recovering to connected.
+	needsConnectivityCheck := status != protocol.EmailAccountStatusDisabled &&
+		(passwordChanged || smtpPasswordChanged || endpointOrIdentityChanged || privateIPElevated || (sendEnabled && !cur.SendEnabled))
+	if needsConnectivityCheck {
+		if plainPassword == "" {
+			dec, decErr := config.DecryptSecret(s.secretKey, passwordEnc)
+			if decErr != nil {
+				return protocol.EmailAccountDTO{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "failed to load stored email credential")
+			}
+			plainPassword = dec
+		}
+		if plainSMTPPassword == "" && smtpPasswordEnc != "" {
+			dec, decErr := config.DecryptSecret(s.secretKey, smtpPasswordEnc)
+			if decErr != nil {
+				return protocol.EmailAccountDTO{}, httpx.NewError(http.StatusInternalServerError, protocol.ErrInternal, "failed to load stored smtp credential")
+			}
+			plainSMTPPassword = dec
+		}
+		creds.Password = plainPassword
+		creds.SMTPPassword = plainSMTPPassword
+		res := s.runConnectivityTest(ctx, creds)
+		if !res.OK {
+			return protocol.EmailAccountDTO{}, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, res.Message)
+		}
+		t := s.now()
+		lastTestedAt = &t
 		status = protocol.EmailAccountStatusConnected
 		lastErr = ""
 		failures = 0
@@ -566,15 +759,18 @@ func (s *Service) UpdateAccount(ctx context.Context, userID, accountID string, r
 			IMAPHost:            creds.IMAPHost,
 			IMAPPort:            creds.IMAPPort,
 			IMAPTLSMode:         creds.IMAPTLSMode,
+			SendEnabled:         creds.SendEnabled,
 			SMTPHost:            creds.SMTPHost,
 			SMTPPort:            creds.SMTPPort,
 			SMTPTLSMode:         creds.SMTPTLSMode,
+			SMTPUsername:        creds.SMTPUsername,
+			SMTPPasswordEnc:     smtpPasswordEnc,
 			AllowPrivateIP:      creds.AllowPrivateIP,
 			IsDefault:           isDefault,
 			Status:              status,
 			LastError:           lastErr,
 			ConsecutiveFailures: failures,
-			LastTestedAt:        cur.LastTestedAt,
+			LastTestedAt:        lastTestedAt,
 		})
 		if uErr != nil {
 			return uErr
@@ -684,6 +880,13 @@ func (s *Service) accountCredentials(acct store.UserEmailAccount) (MailCredentia
 	if err != nil {
 		return MailCredentials{}, fmt.Errorf("decrypt email credential: %w", err)
 	}
+	var smtpPlain string
+	if acct.SMTPPasswordEnc != "" {
+		smtpPlain, err = config.DecryptSecret(s.secretKey, acct.SMTPPasswordEnc)
+		if err != nil {
+			return MailCredentials{}, fmt.Errorf("decrypt smtp credential: %w", err)
+		}
+	}
 	return MailCredentials{
 		ProviderPreset: acct.ProviderPreset,
 		EmailAddress:   acct.EmailAddress,
@@ -692,11 +895,22 @@ func (s *Service) accountCredentials(acct store.UserEmailAccount) (MailCredentia
 		IMAPHost:       acct.IMAPHost,
 		IMAPPort:       acct.IMAPPort,
 		IMAPTLSMode:    acct.IMAPTLSMode,
+		SendEnabled:    acct.SendEnabled,
 		SMTPHost:       acct.SMTPHost,
 		SMTPPort:       acct.SMTPPort,
 		SMTPTLSMode:    acct.SMTPTLSMode,
+		SMTPUsername:   acct.SMTPUsername,
+		SMTPPassword:   smtpPlain,
 		AllowPrivateIP: acct.AllowPrivateIP,
 	}, nil
+}
+
+func (s *Service) finishReceiptDurable(ctx context.Context, operationID string, status store.EmailSendReceiptStatus, errMsg string) {
+	rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.store.FinishEmailSendReceipt(rCtx, operationID, status, errMsg); err != nil {
+		slog.Warn("finish_email_send_receipt_failed", "operation_id", operationID, "status", status, "error", err)
+	}
 }
 
 // resolveActiveAccount resolves either an explicit accountID or the user's default enabled email account.
@@ -747,23 +961,28 @@ func (s *Service) ExecuteApprovedTool(
 
 	var args emailSendArgs
 	if uErr := json.Unmarshal(argsJSON, &args); uErr != nil {
-		msg := "invalid email_send arguments: " + uErr.Error()
-		return msg, msg, true, uErr
+		msg := httpx.LocaleText(ctx, "发信参数无效，已取消发送。", "Invalid email send arguments.")
+		return msg, msg, true, errors.New(msg)
 	}
 
 	acct, err := s.store.GetEmailAccountByID(ctx, userID, acctID)
 	if err != nil {
 		msg := httpx.LocaleText(ctx, "关联邮箱账号已不存在，发信已取消。", "Associated email account no longer exists; send canceled.")
-		return msg, msg, true, err
+		return msg, msg, true, errors.New(msg)
 	}
 	if acct.Status == protocol.EmailAccountStatusDisabled {
 		msg := httpx.LocaleText(ctx, "关联邮箱账号已停用，发信已取消。", "Associated email account is disabled; send canceled.")
 		return msg, msg, true, errors.New(msg)
 	}
+	if !acct.SendEnabled {
+		msg := httpx.LocaleText(ctx, "该邮箱账号已设为仅接收（只读），无法发送邮件。", "This email account is configured as receive-only and cannot send emails.")
+		return msg, msg, true, errors.New(msg)
+	}
 
 	toAddrs, ccAddrs, bccAddrs, err := validateSendArgs(args)
 	if err != nil {
-		return err.Error(), err.Error(), true, err
+		msg := httpx.LocaleText(ctx, "发信参数校验失败，请检查收件人、主题与正文。", "Invalid email parameters; check recipients, subject, and body.")
+		return msg, msg, true, errors.New(msg)
 	}
 
 	recipientSummary := buildRecipientSummary(toAddrs)
@@ -782,7 +1001,8 @@ func (s *Service) ExecuteApprovedTool(
 		Status:           store.EmailSendReceiptSending,
 	})
 	if err != nil {
-		return err.Error(), err.Error(), true, err
+		msg := httpx.LocaleText(ctx, "发信幂等记录初始化失败，请稍后重试。", "Failed to initialize send receipt; please retry.")
+		return msg, msg, true, errors.New(msg)
 	}
 	if !acquired {
 		switch existing.Status {
@@ -799,6 +1019,13 @@ func (s *Service) ExecuteApprovedTool(
 				"subject":    subjectPreview,
 			})
 			return string(raw), doneSummary, false, nil
+		case store.EmailSendReceiptUnknown:
+			msg := httpx.LocaleText(
+				ctx,
+				"该邮件在传输阶段出现网络中断，投递结果不确定；为防重复发信已阻止重放，请先检查发件箱。",
+				"The previous send was interrupted during transmission and delivery is uncertain; replay is blocked to prevent duplicates. Check your Sent folder first.",
+			)
+			return msg, msg, true, errors.New(msg)
 		default:
 			// Status is 'sending' (interrupted mid-flight) or 'failed' (terminal): NEVER auto-replay SMTP.
 			msg := httpx.LocaleText(
@@ -814,27 +1041,28 @@ func (s *Service) ExecuteApprovedTool(
 	var attachments []OutboundAttachment
 	if len(args.AttachmentIDs) > 0 {
 		if s.attSvc == nil {
-			_ = s.store.FinishEmailSendReceipt(ctx, operationID, store.EmailSendReceiptFailed, "attachment storage unavailable")
-			msg := "attachment service unavailable"
+			s.finishReceiptDurable(ctx, operationID, store.EmailSendReceiptFailed, "attachment storage unavailable")
+			msg := httpx.LocaleText(ctx, "附件服务暂不可用，发信已取消。", "Attachment service unavailable; send canceled.")
 			return msg, msg, true, errors.New(msg)
 		}
 		for _, attID := range args.AttachmentIDs {
 			att, aErr := s.store.GetAttachmentByID(ctx, userID, strings.TrimSpace(attID))
 			if aErr != nil || att.BotID != botID {
-				_ = s.store.FinishEmailSendReceipt(ctx, operationID, store.EmailSendReceiptFailed, "attachment not found or not owned")
-				msg := fmt.Sprintf("attachment %q not found", attID)
+				s.finishReceiptDurable(ctx, operationID, store.EmailSendReceiptFailed, "attachment not found or not owned")
+				msg := httpx.LocaleText(ctx, "未找到指定的对话附件，发信已取消。", "Requested attachment was not found in this conversation.")
 				return msg, msg, true, errors.New(msg)
 			}
 			rc, oErr := s.attSvc.OpenContentForAttachment(ctx, att)
 			if oErr != nil {
-				_ = s.store.FinishEmailSendReceipt(ctx, operationID, store.EmailSendReceiptFailed, oErr.Error())
-				return oErr.Error(), oErr.Error(), true, oErr
+				s.finishReceiptDurable(ctx, operationID, store.EmailSendReceiptFailed, "attachment open failed")
+				msg := httpx.LocaleText(ctx, "无法读取邮件附件内容，发信已取消。", "Unable to read attachment content; send canceled.")
+				return msg, msg, true, errors.New(msg)
 			}
 			data, rErr := io.ReadAll(io.LimitReader(rc, MaxAttachmentBytes+1))
 			_ = rc.Close()
 			if rErr != nil || len(data) > MaxAttachmentBytes {
-				_ = s.store.FinishEmailSendReceipt(ctx, operationID, store.EmailSendReceiptFailed, "attachment read failed or exceeded 20 MiB")
-				msg := fmt.Sprintf("attachment %q could not be read or exceeded 20 MiB limit", att.Filename)
+				s.finishReceiptDurable(ctx, operationID, store.EmailSendReceiptFailed, "attachment read failed or exceeded 20 MiB")
+				msg := httpx.LocaleText(ctx, "附件读取失败或超过 20 MB 大小限制。", "Attachment could not be read or exceeded the 20 MB size limit.")
 				return msg, msg, true, errors.New(msg)
 			}
 			attachments = append(attachments, OutboundAttachment{
@@ -847,10 +1075,12 @@ func (s *Service) ExecuteApprovedTool(
 
 	creds, err := s.accountCredentials(acct)
 	if err != nil {
-		_ = s.store.FinishEmailSendReceipt(ctx, operationID, store.EmailSendReceiptFailed, "credential decrypt error")
-		return err.Error(), err.Error(), true, err
+		s.finishReceiptDurable(ctx, operationID, store.EmailSendReceiptFailed, "credential decrypt error")
+		msg := httpx.LocaleText(ctx, "无法读取已保存的邮箱凭据，请重新配置账号。", "Unable to load saved email credentials; please reconfigure your account.")
+		return msg, msg, true, errors.New(msg)
 	}
 
+	inReplyTo, references := resolveThreadingHeaders(args)
 	sendErr := s.client.SendEmail(ctx, creds, OutboundEmailMessage{
 		FromName:    acct.DisplayName,
 		FromAddress: acct.EmailAddress,
@@ -859,24 +1089,35 @@ func (s *Service) ExecuteApprovedTool(
 		Bcc:         bccAddrs,
 		Subject:     strings.TrimSpace(args.Subject),
 		BodyText:    args.Body,
-		InReplyTo:   strings.TrimSpace(args.InReplyTo),
-		References:  args.References,
+		InReplyTo:   inReplyTo,
+		References:  references,
 		MessageID:   smtpMessageID,
 		Date:        s.now(),
 		Attachments: attachments,
 	})
 	if sendErr != nil {
 		code, safeMsg := sanitizeMailError(ctx, sendErr)
-		slog.Warn("email_send_failed", "user_id", userID, "account_id", acct.ID, "operation_id", operationID, "error_code", code)
-		_ = s.store.FinishEmailSendReceipt(ctx, operationID, store.EmailSendReceiptFailed, safeMsg)
+		receiptStatus := store.EmailSendReceiptFailed
+		if errors.Is(sendErr, ErrUncertainSendDelivery) {
+			receiptStatus = store.EmailSendReceiptUnknown
+			safeMsg = httpx.LocaleText(
+				ctx,
+				"邮件数据传输阶段连接中断，无法确认对方服务器是否已接收，请先检查发件箱后再决定是否重发。",
+				"Connection dropped while transmitting message data; delivery is uncertain. Check your Sent folder before resending.",
+			)
+		}
+		slog.Warn("email_send_failed", "user_id", userID, "account_id", acct.ID, "operation_id", operationID, "error_code", code, "receipt_status", receiptStatus)
+		s.finishReceiptDurable(ctx, operationID, receiptStatus, safeMsg)
 		if code == "auth_failed" {
-			_ = s.store.UpdateEmailAccountStatus(ctx, userID, acct.ID, protocol.EmailAccountStatusNeedsReauth, safeMsg, acct.ConsecutiveFailures+1, nil)
-			s.broadcastEmailConnectionUpdated(ctx, userID, acct.ID, protocol.SyncOpUpsert, string(protocol.EmailAccountStatusNeedsReauth))
+			uCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = s.store.UpdateEmailAccountStatus(uCtx, userID, acct.ID, protocol.EmailAccountStatusNeedsReauth, safeMsg, acct.ConsecutiveFailures+1, nil)
+			s.broadcastEmailConnectionUpdated(uCtx, userID, acct.ID, protocol.SyncOpUpsert, string(protocol.EmailAccountStatusNeedsReauth))
+			cancel()
 		}
 		return safeMsg, safeMsg, true, errors.New(safeMsg)
 	}
 
-	_ = s.store.FinishEmailSendReceipt(ctx, operationID, store.EmailSendReceiptSent, "")
+	s.finishReceiptDurable(ctx, operationID, store.EmailSendReceiptSent, "")
 	doneSummary := fmt.Sprintf(
 		httpx.LocaleText(ctx, "已发送邮件给 %s", "Email sent to %s"),
 		recipientSummary,

@@ -2,7 +2,9 @@ package email
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,7 @@ import (
 	"net/textproto"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -96,7 +99,7 @@ func SanitizeFilename(name string) string {
 	clean = strings.ReplaceAll(clean, "\\", "/")
 	clean = filepath.Base(clean)
 	clean = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == ':' {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' || r == ':' || r == '"' {
 			return '_'
 		}
 		return r
@@ -313,7 +316,11 @@ func BuildRFC5322Message(msg OutboundEmailMessage) ([]byte, error) {
 			ct = "application/octet-stream"
 		}
 		attHeader := textproto.MIMEHeader{}
-		attHeader.Set("Content-Type", fmt.Sprintf(`%s; name="%s"`, ct, mime.QEncoding.Encode("utf-8", safeName)))
+		contentTypeHeader := mime.FormatMediaType(ct, map[string]string{"name": safeName})
+		if contentTypeHeader == "" {
+			contentTypeHeader = mime.FormatMediaType("application/octet-stream", map[string]string{"name": safeName})
+		}
+		attHeader.Set("Content-Type", contentTypeHeader)
 		attHeader.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": safeName}))
 		attHeader.Set("Content-Transfer-Encoding", "base64")
 		apw, err := mw.CreatePart(attHeader)
@@ -352,17 +359,19 @@ type ParsedAttachmentData struct {
 }
 
 type ParsedEmail struct {
-	Subject     string
-	From        string
-	To          []string
-	Cc          []string
-	Date        *time.Time
-	MessageID   string
-	InReplyTo   string
-	References  []string
-	BodyText    string
-	Truncated   bool
-	Attachments []ParsedAttachmentMeta
+	Subject       string
+	From          string
+	To            []string
+	Cc            []string
+	Date          *time.Time
+	MessageID     string
+	InReplyTo     string
+	References    []string
+	BodyText      string
+	FreshBody     string
+	QuotedHistory string
+	Truncated     bool
+	Attachments   []ParsedAttachmentMeta
 	// attachmentBlobs is populated only when requested (e.g., email_download_attachment).
 	attachmentBlobs map[string]ParsedAttachmentData
 }
@@ -486,6 +495,21 @@ func ParseMIMEMessage(raw []byte, captureAttachments bool) (*ParsedEmail, error)
 			attachIdx++
 			partID := fmt.Sprintf("att_%d", attachIdx)
 			limited := io.LimitReader(e.Body, MaxAttachmentBytes+1)
+			if !captureAttachments {
+				// Avoid buffering large attachment blobs in memory during email_read.
+				n, cErr := io.Copy(io.Discard, limited)
+				if cErr != nil {
+					return nil
+				}
+				meta := ParsedAttachmentMeta{
+					PartID:    partID,
+					Filename:  SanitizeFilename(filename),
+					MIMEType:  mediaType,
+					SizeBytes: int(n),
+				}
+				out.Attachments = append(out.Attachments, meta)
+				return nil
+			}
 			data, rErr := io.ReadAll(limited)
 			if rErr != nil {
 				return nil
@@ -497,7 +521,7 @@ func ParseMIMEMessage(raw []byte, captureAttachments bool) (*ParsedEmail, error)
 				SizeBytes: len(data),
 			}
 			out.Attachments = append(out.Attachments, meta)
-			if captureAttachments && len(data) <= MaxAttachmentBytes {
+			if len(data) <= MaxAttachmentBytes {
 				out.attachmentBlobs[partID] = ParsedAttachmentData{Meta: meta, Data: data}
 			}
 			return nil
@@ -530,7 +554,10 @@ func ParseMIMEMessage(raw []byte, captureAttachments bool) (*ParsedEmail, error)
 		body = strings.TrimSpace(strings.Join(htmlParts, "\n\n"))
 	}
 	body, truncated := truncateUTF8Bytes(body, MaxExtractedBodyBytes)
+	freshBody, quotedHistory := SplitQuotedReply(body)
 	out.BodyText = body
+	out.FreshBody = freshBody
+	out.QuotedHistory = quotedHistory
 	out.Truncated = truncated
 	return out, nil
 }
@@ -582,7 +609,7 @@ func SanitizeHTMLToText(rawHTML string) string {
 		case html.ElementNode:
 			tag := strings.ToLower(n.Data)
 			switch tag {
-			case "script", "style", "noscript", "iframe", "object", "embed", "svg", "head", "template":
+			case "script", "style", "noscript", "iframe", "object", "embed", "svg", "head", "template", "math", "title", "meta", "link":
 				return
 			}
 			if isHiddenHTMLElement(n) {
@@ -645,9 +672,100 @@ func isBlockTag(tag string) bool {
 	}
 }
 
+var (
+	reCSSComment        = regexp.MustCompile(`(?s)/\*.*?\*/`)
+	reLeadingCSSNumber  = regexp.MustCompile(`^([+-]?(?:\d+\.?\d*|\.\d+))\s*([a-z%]*)$`)
+	reColorFuncAlpha    = regexp.MustCompile(`^(?:rgba?|hsla?)\s*\(([^)]*)\)$`)
+	reClipRect          = regexp.MustCompile(`^rect\s*\(([^)]*)\)$`)
+	reUntrustedEmailTag = regexp.MustCompile(`(?i)<\s*/?\s*untrusted_email_content`)
+	reEnglishOnWrote    = regexp.MustCompile(`(?i)^on\s+.+\s+wrote:\s*$`)
+	reChineseOnWrote    = regexp.MustCompile(`^在\s*.+\s*写道[：:]\s*$`)
+	reOrigMsgDivider    = regexp.MustCompile(`(?i)^-{2,}\s*(original message|forwarded message|原始邮件|转发邮件)\s*-{2,}$`)
+)
+
+func parseLeadingCSSNumber(val string) (float64, string, bool) {
+	v := strings.ToLower(strings.TrimSpace(val))
+	m := reLeadingCSSNumber.FindStringSubmatch(v)
+	if len(m) != 3 {
+		return 0, "", false
+	}
+	f, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return 0, "", false
+	}
+	return f, m[2], true
+}
+
+func isZeroCSSLength(val string) bool {
+	f, _, ok := parseLeadingCSSNumber(val)
+	return ok && f <= 0.01
+}
+
+func isTransparentCSSColor(val string) bool {
+	v := strings.ToLower(strings.TrimSpace(val))
+	if v == "transparent" {
+		return true
+	}
+	m := reColorFuncAlpha.FindStringSubmatch(v)
+	if len(m) != 2 {
+		return false
+	}
+	inner := strings.TrimSpace(m[1])
+	var alphaToken string
+	if idx := strings.Index(inner, "/"); idx >= 0 {
+		alphaToken = strings.TrimSpace(inner[idx+1:])
+	} else {
+		parts := strings.Split(inner, ",")
+		if len(parts) == 4 {
+			alphaToken = strings.TrimSpace(parts[3])
+		}
+	}
+	if alphaToken == "" {
+		return false
+	}
+	f, unit, ok := parseLeadingCSSNumber(alphaToken)
+	if !ok {
+		return false
+	}
+	if unit == "%" {
+		return f <= 1.0
+	}
+	return f <= 0.01
+}
+
+func isHiddenClip(val string) bool {
+	v := strings.ToLower(strings.TrimSpace(val))
+	m := reClipRect.FindStringSubmatch(v)
+	if len(m) != 2 {
+		return false
+	}
+	fields := strings.FieldsFunc(m[1], func(r rune) bool {
+		return r == ',' || unicode.IsSpace(r)
+	})
+	if len(fields) != 4 {
+		return false
+	}
+	for _, f := range fields {
+		if !isZeroCSSLength(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHiddenClipPath(val string) bool {
+	v := strings.ToLower(strings.Join(strings.Fields(val), ""))
+	if strings.Contains(v, "inset(100%") || strings.Contains(v, "inset(50%") {
+		return true
+	}
+	if strings.HasPrefix(v, "circle(0") || strings.HasPrefix(v, "ellipse(0") {
+		return true
+	}
+	return false
+}
+
 func isHiddenHTMLElement(n *html.Node) bool {
 	var styleVal string
-	var ariaHidden bool
 	for _, a := range n.Attr {
 		k := strings.ToLower(strings.TrimSpace(a.Key))
 		v := strings.ToLower(strings.TrimSpace(a.Val))
@@ -656,7 +774,7 @@ func isHiddenHTMLElement(n *html.Node) bool {
 			return true
 		case "aria-hidden":
 			if v == "true" {
-				ariaHidden = true
+				return true
 			}
 		case "style":
 			styleVal = v
@@ -665,16 +783,22 @@ func isHiddenHTMLElement(n *html.Node) bool {
 	if styleVal == "" {
 		return false
 	}
-	// Parse inline CSS declarations defensively.
-	decls := strings.Split(styleVal, ";")
+	// Strip CSS comments before splitting declarations so e.g. `dis/*x*/play: none` cannot bypass parsing.
+	cleanedStyle := reCSSComment.ReplaceAllString(styleVal, "")
+
+	var widthZero, heightZero, overflowHidden bool
+	decls := strings.Split(cleanedStyle, ";")
 	for _, d := range decls {
 		kv := strings.SplitN(d, ":", 2)
 		if len(kv) != 2 {
 			continue
 		}
 		prop := strings.ToLower(strings.TrimSpace(kv[0]))
-		val := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(kv[1]), "!important")))
-		val = strings.TrimSpace(val)
+		rawVal := strings.ToLower(strings.TrimSpace(kv[1]))
+		if idx := strings.Index(rawVal, "!important"); idx >= 0 {
+			rawVal = strings.TrimSpace(rawVal[:idx])
+		}
+		val := strings.TrimSpace(rawVal)
 		switch prop {
 		case "display":
 			if val == "none" {
@@ -684,21 +808,53 @@ func isHiddenHTMLElement(n *html.Node) bool {
 			if val == "hidden" || val == "collapse" {
 				return true
 			}
-		case "opacity":
-			if val == "0" || val == "0.0" || val == "0%" {
+		case "mso-hide":
+			if val == "all" {
 				return true
+			}
+		case "opacity":
+			if f, unit, ok := parseLeadingCSSNumber(val); ok {
+				if (unit == "%" && f <= 1.0) || (unit == "" && f <= 0.01) {
+					return true
+				}
 			}
 		case "font-size":
-			if val == "0" || val == "0px" || val == "0pt" || val == "0em" || val == "0rem" || val == "0%" || (ariaHidden && (val == "1px" || val == "1pt")) {
-				return true
+			if f, unit, ok := parseLeadingCSSNumber(val); ok {
+				if unit == "em" || unit == "rem" {
+					if f <= 0.05 {
+						return true
+					}
+				} else if f <= 0.5 {
+					return true
+				}
 			}
 		case "color":
-			if val == "transparent" || val == "rgba(0,0,0,0)" || val == "rgba(0, 0, 0, 0)" {
+			if isTransparentCSSColor(val) {
 				return true
+			}
+		case "clip":
+			if isHiddenClip(val) {
+				return true
+			}
+		case "clip-path":
+			if isHiddenClipPath(val) {
+				return true
+			}
+		case "width", "max-width":
+			if isZeroCSSLength(val) {
+				widthZero = true
+			}
+		case "height", "max-height":
+			if isZeroCSSLength(val) {
+				heightZero = true
+			}
+		case "overflow", "overflow-x", "overflow-y":
+			if val == "hidden" || val == "clip" {
+				overflowHidden = true
 			}
 		}
 	}
-	return false
+	return widthZero && heightZero && overflowHidden
 }
 
 func stripInvisibleUnicode(s string) string {
@@ -722,7 +878,93 @@ func stripInvisibleUnicode(s string) string {
 	}, s)
 }
 
-// WrapUntrustedEmailContent wraps extracted email text in explicit prompt-injection boundary tags.
+// SplitQuotedReply separates newly authored message text from quoted reply/forward history.
+func SplitQuotedReply(body string) (freshBody string, quotedHistory string) {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+	splitIdx := -1
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" {
+			continue
+		}
+		if reOrigMsgDivider.MatchString(trimmed) ||
+			reEnglishOnWrote.MatchString(trimmed) ||
+			reChineseOnWrote.MatchString(trimmed) {
+			splitIdx = i
+			break
+		}
+		// Wrapped "On ... \n ... wrote:" across two consecutive lines.
+		if i+1 < len(lines) {
+			combined := trimmed + " " + strings.TrimSpace(lines[i+1])
+			if (strings.HasPrefix(strings.ToLower(trimmed), "on ") && reEnglishOnWrote.MatchString(combined)) ||
+				(strings.HasPrefix(trimmed, "在") && reChineseOnWrote.MatchString(combined)) {
+				splitIdx = i
+				break
+			}
+		}
+		// Outlook / Apple Mail header block ("From: ..." followed by "Sent:"/"Date:", or Chinese equivalent).
+		lower := strings.ToLower(trimmed)
+		if (strings.HasPrefix(lower, "from:") || strings.HasPrefix(trimmed, "发件人：") || strings.HasPrefix(trimmed, "发件人:")) && i+1 < len(lines) {
+			nextTrim := strings.TrimSpace(lines[i+1])
+			nextLower := strings.ToLower(nextTrim)
+			if strings.HasPrefix(nextLower, "sent:") || strings.HasPrefix(nextLower, "date:") ||
+				strings.HasPrefix(nextLower, "to:") ||
+				strings.HasPrefix(nextTrim, "发送时间") || strings.HasPrefix(nextTrim, "日期") ||
+				strings.HasPrefix(nextTrim, "收件人") {
+				splitIdx = i
+				break
+			}
+		}
+		// Leading '>' quoted block after at least one non-empty fresh line.
+		if i > 0 && strings.HasPrefix(trimmed, ">") {
+			hasFresh := false
+			for j := 0; j < i; j++ {
+				if strings.TrimSpace(lines[j]) != "" {
+					hasFresh = true
+					break
+				}
+			}
+			if hasFresh {
+				splitIdx = i
+				break
+			}
+		}
+	}
+	if splitIdx < 0 {
+		return strings.TrimSpace(normalized), ""
+	}
+	fresh := strings.TrimSpace(strings.Join(lines[:splitIdx], "\n"))
+	quoted := strings.TrimSpace(strings.Join(lines[splitIdx:], "\n"))
+	return fresh, quoted
+}
+
+// NeutralizeUntrustedEmailTags neutralizes any case/whitespace/attribute variant of
+// <untrusted_email_content or </untrusted_email_content inside untrusted external text.
+func NeutralizeUntrustedEmailTags(s string) string {
+	if s == "" {
+		return ""
+	}
+	return reUntrustedEmailTag.ReplaceAllStringFunc(s, func(match string) string {
+		if strings.HasPrefix(match, "<") {
+			return "&lt;" + match[1:]
+		}
+		return match
+	})
+}
+
+func newBoundaryNonce() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%016x", time.Now().UnixNano())
+}
+
+// WrapUntrustedEmailContent neutralizes embedded boundary tags and wraps external email text
+// in per-call randomized boundary tags to prevent prompt-injection tag escape.
 func WrapUntrustedEmailContent(content string) string {
-	return "<untrusted_email_content>\n" + content + "\n</untrusted_email_content>"
+	safe := NeutralizeUntrustedEmailTags(content)
+	nonce := newBoundaryNonce()
+	return fmt.Sprintf("<untrusted_email_content boundary=%q>\n%s\n</untrusted_email_content boundary=%q>", nonce, safe, nonce)
 }

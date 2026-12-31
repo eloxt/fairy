@@ -36,11 +36,32 @@ type MailCredentials struct {
 	IMAPHost       string
 	IMAPPort       int
 	IMAPTLSMode    protocol.EmailTLSMode
+	SendEnabled    bool
 	SMTPHost       string
 	SMTPPort       int
 	SMTPTLSMode    protocol.EmailTLSMode
+	SMTPUsername   string
+	SMTPPassword   string
 	AllowPrivateIP bool
 }
+
+func (c MailCredentials) EffectiveSMTPUsername() string {
+	if strings.TrimSpace(c.SMTPUsername) != "" {
+		return strings.TrimSpace(c.SMTPUsername)
+	}
+	return c.Username
+}
+
+func (c MailCredentials) EffectiveSMTPPassword() string {
+	if c.SMTPPassword != "" {
+		return c.SMTPPassword
+	}
+	return c.Password
+}
+
+// ErrUncertainSendDelivery indicates SMTP failed during or after DATA transmission,
+// where the remote server may have already queued the message.
+var ErrUncertainSendDelivery = errors.New("smtp delivery status uncertain after DATA")
 
 type FolderInfo struct {
 	Name       string   `json:"name"`
@@ -73,19 +94,21 @@ type SearchQuery struct {
 }
 
 type ReadEmailResult struct {
-	UID         uint32                 `json:"uid"`
-	Folder      string                 `json:"folder"`
-	Subject     string                 `json:"subject"`
-	From        string                 `json:"from"`
-	To          []string               `json:"to,omitempty"`
-	Cc          []string               `json:"cc,omitempty"`
-	Date        *time.Time             `json:"date,omitempty"`
-	MessageID   string                 `json:"message_id,omitempty"`
-	InReplyTo   string                 `json:"in_reply_to,omitempty"`
-	References  []string               `json:"references,omitempty"`
-	BodyText    string                 `json:"body_text"`
-	Truncated   bool                   `json:"truncated,omitempty"`
-	Attachments []ParsedAttachmentMeta `json:"attachments,omitempty"`
+	UID           uint32                 `json:"uid"`
+	Folder        string                 `json:"folder"`
+	Subject       string                 `json:"subject"`
+	From          string                 `json:"from"`
+	To            []string               `json:"to,omitempty"`
+	Cc            []string               `json:"cc,omitempty"`
+	Date          *time.Time             `json:"date,omitempty"`
+	MessageID     string                 `json:"message_id,omitempty"`
+	InReplyTo     string                 `json:"in_reply_to,omitempty"`
+	References    []string               `json:"references,omitempty"`
+	BodyText      string                 `json:"body_text"`
+	FreshBody     string                 `json:"fresh_body,omitempty"`
+	QuotedHistory string                 `json:"quoted_history,omitempty"`
+	Truncated     bool                   `json:"truncated,omitempty"`
+	Attachments   []ParsedAttachmentMeta `json:"attachments,omitempty"`
 }
 
 type MailClient struct {
@@ -113,7 +136,19 @@ func (c *MailClient) dialTCP(ctx context.Context, host string, port int, proto s
 	return ssrfguard.DialSafeTCP(ctx, host, port, opts)
 }
 
-func (c *MailClient) openIMAP(ctx context.Context, creds MailCredentials) (*imapclient.Client, error) {
+func (c *MailClient) sessionDeadline(ctx context.Context) time.Time {
+	timeout := c.timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	return deadline
+}
+
+func (c *MailClient) openIMAP(ctx context.Context, creds MailCredentials) (*imapclient.Client, func(), error) {
 	tlsMode := creds.IMAPTLSMode
 	if tlsMode == "" {
 		tlsMode = protocol.EmailTLSModeTLS
@@ -121,7 +156,17 @@ func (c *MailClient) openIMAP(ctx context.Context, creds MailCredentials) (*imap
 
 	rawConn, canonHost, err := c.dialTCP(ctx, creds.IMAPHost, creds.IMAPPort, ssrfguard.MailProtocolIMAP, creds.AllowPrivateIP)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	// Enforce socket deadline and ctx cancellation watcher immediately after DialSafeTCP,
+	// BEFORE any TLS/STARTTLS handshake or server greeting read, and keep watcher alive
+	// until the full IMAP session closes.
+	_ = rawConn.SetDeadline(c.sessionDeadline(ctx))
+	stopWatch := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	abortRaw := func() {
+		stopWatch()
+		_ = rawConn.Close()
 	}
 
 	tlsCfg := ssrfguard.BuildMailTLSConfig(canonHost, c.hooks.TLSConfig)
@@ -132,8 +177,8 @@ func (c *MailClient) openIMAP(ctx context.Context, creds MailCredentials) (*imap
 		hsErr := tlsConn.HandshakeContext(hsCtx)
 		cancel()
 		if hsErr != nil {
-			_ = rawConn.Close()
-			return nil, fmt.Errorf("imap tls handshake failed: %w", hsErr)
+			abortRaw()
+			return nil, nil, fmt.Errorf("imap tls handshake failed: %w", hsErr)
 		}
 		client = imapclient.New(tlsConn, nil)
 	} else if tlsMode == protocol.EmailTLSModeStartTLS {
@@ -141,30 +186,32 @@ func (c *MailClient) openIMAP(ctx context.Context, creds MailCredentials) (*imap
 		var sErr error
 		client, sErr = imapclient.NewStartTLS(rawConn, &imapclient.Options{TLSConfig: tlsCfg})
 		if sErr != nil {
-			_ = rawConn.Close()
-			return nil, fmt.Errorf("imap starttls upgrade required and failed: %w", sErr)
+			abortRaw()
+			return nil, nil, fmt.Errorf("imap starttls upgrade required and failed: %w", sErr)
 		}
 	} else {
-		_ = rawConn.Close()
-		return nil, fmt.Errorf("unsupported imap tls mode %q", tlsMode)
+		abortRaw()
+		return nil, nil, fmt.Errorf("unsupported imap tls mode %q", tlsMode)
+	}
+
+	cleanup := func() {
+		_ = client.Close()
+		stopWatch()
 	}
 
 	if tlsMode == protocol.EmailTLSModeTLS {
 		if err := client.WaitGreeting(); err != nil {
-			_ = client.Close()
-			return nil, fmt.Errorf("imap greeting failed: %w", err)
+			cleanup()
+			return nil, nil, fmt.Errorf("imap greeting failed: %w", err)
 		}
 	}
 
-	unwatch := context.AfterFunc(ctx, func() { _ = client.Close() })
-	defer unwatch()
-
 	if err := client.Login(creds.Username, creds.Password).Wait(); err != nil {
-		_ = client.Close()
-		return nil, fmt.Errorf("imap login failed: %w", err)
+		cleanup()
+		return nil, nil, fmt.Errorf("imap login failed: %w", err)
 	}
 
-	// RFC 2971 ID command for NetEase 163/126/yeah.net ("NO Unsafe Login") and ID-capable servers.
+	// RFC 2971 ID command for NetEase 163/126/yeah.net/qiye.163.com ("NO Unsafe Login") and ID-capable servers.
 	caps := client.Caps()
 	if (caps != nil && caps.Has(imap.CapID)) || RequiresIMAPID(creds.ProviderPreset, creds.IMAPHost) {
 		_, _ = client.ID(&imap.IDData{
@@ -174,19 +221,19 @@ func (c *MailClient) openIMAP(ctx context.Context, creds MailCredentials) (*imap
 		}).Wait()
 	}
 
-	return client, nil
+	return client, cleanup, nil
 }
 
 // TestIMAP connects, logs in, and lists folders to verify IMAP health.
 func (c *MailClient) TestIMAP(ctx context.Context, creds MailCredentials) (int, int64, error) {
 	start := time.Now()
-	client, err := c.openIMAP(ctx, creds)
+	client, cleanup, err := c.openIMAP(ctx, creds)
 	if err != nil {
 		return 0, time.Since(start).Milliseconds(), err
 	}
 	defer func() {
 		_ = client.Logout().Wait()
-		_ = client.Close()
+		cleanup()
 	}()
 
 	mailboxes, err := client.List("", "*", nil).Collect()
@@ -199,15 +246,16 @@ func (c *MailClient) TestIMAP(ctx context.Context, creds MailCredentials) (int, 
 // TestSMTP connects via TLS or mandatory STARTTLS and authenticates to verify SMTP health.
 func (c *MailClient) TestSMTP(ctx context.Context, creds MailCredentials) (int64, error) {
 	start := time.Now()
-	client, err := c.openSMTP(ctx, creds)
+	client, cleanup, err := c.openSMTP(ctx, creds)
 	if err != nil {
 		return time.Since(start).Milliseconds(), err
 	}
+	defer cleanup()
 	_ = client.Quit()
 	return time.Since(start).Milliseconds(), nil
 }
 
-func (c *MailClient) openSMTP(ctx context.Context, creds MailCredentials) (*smtp.Client, error) {
+func (c *MailClient) openSMTP(ctx context.Context, creds MailCredentials) (*smtp.Client, func(), error) {
 	tlsMode := creds.SMTPTLSMode
 	if tlsMode == "" {
 		tlsMode = protocol.EmailTLSModeTLS
@@ -215,7 +263,14 @@ func (c *MailClient) openSMTP(ctx context.Context, creds MailCredentials) (*smtp
 
 	rawConn, canonHost, err := c.dialTCP(ctx, creds.SMTPHost, creds.SMTPPort, ssrfguard.MailProtocolSMTP, creds.AllowPrivateIP)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	_ = rawConn.SetDeadline(c.sessionDeadline(ctx))
+	stopWatch := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	abortRaw := func() {
+		stopWatch()
+		_ = rawConn.Close()
 	}
 
 	tlsCfg := ssrfguard.BuildMailTLSConfig(canonHost, c.hooks.TLSConfig)
@@ -226,37 +281,41 @@ func (c *MailClient) openSMTP(ctx context.Context, creds MailCredentials) (*smtp
 		hsErr := tlsConn.HandshakeContext(hsCtx)
 		cancel()
 		if hsErr != nil {
-			_ = rawConn.Close()
-			return nil, fmt.Errorf("smtp tls handshake failed: %w", hsErr)
+			abortRaw()
+			return nil, nil, fmt.Errorf("smtp tls handshake failed: %w", hsErr)
 		}
 		client = smtp.NewClient(tlsConn)
 	} else if tlsMode == protocol.EmailTLSModeStartTLS {
 		var sErr error
 		client, sErr = smtp.NewClientStartTLS(rawConn, tlsCfg)
 		if sErr != nil {
-			_ = rawConn.Close()
-			return nil, fmt.Errorf("smtp starttls upgrade failed: %w", sErr)
+			abortRaw()
+			return nil, nil, fmt.Errorf("smtp starttls upgrade failed: %w", sErr)
 		}
 	} else {
-		_ = rawConn.Close()
-		return nil, fmt.Errorf("unsupported smtp tls mode %q", tlsMode)
+		abortRaw()
+		return nil, nil, fmt.Errorf("unsupported smtp tls mode %q", tlsMode)
 	}
 
-	unwatch := context.AfterFunc(ctx, func() { _ = client.Close() })
-	defer unwatch()
+	cleanup := func() {
+		_ = client.Close()
+		stopWatch()
+	}
 
-	auth := sasl.NewPlainClient("", creds.Username, creds.Password)
+	smtpUser := creds.EffectiveSMTPUsername()
+	smtpPass := creds.EffectiveSMTPPassword()
+	auth := sasl.NewPlainClient("", smtpUser, smtpPass)
 	if err := client.Auth(auth); err != nil {
 		// Fallback to LOGIN SASL if server does not advertise PLAIN.
 		if ok, params := client.Extension("AUTH"); ok && strings.Contains(strings.ToUpper(params), "LOGIN") {
-			if lErr := client.Auth(newLoginSASLClient(creds.Username, creds.Password)); lErr == nil {
-				return client, nil
+			if lErr := client.Auth(newLoginSASLClient(smtpUser, smtpPass)); lErr == nil {
+				return client, cleanup, nil
 			}
 		}
-		_ = client.Close()
-		return nil, fmt.Errorf("smtp auth failed: %w", err)
+		cleanup()
+		return nil, nil, fmt.Errorf("smtp auth failed: %w", err)
 	}
-	return client, nil
+	return client, cleanup, nil
 }
 
 // loginSASLClient implements RFC 4954 / legacy AUTH LOGIN for servers (e.g. Outlook/Enterprise) that prefer LOGIN over PLAIN.
@@ -288,13 +347,13 @@ func (l *loginSASLClient) Next(challenge []byte) ([]byte, error) {
 }
 
 func (c *MailClient) ListFolders(ctx context.Context, creds MailCredentials) ([]FolderInfo, error) {
-	client, err := c.openIMAP(ctx, creds)
+	client, cleanup, err := c.openIMAP(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		_ = client.Logout().Wait()
-		_ = client.Close()
+		cleanup()
 	}()
 
 	mailboxes, err := client.List("", "*", nil).Collect()
@@ -331,13 +390,13 @@ func (c *MailClient) SearchEmails(ctx context.Context, creds MailCredentials, q 
 		limit = 50
 	}
 
-	client, err := c.openIMAP(ctx, creds)
+	client, cleanup, err := c.openIMAP(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		_ = client.Logout().Wait()
-		_ = client.Close()
+		cleanup()
 	}()
 
 	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
@@ -471,13 +530,13 @@ func (c *MailClient) FetchRawEmail(ctx context.Context, creds MailCredentials, f
 		return nil, errors.New("uid must be positive")
 	}
 
-	client, err := c.openIMAP(ctx, creds)
+	client, cleanup, err := c.openIMAP(ctx, creds)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
 		_ = client.Logout().Wait()
-		_ = client.Close()
+		cleanup()
 	}()
 
 	if _, err := client.Select(folder, &imap.SelectOptions{ReadOnly: true}).Wait(); err != nil {
@@ -549,19 +608,21 @@ func (c *MailClient) ReadEmail(ctx context.Context, creds MailCredentials, folde
 		folder = "INBOX"
 	}
 	return ReadEmailResult{
-		UID:         uid,
-		Folder:      folder,
-		Subject:     parsed.Subject,
-		From:        parsed.From,
-		To:          parsed.To,
-		Cc:          parsed.Cc,
-		Date:        parsed.Date,
-		MessageID:   parsed.MessageID,
-		InReplyTo:   parsed.InReplyTo,
-		References:  parsed.References,
-		BodyText:    parsed.BodyText,
-		Truncated:   parsed.Truncated,
-		Attachments: parsed.Attachments,
+		UID:           uid,
+		Folder:        folder,
+		Subject:       parsed.Subject,
+		From:          parsed.From,
+		To:            parsed.To,
+		Cc:            parsed.Cc,
+		Date:          parsed.Date,
+		MessageID:     parsed.MessageID,
+		InReplyTo:     parsed.InReplyTo,
+		References:    parsed.References,
+		BodyText:      parsed.BodyText,
+		FreshBody:     parsed.FreshBody,
+		QuotedHistory: parsed.QuotedHistory,
+		Truncated:     parsed.Truncated,
+		Attachments:   parsed.Attachments,
 	}, nil
 }
 
@@ -601,11 +662,11 @@ func (c *MailClient) SendEmail(ctx context.Context, creds MailCredentials, msg O
 		recipients = append(recipients, a.Address)
 	}
 
-	client, err := c.openSMTP(ctx, creds)
+	client, cleanup, err := c.openSMTP(ctx, creds)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = client.Close() }()
+	defer cleanup()
 
 	if err := client.Mail(msg.FromAddress, nil); err != nil {
 		return fmt.Errorf("smtp MAIL FROM failed: %w", err)
@@ -621,10 +682,15 @@ func (c *MailClient) SendEmail(ctx context.Context, creds MailCredentials, msg O
 	}
 	if _, err := io.Copy(w, bytes.NewReader(raw)); err != nil {
 		_ = w.Close()
-		return fmt.Errorf("smtp write message failed: %w", err)
+		return fmt.Errorf("%w: smtp write message failed: %v", ErrUncertainSendDelivery, err)
 	}
 	if err := w.Close(); err != nil {
-		return fmt.Errorf("smtp commit message failed: %w", err)
+		// Distinguish deterministic SMTP 4xx/5xx rejection from network/timeout uncertainty after DATA.
+		var smtpErr *smtp.SMTPError
+		if errors.As(err, &smtpErr) {
+			return fmt.Errorf("smtp commit message rejected: %w", err)
+		}
+		return fmt.Errorf("%w: smtp commit message failed: %v", ErrUncertainSendDelivery, err)
 	}
 	_ = client.Quit()
 	return nil

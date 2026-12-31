@@ -9,7 +9,11 @@ CREATE TABLE IF NOT EXISTS user_email_accounts (
     id                    UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id               UUID        NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     provider_preset       TEXT        NOT NULL DEFAULT 'custom'
-        CHECK (provider_preset IN ('gmail', 'icloud', 'outlook', 'qq', 'netease_163', 'netease_126', 'fastmail', 'custom')),
+        CHECK (provider_preset IN (
+            'gmail', 'icloud', 'outlook', 'qq', 'qq_exmail',
+            'netease_163', 'netease_126', 'netease_yeah', 'netease_qiye',
+            'aliyun', 'feishu', 'sina', 'fastmail', 'custom'
+        )),
     display_name          TEXT        NOT NULL DEFAULT '',
     email_address         CITEXT      NOT NULL,
     username              TEXT        NOT NULL,
@@ -17,9 +21,12 @@ CREATE TABLE IF NOT EXISTS user_email_accounts (
     imap_host             TEXT        NOT NULL,
     imap_port             INT         NOT NULL CHECK (imap_port BETWEEN 1 AND 65535 AND imap_port <> 25),
     imap_tls_mode         TEXT        NOT NULL DEFAULT 'tls' CHECK (imap_tls_mode IN ('tls', 'starttls')),
-    smtp_host             TEXT        NOT NULL,
-    smtp_port             INT         NOT NULL CHECK (smtp_port BETWEEN 1 AND 65535 AND smtp_port <> 25),
+    send_enabled          BOOLEAN     NOT NULL DEFAULT TRUE,
+    smtp_host             TEXT        NOT NULL DEFAULT '',
+    smtp_port             INT         NOT NULL DEFAULT 465 CHECK ((smtp_port = 0 AND send_enabled = FALSE) OR (smtp_port BETWEEN 1 AND 65535 AND smtp_port <> 25)),
     smtp_tls_mode         TEXT        NOT NULL DEFAULT 'tls' CHECK (smtp_tls_mode IN ('tls', 'starttls')),
+    smtp_username         TEXT        NOT NULL DEFAULT '',
+    smtp_password_enc     TEXT        NOT NULL DEFAULT '',
     allow_private_ip      BOOLEAN     NOT NULL DEFAULT FALSE,
     is_default            BOOLEAN     NOT NULL DEFAULT FALSE,
     status                TEXT        NOT NULL DEFAULT 'connected'
@@ -134,7 +141,7 @@ CREATE TABLE IF NOT EXISTS email_send_receipts (
     smtp_message_id       TEXT        NOT NULL,
     recipient_summary     TEXT        NOT NULL DEFAULT '',
     subject_preview       TEXT        NOT NULL DEFAULT '',
-    status                TEXT        NOT NULL CHECK (status IN ('sending', 'sent', 'failed')),
+    status                TEXT        NOT NULL CHECK (status IN ('sending', 'sent', 'failed', 'unknown')),
     error_message         TEXT        NOT NULL DEFAULT '',
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()

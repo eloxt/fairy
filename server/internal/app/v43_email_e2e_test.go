@@ -10,6 +10,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -18,9 +20,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eloxt/fairy/server/internal/agent"
 	"github.com/eloxt/fairy/server/internal/app"
+	"github.com/eloxt/fairy/server/internal/attachment"
 	"github.com/eloxt/fairy/server/internal/config"
 	"github.com/eloxt/fairy/server/internal/email"
+	"github.com/eloxt/fairy/server/internal/llm"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
@@ -123,7 +128,7 @@ func TestV43EmailPhase1_HTTPAndApprovalRememberBlocked(t *testing.T) {
 		return r, buf.Bytes()
 	}
 
-	// 1. GET /v1/connections/email-presets returns 8 presets.
+	// 1. GET /v1/connections/email-presets returns 14 presets (13 providers + custom).
 	rPresets, bPresets := doReq("GET", "/v1/connections/email-presets", nil)
 	if rPresets.StatusCode != http.StatusOK {
 		t.Fatalf("GET presets failed: %d %s", rPresets.StatusCode, string(bPresets))
@@ -132,8 +137,8 @@ func TestV43EmailPhase1_HTTPAndApprovalRememberBlocked(t *testing.T) {
 		Data protocol.ListEmailPresetsResponse `json:"data"`
 	}
 	_ = json.Unmarshal(bPresets, &presetsEnv)
-	if len(presetsEnv.Data.Presets) != 8 {
-		t.Fatalf("expected 8 presets, got %d", len(presetsEnv.Data.Presets))
+	if len(presetsEnv.Data.Presets) != 14 {
+		t.Fatalf("expected 14 presets, got %d", len(presetsEnv.Data.Presets))
 	}
 
 	// 2. POST /v1/connections/email-accounts (with skip_test=true for HTTP wiring check).
@@ -205,13 +210,131 @@ func TestV43EmailPhase1_HTTPAndApprovalRememberBlocked(t *testing.T) {
 		t.Fatalf("expected expandable:true on Body field in JSON, got: %s", string(rawDTO))
 	}
 
+	// 4b. Force remember_for_turn_scope="same_tool" on email_send approval via HTTP -> must NEVER grant remember_for_turn.
+	rApprove, bApprove := doReq("POST", "/v1/tool-approvals/"+appr.ID+"/approve", map[string]any{
+		"remember_for_turn_scope": protocol.RememberForTurnScopeSameTool,
+	})
+	// Execution fails against mock dialer (DeadlineExceeded), or succeeds — either way allow_remember_for_turn MUST stay false!
+	if rApprove.StatusCode == http.StatusOK && strings.Contains(string(bApprove), `"allow_remember_for_turn":true`) {
+		t.Fatalf("email_send approval must NEVER allow remember_for_turn: %s", string(bApprove))
+	}
+
+	// Re-create a fresh pending email_send approval to verify DELETE cancellation as well.
+	appr2, err := st.CreateToolApproval(ctx, store.ToolApproval{
+		ID:           "appr-e2e-email-2",
+		OperationID:  "op-e2e-email-2",
+		UserID:       userID,
+		BotID:        "bot-1",
+		MessageID:    "msg-1",
+		Source:       protocol.ToolApprovalSourceChat,
+		SourceKey:    "email:" + acctID,
+		ServiceLabel: "admin@gmail.com",
+		ToolCallID:   "tc-2",
+		ToolName:     "email_send",
+		ArgumentsEnc: "enc:test",
+		HumanTitle:   "发送邮件",
+		RiskLevel:    protocol.ToolApprovalRiskWrite,
+		Status:       protocol.ToolApprovalPending,
+		ExpiresAt:    time.Now().UTC().Add(15 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CreateToolApproval 2: %v", err)
+	}
+
 	// 5. DELETE /v1/connections/email-accounts/{id} cancels pending approval and removes account.
 	rDel, bDel := doReq("DELETE", "/v1/connections/email-accounts/"+acctID, nil)
 	if rDel.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE email-accounts failed: %d %s", rDel.StatusCode, string(bDel))
 	}
-	after, err := st.GetToolApprovalByID(ctx, userID, appr.ID)
+	after, err := st.GetToolApprovalByID(ctx, userID, appr2.ID)
 	if err != nil || after.Status != protocol.ToolApprovalCanceled {
 		t.Fatalf("expected approval canceled on DELETE, got err=%v status=%s", err, after.Status)
+	}
+}
+
+func TestP11_EmailDownloadAttachment_RealAttachmentService_ReadAndSearch(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	user, err := st.CreateUser(ctx, store.User{
+		ID:           "u-att-real-1",
+		Email:        "realatt@example.com",
+		PasswordHash: "hash",
+		Nickname:     "RealAtt",
+		Role:         protocol.RoleUser,
+		Status:       protocol.UserStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	botRow, err := st.CreateBot(ctx, store.Bot{
+		ID:     "bot-att-real-1",
+		UserID: user.ID,
+		Name:   "MailBot",
+	})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	// Real attachment.Service + real attachment.ToolProvider!
+	attSvc := attachment.NewService(st, attachment.NewMemoryAttachmentStorage())
+	attCache := attachment.NewParsedDocCache(
+		attachment.DefaultDocCacheMaxTotalBytes,
+		attachment.DefaultDocCacheMaxEntryBytes,
+		attachment.DefaultDocCacheTTL,
+	)
+	attProvider := attachment.NewAttachmentToolProvider(
+		st,
+		func(oCtx context.Context, att *store.Attachment) (io.ReadCloser, error) {
+			if att == nil {
+				return nil, fmt.Errorf("nil attachment")
+			}
+			return attSvc.OpenContentForAttachment(oCtx, *att)
+		},
+		attCache,
+	)
+
+	// SaveInternalAttached simulates email_download_attachment writing into real attachment.Service.
+	savedDTO, err := attSvc.SaveInternalAttached(
+		ctx,
+		user.ID,
+		botRow.ID,
+		"q4-summary.txt",
+		"text/plain",
+		[]byte("Quarterly Revenue Report\nTotal ARR: $9,876,543\nStatus: Approved by CFO\n"),
+	)
+	if err != nil {
+		t.Fatalf("SaveInternalAttached: %v", err)
+	}
+	if savedDTO.Status != protocol.AttachmentStatusAttached {
+		t.Fatalf("expected saved attachment status=attached, got %q", savedDTO.Status)
+	}
+
+	execCtx := agent.ExecutionContext{UserID: user.ID, BotID: botRow.ID}
+
+	// attachment_read MUST succeed immediately on the downloaded attachment.
+	readArgs, _ := json.Marshal(map[string]any{
+		"attachment_id": savedDTO.ID,
+		"offset":        0,
+		"limit":         2000,
+	})
+	readRes, err := attProvider.Execute(ctx, execCtx, llm.ToolCall{
+		Name:      agent.ToolNameAttachmentRead,
+		Arguments: readArgs,
+	})
+	if err != nil || readRes.IsError || !strings.Contains(readRes.Content, "9,876,543") {
+		t.Fatalf("attachment_read failed on SaveInternalAttached file: err=%v res=%+v", err, readRes)
+	}
+
+	// attachment_search MUST also succeed immediately on the downloaded attachment.
+	searchArgs, _ := json.Marshal(map[string]any{
+		"attachment_id": savedDTO.ID,
+		"query":         "Approved by CFO",
+	})
+	searchRes, err := attProvider.Execute(ctx, execCtx, llm.ToolCall{
+		Name:      agent.ToolNameAttachmentSearch,
+		Arguments: searchArgs,
+	})
+	if err != nil || searchRes.IsError || !strings.Contains(searchRes.Content, "Approved by CFO") {
+		t.Fatalf("attachment_search failed on SaveInternalAttached file: err=%v res=%+v", err, searchRes)
 	}
 }

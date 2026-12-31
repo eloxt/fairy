@@ -13,16 +13,23 @@ import (
 )
 
 const userEmailAccountCols = `id::text, user_id::text, provider_preset, display_name, email_address::text, username, password_enc,
-	imap_host, imap_port, imap_tls_mode, smtp_host, smtp_port, smtp_tls_mode,
-	allow_private_ip, is_default, status, last_error, consecutive_failures, last_tested_at, created_at, updated_at`
+	imap_host, imap_port, imap_tls_mode, send_enabled, smtp_host, smtp_port, smtp_tls_mode, smtp_username, smtp_password_enc,
+	allow_private_ip, is_default, status, last_error, consecutive_failures,
+	COALESCE((SELECT COUNT(*)::int FROM email_automations ea WHERE ea.account_id = user_email_accounts.id), 0) AS automation_count,
+	last_tested_at, created_at, updated_at`
+
+func isValidUUIDString(raw string) bool {
+	_, err := uuid.Parse(strings.TrimSpace(raw))
+	return err == nil
+}
 
 func scanUserEmailAccount(row pgx.Row) (UserEmailAccount, error) {
 	var a UserEmailAccount
 	var imapTLS, smtpTLS, status string
 	err := row.Scan(
 		&a.ID, &a.UserID, &a.ProviderPreset, &a.DisplayName, &a.EmailAddress, &a.Username, &a.PasswordEnc,
-		&a.IMAPHost, &a.IMAPPort, &imapTLS, &a.SMTPHost, &a.SMTPPort, &smtpTLS,
-		&a.AllowPrivateIP, &a.IsDefault, &status, &a.LastError, &a.ConsecutiveFailures, &a.LastTestedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.IMAPHost, &a.IMAPPort, &imapTLS, &a.SendEnabled, &a.SMTPHost, &a.SMTPPort, &smtpTLS, &a.SMTPUsername, &a.SMTPPasswordEnc,
+		&a.AllowPrivateIP, &a.IsDefault, &status, &a.LastError, &a.ConsecutiveFailures, &a.AutomationCount, &a.LastTestedAt, &a.CreatedAt, &a.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return UserEmailAccount{}, ErrNotFound
@@ -37,8 +44,13 @@ func scanUserEmailAccount(row pgx.Row) (UserEmailAccount, error) {
 }
 
 func (s *PostgresStore) CreateEmailAccount(ctx context.Context, acct UserEmailAccount) (UserEmailAccount, error) {
+	if !isValidUUIDString(acct.UserID) {
+		return UserEmailAccount{}, ErrNotFound
+	}
 	if strings.TrimSpace(acct.ID) == "" {
 		acct.ID = uuid.NewString()
+	} else if !isValidUUIDString(acct.ID) {
+		return UserEmailAccount{}, ErrNotFound
 	}
 	if strings.TrimSpace(acct.ProviderPreset) == "" {
 		acct.ProviderPreset = "custom"
@@ -60,17 +72,17 @@ func (s *PostgresStore) CreateEmailAccount(ctx context.Context, acct UserEmailAc
 	row := s.db.QueryRow(ctx, `
 		INSERT INTO user_email_accounts (
 			id, user_id, provider_preset, display_name, email_address, username, password_enc,
-			imap_host, imap_port, imap_tls_mode, smtp_host, smtp_port, smtp_tls_mode,
+			imap_host, imap_port, imap_tls_mode, send_enabled, smtp_host, smtp_port, smtp_tls_mode, smtp_username, smtp_password_enc,
 			allow_private_ip, is_default, status, last_error, consecutive_failures, last_tested_at
 		)
 		VALUES (
 			$1::uuid, $2::uuid, $3, $4, $5, $6, $7,
-			$8, $9, $10, $11, $12, $13,
-			$14, $15, $16, $17, $18, $19
+			$8, $9, $10, $11, $12, $13, $14, $15, $16,
+			$17, $18, $19, $20, $21, $22
 		)
 		RETURNING `+userEmailAccountCols,
 		acct.ID, acct.UserID, acct.ProviderPreset, acct.DisplayName, acct.EmailAddress, acct.Username, acct.PasswordEnc,
-		acct.IMAPHost, acct.IMAPPort, string(acct.IMAPTLSMode), acct.SMTPHost, acct.SMTPPort, string(acct.SMTPTLSMode),
+		acct.IMAPHost, acct.IMAPPort, string(acct.IMAPTLSMode), acct.SendEnabled, acct.SMTPHost, acct.SMTPPort, string(acct.SMTPTLSMode), acct.SMTPUsername, acct.SMTPPasswordEnc,
 		acct.AllowPrivateIP, acct.IsDefault, string(acct.Status), acct.LastError, acct.ConsecutiveFailures, acct.LastTestedAt,
 	)
 	out, err := scanUserEmailAccount(row)
@@ -84,6 +96,9 @@ func (s *PostgresStore) CreateEmailAccount(ctx context.Context, acct UserEmailAc
 }
 
 func (s *PostgresStore) GetEmailAccountByID(ctx context.Context, userID, accountID string) (UserEmailAccount, error) {
+	if !isValidUUIDString(userID) || !isValidUUIDString(accountID) {
+		return UserEmailAccount{}, ErrNotFound
+	}
 	row := s.db.QueryRow(ctx, `
 		SELECT `+userEmailAccountCols+`
 		FROM user_email_accounts
@@ -94,6 +109,9 @@ func (s *PostgresStore) GetEmailAccountByID(ctx context.Context, userID, account
 }
 
 func (s *PostgresStore) ListEmailAccounts(ctx context.Context, userID string) ([]UserEmailAccount, error) {
+	if !isValidUUIDString(userID) {
+		return make([]UserEmailAccount, 0), nil
+	}
 	rows, err := s.db.Query(ctx, `
 		SELECT `+userEmailAccountCols+`
 		FROM user_email_accounts
@@ -118,6 +136,9 @@ func (s *PostgresStore) ListEmailAccounts(ctx context.Context, userID string) ([
 }
 
 func (s *PostgresStore) UpdateEmailAccount(ctx context.Context, acct UserEmailAccount) (UserEmailAccount, error) {
+	if !isValidUUIDString(acct.UserID) || !isValidUUIDString(acct.ID) {
+		return UserEmailAccount{}, ErrNotFound
+	}
 	if acct.IsDefault {
 		if _, err := s.db.Exec(ctx, `UPDATE user_email_accounts SET is_default = FALSE, updated_at = now() WHERE user_id = $1::uuid AND id <> $2::uuid AND is_default = TRUE`, acct.UserID, acct.ID); err != nil {
 			return UserEmailAccount{}, err
@@ -133,20 +154,23 @@ func (s *PostgresStore) UpdateEmailAccount(ctx context.Context, acct UserEmailAc
 		    imap_host = $8,
 		    imap_port = $9,
 		    imap_tls_mode = $10,
-		    smtp_host = $11,
-		    smtp_port = $12,
-		    smtp_tls_mode = $13,
-		    allow_private_ip = $14,
-		    is_default = $15,
-		    status = $16,
-		    last_error = $17,
-		    consecutive_failures = $18,
-		    last_tested_at = $19,
+		    send_enabled = $11,
+		    smtp_host = $12,
+		    smtp_port = $13,
+		    smtp_tls_mode = $14,
+		    smtp_username = $15,
+		    smtp_password_enc = $16,
+		    allow_private_ip = $17,
+		    is_default = $18,
+		    status = $19,
+		    last_error = $20,
+		    consecutive_failures = $21,
+		    last_tested_at = $22,
 		    updated_at = now()
 		WHERE user_id = $1::uuid AND id = $2::uuid
 		RETURNING `+userEmailAccountCols,
 		acct.UserID, acct.ID, acct.ProviderPreset, acct.DisplayName, acct.EmailAddress, acct.Username, acct.PasswordEnc,
-		acct.IMAPHost, acct.IMAPPort, string(acct.IMAPTLSMode), acct.SMTPHost, acct.SMTPPort, string(acct.SMTPTLSMode),
+		acct.IMAPHost, acct.IMAPPort, string(acct.IMAPTLSMode), acct.SendEnabled, acct.SMTPHost, acct.SMTPPort, string(acct.SMTPTLSMode), acct.SMTPUsername, acct.SMTPPasswordEnc,
 		acct.AllowPrivateIP, acct.IsDefault, string(acct.Status), acct.LastError, acct.ConsecutiveFailures, acct.LastTestedAt,
 	)
 	out, err := scanUserEmailAccount(row)
@@ -160,6 +184,9 @@ func (s *PostgresStore) UpdateEmailAccount(ctx context.Context, acct UserEmailAc
 }
 
 func (s *PostgresStore) UpdateEmailAccountStatus(ctx context.Context, userID, accountID string, status protocol.EmailAccountStatus, lastError string, consecutiveFailures int, testedAt *time.Time) error {
+	if !isValidUUIDString(userID) || !isValidUUIDString(accountID) {
+		return ErrNotFound
+	}
 	ct, err := s.db.Exec(ctx, `
 		UPDATE user_email_accounts
 		SET status = $3,
@@ -180,6 +207,9 @@ func (s *PostgresStore) UpdateEmailAccountStatus(ctx context.Context, userID, ac
 }
 
 func (s *PostgresStore) DeleteEmailAccount(ctx context.Context, userID, accountID string) error {
+	if !isValidUUIDString(userID) || !isValidUUIDString(accountID) {
+		return ErrNotFound
+	}
 	ct, err := s.db.Exec(ctx, `
 		DELETE FROM user_email_accounts
 		WHERE user_id = $1::uuid AND id = $2::uuid`,
@@ -195,7 +225,13 @@ func (s *PostgresStore) DeleteEmailAccount(ctx context.Context, userID, accountI
 }
 
 func (s *PostgresStore) EnsureDefaultEmailAccount(ctx context.Context, userID, preferredAccountID string) error {
+	if !isValidUUIDString(userID) {
+		return ErrNotFound
+	}
 	if strings.TrimSpace(preferredAccountID) != "" {
+		if !isValidUUIDString(preferredAccountID) {
+			return ErrNotFound
+		}
 		if _, err := s.db.Exec(ctx, `UPDATE user_email_accounts SET is_default = FALSE, updated_at = now() WHERE user_id = $1::uuid AND id <> $2::uuid AND is_default = TRUE`, userID, preferredAccountID); err != nil {
 			return err
 		}
@@ -240,8 +276,11 @@ func scanEmailSendReceipt(row pgx.Row) (EmailSendReceipt, error) {
 }
 
 func (s *PostgresStore) TryBeginEmailSendReceipt(ctx context.Context, receipt EmailSendReceipt) (EmailSendReceipt, bool, error) {
-	if strings.TrimSpace(receipt.OperationID) == "" {
-		return EmailSendReceipt{}, false, errors.New("operation_id is required")
+	if !isValidUUIDString(receipt.OperationID) || !isValidUUIDString(receipt.UserID) {
+		return EmailSendReceipt{}, false, ErrNotFound
+	}
+	if receipt.AccountID != nil && strings.TrimSpace(*receipt.AccountID) != "" && !isValidUUIDString(*receipt.AccountID) {
+		return EmailSendReceipt{}, false, ErrNotFound
 	}
 	if receipt.Status == "" {
 		receipt.Status = EmailSendReceiptSending
@@ -277,6 +316,9 @@ func (s *PostgresStore) TryBeginEmailSendReceipt(ctx context.Context, receipt Em
 }
 
 func (s *PostgresStore) FinishEmailSendReceipt(ctx context.Context, operationID string, status EmailSendReceiptStatus, errorMsg string) error {
+	if !isValidUUIDString(operationID) {
+		return ErrNotFound
+	}
 	ct, err := s.db.Exec(ctx, `
 		UPDATE email_send_receipts
 		SET status = $2,

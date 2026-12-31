@@ -1284,25 +1284,61 @@ public struct ToolApprovalCardView: View {
                 activeApprovalCard
             }
         }
+        .onChange(of: approval.id) { _, _ in
+            rememberForTurn = false
+            expandedFieldIndices.removeAll()
+        }
     }
 
-    /// Frameless compact single-line terminal receipt (V4.3): no card background/border, zero retry button on failed.
+    /// Returns the display text for a `humanFields` item. Email approvals bypass `ToolApprovalFieldFormatter`
+    /// so bracketed subjects like `[URGENT] Q3 Review` or `{template}` are rendered verbatim without JSON mangling.
+    public static func displayFieldValue(
+        for field: ToolApprovalFieldDTO,
+        isEmailApproval: Bool,
+        locale: String
+    ) -> String {
+        if isEmailApproval {
+            return field.value
+        }
+        return ToolApprovalFieldFormatter.formatValue(field.value, locale: locale)
+    }
+
+    private static func isSubjectField(_ label: String) -> Bool {
+        FairyToolLocalizer.fieldLabel(for: label, locale: "en").lowercased() == "subject"
+    }
+
+    private static func isAttachmentsField(_ label: String) -> Bool {
+        FairyToolLocalizer.fieldLabel(for: label, locale: "en").lowercased() == "attachments"
+    }
+
+    /// Frameless compact terminal receipt (V4.3): no card background/border, zero retry button on failed.
+    /// Failed receipts wrap their detailed reason onto a second line so SMTP/tool errors never truncate.
     private var terminalReceiptRow: some View {
-        HStack(spacing: 6) {
-            Image(systemName: terminalReceiptIconName)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(terminalReceiptIconColor)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: terminalReceiptIconName)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(terminalReceiptIconColor)
 
-            Text(terminalReceiptText)
-                .font(FairyTheme.Typography.caption12)
-                .foregroundStyle(approval.status == .failed ? FairyTheme.semanticDanger : FairyTheme.inkMuted)
-                .lineLimit(1)
-                .truncationMode(.tail)
+                Text(terminalReceiptText)
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(approval.status == .failed ? FairyTheme.semanticDanger : FairyTheme.inkMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-            Spacer(minLength: 4)
+                Spacer(minLength: 4)
 
-            if approval.status != .succeeded {
-                statusBadge
+                if approval.status != .succeeded {
+                    statusBadge
+                }
+            }
+
+            if let failureReason = terminalReceiptFailureReason {
+                Text(failureReason)
+                    .font(FairyTheme.Typography.micro11)
+                    .foregroundStyle(FairyTheme.semanticDanger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 18)
             }
         }
         .padding(.vertical, 3)
@@ -1310,11 +1346,15 @@ public struct ToolApprovalCardView: View {
     }
 
     private var terminalReceiptIconName: String {
+        if isEmailApproval {
+            return "envelope"
+        }
         switch approval.status {
         case .succeeded: return "checkmark.circle.fill"
         case .failed: return "xmark.circle.fill"
         case .expired: return "clock.badge.exclamationmark"
         case .canceled, .stopped: return "slash.circle"
+        case .unknown: return "questionmark.circle"
         default: return "circle"
         }
     }
@@ -1335,13 +1375,17 @@ public struct ToolApprovalCardView: View {
            !(localeCode == "en" && FairyL10n.containsHan(summary)) {
             return summary
         }
-        if approval.status == .failed,
-           let errMsg = approval.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !errMsg.isEmpty,
-           !(localeCode == "en" && FairyL10n.containsHan(errMsg)) {
-            return "\(baseTitle) · \(errMsg)"
-        }
         return baseTitle
+    }
+
+    private var terminalReceiptFailureReason: String? {
+        guard approval.status == .failed,
+              let errMsg = approval.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !errMsg.isEmpty,
+              !(localeCode == "en" && FairyL10n.containsHan(errMsg)) else {
+            return nil
+        }
+        return errMsg
     }
 
     private var activeApprovalCard: some View {
@@ -1365,22 +1409,33 @@ public struct ToolApprovalCardView: View {
                     ForEach(Array(approval.humanFields.enumerated()), id: \.offset) { idx, field in
                         let isExpandableField = field.expandable == true
                         let isFieldExpanded = expandedFieldIndices.contains(idx)
-                        let formattedValue = ToolApprovalFieldFormatter.formatValue(field.value, locale: localeCode)
-                        let needsToggle = isExpandableField && (
-                            formattedValue.components(separatedBy: "\n").count > 5 || formattedValue.count > 180
+                        let formattedValue = Self.displayFieldValue(
+                            for: field,
+                            isEmailApproval: isEmailApproval,
+                            locale: localeCode
                         )
+                        let needsToggle = isExpandableField && FairyToolLocalizer.shouldShowExpandToggle(for: formattedValue)
+                        let isSubject = Self.isSubjectField(field.label)
+                        let isAttachments = Self.isAttachmentsField(field.label)
                         HStack(alignment: .top, spacing: 8) {
                             Text(ToolApprovalFieldFormatter.formatLabel(field.label, locale: localeCode))
                                 .font(FairyTheme.Typography.caption12Medium)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .frame(maxWidth: 120, alignment: .leading)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(formattedValue)
-                                    .font(FairyTheme.Typography.caption12)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                    .lineLimit(isExpandableField ? (isFieldExpanded ? nil : 5) : nil)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                    if isAttachments {
+                                        Image(systemName: "paperclip")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(FairyTheme.inkMuted)
+                                    }
+                                    Text(formattedValue)
+                                        .font(isSubject ? FairyTheme.Typography.caption12Medium : FairyTheme.Typography.caption12)
+                                        .foregroundStyle(FairyTheme.inkPrimary)
+                                        .lineLimit(isExpandableField ? (isFieldExpanded ? nil : 5) : nil)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
                                 if needsToggle {
                                     Button(
                                         l10n.localized(isFieldExpanded ? "chat.approval.show_less" : "chat.approval.show_more")
@@ -1448,7 +1503,7 @@ public struct ToolApprovalCardView: View {
 
                     Button {
                         guard !isSubmittingDecision else { return }
-                        onApprove(!isDestructive && rememberForTurn)
+                        onApprove(!isDestructive && (approval.allowRememberForTurn == true) && rememberForTurn)
                     } label: {
                         Text(FairyToolLocalizer.confirmButtonTitle(for: approval, locale: localeCode))
                             .fairyProminentButtonLabel(isDestructive: isDestructive)
@@ -1466,7 +1521,7 @@ public struct ToolApprovalCardView: View {
                 HStack {
                     ProgressView()
                         .controlSize(.small)
-                    Text(l10n.localized("chat.approval.executing"))
+                    Text(l10n.localized(isEmailApproval ? "chat.approval.sending" : "chat.approval.executing"))
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkSecondary)
                     Spacer()
@@ -1548,7 +1603,7 @@ public struct ToolApprovalCardView: View {
         case .pending:
             EmptyView()
         case .executing:
-            Text(l10n.localized("chat.approval.executing"))
+            Text(l10n.localized(isEmailApproval ? "chat.approval.sending" : "chat.approval.executing"))
                 .font(FairyTheme.Typography.micro11)
                 .foregroundStyle(FairyTheme.semanticWarning)
         case .succeeded:
@@ -1567,8 +1622,12 @@ public struct ToolApprovalCardView: View {
             Text(l10n.localized("chat.approval.status_stopped"))
                 .font(FairyTheme.Typography.micro11)
                 .foregroundStyle(FairyTheme.inkMuted)
-        case .canceled, .unknown:
+        case .canceled:
             Text(l10n.localized("chat.approval.status_canceled"))
+                .font(FairyTheme.Typography.micro11)
+                .foregroundStyle(FairyTheme.inkMuted)
+        case .unknown:
+            Text(l10n.localized("chat.approval.status_unknown"))
                 .font(FairyTheme.Typography.micro11)
                 .foregroundStyle(FairyTheme.inkMuted)
         }

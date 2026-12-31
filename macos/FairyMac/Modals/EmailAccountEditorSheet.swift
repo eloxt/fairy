@@ -8,14 +8,53 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
     public let emailAddress: String
     public let username: String
     public let password: String
+    public let sendEnabled: Bool
     public let imapHost: String
     public let imapPort: Int
     public let imapTLSMode: EmailTLSMode
     public let smtpHost: String
     public let smtpPort: Int
     public let smtpTLSMode: EmailTLSMode
+    public let smtpUsername: String
+    public let smtpPassword: String
     public let allowPrivateIP: Bool
     public let isDefault: Bool
+
+    public init(
+        providerPreset: String,
+        displayName: String,
+        emailAddress: String,
+        username: String,
+        password: String,
+        sendEnabled: Bool = true,
+        imapHost: String,
+        imapPort: Int,
+        imapTLSMode: EmailTLSMode,
+        smtpHost: String,
+        smtpPort: Int,
+        smtpTLSMode: EmailTLSMode,
+        smtpUsername: String = "",
+        smtpPassword: String = "",
+        allowPrivateIP: Bool,
+        isDefault: Bool
+    ) {
+        self.providerPreset = providerPreset
+        self.displayName = displayName
+        self.emailAddress = emailAddress
+        self.username = username
+        self.password = password
+        self.sendEnabled = sendEnabled
+        self.imapHost = imapHost
+        self.imapPort = imapPort
+        self.imapTLSMode = imapTLSMode
+        self.smtpHost = smtpHost
+        self.smtpPort = smtpPort
+        self.smtpTLSMode = smtpTLSMode
+        self.smtpUsername = smtpUsername
+        self.smtpPassword = smtpPassword
+        self.allowPrivateIP = allowPrivateIP
+        self.isDefault = isDefault
+    }
 
     public func toCreateRequest() -> CreateEmailAccountRequest {
         CreateEmailAccountRequest(
@@ -27,11 +66,15 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
             imapHost: imapHost.isEmpty ? nil : imapHost,
             imapPort: imapPort > 0 ? imapPort : nil,
             imapTLSMode: imapTLSMode,
-            smtpHost: smtpHost.isEmpty ? nil : smtpHost,
-            smtpPort: smtpPort > 0 ? smtpPort : nil,
+            sendEnabled: sendEnabled,
+            smtpHost: sendEnabled ? (smtpHost.isEmpty ? nil : smtpHost) : "",
+            smtpPort: sendEnabled ? (smtpPort > 0 ? smtpPort : nil) : 0,
             smtpTLSMode: smtpTLSMode,
+            smtpUsername: sendEnabled && !smtpUsername.isEmpty ? smtpUsername : nil,
+            smtpPassword: sendEnabled && !smtpPassword.isEmpty ? smtpPassword : nil,
             allowPrivateIP: allowPrivateIP,
-            isDefault: isDefault
+            isDefault: isDefault,
+            skipTest: false
         )
     }
 
@@ -45,9 +88,12 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
             imapHost: imapHost.isEmpty ? nil : imapHost,
             imapPort: imapPort > 0 ? imapPort : nil,
             imapTLSMode: imapTLSMode,
-            smtpHost: smtpHost.isEmpty ? nil : smtpHost,
-            smtpPort: smtpPort > 0 ? smtpPort : nil,
+            sendEnabled: sendEnabled,
+            smtpHost: sendEnabled ? (smtpHost.isEmpty ? nil : smtpHost) : "",
+            smtpPort: sendEnabled ? (smtpPort > 0 ? smtpPort : nil) : 0,
             smtpTLSMode: smtpTLSMode,
+            smtpUsername: sendEnabled ? smtpUsername : "",
+            smtpPassword: sendEnabled && !smtpPassword.isEmpty ? smtpPassword : nil,
             allowPrivateIP: allowPrivateIP,
             isDefault: isDefault
         )
@@ -63,9 +109,12 @@ public struct EmailAccountFormSubmission: Sendable, Equatable {
             imapHost: imapHost.isEmpty ? nil : imapHost,
             imapPort: imapPort > 0 ? imapPort : nil,
             imapTLSMode: imapTLSMode,
-            smtpHost: smtpHost.isEmpty ? nil : smtpHost,
-            smtpPort: smtpPort > 0 ? smtpPort : nil,
+            sendEnabled: sendEnabled,
+            smtpHost: sendEnabled ? (smtpHost.isEmpty ? nil : smtpHost) : "",
+            smtpPort: sendEnabled ? (smtpPort > 0 ? smtpPort : nil) : 0,
             smtpTLSMode: smtpTLSMode,
+            smtpUsername: sendEnabled && !smtpUsername.isEmpty ? smtpUsername : nil,
+            smtpPassword: sendEnabled && !smtpPassword.isEmpty ? smtpPassword : nil,
             allowPrivateIP: allowPrivateIP
         )
     }
@@ -78,28 +127,38 @@ public struct EmailAccountEditorSheetView: View {
     public let l10n: LanguageCoordinator
     public let onTest: (EmailAccountFormSubmission) async -> Result<TestEmailAccountResponse, Error>
     public let onSave: (EmailAccountFormSubmission) async -> Error?
+    public let onDelete: ((EmailAccountDTO) -> Void)?
     public let onDismiss: () -> Void
+
+    private enum Field: Hashable {
+        case password
+    }
+
+    @FocusState private var focusedField: Field?
 
     @State private var selectedPresetID: String
     @State private var emailAddress: String
     @State private var displayName: String
     @State private var username: String
     @State private var password: String = ""
+    @State private var isPasswordVisible: Bool = false
+    @State private var sendEnabled: Bool
     @State private var imapHost: String
     @State private var imapPort: String
     @State private var imapTLSMode: EmailTLSMode
     @State private var smtpHost: String
     @State private var smtpPort: String
     @State private var smtpTLSMode: EmailTLSMode
+    @State private var smtpUsername: String
+    @State private var smtpPassword: String = ""
+    @State private var isSMTPPasswordVisible: Bool = false
     @State private var allowPrivateIP: Bool
     @State private var isDefault: Bool
     @State private var showAdvanced: Bool
-    @State private var hasManualPresetSelection: Bool
+    @State private var presetGuard: EmailFormPresetGuard
+    @State private var isApplyingPresetProgrammatically: Bool = false
 
-    @State private var isTesting: Bool = false
-    @State private var isSaving: Bool = false
-    @State private var testStatusMessage: String?
-    @State private var testSucceeded: Bool = false
+    @State private var isSubmitting: Bool = false
     @State private var errorMessage: String?
 
     public init(
@@ -108,6 +167,7 @@ public struct EmailAccountEditorSheetView: View {
         l10n: LanguageCoordinator,
         onTest: @escaping (EmailAccountFormSubmission) async -> Result<TestEmailAccountResponse, Error>,
         onSave: @escaping (EmailAccountFormSubmission) async -> Error?,
+        onDelete: ((EmailAccountDTO) -> Void)? = nil,
         onDismiss: @escaping () -> Void
     ) {
         let effectivePresets = presets.isEmpty ? EmailProviderPresetDTO.builtInFallbackPresets : presets
@@ -116,6 +176,7 @@ public struct EmailAccountEditorSheetView: View {
         self.l10n = l10n
         self.onTest = onTest
         self.onSave = onSave
+        self.onDelete = onDelete
         self.onDismiss = onDismiss
 
         let initialPreset = effectivePresets.first(where: { $0.presetID == (existingAccount?.providerPreset ?? "gmail") })
@@ -124,20 +185,37 @@ public struct EmailAccountEditorSheetView: View {
         _emailAddress = State(initialValue: existingAccount?.emailAddress ?? "")
         _displayName = State(initialValue: existingAccount?.displayName ?? "")
         _username = State(initialValue: existingAccount?.username ?? "")
+        _sendEnabled = State(initialValue: existingAccount?.sendEnabled ?? true)
         _imapHost = State(initialValue: existingAccount?.imapHost ?? initialPreset.imapHost)
         _imapPort = State(initialValue: String(existingAccount?.imapPort ?? initialPreset.imapPort))
         _imapTLSMode = State(initialValue: existingAccount?.imapTLSMode ?? initialPreset.imapTLSMode)
         _smtpHost = State(initialValue: existingAccount?.smtpHost ?? initialPreset.smtpHost)
-        _smtpPort = State(initialValue: String(existingAccount?.smtpPort ?? initialPreset.smtpPort))
+        let initialSMTPPort = existingAccount?.smtpPort ?? initialPreset.smtpPort
+        _smtpPort = State(initialValue: initialSMTPPort > 0 ? String(initialSMTPPort) : String(initialPreset.smtpPort))
         _smtpTLSMode = State(initialValue: existingAccount?.smtpTLSMode ?? initialPreset.smtpTLSMode)
+        _smtpUsername = State(initialValue: existingAccount?.smtpUsername ?? "")
         _allowPrivateIP = State(initialValue: existingAccount?.allowPrivateIP ?? false)
         _isDefault = State(initialValue: existingAccount?.isDefault ?? false)
-        _showAdvanced = State(initialValue: (existingAccount?.providerPreset ?? "") == "custom")
-        _hasManualPresetSelection = State(initialValue: existingAccount != nil)
+        let hasCustomSMTPAuth = (existingAccount?.smtpUsername?.isEmpty == false) || (existingAccount?.hasSMTPPassword == true)
+        _showAdvanced = State(initialValue: (existingAccount?.providerPreset ?? "") == "custom" || hasCustomSMTPAuth)
+        _presetGuard = State(initialValue: EmailFormPresetGuard(isEditingExisting: existingAccount != nil))
     }
 
     private var activePreset: EmailProviderPresetDTO? {
         presets.first(where: { $0.presetID == selectedPresetID })
+    }
+
+    private var needsAttentionBanner: Bool {
+        guard let existingAccount else { return false }
+        return existingAccount.status == .needsReauth || existingAccount.status == .error
+    }
+
+    private var passwordPrompt: String {
+        l10n.localized(
+            existingAccount == nil
+                ? "connections.email.password_prompt"
+                : "connections.email.password_keep_hint"
+        )
     }
 
     private var canSubmit: Bool {
@@ -147,50 +225,116 @@ public struct EmailAccountEditorSheetView: View {
             return false
         }
         if selectedPresetID == "custom" {
-            return !imapHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !smtpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if imapHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return false
+            }
+            if sendEnabled && smtpHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return false
+            }
         }
         return true
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text(l10n.localized(existingAccount == nil ? "connections.email.add_title" : "connections.email.edit_title"))
                 .font(FairyTheme.Typography.heading17)
                 .foregroundStyle(FairyTheme.inkPrimary)
                 .padding(.horizontal, 20)
                 .padding(.top, 18)
 
+            if let existingAccount, needsAttentionBanner {
+                let isReauth = existingAccount.status == .needsReauth
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isReauth ? "exclamationmark.triangle.fill" : "xmark.octagon.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(isReauth ? FairyTheme.semanticWarning : FairyTheme.semanticDanger)
+                        .padding(.top, 1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(
+                            l10n.localized(
+                                isReauth ? "connections.email.reauth_banner_title" : "connections.email.error_banner_title"
+                            )
+                        )
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(isReauth ? FairyTheme.semanticWarning : FairyTheme.semanticDanger)
+
+                        if let detail = existingAccount.lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+                            Text(detail)
+                                .font(FairyTheme.Typography.micro11)
+                                .foregroundStyle(FairyTheme.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(10)
+                .background(
+                    isReauth ? FairyTheme.semanticWarningSoft : FairyTheme.semanticDangerSoft,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .padding(.horizontal, 20)
+            }
+
             Form {
                 Section {
                     Picker(l10n.localized("connections.email.provider"), selection: $selectedPresetID) {
                         ForEach(presets) { preset in
-                            Text(preset.displayName).tag(preset.presetID)
+                            Text(preset.localizedName(locale: l10n.resolvedBundleCode)).tag(preset.presetID)
                         }
                     }
                     .onChange(of: selectedPresetID) { _, newValue in
+                        guard !isApplyingPresetProgrammatically else { return }
+                        presetGuard.recordUserPresetSelection(presetID: newValue)
                         applyPreset(id: newValue)
                     }
 
                     TextField(l10n.localized("connections.email.address"), text: $emailAddress)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: emailAddress) { _, newValue in
-                            if !hasManualPresetSelection,
-                               let inferred = EmailProviderPresetDTO.inferPreset(forEmail: newValue, from: presets),
-                               inferred.presetID != selectedPresetID {
+                            if let inferred = presetGuard.inferredPresetOnEmailChange(
+                                email: newValue,
+                                currentPresetID: selectedPresetID,
+                                from: presets
+                            ) {
+                                isApplyingPresetProgrammatically = true
                                 selectedPresetID = inferred.presetID
                                 applyPreset(id: inferred.presetID)
+                                isApplyingPresetProgrammatically = false
                             }
                         }
 
                     TextField(l10n.localized("connections.email.display_name"), text: $displayName)
                         .textFieldStyle(.roundedBorder)
 
-                    SecureField(
-                        l10n.localized(existingAccount == nil ? "connections.email.password" : "connections.email.password_keep_hint"),
-                        text: $password
-                    )
-                    .textFieldStyle(.roundedBorder)
+                    LabeledContent(l10n.localized("connections.email.password")) {
+                        HStack(spacing: 6) {
+                            Group {
+                                if isPasswordVisible {
+                                    TextField("", text: $password, prompt: Text(passwordPrompt))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                } else {
+                                    SecureField("", text: $password, prompt: Text(passwordPrompt))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                }
+                            }
+                            .focused($focusedField, equals: .password)
+
+                            Button {
+                                isPasswordVisible.toggle()
+                            } label: {
+                                Image(systemName: isPasswordVisible ? "eye.slash" : "eye")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(FairyTheme.inkSecondary)
+                                    .frame(width: 24, height: 22)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(l10n.localized(isPasswordVisible ? "auth.password.hide" : "auth.password.show"))
+                            .accessibilityLabel(l10n.localized(isPasswordVisible ? "auth.password.hide" : "auth.password.show"))
+                        }
+                    }
 
                     if let hint = activePreset?.authHint(locale: l10n.resolvedBundleCode), !hint.isEmpty {
                         Text(hint)
@@ -201,6 +345,7 @@ public struct EmailAccountEditorSheetView: View {
                 }
 
                 Section {
+                    Toggle(l10n.localized("connections.email.send_enabled"), isOn: $sendEnabled)
                     Toggle(l10n.localized("connections.email.set_default"), isOn: $isDefault)
 
                     DisclosureGroup(l10n.localized("connections.email.advanced"), isExpanded: $showAdvanced) {
@@ -210,9 +355,20 @@ public struct EmailAccountEditorSheetView: View {
                         HStack(spacing: 8) {
                             TextField(l10n.localized("connections.email.imap_host"), text: $imapHost)
                                 .textFieldStyle(.roundedBorder)
+                                .onChange(of: imapHost) { _, _ in
+                                    if !isApplyingPresetProgrammatically {
+                                        presetGuard.recordManualAdvancedServerEdit()
+                                    }
+                                }
                             TextField(l10n.localized("connections.email.imap_port"), text: $imapPort)
                                 .textFieldStyle(.roundedBorder)
+                                .monospacedDigit()
                                 .frame(width: 72)
+                                .onChange(of: imapPort) { _, _ in
+                                    if !isApplyingPresetProgrammatically {
+                                        presetGuard.recordManualAdvancedServerEdit()
+                                    }
+                                }
                         }
 
                         Picker(l10n.localized("connections.email.tls_mode") + " (IMAP)", selection: $imapTLSMode) {
@@ -220,64 +376,110 @@ public struct EmailAccountEditorSheetView: View {
                             Text("STARTTLS").tag(EmailTLSMode.starttls)
                         }
                         .pickerStyle(.segmented)
-
-                        HStack(spacing: 8) {
-                            TextField(l10n.localized("connections.email.smtp_host"), text: $smtpHost)
-                                .textFieldStyle(.roundedBorder)
-                            TextField(l10n.localized("connections.email.smtp_port"), text: $smtpPort)
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 72)
+                        .onChange(of: imapTLSMode) { _, _ in
+                            if !isApplyingPresetProgrammatically {
+                                presetGuard.recordManualAdvancedServerEdit()
+                            }
                         }
 
-                        Picker(l10n.localized("connections.email.tls_mode") + " (SMTP)", selection: $smtpTLSMode) {
-                            Text("TLS").tag(EmailTLSMode.tls)
-                            Text("STARTTLS").tag(EmailTLSMode.starttls)
-                        }
-                        .pickerStyle(.segmented)
+                        if sendEnabled {
+                            HStack(spacing: 8) {
+                                TextField(l10n.localized("connections.email.smtp_host"), text: $smtpHost)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: smtpHost) { _, _ in
+                                        if !isApplyingPresetProgrammatically {
+                                            presetGuard.recordManualAdvancedServerEdit()
+                                        }
+                                    }
+                                TextField(l10n.localized("connections.email.smtp_port"), text: $smtpPort)
+                                    .textFieldStyle(.roundedBorder)
+                                    .monospacedDigit()
+                                    .frame(width: 72)
+                                    .onChange(of: smtpPort) { _, _ in
+                                        if !isApplyingPresetProgrammatically {
+                                            presetGuard.recordManualAdvancedServerEdit()
+                                        }
+                                    }
+                            }
 
-                        Toggle(l10n.localized("connections.email.allow_private_ip"), isOn: $allowPrivateIP)
+                            Picker(l10n.localized("connections.email.tls_mode") + " (SMTP)", selection: $smtpTLSMode) {
+                                Text("TLS").tag(EmailTLSMode.tls)
+                                Text("STARTTLS").tag(EmailTLSMode.starttls)
+                            }
+                            .pickerStyle(.segmented)
+                            .onChange(of: smtpTLSMode) { _, _ in
+                                if !isApplyingPresetProgrammatically {
+                                    presetGuard.recordManualAdvancedServerEdit()
+                                }
+                            }
+
+                            TextField(l10n.localized("connections.email.smtp_username"), text: $smtpUsername)
+                                .textFieldStyle(.roundedBorder)
+
+                            LabeledContent(l10n.localized("connections.email.smtp_password")) {
+                                HStack(spacing: 6) {
+                                    Group {
+                                        if isSMTPPasswordVisible {
+                                            TextField("", text: $smtpPassword, prompt: Text(l10n.localized("connections.email.smtp_credential_hint")))
+                                                .labelsHidden()
+                                                .textFieldStyle(.roundedBorder)
+                                        } else {
+                                            SecureField("", text: $smtpPassword, prompt: Text(l10n.localized("connections.email.smtp_credential_hint")))
+                                                .labelsHidden()
+                                                .textFieldStyle(.roundedBorder)
+                                        }
+                                    }
+
+                                    Button {
+                                        isSMTPPasswordVisible.toggle()
+                                    } label: {
+                                        Image(systemName: isSMTPPasswordVisible ? "eye.slash" : "eye")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(FairyTheme.inkSecondary)
+                                            .frame(width: 24, height: 22)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Toggle(l10n.localized("connections.email.allow_private_ip"), isOn: $allowPrivateIP)
+                            Text(l10n.localized("connections.email.allow_private_ip_note"))
+                                .font(FairyTheme.Typography.micro11)
+                                .foregroundStyle(FairyTheme.inkMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
-
-            if let msg = testStatusMessage, !msg.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: testSucceeded ? "checkmark.circle.fill" : "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(testSucceeded ? FairyTheme.semanticSuccess : FairyTheme.semanticDanger)
-                    Text(msg)
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(testSucceeded ? FairyTheme.semanticSuccess : FairyTheme.semanticDanger)
-                        .lineLimit(2)
-                }
-                .padding(.horizontal, 20)
-            }
+            .scrollDisabled(!showAdvanced)
+            .fixedSize(horizontal: false, vertical: !showAdvanced)
+            .frame(maxHeight: showAdvanced ? 440 : nil)
+            .disabled(isSubmitting)
 
             if let err = errorMessage, !err.isEmpty {
                 Text(err)
                     .font(FairyTheme.Typography.caption12)
                     .foregroundStyle(FairyTheme.semanticDanger)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 20)
             }
 
             HStack(spacing: 8) {
-                Button {
-                    Task { await runTest() }
-                } label: {
-                    if isTesting {
-                        HStack(spacing: 5) {
-                            ProgressView().controlSize(.mini)
-                            Text(l10n.localized("connections.email.testing"))
-                        }
-                    } else {
-                        Text(l10n.localized("connections.email.test"))
+                if let existingAccount, let onDelete {
+                    Button(role: .destructive) {
+                        onDelete(existingAccount)
+                    } label: {
+                        Text(l10n.localized("connections.email.delete_action"))
+                            .foregroundStyle(FairyTheme.semanticDanger)
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(isSubmitting)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .disabled(!canSubmit || isTesting || isSaving)
 
                 Spacer(minLength: 0)
 
@@ -286,25 +488,46 @@ public struct EmailAccountEditorSheetView: View {
                 }
                 .buttonStyle(.bordered)
                 .keyboardShortcut(.cancelAction)
+                .disabled(isSubmitting)
 
                 Button {
-                    Task { await submitSave() }
+                    Task { await testAndSave() }
                 } label: {
-                    Text(l10n.localized("common.save"))
-                        .fairyProminentButtonLabel()
+                    HStack(spacing: 6) {
+                        if isSubmitting {
+                            FairyProminentProgressView()
+                            Text(l10n.localized("connections.email.testing"))
+                                .fairyProminentButtonLabel()
+                        } else {
+                            Text(
+                                l10n.localized(
+                                    existingAccount == nil
+                                        ? "connections.email.test_and_connect"
+                                        : "connections.email.test_and_save"
+                                )
+                            )
+                            .fairyProminentButtonLabel()
+                        }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(canSubmit && !isSaving ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
+                .tint(canSubmit && !isSubmitting ? FairyTheme.accentPrimary : FairyTheme.disabledButtonBackground)
                 .keyboardShortcut(.defaultAction)
-                .disabled(!canSubmit || isSaving || isTesting)
+                .disabled(!canSubmit || isSubmitting)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 18)
         }
-        .frame(width: 480, height: 540)
+        .frame(width: 440)
+        .fixedSize(horizontal: false, vertical: true)
         .background(FairyTheme.surfaceElevated)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
+        .onAppear {
+            if needsAttentionBanner {
+                focusedField = .password
+            }
+        }
     }
 
     private func buildSubmission() -> EmailAccountFormSubmission {
@@ -314,12 +537,15 @@ public struct EmailAccountEditorSheetView: View {
             emailAddress: emailAddress.trimmingCharacters(in: .whitespacesAndNewlines),
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             password: password,
+            sendEnabled: sendEnabled,
             imapHost: imapHost.trimmingCharacters(in: .whitespacesAndNewlines),
             imapPort: Int(imapPort) ?? 993,
             imapTLSMode: imapTLSMode,
-            smtpHost: smtpHost.trimmingCharacters(in: .whitespacesAndNewlines),
-            smtpPort: Int(smtpPort) ?? 465,
+            smtpHost: sendEnabled ? smtpHost.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            smtpPort: sendEnabled ? (Int(smtpPort) ?? 465) : 0,
             smtpTLSMode: smtpTLSMode,
+            smtpUsername: sendEnabled ? smtpUsername.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            smtpPassword: sendEnabled ? smtpPassword : "",
             allowPrivateIP: allowPrivateIP,
             isDefault: isDefault
         )
@@ -327,8 +553,9 @@ public struct EmailAccountEditorSheetView: View {
 
     private func applyPreset(id: String) {
         guard let preset = presets.first(where: { $0.presetID == id }) else { return }
+        isApplyingPresetProgrammatically = true
+        defer { isApplyingPresetProgrammatically = false }
         if id == "custom" {
-            hasManualPresetSelection = true
             showAdvanced = true
         }
         if !preset.imapHost.isEmpty {
@@ -343,40 +570,25 @@ public struct EmailAccountEditorSheetView: View {
         smtpTLSMode = preset.smtpTLSMode
     }
 
-    private func runTest() async {
-        isTesting = true
+    private func testAndSave() async {
+        isSubmitting = true
         errorMessage = nil
-        testStatusMessage = nil
-        defer { isTesting = false }
+        defer { isSubmitting = false }
 
-        let result = await onTest(buildSubmission())
-        switch result {
+        let submission = buildSubmission()
+        let testResult = await onTest(submission)
+        switch testResult {
         case .success(let resp):
-            if resp.ok {
-                testSucceeded = true
-                testStatusMessage = l10n.localized(
-                    "connections.email.test_success",
-                    args: [
-                        "imap_ms": "\(resp.imapLatencyMs ?? 0)",
-                        "smtp_ms": "\(resp.smtpLatencyMs ?? 0)",
-                    ]
-                )
-            } else {
-                testSucceeded = false
-                testStatusMessage = resp.message ?? l10n.localized("connections.email.test_failed")
+            guard resp.ok else {
+                errorMessage = resp.message ?? l10n.localized("connections.email.test_failed")
+                return
             }
         case .failure(let err):
-            testSucceeded = false
-            testStatusMessage = FairyErrorLocalizer.localize(err, locale: l10n.resolvedBundleCode)
+            errorMessage = FairyErrorLocalizer.localize(err, locale: l10n.resolvedBundleCode)
+            return
         }
-    }
 
-    private func submitSave() async {
-        isSaving = true
-        errorMessage = nil
-        defer { isSaving = false }
-
-        if let err = await onSave(buildSubmission()) {
+        if let err = await onSave(submission) {
             errorMessage = FairyErrorLocalizer.localize(err, locale: l10n.resolvedBundleCode)
         } else {
             onDismiss()

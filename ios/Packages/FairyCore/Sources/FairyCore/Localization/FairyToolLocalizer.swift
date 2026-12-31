@@ -12,8 +12,11 @@ public enum FairyToolLocalizer {
         let opKind = approval.uiMeta?["operation_kind"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        let mode = approval.uiMeta?["mode"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
 
-        if let key = builtInTitleKey(toolName: tool, operationKind: opKind) {
+        if let key = builtInTitleKey(toolName: tool, operationKind: opKind, mode: mode) {
             return FairyL10n.string(key, locale: bundleCode)
         }
 
@@ -212,6 +215,9 @@ public enum FairyToolLocalizer {
         if normalizedSource == "client_tools" {
             return FairyL10n.string("tool.source.local_tools", locale: bundleCode)
         }
+        if normalizedSource.hasPrefix("email:") {
+            return FairyL10n.string("tool.source.email", locale: bundleCode)
+        }
 
         let label = approval.serviceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         let loweredLabel = label.lowercased()
@@ -265,6 +271,8 @@ public enum FairyToolLocalizer {
             key = "tool.field.scope"
         case "device", "target_device_name", "设备":
             key = "tool.field.device"
+        case "from", "发件箱", "发件人":
+            key = "tool.field.from"
         case "to", "收件人":
             key = "tool.field.to"
         case "cc", "抄送":
@@ -275,7 +283,7 @@ public enum FairyToolLocalizer {
             key = "tool.field.subject"
         case "attachments", "附件":
             key = "tool.field.attachments"
-        case "body", "正文":
+        case "body", "body_preview", "正文":
             key = "tool.field.body"
         default:
             key = nil
@@ -332,7 +340,7 @@ public enum FairyToolLocalizer {
         var parts: [String] = []
 
         if let toolName = trace.toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           let titleKey = builtInTitleKey(toolName: toolName, operationKind: nil) {
+           let titleKey = builtInTitleKey(toolName: toolName, operationKind: nil, mode: nil) {
             parts.append(FairyL10n.string(titleKey, locale: bundleCode))
         }
 
@@ -402,7 +410,33 @@ public enum FairyToolLocalizer {
         )
     }
 
-    private static func builtInTitleKey(toolName: String, operationKind: String?) -> String? {
+    /// Estimates whether an expandable approval field (such as an email body) exceeds `maxLines`
+    /// using CJK/fullwidth-aware visual width weighting so 110–180 char Chinese emails reliably show "Show more".
+    public static func shouldShowExpandToggle(for text: String, maxLines: Int = 5, unitsPerLine: Int = 42) -> Bool {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let paragraphs = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        var estimatedLines = 0
+        for para in paragraphs {
+            var units = 0
+            for scalar in para.unicodeScalars {
+                let v = scalar.value
+                let isWide = (v >= 0x2E80 && v <= 0x9FFF)
+                    || (v >= 0xF900 && v <= 0xFAFF)
+                    || (v >= 0xFF00 && v <= 0xFFEF)
+                    || (v >= 0x3000 && v <= 0x303F)
+                    || (v >= 0xAC00 && v <= 0xD7AF)
+                units += isWide ? 2 : 1
+            }
+            let paraLines = max(1, (units + unitsPerLine - 1) / unitsPerLine)
+            estimatedLines += paraLines
+            if estimatedLines > maxLines {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func builtInTitleKey(toolName: String, operationKind: String?, mode: String?) -> String? {
         switch toolName {
         case "shell_exec":
             return "tool.title.shell_exec"
@@ -467,7 +501,16 @@ public enum FairyToolLocalizer {
         case "email_download_attachment":
             return "tool.title.email_download_attachment"
         case "email_send":
-            return "tool.title.email_send"
+            switch mode {
+            case "reply":
+                return "tool.title.email_reply"
+            case "reply_all":
+                return "tool.title.email_reply_all"
+            case "forward":
+                return "tool.title.email_forward"
+            default:
+                return "tool.title.email_send"
+            }
         default:
             return nil
         }

@@ -43,6 +43,16 @@ var mailPrivateAllowedPrefixes = mustParsePrefixes(
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
+// mailReservedBlockedPrefixes blocks IETF documentation, special-purpose, and 6to4 relay anycast ranges.
+var mailReservedBlockedPrefixes = mustParsePrefixes(
+	"192.0.0.0/24",    // IETF Protocol Assignments
+	"192.0.2.0/24",    // TEST-NET-1
+	"192.88.99.0/24",  // 6to4 Relay Anycast
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"2001:db8::/32",   // IPv6 Documentation
+)
+
 // ValidateMailTargetPort enforces strict mail port rules:
 //   - Port 25 (plaintext SMTP relay) is PERMANENTLY blocked (public and private).
 //   - All sensitive infrastructure ports (3306, 5432, 6379, 9200, 2375, etc.) are PERMANENTLY blocked.
@@ -103,6 +113,11 @@ func IsMailBlockedIP(ip netip.Addr, allowPrivateIP bool, policy OutboundPolicy, 
 	if IsAlwaysBlockedIP(ip) {
 		return newBlockedError(MsgBlockedSecurity, "permanently blocked ip address")
 	}
+	for _, pfx := range mailReservedBlockedPrefixes {
+		if pfx.Contains(ip) {
+			return newBlockedError(MsgBlockedSecurity, "reserved or documentation ip range blocked")
+		}
+	}
 
 	// 3. RFC1918 / IPv6 ULA check.
 	for _, pfx := range mailPrivateAllowedPrefixes {
@@ -162,8 +177,11 @@ func normalizeMailHost(host string) (string, error) {
 	}
 	lower := strings.ToLower(h)
 	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") ||
-		lower == "metadata.google.internal" || lower == "metadata.goog" {
+		lower == "localhost.localdomain" || lower == "ip6-localhost" || lower == "ip6-loopback" {
 		return "", newBlockedError(MsgBlockedSecurity, "forbidden mail host")
+	}
+	if err := validateAlwaysBlockedHost(lower); err != nil {
+		return "", err
 	}
 	return lower, nil
 }
