@@ -32,7 +32,7 @@ func TestV221_AC01_AC10_AllCoreContextInjectionsPureEnglishAndPromptFingerprint(
 	if !val.Valid || len(val.Blockers) != 0 || len(val.Warnings) != 0 {
 		t.Fatalf("DefaultSystemPromptTemplate validation failed: %+v", val)
 	}
-	if val.RuneCount != 6378 || val.SHA256Prefix != "496380ed21e2e790" {
+	if val.RuneCount != 7258 || val.SHA256Prefix != "23f575143e643357" {
 		t.Fatalf("DefaultSystemPromptTemplate fingerprint drift: runes=%d sha=%s", val.RuneCount, val.SHA256Prefix)
 	}
 	if containsCJKContext(prompttmpl.DefaultSystemPromptTemplate) {

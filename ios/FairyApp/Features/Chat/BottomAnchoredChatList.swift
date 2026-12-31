@@ -753,9 +753,49 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
     }
 }
 
+// MARK: - Assistant Bubble Layout Policy (Standalone Pure-Table Card vs Standard Bubble)
+
+internal struct AssistantBubbleLayoutSpec: Equatable, Sendable {
+    let isPureTableCard: Bool
+    let markdownMaxWidth: CGFloat
+    let usesBubbleChrome: Bool
+    let usesTrailingSpacer: Bool
+}
+
+internal enum AssistantBubbleLayoutPolicy {
+    static func resolve(
+        message: MessageDTO,
+        displayContent: String,
+        availableWidth: CGFloat
+    ) -> AssistantBubbleLayoutSpec {
+        let hasAttachments = !(message.attachments ?? []).isEmpty
+        let isPureTableCard = message.replyToPreview == nil
+            && !hasAttachments
+            && !displayContent.isEmpty
+            && MarkdownBlockParser.isPureSingleMarkdownTable(displayContent)
+
+        if isPureTableCard {
+            return AssistantBubbleLayoutSpec(
+                isPureTableCard: true,
+                markdownMaxWidth: min(availableWidth, 560),
+                usesBubbleChrome: false,
+                usesTrailingSpacer: false
+            )
+        }
+
+        let bubbleMaxWidth = min(availableWidth * 0.90, 560)
+        return AssistantBubbleLayoutSpec(
+            isPureTableCard: false,
+            markdownMaxWidth: max(140, bubbleMaxWidth - 26),
+            usesBubbleChrome: true,
+            usesTrailingSpacer: true
+        )
+    }
+}
+
 // MARK: - Individual Chat Row View
 
-private struct ChatMessageRowView: View {
+internal struct ChatMessageRowView: View {
     let bot: BotDTO
     let keyed: KeyedMessage
     let showTimestamp: Bool
@@ -920,72 +960,88 @@ private struct ChatMessageRowView: View {
     // MARK: - Assistant Bubble + Rich Cards (V2.11 Grouped Corners)
 
     private var assistantBubbleRow: some View {
-        let bubbleMaxWidth = min(availableWidth * 0.90, 560)
         let cardWidth = min(availableWidth * 0.94, 560)
         let topLeading: CGFloat = (groupPosition == .middle || groupPosition == .last) ? 6 : 18
         let bottomLeading: CGFloat = (groupPosition == .first || groupPosition == .middle) ? 6 : 18
+        let layout = AssistantBubbleLayoutPolicy.resolve(
+            message: message,
+            displayContent: keyed.displayContent,
+            availableWidth: availableWidth
+        )
 
         return VStack(alignment: .leading, spacing: 8) {
             let hasAttachments = !(message.attachments ?? []).isEmpty
             if !keyed.displayContent.isEmpty || message.replyToPreview != nil || hasAttachments {
-                HStack {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let quote = message.replyToPreview {
-                            quoteInsideBubble(
-                                quote,
-                                foreground: MonochromeTokens.inkSecondary,
-                                barColor: MonochromeTokens.hairlineDefault
-                            )
+                if layout.isPureTableCard {
+                    MarkdownMessageView(
+                        messageID: keyed.id,
+                        markdown: keyed.displayContent,
+                        isStreaming: message.status == .streaming,
+                        maxWidth: layout.markdownMaxWidth,
+                        textColor: MonochromeTokens.inkPrimaryUI,
+                        onQuoteReply: onQuoteReply
+                    )
+                    .frame(maxWidth: layout.markdownMaxWidth, alignment: .leading)
+                } else {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let quote = message.replyToPreview {
+                                quoteInsideBubble(
+                                    quote,
+                                    foreground: MonochromeTokens.inkSecondary,
+                                    barColor: MonochromeTokens.hairlineDefault
+                                )
+                            }
+                            if let attachments = message.attachments, !attachments.isEmpty {
+                                MessageAttachmentsView(
+                                    attachments: attachments,
+                                    isUserBubble: false,
+                                    foregroundColor: MonochromeTokens.inkPrimary,
+                                    apiClient: apiClient,
+                                    onOpenImageLightbox: onOpenImageLightbox
+                                )
+                            }
+                            if !keyed.displayContent.isEmpty {
+                                MarkdownMessageView(
+                                    messageID: keyed.id,
+                                    markdown: keyed.displayContent,
+                                    isStreaming: message.status == .streaming,
+                                    maxWidth: layout.markdownMaxWidth,
+                                    textColor: MonochromeTokens.inkPrimaryUI,
+                                    onQuoteReply: onQuoteReply
+                                )
+                            }
                         }
-                        if let attachments = message.attachments, !attachments.isEmpty {
-                            MessageAttachmentsView(
-                                attachments: attachments,
-                                isUserBubble: false,
-                                foregroundColor: MonochromeTokens.inkPrimary,
-                                apiClient: apiClient,
-                                onOpenImageLightbox: onOpenImageLightbox
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 10)
+                        .background(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: topLeading,
+                                bottomLeadingRadius: bottomLeading,
+                                bottomTrailingRadius: 18,
+                                topTrailingRadius: 18,
+                                style: .continuous
                             )
-                        }
-                        if !keyed.displayContent.isEmpty {
-                            MarkdownMessageView(
-                                messageID: keyed.id,
-                                markdown: keyed.displayContent,
-                                isStreaming: message.status == .streaming,
-                                maxWidth: max(140, bubbleMaxWidth - 26),
-                                textColor: MonochromeTokens.inkPrimaryUI,
+                            .fill(MonochromeTokens.assistantBubble)
+                        )
+                        .overlay(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: topLeading,
+                                bottomLeadingRadius: bottomLeading,
+                                bottomTrailingRadius: 18,
+                                topTrailingRadius: 18,
+                                style: .continuous
+                            )
+                            .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: MonochromeTokens.hairlineWidth)
+                        )
+                        .modifier(
+                            AssistantNonTextContextMenuModifier(
+                                isEnabled: keyed.displayContent.isEmpty,
                                 onQuoteReply: onQuoteReply
                             )
-                        }
+                        )
+                        Spacer(minLength: 16)
                     }
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 10)
-                    .background(
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: topLeading,
-                            bottomLeadingRadius: bottomLeading,
-                            bottomTrailingRadius: 18,
-                            topTrailingRadius: 18,
-                            style: .continuous
-                        )
-                        .fill(MonochromeTokens.assistantBubble)
-                    )
-                    .overlay(
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: topLeading,
-                            bottomLeadingRadius: bottomLeading,
-                            bottomTrailingRadius: 18,
-                            topTrailingRadius: 18,
-                            style: .continuous
-                        )
-                        .strokeBorder(MonochromeTokens.hairlineSubtle, lineWidth: MonochromeTokens.hairlineWidth)
-                    )
-                    .modifier(
-                        AssistantNonTextContextMenuModifier(
-                            isEnabled: keyed.displayContent.isEmpty,
-                            onQuoteReply: onQuoteReply
-                        )
-                    )
-                    Spacer(minLength: 16)
                 }
             }
 

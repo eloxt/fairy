@@ -36,6 +36,279 @@ public enum MarkdownBlockParser {
         }
         return true
     }
+
+    // MARK: - Pure Single Markdown Table Detection
+
+    /// Strictly determines whether `markdown` consists solely of a single standalone GFM table
+    /// (header row + delimiter row + 0 or more body rows) with no surrounding prose, headings,
+    /// lists, blockquotes, fenced code, HTML blocks, or multiple tables.
+    public static func isPureSingleMarkdownTable(_ markdown: String) -> Bool {
+        guard !markdown.isEmpty else { return false }
+
+        // 1. Normalize CRLF / CR -> LF and trim leading/trailing blank lines.
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+
+        guard let firstIndex = rawLines.firstIndex(where: { !isBlankLine($0) }),
+              let lastIndex = rawLines.lastIndex(where: { !isBlankLine($0) }) else {
+            return false
+        }
+
+        let lines = rawLines[firstIndex ... lastIndex]
+        // 2. Require at least 2 lines: header row + delimiter row (body rows >= 0).
+        guard lines.count >= 2 else { return false }
+
+        // CommonMark indented code block on line 0 (4+ leading spaces or leading tab) is not a table.
+        if hasIndentedCodePrefix(lines[firstIndex]) {
+            return false
+        }
+
+        // 3 & 4. Forbid internal blank lines and non-table block prefixes on every line.
+        for line in lines {
+            if isBlankLine(line) {
+                return false
+            }
+            if hasForbiddenNonTableBlockPrefix(line) {
+                return false
+            }
+        }
+
+        let headerIndex = lines.startIndex
+        let delimiterIndex = lines.index(after: headerIndex)
+
+        // 5. Valid header row (line 0).
+        guard let header = parseTableRowCells(lines[headerIndex]), !header.cells.isEmpty else {
+            return false
+        }
+        if header.cells.count == 1 && !header.hasExplicitOuterPipes {
+            return false
+        }
+
+        // 6. Valid delimiter row (line 1): exact column count match and every cell matches `^:?-{1,}:?$`.
+        guard let delimiter = parseTableRowCells(lines[delimiterIndex]),
+              delimiter.cells.count == header.cells.count else {
+            return false
+        }
+        if delimiter.cells.count == 1 && !delimiter.hasExplicitOuterPipes {
+            return false
+        }
+        for cell in delimiter.cells {
+            if !isValidTableDelimiterCell(cell) {
+                return false
+            }
+        }
+
+        // 7. Valid body rows (lines 2..<count): every body row must contain at least one unescaped `|`.
+        var bodyIndex = lines.index(after: delimiterIndex)
+        while bodyIndex < lines.endIndex {
+            if unescapedPipeIndices(in: lines[bodyIndex]).isEmpty {
+                return false
+            }
+            bodyIndex = lines.index(after: bodyIndex)
+        }
+
+        return true
+    }
+
+    private struct ParsedTableRow {
+        let cells: [Substring]
+        let hasExplicitOuterPipes: Bool
+    }
+
+    private static func isBlankLine(_ line: Substring) -> Bool {
+        line.allSatisfy { $0.isWhitespace }
+    }
+
+    private static func trimASCIIWhitespace(_ line: Substring) -> Substring {
+        var start = line.startIndex
+        while start < line.endIndex, line[start] == " " || line[start] == "\t" {
+            start = line.index(after: start)
+        }
+        var end = line.endIndex
+        while end > start {
+            let prev = line.index(before: end)
+            if line[prev] == " " || line[prev] == "\t" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return line[start ..< end]
+    }
+
+    private static func hasIndentedCodePrefix(_ line: Substring) -> Bool {
+        var columns = 0
+        for ch in line {
+            if ch == " " {
+                columns += 1
+            } else if ch == "\t" {
+                columns += 4
+            } else {
+                break
+            }
+            if columns >= 4 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasForbiddenNonTableBlockPrefix(_ line: Substring) -> Bool {
+        // Strip up to 3 leading spaces per CommonMark / GFM block-prefix rules.
+        var cursor = line.startIndex
+        var strippedSpaces = 0
+        while cursor < line.endIndex, strippedSpaces < 3, line[cursor] == " " {
+            cursor = line.index(after: cursor)
+            strippedSpaces += 1
+        }
+        let rest = line[cursor...]
+        guard let first = rest.first else { return false }
+
+        // Fenced code blocks: ``` or ~~~
+        if rest.hasPrefix("```") || rest.hasPrefix("~~~") {
+            return true
+        }
+
+        // ATX headings: 1..6 `#` followed by space, tab, or end-of-line.
+        if first == "#" {
+            var hashEnd = rest.startIndex
+            var hashCount = 0
+            while hashEnd < rest.endIndex, rest[hashEnd] == "#", hashCount < 7 {
+                hashEnd = rest.index(after: hashEnd)
+                hashCount += 1
+            }
+            if hashCount >= 1 && hashCount <= 6 {
+                if hashEnd == rest.endIndex || rest[hashEnd] == " " || rest[hashEnd] == "\t" {
+                    return true
+                }
+            }
+        }
+
+        // Blockquotes: `>`
+        if first == ">" {
+            return true
+        }
+
+        // Unordered list markers: `- `, `* `, `+ ` (space or tab)
+        if first == "-" || first == "*" || first == "+" {
+            let next = rest.index(after: rest.startIndex)
+            if next < rest.endIndex && (rest[next] == " " || rest[next] == "\t") {
+                return true
+            }
+        }
+
+        // Ordered list markers: `\d+[.)] ` (space or tab)
+        if first.isASCII && first.isNumber {
+            var idx = rest.startIndex
+            while idx < rest.endIndex, rest[idx].isASCII && rest[idx].isNumber {
+                idx = rest.index(after: idx)
+            }
+            if idx < rest.endIndex && (rest[idx] == "." || rest[idx] == ")") {
+                let afterPunct = rest.index(after: idx)
+                if afterPunct < rest.endIndex && (rest[afterPunct] == " " || rest[afterPunct] == "\t") {
+                    return true
+                }
+            }
+        }
+
+        // HTML block tags / comments: `<!--`, `<!`, `<?`, `<tag...`, `</tag...`
+        if first == "<" {
+            let next = rest.index(after: rest.startIndex)
+            if next < rest.endIndex {
+                let second = rest[next]
+                if second == "!" || second == "?" || second == "/" || (second.isASCII && second.isLetter) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private static func unescapedPipeIndices(in slice: Substring) -> [Substring.Index] {
+        var indices: [Substring.Index] = []
+        var consecutiveBackslashes = 0
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            let ch = slice[idx]
+            if ch == "\\" {
+                consecutiveBackslashes += 1
+            } else {
+                if ch == "|" && (consecutiveBackslashes % 2 == 0) {
+                    indices.append(idx)
+                }
+                consecutiveBackslashes = 0
+            }
+            idx = slice.index(after: idx)
+        }
+        return indices
+    }
+
+    private static func parseTableRowCells(_ line: Substring) -> ParsedTableRow? {
+        let trimmed = trimASCIIWhitespace(line)
+        guard !trimmed.isEmpty else { return nil }
+
+        let pipes = unescapedPipeIndices(in: trimmed)
+        guard !pipes.isEmpty else { return nil }
+
+        let firstIdx = trimmed.startIndex
+        let lastIdx = trimmed.index(before: trimmed.endIndex)
+        let hasLeadingPipe = pipes.first == firstIdx
+        let hasTrailingPipe = pipes.last == lastIdx && (pipes.count > 1 || !hasLeadingPipe)
+
+        // Single bare `|` has zero cells.
+        if pipes.count == 1 && hasLeadingPipe && trimmed.count == 1 {
+            return nil
+        }
+
+        var innerStart = firstIdx
+        var innerPipesStart = 0
+        if hasLeadingPipe {
+            innerStart = trimmed.index(after: firstIdx)
+            innerPipesStart = 1
+        }
+
+        var innerEnd = trimmed.endIndex
+        var innerPipesEnd = pipes.count
+        if hasTrailingPipe {
+            innerEnd = lastIdx
+            innerPipesEnd -= 1
+        }
+
+        guard innerStart <= innerEnd else { return nil }
+
+        var cells: [Substring] = []
+        var cursor = innerStart
+        if innerPipesStart < innerPipesEnd {
+            for pIdx in innerPipesStart ..< innerPipesEnd {
+                let pipePos = pipes[pIdx]
+                cells.append(trimmed[cursor ..< pipePos])
+                cursor = trimmed.index(after: pipePos)
+            }
+        }
+        cells.append(trimmed[cursor ..< innerEnd])
+
+        return ParsedTableRow(
+            cells: cells,
+            hasExplicitOuterPipes: hasLeadingPipe && hasTrailingPipe
+        )
+    }
+
+    private static func isValidTableDelimiterCell(_ rawCell: Substring) -> Bool {
+        let trimmed = trimASCIIWhitespace(rawCell)
+        guard !trimmed.isEmpty else { return false }
+        var slice = trimmed
+        if slice.first == ":" {
+            slice = slice.dropFirst()
+        }
+        if slice.last == ":" {
+            slice = slice.dropLast()
+        }
+        guard !slice.isEmpty else { return false }
+        return slice.allSatisfy { $0 == "-" }
+    }
 }
 
 // MARK: - StreamPacer (33ms Coalescing / Throttling)
