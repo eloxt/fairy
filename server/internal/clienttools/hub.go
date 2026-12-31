@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +30,7 @@ const (
 	DefaultHeartbeatInterval = 45 * time.Second
 	DefaultPresenceTTL       = 90 * time.Second
 	DefaultCallResultTTL     = 90 * time.Second // 60-120s finite TTL per OPS-2 / arch §5.4
+	DefaultBrowserEpochTTL   = 24 * time.Hour   // Finite TTL for cross-replica browser session_epoch tracking (Valkey noeviction safe)
 	DefaultProgressThrottle  = 250 * time.Millisecond
 	DefaultWSReadLimitBytes  = 4 << 20 // 4 MiB
 	DefaultOutboundQueueSize = 64
@@ -41,7 +44,10 @@ var (
 	ErrClientCanceled     = errors.New("client_tool_canceled")
 )
 
-var validInstanceIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var (
+	validInstanceIDRe = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	validSHA256HexRe  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 // ValidateInstanceID reports whether id conforms to the allowed client instance identifier syntax.
 func ValidateInstanceID(id string) bool {
@@ -117,10 +123,16 @@ type HubOptions struct {
 	ShutdownCtx       context.Context
 }
 
+type brokerCancelBrowserPayload struct {
+	Reason string `json:"reason,omitempty"`
+}
+
 type brokerCommand struct {
-	Kind   string                        `json:"kind"` // "invoke" | "cancel"
-	Invoke *protocol.WSToolInvokePayload `json:"invoke,omitempty"`
-	Cancel *protocol.WSToolCancelPayload `json:"cancel,omitempty"`
+	Kind          string                             `json:"kind"` // "invoke" | "cancel" | "cancel_browser" | "browser_qr"
+	Invoke        *protocol.WSToolInvokePayload      `json:"invoke,omitempty"`
+	Cancel        *protocol.WSToolCancelPayload      `json:"cancel,omitempty"`
+	CancelBrowser *brokerCancelBrowserPayload        `json:"cancel_browser,omitempty"`
+	BrowserQR     *protocol.WSBrowserQRRequestPayload `json:"browser_qr,omitempty"`
 }
 
 type brokerCallEvent struct {
@@ -128,6 +140,13 @@ type brokerCallEvent struct {
 	Progress *protocol.WSToolProgressPayload `json:"progress,omitempty"`
 	Result   *protocol.WSToolResultPayload   `json:"result,omitempty"`
 }
+
+type localQRWaiter struct {
+	ch chan protocol.WSBrowserQRResponsePayload
+}
+
+// BrowserSessionEventHandler receives real-time desktop browser handoff bar / epoch events.
+type BrowserSessionEventHandler func(ctx context.Context, userID, instanceID string, evt protocol.WSBrowserSessionEventPayload)
 
 type localWaiter struct {
 	ch               chan protocol.WSToolResultPayload
@@ -152,6 +171,8 @@ type clientConn struct {
 	lastSeenAt      time.Time
 	capabilities    protocol.ClientCapabilitiesDTO
 	remoteCalls     map[string]struct{} // callIDs dispatched via local or cross-replica RPC
+	remoteCallTools map[string]string   // callID -> toolName for targeted browser cancellation
+	remoteQRCalls   map[string]struct{} // ephemeral QR request IDs dispatched via local or cross-replica RPC
 	presenceMu      sync.Mutex
 	lastPresenceRaw []byte
 }
@@ -203,12 +224,15 @@ type Hub struct {
 	callResultTTL     time.Duration
 	progressThrottle  time.Duration
 
-	mu          sync.RWMutex
-	conns       map[string]*clientConn // key: userID + ":" + instanceID
-	waiters     map[string]*localWaiter
-	closed      bool
-	shutdownCtx context.Context
-	shutdownFn  context.CancelFunc
+	mu                    sync.RWMutex
+	conns                 map[string]*clientConn // key: userID + ":" + instanceID
+	waiters               map[string]*localWaiter
+	qrWaiters             map[string]*localQRWaiter
+	browserEpochs         map[string]int // key: userID + ":" + instanceID -> latest monotonic session_epoch
+	onBrowserSessionEvent BrowserSessionEventHandler
+	closed                bool
+	shutdownCtx           context.Context
+	shutdownFn            context.CancelFunc
 }
 
 func NewHub(authSvc *auth.Service, bus realtime.RealtimeBus, cache realtime.StateCache, opts HubOptions) *Hub {
@@ -259,6 +283,8 @@ func NewHub(authSvc *auth.Service, bus realtime.RealtimeBus, cache realtime.Stat
 		progressThrottle:  progressThrottle,
 		conns:             make(map[string]*clientConn),
 		waiters:           make(map[string]*localWaiter),
+		qrWaiters:         make(map[string]*localQRWaiter),
+		browserEpochs:     make(map[string]int),
 		shutdownCtx:       sCtx,
 		shutdownFn:        sCancel,
 	}
@@ -291,6 +317,11 @@ func CallResultCacheKey(callID string) string {
 	return fmt.Sprintf("fairy:client:call:%s:res", callID)
 }
 
+// BrowserEpochCacheKey returns the finite-TTL StateCache key tracking monotonic browser session_epoch.
+func BrowserEpochCacheKey(userID, instanceID string) string {
+	return fmt.Sprintf("fairy:client:browser_epoch:%s:%s", userID, instanceID)
+}
+
 func scopedCallKey(userID, instanceID, callID string) string {
 	return userID + ":" + instanceID + ":" + callID
 }
@@ -307,7 +338,200 @@ func callEventsChannel(userID, instanceID, callID string) string {
 	return fmt.Sprintf("fairy:client:call:%s:%s:%s:events", userID, instanceID, callID)
 }
 
-// RegisterRoutes mounts GET /v1/client-tools/ws on mux.
+func qrEventsChannel(userID, instanceID, requestID string) string {
+	return fmt.Sprintf("fairy:client:qr:%s:%s:%s:res", userID, instanceID, requestID)
+}
+
+// GetBrowserSessionEpoch returns the latest tracked monotonic browser session epoch for (userID, clientInstanceID),
+// checking both local memory and the cross-replica finite-TTL StateCache.
+func (h *Hub) GetBrowserSessionEpoch(userID, clientInstanceID string) int {
+	if h == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
+		return 0
+	}
+	uid := strings.TrimSpace(userID)
+	iid := strings.TrimSpace(clientInstanceID)
+	key := connMapKey(uid, iid)
+	h.mu.RLock()
+	ep := h.browserEpochs[key]
+	h.mu.RUnlock()
+
+	if h.cache != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		raw, ok, err := h.cache.GetKV(ctx, BrowserEpochCacheKey(uid, iid))
+		cancel()
+		if err == nil && ok {
+			if cached, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil && cached > ep {
+				ep = cached
+			}
+		}
+	}
+	return ep
+}
+
+// UpdateBrowserSessionEpoch monotonically advances the tracked browser session epoch for (userID, clientInstanceID)
+// in local memory and in the cross-replica finite-TTL StateCache.
+func (h *Hub) UpdateBrowserSessionEpoch(userID, clientInstanceID string, epoch int) int {
+	if h == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
+		return 0
+	}
+	if epoch <= 0 {
+		return h.GetBrowserSessionEpoch(userID, clientInstanceID)
+	}
+	uid := strings.TrimSpace(userID)
+	iid := strings.TrimSpace(clientInstanceID)
+	key := connMapKey(uid, iid)
+	h.mu.Lock()
+	cur := h.browserEpochs[key]
+	if epoch > cur {
+		h.browserEpochs[key] = epoch
+		cur = epoch
+	}
+	h.mu.Unlock()
+
+	if h.cache != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		cached := 0
+		if raw, ok, err := h.cache.GetKV(ctx, BrowserEpochCacheKey(uid, iid)); err == nil && ok {
+			if parsed, convErr := strconv.Atoi(strings.TrimSpace(string(raw))); convErr == nil {
+				cached = parsed
+			}
+		}
+		if cur > cached {
+			_ = h.cache.SetKV(ctx, BrowserEpochCacheKey(uid, iid), []byte(strconv.Itoa(cur)), DefaultBrowserEpochTTL)
+		} else if cached > cur {
+			cur = cached
+			h.mu.Lock()
+			if cached > h.browserEpochs[key] {
+				h.browserEpochs[key] = cached
+			}
+			h.mu.Unlock()
+		}
+		cancel()
+	}
+	return cur
+}
+
+// CancelInFlightBrowserTools cancels every in-flight browser_* tool call on (userID, clientInstanceID),
+// sending tool_cancel over WS and unblocking any waiting InvokeTool with EPOCH_STALE.
+func (h *Hub) CancelInFlightBrowserTools(ctx context.Context, userID, clientInstanceID, reason string) int {
+	if h == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
+		return 0
+	}
+	userID = strings.TrimSpace(userID)
+	clientInstanceID = strings.TrimSpace(clientInstanceID)
+	if strings.TrimSpace(reason) == "" {
+		reason = "human_takeover"
+	}
+
+	h.mu.RLock()
+	localCC := h.conns[connMapKey(userID, clientInstanceID)]
+	h.mu.RUnlock()
+	if localCC != nil {
+		return h.cancelLocalBrowserCalls(ctx, localCC, reason)
+	}
+	if h.bus != nil {
+		if raw, err := json.Marshal(brokerCommand{
+			Kind:          "cancel_browser",
+			CancelBrowser: &brokerCancelBrowserPayload{Reason: reason},
+		}); err == nil {
+			_ = h.bus.Publish(ctx, instanceCmdChannel(userID, clientInstanceID), raw)
+		}
+	}
+	return 0
+}
+
+func (h *Hub) cancelLocalBrowserCalls(ctx context.Context, cc *clientConn, reason string) int {
+	if cc == nil {
+		return 0
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "human_takeover"
+	}
+	type targetCall struct {
+		callID   string
+		toolName string
+	}
+	cc.mu.Lock()
+	targets := make([]targetCall, 0)
+	for callID, toolName := range cc.remoteCallTools {
+		if IsBrowserTool(toolName) {
+			targets = append(targets, targetCall{callID: callID, toolName: toolName})
+			delete(cc.remoteCallTools, callID)
+			delete(cc.remoteCalls, callID)
+		}
+	}
+	cc.mu.Unlock()
+
+	for _, t := range targets {
+		_ = h.sendEnvelope(cc, protocol.WSMsgToolCancel, t.callID, protocol.WSToolCancelPayload{
+			CallID: t.callID,
+			Reason: reason,
+		})
+		h.deliverToolResult(ctx, cc.userID, cc.instanceID, protocol.WSToolResultPayload{
+			CallID:       t.callID,
+			ToolName:     t.toolName,
+			OK:           false,
+			ErrorCode:    "EPOCH_STALE",
+			ErrorMessage: "Browser session epoch changed due to human takeover; in-flight action canceled.",
+		})
+	}
+	return len(targets)
+}
+
+func extractSessionEpochFromArgs(raw json.RawMessage) *int {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return nil
+	}
+	v, ok := obj["session_epoch"]
+	if !ok || v == nil {
+		return nil
+	}
+	switch n := v.(type) {
+	case float64:
+		ep := int(n)
+		return &ep
+	case int:
+		ep := n
+		return &ep
+	}
+	return nil
+}
+
+func injectSessionEpochIntoArgs(raw json.RawMessage, epoch int) json.RawMessage {
+	if epoch <= 0 {
+		return raw
+	}
+	var obj map[string]any
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		obj = make(map[string]any, 1)
+	} else if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw
+	}
+	obj["session_epoch"] = epoch
+	b, err := json.Marshal(obj)
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
+// SetBrowserSessionEventHandler registers a callback invoked when a connected desktop
+// emits a browser_session_event (epoch_bumped, human_resumed, human_cancelled).
+func (h *Hub) SetBrowserSessionEventHandler(fn BrowserSessionEventHandler) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.onBrowserSessionEvent = fn
+	h.mu.Unlock()
+}
+
+// RegisterRoutes mounts GET /v1/client-tools/ws, GET /v1/client-tools/devices,
+// and GET /v1/client-tools/browser-runtime-config on mux.
 func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
 	// Wrap query-token rejection BEFORE Authenticate so query tokens are always refused explicitly.
 	wsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -322,6 +546,63 @@ func (h *Hub) RegisterRoutes(mux *http.ServeMux) {
 	})
 	mux.Handle("GET /v1/client-tools/ws", wsHandler)
 	mux.Handle("GET /v1/client-tools/devices", h.authSvc.Authenticate(false, http.HandlerFunc(h.handleListDevices)))
+	mux.Handle("GET /v1/client-tools/browser-runtime-config", h.authSvc.Authenticate(false, http.HandlerFunc(h.handleBrowserRuntimeConfig)))
+}
+
+const (
+	defaultBrowserRuntimeVersion     = "135.0.7049.84"
+	defaultBrowserRuntimeMirrorBase  = "https://storage.googleapis.com/chrome-for-testing-public"
+	defaultBrowserRuntimeManifestURL = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"
+)
+
+func sanitizeHTTPSRuntimeURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil || u == nil {
+		return ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(u.Scheme), "https") || strings.TrimSpace(u.Host) == "" || u.User != nil {
+		return ""
+	}
+	return u.String()
+}
+
+func sanitizeLowerSHA256Hex(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !validSHA256HexRe.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+func (h *Hub) handleBrowserRuntimeConfig(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok || strings.TrimSpace(p.UserID) == "" {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "unauthorized"))
+		return
+	}
+	mirrorBase := strings.TrimRight(sanitizeHTTPSRuntimeURL(os.Getenv("FAIRY_BROWSER_RUNTIME_MIRROR_BASE_URL")), "/")
+	version := strings.TrimSpace(os.Getenv("FAIRY_BROWSER_RUNTIME_VERSION"))
+	if version == "" {
+		version = defaultBrowserRuntimeVersion
+	}
+	manifestURL := sanitizeHTTPSRuntimeURL(os.Getenv("FAIRY_BROWSER_RUNTIME_MANIFEST_URL"))
+	if manifestURL == "" {
+		manifestURL = defaultBrowserRuntimeManifestURL
+	}
+	shaMacArm64 := sanitizeLowerSHA256Hex(os.Getenv("FAIRY_CFT_SHA256_MAC_ARM64"))
+	shaMacX64 := sanitizeLowerSHA256Hex(os.Getenv("FAIRY_CFT_SHA256_MAC_X64"))
+	httpx.WriteOK(w, http.StatusOK, protocol.BrowserRuntimeConfigDTO{
+		Version:         version,
+		MirrorBaseURL:   mirrorBase,
+		OfficialBaseURL: defaultBrowserRuntimeMirrorBase,
+		ManifestURL:     manifestURL,
+		SHA256MacArm64:  shaMacArm64,
+		SHA256MacX64:    shaMacX64,
+	})
 }
 
 func (h *Hub) handleListDevices(w http.ResponseWriter, r *http.Request) {
@@ -351,6 +632,8 @@ func SanitizeCapabilities(in protocol.ClientCapabilitiesDTO, instanceID string) 
 	out.DeviceName = sanitizeDeviceNameRaw(in.DeviceName)
 	out.PermissionMode = in.PermissionMode.Normalize()
 	out.AppVersion = truncateRunes(strings.TrimSpace(in.AppVersion), 32)
+	out.BrowserEngine = protocol.SanitizeBrowserEngine(in.BrowserEngine)
+	out.BrowserMode = protocol.SanitizeBrowserMode(in.BrowserMode)
 	switch strings.ToLower(strings.TrimSpace(in.Platform)) {
 	case "macos", "darwin":
 		out.Platform = "macos"
@@ -497,7 +780,9 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 			PermissionMode:       protocol.ClientPermissionTiered,
 			ConfirmHighRiskShell: true,
 		}, instanceID),
-		remoteCalls: make(map[string]struct{}),
+		remoteCalls:     make(map[string]struct{}),
+		remoteCallTools: make(map[string]string),
+		remoteQRCalls:   make(map[string]struct{}),
 	}
 
 	h.registerConn(cc)
@@ -648,7 +933,14 @@ func (h *Hub) registerConn(cc *clientConn) {
 	h.mu.Lock()
 	prev := h.conns[key]
 	h.conns[key] = cc
+	// Fresh desktop connection resets its local browser session_epoch to 1; clear stale server-tracked epoch.
+	delete(h.browserEpochs, key)
 	h.mu.Unlock()
+	if h.cache != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = h.cache.DeleteKV(ctx, BrowserEpochCacheKey(cc.userID, cc.instanceID))
+		cancel()
+	}
 	if prev != nil && prev.id != cc.id {
 		prev.closeOnce.Do(func() { close(prev.doneCh) })
 		// P2-7: close replaced connection asynchronously with short timeout so half-open TCP
@@ -665,6 +957,7 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 	h.mu.Lock()
 	if cur, ok := h.conns[key]; ok && cur.id == cc.id {
 		delete(h.conns, key)
+		delete(h.browserEpochs, key)
 		isCurrent = true
 	}
 	// Collect any active remote calls on this connection to fail immediately.
@@ -674,6 +967,12 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 		remoteCallIDs = append(remoteCallIDs, callID)
 	}
 	cc.remoteCalls = make(map[string]struct{})
+	cc.remoteCallTools = make(map[string]string)
+	remoteQRIDs := make([]string, 0, len(cc.remoteQRCalls))
+	for reqID := range cc.remoteQRCalls {
+		remoteQRIDs = append(remoteQRIDs, reqID)
+	}
+	cc.remoteQRCalls = make(map[string]struct{})
 	cc.mu.Unlock()
 	h.mu.Unlock()
 
@@ -688,7 +987,12 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 			deleted, delErr := h.cache.CompareAndDeleteKV(ctx, PresenceCacheKey(cc.userID, cc.instanceID), expectedRaw)
 			if delErr == nil && deleted {
 				_ = h.cache.RemoveSetMember(ctx, UserPresenceIndexKey(cc.userID), cc.instanceID)
+				_ = h.cache.DeleteKV(ctx, BrowserEpochCacheKey(cc.userID, cc.instanceID))
 			}
+			cancel()
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = h.cache.DeleteKV(ctx, BrowserEpochCacheKey(cc.userID, cc.instanceID))
 			cancel()
 		}
 	}
@@ -704,6 +1008,14 @@ func (h *Hub) unregisterConn(cc *clientConn) {
 	for _, callID := range remoteCallIDs {
 		h.deliverToolResult(context.Background(), cc.userID, cc.instanceID, protocol.WSToolResultPayload{
 			CallID:       callID,
+			OK:           false,
+			ErrorCode:    "client_disconnected",
+			ErrorMessage: disconnectMsg,
+		})
+	}
+	for _, reqID := range remoteQRIDs {
+		h.deliverBrowserQRResponse(context.Background(), cc.userID, cc.instanceID, protocol.WSBrowserQRResponsePayload{
+			RequestID:    reqID,
 			OK:           false,
 			ErrorCode:    "client_disconnected",
 			ErrorMessage: disconnectMsg,
@@ -845,12 +1157,57 @@ func (h *Hub) handleClientFrame(ctx context.Context, cc *clientConn, raw []byte)
 		_, owned := cc.remoteCalls[res.CallID]
 		if owned {
 			delete(cc.remoteCalls, res.CallID)
+			delete(cc.remoteCallTools, res.CallID)
 		}
 		cc.mu.Unlock()
 		if !owned {
 			return
 		}
 		h.deliverToolResult(ctx, cc.userID, cc.instanceID, res)
+
+	case protocol.WSMsgBrowserSessionEvent:
+		var evt protocol.WSBrowserSessionEventPayload
+		if err := json.Unmarshal(env.Payload, &evt); err != nil {
+			return
+		}
+		if evt.SessionEpoch > 0 {
+			h.UpdateBrowserSessionEpoch(cc.userID, cc.instanceID, evt.SessionEpoch)
+		}
+		if strings.EqualFold(strings.TrimSpace(evt.Action), protocol.BrowserSessionActionEpochBumped) {
+			h.cancelLocalBrowserCalls(ctx, cc, "human_takeover")
+		}
+		h.mu.RLock()
+		handler := h.onBrowserSessionEvent
+		h.mu.RUnlock()
+		if handler != nil {
+			go func(userID, instID string, payload protocol.WSBrowserSessionEventPayload) {
+				evtCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				handler(evtCtx, userID, instID, payload)
+			}(cc.userID, cc.instanceID, evt)
+		}
+
+	case protocol.WSMsgBrowserQRResponse:
+		var qrRes protocol.WSBrowserQRResponsePayload
+		if err := json.Unmarshal(env.Payload, &qrRes); err != nil {
+			return
+		}
+		if qrRes.RequestID == "" {
+			qrRes.RequestID = env.CallID
+		}
+		if qrRes.RequestID == "" {
+			return
+		}
+		cc.mu.Lock()
+		_, owned := cc.remoteQRCalls[qrRes.RequestID]
+		if owned {
+			delete(cc.remoteQRCalls, qrRes.RequestID)
+		}
+		cc.mu.Unlock()
+		if !owned {
+			return
+		}
+		h.deliverBrowserQRResponse(ctx, cc.userID, cc.instanceID, qrRes)
 	}
 }
 
@@ -888,10 +1245,12 @@ func (h *Hub) handleBrokerCommand(ctx context.Context, cc *clientConn, raw []byt
 		}
 		cc.mu.Lock()
 		cc.remoteCalls[cmd.Invoke.CallID] = struct{}{}
+		cc.remoteCallTools[cmd.Invoke.CallID] = cmd.Invoke.ToolName
 		cc.mu.Unlock()
 		if err := h.sendEnvelope(cc, protocol.WSMsgToolInvoke, cmd.Invoke.CallID, cmd.Invoke); err != nil {
 			cc.mu.Lock()
 			delete(cc.remoteCalls, cmd.Invoke.CallID)
+			delete(cc.remoteCallTools, cmd.Invoke.CallID)
 			cc.mu.Unlock()
 			h.deliverToolResult(ctx, cc.userID, cc.instanceID, protocol.WSToolResultPayload{
 				CallID:       cmd.Invoke.CallID,
@@ -908,8 +1267,179 @@ func (h *Hub) handleBrokerCommand(ctx context.Context, cc *clientConn, raw []byt
 		}
 		cc.mu.Lock()
 		delete(cc.remoteCalls, cmd.Cancel.CallID)
+		delete(cc.remoteCallTools, cmd.Cancel.CallID)
 		cc.mu.Unlock()
 		_ = h.sendEnvelope(cc, protocol.WSMsgToolCancel, cmd.Cancel.CallID, cmd.Cancel)
+	case "cancel_browser":
+		reason := "human_takeover"
+		if cmd.CancelBrowser != nil && strings.TrimSpace(cmd.CancelBrowser.Reason) != "" {
+			reason = cmd.CancelBrowser.Reason
+		}
+		h.cancelLocalBrowserCalls(ctx, cc, reason)
+	case "browser_qr":
+		if cmd.BrowserQR == nil || cmd.BrowserQR.RequestID == "" {
+			return
+		}
+		cc.mu.Lock()
+		cc.remoteQRCalls[cmd.BrowserQR.RequestID] = struct{}{}
+		cc.mu.Unlock()
+		if err := h.sendEnvelope(cc, protocol.WSMsgBrowserQRRequest, cmd.BrowserQR.RequestID, cmd.BrowserQR); err != nil {
+			cc.mu.Lock()
+			delete(cc.remoteQRCalls, cmd.BrowserQR.RequestID)
+			cc.mu.Unlock()
+			h.deliverBrowserQRResponse(ctx, cc.userID, cc.instanceID, protocol.WSBrowserQRResponsePayload{
+				RequestID:    cmd.BrowserQR.RequestID,
+				HandoffID:    cmd.BrowserQR.HandoffID,
+				OK:           false,
+				ErrorCode:    err.Error(),
+				ErrorMessage: "failed to dispatch QR screenshot request to desktop client",
+			})
+		}
+	}
+}
+
+// deliverBrowserQRResponse forwards an ephemeral QR screenshot strictly in-memory or over Pub/Sub.
+// It NEVER writes QR image bytes into StateCache/Redis or any persistent storage.
+func (h *Hub) deliverBrowserQRResponse(ctx context.Context, userID, instanceID string, res protocol.WSBrowserQRResponsePayload) {
+	key := scopedCallKey(userID, instanceID, res.RequestID)
+	h.mu.RLock()
+	w := h.qrWaiters[key]
+	h.mu.RUnlock()
+	if w != nil {
+		select {
+		case w.ch <- res:
+		default:
+		}
+		return
+	}
+	if h.bus != nil && res.RequestID != "" {
+		if raw, err := json.Marshal(res); err == nil {
+			_ = h.bus.Publish(ctx, qrEventsChannel(userID, instanceID, res.RequestID), raw)
+		}
+	}
+}
+
+// RequestBrowserQR asks the bound desktop client for a fresh ephemeral login QR screenshot.
+// Zero-persistence contract: QR bytes are streamed strictly in memory and never cached or stored.
+func (h *Hub) RequestBrowserQR(
+	ctx context.Context,
+	userID, clientInstanceID string,
+	req protocol.WSBrowserQRRequestPayload,
+	timeout time.Duration,
+) (protocol.WSBrowserQRResponsePayload, error) {
+	if strings.TrimSpace(userID) == "" || strings.TrimSpace(clientInstanceID) == "" {
+		return protocol.WSBrowserQRResponsePayload{}, ErrClientOffline
+	}
+	if strings.TrimSpace(req.RequestID) == "" {
+		req.RequestID = "qr_" + uuid.NewString()
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	if req.TimeoutMs <= 0 {
+		req.TimeoutMs = int(timeout.Milliseconds())
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Local fast path
+	h.mu.RLock()
+	localCC := h.conns[connMapKey(userID, clientInstanceID)]
+	h.mu.RUnlock()
+
+	if localCC != nil {
+		waitKey := scopedCallKey(userID, clientInstanceID, req.RequestID)
+		w := &localQRWaiter{ch: make(chan protocol.WSBrowserQRResponsePayload, 1)}
+		h.mu.Lock()
+		h.qrWaiters[waitKey] = w
+		h.mu.Unlock()
+		defer func() {
+			h.mu.Lock()
+			delete(h.qrWaiters, waitKey)
+			h.mu.Unlock()
+		}()
+
+		localCC.mu.Lock()
+		localCC.remoteQRCalls[req.RequestID] = struct{}{}
+		localCC.mu.Unlock()
+		defer func() {
+			localCC.mu.Lock()
+			delete(localCC.remoteQRCalls, req.RequestID)
+			localCC.mu.Unlock()
+		}()
+
+		if err := h.sendEnvelope(localCC, protocol.WSMsgBrowserQRRequest, req.RequestID, req); err != nil {
+			return protocol.WSBrowserQRResponsePayload{}, err
+		}
+
+		select {
+		case res := <-w.ch:
+			if !res.OK && res.ErrorCode == "client_disconnected" {
+				return res, ErrClientDisconnected
+			}
+			return res, nil
+		case <-localCC.doneCh:
+			return protocol.WSBrowserQRResponsePayload{
+				RequestID:    req.RequestID,
+				HandoffID:    req.HandoffID,
+				OK:           false,
+				ErrorCode:    "client_disconnected",
+				ErrorMessage: "desktop client disconnected",
+			}, ErrClientDisconnected
+		case <-callCtx.Done():
+			if ctx.Err() != nil {
+				return protocol.WSBrowserQRResponsePayload{}, ErrClientCanceled
+			}
+			return protocol.WSBrowserQRResponsePayload{}, ErrClientTimeout
+		}
+	}
+
+	// Cross-replica routing via RealtimeBus Pub/Sub (zero StateCache persistence).
+	presence, err := h.GetPresence(callCtx, userID, clientInstanceID)
+	if err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+	if presence == nil || h.bus == nil {
+		return protocol.WSBrowserQRResponsePayload{}, ErrClientOffline
+	}
+
+	evtSub, err := h.bus.Subscribe(callCtx, qrEventsChannel(userID, clientInstanceID, req.RequestID))
+	if err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+	defer evtSub.Close()
+	evtCh := evtSub.Messages()
+
+	cmdRaw, err := json.Marshal(brokerCommand{
+		Kind:      "browser_qr",
+		BrowserQR: &req,
+	})
+	if err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+	if err := h.bus.Publish(callCtx, instanceCmdChannel(userID, clientInstanceID), cmdRaw); err != nil {
+		return protocol.WSBrowserQRResponsePayload{}, err
+	}
+
+	select {
+	case raw, ok := <-evtCh:
+		if !ok {
+			return protocol.WSBrowserQRResponsePayload{}, ErrClientDisconnected
+		}
+		var res protocol.WSBrowserQRResponsePayload
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return protocol.WSBrowserQRResponsePayload{}, err
+		}
+		if !res.OK && res.ErrorCode == "client_disconnected" {
+			return res, ErrClientDisconnected
+		}
+		return res, nil
+	case <-callCtx.Done():
+		if ctx.Err() != nil {
+			return protocol.WSBrowserQRResponsePayload{}, ErrClientCanceled
+		}
+		return protocol.WSBrowserQRResponsePayload{}, ErrClientTimeout
 	}
 }
 
@@ -1076,9 +1606,13 @@ func (h *Hub) ListUserDevices(ctx context.Context, userID string) ([]protocol.Cl
 				ClipboardRead:   caps.ClipboardRead,
 				ClipboardWrite:  caps.ClipboardWrite,
 				OpenResource:    caps.OpenResource,
-				FileRead:        caps.FileRead,
-				FileWrite:       caps.FileWrite,
-				ShellExec:       caps.ShellExec,
+				FileRead:                caps.FileRead,
+				FileWrite:               caps.FileWrite,
+				ShellExec:               caps.ShellExec,
+				BrowserAutomation:       caps.BrowserAutomation,
+				BrowserEngine:           caps.BrowserEngine,
+				BrowserMode:             caps.BrowserMode,
+				BrowserRuntimeInstalled: caps.BrowserRuntimeInstalled,
 			},
 		})
 	}
@@ -1112,6 +1646,19 @@ func (h *Hub) InvokeTool(
 	if req.TimeoutMs <= 0 {
 		req.TimeoutMs = int(timeout.Milliseconds())
 	}
+	if IsBrowserTool(req.ToolName) {
+		// Only backfill tracked epoch when the caller omitted session_epoch; NEVER overwrite an explicit
+		// smaller session_epoch upward so client-side EPOCH_STALE fencing remains intact.
+		if req.SessionEpoch == nil && extractSessionEpochFromArgs(req.Arguments) == nil {
+			if tracked := h.GetBrowserSessionEpoch(userID, clientInstanceID); tracked > 0 {
+				ep := tracked
+				req.SessionEpoch = &ep
+			}
+		}
+		if req.SessionEpoch != nil && *req.SessionEpoch > 0 {
+			req.Arguments = injectSessionEpochIntoArgs(req.Arguments, *req.SessionEpoch)
+		}
+	}
 
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -1138,10 +1685,12 @@ func (h *Hub) InvokeTool(
 
 		localCC.mu.Lock()
 		localCC.remoteCalls[req.CallID] = struct{}{}
+		localCC.remoteCallTools[req.CallID] = req.ToolName
 		localCC.mu.Unlock()
 		defer func() {
 			localCC.mu.Lock()
 			delete(localCC.remoteCalls, req.CallID)
+			delete(localCC.remoteCallTools, req.CallID)
 			localCC.mu.Unlock()
 		}()
 

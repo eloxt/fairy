@@ -470,7 +470,8 @@ func (t *turnBubbleTracker) finalizeDanglingCarrier(ctx context.Context, lastBub
 	}
 	appMap, _ := t.svc.store.ListToolApprovalsByMessageIDs(ctx, t.userID, []string{latest.ID})
 	qMap, _ := t.svc.store.ListToolQuestionsByMessageIDs(ctx, t.userID, []string{latest.ID})
-	hasCards := len(appMap[latest.ID]) > 0 || len(qMap[latest.ID]) > 0
+	bhMap, _ := t.svc.store.ListBrowserHandoffsByMessageIDs(ctx, t.userID, []string{latest.ID})
+	hasCards := len(appMap[latest.ID]) > 0 || len(qMap[latest.ID]) > 0 || len(bhMap[latest.ID]) > 0
 	if !hasCards && lastBubble != nil && lastBubble.ID != latest.ID && strings.TrimSpace(latest.Content) == "" {
 		if len(lastBubble.UIBlocks) == 0 && len(latest.UIBlocks) > 0 {
 			lastBubble.UIBlocks = latest.UIBlocks
@@ -534,9 +535,11 @@ func (t *turnBubbleTracker) cleanupEmptyCarrier(ctx context.Context) (string, bo
 	}
 	appMap, appErr := t.svc.store.ListToolApprovalsByMessageIDs(ctx, t.userID, []string{latest.ID})
 	qMap, qErr := t.svc.store.ListToolQuestionsByMessageIDs(ctx, t.userID, []string{latest.ID})
-	if appErr != nil || qErr != nil ||
+	bhMap, bhErr := t.svc.store.ListBrowserHandoffsByMessageIDs(ctx, t.userID, []string{latest.ID})
+	if appErr != nil || qErr != nil || bhErr != nil ||
 		len(appMap[latest.ID]) > 0 ||
 		len(qMap[latest.ID]) > 0 ||
+		len(bhMap[latest.ID]) > 0 ||
 		len(latest.UIBlocks) > 0 ||
 		len(latest.TodoItems) > 0 ||
 		hasReceiptToolTraces(latest.ToolTraces) ||

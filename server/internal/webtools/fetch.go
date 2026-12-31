@@ -31,6 +31,16 @@ var (
 	ErrUnsupportedContentType = errors.New("unsupported content type for web_fetch")
 )
 
+// HTTPStatusError wraps a non-2xx HTTP status from web_fetch while preserving the exact error text.
+type HTTPStatusError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *HTTPStatusError) Error() string {
+	return e.Message
+}
+
 type FetchOutput struct {
 	URL         string `json:"url"`
 	FinalURL    string `json:"final_url"`
@@ -38,6 +48,7 @@ type FetchOutput struct {
 	ContentType string `json:"content_type"`
 	Content     string `json:"content"`
 	Truncated   bool   `json:"truncated,omitempty"`
+	SPADetected bool   `json:"spa_detected,omitempty"`
 	BytesRead   int    `json:"bytes_read"`
 	LatencyMs   int64  `json:"latency_ms"`
 }
@@ -84,13 +95,25 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		switch resp.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
-			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d (target site blocked automated fetching, enabled bot protection, or requires login; try web_search for other public sources or ask the user to share the page content)", resp.StatusCode)
+			return FetchOutput{}, &HTTPStatusError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("web_fetch returned HTTP %d (target site blocked automated fetching, enabled bot protection, or requires login; try web_search for other public sources or ask the user to share the page content)", resp.StatusCode),
+			}
 		case http.StatusTooManyRequests:
-			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 429 (rate-limited by target site; retry later or use web_search for alternative public sources)")
+			return FetchOutput{}, &HTTPStatusError{
+				StatusCode: resp.StatusCode,
+				Message:    "web_fetch returned HTTP 429 (rate-limited by target site; retry later or use web_search for alternative public sources)",
+			}
 		case http.StatusServiceUnavailable:
-			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP 503 (target site is temporarily unavailable or behind a verification challenge; try web_search for alternative sources)")
+			return FetchOutput{}, &HTTPStatusError{
+				StatusCode: resp.StatusCode,
+				Message:    "web_fetch returned HTTP 503 (target site is temporarily unavailable or behind a verification challenge; try web_search for alternative sources)",
+			}
 		default:
-			return FetchOutput{}, fmt.Errorf("web_fetch returned HTTP %d", resp.StatusCode)
+			return FetchOutput{}, &HTTPStatusError{
+				StatusCode: resp.StatusCode,
+				Message:    fmt.Sprintf("web_fetch returned HTTP %d", resp.StatusCode),
+			}
 		}
 	}
 
@@ -115,11 +138,13 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	}
 
 	var title, text string
+	spaDetected := false
 	isHTML := mediaType == "" || mediaType == "text/html" || mediaType == "application/xhtml+xml"
 	switch {
 	case isHTML:
 		title, text = ExtractHTMLToMarkdown(rawBody, finalURL)
 		if len(rawBody) > 2048 && utf8.RuneCountInString(strings.TrimSpace(text)) < 80 {
+			spaDetected = true
 			spaNotice := "[Note: Very little readable text was extracted from this page; it may be a JavaScript-rendered SPA or require login. Consider using web_search for public alternatives or asking the user to paste the page content.]"
 			if strings.TrimSpace(text) == "" {
 				text = spaNotice
@@ -170,6 +195,7 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 		ContentType: mediaType,
 		Content:     wrapped.String(),
 		Truncated:   truncated,
+		SPADetected: spaDetected,
 		BytesRead:   len(rawBody),
 		LatencyMs:   time.Since(start).Milliseconds(),
 	}, nil

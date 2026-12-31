@@ -15,6 +15,7 @@ public final class WindowRegistry {
     public let mainWindowController: MainWindowController
     public let shortcutCoordinator: ShortcutCoordinator
     public let permissionsStore: LocalPermissionsStore
+    public let browserRuntimeManager: BrowserRuntimeManager
     public let updateCoordinator: UpdateCoordinator
 
     public private(set) var popoutWindowsByBotID: [String: PopoutBotWindowController] = [:]
@@ -40,6 +41,7 @@ public final class WindowRegistry {
         mainWindowController: MainWindowController? = nil,
         shortcutCoordinator: ShortcutCoordinator = .shared,
         permissionsStore: LocalPermissionsStore? = nil,
+        browserRuntimeManager: BrowserRuntimeManager? = nil,
         updateCoordinator: UpdateCoordinator? = nil,
         contextProbeService: ContextProbeService = ContextProbeService(),
         screenCaptureService: ScreenCaptureService = .shared,
@@ -53,6 +55,7 @@ public final class WindowRegistry {
             userID: session.effectiveUserID ?? "default",
             defaults: defaults
         )
+        self.browserRuntimeManager = browserRuntimeManager ?? BrowserRuntimeManager()
         self.updateCoordinator = updateCoordinator ?? UpdateCoordinator()
         self.contextProbeService = contextProbeService
         self.screenCaptureService = screenCaptureService
@@ -61,6 +64,7 @@ public final class WindowRegistry {
 
         wireMainWindowCallbacks()
         wireUpdaterCallbacks()
+        wireBrowserThreadStoreHooks()
         installStatusBar()
         openConnectionsObserver = NotificationCenter.default.addObserver(
             forName: .fairyOpenConnectionsRequested,
@@ -76,6 +80,13 @@ public final class WindowRegistry {
     deinit {
         if let observer = openConnectionsObserver {
             NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func wireBrowserThreadStoreHooks() {
+        workspaceStore.threadStore.browserRuntimeManager = browserRuntimeManager
+        workspaceStore.threadStore.onOpenBrowserSettings = { [weak self] in
+            self?.openSettings(initialTab: .permissions)
         }
     }
 
@@ -227,6 +238,7 @@ public final class WindowRegistry {
                 session: session,
                 shortcutCoordinator: shortcutCoordinator,
                 permissionsStore: permissionsStore,
+                browserRuntimeManager: browserRuntimeManager,
                 updateCoordinator: updateCoordinator
             )
             controller.onCheckForUpdates = { [weak self] in

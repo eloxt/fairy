@@ -208,11 +208,14 @@ public enum FairyToolLocalizer {
         return words
     }
 
-    /// Localized service/source badge for a `ToolApprovalDTO` (`Local Tools` / `External Extension` ↔ `本机工具` / `外部扩展`).
+    /// Localized service/source badge for a `ToolApprovalDTO` (`Browser` / `Local Tools` / `External Extension`).
     public static func sourceBadge(for approval: ToolApprovalDTO, locale: String? = nil) -> String {
         let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
         let normalizedSource = approval.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalizedSource == "client_tools" {
+        if normalizedSource == "client:browser" {
+            return FairyL10n.string("tool.source.browser", locale: bundleCode)
+        }
+        if normalizedSource == "client_tools" || normalizedSource == "client:local" {
             return FairyL10n.string("tool.source.local_tools", locale: bundleCode)
         }
         if normalizedSource.hasPrefix("email:") {
@@ -223,8 +226,11 @@ public enum FairyToolLocalizer {
         let loweredLabel = label.lowercased()
         let isGenericPlaceholder = label.isEmpty
             || label == "本机工具"
+            || label == "浏览器操作"
             || label == "外部扩展"
             || loweredLabel == "local tools"
+            || loweredLabel == "browser"
+            || loweredLabel == "browser control"
             || loweredLabel == "external extension"
             || loweredLabel == "desktop"
             || loweredLabel == "client_tools"
@@ -285,6 +291,10 @@ public enum FairyToolLocalizer {
             key = "tool.field.attachments"
         case "body", "body_preview", "正文":
             key = "tool.field.body"
+        case "site_origin", "origin", "目标站点", "站点":
+            key = "tool.field.site_origin"
+        case "files", "upload_files", "上传文件", "文件":
+            key = "tool.field.files"
         default:
             key = nil
         }
@@ -311,6 +321,9 @@ public enum FairyToolLocalizer {
         let tool = approval.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if tool == "email_send" {
             return FairyL10n.string("tool.approval.confirm_send", locale: bundleCode)
+        }
+        if tool == "browser_upload_file" {
+            return FairyL10n.string("tool.approval.confirm_upload", locale: bundleCode)
         }
         guard approval.riskLevel == .destructive else {
             return FairyL10n.string("tool.approval.allow", locale: bundleCode)
@@ -519,8 +532,79 @@ public enum FairyToolLocalizer {
             default:
                 return "tool.title.email_send"
             }
+        case "browser_navigate":
+            return "tool.title.browser_navigate"
+        case "browser_snapshot":
+            return "tool.title.browser_snapshot"
+        case "browser_screenshot":
+            return "tool.title.browser_screenshot"
+        case "browser_scroll":
+            return "tool.title.browser_scroll"
+        case "browser_click":
+            return "tool.title.browser_click"
+        case "browser_type":
+            return "tool.title.browser_type"
+        case "browser_press_key":
+            return "tool.title.browser_press_key"
+        case "browser_select":
+            return "tool.title.browser_select"
+        case "browser_wait_for":
+            return "tool.title.browser_wait_for"
+        case "browser_back":
+            return "tool.title.browser_back"
+        case "browser_tabs":
+            return "tool.title.browser_tabs"
+        case "browser_upload_file":
+            return "tool.title.browser_upload_file"
+        case "browser_request_human":
+            return "tool.title.browser_request_human"
         default:
             return nil
+        }
+    }
+
+    /// Localized label for a `BrowserHandoffKind`.
+    public static func browserHandoffKindLabel(for kind: BrowserHandoffKind, locale: String? = nil) -> String {
+        let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
+        switch kind {
+        case .login:
+            return FairyL10n.string("browser.handoff.kind.login", locale: bundleCode)
+        case .captcha:
+            return FairyL10n.string("browser.handoff.kind.captcha", locale: bundleCode)
+        case .payment:
+            return FairyL10n.string("browser.handoff.kind.payment", locale: bundleCode)
+        case .confirm:
+            return FairyL10n.string("browser.handoff.kind.confirm", locale: bundleCode)
+        case .other, .unknown:
+            return FairyL10n.string("browser.handoff.kind.other", locale: bundleCode)
+        }
+    }
+
+    /// SF Symbol name for a `BrowserHandoffKind`.
+    public static func browserHandoffIconName(for kind: BrowserHandoffKind) -> String {
+        switch kind {
+        case .login: return "person.badge.key"
+        case .captcha: return "hand.raised"
+        case .payment: return "creditcard"
+        case .confirm: return "checkmark.shield"
+        case .other, .unknown: return "globe"
+        }
+    }
+
+    /// Localized terminal status summary for a `BrowserHandoffStatus`.
+    public static func browserHandoffStatusLabel(for status: BrowserHandoffStatus, locale: String? = nil) -> String {
+        let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
+        switch status {
+        case .waitingHuman:
+            return FairyL10n.string("browser.handoff.status.waiting", locale: bundleCode)
+        case .resumed:
+            return FairyL10n.string("browser.handoff.status.resumed", locale: bundleCode)
+        case .cancelled:
+            return FairyL10n.string("browser.handoff.status.cancelled", locale: bundleCode)
+        case .expired:
+            return FairyL10n.string("browser.handoff.status.expired", locale: bundleCode)
+        case .unknown:
+            return FairyL10n.string("browser.handoff.status.expired", locale: bundleCode)
         }
     }
 }

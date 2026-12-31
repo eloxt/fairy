@@ -427,6 +427,7 @@ public actor ClientToolsDaemon {
     private var preCanceledCallIDs: [String: Date] = [:]
     private var preCanceledApprovalIDs: [String: Date] = [:]
     private var inFlightCallTasks: [String: Task<Void, Never>] = [:]
+    private var inFlightQRTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     private var approvalToCallID: [String: String] = [:]
 
     private var backoffWakeContinuation: CheckedContinuation<Bool, Never>?
@@ -674,6 +675,22 @@ public actor ClientToolsDaemon {
             return false
         }
         return queue.enqueue(OutboundFrame(type: .capabilitiesUpdate, data: data))
+    }
+
+    /// Pushes a `browser_session_event` frame over the active WebSocket connection.
+    @discardableResult
+    public func sendBrowserSessionEvent(_ event: WSBrowserSessionEventPayload) -> Bool {
+        guard isConnectedState, let queue = activeQueue else {
+            return false
+        }
+        guard let data = try? ClientToolsWSEnvelope.encode(
+            type: .browserSessionEvent,
+            callID: nil,
+            payload: event
+        ), data.count <= ClientToolsProtocolConstants.maxOutboundPayloadBytes else {
+            return false
+        }
+        return queue.enqueue(OutboundFrame(type: .browserSessionEvent, data: data))
     }
 
     /// Triggers an immediate single-flight access token refresh (used both internally on HTTP 401
@@ -1042,7 +1059,8 @@ public actor ClientToolsDaemon {
                 expectedHash: invoke.expectedHash,
                 arguments: invoke.arguments,
                 timeoutMs: invoke.timeoutMs,
-                permissionMode: invoke.permissionMode
+                permissionMode: invoke.permissionMode,
+                sessionEpoch: invoke.sessionEpoch
             )
 
             // Reject late tool_invoke frames that were already canceled by an earlier tool_cancel tombstone.
@@ -1122,7 +1140,86 @@ public actor ClientToolsDaemon {
             }
             await executor.cancelCall(callID: targetCallID, approvalID: cancelPayload.approvalID)
 
-        case .hello, .capabilitiesUpdate, .heartbeat, .toolProgress, .toolResult, .unknown:
+        case .browserQRRequest:
+            guard let qrReq = try? envelope.decodePayload(WSBrowserQRRequestPayload.self) else {
+                return
+            }
+            let effectiveRequestID = !qrReq.requestID.isEmpty ? qrReq.requestID : (envelope.callID ?? "")
+            guard !effectiveRequestID.isEmpty else {
+                return
+            }
+            // Deduplicate concurrent QR capture requests with the same request_id.
+            guard inFlightQRTasks[effectiveRequestID] == nil else {
+                return
+            }
+
+            let clampedTimeoutMs = max(1_000, min(15_000, qrReq.timeoutMs ?? 5_000))
+            let normalizedQRReq = WSBrowserQRRequestPayload(
+                requestID: effectiveRequestID,
+                handoffID: qrReq.handoffID,
+                tabID: qrReq.tabID,
+                timeoutMs: clampedTimeoutMs
+            )
+
+            let executor = self.executor
+            let qrTaskToken = UUID()
+            let qrTask = Task { [weak self] in
+                defer {
+                    Task { [weak self] in
+                        await self?.finishInFlightQRTask(requestID: effectiveRequestID, token: qrTaskToken)
+                    }
+                }
+                let timeoutNs = UInt64(clampedTimeoutMs) * 1_000_000
+                let response: WSBrowserQRResponsePayload = await withTaskGroup(of: WSBrowserQRResponsePayload?.self) { group in
+                    group.addTask {
+                        var resp = await executor.handleBrowserQRRequest(normalizedQRReq)
+                        resp.requestID = effectiveRequestID
+                        if resp.handoffID == nil {
+                            resp.handoffID = normalizedQRReq.handoffID
+                        }
+                        return resp
+                    }
+                    group.addTask {
+                        do {
+                            try await Task.sleep(nanoseconds: timeoutNs)
+                            return WSBrowserQRResponsePayload(
+                                requestID: effectiveRequestID,
+                                handoffID: normalizedQRReq.handoffID,
+                                ok: false,
+                                errorCode: "timeout",
+                                errorMessage: "Login QR capture timed out after \(clampedTimeoutMs)ms."
+                            )
+                        } catch {
+                            return nil
+                        }
+                    }
+                    while let next = await group.next() {
+                        if let resolved = next {
+                            group.cancelAll()
+                            return resolved
+                        }
+                    }
+                    group.cancelAll()
+                    return WSBrowserQRResponsePayload(
+                        requestID: effectiveRequestID,
+                        handoffID: normalizedQRReq.handoffID,
+                        ok: false,
+                        errorCode: "canceled",
+                        errorMessage: "Login QR capture was canceled."
+                    )
+                }
+
+                await Self.encodeAndEnqueueBrowserQRResponse(
+                    response,
+                    requestID: effectiveRequestID,
+                    handoffID: qrReq.handoffID,
+                    on: queue,
+                    connection: connection
+                )
+            }
+            inFlightQRTasks[effectiveRequestID] = (token: qrTaskToken, task: qrTask)
+
+        case .hello, .capabilitiesUpdate, .heartbeat, .toolProgress, .toolResult, .browserSessionEvent, .browserQRResponse, .unknown:
             break
         }
     }
@@ -1197,6 +1294,72 @@ public actor ClientToolsDaemon {
         }
     }
 
+    private static func encodeAndEnqueueBrowserQRResponse(
+        _ response: WSBrowserQRResponsePayload,
+        requestID: String,
+        handoffID: String?,
+        on queue: BoundedOutboundQueue,
+        connection: any ClientToolsWebSocketConnection
+    ) async {
+        var finalResp = response
+        if finalResp.requestID.isEmpty {
+            finalResp.requestID = requestID
+        }
+        if finalResp.handoffID == nil {
+            finalResp.handoffID = handoffID
+        }
+
+        let wireData: Data
+        do {
+            let encoded = try ClientToolsWSEnvelope.encode(
+                type: .browserQRResponse,
+                callID: finalResp.requestID,
+                payload: finalResp
+            )
+            if encoded.count > ClientToolsProtocolConstants.maxOutboundPayloadBytes {
+                let oversized = WSBrowserQRResponsePayload(
+                    requestID: finalResp.requestID,
+                    handoffID: finalResp.handoffID,
+                    ok: false,
+                    errorCode: "payload_too_large",
+                    errorMessage: "Login QR payload exceeded maximum WebSocket frame budget."
+                )
+                wireData = (try? ClientToolsWSEnvelope.encode(
+                    type: .browserQRResponse,
+                    callID: oversized.requestID,
+                    payload: oversized
+                )) ?? Data()
+            } else {
+                wireData = encoded
+            }
+        } catch {
+            let encodeErr = WSBrowserQRResponsePayload(
+                requestID: finalResp.requestID,
+                handoffID: finalResp.handoffID,
+                ok: false,
+                errorCode: "encode_failed",
+                errorMessage: "Failed to encode login QR response payload."
+            )
+            wireData = (try? ClientToolsWSEnvelope.encode(
+                type: .browserQRResponse,
+                callID: encodeErr.requestID,
+                payload: encodeErr
+            )) ?? Data()
+        }
+
+        guard !wireData.isEmpty else { return }
+        if !queue.enqueue(OutboundFrame(type: .browserQRResponse, data: wireData)) {
+            queue.close()
+            await connection.close(code: .goingAway, reason: "outbound queue saturated")
+        }
+    }
+
+    private func finishInFlightQRTask(requestID: String, token: UUID) {
+        if inFlightQRTasks[requestID]?.token == token {
+            inFlightQRTasks.removeValue(forKey: requestID)
+        }
+    }
+
     private func recordPreCancelTombstone(callID: String, approvalID: String?) {
         let now = Date()
         prunePreCancelTombstones(now: now)
@@ -1258,8 +1421,13 @@ public actor ClientToolsDaemon {
         let tasks = Array(inFlightCallTasks.values)
         inFlightCallTasks.removeAll()
         approvalToCallID.removeAll()
+        let qrEntries = Array(inFlightQRTasks.values)
+        inFlightQRTasks.removeAll()
         for task in tasks {
             task.cancel()
+        }
+        for entry in qrEntries {
+            entry.task.cancel()
         }
     }
 

@@ -155,10 +155,14 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 		}, nil
 	}
 
-	// Build cache key scoped by catalog snapshot hash + user/bot scope + search scope + normalized query + limit.
+	// Build cache key scoped by catalog snapshot hash + browser mode + user/bot scope + search scope + normalized query + limit.
 	normQuery := normalizeSearchQuery(query)
 	scopeHash := shortHash(execCtx.UserID + "|" + execCtx.BotID)
-	cacheKey := fmt.Sprintf("%s%s:%s:%s:%s:%d", toolSearchKeyPrefix, catalog.Hash(), scopeHash, scope, shortHash(normQuery), limit)
+	browserModeTag := catalog.BrowserMode
+	if browserModeTag == "" {
+		browserModeTag = "default"
+	}
+	cacheKey := fmt.Sprintf("%s%s:%s:%s:%s:%s:%d", toolSearchKeyPrefix, catalog.Hash(), browserModeTag, scopeHash, scope, shortHash(normQuery), limit)
 
 	var matchedIDs []string
 	cacheHit := false
@@ -185,18 +189,23 @@ func (p *ToolSearchProvider) Execute(ctx context.Context, execCtx ExecutionConte
 			matchedIDs = lexIDs
 		}
 
-		// Expand companion tools via deterministic BFS closure (kept within scope when scope != all).
+		// Expand companion tools via deterministic BFS closure (kept within scope when scope != all,
+		// and always excluding disabled readonly_fallback browser tools).
 		matchedIDs = catalog.ExpandCompanions(matchedIDs)
-		if scope != "all" {
-			allowedSet := make(map[string]bool, len(candidateIDs))
-			for _, id := range candidateIDs {
-				allowedSet[id] = true
-			}
+		allowedSet := make(map[string]bool, len(candidateIDs))
+		for _, id := range candidateIDs {
+			allowedSet[id] = true
+		}
+		if scope != "all" || catalog.BrowserMode == protocol.BrowserModeReadOnlyFallback {
 			filtered := make([]string, 0, len(matchedIDs))
 			for _, id := range matchedIDs {
-				if allowedSet[id] {
-					filtered = append(filtered, id)
+				if IsBrowserToolDisabledInReadOnlyMode(id, catalog.BrowserMode) {
+					continue
 				}
+				if scope != "all" && !allowedSet[id] {
+					continue
+				}
+				filtered = append(filtered, id)
 			}
 			matchedIDs = filtered
 		}
@@ -438,6 +447,26 @@ var bilingualSynonyms = map[string][]string{
 	"多选":  {"ask_user_question", "question", "multi_select"},
 	"待办":  {"todo_write", "todo", "task"},
 	"清单":  {"todo_write", "todo", "checklist", "ui_widget"},
+	// V4.4 Browser Use synonyms:
+	"浏览器":   {"browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_screenshot", "browser"},
+	"打开网页":  {"browser_navigate", "browser_snapshot", "browser"},
+	"网页操作":  {"browser_navigate", "browser_click", "browser_type", "browser_snapshot", "browser"},
+	"点击":    {"browser_click", "click", "browser"},
+	"表单":    {"browser_type", "browser_select", "browser_click", "browser"},
+	"填写":    {"browser_type", "browser_select", "browser"},
+	"滚动":    {"browser_scroll", "scroll", "browser"},
+	"标签页":   {"browser_tabs", "tabs", "browser"},
+	"上传文件":  {"browser_upload_file", "upload", "browser"},
+	"验证码":   {"browser_request_human", "captcha", "browser"},
+	"人工接管":  {"browser_request_human", "handoff", "login", "browser"},
+	"扫码登录":  {"browser_request_human", "login", "browser"},
+	"browser": {"browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_screenshot"},
+	"navigate": {"browser_navigate", "browser_snapshot", "browser"},
+	"snapshot": {"browser_snapshot", "browser"},
+	"click":    {"browser_click", "browser"},
+	"upload":   {"browser_upload_file", "browser"},
+	"captcha":  {"browser_request_human", "browser"},
+	"handoff":  {"browser_request_human", "browser"},
 }
 
 func normalizeToolSearchScope(raw string) string {
@@ -453,11 +482,15 @@ func filterDeferredByScope(catalog *ToolCatalog, scope string) []string {
 	if catalog == nil {
 		return nil
 	}
-	if scope == "" || scope == "all" {
-		return catalog.DeferredIDs
-	}
 	out := make([]string, 0, len(catalog.DeferredIDs))
 	for _, id := range catalog.DeferredIDs {
+		if IsBrowserToolDisabledInReadOnlyMode(id, catalog.BrowserMode) {
+			continue
+		}
+		if scope == "" || scope == "all" {
+			out = append(out, id)
+			continue
+		}
 		d, ok := catalog.ByID[id]
 		if !ok {
 			continue
@@ -499,6 +532,18 @@ func (p *ToolSearchProvider) lexicalSearch(catalog *ToolCatalog, candidateIDs []
 		domainLower := strings.ToLower(d.DomainGroup + " " + d.DisplayLabel)
 		descLower := strings.ToLower(d.Definition.Description)
 		kwLower := strings.ToLower(strings.Join(d.SearchKeywords, " "))
+		idSegments := make(map[string]struct{}, 4)
+		for _, seg := range strings.FieldsFunc(idLower, func(r rune) bool { return r == '_' || r == '-' }) {
+			if seg != "" {
+				idSegments[seg] = struct{}{}
+			}
+		}
+		exactKeywords := make(map[string]struct{}, len(d.SearchKeywords))
+		for _, kw := range d.SearchKeywords {
+			if k := strings.ToLower(strings.TrimSpace(kw)); k != "" {
+				exactKeywords[k] = struct{}{}
+			}
+		}
 
 		// V2.7 Large MCP Server guard (>12 tools): require explicit per-tool match on exact ID,
 		// raw MCP tool name (excluding shared server prefix), or display label rather than generic
@@ -531,9 +576,15 @@ func (p *ToolSearchProvider) lexicalSearch(catalog *ToolCatalog, candidateIDs []
 				continue
 			} else if strings.Contains(idLower, tok) || (rawMCPLower != "" && strings.Contains(rawMCPLower, tok)) {
 				score += 5.0
+				if _, exactSeg := idSegments[tok]; exactSeg {
+					score += 2.0
+				}
 			}
 			if strings.Contains(kwLower, tok) {
 				score += 4.0
+				if _, exactKW := exactKeywords[tok]; exactKW {
+					score += 1.5
+				}
 			}
 			if strings.Contains(domainLower, tok) {
 				score += 3.5

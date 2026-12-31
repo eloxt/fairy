@@ -59,31 +59,47 @@ type ExecutionContext struct {
 	ActiveCatalog         *ToolCatalog
 	EmitProgress        func(AgentEvent)
 	Metadata            map[string]any
+	TaintedByWeb        bool
+	TaintedOrigins      []string
+}
+
+// PendingBrowserHandoffSpec is returned by browser_request_human on ToolExecutionResult
+// to trigger an immediate awaiting_browser_human pause without creating a tool_approvals row.
+type PendingBrowserHandoffSpec struct {
+	Kind         protocol.BrowserHandoffKind
+	Reason       string
+	URLAtPause   string
+	TabID        string
+	SessionEpoch int
 }
 
 type ToolExecutionResult struct {
-	Content          string
-	IsError          bool
-	Summary          string
-	MemoryEvents     []protocol.MemoryEventDTO
-	Images           []llm.ContentPart
-	UIBlocks         []protocol.UIBlockDTO
-	TodoItems        []protocol.TodoItemDTO
-	HasTodoUpdate    bool
-	PendingQuestions []protocol.ToolQuestionItemDTO
-	ActivatedToolIDs []string
-	CapsuleMode      string
-	RunningLabel     string
-	ActionLabel      string
-	LinesAdded       int
-	LinesRemoved     int
-	DiffPreview      string
-	OutputPreview    string
-	OutputTruncated  bool
-	Skip3070Truncate bool // Self-budgeted cloud read-only tools (e.g. attachment_read/search) skip 30/70 truncation up to AbsoluteMaxToolOutputRunes
-	RevealPath       string
-	ExitCode         *int
-	DurationMs       int64
+	Content               string
+	IsError               bool
+	ErrorCode             string
+	Summary               string
+	MemoryEvents          []protocol.MemoryEventDTO
+	Images                []llm.ContentPart
+	UIBlocks              []protocol.UIBlockDTO
+	TodoItems             []protocol.TodoItemDTO
+	HasTodoUpdate         bool
+	PendingQuestions      []protocol.ToolQuestionItemDTO
+	PendingBrowserHandoff *PendingBrowserHandoffSpec
+	ActivatedToolIDs      []string
+	CapsuleMode           string
+	RunningLabel          string
+	ActionLabel           string
+	LinesAdded            int
+	LinesRemoved          int
+	DiffPreview           string
+	OutputPreview         string
+	OutputTruncated       bool
+	Skip3070Truncate      bool // Self-budgeted cloud read-only tools (e.g. attachment_read/search) skip 30/70 truncation up to AbsoluteMaxToolOutputRunes
+	RevealPath            string
+	ExitCode              *int
+	DurationMs            int64
+	TaintsWeb             bool
+	TaintedOrigin         string
 }
 
 // ToolCallInspection describes metadata and write-approval requirements for a tool call.
@@ -155,6 +171,8 @@ type PendingApproval struct {
 	SentBubbleCount           int                             `json:"sent_bubble_count,omitempty"`
 	LastBubbleMessageID       string                          `json:"last_bubble_message_id,omitempty"`
 	LastNotificationSummary   string                          `json:"last_notification_summary,omitempty"`
+	TaintedByWeb              bool                            `json:"tainted_by_web,omitempty"`
+	TaintedOrigins            []string                        `json:"tainted_origins,omitempty"`
 }
 
 // PendingQuestion captures the stateless pause/resume snapshot when TurnExecutor
@@ -183,6 +201,43 @@ type PendingQuestion struct {
 	SentBubbleCount           int                            `json:"sent_bubble_count,omitempty"`
 	LastBubbleMessageID       string                         `json:"last_bubble_message_id,omitempty"`
 	LastNotificationSummary   string                         `json:"last_notification_summary,omitempty"`
+	TaintedByWeb              bool                           `json:"tainted_by_web,omitempty"`
+	TaintedOrigins            []string                       `json:"tainted_origins,omitempty"`
+}
+
+// PendingBrowserHandoff captures the stateless pause/resume snapshot when TurnExecutor
+// encounters browser_request_human requiring human intervention (login, 2FA, captcha, payment, confirmation).
+type PendingBrowserHandoff struct {
+	ToolCall                  llm.ToolCall                `json:"tool_call"`
+	RemainingToolCalls        []llm.ToolCall              `json:"remaining_tool_calls,omitempty"`
+	PreExecutedResults        map[string]llm.ToolResult   `json:"pre_executed_results,omitempty"`
+	Kind                      protocol.BrowserHandoffKind `json:"kind"`
+	Reason                    string                      `json:"reason"`
+	URLAtPause                string                      `json:"url_at_pause,omitempty"`
+	TabID                     string                      `json:"tab_id,omitempty"`
+	SessionEpoch              int                         `json:"session_epoch"`
+	ClientInstanceID          string                      `json:"client_instance_id,omitempty"`
+	TaintedByWeb              bool                        `json:"tainted_by_web,omitempty"`
+	TaintedOrigins            []string                    `json:"tainted_origins,omitempty"`
+	SystemPrefix              string                      `json:"system_prefix"`
+	SystemDynamic             string                      `json:"system_dynamic,omitempty"`
+	Messages                  []llm.ChatMessage           `json:"messages"`
+	PrefixContent             string                      `json:"prefix_content"`
+	StepsUsed                 int                         `json:"steps_used"`
+	MaxSteps                  int                         `json:"max_steps"`
+	LoadedTools               []string                    `json:"loaded_tools,omitempty"`
+	SegmentID                 string                      `json:"segment_id,omitempty"`
+	ToolOutputsClearedThrough int64                       `json:"tool_outputs_cleared_through,omitempty"`
+	ToolClearMarks            []store.ToolClearMark       `json:"tool_clear_marks,omitempty"`
+	ToolSteps                 []store.MessageToolStep     `json:"tool_steps,omitempty"`
+	MessageSeqs               []int64                     `json:"message_seqs,omitempty"`
+	NextToolSeq               int64                       `json:"next_tool_seq,omitempty"`
+	FreezeToolExpansion       bool                        `json:"freeze_tool_expansion,omitempty"`
+	CompactionState           string                      `json:"compaction_state,omitempty"`
+	Timezone                  string                      `json:"timezone,omitempty"`
+	SentBubbleCount           int                         `json:"sent_bubble_count,omitempty"`
+	LastBubbleMessageID       string                      `json:"last_bubble_message_id,omitempty"`
+	LastNotificationSummary   string                      `json:"last_notification_summary,omitempty"`
 }
 
 type ToolRegistry struct {
@@ -310,6 +365,7 @@ type TurnRequest struct {
 	CompactionState         string
 	FoldToolOutputs         func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64) (folded []llm.ChatMessage, foldedCount int, newWatermark int64)
 	FoldToolOutputsV27      func(messages []llm.ChatMessage, hardBudgetTokens int, currentWatermark int64, messageSeqs []int64, clearMarks []store.ToolClearMark) (folded []llm.ChatMessage, foldedCount int, newWatermark int64, newMark *store.ToolClearMark)
+	PruneBrowserSnapshots   func(messages []llm.ChatMessage) (pruned []llm.ChatMessage, prunedCount int)
 	OnToolOutputsCleared    func(ctx context.Context, clearedThrough int64)
 	OnToolClearMark         func(ctx context.Context, mark store.ToolClearMark)
 	OnLoadedToolsChanged       func(ctx context.Context, loadedTools []string)
@@ -320,6 +376,8 @@ type TurnRequest struct {
 	OnEvent                    func(AgentEvent)
 	SendMessageMode            bool
 	InitialSentBubbleCount     int
+	InitialTaintedByWeb        bool
+	InitialTaintedOrigins      []string
 	OnSendMessage              func(ctx context.Context, req SendMessageBubbleInput) (SendMessageBubbleOutput, error)
 }
 
@@ -348,8 +406,11 @@ type TurnResult struct {
 	TotalUsage                llm.TokenUsage
 	TotalCost                 int64
 	Steps                     int
+	TaintedByWeb              bool
+	TaintedOrigins            []string
 	PendingApproval           *PendingApproval
 	PendingQuestion           *PendingQuestion
+	PendingBrowserHandoff     *PendingBrowserHandoff
 }
 
 type TurnHandler func(ctx context.Context, req TurnRequest) (TurnResult, error)
@@ -456,6 +517,29 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	if req.FreezeToolExpansion {
 		execCtx.FreezeToolExpansion = true
 	}
+	taintedByWeb := req.InitialTaintedByWeb || execCtx.TaintedByWeb
+	var taintedOrigins []string
+	taintedOriginSet := make(map[string]struct{})
+	recordWebTaint := func(origin string) {
+		taintedByWeb = true
+		execCtx.TaintedByWeb = true
+		o := strings.TrimSpace(origin)
+		if o != "" {
+			if _, exists := taintedOriginSet[o]; !exists && len(taintedOrigins) < 8 {
+				taintedOriginSet[o] = struct{}{}
+				taintedOrigins = append(taintedOrigins, o)
+				execCtx.TaintedOrigins = append([]string(nil), taintedOrigins...)
+			}
+		}
+	}
+	for _, o := range req.InitialTaintedOrigins {
+		recordWebTaint(o)
+	}
+	for _, o := range execCtx.TaintedOrigins {
+		recordWebTaint(o)
+	}
+	execCtx.TaintedByWeb = taintedByWeb
+	execCtx.TaintedOrigins = append([]string(nil), taintedOrigins...)
 	execCtx.EmitProgress = func(evt AgentEvent) {
 		if evt.Timestamp.IsZero() {
 			evt.Timestamp = time.Now().UTC()
@@ -885,12 +969,12 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		})
 	}
 
-	// executeToolBatch runs a sequence of tool calls; if any call requires approval or user question,
-	// it stops immediately and returns a non-nil PendingApproval or PendingQuestion snapshot.
+	// executeToolBatch runs a sequence of tool calls; if any call requires approval, user question,
+	// or browser human handoff, it stops immediately and returns the corresponding snapshot.
 	// In V2.11 SendMessageMode, send_message calls execute synchronously first (zero-latency bubble
 	// delivery) before business tools, while RoleTool messages are appended in strict original order.
 	// V2.11.1: Returns shortCircuitFinal=true when all safety guards pass for a final=true send_message batch.
-	executeToolBatch := func(stepNum int, assistantText string, calls []llm.ToolCall, appendToLastStep bool, rejectNonSendMessage bool) (*PendingApproval, *PendingQuestion, bool, bool) {
+	executeToolBatch := func(stepNum int, assistantText string, calls []llm.ToolCall, appendToLastStep bool, rejectNonSendMessage bool) (*PendingApproval, *PendingQuestion, *PendingBrowserHandoff, bool, bool) {
 		normCalls := append([]llm.ToolCall(nil), calls...)
 		var stepRec *store.MessageToolStep
 		if appendToLastStep && len(toolSteps) > 0 {
@@ -1102,7 +1186,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		for si, idx := range sendIndices {
 			if ctx.Err() != nil {
 				flushReadyOutcomes()
-				return nil, nil, true, false
+				return nil, nil, nil, true, false
 			}
 			tc := normCalls[idx]
 			usedInTurn[ToolNameSendMessage] = true
@@ -1150,7 +1234,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				if sendErr != nil {
 					if ctx.Err() != nil {
 						flushReadyOutcomes()
-						return nil, nil, true, false
+						return nil, nil, nil, true, false
 					}
 					errPayload, _ := json.Marshal(map[string]any{
 						"ok":      false,
@@ -1188,7 +1272,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		for _, idx := range otherIndices {
 			if ctx.Err() != nil {
 				flushReadyOutcomesBefore(idx)
-				return nil, nil, true, false
+				return nil, nil, nil, true, false
 			}
 			tc := normCalls[idx]
 
@@ -1206,7 +1290,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			// Self-Healing Deferred Call: if lazyMode is active and NOT frozen (Owner Option A #5:
 			// 32K freeze suppresses implicit self-heal expansion while allowing explicit tool_search),
 			// silently activate the valid catalog tool + companions (max 1 per tool per turn).
-			if lazyMode && catalog != nil && !activeToolSet[tc.Name] {
+			// V4.4: Never self-heal interactive browser tools when browser_mode=readonly_fallback;
+			// fall through immediately so Execute returns BROWSER_READONLY_FALLBACK on the first try.
+			if lazyMode && catalog != nil && !activeToolSet[tc.Name] &&
+				!IsBrowserToolDisabledInReadOnlyMode(tc.Name, catalog.BrowserMode) {
 				if _, existsInCatalog := catalog.ByID[tc.Name]; existsInCatalog {
 					if execCtx.FreezeToolExpansion {
 						usedInTurn[tc.Name] = true
@@ -1272,12 +1359,50 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				continue
 			}
 
+			// V4.4 Prompt Injection Taint Guard: once the turn has ingested untrusted browser/web content,
+			// force explicit physical confirmation for sensitive local/external write/exec tools even under allow_all,
+			// stamp ui_meta.tainted_by_web + tainted_origins, and disable remember_for_turn.
+			if taintedByWeb && isSensitiveToolUnderWebTaint(tc.Name, hasDesc, desc, insp) {
+				canForceApproval := true
+				if hasDesc && desc.Target == ExecutionTargetClient {
+					if !execCtx.ClientOnline || strings.TrimSpace(execCtx.ClientInstanceID) == "" || !insp.Found || insp.CapsuleMode == CapsuleModeHidden {
+						canForceApproval = false
+					}
+				}
+				if canForceApproval {
+					insp.RequiresApproval = true
+					if insp.RiskLevel == "" {
+						if hasDesc && desc.RiskLevel == RiskL3Exec {
+							insp.RiskLevel = protocol.ToolApprovalRiskDestructive
+						} else {
+							insp.RiskLevel = protocol.ToolApprovalRiskWrite
+						}
+					}
+					if strings.TrimSpace(insp.HumanTitle) == "" {
+						if strings.TrimSpace(insp.ActionLabel) != "" {
+							insp.HumanTitle = insp.ActionLabel
+						} else {
+							insp.HumanTitle = fmt.Sprintf("Execute %s", tc.Name)
+						}
+					}
+					clonedMeta := make(map[string]any, len(insp.UIMeta)+2)
+					for k, v := range insp.UIMeta {
+						clonedMeta[k] = v
+					}
+					clonedMeta["tainted_by_web"] = true
+					if len(taintedOrigins) > 0 {
+						clonedMeta["tainted_origins"] = append([]string(nil), taintedOrigins...)
+					}
+					insp.UIMeta = clonedMeta
+				}
+			}
+
 			// PM-6: L2_WRITE same_tool remember-for-turn allowance (strictly single-run, interactive only,
-			// NEVER L3_EXEC / destructive, NEVER shell_exec, NEVER scheduled/unattended).
+			// NEVER L3_EXEC / destructive, NEVER shell_exec, NEVER scheduled/unattended, NEVER web-tainted).
 			l2Remembered := false
 			if insp.RequiresApproval {
 				isDestructive := insp.RiskLevel == protocol.ToolApprovalRiskDestructive || (hasDesc && desc.RiskLevel == RiskL3Exec) || tc.Name == "shell_exec"
-				if !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && !protocol.ToolDisallowsRememberForTurn(tc.Name) && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
+				if !taintedByWeb && !isDestructive && !execCtx.Unattended && !execCtx.IsScheduled && !protocol.ToolDisallowsRememberForTurn(tc.Name) && execCtx.AllowedTurnToolID != "" && execCtx.AllowedTurnToolID == tc.Name {
 					l2Remembered = true
 				} else {
 					flushReadyOutcomesBefore(idx)
@@ -1333,7 +1458,9 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						SentBubbleCount:           sentBubbleCount,
 						LastBubbleMessageID:       lastBubbleMessageID,
 						LastNotificationSummary:   lastSendNotificationSummary,
-					}, nil, false, false
+						TaintedByWeb:              taintedByWeb,
+						TaintedOrigins:            append([]string(nil), taintedOrigins...),
+					}, nil, nil, false, false
 				}
 			}
 
@@ -1411,6 +1538,10 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				}
 			}
 
+			if res.TaintsWeb {
+				recordWebTaint(res.TaintedOrigin)
+			}
+
 			if len(res.PendingQuestions) > 0 && !res.IsError && execErr == nil {
 				flushReadyOutcomesBefore(idx)
 				remaining := append([]llm.ToolCall(nil), normCalls[idx+1:]...)
@@ -1421,6 +1552,49 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					RemainingToolCalls:        remaining,
 					PreExecutedResults:        preExecuted,
 					Questions:                 res.PendingQuestions,
+					SystemPrefix:              req.SystemPrefix,
+					SystemDynamic:             req.SystemDynamic,
+					Messages:                  append([]llm.ChatMessage(nil), messages...),
+					PrefixContent:             fullText.String(),
+					StepsUsed:                 stepNum,
+					MaxSteps:                  maxSteps,
+					LoadedTools:               append([]string(nil), loadedTools...),
+					SegmentID:                 execCtx.SegmentID,
+					ToolOutputsClearedThrough: currentWatermark,
+					ToolClearMarks:            append([]store.ToolClearMark(nil), toolClearMarks...),
+					ToolSteps:                 append([]store.MessageToolStep(nil), toolSteps...),
+					MessageSeqs:               append([]int64(nil), messageSeqs...),
+					NextToolSeq:               nextToolSeq,
+					FreezeToolExpansion:       execCtx.FreezeToolExpansion,
+					CompactionState:           req.CompactionState,
+					Timezone:                  execCtx.Timezone,
+					SentBubbleCount:           sentBubbleCount,
+					LastBubbleMessageID:       lastBubbleMessageID,
+					LastNotificationSummary:   lastSendNotificationSummary,
+					TaintedByWeb:              taintedByWeb,
+					TaintedOrigins:            append([]string(nil), taintedOrigins...),
+				}, nil, false, false
+			}
+
+			if res.PendingBrowserHandoff != nil && !res.IsError && execErr == nil {
+				// Browser handoffs always originate from untrusted web browsing sessions.
+				recordWebTaint(res.TaintedOrigin)
+				flushReadyOutcomesBefore(idx)
+				remaining := append([]llm.ToolCall(nil), normCalls[idx+1:]...)
+				preExecuted := collectPreExecutedAfter(idx)
+				emitStatus("")
+				return nil, nil, &PendingBrowserHandoff{
+					ToolCall:                  tc,
+					RemainingToolCalls:        remaining,
+					PreExecutedResults:        preExecuted,
+					Kind:                      res.PendingBrowserHandoff.Kind,
+					Reason:                    res.PendingBrowserHandoff.Reason,
+					URLAtPause:                res.PendingBrowserHandoff.URLAtPause,
+					TabID:                     res.PendingBrowserHandoff.TabID,
+					SessionEpoch:              res.PendingBrowserHandoff.SessionEpoch,
+					ClientInstanceID:          execCtx.ClientInstanceID,
+					TaintedByWeb:              taintedByWeb,
+					TaintedOrigins:            append([]string(nil), taintedOrigins...),
 					SystemPrefix:              req.SystemPrefix,
 					SystemDynamic:             req.SystemDynamic,
 					Messages:                  append([]llm.ChatMessage(nil), messages...),
@@ -1528,6 +1702,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ToolName:        tc.Name,
 					SourceKey:       sourceKey,
 					Succeeded:       succeeded,
+					ErrorCode:       res.ErrorCode,
 					Summary:         res.Summary,
 					DurationMs:      durMs,
 					ExitCode:        res.ExitCode,
@@ -1557,6 +1732,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ActionLabel:     actionLabel,
 					StepIndex:       stepCounter,
 					Succeeded:       succeeded,
+					ErrorCode:       res.ErrorCode,
 					Summary:         res.Summary,
 					DurationMs:      durMs,
 					ExitCode:        res.ExitCode,
@@ -1592,14 +1768,14 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			lastSendFinal &&
 			allOthersSilentHousekeeping &&
 			otherExecutedSuccessCount == len(otherIndices)
-		return nil, nil, false, shortCircuitFinal
+		return nil, nil, nil, false, shortCircuitFinal
 	}
 
 	stepsRun := startStep - 1
 
-	// If resuming from a paused approval/question step that had trailing tool calls, drain them first.
+	// If resuming from a paused approval/question/browser-handoff step that had trailing tool calls, drain them first.
 	if len(req.PendingToolCalls) > 0 && (e.registry != nil || sendMessageMode) {
-		pending, pendingQ, canceled, _ := executeToolBatch(stepsRun, "", req.PendingToolCalls, true, false)
+		pending, pendingQ, pendingBH, canceled, _ := executeToolBatch(stepsRun, "", req.PendingToolCalls, true, false)
 		if canceled {
 			return stoppedResult(stepsRun), nil
 		}
@@ -1626,6 +1802,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
+				TaintedByWeb:              taintedByWeb,
+				TaintedOrigins:            append([]string(nil), taintedOrigins...),
 				PendingApproval:           pending,
 			}, nil
 		}
@@ -1652,7 +1830,37 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
+				TaintedByWeb:              taintedByWeb,
+				TaintedOrigins:            append([]string(nil), taintedOrigins...),
 				PendingQuestion:           pendingQ,
+			}, nil
+		}
+		if pendingBH != nil {
+			return TurnResult{
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusAwaitingBrowserHuman,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				ToolSteps:                 toolSteps,
+				UIBlocks:                  uiBlocks,
+				TodoItems:                 todoItems,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				ToolClearMarks:            toolClearMarks,
+				LastPromptInputTokens:     lastPromptInputTokens,
+				LastPromptEstTokens:       lastPromptEstTokens,
+				MessageSeqs:               append([]int64(nil), messageSeqs...),
+				NextToolSeq:               nextToolSeq,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
+				TaintedByWeb:              taintedByWeb,
+				TaintedOrigins:            append([]string(nil), taintedOrigins...),
+				PendingBrowserHandoff:     pendingBH,
 			}, nil
 		}
 	}
@@ -1737,7 +1945,15 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 		}
 
-		stepFP := ComputePrefixFingerprint(stepTools, req.SystemPrefix, messages)
+		// V4.4: Non-destructive view-only 4-rule browser snapshot pruning (never mutates persisted toolSteps).
+		streamMessages := messages
+		if req.PruneBrowserSnapshots != nil {
+			if prunedMsgs, prunedCnt := req.PruneBrowserSnapshots(messages); prunedCnt > 0 {
+				streamMessages = prunedMsgs
+			}
+		}
+
+		stepFP := ComputePrefixFingerprint(stepTools, req.SystemPrefix, streamMessages)
 		divergedAt := "none"
 		if req.PrefixDiagCache != nil {
 			if prevFP, ok := req.PrefixDiagCache.Get(execCtx.UserID, execCtx.BotID); ok {
@@ -1756,7 +1972,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			Tools:           stepTools,
 			ToolChoice:      toolChoice,
 			SupportsCaching: execCtx.Model.SupportsCaching,
-			Messages:        messages,
+			Messages:        streamMessages,
 			MaxTokens:       execCtx.Model.MaxOutputTokens,
 		})
 		if err != nil {
@@ -2157,7 +2373,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 
 			wasForceFinal := forceFinalStep
 			rejectOthers := forceFinalStep || step == maxSteps
-			pending, pendingQ, canceled, shortCircuitFinal := executeToolBatch(step, stepText.String(), toolCalls, false, rejectOthers)
+			pending, pendingQ, pendingBH, canceled, shortCircuitFinal := executeToolBatch(step, stepText.String(), toolCalls, false, rejectOthers)
 			if canceled {
 				return stoppedResult(stepsRun), nil
 			}
@@ -2184,6 +2400,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					TotalUsage:                totalUsage,
 					TotalCost:                 totalCost,
 					Steps:                     stepsRun,
+					TaintedByWeb:              taintedByWeb,
+					TaintedOrigins:            append([]string(nil), taintedOrigins...),
 					PendingApproval:           pending,
 				}, nil
 			}
@@ -2210,7 +2428,37 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					TotalUsage:                totalUsage,
 					TotalCost:                 totalCost,
 					Steps:                     stepsRun,
+					TaintedByWeb:              taintedByWeb,
+					TaintedOrigins:            append([]string(nil), taintedOrigins...),
 					PendingQuestion:           pendingQ,
+				}, nil
+			}
+			if pendingBH != nil {
+				return TurnResult{
+					Content:                   fullText.String(),
+					Status:                    protocol.MessageStatusAwaitingBrowserHuman,
+					NotificationSummary:       resolvedNotificationSummary(),
+					SentBubbleCount:           sentBubbleCount,
+					LastBubbleMessageID:       lastBubbleMessageID,
+					LastNotificationSummary:   lastSendNotificationSummary,
+					MemoryEvents:              memoryEvents,
+					ToolTraces:                toolTraces,
+					ToolSteps:                 toolSteps,
+					UIBlocks:                  uiBlocks,
+					TodoItems:                 todoItems,
+					LoadedTools:               loadedTools,
+					ToolOutputsClearedThrough: currentWatermark,
+					ToolClearMarks:            toolClearMarks,
+					LastPromptInputTokens:     lastPromptInputTokens,
+					LastPromptEstTokens:       lastPromptEstTokens,
+					MessageSeqs:               append([]int64(nil), messageSeqs...),
+					NextToolSeq:               nextToolSeq,
+					TotalUsage:                totalUsage,
+					TotalCost:                 totalCost,
+					Steps:                     stepsRun,
+					TaintedByWeb:              taintedByWeb,
+					TaintedOrigins:            append([]string(nil), taintedOrigins...),
+					PendingBrowserHandoff:     pendingBH,
 				}, nil
 			}
 			if shortCircuitFinal || step == maxSteps || (forceFinalStep && (sentInCurrentSegment > 0 || (wasForceFinal && sentBubbleCount > 0))) {
@@ -2231,7 +2479,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			ReasoningItems: stepReasoningItems,
 		})
 
-		pending, pendingQ, canceled, _ := executeToolBatch(step, stepText.String(), toolCalls, false, false)
+		pending, pendingQ, pendingBH, canceled, _ := executeToolBatch(step, stepText.String(), toolCalls, false, false)
 		if canceled {
 			return stoppedResult(stepsRun), nil
 		}
@@ -2258,6 +2506,8 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
+				TaintedByWeb:              taintedByWeb,
+				TaintedOrigins:            append([]string(nil), taintedOrigins...),
 				PendingApproval:           pending,
 			}, nil
 		}
@@ -2284,7 +2534,37 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				TotalUsage:                totalUsage,
 				TotalCost:                 totalCost,
 				Steps:                     stepsRun,
+				TaintedByWeb:              taintedByWeb,
+				TaintedOrigins:            append([]string(nil), taintedOrigins...),
 				PendingQuestion:           pendingQ,
+			}, nil
+		}
+		if pendingBH != nil {
+			return TurnResult{
+				Content:                   fullText.String(),
+				Status:                    protocol.MessageStatusAwaitingBrowserHuman,
+				NotificationSummary:       resolvedNotificationSummary(),
+				SentBubbleCount:           sentBubbleCount,
+				LastBubbleMessageID:       lastBubbleMessageID,
+				LastNotificationSummary:   lastSendNotificationSummary,
+				MemoryEvents:              memoryEvents,
+				ToolTraces:                toolTraces,
+				ToolSteps:                 toolSteps,
+				UIBlocks:                  uiBlocks,
+				TodoItems:                 todoItems,
+				LoadedTools:               loadedTools,
+				ToolOutputsClearedThrough: currentWatermark,
+				ToolClearMarks:            toolClearMarks,
+				LastPromptInputTokens:     lastPromptInputTokens,
+				LastPromptEstTokens:       lastPromptEstTokens,
+				MessageSeqs:               append([]int64(nil), messageSeqs...),
+				NextToolSeq:               nextToolSeq,
+				TotalUsage:                totalUsage,
+				TotalCost:                 totalCost,
+				Steps:                     stepsRun,
+				TaintedByWeb:              taintedByWeb,
+				TaintedOrigins:            append([]string(nil), taintedOrigins...),
+				PendingBrowserHandoff:     pendingBH,
 			}, nil
 		}
 	}
@@ -2368,7 +2648,36 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		TotalUsage:                totalUsage,
 		TotalCost:                 totalCost,
 		Steps:                     stepsRun,
+		TaintedByWeb:              taintedByWeb,
+		TaintedOrigins:            append([]string(nil), taintedOrigins...),
 	}, nil
+}
+
+// isSensitiveToolUnderWebTaint reports whether a tool must require explicit physical user confirmation
+// once the current turn has ingested untrusted web content from browser_* tools (V4.4 Taint Guard).
+func isSensitiveToolUnderWebTaint(toolName string, hasDesc bool, desc ToolDescriptor, insp ToolCallInspection) bool {
+	switch toolName {
+	case "shell_exec", "shell_kill", "file_write", "file_edit", "open_resource",
+		"clipboard_write", "email_send", "browser_upload_file",
+		"schedule_create", "schedule_update", "schedule_delete",
+		"email_automation_create", "email_automation_update", "email_automation_delete":
+		return true
+	case "approval_decide":
+		return false
+	}
+	if isSilentHousekeepingTool(toolName) {
+		return false
+	}
+	if strings.HasPrefix(toolName, "browser_") {
+		return false
+	}
+	if hasDesc && (desc.RiskLevel == RiskL2Write || desc.RiskLevel == RiskL3Exec) {
+		return true
+	}
+	if insp.RiskLevel == protocol.ToolApprovalRiskWrite || insp.RiskLevel == protocol.ToolApprovalRiskDestructive {
+		return true
+	}
+	return false
 }
 
 // isSilentHousekeepingTool reports whether a normalized tool name belongs to the
@@ -2664,6 +2973,33 @@ func computeToolCallTimeout(toolName string, rawArgs json.RawMessage, base time.
 			return target
 		}
 	case "file_glob", "file_grep", "file_read", "file_write", "file_edit", "screen_capture":
+		if 35*time.Second > base {
+			return 35 * time.Second
+		}
+	case "browser_navigate", "browser_upload_file":
+		if 50*time.Second > base {
+			return 50 * time.Second
+		}
+	case "browser_wait_for":
+		sec := 10
+		if len(rawArgs) > 0 {
+			var args struct {
+				TimeoutSeconds int `json:"timeout_seconds"`
+			}
+			if json.Unmarshal(rawArgs, &args) == nil && args.TimeoutSeconds > 0 {
+				sec = args.TimeoutSeconds
+			}
+		}
+		if sec > 30 {
+			sec = 30
+		}
+		target := time.Duration(sec)*time.Second + 15*time.Second
+		if target > base {
+			return target
+		}
+	case "browser_snapshot", "browser_click", "browser_type", "browser_press_key",
+		"browser_select", "browser_scroll", "browser_back", "browser_screenshot",
+		"browser_tabs", "browser_request_human":
 		if 35*time.Second > base {
 			return 35 * time.Second
 		}

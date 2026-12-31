@@ -132,6 +132,7 @@ public enum MessageStatus: FairyWireEnum {
     case streaming
     case awaitingApproval
     case awaitingQuestion
+    case awaitingBrowserHuman
     case completed
     case stopped
     case failed
@@ -143,6 +144,7 @@ public enum MessageStatus: FairyWireEnum {
         case "streaming": self = .streaming
         case "awaiting_approval": self = .awaitingApproval
         case "awaiting_question": self = .awaitingQuestion
+        case "awaiting_browser_human": self = .awaitingBrowserHuman
         case "completed": self = .completed
         case "stopped": self = .stopped
         case "failed": self = .failed
@@ -156,6 +158,7 @@ public enum MessageStatus: FairyWireEnum {
         case .streaming: return "streaming"
         case .awaitingApproval: return "awaiting_approval"
         case .awaitingQuestion: return "awaiting_question"
+        case .awaitingBrowserHuman: return "awaiting_browser_human"
         case .completed: return "completed"
         case .stopped: return "stopped"
         case .failed: return "failed"
@@ -297,6 +300,7 @@ public struct ToolTraceDTO: Sendable, Codable, Equatable {
     public let actionLabel: String?
     public let stepIndex: Int?
     public let succeeded: Bool
+    public let errorCode: String?
     public let summary: String?
     public let durationMs: Int64?
     public let exitCode: Int?
@@ -308,6 +312,50 @@ public struct ToolTraceDTO: Sendable, Codable, Equatable {
     public let revealPath: String?
     public let citations: [CitationDTO]?
 
+    public init(
+        callID: String,
+        toolName: String? = nil,
+        sourceKey: String? = nil,
+        riskLevel: String? = nil,
+        capsuleMode: String? = nil,
+        runningLabel: String? = nil,
+        actionLabel: String? = nil,
+        stepIndex: Int? = nil,
+        succeeded: Bool,
+        errorCode: String? = nil,
+        summary: String? = nil,
+        durationMs: Int64? = nil,
+        exitCode: Int? = nil,
+        linesAdded: Int? = nil,
+        linesRemoved: Int? = nil,
+        diffPreview: String? = nil,
+        outputPreview: String? = nil,
+        outputTruncated: Bool? = nil,
+        revealPath: String? = nil,
+        citations: [CitationDTO]? = nil
+    ) {
+        self.callID = callID
+        self.toolName = toolName
+        self.sourceKey = sourceKey
+        self.riskLevel = riskLevel
+        self.capsuleMode = capsuleMode
+        self.runningLabel = runningLabel
+        self.actionLabel = actionLabel
+        self.stepIndex = stepIndex
+        self.succeeded = succeeded
+        self.errorCode = errorCode
+        self.summary = summary
+        self.durationMs = durationMs
+        self.exitCode = exitCode
+        self.linesAdded = linesAdded
+        self.linesRemoved = linesRemoved
+        self.diffPreview = diffPreview
+        self.outputPreview = outputPreview
+        self.outputTruncated = outputTruncated
+        self.revealPath = revealPath
+        self.citations = citations
+    }
+
     enum CodingKeys: String, CodingKey {
         case callID = "call_id"
         case toolName = "tool_name"
@@ -318,6 +366,7 @@ public struct ToolTraceDTO: Sendable, Codable, Equatable {
         case actionLabel = "action_label"
         case stepIndex = "step_index"
         case succeeded
+        case errorCode = "error_code"
         case summary
         case durationMs = "duration_ms"
         case exitCode = "exit_code"
@@ -357,6 +406,7 @@ public struct MessageDTO: Sendable, Codable, Equatable, Identifiable {
     public let attachments: [AttachmentDTO]?
     public var approvals: [ToolApprovalDTO]?
     public var questions: [QuestionDTO]?
+    public var browserHandoffs: [BrowserHandoffDTO]?
     public let systemEvent: SystemEventDTO?
     public let tokenCount: Int
     public let createdAt: Date
@@ -387,6 +437,7 @@ public struct MessageDTO: Sendable, Codable, Equatable, Identifiable {
         case attachments
         case approvals
         case questions
+        case browserHandoffs = "browser_handoffs"
         case systemEvent = "system_event"
         case tokenCount = "token_count"
         case createdAt = "created_at"
@@ -418,6 +469,7 @@ public struct MessageDTO: Sendable, Codable, Equatable, Identifiable {
         attachments: [AttachmentDTO]? = nil,
         approvals: [ToolApprovalDTO]? = nil,
         questions: [QuestionDTO]? = nil,
+        browserHandoffs: [BrowserHandoffDTO]? = nil,
         systemEvent: SystemEventDTO? = nil,
         tokenCount: Int = 0,
         createdAt: Date = Date(),
@@ -447,6 +499,7 @@ public struct MessageDTO: Sendable, Codable, Equatable, Identifiable {
         self.attachments = attachments
         self.approvals = approvals
         self.questions = questions
+        self.browserHandoffs = browserHandoffs
         self.systemEvent = systemEvent
         self.tokenCount = tokenCount
         self.createdAt = createdAt
@@ -612,6 +665,9 @@ public enum SSEEventType: FairyWireEnum {
     case uiBlockAdded
     case todoUpdated
     case questionRequired
+    case browserHandoffRequired
+    case browserHandoffUpdated
+    case browserHandoffResolved
     case unknown(String)
 
     public init(wireValue: String) {
@@ -632,6 +688,9 @@ public enum SSEEventType: FairyWireEnum {
         case "ui_block_added": self = .uiBlockAdded
         case "todo_updated": self = .todoUpdated
         case "question_required": self = .questionRequired
+        case "browser_handoff_required": self = .browserHandoffRequired
+        case "browser_handoff_updated": self = .browserHandoffUpdated
+        case "browser_handoff_resolved": self = .browserHandoffResolved
         default: self = .unknown(wireValue)
         }
     }
@@ -654,6 +713,9 @@ public enum SSEEventType: FairyWireEnum {
         case .uiBlockAdded: return "ui_block_added"
         case .todoUpdated: return "todo_updated"
         case .questionRequired: return "question_required"
+        case .browserHandoffRequired: return "browser_handoff_required"
+        case .browserHandoffUpdated: return "browser_handoff_updated"
+        case .browserHandoffResolved: return "browser_handoff_resolved"
         case .unknown(let value): return value
         }
     }
@@ -935,6 +997,8 @@ public enum SyncEntityType: FairyWireEnum {
     case question
     case schedule
     case scheduledSend
+    case emailAutomation
+    case browserHandoff
     case unknown(String)
 
     public init(wireValue: String) {
@@ -950,6 +1014,8 @@ public enum SyncEntityType: FairyWireEnum {
         case "question": self = .question
         case "schedule": self = .schedule
         case "scheduled_send": self = .scheduledSend
+        case "email_automation": self = .emailAutomation
+        case "browser_handoff": self = .browserHandoff
         default: self = .unknown(wireValue)
         }
     }
@@ -967,6 +1033,8 @@ public enum SyncEntityType: FairyWireEnum {
         case .question: return "question"
         case .schedule: return "schedule"
         case .scheduledSend: return "scheduled_send"
+        case .emailAutomation: return "email_automation"
+        case .browserHandoff: return "browser_handoff"
         case .unknown(let value): return value
         }
     }
@@ -1116,6 +1184,9 @@ public enum UserEventType: FairyWireEnum {
     case scheduledSendUpdated
     case emailAutomationUpdated
     case desktopDevicesChanged
+    case browserHandoffUpdated
+    case browserHandoffRequired
+    case browserHandoffResolved
     case unknown(String)
 
     public init(wireValue: String) {
@@ -1137,6 +1208,9 @@ public enum UserEventType: FairyWireEnum {
         case "scheduled_send_updated": self = .scheduledSendUpdated
         case "email_automation_updated": self = .emailAutomationUpdated
         case "desktop_devices_changed": self = .desktopDevicesChanged
+        case "browser_handoff_updated": self = .browserHandoffUpdated
+        case "browser_handoff_required", "browser_handoff.required": self = .browserHandoffRequired
+        case "browser_handoff_resolved", "browser_handoff.resolved": self = .browserHandoffResolved
         default: self = .unknown(wireValue)
         }
     }
@@ -1160,6 +1234,9 @@ public enum UserEventType: FairyWireEnum {
         case .scheduledSendUpdated: return "scheduled_send_updated"
         case .emailAutomationUpdated: return "email_automation_updated"
         case .desktopDevicesChanged: return "desktop_devices_changed"
+        case .browserHandoffUpdated: return "browser_handoff_updated"
+        case .browserHandoffRequired: return "browser_handoff_required"
+        case .browserHandoffResolved: return "browser_handoff_resolved"
         case .unknown(let value): return value
         }
     }

@@ -150,9 +150,12 @@ public final class URLSessionHTTPTransport: HTTPTransport {
     }
 
     private func makeURLRequest(_ request: HTTPRequest) -> URLRequest {
+        let isNoStore = request.headers.contains { key, value in
+            key.lowercased() == "cache-control" && value.lowercased().contains("no-store")
+        }
         var urlRequest = URLRequest(
             url: request.url,
-            cachePolicy: .reloadIgnoringLocalCacheData,
+            cachePolicy: isNoStore ? .reloadIgnoringLocalAndRemoteCacheData : .reloadIgnoringLocalCacheData,
             timeoutInterval: request.timeoutInterval
         )
         urlRequest.httpMethod = request.method

@@ -16,6 +16,7 @@ const (
 	SyncEntityQuestion        SyncEntityType = "question"
 	SyncEntitySchedule        SyncEntityType = "schedule"
 	SyncEntityEmailAutomation SyncEntityType = "email_automation"
+	SyncEntityBrowserHandoff  SyncEntityType = "browser_handoff"
 )
 
 type SyncOp string
@@ -78,6 +79,7 @@ const (
 	UserEventScheduleTriggered      UserEventType = "schedule_triggered"
 	UserEventEmailAutomationUpdated UserEventType = "email_automation_updated"
 	UserEventDesktopDevicesChanged  UserEventType = "desktop_devices_changed"
+	UserEventBrowserHandoffUpdated  UserEventType = "browser_handoff_updated"
 )
 
 type UserEventEnvelope struct {
@@ -214,4 +216,10 @@ type ScheduleTriggeredEventData struct {
 
 type DesktopDevicesChangedEventData struct {
 	Devices []ClientDeviceDTO `json:"devices"`
+}
+
+type BrowserHandoffUpdatedEventData struct {
+	BotID     string            `json:"bot_id"`
+	MessageID string            `json:"message_id"`
+	Handoff   BrowserHandoffDTO `json:"handoff"`
 }

@@ -804,6 +804,8 @@ func (s *Service) executeQuestionResumeRun(
 		LoadedTools:         cont.Pending.LoadedTools,
 		FreezeToolExpansion: cont.Pending.FreezeToolExpansion,
 		LegacyEagerTools:    s.legacyEagerTools,
+		TaintedByWeb:        cont.Pending.TaintedByWeb,
+		TaintedOrigins:      append([]string(nil), cont.Pending.TaintedOrigins...),
 	}
 	execRunCtx := attachment.WithAttachmentToolContext(runCtx, attachment.AttachmentToolContext{
 		UserID:         bot.UserID,
@@ -845,10 +847,13 @@ func (s *Service) executeQuestionResumeRun(
 		NextToolSeq:                nextToolSeq,
 		PrefixDiagCache:            s.prefixDiagCache,
 		FoldToolOutputsV27:         s.makeToolOutputFolderV27(bgCtx, bot.UserID, bot.ID),
+		PruneBrowserSnapshots:      s.makeBrowserSnapshotPruner(),
 		OnActivateAttachmentTools:  s.makeActivateAttachmentToolsHook(turnExecCtx),
 		OnMarkNativePDFUnsupported: s.makeMarkNativePDFUnsupportedHook(),
 		SendMessageMode:            tracker.sendMessageMode,
 		InitialSentBubbleCount:     priorBubbleCount,
+		InitialTaintedByWeb:        cont.Pending.TaintedByWeb,
+		InitialTaintedOrigins:      append([]string(nil), cont.Pending.TaintedOrigins...),
 		OnSendMessage:              onSendMessage,
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if segID != "" {

@@ -17,6 +17,8 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
     public var allowFileWrite: Bool
     public var allowOpenResource: Bool
     public var allowShellExec: Bool
+    public var allowBrowserAutomation: Bool
+    public var allowBrowserAutomationSet: Bool
     public var quickChatAutoContext: Bool
     public var actionsUnifiedV220: Bool
 
@@ -29,6 +31,8 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         case allowFileWrite = "allow_file_write"
         case allowOpenResource = "allow_open_resource"
         case allowShellExec = "allow_shell_exec"
+        case allowBrowserAutomation = "allow_browser_automation"
+        case allowBrowserAutomationSet = "allow_browser_automation_set"
         case quickChatAutoContext = "quickchat_auto_context"
         case actionsUnifiedV220 = "actions_unified_v220"
     }
@@ -42,6 +46,8 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         allowFileWrite: Bool = false,
         allowOpenResource: Bool = false,
         allowShellExec: Bool = false,
+        allowBrowserAutomation: Bool = false,
+        allowBrowserAutomationSet: Bool? = nil,
         quickChatAutoContext: Bool = true,
         actionsUnifiedV220: Bool = false
     ) {
@@ -53,8 +59,31 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         self.allowFileWrite = allowFileWrite
         self.allowOpenResource = allowOpenResource
         self.allowShellExec = allowShellExec
+        self.allowBrowserAutomation = allowBrowserAutomation
+        self.allowBrowserAutomationSet = allowBrowserAutomationSet ?? allowBrowserAutomation
         self.quickChatAutoContext = quickChatAutoContext
         self.actionsUnifiedV220 = actionsUnifiedV220
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.permissionMode = try c.decodeIfPresent(ClientPermissionMode.self, forKey: .permissionMode) ?? .tiered
+        self.confirmHighRiskShell = try c.decodeIfPresent(Bool.self, forKey: .confirmHighRiskShell) ?? true
+        self.allowScreenCapture = try c.decodeIfPresent(Bool.self, forKey: .allowScreenCapture) ?? false
+        self.allowClipboard = try c.decodeIfPresent(Bool.self, forKey: .allowClipboard) ?? false
+        self.authorizedDirs = Self.normalizeDirs(try c.decodeIfPresent([String].self, forKey: .authorizedDirs) ?? [])
+        self.allowFileWrite = try c.decodeIfPresent(Bool.self, forKey: .allowFileWrite) ?? false
+        self.allowOpenResource = try c.decodeIfPresent(Bool.self, forKey: .allowOpenResource) ?? false
+        self.allowShellExec = try c.decodeIfPresent(Bool.self, forKey: .allowShellExec) ?? false
+        self.allowBrowserAutomation = try c.decodeIfPresent(Bool.self, forKey: .allowBrowserAutomation) ?? false
+        if let explicit = try c.decodeIfPresent(Bool.self, forKey: .allowBrowserAutomationSet) {
+            self.allowBrowserAutomationSet = explicit
+        } else {
+            // Upgraded pre-V4.4 configs lack both keys -> remains unset so first-run auto-enable applies once.
+            self.allowBrowserAutomationSet = self.allowBrowserAutomation
+        }
+        self.quickChatAutoContext = try c.decodeIfPresent(Bool.self, forKey: .quickChatAutoContext) ?? true
+        self.actionsUnifiedV220 = try c.decodeIfPresent(Bool.self, forKey: .actionsUnifiedV220) ?? false
     }
 
     /// Returns the UI switch state for the V2.20 unified "Open files and run tasks" toggle
@@ -249,6 +278,24 @@ public final class LocalPermissionsStore {
 
     public func setAllowClipboard(_ enabled: Bool) {
         config.allowClipboard = enabled
+        persist()
+    }
+
+    public func setAllowBrowserAutomation(_ enabled: Bool) {
+        config.allowBrowserAutomation = enabled
+        config.allowBrowserAutomationSet = true
+        persist()
+    }
+
+    /// Initializes `allowBrowserAutomation` to `true` when a system browser is detected
+    /// and this user has never explicitly set a browser automation preference (including upgrades
+    /// from pre-V4.4 configs and newly switched users).
+    public func applyInitialBrowserDefaultIfUnset(systemBrowserDetected: Bool) {
+        guard !config.allowBrowserAutomationSet, systemBrowserDetected, !config.allowBrowserAutomation else {
+            return
+        }
+        config.allowBrowserAutomation = true
+        config.allowBrowserAutomationSet = true
         persist()
     }
 

@@ -52,6 +52,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/bots/{id}/approvals", active(h.handleListBotApprovals))
 	mux.Handle("POST /v1/questions/{id}/answer", active(h.handleAnswerToolQuestion))
 	mux.Handle("POST /v1/questions/{id}/cancel", active(h.handleCancelToolQuestion))
+	mux.Handle("POST /v1/browser-handoffs/{id}/resume", active(h.handleResumeBrowserHandoff))
+	mux.Handle("POST /v1/browser-handoffs/{id}/cancel", active(h.handleCancelBrowserHandoff))
+	mux.Handle("GET /v1/browser-handoffs/{id}/qr", active(h.handleGetBrowserHandoffQR))
 }
 
 func (h *Handler) handleSendMessage(w http.ResponseWriter, r *http.Request) {
@@ -492,6 +495,61 @@ func (h *Handler) handleCancelToolQuestion(w http.ResponseWriter, r *http.Reques
 	httpx.WriteOK(w, http.StatusOK, resp)
 }
 
+func (h *Handler) handleResumeBrowserHandoff(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	var req protocol.BrowserHandoffResumeRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := httpx.DecodeJSON(r, &req); err != nil {
+			httpx.WriteError(w, err)
+			return
+		}
+	}
+	ctx := WithClientInstanceID(r.Context(), r.Header.Get(protocol.HeaderFairyClientInstanceID))
+	resp, err := h.svc.ResumeBrowserHandoff(ctx, claims.UserID, r.PathValue("id"), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleCancelBrowserHandoff(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	resp, err := h.svc.CancelBrowserHandoff(r.Context(), claims.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteOK(w, http.StatusOK, resp)
+}
+
+func (h *Handler) handleGetBrowserHandoffQR(w http.ResponseWriter, r *http.Request) {
+	claims, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		httpx.WriteError(w, httpx.NewError(http.StatusUnauthorized, protocol.ErrUnauthorized, "missing auth context"))
+		return
+	}
+	imgBytes, mediaType, err := h.svc.GetBrowserHandoffQR(r.Context(), claims.UserID, r.PathValue("id"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", mediaType)
+	w.Header().Set("Cache-Control", "no-store, no-cache, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(imgBytes)
+}
+
 func (h *Handler) handleListBotApprovals(w http.ResponseWriter, r *http.Request) {
 	claims, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
@@ -516,5 +574,6 @@ func isTerminalSSEEvent(ev protocol.SSEEventType) bool {
 		ev == protocol.SSEEventStopped ||
 		ev == protocol.SSEEventError ||
 		ev == protocol.SSEEventApprovalRequired ||
-		ev == protocol.SSEEventQuestionRequired
+		ev == protocol.SSEEventQuestionRequired ||
+		ev == protocol.SSEEventBrowserHandoffRequired
 }

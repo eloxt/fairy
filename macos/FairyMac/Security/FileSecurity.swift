@@ -151,6 +151,19 @@ public enum FileSecurity {
         ".git-credentials",
         "keychains",
         "keychain",
+        "microsoft edge",
+        "bravesoftware",
+        "safari",
+        "firefox",
+    ]
+
+    private static let blockedDirSegmentPairs: [(String, String)] = [
+        ("google", "chrome"),
+        ("google", "chrome canary"),
+        ("application support", "fairy"),
+        ("application support", "arc"),
+        ("application support", "vivaldi"),
+        ("application support", "chromium"),
     ]
 
     private static let blockedExactFiles: Set<String> = [
@@ -325,6 +338,19 @@ public enum FileSecurity {
                 }
                 if cand.contains("keychain") {
                     return (true, "keychain path \"\(seg)\" is blocked")
+                }
+            }
+        }
+
+        // Check multi-segment sensitive directories (e.g., Google/Chrome, Application Support/Fairy).
+        if nonEmpty.count >= 2 {
+            for i in 0..<(nonEmpty.count - 1) {
+                let firstVariants = sensitiveSegmentVariants(nonEmpty[i])
+                let secondVariants = sensitiveSegmentVariants(nonEmpty[i + 1])
+                for (a, b) in blockedDirSegmentPairs {
+                    if firstVariants.contains(a) && secondVariants.contains(b) {
+                        return (true, "sensitive directory \"\(nonEmpty[i])/\(nonEmpty[i + 1])\" is blocked")
+                    }
                 }
             }
         }

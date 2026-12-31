@@ -170,7 +170,24 @@ type ToolCatalog struct {
 	ClientPlatform   string
 	AllowClientTools bool
 	IsUnattended     bool
+	BrowserMode      string
 	hash             string
+}
+
+// IsBrowserToolDisabledInReadOnlyMode reports whether toolID is an interactive/write browser tool
+// that must be hidden from tool_search / capability overview when the client is in readonly_fallback mode.
+func IsBrowserToolDisabledInReadOnlyMode(toolID, browserMode string) bool {
+	if browserMode != "readonly_fallback" {
+		return false
+	}
+	switch strings.TrimSpace(toolID) {
+	case "browser_click", "browser_type", "browser_press_key", "browser_select",
+		"browser_wait_for", "browser_back", "browser_tabs",
+		"browser_upload_file", "browser_request_human":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *ToolCatalog) Hash() string {
@@ -274,6 +291,9 @@ func (c *ToolCatalog) RenderCapabilityOverview() string {
 		}
 		buckets := make(map[string]*domainBucket)
 		for _, id := range c.DeferredIDs {
+			if IsBrowserToolDisabledInReadOnlyMode(id, c.BrowserMode) {
+				continue
+			}
 			d := c.ByID[id]
 			dg := strings.TrimSpace(d.DomainGroup)
 			if dg == "" {
@@ -548,6 +568,10 @@ func (c *ToolCatalog) EnforceActiveToolsWithPriority(
 // collision deduplication (appending _<hash6> when distinct tools share a name) and categorizing
 // tools into minimal always-loaded core vs deferred vs dynamic tail.
 func (r *ToolRegistry) BuildCatalog(ctx context.Context, execCtx ExecutionContext) *ToolCatalog {
+	browserMode := ""
+	if execCtx.ClientCapabilities != nil {
+		browserMode = strings.TrimSpace(execCtx.ClientCapabilities.BrowserMode)
+	}
 	cat := &ToolCatalog{
 		ByID:             make(map[string]ToolDescriptor),
 		ProviderByID:     make(map[string]ToolProvider),
@@ -556,6 +580,7 @@ func (r *ToolRegistry) BuildCatalog(ctx context.Context, execCtx ExecutionContex
 		ClientPlatform:   execCtx.ClientPlatform,
 		AllowClientTools: execCtx.AllowClientTools,
 		IsUnattended:     execCtx.IsScheduled || execCtx.Unattended,
+		BrowserMode:      browserMode,
 	}
 	if r == nil {
 		return cat

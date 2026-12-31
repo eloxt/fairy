@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -529,11 +530,17 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 		id  string
 		seq int64
 	}
+	type canceledHandoffSync struct {
+		seq       int64
+		messageID string
+		dto       protocol.BrowserHandoffDTO
+	}
 	var (
 		changeSeq            int64
 		hadBotMCP            bool
 		connChangeSeq        int64
 		deletedEmailAutoSync []deletedAutoSync
+		canceledHandoffs     []canceledHandoffSync
 	)
 	err := s.store.InTx(ctx, func(ctx context.Context, tx store.Store) error {
 		existing, err := tx.GetBotByID(ctx, userID, botID)
@@ -559,6 +566,10 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 		})
 		if eaErr != nil {
 			return eaErr
+		}
+		waitingHandoffs, bhErr := tx.ListWaitingBrowserHandoffsByBot(ctx, userID, botID)
+		if bhErr != nil {
+			return bhErr
 		}
 		if err := tx.DeleteBotIsolated(ctx, userID, botID); err != nil {
 			if errors.Is(err, store.ErrDefaultBotProtected) {
@@ -618,6 +629,28 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 			}
 			deletedEmailAutoSync = append(deletedEmailAutoSync, deletedAutoSync{id: ea.ID, seq: eaSeq})
 		}
+		cancelNow := time.Now().UTC()
+		for _, h := range waitingHandoffs {
+			dto := h.ToDTO()
+			dto.Status = protocol.BrowserHandoffCancelled
+			dto.UpdatedAt = cancelNow
+			rawH, _ := json.Marshal(dto)
+			hSeq, hSeqErr := tx.AppendSyncEvent(ctx, store.SyncEvent{
+				UserID:     userID,
+				EntityType: protocol.SyncEntityBrowserHandoff,
+				EntityID:   h.ID,
+				Op:         protocol.SyncOpUpsert,
+				Payload:    rawH,
+			})
+			if hSeqErr != nil {
+				return hSeqErr
+			}
+			canceledHandoffs = append(canceledHandoffs, canceledHandoffSync{
+				seq:       hSeq,
+				messageID: h.MessageID,
+				dto:       dto,
+			})
+		}
 		return nil
 	})
 	if err != nil {
@@ -658,6 +691,18 @@ func (s *Service) DeleteBot(ctx context.Context, userID, botID string) error {
 				AutomationID: deletedAuto.id,
 				BotID:        botID,
 				Deleted:      true,
+			},
+		})
+	}
+	for _, ch := range canceledHandoffs {
+		_ = realtime.PublishUserEvent(ctx, s.bus, protocol.UserEventEnvelope{
+			Event:     protocol.UserEventBrowserHandoffUpdated,
+			UserID:    userID,
+			ChangeSeq: ch.seq,
+			Data: protocol.BrowserHandoffUpdatedEventData{
+				BotID:     botID,
+				MessageID: ch.messageID,
+				Handoff:   ch.dto,
 			},
 		})
 	}

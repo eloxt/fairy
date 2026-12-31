@@ -660,4 +660,15 @@ type Store interface {
 	ResetEmailAutomationUnreadStreakByBot(ctx context.Context, userID, botID string) (int64, error)
 	PauseActiveEmailAutomationsByAccount(ctx context.Context, userID, accountID string, reason protocol.EmailAutomationPauseReason) ([]EmailAutomation, error)
 	PruneOldEmailAutomationRuns(ctx context.Context, cutoff time.Time) (int64, error)
+
+	// V4.4 Phase 1: Browser human-in-the-loop handoffs.
+	CreateBrowserHandoff(ctx context.Context, h BrowserHandoff) (BrowserHandoff, error)
+	GetBrowserHandoffByID(ctx context.Context, userID, handoffID string) (BrowserHandoff, error)
+	ListBrowserHandoffsByMessageIDs(ctx context.Context, userID string, messageIDs []string) (map[string][]BrowserHandoff, error)
+	ListWaitingBrowserHandoffsByBot(ctx context.Context, userID, botID string) ([]BrowserHandoff, error)
+	ResumeBrowserHandoff(ctx context.Context, userID, handoffID string, expectedEpoch *int, resumeRunID *string, now time.Time) (BrowserHandoff, bool, error)
+	BumpBrowserHandoffEpoch(ctx context.Context, userID, handoffID string, sessionEpoch int, now time.Time) (BrowserHandoff, error)
+	BumpWaitingBrowserHandoffsEpoch(ctx context.Context, userID, clientInstanceID string, sessionEpoch int, now time.Time) ([]BrowserHandoff, error)
+	CancelBrowserHandoff(ctx context.Context, userID, handoffID string, now time.Time) (BrowserHandoff, bool, error)
+	ExpireOverdueBrowserHandoffs(ctx context.Context, now time.Time, limit int) ([]BrowserHandoff, error)
 }

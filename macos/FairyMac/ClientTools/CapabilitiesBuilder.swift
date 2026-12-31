@@ -20,6 +20,11 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
     public var allowFileWrite: Bool
     public var allowOpenResource: Bool
     public var allowShellExec: Bool
+    public var allowBrowserAutomation: Bool
+    public var browserEngine: String?
+    public var browserMode: String?
+    public var browserRuntimeInstalled: Bool
+    public var browserRuntimeVersion: String?
     public var actionsUnifiedV220: Bool
 
     public init(
@@ -33,6 +38,11 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         allowFileWrite: Bool = false,
         allowOpenResource: Bool = false,
         allowShellExec: Bool = false,
+        allowBrowserAutomation: Bool = false,
+        browserEngine: String? = nil,
+        browserMode: String? = nil,
+        browserRuntimeInstalled: Bool = false,
+        browserRuntimeVersion: String? = nil,
         actionsUnifiedV220: Bool = false
     ) {
         self.permissionMode = Self.normalizePermissionMode(permissionMode)
@@ -45,6 +55,11 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         self.allowFileWrite = allowFileWrite
         self.allowOpenResource = allowOpenResource
         self.allowShellExec = allowShellExec
+        self.allowBrowserAutomation = allowBrowserAutomation
+        self.browserEngine = browserEngine
+        self.browserMode = browserMode
+        self.browserRuntimeInstalled = browserRuntimeInstalled
+        self.browserRuntimeVersion = browserRuntimeVersion
         self.actionsUnifiedV220 = actionsUnifiedV220
     }
 
@@ -67,7 +82,10 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
     }
 
     /// Converts a `LocalToolsPermissionsConfig` from Settings without ever escalating `allowShellExec`.
-    public init(permissionsConfig: LocalToolsPermissionsConfig) {
+    public init(
+        permissionsConfig: LocalToolsPermissionsConfig,
+        browserStatus: BrowserRuntimeStatusSnapshot? = nil
+    ) {
         var copy = permissionsConfig
         copy.normalizeLegacyWithoutEscalation()
         self.init(
@@ -81,6 +99,11 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
             allowFileWrite: copy.allowFileWrite,
             allowOpenResource: copy.allowOpenResource,
             allowShellExec: copy.allowShellExec,
+            allowBrowserAutomation: copy.allowBrowserAutomation,
+            browserEngine: browserStatus?.engine,
+            browserMode: browserStatus?.mode,
+            browserRuntimeInstalled: browserStatus?.runtimeInstalled ?? false,
+            browserRuntimeVersion: browserStatus?.runtimeVersion,
             actionsUnifiedV220: copy.actionsUnifiedV220
         )
     }
@@ -364,6 +387,11 @@ public enum CapabilitiesBuilder {
             fileRead: hasDirs && normalizedPolicy.allowFileRead,
             fileWrite: hasDirs && normalizedPolicy.allowFileWrite,
             shellExec: effectiveShellExec,
+            browserAutomation: normalizedPolicy.allowBrowserAutomation,
+            browserEngine: normalizedPolicy.allowBrowserAutomation ? normalizedPolicy.browserEngine : nil,
+            browserMode: normalizedPolicy.allowBrowserAutomation ? normalizedPolicy.browserMode : nil,
+            browserRuntimeInstalled: normalizedPolicy.browserRuntimeInstalled,
+            browserRuntimeVersion: normalizedPolicy.browserRuntimeVersion,
             authorizedDirCount: normalizedPolicy.authorizedDirs.count,
             authorizedDirAliases: cappedAliases
         )

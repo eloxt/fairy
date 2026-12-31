@@ -333,6 +333,9 @@ public struct MessageRowCallbacks {
     public var onApproveTool: (String, Bool) -> Void
     public var onCancelTool: (String) -> Void
     public var onStopTool: (String) -> Void
+    public var onResumeBrowserHandoff: (String) -> Void
+    public var onCancelBrowserHandoff: (String) -> Void
+    public var onOpenBrowserWindow: (() -> Void)?
     public var onRequestLoadOlder: () -> Void
     public var onAnchorStateChanged: (ScrollAnchorMode) -> Void
 
@@ -344,6 +347,9 @@ public struct MessageRowCallbacks {
         onApproveTool: @escaping (String, Bool) -> Void = { _, _ in },
         onCancelTool: @escaping (String) -> Void = { _ in },
         onStopTool: @escaping (String) -> Void = { _ in },
+        onResumeBrowserHandoff: @escaping (String) -> Void = { _ in },
+        onCancelBrowserHandoff: @escaping (String) -> Void = { _ in },
+        onOpenBrowserWindow: (() -> Void)? = nil,
         onRequestLoadOlder: @escaping () -> Void = {},
         onAnchorStateChanged: @escaping (ScrollAnchorMode) -> Void = { _ in }
     ) {
@@ -354,6 +360,9 @@ public struct MessageRowCallbacks {
         self.onApproveTool = onApproveTool
         self.onCancelTool = onCancelTool
         self.onStopTool = onStopTool
+        self.onResumeBrowserHandoff = onResumeBrowserHandoff
+        self.onCancelBrowserHandoff = onCancelBrowserHandoff
+        self.onOpenBrowserWindow = onOpenBrowserWindow
         self.onRequestLoadOlder = onRequestLoadOlder
         self.onAnchorStateChanged = onAnchorStateChanged
     }

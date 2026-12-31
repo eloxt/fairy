@@ -22,7 +22,7 @@ const (
 // "remember for this turn" auto-approval (even when its risk_level is "write").
 func ToolDisallowsRememberForTurn(toolName string) bool {
 	switch toolName {
-	case "shell_exec", "email_send":
+	case "shell_exec", "email_send", "browser_upload_file":
 		return true
 	default:
 		return false

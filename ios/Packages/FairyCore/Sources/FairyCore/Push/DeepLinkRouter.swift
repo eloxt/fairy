@@ -7,6 +7,7 @@ public enum DeepLinkRoute: Sendable, Equatable {
     case botChat(botID: String, messageID: String?)
     case botApproval(botID: String, approvalID: String, messageID: String?)
     case botQuestion(botID: String, questionID: String, messageID: String?)
+    case botBrowserHandoff(botID: String, handoffID: String, messageID: String?)
 }
 
 /// Strict router for `fairy://` deep links and APNs push notifications.
@@ -59,6 +60,9 @@ public enum DeepLinkRouter {
             if let questionID = queryItems.first(where: { $0.name == "question_id" })?.value.flatMap(sanitizeIdentifier) {
                 return .botQuestion(botID: botID, questionID: questionID, messageID: messageID)
             }
+            if let handoffID = queryItems.first(where: { $0.name == "handoff_id" })?.value.flatMap(sanitizeIdentifier) {
+                return .botBrowserHandoff(botID: botID, handoffID: handoffID, messageID: messageID)
+            }
             return .botChat(botID: botID, messageID: messageID)
 
         default:
@@ -78,6 +82,12 @@ public enum DeepLinkRouter {
         case .questionRequired:
             if let questionID = pushPayload.questionID, !questionID.isEmpty {
                 return .botQuestion(botID: pushPayload.botID, questionID: questionID, messageID: pushPayload.messageID)
+            }
+            return .botChat(botID: pushPayload.botID, messageID: pushPayload.messageID)
+
+        case .browserHandoffRequired:
+            if let handoffID = pushPayload.handoffID, !handoffID.isEmpty {
+                return .botBrowserHandoff(botID: pushPayload.botID, handoffID: handoffID, messageID: pushPayload.messageID)
             }
             return .botChat(botID: pushPayload.botID, messageID: pushPayload.messageID)
 

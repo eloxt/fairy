@@ -33,6 +33,18 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         "shell_exec",
         "shell_output",
         "shell_kill",
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_screenshot",
+        "browser_scroll",
+        "browser_click",
+        "browser_type",
+        "browser_press_key",
+        "browser_select",
+        "browser_wait_for",
+        "browser_back",
+        "browser_tabs",
+        "browser_upload_file",
     ]
 
     public static let defaultToolTimeoutMs = 30_000
@@ -40,6 +52,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
 
     private struct ActiveCallEntry {
         let token: UUID
+        let toolName: String
         let approvalID: String?
         let task: Task<WSToolResultPayload, Never>
     }
@@ -49,9 +62,13 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     private let openResourceTool: OpenResourceTool
     private let fileTools: FileTools
     private let shellConfig: ShellToolManagerConfig
+    private let onBrowserToolActivityChanged: (@Sendable (Bool) -> Void)?
     public let shellManager: ShellToolManager
+    public let browserBackend: (any BrowserDriverBackend)?
+    public let readOnlyBrowserFallback: (any BrowserDriverBackend)?
 
     private var activeCalls: [String: ActiveCallEntry] = [:]
+    private var activeBrowserCallCount: Int = 0
     private var preCanceledCallIDs: [String: Date] = [:]
     private var preCanceledApprovalIDs: [String: Date] = [:]
 
@@ -60,7 +77,10 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         screenCapturer: any ClientToolsScreenCapturer = NativeClientToolsScreenCapturer(),
         clipboard: any ClientToolsClipboardProvider = NativePasteboardClipboardProvider(),
         workspaceOpener: any ClientToolsWorkspaceOpener = NativeWorkspaceResourceOpener(),
-        shellConfig: ShellToolManagerConfig = ShellToolManagerConfig()
+        shellConfig: ShellToolManagerConfig = ShellToolManagerConfig(),
+        browserBackend: (any BrowserDriverBackend)? = nil,
+        readOnlyBrowserFallback: (any BrowserDriverBackend)? = nil,
+        onBrowserToolActivityChanged: (@Sendable (Bool) -> Void)? = nil
     ) {
         self.policyProvider = policyProvider
         self.screenClipboardTools = ScreenClipboardTools(
@@ -70,7 +90,10 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         self.openResourceTool = OpenResourceTool(opener: workspaceOpener)
         self.fileTools = FileTools()
         self.shellConfig = shellConfig
+        self.onBrowserToolActivityChanged = onBrowserToolActivityChanged
         self.shellManager = ShellToolManager(config: shellConfig)
+        self.browserBackend = browserBackend
+        self.readOnlyBrowserFallback = readOnlyBrowserFallback
     }
 
     public func activeCallCount() -> Int {
@@ -96,6 +119,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         let openResource = self.openResourceTool
         let files = self.fileTools
         let shells = self.shellManager
+        let activeBrowser = self.activeBrowserBackend(for: policy)
         let effectiveTimeoutMs = Self.resolveOuterTimeoutMs(for: request, shellConfig: self.shellConfig)
         let executionToken = UUID()
 
@@ -109,6 +133,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
                 openResource: openResource,
                 files: files,
                 shells: shells,
+                browser: activeBrowser,
                 onProgress: onProgress
             )
             if result.durationMs == nil {
@@ -126,8 +151,22 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             return result
         }
 
+        let trimmedTool = request.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isBrowserTool = trimmedTool.hasPrefix("browser_")
+        if isBrowserTool {
+            activeBrowserCallCount += 1
+            if activeBrowserCallCount == 1 {
+                onBrowserToolActivityChanged?(true)
+            }
+        }
+
         if !callID.isEmpty {
-            activeCalls[callID] = ActiveCallEntry(token: executionToken, approvalID: request.approvalID, task: task)
+            activeCalls[callID] = ActiveCallEntry(
+                token: executionToken,
+                toolName: trimmedTool,
+                approvalID: request.approvalID,
+                task: task
+            )
         }
 
         let result = await withTaskCancellationHandler {
@@ -138,6 +177,12 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
 
         if !callID.isEmpty, activeCalls[callID]?.token == executionToken {
             activeCalls.removeValue(forKey: callID)
+        }
+        if isBrowserTool && activeBrowserCallCount > 0 {
+            activeBrowserCallCount -= 1
+            if activeBrowserCallCount == 0 {
+                onBrowserToolActivityChanged?(false)
+            }
         }
         return result
     }
@@ -174,22 +219,89 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await shellManager.shutdownAll()
     }
 
-    /// Shuts down all active tool invocations AND kills every foreground and background shell session.
+    /// Cancels all in-flight `browser_*` tool calls immediately (e.g. when human clicks "Take Over").
+    public func cancelBrowserCalls() async {
+        for (_, entry) in activeCalls where entry.toolName.hasPrefix("browser_") {
+            entry.task.cancel()
+        }
+    }
+
+    /// Shuts down active browser calls and terminates running browser engines without tearing down the daemon.
+    public func shutdownBrowserSession() async {
+        await cancelBrowserCalls()
+        await browserBackend?.shutdown()
+        await readOnlyBrowserFallback?.shutdown()
+    }
+
+    /// Brings the active controlled browser window/tab to the foreground.
+    public func activateBrowserWindow() async {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        await activeBrowserBackend(for: policy)?.activateBrowserWindow()
+    }
+
+    /// Shuts down all active tool invocations AND kills every foreground and background shell session
+    /// as well as any spawned browser engine process group.
     public func shutdown() async {
         let entries = Array(activeCalls.values)
         activeCalls.removeAll()
+        if activeBrowserCallCount > 0 {
+            activeBrowserCallCount = 0
+            onBrowserToolActivityChanged?(false)
+        }
         preCanceledCallIDs.removeAll()
         preCanceledApprovalIDs.removeAll()
         for entry in entries {
             entry.task.cancel()
         }
         await shellManager.shutdownAll()
+        await browserBackend?.shutdown()
+        await readOnlyBrowserFallback?.shutdown()
     }
 
-    /// Synchronously terminates all tracked shell process groups for `applicationWillTerminate`
+    public func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        guard policy.allowBrowserAutomation, let backend = activeBrowserBackend(for: policy) else {
+            return WSBrowserQRResponsePayload(
+                requestID: request.requestID,
+                handoffID: request.handoffID,
+                ok: false,
+                errorCode: "browser_unavailable",
+                errorMessage: "Browser automation is currently disabled or unavailable."
+            )
+        }
+        var resp = await backend.captureEphemeralLoginQR(tabID: request.tabID)
+        resp.requestID = request.requestID
+        resp.handoffID = request.handoffID
+        return resp
+    }
+
+    public func bumpBrowserSessionEpoch() async -> (url: String, tabID: String, sessionEpoch: Int)? {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        guard let backend = activeBrowserBackend(for: policy) else { return nil }
+        let newEpoch = await backend.bumpSessionEpoch()
+        let state = await backend.currentSessionState()
+        return (state.url, state.tabID, newEpoch)
+    }
+
+    public func currentBrowserSessionState() async -> (url: String, tabID: String, sessionEpoch: Int)? {
+        let policy = policyProvider().normalizedWithoutEscalation()
+        guard let backend = activeBrowserBackend(for: policy) else { return nil }
+        return await backend.currentSessionState()
+    }
+
+    /// Synchronously terminates all tracked shell and browser process groups for `applicationWillTerminate`
     /// without waiting for an actor hop.
     public nonisolated func terminateAllProcessGroupsSynchronously(gracePeriod: TimeInterval = 0.2) {
         shellManager.terminateAllProcessGroupsSynchronously(gracePeriod: gracePeriod)
+        browserBackend?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
+        readOnlyBrowserFallback?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
+    }
+
+    private func activeBrowserBackend(for policy: LocalToolsRuntimePolicy) -> (any BrowserDriverBackend)? {
+        if policy.browserMode == BrowserModeID.systemChromium || policy.browserMode == BrowserModeID.managedCfT {
+            return browserBackend ?? readOnlyBrowserFallback
+        }
+        return readOnlyBrowserFallback ?? browserBackend
     }
 
     private func recordPreCancelTombstone(callID: String, approvalID: String) {
@@ -251,6 +363,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         openResource: OpenResourceTool,
         files: FileTools,
         shells: ShellToolManager,
+        browser: (any BrowserDriverBackend)?,
         onProgress: @escaping @Sendable (WSToolProgressPayload) -> Void
     ) async -> WSToolResultPayload {
         let timeoutNs = UInt64(max(50, timeoutMs)) * 1_000_000
@@ -264,6 +377,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
                     openResource: openResource,
                     files: files,
                     shells: shells,
+                    browser: browser,
                     onProgress: onProgress
                 )
             }
@@ -300,6 +414,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         openResource: OpenResourceTool,
         files: FileTools,
         shells: ShellToolManager,
+        browser: (any BrowserDriverBackend)?,
         onProgress: @escaping @Sendable (WSToolProgressPayload) -> Void
     ) async -> WSToolResultPayload {
         if Task.isCancelled {
@@ -331,6 +446,17 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             return await shells.executeShellOutput(policy: policy, request: request)
         case "shell_kill":
             return await shells.executeShellKill(policy: policy, request: request)
+        case "browser_navigate", "browser_snapshot", "browser_screenshot", "browser_scroll",
+             "browser_click", "browser_type", "browser_press_key", "browser_select",
+             "browser_wait_for", "browser_back", "browser_tabs", "browser_upload_file":
+            guard let browser else {
+                return .failure(
+                    for: request,
+                    code: "browser_unavailable",
+                    message: "Browser automation backend is not initialized."
+                )
+            }
+            return await browser.execute(request, policy: policy)
         default:
             return .failure(
                 for: request,

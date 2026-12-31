@@ -469,6 +469,9 @@ public struct QuickChatContentView: View {
                 || !(message.todoItems?.isEmpty ?? true)
                 || !(message.questions?.isEmpty ?? true)
                 || !(message.approvals?.isEmpty ?? true)
+                || !(message.browserHandoffs?.isEmpty ?? true)
+                || (BrowserRuntimeInstallGuideCardView.shouldDisplay(for: message)
+                    && controller.workspaceStore.threadStore.browserRuntimeManager != nil)
 
             if !cleanedText.isEmpty || hasRichCards {
                 VStack(alignment: .leading, spacing: 8) {
@@ -530,6 +533,24 @@ public struct QuickChatContentView: View {
                                     await controller.workspaceStore.threadStore.stopToolApproval(
                                         botID: botID,
                                         approvalID: approvalID
+                                    )
+                                }
+                            },
+                            onResumeBrowserHandoff: { handoffID in
+                                let epoch = controller.workspaceStore.threadStore.state(for: botID).ledger.browserHandoff(id: handoffID)?.sessionEpoch
+                                Task {
+                                    await controller.workspaceStore.threadStore.resumeBrowserHandoff(
+                                        botID: botID,
+                                        handoffID: handoffID,
+                                        sessionEpoch: epoch
+                                    )
+                                }
+                            },
+                            onCancelBrowserHandoff: { handoffID in
+                                Task {
+                                    await controller.workspaceStore.threadStore.cancelBrowserHandoff(
+                                        botID: botID,
+                                        handoffID: handoffID
                                     )
                                 }
                             }

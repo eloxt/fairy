@@ -389,10 +389,17 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         session: session,
                         shortcutCoordinator: shortcutCoordinator,
                         permissionsStore: clientToolsCoordinator.permissionsStore,
+                        browserRuntimeManager: clientToolsCoordinator.browserRuntimeManager,
                         updateCoordinator: updateCoordinator,
                         defaults: defaults,
                         installSystemStatusItem: installSystemStatusItem
                     )
+                    registry.workspaceStore.threadStore.onOpenBrowserWindow = { [weak clientToolsCoordinator] in
+                        clientToolsCoordinator?.activateControlledBrowserWindow()
+                    }
+                    registry.workspaceStore.threadStore.onBrowserHandoffStateChanged = { [weak clientToolsCoordinator] handoff in
+                        clientToolsCoordinator?.presentBrowserHandoffBar(handoff: handoff)
+                    }
                     windowRegistry = registry
                     workspaceWindowController = registry.mainWindowController
                 }
