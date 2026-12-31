@@ -258,7 +258,7 @@ private struct ReminderRowCard: View {
             .onTapGesture(perform: onSelect)
 
             Toggle(
-                "",
+                schedule.title,
                 isOn: Binding(
                     get: { schedule.status == .active },
                     set: { onToggleActive($0) }
@@ -266,6 +266,7 @@ private struct ReminderRowCard: View {
             )
             .labelsHidden()
             .toggleStyle(FairySwitchToggleStyle())
+            .accessibilityLabel(schedule.title)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)

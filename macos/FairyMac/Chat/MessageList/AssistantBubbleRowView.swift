@@ -731,7 +731,7 @@ final class MarkdownTableMacView: NSView {
 
     @discardableResult
     func presentExpandSheet() -> NSWindow? {
-        guard let parentWindow = window else { return nil }
+        guard let parentWindow = window, parentWindow.attachedSheet == nil else { return nil }
         let sheetSize = Self.sheetDefaultSize
         let sheetLayout = MarkdownTableLayout.calculate(
             headers: headers,

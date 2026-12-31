@@ -45,22 +45,38 @@ public enum ToolApprovalFieldFormatter {
         "attachmentid", "attachment_id", "objectid", "object_id", "resourceid", "resource_id"
     ]
 
+    private static let redactedPlaceholder = "—"
+    private static let uuidPattern = #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#
+    private static let hiddenKeyPairPattern = #""(?:id|uuid|file_?id|bot_?id|user_?id|attachment_?id|object_?id|resource_?id)"\s*:\s*"[^"]*"\s*,?"#
+    private static let preferredDisplayPairPattern = #""(?:fileName|filename|file_name|displayName|display_name|name|title|label|subject|path|url|route|summary)"\s*:\s*"([^"]+)""#
+
     public static func formatLabel(_ raw: String, locale: String) -> String {
         FairyToolLocalizer.fieldLabel(for: raw, locale: locale)
     }
 
-    public static func formatValue(_ raw: String) -> String {
+    public static func formatValue(_ raw: String, locale: String = "en") -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (trimmed.hasPrefix("{") && trimmed.hasSuffix("}")) || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")),
-              let data = trimmed.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) else {
+        guard !trimmed.isEmpty else { return "" }
+
+        if looksLikeUUID(trimmed) {
+            return redactedPlaceholder
+        }
+
+        let looksLikeJSON = trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+        guard looksLikeJSON else {
             return trimmed
         }
-        let formatted = summarizeJSON(json)
-        return formatted.isEmpty ? trimmed : formatted
+
+        if let data = trimmed.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            let formatted = summarizeJSON(json, locale: locale)
+            return formatted.isEmpty ? redactedPlaceholder : formatted
+        }
+
+        return formatTruncatedOrMalformedJSON(trimmed)
     }
 
-    private static func summarizeJSON(_ value: Any) -> String {
+    private static func summarizeJSON(_ value: Any, locale: String) -> String {
         if let dict = value as? [String: Any] {
             for key in preferredDisplayKeys {
                 if let str = dict[key] as? String {
@@ -73,21 +89,21 @@ public enum ToolApprovalFieldFormatter {
             let pairs: [String] = dict.keys.sorted().compactMap { key in
                 guard !hiddenIdentifierKeys.contains(key.lowercased()) else { return nil }
                 guard let val = dict[key] else { return nil }
-                let str = summarizeScalarOrNested(val)
+                let str = summarizeScalarOrNested(val, locale: locale)
                 guard !str.isEmpty && !looksLikeUUID(str) else { return nil }
-                let label = FairyToolLocalizer.fieldLabel(for: key, locale: "en")
+                let label = FairyToolLocalizer.fieldLabel(for: key, locale: locale)
                 return "\(label): \(str)"
             }
             return pairs.joined(separator: " · ")
         }
         if let array = value as? [Any] {
-            let items = array.map { summarizeScalarOrNested($0) }.filter { !$0.isEmpty && !looksLikeUUID($0) }
+            let items = array.map { summarizeScalarOrNested($0, locale: locale) }.filter { !$0.isEmpty && !looksLikeUUID($0) }
             return items.joined(separator: ", ")
         }
-        return summarizeScalarOrNested(value)
+        return summarizeScalarOrNested(value, locale: locale)
     }
 
-    private static func summarizeScalarOrNested(_ value: Any) -> String {
+    private static func summarizeScalarOrNested(_ value: Any, locale: String) -> String {
         if let str = value as? String {
             return str.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -98,9 +114,64 @@ public enum ToolApprovalFieldFormatter {
             return num.stringValue
         }
         if value is [String: Any] || value is [Any] {
-            return summarizeJSON(value)
+            return summarizeJSON(value, locale: locale)
         }
         return ""
+    }
+
+    private static func formatTruncatedOrMalformedJSON(_ raw: String) -> String {
+        if let preferred = firstRegexCapture(pattern: preferredDisplayPairPattern, in: raw) {
+            let clean = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !looksLikeUUID(clean) {
+                return clean
+            }
+        }
+
+        // Strip hidden ID key-value pairs and bare UUID literals so truncated JSON never leaks UUIDs.
+        var scrubbed = replacingRegexMatches(pattern: hiddenKeyPairPattern, in: raw, with: "", caseInsensitive: true)
+        scrubbed = replacingRegexMatches(pattern: uuidPattern, in: scrubbed, with: "", caseInsensitive: false)
+
+        // Extract any remaining complete non-hidden string pairs `"key":"value"`.
+        let genericPairPattern = #""([A-Za-z0-9_\-]+)"\s*:\s*"([^"]+)""#
+        if let regex = try? NSRegularExpression(pattern: genericPairPattern) {
+            let ns = scrubbed as NSString
+            let matches = regex.matches(in: scrubbed, range: NSRange(location: 0, length: ns.length))
+            var parts: [String] = []
+            for m in matches where m.numberOfRanges >= 3 {
+                let key = ns.substring(with: m.range(at: 1))
+                let val = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !hiddenIdentifierKeys.contains(key.lowercased()), !val.isEmpty, !looksLikeUUID(val) {
+                    parts.append(val)
+                }
+            }
+            if !parts.isEmpty {
+                return parts.joined(separator: " · ")
+            }
+        }
+
+        return redactedPlaceholder
+    }
+
+    private static func firstRegexCapture(pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let ns = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              match.numberOfRanges >= 2 else {
+            return nil
+        }
+        return ns.substring(with: match.range(at: 1))
+    }
+
+    private static func replacingRegexMatches(
+        pattern: String,
+        in text: String,
+        with replacement: String,
+        caseInsensitive: Bool
+    ) -> String {
+        let options: NSRegularExpression.Options = caseInsensitive ? [.caseInsensitive] : []
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return text }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: replacement)
     }
 
     private static func looksLikeUUID(_ value: String) -> Bool {
@@ -1263,7 +1334,7 @@ public struct ToolApprovalCardView: View {
                                 .font(FairyTheme.Typography.caption12Medium)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .frame(maxWidth: 120, alignment: .leading)
-                            Text(ToolApprovalFieldFormatter.formatValue(field.value))
+                            Text(ToolApprovalFieldFormatter.formatValue(field.value, locale: localeCode))
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkPrimary)
                                 .textSelection(.enabled)

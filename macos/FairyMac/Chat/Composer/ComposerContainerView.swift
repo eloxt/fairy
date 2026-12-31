@@ -295,16 +295,23 @@ public final class ComposerContainerView: NSView {
         let canSend = (hasText || hasReadyAttachment) && !isUploading
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let attachTitle = session.languageCoordinator.localized("chat.composer.attach")
+            attachButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: attachTitle)
+            attachButton.toolTip = attachTitle
+            attachButton.setAccessibilityLabel(attachTitle)
             attachButton.contentTintColor = FairyTheme.inkSecondaryNS
             if isStreaming {
+                let stopTitle = session.languageCoordinator.localized("chat.composer.stop")
                 sendOrStopButton.isEnabled = true
-                sendOrStopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: session.languageCoordinator.localized("chat.composer.stop"))
+                sendOrStopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: stopTitle)
                 sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
                 sendOrStopButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
-                sendOrStopButton.toolTip = session.languageCoordinator.localized("chat.composer.stop")
+                sendOrStopButton.toolTip = stopTitle
+                sendOrStopButton.setAccessibilityLabel(stopTitle)
             } else {
+                let sendTitle = session.languageCoordinator.localized("chat.composer.send")
                 sendOrStopButton.isEnabled = canSend
-                sendOrStopButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: session.languageCoordinator.localized("chat.composer.send"))
+                sendOrStopButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: sendTitle)
                 if canSend {
                     sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
                     sendOrStopButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
@@ -312,7 +319,8 @@ public final class ComposerContainerView: NSView {
                     sendOrStopButton.contentTintColor = FairyTheme.inkMutedNS
                     sendOrStopButton.layer?.backgroundColor = FairyTheme.inkFillSelectedNS.cgColor
                 }
-                sendOrStopButton.toolTip = session.languageCoordinator.localized("chat.composer.send")
+                sendOrStopButton.toolTip = sendTitle
+                sendOrStopButton.setAccessibilityLabel(sendTitle)
             }
         }
     }

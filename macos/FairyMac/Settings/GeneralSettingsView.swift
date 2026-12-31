@@ -168,7 +168,7 @@ public struct GeneralSettingsView: View {
                         }
                         Spacer(minLength: 12)
                         Toggle(
-                            "",
+                            l10n.localized("settings.general.launch_at_login_title"),
                             isOn: Binding(
                                 get: { launchAtLogin },
                                 set: { setLaunchAtLogin($0) }
@@ -176,6 +176,7 @@ public struct GeneralSettingsView: View {
                         )
                         .labelsHidden()
                         .toggleStyle(FairySwitchToggleStyle())
+                        .accessibilityLabel(l10n.localized("settings.general.launch_at_login_title"))
                     }
 
                     if let launchAtLoginError {

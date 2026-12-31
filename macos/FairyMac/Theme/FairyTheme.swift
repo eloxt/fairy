@@ -476,7 +476,16 @@ public struct FairySwitchToggleStyle: ToggleStyle {
     @Environment(\.accessibilityReduceMotion) private var envReduceMotion
     @Environment(\.isEnabled) private var isEnabled
 
-    public init() {}
+    public static let accessibilityTraitsForTesting: AccessibilityTraits = .isToggle
+
+    /// When `false` (default), renders only the compact monochrome switch capsule so rows that
+    /// render their own left-aligned title + `.labelsHidden()` + `.accessibilityLabel(...)` never
+    /// duplicate text beside the toggle. Set `true` for standalone labeled toggles.
+    public let showsLabel: Bool
+
+    public init(showsLabel: Bool = false) {
+        self.showsLabel = showsLabel
+    }
 
     private var reduceMotion: Bool {
         envReduceMotion || FairyAccessibility.shouldReduceMotion
@@ -484,43 +493,62 @@ public struct FairySwitchToggleStyle: ToggleStyle {
 
     public func makeBody(configuration: Configuration) -> some View {
         let isOn = configuration.isOn
-        HStack(spacing: 8) {
-            configuration.label
-            Button {
-                guard isEnabled else { return }
-                if reduceMotion {
+        let toggleAction: () -> Void = {
+            guard isEnabled else { return }
+            if reduceMotion {
+                configuration.isOn.toggle()
+            } else {
+                withAnimation(.easeOut(duration: 0.15)) {
                     configuration.isOn.toggle()
-                } else {
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        configuration.isOn.toggle()
-                    }
                 }
-            } label: {
-                ZStack(alignment: isOn ? .trailing : .leading) {
-                    Capsule(style: .continuous)
-                        .fill(isOn ? FairyTheme.accentPrimary : FairyTheme.switchOffTrack)
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(
-                                    isOn ? Color.clear : FairyTheme.hairlineDefault,
-                                    lineWidth: FairyTheme.hairlineWidth
-                                )
-                        )
-                        .frame(width: 32, height: 18)
-
-                    Circle()
-                        .fill(isOn ? FairyTheme.accentText : FairyTheme.switchOffThumb)
-                        .shadow(color: Color.black.opacity(0.16), radius: 1.5, x: 0, y: 0.5)
-                        .frame(width: 14, height: 14)
-                        .padding(2)
-                }
-                .contentShape(Rectangle())
-                .opacity(isEnabled ? 1.0 : 0.45)
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityValue(isOn ? "1" : "0")
+        }
+
+        let switchCapsule = ZStack(alignment: isOn ? .trailing : .leading) {
+            Capsule(style: .continuous)
+                .fill(isOn ? FairyTheme.accentPrimary : FairyTheme.switchOffTrack)
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(
+                            isOn ? Color.clear : FairyTheme.hairlineDefault,
+                            lineWidth: FairyTheme.hairlineWidth
+                        )
+                )
+                .frame(width: 32, height: 18)
+
+            Circle()
+                .fill(isOn ? FairyTheme.accentText : FairyTheme.switchOffThumb)
+                .shadow(color: Color.black.opacity(0.16), radius: 1.5, x: 0, y: 0.5)
+                .frame(width: 14, height: 14)
+                .padding(2)
+        }
+        .contentShape(Rectangle())
+        .opacity(isEnabled ? 1.0 : 0.45)
+
+        Group {
+            if showsLabel {
+                HStack(spacing: 8) {
+                    configuration.label
+                    Button(action: toggleAction) {
+                        switchCapsule
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHidden(true)
+                }
+                .accessibilityElement(children: .combine)
+            } else {
+                Button(action: toggleAction) {
+                    switchCapsule
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .ignore)
+            }
+        }
+        .accessibilityRemoveTraits(.isButton)
+        .accessibilityAddTraits(.isToggle)
+        .accessibilityValue(isOn ? "1" : "0")
+        .accessibilityAction {
+            toggleAction()
         }
     }
 }
@@ -541,4 +569,20 @@ public extension FairyTheme {
         dark: 0xE5E5E7
     )
     static var switchOffThumb: Color { Color(nsColor: switchOffThumbNS) }
+
+    /// High-contrast disabled primary button surface (`>= 4.5:1` with `disabledButtonForegroundNS` in Light & Dark).
+    static let disabledButtonBackgroundNS: NSColor = dynamicColor(
+        name: "disabledButtonBackground",
+        light: 0xECECEC,
+        dark: 0x2C2C2E
+    )
+    static var disabledButtonBackground: Color { Color(nsColor: disabledButtonBackgroundNS) }
+
+    /// High-contrast disabled primary button foreground (never double-dimmed by SwiftUI `.disabled`).
+    static let disabledButtonForegroundNS: NSColor = dynamicColor(
+        name: "disabledButtonForeground",
+        light: 0x636368,
+        dark: 0x98989D
+    )
+    static var disabledButtonForeground: Color { Color(nsColor: disabledButtonForegroundNS) }
 }

@@ -5642,6 +5642,23 @@
         }
       }
     },
+    "sidebar.narrow.unread_accessibility": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{{name}}, {{count}} unread"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "{{name}}，{{count}} 条未读"
+          }
+        }
+      }
+    },
     "sidebar.new_assistant_tooltip": {
       "extractionState": "manual",
       "localizations": {
@@ -5927,6 +5944,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "{{bot}} · 我"
+          }
+        }
+      }
+    },
+    "spotlight.sender.user_only": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "我"
           }
         }
       }

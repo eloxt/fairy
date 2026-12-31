@@ -482,10 +482,12 @@ public struct BotAvatarMacView: View {
     public let interactiveHover: Bool
     public let hoverRadius: CGFloat
     public let exposeAccessibilityLabel: Bool
+    public let accessibilityLocale: String?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var envReduceMotion
+    @Environment(\.locale) private var envLocale
 
     @State private var driver: BotAvatarMacLiveDriver
     @State private var metalReadyVersion: Int = 0
@@ -500,7 +502,8 @@ public struct BotAvatarMacView: View {
         ringState: BotAvatarRingState = .none,
         interactiveHover: Bool = true,
         hoverRadius: CGFloat? = nil,
-        exposeAccessibilityLabel: Bool = false
+        exposeAccessibilityLabel: Bool = false,
+        accessibilityLocale: String? = nil
     ) {
         self.shape = shape
         self.color = color
@@ -513,6 +516,7 @@ public struct BotAvatarMacView: View {
         self.interactiveHover = interactiveHover
         self.hoverRadius = max(24, hoverRadius ?? max(size * 0.9, 52))
         self.exposeAccessibilityLabel = exposeAccessibilityLabel
+        self.accessibilityLocale = accessibilityLocale
         _driver = State(
             initialValue: BotAvatarMacLiveDriver(
                 restPose: restPose,
@@ -529,7 +533,8 @@ public struct BotAvatarMacView: View {
         slot: BotAvatarMacSlot,
         mood: BotAvatarMood = .idle,
         ringState: BotAvatarRingState = .none,
-        canvasSize: CGFloat? = nil
+        canvasSize: CGFloat? = nil,
+        accessibilityLocale: String? = nil
     ) {
         self.init(
             shape: shape,
@@ -541,8 +546,15 @@ public struct BotAvatarMacView: View {
             ringState: ringState,
             interactiveHover: slot.interactiveHover,
             hoverRadius: slot.hoverRadius,
-            exposeAccessibilityLabel: slot == .pickerTile
+            exposeAccessibilityLabel: slot == .pickerTile,
+            accessibilityLocale: accessibilityLocale
         )
+    }
+
+    public func resolvedAccessibilityLabel(fallbackLocale: String? = nil) -> String {
+        guard exposeAccessibilityLabel else { return "" }
+        let localeCode = accessibilityLocale ?? fallbackLocale ?? envLocale.identifier
+        return shape.displayName(locale: localeCode)
     }
 
     private var colorMode: BotAvatarColorMode {
@@ -646,7 +658,7 @@ public struct BotAvatarMacView: View {
             metalReadyVersion &+= 1
         }
         .accessibilityHidden(!exposeAccessibilityLabel)
-        .accessibilityLabel(exposeAccessibilityLabel ? shape.displayName : "")
+        .accessibilityLabel(resolvedAccessibilityLabel())
     }
 }
 

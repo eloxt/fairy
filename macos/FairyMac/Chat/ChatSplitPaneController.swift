@@ -33,6 +33,7 @@ public final class ChatSplitPaneController: NSViewController {
     // Internal test hooks.
     var botCapsuleViewForTesting: NSView { botCapsuleView }
     var botCapsuleContentHostForTesting: NSView { botCapsuleView.contentHostForTesting }
+    var botCapsuleHasEmptySafeAreaRegionsForTesting: Bool { botCapsuleView.hasEmptySafeAreaRegionsForTesting }
 
     private var observedBotID: String?
     private var lastAppliedRevision: UInt64 = UInt64.max
@@ -533,6 +534,7 @@ private final class FloatingBotCapsuleView: NSView {
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     var contentHostForTesting: NSView { contentHost }
+    var hasEmptySafeAreaRegionsForTesting: Bool { contentHost.safeAreaRegions.isEmpty }
 
     override var intrinsicContentSize: NSSize {
         NSSize(width: cachedWidth, height: 34)

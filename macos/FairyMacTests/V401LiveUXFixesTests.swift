@@ -319,9 +319,10 @@ final class V401LiveUXFixesTests: XCTestCase {
         XCTAssertEqual(chatVC.botCapsuleViewForTesting.frame.height, 34, accuracy: 0.5)
         XCTAssertEqual(chatVC.botCapsuleContentHostForTesting.frame.height, 34, accuracy: 0.5)
         XCTAssertEqual(chatVC.botCapsuleContentHostForTesting.frame.minY, 0, accuracy: 0.5)
-        if let hostingView = chatVC.botCapsuleContentHostForTesting as? NSHostingView<AnyView> {
-            XCTAssertTrue(hostingView.safeAreaRegions.isEmpty)
-        }
+        XCTAssertTrue(
+            chatVC.botCapsuleHasEmptySafeAreaRegionsForTesting,
+            "Floating bot capsule NSHostingView must unconditionally clear safeAreaRegions"
+        )
 
         window.close()
     }
@@ -374,6 +375,413 @@ final class V401LiveUXFixesTests: XCTestCase {
         XCTAssertNil(weakSheet, "Table expand sheet must deallocate cleanly after dismissal without retain cycle")
 
         window.close()
+    }
+
+    // MARK: - R2 P1-1: NewBotSheetView Layout (Normal & Error) and Disabled Button Contrast >= 3.5:1
+
+    @MainActor
+    func testR2_P11_NewBotSheetHasNoOverflowInNormalOrErrorStateAndHighContrastDisabledButton() {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let workspace = WorkspaceStore(session: session)
+        let controller = NewBotSheetController(session: session, workspaceStore: workspace)
+
+        // 1. Normal state: fitted content fits cleanly inside window with >= 18pt vertical padding.
+        let normalWindow = controller.makeSheetWindow()
+        normalWindow.contentView?.layoutSubtreeIfNeeded()
+        guard let normalContent = normalWindow.contentView else {
+            return XCTFail("Expected NewBotSheet normal contentView")
+        }
+        let normalFit = normalContent.fittingSize
+        XCTAssertGreaterThanOrEqual(normalContent.bounds.height, normalFit.height - 0.5)
+        XCTAssertGreaterThanOrEqual(NewBotSheetView.verticalPadding, 18)
+        XCTAssertGreaterThanOrEqual(normalContent.bounds.height, NewBotSheetController.minimumSheetHeight)
+        normalWindow.close()
+
+        // 2. Error message state: window grows adaptively so bottom buttons never clip or overflow.
+        let errorWindow = controller.makeSheetWindow(
+            initialErrorMessage: "Assistant name already exists in this workspace. Please choose another name."
+        )
+        errorWindow.contentView?.layoutSubtreeIfNeeded()
+        guard let errorContent = errorWindow.contentView else {
+            return XCTFail("Expected NewBotSheet error contentView")
+        }
+        let errorFit = errorContent.fittingSize
+        XCTAssertGreaterThanOrEqual(errorContent.bounds.height, errorFit.height - 0.5)
+        XCTAssertGreaterThan(errorContent.bounds.height, normalContent.bounds.height)
+        errorWindow.close()
+
+        // 3. Disabled Create Assistant contrast ratio >= 3.5:1 in both Light and Dark modes.
+        let lightContrast = wcagContrastRatio(
+            foreground: FairyTheme.disabledButtonForegroundNS,
+            background: FairyTheme.disabledButtonBackgroundNS,
+            dark: false
+        )
+        let darkContrast = wcagContrastRatio(
+            foreground: FairyTheme.disabledButtonForegroundNS,
+            background: FairyTheme.disabledButtonBackgroundNS,
+            dark: true
+        )
+        XCTAssertGreaterThanOrEqual(lightContrast, 3.5, "Light disabled Create Assistant contrast (\(lightContrast)) must be >= 3.5:1")
+        XCTAssertGreaterThanOrEqual(darkContrast, 3.5, "Dark disabled Create Assistant contrast (\(darkContrast)) must be >= 3.5:1")
+    }
+
+    // MARK: - R2 P1-2: Synchronous Bounds Observer Preserves Programmatic Scroll Guard
+
+    @MainActor
+    func testR2_P12_ProgrammaticScrollPreservesHoverAndSkipsPaginationWhileUserScrollClearsHover() {
+        let (session, defaults, suite) = makeSession()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var loadOlderCallCount = 0
+        let scrollVC = MessageScrollController(
+            session: session,
+            callbacks: MessageRowCallbacks(
+                onRequestLoadOlder: { loadOlderCallCount += 1 }
+            )
+        )
+        let window = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 720, height: 320),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentViewController = scrollVC
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let now = Date()
+        let bot = BotDTO(id: "b-sync", userID: "u-1", name: "Fairy", isDefault: true, createdAt: now, updatedAt: now)
+        let initialMessages: [KeyedMessage] = (1...12).map { idx in
+            let msg = MessageDTO(
+                id: "m-\(idx)",
+                botID: bot.id,
+                userID: "u-1",
+                seq: Int64(idx),
+                role: idx.isMultiple(of: 2) ? .assistant : .user,
+                content: "Message line \(idx) with enough text to produce a scrollable conversation document.",
+                status: .completed,
+                createdAt: now.addingTimeInterval(TimeInterval(idx)),
+                updatedAt: now.addingTimeInterval(TimeInterval(idx))
+            )
+            return KeyedMessage(id: msg.id, message: msg, displayContent: msg.content)
+        }
+        scrollVC.applySnapshot(bot: bot, messages: initialMessages, isStreaming: false, statusText: nil, hasMoreBefore: true)
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        // Hover row 12 and simulate a streaming update causing programmatic scrollToBottomImmediately().
+        scrollVC.setHoveredRow("m-12")
+        XCTAssertEqual(scrollVC.hoveredRowKey, "m-12")
+        loadOlderCallCount = 0
+
+        let appended = MessageDTO(
+            id: "m-13",
+            botID: bot.id,
+            userID: "u-1",
+            seq: 13,
+            role: .assistant,
+            content: "Streaming chunk arriving while pointer hovers previous bubble.",
+            status: .streaming,
+            createdAt: now.addingTimeInterval(13),
+            updatedAt: now.addingTimeInterval(13)
+        )
+        let updatedMessages = initialMessages + [KeyedMessage(id: appended.id, message: appended, displayContent: appended.content)]
+        scrollVC.applySnapshot(bot: bot, messages: updatedMessages, isStreaming: true, statusText: "Thinking", hasMoreBefore: true)
+        pumpRunLoop(0.05)
+
+        // Programmatic scroll MUST keep hoveredRowKey intact and MUST NOT fire onRequestLoadOlder.
+        XCTAssertEqual(scrollVC.hoveredRowKey, "m-12", "Programmatic streaming scroll must not clear hoveredRowKey")
+        XCTAssertEqual(loadOlderCallCount, 0, "Programmatic scroll must not trigger upward pagination")
+
+        // Jumping programmatically to row 1 (near top y <= 120) must ALSO NOT trigger upward pagination or clear hover.
+        scrollVC.jumpToMessage(rowKey: "m-1")
+        pumpRunLoop(0.05)
+        XCTAssertEqual(scrollVC.hoveredRowKey, "m-12", "Programmatic jumpToMessage must not clear hoveredRowKey")
+        XCTAssertEqual(loadOlderCallCount, 0, "Programmatic jump near top must not trigger onRequestLoadOlder")
+
+        // Genuine user scroll (non-programmatic clipView bounds change near top) clears hover AND triggers pagination.
+        scrollVC.clipViewForTesting.scroll(to: NSPoint(x: 0, y: 0))
+        pumpRunLoop(0.05)
+        XCTAssertNil(scrollVC.hoveredRowKey, "Genuine user scroll must immediately clear hoveredRowKey")
+        XCTAssertEqual(loadOlderCallCount, 1, "Genuine user scroll near top must trigger onRequestLoadOlder")
+
+        window.close()
+    }
+
+    // MARK: - R2 P1-3 & P2-1..P2-8 Comprehensive Regression Suite
+
+    @MainActor
+    func testR2_P13_P21_P22_P23_P24_P25_P26_P28_AllPolishAndAccessibilityInvariants() {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date()
+        let workspace = WorkspaceStore(session: session)
+        let unreadBot = BotDTO(
+            id: "b-unread",
+            userID: "u-1",
+            name: "Design Critic",
+            unreadCount: 3,
+            createdAt: now,
+            updatedAt: now
+        )
+        let readBot = BotDTO(
+            id: "b-read",
+            userID: "u-1",
+            name: "Fairy",
+            unreadCount: 0,
+            createdAt: now,
+            updatedAt: now
+        )
+
+        // P1-3: FairySwitchToggleStyle uses .isToggle trait + Sidebar narrow capsule bilingual accessibility label.
+        XCTAssertEqual(FairySwitchToggleStyle.accessibilityTraitsForTesting, .isToggle)
+        XCTAssertEqual(SidebarView.narrowCapsuleAccessibilityLabel(for: readBot, l10n: session.languageCoordinator), "Fairy")
+        XCTAssertEqual(
+            SidebarView.narrowCapsuleAccessibilityLabel(for: unreadBot, l10n: session.languageCoordinator),
+            "Design Critic, 3 unread"
+        )
+        session.languageCoordinator.setPreference(.zhCN)
+        XCTAssertEqual(
+            SidebarView.narrowCapsuleAccessibilityLabel(for: unreadBot, l10n: session.languageCoordinator),
+            "Design Critic，3 条未读"
+        )
+        session.languageCoordinator.setPreference(.en)
+
+        // P1-3: FairySwitchToggleStyle renders compact switch-only geometry by default (no duplicate
+        // text beside rows using .labelsHidden()) while preserving VoiceOver accessibility label.
+        let switchHost = NSHostingView(
+            rootView: Toggle("Launch at Login", isOn: .constant(true))
+                .labelsHidden()
+                .toggleStyle(FairySwitchToggleStyle())
+                .accessibilityLabel("Launch at Login")
+        )
+        let switchSize = switchHost.fittingSize
+        XCTAssertLessThanOrEqual(switchSize.width, 40, "Default FairySwitchToggleStyle must not render duplicate visible label text")
+        XCTAssertGreaterThanOrEqual(switchSize.width, 30)
+        let labeledSwitchHost = NSHostingView(
+            rootView: Toggle("Launch at Login", isOn: .constant(true))
+                .toggleStyle(FairySwitchToggleStyle(showsLabel: true))
+        )
+        XCTAssertGreaterThan(labeledSwitchHost.fittingSize.width, switchSize.width + 40)
+
+        // P1-3 / P2-1 / P2-7: ConnectionsModalController & QuickChatPanelController clear safeAreaRegions.
+        let connectionsWC = ConnectionsModalController(session: session)
+        XCTAssertTrue(connectionsWC.hasEmptySafeAreaRegionsForTesting)
+        connectionsWC.closeModal()
+
+        let permsStore = LocalPermissionsStore(userID: "u-r2", defaults: defaults)
+        let quickChat = QuickChatPanelController(
+            session: session,
+            workspaceStore: workspace,
+            permissionsStore: permsStore,
+            defaults: defaults,
+            activeScreenVisibleFrameProvider: { CGRect(x: 0, y: 0, width: 1440, height: 900) },
+            installSystemEventMonitors: false
+        )
+        XCTAssertTrue(quickChat.hasEmptySafeAreaRegionsForTesting)
+        quickChat.panel.orderOut(nil)
+
+        // P2-2: MarkdownTableMacView.presentExpandSheet() guards against double sheet presentation.
+        let tableWindow = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 960, height: 680),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        tableWindow.isReleasedWhenClosed = false
+        let tableBubble = AssistantBubbleRowView(session: session)
+        tableBubble.configure(
+            messageID: "tbl-dup",
+            markdown: "| A | B |\n| --- | --- |\n| 1 | 2 |",
+            isStreaming: false,
+            maxWidth: 500,
+            onAsyncRelayout: {}
+        )
+        tableBubble.frame = NSRect(origin: .zero, size: tableBubble.measuredSize)
+        tableWindow.contentView = tableBubble
+        tableWindow.contentView?.layoutSubtreeIfNeeded()
+        if let firstSheet = tableBubble.presentFirstTableExpandSheet() {
+            pumpRunLoop(0.08)
+            XCTAssertNil(
+                tableBubble.presentFirstTableExpandSheet(),
+                "Second call while attachedSheet != nil must return nil instead of queueing duplicate sheet"
+            )
+            tableWindow.endSheet(firstSheet)
+            pumpRunLoop(0.15)
+        } else {
+            XCTFail("Expected first table expand sheet")
+        }
+        tableWindow.close()
+
+        // P2-3: Overlapping sidebar toggle and container width resize crossing 1080pt leaves depth counter balanced at 0.
+        let splitVC = MainSplitViewController(session: session, workspaceStore: workspace, defaults: defaults)
+        let splitWindow = NSWindow(
+            contentRect: NSRect(x: -2400, y: 200, width: 1280, height: 820),
+            styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        splitWindow.isReleasedWhenClosed = false
+        splitWindow.contentViewController = splitVC
+        splitWindow.setContentSize(NSSize(width: 1280, height: 820))
+        splitWindow.contentView?.layoutSubtreeIfNeeded()
+        pumpRunLoop(0.05)
+
+        splitVC.toggleInspector()
+        splitVC.toggleSidebar()
+        splitVC.handleContainerWidthChanged(960) // Crosses < 1080pt mid-animation
+        pumpRunLoop(0.32)
+        XCTAssertEqual(splitVC.programmaticSplitUpdateDepthForTesting, 0)
+        XCTAssertTrue(splitVC.isInspectorItemCollapsedForTesting)
+        XCTAssertTrue(splitVC.layoutModel.isSidebarNarrow)
+        splitWindow.close()
+
+        // P2-4: AppKit bilingual hot-switch for attachButton, HoverActionBarView, and attachment-only UserBubbleMacView.
+        let composer = ComposerContainerView(session: session)
+        composer.updateState(draft: "", quotedMessage: nil, attachments: [], isStreaming: false)
+        XCTAssertEqual(composer.attachButtonForTesting.toolTip, session.languageCoordinator.localized("chat.composer.attach"))
+        let enAttachTip = composer.attachButtonForTesting.toolTip
+
+        let attachMsg = MessageDTO(
+            id: "u-att-only",
+            botID: "b-1",
+            userID: "u-1",
+            seq: 1,
+            role: .user,
+            content: "",
+            status: .completed,
+            attachments: [
+                AttachmentDTO(
+                    id: "att-1",
+                    botID: "b-1",
+                    kind: .document,
+                    filename: "spec.pdf",
+                    mimeType: "application/pdf",
+                    sizeBytes: 1024,
+                    contentURL: "/v1/files/att-1"
+                )
+            ],
+            createdAt: now,
+            updatedAt: now
+        )
+        let row = MessageRowView(rowKey: attachMsg.id, session: session, callbacks: MessageRowCallbacks())
+        let keyedAttach = KeyedMessage(id: attachMsg.id, message: attachMsg, displayContent: attachMsg.content)
+        _ = row.configure(keyedMessage: keyedAttach, botColor: .graphite, showGroupRetry: false, isHighlighted: false, containerWidth: 640)
+        XCTAssertEqual(row.userBubbleTextViewForTesting?.string, session.languageCoordinator.localized("chat.attachment.placeholder"))
+        XCTAssertEqual(row.hoverQuoteToolTipForTesting, session.languageCoordinator.localized("chat.action.quote"))
+        XCTAssertEqual(row.hoverCopyToolTipForTesting, session.languageCoordinator.localized("chat.action.copy"))
+        XCTAssertEqual(row.hoverCopyImageAccessibilityDescriptionForTesting, session.languageCoordinator.localized("chat.action.copy"))
+        let enQuoteTip = row.hoverQuoteToolTipForTesting
+        let enCopyTip = row.hoverCopyToolTipForTesting
+        let enAttachPlaceholder = row.userBubbleTextViewForTesting?.string
+
+        session.languageCoordinator.setPreference(.zhCN)
+        composer.updateState(draft: "", quotedMessage: nil, attachments: [], isStreaming: false)
+        XCTAssertNotEqual(composer.attachButtonForTesting.toolTip, enAttachTip)
+        XCTAssertEqual(composer.attachButtonForTesting.toolTip, session.languageCoordinator.localized("chat.composer.attach"))
+        _ = row.configure(keyedMessage: keyedAttach, botColor: .graphite, showGroupRetry: false, isHighlighted: false, containerWidth: 640)
+        XCTAssertNotEqual(row.userBubbleTextViewForTesting?.string, enAttachPlaceholder)
+        XCTAssertEqual(row.userBubbleTextViewForTesting?.string, session.languageCoordinator.localized("chat.attachment.placeholder"))
+        XCTAssertNotEqual(row.hoverQuoteToolTipForTesting, enQuoteTip)
+        XCTAssertEqual(row.hoverQuoteToolTipForTesting, session.languageCoordinator.localized("chat.action.quote"))
+        XCTAssertNotEqual(row.hoverCopyToolTipForTesting, enCopyTip)
+        XCTAssertEqual(row.hoverCopyToolTipForTesting, session.languageCoordinator.localized("chat.action.copy"))
+        XCTAssertEqual(row.hoverCopyImageAccessibilityDescriptionForTesting, session.languageCoordinator.localized("chat.action.copy"))
+        session.languageCoordinator.setPreference(.en)
+
+        // P2-5: ToolApprovalFieldFormatter truncated JSON / bare UUID scrubbing & bilingual locale pass-through.
+        let truncatedWithName = #"{"fileId":"5d3f8a10-1234-4567-89ab-cdef01234567","fileName":"shanghai_manifest.xlsx","extra"#
+        XCTAssertEqual(ToolApprovalFieldFormatter.formatValue(truncatedWithName, locale: "en"), "shanghai_manifest.xlsx")
+
+        let truncatedNoName = #"{"fileId":"5d3f8a10-1234-4567-89ab-cdef01234567","fileNam..."#
+        let scrubbedTruncated = ToolApprovalFieldFormatter.formatValue(truncatedNoName, locale: "en")
+        XCTAssertFalse(scrubbedTruncated.contains("5d3f8a10"), "Truncated JSON must never leak fileId UUID")
+        XCTAssertFalse(scrubbedTruncated.contains("{"), "Truncated JSON must never fall back to raw JSON braces")
+
+        let uuidOnlyJSON = #"{"fileId":"5d3f8a10-1234-4567-89ab-cdef01234567"}"#
+        XCTAssertFalse(ToolApprovalFieldFormatter.formatValue(uuidOnlyJSON, locale: "en").contains("5d3f8a10"))
+        XCTAssertFalse(ToolApprovalFieldFormatter.formatValue("5d3f8a10-1234-4567-89ab-cdef01234567", locale: "en").contains("5d3f8a10"))
+
+        let nestedWorkdir = #"{"working_directory":"/tmp/work"}"#
+        XCTAssertEqual(ToolApprovalFieldFormatter.formatValue(nestedWorkdir, locale: "en"), "Working directory: /tmp/work")
+        XCTAssertEqual(
+            ToolApprovalFieldFormatter.formatValue(nestedWorkdir, locale: "zh-Hans"),
+            "\(FairyToolLocalizer.fieldLabel(for: "working_directory", locale: "zh-Hans")): /tmp/work"
+        )
+
+        // P2-5 / P2-7: Mid-sentence clock emoji stripping.
+        XCTAssertEqual(
+            SystemEventTextSanitizer.stripClockEmojis("Deleted reminder 🕒 吃药提醒"),
+            "Deleted reminder 吃药提醒"
+        )
+
+        // P2-6: Spotlight empty botName fallback, Composer bounded placeholder rect, and BotAvatarMacView live locale.
+        let emptyBotUserMsg = MessageDTO(
+            id: "u-empty-bot",
+            botID: "b-1",
+            userID: "u-1",
+            seq: 1,
+            role: .user,
+            content: "Hello",
+            status: .completed,
+            createdAt: now,
+            updatedAt: now
+        )
+        let emptyBotHit = MessageSearchHitDTO(message: emptyBotUserMsg, botName: "   ", snippet: "Hello")
+        XCTAssertEqual(SpotlightSearchEngine.senderTitle(for: emptyBotHit, l10n: session.languageCoordinator), "You")
+        session.languageCoordinator.setPreference(.zhCN)
+        XCTAssertEqual(
+            SpotlightSearchEngine.senderTitle(for: emptyBotHit, l10n: session.languageCoordinator),
+            session.languageCoordinator.localized("spotlight.sender.user_only")
+        )
+        session.languageCoordinator.setPreference(.en)
+
+        let textView = FairyComposerTextView()
+        textView.frame = NSRect(x: 0, y: 0, width: 220, height: 36)
+        textView.placeholderText = String(repeating: "VeryLongBotName ", count: 12)
+        let placeholderRect = textView.placeholderDrawRect()
+        XCTAssertGreaterThan(placeholderRect.width, 0)
+        XCTAssertLessThan(placeholderRect.maxX, textView.bounds.width)
+
+        let pickerEn = BotAvatarMacView(shape: .clover, color: .graphite, slot: .pickerTile, accessibilityLocale: "en")
+        let pickerZh = BotAvatarMacView(shape: .clover, color: .graphite, slot: .pickerTile, accessibilityLocale: "zh-Hans")
+        XCTAssertEqual(pickerEn.resolvedAccessibilityLabel(), "Clover")
+        XCTAssertEqual(pickerZh.resolvedAccessibilityLabel(), BotAvatarShape.clover.displayName(locale: "zh-Hans"))
+        XCTAssertNotEqual(pickerEn.resolvedAccessibilityLabel(), pickerZh.resolvedAccessibilityLabel())
+
+        // P2-8: AttachmentDropCoordinatorView refreshes border colors on Dark Mode appearance hot-switch.
+        let dropView = AttachmentDropCoordinatorView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        dropView.appearance = NSAppearance(named: .aqua)
+        dropView.viewDidChangeEffectiveAppearance()
+        dropView.appearance = NSAppearance(named: .darkAqua)
+        dropView.viewDidChangeEffectiveAppearance()
+        XCTAssertNil(dropView.hitTest(NSPoint(x: 10, y: 10)))
+    }
+
+    private func wcagContrastRatio(foreground: NSColor, background: NSColor, dark: Bool) -> Double {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+        var l1 = 0.0
+        var l2 = 0.0
+        appearance.performAsCurrentDrawingAppearance {
+            l1 = relativeLuminance(of: foreground)
+            l2 = relativeLuminance(of: background)
+        }
+        let lighter = max(l1, l2)
+        let darker = min(l1, l2)
+        return (lighter + 0.05) / (darker + 0.05)
+    }
+
+    private func relativeLuminance(of color: NSColor) -> Double {
+        guard let srgb = color.usingColorSpace(.sRGB) else { return 0 }
+        func linearize(_ c: CGFloat) -> Double {
+            let v = Double(c)
+            return v <= 0.03928 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(srgb.redComponent)
+            + 0.7152 * linearize(srgb.greenComponent)
+            + 0.0722 * linearize(srgb.blueComponent)
     }
 
     // MARK: - P1-1: Dark Mode Hot-Switch for Composer Send Button & Code Block Hairline

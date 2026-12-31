@@ -401,11 +401,12 @@ public final class MessageScrollController: NSViewController {
     public private(set) var hoveredRowKey: String?
     private var highlightGeneration: UInt64 = 0
 
-    private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
     private nonisolated(unsafe) var willLiveScrollObserver: NSObjectProtocol?
     private nonisolated(unsafe) var didLiveScrollObserver: NSObjectProtocol?
     private nonisolated(unsafe) var frameObserver: NSObjectProtocol?
     private nonisolated(unsafe) var windowResignKeyObserver: NSObjectProtocol?
+
+    var clipViewForTesting: NSClipView { clipView }
 
     public init(
         session: AppSessionController,
@@ -424,7 +425,7 @@ public final class MessageScrollController: NSViewController {
     }
 
     deinit {
-        if let o = boundsObserver { NotificationCenter.default.removeObserver(o) }
+        NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: nil)
         if let o = willLiveScrollObserver { NotificationCenter.default.removeObserver(o) }
         if let o = didLiveScrollObserver { NotificationCenter.default.removeObserver(o) }
         if let o = frameObserver { NotificationCenter.default.removeObserver(o) }
@@ -752,15 +753,14 @@ public final class MessageScrollController: NSViewController {
     // MARK: - Observers & Layout Engine
 
     private func installObservers() {
-        boundsObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: clipView,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleClipBoundsChanged()
-            }
-        }
+        // Synchronous main-thread selector observer ensures `handleClipBoundsChanged()` executes
+        // inside `performProgrammaticScroll(_:)` while `isProgrammaticScroll == true`.
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleClipViewBoundsDidChangeNotification(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: clipView
+        )
 
         willLiveScrollObserver = NotificationCenter.default.addObserver(
             forName: NSScrollView.willStartLiveScrollNotification,
@@ -825,6 +825,10 @@ public final class MessageScrollController: NSViewController {
     private func handleWheelUp() {
         anchorStateMachine.handleScrollWheelUp(distanceFromBottom: currentDistanceFromBottom())
         callbacks.onAnchorStateChanged(anchorStateMachine.mode)
+    }
+
+    @objc private func handleClipViewBoundsDidChangeNotification(_ notification: Notification) {
+        handleClipBoundsChanged()
     }
 
     private func handleClipBoundsChanged() {

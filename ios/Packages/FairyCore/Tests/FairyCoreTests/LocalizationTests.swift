@@ -358,6 +358,66 @@ struct LocalizationTests {
         #expect(FairyToolLocalizer.fieldLabel(for: "shipping_port", locale: "en") == "Shipping Port")
     }
 
+    @Test("FairyToolLocalizer strips embedded/trailing-less MCP hex hashes without stripping 6-letter English words")
+    func toolLocalizerMcpHexEdgeCases() {
+        // Embedded mcp_<hex>_ inside humanTitle (English & Chinese, with or without leading space)
+        let embeddedEn = ToolApprovalDTO(
+            id: "appr_emb_1",
+            botID: "bot_1",
+            messageID: "msg_1",
+            sourceKey: "mcp:42b92d0d",
+            serviceLabel: "buddy-cangdan",
+            toolName: "mcp_42b92d0d_buddy-cangdan_manifest_send_route",
+            humanTitle: "Run mcp_42b92d0d_buddy-cangdan_manifest_send_route now",
+            riskLevel: .write,
+            status: .pending
+        )
+        #expect(FairyToolLocalizer.title(for: embeddedEn, locale: "en") == "Run Buddy Cangdan · Manifest Send Route now")
+
+        let embeddedZh = ToolApprovalDTO(
+            id: "appr_emb_2",
+            botID: "bot_1",
+            messageID: "msg_2",
+            sourceKey: "mcp:42b92d0d",
+            serviceLabel: "buddy-cangdan",
+            toolName: "mcp_42b92d0d_send_email",
+            humanTitle: "调用mcp_42b92d0d_send_email",
+            riskLevel: .write,
+            status: .pending
+        )
+        let zhEmbeddedTitle = FairyToolLocalizer.title(for: embeddedZh, locale: "zh-CN")
+        #expect(zhEmbeddedTitle.contains("Send Email"))
+        #expect(!zhEmbeddedTitle.contains("42b92d0d"))
+
+        // Trailing-less mcp_<hex>_ never leaks raw hex hash
+        #expect(FairyToolLocalizer.formatExternalToolName("mcp_42b92d0d_") == "")
+        let trailingLessApproval = ToolApprovalDTO(
+            id: "appr_trail",
+            botID: "bot_1",
+            messageID: "msg_3",
+            sourceKey: "mcp:42b92d0d",
+            serviceLabel: "mcp_42b92d0d_",
+            toolName: "mcp_42b92d0d_",
+            humanTitle: "mcp_42b92d0d_",
+            riskLevel: .write,
+            status: .pending
+        )
+        let fallbackTitle = FairyToolLocalizer.title(for: trailingLessApproval, locale: "en")
+        #expect(!fallbackTitle.contains("42b92d0d"))
+        #expect(!fallbackTitle.isEmpty)
+        let fallbackBadge = FairyToolLocalizer.sourceBadge(for: trailingLessApproval, locale: "en")
+        #expect(fallbackBadge == "External Extension")
+
+        // Tightened hex matching: pure 6-letter English words (facade, decade, coffee) are NOT stripped
+        #expect(FairyToolLocalizer.formatExternalToolName("mcp_facade_open") == "MCP Facade Open")
+        #expect(FairyToolLocalizer.formatExternalToolName("mcp_decade_sync") == "MCP Decade Sync")
+        #expect(FairyToolLocalizer.formatExternalToolName("mcp_coffee_brew") == "MCP Coffee Brew")
+
+        // 6-char hex containing a digit and >=8-char pure-letter hex ARE stripped
+        #expect(FairyToolLocalizer.formatExternalToolName("mcp_9f00aa_send_email") == "Send Email")
+        #expect(FairyToolLocalizer.formatExternalToolName("mcp_deadbeef_send_email") == "Send Email")
+    }
+
     @Test("ApprovalActionCoordinator produces bilingual fallback reminders with unified Allow/Cancel verbs")
     func approvalActionCoordinatorBilingualReminders() async throws {
         let auth = makeAuthActor()

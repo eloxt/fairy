@@ -211,7 +211,7 @@ public struct BotSettingsInspectorView: View {
                             }
                             Spacer(minLength: 0)
                             Toggle(
-                                "",
+                                item.displayName,
                                 isOn: Binding(
                                     get: { item.isEnabled },
                                     set: { next in Task { await viewModel.setConnectorEnabled(item, enabled: next) } }
@@ -219,6 +219,7 @@ public struct BotSettingsInspectorView: View {
                             )
                             .labelsHidden()
                             .toggleStyle(FairySwitchToggleStyle())
+                            .accessibilityLabel(item.displayName)
                         }
                         .padding(.vertical, 2)
                     }
@@ -288,7 +289,7 @@ public struct BotSettingsInspectorView: View {
                             Spacer(minLength: 0)
 
                             Toggle(
-                                "",
+                                server.name,
                                 isOn: Binding(
                                     get: { server.isEnabled },
                                     set: { next in Task { await viewModel.setMCPServerEnabled(server, enabled: next) } }
@@ -296,6 +297,7 @@ public struct BotSettingsInspectorView: View {
                             )
                             .labelsHidden()
                             .toggleStyle(FairySwitchToggleStyle())
+                            .accessibilityLabel(server.name)
 
                             Button {
                                 pendingDeleteMCPServer = server

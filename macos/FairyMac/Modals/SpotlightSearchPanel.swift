@@ -302,12 +302,16 @@ public final class SpotlightSearchEngine {
     }
 
     /// Formats message search hit sender metadata distinguishing user-authored messages (`{bot} · You`, localized)
-    /// from assistant replies (`{bot}`).
+    /// from assistant replies (`{bot}`), falling back cleanly to `"You"` / localized equivalent when `botName` is empty.
     public static func senderTitle(for hit: MessageSearchHitDTO, l10n: LanguageCoordinator) -> String {
+        let trimmedBot = hit.botName.trimmingCharacters(in: .whitespacesAndNewlines)
         if hit.message.role == .user {
-            return l10n.localized("spotlight.sender.user_format", args: ["bot": hit.botName])
+            if trimmedBot.isEmpty {
+                return l10n.localized("spotlight.sender.user_only")
+            }
+            return l10n.localized("spotlight.sender.user_format", args: ["bot": trimmedBot])
         }
-        return hit.botName
+        return trimmedBot
     }
 
     /// Produces a cleaned plain-text snippet (via `PreviewMarkdownStripper`) with bold highlight

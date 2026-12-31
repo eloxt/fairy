@@ -40,6 +40,9 @@ public final class MessageRowView: NSView {
     var userBubbleContainerForTesting: NSView? { userBubbleView?.containerForTesting }
     var userBubbleQuoteLabelForTesting: NSTextField? { userBubbleView?.quoteLabelForTesting }
     var userBubbleTextViewForTesting: NSTextView? { userBubbleView?.textViewForTesting }
+    var hoverQuoteToolTipForTesting: String? { hoverActionBar?.quoteToolTipForTesting }
+    var hoverCopyToolTipForTesting: String? { hoverActionBar?.copyToolTipForTesting }
+    var hoverCopyImageAccessibilityDescriptionForTesting: String? { hoverActionBar?.copyImageAccessibilityDescriptionForTesting }
 
     private var keyedMessage: KeyedMessage?
     private var lastRenderedSignature: RowRenderSignature?
@@ -424,7 +427,10 @@ public final class MessageRowView: NSView {
     }
 
     private func ensureHoverActionBar() {
-        guard hoverActionBar == nil else { return }
+        if let existing = hoverActionBar {
+            existing.refreshLocalizationIfNeeded()
+            return
+        }
         let bar = HoverActionBarView(
             l10n: session.languageCoordinator,
             onQuote: { [weak self] in
@@ -501,6 +507,7 @@ private final class UserBubbleMacView: NSView {
     private var lastLayoutMessage: MessageDTO?
     private var lastLayoutColorID: BotAvatarColorID?
     private var lastLayoutMaxWidth: CGFloat = 0
+    private var lastLayoutLanguageRevision: UInt64 = UInt64.max
     private(set) var measuredSize: NSSize = NSSize(width: 80, height: 36)
 
     var containerForTesting: NSView { container }
@@ -541,12 +548,14 @@ private final class UserBubbleMacView: NSView {
 
         if lastLayoutMessage == message,
            lastLayoutColorID == colorID,
+           lastLayoutLanguageRevision == l10n.revision,
            abs(lastLayoutMaxWidth - maxWidth) <= 0.5,
            textView != nil {
             return
         }
         lastLayoutMessage = message
         lastLayoutColorID = colorID
+        lastLayoutLanguageRevision = l10n.revision
         lastLayoutMaxWidth = maxWidth
 
         textView?.removeFromSuperview()
@@ -614,17 +623,25 @@ private final class UserBubbleMacView: NSView {
 private final class HoverActionBarView: NSView {
     static let fixedSize = CGSize(width: 56, height: 26)
 
+    private let l10n: LanguageCoordinator
     private let quoteButton = NSButton()
     private let copyButton = NSButton()
     private let onQuote: () -> Void
     private let onCopy: () -> Void
     private var copyFeedbackTask: Task<Void, Never>?
+    private var lastLanguageRevision: UInt64 = UInt64.max
+    private var isShowingCopyFeedback: Bool = false
+
+    var quoteToolTipForTesting: String? { quoteButton.toolTip }
+    var copyToolTipForTesting: String? { copyButton.toolTip }
+    var copyImageAccessibilityDescriptionForTesting: String? { copyButton.image?.accessibilityDescription }
 
     init(
         l10n: LanguageCoordinator,
         onQuote: @escaping () -> Void,
         onCopy: @escaping () -> Void
     ) {
+        self.l10n = l10n
         self.onQuote = onQuote
         self.onCopy = onCopy
         super.init(frame: NSRect(origin: .zero, size: Self.fixedSize))
@@ -633,27 +650,41 @@ private final class HoverActionBarView: NSView {
         layer?.cornerCurve = .continuous
 
         quoteButton.isBordered = false
-        quoteButton.image = NSImage(systemSymbolName: "arrowshape.turn.up.left", accessibilityDescription: l10n.localized("chat.action.quote"))
         quoteButton.contentTintColor = FairyTheme.inkSecondaryNS
-        quoteButton.toolTip = l10n.localized("chat.action.quote")
         quoteButton.target = self
         quoteButton.action = #selector(handleQuote)
         quoteButton.frame = NSRect(x: 2, y: 1, width: 24, height: 24)
         addSubview(quoteButton)
 
         copyButton.isBordered = false
-        copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: l10n.localized("chat.action.copy"))
         copyButton.contentTintColor = FairyTheme.inkSecondaryNS
-        copyButton.toolTip = l10n.localized("chat.action.copy")
         copyButton.target = self
         copyButton.action = #selector(handleCopy)
         copyButton.frame = NSRect(x: 28, y: 1, width: 24, height: 24)
         addSubview(copyButton)
+
+        refreshLocalizationIfNeeded(force: true)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func refreshLocalizationIfNeeded(force: Bool = false) {
+        guard force || lastLanguageRevision != l10n.revision else { return }
+        lastLanguageRevision = l10n.revision
+
+        let quoteTitle = l10n.localized("chat.action.quote")
+        quoteButton.image = NSImage(systemSymbolName: "arrowshape.turn.up.left", accessibilityDescription: quoteTitle)
+        quoteButton.toolTip = quoteTitle
+        quoteButton.setAccessibilityLabel(quoteTitle)
+
+        let copyTitle = l10n.localized("chat.action.copy")
+        let copySymbol = isShowingCopyFeedback ? "checkmark" : "doc.on.doc"
+        copyButton.image = NSImage(systemSymbolName: copySymbol, accessibilityDescription: copyTitle)
+        copyButton.toolTip = copyTitle
+        copyButton.setAccessibilityLabel(copyTitle)
     }
 
     @objc private func handleQuote() {
@@ -662,14 +693,20 @@ private final class HoverActionBarView: NSView {
 
     @objc private func handleCopy() {
         onCopy()
-        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+        isShowingCopyFeedback = true
+        let copyTitle = l10n.localized("chat.action.copy")
+        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: copyTitle)
         copyButton.contentTintColor = FairyTheme.semanticSuccessNS
 
         copyFeedbackTask?.cancel()
         copyFeedbackTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard let self, !Task.isCancelled else { return }
-            self.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+            self.isShowingCopyFeedback = false
+            let restoredCopyTitle = self.l10n.localized("chat.action.copy")
+            self.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: restoredCopyTitle)
+            self.copyButton.toolTip = restoredCopyTitle
+            self.copyButton.setAccessibilityLabel(restoredCopyTitle)
             self.copyButton.contentTintColor = FairyTheme.inkSecondaryNS
         }
     }

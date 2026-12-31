@@ -250,6 +250,7 @@ private struct InspectorShellView: View {
             .buttonStyle(.plain)
             .onHover { isHoveringAvatar = $0 }
             .help(l10n.localized("inspector.avatar.edit_tooltip"))
+            .accessibilityLabel(l10n.localized("inspector.avatar.edit_tooltip"))
             .background(
                 AvatarPickerNSPopoverAnchor(
                     isPresented: $showAvatarPopover,
@@ -454,7 +455,8 @@ private struct BotAvatarPickerPopoverContent: View {
                             shape: shape,
                             color: selectedColor,
                             slot: .pickerTile,
-                            ringState: selectedShape == shape ? .selected : .none
+                            ringState: selectedShape == shape ? .selected : .none,
+                            accessibilityLocale: l10n.resolvedBundleCode
                         )
                         .frame(width: 36, height: 36)
                     }
