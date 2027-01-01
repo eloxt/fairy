@@ -496,8 +496,6 @@ public enum FairyToolLocalizer {
             return "tool.title.web_fetch"
         case "ask_user_question":
             return "tool.title.ask_user_question"
-        case "update_todos", "todo_write":
-            return "tool.title.update_todos"
         case "memory_save", "save_memory":
             return "tool.title.memory_save"
         case "memory_update", "update_memory":

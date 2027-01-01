@@ -14,7 +14,7 @@ import (
 )
 
 // ToolProvider exposes cloud built-in web_search (always-loaded when configured, hidden otherwise)
-// and web_fetch (deferred companion of web_search).
+// and web_fetch (deferred Exa /contents companion, also hidden when Exa is not configured).
 type ToolProvider struct {
 	svc *Service
 }
@@ -26,18 +26,18 @@ func (s *Service) NewToolProvider() *ToolProvider {
 func (p *ToolProvider) Name() string { return "internal_web" }
 
 func (p *ToolProvider) Definitions(ctx context.Context, _ agent.ExecutionContext) []llm.ToolDefinition {
-	var out []llm.ToolDefinition
-	if p.svc != nil && p.svc.IsConfigured(ctx) {
-		out = append(out, webSearchDef())
+	if p.svc == nil || !p.svc.IsConfigured(ctx) {
+		return nil
 	}
-	out = append(out, webFetchDef())
-	return out
+	return []llm.ToolDefinition{webSearchDef(), webFetchDef()}
 }
 
 func (p *ToolProvider) Descriptors(ctx context.Context, _ agent.ExecutionContext) []agent.ToolDescriptor {
-	var out []agent.ToolDescriptor
-	if p.svc != nil && p.svc.IsConfigured(ctx) {
-		out = append(out, agent.ToolDescriptor{
+	if p.svc == nil || !p.svc.IsConfigured(ctx) {
+		return nil
+	}
+	return []agent.ToolDescriptor{
+		{
 			ID:             "web_search",
 			Source:         agent.ToolSourceBuiltinCloud,
 			SourceKey:      "internal:web_search",
@@ -47,33 +47,32 @@ func (p *ToolProvider) Descriptors(ctx context.Context, _ agent.ExecutionContext
 			CompanionTools: []string{"web_fetch"},
 			// DisplayLabel and DomainGroup are LLM-facing (<available_capabilities> / tool_search),
 			// kept pure English regardless of request locale; RunningLabel and ActionLabel are UI-facing (V3.2).
-			DisplayLabel: "web search",
-			RunningLabel: httpx.LocaleText(ctx, "正在联网搜索…", "Searching the web…"),
-			ActionLabel:  httpx.LocaleText(ctx, "联网搜索", "Web search"),
-			CapsuleMode:  agent.CapsuleModeHidden,
-			DomainGroup:  "Web Search",
+			DisplayLabel:   "web search",
+			RunningLabel:   httpx.LocaleText(ctx, "正在联网搜索…", "Searching the web…"),
+			ActionLabel:    httpx.LocaleText(ctx, "联网搜索", "Web search"),
+			CapsuleMode:    agent.CapsuleModeHidden,
+			DomainGroup:    "Web Search",
 			SearchKeywords: []string{"搜索", "联网", "网页", "新闻", "最新", "search", "web", "google"},
 			Definition:     webSearchDef(),
-		})
+		},
+		{
+			ID:           "web_fetch",
+			Source:       agent.ToolSourceBuiltinCloud,
+			SourceKey:    "internal:web_fetch",
+			Target:       agent.ExecutionTargetServer,
+			RiskLevel:    agent.RiskL1Read,
+			AlwaysLoaded: false,
+			// DisplayLabel and DomainGroup are LLM-facing (<available_capabilities> / tool_search),
+			// kept pure English regardless of request locale; RunningLabel and ActionLabel are UI-facing (V3.2).
+			DisplayLabel:   "fetch webpage",
+			RunningLabel:   httpx.LocaleText(ctx, "正在读取网页…", "Reading webpage…"),
+			ActionLabel:    httpx.LocaleText(ctx, "读取了网页", "Read webpage"),
+			CapsuleMode:    agent.CapsuleModeHidden,
+			DomainGroup:    "Web Fetch",
+			SearchKeywords: []string{"网页", "链接", "抓取", "打开", "阅读", "正文", "url", "http", "https", "webpage", "article", "fetch"},
+			Definition:     webFetchDef(),
+		},
 	}
-	out = append(out, agent.ToolDescriptor{
-		ID:             "web_fetch",
-		Source:         agent.ToolSourceBuiltinCloud,
-		SourceKey:      "internal:web_fetch",
-		Target:         agent.ExecutionTargetServer,
-		RiskLevel:      agent.RiskL1Read,
-		AlwaysLoaded:   false,
-		// DisplayLabel and DomainGroup are LLM-facing (<available_capabilities> / tool_search),
-		// kept pure English regardless of request locale; RunningLabel and ActionLabel are UI-facing (V3.2).
-		DisplayLabel: "fetch webpage",
-		RunningLabel: httpx.LocaleText(ctx, "正在读取网页…", "Reading webpage…"),
-		ActionLabel:  httpx.LocaleText(ctx, "读取了网页", "Read webpage"),
-		CapsuleMode:  agent.CapsuleModeHidden,
-		DomainGroup:  "Web Fetch",
-		SearchKeywords: []string{"网页", "链接", "抓取", "打开", "阅读", "正文", "url", "http", "https", "webpage", "article", "fetch"},
-		Definition:     webFetchDef(),
-	})
-	return out
 }
 
 func (p *ToolProvider) InspectTool(ctx context.Context, _ agent.ExecutionContext, call llm.ToolCall) agent.ToolCallInspection {
@@ -148,8 +147,7 @@ func (p *ToolProvider) Execute(ctx context.Context, execCtx agent.ExecutionConte
 		browserUpgradeAvailable := canUpgradeWebFetchToBrowser(execCtx)
 		if err != nil {
 			errMsg := sanitizeWebToolErrorCtx(ctx, err)
-			var statusErr *HTTPStatusError
-			if browserUpgradeAvailable && errors.As(err, &statusErr) && isBrowserUpgradeHTTPStatus(statusErr.StatusCode) {
+			if browserUpgradeAvailable && isBrowserUpgradeError(err) {
 				errMsg = errMsg + "\n" + browserUpgradeHintJSON
 			}
 			return agent.ToolExecutionResult{Content: errMsg, IsError: true}, err
@@ -192,11 +190,23 @@ func canUpgradeWebFetchToBrowser(execCtx agent.ExecutionContext) bool {
 
 func isBrowserUpgradeHTTPStatus(code int) bool {
 	switch code {
-	case 401, 403, 429, 503:
+	case 401, 403, 429, 503, 504:
 		return true
 	default:
 		return false
 	}
+}
+
+func isBrowserUpgradeError(err error) bool {
+	var statusErr *HTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(statusErr.ExaErrorTag)) {
+	case "CRAWL_HTTP_401", "CRAWL_HTTP_403", "CRAWL_HTTP_429", "CRAWL_HTTP_503", "CRAWL_TIMEOUT", "CRAWL_LIVECRAWL_TIMEOUT":
+		return true
+	}
+	return isBrowserUpgradeHTTPStatus(statusErr.StatusCode)
 }
 
 func sanitizeWebToolErrorCtx(ctx context.Context, err error) string {
@@ -268,7 +278,7 @@ func webSearchDef() llm.ToolDefinition {
 func webFetchDef() llm.ToolDefinition {
 	return llm.ToolDefinition{
 		Name:        "web_fetch",
-		Description: "Fetch and extract clean readable Markdown content from a public HTTP/HTTPS webpage URL.",
+		Description: "Fetch and extract clean readable Markdown content from a public HTTP/HTTPS webpage URL via Exa.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

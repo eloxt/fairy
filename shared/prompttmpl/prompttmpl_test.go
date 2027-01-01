@@ -21,14 +21,14 @@ func TestDefaultSystemPromptTemplate_ZeroBlockersZeroWarnings(t *testing.T) {
 	if len(res.SHA256Prefix) != 16 {
 		t.Fatalf("expected 16-char sha256 prefix, got %q", res.SHA256Prefix)
 	}
-	if res.SHA256Prefix != "23f575143e643357" {
-		t.Fatalf("DefaultSystemPromptTemplate SHA256 prefix mismatch: got %q want %q", res.SHA256Prefix, "23f575143e643357")
+	if res.SHA256Prefix != "e10ca7c0a56f897f" {
+		t.Fatalf("DefaultSystemPromptTemplate SHA256 prefix mismatch: got %q want %q", res.SHA256Prefix, "e10ca7c0a56f897f")
 	}
-	if res.RuneCount != 7258 {
-		t.Fatalf("DefaultSystemPromptTemplate rune count mismatch: got %d want 7258", res.RuneCount)
+	if res.RuneCount != 7243 {
+		t.Fatalf("DefaultSystemPromptTemplate rune count mismatch: got %d want 7243", res.RuneCount)
 	}
-	if len(DefaultSystemPromptTemplate) != 7264 {
-		t.Fatalf("DefaultSystemPromptTemplate UTF-8 byte count mismatch: got %d want 7264", len(DefaultSystemPromptTemplate))
+	if len(DefaultSystemPromptTemplate) != 7249 {
+		t.Fatalf("DefaultSystemPromptTemplate UTF-8 byte count mismatch: got %d want 7249", len(DefaultSystemPromptTemplate))
 	}
 	if res.RuneCount != utf8.RuneCountInString(DefaultSystemPromptTemplate) {
 		t.Fatalf("rune count mismatch: got %d want %d", res.RuneCount, utf8.RuneCountInString(DefaultSystemPromptTemplate))

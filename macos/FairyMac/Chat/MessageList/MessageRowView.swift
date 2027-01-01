@@ -10,7 +10,7 @@ import SwiftUI
 /// - 11-color WCAG AA User bubbles (`UserBubblePaletteV55`) with quote preview chip
 /// - V2.16 `system_event` centered frameless clock line
 /// - V2.11 single-turn multi-bubble failure retry button
-/// - Native Rich Cards (`ui_chart`, `ui_widget`, `todo_write`, `ask_user_question`, `approval_required`)
+/// - Native Rich Cards (`ui_chart`, `ui_widget`, `ask_user_question`, `approval_required`)
 /// - UI&UX Q4 external Hover action bar (`Quote / Copy`, ZERO hover timestamp, `1.2s` green check,
 ///   clamped to `bubbleFrame ∩ visibleRect` visible bottom edge outside tall bubbles).
 @MainActor
@@ -445,7 +445,6 @@ public final class MessageRowView: NSView {
             }
 
             let hasRichCards = !(msg.uiBlocks?.isEmpty ?? true)
-                || !(msg.todoItems?.isEmpty ?? true)
                 || !(msg.questions?.isEmpty ?? true)
                 || !(msg.approvals?.isEmpty ?? true)
                 || !(msg.browserHandoffs?.isEmpty ?? true)

@@ -562,7 +562,6 @@ func TestToolCatalogAlwaysLoadsSearchConversationsUnderFreeze(t *testing.T) {
 			{ID: "memory_upsert", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "memory_upsert"}},
 			{ID: "memory_forget", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "memory_forget"}},
 			{ID: "ask_user_question", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "ask_user_question"}},
-			{ID: "todo_write", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "todo_write"}},
 			{ID: "approval_decide", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "approval_decide"}},
 		},
 	}
@@ -577,11 +576,11 @@ func TestToolCatalogAlwaysLoadsSearchConversationsUnderFreeze(t *testing.T) {
 	}
 	cat1 := reg.BuildCatalog(context.Background(), execCtx)
 	cat2 := reg.BuildCatalog(context.Background(), execCtx)
-	if len(cat1.CoreIDs) != 10 {
-		t.Fatalf("expected all 10 core tools loaded, got %d: %v", len(cat1.CoreIDs), cat1.CoreIDs)
+	if len(cat1.CoreIDs) != 9 {
+		t.Fatalf("expected all 9 core tools loaded, got %d: %v", len(cat1.CoreIDs), cat1.CoreIDs)
 	}
-	if cat1.CoreIDs[9] != ToolNameSearchConversations {
-		t.Fatalf("expected search_conversations in canonical slot 10 (index 9), got %v", cat1.CoreIDs)
+	if cat1.CoreIDs[8] != ToolNameSearchConversations {
+		t.Fatalf("expected search_conversations in canonical slot 9 (index 8), got %v", cat1.CoreIDs)
 	}
 	if cat1.Hash() != cat2.Hash() {
 		t.Fatalf("expected deterministic ToolCatalog hash, got %q vs %q", cat1.Hash(), cat2.Hash())
@@ -589,7 +588,7 @@ func TestToolCatalogAlwaysLoadsSearchConversationsUnderFreeze(t *testing.T) {
 
 	// Even with 30 extra deferred tools loaded, EnforceActiveToolsInvariant keeps search_conversations in core prefix.
 	defs, activeIDs, _ := cat1.EnforceActiveToolsInvariant(nil, nil, DefaultMaxActiveTools)
-	if len(defs) != 10 || activeIDs[9] != ToolNameSearchConversations {
+	if len(defs) != 9 || activeIDs[8] != ToolNameSearchConversations {
 		t.Fatalf("expected search_conversations protected in active prefix, got %v", activeIDs)
 	}
 }

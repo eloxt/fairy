@@ -352,11 +352,6 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				_, _ = s.store.AppendMessageUIBlocks(bgCtx, in.UserID, in.Bot.ID, anchor.ID, blocks)
 			}
 		},
-		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
-			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
-				_, _ = s.store.SetMessageTodoItems(bgCtx, in.UserID, in.Bot.ID, anchor.ID, items)
-			}
-		},
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -436,9 +431,6 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 				if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 					lastBubble.UIBlocks = result.UIBlocks
 				}
-				if len(lastBubble.TodoItems) == 0 && len(result.TodoItems) > 0 {
-					lastBubble.TodoItems = result.TodoItems
-				}
 			}
 			lastBubble.UpdatedAt = finNow
 			if updated, uErr := s.store.UpdateMessage(bgCtx, *lastBubble); uErr == nil {
@@ -475,7 +467,6 @@ func (s *Service) ExecuteScheduledTurn(ctx context.Context, in scheduler.Schedul
 		assistantMsg.MemoryEvents = result.MemoryEvents
 		assistantMsg.ToolTraces = result.ToolTraces
 		assistantMsg.UIBlocks = result.UIBlocks
-		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
 
@@ -600,7 +591,6 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		MemoryEvents:            result.MemoryEvents,
 		ToolTraces:              result.ToolTraces,
 		UIBlocks:                result.UIBlocks,
-		TodoItems:               result.TodoItems,
 		SentBubbleCount:         sentBubbleCount,
 		LastBubbleMessageID:     lastBubbleID,
 		LastNotificationSummary: lastNotifSummary,
@@ -608,7 +598,6 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		AnchorIsCarrier:         assistantMsg.IsCarrier,
 		PersistedToolTraceCount: len(result.ToolTraces),
 		PersistedUIBlockCount:   len(result.UIBlocks),
-		PersistedTodoItemCount:  len(result.TodoItems),
 	})
 	if err != nil {
 		cleanupOnErr()
@@ -672,9 +661,6 @@ func (s *Service) finalizeScheduledAwaitingApproval(
 		assistantMsg.ToolTraces = mergeToolTraces(assistantMsg.ToolTraces, result.ToolTraces)
 		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 			assistantMsg.UIBlocks = result.UIBlocks
-		}
-		if len(assistantMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
-			assistantMsg.TodoItems = result.TodoItems
 		}
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
@@ -938,11 +924,6 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 				_, _ = s.store.AppendMessageUIBlocks(bgCtx, in.UserID, in.Bot.ID, anchor.ID, blocks)
 			}
 		},
-		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
-			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
-				_, _ = s.store.SetMessageTodoItems(bgCtx, in.UserID, in.Bot.ID, anchor.ID, items)
-			}
-		},
 		OnLoadedToolsChanged: func(_ context.Context, loaded []string) {
 			if asmOut.SegmentID != "" {
 				tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1012,9 +993,6 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 				if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 					lastBubble.UIBlocks = result.UIBlocks
 				}
-				if len(lastBubble.TodoItems) == 0 && len(result.TodoItems) > 0 {
-					lastBubble.TodoItems = result.TodoItems
-				}
 			}
 			lastBubble.UpdatedAt = finNow
 			if updated, uErr := s.store.UpdateMessage(bgCtx, *lastBubble); uErr == nil {
@@ -1050,7 +1028,6 @@ func (s *Service) ExecuteEmailAutomationTurn(ctx context.Context, in email.Email
 		assistantMsg.MemoryEvents = result.MemoryEvents
 		assistantMsg.ToolTraces = result.ToolTraces
 		assistantMsg.UIBlocks = result.UIBlocks
-		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
 

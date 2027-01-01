@@ -907,44 +907,31 @@ func (m *mockArtifactToolProvider) Name() string { return "mock_artifacts" }
 func (m *mockArtifactToolProvider) Definitions(_ context.Context, _ ExecutionContext) []llm.ToolDefinition {
 	return []llm.ToolDefinition{
 		{Name: "ui_chart", Description: "mock chart", InputSchema: map[string]any{"type": "object"}},
-		{Name: "todo_write", Description: "mock todo", InputSchema: map[string]any{"type": "object"}},
 	}
 }
 func (m *mockArtifactToolProvider) Execute(_ context.Context, _ ExecutionContext, call llm.ToolCall) (ToolExecutionResult, error) {
-	if call.Name == "ui_chart" {
-		return ToolExecutionResult{
-			Content: `{"ok":true}`,
-			UIBlocks: []protocol.UIBlockDTO{{
-				BlockID: "blk_1",
-				Type:    "chart",
-				Title:   "趋势图",
-			}},
-		}, nil
-	}
 	return ToolExecutionResult{
-		Content:       `{"ok":true}`,
-		HasTodoUpdate: true,
-		TodoItems: []protocol.TodoItemDTO{{
-			ID:     "t1",
-			Title:  "第一步",
-			Status: protocol.TodoStatusInProgress,
+		Content: `{"ok":true}`,
+		UIBlocks: []protocol.UIBlockDTO{{
+			BlockID: "blk_1",
+			Type:    "chart",
+			Title:   "趋势图",
 		}},
 	}, nil
 }
 
-func TestSendMessageMode_UIBlockAndTodoCallbacksFireBeforeSSEEmit(t *testing.T) {
+func TestSendMessageMode_UIBlockCallbackFiresBeforeSSEEmit(t *testing.T) {
 	var order []string
 	provider := newStepLLM(
 		func(req llm.StreamRequest) []llm.StreamChunk {
 			return []llm.StreamChunk{
 				{ToolCall: &llm.ToolCall{ID: "tc_ui", Name: "ui_chart", Arguments: json.RawMessage(`{}`)}},
-				{ToolCall: &llm.ToolCall{ID: "tc_todo", Name: "todo_write", Arguments: json.RawMessage(`{}`)}},
 				{Done: true},
 			}
 		},
 		func(req llm.StreamRequest) []llm.StreamChunk {
 			return []llm.StreamChunk{
-				{ToolCall: &llm.ToolCall{ID: "tc_sm", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"图表和任务已更新"}`)}},
+				{ToolCall: &llm.ToolCall{ID: "tc_sm", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"图表已更新"}`)}},
 				{Done: true},
 			}
 		},
@@ -954,29 +941,23 @@ func TestSendMessageMode_UIBlockAndTodoCallbacksFireBeforeSSEEmit(t *testing.T) 
 		ExecCtx:         ExecutionContext{UserID: "u1", BotID: "b1", Model: store.Model{SupportsTools: true}},
 		SendMessageMode: true,
 		MaxSteps:        5,
-		Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: "画图并列待办"}},
+		Messages:        []llm.ChatMessage{{Role: llm.RoleUser, Content: "画图"}},
 		OnSendMessage: func(_ context.Context, in SendMessageBubbleInput) (SendMessageBubbleOutput, error) {
 			return SendMessageBubbleOutput{MessageID: "b1", BubbleIndex: in.BubbleIndex}, nil
 		},
 		OnUIBlocksChanged: func(_ context.Context, _ []protocol.UIBlockDTO) {
 			order = append(order, "callback:ui_blocks")
 		},
-		OnTodoItemsChanged: func(_ context.Context, _ []protocol.TodoItemDTO) {
-			order = append(order, "callback:todo_items")
-		},
 		OnEvent: func(evt AgentEvent) {
-			switch evt.Type {
-			case protocol.SSEEventUIBlockAdded:
+			if evt.Type == protocol.SSEEventUIBlockAdded {
 				order = append(order, "sse:ui_block_added")
-			case protocol.SSEEventTodoUpdated:
-				order = append(order, "sse:todo_updated")
 			}
 		},
 	})
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
-	want := []string{"callback:ui_blocks", "sse:ui_block_added", "callback:todo_items", "sse:todo_updated"}
+	want := []string{"callback:ui_blocks", "sse:ui_block_added"}
 	if strings.Join(order, ",") != strings.Join(want, ",") {
 		t.Fatalf("P1-2 regression: expected callbacks before SSE events %v, got %v", want, order)
 	}
@@ -1135,13 +1116,13 @@ func TestSendMessageToolDefinition_FinalSchemaAndAllowlist(t *testing.T) {
 		t.Fatalf("expected additionalProperties=false, got %#v", def.InputSchema["additionalProperties"])
 	}
 
-	for _, allowed := range []string{"memory_upsert", "memory_forget", "todo_write"} {
+	for _, allowed := range []string{"memory_upsert", "memory_forget"} {
 		if !isSilentHousekeepingTool(allowed) {
 			t.Fatalf("expected %q in silent housekeeping allowlist", allowed)
 		}
 	}
 	for _, disallowed := range []string{
-		"", "send_message", "ui_chart", "ui_widget", "ask_user_question",
+		"", "send_message", "todo_write", "ui_chart", "ui_widget", "ask_user_question",
 		"web_search", "web_fetch", "attachment_read", "attachment_search",
 		"search_conversations", "memory_search", "tool_search", "read_tool_overflow", "shell_exec",
 	} {
@@ -1363,27 +1344,18 @@ func (p *failingToolProvider) Execute(_ context.Context, _ ExecutionContext, _ l
 
 func TestSendMessageFinal_SilentHousekeepingAllowlistSuccessAndErrorFallback(t *testing.T) {
 	t.Run("success_short_circuits_with_HasMoreToolWork_false_and_preserves_side_effects", func(t *testing.T) {
-		for _, toolName := range []string{"memory_upsert", "memory_forget", "todo_write"} {
+		for _, toolName := range []string{"memory_upsert", "memory_forget"} {
 			t.Run(toolName, func(t *testing.T) {
 				prov := &failingToolProvider{
 					name:     "hk_" + toolName,
 					toolName: toolName,
-					res: func() ToolExecutionResult {
-						if toolName == "todo_write" {
-							return ToolExecutionResult{
-								Content:       `{"ok":true}`,
-								HasTodoUpdate: true,
-								TodoItems:     []protocol.TodoItemDTO{{ID: "t1", Title: "整理周报", Status: protocol.TodoStatusCompleted}},
-							}
-						}
-						return ToolExecutionResult{
-							Content: `{"ok":true}`,
-							MemoryEvents: []protocol.MemoryEventDTO{{
-								Action:  protocol.MemoryRevisionAction(toolName),
-								Summary: "已更新记忆",
-							}},
-						}
-					}(),
+					res: ToolExecutionResult{
+						Content: `{"ok":true}`,
+						MemoryEvents: []protocol.MemoryEventDTO{{
+							Action:  protocol.MemoryRevisionAction(toolName),
+							Summary: "已更新记忆",
+						}},
+					},
 				}
 				llmCalls := 0
 				var delivered []SendMessageBubbleInput
@@ -1421,14 +1393,8 @@ func TestSendMessageFinal_SilentHousekeepingAllowlistSuccessAndErrorFallback(t *
 				if len(delivered) != 1 || delivered[0].HasMoreToolWork {
 					t.Fatalf("expected HasMoreToolWork=false for candidate short-circuit batch with %s, got %+v", toolName, delivered)
 				}
-				if toolName == "todo_write" {
-					if len(res.TodoItems) != 1 || res.TodoItems[0].Title != "整理周报" {
-						t.Fatalf("expected TodoItems side effect preserved, got %+v", res.TodoItems)
-					}
-				} else {
-					if len(res.MemoryEvents) != 1 || string(res.MemoryEvents[0].Action) != toolName {
-						t.Fatalf("expected MemoryEvents side effect preserved, got %+v", res.MemoryEvents)
-					}
+				if len(res.MemoryEvents) != 1 || string(res.MemoryEvents[0].Action) != toolName {
+					t.Fatalf("expected MemoryEvents side effect preserved, got %+v", res.MemoryEvents)
 				}
 			})
 		}
@@ -1478,7 +1444,7 @@ func TestSendMessageFinal_SilentHousekeepingAllowlistSuccessAndErrorFallback(t *
 	t.Run("exec_err_non_nil_aborts_short_circuit_and_continues_to_step_2", func(t *testing.T) {
 		prov := &failingToolProvider{
 			name:     "hk_exec_err",
-			toolName: "todo_write",
+			toolName: "memory_forget",
 			res:      ToolExecutionResult{},
 			err:      errors.New("db write timeout"),
 		}
@@ -1487,15 +1453,15 @@ func TestSendMessageFinal_SilentHousekeepingAllowlistSuccessAndErrorFallback(t *
 			func(req llm.StreamRequest) []llm.StreamChunk {
 				llmCalls++
 				return []llm.StreamChunk{
-					{ToolCall: &llm.ToolCall{ID: "tc_sm1", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"清单已更新","final":true}`)}},
-					{ToolCall: &llm.ToolCall{ID: "tc_hk", Name: "todo_write", Arguments: json.RawMessage(`{}`)}},
+					{ToolCall: &llm.ToolCall{ID: "tc_sm1", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"记忆已更新","final":true}`)}},
+					{ToolCall: &llm.ToolCall{ID: "tc_hk", Name: "memory_forget", Arguments: json.RawMessage(`{}`)}},
 					{Done: true},
 				}
 			},
 			func(req llm.StreamRequest) []llm.StreamChunk {
 				llmCalls++
 				return []llm.StreamChunk{
-					{ToolCall: &llm.ToolCall{ID: "tc_sm2", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"清单写入超时，请稍后重试","final":true}`)}},
+					{ToolCall: &llm.ToolCall{ID: "tc_sm2", Name: ToolNameSendMessage, Arguments: json.RawMessage(`{"content":"记忆更新超时，请稍后重试","final":true}`)}},
 					{Done: true},
 				}
 			},

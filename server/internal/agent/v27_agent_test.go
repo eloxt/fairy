@@ -15,8 +15,8 @@ import (
 )
 
 func TestV27_CoreSlot9_ApprovalDecideAndLargeMCPGuard(t *testing.T) {
-	if MaxAlwaysLoadedCore != 11 {
-		t.Fatalf("expected MaxAlwaysLoadedCore=11, got %d", MaxAlwaysLoadedCore)
+	if MaxAlwaysLoadedCore != 10 {
+		t.Fatalf("expected MaxAlwaysLoadedCore=10, got %d", MaxAlwaysLoadedCore)
 	}
 
 	// Build a large remote MCP server (> 12 tools) + core tools including approval_decide.
@@ -50,7 +50,6 @@ func TestV27_CoreSlot9_ApprovalDecideAndLargeMCPGuard(t *testing.T) {
 			{ID: "memory_forget", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "memory_forget"}},
 			{ID: "web_search", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "web_search"}},
 			{ID: "ask_user_question", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "ask_user_question"}},
-			{ID: "todo_write", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "todo_write"}},
 			{ID: "approval_decide", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "approval_decide"}},
 		},
 	}
@@ -65,11 +64,11 @@ func TestV27_CoreSlot9_ApprovalDecideAndLargeMCPGuard(t *testing.T) {
 		ClientOnline:     false,
 		Model:            store.Model{SupportsTools: true},
 	})
-	if len(cat.CoreIDs) != 9 {
-		t.Fatalf("expected all 9 core tools loaded, got %d: %v", len(cat.CoreIDs), cat.CoreIDs)
+	if len(cat.CoreIDs) != 8 {
+		t.Fatalf("expected all 8 core tools loaded, got %d: %v", len(cat.CoreIDs), cat.CoreIDs)
 	}
-	if cat.CoreIDs[8] != "approval_decide" {
-		t.Fatalf("expected approval_decide in canonical slot 9, got %q", cat.CoreIDs[8])
+	if cat.CoreIDs[7] != "approval_decide" {
+		t.Fatalf("expected approval_decide in canonical slot 8, got %q", cat.CoreIDs[7])
 	}
 	if !cat.IsLargeMCPServer("mcp:bigsrv") {
 		t.Fatalf("expected mcp:bigsrv (15 tools > 12) flagged as large MCP server")

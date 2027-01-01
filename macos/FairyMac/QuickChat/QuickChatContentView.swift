@@ -466,7 +466,6 @@ public struct QuickChatContentView: View {
             let cleanedText = item.displayContent
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let hasRichCards = !(message.uiBlocks?.isEmpty ?? true)
-                || !(message.todoItems?.isEmpty ?? true)
                 || !(message.questions?.isEmpty ?? true)
                 || !(message.approvals?.isEmpty ?? true)
                 || !(message.browserHandoffs?.isEmpty ?? true)

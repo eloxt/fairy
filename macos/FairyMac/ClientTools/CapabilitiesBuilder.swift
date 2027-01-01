@@ -413,7 +413,7 @@ public enum CapabilitiesBuilder {
             confirmHighRiskShell: normalizedPolicy.confirmHighRiskShell,
             uiRich: true,
             askUserQuestion: true,
-            todoWrite: true,
+            todoWrite: false,
             screenCapture: normalizedPolicy.allowScreenCapture,
             clipboardRead: normalizedPolicy.allowClipboardRead,
             clipboardWrite: normalizedPolicy.allowClipboardWrite,

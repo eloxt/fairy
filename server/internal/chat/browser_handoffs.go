@@ -41,7 +41,6 @@ type browserHandoffContinuation struct {
 	MemoryEvents            []protocol.MemoryEventDTO   `json:"memory_events,omitempty"`
 	ToolTraces              []protocol.ToolTraceDTO     `json:"tool_traces,omitempty"`
 	UIBlocks                []protocol.UIBlockDTO       `json:"ui_blocks,omitempty"`
-	TodoItems               []protocol.TodoItemDTO      `json:"todo_items,omitempty"`
 	UserMessageID           string                      `json:"user_message_id,omitempty"`
 	TopicSwitched           bool                        `json:"topic_switched,omitempty"`
 	ClientInstanceID        string                      `json:"client_instance_id,omitempty"`
@@ -52,7 +51,6 @@ type browserHandoffContinuation struct {
 	AnchorIsCarrier         bool                        `json:"anchor_is_carrier,omitempty"`
 	PersistedToolTraceCount int                         `json:"persisted_tool_trace_count,omitempty"`
 	PersistedUIBlockCount   int                         `json:"persisted_ui_block_count,omitempty"`
-	PersistedTodoItemCount  int                         `json:"persisted_todo_item_count,omitempty"`
 	RequestLocale           string                      `json:"request_locale,omitempty"`
 }
 
@@ -151,7 +149,6 @@ func (s *Service) finalizeAwaitingBrowserHuman(
 		MemoryEvents:            allMemEvents,
 		ToolTraces:              result.ToolTraces,
 		UIBlocks:                result.UIBlocks,
-		TodoItems:               result.TodoItems,
 		UserMessageID:           userMsgID,
 		TopicSwitched:           topicSwitched,
 		ClientInstanceID:        effectiveInstanceID,
@@ -162,7 +159,6 @@ func (s *Service) finalizeAwaitingBrowserHuman(
 		AnchorIsCarrier:         assistantMsg.IsCarrier,
 		PersistedToolTraceCount: len(result.ToolTraces),
 		PersistedUIBlockCount:   len(result.UIBlocks),
-		PersistedTodoItemCount:  len(result.TodoItems),
 		RequestLocale:           httpx.LocaleFromContext(ctx),
 	})
 	if err != nil {
@@ -224,9 +220,6 @@ func (s *Service) finalizeAwaitingBrowserHuman(
 		assistantMsg.ToolTraces = mergeToolTraces(assistantMsg.ToolTraces, result.ToolTraces)
 		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 			assistantMsg.UIBlocks = result.UIBlocks
-		}
-		if len(assistantMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
-			assistantMsg.TodoItems = result.TodoItems
 		}
 		assistantMsg.UpdatedAt = now
 		updatedMsg, txErr := tx.UpdateMessage(ctx, assistantMsg)
@@ -999,7 +992,6 @@ func (s *Service) executeBrowserHandoffResumeRun(
 	if !tracker.sendMessageMode {
 		persistedUIBlockWatermark = 0
 	}
-	todoChangedAfterResume := false
 	executor := agent.NewTurnExecutor(s.router, s.registry, usageHook, s.middlewares...)
 	result, runErr := executor.Execute(execRunCtx, agent.TurnRequest{
 		ExecCtx:                    turnExecCtx,
@@ -1015,7 +1007,6 @@ func (s *Service) executeBrowserHandoffResumeRun(
 		FreezeToolExpansion:        cont.Pending.FreezeToolExpansion,
 		CompactionState:            cont.Pending.CompactionState,
 		InitialUIBlocks:            cont.UIBlocks,
-		InitialTodoItems:           cont.TodoItems,
 		OverflowManager:            s.overflowMgr,
 		ContextHardBudgetTokens:    compactionBudgets.EffectiveWindow,
 		InitialToolWatermark:       cont.Pending.ToolOutputsClearedThrough,
@@ -1075,12 +1066,6 @@ func (s *Service) executeBrowserHandoffResumeRun(
 				_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, anchor.ID, toPersist)
 			}
 		},
-		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
-			todoChangedAfterResume = true
-			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
-				_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, anchor.ID, items)
-			}
-		},
 		OnEvent: func(evt agent.AgentEvent) {
 			evt = tracker.patchAgentEvent(evt)
 			if evt.Type == protocol.SSEEventError {
@@ -1119,9 +1104,6 @@ func (s *Service) executeBrowserHandoffResumeRun(
 			} else {
 				result.UIBlocks = append([]protocol.UIBlockDTO(nil), result.UIBlocks[persistedUIBlockWatermark:]...)
 			}
-		}
-		if !todoChangedAfterResume && cont.PersistedTodoItemCount > 0 {
-			result.TodoItems = nil
 		}
 	} else {
 		if len(cont.ToolTraces) > 0 {

@@ -209,17 +209,17 @@ func TestV24A_E2E_MinimalCoreSet_ToolSearch_SelfHeal_MemorySilence_AndMonotonicL
 	send1 := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts1 := readRunSSEEvents(t, env.server.URL, token, send1.RunID)
 
-	// 1. V2.11 + V2.13 minimal core set: web_search unconfigured -> strictly 10 core tools
-	// (send_message, tool_search, read_tool_overflow, memory_*, ask_user_question, todo_write, approval_decide, search_conversations).
-	if len(turn1Step0Tools) != 10 {
-		t.Fatalf("expected 10 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
+	// 1. Minimal core set: web_search unconfigured -> strictly 9 core tools (todo_write removed)
+	// (send_message, tool_search, read_tool_overflow, memory_*, ask_user_question, approval_decide, search_conversations).
+	if len(turn1Step0Tools) != 9 {
+		t.Fatalf("expected 9 always-loaded core tools when web_search unconfigured, got %d: %v", len(turn1Step0Tools), turn1Step0Tools)
 	}
-	for _, want := range []string{"send_message", "tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget", "ask_user_question", "todo_write", "approval_decide", "search_conversations"} {
+	for _, want := range []string{"send_message", "tool_search", "read_tool_overflow", "memory_search", "memory_upsert", "memory_forget", "ask_user_question", "approval_decide", "search_conversations"} {
 		if !turn1Step0Tools[want] {
 			t.Fatalf("expected core tool %q in step 0, got %v", want, turn1Step0Tools)
 		}
 	}
-	for _, forbid := range []string{"web_search", "web_fetch", "schedule_list", oauthApps.CalListTool, oauthApps.MailSendTool} {
+	for _, forbid := range []string{"todo_write", "web_search", "web_fetch", "schedule_list", oauthApps.CalListTool, oauthApps.MailSendTool} {
 		if turn1Step0Tools[forbid] {
 			t.Fatalf("did not expect deferred/hidden tool %q in step 0, got %v", forbid, turn1Step0Tools)
 		}
@@ -370,9 +370,19 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SSRF_AndWebFetch(t *testing
 					},
 				},
 			})
-		case "/article":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(`<html><head><title>Fairy Docs</title><script>var bad=1;</script></head><body><main><h1>Fairy Engine</h1><p>Clean markdown paragraph from HTML.</p></main></body></html>`))
+		case "/contents":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"id":            "https://docs.fairy.test/v24",
+						"url":           "https://docs.fairy.test/v24",
+						"title":         "Fairy Docs",
+						"publishedDate": "2026-06-01T00:00:00.000Z",
+						"text":          "# Fairy Engine\n\nClean markdown paragraph extracted by Exa contents.",
+					},
+				},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -396,7 +406,7 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SSRF_AndWebFetch(t *testing
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{ID: "ws-1", Name: "web_search", Arguments: json.RawMessage(`{"query":"Fairy V2.4"}`)},
-					{ID: "wf-1", Name: "web_fetch", Arguments: json.RawMessage(`{"url":"` + mockWeb.URL + `/article"}`)},
+					{ID: "wf-1", Name: "web_fetch", Arguments: json.RawMessage(`{"url":"https://docs.fairy.test/v24"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 40},
 			}
@@ -408,7 +418,7 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SSRF_AndWebFetch(t *testing
 		}
 	}
 
-	env, token, bot := newV24ATestEnv(t, fp, nil, newMockExaHTTPClient(mockWeb), mockWeb.Client())
+	env, token, bot := newV24ATestEnv(t, fp, nil, newMockExaHTTPClient(mockWeb), nil)
 
 	// 1. Configure Exa via admin REST API.
 	resp, raw := env.doJSON(t, http.MethodPut, "/v1/admin/settings/web-search", token, protocol.UpdateWebSearchConfigRequest{
@@ -455,8 +465,8 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SSRF_AndWebFetch(t *testing
 	sendResp := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	evts := readRunSSEEvents(t, env.server.URL, token, sendResp.RunID)
 
-	if len(step0Tools) != 11 || !step0Tools["web_search"] || !step0Tools["send_message"] || !step0Tools["search_conversations"] {
-		t.Fatalf("V2.11+V2.13: expected exactly 11 core tools including send_message, web_search and search_conversations, got %d: %v", len(step0Tools), step0Tools)
+	if len(step0Tools) != 10 || !step0Tools["web_search"] || !step0Tools["send_message"] || !step0Tools["search_conversations"] || step0Tools["todo_write"] {
+		t.Fatalf("expected exactly 10 core tools including send_message, web_search and search_conversations (no todo_write), got %d: %v", len(step0Tools), step0Tools)
 	}
 	sawWebSearchToolEnd := false
 	for _, ev := range evts {
@@ -509,15 +519,20 @@ func TestV24A_E2E_WebSearch_AdminConfig_TestEndpoint_SSRF_AndWebFetch(t *testing
 
 func TestV24A_E2E_OverflowTruncation_ReadToolOverflow_AndHourlyGCStats(t *testing.T) {
 	middleMarker := "UNIQUE_MIDDLE_SECRET_MARKER_2026"
-	hugeBody := "<html><body><p>" +
-		strings.Repeat("头部内容A", 4000) +
+	hugeText := strings.Repeat("头部内容A", 4000) +
 		middleMarker +
-		strings.Repeat("尾部内容Z", 7000) +
-		"</p></body></html>"
+		strings.Repeat("尾部内容Z", 7000)
 
 	mockPage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(hugeBody))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{{
+				"id":    "https://docs.fairy.test/huge",
+				"url":   "https://docs.fairy.test/huge",
+				"title": "Huge Document",
+				"text":  hugeText,
+			}},
+		})
 	}))
 	t.Cleanup(mockPage.Close)
 
@@ -540,7 +555,7 @@ func TestV24A_E2E_OverflowTruncation_ReadToolOverflow_AndHourlyGCStats(t *testin
 			// First call to deferred web_fetch -> silently self-heals schema.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
-					{ID: "wf-heal", Name: "web_fetch", Arguments: json.RawMessage(`{"url":"` + mockPage.URL + `/huge"}`)},
+					{ID: "wf-heal", Name: "web_fetch", Arguments: json.RawMessage(`{"url":"https://docs.fairy.test/huge"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 150, OutputTokens: 20},
 			}
@@ -548,7 +563,7 @@ func TestV24A_E2E_OverflowTruncation_ReadToolOverflow_AndHourlyGCStats(t *testin
 			// Second call now executes web_fetch and produces >30K runes -> 30/70 truncated + ovf_ blob!
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
-					{ID: "wf-huge", Name: "web_fetch", Arguments: json.RawMessage(`{"url":"` + mockPage.URL + `/huge"}`)},
+					{ID: "wf-huge", Name: "web_fetch", Arguments: json.RawMessage(`{"url":"https://docs.fairy.test/huge"}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 30},
 			}
@@ -592,7 +607,15 @@ func TestV24A_E2E_OverflowTruncation_ReadToolOverflow_AndHourlyGCStats(t *testin
 		}
 	}
 
-	env, token, bot := newV24ATestEnv(t, fp, nil, nil, mockPage.Client())
+	env, token, bot := newV24ATestEnv(t, fp, nil, newMockExaHTTPClient(mockPage), nil)
+	if _, err := env.app.AdminSvc.UpdateWebSearchConfig(context.Background(), protocol.UpdateWebSearchConfigRequest{
+		Enabled:        true,
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-overflow-e2e-key",
+		TimeoutSeconds: 10,
+	}); err != nil {
+		t.Fatalf("UpdateWebSearchConfig: %v", err)
+	}
 
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "读取那个超长网页并找出中间标记",
@@ -1178,12 +1201,27 @@ func TestV24A_E2E_P1_5_RuntimeWatermarkFoldingAndSegmentPersistence(t *testing.T
 	longBody := strings.Repeat("这是一段用于验证运行时水位线微折叠机制的长网页正文资料。", 950) // ~24,700 runes, < 30,000 overflow limit
 
 	fetchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		if r.URL.Path == "/p1" {
-			_, _ = w.Write([]byte(shortBody))
-			return
+		var reqBody struct {
+			URLs []string `json:"urls"`
 		}
-		_, _ = w.Write([]byte(r.URL.Path + "\n" + longBody))
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		target := ""
+		if len(reqBody.URLs) > 0 {
+			target = reqBody.URLs[0]
+		}
+		w.Header().Set("Content-Type", "application/json")
+		text := target + "\n" + longBody
+		if strings.HasSuffix(target, "/p1") {
+			text = shortBody
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{{
+				"id":    target,
+				"url":   target,
+				"title": "Doc",
+				"text":  text,
+			}},
+		})
 	}))
 	defer fetchSrv.Close()
 
@@ -1205,7 +1243,7 @@ func TestV24A_E2E_P1_5_RuntimeWatermarkFoldingAndSegmentPersistence(t *testing.T
 				ToolCalls: []llm.ToolCall{{
 					ID:        "wf-1-real",
 					Name:      "web_fetch",
-					Arguments: json.RawMessage(`{"url":"` + fetchSrv.URL + `/p1"}`),
+					Arguments: json.RawMessage(`{"url":"https://docs.fairy.test/p1"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 1000, OutputTokens: 50},
 			}
@@ -1216,7 +1254,7 @@ func TestV24A_E2E_P1_5_RuntimeWatermarkFoldingAndSegmentPersistence(t *testing.T
 				ToolCalls: []llm.ToolCall{{
 					ID:        "wf-" + string(rune('0'+n)),
 					Name:      "web_fetch",
-					Arguments: json.RawMessage(`{"url":"` + fetchSrv.URL + `/p` + string(rune('0'+n)) + `"}`),
+					Arguments: json.RawMessage(`{"url":"https://docs.fairy.test/p` + string(rune('0'+n)) + `"}`),
 				}},
 				Usage: llm.TokenUsage{InputTokens: 1000, OutputTokens: 50},
 			}
@@ -1250,7 +1288,15 @@ func TestV24A_E2E_P1_5_RuntimeWatermarkFoldingAndSegmentPersistence(t *testing.T
 		}
 	}
 
-	env, token, bot := newV24ATestEnv(t, fp, nil, nil, fetchSrv.Client())
+	env, token, bot := newV24ATestEnv(t, fp, nil, newMockExaHTTPClient(fetchSrv), nil)
+	if _, err := env.app.AdminSvc.UpdateWebSearchConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled:        true,
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-p15-fold-key",
+		TimeoutSeconds: 10,
+	}); err != nil {
+		t.Fatalf("UpdateWebSearchConfig: %v", err)
+	}
 
 	resp, raw := env.doJSON(t, http.MethodPost, "/v1/bots/"+bot.ID+"/messages", token, protocol.SendMessageRequest{
 		Content: "抓取 6 篇资料并汇总",

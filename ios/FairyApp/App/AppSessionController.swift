@@ -2005,12 +2005,8 @@ public final class AppSessionController: ObservableObject {
                                 self.ledgersByBotID[botID] = ledger
                             }
                         case .todoUpdated:
-                            if let payload = try? env.decodeData(SSETodoUpdatedPayload.self) {
-                                let msgID = payload.messageID ?? activeMessage.id
-                                var ledger = self.ledgersByBotID[botID] ?? ThreadLedger(botID: botID)
-                                ledger.applyTodoUpdate(payload.items, messageID: msgID)
-                                self.ledgersByBotID[botID] = ledger
-                            }
+                            // Todo checklist UI removed; safely ignore legacy SSE frames.
+                            break
                         case .done:
                             await pacer.flush()
                             guard !Task.isCancelled, self.sessionGeneration == expectedGen else { return }

@@ -21,7 +21,6 @@ func TestResolveToolName_PrefixesCasingAndAliases(t *testing.T) {
 		{ID: "file_read", Definition: llm.ToolDefinition{Name: "file_read"}},
 		{ID: "file_grep", Definition: llm.ToolDefinition{Name: "file_grep"}},
 		{ID: "shell_exec", Definition: llm.ToolDefinition{Name: "shell_exec"}},
-		{ID: "todo_write", Definition: llm.ToolDefinition{Name: "todo_write"}},
 	}
 	byID := make(map[string]ToolDescriptor, len(descs))
 	for _, d := range descs {
@@ -42,7 +41,7 @@ func TestResolveToolName_PrefixesCasingAndAliases(t *testing.T) {
 		{"grep", "file_grep", true},
 		{"read_file", "file_read", true},
 		{"bash", "shell_exec", true},
-		{"todo", "todo_write", true},
+		{"todo", "todo", false},
 		{"nonexistent_xyz", "nonexistent_xyz", false},
 	}
 
@@ -103,9 +102,9 @@ line2", "path": "C:\Users\zane\app", "glob": null, "recency": "WEEK"}}`)
 		t.Fatalf("apostrophe corrupted: %s", string(repSQ))
 	}
 
-	// 3. Nested array items (todo_write: todos->items, content->title) and shell_exec timeout_ms->timeout_seconds + run_in_background->background.
-	todoDef := llm.ToolDefinition{
-		Name: "todo_write",
+	// 3. Nested array items (todos->items, content->title) and shell_exec timeout_ms->timeout_seconds + run_in_background->background.
+	taskBatchDef := llm.ToolDefinition{
+		Name: "task_batch",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -125,7 +124,7 @@ line2", "path": "C:\Users\zane\app", "glob": null, "recency": "WEEK"}}`)
 			"required": []string{"items"},
 		},
 	}
-	repTodo, _, err := RepairToolCallArguments(json.RawMessage(`{"todos":[{"id":"1","content":"Ship V2.4","status":"IN_PROGRESS"}]}`), todoDef.InputSchema)
+	repTodo, _, err := RepairToolCallArguments(json.RawMessage(`{"todos":[{"id":"1","content":"Ship V2.4","status":"IN_PROGRESS"}]}`), taskBatchDef.InputSchema)
 	if err != nil {
 		t.Fatalf("todo repair failed: %v", err)
 	}

@@ -182,8 +182,11 @@ func normalizeExaTarget(raw string) (string, error) {
 		hostPort = host + ":" + port
 	}
 	path := strings.TrimRight(strings.TrimSpace(u.Path), "/")
-	if strings.HasSuffix(strings.ToLower(path), "/search") {
+	lowerPath := strings.ToLower(path)
+	if strings.HasSuffix(lowerPath, "/search") {
 		path = strings.TrimRight(path[:len(path)-len("/search")], "/")
+	} else if strings.HasSuffix(lowerPath, "/contents") {
+		path = strings.TrimRight(path[:len(path)-len("/contents")], "/")
 	}
 	return "https://" + hostPort + path, nil
 }
@@ -240,10 +243,29 @@ func resolveExaSearchEndpoint(baseURL string) string {
 	if base == "" {
 		base = DefaultExaBaseURL
 	}
-	if strings.HasSuffix(strings.ToLower(base), "/search") {
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, "/search") {
 		return base
 	}
+	if strings.HasSuffix(lower, "/contents") {
+		base = strings.TrimRight(base[:len(base)-len("/contents")], "/")
+	}
 	return base + "/search"
+}
+
+func resolveExaContentsEndpoint(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = DefaultExaBaseURL
+	}
+	lower := strings.ToLower(base)
+	if strings.HasSuffix(lower, "/contents") {
+		return base
+	}
+	if strings.HasSuffix(lower, "/search") {
+		base = strings.TrimRight(base[:len(base)-len("/search")], "/")
+	}
+	return base + "/contents"
 }
 
 // rawStoredWebSearchConfig uses a *int for MaxAgeHours so a missing field defaults to -1

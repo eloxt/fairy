@@ -445,8 +445,7 @@ var bilingualSynonyms = map[string][]string{
 	"提问":  {"ask_user_question", "question", "ask"},
 	"单选":  {"ask_user_question", "question", "option"},
 	"多选":  {"ask_user_question", "question", "multi_select"},
-	"待办":  {"todo_write", "todo", "task"},
-	"清单":  {"todo_write", "todo", "checklist", "ui_widget"},
+	"清单":  {"checklist", "ui_widget"},
 	// V4.4 Browser Use synonyms:
 	"浏览器":   {"browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_screenshot", "browser"},
 	"打开网页":  {"browser_navigate", "browser_snapshot", "browser"},

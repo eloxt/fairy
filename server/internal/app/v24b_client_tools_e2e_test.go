@@ -237,23 +237,23 @@ func TestV24B_E2E_AlwaysLoadedCore8_AskUserQuestion_CAS_AndFreeTextConvergence(t
 	stepMu.Lock()
 	toolsCopy := append([]string(nil), firstTurnTools...)
 	stepMu.Unlock()
-	if len(toolsCopy) > 10 {
-		t.Fatalf("always-loaded core set must be <= 10, got %d: %v", len(toolsCopy), toolsCopy)
+	if len(toolsCopy) > 9 {
+		t.Fatalf("always-loaded core set must be <= 9, got %d: %v", len(toolsCopy), toolsCopy)
 	}
-	hasAsk, hasTodo := false, false
+	hasAsk := false
 	for _, name := range toolsCopy {
 		if name == "ask_user_question" {
 			hasAsk = true
 		}
 		if name == "todo_write" {
-			hasTodo = true
+			t.Fatalf("removed tool todo_write must NOT be in always-loaded core set: %v", toolsCopy)
 		}
 		if name == "ui_chart" || name == "ui_widget" || name == "screen_capture" || name == "clipboard_write" || name == "open_resource" {
 			t.Fatalf("deferred tool %q must NOT be in always-loaded core set: %v", name, toolsCopy)
 		}
 	}
-	if !hasAsk || !hasTodo {
-		t.Fatalf("expected ask_user_question and todo_write in core set, got %v", toolsCopy)
+	if !hasAsk {
+		t.Fatalf("expected ask_user_question in core set, got %v", toolsCopy)
 	}
 
 	// Verify SSE ended cleanly with question_required and emitted no raw tool_start/tool_end for ask_user_question.
@@ -412,14 +412,6 @@ func TestV24B_E2E_TodoWrite_UIChart_UIWidget_Persistence_AndSSE(t *testing.T) {
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{
-						ID:   "todo_1",
-						Name: "todo_write",
-						Arguments: json.RawMessage(`{"items":[
-							{"id":"t1","title":"整理数据","status":"completed"},
-							{"id":"t2","title":"生成图表与清单","status":"in_progress"}
-						]}`),
-					},
-					{
 						ID:        "search_ui",
 						Name:      "tool_search",
 						Arguments: json.RawMessage(`{"query":"chart widget"}`),
@@ -468,14 +460,6 @@ func TestV24B_E2E_TodoWrite_UIChart_UIWidget_Persistence_AndSSE(t *testing.T) {
 							}
 						}`),
 					},
-					{
-						ID:   "todo_2",
-						Name: "todo_write",
-						Arguments: json.RawMessage(`{"items":[
-							{"id":"t1","title":"整理数据","status":"completed"},
-							{"id":"t2","title":"生成图表与清单","status":"completed"}
-						]}`),
-					},
 				},
 				Usage:      u,
 				StopReason: "tool_use",
@@ -501,24 +485,20 @@ func TestV24B_E2E_TodoWrite_UIChart_UIWidget_Persistence_AndSSE(t *testing.T) {
 	sendResp := decodeEnvelope[protocol.SendMessageResponse](t, raw).Data
 	events := <-openLiveSSE(t, env.server.URL, token, sendResp.RunID)
 
-	todoEvents := 0
 	uiBlockEvents := 0
 	for _, ev := range events {
 		if ev.Event == protocol.SSEEventTodoUpdated {
-			todoEvents++
+			t.Fatalf("unexpected todo_updated SSE event after todo feature removal: %+v", ev)
 		}
 		if ev.Event == protocol.SSEEventUIBlockAdded {
 			uiBlockEvents++
 		}
 		if ev.Event == protocol.SSEEventToolStart || ev.Event == protocol.SSEEventToolEnd {
 			b, _ := json.Marshal(ev.Data)
-			if strings.Contains(string(b), "todo_write") || strings.Contains(string(b), "ui_chart") || strings.Contains(string(b), "ui_widget") {
+			if strings.Contains(string(b), "ui_chart") || strings.Contains(string(b), "ui_widget") {
 				t.Fatalf("native UI tools must not emit raw tool_start/tool_end: %s", string(b))
 			}
 		}
-	}
-	if todoEvents < 2 {
-		t.Fatalf("expected >= 2 todo_updated SSE events, got %d", todoEvents)
 	}
 	if uiBlockEvents != 3 {
 		t.Fatalf("expected 3 ui_block_added SSE events (1 chart + 2 widgets), got %d", uiBlockEvents)
@@ -546,8 +526,8 @@ func TestV24B_E2E_TodoWrite_UIChart_UIWidget_Persistence_AndSSE(t *testing.T) {
 	if asst.UIBlocks[0].BlockID == "" || asst.UIBlocks[0].Chart == nil || asst.UIBlocks[0].Chart.Donut == nil || !*asst.UIBlocks[0].Chart.Donut {
 		t.Fatalf("expected server-generated block_id & donut pie chart, got %+v", asst.UIBlocks[0])
 	}
-	if len(asst.TodoItems) != 2 || asst.TodoItems[1].Status != protocol.TodoStatusCompleted {
-		t.Fatalf("expected 2 persisted completed todo_items, got %+v", asst.TodoItems)
+	if len(asst.TodoItems) != 0 {
+		t.Fatalf("expected 0 todo_items after todo removal, got %+v", asst.TodoItems)
 	}
 }
 
@@ -1124,17 +1104,9 @@ func TestV24B_E2E_ConcurrentDuplicateQuestionAnswerCAS_AndZeroBodyFailedArtifact
 				StopReason: "end_turn",
 			}
 		case 3:
-			// Turn 2 step 1: emits todo_write and activates lazy ui_chart via tool_search.
+			// Turn 2 step 1: activates lazy ui_chart via tool_search.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
-					{
-						ID:   "todo_fail_1",
-						Name: "todo_write",
-						Arguments: json.RawMessage(`{"items":[
-							{"id":"t1","title":"整理季度数据","status":"completed"},
-							{"id":"t2","title":"绘制图表","status":"in_progress"}
-						]}`),
-					},
 					{
 						ID:        "search_chart_fail",
 						Name:      "tool_search",
@@ -1262,9 +1234,6 @@ func TestV24B_E2E_ConcurrentDuplicateQuestionAnswerCAS_AndZeroBodyFailedArtifact
 			}
 			if len(m.UIBlocks) != 1 || m.UIBlocks[0].Title != "失败前已生成的图表" {
 				t.Fatalf("expected UIBlocks preserved on zero-body failure, got %+v", m.UIBlocks)
-			}
-			if len(m.TodoItems) != 2 {
-				t.Fatalf("expected TodoItems preserved on zero-body failure, got %+v", m.TodoItems)
 			}
 		}
 	}

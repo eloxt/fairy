@@ -440,12 +440,6 @@ public struct ThreadLedger: Sendable, Equatable {
         messagesByKey[key] = msg
     }
 
-    public mutating func applyTodoUpdate(_ items: [TodoItemDTO], messageID: String) {
-        guard let key = findKey(messageID: messageID), var msg = messagesByKey[key] else { return }
-        msg.todoItems = items
-        messagesByKey[key] = msg
-    }
-
     // MARK: - Private Helpers
 
     private mutating func upsertAuthoritativeMessage(_ msg: MessageDTO) {
@@ -510,7 +504,6 @@ public struct ThreadLedger: Sendable, Equatable {
         merged.questions = Self.mergeQuestions(existing: existing.questions, incoming: incoming.questions)
         merged.browserHandoffs = Self.mergeBrowserHandoffs(existing: existing.browserHandoffs, incoming: incoming.browserHandoffs)
         if merged.uiBlocks == nil { merged.uiBlocks = incoming.uiBlocks }
-        if merged.todoItems == nil { merged.todoItems = incoming.todoItems }
         return merged
     }
 

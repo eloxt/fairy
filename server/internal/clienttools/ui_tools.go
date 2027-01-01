@@ -22,7 +22,6 @@ const (
 	MaxChartSeries      = 6
 	MaxQuestionItems    = 4
 	MaxQuestionOptions  = 8
-	MaxTodoItems        = 15
 	MaxComparisonCols   = 4
 	MaxComparisonDims   = 12
 	MaxChecklistItems   = 20
@@ -40,11 +39,11 @@ var validChartToneSet = func() map[string]struct{} {
 	return m
 }()
 
-// UIToolProvider implements the 4 zero-permission native UI tools (ask_user_question, todo_write,
-// ui_chart, ui_widget). All 4 execute server-side with strict schema validation and zero WS RTT.
-// V2.7: ask_user_question and todo_write are server-native built-in core tools (ToolSourceBuiltinServer),
+// UIToolProvider implements the 3 zero-permission native UI tools (ask_user_question,
+// ui_chart, ui_widget). All 3 execute server-side with strict schema validation and zero WS RTT.
+// V2.7: ask_user_question is a server-native built-in core tool (ToolSourceBuiltinServer),
 // exposed whenever the turn is interactive (!IsScheduled && !Unattended) regardless of desktop online state.
-// ui_chart and ui_widget are bound to persisted AllowClientTools (never transient ClientOnline).
+// ui_chart and ui_widget are exposed in interactive turns (!IsScheduled && !Unattended).
 type UIToolProvider struct{}
 
 func NewUIToolProvider() *UIToolProvider {
@@ -80,7 +79,7 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 	}
 	var out []agent.ToolDescriptor
 
-	// V2.7: ask_user_question and todo_write are server-native always-loaded core tools
+	// V2.7: ask_user_question is a server-native always-loaded core tool
 	// independent of ClientOnline and AllowClientTools so the core tools[] prefix stays 100% stable.
 	out = append(out, agent.ToolDescriptor{
 		ID:           "ask_user_question",
@@ -135,48 +134,6 @@ func (p *UIToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionC
 					},
 				},
 				"required": []string{"questions"},
-			},
-		},
-	})
-
-	out = append(out, agent.ToolDescriptor{
-		ID:           "todo_write",
-		Source:       agent.ToolSourceBuiltinServer,
-		SourceKey:    "builtin:ui",
-		Target:       agent.ExecutionTargetServer,
-		RiskLevel:    agent.RiskL0UI,
-		AlwaysLoaded: true,
-		DisplayLabel: "update task checklist",
-		RunningLabel: "正在更新任务进度",
-		ActionLabel:  "更新任务清单",
-		CapsuleMode:  agent.CapsuleModeHidden,
-		DomainGroup:  "Interactive UI",
-		SearchKeywords: []string{
-			"todo", "plan", "progress", "steps", "任务", "清单", "进度", "步骤",
-		},
-		Definition: llm.ToolDefinition{
-			Name:        "todo_write",
-			Description: "Maintain a compact live task checklist (1-15 items) during multi-step tasks (3+ steps). Pass the full updated list on each call.",
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"items": map[string]any{
-						"type":     "array",
-						"minItems": 1,
-						"maxItems": MaxTodoItems,
-						"items": map[string]any{
-							"type": "object",
-							"properties": map[string]any{
-								"id":          map[string]any{"type": "string"},
-								"title":       map[string]any{"type": "string"},
-								"status":      map[string]any{"type": "string", "enum": []string{"pending", "in_progress", "completed"}},
-								"active_form": map[string]any{"type": "string"},
-							},
-							"required": []string{"title", "status"},
-						},
-					},
-				},
-				"required": []string{"items"},
 			},
 		},
 	})
@@ -282,8 +239,6 @@ func (p *UIToolProvider) Execute(_ context.Context, execCtx agent.ExecutionConte
 	switch call.Name {
 	case "ask_user_question":
 		return executeAskUserQuestion(call.Arguments)
-	case "todo_write":
-		return executeTodoWrite(call.Arguments)
 	case "ui_chart":
 		if !richClientUIAllowed(execCtx) {
 			return agent.ToolExecutionResult{
@@ -413,79 +368,6 @@ func ValidateQuestionItems(in []protocol.ToolQuestionItemDTO) ([]protocol.ToolQu
 			Prompt:      prompt,
 			MultiSelect: q.MultiSelect,
 			Options:     opts,
-		})
-	}
-	return out, nil
-}
-
-func executeTodoWrite(raw json.RawMessage) (agent.ToolExecutionResult, error) {
-	var args struct {
-		Items []protocol.TodoItemDTO `json:"items"`
-		Todos []protocol.TodoItemDTO `json:"todos"`
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("todo_write invalid arguments: %v", err),
-			IsError: true,
-		}, nil
-	}
-	items := args.Items
-	if len(items) == 0 && len(args.Todos) > 0 {
-		items = args.Todos
-	}
-	validated, err := ValidateTodoItems(items)
-	if err != nil {
-		return agent.ToolExecutionResult{
-			Content: fmt.Sprintf("todo_write validation failed: %v", err),
-			IsError: true,
-		}, nil
-	}
-	resp, _ := json.Marshal(map[string]any{
-		"ok":    true,
-		"count": len(validated),
-	})
-	return agent.ToolExecutionResult{
-		Content:       string(resp),
-		TodoItems:     validated,
-		HasTodoUpdate: true,
-		CapsuleMode:   agent.CapsuleModeHidden,
-	}, nil
-}
-
-// ValidateTodoItems enforces todo_write bounds (1-15 items, valid status enum).
-func ValidateTodoItems(in []protocol.TodoItemDTO) ([]protocol.TodoItemDTO, error) {
-	if len(in) < 1 || len(in) > MaxTodoItems {
-		return nil, fmt.Errorf("items must contain between 1 and %d todos", MaxTodoItems)
-	}
-	out := make([]protocol.TodoItemDTO, 0, len(in))
-	seen := make(map[string]struct{}, len(in))
-	for i, it := range in {
-		id := strings.TrimSpace(it.ID)
-		if id == "" {
-			id = fmt.Sprintf("t%d", i+1)
-		}
-		if utf8.RuneCountInString(id) > 64 {
-			return nil, fmt.Errorf("todo id too long")
-		}
-		if _, dup := seen[id]; dup {
-			return nil, fmt.Errorf("duplicate todo id %q", id)
-		}
-		seen[id] = struct{}{}
-
-		title := strings.TrimSpace(it.Title)
-		if title == "" || utf8.RuneCountInString(title) > 120 {
-			return nil, fmt.Errorf("todo %q title must be 1..120 chars", id)
-		}
-		switch it.Status {
-		case protocol.TodoStatusPending, protocol.TodoStatusInProgress, protocol.TodoStatusCompleted:
-		default:
-			return nil, fmt.Errorf("todo %q has invalid status %q", id, it.Status)
-		}
-		out = append(out, protocol.TodoItemDTO{
-			ID:         id,
-			Title:      title,
-			Status:     it.Status,
-			ActiveForm: truncateRunes(strings.TrimSpace(it.ActiveForm), 120),
 		})
 	}
 	return out, nil

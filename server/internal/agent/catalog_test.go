@@ -9,15 +9,14 @@ import (
 )
 
 func TestToolCatalogAlwaysLoadsSendMessageWithoutEvictingCore(t *testing.T) {
-	if MaxAlwaysLoadedCore != 11 {
-		t.Fatalf("expected MaxAlwaysLoadedCore=11, got %d", MaxAlwaysLoadedCore)
+	if MaxAlwaysLoadedCore != 10 {
+		t.Fatalf("expected MaxAlwaysLoadedCore=10, got %d", MaxAlwaysLoadedCore)
 	}
 
 	existingCore := &catalogStubProvider{
 		name: "existing_core",
 		descs: []ToolDescriptor{
 			{ID: "approval_decide", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "approval_decide"}},
-			{ID: "todo_write", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "todo_write"}},
 			{ID: "ask_user_question", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "ask_user_question"}},
 			{ID: "memory_forget", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "memory_forget"}},
 			{ID: "memory_upsert", Source: ToolSourceBuiltinServer, AlwaysLoaded: true, Definition: llm.ToolDefinition{Name: "memory_upsert"}},
@@ -36,7 +35,7 @@ func TestToolCatalogAlwaysLoadsSendMessageWithoutEvictingCore(t *testing.T) {
 
 	reg := NewToolRegistry(existingCore, NewSendMessageProvider(), NewConversationSearchProvider(store.NewMemoryStore(), nil), deferredProv)
 
-	// 1. FC model: all 11 core tools loaded, send_message at slot 0, search_conversations at slot 10, zero eviction.
+	// 1. FC model: all 10 core tools loaded, send_message at slot 0, search_conversations at slot 9, zero eviction.
 	cat := reg.BuildCatalog(context.Background(), ExecutionContext{
 		UserID: "u1",
 		BotID:  "b1",
@@ -51,7 +50,6 @@ func TestToolCatalogAlwaysLoadsSendMessageWithoutEvictingCore(t *testing.T) {
 		"memory_upsert",
 		"memory_forget",
 		"ask_user_question",
-		"todo_write",
 		"approval_decide",
 		ToolNameSearchConversations,
 	}

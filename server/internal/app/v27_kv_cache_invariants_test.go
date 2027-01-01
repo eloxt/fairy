@@ -645,10 +645,13 @@ func TestV27_E2E_15Turn_KVCachePrefixInvariants(t *testing.T) {
 		t.Fatalf("T1: expected message_turn_contexts row for U_1, err=%v", err)
 	}
 	t1ToolMap := toolNames(t1Call.Req.Tools)
-	for _, coreName := range []string{"approval_decide", "ask_user_question", "todo_write"} {
+	for _, coreName := range []string{"approval_decide", "ask_user_question"} {
 		if !t1ToolMap[coreName] {
 			t.Fatalf("T1: expected %q always in Core Tools", coreName)
 		}
+	}
+	if t1ToolMap["todo_write"] {
+		t.Fatalf("T1: removed tool todo_write must NOT appear in Core Tools")
 	}
 
 	// =========================================================================

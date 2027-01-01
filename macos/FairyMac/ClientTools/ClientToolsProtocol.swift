@@ -220,7 +220,7 @@ public struct ClientCapabilitiesDTO: Sendable, Codable, Equatable {
         confirmHighRiskShell: Bool = true,
         uiRich: Bool = true,
         askUserQuestion: Bool = true,
-        todoWrite: Bool = true,
+        todoWrite: Bool = false,
         screenCapture: Bool = false,
         clipboardRead: Bool = false,
         clipboardWrite: Bool = false,

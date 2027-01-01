@@ -2097,7 +2097,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 			}
 		}
 
-		// Turn 1: full WS local tools + native UI blocks + todo_write
+		// Turn 1: full WS local tools + native UI blocks
 		cur := step.Add(1)
 		u := llm.TokenUsage{InputTokens: 60, OutputTokens: 30}
 		switch cur {
@@ -2108,15 +2108,6 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 						ID:        "cross_search_1",
 						Name:      "tool_search",
 						Arguments: json.RawMessage(`{"query":"screen clipboard open chart widget"}`),
-					},
-					{
-						ID:   "cross_todo_1",
-						Name: "todo_write",
-						Arguments: json.RawMessage(`{"items":[
-							{"id":"s1","title":"执行本机工具","status":"in_progress"},
-							{"id":"s2","title":"生成图表卡片","status":"pending"},
-							{"id":"s3","title":"汇总结论","status":"pending"}
-						]}`),
 					},
 				},
 				Usage:      u,
@@ -2161,15 +2152,6 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 								"bullets": ["WS 通道已打通", "截屏与剪贴板已执行", "原生图表与摘要卡已持久化"]
 							}
 						}`),
-					},
-					{
-						ID:   "cross_todo_2",
-						Name: "todo_write",
-						Arguments: json.RawMessage(`{"items":[
-							{"id":"s1","title":"执行本机工具","status":"completed"},
-							{"id":"s2","title":"生成图表卡片","status":"completed"},
-							{"id":"s3","title":"汇总结论","status":"completed"}
-						]}`),
 					},
 				},
 				Usage:      u,
@@ -2327,8 +2309,8 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 	if len(turn1Asst.UIBlocks) != 2 {
 		t.Fatalf("expected 2 persisted UIBlocks (chart + summary_card), got %d (%+v)", len(turn1Asst.UIBlocks), turn1Asst.UIBlocks)
 	}
-	if len(turn1Asst.TodoItems) != 3 || turn1Asst.TodoItems[2].Status != protocol.TodoStatusCompleted {
-		t.Fatalf("expected 3 completed TodoItems persisted, got %+v", turn1Asst.TodoItems)
+	if len(turn1Asst.TodoItems) != 0 {
+		t.Fatalf("expected 0 TodoItems after todo feature removal, got %+v", turn1Asst.TodoItems)
 	}
 
 	// --- Turn 2: Real ask_user_question -> desktop AnswerToolQuestion -> resumed completion ---

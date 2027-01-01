@@ -17,8 +17,8 @@ func TestV27_ServerUITools_OfflineAndDisabledAllowClientTools(t *testing.T) {
 	prov := NewUIToolProvider()
 
 	// Interactive turn with ClientOnline=false AND AllowClientTools=false:
-	// ask_user_question & todo_write MUST stay exposed as ToolSourceBuiltinServer core tools,
-	// while ui_chart & ui_widget MUST be hidden when AllowClientTools=false.
+	// ask_user_question MUST stay exposed as ToolSourceBuiltinServer core tool,
+	// while todo_write has been removed and MUST NOT be exposed.
 	offlineDisabledCtx := agent.ExecutionContext{
 		UserID:           "u1",
 		BotID:            "b1",
@@ -33,14 +33,13 @@ func TestV27_ServerUITools_OfflineAndDisabledAllowClientTools(t *testing.T) {
 	for _, d := range descs {
 		byID[d.ID] = d
 	}
-	for _, id := range []string{"ask_user_question", "todo_write"} {
-		d, ok := byID[id]
-		if !ok {
-			t.Fatalf("expected %q exposed when ClientOnline=false & AllowClientTools=false", id)
-		}
-		if d.Source != agent.ToolSourceBuiltinServer || !d.AlwaysLoaded {
-			t.Fatalf("expected %q Source=builtin_server AlwaysLoaded=true, got source=%q always=%v", id, d.Source, d.AlwaysLoaded)
-		}
+	if _, forbidden := byID["todo_write"]; forbidden {
+		t.Fatalf("todo_write has been removed and must NOT be exposed")
+	}
+	if d, ok := byID["ask_user_question"]; !ok {
+		t.Fatalf("expected ask_user_question exposed when ClientOnline=false & AllowClientTools=false")
+	} else if d.Source != agent.ToolSourceBuiltinServer || !d.AlwaysLoaded {
+		t.Fatalf("expected ask_user_question Source=builtin_server AlwaysLoaded=true, got source=%q always=%v", d.Source, d.AlwaysLoaded)
 	}
 	// V2.16: Rich UI tools (ui_chart, ui_widget) are always available in interactive turns regardless of legacy AllowClientTools.
 	for _, id := range []string{"ui_chart", "ui_widget"} {
@@ -49,7 +48,7 @@ func TestV27_ServerUITools_OfflineAndDisabledAllowClientTools(t *testing.T) {
 		}
 	}
 
-	// Execute todo_write while ClientOnline=false & AllowClientTools=false -> succeeds cleanly!
+	// Executing removed todo_write must return an unknown-tool error.
 	todoArgs, _ := json.Marshal(map[string]any{
 		"items": []map[string]any{
 			{"id": "t1", "title": "Ship V2.7", "status": "in_progress"},
@@ -60,8 +59,8 @@ func TestV27_ServerUITools_OfflineAndDisabledAllowClientTools(t *testing.T) {
 		Name:      "todo_write",
 		Arguments: todoArgs,
 	})
-	if err != nil || execRes.IsError {
-		t.Fatalf("expected todo_write to succeed offline with AllowClientTools=false, got res=%+v err=%v", execRes, err)
+	if err == nil || !execRes.IsError {
+		t.Fatalf("expected removed todo_write to return error and IsError=true, got res=%+v err=%v", execRes, err)
 	}
 
 	// AllowClientTools=true & ClientOnline=false -> ui_chart & ui_widget ALSO exposed!
@@ -72,13 +71,16 @@ func TestV27_ServerUITools_OfflineAndDisabledAllowClientTools(t *testing.T) {
 	for _, d := range descsEnabled {
 		enabledIDs[d.ID] = true
 	}
-	for _, id := range []string{"ask_user_question", "todo_write", "ui_chart", "ui_widget"} {
+	if enabledIDs["todo_write"] {
+		t.Fatalf("todo_write must NOT be exposed when AllowClientTools=true")
+	}
+	for _, id := range []string{"ask_user_question", "ui_chart", "ui_widget"} {
 		if !enabledIDs[id] {
 			t.Fatalf("expected %q exposed when AllowClientTools=true & ClientOnline=false", id)
 		}
 	}
 
-	// Scheduled / unattended -> ask_user_question & todo_write hidden!
+	// Scheduled / unattended -> ask_user_question hidden!
 	schedCtx := offlineEnabledCtx
 	schedCtx.IsScheduled = true
 	if got := prov.Descriptors(context.Background(), schedCtx); len(got) != 0 {

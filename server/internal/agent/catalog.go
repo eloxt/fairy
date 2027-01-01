@@ -52,7 +52,7 @@ const (
 	CapsuleModeApproval  = "approval"
 
 	DefaultMaxActiveTools       = 32
-	MaxAlwaysLoadedCore         = 11
+	MaxAlwaysLoadedCore         = 10
 	MaxAutoExpandMCPServerTools = 12
 
 	// V2.10 Track B cloud read-only attachment tools.
@@ -142,9 +142,8 @@ var canonicalCoreOrder = map[string]int{
 	"memory_upsert":             5,
 	"memory_forget":             6,
 	"ask_user_question":         7,
-	"todo_write":                8,
-	"approval_decide":           9,
-	ToolNameSearchConversations: 10,
+	"approval_decide":           8,
+	ToolNameSearchConversations: 9,
 }
 
 // builtInCompanions guarantees strong companion bindings even if a provider omits CompanionTools.
