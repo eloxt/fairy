@@ -34,7 +34,7 @@ public extension BrowserDriverBackend {
 /// Security & reliability guarantees:
 /// - Enforces `BrowserSSRFGuard` on every navigation and new-tab URL.
 /// - Enforces monotonic `session_epoch` fencing (`EPOCH_STALE` when human takes over).
-/// - Enforces secondary `FileSecurity.resolveAndValidateFS` + sensitive-credential blocklist
+/// - Enforces secondary `FileSecurity.resolveAndValidateLocalPath` + sensitive-credential blocklist
 ///   on every `browser_upload_file` path before `DOM.setFileInputFiles`.
 /// - Compresses screenshots (`<= 500 KiB`) and ephemeral login QR previews (`<= 256 KiB`)
 ///   strictly in memory via `ImageBudgetCompressor` with zero disk writes.
@@ -1337,18 +1337,18 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             return .failure(for: request, code: "invalid_arguments", message: "browser_upload_file requires between 1 and 10 local files.")
         }
 
-        // Secondary desktop defense-in-depth: validate EVERY file against authorized dirs & sensitive blocklist!
-        let authorizedDirs = policy.resolvedAuthorizedDirs
+        // Secondary desktop defense-in-depth: validate EVERY file against dual sensitive blocklist,
+        // tilde expansion rules, symlink escape defense, and regular-file check.
         var validatedRealPaths: [String] = []
         var displayNames: [String] = []
 
         for rawFile in rawFiles {
             do {
-                let resolved = try FileSecurity.resolveAndValidateFS(
-                    dirs: authorizedDirs,
+                let resolved = try FileSecurity.resolveAndValidateLocalPath(
                     rawPath: rawFile,
                     options: ResolveOptions(allowNonExistent: false, requireDir: false)
                 )
+                try FileSecurity.rejectEscapingSymlinkAncestorsLocal(path: resolved.realPath)
                 var st = stat()
                 guard Darwin.lstat(resolved.realPath, &st) == 0,
                       (st.st_mode & S_IFMT) == S_IFREG
@@ -1356,7 +1356,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
                     return .failure(
                         for: request,
                         code: "invalid_path",
-                        message: "Upload target must be an existing regular file inside an authorized folder."
+                        message: "Upload target must be an existing regular file."
                     )
                 }
                 validatedRealPaths.append(resolved.realPath)

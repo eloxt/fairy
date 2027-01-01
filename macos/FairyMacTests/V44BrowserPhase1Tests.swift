@@ -598,7 +598,6 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
         let policy = LocalToolsRuntimePolicy(
             permissionMode: .tiered,
-            authorizedDirs: [tmpRoot.path],
             allowBrowserAutomation: true,
             browserEngine: BrowserEngineID.systemChromiumPipe,
             browserMode: BrowserModeID.systemChromium,
@@ -668,27 +667,39 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertFalse(uploadSensitiveRes.ok)
         XCTAssertEqual(uploadSensitiveRes.errorCode, "sensitive_file_blocked")
 
-        // 4. browser_upload_file rejects out-of-scope regular file outside authorized directories
-        let outsideDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("fairy-v44-outside-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: outsideDir) }
-        let outsideFile = outsideDir.appendingPathComponent("outside-doc.txt")
-        try Data("not-authorized".utf8).write(to: outsideFile)
+        // 4. browser_upload_file rejects symlink escaping into sensitive file (.env) and ~otheruser paths
+        let symlinkToEnv = tmpRoot.appendingPathComponent("innocent-resume.pdf")
+        try FileManager.default.createSymbolicLink(at: symlinkToEnv, withDestinationURL: envFile)
 
-        let uploadOutOfScopeReq = WSToolInvokePayload(
-            callID: "req-upload-outside",
+        let uploadSymlinkSensitiveReq = WSToolInvokePayload(
+            callID: "req-upload-symlink-sensitive",
             toolName: "browser_upload_file",
             arguments: .object([
                 "ref": .string("e1"),
-                "files": .array([.string(outsideFile.path)]),
+                "files": .array([.string(symlinkToEnv.path)]),
                 "site_origin": .string("https://example.com"),
                 "session_epoch": .int(2),
             ])
         )
-        let uploadOutOfScopeRes = await driver.execute(uploadOutOfScopeReq, policy: policy)
-        XCTAssertFalse(uploadOutOfScopeRes.ok)
-        XCTAssertEqual(uploadOutOfScopeRes.errorCode, "path_denied")
+        let uploadSymlinkSensitiveRes = await driver.execute(uploadSymlinkSensitiveReq, policy: policy)
+        XCTAssertFalse(uploadSymlinkSensitiveRes.ok)
+        XCTAssertEqual(uploadSymlinkSensitiveRes.errorCode, "sensitive_file_blocked")
+
+        let otherUserTildeRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-otheruser",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string("~otheruser/secret.txt")]),
+                    "site_origin": .string("https://example.com"),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(otherUserTildeRes.ok)
+        XCTAssertEqual(otherUserTildeRes.errorCode, "invalid_path")
 
         // 5. Ephemeral login QR capture stays strictly within 256 KiB budget in memory
         let qrResp = await driver.captureEphemeralLoginQR(tabID: nil)
@@ -1195,28 +1206,31 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        // Fresh install defaults to Local Actions OFF (zero silent escalation even when Chrome exists).
         let store = LocalPermissionsStore(userID: "u-perm-1", defaults: defaults)
-        store.applyInitialBrowserDefaultIfUnset(systemBrowserDetected: true)
-        XCTAssertTrue(store.config.allowBrowserAutomation)
-
-        // Explicit user change to false must not be overwritten by subsequent detection
-        store.setAllowBrowserAutomation(false)
-        store.applyInitialBrowserDefaultIfUnset(systemBrowserDetected: true)
+        XCTAssertFalse(store.config.actionsUnifiedEnabled)
         XCTAssertFalse(store.config.allowBrowserAutomation)
 
-        // Pre-V4.4 upgrade payload (missing allow_browser_automation_set) auto-enables once when Chrome detected
-        let legacyKey = "fairy.client_tools.permissions.v1.u-legacy-upgrade"
-        let legacyJSON = Data(#"{"permission_mode":"tiered","authorized_dirs":[]}"#.utf8)
-        defaults.set(legacyJSON, forKey: legacyKey)
-        let upgradedStore = LocalPermissionsStore(userID: "u-legacy-upgrade", defaults: defaults)
-        XCTAssertFalse(upgradedStore.config.allowBrowserAutomation)
-        upgradedStore.applyInitialBrowserDefaultIfUnset(systemBrowserDetected: true)
-        XCTAssertTrue(upgradedStore.config.allowBrowserAutomation)
-        upgradedStore.setAllowBrowserAutomation(false)
-        upgradedStore.applyInitialBrowserDefaultIfUnset(systemBrowserDetected: true)
-        XCTAssertFalse(upgradedStore.config.allowBrowserAutomation)
+        // Enabling unified Local Actions turns on all 5 capabilities including browser automation.
+        store.setActionsUnified(true)
+        XCTAssertTrue(store.config.actionsUnifiedEnabled)
+        XCTAssertTrue(store.config.allowBrowserAutomation)
 
-        // CapabilitiesBuilder emits all 5 browser capability fields
+        // Disabling unified Local Actions turns off all 5 capabilities including allowFileRead & browser automation.
+        store.setActionsUnified(false)
+        XCTAssertFalse(store.config.actionsUnifiedEnabled)
+        XCTAssertFalse(store.config.allowBrowserAutomation)
+
+        // Legacy browser-only auto-enabled config MUST migrate to OFF without silent escalation.
+        let legacyKey = "com.eloxt.fairy.localPermissions.v1.u-legacy-browser-only"
+        let legacyJSON = Data(#"{"permission_mode":"tiered","authorized_dirs":["/tmp/x"],"browser_control_mode":"user_extension","allow_browser_automation":true,"allow_browser_automation_set":true}"#.utf8)
+        defaults.set(legacyJSON, forKey: legacyKey)
+        let upgradedStore = LocalPermissionsStore(userID: "u-legacy-browser-only", defaults: defaults)
+        XCTAssertFalse(upgradedStore.config.actionsUnifiedEnabled)
+        XCTAssertFalse(upgradedStore.config.allowBrowserAutomation)
+        XCTAssertFalse(upgradedStore.config.allowShellExec)
+
+        // CapabilitiesBuilder emits all 5 browser capability fields when enabled
         let policy = LocalToolsRuntimePolicy(
             permissionMode: .tiered,
             allowBrowserAutomation: true,
@@ -1437,7 +1451,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
                         let permSuite = "com.eloxt.fairy.visual.perm.\(dark ? "d" : "l").\(idx)"
                         let permDefaults = UserDefaults(suiteName: permSuite)!
                         let store = LocalPermissionsStore(userID: "u-vis-\(idx)", defaults: permDefaults)
-                        let _ = store.setAllowBrowserAutomation(item.2)
+                        let _ = store.setActionsUnified(item.2)
                         let mgr = BrowserRuntimeManager(
                             appSupportRoot: managedPreviewSupportRoot,
                             probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil)

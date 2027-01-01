@@ -5,20 +5,19 @@ import FairyCore
 import Foundation
 import Observation
 
-/// Per-user/per-device local tool permission configuration aligned 1:1 with `desktop/model/local_tools.go`.
-/// Strictly preserves `actions_unified_v220` to prevent silent privilege escalation when migrating
-/// pre-V2.20 configs where `allow_open_resource` or `allow_file_write` was true while `allow_shell_exec` was false.
+/// Per-user/per-device local tool permission configuration.
+/// Unifies local file read/write, open_resource, shell_exec, and controlled browser automation
+/// under a single Local Actions switch while strictly preventing silent privilege escalation
+/// during migration from legacy configs.
 public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
     public var permissionMode: ClientPermissionMode
     public var confirmHighRiskShell: Bool
     public var allowScreenCapture: Bool
     public var allowClipboard: Bool
-    public var authorizedDirs: [String]
     public var allowFileWrite: Bool
     public var allowOpenResource: Bool
     public var allowShellExec: Bool
     public var allowBrowserAutomation: Bool
-    public var allowBrowserAutomationSet: Bool
     public var quickChatAutoContext: Bool
     public var actionsUnifiedV220: Bool
 
@@ -27,12 +26,10 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         case confirmHighRiskShell = "confirm_high_risk_shell"
         case allowScreenCapture = "allow_screen_capture"
         case allowClipboard = "allow_clipboard"
-        case authorizedDirs = "authorized_dirs"
         case allowFileWrite = "allow_file_write"
         case allowOpenResource = "allow_open_resource"
         case allowShellExec = "allow_shell_exec"
         case allowBrowserAutomation = "allow_browser_automation"
-        case allowBrowserAutomationSet = "allow_browser_automation_set"
         case quickChatAutoContext = "quickchat_auto_context"
         case actionsUnifiedV220 = "actions_unified_v220"
     }
@@ -42,12 +39,10 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         confirmHighRiskShell: Bool = true,
         allowScreenCapture: Bool = false,
         allowClipboard: Bool = false,
-        authorizedDirs: [String] = [],
         allowFileWrite: Bool = false,
         allowOpenResource: Bool = false,
         allowShellExec: Bool = false,
         allowBrowserAutomation: Bool = false,
-        allowBrowserAutomationSet: Bool? = nil,
         quickChatAutoContext: Bool = true,
         actionsUnifiedV220: Bool = false
     ) {
@@ -55,12 +50,10 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         self.confirmHighRiskShell = confirmHighRiskShell
         self.allowScreenCapture = allowScreenCapture
         self.allowClipboard = allowClipboard
-        self.authorizedDirs = Self.normalizeDirs(authorizedDirs)
         self.allowFileWrite = allowFileWrite
         self.allowOpenResource = allowOpenResource
         self.allowShellExec = allowShellExec
         self.allowBrowserAutomation = allowBrowserAutomation
-        self.allowBrowserAutomationSet = allowBrowserAutomationSet ?? allowBrowserAutomation
         self.quickChatAutoContext = quickChatAutoContext
         self.actionsUnifiedV220 = actionsUnifiedV220
     }
@@ -71,29 +64,21 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         self.confirmHighRiskShell = try c.decodeIfPresent(Bool.self, forKey: .confirmHighRiskShell) ?? true
         self.allowScreenCapture = try c.decodeIfPresent(Bool.self, forKey: .allowScreenCapture) ?? false
         self.allowClipboard = try c.decodeIfPresent(Bool.self, forKey: .allowClipboard) ?? false
-        self.authorizedDirs = Self.normalizeDirs(try c.decodeIfPresent([String].self, forKey: .authorizedDirs) ?? [])
         self.allowFileWrite = try c.decodeIfPresent(Bool.self, forKey: .allowFileWrite) ?? false
         self.allowOpenResource = try c.decodeIfPresent(Bool.self, forKey: .allowOpenResource) ?? false
         self.allowShellExec = try c.decodeIfPresent(Bool.self, forKey: .allowShellExec) ?? false
         self.allowBrowserAutomation = try c.decodeIfPresent(Bool.self, forKey: .allowBrowserAutomation) ?? false
-        if let explicit = try c.decodeIfPresent(Bool.self, forKey: .allowBrowserAutomationSet) {
-            self.allowBrowserAutomationSet = explicit
-        } else {
-            // Upgraded pre-V4.4 configs lack both keys -> remains unset so first-run auto-enable applies once.
-            self.allowBrowserAutomationSet = self.allowBrowserAutomation
-        }
-        // Legacy `browser_control_mode` keys in saved JSON are silently ignored.
+        // Legacy `authorized_dirs`, `browser_control_mode`, and `allow_browser_automation_set` keys
+        // in saved JSON are silently ignored without throwing or wiping user config.
         self.quickChatAutoContext = try c.decodeIfPresent(Bool.self, forKey: .quickChatAutoContext) ?? true
         self.actionsUnifiedV220 = try c.decodeIfPresent(Bool.self, forKey: .actionsUnifiedV220) ?? false
     }
 
-    /// Returns the UI switch state for the V2.20 unified "Open files and run tasks" toggle
-    /// without silently escalating legacy configs where `allowShellExec` was false.
+    /// Returns the UI switch state for the unified "Local Actions" toggle (covering local files,
+    /// shell execution, resource opening, and controlled browser automation) without ever silently
+    /// escalating legacy browser-only or partial-action configs.
     public var actionsUnifiedEnabled: Bool {
-        if actionsUnifiedV220 {
-            return allowFileWrite && allowOpenResource && allowShellExec
-        }
-        return allowShellExec
+        allowFileWrite && allowOpenResource && allowShellExec
     }
 
     /// True when a pre-V2.20 config has partial local action permissions enabled
@@ -102,38 +87,36 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         !actionsUnifiedV220 && !allowShellExec && (allowOpenResource || allowFileWrite)
     }
 
-    /// Applies a user-confirmed unified toggle change.
-    /// Enabling sets `actionsUnifiedV220 = true` and enables all 3 action capabilities;
-    /// disabling sets `actionsUnifiedV220 = true` and disables all 3 action capabilities.
+    /// Applies a user-confirmed unified toggle change across all local action capabilities
+    /// (local files read/write, open_resource, shell_exec, and controlled browser automation).
     public mutating func applyUnifiedActionsToggle(_ enabled: Bool) {
         actionsUnifiedV220 = true
         allowFileWrite = enabled
         allowOpenResource = enabled
         allowShellExec = enabled
+        allowBrowserAutomation = enabled
     }
 
-    /// Normalizes a legacy config on load without ever escalating `allowShellExec`.
+    /// Normalizes a legacy config on load strictly without silent privilege escalation:
+    /// - Only configs that already explicitly enabled all 3 unified local actions
+    ///   (`allowFileWrite && allowOpenResource && allowShellExec`) migrate to unified ON
+    ///   (folding `allowBrowserAutomation = true`).
+    /// - Fresh installs, legacy browser-only auto-enabled configs (`allowBrowserAutomation == true`
+    ///   with local actions false), and legacy partial-action configs ALL migrate to unified OFF
+    ///   with `allowBrowserAutomation = false`.
     public mutating func normalizeLegacyWithoutEscalation() {
-        authorizedDirs = Self.normalizeDirs(authorizedDirs)
-        if !actionsUnifiedV220 && allowShellExec {
+        if allowFileWrite && allowOpenResource && allowShellExec {
             actionsUnifiedV220 = true
-            allowFileWrite = true
-            allowOpenResource = true
+            allowBrowserAutomation = true
+        } else if actionsUnifiedV220 {
+            allowFileWrite = false
+            allowOpenResource = false
+            allowShellExec = false
+            allowBrowserAutomation = false
+        } else {
+            allowShellExec = false
+            allowBrowserAutomation = false
         }
-    }
-
-    public static func normalizeDirs(_ rawDirs: [String]) -> [String] {
-        var seen = Set<String>()
-        var result: [String] = []
-        for raw in rawDirs {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            let standardized = (trimmed as NSString).standardizingPath
-            if seen.insert(standardized).inserted {
-                result.append(standardized)
-            }
-        }
-        return result
     }
 
     /// Formats an absolute directory path with `~/` home redaction for Settings display.
@@ -282,38 +265,8 @@ public final class LocalPermissionsStore {
         persist()
     }
 
-    public func setAllowBrowserAutomation(_ enabled: Bool) {
-        config.allowBrowserAutomation = enabled
-        config.allowBrowserAutomationSet = true
-        persist()
-    }
-
-    /// Initializes `allowBrowserAutomation` to `true` when a system browser is detected
-    /// and this user has never explicitly set a browser automation preference (including upgrades
-    /// from pre-V4.4 configs and newly switched users).
-    public func applyInitialBrowserDefaultIfUnset(systemBrowserDetected: Bool) {
-        guard !config.allowBrowserAutomationSet, systemBrowserDetected, !config.allowBrowserAutomation else {
-            return
-        }
-        config.allowBrowserAutomation = true
-        config.allowBrowserAutomationSet = true
-        persist()
-    }
-
     public func setActionsUnified(_ enabled: Bool) {
         config.applyUnifiedActionsToggle(enabled)
-        persist()
-    }
-
-    public func addAuthorizedDirectory(_ path: String) {
-        var next = config.authorizedDirs
-        next.append(path)
-        config.authorizedDirs = LocalToolsPermissionsConfig.normalizeDirs(next)
-        persist()
-    }
-
-    public func removeAuthorizedDirectory(_ path: String) {
-        config.authorizedDirs.removeAll { $0 == path }
         persist()
     }
 
@@ -357,7 +310,6 @@ public final class LocalPermissionsStore {
                 confirmHighRiskShell: normalizedLegacy.confirmHighRiskShell,
                 allowScreenCapture: normalizedLegacy.allowScreenCapture,
                 allowClipboard: normalizedLegacy.allowClipboardRead || normalizedLegacy.allowClipboardWrite,
-                authorizedDirs: normalizedLegacy.authorizedDirs,
                 allowFileWrite: normalizedLegacy.allowFileWrite,
                 allowOpenResource: normalizedLegacy.allowOpenResource,
                 allowShellExec: normalizedLegacy.allowShellExec,

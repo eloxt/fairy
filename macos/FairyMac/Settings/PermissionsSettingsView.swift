@@ -106,61 +106,6 @@ public struct PermissionsSettingsView: View {
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.semanticWarning)
                 }
-
-                LabeledContent(l10n.localized("settings.permissions.authorized_dirs_title")) {
-                    Button(l10n.localized("settings.permissions.add_folder_action")) {
-                        pickAuthorizedFolder()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if store.config.authorizedDirs.isEmpty {
-                    Text(l10n.localized("settings.permissions.authorized_dirs_empty"))
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.inkMuted)
-                } else {
-                    ForEach(store.config.authorizedDirs, id: \.self) { dir in
-                        HStack(spacing: 8) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 12))
-                                .foregroundStyle(FairyTheme.inkSecondary)
-                            Text(LocalToolsPermissionsConfig.formatDisplayPath(dir))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            Button {
-                                guard FileManager.default.fileExists(atPath: dir) else { return }
-                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir)])
-                            } label: {
-                                Image(systemName: "arrow.up.forward.square")
-                                    .font(.system(size: 11, weight: .medium))
-                            }
-                            .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 6, normalForeground: FairyTheme.inkMuted))
-                            .help(l10n.localized("settings.permissions.reveal_in_finder"))
-                            .accessibilityLabel(l10n.localized("settings.permissions.reveal_in_finder"))
-
-                            Button {
-                                store.removeAuthorizedDirectory(dir)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                            }
-                            .buttonStyle(
-                                FairyIconButtonStyle(
-                                    size: 22,
-                                    cornerRadius: 6,
-                                    isDestructive: true,
-                                    normalForeground: FairyTheme.inkMuted
-                                )
-                            )
-                            .help(l10n.localized("common.delete"))
-                            .accessibilityLabel(l10n.localized("common.delete"))
-                        }
-                    }
-                }
             }
 
             // Section 3: QuickChat Context Awareness (Accessibility zero-prompt probe)
@@ -251,7 +196,7 @@ public struct PermissionsSettingsView: View {
         .formStyle(.grouped)
         .fairySettingsGroupedSurface()
         .fairyNativeAccentGuard()
-        .onChange(of: store.config.authorizedDirs.count) { _, _ in
+        .onChange(of: store.config.actionsUnifiedEnabled) { _, _ in
             onContentLayoutChanged?()
         }
         .onAppear {
@@ -285,34 +230,6 @@ public struct PermissionsSettingsView: View {
             granted ? FairyTheme.semanticSuccessSoft : FairyTheme.semanticWarningSoft,
             in: Capsule()
         )
-    }
-
-    private func pickAuthorizedFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-
-        let handlePanelResult: @MainActor (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK, let url = panel.url else { return }
-            store.addAuthorizedDirectory(url.path)
-        }
-
-        if let hostWindow = hostWindowProvider() {
-            guard hostWindow.attachedSheet == nil else { return }
-            panel.beginSheetModal(for: hostWindow) { response in
-                Task { @MainActor in
-                    handlePanelResult(response)
-                }
-            }
-        } else {
-            panel.begin { response in
-                Task { @MainActor in
-                    handlePanelResult(response)
-                }
-            }
-        }
     }
 }
 
@@ -367,8 +284,8 @@ internal struct BrowserPermissionsSectionView: View {
                 Toggle(
                     l10n.localized("browser.settings.toggle"),
                     isOn: Binding(
-                        get: { store.config.allowBrowserAutomation },
-                        set: { store.setAllowBrowserAutomation($0) }
+                        get: { store.config.actionsUnifiedEnabled },
+                        set: { store.setActionsUnified($0) }
                     )
                 )
                 .labelsHidden()

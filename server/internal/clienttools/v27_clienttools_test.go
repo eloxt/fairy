@@ -190,7 +190,7 @@ func TestV27_R1_P1_4_ToolsPrefixByteIdenticalAcrossPartialCapsZeroDirsOfflineRec
 		ClipboardRead:      true,
 		ClipboardWrite:     false,
 		OpenResource:       false,
-		FileRead:           true,
+		FileRead:           false,
 		FileWrite:          false,
 		ShellExec:          false,
 		UIRich:             false,
@@ -261,10 +261,10 @@ func TestV27_R1_P1_4_ToolsPrefixByteIdenticalAcrossPartialCapsZeroDirsOfflineRec
 	// Runtime gating under online_partial_zero_dirs: clear errors & no approval card.
 	partialCtx := states[1].ctx
 	fileRes, err := localProv.Execute(context.Background(), partialCtx, llm.ToolCall{
-		ID: "tc-file", Name: "file_read", Arguments: json.RawMessage(`{"path":"Docs/a.txt"}`),
+		ID: "tc-file", Name: "file_read", Arguments: json.RawMessage(`{"path":"~/a.txt"}`),
 	})
-	if err != nil || !fileRes.IsError || !strings.Contains(fileRes.Content, "authorized") {
-		t.Fatalf("expected clear authorized-dir error for file_read, got res=%+v err=%v", fileRes, err)
+	if err != nil || !fileRes.IsError || !strings.Contains(fileRes.Content, "disabled") {
+		t.Fatalf("expected clear disabled error for file_read, got res=%+v err=%v", fileRes, err)
 	}
 	shellRes, err := localProv.Execute(context.Background(), partialCtx, llm.ToolCall{
 		ID: "tc-shell", Name: "shell_exec", Arguments: json.RawMessage(`{"command":"pwd"}`),

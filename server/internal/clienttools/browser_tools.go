@@ -619,7 +619,7 @@ func browserToolsDescriptors() []agent.ToolDescriptor {
 			},
 			Definition: llm.ToolDefinition{
 				Name:        "browser_upload_file",
-				Description: "Attach one or more local files inside authorized directories to a webpage file input element. Always requires explicit user confirmation before uploading; sensitive credential files are permanently blocked.",
+				Description: "Attach one or more local files on the user's computer to a webpage file input element. Always requires explicit user confirmation before uploading; sensitive credential files are permanently blocked.",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -630,7 +630,7 @@ func browserToolsDescriptors() []agent.ToolDescriptor {
 						"files": map[string]any{
 							"type":        "array",
 							"items":       map[string]any{"type": "string"},
-							"description": "List of local file paths (within authorized directories) to upload (max 10).",
+							"description": "List of local file paths (absolute or ~/... paths) to upload (max 10).",
 						},
 						"site_origin": map[string]any{
 							"type":        "string",

@@ -186,7 +186,6 @@ public final class ClientToolsCoordinator {
     private var retiringDispatchers: [ObjectIdentifier: ToolDispatcher] = [:]
     private var lastAppliedAllowShellExec: Bool
     private var lastAppliedAllowBrowserAutomation: Bool
-    private var lastAppliedAuthorizedDirs: Set<String>
     private var capabilitiesPushRevision: UInt64 = 0
     private var capabilitiesPushTask: Task<Void, Never>?
     private var activeHandoffBarID: String?
@@ -234,9 +233,6 @@ public final class ClientToolsCoordinator {
             probe: permissionProbe
         )
         let initialBrowserStatus = resolvedBrowserRuntime.status
-        resolvedPermissions.applyInitialBrowserDefaultIfUnset(
-            systemBrowserDetected: initialBrowserStatus.mode == BrowserModeID.systemChromium
-        )
         self.permissionsStore = resolvedPermissions
 
         resolvedBrowserRuntime.setConfigFetcher { [weak session] in
@@ -259,7 +255,6 @@ public final class ClientToolsCoordinator {
         ).normalizedWithoutEscalation()
         self.lastAppliedAllowShellExec = initialPolicy.allowShellExec
         self.lastAppliedAllowBrowserAutomation = initialPolicy.allowBrowserAutomation
-        self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: initialPolicy)
         self.policyLock = OSAllocatedUnfairLock(initialState: initialPolicy)
         self.latestCapabilities = CapabilitiesBuilder.build(
             instanceID: resolvedID,
@@ -651,19 +646,13 @@ public final class ClientToolsCoordinator {
         ).normalizedWithoutEscalation()
         policyLock.withLock { $0 = policy }
 
-        let nextAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
         let shellRevoked = lastAppliedAllowShellExec && !policy.allowShellExec
         let browserRevoked = lastAppliedAllowBrowserAutomation && !policy.allowBrowserAutomation
-        let dirsBecameEmpty = !lastAppliedAuthorizedDirs.isEmpty && nextAuthorizedDirs.isEmpty
-        let removedAnyAuthorizedDir = !lastAppliedAuthorizedDirs.subtracting(nextAuthorizedDirs).isEmpty
 
         lastAppliedAllowShellExec = policy.allowShellExec
         lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
-        lastAppliedAuthorizedDirs = nextAuthorizedDirs
 
-        if (shellRevoked || dirsBecameEmpty || removedAnyAuthorizedDir),
-           let dispatcher = activeToolDispatcher
-        {
+        if shellRevoked, let dispatcher = activeToolDispatcher {
             Task {
                 await dispatcher.shutdownShellSessions()
             }
@@ -700,13 +689,6 @@ public final class ClientToolsCoordinator {
                 self.capabilitiesPushTask = nil
             }
         }
-    }
-
-    private static func authorizedDirKeySet(for policy: LocalToolsRuntimePolicy) -> Set<String> {
-        Set(policy.resolvedAuthorizedDirs.map { dir in
-            let normalizedPath = URL(fileURLWithPath: dir.path).standardizedFileURL.path
-            return "\(dir.alias)|\(normalizedPath)"
-        })
     }
 
     private func trackRetiringDispatcher(_ dispatcher: ToolDispatcher?) {
@@ -788,9 +770,6 @@ public final class ClientToolsCoordinator {
             // Load/isolate per-user local permissions strictly before publishing capabilities.
             self.permissionsStore.switchUser(userID: userID)
             let browserStatus = self.browserRuntimeManager.status
-            self.permissionsStore.applyInitialBrowserDefaultIfUnset(
-                systemBrowserDetected: browserStatus.mode == BrowserModeID.systemChromium
-            )
             self.browserStatusLock.withLock { $0 = browserStatus }
             let policy = LocalToolsRuntimePolicy(
                 permissionsConfig: self.permissionsStore.config,
@@ -798,7 +777,6 @@ public final class ClientToolsCoordinator {
             ).normalizedWithoutEscalation()
             self.lastAppliedAllowShellExec = policy.allowShellExec
             self.lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
-            self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
             self.policyLock.withLock { $0 = policy }
 
             let resolvedID = Self.resolveOrCreateClientInstanceID(defaults: self.defaults)

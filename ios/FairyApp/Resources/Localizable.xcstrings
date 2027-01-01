@@ -5712,23 +5712,6 @@
         }
       }
     },
-    "connections.desktop.dirs_count": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{{count}} folders"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{{count}} 个目录"
-          }
-        }
-      }
-    },
     "connections.desktop.online": {
       "extractionState": "manual",
       "localizations": {

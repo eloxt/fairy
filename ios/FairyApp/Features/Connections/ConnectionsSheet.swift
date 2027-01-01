@@ -679,19 +679,6 @@ public struct ConnectionsSheet: View {
                         }
                     }
                     Spacer(minLength: 6)
-                    if let dirs = device.authorizedDirCount {
-                        Text(
-                            FairyL10n.string(
-                                "connections.desktop.dirs_count",
-                                locale: localeCode,
-                                args: ["count": "\(dirs)"]
-                            )
-                        )
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(MonochromeTokens.inkMuted)
-                        .fixedSize()
-                    }
                 }
                 .padding(.vertical, 2)
             }

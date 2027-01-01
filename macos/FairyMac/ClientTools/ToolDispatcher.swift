@@ -214,7 +214,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     }
 
     /// Shuts down all active shell sessions (both foreground and background) without disconnecting
-    /// the WebSocket daemon. Invoked on runtime permission revocation (`allowShellExec` / `authorizedDirs`).
+    /// the WebSocket daemon. Invoked on runtime permission revocation (`allowShellExec`).
     public func shutdownShellSessions() async {
         await shellManager.shutdownAll()
     }

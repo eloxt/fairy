@@ -1585,6 +1585,7 @@ private actor AsyncConcurrencyGate {
 /// 3-stage TOCTOU atomic writes, PDFKit/DOCX extraction, and bounded concurrency.
 public final class FileTools: Sendable {
     public static let maxGlobScannedEntries = 50_000
+    public static let maxWalkDepth = 24
     public static let maxGlobResults = 200
     public static let maxGrepResults = 100
     public static let maxGrepFileBytes = 5 * 1024 * 1024
@@ -1621,8 +1622,11 @@ public final class FileTools: Sendable {
     private let pathLocks = PerPathAsyncLock()
     private let grepGate = AsyncConcurrencyGate(limit: FileTools.maxGrepWorkers)
     private let pdfGate = AsyncConcurrencyGate(limit: FileTools.maxConcurrentPDFJobs)
+    private let homeDirectory: String
 
-    public init() {}
+    public init(homeDirectory: String = NSHomeDirectory()) {
+        self.homeDirectory = homeDirectory
+    }
 
     /// Inspects image header metadata via ImageIO without decoding full pixel buffers.
     /// Rejects malformed headers, non-positive sizes, dimensions > 20,000 px, or total pixels > 40,000,000.
@@ -1655,10 +1659,6 @@ public final class FileTools: Sendable {
         guard policy.allowFileRead else {
             return .failure(for: request, code: "disabled", message: "Local file read is disabled in Settings.")
         }
-        let dirs = policy.resolvedAuthorizedDirs
-        guard !dirs.isEmpty else {
-            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
-        }
 
         struct GlobArgs: Decodable {
             let pattern: String?
@@ -1680,7 +1680,7 @@ public final class FileTools: Sendable {
 
         let walkRoots: [(realPath: String, prefix: String)]
         do {
-            walkRoots = try resolveWalkRoots(dirs: dirs, rawSubPath: args.path)
+            walkRoots = try resolveWalkRoots(rawSubPath: args.path)
         } catch let secError as FileSecurityError {
             return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
         } catch {
@@ -1693,7 +1693,7 @@ public final class FileTools: Sendable {
             let modTime: Date
         }
 
-        let realRoots = FileSecurity.resolveRealAuthorizedRoots(dirs)
+        let realHome = resolveRealpath(homeDirectory) ?? FileSecurity.posixPathClean(homeDirectory)
         var hits: [GlobHit] = []
         var scanned = 0
         var cappedScan = false
@@ -1706,7 +1706,7 @@ public final class FileTools: Sendable {
             var st = stat()
             guard Darwin.fstatat(AT_FDCWD, root.realPath, &st, 0) == 0 else { continue }
             if (st.st_mode & S_IFMT) != S_IFDIR {
-                if !FileSecurity.checkSensitivePath(root.realPath).blocked {
+                if !FileSecurity.checkSensitivePathWithAncestors(root.realPath).blocked {
                     let base = (root.realPath as NSString).lastPathComponent
                     if FileTextUtilities.matchGlobPattern(pattern: effectivePattern, relSlash: base, displayPath: root.prefix) {
                         hits.append(GlobHit(
@@ -1719,11 +1719,13 @@ public final class FileTools: Sendable {
                 continue
             }
 
-            var stack: [String] = [root.realPath]
-            while let currentDir = stack.popLast() {
+            var stack: [(dir: String, depth: Int)] = [(root.realPath, 0)]
+            while let current = stack.popLast() {
                 if Task.isCancelled {
                     return .failure(for: request, code: "canceled", message: "File search was canceled.")
                 }
+                let currentDir = current.dir
+                let currentDepth = current.depth
                 guard let children = try? FileManager.default.contentsOfDirectory(atPath: currentDir) else {
                     continue
                 }
@@ -1737,12 +1739,16 @@ public final class FileTools: Sendable {
                         stack.removeAll()
                         break
                     }
-                    if FileSecurity.shouldIgnoreWalkEntry(name) {
+                    if FileSecurity.shouldIgnoreHomeBareScanEntry(
+                        name: name,
+                        parentDir: currentDir,
+                        homeRealPath: realHome
+                    ) {
                         continue
                     }
 
                     let childPath = (currentDir as NSString).appendingPathComponent(name)
-                    if FileSecurity.checkSensitivePath(childPath).blocked {
+                    if FileSecurity.checkSensitivePathWithAncestors(childPath).blocked {
                         continue
                     }
 
@@ -1751,9 +1757,9 @@ public final class FileTools: Sendable {
                     let fileType = lst.st_mode & S_IFMT
 
                     if fileType == S_IFLNK {
-                        // Validate symlink target stays inside authorized roots & is non-sensitive; never recurse symlink dirs.
+                        // Validate symlink target is non-sensitive & regular file; never recurse symlink dirs.
                         guard let resolvedTarget = resolveRealpath(childPath),
-                              (try? FileSecurity.validateAuthorizedPath(realRoots: realRoots, realTarget: resolvedTarget)) != nil
+                              !FileSecurity.checkSensitivePathWithAncestors(resolvedTarget).blocked
                         else {
                             continue
                         }
@@ -1776,7 +1782,9 @@ public final class FileTools: Sendable {
                     }
 
                     if fileType == S_IFDIR {
-                        stack.append(childPath)
+                        if currentDepth < Self.maxWalkDepth {
+                            stack.append((childPath, currentDepth + 1))
+                        }
                         continue
                     }
 
@@ -1862,10 +1870,6 @@ public final class FileTools: Sendable {
         guard policy.allowFileRead else {
             return .failure(for: request, code: "disabled", message: "Local file read is disabled in Settings.")
         }
-        let dirs = policy.resolvedAuthorizedDirs
-        guard !dirs.isEmpty else {
-            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
-        }
 
         struct GrepArgs: Decodable {
             let query: String?
@@ -1916,7 +1920,7 @@ public final class FileTools: Sendable {
 
         let walkRoots: [(realPath: String, prefix: String)]
         do {
-            walkRoots = try resolveWalkRoots(dirs: dirs, rawSubPath: args.path)
+            walkRoots = try resolveWalkRoots(rawSubPath: args.path)
         } catch let secError as FileSecurityError {
             return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
         } catch {
@@ -1933,7 +1937,7 @@ public final class FileTools: Sendable {
             let snippet: String
         }
 
-        let realRoots = FileSecurity.resolveRealAuthorizedRoots(dirs)
+        let realHome = resolveRealpath(homeDirectory) ?? FileSecurity.posixPathClean(homeDirectory)
         var candidates: [GrepCandidate] = []
         var scanned = 0
 
@@ -1945,18 +1949,20 @@ public final class FileTools: Sendable {
             guard Darwin.fstatat(AT_FDCWD, root.realPath, &st, 0) == 0 else { continue }
             if (st.st_mode & S_IFMT) != S_IFDIR {
                 if Int(st.st_size) <= Self.maxGrepFileBytes,
-                   !FileSecurity.checkSensitivePath(root.realPath).blocked
+                   !FileSecurity.checkSensitivePathWithAncestors(root.realPath).blocked
                 {
                     candidates.append(GrepCandidate(realPath: root.realPath, displayPath: root.prefix))
                 }
                 continue
             }
 
-            var stack = [root.realPath]
-            while let dir = stack.popLast() {
+            var stack: [(dir: String, depth: Int)] = [(root.realPath, 0)]
+            while let current = stack.popLast() {
                 if Task.isCancelled {
                     return .failure(for: request, code: "canceled", message: "Content search was canceled.")
                 }
+                let dir = current.dir
+                let depth = current.depth
                 guard let children = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
                 for name in children {
                     scanned += 1
@@ -1964,9 +1970,13 @@ public final class FileTools: Sendable {
                         stack.removeAll()
                         break
                     }
-                    if FileSecurity.shouldIgnoreWalkEntry(name) { continue }
+                    if FileSecurity.shouldIgnoreHomeBareScanEntry(
+                        name: name,
+                        parentDir: dir,
+                        homeRealPath: realHome
+                    ) { continue }
                     let childPath = (dir as NSString).appendingPathComponent(name)
-                    if FileSecurity.checkSensitivePath(childPath).blocked { continue }
+                    if FileSecurity.checkSensitivePathWithAncestors(childPath).blocked { continue }
 
                     var lst = stat()
                     guard Darwin.lstat(childPath, &lst) == 0 else { continue }
@@ -1975,7 +1985,7 @@ public final class FileTools: Sendable {
 
                     if ftype == S_IFLNK {
                         guard let realTarget = resolveRealpath(childPath),
-                              (try? FileSecurity.validateAuthorizedPath(realRoots: realRoots, realTarget: realTarget)) != nil
+                              !FileSecurity.checkSensitivePathWithAncestors(realTarget).blocked
                         else { continue }
                         var tst = stat()
                         guard Darwin.fstatat(AT_FDCWD, realTarget, &tst, 0) == 0,
@@ -1984,7 +1994,9 @@ public final class FileTools: Sendable {
                         else { continue }
                         targetPath = realTarget
                     } else if ftype == S_IFDIR {
-                        stack.append(childPath)
+                        if depth < Self.maxWalkDepth {
+                            stack.append((childPath, depth + 1))
+                        }
                         continue
                     } else if ftype == S_IFREG {
                         guard Int(lst.st_size) <= Self.maxGrepFileBytes else { continue }
@@ -2279,10 +2291,6 @@ public final class FileTools: Sendable {
         guard policy.allowFileRead else {
             return .failure(for: request, code: "disabled", message: "Local file read is disabled in Settings.")
         }
-        let dirs = policy.resolvedAuthorizedDirs
-        guard !dirs.isEmpty else {
-            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
-        }
 
         struct ReadArgs: Decodable {
             let path: String?
@@ -2318,10 +2326,10 @@ public final class FileTools: Sendable {
 
         let resolved: ResolvedPath
         do {
-            resolved = try FileSecurity.resolveAndValidateFS(
-                dirs: dirs,
+            resolved = try FileSecurity.resolveAndValidateLocalPath(
                 rawPath: rawPath,
-                options: ResolveOptions(allowNonExistent: false, requireDir: false)
+                options: ResolveOptions(allowNonExistent: false, requireDir: false),
+                homeDirectory: homeDirectory
             )
         } catch let secError as FileSecurityError {
             return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
@@ -2504,10 +2512,6 @@ public final class FileTools: Sendable {
         if Task.isCancelled {
             return .failure(for: request, code: "canceled", message: "File write was canceled.")
         }
-        let dirs = policy.resolvedAuthorizedDirs
-        guard !dirs.isEmpty else {
-            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
-        }
         guard policy.allowFileWrite else {
             return .failure(for: request, code: "disabled", message: "Local file write is disabled in Settings.")
         }
@@ -2553,12 +2557,12 @@ public final class FileTools: Sendable {
 
         let resolved: ResolvedPath
         do {
-            resolved = try FileSecurity.resolveAndValidateFS(
-                dirs: dirs,
+            resolved = try FileSecurity.resolveAndValidateLocalPath(
                 rawPath: rawPath,
-                options: ResolveOptions(allowNonExistent: true, requireDir: false)
+                options: ResolveOptions(allowNonExistent: true, requireDir: false),
+                homeDirectory: homeDirectory
             )
-            try FileSecurity.rejectEscapingSymlinkAncestors(path: resolved.realPath, authorizedDirs: dirs)
+            try FileSecurity.rejectEscapingSymlinkAncestorsLocal(path: resolved.realPath)
         } catch let secError as FileSecurityError {
             return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
         } catch {
@@ -2586,15 +2590,15 @@ public final class FileTools: Sendable {
                     }
                     if ftype == S_IFLNK {
                         do {
-                            _ = try FileSecurity.resolveAndValidateFS(
-                                dirs: dirs,
+                            _ = try FileSecurity.resolveAndValidateLocalPath(
                                 rawPath: resolved.realPath,
-                                options: ResolveOptions(allowNonExistent: false, requireDir: false)
+                                options: ResolveOptions(allowNonExistent: false, requireDir: false),
+                                homeDirectory: self.homeDirectory
                             )
                         } catch let secError as FileSecurityError {
                             return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
                         } catch {
-                            return .failure(for: request, code: "path_denied", message: "Symlink escapes authorized roots.")
+                            return .failure(for: request, code: "path_denied", message: "Symlink target validation failed.")
                         }
                     }
 
@@ -2656,12 +2660,12 @@ public final class FileTools: Sendable {
 
                 let writtenPath: ResolvedPath
                 do {
-                    writtenPath = try FileSecurity.atomicWriteWithinAuthorizedRoots(
+                    writtenPath = try FileSecurity.atomicWriteLocalFile(
                         targetPath: rawPath,
                         data: newBytes,
-                        authorizedDirs: dirs,
                         createIntermediateDirs: true,
-                        permissions: existingPermissions
+                        permissions: existingPermissions,
+                        homeDirectory: self.homeDirectory
                     )
                 } catch let secError as FileSecurityError {
                     return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
@@ -2705,10 +2709,6 @@ public final class FileTools: Sendable {
     ) async -> WSToolResultPayload {
         if Task.isCancelled {
             return .failure(for: request, code: "canceled", message: "File edit was canceled.")
-        }
-        let dirs = policy.resolvedAuthorizedDirs
-        guard !dirs.isEmpty else {
-            return .failure(for: request, code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage)
         }
         guard policy.allowFileWrite else {
             return .failure(for: request, code: "disabled", message: "Local file write is disabled in Settings.")
@@ -2762,12 +2762,12 @@ public final class FileTools: Sendable {
 
         let resolved: ResolvedPath
         do {
-            resolved = try FileSecurity.resolveAndValidateFS(
-                dirs: dirs,
+            resolved = try FileSecurity.resolveAndValidateLocalPath(
                 rawPath: rawPath,
-                options: ResolveOptions(allowNonExistent: false, requireDir: false)
+                options: ResolveOptions(allowNonExistent: false, requireDir: false),
+                homeDirectory: homeDirectory
             )
-            try FileSecurity.rejectEscapingSymlinkAncestors(path: resolved.realPath, authorizedDirs: dirs)
+            try FileSecurity.rejectEscapingSymlinkAncestorsLocal(path: resolved.realPath)
         } catch let secError as FileSecurityError {
             return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
         } catch {
@@ -2871,12 +2871,12 @@ public final class FileTools: Sendable {
 
                 let writtenPath: ResolvedPath
                 do {
-                    writtenPath = try FileSecurity.atomicWriteWithinAuthorizedRoots(
+                    writtenPath = try FileSecurity.atomicWriteLocalFile(
                         targetPath: rawPath,
                         data: newBytes,
-                        authorizedDirs: dirs,
                         createIntermediateDirs: false,
-                        permissions: existingMode
+                        permissions: existingMode,
+                        homeDirectory: self.homeDirectory
                     )
                 } catch let secError as FileSecurityError {
                     return .failure(for: request, code: secError.protocolErrorCode, message: secError.userMessage)
@@ -3039,25 +3039,23 @@ public final class FileTools: Sendable {
     }
 
     private func resolveWalkRoots(
-        dirs: [AuthorizedDir],
         rawSubPath: String?
     ) throws -> [(realPath: String, prefix: String)] {
         if let sub = rawSubPath?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty {
-            let resolved = try FileSecurity.resolveAndValidateFS(
-                dirs: dirs,
+            let resolved = try FileSecurity.resolveAndValidateLocalPath(
                 rawPath: sub,
-                options: ResolveOptions(allowNonExistent: false, requireDir: false)
+                options: ResolveOptions(allowNonExistent: false, requireDir: false),
+                homeDirectory: homeDirectory
             )
             return [(realPath: resolved.realPath, prefix: resolved.displayPath)]
         }
 
-        var roots: [(realPath: String, prefix: String)] = []
-        for dir in dirs {
-            guard let real = resolveRealpath(dir.path) else { continue }
-            if FileSecurity.checkSensitivePath(real).blocked { continue }
-            roots.append((realPath: real, prefix: dir.alias))
-        }
-        return roots
+        let resolvedHome = try FileSecurity.resolveAndValidateLocalPath(
+            rawPath: "~",
+            options: ResolveOptions(allowNonExistent: false, requireDir: true),
+            homeDirectory: homeDirectory
+        )
+        return [(realPath: resolvedHome.realPath, prefix: "~")]
     }
 
     private func resolveRealpath(_ path: String) -> String? {

@@ -64,7 +64,7 @@ public enum FileSecurityError: Error, Equatable, Sendable {
         case .sensitiveFileBlocked:
             return FileSecurity.sensitiveBlockUserMessage
         case .directoryRequired:
-            return "Target path must be an existing directory inside an authorized folder."
+            return "Target path must be an existing directory."
         case .notFound:
             return "Target file or directory does not exist."
         case .ioError(let detail):
@@ -161,6 +161,7 @@ public enum FileSecurity {
         ("google", "chrome"),
         ("google", "chrome canary"),
         ("application support", "fairy"),
+        ("application support", "com.eloxt.fairy"),
         ("application support", "arc"),
         ("application support", "vivaldi"),
         ("application support", "chromium"),
@@ -217,10 +218,19 @@ public enum FileSecurity {
         ".git",
         "node_modules",
         ".DS_Store",
+        ".Trash",
         ".venv",
         "__pycache__",
         "target",
         "dist",
+    ]
+
+    /// Direct children of the user's home directory automatically skipped during bare home scans
+    /// (`file_glob` / `file_grep` starting from `~`) to avoid massive OS/app trees and stalls.
+    public static let homeDirectIgnoredWalkEntries: Set<String> = [
+        "Library",
+        "Applications",
+        ".Trash",
     ]
 
     private static let blockedSystemPathPrefixes: [String] = [
@@ -242,6 +252,83 @@ public enum FileSecurity {
     /// Reports whether a directory/file entry should be skipped during `file_glob`/`file_grep`.
     public static func shouldIgnoreWalkEntry(_ name: String) -> Bool {
         defaultIgnoredWalkEntries.contains(name)
+    }
+
+    /// Reports whether an entry directly under the user's home directory should be skipped during
+    /// home bare-scans (`~/Library`, `~/Applications`, `~/.Trash`, plus standard ignored entries).
+    public static func shouldIgnoreHomeBareScanEntry(
+        name: String,
+        parentDir: String,
+        homeRealPath: String
+    ) -> Bool {
+        if defaultIgnoredWalkEntries.contains(name) {
+            return true
+        }
+        let cleanParent = posixPathClean(parentDir)
+        let cleanHome = posixPathClean(homeRealPath)
+        if cleanParent == cleanHome && homeDirectIgnoredWalkEntries.contains(name) {
+            return true
+        }
+        return false
+    }
+
+    /// Expands exact `"~"` and `"~/..."` against `homeDirectory`, explicitly rejecting
+    /// other-user tilde forms (`"~otheruser"` / `"~otheruser/..."`). Relative paths without a
+    /// leading `/` or `~` anchor to `homeDirectory`.
+    public static func expandHomePath(
+        _ rawPath: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) throws -> String {
+        let (unsafe, unsafeReason) = isUnsafeRawPath(rawPath)
+        if unsafe {
+            throw FileSecurityError.invalidPath(unsafeReason)
+        }
+        let norm = normalizeSlash(rawPath)
+        let cleanHome = posixPathClean(homeDirectory)
+
+        if norm == "~" {
+            return cleanHome
+        }
+        if utf8HasPrefix(norm, "~/") {
+            let sub = utf8DropFirst(norm, 2)
+            return joinPOSIXPath(cleanHome, sub)
+        }
+        if utf8HasPrefix(norm, "~") {
+            throw FileSecurityError.invalidPath("Other-user tilde paths (~username) are not allowed.")
+        }
+        if utf8HasPrefix(norm, "/") {
+            return posixPathClean(norm)
+        }
+        return joinPOSIXPath(cleanHome, norm)
+    }
+
+    /// Checks `path` AND every ancestor directory prefix against `checkSensitivePath` so
+    /// sensitive directories, exact filenames, extensions, or system roots anywhere in the
+    /// path hierarchy are unconditionally blocked.
+    public static func checkSensitivePathWithAncestors(_ path: String) -> (blocked: Bool, reason: String) {
+        let direct = checkSensitivePath(path)
+        if direct.blocked {
+            return direct
+        }
+
+        let norm = normalizeSlash(path)
+        guard !norm.isEmpty else { return (false, "") }
+        var cur = posixPathClean(norm)
+        while true {
+            let parent = posixDirname(cur)
+            if parent == cur || parent == "." {
+                break
+            }
+            cur = parent
+            let ancestorCheck = checkSensitivePath(cur)
+            if ancestorCheck.blocked {
+                return ancestorCheck
+            }
+            if cur == "/" {
+                break
+            }
+        }
+        return (false, "")
     }
 
     /// Converts backslashes to forward slashes and trims surrounding whitespace.
@@ -863,6 +950,342 @@ public enum FileSecurity {
         }
         shouldUnlink = false
         return reResolved
+    }
+
+    // MARK: - Full-Directory Local Path Resolution, Symlink & Atomic Write (5 Hard Guardrails)
+
+    /// Resolves and validates a local path under the full-directory Local Actions model:
+    /// 1. Rejects unsafe raw paths (`NUL`/control chars/UNC) and `"~otheruser"` tilde paths;
+    ///    expands exact `"~"` and `"~/..."` to `homeDirectory`.
+    /// 2. Dual `checkSensitivePathWithAncestors`: runs BEFORE `realpath` on lexical input + expanded
+    ///    path and AFTER `realpath` on the canonical target + all ancestor directories.
+    /// 3. Walks up to the nearest existing ancestor when `options.allowNonExistent == true`,
+    ///    blocking any dangling or escaping symlink targeting a sensitive/system path.
+    /// 4. Inspects every symlink ancestor along the expanded path via `lstat` + `realpath`.
+    public static func resolveAndValidateLocalPath(
+        rawPath: String,
+        options: ResolveOptions = ResolveOptions(),
+        homeDirectory: String = NSHomeDirectory()
+    ) throws -> ResolvedPath {
+        let expanded = try expandHomePath(rawPath, homeDirectory: homeDirectory)
+
+        // Pre-realpath sensitive check on raw lexical input and expanded path + all ancestors.
+        let preRaw = checkSensitivePathWithAncestors(rawPath)
+        if preRaw.blocked {
+            throw FileSecurityError.sensitiveFileBlocked(preRaw.reason)
+        }
+        let preExpanded = checkSensitivePathWithAncestors(expanded)
+        if preExpanded.blocked {
+            throw FileSecurityError.sensitiveFileBlocked(preExpanded.reason)
+        }
+
+        // Inspect all existing symlink ancestors along expanded path before/around resolution.
+        try rejectEscapingSymlinkAncestorsLocal(path: expanded)
+
+        // Resolve canonical realpath (walking up to nearest existing ancestor when allowNonExistent).
+        let realTarget = try evalSymlinksTargetLocal(expanded, allowNonExistent: options.allowNonExistent)
+
+        // Post-realpath sensitive check on canonical path + all ancestors.
+        let postReal = checkSensitivePathWithAncestors(realTarget)
+        if postReal.blocked {
+            throw FileSecurityError.sensitiveFileBlocked(postReal.reason)
+        }
+
+        if options.requireDir {
+            var st = stat()
+            if Darwin.lstat(realTarget, &st) != 0 {
+                let err = errno
+                if err == ENOENT {
+                    throw FileSecurityError.notFound(realTarget)
+                }
+                throw FileSecurityError.ioError("Failed to stat target path.")
+            }
+            if (st.st_mode & S_IFMT) != S_IFDIR {
+                throw FileSecurityError.directoryRequired
+            }
+        }
+
+        let cleanHome = posixPathClean(homeDirectory)
+        let realHome: String
+        if case .success(let resolvedHome) = darwinRealpath(cleanHome) {
+            realHome = posixPathClean(resolvedHome)
+        } else {
+            realHome = cleanHome
+        }
+
+        let (homeRel, inHome) = isWithinRoot(root: realHome, target: realTarget)
+        let display: String
+        let rootAlias: String
+        let realRoot: String
+        let relPath: String
+        if inHome {
+            rootAlias = "~"
+            realRoot = realHome
+            relPath = homeRel
+            display = (homeRel.isEmpty || homeRel == ".") ? "~" : "~/\(homeRel)"
+        } else {
+            rootAlias = "/"
+            realRoot = "/"
+            let (rootRel, _) = isWithinRoot(root: "/", target: realTarget)
+            relPath = rootRel
+            display = realTarget
+        }
+
+        return ResolvedPath(
+            realPath: realTarget,
+            realRoot: realRoot,
+            rootAlias: rootAlias,
+            relPath: relPath,
+            displayPath: display
+        )
+    }
+
+    /// Walks `targetPath` and every existing ancestor via `lstat`, blocking any sensitive path,
+    /// any symlink resolving into a sensitive/system path, and any dangling symlink.
+    public static func rejectEscapingSymlinkAncestorsLocal(path targetPath: String) throws {
+        var cur = absolutePOSIXPath(targetPath)
+        while true {
+            let curSensitive = checkSensitivePath(cur)
+            if curSensitive.blocked {
+                throw FileSecurityError.sensitiveFileBlocked(curSensitive.reason)
+            }
+
+            var st = stat()
+            let lstatOK = Darwin.lstat(cur, &st) == 0
+            if lstatOK && (st.st_mode & S_IFMT) == S_IFLNK {
+                switch darwinRealpath(cur) {
+                case .success(let realLink):
+                    let cleanLink = posixPathClean(realLink)
+                    let linkCheck = checkSensitivePathWithAncestors(cleanLink)
+                    if linkCheck.blocked {
+                        throw FileSecurityError.sensitiveFileBlocked(linkCheck.reason)
+                    }
+                case .failure:
+                    if let linkTarget = darwinReadlink(cur) {
+                        let resolvedHint: String
+                        if utf8HasPrefix(linkTarget, "/") {
+                            resolvedHint = linkTarget
+                        } else {
+                            resolvedHint = joinPOSIXPath(posixDirname(cur), linkTarget)
+                        }
+                        let hintCheck = checkSensitivePathWithAncestors(resolvedHint)
+                        if hintCheck.blocked {
+                            throw FileSecurityError.sensitiveFileBlocked(hintCheck.reason)
+                        }
+                    }
+                    throw FileSecurityError.invalidPath("Dangling symbolic link is not allowed.")
+                }
+            }
+
+            let parent = posixDirname(cur)
+            if parent == cur {
+                break
+            }
+            cur = parent
+        }
+    }
+
+    /// Writes `data` atomically to `targetPath` under the full-directory Local Actions model
+    /// with 3-stage TOCTOU symlink & sensitive-path verification, `O_CREAT | O_EXCL | O_NOFOLLOW`
+    /// temporary file creation, `fsync`, and atomic POSIX `rename`.
+    @discardableResult
+    public static func atomicWriteLocalFile(
+        targetPath: String,
+        data: Data,
+        createIntermediateDirs: Bool = true,
+        permissions: mode_t = 0o600,
+        homeDirectory: String = NSHomeDirectory(),
+        testStageHook: (@Sendable (AtomicWriteStage) throws -> Void)? = nil
+    ) throws -> ResolvedPath {
+        let resolved = try resolveAndValidateLocalPath(
+            rawPath: targetPath,
+            options: ResolveOptions(allowNonExistent: true),
+            homeDirectory: homeDirectory
+        )
+
+        // Stage 1: Verify no sensitive/escaping symlink ancestors BEFORE creating intermediate directories.
+        try testStageHook?(.beforeCreateDirectory)
+        try rejectEscapingSymlinkAncestorsLocal(path: resolved.realPath)
+
+        let parentDir = posixDirname(resolved.realPath)
+        if createIntermediateDirs {
+            var isDir: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: parentDir, isDirectory: &isDir) {
+                do {
+                    try FileManager.default.createDirectory(
+                        atPath: parentDir,
+                        withIntermediateDirectories: true,
+                        attributes: nil
+                    )
+                } catch {
+                    throw FileSecurityError.ioError("Failed to create parent directory.")
+                }
+            }
+        }
+
+        // Re-resolve after directory creation.
+        let reResolved = try resolveAndValidateLocalPath(
+            rawPath: targetPath,
+            options: ResolveOptions(allowNonExistent: true),
+            homeDirectory: homeDirectory
+        )
+        let finalTarget = reResolved.realPath
+        let finalParent = posixDirname(finalTarget)
+
+        // Stage 2: Verify sensitive blacklist & symlink ancestors BEFORE temp file creation/write.
+        try testStageHook?(.beforeTempWrite)
+        let stage2Check = checkSensitivePathWithAncestors(finalTarget)
+        if stage2Check.blocked {
+            throw FileSecurityError.sensitiveFileBlocked(stage2Check.reason)
+        }
+        try rejectEscapingSymlinkAncestorsLocal(path: finalTarget)
+        try rejectExistingDirectoryOrSensitiveSymlinkLocal(targetPath: finalTarget)
+
+        // Create temp file in the SAME directory with O_CREAT | O_EXCL | O_NOFOLLOW.
+        let (tmpPath, fd) = try createExclusiveTempFile(inDirectory: finalParent, permissions: permissions)
+        var fdClosed = false
+        var shouldUnlink = true
+        defer {
+            if !fdClosed {
+                _ = Darwin.close(fd)
+            }
+            if shouldUnlink {
+                _ = Darwin.unlink(tmpPath)
+            }
+        }
+
+        do {
+            try writeAllBytes(fd: fd, data: data)
+            if Darwin.fsync(fd) != 0 {
+                throw FileSecurityError.ioError("Failed to fsync temporary file.")
+            }
+            let closeRC = Darwin.close(fd)
+            fdClosed = true
+            if closeRC != 0 {
+                throw FileSecurityError.ioError("Failed to close temporary file.")
+            }
+        } catch let secErr as FileSecurityError {
+            throw secErr
+        } catch {
+            throw FileSecurityError.ioError("Failed to write temporary file.")
+        }
+
+        // Stage 3: Final pre-rename TOCTOU verification on target and all ancestor directories.
+        try testStageHook?(.beforeRename)
+        let stage3Check = checkSensitivePathWithAncestors(finalTarget)
+        if stage3Check.blocked {
+            throw FileSecurityError.sensitiveFileBlocked(stage3Check.reason)
+        }
+        try rejectEscapingSymlinkAncestorsLocal(path: finalTarget)
+        try rejectExistingDirectoryOrSensitiveSymlinkLocal(targetPath: finalTarget)
+
+        if Darwin.rename(tmpPath, finalTarget) != 0 {
+            let err = errno
+            throw FileSecurityError.ioError("Failed to atomically replace target file (errno=\(err)).")
+        }
+        shouldUnlink = false
+        return reResolved
+    }
+
+    private static func rejectExistingDirectoryOrSensitiveSymlinkLocal(targetPath: String) throws {
+        var st = stat()
+        guard Darwin.lstat(targetPath, &st) == 0 else {
+            return
+        }
+        let kind = st.st_mode & S_IFMT
+        if kind == S_IFDIR {
+            throw FileSecurityError.ioError("Target path is a directory and cannot be overwritten as a file.")
+        }
+        if kind == S_IFLNK {
+            switch darwinRealpath(targetPath) {
+            case .success(let realLink):
+                let check = checkSensitivePathWithAncestors(posixPathClean(realLink))
+                if check.blocked {
+                    throw FileSecurityError.sensitiveFileBlocked(check.reason)
+                }
+            case .failure:
+                if let linkTarget = darwinReadlink(targetPath) {
+                    let hint = utf8HasPrefix(linkTarget, "/")
+                        ? linkTarget
+                        : joinPOSIXPath(posixDirname(targetPath), linkTarget)
+                    let check = checkSensitivePathWithAncestors(hint)
+                    if check.blocked {
+                        throw FileSecurityError.sensitiveFileBlocked(check.reason)
+                    }
+                }
+                throw FileSecurityError.invalidPath("Dangling symbolic link cannot be overwritten.")
+            }
+            throw FileSecurityError.invalidPath("Target path is a symbolic link and cannot be overwritten.")
+        }
+    }
+
+    private static func evalSymlinksTargetLocal(_ absPath: String, allowNonExistent: Bool) throws -> String {
+        switch darwinRealpath(absPath) {
+        case .success(let resolved):
+            return posixPathClean(resolved)
+        case .failure(let err):
+            // Even when allowNonExistent == false, inspect dangling symlink target so a symlink
+            // pointing to a non-existent sensitive path (e.g. ~/.ssh/id_rsa) returns sensitiveFileBlocked.
+            var lst = stat()
+            if Darwin.lstat(absPath, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
+                if let linkTarget = darwinReadlink(absPath) {
+                    let hint = utf8HasPrefix(linkTarget, "/")
+                        ? linkTarget
+                        : joinPOSIXPath(posixDirname(absPath), linkTarget)
+                    let check = checkSensitivePathWithAncestors(hint)
+                    if check.blocked {
+                        throw FileSecurityError.sensitiveFileBlocked(check.reason)
+                    }
+                }
+                throw FileSecurityError.invalidPath("Dangling symbolic link is not allowed.")
+            }
+            if !allowNonExistent || err != ENOENT {
+                if err == ENOENT {
+                    throw FileSecurityError.notFound(absPath)
+                }
+                throw FileSecurityError.ioError("Failed to resolve target path (errno=\(err)).")
+            }
+        }
+
+        // Walk upward to the closest existing ancestor, resolve symlinks there, and re-append
+        // the non-existent tail components cleanly. Never walk past a dangling symlink.
+        var tail: [String] = []
+        var cur = posixPathClean(absPath)
+        while true {
+            var lst = stat()
+            if Darwin.lstat(cur, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
+                if let linkTarget = darwinReadlink(cur) {
+                    let target = utf8HasPrefix(linkTarget, "/")
+                        ? linkTarget
+                        : joinPOSIXPath(posixDirname(cur), linkTarget)
+                    let check = checkSensitivePathWithAncestors(target)
+                    if check.blocked {
+                        throw FileSecurityError.sensitiveFileBlocked(check.reason)
+                    }
+                }
+                throw FileSecurityError.invalidPath("Dangling symbolic link is not allowed.")
+            }
+
+            let parent = posixDirname(cur)
+            if parent == cur {
+                throw FileSecurityError.notFound(absPath)
+            }
+            tail.append(utf8Basename(cur))
+            cur = parent
+
+            switch darwinRealpath(cur) {
+            case .success(let resolvedParent):
+                var joined = posixPathClean(resolvedParent)
+                for component in tail.reversed() {
+                    joined = joinPOSIXPath(joined, component)
+                }
+                return posixPathClean(joined)
+            case .failure(let pErr):
+                if pErr != ENOENT {
+                    throw FileSecurityError.ioError("Failed to resolve parent directory (errno=\(pErr)).")
+                }
+            }
+        }
     }
 
     // MARK: - Internal Helpers

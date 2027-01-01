@@ -1527,40 +1527,24 @@ public actor ShellToolManager {
         policy: LocalToolsRuntimePolicy,
         rawCWD: String?
     ) -> Result<(abs: String, display: String), CWDError> {
-        let dirs = policy.resolvedAuthorizedDirs
-        guard !dirs.isEmpty else {
-            return .failure(CWDError(code: "no_authorized_dirs", message: FileSecurityError.noAuthorizedDirs.userMessage))
-        }
-
+        let targetRaw: String
         if let trimmed = rawCWD?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            do {
-                let res = try FileSecurity.resolveAndValidateFS(
-                    dirs: dirs,
-                    rawPath: trimmed,
-                    options: ResolveOptions(allowNonExistent: false, requireDir: true)
-                )
-                return .success((abs: res.realPath, display: res.displayPath))
-            } catch let secError as FileSecurityError {
-                return .failure(CWDError(code: secError.protocolErrorCode, message: secError.userMessage))
-            } catch {
-                return .failure(CWDError(code: "path_denied", message: "Working directory validation failed."))
-            }
+            targetRaw = trimmed
+        } else {
+            targetRaw = NSHomeDirectory()
         }
 
-        // Default cwd: first existing authorized directory.
-        for dir in dirs {
-            if let res = try? FileSecurity.resolveAndValidateFS(
-                dirs: dirs,
-                rawPath: dir.alias,
+        do {
+            let res = try FileSecurity.resolveAndValidateLocalPath(
+                rawPath: targetRaw,
                 options: ResolveOptions(allowNonExistent: false, requireDir: true)
-            ) {
-                return .success((abs: res.realPath, display: res.displayPath))
-            }
+            )
+            return .success((abs: res.realPath, display: res.displayPath))
+        } catch let secError as FileSecurityError {
+            return .failure(CWDError(code: secError.protocolErrorCode, message: secError.userMessage))
+        } catch {
+            return .failure(CWDError(code: "path_denied", message: "Working directory validation failed."))
         }
-        return .failure(CWDError(
-            code: "directory_required",
-            message: "No accessible authorized directory is available for shell working directory."
-        ))
     }
 
     private static func resolveShellExecutable(requested: String?) -> Result<(path: String, name: String), ShellError> {
