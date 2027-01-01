@@ -1538,6 +1538,9 @@ final class V44BrowserPhase2Tests: XCTestCase {
 
     func testPhase2L10nZeroJargonAndNoHanInEnglish() {
         let phase2Keys = [
+            "browser.settings.toggle",
+            "browser.settings.footer",
+            "browser.settings.footer.extension",
             "browser.settings.pill.connected",
             "browser.settings.pill.waiting",
             "browser.settings.mode_label",

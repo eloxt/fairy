@@ -1769,6 +1769,22 @@
         }
       }
     },
+    "browser.settings.footer.extension": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow assistants to browse and interact with web pages inside Fairy's dedicated tab group without touching your other tabs."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许助手在你日常浏览器的专属 Fairy 标签组中代你浏览和操作网页，不触碰其他标签页。"
+          }
+        }
+      }
+    },
     "browser.settings.guide.download_failed": {
       "extractionState": "manual",
       "localizations": {
@@ -2246,18 +2262,17 @@
       }
     },
     "browser.settings.toggle": {
-      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allow isolated browser control"
+            "value": "Allow browser control"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "允许操作独立受控浏览器"
+            "value": "允许浏览器操作"
           }
         }
       }

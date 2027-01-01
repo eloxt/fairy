@@ -326,7 +326,13 @@ internal struct BrowserPermissionsSectionView: View {
             ) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(l10n.localized("browser.settings.toggle"))
-                    Text(l10n.localized("browser.settings.footer"))
+                    Text(
+                        l10n.localized(
+                            store.config.browserControlMode == .dailyBrowserExtension
+                                ? "browser.settings.footer.extension"
+                                : "browser.settings.footer"
+                        )
+                    )
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.inkMuted)
                         .fixedSize(horizontal: false, vertical: true)
