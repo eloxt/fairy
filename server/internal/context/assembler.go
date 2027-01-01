@@ -601,6 +601,9 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 				var llmCalls []llm.ToolCall
 				var pairedResults []store.PersistedToolResult
 				for _, tc := range st.ToolCalls {
+					if strings.EqualFold(strings.TrimSpace(tc.Name), "todo_write") {
+						continue
+					}
 					tr, hasRes := resultByCallID[tc.ID]
 					if !hasRes {
 						// Never emit an unpaired tool_use (e.g. from an abandoned awaiting_approval turn).
@@ -1133,15 +1136,11 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 						if carryoverText == "" {
 							if prevMsgs, msgErr := a.store.ListRecentMessagesInSegment(ctx, in.UserID, in.Bot.ID, prev.ID, 6); msgErr == nil && len(prevMsgs) > 0 {
 								prevMsgIDs := make([]string, 0, len(prevMsgs))
-								var latestTodos []protocol.TodoItemDTO
 								for _, pm := range prevMsgs {
 									prevMsgIDs = append(prevMsgIDs, pm.ID)
-									if len(pm.TodoItems) > 0 {
-										latestTodos = pm.TodoItems
-									}
 								}
 								prevAttByMsgID, _ := a.store.ListAttachmentsByMessageIDs(ctx, in.UserID, prevMsgIDs)
-								carryoverText = BuildDeterministicFourLineSummary(prevMsgs, prevAttByMsgID, activeTZ, latestTodos, nil, carryoverMaxTokens)
+								carryoverText = BuildDeterministicFourLineSummary(prevMsgs, prevAttByMsgID, activeTZ, nil, nil, carryoverMaxTokens)
 							}
 						}
 					}

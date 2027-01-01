@@ -250,6 +250,22 @@ public struct MessageRichCardsStackView: View {
         self.onOpenBrowserWindow = onOpenBrowserWindow
     }
 
+    /// Returns true only when at least one UIBlock has a renderable native card view,
+    /// avoiding empty 36-44pt NSHostingView placeholders for `.unknown` or payload-less blocks.
+    public static func hasRenderableUIBlocks(_ blocks: [UIBlockDTO]?) -> Bool {
+        guard let blocks else { return false }
+        return blocks.contains { block in
+            switch block.type {
+            case .chart:
+                return block.chart != nil
+            case .widget:
+                return block.widget != nil
+            case .unknown:
+                return false
+            }
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let blocks = message.uiBlocks, !blocks.isEmpty {
@@ -267,10 +283,6 @@ public struct MessageRichCardsStackView: View {
                         EmptyView()
                     }
                 }
-            }
-
-            if let todos = message.todoItems, !todos.isEmpty {
-                TodoWriteCardView(items: todos, l10n: session.languageCoordinator)
             }
 
             if let questions = message.questions, !questions.isEmpty {
@@ -701,88 +713,7 @@ public struct UIWidgetCardView: View {
     }
 }
 
-// MARK: - 3. Streaming Todo Progress Card (`todo_write`)
-
-public struct TodoWriteCardView: View {
-    public let items: [TodoItemDTO]
-    public let l10n: LanguageCoordinator
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    public init(items: [TodoItemDTO], l10n: LanguageCoordinator) {
-        self.items = items
-        self.l10n = l10n
-    }
-
-    private var completedCount: Int {
-        items.filter { $0.status == .completed }.count
-    }
-
-    private var progress: Double {
-        guard !items.isEmpty else { return 0 }
-        return Double(completedCount) / Double(items.count)
-    }
-
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text(l10n.localized("chat.todo.title"))
-                    .font(FairyTheme.Typography.caption12Medium)
-                    .foregroundStyle(FairyTheme.inkSecondary)
-                Spacer(minLength: 8)
-                Text("\(completedCount)/\(items.count)")
-                    .font(FairyTheme.Typography.micro11)
-                    .foregroundStyle(FairyTheme.inkMuted)
-                    .fairyMonospacedDigits()
-            }
-
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(FairyTheme.hairlineSubtle)
-                    Capsule()
-                        .fill(FairyTheme.accentPrimary)
-                        .frame(width: max(0, geo.size.width * progress))
-                }
-            }
-            .frame(height: 4)
-
-            VStack(alignment: .leading, spacing: 5) {
-                ForEach(items) { item in
-                    HStack(alignment: .center, spacing: 8) {
-                        statusIcon(for: item.status)
-                        Text(item.status == .inProgress ? (item.activeForm ?? item.title) : item.title)
-                            .font(FairyTheme.Typography.body13)
-                            .foregroundStyle(item.status == .completed ? FairyTheme.inkMuted : FairyTheme.inkPrimary)
-                            .strikethrough(item.status == .completed)
-                    }
-                }
-            }
-        }
-        .padding(12)
-        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: progress)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: items.map(\.status))
-    }
-
-    @ViewBuilder
-    private func statusIcon(for status: TodoItemStatus) -> some View {
-        switch status {
-        case .completed:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(FairyTheme.semanticSuccess)
-        case .inProgress:
-            Image(systemName: "circle.dashed")
-                .font(.system(size: 13))
-                .foregroundStyle(FairyTheme.inkPrimary)
-        case .pending, .unknown:
-            Image(systemName: "circle")
-                .font(.system(size: 13))
-                .foregroundStyle(FairyTheme.inkMuted)
-        }
-    }
-}
-
-// MARK: - 4. Interactive Question Card (`ask_user_question`) with 1..9 Safe Hotkeys
+// MARK: - 3. Interactive Question Card (`ask_user_question`) with 1..9 Safe Hotkeys
 
 public struct AskUserQuestionCardView: View {
     public let question: QuestionDTO

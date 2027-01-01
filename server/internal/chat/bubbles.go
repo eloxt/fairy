@@ -453,7 +453,7 @@ func (t *turnBubbleTracker) collectTurnBubbleDTOs(ctx context.Context) []protoco
 }
 
 // finalizeDanglingCarrier ensures any carrier row lazily created before the first bubble is never
-// left stuck in streaming: if it holds only transient UIBlocks/TodoItems/ToolTraces (no approval
+// left stuck in streaming: if it holds only transient UIBlocks/ToolTraces (no approval
 // or question cards) and a real bubble was delivered, those artifacts are migrated onto lastBubble
 // and the redundant carrier row is deleted; otherwise if it holds cards it becomes completed, and
 // if completely empty it is deleted.
@@ -476,9 +476,6 @@ func (t *turnBubbleTracker) finalizeDanglingCarrier(ctx context.Context, lastBub
 		if len(lastBubble.UIBlocks) == 0 && len(latest.UIBlocks) > 0 {
 			lastBubble.UIBlocks = latest.UIBlocks
 		}
-		if len(lastBubble.TodoItems) == 0 && len(latest.TodoItems) > 0 {
-			lastBubble.TodoItems = latest.TodoItems
-		}
 		if len(latest.ToolTraces) > 0 {
 			lastBubble.ToolTraces = mergeToolTraces(latest.ToolTraces, lastBubble.ToolTraces)
 		}
@@ -491,7 +488,6 @@ func (t *turnBubbleTracker) finalizeDanglingCarrier(ctx context.Context, lastBub
 	}
 	hasArtifacts := hasCards ||
 		len(latest.UIBlocks) > 0 ||
-		len(latest.TodoItems) > 0 ||
 		hasReceiptToolTraces(latest.ToolTraces)
 	if !hasArtifacts && strings.TrimSpace(latest.Content) == "" {
 		_ = t.svc.store.DeleteMessage(ctx, t.userID, t.botID, latest.ID)
@@ -541,7 +537,6 @@ func (t *turnBubbleTracker) cleanupEmptyCarrier(ctx context.Context) (string, bo
 		len(qMap[latest.ID]) > 0 ||
 		len(bhMap[latest.ID]) > 0 ||
 		len(latest.UIBlocks) > 0 ||
-		len(latest.TodoItems) > 0 ||
 		hasReceiptToolTraces(latest.ToolTraces) ||
 		strings.TrimSpace(latest.Content) != "" {
 		return "", false
@@ -556,13 +551,6 @@ func (t *turnBubbleTracker) patchAgentEvent(evt agent.AgentEvent) agent.AgentEve
 	switch evt.Type {
 	case protocol.SSEEventUIBlockAdded:
 		if p, ok := evt.Data.(protocol.SSEUIBlockAddedPayload); ok && strings.TrimSpace(p.MessageID) == "" {
-			if id := t.currentAnchorID(); id != "" {
-				p.MessageID = id
-				evt.Data = p
-			}
-		}
-	case protocol.SSEEventTodoUpdated:
-		if p, ok := evt.Data.(protocol.SSETodoUpdatedPayload); ok && strings.TrimSpace(p.MessageID) == "" {
 			if id := t.currentAnchorID(); id != "" {
 				p.MessageID = id
 				evt.Data = p

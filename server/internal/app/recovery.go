@@ -180,10 +180,16 @@ func RunStartupRecovery(
 				continue
 			}
 
+			hasNonTodoUIBlocks := false
+			for _, blk := range msg.UIBlocks {
+				if !strings.EqualFold(strings.TrimSpace(string(blk.Type)), "todo") {
+					hasNonTodoUIBlocks = true
+					break
+				}
+			}
 			isZeroBody := strings.TrimSpace(msg.Content) == "" &&
 				!messageHasReceiptToolTrace(msg.ToolTraces) &&
-				len(msg.UIBlocks) == 0 &&
-				len(msg.TodoItems) == 0
+				!hasNonTodoUIBlocks
 			if isZeroBody {
 				appMap, appErr := st.ListToolApprovalsByMessageIDs(ctx, msg.UserID, []string{msg.ID})
 				qMap, qErr := st.ListToolQuestionsByMessageIDs(ctx, msg.UserID, []string{msg.ID})

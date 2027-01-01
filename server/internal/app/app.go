@@ -239,7 +239,6 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	router.SetStateCache(cache)
 
 	webToolsOpts := []webtools.ServiceOption{
-		webtools.WithWebFetchUseProxy(cfg.WebFetchUseProxy),
 		webtools.WithFocusExtractor(func(fCtx context.Context, model store.Model, focus, pageText string) (string, error) {
 			if model.ID == "" {
 				return pageText, nil

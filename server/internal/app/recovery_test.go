@@ -454,3 +454,82 @@ drainGhost:
 		t.Fatal("expected realtime UserEventMessageCreated ghost-purge notification when empty streaming message is deleted")
 	}
 }
+
+func TestStartupRecovery_R1P2_6_TodoOnlyStaleMessageDeletedAsZeroBody(t *testing.T) {
+	ctx := context.Background()
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	defer bus.Close()
+	cache := realtime.NewMemoryStateCache()
+	defer cache.Close()
+
+	user, err := st.CreateUser(ctx, store.User{
+		ID:           uuid.NewString(),
+		Email:        "todo-ghost@fairy.local",
+		Nickname:     "GhostUser",
+		PasswordHash: "hash",
+		Role:         protocol.RoleUser,
+		Status:       protocol.UserStatusActive,
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	bot, err := st.CreateBot(ctx, store.Bot{ID: uuid.NewString(), UserID: user.ID, Name: "GhostBot"})
+	if err != nil {
+		t.Fatalf("CreateBot: %v", err)
+	}
+
+	now := time.Now().UTC()
+	staleAt := now.Add(-10 * time.Minute)
+	todoGhost, err := st.CreateMessage(ctx, store.Message{
+		ID:      uuid.NewString(),
+		BotID:   bot.ID,
+		UserID:  user.ID,
+		Role:    protocol.MessageRoleAssistant,
+		Content: "",
+		Status:  protocol.MessageStatusStreaming,
+		TodoItems: []protocol.TodoItemDTO{
+			{ID: "t1", Title: "Legacy todo", Status: protocol.TodoStatusInProgress},
+		},
+		UIBlocks: []protocol.UIBlockDTO{
+			{BlockID: "b-todo", Type: protocol.UIBlockType(" TODO "), Title: "Legacy Todo Block"},
+		},
+		CreatedAt: staleAt,
+		UpdatedAt: staleAt,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage todoGhost: %v", err)
+	}
+
+	chartMsg, err := st.CreateMessage(ctx, store.Message{
+		ID:      uuid.NewString(),
+		BotID:   bot.ID,
+		UserID:  user.ID,
+		Role:    protocol.MessageRoleAssistant,
+		Content: "",
+		Status:  protocol.MessageStatusStreaming,
+		UIBlocks: []protocol.UIBlockDTO{
+			{BlockID: "b-chart", Type: protocol.UIBlockTypeChart, Title: "Real Chart"},
+		},
+		CreatedAt: staleAt,
+		UpdatedAt: staleAt,
+	})
+	if err != nil {
+		t.Fatalf("CreateMessage chartMsg: %v", err)
+	}
+
+	rep, err := app.RunStartupRecovery(ctx, st, bus, cache, nil, now, nil)
+	if err != nil {
+		t.Fatalf("RunStartupRecovery: %v", err)
+	}
+	if rep.DeletedEmptyStreaming != 1 {
+		t.Fatalf("expected legacy todo-only stale streaming message deleted as zero-body, got %+v", rep)
+	}
+	if _, err := st.GetMessageByID(ctx, user.ID, bot.ID, todoGhost.ID); err == nil {
+		t.Fatalf("expected todo-only ghost message %s to be deleted", todoGhost.ID)
+	}
+	gotChart, err := st.GetMessageByID(ctx, user.ID, bot.ID, chartMsg.ID)
+	if err != nil || gotChart.Status != protocol.MessageStatusFailed {
+		t.Fatalf("expected real chart stale message preserved as failed, got msg=%+v err=%v", gotChart, err)
+	}
+}

@@ -81,8 +81,6 @@ type ToolExecutionResult struct {
 	MemoryEvents          []protocol.MemoryEventDTO
 	Images                []llm.ContentPart
 	UIBlocks              []protocol.UIBlockDTO
-	TodoItems             []protocol.TodoItemDTO
-	HasTodoUpdate         bool
 	PendingQuestions      []protocol.ToolQuestionItemDTO
 	PendingBrowserHandoff *PendingBrowserHandoffSpec
 	ActivatedToolIDs      []string
@@ -349,7 +347,6 @@ type TurnRequest struct {
 	RecallMeta           *protocol.RecallMetaDTO
 	InitialLoadedTools   []string
 	InitialUIBlocks      []protocol.UIBlockDTO
-	InitialTodoItems     []protocol.TodoItemDTO
 	FreezeToolExpansion  bool
 	OverflowManager      *OverflowManager
 	MaxToolOutputRunes      int
@@ -370,7 +367,6 @@ type TurnRequest struct {
 	OnToolClearMark         func(ctx context.Context, mark store.ToolClearMark)
 	OnLoadedToolsChanged       func(ctx context.Context, loadedTools []string)
 	OnUIBlocksChanged          func(ctx context.Context, blocks []protocol.UIBlockDTO)
-	OnTodoItemsChanged         func(ctx context.Context, items []protocol.TodoItemDTO)
 	OnActivateAttachmentTools  func(ctx context.Context) []llm.ToolDefinition
 	OnMarkNativePDFUnsupported func(ctx context.Context, modelKey string)
 	OnEvent                    func(AgentEvent)
@@ -395,7 +391,6 @@ type TurnResult struct {
 	ToolTraces                []protocol.ToolTraceDTO
 	ToolSteps                 []store.MessageToolStep
 	UIBlocks                  []protocol.UIBlockDTO
-	TodoItems                 []protocol.TodoItemDTO
 	LoadedTools               []string
 	ToolOutputsClearedThrough int64
 	ToolClearMarks            []store.ToolClearMark
@@ -744,7 +739,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		toolSteps                = append([]store.MessageToolStep(nil), req.InitialToolSteps...)
 		toolClearMarks           = append([]store.ToolClearMark(nil), req.InitialToolClearMarks...)
 		uiBlocks                 = append([]protocol.UIBlockDTO(nil), req.InitialUIBlocks...)
-		todoItems                = append([]protocol.TodoItemDTO(nil), req.InitialTodoItems...)
 		totalUsage               llm.TokenUsage
 		totalCost                int64
 		lastPromptInputTokens    int64
@@ -793,7 +787,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 	}
 
 	stoppedResult := func(steps int) TurnResult {
-		res := buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, uiBlocks, todoItems, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, steps)
+		res := buildStoppedResult(fullText.String(), memoryEvents, toolTraces, toolSteps, uiBlocks, loadedTools, toolClearMarks, lastPromptInputTokens, lastPromptEstTokens, totalUsage, totalCost, steps)
 		res.SentBubbleCount = sentBubbleCount
 		res.LastBubbleMessageID = lastBubbleMessageID
 		res.LastNotificationSummary = lastSendNotificationSummary
@@ -894,7 +888,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -1498,7 +1491,7 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			}
 
 			// V2.11: Server NEVER synthesizes tool-type Shimmer statuses; only model-emitted <fairy_status> drives SSEEventStatus.
-			suppressToolSSE := tc.Name == ToolNameSendMessage || tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "todo_write" || tc.Name == "ui_chart" || tc.Name == "ui_widget" || tc.Name == ToolNameSearchConversations
+			suppressToolSSE := tc.Name == ToolNameSendMessage || tc.Name == "memory_upsert" || tc.Name == "memory_forget" || tc.Name == "tool_search" || tc.Name == "approval_decide" || tc.Name == "ask_user_question" || tc.Name == "ui_chart" || tc.Name == "ui_widget" || tc.Name == ToolNameSearchConversations
 			if !suppressToolSSE {
 				stepCounter++
 				var inputMap map[string]any
@@ -1628,17 +1621,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 						Block:     blk,
 					})
 				}
-			}
-
-			if res.HasTodoUpdate {
-				todoItems = append([]protocol.TodoItemDTO(nil), res.TodoItems...)
-				if req.OnTodoItemsChanged != nil {
-					req.OnTodoItemsChanged(ctx, append([]protocol.TodoItemDTO(nil), todoItems...))
-				}
-				emit(protocol.SSEEventTodoUpdated, protocol.SSETodoUpdatedPayload{
-					MessageID: execCtx.AssistantMessageID,
-					Items:     todoItems,
-				})
 			}
 
 			// Owner Option A #5: Explicit tool_search activations are ALWAYS allowed to tail-append
@@ -1791,7 +1773,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -1819,7 +1800,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -1847,7 +1827,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -2020,7 +1999,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:              toolTraces,
 				ToolSteps:               toolSteps,
 				UIBlocks:                uiBlocks,
-				TodoItems:               todoItems,
 				LoadedTools:             loadedTools,
 				ToolClearMarks:          toolClearMarks,
 				LastPromptInputTokens:   lastPromptInputTokens,
@@ -2189,7 +2167,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -2308,7 +2285,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -2389,7 +2365,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ToolTraces:                toolTraces,
 					ToolSteps:                 toolSteps,
 					UIBlocks:                  uiBlocks,
-					TodoItems:                 todoItems,
 					LoadedTools:               loadedTools,
 					ToolOutputsClearedThrough: currentWatermark,
 					ToolClearMarks:            toolClearMarks,
@@ -2417,7 +2392,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ToolTraces:                toolTraces,
 					ToolSteps:                 toolSteps,
 					UIBlocks:                  uiBlocks,
-					TodoItems:                 todoItems,
 					LoadedTools:               loadedTools,
 					ToolOutputsClearedThrough: currentWatermark,
 					ToolClearMarks:            toolClearMarks,
@@ -2445,7 +2419,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 					ToolTraces:                toolTraces,
 					ToolSteps:                 toolSteps,
 					UIBlocks:                  uiBlocks,
-					TodoItems:                 todoItems,
 					LoadedTools:               loadedTools,
 					ToolOutputsClearedThrough: currentWatermark,
 					ToolClearMarks:            toolClearMarks,
@@ -2495,7 +2468,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -2523,7 +2495,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -2551,7 +2522,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 				ToolTraces:                toolTraces,
 				ToolSteps:                 toolSteps,
 				UIBlocks:                  uiBlocks,
-				TodoItems:                 todoItems,
 				LoadedTools:               loadedTools,
 				ToolOutputsClearedThrough: currentWatermark,
 				ToolClearMarks:            toolClearMarks,
@@ -2611,7 +2581,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 			ToolTraces:                toolTraces,
 			ToolSteps:                 toolSteps,
 			UIBlocks:                  uiBlocks,
-			TodoItems:                 todoItems,
 			LoadedTools:               loadedTools,
 			ToolOutputsClearedThrough: currentWatermark,
 			ToolClearMarks:            toolClearMarks,
@@ -2637,7 +2606,6 @@ func (e *TurnExecutor) runLoop(ctx context.Context, req TurnRequest) (TurnResult
 		ToolTraces:                toolTraces,
 		ToolSteps:                 toolSteps,
 		UIBlocks:                  uiBlocks,
-		TodoItems:                 todoItems,
 		LoadedTools:               loadedTools,
 		ToolOutputsClearedThrough: currentWatermark,
 		ToolClearMarks:            toolClearMarks,
@@ -2686,7 +2654,7 @@ func isSensitiveToolUnderWebTaint(toolName string, hasDesc bool, desc ToolDescri
 // Read/search/external/client/approval/question/rich-UI tools MUST NEVER be added here.
 func isSilentHousekeepingTool(name string) bool {
 	switch name {
-	case "memory_upsert", "memory_forget", "todo_write":
+	case "memory_upsert", "memory_forget":
 		return true
 	default:
 		return false
@@ -2922,7 +2890,6 @@ func buildStoppedResult(
 	traces []protocol.ToolTraceDTO,
 	toolSteps []store.MessageToolStep,
 	uiBlocks []protocol.UIBlockDTO,
-	todoItems []protocol.TodoItemDTO,
 	loadedTools []string,
 	toolClearMarks []store.ToolClearMark,
 	lastPromptInputTokens int64,
@@ -2939,7 +2906,6 @@ func buildStoppedResult(
 		ToolTraces:            traces,
 		ToolSteps:             toolSteps,
 		UIBlocks:              uiBlocks,
-		TodoItems:             todoItems,
 		LoadedTools:           loadedTools,
 		ToolClearMarks:        toolClearMarks,
 		LastPromptInputTokens: lastPromptInputTokens,

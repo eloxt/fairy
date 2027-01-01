@@ -1800,11 +1800,6 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 				_, _ = s.store.AppendMessageUIBlocks(bgCtx, bot.UserID, bot.ID, anchor.ID, blocks)
 			}
 		},
-		OnTodoItemsChanged: func(_ context.Context, items []protocol.TodoItemDTO) {
-			if anchor, aErr := tracker.ensureAnchor(bgCtx, protocol.MessageStatusStreaming); aErr == nil {
-				_, _ = s.store.SetMessageTodoItems(bgCtx, bot.UserID, bot.ID, anchor.ID, items)
-			}
-		},
 		OnEvent: func(evt agent.AgentEvent) {
 			evt = tracker.patchAgentEvent(evt)
 			// Defer terminal error SSE event until finalizeFailed releases single-flight lock first.
@@ -2160,7 +2155,7 @@ func (s *Service) finishTurnResult(
 			totalBubbles := tracker.totalBubbleCount()
 			if totalBubbles == 0 {
 				// Stopped before any send_message bubble was emitted.
-				hasRetained := hasReceiptToolTraces(result.ToolTraces) || len(result.UIBlocks) > 0 || len(result.TodoItems) > 0
+				hasRetained := hasReceiptToolTraces(result.ToolTraces) || len(result.UIBlocks) > 0
 				if !hasRetained {
 					if anchorID := tracker.currentAnchorID(); anchorID != "" {
 						appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
@@ -2188,9 +2183,6 @@ func (s *Service) finishTurnResult(
 				anchorMsg.ToolTraces = mergeToolTraces(anchorMsg.ToolTraces, result.ToolTraces)
 				if len(anchorMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 					anchorMsg.UIBlocks = result.UIBlocks
-				}
-				if len(anchorMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
-					anchorMsg.TodoItems = result.TodoItems
 				}
 				finNow := s.now()
 				anchorMsg.UpdatedAt = finNow
@@ -2246,9 +2238,6 @@ func (s *Service) finishTurnResult(
 				if tracker.carrierMsg == nil {
 					if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 						lastBubble.UIBlocks = result.UIBlocks
-					}
-					if len(lastBubble.TodoItems) == 0 && len(result.TodoItems) > 0 {
-						lastBubble.TodoItems = result.TodoItems
 					}
 				}
 				lastBubble.Status = protocol.MessageStatusCompleted
@@ -2307,7 +2296,7 @@ func (s *Service) finishTurnResult(
 		}
 
 		// Non-FC downgrade (!SendMessageMode) stop handling without pre-created placeholders.
-		if result.EmptyCanceled && !hasReceiptToolTraces(result.ToolTraces) && len(result.ToolSteps) == 0 && len(result.UIBlocks) == 0 && len(result.TodoItems) == 0 {
+		if result.EmptyCanceled && !hasReceiptToolTraces(result.ToolTraces) && len(result.ToolSteps) == 0 && len(result.UIBlocks) == 0 {
 			hasCards := false
 			if anchorID := tracker.currentAnchorID(); anchorID != "" {
 				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(bgCtx, bot.UserID, []string{anchorID})
@@ -2333,7 +2322,6 @@ func (s *Service) finishTurnResult(
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.ToolTraces = result.ToolTraces
 		assistantMsg.UIBlocks = result.UIBlocks
-		assistantMsg.TodoItems = result.TodoItems
 		finNow := s.now()
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
@@ -2431,9 +2419,6 @@ func (s *Service) finishTurnResult(
 				if len(lastBubble.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 					lastBubble.UIBlocks = result.UIBlocks
 				}
-				if len(lastBubble.TodoItems) == 0 && len(result.TodoItems) > 0 {
-					lastBubble.TodoItems = result.TodoItems
-				}
 			}
 			lastBubble.UpdatedAt = finNow
 			if updated, uErr := s.store.UpdateMessage(bgCtx, *lastBubble); uErr == nil {
@@ -2517,7 +2502,6 @@ func (s *Service) finishTurnResult(
 		assistantMsg.MemoryEvents = allMemEvents
 		assistantMsg.ToolTraces = result.ToolTraces
 		assistantMsg.UIBlocks = result.UIBlocks
-		assistantMsg.TodoItems = result.TodoItems
 		assistantMsg.TokenCount = store.EstimateTokens(result.Content)
 		assistantMsg.UpdatedAt = finNow
 		if updated, uErr := s.store.UpdateMessage(bgCtx, assistantMsg); uErr == nil {
@@ -2730,8 +2714,8 @@ func (s *Service) finalizeFailed(
 			return
 		}
 
-		// 0 bubbles delivered: retain carrier only if it holds UIBlocks/TodoItems/approvals/questions/receipts.
-		hasRetained := hasReceiptToolTraces(result.ToolTraces) || len(result.UIBlocks) > 0 || len(result.TodoItems) > 0
+		// 0 bubbles delivered: retain carrier only if it holds UIBlocks/approvals/questions/receipts.
+		hasRetained := hasReceiptToolTraces(result.ToolTraces) || len(result.UIBlocks) > 0
 		if !hasRetained {
 			if anchorID := tracker.currentAnchorID(); anchorID != "" {
 				appMap, appErr := s.store.ListToolApprovalsByMessageIDs(ctx, bot.UserID, []string{anchorID})
@@ -2781,9 +2765,6 @@ func (s *Service) finalizeFailed(
 			if len(anchorMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 				anchorMsg.UIBlocks = result.UIBlocks
 			}
-			if len(anchorMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
-				anchorMsg.TodoItems = result.TodoItems
-			}
 			anchorMsg.UpdatedAt = s.now()
 			if updated, uErr := s.store.UpdateMessage(ctx, anchorMsg); uErr == nil {
 				anchorMsg = updated
@@ -2817,8 +2798,7 @@ func (s *Service) finalizeFailed(
 	partialContent := result.Content
 	isZeroBody := strings.TrimSpace(partialContent) == "" &&
 		!hasReceiptToolTraces(result.ToolTraces) &&
-		len(result.UIBlocks) == 0 &&
-		len(result.TodoItems) == 0
+		len(result.UIBlocks) == 0
 	if isZeroBody {
 		hasCards := false
 		if tracker != nil {
@@ -2875,9 +2855,6 @@ func (s *Service) finalizeFailed(
 		assistantMsg.ToolTraces = result.ToolTraces
 		if len(assistantMsg.UIBlocks) == 0 && len(result.UIBlocks) > 0 {
 			assistantMsg.UIBlocks = result.UIBlocks
-		}
-		if len(assistantMsg.TodoItems) == 0 && len(result.TodoItems) > 0 {
-			assistantMsg.TodoItems = result.TodoItems
 		}
 		assistantMsg.UpdatedAt = s.now()
 		if updated, err := s.store.UpdateMessage(ctx, assistantMsg); err == nil {

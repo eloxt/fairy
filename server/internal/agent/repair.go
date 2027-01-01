@@ -82,9 +82,6 @@ var commonToolNameAliases = map[string]string{
 	"writeclipboard":  "clipboard_write",
 	"setclipboard":    "clipboard_write",
 	"copytoclipboard": "clipboard_write",
-	"todo":            "todo_write",
-	"updatetodos":     "todo_write",
-	"writetodos":      "todo_write",
 	"askuser":         "ask_user_question",
 	"askquestion":     "ask_user_question",
 }

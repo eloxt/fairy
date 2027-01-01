@@ -3008,23 +3008,6 @@
         }
       }
     },
-    "chat.todo.title": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tasks"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任务进度"
-          }
-        }
-      }
-    },
     "common.cancel": {
       "extractionState": "manual",
       "localizations": {

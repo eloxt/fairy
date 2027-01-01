@@ -784,11 +784,6 @@ final class V42HIGComplianceTests: XCTestCase {
         let workspace = WorkspaceStore(session: session, defaults: defaults)
         workspace.seedForPreviewOrTest(bots: [botFairy, botDesign, botOps], selectedBotID: botFairy.id)
 
-        let todoItems: [TodoItemDTO] = [
-            TodoItemDTO(id: "t1", title: "Remove outer bubble borders and composer focus halos", status: .completed),
-            TodoItemDTO(id: "t2", title: "Migrate Settings to non-modal NSToolbar (.preference)", status: .completed),
-            TodoItemDTO(id: "t3", title: "Verify 0 system-blue leakage across Light & Dark", status: .inProgress),
-        ]
         let sampleApproval = ToolApprovalDTO(
             id: "appr-v42-1",
             botID: botFairy.id,
@@ -842,7 +837,6 @@ final class V42HIGComplianceTests: XCTestCase {
                 ```
                 """,
                 status: .completed,
-                todoItems: todoItems,
                 approvals: [sampleApproval],
                 createdAt: now.addingTimeInterval(-180),
                 updatedAt: now.addingTimeInterval(-180)
@@ -1190,6 +1184,29 @@ final class V42HIGComplianceTests: XCTestCase {
         return 0.2126 * linearize(srgb.redComponent)
             + 0.7152 * linearize(srgb.greenComponent)
             + 0.0722 * linearize(srgb.blueComponent)
+    }
+
+    @MainActor
+    func testR1P2_7_HasRenderableUIBlocksIgnoresUnknownAndPayloadlessBlocks() throws {
+        let unknownOnly = try FairyJSON.decoder.decode(
+            [UIBlockDTO].self,
+            from: Data(#"[{"block_id":"b1","type":"todo","title":"Legacy Todo"}]"#.utf8)
+        )
+        XCTAssertFalse(MessageRichCardsStackView.hasRenderableUIBlocks(unknownOnly))
+        XCTAssertFalse(MessageRichCardsStackView.hasRenderableUIBlocks(nil))
+        XCTAssertFalse(MessageRichCardsStackView.hasRenderableUIBlocks([]))
+
+        let chartWithoutPayload = try FairyJSON.decoder.decode(
+            [UIBlockDTO].self,
+            from: Data(#"[{"block_id":"b2","type":"chart","title":"Empty Chart"}]"#.utf8)
+        )
+        XCTAssertFalse(MessageRichCardsStackView.hasRenderableUIBlocks(chartWithoutPayload))
+
+        let validChart = try FairyJSON.decoder.decode(
+            [UIBlockDTO].self,
+            from: Data(#"[{"block_id":"b3","type":"chart","title":"Revenue","chart":{"chart_type":"bar","title":"Revenue","labels":["Q1"],"series":[{"name":"ARR","values":[10]}]}}]"#.utf8)
+        )
+        XCTAssertTrue(MessageRichCardsStackView.hasRenderableUIBlocks(validChart))
     }
 
     @MainActor

@@ -2014,7 +2014,7 @@ func (o *crossTierOpener) LaunchApp(string) error  { return nil }
 // real server/internal/app HTTP/SSE/WebSocket server:
 // 1. Real WS header-only auth + live zero-privacy capabilities_update (alias only, zero abs path)
 // 2. Real WS roundtrip for screen_capture (2560x1440 -> <=1024px JPEG), clipboard_write, open_resource
-// 3. Real SSE streaming & SQLite persistence of ui_chart, ui_widget, and todo_write
+// 3. Real SSE streaming & SQLite persistence of ui_chart and ui_widget
 // 4. Real ask_user_question pause -> desktop AnswerToolQuestion -> resumed completion
 // 5. Per-bot allow_client_tools=false isolation & Logout WS disconnect
 func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(t *testing.T) {
@@ -2097,7 +2097,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 			}
 		}
 
-		// Turn 1: full WS local tools + native UI blocks + todo_write
+		// Turn 1: full WS local tools + native UI blocks
 		cur := step.Add(1)
 		u := llm.TokenUsage{InputTokens: 60, OutputTokens: 30}
 		switch cur {
@@ -2108,15 +2108,6 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 						ID:        "cross_search_1",
 						Name:      "tool_search",
 						Arguments: json.RawMessage(`{"query":"screen clipboard open chart widget"}`),
-					},
-					{
-						ID:   "cross_todo_1",
-						Name: "todo_write",
-						Arguments: json.RawMessage(`{"items":[
-							{"id":"s1","title":"执行本机工具","status":"in_progress"},
-							{"id":"s2","title":"生成图表卡片","status":"pending"},
-							{"id":"s3","title":"汇总结论","status":"pending"}
-						]}`),
 					},
 				},
 				Usage:      u,
@@ -2161,15 +2152,6 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 								"bullets": ["WS 通道已打通", "截屏与剪贴板已执行", "原生图表与摘要卡已持久化"]
 							}
 						}`),
-					},
-					{
-						ID:   "cross_todo_2",
-						Name: "todo_write",
-						Arguments: json.RawMessage(`{"items":[
-							{"id":"s1","title":"执行本机工具","status":"completed"},
-							{"id":"s2","title":"生成图表卡片","status":"completed"},
-							{"id":"s3","title":"汇总结论","status":"completed"}
-						]}`),
 					},
 				},
 				Usage:      u,
@@ -2282,7 +2264,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 		t.Fatalf("timeout waiting for run idle (%s)", desc)
 	}
 
-	// --- Turn 1: Real WS roundtrip + Native UI blocks + Todo persistence ---
+	// --- Turn 1: Real WS roundtrip + Native UI blocks persistence ---
 	if _, err := owner.SendMessage(ctx, bot.ID, "截屏、复制并打开文档，再画图总结", nil); err != nil {
 		t.Fatalf("SendMessage turn 1: %v", err)
 	}
@@ -2310,7 +2292,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 		t.Fatalf("expected desktop open_resource opened https://docs.eloxt.cn over real WS, got %v", openedURLs)
 	}
 
-	// Verify UIBlocks & TodoItems persisted in desktop SQLite cache.
+	// Verify UIBlocks persisted in desktop SQLite cache (and 0 TodoItems).
 	cachedMsgs, err := owner.Store.ListMessages(owner.CurrentUser.Peek().ID, bot.ID, 20)
 	if err != nil {
 		t.Fatalf("LocalStore.ListMessages: %v", err)
@@ -2327,8 +2309,8 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 	if len(turn1Asst.UIBlocks) != 2 {
 		t.Fatalf("expected 2 persisted UIBlocks (chart + summary_card), got %d (%+v)", len(turn1Asst.UIBlocks), turn1Asst.UIBlocks)
 	}
-	if len(turn1Asst.TodoItems) != 3 || turn1Asst.TodoItems[2].Status != protocol.TodoStatusCompleted {
-		t.Fatalf("expected 3 completed TodoItems persisted, got %+v", turn1Asst.TodoItems)
+	if len(turn1Asst.TodoItems) != 0 {
+		t.Fatalf("expected 0 TodoItems after todo feature removal, got %+v", turn1Asst.TodoItems)
 	}
 
 	// --- Turn 2: Real ask_user_question -> desktop AnswerToolQuestion -> resumed completion ---

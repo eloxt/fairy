@@ -1450,17 +1450,6 @@ func buildDeterministicCarryoverSummary(
 		return ""
 	}
 
-	var latestTodos []protocol.TodoItemDTO
-	for i := len(history) - 1; i >= 0; i-- {
-		if !isRegularInteractiveMessage(history[i]) {
-			continue
-		}
-		if len(history[i].TodoItems) > 0 {
-			latestTodos = history[i].TodoItems
-			break
-		}
-	}
-
 	var rawCorpus strings.Builder
 	for _, m := range recent {
 		if line := formatSanitizedMessageForRouter(m, attByMsgID[m.ID], 160); line != "" {
@@ -1469,5 +1458,5 @@ func buildDeterministicCarryoverSummary(
 		}
 	}
 	ids := summaryutil.ExtractIdentifiers(rawCorpus.String())
-	return BuildDeterministicFourLineSummary(recent, attByMsgID, activeTZ, latestTodos, ids, maxTokens)
+	return BuildDeterministicFourLineSummary(recent, attByMsgID, activeTZ, nil, ids, maxTokens)
 }

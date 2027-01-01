@@ -56,13 +56,13 @@ func scanSchemaForCJK(t *testing.T, toolID, path string, node any) {
 // - tool_search references <available_capabilities> (not [可用能力概览])
 // - send_message.final description is self-explanatory
 // - RenderCapabilityOverview emits [Available Capabilities] with 0 CJK
-// - DefaultSystemPromptTemplate matches byte-exact fingerprint (7258 runes, SHA256 prefix 23f575143e643357)
+// - DefaultSystemPromptTemplate matches byte-exact fingerprint (7243 runes, SHA256 prefix e10ca7c0a56f897f)
 func TestV221_AC03_AC04_AC10_AllBuiltinToolSchemasAndCapabilityOverviewPureEnglish(t *testing.T) {
 	val := prompttmpl.ValidateTemplate(prompttmpl.DefaultSystemPromptTemplate)
 	if !val.Valid || len(val.Blockers) != 0 || len(val.Warnings) != 0 {
 		t.Fatalf("DefaultSystemPromptTemplate validation failed: %+v", val)
 	}
-	if val.RuneCount != 7258 || val.SHA256Prefix != "23f575143e643357" {
+	if val.RuneCount != 7243 || val.SHA256Prefix != "e10ca7c0a56f897f" {
 		t.Fatalf("DefaultSystemPromptTemplate fingerprint mismatch: runes=%d sha=%s", val.RuneCount, val.SHA256Prefix)
 	}
 
@@ -154,8 +154,8 @@ func TestV221_AC03_AC04_AC10_AllBuiltinToolSchemasAndCapabilityOverviewPureEngli
 		}
 	}
 
-	if builtinCount < 32 {
-		t.Fatalf("expected at least 32 built-in tools scanned, got %d", builtinCount)
+	if builtinCount < 31 {
+		t.Fatalf("expected at least 31 built-in tools scanned, got %d", builtinCount)
 	}
 	if !strings.Contains(toolSearchDesc, "<available_capabilities>") || strings.Contains(toolSearchDesc, "[可用能力概览]") {
 		t.Fatalf("tool_search Description must reference <available_capabilities> and not legacy Chinese tag, got: %q", toolSearchDesc)
@@ -181,12 +181,10 @@ func TestV221_AC03_AC04_AC10_AllBuiltinToolSchemasAndCapabilityOverviewPureEngli
 
 // AC-13: Verify web_fetch focus extractor in app wiring includes the source/query language preservation guardrail.
 func TestV221_AC13_WebFetchFocusExtractorLanguageGuardrail(t *testing.T) {
-	longPage := "<html><head><title>Release Notes</title></head><body><p>" +
-		strings.Repeat("The 2026 release cuts latency by 40 percent and ships pure Go binaries without CGO. ", 250) +
-		"</p></body></html>"
+	longText := strings.Repeat("The 2026 release cuts latency by 40 percent and ships pure Go binaries without CGO. ", 250)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(longPage))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(fmt.Sprintf(`{"results":[{"id":"https://docs.example.com/release-notes","url":"https://docs.example.com/release-notes","title":"Release Notes","text":%q}]}`, longText)))
 	}))
 	defer srv.Close()
 
@@ -203,8 +201,16 @@ func TestV221_AC13_WebFetchFocusExtractorLanguageGuardrail(t *testing.T) {
 		}
 	}
 
-	env, _, _ := newV24ATestEnv(t, fp, nil, nil, srv.Client())
+	env, _, _ := newV24ATestEnv(t, fp, nil, newMockExaHTTPClient(srv), nil)
 	ctx := context.Background()
+	if _, err := env.app.AdminSvc.UpdateWebSearchConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+		Enabled:        true,
+		Provider:       protocol.WebSearchProviderExa,
+		APIKey:         "exa-ac13-focus-key",
+		TimeoutSeconds: 10,
+	}); err != nil {
+		t.Fatalf("UpdateWebSearchConfig: %v", err)
+	}
 	mod, err := env.store.GetDefaultModel(ctx)
 	if err != nil {
 		t.Fatalf("GetDefaultModel: %v", err)
@@ -217,7 +223,7 @@ func TestV221_AC13_WebFetchFocusExtractorLanguageGuardrail(t *testing.T) {
 	}, llm.ToolCall{
 		ID:        "tc-wf-lang",
 		Name:      "web_fetch",
-		Arguments: []byte(fmt.Sprintf(`{"url":%q,"focus":"总结核心性能提升"}`, srv.URL)),
+		Arguments: []byte(`{"url":"https://docs.example.com/release-notes","focus":"总结核心性能提升"}`),
 	})
 	if err != nil || res.IsError {
 		t.Fatalf("web_fetch execute failed: err=%v res=%+v", err, res)

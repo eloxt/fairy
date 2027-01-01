@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
@@ -161,6 +162,9 @@ func (s *Service) ListChanges(ctx context.Context, userID string, sinceSeq int64
 		if len(e.Payload) > 0 {
 			_ = json.Unmarshal(e.Payload, &payload)
 		}
+		if e.EntityType == protocol.SyncEntityMessage && e.Op == protocol.SyncOpUpsert {
+			payload = sanitizeSyncMessagePayload(payload)
+		}
 		dtos = append(dtos, protocol.SyncEventDTO{
 			ChangeSeq:  e.ChangeSeq,
 			UserID:     e.UserID,
@@ -217,4 +221,33 @@ func (s *Service) ensureDefaultBot(ctx context.Context, userID string) error {
 		},
 	})
 	return nil
+}
+
+// sanitizeSyncMessagePayload strips deprecated todo_items and legacy type=="todo" ui_blocks
+// from historical message upsert sync payloads while keeping non-todo UI blocks intact.
+func sanitizeSyncMessagePayload(payload any) any {
+	m, ok := payload.(map[string]any)
+	if !ok || m == nil {
+		return payload
+	}
+	delete(m, "todo_items")
+	if rawBlocks, hasBlocks := m["ui_blocks"]; hasBlocks {
+		if blocks, ok := rawBlocks.([]any); ok {
+			filtered := make([]any, 0, len(blocks))
+			for _, item := range blocks {
+				if blk, ok := item.(map[string]any); ok {
+					if typ, ok := blk["type"].(string); ok && strings.EqualFold(strings.TrimSpace(typ), "todo") {
+						continue
+					}
+				}
+				filtered = append(filtered, item)
+			}
+			if len(filtered) == 0 {
+				delete(m, "ui_blocks")
+			} else {
+				m["ui_blocks"] = filtered
+			}
+		}
+	}
+	return m
 }

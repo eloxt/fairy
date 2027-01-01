@@ -5167,40 +5167,6 @@
         }
       }
     },
-    "chat.todo.all_done": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All tasks completed"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已完成全部任务"
-          }
-        }
-      }
-    },
-    "chat.todo.progress": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Task progress"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任务进度"
-          }
-        }
-      }
-    },
     "chat.view_bot_detail": {
       "extractionState": "manual",
       "localizations": {
@@ -12949,23 +12915,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "执行本机命令"
-          }
-        }
-      }
-    },
-    "tool.title.update_todos": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Update task list"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新任务清单"
           }
         }
       }

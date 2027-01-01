@@ -351,15 +351,6 @@ public struct BottomAnchoredChatList: UIViewRepresentable {
                 }
             }
         }
-        if let todos = msg.todoItems {
-            hasher.combine(todos.count)
-            for t in todos {
-                hasher.combine(t.id)
-                hasher.combine(t.status.rawValue)
-                hasher.combine(t.title)
-                hasher.combine(t.activeForm)
-            }
-        }
         if let blocks = msg.uiBlocks {
             hasher.combine(blocks.count)
             for b in blocks {
@@ -1086,11 +1077,6 @@ internal struct ChatMessageRowView: View {
                         Spacer(minLength: 16)
                     }
                 }
-            }
-
-            if let todos = message.todoItems, !todos.isEmpty {
-                TodoBarView(items: todos)
-                    .frame(maxWidth: cardWidth, alignment: .leading)
             }
 
             if let uiBlocks = message.uiBlocks, !uiBlocks.isEmpty {

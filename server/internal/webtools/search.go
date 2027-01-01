@@ -44,10 +44,6 @@ func WithSSRFAllowFakeIPBenchmarkNet(allow bool) ServiceOption {
 	return func(s *Service) { s.ssrfAllowFakeIP = allow }
 }
 
-func WithWebFetchUseProxy(useProxy bool) ServiceOption {
-	return func(s *Service) { s.webFetchUseProxy = useProxy }
-}
-
 func WithSearchHTTPClient(c *http.Client) ServiceOption {
 	return func(s *Service) { s.searchHTTPClient = c }
 }
@@ -65,7 +61,6 @@ type Service struct {
 	store            store.Store
 	secretKey        string
 	ssrfAllowFakeIP  bool
-	webFetchUseProxy bool
 	searchHTTPClient *http.Client
 	fetchHTTPClient  *http.Client
 	focusExtractor   FocusExtractorFunc
@@ -539,15 +534,20 @@ func buildExaSearchPayload(cfg StoredWebSearchConfig, query string, opts SearchO
 }
 
 type exaHTTPError struct {
+	Op         string
 	StatusCode int
 	Detail     string
 }
 
 func (e *exaHTTPError) Error() string {
-	if e.Detail != "" {
-		return fmt.Sprintf("exa search returned HTTP %d: %s", e.StatusCode, e.Detail)
+	op := strings.TrimSpace(e.Op)
+	if op == "" {
+		op = "exa search"
 	}
-	return fmt.Sprintf("exa search returned HTTP %d", e.StatusCode)
+	if e.Detail != "" {
+		return fmt.Sprintf("%s returned HTTP %d: %s", op, e.StatusCode, e.Detail)
+	}
+	return fmt.Sprintf("%s returned HTTP %d", op, e.StatusCode)
 }
 
 func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSearchConfig, apiKey, query string, opts SearchOptions, isAdminProbe bool) (SearchOutput, error) {
@@ -654,12 +654,19 @@ func (s *Service) executeSearchWithConfig(ctx context.Context, cfg StoredWebSear
 }
 
 func doExaRequest(client *http.Client, req *http.Request, apiKey string) ([]byte, error) {
+	return doExaRequestWithLimit(client, req, apiKey, maxSearchRespBytes, "exa search")
+}
+
+func doExaRequestWithLimit(client *http.Client, req *http.Request, apiKey string, maxBytes int64, op string) ([]byte, error) {
+	if strings.TrimSpace(op) == "" {
+		op = "exa request"
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, ssrfguard.ErrSSRFBlocked) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		return nil, fmt.Errorf("exa search request failed: %w", errors.New(scrubSecret(err.Error(), apiKey)))
+		return nil, fmt.Errorf("%s request failed: %w", op, errors.New(scrubSecret(err.Error(), apiKey)))
 	}
 	defer resp.Body.Close()
 
@@ -670,13 +677,13 @@ func doExaRequest(client *http.Client, req *http.Request, apiKey string) ([]byte
 		return nil, fmt.Errorf("%w: upstream returned HTTP %d redirect", ssrfguard.ErrRedirectDisallowed, resp.StatusCode)
 	}
 
-	body, err := ssrfguard.ReadLimitedBody(resp.Body, maxSearchRespBytes)
+	body, err := ssrfguard.ReadLimitedBody(resp.Body, maxBytes)
 	if err != nil {
-		return nil, fmt.Errorf("exa search read body: %w", err)
+		return nil, fmt.Errorf("%s read body: %w", op, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		detail := sanitizeLogText(scrubSecret(string(body), apiKey), 240)
-		return nil, &exaHTTPError{StatusCode: resp.StatusCode, Detail: detail}
+		return nil, &exaHTTPError{Op: op, StatusCode: resp.StatusCode, Detail: detail}
 	}
 	return body, nil
 }

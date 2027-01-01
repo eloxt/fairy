@@ -731,7 +731,8 @@ func TestResolveCarryoverSummary_ThreeTierPriorityAndAnchors(t *testing.T) {
 		t.Fatalf("unexpected Priority 2 result: src=%q summary=%q", src2, s2)
 	}
 
-	// Priority 3: Deterministic pure-Go fallback preserving active_todos & identifiers, stripping XML/doc bodies.
+	// Priority 3: Deterministic pure-Go fallback preserving identifiers and stripping XML/doc bodies
+	// (historical TodoItems are deprecated and must NOT be injected).
 	segP3 := &store.TopicSegment{ID: "seg-1"}
 	s3, src3 := ResolveCarryoverSummary(segP3, hist, attMap, 300)
 	if src3 != "deterministic_fallback" {
@@ -740,7 +741,12 @@ func TestResolveCarryoverSummary_ThreeTierPriorityAndAnchors(t *testing.T) {
 	if strings.Contains(s3, "SKIP_ME") || strings.Contains(s3, "NEVER_INLINE_DOC_TEXT") {
 		t.Fatalf("Priority 3 leaked stripped content: %q", s3)
 	}
-	for _, want := range []string{"[Log: trace.log]", "修复 PG 分区索引", "PROJ-402", "ovf_deadbeef1234"} {
+	for _, forbidden := range []string{"修复 PG 分区索引", "已完成任务", "<active_todos>"} {
+		if strings.Contains(s3, forbidden) {
+			t.Fatalf("Priority 3 must not inject historical todo %q in:\n%s", forbidden, s3)
+		}
+	}
+	for _, want := range []string{"[Log: trace.log]", "PROJ-402", "ovf_deadbeef1234"} {
 		if !strings.Contains(s3, want) {
 			t.Fatalf("Priority 3 missing anchor %q in:\n%s", want, s3)
 		}
@@ -971,8 +977,8 @@ func TestV29_P2_5_DeterministicCarryoverIgnoresScheduledTodos(t *testing.T) {
 	if src != "deterministic_fallback" {
 		t.Fatalf("expected deterministic_fallback, got %q", src)
 	}
-	if !strings.Contains(summary, "完成 PostgreSQL 分区迁移") {
-		t.Fatalf("expected user interactive todo preserved in carryover:\n%s", summary)
+	if strings.Contains(summary, "完成 PostgreSQL 分区迁移") {
+		t.Fatalf("historical TodoItems must not be injected into deterministic carryover:\n%s", summary)
 	}
 	if strings.Contains(summary, "定时任务内部待办不可泄漏") {
 		t.Fatalf("scheduled broadcast todo leaked into deterministic carryover:\n%s", summary)

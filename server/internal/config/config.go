@@ -44,7 +44,6 @@ type Config struct {
 	SSRFMode                    string
 	SSRFFakeIPCIDRs             string
 	SSRFAllowFakeIPBenchmarkNet bool
-	WebFetchUseProxy            bool
 	ModelsDevCatalogURL         string
 	ModelsDevCachePath          string
 	AttachmentStorage           AttachmentStorageEnvConfig
@@ -79,7 +78,6 @@ func LoadFromEnv(modeOverride string) (Config, error) {
 		SSRFMode:                    strings.ToLower(strings.TrimSpace(os.Getenv("FAIRY_SSRF_MODE"))),
 		SSRFFakeIPCIDRs:             strings.TrimSpace(os.Getenv("FAIRY_SSRF_FAKEIP_CIDRS")),
 		SSRFAllowFakeIPBenchmarkNet: envBool("FAIRY_SSRF_ALLOW_FAKEIP_BENCHMARK_NET", false),
-		WebFetchUseProxy:            envBool("FAIRY_WEB_FETCH_USE_PROXY", false),
 		ModelsDevCatalogURL:         strings.TrimSpace(envString("FAIRY_MODELS_DEV_URL", "https://models.dev/api.json")),
 		ModelsDevCachePath:          strings.TrimSpace(os.Getenv("FAIRY_MODELS_DEV_CACHE_PATH")),
 		AttachmentStorage:           loadAttachmentStorageEnvConfig(),

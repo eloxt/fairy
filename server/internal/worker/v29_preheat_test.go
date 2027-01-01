@@ -504,8 +504,11 @@ func TestV29_TopicPreheat_SuccessAnchorsBudgetParamsBillingAndAttachmentSafety(t
 	if est := store.EstimateTokens(gotSeg.PreheatedSummary); est > 300 {
 		t.Fatalf("expected preheated_summary <= 300 tokens, got %d tokens:\n%s", est, gotSeg.PreheatedSummary)
 	}
-	if !strings.Contains(gotSeg.PreheatedSummary, "补充灰度回滚检查单") {
-		t.Fatalf("expected unfinished todo preserved in preheated_summary, got:\n%s", gotSeg.PreheatedSummary)
+	if strings.Contains(prompt, "<active_todos>") || strings.Contains(prompt, "补充灰度回滚检查单") {
+		t.Fatalf("historical TodoItems must not be injected into preheat prompt:\n%s", prompt)
+	}
+	if strings.Contains(gotSeg.PreheatedSummary, "<active_todos>") || strings.Contains(gotSeg.PreheatedSummary, "补充灰度回滚检查单") {
+		t.Fatalf("historical unfinished todo must not be injected into preheated_summary, got:\n%s", gotSeg.PreheatedSummary)
 	}
 	if strings.Contains(gotSeg.PreheatedSummary, "已完成压测脚本") {
 		t.Fatalf("completed todo must not be force-appended to preheated_summary, got:\n%s", gotSeg.PreheatedSummary)
@@ -1063,8 +1066,8 @@ func TestV29_P2_5_TopicCompactIgnoresScheduledBroadcastTodos(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTopicSegmentByID: %v", err)
 	}
-	if !strings.Contains(got.Summary, "用户真实待办项") {
-		t.Fatalf("expected regular interactive todo preserved in summary, got:\n%s", got.Summary)
+	if strings.Contains(got.Summary, "用户真实待办项") || strings.Contains(got.Summary, "<active_todos>") {
+		t.Fatalf("historical TodoItems must not be injected into topic_compact summary:\n%s", got.Summary)
 	}
 	if strings.Contains(got.Summary, "定时播报待办不可污染") {
 		t.Fatalf("scheduled broadcast todo polluted topic_compact summary:\n%s", got.Summary)

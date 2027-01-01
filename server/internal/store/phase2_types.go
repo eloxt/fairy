@@ -53,11 +53,12 @@ func (m Message) ToDTO() protocol.MessageDTO {
 	}
 	var uiBlocks []protocol.UIBlockDTO
 	if len(m.UIBlocks) > 0 {
-		uiBlocks = append([]protocol.UIBlockDTO(nil), m.UIBlocks...)
-	}
-	var todoItems []protocol.TodoItemDTO
-	if len(m.TodoItems) > 0 {
-		todoItems = append([]protocol.TodoItemDTO(nil), m.TodoItems...)
+		for _, blk := range m.UIBlocks {
+			if strings.EqualFold(strings.TrimSpace(string(blk.Type)), "todo") {
+				continue
+			}
+			uiBlocks = append(uiBlocks, blk)
+		}
 	}
 	var runID *string
 	if m.RunID != nil && *m.RunID != "" {
@@ -89,7 +90,6 @@ func (m Message) ToDTO() protocol.MessageDTO {
 		ToolTraces:          traces,
 		Citations:           citations,
 		UIBlocks:            uiBlocks,
-		TodoItems:           todoItems,
 		SystemEvent:         sysEvt,
 		TokenCount:          m.TokenCount,
 		CreatedAt:           m.CreatedAt,

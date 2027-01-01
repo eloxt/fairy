@@ -102,14 +102,17 @@ func TestToolNamingGuard_AllProductionBuiltinProviders(t *testing.T) {
 		t.Errorf("always-loaded builtin tool count=%d exceeds MaxAlwaysLoadedCore=%d", alwaysLoadedBuiltinCount, agent.MaxAlwaysLoadedCore)
 	}
 
-	// Sanity check: V2.11+V2.13 production registry must expose at least the 32 current built-in tools
-	// (30 base built-ins + V2.11 send_message + V2.13 search_conversations), preventing silent partial-catalog false positives.
-	if len(seenBuiltinIDs) < 32 {
+	// Sanity check: production registry must expose at least 31 built-in tools (todo_write removed),
+	// preventing silent partial-catalog false positives.
+	if len(seenBuiltinIDs) < 31 {
 		names := make([]string, 0, len(seenBuiltinIDs))
 		for id := range seenBuiltinIDs {
 			names = append(names, id)
 		}
-		t.Fatalf("expected at least 32 production built-in tools in catalog, got %d (%s)", len(seenBuiltinIDs), strings.Join(names, ", "))
+		t.Fatalf("expected at least 31 production built-in tools in catalog, got %d (%s)", len(seenBuiltinIDs), strings.Join(names, ", "))
+	}
+	if _, forbidden := seenBuiltinIDs["todo_write"]; forbidden {
+		t.Fatalf("todo_write has been removed and must NOT appear in production built-in catalog")
 	}
 	if _, ok := seenBuiltinIDs[agent.ToolNameSendMessage]; !ok {
 		t.Fatalf("expected %q to be present in production built-in catalog", agent.ToolNameSendMessage)

@@ -918,11 +918,8 @@ public final class ThreadStore {
                         }
 
                     case .todoUpdated:
-                        if let payload = try? envelope.decodeData(SSETodoUpdatedPayload.self),
-                           let msgID = payload.messageID ?? thread.activeStreamingMessageID {
-                            thread.ledger.applyTodoUpdate(payload.items, messageID: msgID)
-                            thread.bumpVersion()
-                        }
+                        // Todo checklist UI removed; safely ignore legacy SSE frames.
+                        break
 
                     case .approvalRequired:
                         flushAllPending()

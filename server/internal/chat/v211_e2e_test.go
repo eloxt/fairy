@@ -859,15 +859,6 @@ func (p *p12ArtifactToolProvider) Descriptors(_ context.Context, _ agent.Executi
 			AlwaysLoaded: true,
 			Definition:   llm.ToolDefinition{Name: "ui_chart", Description: "mock chart", InputSchema: map[string]any{"type": "object"}},
 		},
-		{
-			ID:           "todo_write",
-			Source:       agent.ToolSourceBuiltinServer,
-			SourceKey:    "p12_artifacts",
-			Target:       agent.ExecutionTargetServer,
-			RiskLevel:    agent.RiskL1Read,
-			AlwaysLoaded: true,
-			Definition:   llm.ToolDefinition{Name: "todo_write", Description: "mock todo", InputSchema: map[string]any{"type": "object"}},
-		},
 	}
 }
 func (p *p12ArtifactToolProvider) Definitions(ctx context.Context, execCtx agent.ExecutionContext) []llm.ToolDefinition {
@@ -880,31 +871,17 @@ func (p *p12ArtifactToolProvider) Definitions(ctx context.Context, execCtx agent
 }
 func (p *p12ArtifactToolProvider) Execute(_ context.Context, _ agent.ExecutionContext, call llm.ToolCall) (agent.ToolExecutionResult, error) {
 	n := p.seq.Add(1)
-	switch call.Name {
-	case "ui_chart":
-		res := agent.ToolExecutionResult{
-			Content: `{"ok":true}`,
-			UIBlocks: []protocol.UIBlockDTO{{
-				BlockID: uuid.NewString(),
-				Type:    "chart",
-				Title:   "图表-" + string(rune('0'+n)),
-			}},
-		}
-		return res, nil
-	default:
-		return agent.ToolExecutionResult{
-			Content:       `{"ok":true}`,
-			HasTodoUpdate: true,
-			TodoItems: []protocol.TodoItemDTO{{
-				ID:     "todo-1",
-				Title:  "执行步骤一",
-				Status: protocol.TodoStatusInProgress,
-			}},
-		}, nil
-	}
+	return agent.ToolExecutionResult{
+		Content: `{"ok":true}`,
+		UIBlocks: []protocol.UIBlockDTO{{
+			BlockID: uuid.NewString(),
+			Type:    "chart",
+			Title:   "图表-" + string(rune('0'+n)),
+		}},
+	}, nil
 }
 
-func TestV211_P1_2_ZeroBubbleUIBlockAndTodoSSECarryPersistedCarrierMessageID(t *testing.T) {
+func TestV211_P1_2_ZeroBubbleUIBlockSSECarryPersistedCarrierMessageID(t *testing.T) {
 	var step atomic.Int32
 	fp := llm.NewFakeProvider()
 	fp.Handler = func(_ context.Context, _ llm.StreamRequest, _ int) llm.FakeStreamStep {
@@ -912,7 +889,6 @@ func TestV211_P1_2_ZeroBubbleUIBlockAndTodoSSECarryPersistedCarrierMessageID(t *
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{ID: "tc-ui", Name: "ui_chart", Arguments: json.RawMessage(`{}`)},
-					{ID: "tc-todo", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
 				},
 				Usage: llm.TokenUsage{InputTokens: 30, OutputTokens: 10},
 			}
@@ -927,7 +903,7 @@ func TestV211_P1_2_ZeroBubbleUIBlockAndTodoSSECarryPersistedCarrierMessageID(t *
 
 	resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
 		ClientMsgID: uuid.NewString(),
-		Content:     "先画图表并更新待办",
+		Content:     "先画图表",
 	})
 	if err != nil {
 		t.Fatalf("SendMessage: %v", err)
@@ -941,26 +917,17 @@ func TestV211_P1_2_ZeroBubbleUIBlockAndTodoSSECarryPersistedCarrierMessageID(t *
 	}
 	carrierID := msgs[0].ID
 
-	var uiMsgID, todoMsgID string
+	var uiMsgID string
 	for _, ev := range events {
-		switch ev.Event {
-		case protocol.SSEEventUIBlockAdded:
+		if ev.Event == protocol.SSEEventUIBlockAdded {
 			raw, _ := json.Marshal(ev.Data)
 			var p protocol.SSEUIBlockAddedPayload
 			_ = json.Unmarshal(raw, &p)
 			uiMsgID = p.MessageID
-		case protocol.SSEEventTodoUpdated:
-			raw, _ := json.Marshal(ev.Data)
-			var p protocol.SSETodoUpdatedPayload
-			_ = json.Unmarshal(raw, &p)
-			todoMsgID = p.MessageID
 		}
 	}
 	if uiMsgID == "" || uiMsgID != carrierID {
 		t.Fatalf("P1-2 regression: SSE ui_block_added message_id=%q, want persisted carrier %q", uiMsgID, carrierID)
-	}
-	if todoMsgID == "" || todoMsgID != carrierID {
-		t.Fatalf("P1-2 regression: SSE todo_updated message_id=%q, want persisted carrier %q", todoMsgID, carrierID)
 	}
 }
 
@@ -1215,11 +1182,10 @@ func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T)
 		}
 		switch calls.Add(1) {
 		case 1:
-			// Pre-pause artifacts: ui_chart(pre -> citation+chart), todo_write(pre), and Bubble #1.
+			// Pre-pause artifacts: ui_chart(pre -> citation+chart) and Bubble #1.
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{ID: "tc-cite-pre", Name: "ui_chart", Arguments: json.RawMessage(`{"tag":"pre"}`)},
-					{ID: "tc-todo-pre", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
 					sendMsgCall("sm-b1", "已收集初步信息，请确认写入。", ""),
 				},
 				Usage: llm.TokenUsage{InputTokens: 50, OutputTokens: 20},
@@ -1302,9 +1268,6 @@ func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T)
 	if len(b1.UIBlocks) != 1 {
 		t.Fatalf("expected Bubble #1 to retain 1 pre-pause UIBlock, got %d (%+v)", len(b1.UIBlocks), b1.UIBlocks)
 	}
-	if len(b1.TodoItems) != 1 {
-		t.Fatalf("expected Bubble #1 to retain pre-pause TodoItems, got %+v", b1.TodoItems)
-	}
 
 	// Bubble #2 MUST contain ONLY post-resume incremental artifacts (zero duplication of Bubble #1)!
 	if len(b2.Citations) != 0 {
@@ -1317,9 +1280,6 @@ func TestV211_P2_5_ApprovalResumeIncrementalArtifactsNoDuplication(t *testing.T)
 	}
 	if len(b2.UIBlocks) != 1 || b2.UIBlocks[0].BlockID == b1.UIBlocks[0].BlockID {
 		t.Fatalf("P2-5 regression: Bubble #2 must contain only 1 new UIBlock distinct from Bubble #1, got b1=%+v b2=%+v", b1.UIBlocks, b2.UIBlocks)
-	}
-	if len(b2.TodoItems) != 0 {
-		t.Fatalf("P2-5 regression: Bubble #2 duplicated unchanged pre-pause TodoItems: %+v", b2.TodoItems)
 	}
 }
 
@@ -1411,7 +1371,7 @@ func TestV2111_FinalShortCircuit_SingleStepAndHousekeepingE2E(t *testing.T) {
 		}
 	})
 
-	t.Run("parallel_housekeeping_todo_and_memory_short_circuits_with_HasMoreToolWork_false", func(t *testing.T) {
+	t.Run("parallel_housekeeping_memory_short_circuits_with_HasMoreToolWork_false", func(t *testing.T) {
 		memArgs, _ := json.Marshal(map[string]any{
 			"scope":   "global",
 			"content": "User likes dark roast coffee",
@@ -1423,9 +1383,8 @@ func TestV2111_FinalShortCircuit_SingleStepAndHousekeepingE2E(t *testing.T) {
 			if n == 1 {
 				return llm.FakeStreamStep{
 					ToolCalls: []llm.ToolCall{
-						sendMsgCallFinal("sm-hk", "记住了，你喜欢深烘咖啡，我也把清单更新好了。", true, ""),
+						sendMsgCallFinal("sm-hk", "记住了，你喜欢深烘咖啡。", true, ""),
 						{ID: "mem-hk", Name: "memory_upsert", Arguments: memArgs},
-						{ID: "todo-hk", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
 					},
 					Usage: llm.TokenUsage{InputTokens: 200, OutputTokens: 30},
 				}
@@ -1435,11 +1394,10 @@ func TestV2111_FinalShortCircuit_SingleStepAndHousekeepingE2E(t *testing.T) {
 		}
 
 		svc, st, _, _, bot1, _, _ := setupChatTest(t, fp)
-		svc.RegisterToolProvider(&p12ArtifactToolProvider{})
 		ctx := context.Background()
 		resp, err := svc.SendMessage(ctx, "user-1", bot1.ID, protocol.SendMessageRequest{
 			ClientMsgID: uuid.NewString(),
-			Content:     "记住我喜欢深烘咖啡并更新待办",
+			Content:     "记住我喜欢深烘咖啡",
 		})
 		if err != nil {
 			t.Fatalf("SendMessage: %v", err)
@@ -1463,8 +1421,8 @@ func TestV2111_FinalShortCircuit_SingleStepAndHousekeepingE2E(t *testing.T) {
 			t.Fatalf("expected HasMoreToolWork=false for candidate housekeeping short-circuit, got %+v", bubblePayload)
 		}
 		msgs, err := st.ListTurnAssistantMessages(ctx, "user-1", bot1.ID, resp.UserMessage.ID)
-		if err != nil || len(msgs) != 1 || len(msgs[0].TodoItems) != 1 || len(msgs[0].MemoryEvents) == 0 {
-			t.Fatalf("expected TodoItems and MemoryEvents persisted on bubble, got %+v err=%v", msgs, err)
+		if err != nil || len(msgs) != 1 || len(msgs[0].MemoryEvents) == 0 {
+			t.Fatalf("expected MemoryEvents persisted on bubble, got %+v err=%v", msgs, err)
 		}
 	})
 }
@@ -1486,7 +1444,7 @@ func TestV2111_FinalShortCircuit_KVCacheHistoryParityWithLegacyTwoStep(t *testin
 					return llm.FakeStreamStep{
 						ToolCalls: []llm.ToolCall{
 							sendMsgCallFinal("sm-1", "好的，我先记一下项目信息。", false, ""),
-							{ID: "todo-1", Name: "todo_write", Arguments: json.RawMessage(`{}`)},
+							{ID: "ui-1", Name: "ui_chart", Arguments: json.RawMessage(`{}`)},
 						},
 						Usage: llm.TokenUsage{InputTokens: 100, OutputTokens: 20},
 					}

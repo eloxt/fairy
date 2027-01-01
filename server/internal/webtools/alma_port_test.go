@@ -87,47 +87,81 @@ func TestWebSearch_AllowedAndBlockedDomains(t *testing.T) {
 
 func TestWebFetch_AntiBotGuidanceSPADetectionAnd120KCap(t *testing.T) {
 	ctx := context.Background()
+	setupExaSvc := func(t *testing.T, handler http.HandlerFunc) *Service {
+		t.Helper()
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		st := store.NewMemoryStore()
+		svc := NewService(st, "test-secret-key-32-bytes-minimum!", WithSearchHTTPClient(newMockExaClient(srv)))
+		if _, err := svc.UpdateConfig(ctx, protocol.UpdateWebSearchConfigRequest{
+			Enabled:  true,
+			Provider: protocol.WebSearchProviderExa,
+			APIKey:   "exa-fetch-test-key-1234",
+		}); err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		return svc
+	}
 
-	// 1. HTTP 403 / 429 actionable guidance.
-	for _, code := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(code)
-		}))
-		svc := NewService(nil, "", WithFetchHTTPClient(srv.Client()))
-		_, err := svc.Fetch(ctx, srv.URL, "", store.Model{})
-		srv.Close()
+	// 1. Exa crawl status CRAWL_HTTP_403 / CRAWL_HTTP_429 actionable guidance.
+	for _, tc := range []struct {
+		tag  string
+		code int
+	}{
+		{"CRAWL_HTTP_403", http.StatusForbidden},
+		{"CRAWL_HTTP_429", http.StatusTooManyRequests},
+	} {
+		svc := setupExaSvc(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []any{},
+				"statuses": []map[string]any{{
+					"id":     "https://docs.example.com/protected",
+					"status": "error",
+					"error":  map[string]any{"tag": tc.tag, "httpStatusCode": tc.code},
+				}},
+			})
+		})
+		_, err := svc.Fetch(ctx, "https://docs.example.com/protected", "", store.Model{})
 		if err == nil || !strings.Contains(err.Error(), "web_search") {
-			t.Fatalf("HTTP %d expected actionable web_search guidance, got err=%v", code, err)
+			t.Fatalf("%s expected actionable web_search guidance, got err=%v", tc.tag, err)
 		}
 	}
 
-	// 2. SPA empty shell (>2KB raw HTML, <80 extracted runes) includes actionable SPA notice.
-	spaHTML := "<html><head><title>App</title><script>" + strings.Repeat("var x=1;", 500) + "</script></head><body><div id='root'></div></body></html>"
-	spaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(spaHTML))
-	}))
-	defer spaSrv.Close()
-
-	svcSPA := NewService(nil, "", WithFetchHTTPClient(spaSrv.Client()))
-	spaOut, err := svcSPA.Fetch(ctx, spaSrv.URL, "", store.Model{})
+	// 2. SPA empty/short extracted text (<80 runes) includes actionable SPA notice.
+	svcSPA := setupExaSvc(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{{
+				"id":    "https://spa.example.com/app",
+				"url":   "https://spa.example.com/app",
+				"title": "App",
+				"text":  "",
+			}},
+		})
+	})
+	spaOut, err := svcSPA.Fetch(ctx, "https://spa.example.com/app", "", store.Model{})
 	if err != nil {
 		t.Fatalf("fetch SPA: %v", err)
 	}
-	if !strings.Contains(spaOut.Content, "JavaScript-rendered SPA") {
-		t.Fatalf("expected SPA guidance notice in output, got %q", spaOut.Content)
+	if !spaOut.SPADetected || !strings.Contains(spaOut.Content, "JavaScript-rendered SPA") {
+		t.Fatalf("expected SPA guidance notice in output, spa=%v content=%q", spaOut.SPADetected, spaOut.Content)
 	}
 
 	// 3. > 120,000 runes extracted text is cleanly capped at MaxFetchExtractRunes.
 	hugeText := strings.Repeat("字", MaxFetchExtractRunes+5000)
-	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte(hugeText))
-	}))
-	defer bigSrv.Close()
-
-	svcBig := NewService(nil, "", WithFetchHTTPClient(bigSrv.Client()))
-	bigOut, err := svcBig.Fetch(ctx, bigSrv.URL, "", store.Model{})
+	svcBig := setupExaSvc(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"results": []map[string]any{{
+				"id":    "https://docs.example.com/huge",
+				"url":   "https://docs.example.com/huge",
+				"title": "Huge Page",
+				"text":  hugeText,
+			}},
+		})
+	})
+	bigOut, err := svcBig.Fetch(ctx, "https://docs.example.com/huge", "", store.Model{})
 	if err != nil {
 		t.Fatalf("fetch huge text: %v", err)
 	}

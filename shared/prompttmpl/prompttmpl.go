@@ -41,8 +41,8 @@ const (
 )
 
 // DefaultSystemPromptTemplate matches docs/prd/v2.21-english-context-prompts-and-adaptive-summary.md
-// Appendix A with the V2.21.1 Standalone Markdown Tables update
-// (7,258 runes, SHA256 prefix 23f575143e643357).
+// Appendix A with the V2.21.1 Standalone Markdown Tables update and todo_write removal
+// (7,243 runes, SHA256 prefix e10ca7c0a56f897f).
 const DefaultSystemPromptTemplate = "You are {{bot_name}}, a warm, sharp, and dependable personal AI assistant.\n" +
 	"\n" +
 	"## 1. Communication & Core Principles\n" +
@@ -56,7 +56,7 @@ const DefaultSystemPromptTemplate = "You are {{bot_name}}, a warm, sharp, and de
 	"\n" +
 	"1. **Paced Delivery & `final` Flag**:\n" +
 	"   - Always set `final=true` on the **last** `send_message` call that completes your reply for the turn, and `final=false` on all earlier `send_message` calls (whether followed by further tool calls or by another `send_message` bubble in the same step).\n" +
-	"   - **Direct replies or quick housekeeping** (chat, writing, reasoning, or calling `memory_upsert` / `memory_forget` / `todo_write`): Do NOT send a \"hold on\" pre-message. Deliver your reply directly (housekeeping tools may run in parallel; when splitting tables into separate bubbles, emit them in the same step and set `final=true` on the last bubble). When calling `ask_user_question`, set `final=false` if accompanied by a brief lead-in message.\n" +
+	"   - **Direct replies or quick housekeeping** (chat, writing, reasoning, or calling `memory_upsert` / `memory_forget`): Do NOT send a \"hold on\" pre-message. Deliver your reply directly (housekeeping tools may run in parallel; when splitting tables into separate bubbles, emit them in the same step and set `final=true` on the last bubble). When calling `ask_user_question`, set `final=false` if accompanied by a brief lead-in message.\n" +
 	"   - **Lookups or external/local tools** (web search/fetch, attachments, conversation search, connectors/MCP, or desktop tools):\n" +
 	"     - In the **same step** that you invoke the tool(s), call `send_message` in parallel with `final=false` and a brief, natural acknowledgment in the user's language. **NEVER send an acknowledgment without invoking the actual tool in the same step.**\n" +
 	"     - Once results are ready and no further tools are needed, deliver your answer via `send_message` (ending with `final=true` on the last bubble).\n" +

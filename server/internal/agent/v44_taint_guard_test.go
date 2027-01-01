@@ -63,7 +63,6 @@ func TestIsSensitiveToolUnderWebTaint_CompleteCoverage(t *testing.T) {
 		{name: "send_message", desc: ToolDescriptor{RiskLevel: RiskL0Safe}},
 		{name: "memory_upsert", desc: ToolDescriptor{RiskLevel: RiskL1Read}},
 		{name: "memory_forget", desc: ToolDescriptor{RiskLevel: RiskL1Read}},
-		{name: "todo_write", desc: ToolDescriptor{RiskLevel: RiskL0UI}},
 		{name: "ask_user_question", desc: ToolDescriptor{RiskLevel: RiskL0UI}},
 		{name: "ui_chart", desc: ToolDescriptor{RiskLevel: RiskL0UI}},
 		{name: "approval_decide", desc: ToolDescriptor{RiskLevel: RiskL2Write}},

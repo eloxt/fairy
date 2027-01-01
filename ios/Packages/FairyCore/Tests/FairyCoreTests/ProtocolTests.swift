@@ -133,6 +133,82 @@ struct ProtocolTests {
         #expect(TodoListDTO(items: msg.todoItems ?? []).completedCount == 1)
     }
 
+    @Test("Legacy historical todo UIBlock and todo_items decode safely without crashing")
+    func legacyTodoHistoricalDecodeCompat() throws {
+        let json = """
+        {
+          "id": "msg_legacy_todo",
+          "bot_id": "bot_1",
+          "user_id": "usr_1",
+          "seq": 42,
+          "role": "assistant",
+          "content": "Historical reply with legacy todo metadata",
+          "status": "completed",
+          "ui_blocks": [
+            {
+              "block_id": "blk_legacy_todo",
+              "type": "todo",
+              "title": "Old Checklist"
+            },
+            {
+              "block_id": "blk_chart_keep",
+              "type": "chart",
+              "title": "Revenue",
+              "chart": {
+                "chart_type": "bar",
+                "title": "Revenue",
+                "labels": ["Q1"],
+                "series": [{ "name": "ARR", "values": [10] }]
+              }
+            }
+          ],
+          "todo_items": [
+            { "id": "t1", "title": "Legacy step", "status": "completed" }
+          ],
+          "tool_traces": [
+            { "call_id": "tc_old_todo", "tool_name": "todo_write", "succeeded": true, "duration_ms": 5 }
+          ],
+          "token_count": 42,
+          "created_at": "2026-12-30T08:00:00Z",
+          "updated_at": "2026-12-30T08:00:01Z"
+        }
+        """
+        let msg = try FairyJSON.decoder.decode(MessageDTO.self, from: Data(json.utf8))
+        #expect(msg.id == "msg_legacy_todo")
+        #expect(msg.uiBlocks?.count == 2)
+        #expect(msg.uiBlocks?.first?.type == .unknown("todo"))
+        #expect(msg.uiBlocks?.last?.type == .chart)
+        #expect(msg.todoItems?.count == 1)
+        #expect(msg.toolTraces?.first?.toolName == "todo_write")
+
+        // Historical SSE envelope with event="todo_updated" decodes cleanly without crashing.
+        let todoSSEJSON = """
+        {
+          "id": "evt_legacy_todo_1",
+          "event": "todo_updated",
+          "run_id": "run_legacy_1",
+          "timestamp": "2026-12-30T08:00:02Z",
+          "data": {
+            "items": [
+              { "id": "t1", "title": "Legacy step", "status": "completed" }
+            ]
+          }
+        }
+        """
+        let sseEnv = try FairyJSON.decoder.decode(RunSSEEnvelope.self, from: Data(todoSSEJSON.utf8))
+        #expect(sseEnv.event == .todoUpdated)
+        #expect(sseEnv.runID == "run_legacy_1")
+
+        // Historical todo_write traceSummary renders safely in both zh-Hans and en without leaking removed L10n keys.
+        if let legacyTrace = msg.toolTraces?.first {
+            let enSummary = FairyToolLocalizer.traceSummary(for: legacyTrace, locale: "en")
+            let zhSummary = FairyToolLocalizer.traceSummary(for: legacyTrace, locale: "zh-Hans")
+            #expect(!enSummary.contains("tool.title.update_todos"))
+            #expect(!zhSummary.contains("tool.title.update_todos"))
+            #expect(enSummary.contains("5") && zhSummary.contains("5"))
+        }
+    }
+
     @Test("UsageSummaryDTO decodes cost_usd_micros and formats $USD cleanly")
     func usageUSDFormatting() throws {
         let periodJSON: (Int64) -> String = { micros in

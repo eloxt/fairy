@@ -332,8 +332,8 @@ func TestV221_AC05_AC06_TopicPreheatAndCompactShareAdaptivePromptAndSanitizePoin
 	if strings.Contains(segAfterCompact.Summary, "99999999-9999-4999-8999-999999999999") {
 		t.Fatalf("hallucinated pointer UUID leaked into compacted summary:\n%s", segAfterCompact.Summary)
 	}
-	if !strings.Contains(segAfterCompact.Summary, "核对连接池最大连接数") {
-		t.Fatalf("expected unfinished todo preserved in compacted task summary:\n%s", segAfterCompact.Summary)
+	if strings.Contains(segAfterCompact.Summary, "核对连接池最大连接数") || strings.Contains(segAfterCompact.Summary, "<active_todos>") {
+		t.Fatalf("historical TodoItems must not be injected into compacted task summary:\n%s", segAfterCompact.Summary)
 	}
 
 	mu.Lock()
