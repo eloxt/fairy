@@ -1082,8 +1082,8 @@ func TestV29_E2E_PreheatDebounceCompactReuseAndZeroLatencyCarryover(t *testing.T
 	if tok := store.EstimateTokens(preheatedSeg.PreheatedSummary); tok > 300 {
 		t.Fatalf("expected PreheatedSummary <= 300 tokens, got %d", tok)
 	}
-	if !strings.Contains(preheatedSeg.PreheatedSummary, "补充灰度回滚检查单") {
-		t.Fatalf("expected active todo preserved in PreheatedSummary, got:\n%s", preheatedSeg.PreheatedSummary)
+	if strings.Contains(preheatedSeg.PreheatedSummary, "补充灰度回滚检查单") || strings.Contains(preheatedSeg.PreheatedSummary, "<active_todos>") {
+		t.Fatalf("historical TodoItems must not be injected into PreheatedSummary, got:\n%s", preheatedSeg.PreheatedSummary)
 	}
 	if !strings.Contains(preheatedSeg.PreheatedSummary, "PR-2901") {
 		t.Fatalf("expected opaque identifier PR-2901 preserved in PreheatedSummary, got:\n%s", preheatedSeg.PreheatedSummary)

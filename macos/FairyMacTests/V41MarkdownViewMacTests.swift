@@ -738,7 +738,7 @@ final class V41MarkdownViewMacTests: XCTestCase {
         mainWindow.endSheet(tableSheet)
         await settleAsyncUI(300)
 
-        // 04: Simplified Chinese + Native Rich Cards coexistence (quoted user bubble + Chinese Markdown/LaTeX/Table + Todo & Approval cards).
+        // 04: Simplified Chinese + Native Rich Cards coexistence (quoted user bubble + Chinese Markdown/LaTeX/Table + Approval card).
         session.languageCoordinator.setPreference(.zhCN)
         let zhMarkdown = """
         ## 季度架构评估与公式汇总
@@ -780,10 +780,6 @@ final class V41MarkdownViewMacTests: XCTestCase {
             role: .assistant,
             content: zhMarkdown,
             status: .completed,
-            todoItems: [
-                TodoItemDTO(id: "t1", title: "接入 MarkdownView 静态 SPM 与 3 个资源包", status: .completed),
-                TodoItemDTO(id: "t2", title: "完成 Light/Dark 公式反色与表格展开自检", status: .inProgress),
-            ],
             approvals: [
                 ToolApprovalDTO(
                     id: "appr-v41-1",

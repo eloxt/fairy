@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -134,7 +135,12 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	focus = strings.TrimSpace(focus)
 
 	// Unconditional SSRF pre-check: strictly require public http/https target URL before calling Exa.
+	// Always isolate the target rawURL check to DefaultOutboundPolicy (strict) so ModeBasic cannot
+	// leak private/loopback/internal target URLs to Exa; Exa's own upstream endpoint & client still
+	// follow the process-wide global outbound policy for transparent/custom proxies.
+	strictPolicy := ssrfguard.DefaultOutboundPolicy()
 	if _, err := ssrfguard.ValidateURL(rawURL, ssrfguard.Options{
+		Policy:                  &strictPolicy,
 		AllowPrivate:            false,
 		AllowInsecureHTTP:       true,
 		AllowFakeIPBenchmarkNet: s.ssrfAllowFakeIP,
@@ -205,9 +211,10 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 		return FetchOutput{}, fmt.Errorf("exa contents response parse error: %w", err)
 	}
 
-	errStatus := findExaContentsErrorStatus(parsed.Statuses)
+	errStatus := findExaContentsErrorStatus(parsed.Statuses, rawURL)
+	matched := selectExaContentsResult(parsed.Results, rawURL)
 
-	if len(parsed.Results) == 0 {
+	if matched == nil {
 		if errStatus != nil {
 			return FetchOutput{}, mapExaCrawlStatusError(*errStatus)
 		}
@@ -224,9 +231,9 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 		}, nil
 	}
 
-	item := parsed.Results[0]
+	item := *matched
 	text := strings.TrimSpace(item.Text)
-	if text == "" && errStatus != nil {
+	if errStatus != nil && utf8.RuneCountInString(text) < minReadableFetchRunes {
 		return FetchOutput{}, mapExaCrawlStatusError(*errStatus)
 	}
 
@@ -236,7 +243,7 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	}
 	title := cleanSingleLine(item.Title)
 	author := cleanSingleLine(item.Author)
-	publishedDate := strings.TrimSpace(item.PublishedDate)
+	publishedDate := cleanSingleLine(item.PublishedDate)
 
 	spaDetected := false
 	if utf8.RuneCountInString(text) < minReadableFetchRunes {
@@ -250,7 +257,12 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	}
 
 	if focus != "" && s.focusExtractor != nil && len([]rune(text)) > FocusThresholdRunes {
-		if extracted, fErr := s.focusExtractor(ctx, model, focus, text); fErr == nil && strings.TrimSpace(extracted) != "" {
+		extracted, fErr := s.focusExtractor(ctx, model, focus, text)
+		if fErr != nil {
+			if ctx.Err() != nil {
+				return FetchOutput{}, ctx.Err()
+			}
+		} else if strings.TrimSpace(extracted) != "" {
 			text = strings.TrimSpace(extracted)
 		}
 	}
@@ -278,23 +290,65 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	}, nil
 }
 
+var webPageTagRe = regexp.MustCompile(`(?i)<\s*/?\s*web_page\b[^>]*>`)
+
+// stripInvisibleTagChars removes zero-width and soft-hyphen formatting runes that could split
+// `<web_page>` delimiters across characters to bypass tag escaping.
+func stripInvisibleTagChars(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF', '\u00AD':
+			return -1
+		default:
+			return r
+		}
+	}, s)
+}
+
+func escapeWebPageTags(s string) string {
+	normalized := stripInvisibleTagChars(s)
+	return webPageTagRe.ReplaceAllStringFunc(normalized, func(match string) string {
+		if len(match) > 0 && match[0] == '<' {
+			return "&lt;" + match[1:]
+		}
+		return match
+	})
+}
+
+func sanitizeWebPageAttr(s string) string {
+	cleaned := cleanSingleLine(stripInvisibleTagChars(s))
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = strings.ReplaceAll(cleaned, "<", "&lt;")
+	cleaned = strings.ReplaceAll(cleaned, ">", "&gt;")
+	return cleaned
+}
+
 func formatWebPageOutput(finalURL, title, publishedDate, author, text string, extractTruncated bool) string {
+	safeURL := sanitizeWebPageAttr(finalURL)
+	safeTitleAttr := sanitizeWebPageAttr(title)
+	safePublishedAttr := sanitizeWebPageAttr(publishedDate)
+	safeAuthorAttr := sanitizeWebPageAttr(author)
+	safeTitleHeading := escapeWebPageTags(cleanSingleLine(title))
+	safeBody := escapeWebPageTags(text)
+
 	var wrapped strings.Builder
-	wrapped.WriteString(fmt.Sprintf("<web_page url=%q", finalURL))
-	if title != "" {
-		wrapped.WriteString(fmt.Sprintf(" title=%q", title))
+	wrapped.WriteString(fmt.Sprintf("<web_page url=%q", safeURL))
+	if safeTitleAttr != "" {
+		wrapped.WriteString(fmt.Sprintf(" title=%q", safeTitleAttr))
 	}
-	if publishedDate != "" {
-		wrapped.WriteString(fmt.Sprintf(" published_date=%q", publishedDate))
+	if safePublishedAttr != "" {
+		wrapped.WriteString(fmt.Sprintf(" published_date=%q", safePublishedAttr))
 	}
-	if author != "" {
-		wrapped.WriteString(fmt.Sprintf(" author=%q", author))
+	if safeAuthorAttr != "" {
+		wrapped.WriteString(fmt.Sprintf(" author=%q", safeAuthorAttr))
 	}
 	wrapped.WriteString(">\n")
-	if title != "" {
-		wrapped.WriteString("# " + title + "\n\n")
+	if safeTitleHeading != "" {
+		wrapped.WriteString("# " + safeTitleHeading + "\n\n")
 	}
-	wrapped.WriteString(text)
+	wrapped.WriteString(safeBody)
 	if extractTruncated {
 		wrapped.WriteString("\n\n[Content truncated: extracted text exceeded the 120,000-char safety limit]")
 	}
@@ -302,13 +356,45 @@ func formatWebPageOutput(finalURL, title, publishedDate, author, text string, ex
 	return wrapped.String()
 }
 
-func findExaContentsErrorStatus(statuses []exaContentsStatus) *exaContentsStatus {
-	for i := range statuses {
-		st := statuses[i]
-		if strings.EqualFold(strings.TrimSpace(st.Status), "error") {
-			return &st
+func selectExaContentsResult(results []exaContentsResult, rawURL string) *exaContentsResult {
+	if len(results) == 0 {
+		return nil
+	}
+	target := strings.TrimSpace(rawURL)
+	for i := range results {
+		if strings.EqualFold(strings.TrimSpace(results[i].ID), target) ||
+			strings.EqualFold(strings.TrimSpace(results[i].URL), target) {
+			return &results[i]
 		}
-		if st.Error != nil && (strings.TrimSpace(st.Error.Tag) != "" || st.Error.HTTPStatusCode >= 400) {
+	}
+	return &results[0]
+}
+
+func isExaContentsErrorStatus(st exaContentsStatus) bool {
+	if strings.EqualFold(strings.TrimSpace(st.Status), "error") {
+		return true
+	}
+	return st.Error != nil && (strings.TrimSpace(st.Error.Tag) != "" || st.Error.HTTPStatusCode >= 400)
+}
+
+func findExaContentsErrorStatus(statuses []exaContentsStatus, rawURL string) *exaContentsStatus {
+	target := strings.TrimSpace(rawURL)
+	matchedAny := false
+	for i := range statuses {
+		if strings.EqualFold(strings.TrimSpace(statuses[i].ID), target) {
+			matchedAny = true
+			if isExaContentsErrorStatus(statuses[i]) {
+				st := statuses[i]
+				return &st
+			}
+		}
+	}
+	if matchedAny {
+		return nil
+	}
+	for i := range statuses {
+		if isExaContentsErrorStatus(statuses[i]) {
+			st := statuses[i]
 			return &st
 		}
 	}

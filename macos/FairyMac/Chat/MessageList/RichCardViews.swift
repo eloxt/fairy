@@ -250,6 +250,22 @@ public struct MessageRichCardsStackView: View {
         self.onOpenBrowserWindow = onOpenBrowserWindow
     }
 
+    /// Returns true only when at least one UIBlock has a renderable native card view,
+    /// avoiding empty 36-44pt NSHostingView placeholders for `.unknown` or payload-less blocks.
+    public static func hasRenderableUIBlocks(_ blocks: [UIBlockDTO]?) -> Bool {
+        guard let blocks else { return false }
+        return blocks.contains { block in
+            switch block.type {
+            case .chart:
+                return block.chart != nil
+            case .widget:
+                return block.widget != nil
+            case .unknown:
+                return false
+            }
+        }
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let blocks = message.uiBlocks, !blocks.isEmpty {

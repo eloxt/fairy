@@ -608,7 +608,6 @@ func BuildStructuredCompactionTranscript(
 	var (
 		sb           strings.Builder
 		anchorCorpus strings.Builder
-		latestTodos  []protocol.TodoItemDTO
 	)
 
 	if prev := strings.TrimSpace(prevSummary); prev != "" {
@@ -624,9 +623,6 @@ func BuildStructuredCompactionTranscript(
 		for _, m := range trn.Messages {
 			if m.Role == protocol.MessageRoleSystemEvent || m.Status == protocol.MessageStatusSuperseded || m.Status == protocol.MessageStatusFailed {
 				continue
-			}
-			if len(m.TodoItems) > 0 {
-				latestTodos = m.TodoItems
 			}
 			if IsEmptyCarrierMessage(m) {
 				continue
@@ -674,12 +670,15 @@ func BuildStructuredCompactionTranscript(
 			switch cm.Role {
 			case llm.RoleAssistant:
 				for _, tc := range cm.ToolCalls {
+					if strings.EqualFold(strings.TrimSpace(tc.Name), "todo_write") {
+						continue
+					}
 					line := fmt.Sprintf("assistant_tool_call: %s(%s)", tc.Name, truncateRunes(StripAllSummaryPointers(string(tc.Arguments)), 200))
 					sb.WriteString(line + "\n")
 					anchorCorpus.WriteString(line + "\n")
 				}
 			case llm.RoleTool:
-				if cm.ToolResult != nil {
+				if cm.ToolResult != nil && !strings.EqualFold(strings.TrimSpace(cm.ToolResult.Name), "todo_write") {
 					line := fmt.Sprintf("tool_result(%s): %s", cm.ToolResult.Name, truncateRunes(StripAllSummaryPointers(cm.ToolResult.Content), 400))
 					sb.WriteString(line + "\n")
 					anchorCorpus.WriteString(line + "\n")
@@ -688,15 +687,6 @@ func BuildStructuredCompactionTranscript(
 		}
 	}
 	sb.WriteString("</dropped_turns>")
-
-	var utilTodos []summaryutil.TodoItem
-	for _, td := range latestTodos {
-		utilTodos = append(utilTodos, summaryutil.TodoItem{Status: string(td.Status), Title: td.Title})
-	}
-	if todoBlock := summaryutil.FormatActiveTodosBlock(utilTodos); todoBlock != "" {
-		sb.WriteString("\n\n")
-		sb.WriteString(todoBlock)
-	}
 
 	identifiers := summaryutil.ExtractIdentifiers(anchorCorpus.String())
 	if idBlock := summaryutil.FormatIdentifiersBlock(identifiers); idBlock != "" {
@@ -708,7 +698,6 @@ func BuildStructuredCompactionTranscript(
 		Transcript:    sb.String(),
 		AllowedMsgIDs: allowedMsgIDs,
 		AllowedAttIDs: allowedAttIDs,
-		ActiveTodos:   latestTodos,
 		Identifiers:   identifiers,
 	}
 }
@@ -874,37 +863,11 @@ func BuildDeterministicCheckpointSummaryWithMeta(
 	}
 
 	// 3. Open Threads (STRICTLY ON-DEMAND: omit section when no genuine unfinished items exist).
+	// Historical TodoItems are deprecated and no longer injected into Open Threads.
 	var pendingLines []string
-	var latestTodos []protocol.TodoItemDTO
-	if len(activeTodos) > 0 {
-		latestTodos = activeTodos
-	} else {
-		for i := len(dropped) - 1; i >= 0; i-- {
-			for j := len(dropped[i].Messages) - 1; j >= 0; j-- {
-				if len(dropped[i].Messages[j].TodoItems) > 0 {
-					latestTodos = dropped[i].Messages[j].TodoItems
-					break
-				}
-			}
-			if len(latestTodos) > 0 {
-				break
-			}
-		}
-	}
-	for _, td := range latestTodos {
-		st := strings.ToLower(strings.TrimSpace(string(td.Status)))
-		if st == "done" || st == "completed" || st == "canceled" || st == "cancelled" {
-			continue
-		}
-		if title := strings.TrimSpace(td.Title); title != "" {
-			pendingLines = append(pendingLines, fmt.Sprintf("- [%s] %s", st, truncateRunes(title, 120)))
-		}
-	}
-	if len(pendingLines) == 0 {
-		for _, prevLine := range ExtractSectionLines(prevSummary, SectionHeaderPending) {
-			if !isEmptyPlaceholderLine(prevLine) {
-				pendingLines = append(pendingLines, prevLine)
-			}
+	for _, prevLine := range ExtractSectionLines(prevSummary, SectionHeaderPending) {
+		if !isEmptyPlaceholderLine(prevLine) {
+			pendingLines = append(pendingLines, prevLine)
 		}
 	}
 

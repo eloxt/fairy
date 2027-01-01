@@ -1631,7 +1631,7 @@ func (s *Service) executeApprovalResumeRun(
 		s.recordTurnPromptTelemetry(bot.UserID, segID, prevState, compactionBudgets.TriggerTokens, false, result)
 	}
 	if tracker.sendMessageMode {
-		// V2.11 P2-5: Pre-pause ToolTraces/UIBlocks/TodoItems are already persisted on the
+		// V2.11 P2-5: Pre-pause ToolTraces/UIBlocks are already persisted on the
 		// pre-pause anchor/bubble; keep only incremental post-resume artifacts (including any
 		// post-approval receipt trace appended after PersistedToolTraceCount) so Bubble #2 does not duplicate them.
 		if cont.PersistedToolTraceCount < len(cont.ToolTraces) {

@@ -2014,7 +2014,7 @@ func (o *crossTierOpener) LaunchApp(string) error  { return nil }
 // real server/internal/app HTTP/SSE/WebSocket server:
 // 1. Real WS header-only auth + live zero-privacy capabilities_update (alias only, zero abs path)
 // 2. Real WS roundtrip for screen_capture (2560x1440 -> <=1024px JPEG), clipboard_write, open_resource
-// 3. Real SSE streaming & SQLite persistence of ui_chart, ui_widget, and todo_write
+// 3. Real SSE streaming & SQLite persistence of ui_chart and ui_widget
 // 4. Real ask_user_question pause -> desktop AnswerToolQuestion -> resumed completion
 // 5. Per-bot allow_client_tools=false isolation & Logout WS disconnect
 func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(t *testing.T) {
@@ -2264,7 +2264,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 		t.Fatalf("timeout waiting for run idle (%s)", desc)
 	}
 
-	// --- Turn 1: Real WS roundtrip + Native UI blocks + Todo persistence ---
+	// --- Turn 1: Real WS roundtrip + Native UI blocks persistence ---
 	if _, err := owner.SendMessage(ctx, bot.ID, "截屏、复制并打开文档，再画图总结", nil); err != nil {
 		t.Fatalf("SendMessage turn 1: %v", err)
 	}
@@ -2292,7 +2292,7 @@ func TestCrossTier_V24B_RealDesktopWSLocalToolsUIBlocksQuestionsAndBotIsolation(
 		t.Fatalf("expected desktop open_resource opened https://docs.eloxt.cn over real WS, got %v", openedURLs)
 	}
 
-	// Verify UIBlocks & TodoItems persisted in desktop SQLite cache.
+	// Verify UIBlocks persisted in desktop SQLite cache (and 0 TodoItems).
 	cachedMsgs, err := owner.Store.ListMessages(owner.CurrentUser.Peek().ID, bot.ID, 20)
 	if err != nil {
 		t.Fatalf("LocalStore.ListMessages: %v", err)

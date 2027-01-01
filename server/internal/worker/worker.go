@@ -862,7 +862,6 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	}
 	var transcript strings.Builder
 	var pureCorpus strings.Builder
-	var latestTodos []protocol.TodoItemDTO
 	var maxRegularSeq int64
 	allowedMsgIDs, allowedAttIDs := chatctx.ExtractValidatedPointerIDs(sanitizedCompaction)
 	loc, _ := chatctx.LoadLocationOrDefault(activeTZ)
@@ -873,9 +872,6 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		if isRegularInteractiveMessage(m) {
 			if m.Seq > maxRegularSeq {
 				maxRegularSeq = m.Seq
-			}
-			if len(m.TodoItems) > 0 {
-				latestTodos = m.TodoItems
 			}
 		}
 		if chatctx.IsEmptyCarrierMessage(m) {
@@ -980,7 +976,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 		safeSeg := seg
 		safeSeg.CompactionSummary = sanitizedCompaction
 		safeSeg.PreheatedSummary = sanitizedPreheated
-		fallback := buildDeterministicCompactSummary(safeSeg, msgs, attMap, activeTZ, latestTodos, identifiers, policy.CarryoverMaxTokens)
+		fallback := buildDeterministicCompactSummary(safeSeg, msgs, attMap, activeTZ, nil, identifiers, policy.CarryoverMaxTokens)
 		if fallback == "" {
 			return nil
 		}
@@ -1013,9 +1009,6 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 	}
 
 	userPrompt := transcript.String()
-	if todoBlock := FormatActiveTodosBlock(latestTodos); todoBlock != "" {
-		userPrompt = userPrompt + "\n" + todoBlock
-	}
 	if idBlock := FormatIdentifiersBlock(identifiers); idBlock != "" {
 		userPrompt = userPrompt + "\n" + idBlock
 	}
@@ -1046,7 +1039,7 @@ func (w *Worker) handleTopicCompact(ctx context.Context, job store.BGJob, _ time
 			"stripped_hallucinated", ptrStats.StrippedHallucinated,
 		)
 	}
-	summary = fitSummaryWithinTokenBudget(summary, latestTodos, identifiers, policy.CarryoverMaxTokens)
+	summary = fitSummaryWithinTokenBudget(summary, nil, identifiers, policy.CarryoverMaxTokens)
 	entities = mergeCompactEntities(entities, identifiers)
 
 	seg.Summary = summary

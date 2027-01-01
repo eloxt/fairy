@@ -245,9 +245,8 @@ func resolveExaSearchEndpoint(baseURL string) string {
 	}
 	lower := strings.ToLower(base)
 	if strings.HasSuffix(lower, "/search") {
-		return base
-	}
-	if strings.HasSuffix(lower, "/contents") {
+		base = strings.TrimRight(base[:len(base)-len("/search")], "/")
+	} else if strings.HasSuffix(lower, "/contents") {
 		base = strings.TrimRight(base[:len(base)-len("/contents")], "/")
 	}
 	return base + "/search"
@@ -260,9 +259,8 @@ func resolveExaContentsEndpoint(baseURL string) string {
 	}
 	lower := strings.ToLower(base)
 	if strings.HasSuffix(lower, "/contents") {
-		return base
-	}
-	if strings.HasSuffix(lower, "/search") {
+		base = strings.TrimRight(base[:len(base)-len("/contents")], "/")
+	} else if strings.HasSuffix(lower, "/search") {
 		base = strings.TrimRight(base[:len(base)-len("/search")], "/")
 	}
 	return base + "/contents"

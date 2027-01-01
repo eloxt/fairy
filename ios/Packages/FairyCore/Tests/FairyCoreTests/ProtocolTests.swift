@@ -180,6 +180,33 @@ struct ProtocolTests {
         #expect(msg.uiBlocks?.last?.type == .chart)
         #expect(msg.todoItems?.count == 1)
         #expect(msg.toolTraces?.first?.toolName == "todo_write")
+
+        // Historical SSE envelope with event="todo_updated" decodes cleanly without crashing.
+        let todoSSEJSON = """
+        {
+          "id": "evt_legacy_todo_1",
+          "event": "todo_updated",
+          "run_id": "run_legacy_1",
+          "timestamp": "2026-12-30T08:00:02Z",
+          "data": {
+            "items": [
+              { "id": "t1", "title": "Legacy step", "status": "completed" }
+            ]
+          }
+        }
+        """
+        let sseEnv = try FairyJSON.decoder.decode(RunSSEEnvelope.self, from: Data(todoSSEJSON.utf8))
+        #expect(sseEnv.event == .todoUpdated)
+        #expect(sseEnv.runID == "run_legacy_1")
+
+        // Historical todo_write traceSummary renders safely in both zh-Hans and en without leaking removed L10n keys.
+        if let legacyTrace = msg.toolTraces?.first {
+            let enSummary = FairyToolLocalizer.traceSummary(for: legacyTrace, locale: "en")
+            let zhSummary = FairyToolLocalizer.traceSummary(for: legacyTrace, locale: "zh-Hans")
+            #expect(!enSummary.contains("tool.title.update_todos"))
+            #expect(!zhSummary.contains("tool.title.update_todos"))
+            #expect(enSummary.contains("5") && zhSummary.contains("5"))
+        }
     }
 
     @Test("UsageSummaryDTO decodes cost_usd_micros and formats $USD cleanly")

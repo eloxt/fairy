@@ -444,7 +444,7 @@ public final class MessageRowView: NSView {
                 assistantBubbleView = nil
             }
 
-            let hasRichCards = !(msg.uiBlocks?.isEmpty ?? true)
+            let hasRichCards = MessageRichCardsStackView.hasRenderableUIBlocks(msg.uiBlocks)
                 || !(msg.questions?.isEmpty ?? true)
                 || !(msg.approvals?.isEmpty ?? true)
                 || !(msg.browserHandoffs?.isEmpty ?? true)

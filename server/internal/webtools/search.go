@@ -44,10 +44,6 @@ func WithSSRFAllowFakeIPBenchmarkNet(allow bool) ServiceOption {
 	return func(s *Service) { s.ssrfAllowFakeIP = allow }
 }
 
-func WithWebFetchUseProxy(useProxy bool) ServiceOption {
-	return func(s *Service) { s.webFetchUseProxy = useProxy }
-}
-
 func WithSearchHTTPClient(c *http.Client) ServiceOption {
 	return func(s *Service) { s.searchHTTPClient = c }
 }
@@ -65,7 +61,6 @@ type Service struct {
 	store            store.Store
 	secretKey        string
 	ssrfAllowFakeIP  bool
-	webFetchUseProxy bool
 	searchHTTPClient *http.Client
 	fetchHTTPClient  *http.Client
 	focusExtractor   FocusExtractorFunc

@@ -104,7 +104,7 @@ func fullClientCaps(mode protocol.ClientPermissionMode) protocol.ClientCapabilit
 		AppVersion:      "2.4.0",
 		PermissionMode:  mode,
 		AskUserQuestion: true,
-		TodoWrite:       true,
+		TodoWrite:       false,
 		UIRich:          true,
 		ScreenCapture:   true,
 		ClipboardRead:   true,
@@ -233,7 +233,7 @@ func TestV24B_E2E_AlwaysLoadedCore8_AskUserQuestion_CAS_AndFreeTextConvergence(t
 
 	events := <-openLiveSSE(t, env.server.URL, token, sendResp.RunID)
 
-	// Verify always-loaded core set <= 10 (V2.11+V2.13: 10 without web_search, 11 with web_search) and contains ask_user_question + todo_write (while client tools are deferred).
+	// Verify always-loaded core set <= 9 (without web_search/web_fetch) and contains ask_user_question while excluding removed todo_write and deferred client tools.
 	stepMu.Lock()
 	toolsCopy := append([]string(nil), firstTurnTools...)
 	stepMu.Unlock()
@@ -582,7 +582,7 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 	}
 	hasServerUITool := func(tools []string) bool {
 		for _, n := range tools {
-			if n == "ask_user_question" || n == "todo_write" {
+			if n == "ask_user_question" {
 				return true
 			}
 		}
@@ -663,7 +663,7 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 	if len(observedTools) != 5 {
 		t.Fatalf("expected 5 turns observed, got %d", len(observedTools))
 	}
-	// V2.7: ask_user_question & todo_write are server-side core tools (available in interactive turns
+	// V2.7: ask_user_question is a server-side core tool (available in interactive turns
 	// even when desktop client is offline or allow_client_tools=false, hidden only on scheduled turn 3).
 	// Local client tools stay deferred (not in step-0 core tools) and capability overview lives in user messages.
 	for i := 0; i < 5; i++ {
@@ -675,10 +675,10 @@ func TestV24B_E2E_MultiDeviceIsolation_OfflineAndScheduledDegradation_AndPerBotT
 		}
 	}
 	if !hasServerUITool(observedTools[0]) || !hasServerUITool(observedTools[1]) || !hasServerUITool(observedTools[3]) || !hasServerUITool(observedTools[4]) {
-		t.Fatalf("V2.7: interactive turns expected ask_user_question/todo_write available regardless of ClientOnline/AllowClientTools")
+		t.Fatalf("V2.7: interactive turns expected ask_user_question available regardless of ClientOnline/AllowClientTools")
 	}
 	if hasServerUITool(observedTools[2]) {
-		t.Fatalf("turn 3 (scheduled) MUST hide ask_user_question/todo_write, got %v", observedTools[2])
+		t.Fatalf("turn 3 (scheduled) MUST hide ask_user_question, got %v", observedTools[2])
 	}
 	if strings.Contains(observedLastUser[3], "已关闭") {
 		t.Fatalf("V2.16: expected no disabled client tools warning in capability overview, got: %s", observedLastUser[3])

@@ -54,7 +54,7 @@ func (m Message) ToDTO() protocol.MessageDTO {
 	var uiBlocks []protocol.UIBlockDTO
 	if len(m.UIBlocks) > 0 {
 		for _, blk := range m.UIBlocks {
-			if strings.EqualFold(string(blk.Type), "todo") {
+			if strings.EqualFold(strings.TrimSpace(string(blk.Type)), "todo") {
 				continue
 			}
 			uiBlocks = append(uiBlocks, blk)

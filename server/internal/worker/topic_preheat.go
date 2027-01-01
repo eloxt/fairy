@@ -273,16 +273,12 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		activeTZ = user.Timezone
 	}
 	var (
-		latestTodos                  []protocol.TodoItemDTO
 		lines                        = make([]string, 0, len(regularMsgs))
 		pureLines                    = make([]string, 0, len(regularMsgs))
 		allowedMsgIDs, allowedAttIDs = chatctx.ExtractValidatedPointerIDs(sanitizedCompactionSummary)
 	)
 	loc, _ := chatctx.LoadLocationOrDefault(activeTZ)
 	for _, m := range regularMsgs {
-		if len(m.TodoItems) > 0 {
-			latestTodos = m.TodoItems
-		}
 		if chatctx.IsEmptyCarrierMessage(m) {
 			continue
 		}
@@ -342,10 +338,6 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 	}
 
 	identifiers := summaryutil.ExtractIdentifiers(anchorSource.String())
-	if todoBlock := FormatActiveTodosBlock(latestTodos); todoBlock != "" {
-		promptBuilder.WriteByte('\n')
-		promptBuilder.WriteString(todoBlock)
-	}
 	if idBlock := summaryutil.FormatIdentifiersBlock(identifiers); idBlock != "" {
 		promptBuilder.WriteByte('\n')
 		promptBuilder.WriteString(idBlock)
@@ -392,7 +384,7 @@ func (w *Worker) handleTopicPreheat(ctx context.Context, job store.BGJob, now ti
 		)
 	}
 
-	finalSummary := fitSummaryWithinTokenBudget(parsedSummary, latestTodos, identifiers, policy.CarryoverMaxTokens)
+	finalSummary := fitSummaryWithinTokenBudget(parsedSummary, nil, identifiers, policy.CarryoverMaxTokens)
 	if finalSummary == "" {
 		return nil
 	}
@@ -586,20 +578,19 @@ func truncateRunes(text string, maxRunes int) string {
 	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
 }
 
-// fitSummaryWithinTokenBudget preserves unfinished <active_todos> and critical <identifiers>
-// while strictly enforcing store.EstimateTokens(result) <= maxTokens.
-func fitSummaryWithinTokenBudget(body string, todos []protocol.TodoItemDTO, identifiers []string, maxTokens int) string {
+// fitSummaryWithinTokenBudget preserves critical <identifiers> while strictly enforcing
+// store.EstimateTokens(result) <= maxTokens. Historical todos are ignored after todo removal.
+func fitSummaryWithinTokenBudget(body string, _ []protocol.TodoItemDTO, identifiers []string, maxTokens int) string {
 	if maxTokens <= 0 {
 		maxTokens = store.DefaultIdleTopicRoutingPolicy().CarryoverMaxTokens
 	}
 	body = strings.TrimSpace(body)
-	withAnchors := EnsureActiveTodosInSummary(body, todos)
-	withAnchors = EnsureIdentifiersInSummary(withAnchors, identifiers)
+	withAnchors := EnsureIdentifiersInSummary(body, identifiers)
 	if store.EstimateTokens(withAnchors) <= maxTokens {
 		return withAnchors
 	}
 
-	// Reserve budget for anchor tails so unfinished todos & key handles survive body trimming.
+	// Reserve budget for identifier tails so key handles survive body trimming.
 	tailOnly := strings.TrimSpace(strings.TrimPrefix(withAnchors, body))
 	tailTokens := store.EstimateTokens(tailOnly)
 	maxTailBudget := maxTokens / 2
@@ -612,34 +603,29 @@ func fitSummaryWithinTokenBudget(body string, todos []protocol.TodoItemDTO, iden
 	}
 
 	trimmedBody := truncateToTokens(body, bodyBudget)
-	rebuilt := EnsureActiveTodosInSummary(trimmedBody, todos)
-	rebuilt = EnsureIdentifiersInSummary(rebuilt, identifiers)
+	rebuilt := EnsureIdentifiersInSummary(trimmedBody, identifiers)
 	if store.EstimateTokens(rebuilt) <= maxTokens {
 		return rebuilt
 	}
 
-	// If identifiers pushed over the hard cap, prioritize todos first and keep as many identifiers as fit.
-	withTodos := EnsureActiveTodosInSummary(trimmedBody, todos)
-	if store.EstimateTokens(withTodos) > maxTokens {
-		return truncateToTokens(withTodos, maxTokens)
-	}
+	// Keep as many identifiers as fit within the hard token cap.
 	if len(identifiers) > 0 {
 		keptIDs := make([]string, 0, len(identifiers))
 		for _, id := range identifiers {
-			if id == "" || strings.Contains(withTodos, id) {
+			if id == "" || strings.Contains(trimmedBody, id) {
 				continue
 			}
-			candidate := EnsureIdentifiersInSummary(withTodos, append(keptIDs, id))
+			candidate := EnsureIdentifiersInSummary(trimmedBody, append(keptIDs, id))
 			if store.EstimateTokens(candidate) > maxTokens {
 				break
 			}
 			keptIDs = append(keptIDs, id)
 		}
 		if len(keptIDs) > 0 {
-			return EnsureIdentifiersInSummary(withTodos, keptIDs)
+			return EnsureIdentifiersInSummary(trimmedBody, keptIDs)
 		}
 	}
-	return truncateToTokens(withTodos, maxTokens)
+	return truncateToTokens(trimmedBody, maxTokens)
 }
 
 func mergeCompactEntities(base []string, identifiers []string) []string {
@@ -675,7 +661,7 @@ func mergeCompactEntities(base []string, identifiers []string) []string {
 // handleTopicCompact following strict priority:
 //  1. seg.PreheatedSummary
 //  2. seg.CompactionSummary
-//  3. Pure-Go rule summary from stripped recent regular turns + active_todos + identifiers
+//  3. Pure-Go rule summary from stripped recent regular turns + identifiers
 //
 // The output is always bounded to <= maxTokens (default 300).
 func buildDeterministicCompactSummary(
@@ -683,7 +669,7 @@ func buildDeterministicCompactSummary(
 	msgs []store.Message,
 	attMap map[string][]store.Attachment,
 	activeTZ string,
-	latestTodos []protocol.TodoItemDTO,
+	_ []protocol.TodoItemDTO,
 	identifiers []string,
 	maxTokens int,
 ) string {
@@ -691,11 +677,11 @@ func buildDeterministicCompactSummary(
 		maxTokens = store.DefaultIdleTopicRoutingPolicy().CarryoverMaxTokens
 	}
 	if pre := strings.TrimSpace(seg.PreheatedSummary); pre != "" {
-		return fitSummaryWithinTokenBudget(pre, latestTodos, identifiers, maxTokens)
+		return fitSummaryWithinTokenBudget(pre, nil, identifiers, maxTokens)
 	}
 	if comp := strings.TrimSpace(seg.CompactionSummary); comp != "" {
 		compact := chatctx.CompressCheckpointToCompactFourLines(comp, maxTokens)
-		return fitSummaryWithinTokenBudget(compact, latestTodos, identifiers, maxTokens)
+		return fitSummaryWithinTokenBudget(compact, nil, identifiers, maxTokens)
 	}
 
 	candidates := make([]store.Message, 0, len(msgs))
@@ -715,5 +701,5 @@ func buildDeterministicCompactSummary(
 	if len(candidates) > 6 {
 		candidates = candidates[len(candidates)-6:]
 	}
-	return chatctx.BuildDeterministicFourLineSummary(candidates, attMap, activeTZ, latestTodos, identifiers, maxTokens)
+	return chatctx.BuildDeterministicFourLineSummary(candidates, attMap, activeTZ, nil, identifiers, maxTokens)
 }

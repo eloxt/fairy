@@ -143,7 +143,7 @@ func TestV214_DeterministicCheckpointAndFourLineAndLegacyCompat(t *testing.T) {
 		SectionHeaderPending,
 		SectionHeaderEntities,
 		"强制 CGO_ENABLED=0 且禁止改 desktop/",
-		"补齐 12 条 AC 验收单测",
+		"完成单测。",
 		"[att:att-yaml-1 | design.pdf]",
 		"[msg:msg-u3 |",
 		"/etc/fairy/prod.yaml",
@@ -152,8 +152,10 @@ func TestV214_DeterministicCheckpointAndFourLineAndLegacyCompat(t *testing.T) {
 			t.Fatalf("deterministic checkpoint summary missing %q:\n%s", want, cp)
 		}
 	}
-	if strings.Contains(cp, "已完成迁移文件") {
-		t.Fatalf("completed todo should not appear in pending section:\n%s", cp)
+	for _, forbidden := range []string{"补齐 12 条 AC 验收单测", "已完成迁移文件"} {
+		if strings.Contains(cp, forbidden) {
+			t.Fatalf("deprecated TodoItem %q must not be injected into pending section:\n%s", forbidden, cp)
+		}
 	}
 
 	// Compress structured checkpoint to <= 300-token adaptive natural English brief.
@@ -234,8 +236,11 @@ func TestV214_EmptyCarrierFilteredAndMultiBubblePreserved(t *testing.T) {
 	if !strings.Contains(built.Transcript, "第一条气泡") || !strings.Contains(built.Transcript, "第二条气泡") {
 		t.Fatalf("expected all visible multi-bubble replies in transcript:\n%s", built.Transcript)
 	}
-	if len(built.ActiveTodos) != 1 || built.ActiveTodos[0].Title != "核对 Valkey noeviction 参数" {
-		t.Fatalf("expected TodoItems on carrier preserved, got %+v", built.ActiveTodos)
+	if len(built.ActiveTodos) != 0 {
+		t.Fatalf("historical TodoItems must not be collected into ActiveTodos, got %+v", built.ActiveTodos)
+	}
+	if strings.Contains(built.Transcript, "<active_todos>") || strings.Contains(built.Transcript, "核对 Valkey noeviction 参数") {
+		t.Fatalf("historical TodoItems must not be injected into compaction transcript:\n%s", built.Transcript)
 	}
 
 	// Sanitizer must strip hallucinated pointer to empty carrier while keeping visible bubble pointers.
@@ -245,14 +250,14 @@ func TestV214_EmptyCarrierFilteredAndMultiBubblePreserved(t *testing.T) {
 		t.Fatalf("expected empty carrier pointer stripped and both bubble pointers kept: stats=%+v out=%q", stats, sanitized)
 	}
 
-	// Deterministic checkpoint & 4-line summaries must also never point to empty carrier rows.
+	// Deterministic checkpoint & 4-line summaries must also never point to empty carrier rows or inject historical todos.
 	cp := BuildDeterministicCheckpointSummaryWithMeta("", turns, nil, "Asia/Shanghai", built.ActiveTodos, 600)
-	if strings.Contains(cp, a1Carrier.ID) {
-		t.Fatalf("deterministic checkpoint summary pointed to empty carrier:\n%s", cp)
+	if strings.Contains(cp, a1Carrier.ID) || strings.Contains(cp, "核对 Valkey noeviction 参数") {
+		t.Fatalf("deterministic checkpoint summary leaked empty carrier or historical todo:\n%s", cp)
 	}
 	four := BuildDeterministicFourLineSummary([]store.Message{u1, a1Carrier, a1Bubble1, a1Bubble2}, nil, "Asia/Shanghai", built.ActiveTodos, nil, 300)
-	if strings.Contains(four, a1Carrier.ID) {
-		t.Fatalf("deterministic 4-line summary pointed to empty carrier:\n%s", four)
+	if strings.Contains(four, a1Carrier.ID) || strings.Contains(four, "核对 Valkey noeviction 参数") {
+		t.Fatalf("deterministic 4-line summary leaked empty carrier or historical todo:\n%s", four)
 	}
 }
 

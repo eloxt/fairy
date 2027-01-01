@@ -453,7 +453,7 @@ func (t *turnBubbleTracker) collectTurnBubbleDTOs(ctx context.Context) []protoco
 }
 
 // finalizeDanglingCarrier ensures any carrier row lazily created before the first bubble is never
-// left stuck in streaming: if it holds only transient UIBlocks/TodoItems/ToolTraces (no approval
+// left stuck in streaming: if it holds only transient UIBlocks/ToolTraces (no approval
 // or question cards) and a real bubble was delivered, those artifacts are migrated onto lastBubble
 // and the redundant carrier row is deleted; otherwise if it holds cards it becomes completed, and
 // if completely empty it is deleted.

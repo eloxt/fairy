@@ -123,8 +123,11 @@ func TestActiveTodosPreservationInTopicCompact(t *testing.T) {
 		t.Fatalf("handleTopicCompact: %v", err)
 	}
 
-	if len(captured.Messages) == 0 || !strings.Contains(captured.Messages[0].Content, "<active_todos>") {
-		t.Fatalf("expected <active_todos> injected into compaction prompt")
+	if len(captured.Messages) == 0 {
+		t.Fatalf("expected compaction prompt message")
+	}
+	if strings.Contains(captured.Messages[0].Content, "<active_todos>") || strings.Contains(captured.Messages[0].Content, "验证数据库连接池") || strings.Contains(captured.Messages[0].Content, "补充灰度发布文档") {
+		t.Fatalf("historical TodoItems must NOT be injected into compaction prompt, got:\n%s", captured.Messages[0].Content)
 	}
 	if !strings.Contains(captured.SystemPrefix, "handover brief") {
 		t.Fatalf("expected adaptive handover brief instructions in compaction system prompt")
@@ -134,10 +137,9 @@ func TestActiveTodosPreservationInTopicCompact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTopicSegmentByID: %v", err)
 	}
-	if !strings.Contains(updated.Summary, "验证数据库连接池") || !strings.Contains(updated.Summary, "补充灰度发布文档") {
-		t.Fatalf("expected unfinished todos preserved in compacted summary, got:\n%s", updated.Summary)
-	}
-	if strings.Contains(updated.Summary, "已完成初始化") {
-		t.Fatalf("completed todo should not be force-appended to compacted summary")
+	for _, forbidden := range []string{"<active_todos>", "验证数据库连接池", "补充灰度发布文档", "已完成初始化"} {
+		if strings.Contains(updated.Summary, forbidden) {
+			t.Fatalf("historical todo %q must not be injected into compacted summary, got:\n%s", forbidden, updated.Summary)
+		}
 	}
 }
