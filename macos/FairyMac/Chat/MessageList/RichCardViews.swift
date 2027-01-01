@@ -549,13 +549,30 @@ public struct UIChartCardView: View {
         return "\(label) — \(values)"
     }
 
-    private static func color(for tone: ChartSemanticTone?, fallbackIndex: Int) -> Color {
+    /// Muted monochrome & low-saturation semantic chart palette (strictly 0 system-blue RGB values).
+    internal static func color(for tone: ChartSemanticTone?, fallbackIndex: Int) -> Color {
+        let slate = Color(nsColor: NSColor(name: nil) { app in
+            FairyTheme.isDarkAppearance(app)
+                ? NSColor(srgbRed: 0.56, green: 0.56, blue: 0.56, alpha: 1.0)
+                : NSColor(srgbRed: 0.42, green: 0.42, blue: 0.42, alpha: 1.0)
+        })
+        let plum = Color(nsColor: NSColor(name: nil) { app in
+            FairyTheme.isDarkAppearance(app)
+                ? NSColor(srgbRed: 0.68, green: 0.54, blue: 0.64, alpha: 1.0)
+                : NSColor(srgbRed: 0.49, green: 0.36, blue: 0.46, alpha: 1.0)
+        })
+        let sage = Color(nsColor: NSColor(name: nil) { app in
+            FairyTheme.isDarkAppearance(app)
+                ? NSColor(srgbRed: 0.46, green: 0.66, blue: 0.58, alpha: 1.0)
+                : NSColor(srgbRed: 0.25, green: 0.48, blue: 0.42, alpha: 1.0)
+        })
         let palette: [Color] = [
-            FairyTheme.semanticSuccess,
             FairyTheme.inkPrimary,
+            FairyTheme.semanticSuccess,
             FairyTheme.semanticWarning,
-            Color.purple,
-            Color.teal,
+            slate,
+            sage,
+            plum,
             FairyTheme.semanticDanger,
         ]
         guard let tone else {
@@ -563,10 +580,10 @@ public struct UIChartCardView: View {
         }
         switch tone {
         case .emerald: return FairyTheme.semanticSuccess
-        case .cobalt: return Color.indigo
+        case .cobalt: return slate
         case .amber: return FairyTheme.semanticWarning
-        case .violet: return Color.purple
-        case .cyan: return Color.teal
+        case .violet: return plum
+        case .cyan: return sage
         case .rose: return FairyTheme.semanticDanger
         }
     }

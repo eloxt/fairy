@@ -119,22 +119,10 @@ public struct BrowserHandoffCardView: View {
                         guard !isSubmitting else { return }
                         onOpenBrowserWindow()
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "macwindow")
-                                .font(.system(size: 11, weight: .medium))
-                            Text(l10n.localized("browser.handoff.action.open_window"))
-                                .font(FairyTheme.Typography.caption12Medium)
-                        }
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
-                        .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                        )
+                        Label(l10n.localized("browser.handoff.action.open_window"), systemImage: "macwindow")
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isSubmitting)
                 }
 
@@ -145,22 +133,12 @@ public struct BrowserHandoffCardView: View {
 
                 Spacer(minLength: 4)
 
-                Button {
+                Button(l10n.localized("browser.handoff.action.cancel")) {
                     guard !isSubmitting else { return }
                     onCancel()
-                } label: {
-                    Text(l10n.localized("browser.handoff.action.cancel"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 26)
-                        .background(Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
                 .disabled(isSubmitting)
 
                 Button {
@@ -168,25 +146,18 @@ public struct BrowserHandoffCardView: View {
                     onResume()
                 } label: {
                     Text(l10n.localized("browser.handoff.action.resume"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(
-                            isSubmitting ? FairyTheme.disabledButtonForeground : FairyTheme.accentText
-                        )
-                        .padding(.horizontal, 12)
-                        .frame(height: 26)
-                        .background(
-                            isSubmitting ? FairyTheme.disabledButtonBackground : FairyTheme.accentPrimary,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(isSubmitting ? FairyTheme.disabledButtonBackground : FairyTheme.accentPrimary)
+                .controlSize(.small)
                 .disabled(isSubmitting)
             }
         }
-        .padding(12)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(14)
+        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
     }

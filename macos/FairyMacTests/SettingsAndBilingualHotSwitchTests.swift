@@ -25,7 +25,7 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
         XCTAssertEqual(SettingsTab.allCases, [.general, .account, .memory, .usage, .permissions])
         XCTAssertEqual(SettingsTab.allCases.count, 5, "Settings must have strictly 5 tabs (zero Connections/Admin tabs)")
         XCTAssertEqual(SettingsWindowController.windowWidth, 560)
-        XCTAssertEqual(SettingsWindowController.minContentHeight, 320)
+        XCTAssertEqual(SettingsWindowController.minContentHeight, 340)
         XCTAssertEqual(SettingsWindowController.maxContentHeight, 680)
 
         let suite = "com.eloxt.fairy.tests.settings.\(UUID().uuidString)"

@@ -194,14 +194,18 @@ public final class QuickChatPanel: NSPanel {
     }
 }
 
-/// Root background view for `QuickChatPanel` using `NSVisualEffectView(.hudWindow, .behindWindow)`
-/// and automatically degrading to a solid elevated surface when `Reduce Transparency` is enabled.
+/// Root background view for `QuickChatPanel`:
+/// - macOS 26+ (non-ReduceTransparency): native `NSGlassEffectView` hosting the SwiftUI content
+/// - macOS 14–15: `NSVisualEffectView(.hudWindow, .behindWindow)` + `0.5pt hairlineDefault` fallback border
+/// - Reduce Transparency: solid `surfaceElevatedNS` + `0.5pt hairlineDefault` fallback border.
 @MainActor
 public final class QuickChatGlassContainerView: NSView {
     public let visualEffectView = NSVisualEffectView()
     public private(set) var isUsingSolidFallback: Bool = false
+    public private(set) var isUsingLiquidGlass: Bool = false
 
     private let solidFallbackView = NSView()
+    private var glassEffectView: NSView?
     private var hostedView: NSView?
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
@@ -236,6 +240,15 @@ public final class QuickChatGlassContainerView: NSView {
             solidFallbackView.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: bounds)
+            glass.cornerRadius = QuickChatLayoutCalculator.cornerRadius
+            glass.style = .regular
+            glass.autoresizingMask = [.width, .height]
+            addSubview(glass)
+            self.glassEffectView = glass
+        }
+
         refreshMaterialAndBorder()
 
         accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -260,17 +273,21 @@ public final class QuickChatGlassContainerView: NSView {
         }
     }
 
+    public override func layout() {
+        super.layout()
+        glassEffectView?.frame = bounds
+        if let hosted = hostedView, let glass = glassEffectView, !glass.isHidden {
+            hosted.frame = glass.bounds
+        }
+    }
+
     public func setHostedContentView(_ view: NSView) {
+        if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView, glass.contentView === hostedView {
+            glass.contentView = nil
+        }
         hostedView?.removeFromSuperview()
         hostedView = view
-        view.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(view)
-        NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: trailingAnchor),
-            view.topAnchor.constraint(equalTo: topAnchor),
-            view.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        refreshMaterialAndBorder()
     }
 
     public override func viewDidChangeEffectiveAppearance() {
@@ -281,13 +298,53 @@ public final class QuickChatGlassContainerView: NSView {
     public func refreshMaterialAndBorder(reduceTransparencyOverride: Bool? = nil) {
         let reduceTransparency = reduceTransparencyOverride ?? FairyAccessibility.shouldReduceTransparency
         isUsingSolidFallback = reduceTransparency
-        visualEffectView.isHidden = reduceTransparency
-        solidFallbackView.isHidden = !reduceTransparency
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             solidFallbackView.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
+
+            if #available(macOS 26.0, *), !reduceTransparency, let glass = glassEffectView as? NSGlassEffectView {
+                isUsingLiquidGlass = true
+                visualEffectView.isHidden = true
+                visualEffectView.state = .inactive
+                solidFallbackView.isHidden = true
+                glass.isHidden = false
+                glass.cornerRadius = QuickChatLayoutCalculator.cornerRadius
+                glass.tintColor = nil
+                if let view = hostedView, glass.contentView !== view {
+                    view.removeFromSuperview()
+                    view.translatesAutoresizingMaskIntoConstraints = true
+                    view.autoresizingMask = [.width, .height]
+                    view.frame = glass.bounds
+                    glass.contentView = view
+                }
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+            } else {
+                isUsingLiquidGlass = false
+                if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                    if glass.contentView === hostedView {
+                        glass.contentView = nil
+                    }
+                    glass.isHidden = true
+                }
+                visualEffectView.isHidden = reduceTransparency
+                visualEffectView.state = reduceTransparency ? .inactive : .active
+                solidFallbackView.isHidden = !reduceTransparency
+
+                if let view = hostedView, view.superview !== self {
+                    view.translatesAutoresizingMaskIntoConstraints = false
+                    addSubview(view)
+                    NSLayoutConstraint.activate([
+                        view.leadingAnchor.constraint(equalTo: leadingAnchor),
+                        view.trailingAnchor.constraint(equalTo: trailingAnchor),
+                        view.topAnchor.constraint(equalTo: topAnchor),
+                        view.bottomAnchor.constraint(equalTo: bottomAnchor),
+                    ])
+                }
+
+                layer?.borderWidth = FairyTheme.hairlineWidth
+                layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+            }
         }
     }
 }

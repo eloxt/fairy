@@ -38,6 +38,7 @@ public final class InChatFindBarController: NSViewController {
     public var onDismiss: (() -> Void)?
 
     private var hostingController: NSHostingController<InChatFindCapsuleView>?
+    private var containerView: InChatFindContainerView?
     private var visibilityGeneration: UInt64 = 0
 
     public init(session: AppSessionController) {
@@ -63,9 +64,11 @@ public final class InChatFindBarController: NSViewController {
         host.sizingOptions = []
         host.safeAreaRegions = []
         self.hostingController = host
-        self.view = host.view
-        self.view.wantsLayer = true
-        self.view.isHidden = true
+
+        let container = InChatFindContainerView(hostedView: host.view)
+        container.isHidden = true
+        self.containerView = container
+        self.view = container
     }
 
     public func present() {
@@ -184,93 +187,167 @@ private struct InChatFindCapsuleView: View {
             Button(action: onPrevious) {
                 Image(systemName: "chevron.up")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(FairyTheme.inkSecondary)
-                    .frame(width: 22, height: 22)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 11, isCircular: true))
             .disabled(state.matchedRowKeys.isEmpty)
 
             Button(action: onNext) {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(FairyTheme.inkSecondary)
-                    .frame(width: 22, height: 22)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 11, isCircular: true))
             .disabled(state.matchedRowKeys.isEmpty)
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(FairyTheme.inkSecondary)
-                    .frame(width: 22, height: 22)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 11, isCircular: true))
             .keyboardShortcut(.escape, modifiers: [])
         }
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
-        .modifier(InChatFindSurfaceChromeModifier())
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }
 }
 
-/// Applies native Liquid Glass (`NSGlassEffectView`, r17) without redundant `clipShape` or outer shadow
-/// on macOS 26+ (preserving glass edge highlights and avoiding double shadows), while keeping
-/// rounded clip + ambient shadow on macOS 14/15 `.hudWindow` and Reduce Transparency solid fallback.
-private struct InChatFindSurfaceChromeModifier: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+/// AppKit container formally hosting the In-Chat Find capsule inside `NSGlassEffectView.contentView`
+/// on macOS 26+ (preserving native refraction and edge highlights), with `.hudWindow` on macOS 14–15
+/// and solid `surfaceElevatedNS` + `0.5pt` hairline border under Reduce Transparency.
+@MainActor
+private final class InChatFindContainerView: NSView {
+    private let hostedView: NSView
+    private let solidSurfaceView = NSView()
+    private let effectView = NSVisualEffectView()
+    private var glassEffectView: NSView?
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
-    func body(content: Content) -> some View {
-        if !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
-            if #available(macOS 26.0, *) {
-                content
-                    .background(InChatFindLiquidGlassRepresentable())
-            } else {
-                content
-                    .background(InChatFindHUDVisualEffectRepresentable())
-                    .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-                    .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
+    init(hostedView: NSView) {
+        self.hostedView = hostedView
+        super.init(frame: NSRect(x: 0, y: 0, width: 320, height: 34))
+        wantsLayer = true
+        layer?.cornerRadius = 17
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = false
+
+        solidSurfaceView.wantsLayer = true
+        solidSurfaceView.layer?.cornerRadius = 17
+        solidSurfaceView.layer?.cornerCurve = .continuous
+        solidSurfaceView.layer?.masksToBounds = true
+        solidSurfaceView.autoresizingMask = [.width, .height]
+        addSubview(solidSurfaceView)
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .withinWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 17
+        effectView.layer?.cornerCurve = .continuous
+        effectView.layer?.masksToBounds = true
+        effectView.autoresizingMask = [.width, .height]
+        solidSurfaceView.addSubview(effectView)
+
+        hostedView.autoresizingMask = [.width, .height]
+        solidSurfaceView.addSubview(hostedView)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = 17
+            glass.style = .regular
+            glass.autoresizingMask = [.width, .height]
+            solidSurfaceView.addSubview(glass)
+            self.glassEffectView = glass
+        }
+
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyChrome()
             }
-        } else {
-            content
-                .background(FairyTheme.surfaceElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-                .shadow(color: Color.black.opacity(0.09), radius: 10, x: 0, y: 3)
+        }
+
+        applyChrome()
+    }
+
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
     }
-}
 
-@available(macOS 26.0, *)
-private struct InChatFindLiquidGlassRepresentable: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSGlassEffectView {
-        let view = NSGlassEffectView()
-        view.cornerRadius = 17
-        view.style = .regular
-        view.contentView = NSView()
-        return view
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
-    func updateNSView(_ nsView: NSGlassEffectView, context: Context) {
-        nsView.cornerRadius = 17
-        nsView.style = .regular
-    }
-}
-
-private struct InChatFindHUDVisualEffectRepresentable: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .hudWindow
-        view.blendingMode = .withinWindow
-        view.state = .active
-        return view
+    override func layout() {
+        super.layout()
+        solidSurfaceView.frame = bounds
+        effectView.frame = solidSurfaceView.bounds
+        glassEffectView?.frame = solidSurfaceView.bounds
+        if let glass = glassEffectView, !glass.isHidden {
+            hostedView.frame = glass.bounds
+        } else {
+            hostedView.frame = solidSurfaceView.bounds
+        }
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = .hudWindow
-        nsView.blendingMode = .withinWindow
-        nsView.state = .active
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyChrome()
+    }
+
+    private func applyChrome() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let reduceTrans = FairyAccessibility.shouldReduceTransparency
+            let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+
+            if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
+                effectView.isHidden = true
+                effectView.state = .inactive
+                glass.isHidden = false
+                glass.cornerRadius = 17
+                glass.tintColor = nil
+                if glass.contentView !== hostedView {
+                    hostedView.removeFromSuperview()
+                    hostedView.frame = glass.bounds
+                    glass.contentView = hostedView
+                }
+                solidSurfaceView.layer?.backgroundColor = NSColor.clear.cgColor
+                solidSurfaceView.layer?.borderWidth = 0
+                solidSurfaceView.layer?.borderColor = nil
+                self.shadow = nil
+            } else {
+                if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                    if glass.contentView === hostedView {
+                        glass.contentView = nil
+                    }
+                    glass.isHidden = true
+                }
+                if hostedView.superview !== solidSurfaceView {
+                    hostedView.frame = solidSurfaceView.bounds
+                    solidSurfaceView.addSubview(hostedView)
+                }
+                effectView.isHidden = reduceTrans
+                effectView.state = reduceTrans ? .inactive : .active
+                solidSurfaceView.layer?.backgroundColor = reduceTrans
+                    ? FairyTheme.surfaceElevatedNS.cgColor
+                    : NSColor.clear.cgColor
+                solidSurfaceView.layer?.borderWidth = FairyTheme.hairlineWidth
+                solidSurfaceView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.09)
+                shadow.shadowBlurRadius = 10
+                shadow.shadowOffset = NSSize(width: 0, height: -3)
+                self.shadow = shadow
+            }
+            needsLayout = true
+        }
     }
 }
 

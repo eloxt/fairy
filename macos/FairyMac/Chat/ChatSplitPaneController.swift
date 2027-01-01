@@ -25,6 +25,7 @@ public final class ChatSplitPaneController: NSViewController {
     public var onToggleInspector: (() -> Void)?
 
     private let topScrollFadeView = TopScrollFadeView()
+    private let emptyWelcomeView = EmptyChatWelcomeContainerView()
     private let titlebarDragView = FloatingTitlebarDragView()
     private let botCapsuleView = FloatingBotCapsuleView()
     private let scrollToBottomButton = ScrollToBottomFloatingButton()
@@ -35,6 +36,7 @@ public final class ChatSplitPaneController: NSViewController {
     var botCapsuleSolidSurfaceForTesting: NSView { botCapsuleView.solidSurfaceViewForTesting }
     var botCapsuleContentHostForTesting: NSView { botCapsuleView.contentHostForTesting }
     var botCapsuleHasEmptySafeAreaRegionsForTesting: Bool { botCapsuleView.hasEmptySafeAreaRegionsForTesting }
+    var isEmptyWelcomeVisibleForTesting: Bool { !emptyWelcomeView.isHidden }
 
     private var observedBotID: String?
     private var lastAppliedRevision: UInt64 = UInt64.max
@@ -87,6 +89,10 @@ public final class ChatSplitPaneController: NSViewController {
         messageScrollController.view.frame = root.bounds
         messageScrollController.view.autoresizingMask = [.width, .height]
         root.addSubview(messageScrollController.view)
+
+        // 1.25 Restrained centered welcome anchor for empty conversations (pass-through hitTest; hidden once messages exist).
+        emptyWelcomeView.isHidden = true
+        root.addSubview(emptyWelcomeView)
 
         // 1.5 Soft top gradient fade mask fallback (ONLY on macOS 14/15 or Reduce Transparency;
         // macOS 26+ uses native Liquid Glass scroll edge effect).
@@ -383,6 +389,14 @@ public final class ChatSplitPaneController: NSViewController {
                     resetScrollToBottom: botChanged
                 )
             }
+            let showEmptyWelcome = thread.hasLoadedInitial
+                && thread.keyedMessages.isEmpty
+                && !thread.isStreaming
+            emptyWelcomeView.configure(
+                bot: bot,
+                subtitle: session.languageCoordinator.localized("chat.empty.subtitle"),
+                visible: showEmptyWelcome
+            )
             composerView.updateState(
                 draft: thread.draftText,
                 quotedMessage: thread.quotedMessage,
@@ -392,6 +406,7 @@ public final class ChatSplitPaneController: NSViewController {
                 botName: bot.name
             )
         } else {
+            emptyWelcomeView.configure(bot: nil, subtitle: "", visible: false)
             messageScrollController.applySnapshot(
                 bot: nil,
                 messages: [],
@@ -487,6 +502,12 @@ public final class ChatSplitPaneController: NSViewController {
         let compH = composerView.currentTotalHeight
         composerView.frame = NSRect(x: 0, y: max(56, h - compH), width: w, height: compH)
 
+        // Centered empty-conversation welcome anchor between top 56pt chrome and bottom Composer.
+        let welcomeTop: CGFloat = 56
+        let welcomeBottom = composerView.frame.minY
+        let welcomeH = max(0, welcomeBottom - welcomeTop)
+        emptyWelcomeView.frame = NSRect(x: 0, y: welcomeTop, width: w, height: welcomeH)
+
         // Floating 36x36pt scroll-to-bottom button centered 12pt above Composer.
         let btnSize: CGFloat = 36
         let btnY = max(60, composerView.frame.minY - 12 - btnSize)
@@ -580,7 +601,98 @@ private final class FloatingTitlebarDragView: NSView {
     }
 }
 
-/// UI&UX V2.1 top centered `34pt` floating Bot capsule (`y = 9pt`, `centerY = 26.0pt`):
+/// Pass-through centered welcome anchor rendered over an empty conversation canvas:
+/// `54pt` 3D avatar + assistant name (`heading17`) + one localized subtitle line (`caption12`).
+@MainActor
+private final class EmptyChatWelcomeContainerView: NSView {
+    private var hosting: NSHostingView<EmptyChatWelcomeContentView>?
+    private var lastBotID: String?
+    private var lastBotName: String?
+    private var lastShape: BotAvatarShape?
+    private var lastColor: BotAvatarColorID?
+    private var lastSubtitle: String?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    func configure(bot: BotDTO?, subtitle: String, visible: Bool) {
+        guard visible, let bot else {
+            isHidden = true
+            return
+        }
+        isHidden = false
+        let shape = bot.normalizedShape
+        let color = bot.normalizedColor
+        if lastBotID == bot.id,
+           lastBotName == bot.name,
+           lastShape == shape,
+           lastColor == color,
+           lastSubtitle == subtitle,
+           hosting != nil {
+            return
+        }
+        lastBotID = bot.id
+        lastBotName = bot.name
+        lastShape = shape
+        lastColor = color
+        lastSubtitle = subtitle
+
+        let root = EmptyChatWelcomeContentView(
+            botName: bot.name,
+            shape: shape,
+            color: color,
+            subtitle: subtitle
+        )
+        if let hosting {
+            hosting.rootView = root
+        } else {
+            let host = NSHostingView(rootView: root)
+            host.safeAreaRegions = []
+            host.autoresizingMask = [.width, .height]
+            host.frame = bounds
+            addSubview(host)
+            self.hosting = host
+        }
+    }
+}
+
+private struct EmptyChatWelcomeContentView: View {
+    let botName: String
+    let shape: BotAvatarShape
+    let color: BotAvatarColorID
+    let subtitle: String
+
+    var body: some View {
+        VStack(spacing: 10) {
+            BotAvatarMacView(
+                shape: shape,
+                color: color,
+                slot: .custom(size: 54, restPose: .center, hoverRadius: 0, interactiveHover: false)
+            )
+            .frame(width: 54, height: 54)
+
+            Text(botName)
+                .font(FairyTheme.Typography.heading17)
+                .foregroundStyle(FairyTheme.inkPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Text(subtitle)
+                .font(FairyTheme.Typography.caption12)
+                .foregroundStyle(FairyTheme.inkMuted)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .frame(maxWidth: 320)
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+        .allowsHitTesting(false)
+        .fairyNativeAccentGuard()
+    }
+}
+
+/// UI&UX V2.2 top centered `34pt` floating Bot capsule (`y = 9pt`, `centerY = 26.0pt`):
 /// - macOS 26+: native `NSGlassEffectView(cornerRadius: 17)` (macOS 27 `effectIsInteractive = true`),
 ///   zero opaque `0.84-0.86` backing plate, zero hard border, spring press micro-scale `0.97`
 /// - macOS 14/15: `NSVisualEffectView(.hudWindow)` + soft ambient shadow
@@ -593,8 +705,12 @@ private final class FloatingBotCapsuleView: NSView {
     private let solidSurfaceView = NSView()
     private let effectView = NSVisualEffectView()
     private var glassEffectView: NSView?
-    private let contentHost = NSHostingView(rootView: CapsulePillContent(bot: nil, fallbackTitle: "Fairy"))
+    private let contentHost = NSHostingView(rootView: CapsulePillContent(bot: nil, fallbackTitle: "Fairy", isHovered: false))
     private var cachedWidth: CGFloat = 144
+    private var currentBot: BotDTO?
+    private var currentFallbackTitle: String = "Fairy"
+    private var isHovered: Bool = false
+    private var hoverTrackingArea: NSTrackingArea?
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     var contentHostForTesting: NSView { contentHost }
@@ -683,6 +799,35 @@ private final class FloatingBotCapsuleView: NSView {
         }
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+        contentHost.rootView = CapsulePillContent(bot: currentBot, fallbackTitle: currentFallbackTitle, isHovered: true)
+        applyChrome()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+        contentHost.rootView = CapsulePillContent(bot: currentBot, fallbackTitle: currentFallbackTitle, isHovered: false)
+        applyChrome()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyChrome()
@@ -734,11 +879,20 @@ private final class FloatingBotCapsuleView: NSView {
     }
 
     func configure(bot: BotDTO?, fallbackTitle: String) {
-        contentHost.rootView = CapsulePillContent(bot: bot, fallbackTitle: fallbackTitle)
+        currentBot = bot
+        currentFallbackTitle = fallbackTitle
+        contentHost.rootView = CapsulePillContent(bot: bot, fallbackTitle: fallbackTitle, isHovered: isHovered)
         let title = bot?.name ?? fallbackTitle
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13.5, weight: .semibold)]
-        let textW = ceil((title as NSString).size(withAttributes: attrs).width)
-        cachedWidth = min(320, max(118, textW + 58))
+        let measuredTextW = ceil((title as NSString).boundingRect(
+            with: NSSize(width: 400, height: 34),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        ).width)
+        let avatarAllowance: CGFloat = bot != nil ? (BotAvatarMacSlot.topCapsule.dipSize + 8) : 0
+        let horizontalPadding: CGFloat = 24
+        let chevronAllowance: CGFloat = 14
+        cachedWidth = min(320, max(118, ceil(avatarAllowance + measuredTextW + horizontalPadding + chevronAllowance)))
         applyChrome()
     }
 
@@ -773,9 +927,11 @@ private final class FloatingBotCapsuleView: NSView {
                 }
                 effectView.isHidden = reduceTrans
                 effectView.state = reduceTrans ? .inactive : .active
-                solidSurfaceView.layer?.backgroundColor = reduceTrans
-                    ? FairyTheme.surfaceElevatedNS.cgColor
-                    : NSColor.clear.cgColor
+                solidSurfaceView.layer?.backgroundColor = (
+                    reduceTrans
+                        ? (isHovered ? FairyTheme.modalWellNS : FairyTheme.surfaceElevatedNS)
+                        : (isHovered ? FairyTheme.inkFillHoverNS : NSColor.clear)
+                ).cgColor
                 solidSurfaceView.layer?.borderWidth = 0
                 solidSurfaceView.layer?.borderColor = nil
 
@@ -793,6 +949,7 @@ private final class FloatingBotCapsuleView: NSView {
 private struct CapsulePillContent: View {
     let bot: BotDTO?
     let fallbackTitle: String
+    let isHovered: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -808,11 +965,54 @@ private struct CapsulePillContent: View {
                 .foregroundStyle(FairyTheme.inkPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(isHovered ? FairyTheme.inkSecondary : FairyTheme.inkMuted.opacity(0.65))
         }
         .padding(.horizontal, 12)
         .frame(height: 34, alignment: .center)
         .ignoresSafeArea()
         .fairyNativeAccentGuard()
+    }
+}
+
+/// Interactive AppKit circular button with hover & press callbacks for `ScrollToBottomFloatingButton`.
+@MainActor
+private final class FloatingScrollIconButton: NSButton {
+    var onHoverChanged: ((Bool) -> Void)?
+    var onPressedChanged: ((Bool) -> Void)?
+    private var trackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onPressedChanged?(true)
+        super.mouseDown(with: event)
+        onPressedChanged?(false)
     }
 }
 
@@ -825,9 +1025,11 @@ private final class ScrollToBottomFloatingButton: NSView {
 
     private let effectView = NSVisualEffectView()
     private var glassEffectView: NSView?
-    private let button = NSButton()
+    private let button = FloatingScrollIconButton()
     private let badgeLabel = NSTextField(labelWithString: "")
     private var targetVisible: Bool = false
+    private var isHovered: Bool = false
+    private var isPressedState: Bool = false
     private var visibilityGeneration: UInt64 = 0
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
@@ -856,22 +1058,39 @@ private final class ScrollToBottomFloatingButton: NSView {
             self.glassEffectView = glass
         }
 
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
         button.isBordered = false
         button.wantsLayer = true
         button.layer?.cornerRadius = 18
         button.layer?.borderWidth = 0
         button.layer?.borderColor = nil
-        button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)
-        button.contentTintColor = FairyTheme.inkPrimaryNS
+        button.imagePosition = .imageOnly
+        (button.cell as? NSButtonCell)?.highlightsBy = []
+        button.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfig)
+        button.contentTintColor = FairyTheme.inkSecondaryNS
         button.target = self
         button.action = #selector(handleClick)
         button.frame = NSRect(x: 0, y: 0, width: 36, height: 36)
+        button.onHoverChanged = { [weak self] hovered in
+            self?.isHovered = hovered
+            self?.applyColors()
+        }
+        button.onPressedChanged = { [weak self] pressed in
+            guard let self else { return }
+            self.isPressedState = pressed
+            self.applyColors()
+            if !FairyAccessibility.shouldReduceMotion, let layer = self.layer {
+                layer.transform = pressed ? self.centeredScaleTransform(0.95) : CATransform3DIdentity
+            }
+        }
         addSubview(button)
 
         badgeLabel.isHidden = true
         badgeLabel.wantsLayer = true
-        badgeLabel.layer?.cornerRadius = 8
+        badgeLabel.layer?.cornerRadius = 9
         badgeLabel.layer?.masksToBounds = true
+        badgeLabel.layer?.borderWidth = 1.5
         badgeLabel.alignment = .center
         badgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
         addSubview(badgeLabel)
@@ -986,8 +1205,8 @@ private final class ScrollToBottomFloatingButton: NSView {
         badgeLabel.isHidden = false
         badgeLabel.stringValue = count > 99 ? "99+" : "\(count)"
         badgeLabel.sizeToFit()
-        let w = max(16, ceil(badgeLabel.frame.width) + 8)
-        badgeLabel.frame = NSRect(x: 36 - w + 4, y: 24, width: w, height: 16)
+        let w = max(18, ceil(badgeLabel.frame.width) + 10)
+        badgeLabel.frame = NSRect(x: 36 - w + 4, y: 22, width: w, height: 18)
     }
 
     private func applyColors() {
@@ -995,8 +1214,9 @@ private final class ScrollToBottomFloatingButton: NSView {
             let reduceTrans = FairyAccessibility.shouldReduceTransparency
             let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
 
-            button.contentTintColor = FairyTheme.inkPrimaryNS
+            button.contentTintColor = (isHovered || isPressedState) ? FairyTheme.inkPrimaryNS : FairyTheme.inkSecondaryNS
             badgeLabel.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
+            badgeLabel.layer?.borderColor = FairyTheme.surfaceCanvasNS.cgColor
             badgeLabel.textColor = FairyTheme.accentTextNS
 
             if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
@@ -1010,7 +1230,11 @@ private final class ScrollToBottomFloatingButton: NSView {
                     button.frame = glass.bounds
                     glass.contentView = button
                 }
-                button.layer?.backgroundColor = NSColor.clear.cgColor
+                button.layer?.backgroundColor = (
+                    isPressedState
+                        ? FairyTheme.inkFillPressedNS
+                        : (isHovered ? FairyTheme.inkFillHoverNS : NSColor.clear)
+                ).cgColor
                 button.layer?.borderWidth = 0
                 button.layer?.borderColor = nil
                 self.shadow = nil
@@ -1028,9 +1252,11 @@ private final class ScrollToBottomFloatingButton: NSView {
                 effectView.isHidden = reduceTrans
                 effectView.state = reduceTrans ? .inactive : .active
                 button.layer?.backgroundColor = (
-                    reduceTrans
-                        ? FairyTheme.surfaceElevatedNS
-                        : NSColor.clear
+                    isPressedState
+                        ? FairyTheme.inkFillPressedNS
+                        : (isHovered
+                            ? FairyTheme.inkFillHoverNS
+                            : (reduceTrans ? FairyTheme.surfaceElevatedNS : NSColor.clear))
                 ).cgColor
                 button.layer?.borderWidth = 0
                 button.layer?.borderColor = nil

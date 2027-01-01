@@ -85,7 +85,7 @@ public struct UsageSettingsView: View {
 
     /// Pure bar width calculation: strictly `0pt` when `shareRatio <= 0` (zero phantom dot at 0%),
     /// clamping positive ratios smoothly within `[2, trackWidth]`.
-    public static func barFillWidth(forShareRatio shareRatio: Double, trackWidth: CGFloat) -> CGFloat {
+    nonisolated public static func barFillWidth(forShareRatio shareRatio: Double, trackWidth: CGFloat) -> CGFloat {
         guard trackWidth > 0, shareRatio > 0 else { return 0 }
         let clampedRatio = min(1.0, shareRatio)
         return min(trackWidth, max(2.0, trackWidth * clampedRatio))

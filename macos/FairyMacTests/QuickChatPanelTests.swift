@@ -231,10 +231,16 @@ final class QuickChatPanelTests: XCTestCase {
 
         panel.glassContainerView.refreshMaterialAndBorder(reduceTransparencyOverride: false)
         XCTAssertFalse(panel.glassContainerView.isUsingSolidFallback)
-        XCTAssertFalse(panel.glassContainerView.visualEffectView.isHidden)
+        if #available(macOS 26.0, *) {
+            XCTAssertTrue(panel.glassContainerView.isUsingLiquidGlass)
+            XCTAssertTrue(panel.glassContainerView.visualEffectView.isHidden)
+        } else {
+            XCTAssertFalse(panel.glassContainerView.visualEffectView.isHidden)
+        }
 
         panel.glassContainerView.refreshMaterialAndBorder(reduceTransparencyOverride: true)
         XCTAssertTrue(panel.glassContainerView.isUsingSolidFallback)
+        XCTAssertFalse(panel.glassContainerView.isUsingLiquidGlass)
         XCTAssertTrue(panel.glassContainerView.visualEffectView.isHidden)
     }
 

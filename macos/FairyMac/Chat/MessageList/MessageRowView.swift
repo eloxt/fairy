@@ -619,6 +619,7 @@ private final class UserBubbleMacView: NSView {
     private let l10n: LanguageCoordinator
     private let container = FlippedNSView()
     private var textView: StaticSelectableTextView?
+    private var quoteBarView: NSView?
     private var quoteLabel: NSTextField?
     private var currentMessage: MessageDTO?
     private var colorID: BotAvatarColorID = .graphite
@@ -677,7 +678,10 @@ private final class UserBubbleMacView: NSView {
         lastLayoutMaxWidth = maxWidth
 
         textView?.removeFromSuperview()
+        quoteBarView?.removeFromSuperview()
+        quoteBarView = nil
         quoteLabel?.removeFromSuperview()
+        quoteLabel = nil
 
         let padH: CGFloat = 14
         let padV: CGFloat = 10
@@ -688,19 +692,31 @@ private final class UserBubbleMacView: NSView {
         let fg = FairyTheme.userBubbleForegroundNS(for: colorID)
 
         if let quote = message.replyToPreview, !quote.snippet.isEmpty {
-            let ql = NSTextField(labelWithString: "“\(quote.snippet)”")
-            ql.font = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+            let bar = NSView()
+            bar.wantsLayer = true
+            bar.layer?.cornerRadius = 1
+            bar.layer?.backgroundColor = fg.withAlphaComponent(0.38).cgColor
+            container.addSubview(bar)
+            quoteBarView = bar
+
+            let ql = NSTextField(labelWithString: quote.snippet)
+            ql.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             ql.textColor = fg.withAlphaComponent(0.78)
             ql.lineBreakMode = .byTruncatingTail
             ql.maximumNumberOfLines = 1
-            ql.frame = NSRect(x: padH, y: cursorY, width: innerMax, height: 16)
             ql.sizeToFit()
-            let qw = min(innerMax, ceil(ql.frame.width))
-            ql.frame = NSRect(x: padH, y: cursorY, width: qw, height: 16)
+
+            let barW: CGFloat = 2
+            let barGap: CGFloat = 7
+            let maxLabelW = max(40, innerMax - barW - barGap)
+            let qw = min(maxLabelW, ceil(ql.frame.width))
+            let quoteH: CGFloat = 16
+            bar.frame = NSRect(x: padH, y: cursorY + 1, width: barW, height: quoteH - 2)
+            ql.frame = NSRect(x: padH + barW + barGap, y: cursorY, width: qw, height: quoteH)
             container.addSubview(ql)
             quoteLabel = ql
-            usedW = max(usedW, qw)
-            cursorY += 20
+            usedW = max(usedW, barW + barGap + qw)
+            cursorY += quoteH + 8
         }
 
         let paragraph = NSMutableParagraphStyle()
@@ -732,6 +748,110 @@ private final class UserBubbleMacView: NSView {
     private func applyColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             container.layer?.backgroundColor = FairyTheme.userBubbleBackgroundNS(for: colorID).cgColor
+            let fg = FairyTheme.userBubbleForegroundNS(for: colorID)
+            quoteBarView?.layer?.backgroundColor = fg.withAlphaComponent(0.38).cgColor
+            quoteLabel?.textColor = fg.withAlphaComponent(0.78)
+        }
+    }
+}
+
+/// Interactive AppKit icon button for `HoverActionBarView` with `inkFillHoverNS` / `inkFillPressedNS`
+/// pill background and subtle pressed micro-scale honoring Reduce Motion.
+@MainActor
+private final class HoverActionIconButton: NSButton {
+    var usesSemanticSuccessTint: Bool = false {
+        didSet { applyVisualState() }
+    }
+
+    private var isHovered: Bool = false
+    private var isPressedState: Bool = false
+    private var trackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 5
+        layer?.cornerCurve = .continuous
+        imagePosition = .imageOnly
+        (cell as? NSButtonCell)?.highlightsBy = []
+        applyVisualState()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyVisualState()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        isHovered = true
+        applyVisualState()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        isHovered = false
+        applyVisualState()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressedState = true
+        applyVisualState()
+        applyPressScale(pressed: true)
+        super.mouseDown(with: event)
+        isPressedState = false
+        applyVisualState()
+        applyPressScale(pressed: false)
+    }
+
+    func applyVisualState() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if usesSemanticSuccessTint {
+                contentTintColor = FairyTheme.semanticSuccessNS
+            } else {
+                contentTintColor = (isHovered || isPressedState) ? FairyTheme.inkPrimaryNS : FairyTheme.inkSecondaryNS
+            }
+            if isPressedState {
+                layer?.backgroundColor = FairyTheme.inkFillPressedNS.cgColor
+            } else if isHovered {
+                layer?.backgroundColor = FairyTheme.inkFillHoverNS.cgColor
+            } else {
+                layer?.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+    }
+
+    private func applyPressScale(pressed: Bool) {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        if pressed {
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+            t = CATransform3DScale(t, 0.95, 0.95, 1.0)
+            t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+            layer.transform = t
+        } else {
+            layer.transform = CATransform3DIdentity
         }
     }
 }
@@ -739,11 +859,12 @@ private final class UserBubbleMacView: NSView {
 /// UI&UX Q4 external hover action bar (`Quote / Copy`, ZERO hover timestamp, `1.2s` semantic green check on copy).
 @MainActor
 private final class HoverActionBarView: NSView {
-    static let fixedSize = CGSize(width: 56, height: 26)
+    static let fixedSize = CGSize(width: 56, height: 28)
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
 
     private let l10n: LanguageCoordinator
-    private let quoteButton = NSButton()
-    private let copyButton = NSButton()
+    private let quoteButton = HoverActionIconButton(frame: NSRect(x: 3, y: 2, width: 24, height: 24))
+    private let copyButton = HoverActionIconButton(frame: NSRect(x: 29, y: 2, width: 24, height: 24))
     private let onQuote: () -> Void
     private let onCopy: () -> Void
     private var copyFeedbackTask: Task<Void, Never>?
@@ -764,23 +885,20 @@ private final class HoverActionBarView: NSView {
         self.onCopy = onCopy
         super.init(frame: NSRect(origin: .zero, size: Self.fixedSize))
         wantsLayer = true
-        layer?.cornerRadius = 7
+        layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
+        layer?.borderWidth = FairyTheme.hairlineWidth
+        layer?.masksToBounds = false
 
-        quoteButton.isBordered = false
-        quoteButton.contentTintColor = FairyTheme.inkSecondaryNS
         quoteButton.target = self
         quoteButton.action = #selector(handleQuote)
-        quoteButton.frame = NSRect(x: 2, y: 1, width: 24, height: 24)
         addSubview(quoteButton)
 
-        copyButton.isBordered = false
-        copyButton.contentTintColor = FairyTheme.inkSecondaryNS
         copyButton.target = self
         copyButton.action = #selector(handleCopy)
-        copyButton.frame = NSRect(x: 28, y: 1, width: 24, height: 24)
         addSubview(copyButton)
 
+        applyPlateAppearance()
         refreshLocalizationIfNeeded(force: true)
     }
 
@@ -789,18 +907,40 @@ private final class HoverActionBarView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyPlateAppearance()
+    }
+
+    private func applyPlateAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+            layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
+            layer?.borderColor = FairyTheme.hairlineSubtleNS.cgColor
+            let dropShadow = NSShadow()
+            dropShadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.28 : 0.08)
+            dropShadow.shadowBlurRadius = isDark ? 8 : 6
+            dropShadow.shadowOffset = NSSize(width: 0, height: -1)
+            self.shadow = dropShadow
+            quoteButton.applyVisualState()
+            copyButton.applyVisualState()
+        }
+    }
+
     func refreshLocalizationIfNeeded(force: Bool = false) {
         guard force || lastLanguageRevision != l10n.revision else { return }
         lastLanguageRevision = l10n.revision
 
         let quoteTitle = l10n.localized("chat.action.quote")
-        quoteButton.image = NSImage(systemSymbolName: "arrowshape.turn.up.left", accessibilityDescription: quoteTitle)
+        quoteButton.image = NSImage(systemSymbolName: "arrowshape.turn.up.left", accessibilityDescription: quoteTitle)?
+            .withSymbolConfiguration(Self.symbolConfig)
         quoteButton.toolTip = quoteTitle
         quoteButton.setAccessibilityLabel(quoteTitle)
 
         let copyTitle = l10n.localized("chat.action.copy")
         let copySymbol = isShowingCopyFeedback ? "checkmark" : "doc.on.doc"
-        copyButton.image = NSImage(systemSymbolName: copySymbol, accessibilityDescription: copyTitle)
+        copyButton.image = NSImage(systemSymbolName: copySymbol, accessibilityDescription: copyTitle)?
+            .withSymbolConfiguration(Self.symbolConfig)
         copyButton.toolTip = copyTitle
         copyButton.setAccessibilityLabel(copyTitle)
     }
@@ -813,8 +953,9 @@ private final class HoverActionBarView: NSView {
         onCopy()
         isShowingCopyFeedback = true
         let copyTitle = l10n.localized("chat.action.copy")
-        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: copyTitle)
-        copyButton.contentTintColor = FairyTheme.semanticSuccessNS
+        copyButton.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: copyTitle)?
+            .withSymbolConfiguration(Self.symbolConfig)
+        copyButton.usesSemanticSuccessTint = true
 
         if !FairyAccessibility.shouldReduceMotion, window != nil {
             copyButton.wantsLayer = true
@@ -834,10 +975,11 @@ private final class HoverActionBarView: NSView {
             guard let self, !Task.isCancelled else { return }
             self.isShowingCopyFeedback = false
             let restoredCopyTitle = self.l10n.localized("chat.action.copy")
-            self.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: restoredCopyTitle)
+            self.copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: restoredCopyTitle)?
+                .withSymbolConfiguration(Self.symbolConfig)
             self.copyButton.toolTip = restoredCopyTitle
             self.copyButton.setAccessibilityLabel(restoredCopyTitle)
-            self.copyButton.contentTintColor = FairyTheme.inkSecondaryNS
+            self.copyButton.usesSemanticSuccessTint = false
         }
     }
 }

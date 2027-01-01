@@ -12,7 +12,7 @@ public enum BrowserHandoffBarMode: Sendable, Equatable {
 // MARK: - SwiftUI 28pt Floating Bar View
 
 /// Lightweight 28pt Monochrome pill bar floating over the managed browser session.
-/// Zero system blue; adheres strictly to HIG V2.0 Monochrome tokens.
+/// Zero system blue; adheres strictly to HIG V2.2 Monochrome tokens + macOS 26+ Liquid Glass.
 public struct BrowserHandoffBarView: View {
     public let mode: BrowserHandoffBarMode
     public let l10n: LanguageCoordinator
@@ -21,6 +21,7 @@ public struct BrowserHandoffBarView: View {
     public let onCancel: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     public init(
         mode: BrowserHandoffBarMode,
@@ -37,16 +38,22 @@ public struct BrowserHandoffBarView: View {
     }
 
     public var body: some View {
-        let isDark = colorScheme == .dark
+        pillContent
+            .padding(.horizontal, 12)
+            .frame(height: 28)
+            .modifier(BrowserHandoffBarSurfaceModifier(isDark: colorScheme == .dark, reduceTransparency: reduceTransparency))
+            .fairyNativeAccentGuard()
+    }
 
+    private var pillContent: some View {
         HStack(spacing: 10) {
             Circle()
-                .fill(statusIndicatorColor(isDark: isDark))
+                .fill(statusIndicatorColor)
                 .frame(width: 7, height: 7)
 
             Text(statusText)
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(isDark ? Color(white: 0.94) : Color(white: 0.12))
+                .foregroundStyle(FairyTheme.inkPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
 
@@ -54,57 +61,20 @@ public struct BrowserHandoffBarView: View {
 
             switch mode {
             case .controlling:
-                Button(action: onTakeOver) {
-                    Text(l10n.localized("browser.bar.take_over"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isDark ? Color(white: 0.95) : Color(white: 0.10))
-                        .padding(.horizontal, 10)
-                        .frame(height: 20)
-                        .background(
-                            Capsule()
-                                .fill(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.08))
-                        )
-                }
-                .buttonStyle(.plain)
+                Button(l10n.localized("browser.bar.take_over"), action: onTakeOver)
+                    .buttonStyle(BrowserHandoffPillButtonStyle(variant: .secondary))
 
             case .waitingHuman:
-                Button(action: onCancel) {
-                    Text(l10n.localized("browser.bar.cancel"))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(isDark ? Color(white: 0.72) : Color(white: 0.36))
-                        .padding(.horizontal, 8)
-                        .frame(height: 20)
-                }
-                .buttonStyle(.plain)
+                Button(l10n.localized("browser.bar.cancel"), action: onCancel)
+                    .buttonStyle(BrowserHandoffPillButtonStyle(variant: .subtle))
 
-                Button(action: onResume) {
-                    Text(l10n.localized("browser.bar.done_continue"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isDark ? Color(white: 0.08) : Color.white)
-                        .padding(.horizontal, 10)
-                        .frame(height: 20)
-                        .background(
-                            Capsule()
-                                .fill(isDark ? Color(white: 0.95) : Color(white: 0.10))
-                        )
-                }
-                .buttonStyle(.plain)
+                Button(l10n.localized("browser.bar.done_continue"), action: onResume)
+                    .buttonStyle(BrowserHandoffPillButtonStyle(variant: .prominent))
             }
         }
-        .padding(.horizontal, 12)
-        .frame(height: 28)
-        .background(
-            Capsule()
-                .fill(isDark ? Color(white: 0.14) : Color(white: 0.98))
-                .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.12), radius: 8, y: 2)
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
-        )
     }
 
-    private func statusIndicatorColor(isDark: Bool) -> Color {
+    private var statusIndicatorColor: Color {
         switch mode {
         case .controlling:
             return FairyTheme.semanticSuccess
@@ -133,13 +103,107 @@ public struct BrowserHandoffBarView: View {
 
 // MARK: - Non-Activating 28pt Floating NSPanel Controller
 
+private struct BrowserHandoffBarSurfaceModifier: ViewModifier {
+    let isDark: Bool
+    let reduceTransparency: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *), !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            content
+                .glassEffect(.regular, in: Capsule())
+        } else {
+            content
+                .background(
+                    Capsule()
+                        .fill(FairyTheme.surfaceElevated)
+                        .shadow(color: Color.black.opacity(isDark ? 0.36 : 0.12), radius: 8, y: 2)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                )
+        }
+    }
+}
+
+private struct BrowserHandoffPillButtonStyle: ButtonStyle {
+    enum Variant {
+        case prominent
+        case secondary
+        case subtle
+    }
+
+    let variant: Variant
+
+    @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isPressed = configuration.isPressed
+        let fg: Color = {
+            switch variant {
+            case .prominent:
+                return FairyTheme.accentText
+            case .secondary:
+                return FairyTheme.inkPrimary
+            case .subtle:
+                return (isHovered || isPressed) ? FairyTheme.inkPrimary : FairyTheme.inkSecondary
+            }
+        }()
+        let bg: Color = {
+            switch variant {
+            case .prominent:
+                return isPressed
+                    ? FairyTheme.accentPrimary.opacity(0.78)
+                    : (isHovered ? FairyTheme.accentPrimary.opacity(0.88) : FairyTheme.accentPrimary)
+            case .secondary:
+                return isPressed
+                    ? FairyTheme.inkFillPressed
+                    : (isHovered ? FairyTheme.inkFillSelected : FairyTheme.inkFillHover)
+            case .subtle:
+                return isPressed
+                    ? FairyTheme.inkFillPressed
+                    : (isHovered ? FairyTheme.inkFillHover : Color.clear)
+            }
+        }()
+
+        return configuration.label
+            .font(.system(size: 11, weight: variant == .subtle ? .medium : .semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, variant == .subtle ? 8 : 10)
+            .frame(height: 20)
+            .background(bg, in: Capsule())
+            .contentShape(Capsule())
+            .scaleEffect(isPressed && !reduceMotion ? 0.96 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
+            .onHover { isHovered = $0 }
+    }
+}
+
+private struct BrowserHandoffPanelContainerView: View {
+    let barView: BrowserHandoffBarView
+
+    var body: some View {
+        barView
+            .frame(width: BrowserHandoffBarController.pillWidth, height: BrowserHandoffBarController.pillHeight)
+            .padding(.horizontal, BrowserHandoffBarController.shadowPaddingH)
+            .padding(.vertical, BrowserHandoffBarController.shadowPaddingV)
+    }
+}
+
 /// Manages the lightweight 28pt floating takeover bar (`NSPanel`) positioned at the top center
 /// of the active screen without stealing focus from the browser window.
 @MainActor
 public final class BrowserHandoffBarController {
+    static let pillWidth: CGFloat = 500
+    static let pillHeight: CGFloat = 28
+    static let shadowPaddingH: CGFloat = 14
+    static let shadowPaddingV: CGFloat = 12
+
     private let l10n: LanguageCoordinator
     private var panel: NSPanel?
-    private var hostingView: NSHostingView<BrowserHandoffBarView>?
+    private var hostingView: NSHostingView<BrowserHandoffPanelContainerView>?
     private var currentMode: BrowserHandoffBarMode?
     private nonisolated(unsafe) var screenParametersObserver: NSObjectProtocol?
 
@@ -163,19 +227,22 @@ public final class BrowserHandoffBarController {
 
     public func show(mode: BrowserHandoffBarMode) {
         currentMode = mode
-        let view = makeView(for: mode)
+        let wrapped = BrowserHandoffPanelContainerView(barView: makeView(for: mode))
         installScreenParametersObserverIfNeeded()
 
         if let existingPanel = panel, let existingHost = hostingView {
-            existingHost.rootView = view
+            existingHost.rootView = wrapped
             repositionPanel(existingPanel)
             existingPanel.orderFront(nil)
             return
         }
 
-        let barSize = NSSize(width: 500, height: 28)
+        let panelSize = NSSize(
+            width: Self.pillWidth + Self.shadowPaddingH * 2,
+            height: Self.pillHeight + Self.shadowPaddingV * 2
+        )
         let newPanel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: barSize),
+            contentRect: NSRect(origin: .zero, size: panelSize),
             styleMask: [.nonactivatingPanel, .borderless],
             backing: .buffered,
             defer: false
@@ -189,8 +256,8 @@ public final class BrowserHandoffBarController {
         newPanel.becomesKeyOnlyIfNeeded = true
         newPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let host = NSHostingView(rootView: view)
-        host.frame = NSRect(origin: .zero, size: barSize)
+        let host = NSHostingView(rootView: wrapped)
+        host.frame = NSRect(origin: .zero, size: panelSize)
         newPanel.contentView = host
 
         repositionPanel(newPanel)
@@ -232,7 +299,8 @@ public final class BrowserHandoffBarController {
         let visible = screen.visibleFrame
         let barSize = targetPanel.frame.size
         let x = visible.midX - (barSize.width / 2.0)
-        let y = visible.maxY - barSize.height - 10.0
+        // Offset by shadowPaddingV so the visible 28pt pill sits 10pt below visible.maxY with full unclipped shadow.
+        let y = visible.maxY - Self.pillHeight - 10.0 - Self.shadowPaddingV
         targetPanel.setFrameOrigin(NSPoint(x: x, y: y))
     }
 

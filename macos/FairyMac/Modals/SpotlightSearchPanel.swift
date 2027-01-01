@@ -347,6 +347,7 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
 
     private let effectView = NSVisualEffectView()
     private let solidFallbackView = NSView()
+    private var glassEffectView: NSView?
     private let hostingController: NSHostingController<SpotlightPanelRootView>
     private weak var searchTextField: NSTextField?
     private var lastHostFrame: CGRect?
@@ -430,6 +431,15 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         effectView.autoresizingMask = [.width, .height]
         effectView.frame = container.bounds
         container.addSubview(effectView)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: container.bounds)
+            glass.cornerRadius = SpotlightPanelLayout.cornerRadius
+            glass.style = .regular
+            glass.autoresizingMask = [.width, .height]
+            container.addSubview(glass)
+            self.glassEffectView = glass
+        }
 
         hostingController.view.autoresizingMask = [.width, .height]
         hostingController.view.frame = container.bounds
@@ -566,13 +576,40 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         guard let contentView = window?.contentView else { return }
         contentView.effectiveAppearance.performAsCurrentDrawingAppearance {
             let reduceTrans = FairyAccessibility.shouldReduceTransparency
-            effectView.isHidden = reduceTrans
-            effectView.state = reduceTrans ? .inactive : .active
-            solidFallbackView.layer?.backgroundColor = reduceTrans
-                ? FairyTheme.surfaceElevatedNS.cgColor
-                : NSColor.clear.cgColor
-            contentView.layer?.borderWidth = 0
-            contentView.layer?.borderColor = nil
+
+            if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
+                effectView.isHidden = true
+                effectView.state = .inactive
+                solidFallbackView.layer?.backgroundColor = NSColor.clear.cgColor
+                glass.isHidden = false
+                glass.cornerRadius = SpotlightPanelLayout.cornerRadius
+                glass.tintColor = nil
+                if glass.contentView !== hostingController.view {
+                    hostingController.view.removeFromSuperview()
+                    hostingController.view.frame = glass.bounds
+                    glass.contentView = hostingController.view
+                }
+                contentView.layer?.borderWidth = 0
+                contentView.layer?.borderColor = nil
+            } else {
+                if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                    if glass.contentView === hostingController.view {
+                        glass.contentView = nil
+                    }
+                    glass.isHidden = true
+                }
+                if hostingController.view.superview !== contentView {
+                    hostingController.view.frame = contentView.bounds
+                    contentView.addSubview(hostingController.view)
+                }
+                effectView.isHidden = reduceTrans
+                effectView.state = reduceTrans ? .inactive : .active
+                solidFallbackView.layer?.backgroundColor = reduceTrans
+                    ? FairyTheme.surfaceElevatedNS.cgColor
+                    : NSColor.clear.cgColor
+                contentView.layer?.borderWidth = FairyTheme.hairlineWidth
+                contentView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+            }
         }
     }
 }
@@ -628,6 +665,8 @@ private struct SpotlightPanelRootView: View {
     let onCommitItem: (SpotlightResultItem) -> Void
     let onDismiss: () -> Void
     let onContentSignatureChanged: () -> Void
+
+    @State private var hoveredItemID: String?
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
@@ -813,7 +852,7 @@ private struct SpotlightPanelRootView: View {
 
                 case .message(let hit):
                     Image(systemName: "bubble.left.and.text.bubble.right")
-                        .font(.system(size: 13))
+                        .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(FairyTheme.inkSecondary)
                         .frame(width: 22)
 
@@ -846,24 +885,59 @@ private struct SpotlightPanelRootView: View {
 
                 Spacer(minLength: 0)
 
-                if let cmdDigit {
-                    Text(cmdDigit)
-                        .font(FairyTheme.Typography.micro11)
-                        .foregroundStyle(FairyTheme.inkMuted)
-                        .fairyMonospacedDigits()
+                HStack(spacing: 6) {
+                    if case .quickAction(let action) = item, let hint = action.shortcutHint {
+                        Text(hint)
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.inkSecondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(FairyTheme.inkFillHover, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+
+                    if let cmdDigit {
+                        Text(cmdDigit)
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                            .fairyMonospacedDigits()
+                    }
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isSelected ? FairyTheme.inkFillSelected : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(
+            SpotlightResultRowButtonStyle(
+                isSelected: isSelected,
+                isHovered: hoveredItemID == item.id
+            )
+        )
+        .onHover { hovering in
+            hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
+        }
         .id(item.id)
+    }
+}
+
+private struct SpotlightResultRowButtonStyle: ButtonStyle {
+    let isSelected: Bool
+    let isHovered: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let bg: Color = {
+            if configuration.isPressed { return FairyTheme.inkFillPressed }
+            if isSelected { return FairyTheme.inkFillSelected }
+            if isHovered { return FairyTheme.inkFillHover }
+            return .clear
+        }()
+        return configuration.label
+            .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.99 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
     }
 }
 

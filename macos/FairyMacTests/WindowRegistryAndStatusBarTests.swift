@@ -124,14 +124,14 @@ final class WindowRegistryAndStatusBarTests: XCTestCase {
         XCTAssertEqual(closeDecision.mode, .closed)
         XCTAssertEqual(closeDecision.targetWindowFrame, standardFrame)
 
-        // Case C: Compact 540pt popout (520..599pt) -> proportionally tightened inline inspector (220..240pt), ZERO window resize.
+        // Case C: Compact 540pt popout (520..599pt) -> inline inspector locked >= 260pt (V4.2.2 HIG floor), ZERO window resize.
         var compactModel = PopoutInspectorLayoutModel()
         let compactFrame = CGRect(x: 120, y: 100, width: 540, height: 680)
         let compactDecision = compactModel.openInspector(currentFrame: compactFrame, screenVisibleFrame: bigScreen)
         XCTAssertEqual(compactDecision.mode, .splitInline)
         XCTAssertEqual(compactDecision.targetWindowFrame, compactFrame)
-        XCTAssertGreaterThanOrEqual(compactDecision.inspectorWidth, 220)
-        XCTAssertLessThanOrEqual(compactDecision.inspectorWidth, 240)
+        XCTAssertGreaterThanOrEqual(compactDecision.inspectorWidth, 260)
+        XCTAssertLessThanOrEqual(compactDecision.inspectorWidth, 300)
         XCTAssertEqual(compactDecision.resultingChatWidth, compactFrame.width - compactDecision.inspectorWidth, accuracy: 0.5)
 
         // Case D: Dynamic resize always remains pure .splitInline (never flips to overlay drawer).
