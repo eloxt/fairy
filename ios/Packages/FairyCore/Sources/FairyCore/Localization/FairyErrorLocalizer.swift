@@ -52,6 +52,9 @@ public enum FairyErrorLocalizer {
         if FairyAPIError.isBrowserEpochStale(code: code, message: trimmedRaw) {
             return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
         }
+        if FairyAPIError.isBrowserExtensionNotConnected(code: code, message: trimmedRaw) {
+            return FairyL10n.string("error.code.extension_not_connected", locale: bundleCode)
+        }
 
         if let code {
             if contextPassthroughCodes.contains(code),
@@ -86,6 +89,9 @@ public enum FairyErrorLocalizer {
         let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
         if error.isBrowserEpochStale {
             return FairyL10n.string("browser.handoff.epoch_stale", locale: bundleCode)
+        }
+        if error.isBrowserExtensionNotConnected {
+            return FairyL10n.string("error.code.extension_not_connected", locale: bundleCode)
         }
         switch error {
         case .invalidServerURL:

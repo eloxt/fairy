@@ -390,6 +390,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                         shortcutCoordinator: shortcutCoordinator,
                         permissionsStore: clientToolsCoordinator.permissionsStore,
                         browserRuntimeManager: clientToolsCoordinator.browserRuntimeManager,
+                        mv3RelayController: clientToolsCoordinator.mv3RelayController,
                         updateCoordinator: updateCoordinator,
                         defaults: defaults,
                         installSystemStatusItem: installSystemStatusItem

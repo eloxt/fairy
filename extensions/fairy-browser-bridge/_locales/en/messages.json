@@ -1,0 +1,50 @@
+{
+  "extName": {
+    "message": "Fairy Browser"
+  },
+  "extDescription": {
+    "message": "Lets Fairy work in a dedicated Fairy tab group while keeping your personal tabs untouched."
+  },
+  "statusConnected": {
+    "message": "Connected"
+  },
+  "statusConnecting": {
+    "message": "Connecting…"
+  },
+  "statusDisconnected": {
+    "message": "Not connected"
+  },
+  "pairingLabel": {
+    "message": "One-time pairing code"
+  },
+  "pairingPlaceholder": {
+    "message": "Paste code from Fairy Settings"
+  },
+  "connectButton": {
+    "message": "Connect"
+  },
+  "disconnectButton": {
+    "message": "Disconnect"
+  },
+  "takeOverButton": {
+    "message": "Take over"
+  },
+  "managedTabsLabel": {
+    "message": "Fairy tabs"
+  },
+  "hintConnected": {
+    "message": "Fairy works only inside its dedicated Fairy tab group. Your personal tabs stay untouched."
+  },
+  "hintDisconnected": {
+    "message": "Copy a pairing code in Fairy Settings → Permissions → Browser Control to connect."
+  },
+  "errorInvalidCode": {
+    "message": "Invalid pairing code. Please copy a fresh code from Fairy Settings."
+  },
+  "errorAuthFailed": {
+    "message": "Connection could not be verified. Please refresh the pairing code in Fairy Settings."
+  },
+  "takeOverDone": {
+    "message": "Handed back to you"
+  }
+}

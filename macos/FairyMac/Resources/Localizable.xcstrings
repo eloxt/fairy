@@ -1565,6 +1565,261 @@
         }
       }
     },
+    "browser.settings.extension.bundle_missing": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in browser extension files were not found. Reinstall the app and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到内置浏览器扩展文件，请重新安装应用后再试。"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.disconnect": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disconnect"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "断开"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.export_action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export extension folder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出扩展目录"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.exported_notice": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extension folder exported"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已导出扩展目录"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.guide_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Setup guide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接步骤"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.refresh_error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to refresh the pairing code. Please try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新配对码失败，请重试。"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.relay_error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to start the daily browser connection service. Please try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法启动日常浏览器连接服务，请稍后重试。"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.retry_action": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.status_connected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected · {{browser}}"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连接 · {{browser}}"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.status_waiting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待连接"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.step1_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Works with Chrome, Edge, Arc, Brave, and Vivaldi. Load the exported folder on your browser's extensions page; Fairy only touches tabs inside its Fairy tab group."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持 Chrome、Edge、Arc、Brave、Vivaldi。导出后在浏览器扩展管理页加载即可，助手仅在专属 Fairy 标签组中操作。"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.step1_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1. Install the browser extension"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1. 安装浏览器扩展"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.step2_hint": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open the Fairy extension from your browser toolbar, paste this one-time pairing code, and click Connect."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在浏览器工具栏打开 Fairy 扩展，粘贴下方一次性配对码并点击连接。"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.step2_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2. Paste one-time pairing code"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "2. 粘贴一次性配对码"
+          }
+        }
+      }
+    },
+    "browser.settings.extension.step3_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3. Connection status"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "3. 连接状态"
+          }
+        }
+      }
+    },
     "browser.settings.footer": {
       "extractionState": "manual",
       "localizations": {
@@ -1578,6 +1833,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "允许助手在独立受控浏览器中代你浏览和操作网页，不影响你的日常浏览器。"
+          }
+        }
+      }
+    },
+    "browser.settings.footer.extension": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow assistants to browse and interact with web pages inside Fairy's dedicated tab group without touching your other tabs."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许助手在你日常浏览器的专属 Fairy 标签组中代你浏览和操作网页，不触碰其他标签页。"
           }
         }
       }
@@ -1667,6 +1938,74 @@
         }
       }
     },
+    "browser.settings.mode.extension": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect my daily browser"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接我的日常浏览器"
+          }
+        }
+      }
+    },
+    "browser.settings.mode.isolated": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Isolated browser (Recommended)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "独立受控浏览器（推荐）"
+          }
+        }
+      }
+    },
+    "browser.settings.mode_label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browser mode"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览方式"
+          }
+        }
+      }
+    },
+    "browser.settings.pill.connected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连接"
+          }
+        }
+      }
+    },
     "browser.settings.pill.installing": {
       "extractionState": "manual",
       "localizations": {
@@ -1714,6 +2053,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已就绪"
+          }
+        }
+      }
+    },
+    "browser.settings.pill.waiting": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待连接"
           }
         }
       }
@@ -1974,18 +2330,17 @@
       }
     },
     "browser.settings.toggle": {
-      "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allow isolated browser control"
+            "value": "Allow browser control"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "允许操作独立受控浏览器"
+            "value": "允许浏览器操作"
           }
         }
       }
@@ -2700,6 +3055,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "关闭"
+          }
+        }
+      }
+    },
+    "common.copied": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copied"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已复制"
+          }
+        }
+      }
+    },
+    "common.copy": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "复制"
           }
         }
       }
@@ -4655,6 +5044,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "网页状态已变化，请确认操作完成后重试。"
+          }
+        }
+      }
+    },
+    "error.code.extension_not_connected": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Daily browser extension is not connected. Pair it in Settings first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日常浏览器扩展尚未连接，请先在设置中完成配对。"
           }
         }
       }

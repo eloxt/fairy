@@ -5,6 +5,12 @@ import FairyCore
 import Foundation
 import Observation
 
+/// User-selectable browser control mode in Settings Section 5 (V4.4 Phase 2).
+public enum BrowserControlMode: String, Sendable, Codable, Equatable, CaseIterable {
+    case isolatedBrowser = "isolated_browser"
+    case dailyBrowserExtension = "daily_browser_extension"
+}
+
 /// Per-user/per-device local tool permission configuration aligned 1:1 with `desktop/model/local_tools.go`.
 /// Strictly preserves `actions_unified_v220` to prevent silent privilege escalation when migrating
 /// pre-V2.20 configs where `allow_open_resource` or `allow_file_write` was true while `allow_shell_exec` was false.
@@ -19,6 +25,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
     public var allowShellExec: Bool
     public var allowBrowserAutomation: Bool
     public var allowBrowserAutomationSet: Bool
+    public var browserControlMode: BrowserControlMode
     public var quickChatAutoContext: Bool
     public var actionsUnifiedV220: Bool
 
@@ -33,6 +40,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         case allowShellExec = "allow_shell_exec"
         case allowBrowserAutomation = "allow_browser_automation"
         case allowBrowserAutomationSet = "allow_browser_automation_set"
+        case browserControlMode = "browser_control_mode"
         case quickChatAutoContext = "quickchat_auto_context"
         case actionsUnifiedV220 = "actions_unified_v220"
     }
@@ -48,6 +56,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         allowShellExec: Bool = false,
         allowBrowserAutomation: Bool = false,
         allowBrowserAutomationSet: Bool? = nil,
+        browserControlMode: BrowserControlMode = .isolatedBrowser,
         quickChatAutoContext: Bool = true,
         actionsUnifiedV220: Bool = false
     ) {
@@ -61,6 +70,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
         self.allowShellExec = allowShellExec
         self.allowBrowserAutomation = allowBrowserAutomation
         self.allowBrowserAutomationSet = allowBrowserAutomationSet ?? allowBrowserAutomation
+        self.browserControlMode = browserControlMode
         self.quickChatAutoContext = quickChatAutoContext
         self.actionsUnifiedV220 = actionsUnifiedV220
     }
@@ -82,6 +92,7 @@ public struct LocalToolsPermissionsConfig: Sendable, Codable, Equatable {
             // Upgraded pre-V4.4 configs lack both keys -> remains unset so first-run auto-enable applies once.
             self.allowBrowserAutomationSet = self.allowBrowserAutomation
         }
+        self.browserControlMode = try c.decodeIfPresent(BrowserControlMode.self, forKey: .browserControlMode) ?? .isolatedBrowser
         self.quickChatAutoContext = try c.decodeIfPresent(Bool.self, forKey: .quickChatAutoContext) ?? true
         self.actionsUnifiedV220 = try c.decodeIfPresent(Bool.self, forKey: .actionsUnifiedV220) ?? false
     }
@@ -284,6 +295,12 @@ public final class LocalPermissionsStore {
     public func setAllowBrowserAutomation(_ enabled: Bool) {
         config.allowBrowserAutomation = enabled
         config.allowBrowserAutomationSet = true
+        persist()
+    }
+
+    public func setBrowserControlMode(_ mode: BrowserControlMode) {
+        guard config.browserControlMode != mode else { return }
+        config.browserControlMode = mode
         persist()
     }
 

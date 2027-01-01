@@ -989,6 +989,14 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             return .failure(for: request, code: "ref_not_found", message: "Select element ref '\(ref)' not found.")
         }
 
+        if target.isProtected {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to change a protected select field. Request human handoff instead."
+            )
+        }
+
         let resolved = try await conn.send(
             method: "DOM.resolveNode",
             params: ["backendNodeId": .int(Int64(backendId))],
@@ -997,6 +1005,42 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         )
         guard let objectId = resolved["object"]?["objectId"]?.stringValue else {
             return .failure(for: request, code: "resolve_failed", message: "Failed to resolve select element.")
+        }
+
+        let selectSensitivityFn = """
+        function() {
+            const ac = (this.getAttribute && (this.getAttribute('autocomplete') || '') || '').toLowerCase();
+            const tokens = ac.split(/\\s+/).filter(Boolean);
+            const sensitive = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'];
+            for (const tok of tokens) {
+                if (sensitive.includes(tok)) return tok;
+            }
+            return '';
+        }
+        """
+        let inspectSelect = try await conn.send(
+            method: "Runtime.callFunctionOn",
+            params: [
+                "objectId": .string(objectId),
+                "functionDeclaration": .string(selectSensitivityFn),
+                "returnByValue": .bool(true),
+            ],
+            sessionId: tab.sessionId,
+            timeoutSeconds: 5.0
+        )
+        guard let sensitiveSelectKind = inspectSelect["result"]?["value"]?.stringValue else {
+            return .failure(
+                for: request,
+                code: "sensitive_check_failed",
+                message: "Unable to verify select element sensitivity before modifying."
+            )
+        }
+        if !sensitiveSelectKind.isEmpty {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to change sensitive select field (\(sensitiveSelectKind)). Request human handoff instead."
+            )
         }
 
         let fn = """

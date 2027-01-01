@@ -192,8 +192,8 @@ func (p *InternalToolProvider) Execute(ctx context.Context, execCtx agent.Execut
 		}
 	}
 
-	defaultTZ := ""
-	if execCtx.Metadata != nil {
+	defaultTZ := strings.TrimSpace(execCtx.Timezone)
+	if defaultTZ == "" && execCtx.Metadata != nil {
 		if raw, ok := execCtx.Metadata["timezone"].(string); ok {
 			defaultTZ = strings.TrimSpace(raw)
 		}

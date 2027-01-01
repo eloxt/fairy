@@ -963,6 +963,14 @@ public final class BrowserRuntimeManager {
                 userInfo: [NSLocalizedDescriptionKey: "Archive contains no entries."]
             )
         }
+
+        guard entryCount == Int(totalEntries) else {
+            throw NSError(
+                domain: "BrowserArchiveValidator",
+                code: -14,
+                userInfo: [NSLocalizedDescriptionKey: "ZIP central directory entry count does not match EOCD record."]
+            )
+        }
     }
 
     public nonisolated static func isSafeArchiveEntryPath(_ path: String) -> Bool {

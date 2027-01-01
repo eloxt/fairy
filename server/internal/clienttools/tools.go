@@ -202,59 +202,62 @@ func (p *ClientToolProvider) Definitions(ctx context.Context, execCtx agent.Exec
 	return out
 }
 
-func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitiesDTO) (content, summary string, blocked bool) {
+func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitiesDTO) (content, summary, errCode string, blocked bool) {
 	if caps == nil {
-		return ClientOfflineToolError, "桌面客户端当前离线", true
+		return ClientOfflineToolError, "桌面客户端当前离线", "", true
 	}
 	name := strings.TrimSpace(toolName)
 	if IsBrowserTool(name) {
 		if !caps.BrowserAutomation {
-			return fmt.Sprintf("Desktop client has disabled browser automation permission (%s). Ask the user to enable Browser Automation in desktop settings before retrying.", name), "桌面端已关闭浏览器自动化权限", true
+			if caps.BrowserMode == protocol.BrowserModeUserExtension {
+				return fmt.Sprintf("Desktop client is set to daily browser extension mode, but the browser extension is not connected (%s). Ask the user to pair the Fairy browser extension in FairyMac Settings -> Permissions -> Browser control before retrying.", name), "日常浏览器扩展尚未连接", BrowserExtensionNotConnectedErrorCode, true
+			}
+			return fmt.Sprintf("Desktop client has disabled browser automation permission (%s). Ask the user to enable Browser Automation in desktop settings before retrying.", name), "桌面端已关闭浏览器自动化权限", "", true
 		}
-		return "", "", false
+		return "", "", "", false
 	}
 	switch name {
 	case "screen_capture":
 		if !caps.ScreenCapture {
-			return "Desktop client has disabled the screen_capture permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the screen_capture permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", "", true
 		}
 	case "clipboard_read":
 		if !caps.ClipboardRead {
-			return "Desktop client has disabled the clipboard_read permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the clipboard_read permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", "", true
 		}
 	case "clipboard_write":
 		if !caps.ClipboardWrite {
-			return "Desktop client has disabled the clipboard_write permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the clipboard_write permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", "", true
 		}
 	case "open_resource":
 		if !caps.OpenResource {
-			return "Desktop client has disabled the open_resource permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", true
+			return "Desktop client has disabled the open_resource permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", "", true
 		}
 	case "file_glob", "file_grep", "file_read":
 		if !caps.FileRead {
-			return fmt.Sprintf("Desktop client has disabled local file read permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", true
+			return fmt.Sprintf("Desktop client has disabled local file read permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", "", true
 		}
 		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", true
+			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", "", true
 		}
 	case "file_write", "file_edit":
 		if !caps.FileWrite {
-			return fmt.Sprintf("Desktop client has disabled local file write permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", true
+			return fmt.Sprintf("Desktop client has disabled local file write permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", "", true
 		}
 		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", true
+			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", "", true
 		}
 	case "shell_exec", "shell_output", "shell_kill":
 		if !caps.ShellExec {
-			return fmt.Sprintf("Desktop client has disabled local shell execution permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", true
+			return fmt.Sprintf("Desktop client has disabled local shell execution permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", "", true
 		}
 		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", true
+			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", "", true
 		}
 	default:
-		return fmt.Sprintf("Desktop client does not support or has disabled permission for %s.", name), "桌面端已关闭该工具权限", true
+		return fmt.Sprintf("Desktop client does not support or has disabled permission for %s.", name), "桌面端已关闭该工具权限", "", true
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
@@ -595,11 +598,12 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 	liveCaps, online := p.liveCapabilities(ctx, execCtx.UserID, execCtx.ClientInstanceID, execCtx.ClientCapabilities)
 	if !online || liveCaps == nil {
 		if execCtx.ClientCapabilities != nil {
-			if msg, sum, blocked := clientToolPermissionError(call.Name, execCtx.ClientCapabilities); blocked {
+			if msg, sum, errCode, blocked := clientToolPermissionError(call.Name, execCtx.ClientCapabilities); blocked {
 				return agent.ToolExecutionResult{
-					Content: msg,
-					Summary: sum,
-					IsError: true,
+					Content:   msg,
+					Summary:   sum,
+					ErrorCode: errCode,
+					IsError:   true,
 				}, nil
 			}
 		}
@@ -613,11 +617,12 @@ func (p *ClientToolProvider) Execute(ctx context.Context, execCtx agent.Executio
 			IsError: true,
 		}, nil
 	}
-	if msg, sum, blocked := clientToolPermissionError(call.Name, liveCaps); blocked {
+	if msg, sum, errCode, blocked := clientToolPermissionError(call.Name, liveCaps); blocked {
 		return agent.ToolExecutionResult{
-			Content: msg,
-			Summary: sum,
-			IsError: true,
+			Content:   msg,
+			Summary:   sum,
+			ErrorCode: errCode,
+			IsError:   true,
 		}, nil
 	}
 	if p.hub == nil {
@@ -723,11 +728,12 @@ func (p *ClientToolProvider) ExecuteApprovedClientTool(
 			IsError: true,
 		}, ErrClientOffline
 	}
-	if msg, sum, blocked := clientToolPermissionError(approval.ToolName, &rec.Capabilities); blocked {
+	if msg, sum, errCode, blocked := clientToolPermissionError(approval.ToolName, &rec.Capabilities); blocked {
 		return agent.ToolExecutionResult{
-			Content: msg,
-			Summary: sum,
-			IsError: true,
+			Content:   msg,
+			Summary:   sum,
+			ErrorCode: errCode,
+			IsError:   true,
 		}, nil
 	}
 	runID := ""

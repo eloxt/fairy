@@ -623,5 +623,68 @@ struct V44BrowserPhase1Tests {
             #expect(!enVal.isEmpty)
             #expect(!FairyL10n.containsHan(enVal))
         }
+
+        // 14. V4.4 Phase 2 R2: extension_not_connected localization + 5 new R2 L10n keys (0 EN Han, 0 jargon)
+        let extErr = FairyAPIError.httpError(
+            statusCode: 503,
+            apiError: APIErrorDTO(
+                code: FairyErrorCode(rawValue: "extension_not_connected"),
+                message: "Daily browser extension is not connected."
+            )
+        )
+        #expect(extErr.isBrowserExtensionNotConnected)
+        let enExtMsg = FairyErrorLocalizer.localize(extErr, locale: "en")
+        let zhExtMsg = FairyErrorLocalizer.localize(extErr, locale: "zh-Hans")
+        #expect(enExtMsg == FairyL10n.string("error.code.extension_not_connected", locale: "en"))
+        #expect(zhExtMsg == FairyL10n.string("error.code.extension_not_connected", locale: "zh-Hans"))
+        #expect(!enExtMsg.isEmpty && !FairyL10n.containsHan(enExtMsg))
+        #expect(!zhExtMsg.isEmpty)
+        #expect(
+            FairyErrorLocalizer.localize(
+                code: FairyErrorCode(rawValue: "extension_not_connected"),
+                status: 503,
+                rawMessage: "服务端中文错误",
+                locale: "en"
+            ) == enExtMsg
+        )
+
+        let phase2R2Keys = [
+            "error.code.extension_not_connected",
+            "browser.settings.extension.relay_error",
+            "browser.settings.extension.refresh_error",
+            "browser.settings.extension.retry_action",
+            "browser.settings.extension.bundle_missing",
+        ]
+        for key in phase2R2Keys {
+            let zhVal = try #require(FairyL10nCatalog.zhHans[key])
+            let enVal = try #require(FairyL10nCatalog.en[key])
+            #expect(!zhVal.isEmpty)
+            #expect(!enVal.isEmpty)
+            #expect(!FairyL10n.containsHan(enVal), "Han leaked in EN key \(key): \(enVal)")
+        }
+
+        // 15. V4.4 Phase 2 R3 (R2-P2-6): ToolTraceDTO with errorCode == "extension_not_connected"
+        //     localizes to error.code.extension_not_connected instead of generic "Failed" in EN/ZH.
+        let extTraceWithTool = ToolTraceDTO(
+            callID: "tc_ext_1",
+            toolName: "browser_navigate",
+            sourceKey: "client:browser",
+            succeeded: false,
+            errorCode: "extension_not_connected",
+            summary: "日常浏览器扩展未连接"
+        )
+        let extTraceNoTool = ToolTraceDTO(
+            callID: "tc_ext_2",
+            toolName: nil,
+            sourceKey: "client:browser",
+            succeeded: false,
+            errorCode: "extension_not_connected",
+            summary: "日常浏览器扩展未连接"
+        )
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceWithTool, locale: "en") == enExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceWithTool, locale: "zh-Hans") == zhExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceNoTool, locale: "en") == enExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceNoTool, locale: "zh-Hans") == zhExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceNoTool, locale: "en") != FairyL10n.string("tool.trace.failed", locale: "en"))
     }
 }

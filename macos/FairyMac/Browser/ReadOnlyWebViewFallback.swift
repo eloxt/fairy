@@ -14,6 +14,45 @@ import WebKit
 public final class ReadOnlyWebViewFallback: BrowserDriverBackend, @unchecked Sendable {
     public static let readOnlyErrorCode = "BROWSER_READONLY_FALLBACK"
 
+    internal static let snapshotExtractionScript = """
+        (function() {
+            const out = [];
+            const elements = document.querySelectorAll('h1,h2,h3,h4,p,a,button,input,textarea,select,li,img,label,th,td');
+            let idx = 0;
+            for (const el of elements) {
+                if (out.length >= 600) break;
+                const tag = el.tagName.toLowerCase();
+                let role = 'statictext';
+                if (tag === 'a') role = 'link';
+                else if (tag === 'button') role = 'button';
+                else if (tag === 'input' || tag === 'textarea') role = 'textbox';
+                else if (tag === 'select') role = 'combobox';
+                else if (tag.startsWith('h')) role = 'heading';
+                else if (tag === 'img') role = 'img';
+                else if (tag === 'li') role = 'listitem';
+                const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('placeholder') || '').trim();
+                const inputType = (el.type || '').toLowerCase();
+                const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+                const acTokens = ac.split(/\\s+/).filter(Boolean);
+                const sensitiveTokens = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'];
+                const isProtected = inputType === 'password' || acTokens.some(t => sensitiveTokens.includes(t));
+                const rawValue = ('value' in el && typeof el.value === 'string') ? el.value.trim() : '';
+                const value = isProtected ? (rawValue ? '[redacted]' : '') : rawValue;
+                if (!text && !value) continue;
+                idx += 1;
+                out.push({ id: String(idx), role: role, name: text.slice(0, 160), value: value.slice(0, 100), isProtected: isProtected });
+            }
+            return JSON.stringify({
+                url: String(window.location.href || ''),
+                title: String(document.title || ''),
+                w: Number(window.innerWidth || 1280),
+                h: Number(window.innerHeight || 860),
+                sy: Number(Math.round(window.scrollY || 0)),
+                nodes: out
+            });
+        })()
+        """
+
     public static let allowedReadOnlyTools: Set<String> = [
         "browser_navigate",
         "browser_snapshot",
@@ -373,44 +412,7 @@ private final class ReadOnlyWebViewCore: NSObject, WKNavigationDelegate {
         startLine: Int,
         interactiveOnly: Bool
     ) async throws -> WSToolResultPayload {
-        let js = """
-        (function() {
-            const out = [];
-            const elements = document.querySelectorAll('h1,h2,h3,h4,p,a,button,input,textarea,select,li,img,label,th,td');
-            let idx = 0;
-            for (const el of elements) {
-                if (out.length >= 600) break;
-                const tag = el.tagName.toLowerCase();
-                let role = 'statictext';
-                if (tag === 'a') role = 'link';
-                else if (tag === 'button') role = 'button';
-                else if (tag === 'input' || tag === 'textarea') role = 'textbox';
-                else if (tag === 'select') role = 'combobox';
-                else if (tag.startsWith('h')) role = 'heading';
-                else if (tag === 'img') role = 'img';
-                else if (tag === 'li') role = 'listitem';
-                const text = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('placeholder') || '').trim();
-                const inputType = (el.type || '').toLowerCase();
-                const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-                const acTokens = ac.split(/\\s+/).filter(Boolean);
-                const sensitiveTokens = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp'];
-                const isProtected = inputType === 'password' || acTokens.some(t => sensitiveTokens.includes(t));
-                const rawValue = ('value' in el && typeof el.value === 'string') ? el.value.trim() : '';
-                const value = isProtected ? (rawValue ? '[redacted]' : '') : rawValue;
-                if (!text && !value) continue;
-                idx += 1;
-                out.push({ id: String(idx), role: role, name: text.slice(0, 160), value: value.slice(0, 100), isProtected: isProtected });
-            }
-            return JSON.stringify({
-                url: String(window.location.href || ''),
-                title: String(document.title || ''),
-                w: Number(window.innerWidth || 1280),
-                h: Number(window.innerHeight || 860),
-                sy: Number(Math.round(window.scrollY || 0)),
-                nodes: out
-            });
-        })()
-        """
+        let js = ReadOnlyWebViewFallback.snapshotExtractionScript
 
         let rawJSON = (try? await view.evaluateJavaScript(js) as? String) ?? "{}"
         let parsed = (try? FairyJSON.decoder.decode(JSONValue.self, from: Data(rawJSON.utf8))) ?? .object([:])

@@ -149,6 +149,8 @@ public final class ClientToolsCoordinator {
     public let session: AppSessionController
     public let permissionsStore: LocalPermissionsStore
     public let browserRuntimeManager: BrowserRuntimeManager
+    public let mv3RelayController: MV3ExtensionRelayController
+    public let mv3RelayBackend: MV3RelayBackend
     public let handoffBarController: BrowserHandoffBarController
 
     public private(set) var clientInstanceID: String
@@ -179,6 +181,7 @@ public final class ClientToolsCoordinator {
 
     private var permissionsObserverID: UUID?
     private var browserStatusObserverID: UUID?
+    private var mv3RelayStateObserverID: UUID?
     private var sessionStateObserverID: UUID?
     private var sessionTeardownObserverID: UUID?
     private var lifecycleGeneration: UInt64 = 0
@@ -186,6 +189,7 @@ public final class ClientToolsCoordinator {
     private var retiringDispatchers: [ObjectIdentifier: ToolDispatcher] = [:]
     private var lastAppliedAllowShellExec: Bool
     private var lastAppliedAllowBrowserAutomation: Bool
+    private var lastAppliedBrowserControlMode: BrowserControlMode
     private var lastAppliedAuthorizedDirs: Set<String>
     private var capabilitiesPushRevision: UInt64 = 0
     private var capabilitiesPushTask: Task<Void, Never>?
@@ -198,6 +202,7 @@ public final class ClientToolsCoordinator {
         session: AppSessionController,
         permissionsStore: LocalPermissionsStore? = nil,
         browserRuntimeManager: BrowserRuntimeManager? = nil,
+        mv3RelayController: MV3ExtensionRelayController? = nil,
         defaults: UserDefaults = .standard,
         permissionProbe: any SystemPermissionProbing = MacSystemPermissionProbe(),
         wsFactory: any ClientToolsWebSocketFactory = URLSessionClientToolsWebSocketFactory(),
@@ -226,6 +231,9 @@ public final class ClientToolsCoordinator {
 
         let resolvedBrowserRuntime = browserRuntimeManager ?? BrowserRuntimeManager()
         self.browserRuntimeManager = resolvedBrowserRuntime
+        let resolvedMV3Relay = mv3RelayController ?? MV3ExtensionRelayController()
+        self.mv3RelayController = resolvedMV3Relay
+        self.mv3RelayBackend = MV3RelayBackend(transport: resolvedMV3Relay.relayServer)
         self.handoffBarController = BrowserHandoffBarController(l10n: session.languageCoordinator)
 
         let resolvedPermissions = permissionsStore ?? LocalPermissionsStore(
@@ -255,10 +263,12 @@ public final class ClientToolsCoordinator {
 
         let initialPolicy = LocalToolsRuntimePolicy(
             permissionsConfig: resolvedPermissions.config,
-            browserStatus: initialBrowserStatus
+            browserStatus: initialBrowserStatus,
+            isExtensionConnected: resolvedMV3Relay.isConnected
         ).normalizedWithoutEscalation()
         self.lastAppliedAllowShellExec = initialPolicy.allowShellExec
         self.lastAppliedAllowBrowserAutomation = initialPolicy.allowBrowserAutomation
+        self.lastAppliedBrowserControlMode = resolvedPermissions.config.browserControlMode
         self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: initialPolicy)
         self.policyLock = OSAllocatedUnfairLock(initialState: initialPolicy)
         self.latestCapabilities = CapabilitiesBuilder.build(
@@ -273,6 +283,25 @@ public final class ClientToolsCoordinator {
         }
         self.browserStatusObserverID = resolvedBrowserRuntime.addStatusObserver { [weak self] nextStatus in
             self?.handleBrowserRuntimeStatusChanged(nextStatus)
+        }
+        self.mv3RelayStateObserverID = resolvedMV3Relay.addStateObserver { [weak self] _ in
+            self?.handleMV3RelayStateChanged()
+        }
+        let relayBackend = self.mv3RelayBackend
+        resolvedMV3Relay.onHumanTakeover = { [weak self] reason, tabID in
+            Task { @MainActor [weak self] in
+                if reason == "tab_group_removed" {
+                    await relayBackend.handleTabGroupRemoved()
+                } else if (reason == "tab_moved_out_of_group" || reason == "tab_detached"), !tabID.isEmpty {
+                    await relayBackend.handleTabClosed(tabID: tabID)
+                }
+                await self?.triggerHumanBrowserTakeOver()
+            }
+        }
+        resolvedMV3Relay.onTabClosed = { tabID in
+            Task {
+                await relayBackend.handleTabClosed(tabID: tabID)
+            }
         }
         resolvedBrowserRuntime.onBeforeStopBrowser = { [weak self] in
             await self?.stopRunningBrowserSession()
@@ -447,6 +476,7 @@ public final class ClientToolsCoordinator {
         isBrowserToolActive = false
         pendingEpochBump = nil
         handoffBarController.hide()
+        mv3RelayController.stopRelaySynchronously()
 
         for dispatcher in allDispatchers {
             dispatcher.terminateAllProcessGroupsSynchronously(gracePeriod: 0.2)
@@ -485,6 +515,12 @@ public final class ClientToolsCoordinator {
             browserRuntimeManager.removeStatusObserver(id: id)
             browserStatusObserverID = nil
         }
+        if let id = mv3RelayStateObserverID {
+            mv3RelayController.removeStateObserver(id: id)
+            mv3RelayStateObserverID = nil
+        }
+        mv3RelayController.onHumanTakeover = nil
+        mv3RelayController.onTabClosed = nil
         if let id = sessionStateObserverID {
             session.removeSessionStateObserver(id: id)
             sessionStateObserverID = nil
@@ -644,21 +680,26 @@ public final class ClientToolsCoordinator {
     }
 
     private func handlePermissionsConfigChanged(_ nextConfig: LocalToolsPermissionsConfig) {
+        reconcileMV3RelayLifecycle(for: nextConfig)
+
         let browserStatus = browserStatusLock.withLock { $0 }
         let policy = LocalToolsRuntimePolicy(
             permissionsConfig: nextConfig,
-            browserStatus: browserStatus
+            browserStatus: browserStatus,
+            isExtensionConnected: mv3RelayController.isConnected
         ).normalizedWithoutEscalation()
         policyLock.withLock { $0 = policy }
 
         let nextAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
         let shellRevoked = lastAppliedAllowShellExec && !policy.allowShellExec
         let browserRevoked = lastAppliedAllowBrowserAutomation && !policy.allowBrowserAutomation
+        let browserModeChanged = lastAppliedBrowserControlMode != nextConfig.browserControlMode
         let dirsBecameEmpty = !lastAppliedAuthorizedDirs.isEmpty && nextAuthorizedDirs.isEmpty
         let removedAnyAuthorizedDir = !lastAppliedAuthorizedDirs.subtracting(nextAuthorizedDirs).isEmpty
 
         lastAppliedAllowShellExec = policy.allowShellExec
         lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
+        lastAppliedBrowserControlMode = nextConfig.browserControlMode
         lastAppliedAuthorizedDirs = nextAuthorizedDirs
 
         if (shellRevoked || dirsBecameEmpty || removedAnyAuthorizedDir),
@@ -668,6 +709,33 @@ public final class ClientToolsCoordinator {
                 await dispatcher.shutdownShellSessions()
             }
         }
+
+        if browserRevoked || browserModeChanged {
+            Task { @MainActor [weak self] in
+                await self?.stopRunningBrowserSession()
+            }
+        }
+
+        let instID = instanceIDLock.withLock { $0 }
+        let manifest = buildCapabilities(instanceID: instID, policy: policy)
+        latestCapabilities = manifest
+
+        capabilitiesPushRevision &+= 1
+        scheduleCoalescedCapabilitiesPush()
+    }
+
+    private func handleMV3RelayStateChanged() {
+        let nextConfig = permissionsStore.config
+        let browserStatus = browserStatusLock.withLock { $0 }
+        let policy = LocalToolsRuntimePolicy(
+            permissionsConfig: nextConfig,
+            browserStatus: browserStatus,
+            isExtensionConnected: mv3RelayController.isConnected
+        ).normalizedWithoutEscalation()
+        policyLock.withLock { $0 = policy }
+
+        let browserRevoked = lastAppliedAllowBrowserAutomation && !policy.allowBrowserAutomation
+        lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
 
         if browserRevoked {
             Task { @MainActor [weak self] in
@@ -681,6 +749,14 @@ public final class ClientToolsCoordinator {
 
         capabilitiesPushRevision &+= 1
         scheduleCoalescedCapabilitiesPush()
+    }
+
+    private func reconcileMV3RelayLifecycle(for config: LocalToolsPermissionsConfig) {
+        if config.allowBrowserAutomation && config.browserControlMode == .dailyBrowserExtension {
+            mv3RelayController.ensureRelayRunning()
+        } else {
+            mv3RelayController.stopRelay()
+        }
     }
 
     private func scheduleCoalescedCapabilitiesPush() {
@@ -791,13 +867,16 @@ public final class ClientToolsCoordinator {
             self.permissionsStore.applyInitialBrowserDefaultIfUnset(
                 systemBrowserDetected: browserStatus.mode == BrowserModeID.systemChromium
             )
+            self.reconcileMV3RelayLifecycle(for: self.permissionsStore.config)
             self.browserStatusLock.withLock { $0 = browserStatus }
             let policy = LocalToolsRuntimePolicy(
                 permissionsConfig: self.permissionsStore.config,
-                browserStatus: browserStatus
+                browserStatus: browserStatus,
+                isExtensionConnected: self.mv3RelayController.isConnected
             ).normalizedWithoutEscalation()
             self.lastAppliedAllowShellExec = policy.allowShellExec
             self.lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
+            self.lastAppliedBrowserControlMode = self.permissionsStore.config.browserControlMode
             self.lastAppliedAuthorizedDirs = Self.authorizedDirKeySet(for: policy)
             self.policyLock.withLock { $0 = policy }
 
@@ -829,6 +908,7 @@ public final class ClientToolsCoordinator {
                 shellConfig: self.shellConfig,
                 browserBackend: cdpDriver,
                 readOnlyBrowserFallback: readOnlyFallback,
+                extensionBrowserBackend: self.mv3RelayBackend,
                 onBrowserToolActivityChanged: { [weak self] active in
                     Task { @MainActor [weak self] in
                         guard let self, self.lifecycleGeneration == gen else { return }
@@ -924,11 +1004,13 @@ public final class ClientToolsCoordinator {
         isBrowserToolActive = false
         pendingEpochBump = nil
         handoffBarController.hide()
+        mv3RelayController.stopRelay()
 
         let task = Task { @MainActor [weak self] in
             await previousTask?.value
             await daemon?.stop()
             await dispatcher?.shutdown()
+            await self?.mv3RelayController.stopRelayAndWait()
             self?.finishRetiringDispatcher(dispatcher)
         }
         inFlightLifecycleTask = task

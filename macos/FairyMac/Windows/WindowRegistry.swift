@@ -16,6 +16,7 @@ public final class WindowRegistry {
     public let shortcutCoordinator: ShortcutCoordinator
     public let permissionsStore: LocalPermissionsStore
     public let browserRuntimeManager: BrowserRuntimeManager
+    public let mv3RelayController: MV3ExtensionRelayController
     public let updateCoordinator: UpdateCoordinator
 
     public private(set) var popoutWindowsByBotID: [String: PopoutBotWindowController] = [:]
@@ -42,6 +43,7 @@ public final class WindowRegistry {
         shortcutCoordinator: ShortcutCoordinator = .shared,
         permissionsStore: LocalPermissionsStore? = nil,
         browserRuntimeManager: BrowserRuntimeManager? = nil,
+        mv3RelayController: MV3ExtensionRelayController? = nil,
         updateCoordinator: UpdateCoordinator? = nil,
         contextProbeService: ContextProbeService = ContextProbeService(),
         screenCaptureService: ScreenCaptureService = .shared,
@@ -56,6 +58,7 @@ public final class WindowRegistry {
             defaults: defaults
         )
         self.browserRuntimeManager = browserRuntimeManager ?? BrowserRuntimeManager()
+        self.mv3RelayController = mv3RelayController ?? MV3ExtensionRelayController()
         self.updateCoordinator = updateCoordinator ?? UpdateCoordinator()
         self.contextProbeService = contextProbeService
         self.screenCaptureService = screenCaptureService
@@ -239,6 +242,7 @@ public final class WindowRegistry {
                 shortcutCoordinator: shortcutCoordinator,
                 permissionsStore: permissionsStore,
                 browserRuntimeManager: browserRuntimeManager,
+                mv3RelayController: mv3RelayController,
                 updateCoordinator: updateCoordinator
             )
             controller.onCheckForUpdates = { [weak self] in
