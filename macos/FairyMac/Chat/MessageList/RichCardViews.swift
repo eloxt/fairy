@@ -1551,7 +1551,7 @@ public struct ToolApprovalCardView: View {
         .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: 1)
+                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
         )
         .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: approval.status)
         .task(id: approval.resolvedConnectorIconURL) {
@@ -1652,7 +1652,7 @@ public struct ToolApprovalCardView: View {
         .background(FairyTheme.semanticWarningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(FairyTheme.semanticWarning.opacity(0.32), lineWidth: 1)
+                .strokeBorder(FairyTheme.semanticWarning.opacity(0.32), lineWidth: FairyTheme.hairlineWidth)
         )
     }
 

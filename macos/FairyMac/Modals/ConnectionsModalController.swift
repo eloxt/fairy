@@ -796,8 +796,7 @@ private struct ConnectionsModalRootView: View {
                 personalMCPSection
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .background(FairyTheme.surfaceInspector)
+            .fairyInspectorGroupedSurface()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .fairyNativeAccentGuard()

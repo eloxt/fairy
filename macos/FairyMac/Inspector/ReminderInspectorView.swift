@@ -359,7 +359,7 @@ public struct ReminderInspectorView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .fairyInspectorGroupedSurface()
         .fairyNativeAccentGuard()
         .task(id: botID) {
             await viewModel.loadAll()

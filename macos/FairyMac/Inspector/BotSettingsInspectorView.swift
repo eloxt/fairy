@@ -311,7 +311,7 @@ public struct BotSettingsInspectorView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .fairyInspectorGroupedSurface()
         .fairyNativeAccentGuard()
         .task(id: bot.id) {
             await viewModel.loadAll()

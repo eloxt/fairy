@@ -530,25 +530,20 @@ public struct SidebarView: View {
             }
         ) {
             VStack(spacing: 4) {
-                ZStack(alignment: .topTrailing) {
-                    BotAvatarMacView(
-                        shape: bot.normalizedShape,
-                        color: bot.normalizedColor,
-                        slot: slot,
-                        externalDriver: driver
-                    )
-
-                    if bot.unreadCount > 0 {
-                        Circle()
-                            .fill(FairyTheme.accentPrimary)
-                            .frame(width: 10, height: 10)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(FairyTheme.surfaceSidebarFallback, lineWidth: 1.5)
-                            )
-                            .offset(x: 2, y: -2)
-                    }
-                }
+                BotAvatarMacView(
+                    shape: bot.normalizedShape,
+                    color: bot.normalizedColor,
+                    slot: slot,
+                    externalDriver: driver
+                )
+                .fairyCutoutBadgeDot(
+                    isVisible: bot.unreadCount > 0,
+                    color: FairyTheme.accentPrimary,
+                    dotSize: 6,
+                    ringWidth: 1.5,
+                    alignment: .topTrailing,
+                    offset: CGSize(width: 1, height: -1)
+                )
 
                 Text(bot.name)
                     .font(.system(size: 12.5, weight: .medium))
@@ -954,26 +949,21 @@ public struct SidebarView: View {
                 hoverCoordinator.handlePointerExited(botID: bot.id)
             }
         ) {
-            ZStack(alignment: .topTrailing) {
-                BotAvatarMacView(
-                    shape: bot.normalizedShape,
-                    color: bot.normalizedColor,
-                    slot: .narrowRail,
-                    externalDriver: driver
-                )
-                .frame(width: Self.narrowCapsuleSize, height: Self.narrowCapsuleSize)
-
-                if bot.unreadCount > 0 {
-                    Circle()
-                        .fill(FairyTheme.accentPrimary)
-                        .frame(width: 7.5, height: 7.5)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(FairyTheme.surfaceSidebarFallback, lineWidth: 1.5)
-                        )
-                        .offset(x: -5, y: 5)
-                }
-            }
+            BotAvatarMacView(
+                shape: bot.normalizedShape,
+                color: bot.normalizedColor,
+                slot: .narrowRail,
+                externalDriver: driver
+            )
+            .frame(width: Self.narrowCapsuleSize, height: Self.narrowCapsuleSize)
+            .fairyCutoutBadgeDot(
+                isVisible: bot.unreadCount > 0,
+                color: FairyTheme.accentPrimary,
+                dotSize: 6,
+                ringWidth: 1.5,
+                alignment: .topTrailing,
+                offset: CGSize(width: -6, height: 6)
+            )
         } onSelect: {
             workspace.selectBot(bot.id)
         }
@@ -1023,39 +1013,33 @@ public struct SidebarView: View {
     // MARK: - Shared Controls
 
     private func adminShieldButton(size: CGFloat, cornerRadius: CGFloat) -> some View {
-        ZStack(alignment: .topTrailing) {
-            SidebarBorderlessIconButton(
-                systemName: "shield",
-                size: size,
-                cornerRadius: cornerRadius,
-                tooltip: l10n.localized("sidebar.admin_console_tooltip")
-            ) {
-                Task { @MainActor in
-                    do {
-                        _ = try await workspace.openAdminConsole()
-                    } catch {
-                        adminErrorMessage = session.localizedError(error)
-                    }
+        SidebarBorderlessIconButton(
+            systemName: "shield",
+            size: size,
+            cornerRadius: cornerRadius,
+            tooltip: l10n.localized("sidebar.admin_console_tooltip")
+        ) {
+            Task { @MainActor in
+                do {
+                    _ = try await workspace.openAdminConsole()
+                } catch {
+                    adminErrorMessage = session.localizedError(error)
                 }
             }
-
-            if workspace.pendingAdminUserCount > 0 {
-                Circle()
-                    .fill(FairyTheme.semanticWarning)
-                    .frame(width: 7, height: 7)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(FairyTheme.surfaceSidebarFallback, lineWidth: 1.5)
-                    )
-                    .offset(x: -2, y: 2)
-                    .allowsHitTesting(false)
-            }
         }
+        .fairyCutoutBadgeDot(
+            isVisible: workspace.pendingAdminUserCount > 0,
+            color: FairyTheme.semanticWarning,
+            dotSize: 6,
+            ringWidth: 1.5,
+            alignment: .topTrailing,
+            offset: CGSize(width: -2, height: 2)
+        )
     }
 
     private func userAvatarCircle(size: CGFloat) -> some View {
         let initial = String(userDisplayName.prefix(1)).uppercased()
-        return ZStack(alignment: .topTrailing) {
+        return Group {
             if let avatarImage = session.userAvatarStore.avatarImage {
                 Image(nsImage: avatarImage)
                     .resizable()
@@ -1072,18 +1056,15 @@ public struct SidebarView: View {
                             .foregroundStyle(FairyTheme.accentText)
                     )
             }
-
-            if workspace.hasAppUpdateAvailable {
-                Circle()
-                    .fill(FairyTheme.semanticDanger)
-                    .frame(width: 6, height: 6)
-                    .overlay(
-                        Circle()
-                            .strokeBorder(FairyTheme.surfaceSidebarFallback, lineWidth: 1.2)
-                    )
-                    .offset(x: 1, y: -1)
-            }
         }
+        .fairyCutoutBadgeDot(
+            isVisible: workspace.hasAppUpdateAvailable,
+            color: FairyTheme.semanticDanger,
+            dotSize: 6,
+            ringWidth: 1.5,
+            alignment: .topTrailing,
+            offset: CGSize(width: 0, height: 0)
+        )
     }
 
     private var userDisplayName: String {
@@ -1158,22 +1139,12 @@ private struct SidebarBorderlessIconButton: View {
     let tooltip: String
     let action: () -> Void
 
-    @State private var isHovered: Bool = false
-
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: size >= 32 ? 14 : 13, weight: .medium))
-                .foregroundStyle(FairyTheme.inkSecondary)
-                .frame(width: size, height: size)
-                .background(
-                    isHovered ? FairyTheme.inkFillHover : Color.clear,
-                    in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .buttonStyle(FairyIconButtonStyle(size: size, cornerRadius: cornerRadius))
         .help(tooltip)
         .accessibilityLabel(tooltip)
     }

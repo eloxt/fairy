@@ -131,7 +131,7 @@ public struct BrowserHandoffCardView: View {
                         .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
                         )
                     }
                     .buttonStyle(.plain)
@@ -157,7 +157,7 @@ public struct BrowserHandoffCardView: View {
                         .background(Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
                         )
                 }
                 .buttonStyle(.plain)
@@ -187,7 +187,7 @@ public struct BrowserHandoffCardView: View {
         .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
     }
 

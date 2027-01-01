@@ -505,7 +505,7 @@ public struct EmailAccountEditorSheetView: View {
                 }
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
+            .fairyInspectorGroupedSurface()
             .scrollDisabled(!showAdvanced)
             .fixedSize(horizontal: false, vertical: !showAdvanced)
             .frame(maxHeight: showAdvanced ? 440 : nil)
@@ -572,7 +572,7 @@ public struct EmailAccountEditorSheetView: View {
         }
         .frame(width: 440)
         .fixedSize(horizontal: false, vertical: true)
-        .background(FairyTheme.surfaceElevated)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {

@@ -302,7 +302,7 @@ public struct EmailAutomationEditorSheetView: View {
                 }
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
+            .fairyInspectorGroupedSurface()
 
             Divider()
 

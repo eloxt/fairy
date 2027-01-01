@@ -495,7 +495,7 @@ internal struct BrowserPermissionsSectionView: View {
                             .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
                             )
 
                         Button(

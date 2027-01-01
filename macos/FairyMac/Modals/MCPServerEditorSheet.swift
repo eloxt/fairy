@@ -180,7 +180,7 @@ public struct MCPServerEditorSheetView: View {
                 }
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
+            .fairyInspectorGroupedSurface()
 
             if let testStatusMessage {
                 Text(testStatusMessage)
@@ -240,7 +240,7 @@ public struct MCPServerEditorSheetView: View {
             .padding(.bottom, 16)
         }
         .frame(width: 460, height: 470)
-        .background(FairyTheme.surfaceElevated)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {

@@ -100,7 +100,7 @@ public struct BrowserHandoffBarView: View {
         )
         .overlay(
             Capsule()
-                .strokeBorder(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10), lineWidth: 1)
+                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
     }
 

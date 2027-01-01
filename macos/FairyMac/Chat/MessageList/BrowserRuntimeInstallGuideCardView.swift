@@ -57,7 +57,7 @@ public struct BrowserRuntimeInstallGuideCardView: View {
         .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
         .fairyNativeAccentGuard()
     }
@@ -83,7 +83,7 @@ public struct BrowserRuntimeInstallGuideCardView: View {
                             .frame(height: 26)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
                             )
                     }
                     .buttonStyle(.plain)
@@ -131,7 +131,7 @@ public struct BrowserRuntimeInstallGuideCardView: View {
                             .frame(height: 26)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
                             )
                     }
                     .buttonStyle(.plain)

@@ -620,14 +620,6 @@ public struct FairyPasswordField: View {
             .controlSize(controlSize)
             .font(FairyTheme.Typography.body13)
             .onSubmit(onSubmit)
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(
-                        isError ? FairyTheme.semanticDanger.opacity(0.85) : Color.clear,
-                        lineWidth: isError ? 1.0 : 0
-                    )
-                    .allowsHitTesting(false)
-            )
 
             Button {
                 let wasFocused = activeKind != nil

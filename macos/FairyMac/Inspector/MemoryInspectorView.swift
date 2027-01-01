@@ -393,7 +393,7 @@ public struct MemoryInspectorView: View {
             }
         }
         .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .fairyGroupedFormSurface(backdrop: scope == .global ? FairyTheme.surfaceSettings : FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .task(id: "\(scope.rawValue)-\(botID ?? "global")") {
             await viewModel.loadMemories()
