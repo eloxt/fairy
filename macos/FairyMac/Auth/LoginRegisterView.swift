@@ -445,10 +445,30 @@ public struct LoginRegisterView: View {
         field: FocusField,
         monospaced: Bool
     ) -> some View {
-        TextField(placeholder, text: text)
-            .textFieldStyle(.roundedBorder)
-            .controlSize(.large)
+        let isFocused = focusedField == field
+        let radius = FairyTheme.Metrics.authInputRadius
+        return TextField(placeholder, text: text, prompt: Text(placeholder))
+            .textFieldStyle(.plain)
             .font(monospaced ? FairyTheme.Typography.codeMono : FairyTheme.Typography.body13)
+            .foregroundStyle(FairyTheme.inkPrimary)
+            .padding(.horizontal, 9)
+            .frame(height: FairyTheme.Metrics.authInputHeight)
+            .background(
+                FairyTheme.surfaceSettingsCard,
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(
+                        isFocused ? FairyTheme.hairlineStrong : FairyTheme.hairlineDefault,
+                        lineWidth: FairyTheme.hairlineWidth
+                    )
+                    .allowsHitTesting(false)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .onTapGesture {
+                focusedField = field
+            }
             .focused($focusedField, equals: field)
             .onSubmit {
                 if canSubmit && !isSubmitting {
@@ -602,32 +622,48 @@ public struct FairyPasswordField: View {
     }
 
     public var body: some View {
-        HStack(spacing: 6) {
+        let fieldHeight: CGFloat = controlSize == .large ? FairyTheme.Metrics.authInputHeight : 26
+        let radius: CGFloat = controlSize == .large ? FairyTheme.Metrics.authInputRadius : 6
+        let isFocused = activeKind != nil
+        let borderColor: Color = {
+            if isError { return FairyTheme.semanticDanger.opacity(0.75) }
+            return isFocused ? FairyTheme.hairlineStrong : FairyTheme.hairlineDefault
+        }()
+
+        ZStack(alignment: .trailing) {
             Group {
                 if isRevealed {
                     fieldWithOptionalHiddenLabel(
-                        TextField(placeholder, text: $text)
+                        TextField(placeholder, text: $text, prompt: Text(placeholder))
                             .focused($activeKind, equals: .plain)
                     )
                 } else {
                     fieldWithOptionalHiddenLabel(
-                        SecureField(placeholder, text: $text)
+                        SecureField(placeholder, text: $text, prompt: Text(placeholder))
                             .focused($activeKind, equals: .secure)
                     )
                 }
             }
-            .textFieldStyle(.roundedBorder)
-            .controlSize(controlSize)
+            .textFieldStyle(.plain)
             .font(FairyTheme.Typography.body13)
-            .onSubmit(onSubmit)
+            .foregroundStyle(FairyTheme.inkPrimary)
+            .padding(.leading, 9)
+            .padding(.trailing, 30)
+            .frame(height: fieldHeight)
+            .background(
+                FairyTheme.surfaceSettingsCard,
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(
-                        isError ? FairyTheme.semanticDanger.opacity(0.85) : Color.clear,
-                        lineWidth: isError ? 1.0 : 0
-                    )
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: FairyTheme.hairlineWidth)
                     .allowsHitTesting(false)
             )
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .onTapGesture {
+                activeKind = isRevealed ? .plain : .secure
+            }
+            .onSubmit(onSubmit)
 
             Button {
                 let wasFocused = activeKind != nil
@@ -641,11 +677,15 @@ public struct FairyPasswordField: View {
             } label: {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
                     .font(.system(size: controlSize == .large ? 13 : 12, weight: .medium))
-                    .foregroundStyle(FairyTheme.inkMuted)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(
+                FairyIconButtonStyle(
+                    size: 22,
+                    cornerRadius: 5,
+                    normalForeground: FairyTheme.inkMuted
+                )
+            )
+            .padding(.trailing, 4)
             .accessibilityLabel(isRevealed ? hideLabel : showLabel)
         }
     }

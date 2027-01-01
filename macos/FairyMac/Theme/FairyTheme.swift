@@ -563,19 +563,523 @@ private struct FairyAdaptiveGlassChromeMenuStyleModifier: ViewModifier {
     }
 }
 
-/// Applies macOS 26+ Liquid Glass-harmonized styling to `Settings` `Form(.grouped)` pages over `#F3F3F3 / #1A1A1A`
-/// so all 5 Settings tabs share crisp `#FFFFFF / #242424` grouped cards with zero stark-white washout
-/// and zero `#EBEBEB` inverted-polarity card dimming.
+/// Applies macOS 26+ Liquid Glass-harmonized styling to `Form(.grouped)` pages over a calibrated
+/// neutral backdrop (`surfaceSettings` `#F3F3F3 / #1A1A1A` or `surfaceInspector` `#F3F3F3 / #1C1C1C`)
+/// so every grouped form across Settings, Inspector, and Modals shares crisp `#FFFFFF / #242424`
+/// grouped cards with `0.5pt` hairlineSubtle borders and zero stark-white washout.
 public extension View {
-    func fairySettingsGroupedSurface() -> some View {
+    func fairyGroupedFormSurface(backdrop: Color = FairyTheme.surfaceSettings) -> some View {
         self
             .listRowBackground(FairyTheme.surfaceSettingsCard)
             .scrollContentBackground(.hidden)
-            .background(FairyTheme.surfaceSettings)
+            .background(backdrop)
             .overlay(
                 FairySettingsCardSurfaceBridge()
                     .allowsHitTesting(false)
             )
+    }
+
+    func fairySettingsGroupedSurface() -> some View {
+        fairyGroupedFormSurface(backdrop: FairyTheme.surfaceSettings)
+    }
+
+    func fairyInspectorGroupedSurface() -> some View {
+        fairyGroupedFormSurface(backdrop: FairyTheme.surfaceInspector)
+    }
+
+    /// Punches a true transparent ring (`ringWidth`) around a circular badge dot (`dotSize`) on
+    /// translucent vibrancy / non-glass surfaces using `.compositingGroup()` + `.destinationOut`.
+    /// Returns `self` directly when `!isVisible` so zero offscreen compositing occurs when hidden.
+    @ViewBuilder
+    func fairyCutoutBadgeDot(
+        isVisible: Bool,
+        color: Color,
+        dotSize: CGFloat = 6,
+        ringWidth: CGFloat = 1.5,
+        alignment: Alignment = .topTrailing,
+        offset: CGSize = .zero
+    ) -> some View {
+        if isVisible {
+            let cutoutDiameter = dotSize + ringWidth * 2
+            let adjustX: CGFloat = {
+                switch alignment.horizontal {
+                case .leading: return -ringWidth
+                case .center: return 0
+                default: return ringWidth
+                }
+            }()
+            let adjustY: CGFloat = {
+                switch alignment.vertical {
+                case .top: return -ringWidth
+                case .center: return 0
+                default: return ringWidth
+                }
+            }()
+
+            ZStack(alignment: alignment) {
+                self
+
+                Circle()
+                    .fill(Color.black)
+                    .frame(width: cutoutDiameter, height: cutoutDiameter)
+                    .blendMode(.destinationOut)
+                    .offset(x: offset.width + adjustX, y: offset.height + adjustY)
+                    .allowsHitTesting(false)
+
+                Circle()
+                    .fill(color)
+                    .frame(width: dotSize, height: dotSize)
+                    .offset(offset)
+                    .allowsHitTesting(false)
+            }
+            .compositingGroup()
+        } else {
+            self
+        }
+    }
+
+    /// Cuts a transparent ring around a circular badge dot using an `eoFill` inverted circular `.mask`
+    /// (`CALayer.mask`) instead of `.compositingGroup()` + `.destinationOut`, keeping hosted AppKit
+    /// `MTKView` Metal layers intact with zero offscreen rasterization flicker.
+    @ViewBuilder
+    func fairyMaskedCutoutBadgeDot(
+        isVisible: Bool,
+        color: Color,
+        dotSize: CGFloat = 6,
+        ringWidth: CGFloat = 1.5,
+        alignment: Alignment = .topTrailing,
+        offset: CGSize = .zero
+    ) -> some View {
+        if isVisible {
+            ZStack(alignment: alignment) {
+                self
+                    .mask(
+                        FairyInvertedCircleCutoutShape(
+                            dotSize: dotSize,
+                            ringWidth: ringWidth,
+                            alignment: alignment,
+                            offset: offset
+                        )
+                        .fill(style: FillStyle(eoFill: true))
+                    )
+
+                Circle()
+                    .fill(color)
+                    .frame(width: dotSize, height: dotSize)
+                    .offset(offset)
+                    .allowsHitTesting(false)
+            }
+        } else {
+            self
+        }
+    }
+}
+
+private struct FairyInvertedCircleCutoutShape: Shape {
+    let dotSize: CGFloat
+    let ringWidth: CGFloat
+    let alignment: Alignment
+    let offset: CGSize
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addRect(rect.insetBy(dx: -32, dy: -32))
+        let dotOriginX: CGFloat
+        switch alignment.horizontal {
+        case .leading:
+            dotOriginX = rect.minX
+        case .center:
+            dotOriginX = rect.midX - dotSize * 0.5
+        default:
+            dotOriginX = rect.maxX - dotSize
+        }
+        let dotOriginY: CGFloat
+        switch alignment.vertical {
+        case .top:
+            dotOriginY = rect.minY
+        case .center:
+            dotOriginY = rect.midY - dotSize * 0.5
+        default:
+            dotOriginY = rect.maxY - dotSize
+        }
+        let cutoutDiameter = dotSize + ringWidth * 2
+        let cutoutRect = CGRect(
+            x: dotOriginX + offset.width - ringWidth,
+            y: dotOriginY + offset.height - ringWidth,
+            width: cutoutDiameter,
+            height: cutoutDiameter
+        )
+        path.addEllipse(in: cutoutRect)
+        return path
+    }
+}
+
+// MARK: - Unified Interactive Button Styles (Activating `inkFillPressed` + ReduceMotion)
+
+/// Standard borderless icon button style across Inspector, Sidebar, Settings, and Floating Chrome:
+/// - Hover: `inkFillHover` (or `semanticDangerSoft` if destructive) + icon lifts to `inkPrimary`.
+/// - Pressed: `inkFillPressed` + `0.95` subtle micro-scale (suppressed under Reduce Motion).
+public struct FairyIconButtonStyle: ButtonStyle {
+    public let size: CGFloat
+    public let cornerRadius: CGFloat
+    public let isCircular: Bool
+    public let isDestructive: Bool
+    public let normalForeground: Color
+    public let hoverForeground: Color
+    public let pressedScale: CGFloat
+
+    @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    public init(
+        size: CGFloat = 26,
+        cornerRadius: CGFloat = 7,
+        isCircular: Bool = false,
+        isDestructive: Bool = false,
+        normalForeground: Color = FairyTheme.inkSecondary,
+        hoverForeground: Color = FairyTheme.inkPrimary,
+        pressedScale: CGFloat = 0.95
+    ) {
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.isCircular = isCircular
+        self.isDestructive = isDestructive
+        self.normalForeground = normalForeground
+        self.hoverForeground = hoverForeground
+        self.pressedScale = pressedScale
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let effectiveHovered = isHovered && isEnabled
+        let isPressed = configuration.isPressed && isEnabled
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+        let fg: Color = {
+            if !isEnabled {
+                return FairyTheme.inkMuted.opacity(0.55)
+            }
+            if isDestructive {
+                return (effectiveHovered || isPressed) ? FairyTheme.semanticDanger : normalForeground
+            }
+            return (effectiveHovered || isPressed) ? hoverForeground : normalForeground
+        }()
+        let bg: Color = {
+            if !isEnabled {
+                return .clear
+            }
+            if isPressed {
+                return isDestructive ? FairyTheme.semanticDanger.opacity(0.22) : FairyTheme.inkFillPressed
+            }
+            if effectiveHovered {
+                return isDestructive ? FairyTheme.semanticDangerSoft : FairyTheme.inkFillHover
+            }
+            return .clear
+        }()
+
+        return configuration.label
+            .foregroundStyle(fg)
+            .frame(width: size, height: size)
+            .background {
+                if isCircular {
+                    Circle().fill(bg)
+                } else {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).fill(bg)
+                }
+            }
+            .contentShape(
+                isCircular
+                    ? AnyShape(Circle())
+                    : AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            )
+            .scaleEffect(isPressed && !shouldReduceMotion ? pressedScale : 1.0)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.12), value: effectiveHovered)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// Interactive row button style (e.g. expanded sidebar user profile row, clickable inspector rows,
+/// borderless card destructive action rows):
+/// - Hover: `inkFillHover` (or `semanticDangerSoft` if destructive).
+/// - Pressed: `inkFillPressed` + `0.985` micro-scale (suppressed under Reduce Motion).
+public struct FairyInteractiveRowButtonStyle: ButtonStyle {
+    public let cornerRadius: CGFloat
+    public let horizontalPadding: CGFloat
+    public let verticalPadding: CGFloat
+    public let pressedScale: CGFloat
+    public let isDestructive: Bool
+
+    @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    public init(
+        cornerRadius: CGFloat = 10,
+        horizontalPadding: CGFloat = 8,
+        verticalPadding: CGFloat = 5,
+        pressedScale: CGFloat = 0.985,
+        isDestructive: Bool = false
+    ) {
+        self.cornerRadius = cornerRadius
+        self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+        self.pressedScale = pressedScale
+        self.isDestructive = isDestructive
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let effectiveHovered = isHovered && isEnabled
+        let isPressed = configuration.isPressed && isEnabled
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+        let bg: Color = {
+            if !isEnabled { return .clear }
+            if isPressed {
+                return isDestructive ? FairyTheme.semanticDanger.opacity(0.18) : FairyTheme.inkFillPressed
+            }
+            if effectiveHovered {
+                return isDestructive ? FairyTheme.semanticDangerSoft : FairyTheme.inkFillHover
+            }
+            return .clear
+        }()
+
+        return configuration.label
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .background(bg, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .scaleEffect(isPressed && !shouldReduceMotion ? pressedScale : 1.0)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.12), value: effectiveHovered)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
+            .onHover { isHovered = $0 }
+    }
+}
+
+/// Circular Liquid Glass chrome button style (Inspector 28pt close, Expanded Sidebar 30pt Connect/Admin,
+/// Narrow Rail 34pt tools):
+/// - macOS 26+ (non-ReduceTransparency): `.glassEffect(.regular.interactive(), in: Circle())`
+///   with hover foreground lift (`inkSecondary -> inkPrimary`) and pressed `inkFillPressed` + micro-scale.
+/// - macOS 14–15 or Reduce Transparency: crisp circular `surfaceElevated` + `0.5pt hairlineDefault` fallback.
+public struct FairyCircularGlassIconButtonStyle: ButtonStyle {
+    public let size: CGFloat
+    public let pressedScale: CGFloat
+
+    @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    public init(size: CGFloat = 30, pressedScale: CGFloat = 0.95) {
+        self.size = size
+        self.pressedScale = pressedScale
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        let effectiveHovered = isHovered && isEnabled
+        let isPressed = configuration.isPressed && isEnabled
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+        let shouldReduceTransparency = reduceTransparency || FairyAccessibility.shouldReduceTransparency
+        let fg: Color = {
+            if !isEnabled { return FairyTheme.inkMuted.opacity(0.55) }
+            return (effectiveHovered || isPressed) ? FairyTheme.inkPrimary : FairyTheme.inkSecondary
+        }()
+
+        return Group {
+            if #available(macOS 26.0, *), !shouldReduceTransparency {
+                configuration.label
+                    .foregroundStyle(fg)
+                    .frame(width: size, height: size)
+                    .background(
+                        Circle()
+                            .fill(
+                                isPressed
+                                    ? FairyTheme.inkFillPressed
+                                    : (effectiveHovered ? FairyTheme.inkFillHover : Color.clear)
+                            )
+                    )
+                    .glassEffect(isEnabled ? .regular.interactive() : .regular, in: Circle())
+            } else {
+                let baseFill = shouldReduceTransparency
+                    ? FairyTheme.surfaceElevated
+                    : FairyTheme.surfaceElevated.opacity(0.92)
+                let stateOverlay: Color = isPressed
+                    ? FairyTheme.inkFillPressed
+                    : (effectiveHovered ? FairyTheme.inkFillHover : Color.clear)
+
+                configuration.label
+                    .foregroundStyle(fg)
+                    .frame(width: size, height: size)
+                    .background {
+                        ZStack {
+                            Circle().fill(baseFill)
+                            Circle().fill(stateOverlay)
+                        }
+                    }
+                    .overlay(
+                        Circle()
+                            .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                    )
+            }
+        }
+        .contentShape(Circle())
+        .scaleEffect(isPressed && !shouldReduceMotion ? pressedScale : 1.0)
+        .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.12), value: effectiveHovered)
+        .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Layered macOS 26+ Liquid Glass Capsule Segmented Control (Navigation Layer Only)
+
+/// Navigation-layer segmented control following Apple macOS 26/27 HIG layering:
+/// - macOS 26+ (non-ReduceTransparency): `GlassEffectContainer` + low-contrast neutral capsule track +
+///   selected `.glassEffect(.regular.interactive(), in: Capsule())` with `@Namespace` `.glassEffectID` fluid glide.
+/// - macOS 14–15 or Reduce Transparency: native `.pickerStyle(.segmented)` fallback.
+/// Use ONLY on navigation layers (Inspector tabs, Usage period header); NEVER inside white Form cards.
+public struct FairyAdaptiveGlassSegmentedControl<Selection: Hashable>: View {
+    public struct Segment: Identifiable {
+        public let value: Selection
+        public let title: String
+        public var id: Selection { value }
+
+        public init(value: Selection, title: String) {
+            self.value = value
+            self.title = title
+        }
+    }
+
+    public let segments: [Segment]
+    @Binding public var selection: Selection
+    public let equalWidth: Bool
+    public let controlHeight: CGFloat
+
+    @Namespace private var glassNamespace
+    @State private var hoveredValue: Selection?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    public static func segmentHorizontalPadding(equalWidth: Bool) -> CGFloat {
+        equalWidth ? 4 : 12
+    }
+
+    public init(
+        segments: [Segment],
+        selection: Binding<Selection>,
+        equalWidth: Bool = true,
+        controlHeight: CGFloat = 28
+    ) {
+        self.segments = segments
+        self._selection = selection
+        self.equalWidth = equalWidth
+        self.controlHeight = controlHeight
+    }
+
+    public var body: some View {
+        if #available(macOS 26.0, *), !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            liquidGlassSegmentedBody
+        } else {
+            Picker("", selection: $selection) {
+                ForEach(segments) { segment in
+                    Text(segment.title).tag(segment.value)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.regular)
+            .frame(maxWidth: equalWidth ? .infinity : nil)
+            .fairyNativeAccentGuard()
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private var liquidGlassSegmentedBody: some View {
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+        let horizontalPadding = Self.segmentHorizontalPadding(equalWidth: equalWidth)
+        return GlassEffectContainer(spacing: 4) {
+            HStack(spacing: 2) {
+                ForEach(segments) { segment in
+                    let isSelected = selection == segment.value
+                    let isHovered = isEnabled && (hoveredValue == segment.value)
+                    let fg: Color = {
+                        if !isEnabled {
+                            return FairyTheme.inkMuted.opacity(0.55)
+                        }
+                        return (isSelected || isHovered) ? FairyTheme.inkPrimary : FairyTheme.inkSecondary
+                    }()
+
+                    Button {
+                        guard isEnabled else { return }
+                        if shouldReduceMotion {
+                            selection = segment.value
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                selection = segment.value
+                            }
+                        }
+                    } label: {
+                        Text(segment.title)
+                            .font(isSelected ? FairyTheme.Typography.caption12Medium : FairyTheme.Typography.caption12)
+                            .foregroundStyle(fg)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, horizontalPadding)
+                            .frame(maxWidth: equalWidth ? .infinity : nil)
+                            .frame(height: max(22, controlHeight - 4))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(
+                        FairyGlassSegmentButtonStyle(
+                            isSelected: isSelected,
+                            isHovered: isHovered,
+                            namespace: glassNamespace
+                        )
+                    )
+                    .onHover { hovering in
+                        hoveredValue = hovering ? segment.value : (hoveredValue == segment.value ? nil : hoveredValue)
+                    }
+                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                }
+            }
+            .padding(2)
+            .frame(height: controlHeight)
+            .background(FairyTheme.inkFillHover, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                    .allowsHitTesting(false)
+            )
+        }
+    }
+}
+
+@available(macOS 26.0, *)
+private struct FairyGlassSegmentButtonStyle: ButtonStyle {
+    let isSelected: Bool
+    let isHovered: Bool
+    let namespace: Namespace.ID
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let isPressed = configuration.isPressed && isEnabled
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+        let effectiveHovered = isHovered && isEnabled
+        return configuration.label
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(isPressed ? FairyTheme.inkFillPressed.opacity(0.45) : Color.clear)
+                        .glassEffect(isEnabled ? .regular.interactive() : .regular, in: Capsule())
+                        .glassEffectID("fairy.glass.segment.active", in: namespace)
+                } else if isPressed {
+                    Capsule().fill(FairyTheme.inkFillPressed)
+                } else if effectiveHovered {
+                    Capsule().fill(FairyTheme.inkFillHover)
+                }
+            }
+            .scaleEffect(isPressed && !shouldReduceMotion ? 0.97 : 1.0)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.10), value: isPressed)
     }
 }
 
@@ -585,15 +1089,20 @@ private struct FairySettingsCardSurfaceBridge: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: FairySettingsCardSurfaceNSView, context: Context) {
-        nsView.scheduleCardSync()
+        nsView.applyCardSurfaceImmediatelyAndScheduleFallback()
     }
 }
 
 @MainActor
 private final class FairySettingsCardSurfaceNSView: NSView {
+    private struct ObservedContainerEntry {
+        weak var view: NSView?
+        let frameToken: NSObjectProtocol
+        let sublayersObservation: NSKeyValueObservation
+    }
+
     private var syncScheduled: Bool = false
-    private var observedContainers: [ObjectIdentifier: NSKeyValueObservation] = [:]
-    private nonisolated(unsafe) var frameObservers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observedEntries: [ObjectIdentifier: ObservedContainerEntry] = [:]
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -601,20 +1110,19 @@ private final class FairySettingsCardSurfaceNSView: NSView {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        if newWindow == nil {
+        if newWindow !== window {
             tearDownObservers()
         }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        scheduleCardSync()
+        applyCardSurfaceImmediatelyAndScheduleFallback()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyCardSurfaceToEnclosingForm()
-        scheduleCardSync()
+        applyCardSurfaceImmediatelyAndScheduleFallback()
     }
 
     override func layout() {
@@ -623,18 +1131,46 @@ private final class FairySettingsCardSurfaceNSView: NSView {
     }
 
     deinit {
-        // NSKeyValueObservation invalidates automatically on deinit; NotificationCenter block tokens must be removed.
-        for token in frameObservers {
-            NotificationCenter.default.removeObserver(token)
+        for entry in observedEntries.values {
+            NotificationCenter.default.removeObserver(entry.frameToken)
         }
     }
 
     private func tearDownObservers() {
-        observedContainers.removeAll()
-        for token in frameObservers {
-            NotificationCenter.default.removeObserver(token)
+        for entry in observedEntries.values {
+            NotificationCenter.default.removeObserver(entry.frameToken)
+            entry.sublayersObservation.invalidate()
         }
-        frameObservers.removeAll()
+        observedEntries.removeAll()
+    }
+
+    private func pruneDeadObservers() {
+        let deadKeys = observedEntries.compactMap { key, entry in
+            entry.view == nil ? key : nil
+        }
+        for key in deadKeys {
+            if let removed = observedEntries.removeValue(forKey: key) {
+                NotificationCenter.default.removeObserver(removed.frameToken)
+                removed.sublayersObservation.invalidate()
+            }
+        }
+    }
+
+    private func resolvedFormRootView() -> NSView? {
+        var cursor: NSView? = superview
+        while let current = cursor {
+            let typeName = String(describing: type(of: current))
+            if typeName.contains("NSHostingView") {
+                return current
+            }
+            cursor = current.superview
+        }
+        return superview
+    }
+
+    func applyCardSurfaceImmediatelyAndScheduleFallback() {
+        applyCardSurfaceToEnclosingForm()
+        scheduleCardSync()
     }
 
     func scheduleCardSync() {
@@ -648,30 +1184,52 @@ private final class FairySettingsCardSurfaceNSView: NSView {
     }
 
     private func applyCardSurfaceToEnclosingForm() {
-        guard let root = window?.contentView ?? superview else { return }
+        pruneDeadObservers()
+        guard let root = resolvedFormRootView() else { return }
         let appearance = effectiveAppearance
         paintGroupedFormCards(in: root, appearance: appearance)
     }
 
     private func observeContainerIfNeeded(_ view: NSView) {
         let oid = ObjectIdentifier(view)
-        guard observedContainers[oid] == nil, let layer = view.layer else { return }
+        if let existing = observedEntries[oid], existing.view === view {
+            return
+        }
+        if let stale = observedEntries.removeValue(forKey: oid) {
+            NotificationCenter.default.removeObserver(stale.frameToken)
+            stale.sublayersObservation.invalidate()
+        }
+        guard let layer = view.layer else { return }
         view.postsFrameChangedNotifications = true
         let frameToken = NotificationCenter.default.addObserver(
             forName: NSView.frameDidChangeNotification,
             object: view,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.scheduleCardSync()
+            MainActor.assumeIsolated {
+                self?.applyCardSurfaceToEnclosingForm()
             }
         }
-        frameObservers.append(frameToken)
-        observedContainers[oid] = layer.observe(\.sublayers, options: [.new]) { [weak self] _, _ in
+        let sublayersObs = layer.observe(\.sublayers, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
-                self?.scheduleCardSync()
+                self?.applyCardSurfaceToEnclosingForm()
             }
         }
+        observedEntries[oid] = ObservedContainerEntry(
+            view: view,
+            frameToken: frameToken,
+            sublayersObservation: sublayersObs
+        )
+    }
+
+    private static func isNeutralGrayCGColor(_ cgColor: CGColor) -> Bool {
+        guard let nsColor = NSColor(cgColor: cgColor)?.usingColorSpace(.sRGB) else {
+            return false
+        }
+        let r = nsColor.redComponent
+        let g = nsColor.greenComponent
+        let b = nsColor.blueComponent
+        return max(abs(r - g), abs(g - b), abs(r - b)) < 0.03
     }
 
     private func paintGroupedFormCards(in view: NSView, appearance: NSAppearance) {
@@ -680,19 +1238,21 @@ private final class FairySettingsCardSurfaceNSView: NSView {
            let sublayers = view.layer?.sublayers
         {
             observeContainerIfNeeded(view)
+            let minCardWidth = max(120, view.bounds.width - 48)
             appearance.performAsCurrentDrawingAppearance {
                 let cardColor = FairyTheme.surfaceSettingsCardNS.cgColor
                 let borderColor = FairyTheme.hairlineSubtleNS.cgColor
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 for layer in sublayers {
-                    // macOS 26 Form(.grouped) draws each section card box as a plain CALayer
-                    // with cornerRadius ~12pt behind all CGDrawingLayer text & control layers.
+                    // macOS 26 Form(.grouped) draws each section card box as a plain neutral-gray CALayer
+                    // spanning the container width with cornerRadius ~12pt behind CGDrawingLayer content.
                     if type(of: layer) == CALayer.self,
                        layer.cornerRadius >= 8,
-                       layer.frame.width > 40,
+                       layer.frame.width >= minCardWidth,
                        layer.frame.height > 16,
-                       layer.backgroundColor != nil
+                       let existingBG = layer.backgroundColor,
+                       Self.isNeutralGrayCGColor(existingBG)
                     {
                         layer.backgroundColor = cardColor
                         layer.borderWidth = FairyTheme.hairlineWidth

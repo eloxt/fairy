@@ -31,7 +31,7 @@ public struct BrowserRuntimeInstallGuideCardView: View {
             HStack(spacing: 8) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(FairyTheme.modalWell)
+                        .fill(FairyTheme.inkFillHover)
                         .frame(width: 28, height: 28)
                     Image(systemName: "globe")
                         .font(.system(size: 13, weight: .semibold))
@@ -53,11 +53,11 @@ public struct BrowserRuntimeInstallGuideCardView: View {
 
             stateContent
         }
-        .padding(12)
-        .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(14)
+        .background(FairyTheme.assistantBubble, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
         )
         .fairyNativeAccentGuard()
     }
@@ -73,20 +73,11 @@ public struct BrowserRuntimeInstallGuideCardView: View {
 
             HStack(spacing: 8) {
                 if let onOpenSettings {
-                    Button {
+                    Button(l10n.localized("browser.guide.open_settings")) {
                         onOpenSettings()
-                    } label: {
-                        Text(l10n.localized("browser.guide.open_settings"))
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.inkSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
-                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
                 Spacer(minLength: 4)
@@ -95,13 +86,11 @@ public struct BrowserRuntimeInstallGuideCardView: View {
                     runtimeManager.startManagedInstall()
                 } label: {
                     Text(l10n.localized("browser.settings.enable_managed"))
-                        .font(FairyTheme.Typography.caption12Medium)
-                        .foregroundStyle(FairyTheme.accentText)
-                        .padding(.horizontal, 12)
-                        .frame(height: 26)
-                        .background(FairyTheme.accentPrimary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .fairyProminentButtonLabel()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(FairyTheme.accentPrimary)
+                .controlSize(.small)
             }
 
         case .downloading(let progress, let downloadedBytes, let totalBytes):
@@ -121,20 +110,11 @@ public struct BrowserRuntimeInstallGuideCardView: View {
                     .tint(FairyTheme.accentPrimary)
                 HStack {
                     Spacer(minLength: 0)
-                    Button {
+                    Button(l10n.localized("browser.settings.cancel_download")) {
                         runtimeManager.cancelManagedInstall()
-                    } label: {
-                        Text(l10n.localized("browser.settings.cancel_download"))
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.inkSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
-                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
 
@@ -165,13 +145,11 @@ public struct BrowserRuntimeInstallGuideCardView: View {
                         runtimeManager.startManagedInstall()
                     } label: {
                         Text(l10n.localized("browser.settings.retry_download"))
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.accentText)
-                            .padding(.horizontal, 12)
-                            .frame(height: 26)
-                            .background(FairyTheme.accentPrimary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .fairyProminentButtonLabel()
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderedProminent)
+                    .tint(FairyTheme.accentPrimary)
+                    .controlSize(.small)
                 }
             }
 

@@ -563,7 +563,7 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
             defer: false
         )
         sheetWindow.isReleasedWhenClosed = false
-        sheetWindow.backgroundColor = FairyTheme.surfaceElevatedNS
+        sheetWindow.backgroundColor = FairyTheme.surfaceInspectorNS
         sheetWindow.appearance = parentWindow.effectiveAppearance
 
         let editor = EmailAccountEditorSheetView(
@@ -640,7 +640,7 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
             defer: false
         )
         sheetWindow.isReleasedWhenClosed = false
-        sheetWindow.backgroundColor = FairyTheme.surfaceElevatedNS
+        sheetWindow.backgroundColor = FairyTheme.surfaceInspectorNS
         sheetWindow.appearance = parentWindow.effectiveAppearance
 
         let editor = MCPServerEditorSheetView(
@@ -660,7 +660,9 @@ public final class ConnectionsModalController: NSWindowController, NSWindowDeleg
                 sheet.orderOut(nil)
             }
         )
-        sheetWindow.contentViewController = NSHostingController(rootView: editor)
+        let hosting = NSHostingController(rootView: editor)
+        hosting.sizingOptions = .preferredContentSize
+        sheetWindow.contentViewController = hosting
         parentWindow.beginSheet(sheetWindow) { _ in }
     }
 
@@ -752,10 +754,8 @@ private struct ConnectionsModalRootView: View {
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(FairyTheme.inkSecondary)
-                            .frame(width: Self.controlHeight, height: Self.controlHeight)
                     }
-                    .fairyAdaptiveGlassChromeButtonStyle()
+                    .buttonStyle(FairyCircularGlassIconButtonStyle(size: Self.controlHeight))
                     .background(TopBarLayoutAnchorView(id: "connections.refresh"))
                     .disabled(viewModel.isLoading)
                     .help(l10n.localized("common.refresh"))
@@ -796,8 +796,7 @@ private struct ConnectionsModalRootView: View {
                 personalMCPSection
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .background(FairyTheme.surfaceInspector)
+            .fairyInspectorGroupedSurface()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .fairyNativeAccentGuard()
@@ -949,7 +948,7 @@ private struct ConnectionsModalRootView: View {
                         Button {
                             onPresentEmailEditor(account)
                         } label: {
-                            HStack(spacing: 10) {
+                            HStack(spacing: 12) {
                                 ZStack {
                                     FairyTheme.modalWell
                                     Image(systemName: "envelope")
@@ -994,7 +993,8 @@ private struct ConnectionsModalRootView: View {
                             }
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(FairyInteractiveRowButtonStyle(cornerRadius: 8, horizontalPadding: 4, verticalPadding: 2))
+                        .padding(.horizontal, -4)
 
                         if viewModel.busyItemIDs.contains(account.id) {
                             ProgressView().controlSize(.small)
@@ -1049,10 +1049,8 @@ private struct ConnectionsModalRootView: View {
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 6))
                 .help(l10n.localized("connections.email.add"))
                 .accessibilityLabel(l10n.localized("connections.email.add"))
             }
@@ -1104,6 +1102,15 @@ private struct ConnectionsModalRootView: View {
             } else {
                 ForEach(viewModel.sharedMCPServers) { server in
                     HStack(spacing: 12) {
+                        ZStack {
+                            FairyTheme.modalWell
+                            Image(systemName: "server.rack")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(FairyTheme.inkSecondary)
+                        }
+                        .frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(server.name)
@@ -1152,7 +1159,16 @@ private struct ConnectionsModalRootView: View {
                     .foregroundStyle(FairyTheme.inkMuted)
             } else {
                 ForEach(viewModel.personalMCPServers) { server in
-                    HStack(spacing: 10) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            FairyTheme.modalWell
+                            Image(systemName: "puzzlepiece.extension")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(FairyTheme.inkSecondary)
+                        }
+                        .frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(server.name)
@@ -1174,40 +1190,44 @@ private struct ConnectionsModalRootView: View {
 
                         Spacer(minLength: 0)
 
+                        if viewModel.busyItemIDs.contains(server.id) {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Toggle(
+                                server.name,
+                                isOn: Binding(
+                                    get: { server.isEnabled },
+                                    set: { enabled in Task { await viewModel.togglePersonalMCP(server, enabled: enabled) } }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel(server.name)
+
+                            ConnectionsMCPMoreMenuButton(
+                                l10n: l10n,
+                                onTest: { Task { await viewModel.testPersonalMCP(server) } },
+                                onEdit: { onPresentPersonalMCPEditor(server) },
+                                onDelete: { onConfirmDeletePersonalMCP(server) }
+                            )
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    .contextMenu {
                         Button(l10n.localized("mcp.editor.test_action")) {
                             Task { await viewModel.testPersonalMCP(server) }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
                         Button(l10n.localized("common.edit")) {
                             onPresentPersonalMCPEditor(server)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Toggle(
-                            server.name,
-                            isOn: Binding(
-                                get: { server.isEnabled },
-                                set: { enabled in Task { await viewModel.togglePersonalMCP(server, enabled: enabled) } }
-                            )
-                        )
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .accessibilityLabel(server.name)
-
+                        Divider()
                         Button(role: .destructive) {
                             onConfirmDeletePersonalMCP(server)
                         } label: {
-                            Image(systemName: "trash")
-                                .font(.system(size: 12))
-                                .foregroundStyle(FairyTheme.semanticDanger)
+                            Text(l10n.localized("common.delete"))
                         }
-                        .buttonStyle(.borderless)
                     }
-                    .padding(.vertical, 2)
                 }
             }
         } header: {
@@ -1226,17 +1246,13 @@ private struct ConnectionsModalRootView: View {
                 Button {
                     onPresentPersonalMCPEditor(nil)
                 } label: {
-                    Label(l10n.localized("connections.personal_mcp.add_action"), systemImage: "plus")
-                        .fairyProminentButtonLabel()
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(
-                    viewModel.canAddPersonalMCP
-                        ? FairyTheme.accentPrimary
-                        : FairyTheme.disabledButtonBackground
-                )
-                .controlSize(.small)
+                .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 6))
                 .disabled(!viewModel.canAddPersonalMCP)
+                .help(l10n.localized("connections.personal_mcp.add_action"))
+                .accessibilityLabel(l10n.localized("connections.personal_mcp.add_action"))
             }
         }
     }
@@ -1247,6 +1263,85 @@ private struct ConnectionsModalRootView: View {
             .foregroundStyle(FairyTheme.inkSecondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(FairyTheme.modalWell, in: Capsule())
+            .background(FairyTheme.inkFillHover, in: Capsule())
+    }
+}
+
+/// Interactive hover/pressed `ellipsis` action button for Personal MCP rows that opens a native
+/// macOS `NSMenu` dropdown (`Test`, `Edit`, destructive `Delete`) with unified `FairyIconButtonStyle` feedback.
+private struct ConnectionsMCPMoreMenuButton: View {
+    let l10n: LanguageCoordinator
+    let onTest: @MainActor () -> Void
+    let onEdit: @MainActor () -> Void
+    let onDelete: @MainActor () -> Void
+
+    @State private var anchorView: NSView?
+
+    var body: some View {
+        Button {
+            presentMenu()
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .semibold))
+        }
+        .buttonStyle(FairyIconButtonStyle(size: 24, cornerRadius: 6))
+        .background(
+            ConnectionsMenuAnchorBridge { view in
+                anchorView = view
+            }
+            .allowsHitTesting(false)
+        )
+        .help(l10n.localized("connections.mcp.more_actions"))
+        .accessibilityLabel(l10n.localized("connections.mcp.more_actions"))
+    }
+
+    private func presentMenu() {
+        guard let anchor = anchorView else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(ConnectionsClosureMenuItem(title: l10n.localized("mcp.editor.test_action"), action: onTest))
+        menu.addItem(ConnectionsClosureMenuItem(title: l10n.localized("common.edit"), action: onEdit))
+        menu.addItem(.separator())
+        menu.addItem(ConnectionsClosureMenuItem(title: l10n.localized("common.delete"), action: onDelete))
+        let popupOrigin = NSPoint(x: 0, y: anchor.bounds.height + 4)
+        menu.popUp(positioning: nil, at: popupOrigin, in: anchor)
+    }
+}
+
+private struct ConnectionsMenuAnchorBridge: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            onResolve(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onResolve(nsView)
+        }
+    }
+}
+
+@MainActor
+private final class ConnectionsClosureMenuItem: NSMenuItem {
+    private let handler: @MainActor () -> Void
+
+    init(title: String, action: @escaping @MainActor () -> Void) {
+        self.handler = action
+        super.init(title: title, action: #selector(handleClick), keyEquivalent: "")
+        self.target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleClick() {
+        handler()
     }
 }

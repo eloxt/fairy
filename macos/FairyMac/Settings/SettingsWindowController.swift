@@ -91,7 +91,7 @@ final class SettingsWindowState {
 @MainActor
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     public static let windowWidth: CGFloat = 560
-    public static let minContentHeight: CGFloat = 320
+    public static let minContentHeight: CGFloat = 340
     public static let maxContentHeight: CGFloat = 680
     public static let frameAutosaveName = "com.eloxt.fairy.settingsWindow.frame"
 
@@ -101,6 +101,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public let browserRuntimeManager: BrowserRuntimeManager
     public let mv3RelayController: MV3ExtensionRelayController
     public let updateCoordinator: UpdateCoordinator?
+    public let workspaceStore: WorkspaceStore?
 
     public var onCheckForUpdates: (() -> Void)?
     public var onDidSignOut: (() -> Void)?
@@ -122,6 +123,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     private let hostingController: NSHostingController<SettingsWindowRootView>
     private let resolvedAutosaveName: String?
     private var hasPositionedOnce: Bool = false
+    private var heightFitGeneration: UInt64 = 0
+    private var pendingHeightFitWorkItem: DispatchWorkItem?
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
 
@@ -132,6 +135,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         browserRuntimeManager: BrowserRuntimeManager? = nil,
         mv3RelayController: MV3ExtensionRelayController? = nil,
         updateCoordinator: UpdateCoordinator? = nil,
+        workspaceStore: WorkspaceStore? = nil,
         autosaveNameOverrideForTesting: String? = nil
     ) {
         self.session = session
@@ -143,6 +147,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         self.browserRuntimeManager = browserRuntimeManager ?? BrowserRuntimeManager()
         self.mv3RelayController = mv3RelayController ?? MV3ExtensionRelayController()
         self.updateCoordinator = updateCoordinator
+        self.workspaceStore = workspaceStore
 
         let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         self.resolvedAutosaveName = autosaveNameOverrideForTesting
@@ -181,6 +186,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             browserRuntimeManager: self.browserRuntimeManager,
             mv3RelayController: self.mv3RelayController,
             updateCoordinator: updateCoordinator,
+            workspaceStore: workspaceStore,
             windowState: windowState,
             actionBox: actionBox
         )
@@ -202,6 +208,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
         actionBox.hostWindowProvider = { [weak self] in
             self?.window
+        }
+        actionBox.onContentMetricsChanged = { [weak self] in
+            guard let self else { return }
+            self.scheduleDynamicHeightFit(for: self.selectedTab, animated: true, delay: 0.03)
         }
 
         toolbar.delegate = self
@@ -311,7 +321,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
 
         let targetContentSize = NSSize(
             width: Self.windowWidth,
-            height: resolveTargetContentHeight(for: selectedTab)
+            height: Self.clampedContentHeight(selectedTab.preferredContentHeight)
         )
 
         if !hasPositionedOnce {
@@ -334,6 +344,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
                     window.setContentSize(targetContentSize)
                     window.center()
                     hasPositionedOnce = true
+                    scheduleDynamicHeightFit(for: selectedTab, animated: false, delay: 0.01)
                     return
                 }
                 let rawFrame = NSRect(origin: initialOrigin, size: targetFrameSize)
@@ -348,6 +359,8 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         } else {
             applyTopLeftAnchoredContentSize(targetContentSize, animated: false)
         }
+
+        scheduleDynamicHeightFit(for: selectedTab, animated: false, delay: 0.01)
     }
 
     public func selectTab(_ tab: SettingsTab, animated: Bool = true) {
@@ -356,9 +369,10 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         settingsToolbar.selectedItemIdentifier = tab.toolbarItemIdentifier
         window?.title = session.languageCoordinator.localized(tab.titleKey)
         applyTopLeftAnchoredContentSize(
-            NSSize(width: Self.windowWidth, height: resolveTargetContentHeight(for: tab)),
+            NSSize(width: Self.windowWidth, height: Self.clampedContentHeight(tab.preferredContentHeight)),
             animated: animated
         )
+        scheduleDynamicHeightFit(for: tab, animated: animated, delay: 0.01)
     }
 
     public func closeWindow() {
@@ -447,10 +461,95 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         }
     }
 
-    private func resolveTargetContentHeight(for tab: SettingsTab) -> CGFloat {
-        // Grouped `Form` embeds an expanding `NSScrollView` whose `sizeThatFits` greedily fills
-        // the proposed height; use curated per-tab baseline heights clamped to `[320, 680]`.
-        Self.clampedContentHeight(tab.preferredContentHeight)
+    /// Measures the natural ideal content height of the currently mounted Settings tab without
+    /// ever clamping upward to `docView.frame.height` (which stretches to the scroll viewport)
+    /// and without any fixed upward bias, so switching from a tall tab back to a short tab always
+    /// shrinks cleanly and repeated tab switches never creep upward.
+    private func measuredActiveTabContentHeight() -> CGFloat? {
+        guard let rootView = window?.contentView, rootView.bounds.width > 0 else { return nil }
+        rootView.layoutSubtreeIfNeeded()
+        guard let scrollView = findPrimaryScrollView(in: rootView),
+              let docView = scrollView.documentView else {
+            return nil
+        }
+        docView.layoutSubtreeIfNeeded()
+        guard let naturalDocHeight = Self.measureNaturalDocumentHeight(docView: docView, scrollView: scrollView),
+              naturalDocHeight > 120,
+              naturalDocHeight < 4000 else {
+            return nil
+        }
+        let nonScrollChrome = max(0, rootView.bounds.height - scrollView.frame.height)
+        return Self.clampedContentHeight(naturalDocHeight + nonScrollChrome)
+    }
+
+    private static func measureNaturalDocumentHeight(docView: NSView, scrollView: NSScrollView) -> CGFloat? {
+        if let tableView = docView as? NSTableView {
+            let rowCount = tableView.numberOfRows
+            guard rowCount > 0 else { return nil }
+            let lastRowMaxY = tableView.rect(ofRow: rowCount - 1).maxY
+            let insets = scrollView.contentInsets
+            return lastRowMaxY + insets.top + insets.bottom
+        }
+
+        let fittingH = docView.fittingSize.height
+        if fittingH.isFinite, fittingH > 120, fittingH < 4000 {
+            return fittingH
+        }
+
+        let visibleSubviews = docView.subviews.filter { !$0.isHidden && $0.frame.height > 0.5 }
+        guard !visibleSubviews.isEmpty else { return nil }
+        let insets = scrollView.contentInsets
+        if docView.isFlipped {
+            let maxY = visibleSubviews.map(\.frame.maxY).max() ?? 0
+            return maxY + insets.top + insets.bottom
+        } else {
+            let minY = visibleSubviews.map(\.frame.minY).min() ?? 0
+            let maxY = visibleSubviews.map(\.frame.maxY).max() ?? 0
+            return (maxY - minY) + insets.top + insets.bottom
+        }
+    }
+
+    private func scheduleDynamicHeightFit(for tab: SettingsTab, animated: Bool, delay: TimeInterval = 0.01) {
+        pendingHeightFitWorkItem?.cancel()
+        heightFitGeneration &+= 1
+        let generation = heightFitGeneration
+
+        let workItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.heightFitGeneration == generation,
+                      self.selectedTab == tab,
+                      let window = self.window else {
+                    return
+                }
+                guard let measured = self.measuredActiveTabContentHeight() else { return }
+                let currentH = window.contentRect(forFrameRect: window.frame).height
+                if abs(measured - currentH) > 2 {
+                    self.applyTopLeftAnchoredContentSize(
+                        NSSize(width: Self.windowWidth, height: measured),
+                        animated: animated
+                    )
+                }
+            }
+        }
+        pendingHeightFitWorkItem = workItem
+        if delay <= 0 {
+            DispatchQueue.main.async(execute: workItem)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        }
+    }
+
+    private func findPrimaryScrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView {
+            return scroll
+        }
+        for subview in view.subviews {
+            if let found = findPrimaryScrollView(in: subview) {
+                return found
+            }
+        }
+        return nil
     }
 
     private func resolvedVisibleFrame(for window: NSWindow, hostWindow: NSWindow? = nil) -> NSRect? {
@@ -536,6 +635,7 @@ private final class SettingsWindowActionBox {
     var onConfirmSignOut: ((Bool) -> Void)?
     var onRequestUnifiedActionsWarning: ((@escaping @MainActor (Bool) -> Void) -> Void)?
     var hostWindowProvider: (() -> NSWindow?)?
+    var onContentMetricsChanged: (() -> Void)?
 }
 
 /// Single persistent root SwiftUI container mounted once inside `SettingsWindowController`.
@@ -546,6 +646,7 @@ private struct SettingsWindowRootView: View {
     let browserRuntimeManager: BrowserRuntimeManager
     let mv3RelayController: MV3ExtensionRelayController
     let updateCoordinator: UpdateCoordinator?
+    let workspaceStore: WorkspaceStore?
     @Bindable var windowState: SettingsWindowState
     let actionBox: SettingsWindowActionBox
 
@@ -574,7 +675,11 @@ private struct SettingsWindowRootView: View {
             case .memory:
                 GlobalMemorySettingsView(session: session)
             case .usage:
-                UsageSettingsView(session: session)
+                UsageSettingsView(
+                    session: session,
+                    workspaceStore: workspaceStore,
+                    onContentLayoutChanged: { actionBox.onContentMetricsChanged?() }
+                )
             case .permissions:
                 PermissionsSettingsView(
                     session: session,
@@ -582,6 +687,7 @@ private struct SettingsWindowRootView: View {
                     browserRuntimeManager: browserRuntimeManager,
                     mv3RelayController: mv3RelayController,
                     hostWindowProvider: { actionBox.hostWindowProvider?() },
+                    onContentLayoutChanged: { actionBox.onContentMetricsChanged?() },
                     onRequestUnifiedActionsWarning: { completion in
                         actionBox.onRequestUnifiedActionsWarning?(completion)
                     }

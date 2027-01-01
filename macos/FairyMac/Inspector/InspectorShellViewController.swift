@@ -27,11 +27,15 @@ public enum InspectorSegment: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// AppKit controller hosting the right-hand Inspector column (`[280, 400pt]`, default `320pt`).
+/// AppKit controller hosting the right-hand Inspector column (`[260, 400pt]`, default `300pt`).
 /// Accepts optional `fixedBotID` so both `MainSplitViewController` (tracking `selectedBot`) and
 /// `PopoutBotWindowController` (locked to one bot) share the exact same Inspector UI.
 @MainActor
 public final class InspectorShellViewController: NSViewController {
+    public static let topHeaderBandHeight: CGFloat = 52
+    public static let closeButtonSize: CGFloat = 28
+    public static let avatarPickerPopoverSize = NSSize(width: 348, height: 244)
+
     public let session: AppSessionController
     public let workspaceStore: WorkspaceStore
     public let fixedBotID: String?
@@ -65,7 +69,7 @@ public final class InspectorShellViewController: NSViewController {
         )
         let hosting = NSHostingController(rootView: content)
         popover.contentViewController = hosting
-        popover.contentSize = NSSize(width: 332, height: 224)
+        popover.contentSize = avatarPickerPopoverSize
         return popover
     }
 
@@ -119,13 +123,15 @@ private struct InspectorShellView: View {
     @Bindable var selectionModel: InspectorSelectionModel
     let onClose: () -> Void
 
-    @State private var isHoveringClose: Bool = false
     @State private var isHoveringAvatar: Bool = false
+    @State private var isHoveringName: Bool = false
     @State private var showAvatarPopover: Bool = false
     @State private var isEditingName: Bool = false
+    @State private var editingBotID: String?
     @State private var draftBotName: String = ""
     @State private var headerErrorMessage: String?
     @FocusState private var isNameFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
@@ -140,46 +146,45 @@ private struct InspectorShellView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top-right native borderless close button.
-            HStack {
-                Spacer(minLength: 0)
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            isHoveringClose ? FairyTheme.inkFillHover : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            // Strict 52pt titlebar header band aligned with traffic lights & center Bot capsule (centerY = 26.0pt)
+            // with full window drag surface behind the circular Liquid Glass close button.
+            ZStack {
+                WindowTitlebarDragOverlay()
+
+                HStack {
+                    Spacer(minLength: 0)
+                    Button(action: onClose) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .buttonStyle(FairyCircularGlassIconButtonStyle(size: InspectorShellViewController.closeButtonSize))
+                    .background(TopBarLayoutAnchorView(id: "inspector.close"))
+                    .help(l10n.localized("inspector.close_tooltip"))
+                    .accessibilityLabel(l10n.localized("inspector.close_tooltip"))
                 }
-                .buttonStyle(.borderless)
-                .onHover { isHoveringClose = $0 }
-                .help(l10n.localized("inspector.close_tooltip"))
-                .accessibilityLabel(l10n.localized("inspector.close_tooltip"))
+                .padding(.horizontal, 12)
             }
-            .padding(.top, 12)
-            .padding(.horizontal, 12)
+            .frame(height: InspectorShellViewController.topHeaderBandHeight)
 
             if let bot = activeBot {
                 heroHeader(for: bot)
             }
 
-            // Native macOS segmented switcher (Memory | Reminders | Settings).
-            Picker(
-                l10n.localized("inspector.tab.memory"),
-                selection: $selectionModel.selectedSegment
-            ) {
-                ForEach(InspectorSegment.allCases) { segment in
-                    Text(l10n.localized(segment.localizationKey))
-                        .tag(segment)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.regular)
-            .padding(.horizontal, 14)
+            // Layered macOS 26+ Liquid Glass capsule tab switcher (macOS 14–15 / Reduce Transparency -> native segmented).
+            FairyAdaptiveGlassSegmentedControl(
+                segments: InspectorSegment.allCases.map { segment in
+                    .init(value: segment, title: l10n.localized(segment.localizationKey))
+                },
+                selection: $selectionModel.selectedSegment,
+                equalWidth: true,
+                controlHeight: 28
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+
+            Rectangle()
+                .fill(FairyTheme.hairlineSubtle)
+                .frame(height: FairyTheme.hairlineWidth)
 
             Group {
                 if let bot = activeBot {
@@ -215,6 +220,10 @@ private struct InspectorShellView: View {
         .environment(\.locale, l10n.locale)
         .onChange(of: activeBot?.id) { _, _ in
             isEditingName = false
+            editingBotID = nil
+            isNameFocused = false
+            draftBotName = ""
+            isHoveringName = false
             showAvatarPopover = false
             headerErrorMessage = nil
         }
@@ -242,12 +251,15 @@ private struct InspectorShellView: View {
                         .fill(FairyTheme.surfaceElevated)
                         .frame(width: 20, height: 20)
                         .overlay(
+                            Circle()
+                                .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                        )
+                        .overlay(
                             Image(systemName: "pencil")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(FairyTheme.inkPrimary)
                         )
                         .shadow(color: Color.black.opacity(0.12), radius: 3, x: 0, y: 1)
-                        .opacity(isHoveringAvatar || showAvatarPopover ? 1.0 : 0.85)
                 }
                 .frame(width: 68, height: 68)
                 .contentShape(Rectangle())
@@ -274,45 +286,88 @@ private struct InspectorShellView: View {
                 )
             )
 
-            // Inline click-to-rename slot using native rounded-border macOS text field.
-            if isEditingName {
-                TextField(l10n.localized("new_bot.name_placeholder"), text: $draftBotName)
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.center)
-                    .font(FairyTheme.Typography.heading17)
-                    .foregroundStyle(FairyTheme.inkPrimary)
-                    .focused($isNameFocused)
-                    .onSubmit {
-                        commitRename(for: bot)
-                    }
-                    .onExitCommand {
-                        isEditingName = false
-                    }
-                    .onChange(of: isNameFocused) { _, focused in
-                        if !focused && isEditingName {
-                            commitRename(for: bot)
-                        }
-                    }
-            } else {
-                Button {
-                    draftBotName = bot.name
-                    isEditingName = true
-                    DispatchQueue.main.async {
-                        isNameFocused = true
-                    }
-                } label: {
-                    Text(bot.name)
+            // Zero-jump inline click-to-rename slot (strictly 28pt height in both display and edit states).
+            ZStack {
+                if isEditingName {
+                    TextField(l10n.localized("new_bot.name_placeholder"), text: $draftBotName)
+                        .textFieldStyle(.plain)
+                        .multilineTextAlignment(.center)
                         .font(FairyTheme.Typography.heading17)
                         .foregroundStyle(FairyTheme.inkPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: 216)
+                        .frame(height: 28)
+                        .background(
+                            FairyTheme.surfaceElevated,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(FairyTheme.hairlineStrong, lineWidth: FairyTheme.hairlineWidth)
+                        )
+                        .focused($isNameFocused)
+                        .onSubmit {
+                            commitRename(for: bot)
+                        }
+                        .onExitCommand {
+                            isEditingName = false
+                            editingBotID = nil
+                            isNameFocused = false
+                            draftBotName = ""
+                        }
+                        .onChange(of: isNameFocused) { _, focused in
+                            if !focused && isEditingName {
+                                commitRename(for: bot)
+                            }
+                        }
+                } else {
+                    Button {
+                        let targetID = bot.id
+                        draftBotName = bot.name
+                        editingBotID = targetID
+                        isHoveringName = false
+                        isEditingName = true
+                        DispatchQueue.main.async {
+                            guard isEditingName, editingBotID == targetID, activeBot?.id == targetID else { return }
+                            isNameFocused = true
+                        }
+                    } label: {
+                        Text(bot.name)
+                            .font(FairyTheme.Typography.heading17)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 22)
+                            .frame(height: 28)
+                            .overlay(alignment: .trailing) {
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(FairyTheme.inkMuted)
+                                    .padding(.trailing, 7)
+                                    .opacity(isHoveringName ? 1.0 : 0.0)
+                                    .allowsHitTesting(false)
+                            }
+                            .background(
+                                isHoveringName ? FairyTheme.inkFillHover : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+                        if shouldReduceMotion {
+                            isHoveringName = hovering
+                        } else {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                isHoveringName = hovering
+                            }
+                        }
+                    }
+                    .help(l10n.localized("inspector.rename.tooltip"))
                 }
-                .buttonStyle(.plain)
-                .help(l10n.localized("inspector.rename.tooltip"))
             }
+            .frame(height: 28)
 
             if let headerErrorMessage, !headerErrorMessage.isEmpty {
                 Text(headerErrorMessage)
@@ -327,8 +382,14 @@ private struct InspectorShellView: View {
     }
 
     private func commitRename(for bot: BotDTO) {
+        guard isEditingName, editingBotID == bot.id, activeBot?.id == bot.id else {
+            isEditingName = false
+            editingBotID = nil
+            return
+        }
         let trimmed = draftBotName.trimmingCharacters(in: .whitespacesAndNewlines)
         isEditingName = false
+        editingBotID = nil
         guard !trimmed.isEmpty, trimmed != bot.name else { return }
         Task { @MainActor in
             do {
@@ -341,7 +402,7 @@ private struct InspectorShellView: View {
     }
 }
 
-/// Native `332pt`-wide `NSPopover` anchor presenting the `2x7` (`36x36pt`) shape grid
+/// Native `348pt`-wide `NSPopover` anchor presenting the `2x7` (`40x40pt`) shape grid
 /// and `11`-color WCAG AA swatch row for editing the Hero bot avatar.
 private struct AvatarPickerNSPopoverAnchor: NSViewRepresentable {
     @Binding var isPresented: Bool
@@ -408,6 +469,7 @@ private struct AvatarPickerNSPopoverAnchor: NSViewRepresentable {
 private struct BotAvatarPickerPopoverContent: View {
     @State private var selectedShape: BotAvatarShape
     @State private var selectedColor: BotAvatarColorID
+    @State private var hoveredShape: BotAvatarShape?
     let l10n: LanguageCoordinator
     let onConfirm: (BotAvatarShape, BotAvatarColorID) -> Void
     let onCancel: () -> Void
@@ -433,10 +495,12 @@ private struct BotAvatarPickerPopoverContent: View {
                 .foregroundStyle(FairyTheme.inkSecondary)
 
             LazyVGrid(
-                columns: Array(repeating: GridItem(.fixed(36), spacing: 8), count: 7),
-                spacing: 8
+                columns: Array(repeating: GridItem(.fixed(40), spacing: 6), count: 7),
+                spacing: 6
             ) {
                 ForEach(BotAvatarShape.allCases, id: \.self) { shape in
+                    let isSelected = selectedShape == shape
+                    let isHovered = hoveredShape == shape
                     Button {
                         selectedShape = shape
                     } label: {
@@ -444,12 +508,24 @@ private struct BotAvatarPickerPopoverContent: View {
                             shape: shape,
                             color: selectedColor,
                             slot: .pickerTile,
-                            ringState: selectedShape == shape ? .selected : .none,
+                            ringState: isSelected ? .selected : .none,
                             accessibilityLocale: l10n.resolvedBundleCode
                         )
-                        .frame(width: 36, height: 36)
+                        .frame(width: 40, height: 40)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(
+                                    isSelected
+                                        ? FairyTheme.inkFillSelected
+                                        : (isHovered ? FairyTheme.inkFillHover : Color.clear)
+                                )
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
+                    .onHover { hovering in
+                        hoveredShape = hovering ? shape : (hoveredShape == shape ? nil : hoveredShape)
+                    }
                 }
             }
 
@@ -457,7 +533,7 @@ private struct BotAvatarPickerPopoverContent: View {
                 .font(FairyTheme.Typography.caption12Medium)
                 .foregroundStyle(FairyTheme.inkSecondary)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 ForEach(BotAvatarColorID.allCases, id: \.self) { colorID in
                     Button {
                         selectedColor = colorID
@@ -495,8 +571,8 @@ private struct BotAvatarPickerPopoverContent: View {
                 .controlSize(.small)
             }
         }
-        .padding(14)
-        .frame(width: 332)
+        .padding(16)
+        .frame(width: InspectorShellViewController.avatarPickerPopoverSize.width)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }

@@ -173,14 +173,14 @@ public struct MCPServerEditorSheetView: View {
 
                 Section {
                     Toggle(l10n.localized("mcp.editor.force_read_only"), isOn: $forceReadOnly)
-                        .toggleStyle(.checkbox)
+                        .toggleStyle(.switch)
 
                     Toggle(l10n.localized("mcp.editor.allow_private_ip"), isOn: $allowPrivateIP)
-                        .toggleStyle(.checkbox)
+                        .toggleStyle(.switch)
                 }
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
+            .fairyInspectorGroupedSurface()
 
             if let testStatusMessage {
                 Text(testStatusMessage)
@@ -239,8 +239,9 @@ public struct MCPServerEditorSheetView: View {
             .padding(.horizontal, 20)
             .padding(.bottom, 16)
         }
-        .frame(width: 460, height: 470)
-        .background(FairyTheme.surfaceElevated)
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {
@@ -291,7 +292,7 @@ public struct MCPServerEditorSheetView: View {
                 testStatusMessage = msg
             case .failure(let err):
                 testSucceeded = false
-                testStatusMessage = err.localizedDescription
+                testStatusMessage = FairyErrorLocalizer.localize(err, locale: l10n.resolvedBundleCode)
             }
         }
     }
@@ -304,7 +305,7 @@ public struct MCPServerEditorSheetView: View {
         Task { @MainActor in
             defer { isSaving = false }
             if let err = await onSave(sub) {
-                errorMessage = err.localizedDescription
+                errorMessage = FairyErrorLocalizer.localize(err, locale: l10n.resolvedBundleCode)
             } else {
                 onDismiss()
             }

@@ -48,7 +48,9 @@ public final class ComposerContainerView: NSView {
     private var isStreaming: Bool = false
     private var lastStreamingIconState: Bool = false
     private var isAttachHovered: Bool = false
+    private var isAttachPressed: Bool = false
     private var isSendHovered: Bool = false
+    private var isSendPressed: Bool = false
     private var currentBotName: String?
     private var quotedMessage: MessageDTO?
     private var attachments: [PendingAttachmentItem] = []
@@ -228,6 +230,11 @@ public final class ComposerContainerView: NSView {
             self.isAttachHovered = hovered
             self.updateCounterAndButtons()
         }
+        attachButton.onPressedChanged = { [weak self] pressed in
+            guard let self else { return }
+            self.isAttachPressed = pressed
+            self.updateCounterAndButtons()
+        }
         dockContentHost.addSubview(attachButton)
 
         counterLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
@@ -247,6 +254,11 @@ public final class ComposerContainerView: NSView {
         sendOrStopButton.onHoverChanged = { [weak self] hovered in
             guard let self else { return }
             self.isSendHovered = hovered
+            self.updateCounterAndButtons()
+        }
+        sendOrStopButton.onPressedChanged = { [weak self] pressed in
+            guard let self else { return }
+            self.isSendPressed = pressed
             self.updateCounterAndButtons()
         }
         dockContentHost.addSubview(sendOrStopButton)
@@ -418,8 +430,12 @@ public final class ComposerContainerView: NSView {
                 .withSymbolConfiguration(plusConfig)
             attachButton.toolTip = attachTitle
             attachButton.setAccessibilityLabel(attachTitle)
-            attachButton.contentTintColor = isAttachHovered ? FairyTheme.inkPrimaryNS : FairyTheme.inkSecondaryNS
-            attachButton.layer?.backgroundColor = (isAttachHovered ? FairyTheme.inkFillSelectedNS : FairyTheme.inkFillHoverNS).cgColor
+            attachButton.contentTintColor = (isAttachHovered || isAttachPressed) ? FairyTheme.inkPrimaryNS : FairyTheme.inkSecondaryNS
+            attachButton.layer?.backgroundColor = (
+                isAttachPressed
+                    ? FairyTheme.inkFillPressedNS
+                    : (isAttachHovered ? FairyTheme.inkFillSelectedNS : FairyTheme.inkFillHoverNS)
+            ).cgColor
 
             if isStreaming {
                 let stopTitle = session.languageCoordinator.localized("chat.composer.stop")
@@ -429,9 +445,11 @@ public final class ComposerContainerView: NSView {
                     .withSymbolConfiguration(stopConfig)
                 sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
                 sendOrStopButton.layer?.backgroundColor = (
-                    isSendHovered
-                        ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.86)
-                        : FairyTheme.accentPrimaryNS
+                    isSendPressed
+                        ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.76)
+                        : (isSendHovered
+                            ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.86)
+                            : FairyTheme.accentPrimaryNS)
                 ).cgColor
                 sendOrStopButton.toolTip = stopTitle
                 sendOrStopButton.setAccessibilityLabel(stopTitle)
@@ -444,9 +462,11 @@ public final class ComposerContainerView: NSView {
                 if canSend {
                     sendOrStopButton.contentTintColor = FairyTheme.accentTextNS
                     sendOrStopButton.layer?.backgroundColor = (
-                        isSendHovered
-                            ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.86)
-                            : FairyTheme.accentPrimaryNS
+                        isSendPressed
+                            ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.76)
+                            : (isSendHovered
+                                ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.86)
+                                : FairyTheme.accentPrimaryNS)
                     ).cgColor
                 } else {
                     sendOrStopButton.contentTintColor = FairyTheme.disabledButtonForegroundNS
@@ -560,11 +580,12 @@ public final class ComposerContainerView: NSView {
     }
 }
 
-/// Circular AppKit action button with live `NSTrackingArea` hover state for the pill composer's
-/// left `+` and right Send/Stop controls.
+/// Circular AppKit action button with live `NSTrackingArea` hover and pressed feedback
+/// for the pill composer's left `+` and right Send/Stop controls.
 @MainActor
 private final class ComposerCircularActionButton: NSButton {
     var onHoverChanged: ((Bool) -> Void)?
+    var onPressedChanged: ((Bool) -> Void)?
     private var hoverTrackingArea: NSTrackingArea?
 
     override func updateTrackingAreas() {
@@ -591,6 +612,28 @@ private final class ComposerCircularActionButton: NSButton {
         super.mouseExited(with: event)
         onHoverChanged?(false)
     }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        onPressedChanged?(true)
+        applyPressScale(pressed: true)
+        super.mouseDown(with: event)
+        onPressedChanged?(false)
+        applyPressScale(pressed: false)
+    }
+
+    private func applyPressScale(pressed: Bool) {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        if pressed {
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+            t = CATransform3DScale(t, 0.95, 0.95, 1.0)
+            t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+            layer.transform = t
+        } else {
+            layer.transform = CATransform3DIdentity
+        }
+    }
 }
 
 private struct ComposerAccessoryHeaderView: View {
@@ -603,10 +646,10 @@ private struct ComposerAccessoryHeaderView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let quote = quotedMessage {
-                HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 1.5)
-                        .fill(FairyTheme.accentPrimary)
-                        .frame(width: 3, height: 18)
+                HStack(spacing: 7) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(FairyTheme.hairlineDefault)
+                        .frame(width: 2, height: 14)
 
                     Text(PreviewMarkdownStripper.strip(quote.content))
                         .font(FairyTheme.Typography.caption12)
@@ -619,10 +662,8 @@ private struct ComposerAccessoryHeaderView: View {
                     Button(action: onClearQuote) {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(FairyTheme.inkMuted)
-                            .frame(width: 20, height: 20)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(FairyIconButtonStyle(size: 20, cornerRadius: 5, normalForeground: FairyTheme.inkMuted))
                     .help(l10n.localized("chat.composer.clear_quote"))
                     .accessibilityLabel(l10n.localized("chat.composer.clear_quote"))
                 }
@@ -644,10 +685,10 @@ private struct ComposerAccessoryHeaderView: View {
                                     } else {
                                         VStack(spacing: 3) {
                                             Image(systemName: "doc")
-                                                .font(.system(size: 18, weight: .medium))
+                                                .font(.system(size: 17, weight: .medium))
                                                 .foregroundStyle(FairyTheme.inkSecondary)
                                             Text(item.filename)
-                                                .font(.system(size: 9))
+                                                .font(FairyTheme.Typography.micro11)
                                                 .foregroundStyle(FairyTheme.inkMuted)
                                                 .lineLimit(1)
                                                 .padding(.horizontal, 4)

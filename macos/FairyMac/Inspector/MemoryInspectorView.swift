@@ -320,80 +320,92 @@ public struct MemoryInspectorView: View {
         session.languageCoordinator
     }
 
+    private var backdropColor: Color {
+        scope == .global ? FairyTheme.surfaceSettings : FairyTheme.surfaceInspector
+    }
+
     public var body: some View {
-        Form {
-            Section {
-                searchAndHistoryBar
-            }
+        VStack(spacing: 0) {
+            searchAndHistoryBar
+                .padding(.horizontal, scope == .global ? 20 : 14)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
 
-            if let err = viewModel.errorMessage, !err.isEmpty {
-                Section {
-                    Text(err)
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.semanticDanger)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
+            Rectangle()
+                .fill(FairyTheme.hairlineSubtle)
+                .frame(height: FairyTheme.hairlineWidth)
 
-            if viewModel.isLoading && viewModel.memories.isEmpty {
-                Section {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(l10n.localized("common.loading"))
+            Form {
+                if let err = viewModel.errorMessage, !err.isEmpty {
+                    Section {
+                        Text(err)
                             .font(FairyTheme.Typography.caption12)
-                            .foregroundStyle(FairyTheme.inkMuted)
+                            .foregroundStyle(FairyTheme.semanticDanger)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-            } else if viewModel.filteredHotMemories.isEmpty && viewModel.filteredColdMemories.isEmpty {
-                Section {
-                    emptyStateContent
-                }
-            } else {
-                if !viewModel.filteredHotMemories.isEmpty {
+
+                if viewModel.isLoading && viewModel.memories.isEmpty {
                     Section {
-                        ForEach(viewModel.filteredHotMemories) { memory in
-                            MemoryRowCard(
-                                memory: memory,
-                                l10n: l10n,
-                                onEdit: { viewModel.beginEditing(memory) },
-                                onTogglePin: { Task { await viewModel.togglePin(memory) } },
-                                onRestore: nil,
-                                onForget: { pendingForgetMemory = memory }
-                            )
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(l10n.localized("common.loading"))
+                                .font(FairyTheme.Typography.caption12)
+                                .foregroundStyle(FairyTheme.inkMuted)
                         }
                     }
-                }
-
-                if !viewModel.filteredColdMemories.isEmpty {
+                } else if viewModel.filteredHotMemories.isEmpty && viewModel.filteredColdMemories.isEmpty {
                     Section {
-                        DisclosureGroup(isExpanded: $showColdSection) {
-                            ForEach(viewModel.filteredColdMemories) { memory in
+                        emptyStateContent
+                    }
+                } else {
+                    if !viewModel.filteredHotMemories.isEmpty {
+                        Section {
+                            ForEach(viewModel.filteredHotMemories) { memory in
                                 MemoryRowCard(
                                     memory: memory,
                                     l10n: l10n,
                                     onEdit: { viewModel.beginEditing(memory) },
-                                    onTogglePin: nil,
-                                    onRestore: { Task { await viewModel.restoreColdMemory(memory) } },
+                                    onTogglePin: { Task { await viewModel.togglePin(memory) } },
+                                    onRestore: nil,
                                     onForget: { pendingForgetMemory = memory }
                                 )
                             }
-                        } label: {
-                            Text(
-                                l10n.localized(
-                                    "memory.cold_section_title",
-                                    args: ["count": "\(viewModel.filteredColdMemories.count)"]
+                        }
+                    }
+
+                    if !viewModel.filteredColdMemories.isEmpty {
+                        Section {
+                            DisclosureGroup(isExpanded: $showColdSection) {
+                                ForEach(viewModel.filteredColdMemories) { memory in
+                                    MemoryRowCard(
+                                        memory: memory,
+                                        l10n: l10n,
+                                        onEdit: { viewModel.beginEditing(memory) },
+                                        onTogglePin: nil,
+                                        onRestore: { Task { await viewModel.restoreColdMemory(memory) } },
+                                        onForget: { pendingForgetMemory = memory }
+                                    )
+                                }
+                            } label: {
+                                Text(
+                                    l10n.localized(
+                                        "memory.cold_section_title",
+                                        args: ["count": "\(viewModel.filteredColdMemories.count)"]
+                                    )
                                 )
-                            )
-                            .font(FairyTheme.Typography.caption12Medium)
-                            .foregroundStyle(FairyTheme.inkSecondary)
+                                .font(FairyTheme.Typography.caption12Medium)
+                                .foregroundStyle(FairyTheme.inkSecondary)
+                            }
                         }
                     }
                 }
             }
+            .formStyle(.grouped)
+            .fairyGroupedFormSurface(backdrop: backdropColor)
         }
-        .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .background(backdropColor)
         .fairyNativeAccentGuard()
         .task(id: "\(scope.rawValue)-\(botID ?? "global")") {
             await viewModel.loadMemories()
@@ -430,52 +442,82 @@ public struct MemoryInspectorView: View {
 
     private var searchAndHistoryBar: some View {
         HStack(spacing: 6) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(FairyTheme.inkMuted)
-                .accessibilityHidden(true)
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(FairyTheme.inkMuted)
+                    .accessibilityHidden(true)
 
-            TextField(
-                l10n.localized("memory.search_placeholder"),
-                text: $viewModel.searchQuery,
-                prompt: Text(l10n.localized("memory.search_placeholder"))
-            )
-            .labelsHidden()
-            .textFieldStyle(.roundedBorder)
-            .font(FairyTheme.Typography.body13)
-            .frame(maxWidth: .infinity)
-            .focused($isSearchFocused)
-            .onExitCommand(perform: viewModel.searchQuery.isEmpty ? nil : {
-                viewModel.searchQuery = ""
-            })
-
-            if !viewModel.searchQuery.isEmpty {
-                Button {
+                TextField(
+                    l10n.localized("memory.search_placeholder"),
+                    text: $viewModel.searchQuery,
+                    prompt: Text(l10n.localized("memory.search_placeholder"))
+                )
+                .labelsHidden()
+                .textFieldStyle(.plain)
+                .font(FairyTheme.Typography.body13)
+                .frame(maxWidth: .infinity)
+                .focused($isSearchFocused)
+                .onExitCommand(perform: viewModel.searchQuery.isEmpty ? nil : {
                     viewModel.searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(FairyTheme.inkMuted)
+                })
+
+                if !viewModel.searchQuery.isEmpty {
+                    Button {
+                        viewModel.searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 12))
+                    }
+                    .buttonStyle(FairyIconButtonStyle(size: 18, cornerRadius: 9, isCircular: true, normalForeground: FairyTheme.inkMuted))
+                    .accessibilityLabel(l10n.localized("common.close"))
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(l10n.localized("common.close"))
             }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(
+                FairyTheme.surfaceSettingsCard,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isSearchFocused ? FairyTheme.hairlineStrong : FairyTheme.hairlineDefault,
+                        lineWidth: FairyTheme.hairlineWidth
+                    )
+                    .allowsHitTesting(false)
+            )
 
             Button {
                 showHistorySheet = true
                 Task { await viewModel.loadRevisions() }
             } label: {
                 Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 12.5, weight: .medium))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(FairyIconButtonStyle(size: 28, cornerRadius: 8))
+            .background(
+                FairyTheme.surfaceSettingsCard,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: FairyTheme.hairlineWidth)
+                    .allowsHitTesting(false)
+            )
             .help(l10n.localized("memory.history.tooltip"))
             .accessibilityLabel(l10n.localized("memory.history.tooltip"))
         }
     }
 
     private var emptyStateContent: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(spacing: 6) {
+            Image(systemName: "brain")
+                .font(.system(size: 20, weight: .regular))
+                .foregroundStyle(FairyTheme.inkMuted)
+                .padding(.bottom, 2)
+                .accessibilityHidden(true)
+
             Text(
                 viewModel.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? l10n.localized("inspector.memory.empty_title")
@@ -491,10 +533,12 @@ public struct MemoryInspectorView: View {
             )
             .font(FairyTheme.Typography.caption12)
             .foregroundStyle(FairyTheme.inkMuted)
+            .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 14)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 }
 
@@ -507,61 +551,56 @@ private struct MemoryRowCard: View {
     let onForget: () -> Void
 
     @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(memory.content)
                 .font(FairyTheme.Typography.body13)
                 .foregroundStyle(memory.tier == .cold ? FairyTheme.inkSecondary : FairyTheme.inkPrimary)
+                .lineSpacing(3)
                 .lineLimit(4)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 6) {
-                if memory.isPinned {
-                    Label(l10n.localized("memory.pinned_badge"), systemImage: "pin.fill")
-                        .font(FairyTheme.Typography.micro11)
-                        .foregroundStyle(FairyTheme.inkSecondary)
-                }
+            if memory.isPinned || memory.tier == .cold || onRestore != nil {
+                HStack(spacing: 6) {
+                    if memory.isPinned {
+                        Label(l10n.localized("memory.pinned_badge"), systemImage: "pin.fill")
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.inkSecondary)
+                    }
 
-                if memory.tier == .cold {
-                    Text(l10n.localized("memory.cold_badge"))
-                        .font(FairyTheme.Typography.micro11)
-                        .foregroundStyle(FairyTheme.inkMuted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(FairyTheme.modalWell, in: Capsule())
-                }
+                    if memory.tier == .cold {
+                        Text(l10n.localized("memory.cold_badge"))
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.inkSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(FairyTheme.inkFillHover, in: Capsule())
+                    }
 
-                Spacer(minLength: 0)
+                    Spacer(minLength: 0)
 
-                if isHovered || memory.tier == .cold {
-                    HStack(spacing: 4) {
-                        if let onRestore {
-                            Button(l10n.localized("memory.restore_action"), action: onRestore)
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                        }
+                    if let onRestore {
+                        Button(l10n.localized("memory.restore_action"), action: onRestore)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
 
-                        if let onTogglePin {
-                            Button(action: onTogglePin) {
-                                Image(systemName: memory.isPinned ? "pin.slash" : "pin")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(FairyTheme.inkSecondary)
-                                    .frame(width: 22, height: 22)
-                            }
-                            .buttonStyle(.borderless)
-                            .help(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
-                            .accessibilityLabel(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
-                        }
-
+                    if memory.tier == .cold {
                         Button(role: .destructive, action: onForget) {
                             Image(systemName: "trash")
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(FairyTheme.semanticDanger)
-                                .frame(width: 22, height: 22)
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(
+                            FairyIconButtonStyle(
+                                size: 22,
+                                cornerRadius: 5,
+                                isDestructive: true,
+                                normalForeground: FairyTheme.inkSecondary
+                            )
+                        )
                         .help(l10n.localized("memory.forget.action"))
                         .accessibilityLabel(l10n.localized("memory.forget.action"))
                     }
@@ -570,6 +609,67 @@ private struct MemoryRowCard: View {
         }
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .overlay(alignment: .topTrailing) {
+            if memory.tier != .cold {
+                // Floating top-trailing action bar for hot memories: 0px vertical layout shift on hover,
+                // 14pt left feather gradient, and solid tap absorber so 2pt inter-button gap never triggers onEdit.
+                let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+                HStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [
+                            FairyTheme.surfaceSettingsCard.opacity(0),
+                            FairyTheme.surfaceSettingsCard
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 14, height: 26)
+                    .allowsHitTesting(false)
+
+                    HStack(spacing: 2) {
+                        if let onTogglePin {
+                            Button(action: onTogglePin) {
+                                Image(systemName: memory.isPinned ? "pin.slash" : "pin")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 5))
+                            .help(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
+                            .accessibilityLabel(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
+                        }
+
+                        Button(role: .destructive, action: onForget) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(
+                            FairyIconButtonStyle(
+                                size: 22,
+                                cornerRadius: 5,
+                                isDestructive: true,
+                                normalForeground: FairyTheme.inkSecondary
+                            )
+                        )
+                        .help(l10n.localized("memory.forget.action"))
+                        .accessibilityLabel(l10n.localized("memory.forget.action"))
+                    }
+                    .padding(2)
+                    .background(
+                        FairyTheme.surfaceSettingsCard.opacity(0.95),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                            .allowsHitTesting(false)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .onTapGesture {}
+                }
+                .opacity(isHovered ? 1.0 : 0.0)
+                .allowsHitTesting(isHovered)
+                .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
+            }
+        }
         .contentShape(Rectangle())
         .onTapGesture(perform: onEdit)
         .onHover { isHovered = $0 }
@@ -596,8 +696,16 @@ private struct MemoryEditorSheetView: View {
                 .padding(8)
                 .frame(minHeight: 150, maxHeight: 220)
                 .background(
-                    FairyTheme.modalWell,
+                    FairyTheme.surfaceSettingsCard,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isEditorFocused ? FairyTheme.hairlineStrong : FairyTheme.hairlineDefault,
+                            lineWidth: FairyTheme.hairlineWidth
+                        )
+                        .allowsHitTesting(false)
                 )
                 .focused($isEditorFocused)
 
@@ -706,7 +814,7 @@ private struct MemoryEditorSheetView: View {
         }
         .padding(20)
         .frame(width: 440)
-        .background(FairyTheme.surfaceElevated)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {
@@ -730,6 +838,7 @@ private struct MemoryRevisionsSheetView: View {
                 Button(l10n.localized("common.done")) {
                     dismiss()
                 }
+                .buttonStyle(.bordered)
                 .keyboardShortcut(.cancelAction)
             }
 
@@ -762,9 +871,8 @@ private struct MemoryRevisionsSheetView: View {
                                         Button(l10n.localized("memory.history.revert_action")) {
                                             Task { await viewModel.revertRevision(rev) }
                                         }
-                                        .buttonStyle(.borderless)
-                                        .font(FairyTheme.Typography.caption12Medium)
-                                        .foregroundStyle(FairyTheme.inkPrimary)
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
                                         .disabled(viewModel.isMutating)
                                     }
                                 }
@@ -773,12 +881,17 @@ private struct MemoryRevisionsSheetView: View {
                                     Text(snippet)
                                         .font(FairyTheme.Typography.caption12)
                                         .foregroundStyle(FairyTheme.inkSecondary)
+                                        .lineSpacing(2)
                                         .lineLimit(3)
                                 }
                             }
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(FairyTheme.surfaceSettingsCard, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                            )
                         }
                     }
                 }
@@ -787,7 +900,7 @@ private struct MemoryRevisionsSheetView: View {
         }
         .padding(20)
         .frame(width: 460)
-        .background(FairyTheme.surfaceElevated)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }

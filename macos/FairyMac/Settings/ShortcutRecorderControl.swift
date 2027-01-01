@@ -19,14 +19,18 @@ public enum ShortcutKeyCaptureGuard {
     }
 }
 
-/// Native macOS shortcut recorder control (`MinWidth 136pt`) with restrained monochrome recording state,
-/// hover `x` clear button, `Backspace`/`Delete` clear, and `ShortcutCoordinator` recording-mode mutual exclusion.
+/// Native macOS shortcut recorder control (`fixed 156pt` visual width) with restrained monochrome
+/// recording state, zero-jump embedded trailing `x` clear button, `Backspace`/`Delete` clear,
+/// and `ShortcutCoordinator` recording-mode mutual exclusion.
 public struct ShortcutRecorderControl: View {
+    public static let controlWidth: CGFloat = 156
+
     public let slot: GlobalShortcutSlot
     public let coordinator: ShortcutCoordinator
     public let l10n: LanguageCoordinator
 
     @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         slot: GlobalShortcutSlot,
@@ -46,8 +50,12 @@ public struct ShortcutRecorderControl: View {
         coordinator.shortcut(for: slot)
     }
 
+    private var showsClearButton: Bool {
+        !isRecording && currentCombo != nil && isHovered
+    }
+
     public var body: some View {
-        HStack(spacing: 4) {
+        ZStack(alignment: .trailing) {
             if isRecording {
                 Button {
                     coordinator.endRecording(slot: slot)
@@ -57,7 +65,7 @@ public struct ShortcutRecorderControl: View {
                         .fairyProminentButtonLabel()
                         .lineLimit(1)
                         .fairyMonospacedDigits()
-                        .frame(minWidth: 112)
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(FairyTheme.accentPrimary)
@@ -70,26 +78,37 @@ public struct ShortcutRecorderControl: View {
                         .foregroundStyle(labelColor)
                         .lineLimit(1)
                         .fairyMonospacedDigits()
-                        .frame(minWidth: 112)
+                        .padding(.horizontal, 18)
+                        .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
             }
 
-            if !isRecording, currentCombo != nil, isHovered {
-                Button {
-                    coordinator.clearShortcut(for: slot)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(FairyTheme.inkMuted)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.borderless)
-                .help(l10n.localized("settings.shortcuts.clear_tooltip"))
-                .accessibilityLabel(l10n.localized("settings.shortcuts.clear_tooltip"))
+            // Embedded trailing clear button: strictly 0pt horizontal layout shift on hover!
+            Button {
+                coordinator.clearShortcut(for: slot)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 12))
             }
+            .buttonStyle(
+                FairyIconButtonStyle(
+                    size: 18,
+                    cornerRadius: 9,
+                    isCircular: true,
+                    normalForeground: FairyTheme.inkMuted
+                )
+            )
+            .padding(.trailing, 4)
+            .opacity(showsClearButton ? 1.0 : 0.0)
+            .allowsHitTesting(showsClearButton)
+            .disabled(!showsClearButton)
+            .accessibilityHidden(!showsClearButton)
+            .animation((reduceMotion || FairyAccessibility.shouldReduceMotion) ? nil : .easeOut(duration: 0.12), value: showsClearButton)
+            .help(l10n.localized("settings.shortcuts.clear_tooltip"))
+            .accessibilityLabel(l10n.localized("settings.shortcuts.clear_tooltip"))
         }
+        .frame(width: Self.controlWidth)
         .background(
             ShortcutKeyCaptureRepresentable(
                 isRecording: isRecording,

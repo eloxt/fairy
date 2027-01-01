@@ -302,7 +302,7 @@ public struct EmailAutomationEditorSheetView: View {
                 }
             }
             .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
+            .fairyInspectorGroupedSurface()
 
             Divider()
 
@@ -311,10 +311,8 @@ public struct EmailAutomationEditorSheetView: View {
                     showDeleteConfirm = true
                 } label: {
                     Text(l10n.localized("email_automations.delete_action"))
-                        .font(FairyTheme.Typography.body13)
-                        .foregroundStyle(FairyTheme.semanticDanger)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.bordered)
                 .disabled(viewModel.isMutating)
 
                 Spacer(minLength: 0)

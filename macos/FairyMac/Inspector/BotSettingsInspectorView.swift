@@ -191,12 +191,7 @@ public struct BotSettingsInspectorView: View {
                         .foregroundStyle(FairyTheme.inkMuted)
                 } else {
                     ForEach(viewModel.connectors, id: \.sourceKey) { item in
-                        Toggle(
-                            isOn: Binding(
-                                get: { item.isEnabled },
-                                set: { next in Task { await viewModel.setConnectorEnabled(item, enabled: next) } }
-                            )
-                        ) {
+                        HStack(alignment: .center, spacing: 8) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.displayName)
                                     .font(FairyTheme.Typography.body13)
@@ -209,10 +204,20 @@ public struct BotSettingsInspectorView: View {
                                         .lineLimit(1)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Toggle(
+                                item.displayName,
+                                isOn: Binding(
+                                    get: { item.isEnabled },
+                                    set: { next in Task { await viewModel.setConnectorEnabled(item, enabled: next) } }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .accessibilityLabel(item.displayName)
                         }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .accessibilityLabel(item.displayName)
                     }
                 }
             }
@@ -225,7 +230,7 @@ public struct BotSettingsInspectorView: View {
                         .foregroundStyle(FairyTheme.inkMuted)
                 } else {
                     ForEach(viewModel.mcpServers) { server in
-                        HStack(spacing: 8) {
+                        HStack(alignment: .center, spacing: 10) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(server.name)
                                     .font(FairyTheme.Typography.body13)
@@ -237,13 +242,12 @@ public struct BotSettingsInspectorView: View {
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 editingMCPServer = server
                                 isPresentingMCPEditor = true
                             }
-
-                            Spacer(minLength: 0)
 
                             Toggle(
                                 server.name,
@@ -261,16 +265,33 @@ public struct BotSettingsInspectorView: View {
                                 pendingDeleteMCPServer = server
                             } label: {
                                 Image(systemName: "trash")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(FairyTheme.semanticDanger)
+                                    .font(.system(size: 11, weight: .medium))
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(
+                                FairyIconButtonStyle(
+                                    size: 24,
+                                    cornerRadius: 6,
+                                    isDestructive: true,
+                                    normalForeground: FairyTheme.inkMuted
+                                )
+                            )
+                            .help(l10n.localized("common.delete"))
                             .accessibilityLabel(l10n.localized("common.delete"))
+                        }
+                        .contextMenu {
+                            Button(l10n.localized("common.edit")) {
+                                editingMCPServer = server
+                                isPresentingMCPEditor = true
+                            }
+                            Divider()
+                            Button(l10n.localized("common.delete"), role: .destructive) {
+                                pendingDeleteMCPServer = server
+                            }
                         }
                     }
                 }
             } header: {
-                HStack {
+                HStack(spacing: 6) {
                     Text(l10n.localized("inspector.settings.mcp_title"))
                     Spacer(minLength: 0)
                     Text(Self.mcpCountBadgeText(attachedCount: viewModel.mcpServers.count))
@@ -285,7 +306,7 @@ public struct BotSettingsInspectorView: View {
                         Image(systemName: "plus")
                             .font(.system(size: 11, weight: .semibold))
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 6))
                     .disabled(!viewModel.canAddBotMCP)
                     .help(l10n.localized("mcp.editor.add_title"))
                     .accessibilityLabel(l10n.localized("mcp.editor.add_title"))
@@ -304,14 +325,23 @@ public struct BotSettingsInspectorView: View {
                         showDeleteBotAlert = true
                     } label: {
                         Label(l10n.localized("inspector.settings.delete_bot_action"), systemImage: "trash")
+                            .font(FairyTheme.Typography.body13Medium)
+                            .foregroundStyle(FairyTheme.semanticDanger)
                             .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(
+                        FairyInteractiveRowButtonStyle(
+                            cornerRadius: 8,
+                            horizontalPadding: 10,
+                            verticalPadding: 6,
+                            isDestructive: true
+                        )
+                    )
                 }
             }
         }
         .formStyle(.grouped)
-        .scrollContentBackground(.hidden)
+        .fairyInspectorGroupedSurface()
         .fairyNativeAccentGuard()
         .task(id: bot.id) {
             await viewModel.loadAll()

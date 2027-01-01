@@ -283,8 +283,8 @@ final class V421LiquidGlassPolishTests: XCTestCase {
         XCTAssertEqual(popWin.frame, popFrame, "Popout window frame must NEVER mutate when toggling Inspector")
         XCTAssertEqual(popoutWC.inspectorLayoutModel.mode, .splitInline)
         let inspectorW = popoutWC.inspectorViewController.view.frame.width
-        XCTAssertGreaterThanOrEqual(inspectorW, 220)
-        XCTAssertLessThanOrEqual(inspectorW, 240)
+        XCTAssertGreaterThanOrEqual(inspectorW, 260)
+        XCTAssertLessThanOrEqual(inspectorW, 300)
     }
 
     // MARK: - 4. 3D Avatar Zero-Flicker ZStack Handoff, Full-Row Hover Geometry & Single Active Driver

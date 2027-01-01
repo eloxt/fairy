@@ -44,7 +44,7 @@ public struct QuickChatComposerTextBridge: NSViewRepresentable {
         textView.drawsBackground = false
         textView.focusRingType = .none
         textView.textContainerInset = NSSize(width: 2, height: 6)
-        textView.font = NSFont.systemFont(ofSize: 14, weight: .regular)
+        textView.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
         textView.placeholderText = placeholder
         textView.string = text
         textView.delegate = context.coordinator
@@ -134,6 +134,8 @@ public struct QuickChatContentView: View {
         self.controller = controller
         self.onOpenInMainWindow = onOpenInMainWindow
     }
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var l10n: LanguageCoordinator {
         controller.session.languageCoordinator
@@ -232,10 +234,20 @@ public struct QuickChatContentView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(FairyTheme.inkFillHover, in: Capsule())
+            .background(
+                usesGlassBotSelector ? Color.clear : FairyTheme.inkFillHover,
+                in: Capsule()
+            )
         }
-        .menuStyle(.borderlessButton)
+        .fairyAdaptiveGlassChromeMenuStyle()
         .fixedSize()
+    }
+
+    private var usesGlassBotSelector: Bool {
+        if #available(macOS 26.0, *), !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            return true
+        }
+        return false
     }
 
     private var attachScreenButton: some View {
@@ -382,6 +394,7 @@ public struct QuickChatContentView: View {
         let isStreaming = controller.activeThread?.isStreaming == true
         let canSend = !controller.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || controller.attachedScreenshot != nil
+        let isActive = isStreaming || (canSend && !controller.isSending)
         return Button {
             if isStreaming, let botID = controller.resolvedBotID {
                 Task { await controller.workspaceStore.threadStore.stopActiveRun(botID: botID) }
@@ -390,18 +403,10 @@ public struct QuickChatContentView: View {
             }
         } label: {
             Image(systemName: isStreaming ? "stop.fill" : "arrow.up")
-                .font(.system(size: isStreaming ? 10 : 12.5, weight: .semibold))
-                .foregroundStyle(
-                    (isStreaming || canSend) ? FairyTheme.accentText : FairyTheme.inkMuted
-                )
-                .frame(width: 28, height: 28)
-                .background(
-                    (isStreaming || canSend) ? FairyTheme.accentPrimary : FairyTheme.inkFillHover,
-                    in: Circle()
-                )
+                .font(.system(size: isStreaming ? 11 : 14, weight: .semibold))
         }
-        .buttonStyle(.plain)
-        .disabled(!isStreaming && (!canSend || controller.isSending))
+        .buttonStyle(QuickChatSendActionButtonStyle(isActive: isActive))
+        .disabled(!isActive)
         .accessibilityLabel(
             l10n.localized(isStreaming ? "quickchat.action.stop" : "quickchat.action.send")
         )
@@ -445,21 +450,30 @@ public struct QuickChatContentView: View {
         }
     }
 
+    public static func userBubblePalette(for colorID: BotAvatarColorID) -> (background: Color, foreground: Color) {
+        (
+            background: FairyTheme.userBubbleBackground(for: colorID),
+            foreground: FairyTheme.userBubbleForeground(for: colorID)
+        )
+    }
+
     @ViewBuilder
     private func compactBubbleRow(for item: KeyedMessage) -> some View {
         let message = item.message
         if message.role == .user {
+            let botColor = controller.resolvedBot?.normalizedColor ?? .graphite
+            let palette = Self.userBubblePalette(for: botColor)
             HStack {
                 Spacer(minLength: 48)
                 Text(message.content)
                     .font(FairyTheme.Typography.body13)
-                    .foregroundStyle(FairyTheme.inkPrimary)
+                    .foregroundStyle(palette.foreground)
                     .textSelection(.enabled)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(
-                        FairyTheme.inkFillSelected,
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        palette.background,
+                        in: RoundedRectangle(cornerRadius: AssistantBubbleRowView.bubbleCornerRadius, style: .continuous)
                     )
             }
         } else {
@@ -643,5 +657,35 @@ public struct QuickChatContentView: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 40)
+    }
+}
+
+private struct QuickChatSendActionButtonStyle: ButtonStyle {
+    let isActive: Bool
+
+    @State private var isHovered: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let effectiveHovered = isHovered && isActive
+        let isPressed = configuration.isPressed && isActive
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+        let fg: Color = isActive ? FairyTheme.accentText : FairyTheme.disabledButtonForeground
+        let bg: Color = {
+            if !isActive { return FairyTheme.disabledButtonBackground }
+            if isPressed { return FairyTheme.accentPrimary.opacity(0.76) }
+            if effectiveHovered { return FairyTheme.accentPrimary.opacity(0.86) }
+            return FairyTheme.accentPrimary
+        }()
+
+        return configuration.label
+            .foregroundStyle(fg)
+            .frame(width: ComposerContainerView.actionButtonSize, height: ComposerContainerView.actionButtonSize)
+            .background(bg, in: Circle())
+            .contentShape(Circle())
+            .scaleEffect(isPressed && !shouldReduceMotion ? 0.95 : 1.0)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.10), value: effectiveHovered)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
+            .onHover { isHovered = $0 }
     }
 }
