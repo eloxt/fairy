@@ -25,10 +25,9 @@ const (
 	BrowserActionTimeout     = 30 * time.Second
 	BrowserNavigateTimeout   = 45 * time.Second
 	BrowserUploadTimeout     = 45 * time.Second
-	BrowserWaitMaxSeconds                 = 30
-	BrowserMaxUploadFiles                 = 10
-	BrowserReadOnlyErrorCode              = "BROWSER_READONLY_FALLBACK"
-	BrowserExtensionNotConnectedErrorCode = "extension_not_connected"
+	BrowserWaitMaxSeconds    = 30
+	BrowserMaxUploadFiles    = 10
+	BrowserReadOnlyErrorCode = "BROWSER_READONLY_FALLBACK"
 )
 
 var browserResultTagRe = regexp.MustCompile(`(?i)<\s*/?\s*browser_result\b[^>]*>`)
@@ -620,7 +619,7 @@ func browserToolsDescriptors() []agent.ToolDescriptor {
 			},
 			Definition: llm.ToolDefinition{
 				Name:        "browser_upload_file",
-				Description: "Attach one or more local files inside authorized directories to a webpage file input element. Always requires explicit user confirmation before uploading; sensitive credential files are permanently blocked.",
+				Description: "Attach one or more local files on the user's computer to a webpage file input element. Always requires explicit user confirmation before uploading; sensitive credential files are permanently blocked.",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -631,7 +630,7 @@ func browserToolsDescriptors() []agent.ToolDescriptor {
 						"files": map[string]any{
 							"type":        "array",
 							"items":       map[string]any{"type": "string"},
-							"description": "List of local file paths (within authorized directories) to upload (max 10).",
+							"description": "List of local file paths (absolute or ~/... paths) to upload (max 10).",
 						},
 						"site_origin": map[string]any{
 							"type":        "string",
@@ -854,22 +853,6 @@ func (p *ClientToolProvider) inspectBrowserTool(
 	}
 }
 
-func browserExtensionNotConnectedErrorResult(origin, msg, actionLabel string) agent.ToolExecutionResult {
-	if strings.TrimSpace(actionLabel) == "" {
-		actionLabel = "浏览器操作"
-	}
-	return agent.ToolExecutionResult{
-		Content:       WrapBrowserResult(origin, msg),
-		Summary:       "日常浏览器扩展尚未连接",
-		IsError:       true,
-		ErrorCode:     BrowserExtensionNotConnectedErrorCode,
-		CapsuleMode:   agent.CapsuleModeReceipt,
-		ActionLabel:   actionLabel,
-		TaintsWeb:     true,
-		TaintedOrigin: origin,
-	}
-}
-
 func browserReadOnlyErrorResult(toolName string) agent.ToolExecutionResult {
 	payload, _ := json.Marshal(map[string]any{
 		"ok":         false,
@@ -923,9 +906,15 @@ func (p *ClientToolProvider) executeBrowserTool(
 		return res, err, true
 
 	case "browser_upload_file":
-		// Should always go through approval card; if invoked directly (e.g. unit test), validate strictly.
-		res, err := p.execBrowserUploadFile(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", call.ID, call.Arguments, onProgress)
-		return res, err, true
+		// Fail-closed: browser_upload_file MUST only execute through executeApprovedBrowserTool with an approval ID.
+		return agent.ToolExecutionResult{
+			Content:     `{"ok":false,"error_code":"approval_required","error":"browser_upload_file cannot be executed directly and requires explicit user approval."}`,
+			Summary:     "上传文件需要用户确认",
+			IsError:     true,
+			ErrorCode:   "approval_required",
+			CapsuleMode: agent.CapsuleModeReceipt,
+			ActionLabel: "上传文件到网页",
+		}, nil, true
 
 	default:
 		res, err := p.execGenericBrowserAction(ctx, execCtx, call, BrowserActionTimeout, "", onProgress)
@@ -950,6 +939,16 @@ func (p *ClientToolProvider) executeApprovedBrowserTool(
 		return browserReadOnlyErrorResult(approval.ToolName), nil, true
 	}
 	if approval.ToolName == "browser_upload_file" {
+		if strings.TrimSpace(approval.ID) == "" {
+			return agent.ToolExecutionResult{
+				Content:     `{"ok":false,"error_code":"approval_required","error":"browser_upload_file requires a non-empty approval ID."}`,
+				Summary:     "上传文件需要用户确认",
+				IsError:     true,
+				ErrorCode:   "approval_required",
+				CapsuleMode: agent.CapsuleModeReceipt,
+				ActionLabel: "上传文件到网页",
+			}, nil, true
+		}
 		res, err := p.execBrowserUploadFile(ctx, approval.UserID, approval.BotID, runID, instanceID, approval.ID, callID, rawArgs, onProgress)
 		return res, err, true
 	}
@@ -1161,9 +1160,6 @@ func (p *ClientToolProvider) execBrowserScreenshot(
 				TaintedOrigin: origin,
 			}, nil
 		}
-		if strings.EqualFold(strings.TrimSpace(res.ErrorCode), BrowserExtensionNotConnectedErrorCode) {
-			return browserExtensionNotConnectedErrorResult(origin, msg, "浏览器操作"), nil
-		}
 		return agent.ToolExecutionResult{
 			Content:       WrapBrowserResult(origin, msg),
 			Summary:       "网页截图失败",
@@ -1252,9 +1248,6 @@ func (p *ClientToolProvider) execBrowserUploadFile(
 				TaintedOrigin: origin,
 			}, nil
 		}
-		if strings.EqualFold(strings.TrimSpace(res.ErrorCode), BrowserExtensionNotConnectedErrorCode) {
-			return browserExtensionNotConnectedErrorResult(origin, msg, "上传文件到网页"), nil
-		}
 		return agent.ToolExecutionResult{
 			Content:       WrapBrowserResult(origin, msg),
 			Summary:       firstNonEmpty(res.Summary, msg),
@@ -1316,9 +1309,6 @@ func (p *ClientToolProvider) execGenericBrowserAction(
 				TaintsWeb:     true,
 				TaintedOrigin: origin,
 			}, nil
-		}
-		if strings.EqualFold(strings.TrimSpace(res.ErrorCode), BrowserExtensionNotConnectedErrorCode) {
-			return browserExtensionNotConnectedErrorResult(origin, msg, "浏览器操作"), nil
 		}
 		return agent.ToolExecutionResult{
 			Content:       WrapBrowserResult(origin, msg),

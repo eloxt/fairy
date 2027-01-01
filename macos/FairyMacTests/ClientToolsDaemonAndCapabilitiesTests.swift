@@ -397,16 +397,6 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
     // MARK: - 3. Zero-Privacy CapabilitiesBuilder & Anti-Escalation
 
     func testZeroPrivacyCapabilitiesManifestAndAntiEscalation() throws {
-        var dirs: [String] = [
-            "/Users/alice/Work/Projects",
-            "/Users/alice/Personal/Projects",
-            "/Volumes/External/Projects",
-        ]
-        // Add 35 more directories to verify strict 32-alias cap.
-        for i in 1...35 {
-            dirs.append("/Users/alice/SecretHome/Folder\(i)")
-        }
-
         // Legacy partial config: allowFileWrite & allowOpenResource are true,
         // allowShellExec is false, actionsUnifiedV220 is false -> MUST NEVER escalate shell_exec!
         let legacyPolicy = LocalToolsRuntimePolicy(
@@ -415,7 +405,6 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
             allowScreenCapture: true,
             allowClipboardRead: true,
             allowClipboardWrite: false,
-            authorizedDirs: dirs,
             allowFileRead: true,
             allowFileWrite: true,
             allowOpenResource: true,
@@ -442,18 +431,41 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
         XCTAssertTrue(caps.openResource)
         XCTAssertFalse(caps.shellExec, "Legacy partial config must NEVER escalate shell_exec to true")
 
-        XCTAssertEqual(caps.authorizedDirCount, 38)
-        XCTAssertEqual(caps.authorizedDirAliases.count, 32, "Aliases must be capped at 32")
-        XCTAssertEqual(caps.authorizedDirAliases[0], "Projects")
-        XCTAssertEqual(caps.authorizedDirAliases[1], "Projects (2)")
-        XCTAssertEqual(caps.authorizedDirAliases[2], "Projects (3)")
+        XCTAssertEqual(caps.authorizedDirCount, 0)
+        XCTAssertTrue(caps.authorizedDirAliases.isEmpty)
+
+        // Unified Local Actions OFF -> allowFileRead MUST be false (P0 hardcode trap fixed).
+        let offConfig = LocalToolsPermissionsConfig()
+        let offCaps = CapabilitiesBuilder.build(
+            instanceID: "inst_mac_off",
+            deviceName: "Mac",
+            policy: LocalToolsRuntimePolicy(permissionsConfig: offConfig)
+        )
+        XCTAssertFalse(offCaps.fileRead, "allowFileRead must be false when Local Actions is OFF")
+        XCTAssertFalse(offCaps.fileWrite)
+        XCTAssertFalse(offCaps.openResource)
+        XCTAssertFalse(offCaps.shellExec)
+        XCTAssertFalse(offCaps.browserAutomation)
+
+        // Unified Local Actions ON -> all 5 local action capabilities true.
+        var onConfig = LocalToolsPermissionsConfig()
+        onConfig.applyUnifiedActionsToggle(true)
+        let onCaps = CapabilitiesBuilder.build(
+            instanceID: "inst_mac_on",
+            deviceName: "Mac",
+            policy: LocalToolsRuntimePolicy(permissionsConfig: onConfig)
+        )
+        XCTAssertTrue(onCaps.fileRead)
+        XCTAssertTrue(onCaps.fileWrite)
+        XCTAssertTrue(onCaps.openResource)
+        XCTAssertTrue(onCaps.shellExec)
+        XCTAssertTrue(onCaps.browserAutomation)
 
         // Byte-level zero-privacy check: serialized JSON contains ZERO absolute paths or home dirs.
-        let jsonData = try FairyJSON.encoder.encode(caps)
+        let jsonData = try FairyJSON.encoder.encode(onCaps)
         let jsonText = String(decoding: jsonData, as: UTF8.self)
-        XCTAssertFalse(jsonText.contains("/Users/alice"), "Serialized capabilities leaked home path: \(jsonText)")
+        XCTAssertFalse(jsonText.contains("/Users/"), "Serialized capabilities leaked home path: \(jsonText)")
         XCTAssertFalse(jsonText.contains("/Volumes/"), "Serialized capabilities leaked volume path: \(jsonText)")
-        XCTAssertFalse(jsonText.contains("SecretHome"), "Serialized capabilities leaked parent directory name: \(jsonText)")
 
         // Unsafe device names sanitize to fallback "Mac".
         XCTAssertEqual(CapabilitiesBuilder.sanitizeDeviceName("/Users/alice/Mac"), "Mac")
@@ -601,7 +613,6 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
         let policy = LocalToolsRuntimePolicy(
             permissionMode: .allowAll,
             confirmHighRiskShell: false,
-            authorizedDirs: [tempDir.path],
             allowFileRead: true,
             allowFileWrite: true,
             allowOpenResource: true,
@@ -1003,18 +1014,14 @@ final class ClientToolsDaemonAndCapabilitiesTests: XCTestCase {
 
         // Colliding 64-char directory names must stay <= 64 Unicode scalars after adding " (2)".
         let longName = String(repeating: "A", count: 64)
-        let caps = CapabilitiesBuilder.build(
-            instanceID: "inst_mac_cap64",
-            deviceName: "TestMac",
-            policy: LocalToolsRuntimePolicy(
-                authorizedDirs: ["/tmp/dir1/\(longName)", "/tmp/dir2/\(longName)"]
-            )
+        let assigned = CapabilitiesBuilder.assignAuthorizedDirAliases(
+            ["/tmp/dir1/\(longName)", "/tmp/dir2/\(longName)"]
         )
-        XCTAssertEqual(caps.authorizedDirAliases.count, 2)
-        XCTAssertNotEqual(caps.authorizedDirAliases[0], caps.authorizedDirAliases[1])
-        XCTAssertLessThanOrEqual(caps.authorizedDirAliases[0].unicodeScalars.count, 64)
-        XCTAssertLessThanOrEqual(caps.authorizedDirAliases[1].unicodeScalars.count, 64)
-        XCTAssertTrue(caps.authorizedDirAliases[1].hasSuffix(" (2)"))
+        XCTAssertEqual(assigned.count, 2)
+        XCTAssertNotEqual(assigned[0].alias, assigned[1].alias)
+        XCTAssertLessThanOrEqual(assigned[0].alias.unicodeScalars.count, 64)
+        XCTAssertLessThanOrEqual(assigned[1].alias.unicodeScalars.count, 64)
+        XCTAssertTrue(assigned[1].alias.hasSuffix(" (2)"))
     }
 
     // MARK: - 11. R3 P2-1: Concurrent stop() Awaits stoppingTask So Immediate start() Never Drops

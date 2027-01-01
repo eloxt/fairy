@@ -45,25 +45,40 @@ func TestV24C_CapabilityGatingAndCompanions(t *testing.T) {
 		return false
 	}
 
-	// 1. V2.7 P1-4: Descriptors stay KV-cache-stable even when AuthorizedDirCount == 0 and ShellExec == false,
-	// while InspectTool/Execute enforce runtime permission gating with clear Chinese errors and zero WS dispatch.
-	zeroDirCtx := baseExec(&protocol.ClientCapabilitiesDTO{
-		FileRead:           true,
-		FileWrite:          true,
+	// 1. V2.7 P1-4: Descriptors stay KV-cache-stable even when Local Actions are disabled
+	// (FileRead/FileWrite/ShellExec == false), while InspectTool/Execute enforce runtime
+	// permission gating with clear errors and zero WS dispatch.
+	disabledCtx := baseExec(&protocol.ClientCapabilitiesDTO{
+		FileRead:           false,
+		FileWrite:          false,
 		AuthorizedDirCount: 0,
 		ShellExec:          false,
 	})
-	descs := prov.Descriptors(context.Background(), zeroDirCtx)
+	descs := prov.Descriptors(context.Background(), disabledCtx)
 	for _, id := range []string{"file_glob", "file_grep", "file_read", "file_write", "file_edit", "shell_exec", "shell_output", "shell_kill"} {
 		if !hasTool(descs, id) {
 			t.Fatalf("V2.7 P1-4: expected %q stably exposed in Descriptors for KV cache prefix stability", id)
 		}
-		if insp := prov.InspectTool(context.Background(), zeroDirCtx, llm.ToolCall{ID: "c-" + id, Name: id, Arguments: json.RawMessage(`{}`)}); insp.Found || insp.RequiresApproval {
+		if insp := prov.InspectTool(context.Background(), disabledCtx, llm.ToolCall{ID: "c-" + id, Name: id, Arguments: json.RawMessage(`{}`)}); insp.Found || insp.RequiresApproval {
 			t.Fatalf("expected InspectTool(%q) to block disabled tool without approval card, got %+v", id, insp)
 		}
-		res, err := prov.Execute(context.Background(), zeroDirCtx, llm.ToolCall{ID: "e-" + id, Name: id, Arguments: json.RawMessage(`{}`)})
-		if err != nil || !res.IsError || (!strings.Contains(res.Content, "disabled") && !strings.Contains(res.Content, "no authorized local directories")) {
+		res, err := prov.Execute(context.Background(), disabledCtx, llm.ToolCall{ID: "e-" + id, Name: id, Arguments: json.RawMessage(`{}`)})
+		if err != nil || !res.IsError || !strings.Contains(res.Content, "disabled") {
 			t.Fatalf("expected Execute(%q) clear disabled error, got res=%+v err=%v", id, res, err)
+		}
+	}
+
+	// 1b. Abolishing authorizedDirs whitelist: AuthorizedDirCount == 0 does NOT block file/shell
+	// tools when FileRead/FileWrite/ShellExec are enabled.
+	zeroDirEnabledCtx := baseExec(&protocol.ClientCapabilitiesDTO{
+		FileRead:           true,
+		FileWrite:          true,
+		ShellExec:          true,
+		AuthorizedDirCount: 0,
+	})
+	for _, id := range []string{"file_glob", "file_grep", "file_read", "file_write", "file_edit", "shell_exec", "shell_output", "shell_kill"} {
+		if insp := prov.InspectTool(context.Background(), zeroDirEnabledCtx, llm.ToolCall{ID: "ok0-" + id, Name: id, Arguments: json.RawMessage(`{"path":"~/a.txt","pattern":"*","query":"x","command":"pwd","session_id":"sh_1","content":"hi","old_text":"a","new_text":"b"}`)}); !insp.Found {
+			t.Fatalf("expected %q enabled even when AuthorizedDirCount == 0, got %+v", id, insp)
 		}
 	}
 
@@ -794,19 +809,19 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 	}
 	wsInvokeCount.Store(0)
 
-	// 2. P1-2: Clearing AuthorizedDirCount=0 disables all 5 file tools (even if FileRead/FileWrite flags are still true),
+	// 2. P1-2: Disabling FileRead & FileWrite disables all 5 file tools,
 	// returning Found=false in InspectTool and explicit disabled error with ZERO WS dispatches in Execute & ExecuteApprovedClientTool.
-	noDirs := allEnabled
-	noDirs.AuthorizedDirCount = 0
-	noDirs.AuthorizedDirAliases = nil
-	pushCaps(noDirs, func(c protocol.ClientCapabilitiesDTO) bool { return c.AuthorizedDirCount == 0 })
+	noFile := allEnabled
+	noFile.FileRead = false
+	noFile.FileWrite = false
+	pushCaps(noFile, func(c protocol.ClientCapabilitiesDTO) bool { return !c.FileRead && !c.FileWrite })
 
 	for _, name := range []string{"file_glob", "file_grep", "file_read", "file_write", "file_edit"} {
 		if insp := prov.InspectTool(ctx, staleAllOnCtx, toolCalls[name]); insp.Found {
-			t.Fatalf("P1-2 violation: expected InspectTool(%s) Found=false when AuthorizedDirCount=0", name)
+			t.Fatalf("P1-2 violation: expected InspectTool(%s) Found=false when FileRead/FileWrite=false", name)
 		}
 		res, err := prov.Execute(ctx, staleAllOnCtx, toolCalls[name])
-		if err != nil || !res.IsError || !strings.Contains(res.Content, "no authorized local directories") {
+		if err != nil || !res.IsError || !strings.Contains(res.Content, "disabled") {
 			t.Fatalf("P1-2 violation: expected Execute(%s) disabled error, got res=%+v err=%v", name, res, err)
 		}
 	}
@@ -820,7 +835,7 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 			ClientInstanceID: "dev-r2",
 		}
 		res, err := prov.ExecuteApprovedClientTool(ctx, appr, toolCalls[name].Arguments, nil)
-		if err != nil || !res.IsError || !strings.Contains(res.Content, "no authorized local directories") {
+		if err != nil || !res.IsError || !strings.Contains(res.Content, "disabled") {
 			t.Fatalf("P1-2 violation: expected ExecuteApprovedClientTool(%s) disabled error, got res=%+v err=%v", name, res, err)
 		}
 	}
@@ -858,13 +873,15 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 		t.Fatalf("P1-2 violation: expected 0 WS dispatches for disabled shell tools, got %d", got)
 	}
 
-	// 3b. Round 2 P0-2 + V2.7 P1-4: ShellExec=true with AuthorizedDirCount=0 keeps Descriptors KV-cache-stable
-	// while strictly blocking shell_exec/shell_output/shell_kill in InspectTool, Execute, and ExecuteApprovedClientTool with ZERO WS dispatches.
-	noDirsShellOn := allEnabled
-	noDirsShellOn.AuthorizedDirCount = 0
-	noDirsShellOn.AuthorizedDirAliases = nil
-	noDirsShellOn.ShellExec = true
-	pushCaps(noDirsShellOn, func(c protocol.ClientCapabilitiesDTO) bool { return c.ShellExec && c.AuthorizedDirCount == 0 })
+	// 3b. Unified Local Actions without authorizedDirs whitelist: AuthorizedDirCount=0 with
+	// FileRead/FileWrite/ShellExec=true keeps all 8 tools enabled and discoverable.
+	noDirsAllOn := allEnabled
+	noDirsAllOn.AuthorizedDirCount = 0
+	noDirsAllOn.AuthorizedDirAliases = nil
+	noDirsAllOn.FileRead = true
+	noDirsAllOn.FileWrite = true
+	noDirsAllOn.ShellExec = true
+	pushCaps(noDirsAllOn, func(c protocol.ClientCapabilitiesDTO) bool { return c.ShellExec && c.FileRead && c.AuthorizedDirCount == 0 })
 
 	foundShellDesc := 0
 	for _, d := range prov.Descriptors(ctx, staleAllOnCtx) {
@@ -875,21 +892,10 @@ func TestV24C_Round2Alignment_LivePresenceGatingAll8Tools_AndPM6ApprovalID(t *te
 	if foundShellDesc != 3 {
 		t.Fatalf("V2.7 P1-4: expected all 3 shell descriptors stably present when AuthorizedDirCount=0, got %d", foundShellDesc)
 	}
-	for _, name := range []string{"shell_exec", "shell_output", "shell_kill"} {
-		if insp := prov.InspectTool(ctx, staleAllOnCtx, toolCalls[name]); insp.Found {
-			t.Fatalf("P0-2 violation: expected InspectTool(%s) Found=false when AuthorizedDirCount=0", name)
+	for _, name := range []string{"file_glob", "file_grep", "file_read", "file_write", "file_edit", "shell_exec", "shell_output", "shell_kill"} {
+		if insp := prov.InspectTool(ctx, staleAllOnCtx, toolCalls[name]); !insp.Found {
+			t.Fatalf("expected InspectTool(%s) Found=true when capabilities enabled with AuthorizedDirCount=0", name)
 		}
-		res, err := prov.Execute(ctx, staleAllOnCtx, toolCalls[name])
-		if err != nil || !res.IsError {
-			t.Fatalf("P0-2 violation: expected Execute(%s) rejected when AuthorizedDirCount=0, got res=%+v err=%v", name, res, err)
-		}
-	}
-	shNoDirRes, shNoDirErr := prov.ExecuteApprovedClientTool(ctx, shAppr, toolCalls["shell_exec"].Arguments, nil)
-	if shNoDirErr != nil || !shNoDirRes.IsError {
-		t.Fatalf("P0-2 violation: expected ExecuteApprovedClientTool(shell_exec) rejected when AuthorizedDirCount=0, got res=%+v err=%v", shNoDirRes, shNoDirErr)
-	}
-	if got := wsInvokeCount.Load(); got != 0 {
-		t.Fatalf("P0-2 violation: expected 0 WS dispatches for shell tools when AuthorizedDirCount=0, got %d", got)
 	}
 
 	// 4. P1-1: Re-enable all tools in tiered mode -> PM-6 remember-for-turn forwards ApprovalID for file_write/file_edit,

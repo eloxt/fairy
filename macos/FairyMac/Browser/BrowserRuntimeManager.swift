@@ -643,6 +643,11 @@ public final class BrowserRuntimeManager {
 
     /// Computes total disk usage in bytes under `browser-runtime/` (0 when absent).
     public func managedRuntimeDiskUsageBytes() -> Int64 {
+        Self.computeManagedRuntimeDiskUsageBytes(under: appSupportRoot)
+    }
+
+    /// Thread-safe background-callable disk usage computation under `<appSupportRoot>/browser-runtime/`.
+    public nonisolated static func computeManagedRuntimeDiskUsageBytes(under appSupportRoot: URL) -> Int64 {
         let fm = FileManager.default
         let root = appSupportRoot.appendingPathComponent("browser-runtime", isDirectory: true)
         guard fm.fileExists(atPath: root.path),

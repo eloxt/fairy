@@ -203,14 +203,22 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
         XCTAssertFalse(legacy.actionsUnifiedEnabled)
         XCTAssertTrue(legacy.hasLegacyPartialActions)
 
-        // Confirmed unified enable sets actionsUnifiedV220 = true and enables all 3 capabilities.
+        // Confirmed unified enable sets actionsUnifiedV220 = true and enables all unified local action capabilities.
         legacy.applyUnifiedActionsToggle(true)
         XCTAssertTrue(legacy.actionsUnifiedV220)
         XCTAssertTrue(legacy.allowFileWrite)
         XCTAssertTrue(legacy.allowOpenResource)
         XCTAssertTrue(legacy.allowShellExec)
+        XCTAssertTrue(legacy.allowBrowserAutomation)
         XCTAssertTrue(legacy.actionsUnifiedEnabled)
         XCTAssertFalse(legacy.hasLegacyPartialActions)
+
+        // Legacy JSON containing `authorized_dirs` and `browser_control_mode` decodes cleanly without throwing.
+        let legacyJSON = Data(#"{"permission_mode":"tiered","authorized_dirs":["/tmp/old"],"browser_control_mode":"user_extension","allow_browser_automation":true}"#.utf8)
+        var decodedLegacy = try! JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: legacyJSON)
+        decodedLegacy.normalizeLegacyWithoutEscalation()
+        XCTAssertFalse(decodedLegacy.actionsUnifiedEnabled)
+        XCTAssertFalse(decodedLegacy.allowBrowserAutomation)
 
         // Home path redaction formatting (`~/`).
         XCTAssertEqual(
@@ -238,9 +246,12 @@ final class SettingsAndBilingualHotSwitchTests: XCTestCase {
         store.refreshSystemPermissionStatus()
         XCTAssertTrue(store.isScreenRecordingGranted)
 
-        store.addAuthorizedDirectory("/tmp/fairy-work")
-        store.addAuthorizedDirectory("/tmp/fairy-work") // deduplicated
-        XCTAssertEqual(store.config.authorizedDirs.count, 1)
+        store.setActionsUnified(true)
+        XCTAssertTrue(store.config.actionsUnifiedEnabled)
+        XCTAssertTrue(store.config.allowBrowserAutomation)
+        store.setActionsUnified(false)
+        XCTAssertFalse(store.config.actionsUnifiedEnabled)
+        XCTAssertFalse(store.config.allowBrowserAutomation)
         store.openPrivacyPane(.accessibility)
         store.openPrivacyPane(.screenCapture)
         XCTAssertEqual(probe.openedPanes, [.accessibility, .screenCapture])

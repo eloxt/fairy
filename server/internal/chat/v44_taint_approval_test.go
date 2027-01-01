@@ -363,8 +363,8 @@ func TestV44Phase2R2_ApprovalTimezoneFallback_BrowserResultStripping_AndQRExtens
 				Platform:          "macos",
 				PermissionMode:    protocol.ClientPermissionTiered,
 				BrowserAutomation: true,
-				BrowserMode:       protocol.BrowserModeUserExtension,
-				BrowserEngine:     protocol.BrowserEngineMV3Extension,
+				BrowserMode:       protocol.BrowserModeSystemChromium,
+				BrowserEngine:     protocol.BrowserEngineSystemChromiumPipe,
 			},
 		})
 		helloEnv, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgHello, Payload: helloPayload})
@@ -397,8 +397,9 @@ func TestV44Phase2R2_ApprovalTimezoneFallback_BrowserResultStripping_AndQRExtens
 						CallID:       inv.CallID,
 						ToolName:     inv.ToolName,
 						OK:           false,
-						ErrorCode:    clienttools.BrowserExtensionNotConnectedErrorCode,
-						ErrorMessage: "Daily browser extension is not connected.",
+						ErrorCode:    "browser_unavailable",
+						ErrorMessage: "Controlled browser session is unavailable.",
+						Summary:      "受控浏览器会话不可用",
 					})
 					resEnv, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgToolResult, Payload: resPayload})
 					_ = conn.Write(ctx, websocket.MessageText, resEnv)
@@ -410,8 +411,8 @@ func TestV44Phase2R2_ApprovalTimezoneFallback_BrowserResultStripping_AndQRExtens
 					qrPayload, _ := json.Marshal(protocol.WSBrowserQRResponsePayload{
 						RequestID:    qrReq.RequestID,
 						OK:           false,
-						ErrorCode:    clienttools.BrowserExtensionNotConnectedErrorCode,
-						ErrorMessage: "Daily browser extension is not connected.",
+						ErrorCode:    "browser_unavailable",
+						ErrorMessage: "Controlled browser session is unavailable.",
 					})
 					qrEnv, _ := json.Marshal(protocol.WSClientEnvelope{Type: protocol.WSMsgBrowserQRResponse, Payload: qrPayload})
 					_ = conn.Write(ctx, websocket.MessageText, qrEnv)
@@ -467,11 +468,11 @@ func TestV44Phase2R2_ApprovalTimezoneFallback_BrowserResultStripping_AndQRExtens
 		if strings.Contains(res.Approval.ErrorMessage, "<browser_result") || strings.Contains(res.Approval.ErrorMessage, "</browser_result>") {
 			t.Fatalf("Approval ErrorMessage leaked <browser_result> XML tag: %q", res.Approval.ErrorMessage)
 		}
-		if res.Approval.ErrorMessage != "日常浏览器扩展尚未连接" {
+		if res.Approval.ErrorMessage != "受控浏览器会话不可用" {
 			t.Fatalf("expected clean summary in ErrorMessage, got %q", res.Approval.ErrorMessage)
 		}
 
-		// GetBrowserHandoffQR must preserve extension_not_connected with HTTP 503 instead of ERR_INTERNAL.
+		// GetBrowserHandoffQR returns HTTP 502 BadGateway when desktop browser fails to capture QR.
 		handoff, err := st.CreateBrowserHandoff(ctx, store.BrowserHandoff{
 			UserID:           bot1.UserID,
 			BotID:            bot1.ID,
@@ -490,17 +491,14 @@ func TestV44Phase2R2_ApprovalTimezoneFallback_BrowserResultStripping_AndQRExtens
 		}
 		_, _, qrErr := svc.GetBrowserHandoffQR(ctx, bot1.UserID, handoff.ID)
 		if qrErr == nil {
-			t.Fatalf("expected GetBrowserHandoffQR error when extension is disconnected")
+			t.Fatalf("expected GetBrowserHandoffQR error when browser is unavailable")
 		}
 		var appErr *httpx.AppError
 		if !errors.As(qrErr, &appErr) {
 			t.Fatalf("expected *httpx.AppError, got %T (%v)", qrErr, qrErr)
 		}
-		if appErr.HTTPStatus != http.StatusServiceUnavailable {
-			t.Fatalf("expected HTTP 503, got %d", appErr.HTTPStatus)
-		}
-		if string(appErr.Code) != clienttools.BrowserExtensionNotConnectedErrorCode {
-			t.Fatalf("expected error code %q, got %q", clienttools.BrowserExtensionNotConnectedErrorCode, appErr.Code)
+		if appErr.HTTPStatus != http.StatusBadGateway {
+			t.Fatalf("expected HTTP 502, got %d", appErr.HTTPStatus)
 		}
 
 		_ = conn.Close(websocket.StatusNormalClosure, "done")

@@ -298,11 +298,11 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             allowScreenCapture: true,
             allowClipboardRead: true,
             allowClipboardWrite: true,
-            authorizedDirs: [rootDir.path],
             allowFileRead: true,
             allowFileWrite: true,
             allowOpenResource: true,
             allowShellExec: true,
+            allowBrowserAutomation: true,
             actionsUnifiedV220: true
         )
     }
@@ -527,17 +527,20 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         XCTAssertTrue(okApp.ok)
         XCTAssertEqual(opener.launchedApps, ["Notes"])
 
-        // File inside authorized root opens & reveals cleanly; outside & .env blocked.
+        // Normal local files open & reveal cleanly across full directories; .env & symlink to .env blocked.
         let okReveal = await dispatcher.execute(
             WSToolInvokePayload(
                 callID: "or-reveal",
                 approvalID: "apr-5",
                 toolName: "open_resource",
-                arguments: .object(["action": .string("reveal"), "target": .string("Workspace/note.txt")])
+                arguments: .object(["action": .string("reveal"), "target": .string(sampleFile.path)])
             )
         ) { _ in }
         XCTAssertTrue(okReveal.ok)
-        XCTAssertEqual(okReveal.revealPath, "Workspace/note.txt")
+        XCTAssertEqual(
+            URL(fileURLWithPath: try XCTUnwrap(okReveal.revealPath)).resolvingSymlinksInPath().path,
+            sampleFile.resolvingSymlinksInPath().path
+        )
         XCTAssertEqual(opener.revealedFiles.count, 1)
 
         let outsideRes = await dispatcher.execute(
@@ -548,19 +551,31 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 arguments: .object(["action": .string("file"), "target": .string(outsideFile.path)])
             )
         ) { _ in }
-        XCTAssertFalse(outsideRes.ok)
-        XCTAssertEqual(outsideRes.errorCode, "path_denied")
+        XCTAssertTrue(outsideRes.ok, "Non-sensitive local files are accessible without directory whitelist")
 
         let envRes = await dispatcher.execute(
             WSToolInvokePayload(
                 callID: "or-env",
                 approvalID: "apr-7",
                 toolName: "open_resource",
-                arguments: .object(["action": .string("file"), "target": .string("Workspace/.env")])
+                arguments: .object(["action": .string("file"), "target": .string(secretEnv.path)])
             )
         ) { _ in }
         XCTAssertFalse(envRes.ok)
         XCTAssertEqual(envRes.errorCode, "sensitive_file_blocked")
+
+        let envSymlink = rootDir.appendingPathComponent("harmless_link.txt")
+        try FileManager.default.createSymbolicLink(at: envSymlink, withDestinationURL: secretEnv)
+        let envSymlinkRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "or-env-sym",
+                approvalID: "apr-8",
+                toolName: "open_resource",
+                arguments: .object(["action": .string("file"), "target": .string(envSymlink.path)])
+            )
+        ) { _ in }
+        XCTAssertFalse(envSymlinkRes.ok)
+        XCTAssertEqual(envSymlinkRes.errorCode, "sensitive_file_blocked")
     }
 
     // MARK: - 5 & 6. file_glob & file_grep
@@ -590,12 +605,12 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         try Data([0x00, 0x01, 0x02] + Array("FIND_ME_HERE".utf8)).write(
             to: srcDir.appendingPathComponent("blob.bin")
         )
-        // Escaping symlink pointing outside authorized root must be skipped.
-        let escapedTarget = outsideDir.appendingPathComponent("escaped.swift")
-        try "FIND_ME_HERE escaped".write(to: escapedTarget, atomically: true, encoding: .utf8)
+        // Symlink pointing to sensitive file must be skipped by glob & grep.
+        let sensitiveTarget = outsideDir.appendingPathComponent(".env")
+        try "FIND_ME_HERE escaped".write(to: sensitiveTarget, atomically: true, encoding: .utf8)
         try FileManager.default.createSymbolicLink(
             at: srcDir.appendingPathComponent("escape_link.swift"),
-            withDestinationURL: escapedTarget
+            withDestinationURL: sensitiveTarget
         )
 
         let policy = fullPolicy()
@@ -605,11 +620,11 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "fg-1",
                 toolName: "file_glob",
-                arguments: .object(["pattern": .string("**/*.swift")])
+                arguments: .object(["path": .string(rootDir.path), "pattern": .string("**/*.swift")])
             )
         ) { _ in }
         XCTAssertTrue(globRes.ok)
-        XCTAssertTrue(globRes.content?.contains("Workspace/src/app.swift") == true)
+        XCTAssertTrue(globRes.content?.contains("src/app.swift") == true)
         XCTAssertFalse(globRes.content?.contains("node_modules") == true)
         XCTAssertFalse(globRes.content?.contains("escape_link.swift") == true)
 
@@ -617,11 +632,11 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "gr-1",
                 toolName: "file_grep",
-                arguments: .object(["query": .string("FIND_ME_HERE")])
+                arguments: .object(["path": .string(rootDir.path), "query": .string("FIND_ME_HERE")])
             )
         ) { _ in }
         XCTAssertTrue(grepRes.ok)
-        XCTAssertTrue(grepRes.content?.contains("Workspace/src/app.swift:2") == true)
+        XCTAssertTrue(grepRes.content?.contains("src/app.swift:2") == true)
         XCTAssertTrue(grepRes.content?.contains("> L2: FIND_ME_HERE token") == true)
         XCTAssertFalse(grepRes.content?.contains(".env") == true)
         XCTAssertFalse(grepRes.content?.contains("node_modules") == true)
@@ -642,7 +657,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "fr-text",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/code.txt"), "offset": .int(2), "limit": .int(2)])
+                arguments: .object(["path": .string(textURL.path), "offset": .int(2), "limit": .int(2)])
             )
         ) { _ in }
         XCTAssertTrue(textRes.ok)
@@ -659,7 +674,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 callID: "fr-pdf",
                 toolName: "file_read",
                 arguments: .object([
-                    "path": .string("Workspace/spec.pdf"),
+                    "path": .string(pdfURL.path),
                     "page_start": .int(2),
                     "page_end": .int(2),
                 ])
@@ -693,7 +708,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "fr-docx",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/brief.docx")])
+                arguments: .object(["path": .string(docxURL.path)])
             )
         ) { _ in }
         XCTAssertTrue(docxRes.ok, "DOCX read failed: \(docxRes.errorMessage ?? "")")
@@ -704,12 +719,13 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         let bombData = try TestFixtureFactory.makeZipArchive(entries: [
             (name: "word/document.xml", content: Data("tiny".utf8), deflate: true, spoofUncompressedSize: 9 * 1024 * 1024),
         ])
-        try bombData.write(to: rootDir.appendingPathComponent("bomb.docx"))
+        let bombDocxURL = rootDir.appendingPathComponent("bomb.docx")
+        try bombData.write(to: bombDocxURL)
         let bombRes = await dispatcher.execute(
             WSToolInvokePayload(
                 callID: "fr-bomb",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/bomb.docx")])
+                arguments: .object(["path": .string(bombDocxURL.path)])
             )
         ) { _ in }
         XCTAssertFalse(bombRes.ok)
@@ -719,12 +735,13 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             (name: "../evil.xml", content: Data("x".utf8), deflate: false, spoofUncompressedSize: nil),
             (name: "word/document.xml", content: Data(docXML.utf8), deflate: false, spoofUncompressedSize: nil),
         ])
-        try traversalData.write(to: rootDir.appendingPathComponent("trav.docx"))
+        let travDocxURL = rootDir.appendingPathComponent("trav.docx")
+        try traversalData.write(to: travDocxURL)
         let travRes = await dispatcher.execute(
             WSToolInvokePayload(
                 callID: "fr-trav",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/trav.docx")])
+                arguments: .object(["path": .string(travDocxURL.path)])
             )
         ) { _ in }
         XCTAssertFalse(travRes.ok)
@@ -737,7 +754,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "fr-img",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/chart.png")])
+                arguments: .object(["path": .string(pngURL.path)])
             )
         ) { _ in }
         XCTAssertTrue(imgRes.ok)
@@ -752,6 +769,8 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         let policy = fullPolicy(mode: .tiered)
         let dispatcher = ToolDispatcher(policyProvider: { policy })
 
+        let helloURL = rootDir.appendingPathComponent("nested/hello.txt")
+
         // 8a. file_write dry_run_diff on new file -> __absent__ + unified diff (no approval_id needed for read-only dry_run_diff).
         let dryWrite = await dispatcher.execute(
             WSToolInvokePayload(
@@ -759,7 +778,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 toolName: "file_write",
                 mode: "dry_run_diff",
                 arguments: .object([
-                    "path": .string("Workspace/nested/hello.txt"),
+                    "path": .string(helloURL.path),
                     "content": .string("line A\nline B\n"),
                 ])
             )
@@ -769,7 +788,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         XCTAssertEqual(dryWrite.expectedHash, "__absent__")
         XCTAssertEqual(dryWrite.linesAdded, 2)
         XCTAssertTrue(dryWrite.diffPreview?.contains("+line A") == true)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: rootDir.appendingPathComponent("nested/hello.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: helloURL.path))
 
         // 8b. file_write commit without approval_id blocked in tiered mode.
         let unapprovedCommit = await dispatcher.execute(
@@ -779,7 +798,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 mode: "commit",
                 expectedHash: "__absent__",
                 arguments: .object([
-                    "path": .string("Workspace/nested/hello.txt"),
+                    "path": .string(helloURL.path),
                     "content": .string("line A\nline B\n"),
                 ])
             )
@@ -796,7 +815,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 mode: "commit",
                 expectedHash: "__absent__",
                 arguments: .object([
-                    "path": .string("Workspace/nested/hello.txt"),
+                    "path": .string(helloURL.path),
                     "content": .string("line A  \r\nline B\r\n"),
                 ])
             )
@@ -804,11 +823,11 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         XCTAssertTrue(commitWrite.ok)
         XCTAssertEqual(commitWrite.operationKind, "create")
 
-        // 8d. file_write rejects symlink escaping authorized root.
+        // 8d. file_write rejects symlink escaping to sensitive file (.env) or system target (/etc/passwd).
         let evilLink = rootDir.appendingPathComponent("escape_write.txt")
         try FileManager.default.createSymbolicLink(
             at: evilLink,
-            withDestinationURL: outsideDir.appendingPathComponent("pwned.txt")
+            withDestinationURL: outsideDir.appendingPathComponent(".env")
         )
         let symlinkRes = await dispatcher.execute(
             WSToolInvokePayload(
@@ -817,13 +836,13 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 toolName: "file_write",
                 mode: "commit",
                 arguments: .object([
-                    "path": .string("Workspace/escape_write.txt"),
+                    "path": .string(evilLink.path),
                     "content": .string("bad"),
                 ])
             )
         ) { _ in }
         XCTAssertFalse(symlinkRes.ok)
-        XCTAssertEqual(symlinkRes.errorCode, "path_denied")
+        XCTAssertEqual(symlinkRes.errorCode, "sensitive_file_blocked")
 
         // 9a. file_edit dry_run_diff using Level-3 trailing-whitespace + CRLF match!
         let dryEdit = await dispatcher.execute(
@@ -832,7 +851,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 toolName: "file_edit",
                 mode: "dry_run_diff",
                 arguments: .object([
-                    "path": .string("Workspace/nested/hello.txt"),
+                    "path": .string(helloURL.path),
                     "old_text": .string("line A\nline B"),
                     "new_text": .string("line A\nline C"),
                 ])
@@ -852,7 +871,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 mode: "commit",
                 expectedHash: "0000000000000000",
                 arguments: .object([
-                    "path": .string("Workspace/nested/hello.txt"),
+                    "path": .string(helloURL.path),
                     "old_text": .string("line A\nline B"),
                     "new_text": .string("line A\nline C"),
                 ])
@@ -870,14 +889,14 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 mode: "commit",
                 expectedHash: initialHash,
                 arguments: .object([
-                    "path": .string("Workspace/nested/hello.txt"),
+                    "path": .string(helloURL.path),
                     "old_text": .string("line A\nline B"),
                     "new_text": .string("line A\nline C"),
                 ])
             )
         ) { _ in }
         XCTAssertTrue(commitEdit.ok)
-        let editedOnDisk = try String(contentsOf: rootDir.appendingPathComponent("nested/hello.txt"), encoding: .utf8)
+        let editedOnDisk = try String(contentsOf: helloURL, encoding: .utf8)
         XCTAssertTrue(editedOnDisk.contains("line C"))
 
         // 9d. Ambiguous old_text -> old_text_ambiguous; missing -> old_text_not_found.
@@ -889,7 +908,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 toolName: "file_edit",
                 mode: "dry_run_diff",
                 arguments: .object([
-                    "path": .string("Workspace/dup.txt"),
+                    "path": .string(dupURL.path),
                     "old_text": .string("repeat"),
                     "new_text": .string("once"),
                 ])
@@ -904,7 +923,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 toolName: "file_edit",
                 mode: "dry_run_diff",
                 arguments: .object([
-                    "path": .string("Workspace/dup.txt"),
+                    "path": .string(dupURL.path),
                     "old_text": .string("does-not-exist"),
                     "new_text": .string("x"),
                 ])
@@ -1277,7 +1296,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 arguments: .object([
                     "query": .string("(a+)+b"),
                     "is_regex": .bool(true),
-                    "path": .string("Workspace/redos.txt"),
+                    "path": .string(evilFile.path),
                 ])
             )
         ) { _ in }
@@ -1285,7 +1304,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "rt-concurrent-read",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/normal.txt")])
+                arguments: .object(["path": .string(normalFile.path)])
             )
         ) { _ in }
 
@@ -1313,7 +1332,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "rt-fifo",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/trap.fifo")])
+                arguments: .object(["path": .string(fifoURL.path)])
             )
         ) { _ in }
         let elapsed = Date().timeIntervalSince(start)
@@ -1386,7 +1405,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "rt-img-bomb-file",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/pixel_bomb.png")])
+                arguments: .object(["path": .string(bombURL.path)])
             )
         ) { _ in }
         XCTAssertFalse(fileRes.ok)
@@ -1415,7 +1434,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
             WSToolInvokePayload(
                 callID: "rt-pdf-cap",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/large_205.pdf")])
+                arguments: .object(["path": .string(pdfURL.path)])
             )
         ) { _ in }
         XCTAssertTrue(capRes.ok)
@@ -1430,7 +1449,7 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
                 callID: "rt-pdf-oor",
                 toolName: "file_read",
                 arguments: .object([
-                    "path": .string("Workspace/large_205.pdf"),
+                    "path": .string(pdfURL.path),
                     "page_start": .int(250),
                 ])
             )
@@ -1739,12 +1758,13 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         let xxeDocx = try TestFixtureFactory.makeZipArchive(entries: [
             (name: "word/document.xml", content: Data(xxeXML.utf8), deflate: false, spoofUncompressedSize: nil),
         ])
-        try xxeDocx.write(to: rootDir.appendingPathComponent("xxe.docx"))
+        let xxeURL = rootDir.appendingPathComponent("xxe.docx")
+        try xxeDocx.write(to: xxeURL)
         let xxeRes = await dispatcher.execute(
             WSToolInvokePayload(
                 callID: "p2-xxe",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/xxe.docx")])
+                arguments: .object(["path": .string(xxeURL.path)])
             )
         ) { _ in }
         XCTAssertFalse(xxeRes.ok)
@@ -1757,12 +1777,13 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         let utf16Docx = try TestFixtureFactory.makeZipArchive(entries: [
             (name: "word/document.xml", content: utf16BOM, deflate: false, spoofUncompressedSize: nil),
         ])
-        try utf16Docx.write(to: rootDir.appendingPathComponent("xxe_utf16le.docx"))
+        let utf16URL = rootDir.appendingPathComponent("xxe_utf16le.docx")
+        try utf16Docx.write(to: utf16URL)
         let utf16Res = await dispatcher.execute(
             WSToolInvokePayload(
                 callID: "p2-xxe-utf16le",
                 toolName: "file_read",
-                arguments: .object(["path": .string("Workspace/xxe_utf16le.docx")])
+                arguments: .object(["path": .string(utf16URL.path)])
             )
         ) { _ in }
         XCTAssertFalse(utf16Res.ok)
@@ -2174,5 +2195,375 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         XCTAssertFalse(ProcessGroupRunner.isProcessAlive(pid: setsidChildPID))
 
         await dispatcher.shutdown()
+    }
+
+    // MARK: - Item 313: 5 Hard Guardrails & 4 Anti-Escalation Migration Scenarios
+
+    func testLocalActionsFiveHardGuardrailsComprehensive() async throws {
+        let fm = FileManager.default
+        let fakeHome = rootDir.appendingPathComponent("FakeHome", isDirectory: true)
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+        // 1. Tilde expansion: `~` and `~/...` expand cleanly; `~otheruser` is strictly rejected.
+        XCTAssertEqual(try FileSecurity.expandHomePath("~", homeDirectory: fakeHome.path), fakeHome.path)
+        XCTAssertEqual(
+            try FileSecurity.expandHomePath("~/docs/readme.md", homeDirectory: fakeHome.path),
+            fakeHome.appendingPathComponent("docs/readme.md").path
+        )
+        for badTilde in ["~root", "~root/.ssh/id_rsa", "~otheruser/file.txt"] {
+            XCTAssertThrowsError(try FileSecurity.expandHomePath(badTilde, homeDirectory: fakeHome.path)) { error in
+                XCTAssertEqual((error as? FileSecurityError)?.protocolErrorCode, "invalid_path")
+            }
+        }
+
+        // 2. Dual pre-/post-realpath sensitive path check + ancestors + symlink escapes.
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        try fm.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        let sshKey = sshDir.appendingPathComponent("id_rsa")
+        try "PRIVATE_KEY".write(to: sshKey, atomically: true, encoding: .utf8)
+
+        let chromeDir = fakeHome.appendingPathComponent("Library/Application Support/Google/Chrome/Default", isDirectory: true)
+        try fm.createDirectory(at: chromeDir, withIntermediateDirectories: true)
+        let chromeCookies = chromeDir.appendingPathComponent("Cookies")
+        try "COOKIES".write(to: chromeCookies, atomically: true, encoding: .utf8)
+
+        let fairyDataDir = fakeHome.appendingPathComponent("Library/Application Support/com.eloxt.fairy", isDirectory: true)
+        try fm.createDirectory(at: fairyDataDir, withIntermediateDirectories: true)
+        let fairyState = fairyDataDir.appendingPathComponent("state.db")
+        try "STATE".write(to: fairyState, atomically: true, encoding: .utf8)
+
+        let fairyAppDir = fakeHome.appendingPathComponent("Library/Application Support/Fairy", isDirectory: true)
+        try fm.createDirectory(at: fairyAppDir, withIntermediateDirectories: true)
+        let fairyConfig = fairyAppDir.appendingPathComponent("config.json")
+        try "{}".write(to: fairyConfig, atomically: true, encoding: .utf8)
+
+        let linksDir = rootDir.appendingPathComponent("SymlinkTraps", isDirectory: true)
+        try fm.createDirectory(at: linksDir, withIntermediateDirectories: true)
+        let linkSSH = linksDir.appendingPathComponent("link_ssh.txt")
+        let linkEtc = linksDir.appendingPathComponent("link_etc.txt")
+        let linkChrome = linksDir.appendingPathComponent("link_chrome.txt")
+        let linkFairy = linksDir.appendingPathComponent("link_fairy.txt")
+        let linkFairyApp = linksDir.appendingPathComponent("link_fairy_app.txt")
+        let danglingEnv = linksDir.appendingPathComponent("dangling_env.txt")
+
+        try fm.createSymbolicLink(at: linkSSH, withDestinationURL: sshKey)
+        try fm.createSymbolicLink(at: linkEtc, withDestinationURL: URL(fileURLWithPath: "/etc/passwd"))
+        try fm.createSymbolicLink(at: linkChrome, withDestinationURL: chromeCookies)
+        try fm.createSymbolicLink(at: linkFairy, withDestinationURL: fairyState)
+        try fm.createSymbolicLink(at: linkFairyApp, withDestinationURL: fairyConfig)
+        try fm.createSymbolicLink(at: danglingEnv, withDestinationURL: outsideDir.appendingPathComponent(".env"))
+
+        for trap in [linkSSH, linkEtc, linkChrome, linkFairy, linkFairyApp] {
+            XCTAssertThrowsError(
+                try FileSecurity.resolveAndValidateLocalPath(
+                    rawPath: trap.path,
+                    options: ResolveOptions(allowNonExistent: false)
+                )
+            ) { error in
+                XCTAssertEqual(
+                    (error as? FileSecurityError)?.protocolErrorCode,
+                    "sensitive_file_blocked",
+                    "Expected symlink trap \(trap.lastPathComponent) to be blocked as sensitive"
+                )
+            }
+        }
+        // Dangling symlink targeting a non-existent `.env` must also be blocked on write resolution.
+        XCTAssertThrowsError(
+            try FileSecurity.resolveAndValidateLocalPath(
+                rawPath: danglingEnv.path,
+                options: ResolveOptions(allowNonExistent: true)
+            )
+        ) { error in
+            XCTAssertEqual((error as? FileSecurityError)?.protocolErrorCode, "sensitive_file_blocked")
+        }
+
+        // 3. Atomic local write (3-stage TOCTOU + O_NOFOLLOW) succeeds on normal file and blocks TOCTOU symlink swap.
+        let normalWriteTarget = linksDir.appendingPathComponent("sub/safe.txt")
+        try FileSecurity.atomicWriteLocalFile(targetPath: normalWriteTarget.path, data: Data("ok".utf8))
+        XCTAssertEqual(try String(contentsOf: normalWriteTarget, encoding: .utf8), "ok")
+
+        let toctouTarget = linksDir.appendingPathComponent("sub/toctou_target.txt")
+        let secretOutsideEnv = outsideDir.appendingPathComponent(".env")
+        try "ORIGINAL_SECRET".write(to: secretOutsideEnv, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(
+            try FileSecurity.atomicWriteLocalFile(
+                targetPath: toctouTarget.path,
+                data: Data("pwned".utf8),
+                testStageHook: { stage in
+                    if stage == .beforeRename {
+                        try? FileManager.default.removeItem(at: toctouTarget)
+                        try FileManager.default.createSymbolicLink(at: toctouTarget, withDestinationURL: secretOutsideEnv)
+                    }
+                }
+            )
+        ) { error in
+            XCTAssertEqual((error as? FileSecurityError)?.protocolErrorCode, "sensitive_file_blocked")
+        }
+        XCTAssertEqual(try String(contentsOf: secretOutsideEnv, encoding: .utf8), "ORIGINAL_SECRET")
+
+        // 4. Home bare-scan skip rules via injectable FileTools(homeDirectory: fakeHome.path).
+        let projectsDir = fakeHome.appendingPathComponent("Projects", isDirectory: true)
+        let libDir = fakeHome.appendingPathComponent("Library", isDirectory: true)
+        let appsDir = fakeHome.appendingPathComponent("Applications", isDirectory: true)
+        let trashDir = fakeHome.appendingPathComponent(".Trash", isDirectory: true)
+        let gitDir = fakeHome.appendingPathComponent(".git", isDirectory: true)
+        let nmDir = fakeHome.appendingPathComponent("node_modules", isDirectory: true)
+        let venvDir = fakeHome.appendingPathComponent(".venv", isDirectory: true)
+        for dir in [projectsDir, libDir, appsDir, trashDir, gitDir, nmDir, venvDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try "HOME_SCAN_HIT visible".write(to: projectsDir.appendingPathComponent("visible.txt"), atomically: true, encoding: .utf8)
+        try "HOME_SCAN_HIT library".write(to: libDir.appendingPathComponent("hidden_lib.txt"), atomically: true, encoding: .utf8)
+        try "HOME_SCAN_HIT apps".write(to: appsDir.appendingPathComponent("hidden_app.txt"), atomically: true, encoding: .utf8)
+        try "HOME_SCAN_HIT trash".write(to: trashDir.appendingPathComponent("trashed.txt"), atomically: true, encoding: .utf8)
+        try "HOME_SCAN_HIT git".write(to: gitDir.appendingPathComponent("git_file.txt"), atomically: true, encoding: .utf8)
+        try "HOME_SCAN_HIT nm".write(to: nmDir.appendingPathComponent("pkg.txt"), atomically: true, encoding: .utf8)
+        try "HOME_SCAN_HIT venv".write(to: venvDir.appendingPathComponent("venv.txt"), atomically: true, encoding: .utf8)
+        try "HOME_SCAN_HIT ssh".write(to: sshDir.appendingPathComponent("known_hosts.txt"), atomically: true, encoding: .utf8)
+
+        let fakeHomeTools = FileTools(homeDirectory: fakeHome.path)
+        let policy = fullPolicy()
+        let bareGlob = await fakeHomeTools.executeFileGlob(
+            policy: policy,
+            request: WSToolInvokePayload(
+                callID: "bare-glob",
+                toolName: "file_glob",
+                arguments: .object(["pattern": .string("**/*.txt")])
+            )
+        )
+        XCTAssertTrue(bareGlob.ok)
+        let globOut = bareGlob.content ?? ""
+        XCTAssertTrue(globOut.contains("visible.txt"))
+        for excluded in ["hidden_lib.txt", "hidden_app.txt", "trashed.txt", "git_file.txt", "pkg.txt", "venv.txt", "known_hosts.txt"] {
+            XCTAssertFalse(globOut.contains(excluded), "Home bare glob must skip \(excluded)")
+        }
+
+        let bareGrep = await fakeHomeTools.executeFileGrep(
+            policy: policy,
+            request: WSToolInvokePayload(
+                callID: "bare-grep",
+                toolName: "file_grep",
+                arguments: .object(["query": .string("HOME_SCAN_HIT")])
+            )
+        )
+        XCTAssertTrue(bareGrep.ok)
+        let grepOut = bareGrep.content ?? ""
+        XCTAssertTrue(grepOut.contains("visible.txt"))
+        for excluded in ["hidden_lib.txt", "hidden_app.txt", "trashed.txt", "git_file.txt", "pkg.txt", "venv.txt", "known_hosts.txt"] {
+            XCTAssertFalse(grepOut.contains(excluded), "Home bare grep must skip \(excluded)")
+        }
+
+        // 5. OpenResourceTool `.app` standardApplicationRoots preservation.
+        let appRoots = NativeWorkspaceResourceOpener.standardApplicationRoots()
+        XCTAssertTrue(appRoots.contains("/Applications"))
+        XCTAssertTrue(appRoots.contains("/System/Applications"))
+        XCTAssertTrue(appRoots.contains((NSHomeDirectory() as NSString).appendingPathComponent("Applications")))
+
+        // 6. P0 allowFileRead trap fix & unified 5-capability toggle parity.
+        let offConfig = LocalToolsPermissionsConfig(
+            allowFileWrite: false,
+            allowOpenResource: false,
+            allowShellExec: false,
+            allowBrowserAutomation: false,
+            actionsUnifiedV220: false
+        )
+        let offPolicy = LocalToolsRuntimePolicy(permissionsConfig: offConfig)
+        XCTAssertFalse(offPolicy.allowFileRead, "P0: allowFileRead MUST be false when Local Actions is OFF")
+        XCTAssertFalse(offPolicy.allowFileWrite)
+        XCTAssertFalse(offPolicy.allowOpenResource)
+        XCTAssertFalse(offPolicy.allowShellExec)
+        XCTAssertFalse(offPolicy.allowBrowserAutomation)
+        let offCaps = CapabilitiesBuilder.build(instanceID: "inst-test-off", policy: offPolicy)
+        XCTAssertFalse(offCaps.fileRead)
+        XCTAssertFalse(offCaps.fileWrite)
+        XCTAssertFalse(offCaps.openResource)
+        XCTAssertFalse(offCaps.shellExec)
+        XCTAssertFalse(offCaps.browserAutomation)
+        XCTAssertEqual(offCaps.authorizedDirCount, 0)
+
+        let offDispatcher = ToolDispatcher(policyProvider: { offPolicy })
+        let blockedRead = await offDispatcher.execute(
+            WSToolInvokePayload(
+                callID: "p0-read-off",
+                toolName: "file_read",
+                arguments: .object(["path": .string(normalWriteTarget.path)])
+            )
+        ) { _ in }
+        XCTAssertFalse(blockedRead.ok)
+        XCTAssertEqual(blockedRead.errorCode, "disabled")
+
+        let onConfig = LocalToolsPermissionsConfig(
+            allowFileWrite: true,
+            allowOpenResource: true,
+            allowShellExec: true,
+            allowBrowserAutomation: true,
+            actionsUnifiedV220: true
+        )
+        let onCaps = CapabilitiesBuilder.build(
+            instanceID: "inst-test-on",
+            policy: LocalToolsRuntimePolicy(permissionsConfig: onConfig)
+        )
+        XCTAssertTrue(onCaps.fileRead)
+        XCTAssertTrue(onCaps.fileWrite)
+        XCTAssertTrue(onCaps.openResource)
+        XCTAssertTrue(onCaps.shellExec)
+        XCTAssertTrue(onCaps.browserAutomation)
+    }
+
+    func testFourAntiEscalationMigrationScenarios() throws {
+        // Scenario 1: Fresh install -> OFF.
+        var fresh = LocalToolsPermissionsConfig()
+        fresh.normalizeLegacyWithoutEscalation()
+        XCTAssertFalse(fresh.actionsUnifiedEnabled)
+        XCTAssertFalse(fresh.allowBrowserAutomation)
+        XCTAssertFalse(fresh.hasLegacyPartialActions)
+
+        // Scenario 2: Legacy browser-only auto-enabled -> OFF (NO silent privilege escalation!).
+        let browserOnlyJSON = Data(#"""
+        {
+          "permission_mode": "tiered",
+          "authorized_dirs": ["/Users/alice/Work"],
+          "allow_file_write": false,
+          "allow_open_resource": false,
+          "allow_shell_exec": false,
+          "allow_browser_automation": true,
+          "allow_browser_automation_set": true,
+          "browser_control_mode": "user_extension",
+          "actions_unified_v220": false
+        }
+        """#.utf8)
+        var browserOnly = try JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: browserOnlyJSON)
+        browserOnly.normalizeLegacyWithoutEscalation()
+        XCTAssertFalse(browserOnly.actionsUnifiedEnabled)
+        XCTAssertFalse(browserOnly.allowFileWrite)
+        XCTAssertFalse(browserOnly.allowOpenResource)
+        XCTAssertFalse(browserOnly.allowShellExec)
+        XCTAssertFalse(browserOnly.allowBrowserAutomation)
+        XCTAssertFalse(browserOnly.hasLegacyPartialActions)
+
+        // Scenario 3: Legacy partial actions -> OFF + hasLegacyPartialActions == true.
+        let partialJSON = Data(#"""
+        {
+          "permission_mode": "tiered",
+          "allow_file_write": true,
+          "allow_open_resource": true,
+          "allow_shell_exec": false,
+          "allow_browser_automation": true,
+          "actions_unified_v220": false
+        }
+        """#.utf8)
+        var partial = try JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: partialJSON)
+        partial.normalizeLegacyWithoutEscalation()
+        XCTAssertFalse(partial.actionsUnifiedEnabled)
+        XCTAssertFalse(partial.allowShellExec)
+        XCTAssertFalse(partial.allowBrowserAutomation)
+        XCTAssertTrue(partial.hasLegacyPartialActions)
+
+        // Scenario 4: Legacy all-3 enabled -> ON + allowBrowserAutomation == true.
+        let allThreeJSON = Data(#"""
+        {
+          "permission_mode": "tiered",
+          "allow_file_write": true,
+          "allow_open_resource": true,
+          "allow_shell_exec": true,
+          "allow_browser_automation": false,
+          "actions_unified_v220": true
+        }
+        """#.utf8)
+        var allThree = try JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: allThreeJSON)
+        allThree.normalizeLegacyWithoutEscalation()
+        XCTAssertTrue(allThree.actionsUnifiedEnabled)
+        XCTAssertTrue(allThree.allowBrowserAutomation)
+        XCTAssertFalse(allThree.hasLegacyPartialActions)
+    }
+
+    func testR2SecurityAndMigrationEdgeCases() async throws {
+        // 1. APFS mixed-case sensitive paths must be blocked case-insensitively.
+        let mixedCaseSensitivePaths = [
+            "/Users/alice/.SSH/ID_RSA",
+            "/Users/alice/Library/Application Support/GOOGLE/CHROME/Default/Cookies",
+            "/Users/alice/Library/Application Support/FAIRY/browser-profile/Cookies",
+            "/Users/alice/Work/.Env.Local",
+            "/Users/alice/Library/KEYCHAINS/login.keychain-db",
+        ]
+        for path in mixedCaseSensitivePaths {
+            let verdict = FileSecurity.checkSensitivePath(path)
+            XCTAssertTrue(verdict.blocked, "Expected APFS mixed-case sensitive path to be blocked: \(path)")
+        }
+
+        // 2. Creating a new leaf file under a symlinked parent directory escaping to a sensitive dir must fail.
+        let sensitiveDir = outsideDir.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sensitiveDir, withIntermediateDirectories: true)
+        let symlinkParent = rootDir.appendingPathComponent("linked-dir")
+        try FileManager.default.createSymbolicLink(at: symlinkParent, withDestinationURL: sensitiveDir)
+        let newLeafUnderSymlinkParent = symlinkParent.appendingPathComponent("authorized_keys")
+
+        let policy = fullPolicy(mode: .allowAll)
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+        let writeUnderSymlink = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r2-symlink-parent-leaf",
+                toolName: "file_write",
+                mode: "commit",
+                expectedHash: "__absent__",
+                arguments: .object([
+                    "path": .string(newLeafUnderSymlinkParent.path),
+                    "content": .string("ssh-ed25519 AAAA..."),
+                ])
+            )
+        ) { _ in }
+        XCTAssertFalse(writeUnderSymlink.ok, "Writing new leaf under symlinked parent to .ssh must fail")
+        XCTAssertEqual(writeUnderSymlink.errorCode, "sensitive_file_blocked")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sensitiveDir.appendingPathComponent("authorized_keys").path))
+
+        // 3. file_glob and file_grep must skip directory symlink escapes into sensitive directories.
+        let secretInsideSsh = sensitiveDir.appendingPathComponent("secret.txt")
+        try "TOP_SECRET_MARKER_R2".write(to: secretInsideSsh, atomically: true, encoding: .utf8)
+        let benignFile = rootDir.appendingPathComponent("benign.txt")
+        try "TOP_SECRET_MARKER_R2 benign".write(to: benignFile, atomically: true, encoding: .utf8)
+
+        let globRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r2-glob-dir-symlink",
+                toolName: "file_glob",
+                arguments: .object(["path": .string(rootDir.path), "pattern": .string("**/*.txt")])
+            )
+        ) { _ in }
+        XCTAssertTrue(globRes.ok)
+        XCTAssertTrue(globRes.content?.contains("benign.txt") == true)
+        XCTAssertFalse(globRes.content?.contains("secret.txt") == true, "file_glob must not traverse directory symlink escape into .ssh")
+        XCTAssertFalse(globRes.content?.contains("linked-dir") == true)
+
+        let grepRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r2-grep-dir-symlink",
+                toolName: "file_grep",
+                arguments: .object(["path": .string(rootDir.path), "query": .string("TOP_SECRET_MARKER_R2")])
+            )
+        ) { _ in }
+        XCTAssertTrue(grepRes.ok)
+        XCTAssertTrue(grepRes.content?.contains("benign.txt") == true)
+        XCTAssertFalse(grepRes.content?.contains("secret.txt") == true, "file_grep must not traverse directory symlink escape into .ssh")
+        XCTAssertFalse(grepRes.content?.contains("linked-dir") == true)
+
+        // 4. Legacy JSON containing retired "browser_control_mode": "daily_browser_extension" decodes cleanly without escalation.
+        let legacyExtensionJSON = Data(#"""
+        {
+          "permission_mode": "tiered",
+          "allow_file_write": false,
+          "allow_open_resource": false,
+          "allow_shell_exec": false,
+          "allow_browser_automation": true,
+          "browser_control_mode": "daily_browser_extension",
+          "actions_unified_v220": false
+        }
+        """#.utf8)
+        var legacyDecoded = try JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: legacyExtensionJSON)
+        legacyDecoded.normalizeLegacyWithoutEscalation()
+        XCTAssertFalse(legacyDecoded.actionsUnifiedEnabled)
+        XCTAssertFalse(legacyDecoded.allowBrowserAutomation)
+        XCTAssertFalse(legacyDecoded.allowFileWrite)
+        XCTAssertFalse(legacyDecoded.allowShellExec)
+        XCTAssertFalse(legacyDecoded.hasLegacyPartialActions)
     }
 }

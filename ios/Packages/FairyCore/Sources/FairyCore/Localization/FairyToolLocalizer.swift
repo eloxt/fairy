@@ -350,11 +350,6 @@ public enum FairyToolLocalizer {
     /// Structured bilingual summary for a read-only `ToolTraceDTO` receipt.
     public static func traceSummary(for trace: ToolTraceDTO, locale: String? = nil) -> String {
         let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
-        if !trace.succeeded,
-           let errCode = trace.errorCode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           errCode == "extension_not_connected" {
-            return FairyL10n.string("error.code.extension_not_connected", locale: bundleCode)
-        }
         var parts: [String] = []
 
         if let toolName = trace.toolName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),

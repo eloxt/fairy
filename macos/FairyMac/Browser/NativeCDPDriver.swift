@@ -34,7 +34,7 @@ public extension BrowserDriverBackend {
 /// Security & reliability guarantees:
 /// - Enforces `BrowserSSRFGuard` on every navigation and new-tab URL.
 /// - Enforces monotonic `session_epoch` fencing (`EPOCH_STALE` when human takes over).
-/// - Enforces secondary `FileSecurity.resolveAndValidateFS` + sensitive-credential blocklist
+/// - Enforces secondary `FileSecurity.resolveAndValidateLocalPath` + sensitive-credential blocklist
 ///   on every `browser_upload_file` path before `DOM.setFileInputFiles`.
 /// - Compresses screenshots (`<= 500 KiB`) and ephemeral login QR previews (`<= 256 KiB`)
 ///   strictly in memory via `ImageBudgetCompressor` with zero disk writes.
@@ -46,6 +46,8 @@ public actor NativeCDPDriver: BrowserDriverBackend {
 
     public static let maxScreenshotBytes = ImageBudgetCompressor.defaultMaxBytes // 500 KiB
     public static let maxEphemeralQRBytes = 256 * 1024                           // 256 KiB
+    private static let uploadApprovalReplayTTL: TimeInterval = 3600              // 1 hour
+    private static let maxTrackedUploadApprovals = 512
 
     private struct TabSession: Sendable {
         let targetId: String
@@ -65,6 +67,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
     private var tabs: [String: TabSession] = [:]
     private var activeTabID: String?
     private var sessionEpoch: Int = 1
+    private var consumedUploadApprovalIDs: [String: Date] = [:]
 
     public init(
         executablePathProvider: @escaping @Sendable () -> String?,
@@ -1320,10 +1323,46 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         }
     }
 
+    private func pruneExpiredUploadApprovalIDs(now: Date) {
+        let cutoff = now.addingTimeInterval(-Self.uploadApprovalReplayTTL)
+        consumedUploadApprovalIDs = consumedUploadApprovalIDs.filter { $0.value > cutoff }
+        if consumedUploadApprovalIDs.count >= Self.maxTrackedUploadApprovals {
+            let overflow = consumedUploadApprovalIDs.count - Self.maxTrackedUploadApprovals + 1
+            let oldestKeys = consumedUploadApprovalIDs
+                .sorted { $0.value < $1.value }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                consumedUploadApprovalIDs.removeValue(forKey: key)
+            }
+        }
+    }
+
     private func executeUploadFile(
         request: WSToolInvokePayload,
         policy: LocalToolsRuntimePolicy
     ) async -> WSToolResultPayload {
+        // Zero-trust client defense: browser_upload_file ALWAYS requires a non-empty, single-use approval_id,
+        // never exempted even when permissionMode == .allowAll.
+        let approvalID = (request.approvalID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !approvalID.isEmpty else {
+            return .failure(
+                for: request,
+                code: "approval_required",
+                message: "browser_upload_file requires a valid non-empty approval_id."
+            )
+        }
+        let now = Date()
+        pruneExpiredUploadApprovalIDs(now: now)
+        if consumedUploadApprovalIDs[approvalID] != nil {
+            return .failure(
+                for: request,
+                code: "approval_replayed",
+                message: "Approval '\(approvalID)' has already been consumed for browser_upload_file."
+            )
+        }
+        consumedUploadApprovalIDs[approvalID] = now
+
         let ref = (request.arguments?["ref"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ref.isEmpty else {
             return .failure(for: request, code: "invalid_arguments", message: "browser_upload_file requires 'ref'.")
@@ -1337,18 +1376,18 @@ public actor NativeCDPDriver: BrowserDriverBackend {
             return .failure(for: request, code: "invalid_arguments", message: "browser_upload_file requires between 1 and 10 local files.")
         }
 
-        // Secondary desktop defense-in-depth: validate EVERY file against authorized dirs & sensitive blocklist!
-        let authorizedDirs = policy.resolvedAuthorizedDirs
+        // Secondary desktop defense-in-depth: validate EVERY file against dual sensitive blocklist,
+        // tilde expansion rules, symlink escape defense, and regular-file check.
         var validatedRealPaths: [String] = []
         var displayNames: [String] = []
 
         for rawFile in rawFiles {
             do {
-                let resolved = try FileSecurity.resolveAndValidateFS(
-                    dirs: authorizedDirs,
+                let resolved = try FileSecurity.resolveAndValidateLocalPath(
                     rawPath: rawFile,
                     options: ResolveOptions(allowNonExistent: false, requireDir: false)
                 )
+                try FileSecurity.rejectEscapingSymlinkAncestorsLocal(path: resolved.realPath)
                 var st = stat()
                 guard Darwin.lstat(resolved.realPath, &st) == 0,
                       (st.st_mode & S_IFMT) == S_IFREG
@@ -1356,7 +1395,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
                     return .failure(
                         for: request,
                         code: "invalid_path",
-                        message: "Upload target must be an existing regular file inside an authorized folder."
+                        message: "Upload target must be an existing regular file."
                     )
                 }
                 validatedRealPaths.append(resolved.realPath)

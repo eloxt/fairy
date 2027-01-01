@@ -76,7 +76,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertFalse(state.isExpanded)
     }
 
-    func testConnectionsSheetBrowserCapabilityPills() {
+    func testConnectionsSheetBrowserCapabilitySubtitle() {
         let fullBrowserDevice = ClientDeviceDTO(
             instanceID: "mac-1",
             deviceName: "MacBook Pro",
@@ -90,12 +90,20 @@ final class V44BrowserPhase1Tests: XCTestCase {
             )
         )
         XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: fullBrowserDevice, locale: "zh-Hans"),
+            ConnectionsSheet.browserCapabilityText(for: fullBrowserDevice, locale: "zh-Hans"),
             "浏览器操作"
         )
         XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: fullBrowserDevice, locale: "en"),
+            ConnectionsSheet.browserCapabilityText(for: fullBrowserDevice, locale: "en"),
             "Browser control"
+        )
+        XCTAssertEqual(
+            ConnectionsSheet.formattedDesktopSubtitle(for: fullBrowserDevice, locale: "zh-Hans"),
+            "MACOS · 分级审批 · 浏览器操作"
+        )
+        XCTAssertEqual(
+            ConnectionsSheet.formattedDesktopSubtitle(for: fullBrowserDevice, locale: "en"),
+            "MACOS · Ask Approval · Browser control"
         )
 
         let readOnlyDevice = ClientDeviceDTO(
@@ -111,12 +119,16 @@ final class V44BrowserPhase1Tests: XCTestCase {
             )
         )
         XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: readOnlyDevice, locale: "zh-Hans"),
+            ConnectionsSheet.browserCapabilityText(for: readOnlyDevice, locale: "zh-Hans"),
             "仅只读网页"
         )
         XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: readOnlyDevice, locale: "en"),
+            ConnectionsSheet.browserCapabilityText(for: readOnlyDevice, locale: "en"),
             "Read-only web"
+        )
+        XCTAssertEqual(
+            ConnectionsSheet.formattedDesktopSubtitle(for: readOnlyDevice, locale: "zh-Hans"),
+            "MACOS · 分级审批 · 仅只读网页"
         )
 
         let disabledDevice = ClientDeviceDTO(
@@ -128,7 +140,11 @@ final class V44BrowserPhase1Tests: XCTestCase {
                 browserAutomation: false
             )
         )
-        XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: disabledDevice, locale: "en"))
+        XCTAssertNil(ConnectionsSheet.browserCapabilityText(for: disabledDevice, locale: "en"))
+        XCTAssertEqual(
+            ConnectionsSheet.formattedDesktopSubtitle(for: disabledDevice, locale: "en"),
+            "MACOS · Ask Approval"
+        )
 
         // Defensive check: browserAutomation == true with browserMode == "disabled" must still return nil
         let explicitDisabledModeDevice = ClientDeviceDTO(
@@ -141,50 +157,8 @@ final class V44BrowserPhase1Tests: XCTestCase {
                 browserMode: "disabled"
             )
         )
-        XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: explicitDisabledModeDevice, locale: "en"))
-        XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: explicitDisabledModeDevice, locale: "zh-Hans"))
-
-        // V4.4 Phase 2: user_extension + mv3_extension connected vs waiting
-        let extensionConnectedDevice = ClientDeviceDTO(
-            instanceID: "mac-5",
-            deviceName: "MacBook Air",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: true,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: true
-            )
-        )
-        XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: extensionConnectedDevice, locale: "zh-Hans"),
-            "浏览器操作"
-        )
-        XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: extensionConnectedDevice, locale: "en"),
-            "Browser control"
-        )
-        XCTAssertFalse(
-            FairyL10n.containsHan(
-                ConnectionsSheet.browserCapabilityPillText(for: extensionConnectedDevice, locale: "en") ?? ""
-            )
-        )
-
-        let extensionWaitingDevice = ClientDeviceDTO(
-            instanceID: "mac-6",
-            deviceName: "MacBook Air",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: false,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: false
-            )
-        )
-        XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: extensionWaitingDevice, locale: "en"))
-        XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: extensionWaitingDevice, locale: "zh-Hans"))
+        XCTAssertNil(ConnectionsSheet.browserCapabilityText(for: explicitDisabledModeDevice, locale: "en"))
+        XCTAssertNil(ConnectionsSheet.browserCapabilityText(for: explicitDisabledModeDevice, locale: "zh-Hans"))
     }
 
     func testChatViewFormattedDeviceSubtitleForBrowserCapabilities() {
@@ -203,37 +177,6 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: fullDevice, locale: "zh-Hans"), "MACOS · 分级审批 · 浏览器")
         XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: fullDevice, locale: "en"), "MACOS · Ask Approval · Browser")
         XCTAssertFalse(FairyL10n.containsHan(ChatView.formattedDeviceSubtitle(for: fullDevice, locale: "en")))
-
-        let extensionConnectedDevice = ClientDeviceDTO(
-            instanceID: "mac-ext-1",
-            deviceName: "MacBook Pro",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: true,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: true
-            )
-        )
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionConnectedDevice, locale: "zh-Hans"), "MACOS · 分级审批 · 浏览器")
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionConnectedDevice, locale: "en"), "MACOS · Ask Approval · Browser")
-        XCTAssertFalse(FairyL10n.containsHan(ChatView.formattedDeviceSubtitle(for: extensionConnectedDevice, locale: "en")))
-
-        let extensionWaitingDevice = ClientDeviceDTO(
-            instanceID: "mac-ext-2",
-            deviceName: "MacBook Pro",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: false,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: false
-            )
-        )
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionWaitingDevice, locale: "en"), "MACOS · Ask Approval")
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionWaitingDevice, locale: "zh-Hans"), "MACOS · 分级审批")
 
         let readOnlyDevice = ClientDeviceDTO(
             instanceID: "mac-2",

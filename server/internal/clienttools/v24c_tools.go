@@ -34,11 +34,10 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 	}
 	var out []agent.ToolDescriptor
 
-	// V2.7: Keep tool descriptions strictly static (never embed transient AuthorizedDirAliases)
-	// so tools[] schemas stay byte-identical across disconnects and directory list updates.
-	const aliasHint = ""
+	// V2.7: Keep tool descriptions strictly static so tools[] schemas stay byte-identical
+	// across disconnects and settings updates (preserves Prompt KV Cache).
 
-	if caps.FileRead && caps.AuthorizedDirCount > 0 {
+	if caps.FileRead {
 		out = append(out,
 			agent.ToolDescriptor{
 				ID:           "file_glob",
@@ -57,7 +56,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_glob",
-					Description: "List local files matching a glob pattern inside authorized directories" + aliasHint + ". Automatically skips .git, node_modules, and similar noise directories; returns up to 200 results sorted by most recently modified.",
+					Description: "List local files matching a glob pattern on the user's computer (defaults to the user's home directory when path is omitted). Automatically skips system/noise directories (.git, node_modules, ~/Library, ~/Applications, .Trash) and sensitive credential files; returns up to 200 results sorted by most recently modified.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -68,7 +67,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 							},
 							"path": map[string]any{
 								"type":        "string",
-								"description": "Optional directory scope (authorized directory alias or subpath).",
+								"description": "Optional directory path on the user's computer (absolute or ~/... path; defaults to the user's home directory).",
 							},
 							"limit": map[string]any{
 								"type":        "integer",
@@ -96,7 +95,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_grep",
-					Description: "Search text files inside authorized directories by literal keyword or regex" + aliasHint + ". Automatically skips binaries and sensitive credential files; returns up to 100 matches with surrounding context.",
+					Description: "Search text files on the user's computer by literal keyword or regex (defaults to the user's home directory when path is omitted). Automatically skips binaries, heavy system/noise directories, and sensitive credential files; returns up to 100 matches with surrounding context.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -106,7 +105,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 							},
 							"path": map[string]any{
 								"type":        "string",
-								"description": "Optional subdirectory or file path to restrict the search.",
+								"description": "Optional directory or file path on the user's computer (absolute or ~/... path) to restrict the search.",
 							},
 							"glob": map[string]any{
 								"type":        "string",
@@ -149,13 +148,13 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_read",
-					Description: "Read a local file inside authorized directories" + aliasHint + ". Supports paginated text/code reading, PDF/DOCX text extraction, and images (when the active model supports vision). Sensitive files such as keys, certificates, and .env are blocked.",
+					Description: "Read a local file on the user's computer. Supports paginated text/code reading, PDF/DOCX text extraction, and images (when the active model supports vision). Sensitive system and credential files such as keys, certificates, and .env are blocked.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"path": map[string]any{
 								"type":        "string",
-								"description": "Target file path (authorized directory alias/relative path or path within an authorized directory).",
+								"description": "Target local file path (absolute path or ~/... relative to the user's home directory).",
 							},
 							"offset": map[string]any{
 								"type":        "integer",
@@ -183,7 +182,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 		)
 	}
 
-	if caps.FileWrite && caps.AuthorizedDirCount > 0 {
+	if caps.FileWrite {
 		out = append(out,
 			agent.ToolDescriptor{
 				ID:             "file_write",
@@ -203,13 +202,13 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_write",
-					Description: "Create or atomically overwrite a local file inside authorized directories (up to 2 MiB)" + aliasHint + ". Runs a dry-run diff precheck and prompts for confirmation in tiered mode; sensitive credential files are blocked.",
+					Description: "Create or atomically overwrite a local file on the user's computer (up to 2 MiB). Runs a dry-run diff precheck and prompts for confirmation in tiered mode; sensitive system and credential files are blocked.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"path": map[string]any{
 								"type":        "string",
-								"description": "Target file path within an authorized directory.",
+								"description": "Target local file path (absolute path or ~/... relative to the user's home directory).",
 							},
 							"content": map[string]any{
 								"type":        "string",
@@ -242,13 +241,13 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "file_edit",
-					Description: "Perform an exact unique snippet replacement in an existing text file inside authorized directories (old_text must match exactly once)" + aliasHint + ". Runs a dry-run diff precheck and prompts for confirmation in tiered mode.",
+					Description: "Perform an exact unique snippet replacement in an existing local text file on the user's computer (old_text must match exactly once). Runs a dry-run diff precheck and prompts for confirmation in tiered mode.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
 							"path": map[string]any{
 								"type":        "string",
-								"description": "Target file path within an authorized directory.",
+								"description": "Target local file path (absolute path or ~/... relative to the user's home directory).",
 							},
 							"old_text": map[string]any{
 								"type":        "string",
@@ -270,7 +269,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 		)
 	}
 
-	if caps.ShellExec && caps.AuthorizedDirCount > 0 {
+	if caps.ShellExec {
 		out = append(out,
 			agent.ToolDescriptor{
 				ID:             "shell_exec",
@@ -290,7 +289,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 				},
 				Definition: llm.ToolDefinition{
 					Name:        "shell_exec",
-					Description: "Execute a Shell/PowerShell command inside an authorized working directory on the user's computer (default timeout 60s, max 300s; set background=true to run asynchronously with shell_output and shell_kill). High-risk commands always require physical button confirmation and cannot be verbally approved.",
+					Description: "Execute a Shell/PowerShell command on the user's computer (defaults to the user's home directory when cwd is omitted; default timeout 60s, max 300s; set background=true to run asynchronously with shell_output and shell_kill). High-risk commands always require physical button confirmation and cannot be verbally approved.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -300,7 +299,7 @@ func v24cDescriptors(caps *protocol.ClientCapabilitiesDTO) []agent.ToolDescripto
 							},
 							"cwd": map[string]any{
 								"type":        "string",
-								"description": "Optional working directory (must be within an authorized directory; defaults to the first authorized directory).",
+								"description": "Optional working directory (absolute or ~/... path; defaults to the user's home directory).",
 							},
 							"timeout_seconds": map[string]any{
 								"type":        "integer",
@@ -403,7 +402,7 @@ func (p *ClientToolProvider) inspectV24CTool(ctx context.Context, execCtx agent.
 
 	switch call.Name {
 	case "file_glob":
-		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
+		if !caps.FileRead {
 			return agent.ToolCallInspection{}, false
 		}
 		return agent.ToolCallInspection{
@@ -420,7 +419,7 @@ func (p *ClientToolProvider) inspectV24CTool(ctx context.Context, execCtx agent.
 		}, true
 
 	case "file_grep":
-		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
+		if !caps.FileRead {
 			return agent.ToolCallInspection{}, false
 		}
 		return agent.ToolCallInspection{
@@ -437,7 +436,7 @@ func (p *ClientToolProvider) inspectV24CTool(ctx context.Context, execCtx agent.
 		}, true
 
 	case "file_read":
-		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
+		if !caps.FileRead {
 			return agent.ToolCallInspection{}, false
 		}
 		return agent.ToolCallInspection{
@@ -454,19 +453,19 @@ func (p *ClientToolProvider) inspectV24CTool(ctx context.Context, execCtx agent.
 		}, true
 
 	case "file_write", "file_edit":
-		if !caps.FileWrite || caps.AuthorizedDirCount <= 0 {
+		if !caps.FileWrite {
 			return agent.ToolCallInspection{}, false
 		}
 		return p.inspectFileMutation(ctx, execCtx, caps, call, allowAll), true
 
 	case "shell_exec":
-		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
+		if !caps.ShellExec {
 			return agent.ToolCallInspection{}, false
 		}
 		return p.inspectShellExec(execCtx, caps, call, allowAll), true
 
 	case "shell_output":
-		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
+		if !caps.ShellExec {
 			return agent.ToolCallInspection{}, false
 		}
 		return agent.ToolCallInspection{
@@ -483,7 +482,7 @@ func (p *ClientToolProvider) inspectV24CTool(ctx context.Context, execCtx agent.
 		}, true
 
 	case "shell_kill":
-		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
+		if !caps.ShellExec {
 			return agent.ToolCallInspection{}, false
 		}
 		return agent.ToolCallInspection{
@@ -534,8 +533,11 @@ func validateFilePathServerSide(rawPath string, allowEmpty bool) error {
 	if bad, reason := filesecurity.IsUnsafeRawPath(trimmed); bad {
 		return fmt.Errorf("invalid path: %s", reason)
 	}
+	if filesecurity.IsOtherUserTildePath(trimmed) {
+		return fmt.Errorf("invalid path: cross-user tilde paths (~user) are forbidden")
+	}
 	if filesecurity.HasRelativeParentEscape(trimmed) {
-		return fmt.Errorf("path cannot escape authorized directories ('..' parent traversal is forbidden)")
+		return fmt.Errorf("path cannot contain '..' parent traversal")
 	}
 	if blocked, _ := filesecurity.CheckSensitivePath(trimmed); blocked {
 		return fmt.Errorf("access denied: sensitive file path is protected by security policy")
@@ -945,43 +947,43 @@ func (p *ClientToolProvider) executeV24CTool(
 ) (agent.ToolExecutionResult, error, bool) {
 	switch call.Name {
 	case "file_glob":
-		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file read permission or has no authorized directories.", IsError: true}, nil, true
+		if !caps.FileRead {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (file_glob). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		res, err := p.execFileGlob(ctx, execCtx, call)
 		return res, err, true
 
 	case "file_grep":
-		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file read permission or has no authorized directories.", IsError: true}, nil, true
+		if !caps.FileRead {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (file_grep). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		res, err := p.execFileGrep(ctx, execCtx, call)
 		return res, err, true
 
 	case "file_read":
-		if !caps.FileRead || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file read permission or has no authorized directories.", IsError: true}, nil, true
+		if !caps.FileRead {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (file_read). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		res, err := p.execFileRead(ctx, execCtx, call)
 		return res, err, true
 
 	case "file_write":
-		if !caps.FileWrite || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file write permission or has no authorized directories.", IsError: true}, nil, true
+		if !caps.FileWrite {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (file_write). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, "", call.ID, "file_write", call.Arguments, "", caps.PermissionMode, onProgress)
 		return res, err, true
 
 	case "file_edit":
-		if !caps.FileWrite || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local file edit permission or has no authorized directories.", IsError: true}, nil, true
+		if !caps.FileWrite {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (file_edit). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		res, err := p.execFileWriteOrEdit(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, rememberedApprovalID, "", call.ID, "file_edit", call.Arguments, "", caps.PermissionMode, onProgress)
 		return res, err, true
 
 	case "shell_exec":
-		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local shell execution or has no authorized directories.", IsError: true}, nil, true
+		if !caps.ShellExec {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (shell_exec). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		// Hard Red Lines #2 & #3 (server-side defense-in-depth):
 		// Direct unapproved execution is strictly forbidden in tiered mode and for high-risk commands when ConfirmHighRiskShell=true.
@@ -997,15 +999,15 @@ func (p *ClientToolProvider) executeV24CTool(
 		return res, err, true
 
 	case "shell_output":
-		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local shell execution or has no authorized directories.", IsError: true}, nil, true
+		if !caps.ShellExec {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (shell_output). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		res, err := p.execShellOutput(ctx, execCtx, call)
 		return res, err, true
 
 	case "shell_kill":
-		if !caps.ShellExec || caps.AuthorizedDirCount <= 0 {
-			return agent.ToolExecutionResult{Content: "Desktop client has not enabled local shell execution or has no authorized directories.", IsError: true}, nil, true
+		if !caps.ShellExec {
+			return agent.ToolExecutionResult{Content: "Desktop client has disabled local actions (shell_kill). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", IsError: true}, nil, true
 		}
 		res, err := p.execShellKill(ctx, execCtx, call)
 		return res, err, true

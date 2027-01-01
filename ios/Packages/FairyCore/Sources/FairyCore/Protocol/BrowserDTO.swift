@@ -9,7 +9,6 @@ public enum BrowserEngineID {
     public static let wkWebViewReadOnly = "wkwebview_readonly"
     public static let webView2COMCDP = "webview2_com_cdp"
     public static let chromiumWSCDP = "chromium_ws_cdp"
-    public static let mv3Extension = "mv3_extension"
 }
 
 /// Canonical wire constants for effective desktop browser modes (`shared/protocol/browser.go`).
@@ -17,7 +16,6 @@ public enum BrowserModeID {
     public static let systemChromium = "system_chromium"
     public static let managedCfT = "managed_cft"
     public static let readOnlyFallback = "readonly_fallback"
-    public static let userExtension = "user_extension"
 }
 
 /// 5 structured human-intervention categories for `browser_request_human`.
@@ -303,25 +301,6 @@ public extension FairyAPIError {
             return false
         }
         return Self.isBrowserEpochStale(code: apiError.code, message: apiError.message)
-    }
-
-    /// Reports whether the given code/message pair represents a disconnected daily browser extension (`extension_not_connected`).
-    static func isBrowserExtensionNotConnected(code: FairyErrorCode?, message: String?) -> Bool {
-        if let code, code.rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "extension_not_connected" {
-            return true
-        }
-        guard let message, !message.isEmpty else {
-            return false
-        }
-        return message.lowercased().contains("extension_not_connected")
-    }
-
-    /// Reports whether this API error represents a disconnected daily browser extension (`extension_not_connected`).
-    var isBrowserExtensionNotConnected: Bool {
-        guard case .httpError(_, let apiError) = self, let apiError else {
-            return false
-        }
-        return Self.isBrowserExtensionNotConnected(code: apiError.code, message: apiError.message)
     }
 }
 

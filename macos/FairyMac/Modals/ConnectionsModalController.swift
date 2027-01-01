@@ -337,6 +337,22 @@ public final class ConnectionsModalViewModel {
         hasLoadedOnce = true
     }
 
+    public func setOverviewForTesting(
+        oauthConnectors: [ConnectorAppDTO],
+        emailAccounts: [EmailAccountDTO],
+        sharedMCPServers: [UserMCPServerDTO],
+        personalMCPServers: [UserMCPServerDTO],
+        personalPolicy: PersonalMCPPolicyDTO? = nil
+    ) {
+        self.oauthConnectors = oauthConnectors
+        self.emailAccounts = emailAccounts
+        self.sharedMCPServers = sharedMCPServers
+        self.personalMCPServers = personalMCPServers
+        self.personalPolicy = personalPolicy
+        self.totalPersonalMCPCount = personalMCPServers.count
+        self.hasLoadedOnce = true
+    }
+
     public func deleteEmailAccount(_ account: EmailAccountDTO) async {
         guard let client = try? session.activeAPIClient() else { return }
         busyItemIDs.insert(account.id)
@@ -819,22 +835,12 @@ private struct ConnectionsModalRootView: View {
                         connectorIconTile(for: app)
 
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(app.name)
-                                    .font(FairyTheme.Typography.body13Medium)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                oauthStatusBadge(app.status)
-                                if app.forceReadOnly {
-                                    badgePill(l10n.localized("connections.badge.read_only"))
-                                }
-                                if app.allowPrivateIP {
-                                    badgePill(l10n.localized("connections.badge.private_network"))
-                                }
-                            }
-                            Text(app.accountLabel ?? app.description)
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
+                            Text(app.name)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
                                 .lineLimit(1)
+
+                            rowSubtitleView(for: oauthRowSubtitleParts(for: app))
                         }
 
                         Spacer(minLength: 0)
@@ -870,33 +876,79 @@ private struct ConnectionsModalRootView: View {
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    @ViewBuilder
-    private func oauthStatusBadge(_ status: OAuthConnectionStatus) -> some View {
-        switch status {
-        case .connected:
-            Text(l10n.localized("connections.status.connected"))
-                .font(FairyTheme.Typography.micro11)
-                .foregroundStyle(FairyTheme.semanticSuccess)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(FairyTheme.semanticSuccessSoft, in: Capsule())
-        case .needsReauth:
-            Text(l10n.localized("connections.status.needs_reauth"))
-                .font(FairyTheme.Typography.micro11)
-                .foregroundStyle(FairyTheme.semanticWarning)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(FairyTheme.semanticWarningSoft, in: Capsule())
-        case .error:
-            Text(l10n.localized("connections.status.error"))
-                .font(FairyTheme.Typography.micro11)
-                .foregroundStyle(FairyTheme.semanticDanger)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(FairyTheme.semanticDangerSoft, in: Capsule())
-        default:
-            EmptyView()
+    private struct RowSubtitleParts {
+        let statusPrefix: String?
+        let statusColor: Color?
+        let secondaryParts: [String]
+
+        var isEmpty: Bool {
+            statusPrefix == nil && secondaryParts.isEmpty
         }
+    }
+
+    @ViewBuilder
+    private func rowSubtitleView(for parts: RowSubtitleParts) -> some View {
+        if !parts.isEmpty {
+            HStack(spacing: 5) {
+                if let statusColor = parts.statusColor {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+                subtitleText(for: parts)
+                    .font(FairyTheme.Typography.caption12)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+    }
+
+    private func subtitleText(for parts: RowSubtitleParts) -> Text {
+        let secondaryJoined = parts.secondaryParts.joined(separator: " · ")
+        if let prefix = parts.statusPrefix {
+            let prefixText = Text(prefix).foregroundStyle(parts.statusColor ?? FairyTheme.inkSecondary)
+            if secondaryJoined.isEmpty {
+                return prefixText
+            }
+            let tailColor = parts.statusColor != nil ? FairyTheme.inkSecondary : FairyTheme.inkMuted
+            let tailText = Text(" · \(secondaryJoined)").foregroundStyle(tailColor)
+            return Text("\(prefixText)\(tailText)")
+        }
+        return Text(secondaryJoined).foregroundStyle(FairyTheme.inkMuted)
+    }
+
+    private func oauthRowSubtitleParts(for app: ConnectorAppDTO) -> RowSubtitleParts {
+        let statusPrefix: String?
+        let statusColor: Color?
+        switch app.status {
+        case .needsReauth:
+            statusPrefix = l10n.localized("connections.status.needs_reauth")
+            statusColor = FairyTheme.semanticWarning
+        case .error:
+            statusPrefix = l10n.localized("connections.status.error")
+            statusColor = FairyTheme.semanticDanger
+        default:
+            statusPrefix = nil
+            statusColor = nil
+        }
+
+        var secondaryParts: [String] = []
+        let detail = (app.accountLabel ?? app.description).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !detail.isEmpty {
+            secondaryParts.append(detail)
+        }
+        if app.forceReadOnly {
+            secondaryParts.append(l10n.localized("connections.badge.read_only"))
+        }
+        if app.allowPrivateIP {
+            secondaryParts.append(l10n.localized("connections.badge.private_network"))
+        }
+        return RowSubtitleParts(
+            statusPrefix: statusPrefix,
+            statusColor: statusColor,
+            secondaryParts: secondaryParts
+        )
     }
 
     @ViewBuilder
@@ -959,34 +1011,12 @@ private struct ConnectionsModalRootView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(account.primaryTitle)
-                                            .font(FairyTheme.Typography.body13Medium)
-                                            .foregroundStyle(FairyTheme.inkPrimary)
-                                            .lineLimit(1)
-                                        if account.isDefault {
-                                            badgePill(l10n.localized("connections.email.default_badge"))
-                                        }
-                                        if account.allowPrivateIP {
-                                            badgePill(l10n.localized("connections.badge.private_network"))
-                                        }
-                                    }
+                                    Text(account.primaryTitle)
+                                        .font(FairyTheme.Typography.body13Medium)
+                                        .foregroundStyle(FairyTheme.inkPrimary)
+                                        .lineLimit(1)
 
-                                    HStack(spacing: 5) {
-                                        if account.status == .needsReauth || account.status == .error {
-                                            Circle()
-                                                .fill(
-                                                    account.status == .needsReauth
-                                                        ? FairyTheme.semanticWarning
-                                                        : FairyTheme.semanticDanger
-                                                )
-                                                .frame(width: 6, height: 6)
-                                        }
-                                        Text(emailRowSubtitle(for: account))
-                                            .font(FairyTheme.Typography.caption12)
-                                            .foregroundStyle(emailRowSubtitleColor(for: account.status))
-                                            .lineLimit(1)
-                                    }
+                                    rowSubtitleView(for: emailRowSubtitleParts(for: account))
                                 }
 
                                 Spacer(minLength: 0)
@@ -1057,38 +1087,49 @@ private struct ConnectionsModalRootView: View {
         }
     }
 
-    private func emailRowSubtitle(for account: EmailAccountDTO) -> String {
-        var parts: [String] = []
-        if let secondary = account.secondarySubtitle {
-            parts.append(secondary)
+    private func emailRowSubtitleParts(for account: EmailAccountDTO) -> RowSubtitleParts {
+        let statusPrefix: String?
+        let statusColor: Color?
+        switch account.status {
+        case .needsReauth:
+            statusPrefix = l10n.localized("connections.status.needs_reauth")
+            statusColor = FairyTheme.semanticWarning
+        case .error:
+            statusPrefix = l10n.localized("connections.status.error")
+            statusColor = FairyTheme.semanticDanger
+        case .connected, .disabled, .unknown:
+            statusPrefix = nil
+            statusColor = nil
+        }
+
+        var secondaryParts: [String] = []
+        if let secondary = account.secondarySubtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !secondary.isEmpty {
+            secondaryParts.append(secondary)
         }
         switch account.status {
         case .connected:
-            if parts.isEmpty {
-                parts.append(l10n.localized("connections.email.status.connected"))
+            if secondaryParts.isEmpty {
+                secondaryParts.append(l10n.localized("connections.email.status.connected"))
             }
-        case .needsReauth:
-            parts.append(l10n.localized("connections.email.status.needs_reauth"))
-        case .error:
-            parts.append(l10n.localized("connections.email.status.error"))
         case .disabled, .unknown:
-            parts.append(l10n.localized("connections.email.status.disabled"))
+            secondaryParts.append(l10n.localized("connections.email.status.disabled"))
+        case .needsReauth, .error:
+            break
+        }
+        if account.isDefault {
+            secondaryParts.append(l10n.localized("connections.email.default_badge"))
         }
         if account.status != .disabled && !account.sendEnabled {
-            parts.append(l10n.localized("connections.email.receive_only_badge"))
+            secondaryParts.append(l10n.localized("connections.badge.read_only"))
         }
-        return parts.joined(separator: " · ")
-    }
-
-    private func emailRowSubtitleColor(for status: EmailAccountStatus) -> Color {
-        switch status {
-        case .needsReauth:
-            return FairyTheme.semanticWarning
-        case .error:
-            return FairyTheme.semanticDanger
-        case .connected, .disabled, .unknown:
-            return FairyTheme.inkMuted
+        if account.allowPrivateIP {
+            secondaryParts.append(l10n.localized("connections.badge.private_network"))
         }
+        return RowSubtitleParts(
+            statusPrefix: statusPrefix,
+            statusColor: statusColor,
+            secondaryParts: secondaryParts
+        )
     }
 
     // MARK: - Section 2: Shared MCP
@@ -1112,18 +1153,11 @@ private struct ConnectionsModalRootView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(server.name)
-                                    .font(FairyTheme.Typography.body13Medium)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                if server.forceReadOnly {
-                                    badgePill(l10n.localized("connections.badge.read_only"))
-                                }
-                                if server.allowPrivateIP {
-                                    badgePill(l10n.localized("connections.badge.private_network"))
-                                }
-                            }
-                            Text(server.description.isEmpty ? server.endpointURL : server.description)
+                            Text(server.name)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                                .lineLimit(1)
+                            Text(mcpRowSubtitle(primary: server.description.isEmpty ? server.endpointURL : server.description, forceReadOnly: server.forceReadOnly, allowPrivateIP: server.allowPrivateIP))
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .lineLimit(1)
@@ -1170,18 +1204,11 @@ private struct ConnectionsModalRootView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(server.name)
-                                    .font(FairyTheme.Typography.body13Medium)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                if server.forceReadOnly {
-                                    badgePill(l10n.localized("connections.badge.read_only"))
-                                }
-                                if server.allowPrivateIP {
-                                    badgePill(l10n.localized("connections.badge.private_network"))
-                                }
-                            }
-                            Text(server.endpointURL)
+                            Text(server.name)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                                .lineLimit(1)
+                            Text(mcpRowSubtitle(primary: server.endpointURL, forceReadOnly: server.forceReadOnly, allowPrivateIP: server.allowPrivateIP))
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .lineLimit(1)
@@ -1257,13 +1284,19 @@ private struct ConnectionsModalRootView: View {
         }
     }
 
-    private func badgePill(_ text: String) -> some View {
-        Text(text)
-            .font(FairyTheme.Typography.micro11)
-            .foregroundStyle(FairyTheme.inkSecondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(FairyTheme.inkFillHover, in: Capsule())
+    private func mcpRowSubtitle(primary: String, forceReadOnly: Bool, allowPrivateIP: Bool) -> String {
+        var parts: [String] = []
+        let trimmed = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            parts.append(trimmed)
+        }
+        if forceReadOnly {
+            parts.append(l10n.localized("connections.badge.read_only"))
+        }
+        if allowPrivateIP {
+            parts.append(l10n.localized("connections.badge.private_network"))
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

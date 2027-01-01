@@ -192,7 +192,7 @@ public enum FairyTheme {
         dark: (0xFF / 255.0, 0x69 / 255.0, 0x61 / 255.0, 0.15)
     )
 
-    public static let semanticWarningNS = dynamicColor(name: "semanticWarning", light: 0xD97706, dark: 0xFBBF24)
+    public static let semanticWarningNS = dynamicColor(name: "semanticWarning", light: 0xB45309, dark: 0xFBBF24)
     public static let semanticWarningSoftNS = dynamicRGBA(
         name: "semanticWarningSoft",
         light: (0xD9 / 255.0, 0x77 / 255.0, 0x06 / 255.0, 0.12),
@@ -1027,6 +1027,20 @@ public enum FairySegmentedControlSurface: Sendable {
     }
 }
 
+private struct FairyPreferSolidGlassForSoftwareSnapshotKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+internal extension EnvironmentValues {
+    /// Internal test-only hook allowing `NSView.cacheDisplay` (CPU software rasterizer, which cannot
+    /// composite macOS 26 `SDFLayer`/`CABackdropLayer`) to render the isomorphic solid capsule track
+    /// while live runtime and CALayer tests exercise native `GlassEffectContainer`.
+    var fairyPreferSolidGlassForSoftwareSnapshot: Bool {
+        get { self[FairyPreferSolidGlassForSoftwareSnapshotKey.self] }
+        set { self[FairyPreferSolidGlassForSoftwareSnapshotKey.self] = newValue }
+    }
+}
+
 /// Unified segmented control across navigation headers (`.navigation`) and grouped form cards (`.card`):
 /// - macOS 26+ (non-ReduceTransparency): `GlassEffectContainer` + surface-calibrated recessed neutral
 ///   capsule track + `.glassEffect(..., in: Capsule())` and `.glassEffectID` applied directly to
@@ -1058,6 +1072,7 @@ public struct FairyAdaptiveGlassSegmentedControl<Selection: Hashable>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.fairyPreferSolidGlassForSoftwareSnapshot) private var preferSolidGlassForSoftwareSnapshot
 
     public static func segmentHorizontalPadding(equalWidth: Bool) -> CGFloat {
         equalWidth ? 4 : 10
@@ -1098,6 +1113,7 @@ public struct FairyAdaptiveGlassSegmentedControl<Selection: Hashable>: View {
         Group {
             if #available(macOS 26.0, *),
                !forceSolidFallbackForTesting,
+               !preferSolidGlassForSoftwareSnapshot,
                !reduceTransparency && !FairyAccessibility.shouldReduceTransparency
             {
                 liquidGlassSegmentedBody
@@ -1534,7 +1550,7 @@ private final class FairySettingsCardSurfaceNSView: NSView {
            let sublayers = view.layer?.sublayers
         {
             observeContainerIfNeeded(view)
-            let minCardWidth = max(120, view.bounds.width - 48)
+            let minCardWidth = max(120, min(view.bounds.width - 80, view.bounds.width * 0.85))
             appearance.performAsCurrentDrawingAppearance {
                 let cardColor = FairyTheme.surfaceSettingsCardNS.cgColor
                 let borderColor = FairyTheme.hairlineSubtleNS.cgColor

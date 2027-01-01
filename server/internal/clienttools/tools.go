@@ -121,15 +121,14 @@ func clientLocalConfigAllowed(execCtx agent.ExecutionContext) bool {
 
 func defaultStableClientCaps() *protocol.ClientCapabilitiesDTO {
 	return &protocol.ClientCapabilitiesDTO{
-		ScreenCapture:      true,
-		ClipboardRead:      true,
-		ClipboardWrite:     true,
-		OpenResource:       true,
-		FileRead:           true,
-		FileWrite:          true,
-		ShellExec:          true,
-		BrowserAutomation:  true,
-		AuthorizedDirCount: 1,
+		ScreenCapture:     true,
+		ClipboardRead:     true,
+		ClipboardWrite:    true,
+		OpenResource:      true,
+		FileRead:          true,
+		FileWrite:         true,
+		ShellExec:         true,
+		BrowserAutomation: true,
 	}
 }
 
@@ -164,11 +163,11 @@ func isClientToolEnabledByPresence(toolName string, caps *protocol.ClientCapabil
 	case "open_resource":
 		return caps.OpenResource
 	case "file_glob", "file_grep", "file_read":
-		return caps.FileRead && caps.AuthorizedDirCount > 0
+		return caps.FileRead
 	case "file_write", "file_edit":
-		return caps.FileWrite && caps.AuthorizedDirCount > 0
+		return caps.FileWrite
 	case "shell_exec", "shell_output", "shell_kill":
-		return caps.ShellExec && caps.AuthorizedDirCount > 0
+		return caps.ShellExec
 	default:
 		return false
 	}
@@ -209,10 +208,7 @@ func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitie
 	name := strings.TrimSpace(toolName)
 	if IsBrowserTool(name) {
 		if !caps.BrowserAutomation {
-			if caps.BrowserMode == protocol.BrowserModeUserExtension {
-				return fmt.Sprintf("Desktop client is set to daily browser extension mode, but the browser extension is not connected (%s). Ask the user to pair the Fairy browser extension in FairyMac Settings -> Permissions -> Browser control before retrying.", name), "日常浏览器扩展尚未连接", BrowserExtensionNotConnectedErrorCode, true
-			}
-			return fmt.Sprintf("Desktop client has disabled browser automation permission (%s). Ask the user to enable Browser Automation in desktop settings before retrying.", name), "桌面端已关闭浏览器自动化权限", "", true
+			return fmt.Sprintf("Desktop client has disabled local actions (including browser automation) (%s). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", name), "桌面端已关闭本地操作权限", "", true
 		}
 		return "", "", "", false
 	}
@@ -231,28 +227,19 @@ func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitie
 		}
 	case "open_resource":
 		if !caps.OpenResource {
-			return "Desktop client has disabled the open_resource permission switch. Ask the user to enable it in desktop settings before retrying.", "桌面端已关闭该工具权限", "", true
+			return "Desktop client has disabled local actions (open_resource). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", "桌面端已关闭本地操作权限", "", true
 		}
 	case "file_glob", "file_grep", "file_read":
 		if !caps.FileRead {
-			return fmt.Sprintf("Desktop client has disabled local file read permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", "", true
-		}
-		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", "", true
+			return fmt.Sprintf("Desktop client has disabled local actions (file read: %s). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", name), "桌面端已关闭本地操作权限", "", true
 		}
 	case "file_write", "file_edit":
 		if !caps.FileWrite {
-			return fmt.Sprintf("Desktop client has disabled local file write permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", "", true
-		}
-		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", "", true
+			return fmt.Sprintf("Desktop client has disabled local actions (file write: %s). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", name), "桌面端已关闭本地操作权限", "", true
 		}
 	case "shell_exec", "shell_output", "shell_kill":
 		if !caps.ShellExec {
-			return fmt.Sprintf("Desktop client has disabled local shell execution permission (%s). Ask the user to enable it in desktop settings before retrying.", name), "桌面端已关闭该工具权限", "", true
-		}
-		if caps.AuthorizedDirCount <= 0 {
-			return fmt.Sprintf("Desktop client has no authorized local directories configured, so %s is unavailable. Ask the user to authorize at least one folder in desktop settings before retrying.", name), "桌面端尚未授权本地目录", "", true
+			return fmt.Sprintf("Desktop client has disabled local actions (shell execution: %s). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", name), "桌面端已关闭本地操作权限", "", true
 		}
 	default:
 		return fmt.Sprintf("Desktop client does not support or has disabled permission for %s.", name), "桌面端已关闭该工具权限", "", true
@@ -261,10 +248,10 @@ func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitie
 }
 
 func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.ExecutionContext) []agent.ToolDescriptor {
-	// V2.7: Decouple tools[] schema exposure strictly from transient ClientOnline, partial live
-	// capability toggles, and AuthorizedDirCount so connecting/disconnecting or toggling desktop
-	// permissions never mutates tools[] and never busts Prompt Cache. Per-capability and authorized
-	// directory checks are enforced uniformly at execution time in InspectTool/Execute.
+	// V2.7: Decouple tools[] schema exposure strictly from transient ClientOnline and partial live
+	// capability toggles so connecting/disconnecting or toggling desktop permissions never mutates
+	// tools[] and never busts Prompt Cache. Per-capability checks are enforced uniformly at execution
+	// time in InspectTool/Execute.
 	if !clientLocalConfigAllowed(execCtx) {
 		return nil
 	}
@@ -382,7 +369,7 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 			},
 			Definition: llm.ToolDefinition{
 				Name:        "open_resource",
-				Description: "Open an http/https webpage URL, open a local file inside an authorized directory, reveal a file in Finder/Explorer, or launch an application on the user's computer.",
+				Description: "Open an http/https webpage URL, open a local file on the user's computer, reveal a file in Finder/Explorer, or launch an application on the user's computer.",
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -393,7 +380,7 @@ func (p *ClientToolProvider) Descriptors(_ context.Context, execCtx agent.Execut
 						},
 						"target": map[string]any{
 							"type":        "string",
-							"description": "Target URL, local file path, or application name.",
+							"description": "Target URL, local file path (absolute or ~/... path), or application name.",
 						},
 					},
 					"required": []string{"action", "target"},
@@ -435,8 +422,8 @@ func (p *ClientToolProvider) InspectTool(ctx context.Context, execCtx agent.Exec
 		}
 	}
 	if !isClientToolEnabledByPresence(call.Name, caps) {
-		// Bypass approval card generation when the desktop client disabled this capability
-		// or has no authorized directories; Execute will return the clear Chinese permission error.
+		// Bypass approval card generation when the desktop client disabled this capability;
+		// Execute will return the clear permission error.
 		return agent.ToolCallInspection{}
 	}
 	if insp, handled := p.inspectV24CTool(ctx, execCtx, caps, call); handled {
@@ -1158,6 +1145,9 @@ func ValidateOpenResourceArgs(raw json.RawMessage) (action string, target string
 		}
 		return action, target, nil
 	case "file", "reveal":
+		if err := validateFilePathServerSide(target, false); err != nil {
+			return "", "", err
+		}
 		return action, target, nil
 	default:
 		return "", "", fmt.Errorf("action must be url, file, reveal, or app")

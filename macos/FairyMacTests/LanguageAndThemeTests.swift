@@ -85,7 +85,7 @@ final class LanguageAndThemeTests: XCTestCase {
 
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.semanticDangerNS, dark: false), "#DC2626")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.semanticDangerNS, dark: true), "#FF6961")
-        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.semanticWarningNS, dark: false), "#D97706")
+        XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.semanticWarningNS, dark: false), "#B45309")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.semanticWarningNS, dark: true), "#FBBF24")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.semanticSuccessNS, dark: false), "#169A56")
         XCTAssertEqual(FairyTheme.hexString(of: FairyTheme.semanticSuccessNS, dark: true), "#34D399")

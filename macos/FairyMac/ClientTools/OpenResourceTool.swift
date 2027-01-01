@@ -120,7 +120,7 @@ public final class NativeWorkspaceResourceOpener: ClientToolsWorkspaceOpener, Se
         return nil
     }
 
-    private static func standardApplicationRoots() -> [String] {
+    static func standardApplicationRoots() -> [String] {
         [
             "/Applications",
             "/System/Applications",
@@ -338,11 +338,9 @@ public final class OpenResourceTool: Sendable {
             )
 
         case "file", "reveal":
-            let dirs = policy.resolvedAuthorizedDirs
             let resolved: ResolvedPath
             do {
-                resolved = try FileSecurity.resolveAndValidateFS(
-                    dirs: dirs,
+                resolved = try FileSecurity.resolveAndValidateLocalPath(
                     rawPath: target,
                     options: ResolveOptions(allowNonExistent: false, requireDir: false)
                 )
@@ -356,7 +354,7 @@ public final class OpenResourceTool: Sendable {
                 return .failure(
                     for: request,
                     code: "path_denied",
-                    message: "Target path is outside authorized folders."
+                    message: "Target path validation failed."
                 )
             }
 

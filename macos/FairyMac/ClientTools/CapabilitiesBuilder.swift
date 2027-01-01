@@ -15,7 +15,6 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
     public var allowScreenCapture: Bool
     public var allowClipboardRead: Bool
     public var allowClipboardWrite: Bool
-    public var authorizedDirs: [String]
     public var allowFileRead: Bool
     public var allowFileWrite: Bool
     public var allowOpenResource: Bool
@@ -33,8 +32,7 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         allowScreenCapture: Bool = false,
         allowClipboardRead: Bool = false,
         allowClipboardWrite: Bool = false,
-        authorizedDirs: [String] = [],
-        allowFileRead: Bool = true,
+        allowFileRead: Bool = false,
         allowFileWrite: Bool = false,
         allowOpenResource: Bool = false,
         allowShellExec: Bool = false,
@@ -50,7 +48,6 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         self.allowScreenCapture = allowScreenCapture
         self.allowClipboardRead = allowClipboardRead
         self.allowClipboardWrite = allowClipboardWrite
-        self.authorizedDirs = Self.normalizeDirs(authorizedDirs)
         self.allowFileRead = allowFileRead
         self.allowFileWrite = allowFileWrite
         self.allowOpenResource = allowOpenResource
@@ -63,51 +60,19 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         self.actionsUnifiedV220 = actionsUnifiedV220
     }
 
-    /// Converts a migrated `LegacyLocalToolsConfig` without ever escalating `allowShellExec`.
-    public init(legacy: LegacyLocalToolsConfig) {
-        let normalized = legacy.normalizedForV4Migration()
-        self.init(
-            permissionMode: normalized.permissionMode,
-            confirmHighRiskShell: normalized.confirmHighRiskShell,
-            allowScreenCapture: normalized.allowScreenCapture,
-            allowClipboardRead: normalized.allowClipboardRead,
-            allowClipboardWrite: normalized.allowClipboardWrite,
-            authorizedDirs: normalized.authorizedDirs,
-            allowFileRead: true,
-            allowFileWrite: normalized.allowFileWrite,
-            allowOpenResource: normalized.allowOpenResource,
-            allowShellExec: normalized.allowShellExec,
-            actionsUnifiedV220: normalized.actionsUnifiedV220
-        )
-    }
-
-    /// Converts a `LocalToolsPermissionsConfig` from Settings without ever escalating `allowShellExec`.
+    /// Converts a `LocalToolsPermissionsConfig` from Settings without ever escalating privileges.
+    /// All 5 Local Actions capabilities (`allowFileRead`, `allowFileWrite`, `allowOpenResource`,
+    /// `allowShellExec`, `allowBrowserAutomation`) are strictly bound to `copy.actionsUnifiedEnabled`.
     public init(
         permissionsConfig: LocalToolsPermissionsConfig,
-        browserStatus: BrowserRuntimeStatusSnapshot? = nil,
-        isExtensionConnected: Bool = false
+        browserStatus: BrowserRuntimeStatusSnapshot? = nil
     ) {
         var copy = permissionsConfig
         copy.normalizeLegacyWithoutEscalation()
 
-        let effectiveBrowserAutomation: Bool
-        let effectiveBrowserEngine: String?
-        let effectiveBrowserMode: String?
-        if !copy.allowBrowserAutomation {
-            effectiveBrowserAutomation = false
-            effectiveBrowserEngine = nil
-            effectiveBrowserMode = nil
-        } else if copy.browserControlMode == .dailyBrowserExtension {
-            // When user selects daily browser extension mode, NEVER silently fall back to isolated browser:
-            // report `user_extension` / `mv3_extension` with `browserAutomation = isExtensionConnected`.
-            effectiveBrowserAutomation = isExtensionConnected
-            effectiveBrowserEngine = BrowserEngineID.mv3Extension
-            effectiveBrowserMode = BrowserModeID.userExtension
-        } else {
-            effectiveBrowserAutomation = true
-            effectiveBrowserEngine = browserStatus?.engine
-            effectiveBrowserMode = browserStatus?.mode
-        }
+        let localActionsEnabled = copy.actionsUnifiedEnabled
+        let effectiveBrowserEngine: String? = localActionsEnabled ? browserStatus?.engine : nil
+        let effectiveBrowserMode: String? = localActionsEnabled ? browserStatus?.mode : nil
 
         self.init(
             permissionMode: copy.permissionMode,
@@ -115,12 +80,11 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
             allowScreenCapture: copy.allowScreenCapture,
             allowClipboardRead: copy.allowClipboard,
             allowClipboardWrite: copy.allowClipboard,
-            authorizedDirs: copy.authorizedDirs,
-            allowFileRead: true,
-            allowFileWrite: copy.allowFileWrite,
-            allowOpenResource: copy.allowOpenResource,
-            allowShellExec: copy.allowShellExec,
-            allowBrowserAutomation: effectiveBrowserAutomation,
+            allowFileRead: localActionsEnabled,
+            allowFileWrite: localActionsEnabled,
+            allowOpenResource: localActionsEnabled,
+            allowShellExec: localActionsEnabled,
+            allowBrowserAutomation: localActionsEnabled,
             browserEngine: effectiveBrowserEngine,
             browserMode: effectiveBrowserMode,
             browserRuntimeInstalled: browserStatus?.runtimeInstalled ?? false,
@@ -140,33 +104,17 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         normalizedPermissionMode != .allowAll
     }
 
-    /// True strictly when the master browser toggle is ON, the user chose daily browser extension mode,
-    /// and the extension is not currently connected (`browserMode == "user_extension"` and
-    /// `browserEngine == "mv3_extension"` while `allowBrowserAutomation == false`).
-    /// When the master toggle is OFF, `browserMode` and `browserEngine` are `nil`, so this is `false`.
-    public var isWaitingForBrowserExtension: Bool {
-        !allowBrowserAutomation
-            && browserMode == BrowserModeID.userExtension
-            && browserEngine == BrowserEngineID.mv3Extension
-    }
-
     /// Applies the V2.20 anti-privilege-escalation normalization without modifying `allowShellExec`
     /// when `actionsUnifiedV220 == false && allowShellExec == false`.
     public func normalizedWithoutEscalation() -> LocalToolsRuntimePolicy {
         var out = self
         out.permissionMode = Self.normalizePermissionMode(out.permissionMode)
-        out.authorizedDirs = Self.normalizeDirs(out.authorizedDirs)
         if !out.actionsUnifiedV220 && !out.allowShellExec {
             out.actionsUnifiedV220 = false
         } else if out.allowOpenResource && out.allowFileWrite && out.allowShellExec {
             out.actionsUnifiedV220 = true
         }
         return out
-    }
-
-    /// Returns deduplicated `AuthorizedDir` entries with collision-disambiguated zero-privacy aliases.
-    public var resolvedAuthorizedDirs: [AuthorizedDir] {
-        CapabilitiesBuilder.assignAuthorizedDirAliases(authorizedDirs)
     }
 
     public static func normalizePermissionMode(_ mode: ClientPermissionMode) -> ClientPermissionMode {
@@ -368,11 +316,6 @@ public enum CapabilitiesBuilder {
         policy: LocalToolsRuntimePolicy
     ) -> ClientCapabilitiesDTO {
         let normalizedPolicy = policy.normalizedWithoutEscalation()
-        let assigned = assignAuthorizedDirAliases(normalizedPolicy.authorizedDirs)
-        let cappedAliases = Array(
-            assigned.prefix(ClientToolsProtocolConstants.maxAuthorizedDirAliases).map(\.alias)
-        )
-        let hasDirs = !normalizedPolicy.authorizedDirs.isEmpty
 
         let safeDeviceName: String
         if let explicitDeviceName = deviceName {
@@ -398,11 +341,10 @@ public enum CapabilitiesBuilder {
         if !normalizedPolicy.actionsUnifiedV220 && !normalizedPolicy.allowShellExec {
             effectiveShellExec = false
         } else {
-            effectiveShellExec = hasDirs && normalizedPolicy.allowShellExec
+            effectiveShellExec = normalizedPolicy.allowShellExec
         }
 
         let advertiseBrowserMeta = normalizedPolicy.allowBrowserAutomation
-            || normalizedPolicy.browserMode == BrowserModeID.userExtension
 
         return ClientCapabilitiesDTO(
             instanceID: instanceID.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -418,16 +360,16 @@ public enum CapabilitiesBuilder {
             clipboardRead: normalizedPolicy.allowClipboardRead,
             clipboardWrite: normalizedPolicy.allowClipboardWrite,
             openResource: normalizedPolicy.allowOpenResource,
-            fileRead: hasDirs && normalizedPolicy.allowFileRead,
-            fileWrite: hasDirs && normalizedPolicy.allowFileWrite,
+            fileRead: normalizedPolicy.allowFileRead,
+            fileWrite: normalizedPolicy.allowFileWrite,
             shellExec: effectiveShellExec,
             browserAutomation: normalizedPolicy.allowBrowserAutomation,
             browserEngine: advertiseBrowserMeta ? normalizedPolicy.browserEngine : nil,
             browserMode: advertiseBrowserMeta ? normalizedPolicy.browserMode : nil,
             browserRuntimeInstalled: normalizedPolicy.browserRuntimeInstalled,
             browserRuntimeVersion: normalizedPolicy.browserRuntimeVersion,
-            authorizedDirCount: normalizedPolicy.authorizedDirs.count,
-            authorizedDirAliases: cappedAliases
+            authorizedDirCount: 0,
+            authorizedDirAliases: []
         )
     }
 

@@ -756,11 +756,12 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         XCTAssertEqual(caps.platform, "macos")
         XCTAssertEqual(caps.deviceName, "Mac", "Unsafe separators in host name must sanitize to default Mac")
         XCTAssertEqual(caps.appVersion, "4.0.0-test")
-        XCTAssertEqual(caps.authorizedDirCount, 1)
-        XCTAssertEqual(caps.authorizedDirAliases, ["SecretProject"])
-        XCTAssertTrue(caps.fileRead)
-        XCTAssertTrue(caps.fileWrite)
-        XCTAssertTrue(caps.openResource)
+        XCTAssertEqual(caps.authorizedDirCount, 0)
+        XCTAssertTrue(caps.authorizedDirAliases.isEmpty)
+        XCTAssertFalse(caps.fileRead, "Unified Local Actions OFF must keep file_read disabled")
+        XCTAssertFalse(caps.fileWrite)
+        XCTAssertFalse(caps.openResource)
+        XCTAssertFalse(caps.browserAutomation)
         XCTAssertFalse(
             caps.shellExec,
             "V2.20 anti-escalation: actionsUnifiedV220==false && allowShellExec==false MUST NEVER declare shell_exec"
@@ -828,42 +829,28 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let ready = await waitUntil(timeout: 5.0) { coordinator.isConnected }
         XCTAssertTrue(ready)
 
-        // 1) Add two directories with colliding basenames -> aliases must disambiguate with zero absolute paths.
-        coordinator.permissionsStore.addAuthorizedDirectory(dirA.path)
-        coordinator.permissionsStore.addAuthorizedDirectory(dirB.path)
-
-        let sawTwoAliases = await waitUntil(timeout: 5.0) {
-            server.receivedFrames.contains { frame in
-                guard frame.envelope.type == .capabilitiesUpdate,
-                      let caps = try? frame.envelope.decodePayload(ClientCapabilitiesDTO.self)
-                else { return false }
-                return caps.authorizedDirCount == 2 && caps.authorizedDirAliases == ["Projects", "Projects (2)"]
-            }
-        }
-        XCTAssertTrue(sawTwoAliases, "Adding colliding directories must push deduplicated aliases via capabilities_update")
-
-        // 2) Enable V2.20 unified actions -> file_write, open_resource, and shell_exec all flip to true.
+        // 1) Enable unified Local Actions -> all 5 unified capabilities flip to true.
         coordinator.permissionsStore.setActionsUnified(true)
         let sawUnifiedEnabled = await waitUntil(timeout: 5.0) {
             server.receivedFrames.contains { frame in
                 guard frame.envelope.type == .capabilitiesUpdate,
                       let caps = try? frame.envelope.decodePayload(ClientCapabilitiesDTO.self)
                 else { return false }
-                return caps.shellExec && caps.fileWrite && caps.openResource
+                return caps.fileRead && caps.fileWrite && caps.openResource && caps.shellExec && caps.browserAutomation
             }
         }
-        XCTAssertTrue(sawUnifiedEnabled, "Enabling unified actions must push capabilities_update with shell_exec=true")
+        XCTAssertTrue(sawUnifiedEnabled, "Enabling unified Local Actions must push capabilities_update with all 5 local capabilities true")
 
-        // 3) Remove dirA -> count drops to 1, alias reverts to ["Projects"].
-        coordinator.permissionsStore.removeAuthorizedDirectory(dirA.path)
-        let sawRemoval = await waitUntil(timeout: 5.0) {
+        // 2) Disable unified Local Actions -> all 5 unified capabilities (including file_read) flip to false.
+        coordinator.permissionsStore.setActionsUnified(false)
+        let sawUnifiedDisabled = await waitUntil(timeout: 5.0) {
             server.receivedFrames.last(where: { $0.envelope.type == .capabilitiesUpdate }).flatMap { frame in
                 try? frame.envelope.decodePayload(ClientCapabilitiesDTO.self)
             }.map { caps in
-                caps.authorizedDirCount == 1 && caps.authorizedDirAliases == ["Projects"]
+                !caps.fileRead && !caps.fileWrite && !caps.openResource && !caps.shellExec && !caps.browserAutomation && caps.authorizedDirCount == 0
             } ?? false
         }
-        XCTAssertTrue(sawRemoval, "Removing a directory must immediately push updated capabilities_update")
+        XCTAssertTrue(sawUnifiedDisabled, "Disabling unified Local Actions must immediately push capabilities_update with all 5 capabilities false")
 
         // Verify ZERO absolute paths leaked in ANY frame sent to the server.
         for frame in server.receivedFrames {
@@ -892,9 +879,11 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let allowedFile = allowedDir.appendingPathComponent("readme.txt")
-        let forbiddenFile = forbiddenDir.appendingPathComponent("secret.txt")
-        try "hello-from-authorized-dir".write(to: allowedFile, atomically: true, encoding: .utf8)
-        try "top-secret-outside".write(to: forbiddenFile, atomically: true, encoding: .utf8)
+        let sensitiveFile = allowedDir.appendingPathComponent(".env")
+        let symlinkToSensitive = allowedDir.appendingPathComponent("link_env.txt")
+        try "hello-from-local-dir".write(to: allowedFile, atomically: true, encoding: .utf8)
+        try "API_SECRET=top-secret".write(to: sensitiveFile, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: symlinkToSensitive, withDestinationURL: sensitiveFile)
 
         let server = try LoopbackWebSocketServer(autoHelloAck: true)
         defer { server.stop() }
@@ -924,8 +913,6 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let isConnected = await waitUntil(timeout: 5.0) { coordinator.isConnected }
         XCTAssertTrue(isConnected)
 
-        coordinator.permissionsStore.addAuthorizedDirectory(allowedDir.path)
-
         func invokeAndAwaitResult(_ payload: WSToolInvokePayload) async throws -> WSToolResultPayload {
             XCTAssertTrue(server.sendEnvelope(type: .toolInvoke, callID: payload.callID, payload: payload))
             let arrived = await waitUntil(timeout: 5.0) {
@@ -938,35 +925,57 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
             return try frame.envelope.decodePayload(WSToolResultPayload.self)
         }
 
-        // (a) Authorized file_read via alias path -> succeeds with file contents.
+        // (a0) When Local Actions is OFF, file_read MUST be denied (P0 allowFileRead hardcode fix).
+        let readWhileOff = try await invokeAndAwaitResult(WSToolInvokePayload(
+            callID: "call-read-off",
+            botID: "bot-1",
+            toolName: "file_read",
+            arguments: .object(["path": .string(allowedFile.path)])
+        ))
+        XCTAssertFalse(readWhileOff.ok)
+        XCTAssertEqual(readWhileOff.errorCode, "disabled")
+
+        // (a1) Unauthorized `shell_exec` while disabled -> denied by policy.
+        let shellDenied = try await invokeAndAwaitResult(WSToolInvokePayload(
+            callID: "call-shell-denied",
+            botID: "bot-1",
+            toolName: "shell_exec",
+            arguments: .object(["command": .string("echo hi")])
+        ))
+        XCTAssertFalse(shellDenied.ok)
+        XCTAssertEqual(shellDenied.errorCode, "permission_denied")
+
+        // Enable unified Local Actions -> file_read works on regular local paths while sensitive paths stay blocked.
+        coordinator.permissionsStore.setActionsUnified(true)
+
         let readOK = try await invokeAndAwaitResult(WSToolInvokePayload(
             callID: "call-read-ok",
             botID: "bot-1",
             toolName: "file_read",
-            arguments: .object(["path": .string("AllowedDocs/readme.txt")])
+            arguments: .object(["path": .string(allowedFile.path)])
         ))
         XCTAssertTrue(readOK.ok)
-        XCTAssertTrue(readOK.content?.contains("hello-from-authorized-dir") == true)
+        XCTAssertTrue(readOK.content?.contains("hello-from-local-dir") == true)
 
-        // (b) Outside authorized directory (absolute path + traversal) -> rejected by FileSecurity.
-        let readOutside = try await invokeAndAwaitResult(WSToolInvokePayload(
-            callID: "call-read-outside",
+        // (b) Sensitive file (.env) and symlink targeting .env -> blocked by FileSecurity dual checkSensitivePath.
+        let readSensitive = try await invokeAndAwaitResult(WSToolInvokePayload(
+            callID: "call-read-sensitive",
             botID: "bot-1",
             toolName: "file_read",
-            arguments: .object(["path": .string(forbiddenFile.path)])
+            arguments: .object(["path": .string(sensitiveFile.path)])
         ))
-        XCTAssertFalse(readOutside.ok)
-        XCTAssertNotNil(readOutside.errorCode)
-        XCTAssertFalse(readOutside.content?.contains("top-secret-outside") == true)
+        XCTAssertFalse(readSensitive.ok)
+        XCTAssertEqual(readSensitive.errorCode, "sensitive_file_blocked")
+        XCTAssertFalse(readSensitive.content?.contains("API_SECRET") == true)
 
-        let readTraversal = try await invokeAndAwaitResult(WSToolInvokePayload(
-            callID: "call-read-traversal",
+        let readSymlinkSensitive = try await invokeAndAwaitResult(WSToolInvokePayload(
+            callID: "call-read-symlink-sensitive",
             botID: "bot-1",
             toolName: "file_read",
-            arguments: .object(["path": .string("AllowedDocs/../OutsideSecret/secret.txt")])
+            arguments: .object(["path": .string(symlinkToSensitive.path)])
         ))
-        XCTAssertFalse(readTraversal.ok)
-        XCTAssertNotNil(readTraversal.errorCode)
+        XCTAssertFalse(readSymlinkSensitive.ok)
+        XCTAssertEqual(readSymlinkSensitive.errorCode, "sensitive_file_blocked")
 
         // (c) Unauthorized tool (`clipboard_read` disabled) -> denied by policy.
         let clipDenied = try await invokeAndAwaitResult(WSToolInvokePayload(
@@ -988,16 +997,6 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         ))
         XCTAssertTrue(clipAllowed.ok)
         XCTAssertTrue(clipAllowed.content?.contains("live-clipboard-payload") == true)
-
-        // (e) Unauthorized `shell_exec` while disabled -> denied by policy.
-        let shellDenied = try await invokeAndAwaitResult(WSToolInvokePayload(
-            callID: "call-shell-denied",
-            botID: "bot-1",
-            toolName: "shell_exec",
-            arguments: .object(["command": .string("echo hi")])
-        ))
-        XCTAssertFalse(shellDenied.ok)
-        XCTAssertEqual(shellDenied.errorCode, "permission_denied")
 
         await coordinator.stop()
     }
@@ -1055,7 +1054,6 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let user1Connected = await waitUntil(timeout: 5.0) { coordinator.isConnected }
         XCTAssertTrue(user1Connected)
 
-        coordinator.permissionsStore.addAuthorizedDirectory(user1Dir.path)
         coordinator.permissionsStore.setActionsUnified(true)
         coordinator.permissionsStore.setPermissionMode(.allowAll)
         coordinator.permissionsStore.setConfirmHighRiskShell(false)
@@ -1071,7 +1069,7 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
                 toolName: "shell_exec",
                 arguments: .object([
                     "command": .string("echo $$ > \(pidFile.lastPathComponent); exec sleep 60"),
-                    "cwd": .string("UserOneWorkspace"),
+                    "cwd": .string(user1Dir.path),
                     "background": .bool(true),
                 ])
             )
@@ -1126,23 +1124,28 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         XCTAssertTrue(user2HelloArrived, "User 2 must connect cleanly with its own auth token")
 
         XCTAssertEqual(coordinator.permissionsStore.currentUserID, "u-two")
-        XCTAssertTrue(
-            coordinator.permissionsStore.config.authorizedDirs.isEmpty,
-            "User 2 must NOT inherit User 1's authorized directories"
+        XCTAssertFalse(
+            coordinator.permissionsStore.config.actionsUnifiedEnabled,
+            "User 2 must NOT inherit User 1's Local Actions permission"
         )
         XCTAssertFalse(
             coordinator.permissionsStore.config.allowShellExec,
             "User 2 must NOT inherit User 1's shell execution permission"
+        )
+        XCTAssertFalse(
+            coordinator.permissionsStore.config.allowBrowserAutomation,
+            "User 2 must NOT inherit User 1's browser automation permission"
         )
 
         let user2Hello = try XCTUnwrap(server.receivedFrames.last(where: { $0.envelope.type == .hello }))
         let user2Caps = try user2Hello.envelope.decodePayload(WSHelloPayload.self).capabilities
         XCTAssertEqual(user2Caps.authorizedDirCount, 0)
         XCTAssertTrue(user2Caps.authorizedDirAliases.isEmpty)
+        XCTAssertFalse(user2Caps.fileRead)
         XCTAssertFalse(user2Caps.shellExec)
+        XCTAssertFalse(user2Caps.browserAutomation)
 
         // --- Part C: AppDelegate.applicationWillTerminate -> synchronous stopForTermination kills background shell ---
-        coordinator.permissionsStore.addAuthorizedDirectory(user1Dir.path)
         coordinator.permissionsStore.setActionsUnified(true)
         coordinator.permissionsStore.setPermissionMode(.allowAll)
         coordinator.permissionsStore.setConfirmHighRiskShell(false)
@@ -1448,7 +1451,6 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let policy = LocalToolsRuntimePolicy(
             permissionMode: .allowAll,
             confirmHighRiskShell: false,
-            authorizedDirs: [workDir.path],
             allowFileRead: true,
             allowFileWrite: true,
             allowOpenResource: true,
@@ -1468,7 +1470,7 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
                     toolName: "shell_exec",
                     arguments: .object([
                         "command": .string("echo fg-ok-\(idx)"),
-                        "cwd": .string("ShellWork"),
+                        "cwd": .string(workDir.path),
                         "background": .bool(false),
                     ])
                 ),
@@ -1500,7 +1502,7 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
                 toolName: "shell_exec",
                 arguments: .object([
                     "command": .string("echo bg-clean-output"),
-                    "cwd": .string("ShellWork"),
+                    "cwd": .string(workDir.path),
                     "background": .bool(true),
                 ])
             ),
@@ -1632,7 +1634,6 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let connected = await waitUntil(timeout: 5.0) { coordinator.isConnected }
         XCTAssertTrue(connected)
 
-        coordinator.permissionsStore.addAuthorizedDirectory(workDir.path)
         coordinator.permissionsStore.setActionsUnified(true)
         coordinator.permissionsStore.setPermissionMode(.allowAll)
         coordinator.permissionsStore.setConfirmHighRiskShell(false)
@@ -1646,7 +1647,7 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
             toolName: "shell_exec",
             arguments: .object([
                 "command": .string("echo $$ > \(pidFile.lastPathComponent); exec sleep 60"),
-                "cwd": .string("RetireWork"),
+                "cwd": .string(workDir.path),
                 "background": .bool(true),
             ])
         )
@@ -1725,8 +1726,6 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let connected = await waitUntil(timeout: 5.0) { coordinator.isConnected }
         XCTAssertTrue(connected)
 
-        coordinator.permissionsStore.addAuthorizedDirectory(dirA.path)
-        coordinator.permissionsStore.addAuthorizedDirectory(dirB.path)
         coordinator.permissionsStore.setActionsUnified(true)
         coordinator.permissionsStore.setPermissionMode(.allowAll)
         coordinator.permissionsStore.setConfirmHighRiskShell(false)
@@ -1741,7 +1740,7 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
                 toolName: "shell_exec",
                 arguments: .object([
                     "command": .string("echo $$ > \(pidFileName); exec sleep 60"),
-                    "cwd": .string("RevokeDirA"),
+                    "cwd": .string(dirA.path),
                     "background": .bool(true),
                 ])
             )
@@ -1757,7 +1756,7 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
             return pid
         }
 
-        // Part A: Revoke allowShellExec via setActionsUnified(false).
+        // Revoke unified Local Actions via setActionsUnified(false) -> kills background shell AND disables all 5 caps while keeping WS connected.
         let pid1 = try await spawnBackgroundSleep(callID: "revoke-shell-1", pidFileName: "revoke1.pid")
         defer { _ = Darwin.kill(-pid1, SIGKILL); _ = Darwin.kill(pid1, SIGKILL) }
 
@@ -1766,36 +1765,15 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let pid1Dead = await waitUntil(timeout: 5.0) {
             Darwin.kill(pid1, 0) == -1 && errno == ESRCH
         }
-        XCTAssertTrue(pid1Dead, "Revoking allowShellExec must immediately kill surviving background shell")
+        XCTAssertTrue(pid1Dead, "Revoking Local Actions must immediately kill surviving background shell")
 
-        let sawShellFalseUpdate = await waitUntil(timeout: 5.0) {
+        let sawAllFalseUpdate = await waitUntil(timeout: 5.0) {
             server.receivedFrames.last(where: { $0.envelope.type == .capabilitiesUpdate }).flatMap { frame in
                 try? frame.envelope.decodePayload(ClientCapabilitiesDTO.self)
-            }.map { !$0.shellExec } ?? false
+            }.map { !$0.fileRead && !$0.fileWrite && !$0.openResource && !$0.shellExec && !$0.browserAutomation } ?? false
         }
-        XCTAssertTrue(sawShellFalseUpdate, "capabilities_update with shell_exec=false must be pushed")
+        XCTAssertTrue(sawAllFalseUpdate, "capabilities_update with all 5 local capabilities false must be pushed")
         XCTAssertTrue(coordinator.isConnected, "WS daemon must stay connected on runtime permission revocation")
-        XCTAssertEqual(server.activeConnectionCount, 1)
-
-        // Part B: Re-enable unified actions, start second background shell, then remove authorized dirA.
-        coordinator.permissionsStore.setActionsUnified(true)
-        let pid2 = try await spawnBackgroundSleep(callID: "revoke-dir-2", pidFileName: "revoke2.pid")
-        defer { _ = Darwin.kill(-pid2, SIGKILL); _ = Darwin.kill(pid2, SIGKILL) }
-
-        coordinator.permissionsStore.removeAuthorizedDirectory(dirA.path)
-
-        let pid2Dead = await waitUntil(timeout: 5.0) {
-            Darwin.kill(pid2, 0) == -1 && errno == ESRCH
-        }
-        XCTAssertTrue(pid2Dead, "Removing an authorized directory must immediately kill surviving background shell")
-
-        let sawDirRemovedUpdate = await waitUntil(timeout: 5.0) {
-            server.receivedFrames.last(where: { $0.envelope.type == .capabilitiesUpdate }).flatMap { frame in
-                try? frame.envelope.decodePayload(ClientCapabilitiesDTO.self)
-            }.map { $0.authorizedDirCount == 1 } ?? false
-        }
-        XCTAssertTrue(sawDirRemovedUpdate, "capabilities_update with updated authorizedDirCount must be pushed")
-        XCTAssertTrue(coordinator.isConnected, "WS daemon must stay connected after directory removal")
         XCTAssertEqual(server.activeConnectionCount, 1)
 
         await coordinator.stop()
@@ -1945,7 +1923,6 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
         let policy = LocalToolsRuntimePolicy(
             permissionMode: .allowAll,
             confirmHighRiskShell: false,
-            authorizedDirs: [workDir.path],
             allowFileRead: true,
             allowFileWrite: true,
             allowOpenResource: true,
@@ -1974,7 +1951,7 @@ final class ClientToolsAppIntegrationTests: XCTestCase {
                     arguments: .object([
                         // Trap SIGTERM so all 4 sessions require grace + SIGKILL, proving concurrent batch timing.
                         "command": .string("trap '' TERM; echo $$ > \(pidFile.lastPathComponent); while true; do sleep 1; done"),
-                        "cwd": .string("BatchKillWork"),
+                        "cwd": .string(workDir.path),
                         "background": .bool(true),
                     ])
                 ),

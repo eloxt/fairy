@@ -85,6 +85,19 @@ func TestCheckSensitivePath(t *testing.T) {
 		{"netrc file", "home/.netrc", true},
 		{"git credentials", "home/.git-credentials", true},
 		{"master key", "config/master.key", true},
+		// 11 browser & Fairy sensitive directory rules (synced with macOS FileSecurity.swift)
+		{"browser edge", "/Users/alice/Library/Application Support/Microsoft Edge/Default/Cookies", true},
+		{"browser brave", "/Users/alice/Library/Application Support/BraveSoftware/Brave-Browser/Default/Cookies", true},
+		{"browser safari", "/Users/alice/Library/Safari/Bookmarks.plist", true},
+		{"browser firefox", "/Users/alice/Library/Application Support/Firefox/Profiles/abc/logins.json", true},
+		{"browser google chrome", "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies", true},
+		{"browser google chrome canary", "/Users/alice/Library/Application Support/Google/Chrome Canary/Default/Cookies", true},
+		{"app support fairy", "/Users/alice/Library/Application Support/Fairy/browser-profile/Cookies", true},
+		{"app support com.eloxt.fairy", "/Users/alice/Library/Application Support/com.eloxt.fairy/state.db", true},
+		{"browser arc", "/Users/alice/Library/Application Support/Arc/User Data/Default/Cookies", true},
+		{"browser vivaldi", "/Users/alice/Library/Application Support/Vivaldi/Default/Cookies", true},
+		{"browser chromium", "/Users/alice/Library/Application Support/Chromium/Default/Cookies", true},
+		{"browser mixed case", "~/Library/Application Support/GOOGLE/CHROME/Default/Cookies", true},
 
 		// Normal benign files (including /tmp and /var/folders temp workspaces)
 		{"tmp workspace", "/tmp/fairy-test/notes.txt", false},
@@ -145,8 +158,32 @@ func TestIsUnsafeRawPathAndParentEscape(t *testing.T) {
 	if !HasRelativeParentEscape("a/b/../../../secret") {
 		t.Error("expected a/b/../../../secret to be detected as parent escape")
 	}
+	if !HasRelativeParentEscape("~/Documents/../../etc/hosts") {
+		t.Error("expected ~/Documents/../../etc/hosts to be detected as parent escape")
+	}
+	if !HasRelativeParentEscape("~/../otheruser/secret.txt") {
+		t.Error("expected ~/../otheruser/secret.txt to be detected as parent escape")
+	}
 	if HasRelativeParentEscape("a/b/../c.txt") {
 		t.Error("expected a/b/../c.txt to remain inside root")
+	}
+	if HasRelativeParentEscape("~/Documents/sub/../notes.md") {
+		t.Error("expected ~/Documents/sub/../notes.md to remain inside home")
+	}
+	if HasRelativeParentEscape("~") {
+		t.Error("expected ~ not to be flagged as parent escape")
+	}
+
+	// IsOtherUserTildePath
+	for _, bad := range []string{"~otheruser/secret.txt", "~root", "~root/.ssh/id_rsa", "~alice/docs"} {
+		if !IsOtherUserTildePath(bad) {
+			t.Errorf("expected IsOtherUserTildePath(%q) = true", bad)
+		}
+	}
+	for _, okPath := range []string{"~", "~/Documents/notes.txt", "/Users/alice/notes.txt", "relative/path.txt"} {
+		if IsOtherUserTildePath(okPath) {
+			t.Errorf("expected IsOtherUserTildePath(%q) = false", okPath)
+		}
 	}
 }
 
