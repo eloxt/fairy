@@ -1,0 +1,50 @@
+{
+  "extName": {
+    "message": "Fairy 浏览器助手"
+  },
+  "extDescription": {
+    "message": "让 Fairy 在专属「Fairy」标签组中协助浏览，不触碰你的个人标签页。"
+  },
+  "statusConnected": {
+    "message": "已连接"
+  },
+  "statusConnecting": {
+    "message": "正在连接…"
+  },
+  "statusDisconnected": {
+    "message": "未连接"
+  },
+  "pairingLabel": {
+    "message": "一次性配对码"
+  },
+  "pairingPlaceholder": {
+    "message": "粘贴来自 Fairy 设置页的配对码"
+  },
+  "connectButton": {
+    "message": "连接"
+  },
+  "disconnectButton": {
+    "message": "断开"
+  },
+  "takeOverButton": {
+    "message": "由我接管"
+  },
+  "managedTabsLabel": {
+    "message": "Fairy 受管标签页"
+  },
+  "hintConnected": {
+    "message": "Fairy 仅在专属「Fairy」标签组内操作，不会查看或触碰你的个人标签页。"
+  },
+  "hintDisconnected": {
+    "message": "在 Fairy「设置 → 权限 → 浏览器操作」中复制配对码并粘贴到此处即可连接。"
+  },
+  "errorInvalidCode": {
+    "message": "配对码格式有误，请从 Fairy 设置页重新复制。"
+  },
+  "errorAuthFailed": {
+    "message": "连接校验未通过，请在 Fairy 设置页刷新配对码后重试。"
+  },
+  "takeOverDone": {
+    "message": "已交回给你操作"
+  }
+}

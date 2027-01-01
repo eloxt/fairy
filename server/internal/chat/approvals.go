@@ -586,10 +586,15 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 				callID = "appr_" + claimedRow.OperationID
 			}
 			execTimezone := s.resolveApprovalTimezone(claimedRow.ContinuationStateEnc)
+			var execMeta map[string]any
+			if execTimezone != "" {
+				execMeta = map[string]any{"timezone": execTimezone}
+			}
 			_, execRes, rErr := s.registry.Execute(toolCtx, agent.ExecutionContext{
 				UserID:   userID,
 				BotID:    claimedRow.BotID,
 				Timezone: execTimezone,
+				Metadata: execMeta,
 			}, llm.ToolCall{
 				ID:        callID,
 				Name:      claimedRow.ToolName,

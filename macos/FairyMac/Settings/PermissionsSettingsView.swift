@@ -12,20 +12,26 @@ public struct PermissionsSettingsView: View {
     public let session: AppSessionController
     public let store: LocalPermissionsStore
     public let browserRuntimeManager: BrowserRuntimeManager
+    public let mv3RelayController: MV3ExtensionRelayController
     public let hostWindowProvider: () -> NSWindow?
+    public let onExportExtension: (() -> Void)?
     public let onRequestUnifiedActionsWarning: (@escaping @MainActor (Bool) -> Void) -> Void
 
     public init(
         session: AppSessionController,
         store: LocalPermissionsStore,
         browserRuntimeManager: BrowserRuntimeManager? = nil,
+        mv3RelayController: MV3ExtensionRelayController? = nil,
         hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
+        onExportExtension: (() -> Void)? = nil,
         onRequestUnifiedActionsWarning: @escaping (@escaping @MainActor (Bool) -> Void) -> Void
     ) {
         self.session = session
         self.store = store
         self.browserRuntimeManager = browserRuntimeManager ?? BrowserRuntimeManager()
+        self.mv3RelayController = mv3RelayController ?? MV3ExtensionRelayController()
         self.hostWindowProvider = hostWindowProvider
+        self.onExportExtension = onExportExtension
         self.onRequestUnifiedActionsWarning = onRequestUnifiedActionsWarning
     }
 
@@ -197,11 +203,14 @@ public struct PermissionsSettingsView: View {
                 }
             }
 
-            // Section 5: Browser Control (V4.4)
+            // Section 5: Browser Control (V4.4 Phase 1 + Phase 2)
             BrowserPermissionsSectionView(
                 l10n: l10n,
                 store: store,
-                browserRuntimeManager: browserRuntimeManager
+                browserRuntimeManager: browserRuntimeManager,
+                mv3RelayController: mv3RelayController,
+                hostWindowProvider: hostWindowProvider,
+                onExportExtension: onExportExtension
             )
         }
         .formStyle(.grouped)
@@ -275,11 +284,33 @@ internal struct BrowserPermissionsSectionView: View {
     let l10n: LanguageCoordinator
     let store: LocalPermissionsStore
     let browserRuntimeManager: BrowserRuntimeManager
+    let mv3RelayController: MV3ExtensionRelayController
+    let hostWindowProvider: () -> NSWindow?
+    let onExportExtension: (() -> Void)?
 
     @State private var browserDataClearedNotice: Bool = false
     @State private var browserActionError: String?
     @State private var showClearDataConfirmAlert: Bool = false
     @State private var showRemoveEngineConfirmAlert: Bool = false
+    @State private var isExtensionGuideExpanded: Bool = true
+    @State private var copiedPairingCodeNotice: Bool = false
+    @State private var exportedExtensionNotice: Bool = false
+
+    init(
+        l10n: LanguageCoordinator,
+        store: LocalPermissionsStore,
+        browserRuntimeManager: BrowserRuntimeManager,
+        mv3RelayController: MV3ExtensionRelayController = MV3ExtensionRelayController(),
+        hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
+        onExportExtension: (() -> Void)? = nil
+    ) {
+        self.l10n = l10n
+        self.store = store
+        self.browserRuntimeManager = browserRuntimeManager
+        self.mv3RelayController = mv3RelayController
+        self.hostWindowProvider = hostWindowProvider
+        self.onExportExtension = onExportExtension
+    }
 
     private var hasInstalledBrowserEngine: Bool {
         browserRuntimeManager.installState.isReady
@@ -304,32 +335,56 @@ internal struct BrowserPermissionsSectionView: View {
             .toggleStyle(.switch)
 
             if store.config.allowBrowserAutomation {
-                browserRuntimeStatusRow
-
-                if hasInstalledBrowserEngine {
-                    HStack(spacing: 8) {
-                        Button(l10n.localized("browser.settings.clear_data")) {
-                            showClearDataConfirmAlert = true
+                Picker(
+                    l10n.localized("browser.settings.mode_label"),
+                    selection: Binding(
+                        get: { store.config.browserControlMode },
+                        set: { nextMode in
+                            browserActionError = nil
+                            store.setBrowserControlMode(nextMode)
+                            if nextMode == .dailyBrowserExtension {
+                                mv3RelayController.ensureRelayRunning()
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                    )
+                ) {
+                    Text(l10n.localized("browser.settings.mode.isolated"))
+                        .tag(BrowserControlMode.isolatedBrowser)
+                    Text(l10n.localized("browser.settings.mode.extension"))
+                        .tag(BrowserControlMode.dailyBrowserExtension)
+                }
+                .pickerStyle(.menu)
 
-                        if case .managedReady = browserRuntimeManager.installState {
-                            Button(role: .destructive) {
-                                showRemoveEngineConfirmAlert = true
-                            } label: {
-                                Text(l10n.localized("browser.settings.remove_engine"))
+                if store.config.browserControlMode == .dailyBrowserExtension {
+                    dailyBrowserExtensionGuideView
+                } else {
+                    browserRuntimeStatusRow
+
+                    if hasInstalledBrowserEngine {
+                        HStack(spacing: 8) {
+                            Button(l10n.localized("browser.settings.clear_data")) {
+                                showClearDataConfirmAlert = true
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                        }
 
-                        Spacer(minLength: 0)
+                            if case .managedReady = browserRuntimeManager.installState {
+                                Button(role: .destructive) {
+                                    showRemoveEngineConfirmAlert = true
+                                } label: {
+                                    Text(l10n.localized("browser.settings.remove_engine"))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
 
-                        if browserDataClearedNotice {
-                            Text(l10n.localized("browser.settings.clear_data.done"))
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.semanticSuccess)
+                            Spacer(minLength: 0)
+
+                            if browserDataClearedNotice {
+                                Text(l10n.localized("browser.settings.clear_data.done"))
+                                    .font(FairyTheme.Typography.caption12)
+                                    .foregroundStyle(FairyTheme.semanticSuccess)
+                            }
                         }
                     }
                 }
@@ -370,6 +425,126 @@ internal struct BrowserPermissionsSectionView: View {
             Button(l10n.localized("common.cancel"), role: .cancel) {}
         } message: {
             Text(l10n.localized("browser.settings.remove_engine.message"))
+        }
+    }
+
+    @ViewBuilder
+    private var dailyBrowserExtensionGuideView: some View {
+        DisclosureGroup(isExpanded: $isExtensionGuideExpanded) {
+            VStack(alignment: .leading, spacing: 12) {
+                // Step 1: Install extension
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l10n.localized("browser.settings.extension.step1_title"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    Text(l10n.localized("browser.settings.extension.step1_hint"))
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Button(l10n.localized("browser.settings.extension.export_action")) {
+                            triggerExportExtension()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if exportedExtensionNotice {
+                            Text(l10n.localized("browser.settings.extension.exported_notice"))
+                                .font(FairyTheme.Typography.caption12)
+                                .foregroundStyle(FairyTheme.semanticSuccess)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+
+                Divider()
+
+                // Step 2: One-time pairing code
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l10n.localized("browser.settings.extension.step2_title"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    Text(l10n.localized("browser.settings.extension.step2_hint"))
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Text(mv3RelayController.pairingCode.isEmpty ? "—" : mv3RelayController.pairingCode)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(FairyTheme.hairlineDefault, lineWidth: 1)
+                            )
+
+                        Button(
+                            l10n.localized(copiedPairingCodeNotice ? "common.copied" : "common.copy")
+                        ) {
+                            copyPairingCode()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(mv3RelayController.pairingCode.isEmpty)
+
+                        Button(l10n.localized("common.refresh")) {
+                            mv3RelayController.refreshPairingCode()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                Divider()
+
+                // Step 3: Live connection status
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(l10n.localized("browser.settings.extension.step3_title"))
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    HStack(spacing: 8) {
+                        if mv3RelayController.isConnected {
+                            let browserName = mv3RelayController.connectedBrowserName ?? "Chrome"
+                            Circle()
+                                .fill(FairyTheme.semanticSuccess)
+                                .frame(width: 7, height: 7)
+                            Text(
+                                l10n.localized(
+                                    "browser.settings.extension.status_connected",
+                                    args: ["browser": browserName]
+                                )
+                            )
+                            .font(FairyTheme.Typography.caption12Medium)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                            Spacer(minLength: 8)
+                            Button(l10n.localized("browser.settings.extension.disconnect")) {
+                                mv3RelayController.disconnectExtension()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        } else {
+                            Circle()
+                                .fill(FairyTheme.inkMuted)
+                                .frame(width: 7, height: 7)
+                            Text(l10n.localized("browser.settings.extension.status_waiting"))
+                                .font(FairyTheme.Typography.caption12)
+                                .foregroundStyle(FairyTheme.inkSecondary)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 6)
+        } label: {
+            Text(l10n.localized("browser.settings.extension.guide_title"))
+                .font(FairyTheme.Typography.caption12Medium)
+                .foregroundStyle(FairyTheme.inkPrimary)
         }
     }
 
@@ -503,17 +678,31 @@ internal struct BrowserPermissionsSectionView: View {
     }
 
     private var browserRuntimeStatusPill: some View {
-        let isReady = browserRuntimeManager.installState.isReady
-        let isBusy = browserRuntimeManager.installState.isBusy
-        let fg: Color = isReady ? FairyTheme.semanticSuccess : FairyTheme.semanticWarning
-        let bg: Color = isReady ? FairyTheme.semanticSuccessSoft : FairyTheme.semanticWarningSoft
+        let fg: Color
+        let bg: Color
         let key: String
-        if isReady {
-            key = "browser.settings.pill.ready"
-        } else if isBusy {
-            key = "browser.settings.pill.installing"
+        if store.config.browserControlMode == .dailyBrowserExtension {
+            if mv3RelayController.isConnected {
+                fg = FairyTheme.semanticSuccess
+                bg = FairyTheme.semanticSuccessSoft
+                key = "browser.settings.pill.connected"
+            } else {
+                fg = FairyTheme.inkSecondary
+                bg = FairyTheme.inkFillHover
+                key = "browser.settings.pill.waiting"
+            }
         } else {
-            key = "browser.settings.pill.readonly"
+            let isReady = browserRuntimeManager.installState.isReady
+            let isBusy = browserRuntimeManager.installState.isBusy
+            fg = isReady ? FairyTheme.semanticSuccess : FairyTheme.semanticWarning
+            bg = isReady ? FairyTheme.semanticSuccessSoft : FairyTheme.semanticWarningSoft
+            if isReady {
+                key = "browser.settings.pill.ready"
+            } else if isBusy {
+                key = "browser.settings.pill.installing"
+            } else {
+                key = "browser.settings.pill.readonly"
+            }
         }
         return HStack(spacing: 5) {
             Circle()
@@ -526,6 +715,61 @@ internal struct BrowserPermissionsSectionView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 2)
         .background(bg, in: Capsule())
+    }
+
+    private func copyPairingCode() {
+        let code = mv3RelayController.pairingCode
+        guard !code.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(code, forType: .string)
+        copiedPairingCodeNotice = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            copiedPairingCodeNotice = false
+        }
+    }
+
+    private func triggerExportExtension() {
+        browserActionError = nil
+        if let customExport = onExportExtension {
+            customExport()
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+
+        let handleSelection: @MainActor (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let exportedURL = try mv3RelayController.exportExtensionBundle(to: url)
+                NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+                exportedExtensionNotice = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    exportedExtensionNotice = false
+                }
+            } catch {
+                browserActionError = error.localizedDescription
+            }
+        }
+
+        if let hostWindow = hostWindowProvider() {
+            guard hostWindow.attachedSheet == nil else { return }
+            panel.beginSheetModal(for: hostWindow) { response in
+                Task { @MainActor in
+                    handleSelection(response)
+                }
+            }
+        } else {
+            panel.begin { response in
+                Task { @MainActor in
+                    handleSelection(response)
+                }
+            }
+        }
     }
 
     private func formatDownloadProgress(progress: Double, downloaded: Int64, total: Int64) -> String {
@@ -583,13 +827,31 @@ internal struct PermissionsBrowserSectionPreviewView: View {
     let session: AppSessionController
     let store: LocalPermissionsStore
     let browserRuntimeManager: BrowserRuntimeManager
+    let mv3RelayController: MV3ExtensionRelayController
+    let onExportExtension: (() -> Void)?
+
+    init(
+        session: AppSessionController,
+        store: LocalPermissionsStore,
+        browserRuntimeManager: BrowserRuntimeManager,
+        mv3RelayController: MV3ExtensionRelayController = MV3ExtensionRelayController(),
+        onExportExtension: (() -> Void)? = nil
+    ) {
+        self.session = session
+        self.store = store
+        self.browserRuntimeManager = browserRuntimeManager
+        self.mv3RelayController = mv3RelayController
+        self.onExportExtension = onExportExtension
+    }
 
     var body: some View {
         Form {
             BrowserPermissionsSectionView(
                 l10n: session.languageCoordinator,
                 store: store,
-                browserRuntimeManager: browserRuntimeManager
+                browserRuntimeManager: browserRuntimeManager,
+                mv3RelayController: mv3RelayController,
+                onExportExtension: onExportExtension
             )
         }
         .formStyle(.grouped)

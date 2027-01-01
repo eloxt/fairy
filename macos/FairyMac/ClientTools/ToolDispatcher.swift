@@ -66,6 +66,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     public let shellManager: ShellToolManager
     public let browserBackend: (any BrowserDriverBackend)?
     public let readOnlyBrowserFallback: (any BrowserDriverBackend)?
+    public let extensionBrowserBackend: (any BrowserDriverBackend)?
 
     private var activeCalls: [String: ActiveCallEntry] = [:]
     private var activeBrowserCallCount: Int = 0
@@ -80,6 +81,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         shellConfig: ShellToolManagerConfig = ShellToolManagerConfig(),
         browserBackend: (any BrowserDriverBackend)? = nil,
         readOnlyBrowserFallback: (any BrowserDriverBackend)? = nil,
+        extensionBrowserBackend: (any BrowserDriverBackend)? = nil,
         onBrowserToolActivityChanged: (@Sendable (Bool) -> Void)? = nil
     ) {
         self.policyProvider = policyProvider
@@ -94,6 +96,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         self.shellManager = ShellToolManager(config: shellConfig)
         self.browserBackend = browserBackend
         self.readOnlyBrowserFallback = readOnlyBrowserFallback
+        self.extensionBrowserBackend = extensionBrowserBackend
     }
 
     public func activeCallCount() -> Int {
@@ -231,6 +234,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await cancelBrowserCalls()
         await browserBackend?.shutdown()
         await readOnlyBrowserFallback?.shutdown()
+        await extensionBrowserBackend?.shutdown()
     }
 
     /// Brings the active controlled browser window/tab to the foreground.
@@ -256,6 +260,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await shellManager.shutdownAll()
         await browserBackend?.shutdown()
         await readOnlyBrowserFallback?.shutdown()
+        await extensionBrowserBackend?.shutdown()
     }
 
     public func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload {
@@ -295,9 +300,14 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         shellManager.terminateAllProcessGroupsSynchronously(gracePeriod: gracePeriod)
         browserBackend?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
         readOnlyBrowserFallback?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
+        extensionBrowserBackend?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
     }
 
     private func activeBrowserBackend(for policy: LocalToolsRuntimePolicy) -> (any BrowserDriverBackend)? {
+        if policy.browserMode == BrowserModeID.userExtension {
+            // Never silently fall back to isolated browser when the user chose daily browser extension mode.
+            return extensionBrowserBackend
+        }
         if policy.browserMode == BrowserModeID.systemChromium || policy.browserMode == BrowserModeID.managedCfT {
             return browserBackend ?? readOnlyBrowserFallback
         }

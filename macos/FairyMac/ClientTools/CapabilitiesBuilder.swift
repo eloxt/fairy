@@ -84,10 +84,31 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
     /// Converts a `LocalToolsPermissionsConfig` from Settings without ever escalating `allowShellExec`.
     public init(
         permissionsConfig: LocalToolsPermissionsConfig,
-        browserStatus: BrowserRuntimeStatusSnapshot? = nil
+        browserStatus: BrowserRuntimeStatusSnapshot? = nil,
+        isExtensionConnected: Bool = false
     ) {
         var copy = permissionsConfig
         copy.normalizeLegacyWithoutEscalation()
+
+        let effectiveBrowserAutomation: Bool
+        let effectiveBrowserEngine: String?
+        let effectiveBrowserMode: String?
+        if !copy.allowBrowserAutomation {
+            effectiveBrowserAutomation = false
+            effectiveBrowserEngine = nil
+            effectiveBrowserMode = nil
+        } else if copy.browserControlMode == .dailyBrowserExtension {
+            // When user selects daily browser extension mode, NEVER silently fall back to isolated browser:
+            // report `user_extension` / `mv3_extension` with `browserAutomation = isExtensionConnected`.
+            effectiveBrowserAutomation = isExtensionConnected
+            effectiveBrowserEngine = BrowserEngineID.mv3Extension
+            effectiveBrowserMode = BrowserModeID.userExtension
+        } else {
+            effectiveBrowserAutomation = true
+            effectiveBrowserEngine = browserStatus?.engine
+            effectiveBrowserMode = browserStatus?.mode
+        }
+
         self.init(
             permissionMode: copy.permissionMode,
             confirmHighRiskShell: copy.confirmHighRiskShell,
@@ -99,9 +120,9 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
             allowFileWrite: copy.allowFileWrite,
             allowOpenResource: copy.allowOpenResource,
             allowShellExec: copy.allowShellExec,
-            allowBrowserAutomation: copy.allowBrowserAutomation,
-            browserEngine: browserStatus?.engine,
-            browserMode: browserStatus?.mode,
+            allowBrowserAutomation: effectiveBrowserAutomation,
+            browserEngine: effectiveBrowserEngine,
+            browserMode: effectiveBrowserMode,
             browserRuntimeInstalled: browserStatus?.runtimeInstalled ?? false,
             browserRuntimeVersion: browserStatus?.runtimeVersion,
             actionsUnifiedV220: copy.actionsUnifiedV220
@@ -370,6 +391,9 @@ public enum CapabilitiesBuilder {
             effectiveShellExec = hasDirs && normalizedPolicy.allowShellExec
         }
 
+        let advertiseBrowserMeta = normalizedPolicy.allowBrowserAutomation
+            || normalizedPolicy.browserMode == BrowserModeID.userExtension
+
         return ClientCapabilitiesDTO(
             instanceID: instanceID.trimmingCharacters(in: .whitespacesAndNewlines),
             deviceName: safeDeviceName,
@@ -388,8 +412,8 @@ public enum CapabilitiesBuilder {
             fileWrite: hasDirs && normalizedPolicy.allowFileWrite,
             shellExec: effectiveShellExec,
             browserAutomation: normalizedPolicy.allowBrowserAutomation,
-            browserEngine: normalizedPolicy.allowBrowserAutomation ? normalizedPolicy.browserEngine : nil,
-            browserMode: normalizedPolicy.allowBrowserAutomation ? normalizedPolicy.browserMode : nil,
+            browserEngine: advertiseBrowserMeta ? normalizedPolicy.browserEngine : nil,
+            browserMode: advertiseBrowserMeta ? normalizedPolicy.browserMode : nil,
             browserRuntimeInstalled: normalizedPolicy.browserRuntimeInstalled,
             browserRuntimeVersion: normalizedPolicy.browserRuntimeVersion,
             authorizedDirCount: normalizedPolicy.authorizedDirs.count,

@@ -178,6 +178,8 @@ public struct CDPEvent: Sendable, Equatable {
 /// - Automatic dismissal of `Page.javascriptDialogOpening` so JS `alert`/`confirm`/`prompt` never hangs CDP.
 public actor CDPPipeConnection {
     public typealias EventHandler = @Sendable (CDPEvent) async -> Void
+    public static let defaultMaxConcurrentEventTasks = 32
+    public static let defaultMaxPendingEventTasks = 256
 
     private let transport: any CDPByteTransport
     private var nextID: Int = 1
@@ -185,12 +187,30 @@ public actor CDPPipeConnection {
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var eventHandlers: [UUID: EventHandler] = [:]
     private var activeEventTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingEventOperations: [@Sendable () async -> Void] = []
     private var readLoopTask: Task<Void, Never>?
     private let autoDismissDialogs: Bool
+    private let maxConcurrentEventTasks: Int
+    private let maxPendingEventTasks: Int
 
-    public init(transport: any CDPByteTransport, autoDismissDialogs: Bool = true) {
+    public init(
+        transport: any CDPByteTransport,
+        autoDismissDialogs: Bool = true,
+        maxConcurrentEventTasks: Int = CDPPipeConnection.defaultMaxConcurrentEventTasks,
+        maxPendingEventTasks: Int = CDPPipeConnection.defaultMaxPendingEventTasks
+    ) {
         self.transport = transport
         self.autoDismissDialogs = autoDismissDialogs
+        self.maxConcurrentEventTasks = max(1, maxConcurrentEventTasks)
+        self.maxPendingEventTasks = max(1, maxPendingEventTasks)
+    }
+
+    internal var activeEventTaskCountForTesting: Int {
+        activeEventTasks.count
+    }
+
+    internal var pendingEventTaskCountForTesting: Int {
+        pendingEventOperations.count
     }
 
     /// Starts the background reader loop for NUL-framed JSON responses and events.
@@ -298,6 +318,7 @@ public actor CDPPipeConnection {
 
         let spawned = activeEventTasks
         activeEventTasks.removeAll()
+        pendingEventOperations.removeAll()
         for (_, eventTask) in spawned {
             eventTask.cancel()
         }
@@ -353,6 +374,7 @@ public actor CDPPipeConnection {
 
         let spawned = activeEventTasks
         activeEventTasks.removeAll()
+        pendingEventOperations.removeAll()
         for (_, eventTask) in spawned {
             eventTask.cancel()
         }
@@ -423,6 +445,17 @@ public actor CDPPipeConnection {
 
     private func spawnTrackedEventTask(_ operation: @escaping @Sendable () async -> Void) {
         guard !isClosed else { return }
+        if activeEventTasks.count < maxConcurrentEventTasks {
+            launchTrackedEventTask(operation)
+            return
+        }
+        // Bounded FIFO queue protects memory under event storms while allowing active tasks to finish.
+        if pendingEventOperations.count < maxPendingEventTasks {
+            pendingEventOperations.append(operation)
+        }
+    }
+
+    private func launchTrackedEventTask(_ operation: @escaping @Sendable () async -> Void) {
         let taskID = UUID()
         let task = Task { [weak self] in
             defer {
@@ -437,6 +470,14 @@ public actor CDPPipeConnection {
 
     private func removeTrackedEventTask(id: UUID) {
         activeEventTasks.removeValue(forKey: id)
+        guard !isClosed else {
+            pendingEventOperations.removeAll()
+            return
+        }
+        while activeEventTasks.count < maxConcurrentEventTasks && !pendingEventOperations.isEmpty {
+            let nextOperation = pendingEventOperations.removeFirst()
+            launchTrackedEventTask(nextOperation)
+        }
     }
 
     private func failPending(id: Int, error: Error) {

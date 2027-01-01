@@ -18,8 +18,9 @@ import (
 )
 
 type timezoneCaptureBuiltinProvider struct {
-	mu        sync.Mutex
-	timezones []string
+	mu            sync.Mutex
+	timezones     []string
+	metaTimezones []string
 }
 
 func (p *timezoneCaptureBuiltinProvider) Name() string { return "builtin_tz_capture" }
@@ -52,6 +53,8 @@ func (p *timezoneCaptureBuiltinProvider) CanHandle(name string) bool {
 func (p *timezoneCaptureBuiltinProvider) Execute(_ context.Context, execCtx agent.ExecutionContext, _ llm.ToolCall) (agent.ToolExecutionResult, error) {
 	p.mu.Lock()
 	p.timezones = append(p.timezones, execCtx.Timezone)
+	metaTZ, _ := execCtx.Metadata["timezone"].(string)
+	p.metaTimezones = append(p.metaTimezones, metaTZ)
 	p.mu.Unlock()
 	return agent.ToolExecutionResult{
 		Content: `{"ok":true}`,
@@ -195,9 +198,13 @@ func TestR3_ApproveBuiltinWebTaintTool_NilRegistryGuardAndTimezoneForwarding(t *
 
 		tzProv.mu.Lock()
 		gotTZ := append([]string(nil), tzProv.timezones...)
+		gotMetaTZ := append([]string(nil), tzProv.metaTimezones...)
 		tzProv.mu.Unlock()
 		if len(gotTZ) != 1 || gotTZ[0] != "Asia/Tokyo" {
 			t.Fatalf("expected Timezone=Asia/Tokyo forwarded to registry.Execute, got %+v", gotTZ)
+		}
+		if len(gotMetaTZ) != 1 || gotMetaTZ[0] != "Asia/Tokyo" {
+			t.Fatalf("expected Metadata[timezone]=Asia/Tokyo synchronized with ExecutionContext.Timezone, got %+v", gotMetaTZ)
 		}
 	})
 }

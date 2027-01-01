@@ -333,17 +333,37 @@ public enum BrowserAXSnapshotBuilder {
 
     // MARK: - Helpers
 
+    private static let sensitiveAutocompleteTokens: Set<String> = [
+        "current-password",
+        "new-password",
+        "one-time-code",
+        "cc-number",
+        "cc-csc",
+        "cc-exp",
+        "cc-exp-month",
+        "cc-exp-year",
+    ]
+
     private static func extractProtectedFlag(_ properties: JSONValue?) -> Bool {
         guard case .array(let props) = properties else { return false }
         for prop in props {
             guard case .object(let dict) = prop,
-                  dict["name"]?.stringValue?.lowercased() == "protected"
+                  let propName = dict["name"]?.stringValue?.lowercased()
             else { continue }
-            if dict["value"]?.boolValue == true {
-                return true
-            }
-            if case .object(let inner) = dict["value"], inner["value"]?.boolValue == true {
-                return true
+            if propName == "protected" {
+                if dict["value"]?.boolValue == true {
+                    return true
+                }
+                if case .object(let inner) = dict["value"], inner["value"]?.boolValue == true {
+                    return true
+                }
+            } else if propName == "autocomplete" {
+                let rawAC = extractAXValueString(dict["value"]).lowercased()
+                for token in rawAC.split(whereSeparator: \.isWhitespace) {
+                    if sensitiveAutocompleteTokens.contains(String(token)) {
+                        return true
+                    }
+                }
             }
         }
         return false
