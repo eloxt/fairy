@@ -140,12 +140,19 @@ public struct MCPServerEditorSheetView: View {
                 }
 
                 Section {
-                    Picker(l10n.localized("mcp.editor.auth_type_label"), selection: $authType) {
-                        Text(l10n.localized("mcp.auth.none")).tag(MCPAuthType.none)
-                        Text(l10n.localized("mcp.auth.bearer")).tag(MCPAuthType.bearer)
-                        Text(l10n.localized("mcp.auth.api_key")).tag(MCPAuthType.apiKey)
+                    LabeledContent(l10n.localized("mcp.editor.auth_type_label")) {
+                        FairyAdaptiveGlassSegmentedControl(
+                            segments: [
+                                .init(value: MCPAuthType.none, title: l10n.localized("mcp.auth.none")),
+                                .init(value: MCPAuthType.bearer, title: l10n.localized("mcp.auth.bearer")),
+                                .init(value: MCPAuthType.apiKey, title: l10n.localized("mcp.auth.api_key")),
+                            ],
+                            selection: $authType,
+                            equalWidth: false,
+                            controlHeight: 26,
+                            surface: .card
+                        )
                     }
-                    .pickerStyle(.segmented)
 
                     if authType == .apiKey {
                         formField(

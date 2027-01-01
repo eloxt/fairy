@@ -47,17 +47,21 @@ public struct PermissionsSettingsView: View {
             // Section 1: Authorization Mode
             Section(l10n.localized("settings.permissions.mode_section_title")) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Picker(
-                        l10n.localized("settings.permissions.mode_label"),
-                        selection: Binding(
-                            get: { store.config.permissionMode },
-                            set: { store.setPermissionMode($0) }
+                    LabeledContent(l10n.localized("settings.permissions.mode_label")) {
+                        FairyAdaptiveGlassSegmentedControl(
+                            segments: [
+                                .init(value: ClientPermissionMode.tiered, title: l10n.localized("settings.permissions.mode.tiered")),
+                                .init(value: ClientPermissionMode.allowAll, title: l10n.localized("settings.permissions.mode.allow_all")),
+                            ],
+                            selection: Binding(
+                                get: { store.config.permissionMode },
+                                set: { store.setPermissionMode($0) }
+                            ),
+                            equalWidth: false,
+                            controlHeight: 26,
+                            surface: .card
                         )
-                    ) {
-                        Text(l10n.localized("settings.permissions.mode.tiered")).tag(ClientPermissionMode.tiered)
-                        Text(l10n.localized("settings.permissions.mode.allow_all")).tag(ClientPermissionMode.allowAll)
                     }
-                    .pickerStyle(.segmented)
 
                     Text(l10n.localized("settings.permissions.mode_footnote"))
                         .font(FairyTheme.Typography.micro11)

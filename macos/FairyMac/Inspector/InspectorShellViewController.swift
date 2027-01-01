@@ -170,14 +170,15 @@ private struct InspectorShellView: View {
                 heroHeader(for: bot)
             }
 
-            // Layered macOS 26+ Liquid Glass capsule tab switcher (macOS 14–15 / Reduce Transparency -> native segmented).
+            // Layered macOS 26+ Liquid Glass capsule tab switcher (macOS 14–15 / Reduce Transparency -> solid capsule).
             FairyAdaptiveGlassSegmentedControl(
                 segments: InspectorSegment.allCases.map { segment in
                     .init(value: segment, title: l10n.localized(segment.localizationKey))
                 },
                 selection: $selectionModel.selectedSegment,
                 equalWidth: true,
-                controlHeight: 28
+                controlHeight: 28,
+                surface: .navigation
             )
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
