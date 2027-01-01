@@ -83,11 +83,13 @@ public enum QuickChatPickerGeometry: Sendable {
         let margin: CGFloat = 8.0
         let headroomAbove = screenFrame.maxY - selectionRect.maxY
         let rawY: CGFloat
+        var isFlippedInside = false
         if headroomAbove >= topHeadroomThreshold && (selectionRect.maxY + chipVerticalGap + chipSize.height <= screenFrame.maxY - margin) {
             rawY = selectionRect.maxY + chipVerticalGap
         } else if selectionRect.height >= chipSize.height + 16 {
-            // Flip inside top-left of selection
+            // Flip inside top-left of selection (inset +8pt on X too so chip clears 1.5pt left stroke: UI-P2-3)
             rawY = selectionRect.maxY - chipSize.height - chipVerticalGap
+            isFlippedInside = true
         } else if selectionRect.minY - chipVerticalGap - chipSize.height >= screenFrame.minY + margin {
             // Flip below selection
             rawY = selectionRect.minY - chipVerticalGap - chipSize.height
@@ -96,7 +98,7 @@ public enum QuickChatPickerGeometry: Sendable {
         }
 
         let maxX = max(screenFrame.minX + margin, screenFrame.maxX - margin - chipSize.width)
-        let rawX = selectionRect.minX
+        let rawX = isFlippedInside ? (selectionRect.minX + margin) : selectionRect.minX
         let x = min(max(screenFrame.minX + margin, rawX), maxX)
         let maxY = max(screenFrame.minY + margin, screenFrame.maxY - margin - chipSize.height)
         let y = min(max(screenFrame.minY + margin, rawY), maxY)
@@ -123,7 +125,7 @@ public enum QuickChatPickerGeometry: Sendable {
         keyCode: UInt16,
         modifierFlags: NSEvent.ModifierFlags
     ) -> String? {
-        let blockedModifiers: NSEvent.ModifierFlags = [.command, .control]
+        let blockedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
         if !modifierFlags.intersection(blockedModifiers).isEmpty {
             return nil
         }
@@ -182,6 +184,7 @@ public final class QuickChatPickerChipView: NSView {
     private var cachedSnippet: String = ""
     private var cachedIsProtected: Bool = false
     private var cachedIsDimensions: Bool = false
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -235,7 +238,23 @@ public final class QuickChatPickerChipView: NSView {
         labelField.usesSingleLineMode = true
         contentContainer.addSubview(labelField)
 
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshChrome()
+            }
+        }
+
         refreshChrome()
+    }
+
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     @available(*, unavailable)
@@ -427,6 +446,8 @@ public final class QuickChatPickerCanvasView: NSView {
 
     private let hintPillButton = NSButton(frame: .zero)
     private var hintPrivacyPane: SystemPrivacyPane?
+    private var lastHintTitle: String?
+    private var lastHintLayoutWidth: CGFloat = 0
 
     private var currentHighlightLocalRect: CGRect?
     private var isProtectedHighlight: Bool = false
@@ -561,9 +582,16 @@ public final class QuickChatPickerCanvasView: NSView {
     public func configureTCCHint(title: String?, pane: SystemPrivacyPane?) {
         hintPrivacyPane = pane
         guard let title, !title.isEmpty else {
+            lastHintTitle = nil
             hintPillButton.isHidden = true
             return
         }
+        // R1-P2-4: Avoid redundant 60-120Hz sizeToFit() calls on every pointer move.
+        if lastHintTitle == title, abs(lastHintLayoutWidth - bounds.width) <= 0.5, !hintPillButton.isHidden {
+            return
+        }
+        lastHintTitle = title
+        lastHintLayoutWidth = bounds.width
         hintPillButton.title = "  \(title)  "
         hintPillButton.sizeToFit()
         let w = min(bounds.width - 32, max(160, hintPillButton.frame.width + 12))
@@ -685,10 +713,9 @@ internal final class QuickChatPickerOverlayPanel: NSPanel {
     }
 
     override func keyDown(with event: NSEvent) {
-        if onKeyDown?(event) == true {
-            return
-        }
-        super.keyDown(with: event)
+        // R1-P1-5: Always consume key events in active Stage 1 picking overlay so unhandled
+        // navigation/modifier keys never propagate to super.keyDown and emit NSBeep().
+        _ = onKeyDown?(event)
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -706,7 +733,15 @@ internal final class QuickChatPickerOverlayPanel: NSPanel {
 /// - Preserves locked selection outline (`ignoresMouseEvents = true`) with docked 3D Bot sprite during Stage 2.
 @MainActor
 public final class QuickChatPickerOverlayController {
+    private struct LockedStage2VisualState {
+        let appKitRect: CGRect
+        let bot: BotDTO?
+        let isProtected: Bool
+        let isCustomRegion: Bool
+    }
+
     public var onAction: ((QuickChatPickerAction) -> Void)?
+    public var onDirectTypeKeyEvent: ((NSEvent) -> Void)?
     public var onDraggingStateChanged: ((Bool) -> Void)?
 
     public private(set) var isActive: Bool = false
@@ -718,6 +753,7 @@ public final class QuickChatPickerOverlayController {
     private let probeEngine: QuickChatElementProbeEngine
     private let l10n: LanguageCoordinator
     private let installSystemMonitors: Bool
+    private let asyncProbeOnMouseUp: Bool
     private let screenFramesProvider: @MainActor () -> [CGRect]
 
     private var panels: [QuickChatPickerOverlayPanel] = []
@@ -727,11 +763,21 @@ public final class QuickChatPickerOverlayController {
     private var currentMarqueeAppKitRect: CGRect?
     private var axGranted: Bool = true
     private var screenRecordingGranted: Bool = true
+    private var lockedStage2State: LockedStage2VisualState?
+    private var lastAppliedCancelEpoch: UInt64 = 0
+    private var lastAppliedProbeGeneration: UInt64 = 0
+    private var cachedDragWindows: [QuickChatWindowCandidate]?
+    private var dragSnapshotGeneration: UInt64 = 0
+    private var fadeGeneration: UInt64 = 0
 
     private nonisolated(unsafe) var screenParamsObserver: NSObjectProtocol?
     private nonisolated(unsafe) var globalMouseMoveMonitor: Any?
     private nonisolated(unsafe) var globalKeyDownMonitor: Any?
     private nonisolated(unsafe) var localKeyDownMonitor: Any?
+
+    var panelLevelsForTesting: [NSWindow.Level] {
+        panels.map(\.level)
+    }
 
     public var overlayWindowNumbers: Set<CGWindowID> {
         Set(panels.compactMap { panel in
@@ -744,11 +790,13 @@ public final class QuickChatPickerOverlayController {
         probeEngine: QuickChatElementProbeEngine,
         l10n: LanguageCoordinator,
         installSystemMonitors: Bool = true,
+        asyncProbeOnMouseUp: Bool? = nil,
         screenFramesProvider: (@MainActor () -> [CGRect])? = nil
     ) {
         self.probeEngine = probeEngine
         self.l10n = l10n
         self.installSystemMonitors = installSystemMonitors
+        self.asyncProbeOnMouseUp = asyncProbeOnMouseUp ?? installSystemMonitors
         self.screenFramesProvider = screenFramesProvider ?? {
             let frames = NSScreen.screens.map(\.frame)
             return frames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : frames
@@ -788,15 +836,21 @@ public final class QuickChatPickerOverlayController {
         screenRecordingGranted: Bool,
         initialPointerLocation: CGPoint? = nil
     ) {
+        fadeGeneration &+= 1
+        dragSnapshotGeneration &+= 1
         self.activeBot = bot
         self.axGranted = axGranted
         self.screenRecordingGranted = screenRecordingGranted
         self.isActive = true
         self.isLockedForStage2 = false
+        self.lockedStage2State = nil
         self.isDraggingMarquee = false
         self.dragOriginAppKit = nil
         self.currentMarqueeAppKitRect = nil
+        self.cachedDragWindows = nil
         self.lastProbeResult = nil
+        self.lastAppliedCancelEpoch = probeEngine.currentCancelEpoch
+        self.lastAppliedProbeGeneration = 0
 
         rebuildOverlayPanels()
         probeEngine.setExcludedWindowIDs(overlayWindowNumbers)
@@ -806,13 +860,16 @@ public final class QuickChatPickerOverlayController {
         lastPointerLocation = pointer
         updatePointerPosition(pointer, forceProbe: true)
 
+        let pickingLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 2)
         // Make the panel under the pointer key so keyboard direct-type & Esc work immediately
         // without activating the main Fairy window.
         if let targetPanel = panel(containing: pointer) ?? panels.first {
+            targetPanel.level = pickingLevel
             targetPanel.orderFrontRegardless()
             targetPanel.makeKey()
         }
         for panel in panels {
+            panel.level = pickingLevel
             panel.ignoresMouseEvents = false
             panel.alphaValue = 1.0
             panel.orderFrontRegardless()
@@ -821,16 +878,27 @@ public final class QuickChatPickerOverlayController {
 
     /// Transitions Stage 1 overlays into Stage 2 locked outline mode (`ignoresMouseEvents = true`)
     /// with the `28×28pt` 3D Bot sprite docked centered along the locked rect's bottom edge.
+    /// Lowers overlay panel level below `.floating` so Stage 2's Liquid Glass capsule ALWAYS sits on top (UI-P0-1),
+    /// and preserves `+4pt` expansion on non-custom element picks to avoid inward jump (UI-P1-6).
     public func lockSelectionForStage2(
         appKitRect: CGRect,
         bot: BotDTO?,
-        isProtected: Bool
+        isProtected: Bool,
+        isCustomRegion: Bool = false
     ) {
+        fadeGeneration &+= 1
         isActive = false
         isLockedForStage2 = true
         isDraggingMarquee = false
         dragOriginAppKit = nil
         currentMarqueeAppKitRect = nil
+        cachedDragWindows = nil
+        lockedStage2State = LockedStage2VisualState(
+            appKitRect: appKitRect,
+            bot: bot ?? activeBot,
+            isProtected: isProtected,
+            isCustomRegion: isCustomRegion
+        )
         probeEngine.cancelAll()
         removeMonitors()
 
@@ -838,23 +906,32 @@ public final class QuickChatPickerOverlayController {
             rebuildOverlayPanels()
         }
         let avatar = staticAvatarImage(for: bot ?? activeBot)
+        let stage2OverlayLevel = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue - 1)
 
         for panel in panels {
+            panel.level = stage2OverlayLevel
+            panel.alphaValue = 1.0
             panel.ignoresMouseEvents = true
             panel.canvasView.hideChip()
             panel.canvasView.configureTCCHint(title: nil, pane: nil)
             panel.canvasView.setAvatarImage(avatar)
 
             if panel.screenFrame.intersects(appKitRect) {
+                let visualScreenRect = isCustomRegion
+                    ? appKitRect
+                    : QuickChatPickerGeometry.expandedHighlightRect(
+                        for: appKitRect,
+                        inScreenFrame: panel.screenFrame
+                    )
                 let localRect = CGRect(
-                    x: appKitRect.minX - panel.screenFrame.minX,
-                    y: appKitRect.minY - panel.screenFrame.minY,
-                    width: appKitRect.width,
-                    height: appKitRect.height
+                    x: visualScreenRect.minX - panel.screenFrame.minX,
+                    y: visualScreenRect.minY - panel.screenFrame.minY,
+                    width: visualScreenRect.width,
+                    height: visualScreenRect.height
                 )
                 panel.canvasView.updateHighlight(localRect: localRect, isProtected: isProtected, animated: false)
                 let dockedScreen = QuickChatPickerGeometry.dockedAvatarFrame(
-                    forLockedRect: appKitRect,
+                    forLockedRect: visualScreenRect,
                     inScreenFrame: panel.screenFrame
                 )
                 let dockedLocal = CGRect(
@@ -874,16 +951,35 @@ public final class QuickChatPickerOverlayController {
 
     /// Gently fades out Stage 2's locked selection outline when morphing into Stage 3 (`0.15s`).
     public func fadeOutLockedSelection(duration: TimeInterval = 0.15) {
+        if FairyAccessibility.shouldReduceMotion || duration <= 0 {
+            hideImmediately()
+            return
+        }
+        fadeOutAndHide(duration: duration, onComplete: nil)
+    }
+
+    /// Performs a genuine `alphaValue: 1 -> 0` fade-out of all visible overlay panels (used for Stage 4 / ReduceMotion `0.12s`, UI-P1-4).
+    /// Immediately interruptible by `beginPicking` / `lockSelectionForStage2` / `hideImmediately`.
+    public func fadeOutAndHide(
+        duration: TimeInterval = 0.12,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
+        fadeGeneration &+= 1
+        let gen = fadeGeneration
         isActive = false
         isLockedForStage2 = false
+        lockedStage2State = nil
+        isDraggingMarquee = false
+        dragOriginAppKit = nil
+        currentMarqueeAppKitRect = nil
+        cachedDragWindows = nil
         probeEngine.cancelAll()
         removeMonitors()
 
         let currentPanels = panels
-        guard !currentPanels.isEmpty else { return }
-
-        if FairyAccessibility.shouldReduceMotion || duration <= 0 {
+        guard !currentPanels.isEmpty, duration > 0 else {
             hideImmediately()
+            onComplete?()
             return
         }
 
@@ -895,18 +991,23 @@ public final class QuickChatPickerOverlayController {
             }
         } completionHandler: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, !self.isActive, !self.isLockedForStage2 else { return }
+                guard let self, self.fadeGeneration == gen else { return }
                 self.hideImmediately()
+                onComplete?()
             }
         }
     }
 
     public func hideImmediately() {
+        fadeGeneration &+= 1
+        dragSnapshotGeneration &+= 1
         isActive = false
         isLockedForStage2 = false
+        lockedStage2State = nil
         isDraggingMarquee = false
         dragOriginAppKit = nil
         currentMarqueeAppKitRect = nil
+        cachedDragWindows = nil
         lastProbeResult = nil
         probeEngine.cancelAll()
         removeMonitors()
@@ -944,6 +1045,19 @@ public final class QuickChatPickerOverlayController {
         dragOriginAppKit = appKitPoint
         isDraggingMarquee = false
         currentMarqueeAppKitRect = nil
+        cachedDragWindows = nil
+        dragSnapshotGeneration &+= 1
+        let gen = dragSnapshotGeneration
+        // R1-P1-6: Snapshot windows off-main so 120Hz marquee drag validation runs in-memory with zero jank.
+        probeEngine.snapshotOnScreenWindowsAsync { [weak self] windows in
+            Task { @MainActor [weak self] in
+                guard let self, self.isActive, self.dragSnapshotGeneration == gen else { return }
+                self.cachedDragWindows = windows
+                if self.isDraggingMarquee, let rect = self.currentMarqueeAppKitRect {
+                    self.renderMarquee(appKitRect: rect)
+                }
+            }
+        }
     }
 
     public func handleMouseDragged(to appKitPoint: CGPoint) {
@@ -954,6 +1068,8 @@ public final class QuickChatPickerOverlayController {
         if !isDraggingMarquee && QuickChatPickerGeometry.isMarqueeDrag(from: origin, to: appKitPoint) {
             isDraggingMarquee = true
             probeEngine.cancelAll()
+            lastAppliedCancelEpoch = probeEngine.currentCancelEpoch
+            lastAppliedProbeGeneration = 0
             onDraggingStateChanged?(true)
         }
 
@@ -973,31 +1089,67 @@ public final class QuickChatPickerOverlayController {
         lastPointerLocation = appKitPoint
         let wasDragging = isDraggingMarquee
         let marqueeRect = currentMarqueeAppKitRect
+        let dragGen = dragSnapshotGeneration
         dragOriginAppKit = nil
         isDraggingMarquee = false
         currentMarqueeAppKitRect = nil
+        cachedDragWindows = nil
 
         if wasDragging {
             onDraggingStateChanged?(false)
         }
 
+        let primaryH = QuickChatCoordinateSpace.primaryScreenHeight()
         if wasDragging, let rect = marqueeRect, QuickChatPickerGeometry.isValidMarqueeRect(rect) {
-            let primaryH = QuickChatCoordinateSpace.primaryScreenHeight()
-            let validation = probeEngine.validateMarquee(appKitRect: rect, primaryScreenHeight: primaryH)
-            onAction?(.completedMarquee(appKitRect: rect, validation: validation, releaseAppKitPoint: appKitPoint))
+            if asyncProbeOnMouseUp {
+                probeEngine.validateMarqueeAsync(appKitRect: rect, primaryScreenHeight: primaryH) { [weak self] validation in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isActive, self.dragSnapshotGeneration == dragGen else { return }
+                        self.onAction?(.completedMarquee(appKitRect: rect, validation: validation, releaseAppKitPoint: appKitPoint))
+                    }
+                }
+            } else {
+                let validation = probeEngine.validateMarquee(appKitRect: rect, primaryScreenHeight: primaryH)
+                onAction?(.completedMarquee(appKitRect: rect, validation: validation, releaseAppKitPoint: appKitPoint))
+            }
             return
         }
 
-        // Single click (or tiny < 12×12pt drag): freeze hovered element or run synchronous probe at click point.
-        let primaryH = QuickChatCoordinateSpace.primaryScreenHeight()
-        let resolved = lastProbeResult ?? probeEngine.probeSync(
-            atAppKitPoint: appKitPoint,
-            primaryScreenHeight: primaryH
-        )
-        if let target = resolved {
-            onAction?(.clickedElement(target, pointerAppKitPoint: appKitPoint))
+        // Single click (or tiny < 12×12pt drag): reuse lastProbeResult ONLY if epoch matches and its frame contains click point (R1-P1-4).
+        let currentEpoch = probeEngine.currentCancelEpoch
+        if let last = lastProbeResult,
+           last.cancelEpoch == currentEpoch,
+           last.appKitFrame.insetBy(dx: -4, dy: -4).contains(appKitPoint)
+        {
+            onAction?(.clickedElement(last, pointerAppKitPoint: appKitPoint))
+            return
+        }
+
+        if asyncProbeOnMouseUp {
+            probeEngine.scheduleProbe(
+                atAppKitPoint: appKitPoint,
+                primaryScreenHeight: primaryH,
+                force: true
+            ) { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isActive else { return }
+                    if let target = result {
+                        self.onAction?(.clickedElement(target, pointerAppKitPoint: appKitPoint))
+                    } else {
+                        self.onAction?(.directTypeEscape(initialText: ""))
+                    }
+                }
+            }
         } else {
-            onAction?(.directTypeEscape(initialText: ""))
+            let resolved = probeEngine.probeSync(
+                atAppKitPoint: appKitPoint,
+                primaryScreenHeight: primaryH
+            )
+            if let target = resolved {
+                onAction?(.clickedElement(target, pointerAppKitPoint: appKitPoint))
+            } else {
+                onAction?(.directTypeEscape(initialText: ""))
+            }
         }
     }
 
@@ -1005,6 +1157,33 @@ public final class QuickChatPickerOverlayController {
         guard isActive else { return }
         let origin = currentAvatarScreenCenter()
         onAction?(.cancelled(fromAppKitPoint: origin))
+    }
+
+    /// Processes a live keyboard `NSEvent` during Stage 1, preserving the original event
+    /// for native CJK IME composition (`interpretKeyEvents`) when entering Stage 2 (UI-P1-1).
+    @discardableResult
+    public func handleKeyDown(event: NSEvent) -> Bool {
+        guard isActive else { return false }
+        if event.keyCode == 53 { // Escape
+            handleRightClickOrEscape()
+            return true
+        }
+        guard !isDraggingMarquee else { return true }
+        if let seed = QuickChatPickerGeometry.directTypeEscapeSeed(
+            characters: event.characters,
+            keyCode: event.keyCode,
+            modifierFlags: event.modifierFlags
+        ) {
+            if seed.isEmpty {
+                onAction?(.directTypeEscape(initialText: ""))
+            } else if let directHandler = onDirectTypeKeyEvent {
+                directHandler(event)
+            } else {
+                onAction?(.directTypeEscape(initialText: seed))
+            }
+            return true
+        }
+        return false
     }
 
     /// Processes a keyboard event during Stage 1. Returns `true` if handled.
@@ -1034,6 +1213,17 @@ public final class QuickChatPickerOverlayController {
     /// Applies an external/probed hover target directly onto the overlay panels.
     public func applyProbeResult(_ result: QuickChatProbeResult?) {
         guard isActive, !isDraggingMarquee else { return }
+        if let result {
+            // R1-P1-4: Enforce cancelEpoch & monotonic sequence ordering against out-of-order deliveries.
+            if result.cancelEpoch != probeEngine.currentCancelEpoch {
+                return
+            }
+            if result.cancelEpoch == lastAppliedCancelEpoch && result.generation < lastAppliedProbeGeneration {
+                return
+            }
+            lastAppliedCancelEpoch = result.cancelEpoch
+            lastAppliedProbeGeneration = result.generation
+        }
         lastProbeResult = result
 
         guard let result else {
@@ -1120,11 +1310,7 @@ public final class QuickChatPickerOverlayController {
                 self?.handleRightClickOrEscape()
             }
             panel.onKeyDown = { [weak self] event in
-                self?.handleKeyDown(
-                    characters: event.characters,
-                    keyCode: event.keyCode,
-                    modifierFlags: event.modifierFlags
-                ) ?? false
+                self?.handleKeyDown(event: event) ?? false
             }
             panels.append(panel)
         }
@@ -1132,13 +1318,23 @@ public final class QuickChatPickerOverlayController {
     }
 
     private func handleScreenParametersChanged() {
-        guard isActive else { return }
-        rebuildOverlayPanels()
-        probeEngine.setExcludedWindowIDs(overlayWindowNumbers)
-        for panel in panels {
-            panel.orderFrontRegardless()
+        if isActive {
+            rebuildOverlayPanels()
+            probeEngine.setExcludedWindowIDs(overlayWindowNumbers)
+            for panel in panels {
+                panel.orderFrontRegardless()
+            }
+            updatePointerPosition(NSEvent.mouseLocation, forceProbe: true)
+        } else if isLockedForStage2, let locked = lockedStage2State {
+            // R1-P2-4: Re-anchor Stage 2 locked highlight across display topology changes.
+            rebuildOverlayPanels()
+            lockSelectionForStage2(
+                appKitRect: locked.appKitRect,
+                bot: locked.bot,
+                isProtected: locked.isProtected,
+                isCustomRegion: locked.isCustomRegion
+            )
         }
-        updatePointerPosition(NSEvent.mouseLocation, forceProbe: true)
     }
 
     private func updatePointerPosition(_ appKitPoint: CGPoint, forceProbe: Bool) {
@@ -1181,7 +1377,16 @@ public final class QuickChatPickerOverlayController {
 
     private func renderMarquee(appKitRect: CGRect) {
         let primaryH = QuickChatCoordinateSpace.primaryScreenHeight()
-        let validation = probeEngine.validateMarquee(appKitRect: appKitRect, primaryScreenHeight: primaryH)
+        let validation: QuickChatMarqueeValidation
+        if let cached = cachedDragWindows {
+            validation = probeEngine.validateMarquee(
+                appKitRect: appKitRect,
+                primaryScreenHeight: primaryH,
+                cachedWindows: cached
+            )
+        } else {
+            validation = probeEngine.validateMarquee(appKitRect: appKitRect, primaryScreenHeight: primaryH)
+        }
         let dimsLabel = "\(Int(appKitRect.width.rounded())) × \(Int(appKitRect.height.rounded()))"
 
         for panel in panels {
@@ -1263,12 +1468,9 @@ public final class QuickChatPickerOverlayController {
 
         localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, self.isActive else { return event }
-            let handled = self.handleKeyDown(
-                characters: event.characters,
-                keyCode: event.keyCode,
-                modifierFlags: event.modifierFlags
-            )
-            return handled ? nil : event
+            _ = self.handleKeyDown(event: event)
+            // Always swallow keyDown during Stage 1 picking so zero NSBeep or stray input fires (R1-P1-5).
+            return nil
         }
 
         globalKeyDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
@@ -1276,7 +1478,10 @@ public final class QuickChatPickerOverlayController {
             let code = event.keyCode
             let flags = event.modifierFlags
             Task { @MainActor [weak self] in
-                _ = self?.handleKeyDown(characters: chars, keyCode: code, modifierFlags: flags)
+                guard let self, self.isActive else { return }
+                // Avoid double-firing when our overlay panel is already key and localKeyDownMonitor handles the event.
+                if self.panels.contains(where: \.isKeyWindow) { return }
+                _ = self.handleKeyDown(characters: chars, keyCode: code, modifierFlags: flags)
             }
         }
     }

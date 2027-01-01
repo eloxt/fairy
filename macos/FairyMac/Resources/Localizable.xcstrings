@@ -7070,6 +7070,23 @@
         }
       }
     },
+    "quickchat.v2.action.clear": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "清除"
+          }
+        }
+      }
+    },
     "quickchat.v2.action.close": {
       "extractionState": "manual",
       "localizations": {
@@ -7253,6 +7270,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "框选区域"
+          }
+        }
+      }
+    },
+    "quickchat.v2.source.empty_caption": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Screen context attached"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已附带屏幕内容"
+          }
+        }
+      }
+    },
+    "quickchat.v2.source.preview_title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source Context"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来源内容"
           }
         }
       }

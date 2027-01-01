@@ -136,6 +136,7 @@ public final class QuickChatCoordinator {
     @ObservationIgnored private var stage2PresentedAt: TimeInterval = 0
     @ObservationIgnored private var captureGeneration: UInt64 = 0
     @ObservationIgnored private var captureTask: Task<Void, Never>?
+    @ObservationIgnored private var isSubmittingDraft: Bool = false
     @ObservationIgnored private nonisolated(unsafe) var globalMouseMonitor: Any?
     @ObservationIgnored private nonisolated(unsafe) var localMouseMonitor: Any?
     @ObservationIgnored private nonisolated(unsafe) var resignActiveObserver: NSObjectProtocol?
@@ -236,8 +237,10 @@ public final class QuickChatCoordinator {
             startStage1Picking(returningToMiniChat: false, initialPointerLocation: initialPointerLocation)
 
         case .flyingBackToStatusBar:
-            // Instant mid-flight interruption -> zero blocking re-entry into Stage 1!
+            // Instant mid-flight interruption -> cancel fly-back & any active panel fades, enter Stage 1 with zero delay!
             flyBackAnimator.cancelInFlight()
+            pickerController.hideImmediately()
+            floatingPanelController.hideImmediately()
             stage = .hidden
             startStage1Picking(returningToMiniChat: false, initialPointerLocation: initialPointerLocation)
 
@@ -384,7 +387,15 @@ public final class QuickChatCoordinator {
             cancelAndFlyBack(from: fromPoint)
 
         case let .openPrivacyPane(pane):
+            // R1-P2-9: Cleanly reset all ephemeral state, repick flags, panel mode, and saved focus before opening Settings.
+            cancelInFlightCapture()
+            removeStage2DismissMonitors()
             pickerController.hideImmediately()
+            floatingPanelController.hideImmediately()
+            wipeEphemeralMemory()
+            isReturningToMiniChatAfterRepick = false
+            holdOpen = false
+            previousFrontmostApp = nil
             stage = .hidden
             permissionsStore.openPrivacyPane(pane)
         }
@@ -396,12 +407,17 @@ public final class QuickChatCoordinator {
 
         if isReturningToMiniChatAfterRepick {
             isReturningToMiniChatAfterRepick = false
-            let excludedIDs = Array(pickerController.overlayWindowNumbers)
+            var excludedSet = pickerController.overlayWindowNumbers
+            // R1-P1-1: Also exclude Stage 3's floating mini chat window from repick capture.
+            if floatingPanelController.panel.windowNumber > 0 {
+                excludedSet.insert(CGWindowID(floatingPanelController.panel.windowNumber))
+            }
+            let excludedIDs = Array(excludedSet)
             pickerController.hideImmediately()
             let display = makeContextDisplay(for: selection, screenshot: nil, isCapturing: !selection.isProtected)
             stage = .miniChatExpanded
-            floatingPanelController.restoreMiniChatAfterRepick(pendingContext: display)
-            if !selection.isProtected {
+            floatingPanelController.restoreMiniChatAfterRepick(pendingContext: display, hasReadyScreenshot: false)
+            if !selection.isProtected && !selection.snapshot.privateBrowsingRedacted {
                 startBackgroundRegionCapture(for: selection, excludingWindowIDs: excludedIDs)
             }
             return
@@ -411,7 +427,11 @@ public final class QuickChatCoordinator {
     }
 
     /// Presents Stage 2 native Liquid Glass capsule (`0ms` input latency) and kicks off async region capture.
-    public func enterStage2Capsule(selection: QuickChatPickedSelection?, initialText: String) {
+    public func enterStage2Capsule(
+        selection: QuickChatPickedSelection?,
+        initialText: String,
+        triggeringKeyEvent: NSEvent? = nil
+    ) {
         activeSelection = selection
         capturedScreenshot = nil
         stage = .composingCapsule
@@ -422,7 +442,8 @@ public final class QuickChatCoordinator {
             pickerController.lockSelectionForStage2(
                 appKitRect: selection.appKitRect,
                 bot: resolvedBot,
-                isProtected: selection.isProtected
+                isProtected: selection.isProtected,
+                isCustomRegion: selection.isCustomRegion
             )
             var ids = pickerController.overlayWindowNumbers
             if floatingPanelController.panel.windowNumber > 0 {
@@ -436,7 +457,9 @@ public final class QuickChatCoordinator {
 
         let anchorPoint = selection.map { CGPoint(x: $0.appKitRect.midX, y: $0.appKitRect.midY) }
         let visibleFrame = activeScreenVisibleFrameProvider(anchorPoint)
-        let shouldCapture = (selection != nil) && !(selection?.isProtected ?? true)
+        let shouldCapture = (selection != nil)
+            && !(selection?.isProtected ?? true)
+            && !(selection?.snapshot.privateBrowsingRedacted ?? false)
         let contextDisplay = selection.map {
             makeContextDisplay(for: $0, screenshot: nil, isCapturing: shouldCapture)
         }
@@ -447,12 +470,13 @@ public final class QuickChatCoordinator {
             botName: resolvedBot?.name ?? "Fairy",
             context: contextDisplay,
             hasReadyScreenshot: false,
-            initialText: initialText
+            initialText: initialText,
+            triggeringKeyEvent: triggeringKeyEvent
         )
 
         installStage2DismissMonitorsIfNeeded()
 
-        if let selection, !selection.isProtected {
+        if let selection, !selection.isProtected, !selection.snapshot.privateBrowsingRedacted {
             var allExcluded = Set(excludedWindowIDs)
             if floatingPanelController.panel.windowNumber > 0 {
                 allExcluded.insert(CGWindowID(floatingPanelController.panel.windowNumber))
@@ -464,16 +488,30 @@ public final class QuickChatCoordinator {
     // MARK: - Stage 2 → Stage 3 Submission & Morph
 
     /// Submits Stage 2 capsule draft (plus any attached ephemeral context & region JPEG),
-    /// morphs smoothly into Stage 3 persistent mini chat, and wipes ephemeral context from memory.
+    /// awaits any in-flight region capture up to `1.5s` (R1-P1-7), morphs smoothly into Stage 3,
+    /// and wipes ephemeral context from memory.
     public func submitStage2Draft(_ draft: String, animated: Bool = true) async {
-        guard stage == .composingCapsule else { return }
+        guard stage == .composingCapsule, !isSubmittingDraft else { return }
         guard let botID = resolvedBotID else { return }
 
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || activeSelection != nil else { return }
+
+        isSubmittingDraft = true
+        floatingPanelController.capsuleView.setSubmitting(true)
+        defer {
+            isSubmittingDraft = false
+            floatingPanelController.capsuleView.setSubmitting(false)
+        }
+
+        // R1-P1-7: Wait up to 1.5s for an in-flight region capture instead of cancelling it and dropping the screenshot.
+        await awaitInFlightCaptureIfNeeded(timeoutNanoseconds: 1_500_000_000)
+        guard stage == .composingCapsule else { return }
+
         let outboundDTO = buildOutboundEphemeralContext()
         guard !trimmed.isEmpty || outboundDTO?.screenshotBase64 != nil else { return }
 
-        let badge = buildSourceBadgeForCurrentSelection()
+        let badge = buildSourceBadgeForCurrentSelection(botID: botID)
 
         // Immediately fade out Stage 1/2 screen outline (`0.15s`), remove Stage 2 outside-click monitors,
         // and morph smoothly into Stage 3 persistent mini chat!
@@ -506,35 +544,74 @@ public final class QuickChatCoordinator {
     }
 
     /// Sends a follow-up turn from Stage 3's embedded `ComposerContainerView`, attaching any re-picked
-    /// screen context if present.
+    /// screen context if present (rolling back draft & pending context on failure: R1-P2-7).
     public func submitStage3FollowUp(_ draft: String) async {
-        guard stage == .miniChatExpanded else { return }
+        guard stage == .miniChatExpanded, !isSubmittingDraft else { return }
         guard let botID = resolvedBotID else { return }
+
+        isSubmittingDraft = true
+        defer { isSubmittingDraft = false }
+
+        await awaitInFlightCaptureIfNeeded(timeoutNanoseconds: 1_500_000_000)
+        guard stage == .miniChatExpanded else { return }
 
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let outboundDTO = buildOutboundEphemeralContext()
-        let badge = buildSourceBadgeForCurrentSelection()
+        let badge = buildSourceBadgeForCurrentSelection(botID: botID)
         let thread = workspaceStore.threadStore.state(for: botID)
 
         if outboundDTO != nil {
             guard !trimmed.isEmpty || outboundDTO?.screenshotBase64 != nil else { return }
+            let savedDraft = thread.draftText
+            let savedSelection = activeSelection
+            let savedScreenshot = capturedScreenshot
+            let savedBannerContext = savedSelection.map {
+                makeContextDisplay(for: $0, screenshot: savedScreenshot, isCapturing: false)
+            }
+
             thread.draftText = ""
             floatingPanelController.miniChatController.setPendingRepickContext(nil)
             cancelInFlightCapture()
             wipeEphemeralMemory()
 
             let clientInstanceID = ClientToolsCoordinator.existingValidClientInstanceID(defaults: defaults)
-            _ = await workspaceStore.threadStore.sendQuickChatMessage(
+            let sent = await workspaceStore.threadStore.sendQuickChatMessage(
                 botID: botID,
                 content: trimmed,
                 ephemeralContext: outboundDTO,
                 clientInstanceID: clientInstanceID,
                 sourceBadge: badge
             )
-            floatingPanelController.miniChatController.syncFromThread(resetScrollToBottom: true)
+            if sent == nil {
+                // R1-P2-7: Restore draft and pending repick banner if request failed.
+                thread.draftText = savedDraft
+                activeSelection = savedSelection
+                capturedScreenshot = savedScreenshot
+                if let savedBannerContext {
+                    floatingPanelController.miniChatController.setPendingRepickContext(
+                        savedBannerContext,
+                        hasReadyScreenshot: savedScreenshot != nil
+                    )
+                }
+            }
+            floatingPanelController.miniChatController.syncFromThread(resetScrollToBottom: sent != nil)
         } else {
             await workspaceStore.threadStore.sendMessage(botID: botID, contentOverride: nil)
             floatingPanelController.miniChatController.syncFromThread(resetScrollToBottom: true)
+        }
+    }
+
+    private func awaitInFlightCaptureIfNeeded(timeoutNanoseconds: UInt64) async {
+        guard let task = captureTask, isCapturingRegion else { return }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                await task.value
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+            }
+            _ = await group.next()
+            group.cancelAll()
         }
     }
 
@@ -542,6 +619,7 @@ public final class QuickChatCoordinator {
 
     public func cancelAndFlyBack(
         from startPoint: CGPoint? = nil,
+        restoreFocus: Bool = true,
         reduceMotionOverride: Bool? = nil
     ) {
         guard stage != .hidden && stage != .flyingBackToStatusBar else { return }
@@ -551,8 +629,9 @@ public final class QuickChatCoordinator {
 
         cancelInFlightCapture()
         removeStage2DismissMonitors()
-        pickerController.hideImmediately()
-        floatingPanelController.hideImmediately()
+        // UI-P1-4: Execute genuine 0.12s alpha fade-out on visible panels instead of instant 0.00s hard cut.
+        pickerController.fadeOutAndHide(duration: 0.12)
+        floatingPanelController.fadeOutAndHide(duration: 0.12)
         wipeEphemeralMemory()
         isReturningToMiniChatAfterRepick = false
         holdOpen = false
@@ -565,7 +644,11 @@ public final class QuickChatCoordinator {
         let avatarImage = pickerController.staticAvatarImage(for: resolvedBot)
 
         stage = .flyingBackToStatusBar
-        restorePreviousFrontmostApp()
+        if restoreFocus {
+            restorePreviousFrontmostApp()
+        } else {
+            previousFrontmostApp = nil
+        }
 
         flyBackAnimator.flyBack(
             from: origin,
@@ -583,22 +666,24 @@ public final class QuickChatCoordinator {
     }
 
     /// Evaluates outside-click events:
-    /// - Stage 2 (`composingCapsule`): dismisses to Stage 4 (respecting `holdOpen` and `150ms` blur grace period).
+    /// - Stage 2 (`composingCapsule`): dismisses to Stage 4 (respecting IME composition, `holdOpen`, and `150ms` blur grace).
     /// - Stage 3 (`miniChatExpanded`): **STRICTLY NO-OP** (Owner decision: Stage 3 stays persistently open on outside click!).
     public func handleOutsideClick(at screenPoint: CGPoint) {
         guard stage == .composingCapsule else { return }
+        guard !floatingPanelController.capsuleView.hasActiveIMEMarkedText else { return }
         guard !holdOpen else { return }
         guard (nowProvider() - stage2PresentedAt) >= Self.blurGracePeriodSeconds else { return }
         guard !floatingPanelController.panel.frame.contains(screenPoint) else { return }
-        cancelAndFlyBack(from: floatingPanelController.currentFlyBackOrigin())
+        cancelAndFlyBack(from: floatingPanelController.currentFlyBackOrigin(), restoreFocus: false)
     }
 
     public func handleApplicationDidResignActive() {
         // Stage 3 stays persistently open when the user switches back to the source app!
         guard stage == .composingCapsule else { return }
+        guard !floatingPanelController.capsuleView.hasActiveIMEMarkedText else { return }
         guard !holdOpen else { return }
         guard (nowProvider() - stage2PresentedAt) >= Self.blurGracePeriodSeconds else { return }
-        cancelAndFlyBack(from: floatingPanelController.currentFlyBackOrigin())
+        cancelAndFlyBack(from: floatingPanelController.currentFlyBackOrigin(), restoreFocus: false)
     }
 
     @discardableResult
@@ -636,7 +721,8 @@ public final class QuickChatCoordinator {
         for selection: QuickChatPickedSelection,
         excludingWindowIDs: [CGWindowID]
     ) {
-        guard !selection.isProtected else { return }
+        // R1-P0-1 secondary defense: never capture protected or private-browsing windows.
+        guard !selection.isProtected, !selection.snapshot.privateBrowsingRedacted else { return }
         guard isScreenRecordingGrantedProvider() else {
             return
         }
@@ -678,7 +764,7 @@ public final class QuickChatCoordinator {
                     self.floatingPanelController.capsuleView.updateScreenshotReady(true, thumbnail: thumb)
                 } else if self.stage == .miniChatExpanded, let sel = self.activeSelection {
                     let updated = self.makeContextDisplay(for: sel, screenshot: shot, isCapturing: false)
-                    self.floatingPanelController.miniChatController.setPendingRepickContext(updated)
+                    self.floatingPanelController.miniChatController.setPendingRepickContext(updated, hasReadyScreenshot: true)
                 }
             } catch {
                 // Silent graceful degradation (2×2 TCC matrix): keep AX text/app metadata intact, zero modal alerts.
@@ -696,7 +782,10 @@ public final class QuickChatCoordinator {
     // MARK: - Ephemeral Payload & Source Badge Construction
 
     public func buildOutboundEphemeralContext() -> QuickChatEphemeralContextDTO? {
-        guard let selection = activeSelection, !selection.isProtected else { return nil }
+        guard let selection = activeSelection,
+              !selection.isProtected,
+              !selection.snapshot.privateBrowsingRedacted
+        else { return nil }
         let snap = selection.snapshot
         let screenshotB64 = capturedScreenshot.flatMap { $0.data.isEmpty ? nil : $0.data.base64EncodedString() }
         let screenshotMime = screenshotB64 != nil ? capturedScreenshot?.mediaType : nil
@@ -712,26 +801,45 @@ public final class QuickChatCoordinator {
         return dto.isEmpty ? nil : dto
     }
 
-    public func buildSourceBadgeForCurrentSelection() -> EphemeralMessageSourceBadge? {
-        guard let selection = activeSelection, !selection.isProtected else { return nil }
+    public func buildSourceBadgeForCurrentSelection(botID: String? = nil) -> EphemeralMessageSourceBadge? {
+        guard let selection = activeSelection,
+              !selection.isProtected,
+              !selection.snapshot.privateBrowsingRedacted
+        else { return nil }
         let snap = selection.snapshot
         let thumbPNG = selection.isCustomRegion ? makeSmallBadgeThumbnailPNG(from: capturedScreenshot?.thumbnailImage) : nil
+        let previewData = makeBoundedPreviewData(from: capturedScreenshot)
         let bundleID = snap.bundleID.isEmpty ? nil : snap.bundleID
         let appName = snap.appName.isEmpty ? nil : snap.appName
         let snippet = selection.snippet.isEmpty ? nil : selection.snippet
-        guard bundleID != nil || appName != nil || thumbPNG != nil else { return nil }
+        let fullExcerpt = !snap.selectedText.isEmpty ? snap.selectedText : snippet
+        guard bundleID != nil || appName != nil || thumbPNG != nil || previewData != nil else { return nil }
         return EphemeralMessageSourceBadge(
+            botID: botID ?? resolvedBotID,
             bundleID: bundleID,
             appName: appName,
             snippet: snippet,
+            fullExcerpt: fullExcerpt,
             isCustomRegion: selection.isCustomRegion,
-            thumbnailPNGData: thumbPNG
+            thumbnailPNGData: thumbPNG,
+            previewImageData: previewData
         )
     }
 
-    private func makeSmallBadgeThumbnailPNG(from image: NSImage?) -> Data? {
-        guard let image else { return nil }
+    /// Aspect-fill center-cropped `48×48` PNG thumbnail (UI-P1-5: zero aspect distortion on wide/tall selections).
+    public func makeSmallBadgeThumbnailPNG(from image: NSImage?) -> Data? {
+        guard let image, image.size.width > 0, image.size.height > 0 else { return nil }
         let targetSize = NSSize(width: 48, height: 48)
+        let src = image.size
+        let cropRect: NSRect
+        if src.width > src.height {
+            let side = src.height
+            cropRect = NSRect(x: (src.width - side) * 0.5, y: 0, width: side, height: side)
+        } else {
+            let side = src.width
+            cropRect = NSRect(x: 0, y: (src.height - side) * 0.5, width: side, height: side)
+        }
+
         let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: Int(targetSize.width),
@@ -746,10 +854,53 @@ public final class QuickChatCoordinator {
         )
         guard let rep else { return nil }
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        image.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .copy, fraction: 1.0)
+        let ctx = NSGraphicsContext(bitmapImageRep: rep)
+        ctx?.imageInterpolation = .high
+        NSGraphicsContext.current = ctx
+        image.draw(in: NSRect(origin: .zero, size: targetSize), from: cropRect, operation: .copy, fraction: 1.0)
         NSGraphicsContext.restoreGraphicsState()
         return rep.representation(using: .png, properties: [:])
+    }
+
+    private func makeBoundedPreviewData(from screenshot: QuickChatEphemeralScreenshot?) -> Data? {
+        guard let screenshot, !screenshot.data.isEmpty else { return nil }
+        if screenshot.data.count <= EphemeralMessageSourceBadge.maxPreviewImageBytes {
+            return screenshot.data
+        }
+        // Downscale into a lightweight <= 256 KiB JPEG preview for click-to-preview popover (UI-P1-5).
+        guard let image = screenshot.thumbnailImage, image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        let maxEdge: CGFloat = 560
+        let scale = min(1.0, maxEdge / max(image.size.width, image.size.height))
+        let w = max(1, Int((image.size.width * scale).rounded()))
+        let h = max(1, Int((image.size.height * scale).rounded()))
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: w,
+            pixelsHigh: h,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: false,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        NSGraphicsContext.saveGraphicsState()
+        let ctx = NSGraphicsContext(bitmapImageRep: rep)
+        ctx?.imageInterpolation = .high
+        NSGraphicsContext.current = ctx
+        image.draw(in: NSRect(x: 0, y: 0, width: w, height: h), from: .zero, operation: .copy, fraction: 1.0)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]),
+              jpeg.count <= EphemeralMessageSourceBadge.maxPreviewImageBytes
+        else {
+            return nil
+        }
+        return jpeg
     }
 
     private func makeContextDisplay(
@@ -782,6 +933,17 @@ public final class QuickChatCoordinator {
     private func wireCallbacks() {
         pickerController.onAction = { [weak self] action in
             self?.handlePickerAction(action)
+        }
+        pickerController.onDirectTypeKeyEvent = { [weak self] event in
+            guard let self, case .picking = self.stage else { return }
+            self.pickerController.hideImmediately()
+            if self.isReturningToMiniChatAfterRepick {
+                self.isReturningToMiniChatAfterRepick = false
+                self.stage = .miniChatExpanded
+                self.floatingPanelController.restoreMiniChatAfterRepick(pendingContext: nil)
+                return
+            }
+            self.enterStage2Capsule(selection: nil, initialText: "", triggeringKeyEvent: event)
         }
         pickerController.onDraggingStateChanged = { [weak self] dragging in
             guard let self, case .picking = self.stage else { return }
@@ -916,6 +1078,11 @@ public final class QuickChatCoordinator {
             return
         }
         previousFrontmostApp = nil
+        // R1-P1-10: Only restore previous app if Fairy itself is still the frontmost app;
+        // never steal focus back if the user already clicked/switched to another app!
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier else {
+            return
+        }
         prev.activate(options: [])
     }
 

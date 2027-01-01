@@ -8,28 +8,55 @@ import UniformTypeIdentifiers
 /// (`24×24pt r6` app icon card or cropped region thumbnail).
 /// Intentionally non-`Codable`: never persisted to disk, SQLite, or server DB; cleared on quit/logout.
 public struct EphemeralMessageSourceBadge: Sendable, Equatable {
+    public static let maxPreviewImageBytes: Int = 256 * 1024
+
+    public let botID: String?
     public let bundleID: String?
     public let appName: String?
     public let snippet: String?
+    public let fullExcerpt: String?
     public let isCustomRegion: Bool
     public let thumbnailPNGData: Data?
+    public let previewImageData: Data?
 
     public init(
+        botID: String? = nil,
         bundleID: String? = nil,
         appName: String? = nil,
         snippet: String? = nil,
+        fullExcerpt: String? = nil,
         isCustomRegion: Bool = false,
-        thumbnailPNGData: Data? = nil
+        thumbnailPNGData: Data? = nil,
+        previewImageData: Data? = nil
     ) {
+        self.botID = botID
         self.bundleID = bundleID
         self.appName = appName
         self.snippet = snippet
+        self.fullExcerpt = fullExcerpt
         self.isCustomRegion = isCustomRegion
         self.thumbnailPNGData = thumbnailPNGData
+        if let rawPreview = previewImageData, rawPreview.count <= Self.maxPreviewImageBytes {
+            self.previewImageData = rawPreview
+        } else {
+            self.previewImageData = nil
+        }
     }
 
     public var renderKey: String {
-        "\(bundleID ?? "")|\(appName ?? "")|\(isCustomRegion ? "1" : "0")|\(thumbnailPNGData?.count ?? 0)"
+        let thumbHash = Self.fnv1a64(thumbnailPNGData)
+        let previewLen = previewImageData?.count ?? 0
+        return "\(bundleID ?? "")|\(appName ?? "")|\(snippet ?? "")|\(isCustomRegion ? "1" : "0")|\(thumbHash)|\(previewLen)"
+    }
+
+    private static func fnv1a64(_ data: Data?) -> UInt64 {
+        guard let data, !data.isEmpty else { return 0 }
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in data {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return hash
     }
 
     public var tooltipText: String? {
@@ -149,6 +176,8 @@ public final class ThreadStore {
     private var runLastEventIDByKey: [String: String] = [:]
     private var sourceBadgesByClientMsgID: [String: EphemeralMessageSourceBadge] = [:]
     private var sourceBadgesByServerMsgID: [String: EphemeralMessageSourceBadge] = [:]
+    private var sourceBadgeClientOrder: [String] = []
+    private var sourceBadgeServerOrder: [String] = []
     private let deltaThrottleIntervalSeconds: TimeInterval
     private let statusThrottleIntervalSeconds: TimeInterval
     private let maxStreamReconnectAttempts: Int
@@ -184,6 +213,7 @@ public final class ThreadStore {
         activeRunIDByBot.removeValue(forKey: botID)
         runLastEventIDByKey = runLastEventIDByKey.filter { !$0.key.hasPrefix("\(botID)|") }
         threadsByBotID.removeValue(forKey: botID)
+        removeSourceBadges(forBotID: botID)
     }
 
     public func cancelAllStreams() {
@@ -198,22 +228,47 @@ public final class ThreadStore {
 
     // MARK: - In-Memory Ephemeral Source Badges (Zero Disk / Server Persistence)
 
+    public static let maxRetainedSourceBadges: Int = 64
+
     public func setSourceBadge(_ badge: EphemeralMessageSourceBadge, forClientMsgID clientMsgID: String) {
         guard !clientMsgID.isEmpty else { return }
         sourceBadgesByClientMsgID[clientMsgID] = badge
+        sourceBadgeClientOrder.removeAll { $0 == clientMsgID }
+        sourceBadgeClientOrder.append(clientMsgID)
+        evictOverflowSourceBadgesIfNeeded()
     }
 
     public func associateSourceBadge(clientMsgID: String, serverMessageID: String) {
         guard !clientMsgID.isEmpty, !serverMessageID.isEmpty else { return }
-        if let badge = sourceBadgesByClientMsgID[clientMsgID] {
+        if let badge = sourceBadgesByClientMsgID.removeValue(forKey: clientMsgID) {
+            sourceBadgeClientOrder.removeAll { $0 == clientMsgID }
             sourceBadgesByServerMsgID[serverMessageID] = badge
+            sourceBadgeServerOrder.removeAll { $0 == serverMessageID }
+            sourceBadgeServerOrder.append(serverMessageID)
+            evictOverflowSourceBadgesIfNeeded()
         }
     }
 
     public func removeSourceBadge(clientMsgID: String, serverMessageID: String? = nil) {
         sourceBadgesByClientMsgID.removeValue(forKey: clientMsgID)
+        sourceBadgeClientOrder.removeAll { $0 == clientMsgID }
         if let serverMessageID {
             sourceBadgesByServerMsgID.removeValue(forKey: serverMessageID)
+            sourceBadgeServerOrder.removeAll { $0 == serverMessageID }
+        }
+    }
+
+    public func removeSourceBadges(forBotID botID: String) {
+        guard !botID.isEmpty else { return }
+        let matchingClients = sourceBadgesByClientMsgID.compactMap { $0.value.botID == botID ? $0.key : nil }
+        for key in matchingClients {
+            sourceBadgesByClientMsgID.removeValue(forKey: key)
+            sourceBadgeClientOrder.removeAll { $0 == key }
+        }
+        let matchingServers = sourceBadgesByServerMsgID.compactMap { $0.value.botID == botID ? $0.key : nil }
+        for key in matchingServers {
+            sourceBadgesByServerMsgID.removeValue(forKey: key)
+            sourceBadgeServerOrder.removeAll { $0 == key }
         }
     }
 
@@ -232,6 +287,26 @@ public final class ThreadStore {
     public func clearAllSourceBadges() {
         sourceBadgesByClientMsgID.removeAll()
         sourceBadgesByServerMsgID.removeAll()
+        sourceBadgeClientOrder.removeAll()
+        sourceBadgeServerOrder.removeAll()
+    }
+
+    public var retainedSourceBadgeCountForTesting: Int {
+        sourceBadgesByClientMsgID.count + sourceBadgesByServerMsgID.count
+    }
+
+    private func evictOverflowSourceBadgesIfNeeded() {
+        while sourceBadgesByClientMsgID.count + sourceBadgesByServerMsgID.count > Self.maxRetainedSourceBadges {
+            if !sourceBadgeServerOrder.isEmpty {
+                let oldest = sourceBadgeServerOrder.removeFirst()
+                sourceBadgesByServerMsgID.removeValue(forKey: oldest)
+            } else if !sourceBadgeClientOrder.isEmpty {
+                let oldest = sourceBadgeClientOrder.removeFirst()
+                sourceBadgesByClientMsgID.removeValue(forKey: oldest)
+            } else {
+                break
+            }
+        }
     }
 
     public func markNeedsRefresh(botID: String) {

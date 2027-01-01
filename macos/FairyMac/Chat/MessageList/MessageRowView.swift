@@ -432,19 +432,20 @@ public final class MessageRowView: NSView {
                 addSubview(ub)
                 userBubbleView = ub
             }
-            ub.configure(message: msg, colorID: botColor)
+            ub.configure(message: msg, colorID: botColor, hasSourceBadge: sourceBadge != nil)
 
             if let badge = sourceBadge {
                 let badgeView: UserSourceBadgeView
                 if let existing = userSourceBadgeView {
                     badgeView = existing
                 } else {
-                    badgeView = UserSourceBadgeView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+                    badgeView = UserSourceBadgeView(l10n: session.languageCoordinator, frame: NSRect(x: 0, y: 0, width: 24, height: 24))
                     addSubview(badgeView)
                     userSourceBadgeView = badgeView
                 }
                 badgeView.configure(badge: badge)
             } else {
+                userSourceBadgeView?.dismissPreviewIfNeeded()
                 userSourceBadgeView?.removeFromSuperview()
                 userSourceBadgeView = nil
             }
@@ -638,7 +639,22 @@ public final class MessageRowView: NSView {
         ) {
             hoverBarFadeGeneration &+= 1
             let wasHidden = bar.isHidden || bar.alphaValue < 0.05
-            bar.frame = NSRect(origin: layout.origin, size: barSize)
+            var resolvedOrigin = layout.origin
+            // UI-P2-4: In narrow 360-420pt widths with a 24×24 source badge, avoid overlapping the badge.
+            if km.message.role == .user,
+               let badgeView = userSourceBadgeView,
+               let ub = userBubbleView,
+               resolvedOrigin.x + barSize.width > badgeView.frame.minX - 6
+            {
+                let alignedX = max(8, min(containerWidth - barSize.width - 8, ub.frame.maxX - barSize.width))
+                let belowY = ub.frame.maxY + 4
+                let aboveY = ub.frame.minY - barSize.height - 4
+                let fitsAbove = aboveY >= visibleInRow.minY + 4
+                let fitsBelow = belowY + barSize.height <= max(bounds.height, visibleInRow.maxY) - 4
+                let resolvedY = fitsAbove ? aboveY : (fitsBelow ? belowY : max(0, ub.frame.minY - barSize.height - 2))
+                resolvedOrigin = CGPoint(x: alignedX, y: resolvedY)
+            }
+            bar.frame = NSRect(origin: resolvedOrigin, size: barSize)
             bar.isHidden = false
             if wasHidden && shouldAnimate {
                 bar.alphaValue = 0
@@ -673,8 +689,10 @@ private final class UserBubbleMacView: NSView {
     private var quoteLabel: NSTextField?
     private var currentMessage: MessageDTO?
     private var colorID: BotAvatarColorID = .graphite
+    private var hasSourceBadge: Bool = false
     private var lastLayoutMessage: MessageDTO?
     private var lastLayoutColorID: BotAvatarColorID?
+    private var lastLayoutHasSourceBadge: Bool = false
     private var lastLayoutMaxWidth: CGFloat = 0
     private var lastLayoutLanguageRevision: UInt64 = UInt64.max
     private(set) var measuredSize: NSSize = NSSize(width: 80, height: 36)
@@ -705,9 +723,10 @@ private final class UserBubbleMacView: NSView {
         applyColors()
     }
 
-    func configure(message: MessageDTO, colorID: BotAvatarColorID) {
+    func configure(message: MessageDTO, colorID: BotAvatarColorID, hasSourceBadge: Bool = false) {
         self.currentMessage = message
         self.colorID = colorID
+        self.hasSourceBadge = hasSourceBadge
         applyColors()
     }
 
@@ -717,6 +736,7 @@ private final class UserBubbleMacView: NSView {
 
         if lastLayoutMessage == message,
            lastLayoutColorID == colorID,
+           lastLayoutHasSourceBadge == hasSourceBadge,
            lastLayoutLanguageRevision == l10n.revision,
            abs(lastLayoutMaxWidth - maxWidth) <= 0.5,
            textView != nil {
@@ -724,6 +744,7 @@ private final class UserBubbleMacView: NSView {
         }
         lastLayoutMessage = message
         lastLayoutColorID = colorID
+        lastLayoutHasSourceBadge = hasSourceBadge
         lastLayoutLanguageRevision = l10n.revision
         lastLayoutMaxWidth = maxWidth
 
@@ -771,9 +792,14 @@ private final class UserBubbleMacView: NSView {
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 3
-        let bodyText = message.content.isEmpty && !(message.attachments?.isEmpty ?? true)
-            ? l10n.localized("chat.attachment.placeholder")
-            : message.content
+        let bodyText: String
+        if message.content.isEmpty && !(message.attachments?.isEmpty ?? true) {
+            bodyText = l10n.localized("chat.attachment.placeholder")
+        } else if message.content.isEmpty && hasSourceBadge {
+            bodyText = l10n.localized("quickchat.v2.source.empty_caption")
+        } else {
+            bodyText = message.content
+        }
         let attr = NSAttributedString(
             string: bodyText,
             attributes: [
@@ -1132,14 +1158,18 @@ private struct ShimmerTailSwiftUIView: View {
 /// Pure AppKit `24×24pt r6` source context badge anchored `8pt` to the left of QuickChat user bubbles:
 /// - App element/window pick: Light `#FFFFFF` / Dark `#242424` card + `0.5pt hairlineSubtle` + soft shadow,
 ///   hosting an `18×18pt` real application icon centered inside.
-/// - Custom drag marquee: full-bleed `24×24pt r6` cropped region thumbnail + `0.5pt hairlineSubtle` border.
+/// - Custom drag marquee: full-bleed `24×24pt r6` aspect-fill center-cropped region thumbnail + `0.5pt hairlineSubtle` border.
+/// - Clicking opens a lightweight `NSPopover` previewing the attached screenshot and excerpt (UI-P1-5).
 @MainActor
 private final class UserSourceBadgeView: NSView {
+    private let l10n: LanguageCoordinator
     private let cardLayerView = NSView()
     private let imageView = NSImageView()
     private var currentBadge: EphemeralMessageSourceBadge?
+    private var previewPopover: NSPopover?
 
-    override init(frame frameRect: NSRect) {
+    init(l10n: LanguageCoordinator, frame frameRect: NSRect) {
+        self.l10n = l10n
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.masksToBounds = false
@@ -1189,13 +1219,24 @@ private final class UserSourceBadgeView: NSView {
         }
     }
 
+    override func mouseDown(with event: NSEvent) {
+        presentPreviewPopover()
+    }
+
+    func dismissPreviewIfNeeded() {
+        previewPopover?.performClose(nil)
+        previewPopover = nil
+    }
+
     func configure(badge: EphemeralMessageSourceBadge) {
         currentBadge = badge
         toolTip = badge.tooltipText
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(badge.tooltipText ?? l10n.localized("quickchat.v2.source.preview_title"))
 
         if badge.isCustomRegion, let data = badge.thumbnailPNGData, let thumb = NSImage(data: data) {
-            imageView.imageScaling = .scaleAxesIndependently
-            imageView.image = thumb
+            imageView.imageScaling = .scaleProportionallyUpOrDown
+            imageView.image = Self.aspectFillCenterCrop(thumb, targetSize: NSSize(width: 48, height: 48))
         } else {
             imageView.imageScaling = .scaleProportionallyUpOrDown
             if let bundleID = badge.bundleID, !bundleID.isEmpty,
@@ -1203,7 +1244,7 @@ private final class UserSourceBadgeView: NSView {
             {
                 imageView.image = NSWorkspace.shared.icon(forFile: url.path)
             } else if let data = badge.thumbnailPNGData, let thumb = NSImage(data: data) {
-                imageView.image = thumb
+                imageView.image = Self.aspectFillCenterCrop(thumb, targetSize: NSSize(width: 48, height: 48))
             } else {
                 let fallback = NSImage(systemSymbolName: "macwindow", accessibilityDescription: badge.appName)
                 fallback?.isTemplate = true
@@ -1212,6 +1253,22 @@ private final class UserSourceBadgeView: NSView {
         }
         applyAppearance()
         needsLayout = true
+    }
+
+    func presentPreviewPopover() {
+        guard let badge = currentBadge, window != nil else { return }
+        if let existing = previewPopover, existing.isShown {
+            existing.performClose(nil)
+            previewPopover = nil
+            return
+        }
+
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = !FairyAccessibility.shouldReduceMotion
+        popover.contentViewController = SourceBadgePreviewPopoverViewController(badge: badge, l10n: l10n)
+        popover.show(relativeTo: bounds, of: self, preferredEdge: .minY)
+        previewPopover = popover
     }
 
     private func applyAppearance() {
@@ -1228,5 +1285,105 @@ private final class UserSourceBadgeView: NSView {
             badgeShadow.shadowOffset = NSSize(width: 0, height: -1)
             self.shadow = badgeShadow
         }
+    }
+
+    static func aspectFillCenterCrop(_ image: NSImage, targetSize: NSSize) -> NSImage {
+        let src = image.size
+        guard src.width > 0, src.height > 0, targetSize.width > 0, targetSize.height > 0 else {
+            return image
+        }
+        let targetAspect = targetSize.width / targetSize.height
+        let srcAspect = src.width / src.height
+        let cropRect: NSRect
+        if srcAspect > targetAspect {
+            let cropW = src.height * targetAspect
+            cropRect = NSRect(x: (src.width - cropW) * 0.5, y: 0, width: cropW, height: src.height)
+        } else {
+            let cropH = src.width / targetAspect
+            cropRect = NSRect(x: 0, y: (src.height - cropH) * 0.5, width: src.width, height: cropH)
+        }
+
+        let output = NSImage(size: targetSize)
+        output.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: NSRect(origin: .zero, size: targetSize), from: cropRect, operation: .copy, fraction: 1.0)
+        output.unlockFocus()
+        return output
+    }
+}
+
+@MainActor
+private final class SourceBadgePreviewPopoverViewController: NSViewController {
+    private let badge: EphemeralMessageSourceBadge
+    private let l10n: LanguageCoordinator
+
+    init(badge: EphemeralMessageSourceBadge, l10n: LanguageCoordinator) {
+        self.badge = badge
+        self.l10n = l10n
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let width: CGFloat = 280
+        let pad: CGFloat = 12
+        let innerW = width - pad * 2
+        let container = FlippedNSView(frame: NSRect(x: 0, y: 0, width: width, height: 120))
+        container.wantsLayer = true
+
+        var cursorY: CGFloat = pad
+
+        let titleText = badge.appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? (badge.appName ?? "")
+            : l10n.localized("quickchat.v2.source.preview_title")
+        let titleLabel = NSTextField(labelWithString: titleText)
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = FairyTheme.inkPrimaryNS
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.frame = NSRect(x: pad, y: cursorY, width: innerW, height: 18)
+        container.addSubview(titleLabel)
+        cursorY += 22
+
+        if let previewData = badge.previewImageData ?? badge.thumbnailPNGData,
+           let previewImage = NSImage(data: previewData),
+           previewImage.size.width > 0, previewImage.size.height > 0
+        {
+            let aspect = previewImage.size.height / previewImage.size.width
+            let imgH = min(168, max(64, ceil(innerW * aspect)))
+            let imgView = NSImageView(frame: NSRect(x: pad, y: cursorY, width: innerW, height: imgH))
+            imgView.image = previewImage
+            imgView.imageScaling = .scaleProportionallyUpOrDown
+            imgView.wantsLayer = true
+            imgView.layer?.cornerRadius = 8
+            imgView.layer?.cornerCurve = .continuous
+            imgView.layer?.masksToBounds = true
+            imgView.layer?.borderWidth = FairyTheme.hairlineWidth
+            imgView.layer?.borderColor = FairyTheme.hairlineSubtleNS.cgColor
+            container.addSubview(imgView)
+            cursorY += imgH + 8
+        }
+
+        let excerptText = (badge.fullExcerpt ?? badge.snippet)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !excerptText.isEmpty {
+            let excerptLabel = NSTextField(wrappingLabelWithString: excerptText)
+            excerptLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+            excerptLabel.textColor = FairyTheme.inkSecondaryNS
+            excerptLabel.maximumNumberOfLines = 6
+            excerptLabel.lineBreakMode = .byTruncatingTail
+            let fit = excerptLabel.sizeThatFits(NSSize(width: innerW, height: 120))
+            let h = min(110, max(16, ceil(fit.height)))
+            excerptLabel.frame = NSRect(x: pad, y: cursorY, width: innerW, height: h)
+            container.addSubview(excerptLabel)
+            cursorY += h + 6
+        }
+
+        let totalH = max(56, cursorY + pad - 4)
+        container.frame = NSRect(x: 0, y: 0, width: width, height: totalH)
+        self.preferredContentSize = NSSize(width: width, height: totalH)
+        self.view = container
     }
 }

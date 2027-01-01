@@ -18,6 +18,9 @@ public enum QuickChatFloatingLayout: Sendable {
     public static let capsuleSingleLineRadius: CGFloat = 26
     public static let capsuleMultiLineRadius: CGFloat = 20
     public static let capsuleAnchorGap: CGFloat = 10
+    /// Minimum vertical gap when anchoring below a locked rect carrying the `28×28pt` bottom-edge docked sprite
+    /// (`14pt` half-sprite overhang + `8pt` visual clearance = `22pt`, zero overlap: UI-P0-1).
+    public static let capsuleBelowDockedAvatarGap: CGFloat = 22
     public static let screenSafeMargin: CGFloat = 16
 
     public static let miniChatDefaultSize = CGSize(width: 420, height: 540)
@@ -56,9 +59,9 @@ public enum QuickChatFloatingLayout: Sendable {
 
         if coversNearlyFullScreen {
             rawY = visibleFrame.minY + 72
-        } else if picked.minY - capsuleAnchorGap - h >= effectiveSafe.minY {
-            // Prefer 10pt below the selection
-            rawY = picked.minY - capsuleAnchorGap - h
+        } else if picked.minY - capsuleBelowDockedAvatarGap - h >= effectiveSafe.minY {
+            // Prefer 22pt below the locked selection (14pt docked sprite half-overhang + 8pt clear gap: UI-P0-1)
+            rawY = picked.minY - capsuleBelowDockedAvatarGap - h
         } else if picked.maxY + capsuleAnchorGap + h <= effectiveSafe.maxY {
             // Flip 10pt above the selection
             rawY = picked.maxY + capsuleAnchorGap
@@ -173,12 +176,13 @@ public final class QuickChatCapsuleView: NSView {
     private var isContextHovered: Bool = false
 
     private let textScrollView = NSScrollView()
-    private let sendButton = NSButton(frame: .zero)
+    private let sendButton = QuickChatCircularSendButton(frame: .zero)
 
     private var contextDisplay: QuickChatCapsuleContextDisplay?
     private var hasReadyScreenshot: Bool = false
     private var isSubmitting: Bool = false
     private var isSendHovered: Bool = false
+    private var isSendPressed: Bool = false
     private var botDisplayName: String = "Fairy"
     private let l10n: LanguageCoordinator
     private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
@@ -301,14 +305,14 @@ public final class QuickChatCapsuleView: NSView {
         if let ctx = context {
             contextSlotView.toolTip = ctx.tooltipText
             if ctx.isCustomRegion, let thumb = ctx.thumbnailImage {
-                contextImageView.imageScaling = .scaleAxesIndependently
-                contextImageView.image = thumb
+                contextImageView.imageScaling = .scaleProportionallyUpOrDown
+                contextImageView.image = Self.aspectFillCenterCrop(thumb, targetSize: NSSize(width: 60, height: 60))
             } else if let icon = ctx.appIcon {
                 contextImageView.imageScaling = .scaleProportionallyUpOrDown
                 contextImageView.image = icon
             } else if let thumb = ctx.thumbnailImage {
-                contextImageView.imageScaling = .scaleAxesIndependently
-                contextImageView.image = thumb
+                contextImageView.imageScaling = .scaleProportionallyUpOrDown
+                contextImageView.image = Self.aspectFillCenterCrop(thumb, targetSize: NSSize(width: 60, height: 60))
             } else {
                 let sym = NSImage(
                     systemSymbolName: ctx.isProtected ? "lock.shield.fill" : "macwindow",
@@ -341,11 +345,43 @@ public final class QuickChatCapsuleView: NSView {
                 captureNoticeText: ctx.captureNoticeText
             )
             if ctx.isCustomRegion || ctx.appIcon == nil {
-                contextImageView.imageScaling = .scaleAxesIndependently
-                contextImageView.image = thumbnail
+                contextImageView.imageScaling = .scaleProportionallyUpOrDown
+                contextImageView.image = Self.aspectFillCenterCrop(thumbnail, targetSize: NSSize(width: 60, height: 60))
             }
         }
         updateSendButtonAppearance()
+    }
+
+    /// Forwards a Stage 1 direct-type `NSEvent` into `FairyComposerTextView`'s native macOS IMK input pipeline
+    /// so Latin and CJK IME composition (e.g. Pinyin) compose cleanly without hard-committing the first letter (UI-P1-1).
+    public func forwardKeyEventToInput(_ event: NSEvent) {
+        focusInput()
+        textView.interpretKeyEvents([event])
+        updateSendButtonAppearance()
+    }
+
+    private static func aspectFillCenterCrop(_ image: NSImage, targetSize: NSSize) -> NSImage {
+        let src = image.size
+        guard src.width > 0, src.height > 0, targetSize.width > 0, targetSize.height > 0 else {
+            return image
+        }
+        let targetAspect = targetSize.width / targetSize.height
+        let srcAspect = src.width / src.height
+        let cropRect: NSRect
+        if srcAspect > targetAspect {
+            let cropW = src.height * targetAspect
+            cropRect = NSRect(x: (src.width - cropW) * 0.5, y: 0, width: cropW, height: src.height)
+        } else {
+            let cropH = src.width / targetAspect
+            cropRect = NSRect(x: 0, y: (src.height - cropH) * 0.5, width: src.width, height: cropH)
+        }
+
+        let output = NSImage(size: targetSize)
+        output.lockFocus()
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: NSRect(origin: .zero, size: targetSize), from: cropRect, operation: .copy, fraction: 1.0)
+        output.unlockFocus()
+        return output
     }
 
     public func setSubmitting(_ submitting: Bool) {
@@ -518,11 +554,22 @@ public final class QuickChatCapsuleView: NSView {
 
         // Right 32×32 circular monochrome send button (strictly zero voice/waveform buttons)
         sendButton.isBordered = false
+        (sendButton.cell as? NSButtonCell)?.imageDimsWhenDisabled = false
         sendButton.wantsLayer = true
         sendButton.layer?.cornerRadius = 16
         sendButton.layer?.cornerCurve = .continuous
         sendButton.target = self
         sendButton.action = #selector(handleSendTapped)
+        sendButton.onHoverChanged = { [weak self] hovered in
+            guard let self else { return }
+            self.isSendHovered = hovered
+            self.updateSendButtonAppearance()
+        }
+        sendButton.onPressedChanged = { [weak self] pressed in
+            guard let self else { return }
+            self.isSendPressed = pressed
+            self.updateSendButtonAppearance()
+        }
         let arrowConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
         let arrowImg = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: l10n.localized("quickchat.action.send"))?
             .withSymbolConfiguration(arrowConfig)
@@ -562,8 +609,7 @@ public final class QuickChatCapsuleView: NSView {
 
     private var canSubmit: Bool {
         guard !isSubmitting else { return false }
-        let hasText = !textView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        return hasText || hasReadyScreenshot
+        return !textView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func updateSendButtonAppearance() {
@@ -571,11 +617,18 @@ public final class QuickChatCapsuleView: NSView {
         sendButton.isEnabled = enabled
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if enabled {
-                sendButton.layer?.backgroundColor = FairyTheme.accentPrimaryNS.cgColor
                 sendButton.contentTintColor = FairyTheme.accentTextNS
+                sendButton.layer?.backgroundColor = (
+                    isSendPressed
+                        ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.76)
+                        : (isSendHovered
+                            ? FairyTheme.accentPrimaryNS.withAlphaComponent(0.86)
+                            : FairyTheme.accentPrimaryNS)
+                ).cgColor
             } else {
-                sendButton.layer?.backgroundColor = FairyTheme.inkFillHoverNS.cgColor
-                sendButton.contentTintColor = FairyTheme.inkMutedNS.withAlphaComponent(0.65)
+                // UI-P1-2: Strict WCAG AA disabled monochrome tokens (identical to ComposerContainerView).
+                sendButton.layer?.backgroundColor = FairyTheme.disabledButtonBackgroundNS.cgColor
+                sendButton.contentTintColor = FairyTheme.disabledButtonForegroundNS
             }
         }
     }
@@ -599,6 +652,61 @@ public final class QuickChatCapsuleView: NSView {
     }
 }
 
+/// Circular monochrome send button for Stage 2 capsule with live hover and `Pressed 0.95` micro-scale (UI-P1-2).
+@MainActor
+private final class QuickChatCircularSendButton: NSButton {
+    var onHoverChanged: ((Bool) -> Void)?
+    var onPressedChanged: ((Bool) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChanged?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        onPressedChanged?(true)
+        applyPressScale(pressed: true)
+        super.mouseDown(with: event)
+        onPressedChanged?(false)
+        applyPressScale(pressed: false)
+    }
+
+    private func applyPressScale(pressed: Bool) {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        if pressed {
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+            t = CATransform3DScale(t, 0.95, 0.95, 1.0)
+            t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+            layer.transform = t
+        } else {
+            layer.transform = CATransform3DIdentity
+        }
+    }
+}
+
 // MARK: - Stage 3 Reusable Circular Liquid Glass Button (`32×32pt`)
 
 @MainActor
@@ -614,6 +722,10 @@ internal final class QuickChatGlassCircleButton: NSView {
     private var isPressed: Bool = false
     private var hoverTrackingArea: NSTrackingArea?
     private let diameter: CGFloat
+    private let symbolName: String
+    private let pointSize: CGFloat
+    private let weight: NSFont.Weight
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     init(
         symbolName: String,
@@ -623,6 +735,9 @@ internal final class QuickChatGlassCircleButton: NSView {
         diameter: CGFloat = 32
     ) {
         self.diameter = diameter
+        self.symbolName = symbolName
+        self.pointSize = pointSize
+        self.weight = weight
         super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
         wantsLayer = true
         layer?.cornerRadius = diameter * 0.5
@@ -666,16 +781,38 @@ internal final class QuickChatGlassCircleButton: NSView {
         stateOverlay.autoresizingMask = [.width, .height]
         solidBackdrop.addSubview(stateOverlay)
 
+        iconView.imageScaling = .scaleNone
+        iconView.autoresizingMask = [.width, .height]
+        stateOverlay.addSubview(iconView)
+        updateAccessibilityLabel(accessibilityLabel)
+
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyAppearance()
+            }
+        }
+
+        applyAppearance()
+    }
+
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    func updateAccessibilityLabel(_ accessibilityLabel: String) {
+        toolTip = accessibilityLabel
+        setAccessibilityLabel(accessibilityLabel)
         let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
         let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityLabel)?
             .withSymbolConfiguration(config)
         img?.isTemplate = true
         iconView.image = img
-        iconView.imageScaling = .scaleNone
-        iconView.autoresizingMask = [.width, .height]
-        stateOverlay.addSubview(iconView)
-
-        applyAppearance()
     }
 
     @available(*, unavailable)
@@ -729,9 +866,11 @@ internal final class QuickChatGlassCircleButton: NSView {
     override func mouseDown(with event: NSEvent) {
         isPressed = true
         applyAppearance()
+        applyPressScale(pressed: true)
         guard let window else {
             isPressed = false
             applyAppearance()
+            applyPressScale(pressed: false)
             onTapped?()
             return
         }
@@ -743,8 +882,22 @@ internal final class QuickChatGlassCircleButton: NSView {
         }
         isPressed = false
         applyAppearance()
+        applyPressScale(pressed: false)
         if inside {
             onTapped?()
+        }
+    }
+
+    private func applyPressScale(pressed: Bool) {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        if pressed {
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+            t = CATransform3DScale(t, 0.95, 0.95, 1.0)
+            t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+            layer.transform = t
+        } else {
+            layer.transform = CATransform3DIdentity
         }
     }
 
@@ -801,12 +954,387 @@ internal final class QuickChatGlassCircleButton: NSView {
     }
 }
 
-// MARK: - Stage 3 Floating Top Drag Region & Soft Edge Fade
+// MARK: - Stage 3 Pure AppKit Liquid Glass Bot Switcher Capsule (`34pt r17`, `chevron.down`)
+
+/// Pure AppKit `34pt r17` Liquid Glass Bot Switcher capsule for Stage 3's top bar.
+/// Uses native `NSImageView` (`22×22pt` `@2x` static 3D avatar) + `NSTextField` (`13.5pt Semibold`) + `chevron.down`
+/// directly inside `NSGlassEffectView.contentView` — eliminating `NSHostingView` sub-rasterization softness
+/// and vertical seam artifacts while supporting live Reduce Transparency and Light↔Dark updates (UI-P2-4).
+@MainActor
+internal final class QuickChatBotSwitcherCapsuleView: NSView {
+    var onTapped: (() -> Void)?
+
+    private let solidBackdrop = NSView()
+    private let effectView = NSVisualEffectView()
+    private var glassEffectView: NSView?
+    private let stateOverlay = NSView()
+    private let avatarView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "Fairy")
+    private let chevronView = NSImageView()
+
+    private var currentBot: BotDTO?
+    private var currentFallbackTitle: String = "Fairy"
+    private var cachedWidth: CGFloat = 118
+    private var isHovered: Bool = false
+    private var isPressed: Bool = false
+    private var hoverTrackingArea: NSTrackingArea?
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: cachedWidth, height: 34)
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 17
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = false
+
+        solidBackdrop.wantsLayer = true
+        solidBackdrop.layer?.cornerRadius = 17
+        solidBackdrop.layer?.cornerCurve = .continuous
+        solidBackdrop.layer?.masksToBounds = true
+        solidBackdrop.autoresizingMask = [.width, .height]
+        addSubview(solidBackdrop)
+
+        effectView.material = .hudWindow
+        effectView.blendingMode = .withinWindow
+        effectView.state = .active
+        effectView.wantsLayer = true
+        effectView.layer?.cornerRadius = 17
+        effectView.layer?.cornerCurve = .continuous
+        effectView.layer?.masksToBounds = true
+        effectView.autoresizingMask = [.width, .height]
+        solidBackdrop.addSubview(effectView)
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = 17
+            glass.style = .regular
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            glass.autoresizingMask = [.width, .height]
+            solidBackdrop.addSubview(glass)
+            self.glassEffectView = glass
+        }
+
+        stateOverlay.wantsLayer = true
+        stateOverlay.layer?.cornerRadius = 17
+        stateOverlay.layer?.cornerCurve = .continuous
+        stateOverlay.layer?.masksToBounds = true
+        stateOverlay.autoresizingMask = [.width, .height]
+        solidBackdrop.addSubview(stateOverlay)
+
+        avatarView.imageScaling = .scaleProportionallyUpOrDown
+        avatarView.wantsLayer = true
+        stateOverlay.addSubview(avatarView)
+
+        titleLabel.isEditable = false
+        titleLabel.isSelectable = false
+        titleLabel.isBordered = false
+        titleLabel.drawsBackground = false
+        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.usesSingleLineMode = true
+        stateOverlay.addSubview(titleLabel)
+
+        let chevConfig = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
+        let chevImg = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+            .withSymbolConfiguration(chevConfig)
+        chevImg?.isTemplate = true
+        chevronView.image = chevImg
+        chevronView.imageScaling = .scaleNone
+        stateOverlay.addSubview(chevronView)
+
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyChrome()
+            }
+        }
+
+        applyChrome()
+    }
+
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        solidBackdrop.frame = bounds
+        effectView.frame = solidBackdrop.bounds
+        glassEffectView?.frame = solidBackdrop.bounds
+        if let glass = glassEffectView, !glass.isHidden {
+            stateOverlay.frame = glass.bounds
+        } else {
+            stateOverlay.frame = solidBackdrop.bounds
+        }
+
+        let w = stateOverlay.bounds.width
+        let h = stateOverlay.bounds.height
+        let padLeading: CGFloat = currentBot != nil ? 8 : 12
+        let padTrailing: CGFloat = 11
+        let avatarSize: CGFloat = 22
+        let chevronW: CGFloat = 12
+        let spacing: CGFloat = 7
+
+        var textX = padLeading
+        if currentBot != nil {
+            avatarView.isHidden = false
+            avatarView.frame = NSRect(
+                x: padLeading,
+                y: floor((h - avatarSize) * 0.5),
+                width: avatarSize,
+                height: avatarSize
+            )
+            textX = padLeading + avatarSize + spacing
+        } else {
+            avatarView.isHidden = true
+        }
+
+        let chevX = max(textX + 16, w - padTrailing - chevronW)
+        chevronView.frame = NSRect(x: chevX, y: floor((h - 14) * 0.5), width: chevronW, height: 14)
+
+        let textW = max(12, chevX - 5 - textX)
+        let textH: CGFloat = 18
+        titleLabel.frame = NSRect(
+            x: textX,
+            y: floor((h - textH) * 0.5),
+            width: textW,
+            height: textH
+        )
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = hoverTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAvatarImage()
+        applyChrome()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        applyChrome()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        applyChrome()
+    }
+
+    func resetHoverState() {
+        if isHovered || isPressed {
+            isHovered = false
+            isPressed = false
+            applyChrome()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        applyChrome()
+        applyPressScale(pressed: true)
+        guard let window else {
+            isPressed = false
+            applyChrome()
+            applyPressScale(pressed: false)
+            onTapped?()
+            return
+        }
+        var inside = true
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            let local = convert(next.locationInWindow, from: nil)
+            inside = bounds.contains(local)
+            if next.type == .leftMouseUp { break }
+        }
+        isPressed = false
+        applyPressScale(pressed: false)
+        if !inside {
+            isHovered = false
+        }
+        applyChrome()
+        if inside {
+            onTapped?()
+        }
+    }
+
+    func configure(bot: BotDTO?, fallbackTitle: String) {
+        currentBot = bot
+        currentFallbackTitle = fallbackTitle
+        let title = bot?.name ?? fallbackTitle
+        titleLabel.stringValue = title
+
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13.5, weight: .semibold)]
+        let measuredTextW = ceil((title as NSString).boundingRect(
+            with: NSSize(width: 400, height: 34),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: attrs
+        ).width)
+        let leadingAndAvatar: CGFloat = bot != nil ? (8 + 22 + 7) : 12
+        let trailingAndChevron: CGFloat = 5 + 12 + 11 + 4
+        cachedWidth = min(320, max(108, ceil(leadingAndAvatar + measuredTextW + trailingAndChevron)))
+
+        refreshAvatarImage()
+        applyChrome()
+        needsLayout = true
+    }
+
+    private func refreshAvatarImage() {
+        guard let bot = currentBot else {
+            avatarView.image = nil
+            return
+        }
+        let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+        let scale = max(2.0, window?.backingScaleFactor ?? 2.0)
+        avatarView.image = BotAvatarMacStaticCache.shared.image(
+            shape: bot.normalizedShape,
+            color: bot.normalizedColor,
+            mode: isDark ? .dark : .light,
+            dipSize: 22,
+            displayScale: scale
+        )
+    }
+
+    private func applyPressScale(pressed: Bool) {
+        guard !FairyAccessibility.shouldReduceMotion, let layer else { return }
+        if pressed {
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+            t = CATransform3DScale(t, 0.97, 0.97, 1.0)
+            t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+            layer.transform = t
+        } else {
+            layer.transform = CATransform3DIdentity
+        }
+    }
+
+    func applyChrome() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let reduceTrans = FairyAccessibility.shouldReduceTransparency
+            let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+
+            titleLabel.textColor = FairyTheme.inkPrimaryNS
+            chevronView.contentTintColor = (isHovered || isPressed)
+                ? FairyTheme.inkSecondaryNS
+                : FairyTheme.inkMutedNS.withAlphaComponent(0.75)
+
+            let overlayColor: NSColor
+            if isPressed {
+                overlayColor = FairyTheme.inkFillPressedNS
+            } else if isHovered {
+                overlayColor = FairyTheme.inkFillHoverNS
+            } else {
+                overlayColor = .clear
+            }
+            stateOverlay.layer?.backgroundColor = overlayColor.cgColor
+
+            if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
+                effectView.isHidden = true
+                effectView.state = .inactive
+                glass.isHidden = false
+                glass.cornerRadius = 17
+                glass.tintColor = nil
+                if glass.contentView !== stateOverlay {
+                    stateOverlay.removeFromSuperview()
+                    glass.contentView = stateOverlay
+                }
+                solidBackdrop.layer?.backgroundColor = NSColor.clear.cgColor
+                solidBackdrop.layer?.borderWidth = 0
+                solidBackdrop.layer?.borderColor = nil
+                self.shadow = nil
+            } else {
+                if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView {
+                    if glass.contentView === stateOverlay {
+                        glass.contentView = nil
+                    }
+                    glass.isHidden = true
+                }
+                if stateOverlay.superview !== solidBackdrop {
+                    solidBackdrop.addSubview(stateOverlay)
+                }
+                effectView.isHidden = reduceTrans
+                effectView.state = reduceTrans ? .inactive : .active
+                solidBackdrop.layer?.backgroundColor = reduceTrans
+                    ? FairyTheme.surfaceElevatedNS.cgColor
+                    : FairyTheme.surfaceElevatedNS.withAlphaComponent(0.92).cgColor
+                solidBackdrop.layer?.borderWidth = FairyTheme.hairlineWidth
+                solidBackdrop.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
+
+                let shadow = NSShadow()
+                shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.24 : 0.08)
+                shadow.shadowBlurRadius = isDark ? 12 : 10
+                shadow.shadowOffset = NSSize(width: 0, height: -2)
+                self.shadow = shadow
+            }
+        }
+    }
+}
+
+// MARK: - Stage 3 Floating Top Drag Region, Native Soft Scroll Edge & Fallback Fade
+
+@MainActor
+private final class QuickChatPassThroughEdgeAccessoryView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@available(macOS 26.0, *)
+@MainActor
+private final class QuickChatTopScrollEdgeAccessoryViewController: NSSplitViewItemAccessoryViewController {
+    override func loadView() {
+        let v = QuickChatPassThroughEdgeAccessoryView(
+            frame: NSRect(x: 0, y: 0, width: 420, height: QuickChatFloatingLayout.miniChatTopChromeHeight)
+        )
+        v.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            v.heightAnchor.constraint(equalToConstant: QuickChatFloatingLayout.miniChatTopChromeHeight),
+        ])
+        self.view = v
+    }
+}
 
 @MainActor
 private final class QuickChatMiniTopDragView: NSView {
+    var onScrollWheel: ((NSEvent) -> Void)?
+
     override func mouseDown(with event: NSEvent) {
         window?.performDrag(with: event)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // R1-P2-6: Forward trackpad/wheel scrolling across the transparent top drag strip to MessageScrollController.
+        if let onScrollWheel {
+            onScrollWheel(event)
+        } else {
+            super.scrollWheel(with: event)
+        }
     }
 }
 
@@ -863,12 +1391,14 @@ private final class QuickChatMiniTopFadeView: NSView {
 private final class QuickChatRepickContextBannerView: NSView {
     var onClear: (() -> Void)?
 
+    private let l10n: LanguageCoordinator
     private let barLayerView = NSView()
     private let iconView = NSImageView()
     private let labelField = NSTextField(labelWithString: "")
     private let clearButton = NSButton(frame: .zero)
 
-    override init(frame frameRect: NSRect) {
+    init(l10n: LanguageCoordinator, frame frameRect: NSRect = .zero) {
+        self.l10n = l10n
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.cornerRadius = 10
@@ -895,16 +1425,23 @@ private final class QuickChatRepickContextBannerView: NSView {
         addSubview(labelField)
 
         clearButton.isBordered = false
-        let xCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
-        let xImg = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Clear")?
-            .withSymbolConfiguration(xCfg)
-        xImg?.isTemplate = true
-        clearButton.image = xImg
         clearButton.target = self
         clearButton.action = #selector(handleClear)
         addSubview(clearButton)
 
+        refreshLocalization()
         applyAppearance()
+    }
+
+    func refreshLocalization() {
+        let clearTitle = l10n.localized("quickchat.v2.action.clear")
+        let xCfg = NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)
+        let xImg = NSImage(systemSymbolName: "xmark", accessibilityDescription: clearTitle)?
+            .withSymbolConfiguration(xCfg)
+        xImg?.isTemplate = true
+        clearButton.image = xImg
+        clearButton.toolTip = clearTitle
+        clearButton.setAccessibilityLabel(clearTitle)
     }
 
     @available(*, unavailable)
@@ -929,6 +1466,7 @@ private final class QuickChatRepickContextBannerView: NSView {
     func configure(context: QuickChatCapsuleContextDisplay) {
         iconView.image = context.isCustomRegion ? (context.thumbnailImage ?? context.appIcon) : (context.appIcon ?? context.thumbnailImage)
         labelField.stringValue = context.tooltipText
+        refreshLocalization()
         applyAppearance()
     }
 
@@ -949,7 +1487,14 @@ private final class QuickChatRepickContextBannerView: NSView {
 
 @MainActor
 private final class QuickChatFlippedCanvasView: NSView {
+    var onEffectiveAppearanceChanged: (() -> Void)?
+
     override var isFlipped: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChanged?()
+    }
 }
 
 // MARK: - Stage 3 Pure AppKit Floating Mini Chat View Controller
@@ -979,24 +1524,34 @@ public final class QuickChatMiniChatViewController: NSViewController {
     public private(set) var activeBotID: String?
 
     private let canvasRoot = QuickChatFlippedCanvasView(frame: NSRect(x: 0, y: 0, width: 420, height: 540))
+    private var splitEdgeHost: NSSplitViewController?
     private let topDragStrip = QuickChatMiniTopDragView()
     private let topFadeView = QuickChatMiniTopFadeView()
     private let closeButton: QuickChatGlassCircleButton
-    private let botCapsuleView = FloatingBotCapsuleView()
+    private let botCapsuleView = QuickChatBotSwitcherCapsuleView()
     private let repickButton: QuickChatGlassCircleButton
     private let openInMainButton: QuickChatGlassCircleButton
-    private let repickBanner = QuickChatRepickContextBannerView()
+    private let repickBanner: QuickChatRepickContextBannerView
 
     private var hasPendingRepickContext: Bool = false
     private var lastAppliedRevision: UInt64 = UInt64.max
     private var lastAppliedBotID: String?
-    private var isObservingThread: Bool = false
+    private var lastAppliedLanguageRevision: UInt64 = UInt64.max
+    private var observationGeneration: UInt64 = 0
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
 
     // Internal test hooks
     var closeButtonForTesting: NSView { closeButton }
     var botCapsuleViewForTesting: NSView { botCapsuleView }
     var repickButtonForTesting: NSView { repickButton }
     var openInMainButtonForTesting: NSView { openInMainButton }
+    var topFadeViewForTesting: NSView { topFadeView }
+    var usesNativeSoftScrollEdgeForTesting: Bool {
+        if #available(macOS 26.0, *), splitEdgeHost != nil {
+            return true
+        }
+        return false
+    }
 
     public init(session: AppSessionController, workspaceStore: WorkspaceStore) {
         self.session = session
@@ -1005,8 +1560,9 @@ public final class QuickChatMiniChatViewController: NSViewController {
             session: session,
             threadStore: workspaceStore.threadStore
         )
-        self.composerView = ComposerContainerView(session: session)
+        self.composerView = ComposerContainerView(session: session, isCompact: true)
         let l10n = session.languageCoordinator
+        self.repickBanner = QuickChatRepickContextBannerView(l10n: l10n)
         self.closeButton = QuickChatGlassCircleButton(
             symbolName: "xmark",
             pointSize: 13,
@@ -1031,6 +1587,12 @@ public final class QuickChatMiniChatViewController: NSViewController {
         super.init(nibName: nil, bundle: nil)
     }
 
+    deinit {
+        if let observer = accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
@@ -1043,14 +1605,40 @@ public final class QuickChatMiniChatViewController: NSViewController {
         canvasRoot.layer?.masksToBounds = true
         canvasRoot.layer?.borderWidth = FairyTheme.hairlineWidth
         canvasRoot.autoresizingMask = [.width, .height]
+        canvasRoot.onEffectiveAppearanceChanged = { [weak self] in
+            self?.applyCanvasAppearance()
+        }
         self.view = canvasRoot
 
-        addChild(messageScrollController)
-        messageScrollController.view.frame = canvasRoot.bounds
-        messageScrollController.view.autoresizingMask = [.width, .height]
-        canvasRoot.addSubview(messageScrollController.view)
+        // UI-P1-3: On macOS 26+, wrap MessageScrollController in a single-item NSSplitViewController
+        // with native top-aligned soft scroll edge effect accessory (matching MainSplitViewController).
+        if #available(macOS 26.0, *) {
+            let splitHost = NSSplitViewController()
+            let item = NSSplitViewItem(viewController: messageScrollController)
+            item.canCollapse = false
+            let topEdgeAccessory = QuickChatTopScrollEdgeAccessoryViewController()
+            topEdgeAccessory.automaticallyAppliesContentInsets = false
+            if #available(macOS 26.1, *) {
+                topEdgeAccessory.preferredScrollEdgeEffectStyle = .soft
+            }
+            item.addTopAlignedAccessoryViewController(topEdgeAccessory)
+            splitHost.addSplitViewItem(item)
+            addChild(splitHost)
+            splitHost.view.frame = canvasRoot.bounds
+            splitHost.view.autoresizingMask = [.width, .height]
+            canvasRoot.addSubview(splitHost.view)
+            self.splitEdgeHost = splitHost
+        } else {
+            addChild(messageScrollController)
+            messageScrollController.view.frame = canvasRoot.bounds
+            messageScrollController.view.autoresizingMask = [.width, .height]
+            canvasRoot.addSubview(messageScrollController.view)
+        }
 
         canvasRoot.addSubview(topFadeView)
+        topDragStrip.onScrollWheel = { [weak self] event in
+            self?.messageScrollController.view.scrollWheel(with: event)
+        }
         canvasRoot.addSubview(topDragStrip)
 
         closeButton.onTapped = { [weak self] in
@@ -1084,8 +1672,18 @@ public final class QuickChatMiniChatViewController: NSViewController {
         wireComposerCallbacks()
         canvasRoot.addSubview(composerView)
 
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.applyCanvasAppearance()
+            }
+        }
+
         applyCanvasAppearance()
-        startObservingActiveThread()
+        restartObservingActiveThread()
     }
 
     public override func viewDidLayout() {
@@ -1100,6 +1698,10 @@ public final class QuickChatMiniChatViewController: NSViewController {
         if botChanged {
             lastAppliedRevision = UInt64.max
             lastAppliedBotID = nil
+            // R1-P0-4: Always rebind @Observable thread tracking when activeBotID is first set or switched!
+            restartObservingActiveThread()
+        } else if observationGeneration == 0 {
+            restartObservingActiveThread()
         }
         syncFromThread(resetScrollToBottom: botChanged, isSwitchingBot: botChanged)
         if let resolvedID {
@@ -1110,14 +1712,16 @@ public final class QuickChatMiniChatViewController: NSViewController {
         }
     }
 
-    public func setPendingRepickContext(_ context: QuickChatCapsuleContextDisplay?) {
+    public func setPendingRepickContext(_ context: QuickChatCapsuleContextDisplay?, hasReadyScreenshot: Bool = false) {
         if let context {
             hasPendingRepickContext = true
             repickBanner.configure(context: context)
             repickBanner.isHidden = false
+            composerView.hasExternalPendingContext = hasReadyScreenshot && !context.isProtected
         } else {
             hasPendingRepickContext = false
             repickBanner.isHidden = true
+            composerView.hasExternalPendingContext = false
         }
         layoutSubviews()
     }
@@ -1143,11 +1747,25 @@ public final class QuickChatMiniChatViewController: NSViewController {
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
             canvasRoot.layer?.backgroundColor = FairyTheme.surfaceCanvasNS.cgColor
             canvasRoot.layer?.borderColor = FairyTheme.hairlineSubtleNS.cgColor
-            topFadeView.updateColors()
+            if #available(macOS 26.0, *), splitEdgeHost != nil, !FairyAccessibility.shouldReduceTransparency {
+                topFadeView.isHidden = true
+            } else {
+                topFadeView.isHidden = false
+                topFadeView.updateColors()
+            }
         }
     }
 
     public func syncFromThread(resetScrollToBottom: Bool = false, isSwitchingBot: Bool = false) {
+        let l10n = session.languageCoordinator
+        if lastAppliedLanguageRevision != l10n.revision {
+            lastAppliedLanguageRevision = l10n.revision
+            closeButton.updateAccessibilityLabel(l10n.localized("quickchat.v2.action.close"))
+            repickButton.updateAccessibilityLabel(l10n.localized("quickchat.v2.action.repick_screen"))
+            openInMainButton.updateAccessibilityLabel(l10n.localized("quickchat.action.open_in_main"))
+            repickBanner.refreshLocalization()
+        }
+
         let bot = activeBotID.flatMap { workspaceStore.bot(for: $0) }
             ?? workspaceStore.selectedBot
             ?? workspaceStore.bots.first
@@ -1205,7 +1823,11 @@ public final class QuickChatMiniChatViewController: NSViewController {
         let w = bounds.width
         let h = bounds.height
 
-        messageScrollController.view.frame = bounds
+        if let splitHost = splitEdgeHost {
+            splitHost.view.frame = bounds
+        } else {
+            messageScrollController.view.frame = bounds
+        }
         topFadeView.frame = NSRect(x: 0, y: 0, width: w, height: QuickChatFloatingLayout.miniChatTopChromeHeight + 8)
         topDragStrip.frame = NSRect(x: 0, y: 0, width: w, height: QuickChatFloatingLayout.miniChatTopChromeHeight)
 
@@ -1223,12 +1845,18 @@ public final class QuickChatMiniChatViewController: NSViewController {
         openInMainButton.frame = NSRect(x: openX, y: circleY, width: circleSize, height: circleSize)
         repickButton.frame = NSRect(x: repickX, y: circleY, width: circleSize, height: circleSize)
 
+        // UI-P0-2: Respect asymmetric left (44pt) vs right (84pt) top-bar geometry and clamp strictly inside
+        // [closeButton.maxX + 8, repickButton.minX - 8] across 360-640pt widths (zero collision!).
+        let minCapsuleX = closeButton.frame.maxX + 8
+        let maxCapsuleRight = repickX - 8
+        let availableCenterW = max(100, maxCapsuleRight - minCapsuleX)
         let capsuleSize = botCapsuleView.intrinsicContentSize
-        let availableCenterW = max(100, repickX - (sideMargin + circleSize) - 16)
         let capsuleW = min(capsuleSize.width, availableCenterW)
         let capsuleH: CGFloat = 34
+        let centeredX = floor((w - capsuleW) * 0.5)
+        let clampedX = min(max(minCapsuleX, centeredX), max(minCapsuleX, maxCapsuleRight - capsuleW))
         botCapsuleView.frame = NSRect(
-            x: floor((w - capsuleW) * 0.5),
+            x: clampedX,
             y: floor(centerY - capsuleH * 0.5),
             width: capsuleW,
             height: capsuleH
@@ -1252,31 +1880,92 @@ public final class QuickChatMiniChatViewController: NSViewController {
     }
 
     private func wireMessageCallbacks() {
-        messageScrollController.callbacks.onQuoteMessage = { [weak self] msg in
-            guard let self, let botID = self.activeBotID else { return }
-            let thread = self.workspaceStore.threadStore.state(for: botID)
-            thread.quotedMessage = msg
-            thread.bumpVersion()
-            self.syncFromThread()
-            self.focusComposer()
-        }
-        messageScrollController.callbacks.onRetryTurnGroup = { [weak self] msgID in
-            guard let self, let botID = self.activeBotID else { return }
-            Task { @MainActor [weak self] in
-                await self?.workspaceStore.threadStore.retryTurnGroup(botID: botID, messageID: msgID)
-            }
-        }
-        messageScrollController.callbacks.onRequestLoadOlder = { [weak self] in
-            guard let self, let botID = self.activeBotID else { return }
-            self.messageScrollController.capturePrependAnchor()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let loaded = await self.workspaceStore.threadStore.loadOlderMessages(botID: botID)
-                if loaded == 0 {
-                    self.messageScrollController.cancelPendingPrependIfNeeded()
+        // R1-P0-5 / UI-P1-7: Wire 100% of MessageRowCallbacks 1:1 with ChatSplitPaneController.
+        messageScrollController.callbacks = MessageRowCallbacks(
+            onQuoteMessage: { [weak self] msg in
+                guard let self, let botID = self.activeBotID else { return }
+                let thread = self.workspaceStore.threadStore.state(for: botID)
+                thread.quotedMessage = msg
+                thread.bumpVersion()
+                self.syncFromThread()
+                self.focusComposer()
+            },
+            onRetryTurnGroup: { [weak self] msgID in
+                guard let self, let botID = self.activeBotID else { return }
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.retryTurnGroup(botID: botID, messageID: msgID)
+                }
+            },
+            onSubmitQuestion: { [weak self] questionID, answers in
+                guard let self, let botID = self.activeBotID else { return }
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.submitQuestionAnswer(
+                        botID: botID,
+                        questionID: questionID,
+                        answers: answers
+                    )
+                }
+            },
+            onSkipQuestion: { [weak self] questionID in
+                guard let self, let botID = self.activeBotID else { return }
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.skipQuestion(botID: botID, questionID: questionID)
+                }
+            },
+            onApproveTool: { [weak self] approvalID, remember in
+                guard let self, let botID = self.activeBotID else { return }
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.approveToolApproval(
+                        botID: botID,
+                        approvalID: approvalID,
+                        rememberForTurn: remember
+                    )
+                }
+            },
+            onCancelTool: { [weak self] approvalID in
+                guard let self, let botID = self.activeBotID else { return }
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.cancelToolApproval(botID: botID, approvalID: approvalID)
+                }
+            },
+            onStopTool: { [weak self] approvalID in
+                guard let self, let botID = self.activeBotID else { return }
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.stopToolApproval(botID: botID, approvalID: approvalID)
+                }
+            },
+            onResumeBrowserHandoff: { [weak self] handoffID in
+                guard let self, let botID = self.activeBotID else { return }
+                let epoch = self.workspaceStore.threadStore.state(for: botID).ledger.browserHandoff(id: handoffID)?.sessionEpoch
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.resumeBrowserHandoff(
+                        botID: botID,
+                        handoffID: handoffID,
+                        sessionEpoch: epoch
+                    )
+                }
+            },
+            onCancelBrowserHandoff: { [weak self] handoffID in
+                guard let self, let botID = self.activeBotID else { return }
+                Task { @MainActor [weak self] in
+                    await self?.workspaceStore.threadStore.cancelBrowserHandoff(botID: botID, handoffID: handoffID)
+                }
+            },
+            onOpenBrowserWindow: { [weak self] in
+                self?.workspaceStore.threadStore.onOpenBrowserWindow?()
+            },
+            onRequestLoadOlder: { [weak self] in
+                guard let self, let botID = self.activeBotID else { return }
+                self.messageScrollController.capturePrependAnchor()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let loaded = await self.workspaceStore.threadStore.loadOlderMessages(botID: botID)
+                    if loaded == 0 {
+                        self.messageScrollController.cancelPendingPrependIfNeeded()
+                    }
                 }
             }
-        }
+        )
     }
 
     private func wireComposerCallbacks() {
@@ -1341,8 +2030,10 @@ public final class QuickChatMiniChatViewController: NSViewController {
         }
 
         onMenuTrackingChanged?(true)
-        let origin = NSPoint(x: 0, y: botCapsuleView.bounds.height + 4)
+        // R1-P1-9: botCapsuleView is non-flipped (y = 0 at bottom), so y = -4 opens the menu cleanly BELOW the pill.
+        let origin = NSPoint(x: 0, y: -4)
         menu.popUp(positioning: nil, at: origin, in: botCapsuleView)
+        botCapsuleView.resetHoverState()
         onMenuTrackingChanged?(false)
     }
 
@@ -1352,27 +2043,28 @@ public final class QuickChatMiniChatViewController: NSViewController {
         onBotSelected?(botID)
     }
 
-    private func startObservingActiveThread() {
-        guard !isObservingThread else { return }
-        isObservingThread = true
-        observeLoop()
+    private func restartObservingActiveThread() {
+        observationGeneration &+= 1
+        observeLoop(generation: observationGeneration)
     }
 
-    private func observeLoop() {
+    private func observeLoop(generation: UInt64) {
+        guard observationGeneration == generation else { return }
         withObservationTracking {
             if let botID = activeBotID {
                 let thread = workspaceStore.threadStore.state(for: botID)
                 _ = thread.revision
                 _ = thread.isStreaming
+                _ = thread.quotedMessage?.id
                 _ = thread.pendingAttachments.count
             }
             _ = workspaceStore.bots.count
             _ = session.languageCoordinator.revision
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.observationGeneration == generation else { return }
                 self.syncFromThread(resetScrollToBottom: false, isSwitchingBot: false)
-                self.observeLoop()
+                self.observeLoop(generation: generation)
             }
         }
     }
@@ -1460,6 +2152,7 @@ public final class QuickChatFloatingPanelController: NSObject, NSWindowDelegate 
 
     private var anchoredVisibleFrame: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
     private var lastMiniChatSize: CGSize = QuickChatFloatingLayout.miniChatDefaultSize
+    private var fadeGeneration: UInt64 = 0
 
     public init(session: AppSessionController, workspaceStore: WorkspaceStore) {
         let initialRect = NSRect(x: 0, y: 0, width: QuickChatFloatingLayout.capsuleDefaultWidth, height: QuickChatFloatingLayout.capsuleSingleLineHeight)
@@ -1484,8 +2177,10 @@ public final class QuickChatFloatingPanelController: NSObject, NSWindowDelegate 
         botName: String,
         context: QuickChatCapsuleContextDisplay?,
         hasReadyScreenshot: Bool,
-        initialText: String
+        initialText: String,
+        triggeringKeyEvent: NSEvent? = nil
     ) {
+        fadeGeneration &+= 1
         anchoredVisibleFrame = visibleFrame
         mode = .capsule
 
@@ -1506,14 +2201,18 @@ public final class QuickChatFloatingPanelController: NSObject, NSWindowDelegate 
             botName: botName,
             context: context,
             hasReadyScreenshot: hasReadyScreenshot,
-            initialText: initialText
+            initialText: triggeringKeyEvent == nil ? initialText : ""
         )
         panel.contentView = capsuleView
         panel.setFrame(targetFrame, display: true)
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
         panel.makeKey()
-        capsuleView.focusInput()
+        if let keyEvent = triggeringKeyEvent {
+            capsuleView.forwardKeyEventToInput(keyEvent)
+        } else {
+            capsuleView.focusInput()
+        }
     }
 
     public func morphToMiniChat(
@@ -1521,6 +2220,7 @@ public final class QuickChatFloatingPanelController: NSObject, NSWindowDelegate 
         in visibleFrame: CGRect? = nil,
         animated: Bool = true
     ) {
+        fadeGeneration &+= 1
         let effectiveVisible = visibleFrame ?? anchoredVisibleFrame
         anchoredVisibleFrame = effectiveVisible
         mode = .miniChat
@@ -1557,21 +2257,56 @@ public final class QuickChatFloatingPanelController: NSObject, NSWindowDelegate 
     }
 
     public func temporarilyHideForRepick() {
+        fadeGeneration &+= 1
         panel.orderOut(nil)
     }
 
-    public func restoreMiniChatAfterRepick(pendingContext: QuickChatCapsuleContextDisplay?) {
+    public func restoreMiniChatAfterRepick(pendingContext: QuickChatCapsuleContextDisplay?, hasReadyScreenshot: Bool = false) {
+        fadeGeneration &+= 1
         mode = .miniChat
-        miniChatController.setPendingRepickContext(pendingContext)
+        miniChatController.setPendingRepickContext(pendingContext, hasReadyScreenshot: hasReadyScreenshot)
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
         panel.makeKey()
         miniChatController.focusComposer()
     }
 
+    /// Performs a genuine `0.12s` `alphaValue: 1 -> 0` fade-out before ordering out the floating panel (UI-P1-4).
+    /// Immediately cancelled if `presentCapsule` / `morphToMiniChat` / `hideImmediately` is called mid-fade.
+    public func fadeOutAndHide(
+        duration: TimeInterval = 0.12,
+        onComplete: (@MainActor () -> Void)? = nil
+    ) {
+        fadeGeneration &+= 1
+        let gen = fadeGeneration
+        mode = .hidden
+
+        guard panel.isVisible, duration > 0 else {
+            panel.orderOut(nil)
+            panel.alphaValue = 1.0
+            onComplete?()
+            return
+        }
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = duration
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = 0.0
+        } completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.fadeGeneration == gen else { return }
+                self.panel.orderOut(nil)
+                self.panel.alphaValue = 1.0
+                onComplete?()
+            }
+        }
+    }
+
     public func hideImmediately() {
+        fadeGeneration &+= 1
         mode = .hidden
         panel.orderOut(nil)
+        panel.alphaValue = 1.0
     }
 
     /// Screen center of the best Bot avatar anchor for Stage 4 fly-back.

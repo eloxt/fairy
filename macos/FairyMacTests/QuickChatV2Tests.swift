@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import FairyCore
 import Foundation
+import os
 import XCTest
 @testable import Fairy
 
@@ -44,18 +45,44 @@ final class QuickChatV2Tests: XCTestCase {
     private final class CountingAXReader: QuickChatAXElementAtPositionReading, @unchecked Sendable {
         private let lock = NSLock()
         private let chainProvider: @Sendable (pid_t, CGPoint) -> [QuickChatAXNodeSnapshot]
+        private let windowTitleProvider: (@Sendable (pid_t, CGRect) -> String?)?
         private var _callCount: Int = 0
+        private var _titleCallCount: Int = 0
 
         var callCount: Int { lock.withLock { _callCount } }
+        var titleCallCount: Int { lock.withLock { _titleCallCount } }
 
-        init(chainProvider: @escaping @Sendable (pid_t, CGPoint) -> [QuickChatAXNodeSnapshot]) {
+        init(
+            chainProvider: @escaping @Sendable (pid_t, CGPoint) -> [QuickChatAXNodeSnapshot],
+            windowTitleProvider: (@Sendable (pid_t, CGRect) -> String?)? = nil
+        ) {
             self.chainProvider = chainProvider
+            self.windowTitleProvider = windowTitleProvider
         }
 
         func readElementChain(pid: pid_t, cgPoint: CGPoint, timeout: Float, maxDepth: Int) -> [QuickChatAXNodeSnapshot] {
             lock.withLock { _callCount += 1 }
             return chainProvider(pid, cgPoint)
         }
+
+        func readWindowTitle(pid: pid_t, cgBounds: CGRect, timeout: Float) -> String? {
+            lock.withLock { _titleCallCount += 1 }
+            return windowTitleProvider?(pid, cgBounds)
+        }
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        pollNanoseconds: UInt64 = 10_000_000,
+        _ condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: pollNanoseconds)
+        }
+        return condition()
     }
 
     private static func makeSolidCGImage(width: Int = 120, height: Int = 80, r: CGFloat = 0.28, g: CGFloat = 0.30, b: CGFloat = 0.34) -> CGImage {
@@ -77,6 +104,7 @@ final class QuickChatV2Tests: XCTestCase {
     @MainActor
     private func makeFixture(
         screenFrame: CGRect = CGRect(x: 0, y: 0, width: 1440, height: 900),
+        extraBots: [BotDTO] = [],
         probeEngine: QuickChatElementProbeEngine? = nil,
         screenCaptureService: ScreenCaptureService? = nil,
         isAXTrusted: @escaping @Sendable () -> Bool = { true },
@@ -136,7 +164,7 @@ final class QuickChatV2Tests: XCTestCase {
             )
         )
         let botsBody = try FairyJSON.encoder.encode(
-            APIResponse(data: ListBotsResponse(bots: [bot, secondBot]), error: nil)
+            APIResponse(data: ListBotsResponse(bots: [bot, secondBot] + extraBots), error: nil)
         )
         let sectionsBody = try FairyJSON.encoder.encode(
             APIResponse(data: ListBotSectionsResponse(sections: []), error: nil)
@@ -619,9 +647,9 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertNotNil(coordinator.activeSelection)
         XCTAssertTrue(coordinator.activeSelection?.isCustomRegion == true)
 
-        // Wait briefly for async region capture (must succeed despite allowScreenCapture == false!)
-        try await Task.sleep(nanoseconds: 120_000_000)
-        XCTAssertNotNil(coordinator.capturedScreenshot, "User-initiated Stage 1 pick must capture even when AI tool allowScreenCapture == false")
+        // Wait deterministically for async region capture (must succeed despite allowScreenCapture == false!)
+        let capturedReady = await waitUntil(timeoutSeconds: 2.0) { coordinator.capturedScreenshot != nil }
+        XCTAssertTrue(capturedReady, "User-initiated Stage 1 pick must capture even when AI tool allowScreenCapture == false")
 
         // 4. Submit Stage 2 -> morphs into Stage 3 persistent mini chat + wipes ephemeral memory + indexes source badge
         await coordinator.submitStage2Draft("Summarize this", animated: false)
@@ -653,8 +681,8 @@ final class QuickChatV2Tests: XCTestCase {
         coordinator.cancelAndFlyBack(reduceMotionOverride: true)
         XCTAssertEqual(coordinator.stage, .flyingBackToStatusBar)
         XCTAssertTrue(coordinator.flyBackAnimator.lastFlightUsedReduceMotion)
-        try await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(coordinator.stage, .hidden)
+        let returnedHidden = await waitUntil(timeoutSeconds: 2.0) { coordinator.stage == .hidden && pulseCount >= 1 }
+        XCTAssertTrue(returnedHidden)
         XCTAssertGreaterThanOrEqual(pulseCount, 1)
     }
 
@@ -666,6 +694,8 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertEqual(QuickChatPickerGeometry.directTypeEscapeSeed(characters: " ", keyCode: 49, modifierFlags: []), "")
         XCTAssertEqual(QuickChatPickerGeometry.directTypeEscapeSeed(characters: "\r", keyCode: 36, modifierFlags: []), "")
         XCTAssertNil(QuickChatPickerGeometry.directTypeEscapeSeed(characters: "c", keyCode: 8, modifierFlags: [.command]))
+        XCTAssertNil(QuickChatPickerGeometry.directTypeEscapeSeed(characters: " ", keyCode: 49, modifierFlags: [.option]), "Option+Space must not trigger direct-type escape")
+        XCTAssertNil(QuickChatPickerGeometry.directTypeEscapeSeed(characters: "a", keyCode: 0, modifierFlags: [.option]))
         XCTAssertNil(QuickChatPickerGeometry.directTypeEscapeSeed(characters: "\u{1B}", keyCode: 53, modifierFlags: []))
         XCTAssertNil(QuickChatPickerGeometry.directTypeEscapeSeed(characters: nil, keyCode: 123, modifierFlags: []))
     }
@@ -760,32 +790,42 @@ final class QuickChatV2Tests: XCTestCase {
 
         // Off-screen / notch-hidden rect above top of screen rejected
         XCTAssertNil(StatusBarController.validatedStatusAnchorRect(CGRect(x: 1320, y: 920, width: 28, height: 22), screenFrames: screens))
+        // Mid-screen non-menubar rect rejected (R1-P2-5)
+        XCTAssertNil(StatusBarController.validatedStatusAnchorRect(CGRect(x: 700, y: 400, width: 28, height: 22), screenFrames: screens))
 
-        // Fallback picks top-right menu zone of the screen containing startPoint
+        // Fallback picks top-right menu zone of the screen containing startPoint (visibleFrame.maxX - 36, frame.maxY - 12: UI-P2-2)
         let fallbackOnSecondary = StatusBarController.resolvedFlyBackTargetPoint(
             anchorRect: nil,
             from: CGPoint(x: 2000, y: 500),
             screenFrames: screens
         )
-        XCTAssertEqual(fallbackOnSecondary, CGPoint(x: secondary.maxX - 96, y: secondary.maxY - 12))
+        XCTAssertEqual(fallbackOnSecondary, CGPoint(x: secondary.maxX - 36, y: secondary.maxY - 12))
+        XCTAssertEqual(QuickChatFlyBackTrajectory.spriteSize, 36.0)
 
-        // Quadratic Bézier trajectory sanity
+        // Quadratic Bézier trajectory sanity & cross-screen topLimit (R1-P2-3)
         let p0 = CGPoint(x: 400, y: 350)
         let p2 = CGPoint(x: 1334, y: 887)
         let p1 = QuickChatFlyBackTrajectory.controlPoint(from: p0, to: p2, screenTopLimit: 900)
         XCTAssertEqual(QuickChatFlyBackTrajectory.point(at: 0, p0: p0, p1: p1, p2: p2), p0)
         XCTAssertEqual(QuickChatFlyBackTrajectory.point(at: 1, p0: p0, p1: p1, p2: p2), p2)
         XCTAssertLessThanOrEqual(p1.y, 892, "Control point must stay below screen top limit")
+        let crossScreenTopLimit = QuickChatFlyBackTrajectory.resolvedScreenTopLimit(
+            from: CGPoint(x: 400, y: 350),
+            to: CGPoint(x: 2800, y: 1068),
+            screenFrames: screens
+        )
+        XCTAssertEqual(crossScreenTopLimit, 1080, "Cross-screen top limit must take max maxY across start/target displays")
         let dur = QuickChatFlyBackTrajectory.duration(from: p0, to: p2)
         XCTAssertGreaterThanOrEqual(dur, 0.28)
         XCTAssertLessThanOrEqual(dur, 0.34)
     }
 
-    // MARK: - 8. L10n Symmetry Check (`en` / `zh-Hans`)
+    // MARK: - 8. L10n Symmetry Check (`en` / `zh-Hans`) & Zero-Han Guard in `en`
 
     @MainActor
     func test08_QuickChatV2LocalizationKeysAre100PercentSymmetric() throws {
         let keys = [
+            "quickchat.v2.action.clear",
             "quickchat.v2.action.close",
             "quickchat.v2.action.repick_screen",
             "quickchat.v2.action.switch_bot",
@@ -797,6 +837,8 @@ final class QuickChatV2Tests: XCTestCase {
             "quickchat.v2.picker.protected_target",
             "quickchat.v2.picker.protected_window",
             "quickchat.v2.picker.screen_region",
+            "quickchat.v2.source.empty_caption",
+            "quickchat.v2.source.preview_title",
         ]
 
         let suite = "com.eloxt.fairy.tests.qcv2.l10n.\(UUID().uuidString)"
@@ -809,6 +851,8 @@ final class QuickChatV2Tests: XCTestCase {
             let en = l10n.localized(key)
             XCTAssertNotEqual(en, key, "Missing English translation for \(key)")
             XCTAssertFalse(en.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            let hasHanInEN = en.range(of: "\\p{Han}", options: .regularExpression) != nil
+            XCTAssertFalse(hasHanInEN, "English localization for \(key) leaked CJK/Han characters: \(en)")
 
             l10n.setPreference(.zhCN)
             let zh = l10n.localized(key)
@@ -973,66 +1017,76 @@ final class QuickChatV2Tests: XCTestCase {
             try renderOffscreenView(stage1Host, appearance: mode.appearance, to: dirURL.appendingPathComponent("stage1-picker-\(mode.suffix).png"))
             stage1Win.orderOut(nil)
 
-            // Stage 2: Native Liquid Glass Single-Line Input Capsule + locked highlight + docked 3D avatar
-            let stage2Host = NSView(frame: NSRect(x: 0, y: 0, width: 560, height: 260))
-            stage2Host.wantsLayer = true
-            stage2Host.appearance = mode.appearance
-            stage2Host.layer?.backgroundColor = mode.bgColor.cgColor
-
-            let stage2Mock = NSTextField(wrappingLabelWithString: "• Server-side auto-upgrade now supports asynchronous background execution with live progress queries and automatic rollback.")
-            stage2Mock.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-            stage2Mock.textColor = mode.avatarMode == .dark ? NSColor(white: 0.84, alpha: 1) : NSColor(white: 0.18, alpha: 1)
-            stage2Mock.frame = NSRect(x: 88, y: 138, width: 384, height: 54)
-            stage2Host.addSubview(stage2Mock)
-
-            let lockedCanvas = QuickChatPickerCanvasView(frame: stage2Host.bounds)
-            lockedCanvas.appearance = mode.appearance
-            lockedCanvas.setAvatarImage(avatarImg)
-            let lockedRect = CGRect(x: 76, y: 130, width: 408, height: 74)
-            lockedCanvas.updateHighlight(localRect: lockedRect, isProtected: false, animated: false)
-            let dockedFrame = QuickChatPickerGeometry.dockedAvatarFrame(forLockedRect: lockedRect, inScreenFrame: stage2Host.bounds)
-            lockedCanvas.updateCursorAvatar(localFrame: dockedFrame, visible: true)
-            stage2Host.addSubview(lockedCanvas)
-
-            let capsule = QuickChatCapsuleView(l10n: session.languageCoordinator, frame: NSRect(x: 80, y: 42, width: 400, height: 52))
-            capsule.appearance = mode.appearance
-            capsule.configure(
-                botName: bot.name,
-                context: QuickChatCapsuleContextDisplay(
-                    appIcon: mailIcon,
-                    appName: "Mail",
-                    snippet: "Server-side auto-upgrade…",
-                    isCustomRegion: false
-                ),
-                hasReadyScreenshot: true,
-                initialText: ""
+            // Stage 2: Real QuickChatFloatingLayout.capsuleFrame placement (empty disabled state + active state)
+            let stage2Visible = CGRect(x: 0, y: 0, width: 560, height: 280)
+            let lockedRect = CGRect(x: 76, y: 156, width: 408, height: 78)
+            let realCapsuleFrame = QuickChatFloatingLayout.capsuleFrame(
+                anchoredTo: lockedRect,
+                size: CGSize(width: 400, height: QuickChatFloatingLayout.capsuleSingleLineHeight),
+                in: stage2Visible
             )
-            stage2Host.addSubview(capsule)
+            let dockedFrame = QuickChatPickerGeometry.dockedAvatarFrame(forLockedRect: lockedRect, inScreenFrame: stage2Visible)
+            XCTAssertFalse(realCapsuleFrame.intersects(dockedFrame), "Stage 2 visual proof must use real capsuleFrame with 0 overlap")
+            XCTAssertGreaterThanOrEqual(dockedFrame.minY - realCapsuleFrame.maxY, 8.0)
 
-            let stage2Win = NSWindow(
-                contentRect: NSRect(x: -3200, y: 200, width: 560, height: 260),
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            stage2Win.isReleasedWhenClosed = false
-            stage2Win.isOpaque = false
-            stage2Win.backgroundColor = .clear
-            stage2Win.appearance = mode.appearance
-            stage2Win.contentView = stage2Host
-            stage2Win.orderBack(nil)
-            stage2Host.layoutSubtreeIfNeeded()
-            try await Task.sleep(nanoseconds: 60_000_000)
-            try renderOffscreenView(stage2Host, appearance: mode.appearance, to: dirURL.appendingPathComponent("stage2-capsule-\(mode.suffix).png"))
-            stage2Win.orderOut(nil)
+            for (shotName, draftText) in [("stage2-capsule-\(mode.suffix).png", ""), ("stage2-capsule-active-\(mode.suffix).png", "Summarize rollout risks and rollback steps")] {
+                let stage2Host = NSView(frame: stage2Visible)
+                stage2Host.wantsLayer = true
+                stage2Host.appearance = mode.appearance
+                stage2Host.layer?.backgroundColor = mode.bgColor.cgColor
 
-            // Stage 3: Floating 420×540 Mini Chat Window with Top Glass Chrome + 24pt Source Badge + Composer
+                let stage2Mock = NSTextField(wrappingLabelWithString: "• Server-side auto-upgrade now supports asynchronous background execution with live progress queries and automatic rollback.")
+                stage2Mock.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+                stage2Mock.textColor = mode.avatarMode == .dark ? NSColor(white: 0.84, alpha: 1) : NSColor(white: 0.18, alpha: 1)
+                stage2Mock.frame = NSRect(x: 88, y: 164, width: 384, height: 56)
+                stage2Host.addSubview(stage2Mock)
+
+                let lockedCanvas = QuickChatPickerCanvasView(frame: stage2Host.bounds)
+                lockedCanvas.appearance = mode.appearance
+                lockedCanvas.setAvatarImage(avatarImg)
+                lockedCanvas.updateHighlight(localRect: lockedRect, isProtected: false, animated: false)
+                lockedCanvas.updateCursorAvatar(localFrame: dockedFrame, visible: true)
+                stage2Host.addSubview(lockedCanvas)
+
+                let capsule = QuickChatCapsuleView(l10n: session.languageCoordinator, frame: realCapsuleFrame)
+                capsule.appearance = mode.appearance
+                capsule.configure(
+                    botName: bot.name,
+                    context: QuickChatCapsuleContextDisplay(
+                        appIcon: mailIcon,
+                        appName: "Mail",
+                        snippet: "Server-side auto-upgrade…",
+                        isCustomRegion: false
+                    ),
+                    hasReadyScreenshot: true,
+                    initialText: draftText
+                )
+                stage2Host.addSubview(capsule)
+
+                let stage2Win = NSWindow(
+                    contentRect: NSRect(x: -3200, y: 200, width: stage2Visible.width, height: stage2Visible.height),
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                stage2Win.isReleasedWhenClosed = false
+                stage2Win.isOpaque = false
+                stage2Win.backgroundColor = .clear
+                stage2Win.appearance = mode.appearance
+                stage2Win.contentView = stage2Host
+                stage2Win.orderBack(nil)
+                stage2Host.layoutSubtreeIfNeeded()
+                try await Task.sleep(nanoseconds: 60_000_000)
+                try renderOffscreenView(stage2Host, appearance: mode.appearance, to: dirURL.appendingPathComponent(shotName))
+                stage2Win.orderOut(nil)
+            }
+
+            // Stage 3: Floating 420×540 Mini Chat Window with Crisp Top Glass Chrome + 24pt Source Badge + Compact Composer
             let miniVC = QuickChatMiniChatViewController(session: session, workspaceStore: workspace)
             miniVC.loadViewIfNeeded()
             miniVC.view.appearance = mode.appearance
             miniVC.view.frame = NSRect(x: 0, y: 0, width: 420, height: 540)
             miniVC.setActiveBot(id: bot.id)
-            miniVC.applyCanvasAppearance()
             miniVC.view.layoutSubtreeIfNeeded()
 
             let stage3Win = NSWindow(
@@ -1052,7 +1106,766 @@ final class QuickChatV2Tests: XCTestCase {
             miniVC.view.layoutSubtreeIfNeeded()
             try renderOffscreenView(miniVC.view, appearance: mode.appearance, to: dirURL.appendingPathComponent("stage3-minichat-\(mode.suffix).png"))
             stage3Win.orderOut(nil)
+
+            // Stage 3 Narrow 360pt + Long Bot Name (UI-P0-2 zero collision visual proof)
+            let longBot = BotDTO(
+                id: "bot-qcv2-long",
+                userID: "u-qcv2-1",
+                name: "Autonomous Enterprise Research Assistant",
+                avatarIcon: "prism",
+                avatarColor: "graphite",
+                createdAt: now,
+                updatedAt: now
+            )
+            let (longCoord, longSession, longWorkspace, _, _, longSuite) = try await makeFixture(extraBots: [longBot])
+            defer {
+                longCoord.dismissImmediately()
+                UserDefaults(suiteName: longSuite)?.removePersistentDomain(forName: longSuite)
+            }
+            let longThread = longWorkspace.threadStore.state(for: longBot.id)
+            longWorkspace.threadStore.setSourceBadge(
+                EphemeralMessageSourceBadge(
+                    botID: longBot.id,
+                    bundleID: "com.apple.mail",
+                    appName: "Mail",
+                    snippet: "Server-side auto-upgrade now supports async execution"
+                ),
+                forClientMsgID: "cid-proof-1"
+            )
+            longWorkspace.threadStore.associateSourceBadge(clientMsgID: "cid-proof-1", serverMessageID: "narrow-msg-proof-u1")
+            let longTicket = longThread.ledger.issueFetchTicket()
+            longThread.ledger.applySnapshot(messages.map {
+                MessageDTO(
+                    id: "narrow-\($0.id)",
+                    botID: longBot.id,
+                    userID: $0.userID,
+                    seq: $0.seq,
+                    clientMsgID: $0.clientMsgID,
+                    role: $0.role,
+                    content: $0.content,
+                    status: $0.status,
+                    createdAt: $0.createdAt,
+                    updatedAt: $0.updatedAt
+                )
+            }, ticket: longTicket, hasMoreBefore: false)
+            longThread.hasLoadedInitial = true
+            longThread.bumpVersion()
+
+            let narrowVC = QuickChatMiniChatViewController(session: longSession, workspaceStore: longWorkspace)
+            narrowVC.loadViewIfNeeded()
+            narrowVC.view.appearance = mode.appearance
+            narrowVC.view.frame = NSRect(x: 0, y: 0, width: 360, height: 480)
+            narrowVC.setActiveBot(id: longBot.id)
+            let narrowWin = NSWindow(
+                contentRect: NSRect(x: -3200, y: 200, width: 360, height: 480),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            narrowWin.isReleasedWhenClosed = false
+            narrowWin.isOpaque = false
+            narrowWin.backgroundColor = .clear
+            narrowWin.appearance = mode.appearance
+            narrowWin.contentView = narrowVC.view
+            narrowWin.orderBack(nil)
+            narrowVC.syncFromThread(resetScrollToBottom: true)
+            try await Task.sleep(nanoseconds: 100_000_000)
+            narrowVC.view.layoutSubtreeIfNeeded()
+            try renderOffscreenView(narrowVC.view, appearance: mode.appearance, to: dirURL.appendingPathComponent("stage3-minichat-narrow360-\(mode.suffix).png"))
+            narrowWin.orderOut(nil)
         }
+
+        // Stage 3 Live Light <-> Dark Hot-Switch Proof on ONE SINGLE QuickChatMiniChatViewController instance (UI-P0-3)
+        let hotVC = QuickChatMiniChatViewController(session: session, workspaceStore: workspace)
+        hotVC.loadViewIfNeeded()
+        hotVC.view.frame = NSRect(x: 0, y: 0, width: 420, height: 540)
+        hotVC.setActiveBot(id: bot.id)
+        let hotWin = NSWindow(
+            contentRect: NSRect(x: -3200, y: 200, width: 420, height: 540),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        hotWin.isReleasedWhenClosed = false
+        hotWin.isOpaque = false
+        hotWin.backgroundColor = .clear
+        hotWin.appearance = NSAppearance(named: .darkAqua)!
+        hotWin.contentView = hotVC.view
+        hotWin.orderBack(nil)
+        hotVC.syncFromThread(resetScrollToBottom: true)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        // Hot-switch Dark -> Light WITHOUT manually calling applyCanvasAppearance()!
+        let lightApp = NSAppearance(named: .aqua)!
+        hotWin.appearance = lightApp
+        hotVC.view.appearance = lightApp
+        try await Task.sleep(nanoseconds: 80_000_000)
+        try renderOffscreenView(hotVC.view, appearance: lightApp, to: dirURL.appendingPathComponent("stage3-minichat-hotswitch-light.png"))
+
+        // Hot-switch Light -> Dark on the EXACT same instance!
+        let darkApp = NSAppearance(named: .darkAqua)!
+        hotWin.appearance = darkApp
+        hotVC.view.appearance = darkApp
+        try await Task.sleep(nanoseconds: 80_000_000)
+        try renderOffscreenView(hotVC.view, appearance: darkApp, to: dirURL.appendingPathComponent("stage3-minichat-hotswitch-dark.png"))
+        hotWin.orderOut(nil)
+    }
+
+    // MARK: - 10. R2 Security Circuit Breakers (R1-P0-1, R1-P0-2, R1-P0-3, R1-P1-2, R1-P1-3)
+
+    @MainActor
+    func test10_R2SecurityCircuitBreakersPrivateWindowSubtreeHighLayerUnresolvedTranslucentAndAXTitle() async throws {
+        let primaryH: CGFloat = 900
+
+        // R1-P0-1: Private browsing window single-click MUST return kind == .protected & isProtected == true
+        let safariPrivate = QuickChatWindowCandidate(
+            windowID: 610,
+            ownerPID: 6100,
+            bundleID: "com.apple.Safari",
+            appName: "Safari",
+            windowTitle: "Banking — Private Browsing",
+            cgBounds: CGRect(x: 100, y: 100, width: 800, height: 600)
+        )
+        let axPrivateReader = CountingAXReader { _, _ in
+            XCTFail("Private browsing window must fail closed BEFORE AX IPC!")
+            return []
+        }
+        let privateEngine = QuickChatElementProbeEngine(
+            windowListProvider: StaticWindowListProvider(windows: [safariPrivate]),
+            axReader: axPrivateReader,
+            isAXTrusted: { true },
+            ownPID: 99999
+        )
+        let privateResult = privateEngine.probeSync(atAppKitPoint: CGPoint(x: 300, y: 650), primaryScreenHeight: primaryH)
+        XCTAssertEqual(privateResult?.kind, .protected)
+        XCTAssertEqual(privateResult?.isProtected, true)
+        XCTAssertEqual(privateResult?.privateBrowsingRedacted, true)
+        XCTAssertEqual(axPrivateReader.callCount, 0)
+
+        // Secondary defense in QuickChatCoordinator: privateBrowsingRedacted blocks capture & outbound context
+        final class CaptureFlag: @unchecked Sendable {
+            let lock = NSLock()
+            var called = false
+        }
+        let capFlag = CaptureFlag()
+        let fakeCache = ShareableContentCache(provider: {
+            ShareableContentSnapshot(displays: [ShareableDisplayInfo(displayID: CGMainDisplayID(), frame: CGRect(x: 0, y: 0, width: 1440, height: 900), width: 1440, height: 900)], windows: [])
+        })
+        let spyCapture = ScreenCaptureService(
+            watch: SCKWatch(),
+            cache: fakeCache,
+            preflightPermission: { true },
+            rectCapturer: { _, _, _, _ in
+                capFlag.lock.withLock { capFlag.called = true }
+                return Self.makeSolidCGImage()
+            }
+        )
+        let (coord, _, _, _, _, suite) = try await makeFixture(probeEngine: privateEngine, screenCaptureService: spyCapture)
+        defer {
+            coord.dismissImmediately()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let forgedPrivateSelection = QuickChatPickedSelection(
+            appKitRect: CGRect(x: 100, y: 200, width: 400, height: 200),
+            cgRect: CGRect(x: 100, y: 500, width: 400, height: 200),
+            displayID: CGMainDisplayID(),
+            isCustomRegion: false,
+            isProtected: false, // Even if caller forgot isProtected, privateBrowsingRedacted must fail closed!
+            snapshot: EphemeralContextSnapshot(appName: "Safari", privateBrowsingRedacted: true),
+            appIcon: nil,
+            snippet: ""
+        )
+        coord.enterStage2Capsule(selection: forgedPrivateSelection, initialText: "")
+        XCTAssertNil(coord.buildOutboundEphemeralContext(), "Secondary defense must block outbound context when privateBrowsingRedacted == true")
+        XCTAssertFalse(capFlag.lock.withLock { capFlag.called }, "Secondary defense must never capture private browsing window")
+
+        // R1-P0-2: Form parent container with secure descendant OR timed-out security scan MUST fail closed!
+        let normalWin = QuickChatWindowCandidate(
+            windowID: 611,
+            ownerPID: 6101,
+            bundleID: "com.apple.Safari",
+            appName: "Safari",
+            windowTitle: "Login Portal",
+            cgBounds: CGRect(x: 100, y: 100, width: 900, height: 600)
+        )
+        let secureDescendantOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(
+            chain: [
+                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 200, y: 200, width: 30, height: 14), value: "Password"),
+                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), containsSecureDescendant: true),
+            ],
+            windowBounds: normalWin.cgBounds
+        )
+        XCTAssertEqual(secureDescendantOutcome, .protectedSecureField)
+
+        let scanTimeoutOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(
+            chain: [
+                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), securityScanFailedOrTimedOut: true),
+            ],
+            windowBounds: normalWin.cgBounds
+        )
+        XCTAssertEqual(scanTimeoutOutcome, .protectedSecureField)
+
+        // R1-P0-3: High-layer SecurityAgent / TouchID & unresolved PID caught BEFORE layer filter in both hitTest & marquee!
+        let securityAgentHighLayer = QuickChatWindowCandidate(
+            windowID: 612,
+            ownerPID: 6102,
+            bundleID: "",
+            appName: "SecurityAgent",
+            windowTitle: "Authentication",
+            cgBounds: CGRect(x: 200, y: 200, width: 400, height: 220),
+            layer: 1000
+        )
+        let unresolvedWin = QuickChatWindowCandidate(
+            windowID: 613,
+            ownerPID: 0,
+            bundleID: "",
+            appName: "",
+            windowTitle: "",
+            cgBounds: CGRect(x: 200, y: 200, width: 400, height: 220),
+            layer: 500,
+            isUnresolvedIdentity: true
+        )
+        XCTAssertTrue(securityAgentHighLayer.isForbidden)
+        XCTAssertTrue(unresolvedWin.isForbidden)
+
+        let hitHighLayer = QuickChatAXSelectionPolicy.hitTestTopWindow(
+            at: CGPoint(x: 300, y: 300),
+            windows: [securityAgentHighLayer, normalWin],
+            excludingPID: 99999,
+            excludingWindowIDs: []
+        )
+        XCTAssertEqual(hitHighLayer?.windowID, 612, "High-layer SecurityAgent must NOT be skipped past to reveal normalWin")
+
+        let marqueeHighLayer = QuickChatAXSelectionPolicy.validateMarquee(
+            cgRect: CGRect(x: 220, y: 220, width: 200, height: 150),
+            windows: [unresolvedWin, normalWin],
+            excludingPID: 99999,
+            excludingWindowIDs: []
+        )
+        XCTAssertTrue(marqueeHighLayer.isProtected, "High-layer unresolved process window must fail closed in marquee")
+
+        // R1-P1-2: Translucent overlay above 1Password must NOT subtract from uncoveredRects!
+        let translucentOverlay = QuickChatWindowCandidate(
+            windowID: 614,
+            ownerPID: 6104,
+            bundleID: "com.apple.Notes",
+            appName: "Notes",
+            windowTitle: "HUD",
+            cgBounds: CGRect(x: 100, y: 100, width: 500, height: 500),
+            layer: 0,
+            alpha: 0.5
+        )
+        let vaultWin = QuickChatWindowCandidate(
+            windowID: 615,
+            ownerPID: 6105,
+            bundleID: "com.1password.1password",
+            appName: "1Password",
+            windowTitle: "Vault",
+            cgBounds: CGRect(x: 150, y: 150, width: 300, height: 300),
+            layer: 0,
+            alpha: 1.0
+        )
+        let marqueeThroughTranslucent = QuickChatAXSelectionPolicy.validateMarquee(
+            cgRect: CGRect(x: 180, y: 180, width: 200, height: 200),
+            windows: [translucentOverlay, vaultWin],
+            excludingPID: 99999,
+            excludingWindowIDs: []
+        )
+        XCTAssertTrue(marqueeThroughTranslucent.isProtected, "Translucent alpha < 0.99 window must not occlude underlying 1Password")
+
+        // R1-P1-3: Empty kCGWindowName (Screen Recording denied) falls back to AXWindow title & protects private/vault windows
+        let untitledBrowser = QuickChatWindowCandidate(
+            windowID: 616,
+            ownerPID: 6106,
+            bundleID: "com.google.Chrome",
+            appName: "Google Chrome",
+            windowTitle: "",
+            cgBounds: CGRect(x: 100, y: 100, width: 800, height: 600)
+        )
+        let axTitleReader = CountingAXReader(
+            chainProvider: { _, _ in
+                XCTFail("AX chain must NOT be queried once AXWindow title reveals Incognito")
+                return []
+            },
+            windowTitleProvider: { _, _ in "Google Chrome — Incognito" }
+        )
+        let titleFallbackEngine = QuickChatElementProbeEngine(
+            windowListProvider: StaticWindowListProvider(windows: [untitledBrowser]),
+            axReader: axTitleReader,
+            isAXTrusted: { true },
+            ownPID: 99999
+        )
+        let incognitoHit = titleFallbackEngine.probeSync(atAppKitPoint: CGPoint(x: 300, y: 650), primaryScreenHeight: primaryH)
+        XCTAssertEqual(incognitoHit?.kind, .protected)
+        XCTAssertEqual(incognitoHit?.isProtected, true)
+        XCTAssertEqual(incognitoHit?.privateBrowsingRedacted, true)
+        XCTAssertEqual(axTitleReader.titleCallCount, 1)
+        XCTAssertEqual(axTitleReader.callCount, 0)
+    }
+
+    // MARK: - 11. R2 ShareableContentCache Invalidation When Excluding New Window IDs (R1-P1-1)
+
+    func test11_R2ShareableContentCacheInvalidatesWhenExcludingWindowIDMissingFromSnapshot() async throws {
+        final class Counter: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let counter = Counter()
+        let cache = ShareableContentCache(
+            displayTTL: 60,
+            windowTTL: 60,
+            provider: {
+                let n = counter.lock.withLock {
+                    counter.count += 1
+                    return counter.count
+                }
+                let windows: [ShareableWindowInfo] = n == 1
+                    ? []
+                    : [ShareableWindowInfo(windowID: 8888, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), title: "Fairy Overlay", owningApplicationBundleID: "com.eloxt.fairy", isOnScreen: true)]
+                return ShareableContentSnapshot(
+                    displays: [ShareableDisplayInfo(displayID: 77, frame: CGRect(x: 0, y: 0, width: 1440, height: 900), width: 1440, height: 900)],
+                    windows: windows
+                )
+            }
+        )
+        let service = ScreenCaptureService(
+            watch: SCKWatch(),
+            cache: cache,
+            preflightPermission: { true },
+            rectCapturer: { _, _, _, _ in Self.makeSolidCGImage(width: 120, height: 80) }
+        )
+
+        // Warm cache with snapshot #1 (does not contain windowID 8888)
+        _ = try await cache.freshSnapshot(maxAge: 60)
+        XCTAssertEqual(counter.lock.withLock { counter.count }, 1)
+
+        // Capture excluding windowID 8888 -> MUST invalidate stale cache and re-fetch snapshot #2!
+        _ = try await service.capture(region: .rect(CGRect(x: 100, y: 100, width: 300, height: 200), displayID: 77, excludingWindowIDs: [8888]))
+        XCTAssertEqual(counter.lock.withLock { counter.count }, 2, "Missing excludedWindowID must force ShareableContentCache invalidation")
+    }
+
+    // MARK: - 12. R2 Probe Concurrency cancelEpoch Decoupling & Async MouseUp (R1-P1-4, R1-P1-6)
+
+    @MainActor
+    func test12_R2ProbeCancelEpochPreventsHoverStarvationAndGuardsStaleDelivery() async throws {
+        let win = QuickChatWindowCandidate(
+            windowID: 710,
+            ownerPID: 7100,
+            bundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            windowTitle: "Notes.txt",
+            cgBounds: CGRect(x: 100, y: 100, width: 800, height: 600)
+        )
+        let engine = QuickChatElementProbeEngine(
+            windowListProvider: StaticWindowListProvider(windows: [win]),
+            axReader: CountingAXReader { _, pt in
+                [QuickChatAXNodeSnapshot(role: "AXRow", cgFrame: CGRect(x: pt.x - 40, y: pt.y - 20, width: 200, height: 48), value: "Row")]
+            },
+            isAXTrusted: { true },
+            ownPID: 99999,
+            throttleInterval: 0,
+            minPointerDelta: 0
+        )
+
+        let deliveredCount = OSAllocatedUnfairLock(initialState: 0)
+        for i in 0..<5 {
+            engine.scheduleProbe(
+                atAppKitPoint: CGPoint(x: 220 + CGFloat(i * 15), y: 600),
+                primaryScreenHeight: 900,
+                force: true
+            ) { result in
+                if result != nil {
+                    deliveredCount.withLock { $0 += 1 }
+                }
+            }
+        }
+        let delivered = await waitUntil(timeoutSeconds: 2.0) { deliveredCount.withLock { $0 >= 1 } }
+        XCTAssertTrue(delivered, "Continuous hover movement must not starve probe delivery")
+
+        // Verify picker rejects stale probe results from an old cancelEpoch
+        let (_, session, _, _, _, suite) = try await makeFixture()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let picker = QuickChatPickerOverlayController(
+            probeEngine: engine,
+            l10n: session.languageCoordinator,
+            installSystemMonitors: false,
+            asyncProbeOnMouseUp: true,
+            screenFramesProvider: { [CGRect(x: 0, y: 0, width: 1440, height: 900)] }
+        )
+        defer { picker.hideImmediately() }
+        picker.beginPicking(bot: nil, axGranted: true, screenRecordingGranted: true, initialPointerLocation: CGPoint(x: 220, y: 600))
+        let oldEpoch = engine.currentCancelEpoch
+        engine.cancelAll()
+        let stale = QuickChatProbeResult(
+            cancelEpoch: oldEpoch,
+            generation: 999,
+            kind: .element,
+            appKitFrame: CGRect(x: 200, y: 500, width: 100, height: 50),
+            cgFrame: CGRect(x: 200, y: 350, width: 100, height: 50),
+            displayID: CGMainDisplayID(),
+            windowID: 710,
+            ownerPID: 7100,
+            bundleID: "com.apple.TextEdit",
+            appName: "TextEdit",
+            windowTitle: "Notes.txt",
+            snippet: "Stale",
+            extractedText: "Stale",
+            isProtected: false,
+            axDegraded: false,
+            privateBrowsingRedacted: false
+        )
+        picker.applyProbeResult(stale)
+        XCTAssertNil(picker.lastProbeResult, "Stale probe result from superseded cancelEpoch must be rejected")
+
+        // Async marquee validation on mouseUp (R1-P1-6)
+        var asyncMarqueeReceived = false
+        picker.onAction = { action in
+            if case .completedMarquee = action {
+                asyncMarqueeReceived = true
+            }
+        }
+        picker.handleMouseDown(at: CGPoint(x: 200, y: 500))
+        picker.handleMouseDragged(to: CGPoint(x: 340, y: 620))
+        picker.handleMouseUp(at: CGPoint(x: 340, y: 620))
+        let gotAsyncMarquee = await waitUntil(timeoutSeconds: 2.0) { asyncMarqueeReceived }
+        XCTAssertTrue(gotAsyncMarquee, "asyncProbeOnMouseUp must complete marquee validation off-main and notify MainActor")
+    }
+
+    // MARK: - 13. R2 Stage 3 Live SSE Streaming, Bot Switch Re-Observation & All 8 Rich Card Callbacks (R1-P0-4, R1-P0-5, UI-P1-7)
+
+    @MainActor
+    func test13_R2Stage3LiveSSEReobservationAcrossBotSwitchAndAll8RichCardCallbacks() async throws {
+        let now = Date()
+        let (_, session, workspace, _, transport, suite) = try await makeFixture()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let miniVC = QuickChatMiniChatViewController(session: session, workspaceStore: workspace)
+        // Critical R1-P0-4 reproduction: loadView() runs BEFORE setActiveBot (activeBotID == nil at loadView)
+        miniVC.loadViewIfNeeded()
+        miniVC.view.frame = NSRect(x: 0, y: 0, width: 420, height: 540)
+        XCTAssertNil(miniVC.activeBotID)
+
+        // Activate Bot 1 and stream a live SSE update into ThreadStore
+        let bot1 = workspace.bots[0]
+        let bot2 = workspace.bots[1]
+        miniVC.setActiveBot(id: bot1.id)
+
+        let thread1 = workspace.threadStore.state(for: bot1.id)
+        let ticket1 = thread1.ledger.issueFetchTicket()
+        thread1.ledger.applySnapshot([
+            MessageDTO(id: "sse-b1-1", botID: bot1.id, userID: "u-qcv2-1", seq: 1, role: .assistant, content: "Live chunk 1", status: .streaming, createdAt: now, updatedAt: now),
+        ], ticket: ticket1, hasMoreBefore: false)
+        thread1.hasLoadedInitial = true
+        thread1.bumpVersion()
+
+        let bot1Observed = await waitUntil(timeoutSeconds: 2.0) {
+            miniVC.messageScrollController.retainedRows["s:sse-b1-1"] != nil
+        }
+        XCTAssertTrue(bot1Observed, "Stage 3 must observe live SSE updates on Bot 1 even when loadView ran before setActiveBot")
+
+        // Switch to Bot 2 and stream a live SSE update into Bot 2's ThreadStore
+        miniVC.setActiveBot(id: bot2.id)
+        let thread2 = workspace.threadStore.state(for: bot2.id)
+        let ticket2 = thread2.ledger.issueFetchTicket()
+        thread2.ledger.applySnapshot([
+            MessageDTO(id: "sse-b2-1", botID: bot2.id, userID: "u-qcv2-1", seq: 1, role: .assistant, content: "Bot 2 live delta", status: .streaming, createdAt: now, updatedAt: now),
+        ], ticket: ticket2, hasMoreBefore: false)
+        thread2.hasLoadedInitial = true
+        thread2.bumpVersion()
+
+        let bot2Observed = await waitUntil(timeoutSeconds: 2.0) {
+            miniVC.messageScrollController.retainedRows["s:sse-b2-1"] != nil
+        }
+        XCTAssertTrue(bot2Observed, "Stage 3 must restart observation on Bot switch and receive live SSE updates for Bot 2")
+
+        // R1-P0-5 & UI-P1-7: Verify ALL 8 rich-card callbacks are wired and reach ThreadStore / API
+        var browserOpened = false
+        workspace.threadStore.onOpenBrowserWindow = { browserOpened = true }
+        let cb = miniVC.messageScrollController.callbacks
+        XCTAssertNotNil(cb.onOpenBrowserWindow)
+        cb.onOpenBrowserWindow?()
+        XCTAssertTrue(browserOpened)
+
+        cb.onSubmitQuestion("q-1", [ToolQuestionAnswerDTO(questionID: "q-1", selectedOptionIDs: ["Yes"], otherText: nil)])
+        cb.onSkipQuestion("q-2")
+        cb.onApproveTool("ap-1", true)
+        cb.onCancelTool("ap-2")
+        cb.onStopTool("ap-3")
+        cb.onResumeBrowserHandoff("bh-1")
+        cb.onCancelBrowserHandoff("bh-2")
+
+        let allHitTransport = await waitUntil(timeoutSeconds: 2.0) {
+            let paths = transport.requests.map(\.url.path)
+            return paths.contains(where: { $0.contains("/questions/q-1") })
+                && paths.contains(where: { $0.contains("/questions/q-2") })
+                && paths.contains(where: { $0.contains("/approvals/ap-1") })
+                && paths.contains(where: { $0.contains("/approvals/ap-2") })
+                && paths.contains(where: { $0.contains("/approvals/ap-3") })
+                && paths.contains(where: { $0.contains("/browser-handoffs/bh-1") })
+                && paths.contains(where: { $0.contains("/browser-handoffs/bh-2") })
+        }
+        XCTAssertTrue(allHitTransport, "All 7 backend rich-card callbacks + onOpenBrowserWindow must be wired in Stage 3")
+    }
+
+    // MARK: - 14. R2 Stage 2 Docked Avatar Clearance, Overlay Z-Order, Element +4pt Continuity & Chip Inset (UI-P0-1, UI-P1-6, UI-P2-3)
+
+    @MainActor
+    func test14_R2Stage2CapsuleDockedAvatarClearanceOverlayLevelAndChipInset() async throws {
+        let visible = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let picked = CGRect(x: 420, y: 360, width: 520, height: 140)
+        let docked = QuickChatPickerGeometry.dockedAvatarFrame(forLockedRect: picked, inScreenFrame: visible)
+        let capsule = QuickChatFloatingLayout.capsuleFrame(anchoredTo: picked, in: visible)
+
+        XCTAssertFalse(capsule.intersects(docked), "Stage 2 capsule must never overlap the bottom-docked 28×28 sprite")
+        XCTAssertGreaterThanOrEqual(docked.minY - capsule.maxY, 8.0, "Stage 2 capsule must keep >= 8pt clearance below docked sprite")
+
+        // Verify Stage 2 overlay panel level is strictly below floating panel level
+        let (coordinator, _, _, _, _, suite) = try await makeFixture()
+        defer {
+            coordinator.dismissImmediately()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+        let sel = QuickChatPickedSelection(
+            appKitRect: picked,
+            cgRect: CGRect(x: 420, y: 400, width: 520, height: 140),
+            displayID: CGMainDisplayID(),
+            isCustomRegion: false,
+            isProtected: false,
+            snapshot: EphemeralContextSnapshot(appName: "Mail", windowTitle: "Inbox"),
+            appIcon: nil,
+            snippet: "Inbox"
+        )
+        coordinator.enterStage2Capsule(selection: sel, initialText: "")
+        let overlayLevels = coordinator.pickerController.panelLevelsForTesting
+        XCTAssertFalse(overlayLevels.isEmpty)
+        for lvl in overlayLevels {
+            XCTAssertLessThan(lvl.rawValue, coordinator.floatingPanelController.panel.level.rawValue, "Stage 2 overlay panel must sit strictly below Stage 2 floating capsule")
+        }
+
+        // UI-P2-3: Chip flipped inside top-left near screen top must inset X by +8pt
+        let nearTopSelection = CGRect(x: 100, y: 740, width: 400, height: 145)
+        let chip = QuickChatPickerGeometry.chipFrame(
+            forSelectionRect: nearTopSelection,
+            chipSize: CGSize(width: 180, height: 30),
+            inScreenFrame: visible
+        )
+        XCTAssertGreaterThanOrEqual(chip.minX, nearTopSelection.minX + 8.0, "Chip flipped inside selection must inset +8pt past left stroke")
+    }
+
+    // MARK: - 15. R2 Stage 3 Narrow 360-640pt Zero Collision, Live Appearance Hot-Switch, Soft Edge & Compact Composer (UI-P0-2, UI-P0-3, UI-P1-3, UI-P2-1)
+
+    @MainActor
+    func test15_R2Stage3Narrow360ZeroCollisionLiveAppearanceHotSwitchAndCompactComposer() async throws {
+        let now = Date()
+        let longBot = BotDTO(
+            id: "bot-long-360",
+            userID: "u-qcv2-1",
+            name: "Autonomous Enterprise Research & Synthesis Assistant Pro",
+            avatarIcon: "prism",
+            avatarColor: "graphite",
+            createdAt: now,
+            updatedAt: now
+        )
+        let (_, session, workspace, _, _, suite) = try await makeFixture(extraBots: [longBot])
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let miniVC = QuickChatMiniChatViewController(session: session, workspaceStore: workspace)
+        miniVC.loadViewIfNeeded()
+        miniVC.setActiveBot(id: longBot.id)
+
+        // UI-P0-2: Sweep 360..640pt widths and assert >= 8pt clearance on both sides of botCapsule
+        for width in [CGFloat(360), 380, 420, 500, 640] {
+            miniVC.view.frame = NSRect(x: 0, y: 0, width: width, height: 500)
+            miniVC.view.layoutSubtreeIfNeeded()
+            let closeF = miniVC.closeButtonForTesting.frame
+            let capF = miniVC.botCapsuleViewForTesting.frame
+            let repickF = miniVC.repickButtonForTesting.frame
+            XCTAssertFalse(capF.intersects(closeF), "Bot capsule collided with close button at width \(width)")
+            XCTAssertFalse(capF.intersects(repickF), "Bot capsule collided with viewfinder button at width \(width)")
+            XCTAssertGreaterThanOrEqual(capF.minX, closeF.maxX + 8.0, "Expected >= 8pt left gap at width \(width)")
+            XCTAssertLessThanOrEqual(capF.maxX, repickF.minX - 8.0, "Expected >= 8pt right gap at width \(width)")
+        }
+
+        // UI-P0-3: Live Light <-> Dark hot-switch on same controller instance updates canvasRoot layer automatically
+        let win = NSWindow(contentRect: NSRect(x: -3200, y: 200, width: 420, height: 540), styleMask: [.borderless], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.contentView = miniVC.view
+        defer { win.orderOut(nil) }
+
+        win.appearance = NSAppearance(named: .aqua)!
+        miniVC.view.appearance = NSAppearance(named: .aqua)!
+        let lightBG = NSColor(cgColor: miniVC.view.layer!.backgroundColor!)?.usingColorSpace(.sRGB)
+        XCTAssertNotNil(lightBG)
+        XCTAssertGreaterThan(lightBG?.redComponent ?? 0, 0.90, "Light appearance canvas must be #FCFCFC")
+
+        win.appearance = NSAppearance(named: .darkAqua)!
+        miniVC.view.appearance = NSAppearance(named: .darkAqua)!
+        let darkBG = NSColor(cgColor: miniVC.view.layer!.backgroundColor!)?.usingColorSpace(.sRGB)
+        XCTAssertNotNil(darkBG)
+        XCTAssertLessThan(darkBG?.redComponent ?? 1, 0.15, "Dark appearance canvas must hot-switch to #141414")
+
+        // UI-P1-3: Native soft scroll edge on macOS 26+
+        if #available(macOS 26.0, *) {
+            XCTAssertTrue(miniVC.usesNativeSoftScrollEdgeForTesting)
+            if !FairyAccessibility.shouldReduceTransparency {
+                XCTAssertTrue(miniVC.topFadeViewForTesting.isHidden, "Fallback topFadeView must be hidden under macOS 26 native soft edge")
+            }
+        }
+
+        // UI-P2-1: Stage 3 compact composer metrics (46pt / r23 / 30×30)
+        XCTAssertTrue(miniVC.composerView.isCompact)
+        XCTAssertEqual(miniVC.composerView.currentCornerRadiusForTesting, 23, accuracy: 0.5)
+        XCTAssertEqual(miniVC.composerView.attachButtonForTesting.frame.width, 30, accuracy: 0.5)
+        XCTAssertEqual(miniVC.composerView.sendOrStopButtonForTesting.frame.width, 30, accuracy: 0.5)
+        XCTAssertEqual(miniVC.composerView.dockSurfaceForTesting.frame.height, 46, accuracy: 0.5)
+    }
+
+    // MARK: - 16. R2 Stage 2 IME Blur Guard, In-Flight Capture Await, Disabled Send & OpenPrivacy Reset (R1-P1-7, R1-P1-8, R1-P2-9, UI-P1-2)
+
+    @MainActor
+    func test16_R2IMEBlurGuardInFlightCaptureAwaitDisabledSendAndOpenPrivacyReset() async throws {
+        let now = Date()
+        let sendRespBody = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: SendMessageResponse(
+                    userMessage: MessageDTO(id: "srv-await-1", botID: "bot-qcv2-1", userID: "u-qcv2-1", seq: 1, clientMsgID: "cid-await", role: .user, content: "Explain chart", status: .completed, createdAt: now, updatedAt: now),
+                    assistantMessage: nil,
+                    runID: ""
+                ),
+                error: nil
+            )
+        )
+        let fakeCache = ShareableContentCache(provider: {
+            ShareableContentSnapshot(displays: [ShareableDisplayInfo(displayID: CGMainDisplayID(), frame: CGRect(x: 0, y: 0, width: 1440, height: 900), width: 1440, height: 900)], windows: [])
+        })
+        let delayedCapture = ScreenCaptureService(
+            watch: SCKWatch(),
+            cache: fakeCache,
+            preflightPermission: { true },
+            rectCapturer: { _, _, _, _ in
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                return Self.makeSolidCGImage(width: 240, height: 120)
+            }
+        )
+        let (coordinator, _, _, _, transport, suite) = try await makeFixture(
+            screenCaptureService: delayedCapture,
+            nowProvider: { 200.0 },
+            transportHandler: { req in
+                if req.url.path == "/v1/bots/bot-qcv2-1/messages", req.method == "POST" {
+                    return HTTPResponse(statusCode: 200, body: sendRespBody)
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"data\":{}}".utf8))
+            }
+        )
+        defer {
+            coordinator.dismissImmediately()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+
+        let sel = QuickChatPickedSelection(
+            appKitRect: CGRect(x: 200, y: 400, width: 320, height: 140),
+            cgRect: CGRect(x: 200, y: 360, width: 320, height: 140),
+            displayID: CGMainDisplayID(),
+            isCustomRegion: true,
+            isProtected: false,
+            snapshot: EphemeralContextSnapshot(appName: "Preview", windowTitle: "Chart.png"),
+            appIcon: nil,
+            snippet: "320 × 140"
+        )
+        coordinator.enterStage2Capsule(selection: sel, initialText: "")
+
+        // UI-P1-2: Empty text keeps send button disabled (WCAG AA)
+        XCTAssertFalse(coordinator.floatingPanelController.capsuleView.sendButtonForTesting.isEnabled)
+
+        // R1-P1-8: Active IME markedText protects Stage 2 from outside-click & resignActive dismissal!
+        coordinator.floatingPanelController.capsuleView.textView.setMarkedText(
+            "ni",
+            selectedRange: NSRange(location: 2, length: 0),
+            replacementRange: NSRange(location: NSNotFound, length: 0)
+        )
+        XCTAssertTrue(coordinator.floatingPanelController.capsuleView.hasActiveIMEMarkedText)
+        coordinator.handleOutsideClick(at: CGPoint(x: 5, y: 5))
+        coordinator.handleApplicationDidResignActive()
+        XCTAssertEqual(coordinator.stage, .composingCapsule, "Active IME composition must block Stage 2 outside-click / resignActive dismissal")
+        coordinator.floatingPanelController.capsuleView.textView.unmarkText()
+
+        // R1-P1-7: Submit immediately while 90ms capture is still in-flight -> must await capture and include screenshotBase64!
+        XCTAssertTrue(coordinator.isCapturingRegion)
+        await coordinator.submitStage2Draft("Explain chart", animated: false)
+        let postReq = transport.requests.last(where: { $0.url.path == "/v1/bots/bot-qcv2-1/messages" && $0.method == "POST" })
+        let postBodyString = postReq?.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertTrue(postBodyString.contains("screenshot_base64"), "submitStage2Draft must await in-flight capture instead of silently dropping screenshot")
+
+        // R1-P2-9: .openPrivacyPane while repicking from Stage 3 cleanly resets repick & panel state
+        coordinator.startStage1Picking(returningToMiniChat: true, initialPointerLocation: CGPoint(x: 300, y: 300))
+        XCTAssertTrue(coordinator.isReturningToMiniChatAfterRepick)
+        coordinator.handlePickerAction(.openPrivacyPane(.screenCapture))
+        XCTAssertEqual(coordinator.stage, .hidden)
+        XCTAssertFalse(coordinator.isReturningToMiniChatAfterRepick)
+        XCTAssertEqual(coordinator.floatingPanelController.mode, .hidden)
+    }
+
+    // MARK: - 17. R2 Source Badge Aspect Fill, 64-Entry Eviction, Empty Caption & Narrow HoverBar Avoidance (UI-P1-2, UI-P1-5, R1-P2-8, UI-P2-4)
+
+    @MainActor
+    func test17_R2SourceBadgeAspectFillEvictionEmptyCaptionAndNarrowHoverBarAvoidance() async throws {
+        let (coordinator, session, workspace, _, _, suite) = try await makeFixture()
+        defer {
+            coordinator.dismissImmediately()
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+
+        // UI-P1-5: Wide 400×100 image -> Aspect Fill Center Crop square 48×48 PNG (center color preserved, not stretched)
+        let wideCG = Self.makeSolidCGImage(width: 400, height: 100, r: 0.2, g: 0.2, b: 0.2)
+        let wideImg = NSImage(cgImage: wideCG, size: NSSize(width: 400, height: 100))
+        let thumbPNG = coordinator.makeSmallBadgeThumbnailPNG(from: wideImg)
+        XCTAssertNotNil(thumbPNG)
+        let thumbRep = thumbPNG.flatMap { NSBitmapImageRep(data: $0) }
+        XCTAssertEqual(thumbRep?.pixelsWide, 48)
+        XCTAssertEqual(thumbRep?.pixelsHigh, 48)
+
+        // Preview image > 256 KiB is capped to nil
+        let oversized = EphemeralMessageSourceBadge(botID: "bot-qcv2-1", appName: "Mail", previewImageData: Data(repeating: 0xAA, count: 300 * 1024))
+        XCTAssertNil(oversized.previewImageData)
+
+        // R1-P2-8: ThreadStore 64-entry FIFO eviction & removeBotState cleanup
+        let store = workspace.threadStore
+        for i in 0..<70 {
+            let b = EphemeralMessageSourceBadge(botID: "bot-evict", appName: "App\(i)", snippet: "S\(i)")
+            store.setSourceBadge(b, forClientMsgID: "cid-\(i)")
+            store.associateSourceBadge(clientMsgID: "cid-\(i)", serverMessageID: "srv-\(i)")
+        }
+        XCTAssertLessThanOrEqual(store.retainedSourceBadgeCountForTesting, ThreadStore.maxRetainedSourceBadges)
+        store.removeBotState(botID: "bot-evict")
+        XCTAssertEqual(store.retainedSourceBadgeCountForTesting, 0)
+
+        // UI-P1-2: User bubble with empty content + sourceBadge renders localized non-empty caption
+        let now = Date()
+        let emptyContentMsg = MessageDTO(id: "srv-empty-cap", botID: "bot-qcv2-1", userID: "u-qcv2-1", seq: 1, role: .user, content: "", status: .completed, createdAt: now, updatedAt: now)
+        let badge = EphemeralMessageSourceBadge(botID: "bot-qcv2-1", bundleID: "com.apple.mail", appName: "Mail", snippet: "Summary")
+        let row = MessageRowView(rowKey: "srv-empty-cap", session: session, threadStore: store, callbacks: MessageRowCallbacks())
+        _ = row.configure(keyedMessage: KeyedMessage(id: "srv-empty-cap", message: emptyContentMsg, displayContent: ""), botColor: .graphite, showGroupRetry: false, isHighlighted: false, containerWidth: 360, sourceBadge: badge)
+        let renderedText = row.userBubbleTextViewForTesting?.string ?? ""
+        XCTAssertFalse(renderedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty user message with sourceBadge must render localized caption instead of blank bubble")
+
+        // UI-P2-4: Long user bubble in 360pt width with sourceBadge hovered -> HoverActionBar must NOT intersect sourceBadge!
+        let longMsg = MessageDTO(
+            id: "srv-narrow-hover",
+            botID: "bot-qcv2-1",
+            userID: "u-qcv2-1",
+            seq: 2,
+            role: .user,
+            content: "Please review this very long release checklist item and explain every rollout invariant carefully.",
+            status: .completed,
+            createdAt: now,
+            updatedAt: now
+        )
+        let narrowRow = MessageRowView(rowKey: "srv-narrow-hover", session: session, threadStore: store, callbacks: MessageRowCallbacks())
+        narrowRow.frame = NSRect(x: 0, y: 0, width: 360, height: 140)
+        _ = narrowRow.configure(keyedMessage: KeyedMessage(id: "srv-narrow-hover", message: longMsg, displayContent: longMsg.content), botColor: .graphite, showGroupRetry: false, isHighlighted: false, containerWidth: 360, sourceBadge: badge)
+        narrowRow.setHoverActive(true)
+        XCTAssertTrue(narrowRow.isHoverBarVisibleForTesting)
+        XCTAssertFalse(narrowRow.hoverActionBarFrameForTesting.intersects(narrowRow.userSourceBadgeFrameForTesting), "HoverActionBar must never overlap 24×24 source badge in 360pt narrow mini chat")
     }
 
     @MainActor

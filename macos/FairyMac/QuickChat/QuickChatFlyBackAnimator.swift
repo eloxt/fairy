@@ -20,6 +20,19 @@ public enum QuickChatFlyBackTrajectory: Sendable {
         return min(maxDuration, max(minDuration, scaled))
     }
 
+    /// Computes the safe ceiling Y across screens containing either `start` or `end`,
+    /// falling back to the highest screen top so cross-screen arcs never clip against a lower display.
+    public static func resolvedScreenTopLimit(
+        from start: CGPoint,
+        to end: CGPoint,
+        screenFrames: [CGRect]
+    ) -> CGFloat? {
+        let relevantTops = screenFrames
+            .filter { $0.contains(end) || $0.contains(start) }
+            .map(\.maxY)
+        return relevantTops.max() ?? screenFrames.map(\.maxY).max()
+    }
+
     /// Computes an upward-arching quadratic Bézier control point `P1` between `P0` and `P2`,
     /// clamped beneath `screenTopLimit` so the sprite never clips above the menu bar.
     public static func controlPoint(
@@ -135,10 +148,11 @@ public final class QuickChatFlyBackAnimator {
             return
         }
 
-        let relevantTops = NSScreen.screens
-            .filter { $0.frame.contains(targetPoint) || $0.frame.contains(startPoint) }
-            .map(\.frame.maxY)
-        let topLimit = relevantTops.max() ?? NSScreen.screens.map(\.frame.maxY).max()
+        let topLimit = QuickChatFlyBackTrajectory.resolvedScreenTopLimit(
+            from: startPoint,
+            to: targetPoint,
+            screenFrames: NSScreen.screens.map(\.frame)
+        )
         let control = QuickChatFlyBackTrajectory.controlPoint(
             from: startPoint,
             to: targetPoint,
