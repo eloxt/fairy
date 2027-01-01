@@ -32,18 +32,20 @@ public struct GeneralSettingsView: View {
     public var body: some View {
         Form {
             Section {
-                Picker(
-                    l10n.localized("settings.general.appearance_title"),
-                    selection: Binding(
-                        get: { session.appearancePreference },
-                        set: { session.appearancePreference = $0 }
+                LabeledContent(l10n.localized("settings.general.appearance_title")) {
+                    FairyAdaptiveGlassSegmentedControl(
+                        segments: FairyAppearancePreference.allCases.map { pref in
+                            .init(value: pref, title: l10n.localized(pref.localizationKey))
+                        },
+                        selection: Binding(
+                            get: { session.appearancePreference },
+                            set: { session.appearancePreference = $0 }
+                        ),
+                        equalWidth: false,
+                        controlHeight: 26,
+                        surface: .card
                     )
-                ) {
-                    ForEach(FairyAppearancePreference.allCases) { pref in
-                        Text(l10n.localized(pref.localizationKey)).tag(pref)
-                    }
                 }
-                .pickerStyle(.segmented)
 
                 Picker(
                     l10n.localized("settings.general.language_title"),

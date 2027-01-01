@@ -413,11 +413,18 @@ public struct EmailAccountEditorSheetView: View {
                                 }
                         }
 
-                        Picker(l10n.localized("connections.email.imap_tls"), selection: $imapTLSMode) {
-                            Text("TLS").tag(EmailTLSMode.tls)
-                            Text("STARTTLS").tag(EmailTLSMode.starttls)
+                        LabeledContent(l10n.localized("connections.email.imap_tls")) {
+                            FairyAdaptiveGlassSegmentedControl(
+                                segments: [
+                                    .init(value: EmailTLSMode.tls, title: "TLS"),
+                                    .init(value: EmailTLSMode.starttls, title: "STARTTLS"),
+                                ],
+                                selection: $imapTLSMode,
+                                equalWidth: false,
+                                controlHeight: 26,
+                                surface: .card
+                            )
                         }
-                        .pickerStyle(.segmented)
                         .onChange(of: imapTLSMode) { _, _ in
                             presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                         }
@@ -438,11 +445,18 @@ public struct EmailAccountEditorSheetView: View {
                                     }
                             }
 
-                            Picker(l10n.localized("connections.email.smtp_tls"), selection: $smtpTLSMode) {
-                                Text("TLS").tag(EmailTLSMode.tls)
-                                Text("STARTTLS").tag(EmailTLSMode.starttls)
+                            LabeledContent(l10n.localized("connections.email.smtp_tls")) {
+                                FairyAdaptiveGlassSegmentedControl(
+                                    segments: [
+                                        .init(value: EmailTLSMode.tls, title: "TLS"),
+                                        .init(value: EmailTLSMode.starttls, title: "STARTTLS"),
+                                    ],
+                                    selection: $smtpTLSMode,
+                                    equalWidth: false,
+                                    controlHeight: 26,
+                                    surface: .card
+                                )
                             }
-                            .pickerStyle(.segmented)
                             .onChange(of: smtpTLSMode) { _, _ in
                                 presetGuard.handleServerFieldChange(current: currentServerSnapshot)
                             }

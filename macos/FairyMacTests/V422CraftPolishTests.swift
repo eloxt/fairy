@@ -573,4 +573,633 @@ final class V422CraftPolishTests: XCTestCase {
         )
         XCTAssertEqual(panel.frame.maxY, visible.maxY - 10, accuracy: 1.0)
     }
+
+    // MARK: - 15. Item 308 Regression: macOS 26+ Liquid Glass CALayer Hierarchy & Zero Active Text Occlusion
+
+    @MainActor
+    private final class SegmentedSelectionBox: ObservableObject {
+        @Published var selected: Int
+
+        init(selected: Int) {
+            self.selected = selected
+        }
+    }
+
+    private struct GlassSegmentedTestHarness: View {
+        @ObservedObject var box: SegmentedSelectionBox
+        let segments: [FairyAdaptiveGlassSegmentedControl<Int>.Segment]
+        let surface: FairySegmentedControlSurface
+        let equalWidth: Bool
+        let controlHeight: CGFloat
+
+        var body: some View {
+            FairyAdaptiveGlassSegmentedControl(
+                segments: segments,
+                selection: $box.selected,
+                equalWidth: equalWidth,
+                controlHeight: controlHeight,
+                surface: surface
+            )
+            .frame(width: equalWidth ? 280 : nil)
+            .padding(16)
+            .background(surface == .navigation ? FairyTheme.surfaceSettings : FairyTheme.surfaceSettingsCard)
+            .fairyNativeAccentGuard()
+        }
+    }
+
+    private static func layerClassName(_ layer: CALayer) -> String {
+        String(describing: type(of: layer))
+    }
+
+    private static func collectLayers(in root: CALayer, matching predicate: (CALayer) -> Bool) -> [CALayer] {
+        var result: [CALayer] = []
+        if predicate(root) {
+            result.append(root)
+        }
+        for sub in root.sublayers ?? [] {
+            result.append(contentsOf: collectLayers(in: sub, matching: predicate))
+        }
+        return result
+    }
+
+    private static func collectDrawingLayersBeforeTarget(
+        in current: CALayer,
+        target: CALayer,
+        foundTarget: inout Bool,
+        collected: inout [CALayer]
+    ) {
+        if current === target {
+            foundTarget = true
+            return
+        }
+        let name = layerClassName(current)
+        if name.contains("CGDrawingLayer") {
+            collected.append(current)
+        }
+        for sub in current.sublayers ?? [] {
+            collectDrawingLayersBeforeTarget(
+                in: sub,
+                target: target,
+                foundTarget: &foundTarget,
+                collected: &collected
+            )
+            if foundTarget { return }
+        }
+    }
+
+    private static func layerHasVibrantColorMatrixFilter(_ layer: CALayer) -> Bool {
+        guard let filters = layer.filters else { return false }
+        return filters.contains { String(describing: $0).contains("vibrantColorMatrix") }
+    }
+
+    @MainActor
+    func test15_LiquidGlassSegmentedControlCALayerHierarchyAndZeroTextOcclusion() throws {
+        guard #available(macOS 26.0, *), !FairyAccessibility.shouldReduceTransparency else {
+            return
+        }
+
+        let appearances: [(String, NSAppearance.Name)] = [
+            ("Light", .aqua),
+            ("Dark", .darkAqua),
+        ]
+
+        struct SurfaceScenario {
+            let label: String
+            let surface: FairySegmentedControlSurface
+            let equalWidth: Bool
+            let controlHeight: CGFloat
+            let segments: [FairyAdaptiveGlassSegmentedControl<Int>.Segment]
+            let initialSelection: Int
+            let switchedSelection: Int
+        }
+
+        let scenarios: [SurfaceScenario] = [
+            SurfaceScenario(
+                label: "navigation",
+                surface: .navigation,
+                equalWidth: true,
+                controlHeight: 28,
+                segments: [
+                    .init(value: 0, title: "今天"),
+                    .init(value: 1, title: "本月"),
+                    .init(value: 2, title: "全部"),
+                ],
+                initialSelection: 1,
+                switchedSelection: 2
+            ),
+            SurfaceScenario(
+                label: "card",
+                surface: .card,
+                equalWidth: false,
+                controlHeight: 26,
+                segments: [
+                    .init(value: 0, title: "跟随系统"),
+                    .init(value: 1, title: "浅色"),
+                    .init(value: 2, title: "深色"),
+                ],
+                initialSelection: 0,
+                switchedSelection: 2
+            ),
+        ]
+
+        for scenario in scenarios {
+            for (modeName, appName) in appearances {
+                let appearance = try XCTUnwrap(NSAppearance(named: appName))
+                let box = SegmentedSelectionBox(selected: scenario.initialSelection)
+                let host = NSHostingView(
+                    rootView: GlassSegmentedTestHarness(
+                        box: box,
+                        segments: scenario.segments,
+                        surface: scenario.surface,
+                        equalWidth: scenario.equalWidth,
+                        controlHeight: scenario.controlHeight
+                    )
+                )
+                host.appearance = appearance
+
+                let window = ActiveKeyTestWindow(
+                    contentRect: NSRect(x: -2400, y: 200, width: 340, height: 68),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.appearance = appearance
+                window.contentView = host
+                window.orderBack(nil)
+                defer { window.close() }
+
+                var backdropRectsByPhase: [CGRect] = []
+                let phases: [(String, Int)] = [
+                    ("initial(\(scenario.initialSelection))", scenario.initialSelection),
+                    ("switched(\(scenario.switchedSelection))", scenario.switchedSelection),
+                ]
+
+                for (phaseName, targetSel) in phases {
+                    if box.selected != targetSel {
+                        box.selected = targetSel
+                    }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+                    host.layoutSubtreeIfNeeded()
+                    CATransaction.flush()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+
+                    let rootLayer = try XCTUnwrap(
+                        host.layer,
+                        "\(scenario.label)/\(modeName)/\(phaseName): host.layer missing"
+                    )
+
+                    // 1. Locate SDFLayer created by GlassEffectContainer.
+                    let sdfLayers = Self.collectLayers(in: rootLayer) { layer in
+                        let name = Self.layerClassName(layer)
+                        return name == "SDFLayer"
+                    }
+                    let sdfLayer = try XCTUnwrap(
+                        sdfLayers.first,
+                        "\(scenario.label)/\(modeName)/\(phaseName): expected SDFLayer inside GlassEffectContainer"
+                    )
+
+                    // 2. SDFLayer.sublayers[0] (portal source container) must be non-empty and contain
+                    //    the active segment's CGDrawingLayer with filters free of vibrantColorMatrix.
+                    let sdfSublayers = try XCTUnwrap(
+                        sdfLayer.sublayers,
+                        "\(scenario.label)/\(modeName)/\(phaseName): SDFLayer has no sublayers"
+                    )
+                    XCTAssertGreaterThanOrEqual(sdfSublayers.count, 2)
+                    let portalSourceContainer = sdfSublayers[0]
+                    let activeDrawingLayers = Self.collectLayers(in: portalSourceContainer) { layer in
+                        Self.layerClassName(layer).contains("CGDrawingLayer")
+                            && layer.bounds.width > 1
+                            && layer.bounds.height > 1
+                    }
+                    XCTAssertFalse(
+                        activeDrawingLayers.isEmpty,
+                        "\(scenario.label)/\(modeName)/\(phaseName): SDFLayer.sublayers[0] contains no active CGDrawingLayer (active label would be occluded by glass!)"
+                    )
+                    for activeTextLayer in activeDrawingLayers {
+                        XCTAssertFalse(
+                            Self.layerHasVibrantColorMatrixFilter(activeTextLayer),
+                            "\(scenario.label)/\(modeName)/\(phaseName): active CGDrawingLayer must not apply vibrantColorMatrix"
+                        )
+                    }
+
+                    // 3. Locate CABackdropLayer inside SDFLayer and assert NO CGDrawingLayer drawn before
+                    //    SDFLayer overlaps the CABackdropLayer rect.
+                    let backdropLayers = Self.collectLayers(in: sdfLayer) { layer in
+                        Self.layerClassName(layer).contains("CABackdropLayer")
+                            && layer.bounds.width > 1
+                            && layer.bounds.height > 1
+                    }
+                    let primaryBackdrop = try XCTUnwrap(
+                        backdropLayers.first,
+                        "\(scenario.label)/\(modeName)/\(phaseName): expected CABackdropLayer inside SDFLayer"
+                    )
+                    let backdropRectInRoot = primaryBackdrop.convert(primaryBackdrop.bounds, to: rootLayer)
+                    backdropRectsByPhase.append(backdropRectInRoot)
+
+                    var foundTarget = false
+                    var precedingDrawingLayers: [CALayer] = []
+                    Self.collectDrawingLayersBeforeTarget(
+                        in: rootLayer,
+                        target: sdfLayer,
+                        foundTarget: &foundTarget,
+                        collected: &precedingDrawingLayers
+                    )
+                    XCTAssertTrue(foundTarget, "\(scenario.label)/\(modeName)/\(phaseName): SDFLayer not found in root traversal")
+
+                    for drawingLayer in precedingDrawingLayers {
+                        guard drawingLayer.bounds.width > 1, drawingLayer.bounds.height > 1 else { continue }
+                        let rectInRoot = drawingLayer.convert(drawingLayer.bounds, to: rootLayer)
+                        let overlap = rectInRoot.intersection(backdropRectInRoot)
+                        let hasMeaningfulOverlap = !overlap.isNull && overlap.width > 0.5 && overlap.height > 0.5
+                        XCTAssertFalse(
+                            hasMeaningfulOverlap,
+                            "\(scenario.label)/\(modeName)/\(phaseName): CGDrawingLayer \(rectInRoot) preceding SDFLayer overlaps CABackdropLayer \(backdropRectInRoot)"
+                        )
+                    }
+                }
+
+                // 4. Switching selection must visibly relocate the active glass backdrop capsule rightward.
+                XCTAssertEqual(backdropRectsByPhase.count, 2)
+                XCTAssertGreaterThan(
+                    backdropRectsByPhase[1].minX,
+                    backdropRectsByPhase[0].minX + 10,
+                    "\(scenario.label)/\(modeName): CABackdropLayer did not move on selection switch (\(backdropRectsByPhase[0]) -> \(backdropRectsByPhase[1]))"
+                )
+            }
+        }
+    }
+
+    // MARK: - 16. Item 308 Regression: Sitewide Segmented Control Unification, 440pt Bilingual Zero-Truncation, Neutral Pixels & Card Surface Isolation
+
+    @MainActor
+    func test16_SitewideSegmentedControlUnificationZeroTruncationNeutralPixelsAndCardSurfaceIsolation() throws {
+        // 16a. Zero `.pickerStyle(.segmented)` occurrences across ALL of macos/FairyMac.
+        let files = try enumerateSwiftSourceFiles(excludingMarkdown: true)
+        var legacySegmentedHits: [String] = []
+        var unifiedSurfaceCallSites: [String: [String]] = [:]
+
+        for url in files {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            for (idx, line) in content.components(separatedBy: .newlines).enumerated() {
+                if line.contains(".pickerStyle(.segmented)") {
+                    legacySegmentedHits.append("\(url.lastPathComponent):\(idx + 1)")
+                }
+            }
+            if url.lastPathComponent != "FairyTheme.swift",
+               content.contains("FairyAdaptiveGlassSegmentedControl(")
+            {
+                let matches = content.components(separatedBy: "FairyAdaptiveGlassSegmentedControl(").dropFirst()
+                unifiedSurfaceCallSites[url.lastPathComponent] = matches.map { segment in
+                    var depth = 1
+                    var endIdx = segment.startIndex
+                    while endIdx < segment.endIndex && depth > 0 {
+                        let ch = segment[endIdx]
+                        if ch == "(" { depth += 1 }
+                        else if ch == ")" { depth -= 1 }
+                        endIdx = segment.index(after: endIdx)
+                    }
+                    return String(segment[..<endIdx])
+                }
+            }
+        }
+
+        XCTAssertTrue(
+            legacySegmentedHits.isEmpty,
+            "Found residual .pickerStyle(.segmented) usages in FairyMac: \(legacySegmentedHits.joined(separator: ", "))"
+        )
+
+        // Verify all 7 segmented call sites across 6 files (2 navigation + 5 card) are unified.
+        XCTAssertEqual(unifiedSurfaceCallSites["InspectorShellViewController.swift"]?.count, 1)
+        XCTAssertEqual(unifiedSurfaceCallSites["UsageSettingsView.swift"]?.count, 1)
+        XCTAssertEqual(unifiedSurfaceCallSites["GeneralSettingsView.swift"]?.count, 1)
+        XCTAssertEqual(unifiedSurfaceCallSites["PermissionsSettingsView.swift"]?.count, 1)
+        XCTAssertEqual(unifiedSurfaceCallSites["EmailAccountEditorSheet.swift"]?.count, 2)
+        XCTAssertEqual(unifiedSurfaceCallSites["MCPServerEditorSheet.swift"]?.count, 1)
+        XCTAssertTrue(unifiedSurfaceCallSites["InspectorShellViewController.swift"]?.first?.contains("surface: .navigation") == true)
+        XCTAssertTrue(unifiedSurfaceCallSites["UsageSettingsView.swift"]?.first?.contains("surface: .navigation") == true)
+        for cardFile in ["GeneralSettingsView.swift", "PermissionsSettingsView.swift", "EmailAccountEditorSheet.swift", "MCPServerEditorSheet.swift"] {
+            let snippets = unifiedSurfaceCallSites[cardFile] ?? []
+            XCTAssertFalse(snippets.isEmpty, "Missing FairyAdaptiveGlassSegmentedControl in \(cardFile)")
+            for snippet in snippets {
+                XCTAssertTrue(snippet.contains("surface: .card"), "Expected surface: .card in \(cardFile)")
+            }
+        }
+
+        // 16b. All 5 `.card` segmented controls fit without truncation at 440pt narrow sheet width in both EN & ZH.
+        let cardPaddingPerSide = FairyAdaptiveGlassSegmentedControl<Int>.segmentHorizontalPadding(equalWidth: false)
+        let segmentFont = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let rowLabelFont = NSFont.systemFont(ofSize: 13, weight: .regular)
+        let narrowSheetWidth: CGFloat = 440
+        // Inside Form(.grouped) + optional DisclosureGroup in 440pt sheet: 20pt outer margins + 20pt card/disclosure insets.
+        let availableRowWidth: CGFloat = narrowSheetWidth - 72
+
+        for language in [FairyLanguagePreference.en, FairyLanguagePreference.zhCN] {
+            let (session, defaults, suite) = makeSession(language: language)
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let l10n = session.languageCoordinator
+
+            let cardControls: [(name: String, label: String, titles: [String])] = [
+                (
+                    "General.Appearance",
+                    l10n.localized("settings.general.appearance_title"),
+                    FairyAppearancePreference.allCases.map { l10n.localized($0.localizationKey) }
+                ),
+                (
+                    "Permissions.Mode",
+                    l10n.localized("settings.permissions.mode_label"),
+                    [
+                        l10n.localized("settings.permissions.mode.tiered"),
+                        l10n.localized("settings.permissions.mode.allow_all"),
+                    ]
+                ),
+                (
+                    "Email.IMAP_TLS",
+                    l10n.localized("connections.email.imap_tls"),
+                    ["TLS", "STARTTLS"]
+                ),
+                (
+                    "Email.SMTP_TLS",
+                    l10n.localized("connections.email.smtp_tls"),
+                    ["TLS", "STARTTLS"]
+                ),
+                (
+                    "MCP.AuthType",
+                    l10n.localized("mcp.editor.auth_type_label"),
+                    [
+                        l10n.localized("mcp.auth.none"),
+                        l10n.localized("mcp.auth.bearer"),
+                        l10n.localized("mcp.auth.api_key"),
+                    ]
+                ),
+            ]
+
+            for control in cardControls {
+                let labelWidth = ceil((control.label as NSString).size(withAttributes: [.font: rowLabelFont]).width)
+                let segmentsTotalWidth = control.titles.reduce(CGFloat(0)) { partial, title in
+                    let textW = ceil((title as NSString).size(withAttributes: [.font: segmentFont]).width)
+                    return partial + textW + cardPaddingPerSide * 2
+                }
+                let trackOverhead: CGFloat = 4 + CGFloat(max(0, control.titles.count - 1)) * 2
+                let requiredControlWidth = segmentsTotalWidth + trackOverhead
+                let requiredRowWidth = labelWidth + 12 + requiredControlWidth
+
+                XCTAssertLessThanOrEqual(
+                    requiredRowWidth,
+                    availableRowWidth,
+                    "[\(language.rawValue)] \(control.name) exceeds 440pt narrow row budget: label(\(labelWidth)) + gap(12) + control(\(requiredControlWidth)) = \(requiredRowWidth) > \(availableRowWidth)"
+                )
+
+                // Live SwiftUI layout measurement inside a 440pt grouped Form card.
+                let host = NSHostingView(
+                    rootView: Form {
+                        Section {
+                            LabeledContent(control.label) {
+                                FairyAdaptiveGlassSegmentedControl(
+                                    segments: control.titles.enumerated().map { .init(value: $0.offset, title: $0.element) },
+                                    selection: .constant(0),
+                                    equalWidth: false,
+                                    controlHeight: 26,
+                                    surface: .card
+                                )
+                            }
+                        }
+                    }
+                    .formStyle(.grouped)
+                    .fairyInspectorGroupedSurface()
+                    .frame(width: narrowSheetWidth, height: 110)
+                    .fairyNativeAccentGuard()
+                )
+                let window = ActiveKeyTestWindow(
+                    contentRect: NSRect(x: -2400, y: 200, width: narrowSheetWidth, height: 110),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.contentView = host
+                window.orderBack(nil)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+                host.layoutSubtreeIfNeeded()
+                CATransaction.flush()
+
+                // Verify rendered capsule track layer fits cleanly inside the 440pt window without clipping.
+                let rootLayer = try XCTUnwrap(host.layer)
+                let trackLayers = Self.collectLayers(in: rootLayer) { layer in
+                    type(of: layer) == CALayer.self
+                        && abs(layer.frame.height - 26) <= 1.0
+                        && abs(layer.cornerRadius - 13) <= 1.0
+                        && layer.frame.width >= requiredControlWidth - 8
+                }
+                let trackLayer = try XCTUnwrap(
+                    trackLayers.first,
+                    "[\(language.rawValue)] \(control.name): failed to locate 26pt capsule track layer at 440pt"
+                )
+                let trackRectInRoot = trackLayer.convert(trackLayer.bounds, to: rootLayer)
+                XCTAssertGreaterThanOrEqual(
+                    trackRectInRoot.width,
+                    requiredControlWidth - 4,
+                    "[\(language.rawValue)] \(control.name): rendered track width \(trackRectInRoot.width) compressed below required \(requiredControlWidth)"
+                )
+                XCTAssertLessThanOrEqual(
+                    trackRectInRoot.maxX,
+                    narrowSheetWidth - 12,
+                    "[\(language.rawValue)] \(control.name): rendered track maxX \(trackRectInRoot.maxX) overflowed 440pt sheet"
+                )
+                window.close()
+            }
+        }
+
+        // 16c. Render `.navigation`, `.card`, and solid fallback in Light & Dark and assert 0 blue & 0 non-neutral pixels.
+        let appearances: [(String, NSAppearance.Name)] = [
+            ("Light", .aqua),
+            ("Dark", .darkAqua),
+        ]
+        let renderConfigs: [(String, FairySegmentedControlSurface, Bool, CGFloat, Bool)] = [
+            ("navigation-glass", .navigation, true, 28, false),
+            ("card-glass", .card, false, 26, false),
+            ("card-solid-fallback", .card, false, 26, true),
+        ]
+
+        for (configName, surface, equalWidth, height, forceSolid) in renderConfigs {
+            for (modeName, appName) in appearances {
+                let appearance = try XCTUnwrap(NSAppearance(named: appName))
+                let host = NSHostingView(
+                    rootView: FairyAdaptiveGlassSegmentedControl(
+                        segments: [
+                            .init(value: 0, title: "System"),
+                            .init(value: 1, title: "Light"),
+                            .init(value: 2, title: "Dark"),
+                        ],
+                        selection: .constant(1),
+                        equalWidth: equalWidth,
+                        controlHeight: height,
+                        surface: surface,
+                        forceSolidFallbackForTesting: forceSolid
+                    )
+                    .padding(14)
+                    .frame(width: 280, height: 60)
+                    .background(surface == .navigation ? FairyTheme.surfaceSettings : FairyTheme.surfaceSettingsCard)
+                    .fairyNativeAccentGuard()
+                )
+                host.appearance = appearance
+
+                let window = ActiveKeyTestWindow(
+                    contentRect: NSRect(x: -2400, y: 200, width: 280, height: 60),
+                    styleMask: [.titled],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.appearance = appearance
+                window.contentView = host
+                window.orderBack(nil)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+                host.layoutSubtreeIfNeeded()
+
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                var bluePixelCount = 0
+                var nonNeutralPixelCount = 0
+                for y in stride(from: 0, to: bitmap.pixelsHigh, by: 2) {
+                    for x in stride(from: 0, to: bitmap.pixelsWide, by: 2) {
+                        guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                        let maxChroma = max(
+                            abs(c.redComponent - c.greenComponent),
+                            abs(c.greenComponent - c.blueComponent),
+                            abs(c.redComponent - c.blueComponent)
+                        )
+                        if maxChroma > 0.035 {
+                            nonNeutralPixelCount += 1
+                        }
+                        if c.blueComponent > 0.65
+                            && (c.blueComponent - c.redComponent) > 0.25
+                            && (c.blueComponent - c.greenComponent) > 0.12
+                        {
+                            bluePixelCount += 1
+                        }
+                    }
+                }
+                window.close()
+                XCTAssertEqual(bluePixelCount, 0, "\(configName)/\(modeName) leaked \(bluePixelCount) system-blue pixels")
+                XCTAssertEqual(nonNeutralPixelCount, 0, "\(configName)/\(modeName) leaked \(nonNeutralPixelCount) non-neutral pixels")
+            }
+        }
+
+        // 16d. Verify FairySettingsCardSurfaceNSView paints the Form card box but NEVER overwrites the
+        //      `.card` segmented control capsule track inside a 440pt grouped Form (Light & Dark).
+        for (modeName, appName) in appearances {
+            let appearance = try XCTUnwrap(NSAppearance(named: appName))
+            let host = NSHostingView(
+                rootView: Form {
+                    Section {
+                        LabeledContent("IMAP Security") {
+                            FairyAdaptiveGlassSegmentedControl(
+                                segments: [
+                                    .init(value: 0, title: "TLS"),
+                                    .init(value: 1, title: "STARTTLS"),
+                                ],
+                                selection: .constant(0),
+                                equalWidth: false,
+                                controlHeight: 26,
+                                surface: .card
+                            )
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+                .fairyInspectorGroupedSurface()
+                .frame(width: narrowSheetWidth, height: 120)
+                .fairyNativeAccentGuard()
+            )
+            host.appearance = appearance
+
+            let window = ActiveKeyTestWindow(
+                contentRect: NSRect(x: -2400, y: 200, width: narrowSheetWidth, height: 120),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.appearance = appearance
+            window.contentView = host
+            window.orderBack(nil)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.10))
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+
+            var expectedCardRGB: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 1)
+            var expectedTrackRGBA: (CGFloat, CGFloat, CGFloat, CGFloat) = (0, 0, 0, 0)
+            appearance.performAsCurrentDrawingAppearance {
+                if let cardSRGB = FairyTheme.surfaceSettingsCardNS.usingColorSpace(.sRGB) {
+                    expectedCardRGB = (cardSRGB.redComponent, cardSRGB.greenComponent, cardSRGB.blueComponent, cardSRGB.alphaComponent)
+                }
+                if let trackSRGB = FairyTheme.segmentedTrackCardFillNS.usingColorSpace(.sRGB) {
+                    expectedTrackRGBA = (trackSRGB.redComponent, trackSRGB.greenComponent, trackSRGB.blueComponent, trackSRGB.alphaComponent)
+                }
+            }
+
+            let rootLayer = try XCTUnwrap(host.layer)
+            let cardBoxLayers = Self.collectLayers(in: rootLayer) { layer in
+                type(of: layer) == CALayer.self
+                    && layer.cornerRadius >= 8
+                    && layer.cornerRadius < layer.frame.height * 0.45
+                    && layer.frame.width >= narrowSheetWidth - 88
+                    && layer.frame.height > 30
+                    && layer.backgroundColor != nil
+            }
+            let paintedCardLayer = try XCTUnwrap(
+                cardBoxLayers.first,
+                "\(modeName): expected FairySettingsCardSurfaceNSView to paint the grouped Form card CALayer"
+            )
+            let paintedCardSRGB = try XCTUnwrap(
+                NSColor(cgColor: try XCTUnwrap(paintedCardLayer.backgroundColor))?.usingColorSpace(.sRGB)
+            )
+            XCTAssertEqual(
+                paintedCardSRGB.redComponent,
+                expectedCardRGB.0,
+                accuracy: 0.03,
+                "\(modeName): grouped Form card was not painted with surfaceSettingsCardNS"
+            )
+            XCTAssertEqual(
+                paintedCardSRGB.alphaComponent,
+                1.0,
+                accuracy: 0.02,
+                "\(modeName): grouped Form card should remain opaque surfaceSettingsCardNS"
+            )
+
+            let capsuleTracks = Self.collectLayers(in: rootLayer) { layer in
+                type(of: layer) == CALayer.self
+                    && abs(layer.frame.height - 26) <= 1.0
+                    && abs(layer.cornerRadius - 13) <= 1.0
+                    && layer.backgroundColor != nil
+            }
+            let trackLayer = try XCTUnwrap(
+                capsuleTracks.first,
+                "\(modeName): expected .card segmented control capsule track CALayer inside 440pt grouped Form"
+            )
+            let trackBG = try XCTUnwrap(trackLayer.backgroundColor)
+            let trackColorSRGB = try XCTUnwrap(NSColor(cgColor: trackBG)?.usingColorSpace(.sRGB))
+
+            // Track background must remain translucent recessed track fill — NEVER opaque surfaceSettingsCard.
+            XCTAssertEqual(
+                trackColorSRGB.alphaComponent,
+                expectedTrackRGBA.3,
+                accuracy: 0.03,
+                "\(modeName): FairySettingsCardSurfaceNSView mis-painted segmented track alpha to \(trackColorSRGB.alphaComponent) (expected \(expectedTrackRGBA.3))"
+            )
+            XCTAssertLessThan(
+                trackColorSRGB.alphaComponent,
+                0.5,
+                "\(modeName): segmented track was erroneously painted opaque like a Form card"
+            )
+            XCTAssertEqual(
+                trackColorSRGB.redComponent,
+                expectedTrackRGBA.0,
+                accuracy: 0.03,
+                "\(modeName): segmented track red mismatch (card surface was \(expectedCardRGB.0))"
+            )
+            window.close()
+        }
+    }
 }

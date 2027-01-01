@@ -144,7 +144,8 @@ public struct UsageSettingsView: View {
                     },
                     selection: $selectedPeriod,
                     equalWidth: true,
-                    controlHeight: 28
+                    controlHeight: 28,
+                    surface: .navigation
                 )
                 .frame(width: 280)
 
