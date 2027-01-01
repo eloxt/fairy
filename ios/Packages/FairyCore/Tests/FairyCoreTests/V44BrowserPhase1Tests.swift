@@ -662,5 +662,29 @@ struct V44BrowserPhase1Tests {
             #expect(!enVal.isEmpty)
             #expect(!FairyL10n.containsHan(enVal), "Han leaked in EN key \(key): \(enVal)")
         }
+
+        // 15. V4.4 Phase 2 R3 (R2-P2-6): ToolTraceDTO with errorCode == "extension_not_connected"
+        //     localizes to error.code.extension_not_connected instead of generic "Failed" in EN/ZH.
+        let extTraceWithTool = ToolTraceDTO(
+            callID: "tc_ext_1",
+            toolName: "browser_navigate",
+            sourceKey: "client:browser",
+            succeeded: false,
+            errorCode: "extension_not_connected",
+            summary: "日常浏览器扩展未连接"
+        )
+        let extTraceNoTool = ToolTraceDTO(
+            callID: "tc_ext_2",
+            toolName: nil,
+            sourceKey: "client:browser",
+            succeeded: false,
+            errorCode: "extension_not_connected",
+            summary: "日常浏览器扩展未连接"
+        )
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceWithTool, locale: "en") == enExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceWithTool, locale: "zh-Hans") == zhExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceNoTool, locale: "en") == enExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceNoTool, locale: "zh-Hans") == zhExtMsg)
+        #expect(FairyToolLocalizer.traceSummary(for: extTraceNoTool, locale: "en") != FairyL10n.string("tool.trace.failed", locale: "en"))
     }
 }

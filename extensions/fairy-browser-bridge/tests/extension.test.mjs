@@ -202,6 +202,9 @@ test("isAllowedNavigationURL blocks non-http(s), credentials, private/special IP
     "http://[::ffff:127.0.0.1]/",
     "http://[::ffff:7f00:1]/",
     "http://[::ffff:93.184.216.34]/",
+    "http://[::ffff:0:127.0.0.1]/",
+    "http://[::ffff:0:169.254.169.254]/",
+    "http://[::ffff:0:93.184.216.34]/",
     "http://[100::1]/",
     "http://[fe80::1]/",
     "http://[fc00::1]/",
@@ -219,8 +222,12 @@ test("isAllowedNavigationURL blocks non-http(s), credentials, private/special IP
 function createMockChrome({
   failFetchEnable = false,
   failSetAutoAttach = false,
+  failTabsGroup = null,
+  failTabsMove = null,
   onTabsCreate = null,
   storageLocalDelayMs = 0,
+  storageSessionGetPromise = null,
+  debuggerAttachDelayMs = 0,
 } = {}) {
   let nextTabId = 100;
   let nextGroupId = 10;
@@ -275,6 +282,7 @@ function createMockChrome({
       },
       session: {
         async get(keys) {
+          if (storageSessionGetPromise) await storageSessionGetPromise;
           const out = {};
           for (const k of keys) out[k] = sessionStore.get(k);
           return out;
@@ -303,7 +311,20 @@ function createMockChrome({
         if (!t) throw new Error("No tab");
         return { ...t };
       },
+      async move(id, { windowId, index }) {
+        if (typeof failTabsMove === "function" && failTabsMove(id, windowId)) {
+          throw new Error("Cannot move popup tab across windows");
+        }
+        const t = tabs.get(id);
+        if (!t) throw new Error("No tab");
+        if (typeof windowId === "number") t.windowId = windowId;
+        callLog.push({ op: "tabs.move", id, windowId, index });
+        return { ...t };
+      },
       async group({ tabIds, groupId }) {
+        if (typeof failTabsGroup === "function" && failTabsGroup(tabIds, groupId)) {
+          throw new Error("Cannot group tab from popup window");
+        }
         const gid = groupId ?? nextGroupId++;
         const firstTab = tabs.get(tabIds[0]);
         if (!groups.has(gid)) groups.set(gid, { id: gid, title: "", color: "grey", windowId: firstTab?.windowId ?? 1 });
@@ -351,6 +372,7 @@ function createMockChrome({
       onDetach: { addListener(fn) { listeners.debuggerOnDetach.push(fn); } },
       onEvent: { addListener(fn) { listeners.debuggerOnEvent.push(fn); } },
       async attach(target, version) {
+        if (debuggerAttachDelayMs > 0) await new Promise((r) => setTimeout(r, debuggerAttachDelayMs));
         callLog.push({ op: "debugger.attach", tabId: target.tabId, version });
       },
       async detach(target) {
@@ -695,4 +717,143 @@ test("background.js prevents duplicate sockets, ignores stale auth_error, detach
   assert.equal(callLog.some((c) => c.op === "debugger.detach"), true);
 
   rt.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// 7. V4.4 Phase 2 R3 Regression Tests (R2-P1-1, R2-P1-2, R2-P2-1, R2-P2-2)
+// ---------------------------------------------------------------------------
+
+test("R2-P1-1: MV3 SW wake single-flight ensureRestored blocks early SSRF popup and reports dragged-out takeover", async () => {
+  let releaseSessionGet;
+  const sessionGate = new Promise((resolve) => { releaseSessionGet = resolve; });
+  const { api, tabs, groups, sessionStore, localStore, listeners } = createMockChrome({
+    storageSessionGetPromise: sessionGate,
+  });
+
+  // Pre-seed persisted session state (before SW sleep): fairyGroupId=10 with managed tabs 100, 101, 102
+  groups.set(10, { id: 10, title: "Fairy", color: "grey", windowId: 1 });
+  tabs.set(100, { id: 100, url: "https://example.com", title: "App", groupId: 10, windowId: 1 });
+  tabs.set(101, { id: 101, url: "https://example.com/2", title: "App 2", groupId: 10, windowId: 1 });
+  // Tab 102 was dragged out by the user while SW was asleep (groupId = -1 already)
+  tabs.set(102, { id: 102, url: "https://example.com/3", title: "Dragged While Asleep", groupId: -1, windowId: 1 });
+  sessionStore.set("fairyTabManagerState", { fairyGroupId: 10, managedTabIds: [100, 101, 102], activeTabId: 100 });
+
+  const secret = crypto.randomBytes(32);
+  localStore.set("fairyPairingCode", makePairingCode(51099, secret));
+  const sockets = [];
+  class FakeWS {
+    static CONNECTING = 0; static OPEN = 1; static CLOSED = 3;
+    constructor(url) { this.url = url; this.readyState = FakeWS.CONNECTING; this.sent = []; sockets.push(this); }
+    send(d) { this.sent.push(JSON.parse(d)); }
+    close() { this.readyState = FakeWS.CLOSED; if (this.onclose) this.onclose(); }
+    open() { this.readyState = FakeWS.OPEN; if (this.onopen) this.onopen(); }
+    receive(obj) { if (this.onmessage) return this.onmessage({ data: JSON.stringify(obj) }); }
+  }
+
+  const rt = createBridgeRuntime(api, { WebSocket: FakeWS, enableTimers: false, idleDetachMs: 0 });
+  rt.installListeners();
+  const startPromise = rt.start();
+
+  // While storage.session.get is STILL pending, Chrome fires:
+  // (a) tabs.onCreated for an SSRF popup opened by managed tab 100
+  const ssrfPopup = { id: 301, openerTabId: 100, pendingUrl: "http://127.0.0.1:8080/admin", groupId: -1, windowId: 1 };
+  tabs.set(301, ssrfPopup);
+  for (const fn of listeners.tabsOnCreated) fn(ssrfPopup);
+
+  // (b) tabs.onUpdated for managed tab 101 dragged out by user
+  tabs.get(101).groupId = -1;
+  for (const fn of listeners.tabsOnUpdated) fn(101, { status: "complete" }, { ...tabs.get(101) });
+
+  // Before session restore resolves, tab 301 is still present (waiting on ensureRestored)
+  assert.equal(tabs.has(301), true);
+
+  // Now release storage.session.get and await startup + microtasks
+  releaseSessionGet();
+  await startPromise;
+  await new Promise((r) => setTimeout(r, 20));
+
+  // SSRF popup 301 must be intercepted & removed; tab 100 stays managed; tabs 101 & 102 removed from managedTabs
+  assert.equal(tabs.has(301), false, "Early SSRF popup fired during SW restore must be blocked & removed");
+  assert.equal(rt.tabManager.fairyGroupId, 10);
+  assert.equal(rt.tabManager.managedTabs.has(100), true);
+  assert.equal(rt.tabManager.managedTabs.has(101), false);
+  assert.equal(rt.tabManager.managedTabs.has(102), false);
+
+  // Once WS authenticates, buffered human_takeover events (for tabs 101 & 102) must flush so desktop bumps session_epoch
+  assert.equal(sockets.length, 1);
+  sockets[0].open();
+  await sockets[0].receive({ type: "auth_challenge", nonce: "0123456789abcdef0123456789abcdef" });
+  await sockets[0].receive({ type: "auth_ok" });
+
+  const takeovers = sockets[0].sent.filter((m) => m.type === "human_takeover" && m.reason === "tab_moved_out_of_group");
+  const takeoverIds = new Set(takeovers.map((m) => m.tab_id));
+  assert.equal(takeoverIds.has("101"), true, "Expected human_takeover for dragged-out tab 101");
+  assert.equal(takeoverIds.has("102"), true, "Expected human_takeover for tab 102 dragged out while SW asleep");
+
+  rt.dispose();
+});
+
+test("R2-P1-2: Cross-window OAuth/payment popup tabs.group failure closes popup fail-closed without clearing valid fairyGroupId", async () => {
+  const { api, tabs, groups, callLog } = createMockChrome({
+    failTabsGroup: (tabIds) => tabIds.includes(202),
+  });
+  const mgr = new FairyTabManager(api, { idleDetachMs: 0 });
+  const created = await mgr.createManagedTab("https://example.com");
+  const tabId = Number(created.tab_id);
+  const originalGroupId = mgr.fairyGroupId;
+  assert.equal(originalGroupId, 10);
+  assert.equal(tabId, 100);
+
+  // Managed tab 100 opens a cross-window popup 202 (windowId=2) whose tabs.group throws
+  tabs.set(202, { id: 202, openerTabId: tabId, pendingUrl: "https://oauth.example.com/authorize", groupId: -1, windowId: 2 });
+  await mgr.handleTabCreated(tabs.get(202));
+
+  // Popup 202 is closed fail-closed, tabs.move was attempted first, fairyGroupId stays 10, original tab 100 stays healthy
+  assert.equal(tabs.has(202), false, "Failed popup tab 202 must be removed fail-closed");
+  assert.equal(callLog.some((c) => c.op === "tabs.move" && c.id === 202 && c.windowId === 1), true);
+  assert.equal(mgr.fairyGroupId, originalGroupId, "Valid fairyGroupId must NOT be cleared on popup group failure");
+  assert.equal(mgr.managedTabCount, 1);
+  assert.equal(mgr.managedTabs.has(tabId), true);
+  await mgr.sendCDP(tabId, "Page.captureScreenshot");
+
+  // Cross-window popup 203 where tabs.move + tabs.group succeed is migrated to group windowId=1 and adopted into group 10
+  tabs.set(203, { id: 203, openerTabId: tabId, pendingUrl: "https://sub.example.com/ok", groupId: -1, windowId: 2 });
+  await mgr.handleTabCreated(tabs.get(203));
+  assert.equal(tabs.get(203).windowId, 1);
+  assert.equal(tabs.get(203).groupId, originalGroupId);
+  assert.equal(mgr.managedTabCount, 2);
+  assert.equal(groups.has(originalGroupId), true);
+});
+
+test("R2-P2-1: verifyTabUrl checks both url and pendingUrl without short-circuit, and concurrent attachPromise reuse re-checks non-nav callers", async () => {
+  const { api, tabs } = createMockChrome({ debuggerAttachDelayMs: 30 });
+  let dnsAllowed = true;
+  const mgr = new FairyTabManager(api, {
+    idleDetachMs: 0,
+    onFetchCheck: async ({ url }) => {
+      if (url.includes("rebinding.example")) return dnsAllowed;
+      return true;
+    },
+  });
+  const created = await mgr.createManagedTab("https://example.com");
+  const tabId = Number(created.tab_id);
+
+  // 1. Safe tab.url + private tab.pendingUrl must NOT be short-circuited by `tab.url || tab.pendingUrl`
+  tabs.get(tabId).url = "https://example.com";
+  tabs.get(tabId).pendingUrl = "http://127.0.0.1:9000/internal";
+  await assert.rejects(() => mgr.sendCDP(tabId, "Page.captureScreenshot"), { code: "ssrf_blocked" });
+  assert.equal(tabs.get(tabId).url, "about:blank");
+
+  // 2. Detach debugger, set tab to rebinding URL with failing DNS, then concurrently run:
+  //    (a) Page.navigate (navigatingToSafeUrl=true, skips pre-attach DNS check on old URL)
+  //    (b) Page.captureScreenshot (!isNav) reusing the same in-flight attachPromise
+  await mgr.detachDebugger(tabId);
+  tabs.get(tabId).url = "https://rebinding.example/secret";
+  tabs.get(tabId).pendingUrl = "";
+  dnsAllowed = false;
+
+  const navPromise = mgr.sendCDP(tabId, "Page.navigate", { url: "https://example.com/safe" });
+  const shotPromise = mgr.sendCDP(tabId, "Page.captureScreenshot");
+  await navPromise;
+  await assert.rejects(() => shotPromise, { code: "ssrf_blocked" });
 });

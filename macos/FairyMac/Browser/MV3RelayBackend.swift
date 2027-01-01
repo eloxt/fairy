@@ -40,6 +40,7 @@ public final class MV3ExtensionRelayController {
     public var onTabClosed: (@MainActor (_ tabID: String) -> Void)?
 
     private let bundledExtensionSourceProvider: (@Sendable () -> URL?)?
+    private let allowMainBundleFallback: Bool
     private var stateObservers: [UUID: @MainActor (MV3ExtensionConnectionStatus) -> Void] = [:]
     private var lifecycleGeneration: UInt64 = 0
     private var lifecycleTask: Task<Void, Never>?
@@ -50,10 +51,12 @@ public final class MV3ExtensionRelayController {
 
     public init(
         relayServer: MV3RelayServer? = nil,
-        bundledExtensionSourceProvider: (@Sendable () -> URL?)? = nil
+        bundledExtensionSourceProvider: (@Sendable () -> URL?)? = nil,
+        allowMainBundleFallback: Bool = true
     ) {
         self.relayServer = relayServer ?? MV3RelayServer()
         self.bundledExtensionSourceProvider = bundledExtensionSourceProvider
+        self.allowMainBundleFallback = allowMainBundleFallback
         installRelayEventBridge()
     }
 
@@ -75,13 +78,17 @@ public final class MV3ExtensionRelayController {
         await lifecycleTask?.value
     }
 
-    private func enqueueLifecycle(_ operation: @escaping @MainActor (_ generation: UInt64) async -> Void) -> Task<Void, Never> {
+    private func enqueueLifecycle(
+        skipIfSuperseded: Bool = true,
+        _ operation: @escaping @MainActor (_ generation: UInt64) async -> Void
+    ) -> Task<Void, Never> {
         lifecycleGeneration &+= 1
         let gen = lifecycleGeneration
         let previous = lifecycleTask
         let task = Task { @MainActor [weak self] in
             await previous?.value
-            guard let self, self.lifecycleGeneration == gen else { return }
+            guard let self else { return }
+            if skipIfSuperseded, self.lifecycleGeneration != gen { return }
             await operation(gen)
         }
         lifecycleTask = task
@@ -162,7 +169,7 @@ public final class MV3ExtensionRelayController {
         lastErrorMessage = nil
         updateStatus(.stopped)
         let server = relayServer
-        _ = enqueueLifecycle { _ in
+        _ = enqueueLifecycle(skipIfSuperseded: false) { _ in
             await server.stop()
         }
     }
@@ -172,7 +179,7 @@ public final class MV3ExtensionRelayController {
         lastErrorMessage = nil
         updateStatus(.stopped)
         let server = relayServer
-        let task = enqueueLifecycle { _ in
+        let task = enqueueLifecycle(skipIfSuperseded: false) { _ in
             await server.stop()
         }
         await task.value
@@ -204,10 +211,9 @@ public final class MV3ExtensionRelayController {
     public func disconnectExtension() {
         lastErrorMessage = nil
         let server = relayServer
-        _ = enqueueLifecycle { [weak self] gen in
-            guard let self else { return }
+        _ = enqueueLifecycle(skipIfSuperseded: false) { [weak self] gen in
             let rotated = await server.disconnectClient()
-            guard self.lifecycleGeneration == gen else { return }
+            guard let self, self.lifecycleGeneration == gen else { return }
             self.pairingCode = rotated
             self.updateStatus(rotated.isEmpty ? .stopped : .waiting)
         }
@@ -289,7 +295,8 @@ public final class MV3ExtensionRelayController {
         {
             return provided
         }
-        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("FairyBrowserExtension", isDirectory: true),
+        if allowMainBundleFallback,
+           let bundled = Bundle.main.resourceURL?.appendingPathComponent("FairyBrowserExtension", isDirectory: true),
            fm.fileExists(atPath: bundled.appendingPathComponent("manifest.json").path)
         {
             return bundled
@@ -462,7 +469,7 @@ public actor MV3RelayBackend: BrowserDriverBackend {
         policy: LocalToolsRuntimePolicy
     ) async -> WSToolResultPayload {
         if !policy.allowBrowserAutomation {
-            if policy.browserMode == BrowserModeID.userExtension {
+            if policy.isWaitingForBrowserExtension {
                 return .failure(
                     for: request,
                     code: "extension_not_connected",

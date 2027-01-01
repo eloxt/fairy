@@ -196,8 +196,12 @@ public actor CDPPipeConnection {
     private var activeEventTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingCriticalEventOperations: [@Sendable () async -> Void] = []
     private var pendingEventOperations: [@Sendable () async -> Void] = []
+    private var droppedCriticalEventCountSinceLastLog: Int = 0
+    private var lastCriticalDropLogTime: Date = .distantPast
+    private var totalDroppedCriticalEvents: Int = 0
     private var droppedEventCountSinceLastLog: Int = 0
     private var lastDropLogTime: Date = .distantPast
+    private var totalDroppedNonCriticalEvents: Int = 0
     private var readLoopTask: Task<Void, Never>?
     private let autoDismissDialogs: Bool
     private let maxConcurrentEventTasks: Int
@@ -221,6 +225,22 @@ public actor CDPPipeConnection {
 
     internal var pendingEventTaskCountForTesting: Int {
         pendingCriticalEventOperations.count + pendingEventOperations.count
+    }
+
+    internal var pendingCriticalEventCountForTesting: Int {
+        pendingCriticalEventOperations.count
+    }
+
+    internal var pendingNonCriticalEventCountForTesting: Int {
+        pendingEventOperations.count
+    }
+
+    internal var droppedCriticalEventCountForTesting: Int {
+        totalDroppedCriticalEvents
+    }
+
+    internal var droppedNonCriticalEventCountForTesting: Int {
+        totalDroppedNonCriticalEvents
     }
 
     /// Starts the background reader loop for NUL-framed JSON responses and events.
@@ -469,19 +489,25 @@ public actor CDPPipeConnection {
         if isCritical {
             if pendingCriticalEventOperations.count < maxPendingEventTasks {
                 pendingCriticalEventOperations.append(operation)
-                return
+            } else {
+                droppedCriticalEventCountSinceLastLog += 1
+                totalDroppedCriticalEvents += 1
+                let now = Date()
+                if now.timeIntervalSince(lastCriticalDropLogTime) >= 5.0 {
+                    let dropped = droppedCriticalEventCountSinceLastLog
+                    droppedCriticalEventCountSinceLastLog = 0
+                    lastCriticalDropLogTime = now
+                    Self.logger.warning("CDPPipeConnection critical event queue full; dropped \(dropped, privacy: .public) critical events")
+                }
             }
-            if !pendingEventOperations.isEmpty {
-                pendingEventOperations.removeFirst()
-                pendingCriticalEventOperations.append(operation)
-                return
-            }
+            return
         }
         // Bounded FIFO queue protects memory under event storms while preserving critical events.
         if pendingEventOperations.count < maxPendingEventTasks {
             pendingEventOperations.append(operation)
         } else {
             droppedEventCountSinceLastLog += 1
+            totalDroppedNonCriticalEvents += 1
             let now = Date()
             if now.timeIntervalSince(lastDropLogTime) >= 5.0 {
                 let dropped = droppedEventCountSinceLastLog

@@ -25,6 +25,7 @@ export class FairyTabManager {
     this.fairyGroupId = null;
     this.managedTabs = new Map();
     this.activeTabId = null;
+    this.restorePromise = null;
   }
 
   get managedTabCount() { return this.managedTabs.size; }
@@ -40,43 +41,58 @@ export class FairyTabManager {
     }).catch(() => {});
   }
 
+  ensureRestored() {
+    if (!this.restorePromise) this.restorePromise = this.restoreSessionState().catch(() => {});
+    return this.restorePromise;
+  }
+
   async restoreSessionState() {
     const store = this.chrome?.storage?.session;
     if (!store?.get) return;
     let saved;
     try { saved = (await store.get([STATE_KEY]))?.[STATE_KEY]; } catch { return; }
     if (!saved || !Number.isInteger(saved.fairyGroupId) || saved.fairyGroupId === this.noneGroupId || saved.fairyGroupId < 0) return;
+    const savedIds = (Array.isArray(saved.managedTabIds) ? saved.managedTabIds : []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
     let g;
     try { g = await this.chrome.tabGroups.get(saved.fairyGroupId); } catch {
       this.fairyGroupId = null;
       this.persistSessionState();
+      for (const tid of savedIds) this.onEvent({ type: "human_takeover", reason: "tab_group_removed", tab_id: String(tid) });
       return;
     }
     if (!g || g.id !== saved.fairyGroupId) return;
     this.fairyGroupId = g.id;
-    for (const rawId of Array.isArray(saved.managedTabIds) ? saved.managedTabIds : []) {
-      const tid = Number(rawId);
-      if (!Number.isInteger(tid) || tid <= 0 || this.managedTabs.has(tid)) continue;
+    const movedOut = [];
+    for (const tid of savedIds) {
+      if (this.managedTabs.has(tid)) continue;
       try {
         const t = await this.chrome.tabs.get(tid);
         if (t && t.groupId === g.id) this.managedTabs.set(tid, this.makeEntry(tid, t.url || t.pendingUrl || "", t.title || ""));
+        else if (t) movedOut.push(tid);
       } catch {}
     }
     if (this.managedTabs.size === 0) { this.fairyGroupId = null; this.activeTabId = null; }
     else this.activeTabId = Number.isInteger(saved.activeTabId) && this.managedTabs.has(saved.activeTabId) ? saved.activeTabId : (this.managedTabs.keys().next().value ?? null);
     this.persistSessionState();
+    for (const tid of movedOut) this.onEvent({ type: "human_takeover", reason: "tab_moved_out_of_group", tab_id: String(tid) });
   }
 
   async ensureFairyGroup(tabId) {
     if (this.fairyGroupId !== null && this.fairyGroupId !== this.noneGroupId) {
-      try {
-        const g = await this.chrome.tabGroups.get(this.fairyGroupId);
-        if (g && g.id === this.fairyGroupId) {
-          await this.chrome.tabs.group({ tabIds: [tabId], groupId: this.fairyGroupId });
-          this.persistSessionState();
-          return this.fairyGroupId;
+      let g = null;
+      try { g = await this.chrome.tabGroups.get(this.fairyGroupId); } catch { this.fairyGroupId = null; }
+      if (g && g.id === this.fairyGroupId) {
+        if (typeof g.windowId === "number" && this.chrome.tabs?.move) {
+          const t = await this.chrome.tabs.get(tabId);
+          if (t && typeof t.windowId === "number" && t.windowId !== g.windowId) {
+            await this.chrome.tabs.move(tabId, { windowId: g.windowId, index: -1 });
+          }
         }
-      } catch { this.fairyGroupId = null; }
+        await this.chrome.tabs.group({ tabIds: [tabId], groupId: this.fairyGroupId });
+        this.persistSessionState();
+        return this.fairyGroupId;
+      }
+      this.fairyGroupId = null;
     }
     const gid = await this.chrome.tabs.group({ tabIds: [tabId] });
     this.fairyGroupId = gid;
@@ -105,18 +121,19 @@ export class FairyTabManager {
   }
 
   async verifyTabUrl(id, tab, checkDNS = false) {
-    const cur = String(tab?.url || tab?.pendingUrl || "").trim();
-    if (!cur || cur === "about:blank") return;
-    if (!isAllowedNavigationURL(cur, { allowBlank: true })) {
-      await this.chrome.tabs.update(id, { url: "about:blank" }).catch(() => {});
-      throw err("Blocked browser URL.", "ssrf_blocked");
-    }
-    if (checkDNS && /^https?:/i.test(cur) && typeof this.onFetchCheck === "function") {
-      let ok = false;
-      try { ok = (await this.onFetchCheck({ tab_id: String(id), url: cur, resource_type: "Document" })) === true; } catch { ok = false; }
-      if (!ok) {
+    const urls = [...new Set([tab?.url, tab?.pendingUrl].map((v) => String(v || "").trim()).filter((v) => v && v !== "about:blank"))];
+    for (const cur of urls) {
+      if (!isAllowedNavigationURL(cur, { allowBlank: true })) {
         await this.chrome.tabs.update(id, { url: "about:blank" }).catch(() => {});
-        throw err("Blocked browser URL by DNS re-check.", "ssrf_blocked");
+        throw err("Blocked browser URL.", "ssrf_blocked");
+      }
+      if (checkDNS && /^https?:/i.test(cur) && typeof this.onFetchCheck === "function") {
+        let ok = false;
+        try { ok = (await this.onFetchCheck({ tab_id: String(id), url: cur, resource_type: "Document" })) === true; } catch { ok = false; }
+        if (!ok) {
+          await this.chrome.tabs.update(id, { url: "about:blank" }).catch(() => {});
+          throw err("Blocked browser URL by DNS re-check.", "ssrf_blocked");
+        }
       }
     }
   }
@@ -199,11 +216,18 @@ export class FairyTabManager {
     const { entry, tab } = await this.assertManagedTab(id);
     this.clearIdleTimer(entry);
     if (entry.attached) return;
-    if (entry.attachPromise) return await entry.attachPromise;
+    if (entry.attachPromise) {
+      await entry.attachPromise;
+      if (opts.navigatingToSafeUrl !== true) {
+        const latest = await this.chrome.tabs.get(id).catch(() => tab);
+        await this.verifyTabUrl(id, latest, true);
+      }
+      return;
+    }
     const task = (async () => {
       if (opts.navigatingToSafeUrl === true) {
-        const cur = String(tab?.url || tab?.pendingUrl || "").trim();
-        if (cur && cur !== "about:blank" && !isAllowedNavigationURL(cur, { allowBlank: true })) {
+        const urls = [tab?.url, tab?.pendingUrl].map((v) => String(v || "").trim()).filter((v) => v && v !== "about:blank");
+        if (urls.some((u) => !isAllowedNavigationURL(u, { allowBlank: true }))) {
           await this.chrome.tabs.update(id, { url: "about:blank" }).catch(() => {});
         }
       } else {
@@ -303,11 +327,12 @@ export class FairyTabManager {
   async handleTabCreated(tab) {
     if (!tab || !Number.isInteger(tab.id) || this.managedTabs.has(tab.id)) return;
     if (!Number.isInteger(tab.openerTabId) || !this.managedTabs.has(tab.openerTabId)) return;
-    const u = String(tab.pendingUrl || tab.url || "").trim();
-    if (u && u !== "about:blank" && !isAllowedNavigationURL(u, { allowBlank: true })) {
+    const urls = [tab.url, tab.pendingUrl].map((v) => String(v || "").trim()).filter((v) => v && v !== "about:blank");
+    if (urls.some((u) => !isAllowedNavigationURL(u, { allowBlank: true }))) {
       await this.chrome.tabs.remove(tab.id).catch(() => {});
       return;
     }
+    const u = String(tab.pendingUrl || tab.url || "").trim();
     const entry = this.makeEntry(tab.id, u || "about:blank", tab.title || "", true);
     this.managedTabs.set(tab.id, entry);
     try {

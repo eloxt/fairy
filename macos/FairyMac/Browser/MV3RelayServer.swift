@@ -210,9 +210,17 @@ final class OwnedSocketFD: @unchecked Sendable {
     }
 
     private let lock: OSAllocatedUnfairLock<State>
+    private let shutdownImpl: @Sendable (Int32) -> Int32
+    private let closeImpl: @Sendable (Int32) -> Int32
 
-    init(fd: Int32) {
+    init(
+        fd: Int32,
+        shutdownImpl: @escaping @Sendable (Int32) -> Int32 = { Darwin.shutdown($0, SHUT_RDWR) },
+        closeImpl: @escaping @Sendable (Int32) -> Int32 = { Darwin.close($0) }
+    ) {
         self.lock = OSAllocatedUnfairLock(initialState: State(fd: fd))
+        self.shutdownImpl = shutdownImpl
+        self.closeImpl = closeImpl
     }
 
     deinit {
@@ -251,29 +259,24 @@ final class OwnedSocketFD: @unchecked Sendable {
             return -1
         }
         if fdToClose >= 0 {
-            _ = Darwin.close(fdToClose)
+            _ = closeImpl(fdToClose)
         }
     }
 
-    /// Wakes any blocked I/O immediately via `Darwin.shutdown(fd, SHUT_RDWR)` and defers `Darwin.close`
-    /// until all active borrows drain to zero.
+    /// Wakes any blocked I/O immediately via `Darwin.shutdown(fd, SHUT_RDWR)` while holding an active borrow
+    /// (`activeUsers += 1`), then releases that borrow so `Darwin.close` executes strictly once after all users drain.
     func requestShutdown() {
-        let (fdToShutdown, fdToClose): (Int32, Int32) = lock.withLock { state in
+        let fdToShutdown: Int32 = lock.withLock { state in
             state.isShuttingDown = true
-            let shutdownTarget = (state.fd >= 0 && !state.closed) ? state.fd : -1
-            if state.activeUsers == 0 && !state.closed && state.fd >= 0 {
-                let fd = state.fd
-                state.fd = -1
-                state.closed = true
-                return (shutdownTarget, fd)
+            guard state.fd >= 0, !state.closed else {
+                return -1
             }
-            return (shutdownTarget, -1)
+            state.activeUsers += 1
+            return state.fd
         }
         if fdToShutdown >= 0 {
-            _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
-        }
-        if fdToClose >= 0 {
-            _ = Darwin.close(fdToClose)
+            _ = shutdownImpl(fdToShutdown)
+            release()
         }
     }
 

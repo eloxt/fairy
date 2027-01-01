@@ -2068,16 +2068,17 @@ final class V44BrowserPhase2Tests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: exportedAsync.appendingPathComponent("manifest.json").path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: exportedAsync.appendingPathComponent("stale.txt").path))
 
-        let missingCtrl = MV3ExtensionRelayController(bundledExtensionSourceProvider: { tmpRoot.appendingPathComponent("does-not-exist") })
-        // Only assert missing error if Bundle.main does not provide a fallback, otherwise test via NSError key check
-        if missingCtrl.resolveBundledExtensionDirectory() == nil {
-            do {
-                _ = try await missingCtrl.exportExtensionBundleAsync(to: exportDest)
-                XCTFail("Expected missing bundle error")
-            } catch {
-                let nsErr = error as NSError
-                XCTAssertEqual(nsErr.userInfo["l10nKey"] as? String, "browser.settings.extension.bundle_missing")
-            }
+        let missingCtrl = MV3ExtensionRelayController(
+            bundledExtensionSourceProvider: { tmpRoot.appendingPathComponent("does-not-exist") },
+            allowMainBundleFallback: false
+        )
+        XCTAssertNil(missingCtrl.resolveBundledExtensionDirectory())
+        do {
+            _ = try await missingCtrl.exportExtensionBundleAsync(to: exportDest)
+            XCTFail("Expected missing bundle error")
+        } catch {
+            let nsErr = error as NSError
+            XCTAssertEqual(nsErr.userInfo["l10nKey"] as? String, "browser.settings.extension.bundle_missing")
         }
 
         // P1-10: Serialized lifecycle start -> stop -> refresh error + UI error banner has 0 system-blue pixels
@@ -2117,5 +2118,232 @@ final class V44BrowserPhase2Tests: XCTestCase {
             saveTo: tmpRoot.appendingPathComponent("r2_relay_error_banner_check.png")
         )
         XCTAssertEqual(countSystemBluePixelsFullScan(in: errRep), 0, "Section 5 relay error + retry view must have 0 system-blue pixels")
+    }
+
+    // MARK: - 8. V4.4 Phase 2 R3 Closure Regression Tests (R2-P1-3, R2-P2-3, R2-P2-4, R2-P2-5, R2-P2-7)
+
+    func testV44Phase2R3_OwnedSocketFDBorrowCountNoDoubleOrPrematureClose() {
+        // 1. Deterministic barrier test: borrower releases while requestShutdown() is mid-shutdown;
+        //    closeImpl must NOT execute until shutdownImpl finishes and calls release(), and must run strictly once.
+        let shutdownEntered = DispatchSemaphore(value: 0)
+        let allowShutdownFinish = DispatchSemaphore(value: 0)
+        let metrics = OSAllocatedUnfairLock(initialState: (shutdownActive: false, closeCount: 0, prematureClose: false))
+
+        let owned = OwnedSocketFD(
+            fd: 777,
+            shutdownImpl: { _ in
+                metrics.withLock { $0.shutdownActive = true }
+                shutdownEntered.signal()
+                _ = allowShutdownFinish.wait(timeout: .now() + 2.0)
+                metrics.withLock { $0.shutdownActive = false }
+                return 0
+            },
+            closeImpl: { _ in
+                metrics.withLock { state in
+                    if state.shutdownActive {
+                        state.prematureClose = true
+                    }
+                    state.closeCount += 1
+                }
+                return 0
+            }
+        )
+
+        let borrowed = owned.acquire()
+        XCTAssertEqual(borrowed, 777)
+
+        let shutdownThread = DispatchQueue(label: "test.ownedfd.shutdown")
+        let shutdownDone = DispatchSemaphore(value: 0)
+        shutdownThread.async {
+            owned.requestShutdown()
+            shutdownDone.signal()
+        }
+
+        XCTAssertEqual(shutdownEntered.wait(timeout: .now() + 2.0), .success)
+        // Release active user while shutdownImpl is blocked -> must NOT close prematurely!
+        owned.release()
+        XCTAssertEqual(metrics.withLock { $0.closeCount }, 0, "FD must not close while requestShutdown() still holds its borrow")
+        XCTAssertNil(owned.acquire(), "New acquire() after requestShutdown() must return nil")
+
+        allowShutdownFinish.signal()
+        XCTAssertEqual(shutdownDone.wait(timeout: .now() + 2.0), .success)
+        let snapshot = metrics.withLock { $0 }
+        XCTAssertEqual(snapshot.closeCount, 1, "FD must close strictly once")
+        XCTAssertFalse(snapshot.prematureClose, "FD must never close while shutdown syscall is still in-flight")
+
+        // Repeated requestShutdown() must never double-close
+        owned.requestShutdown()
+        XCTAssertEqual(metrics.withLock { $0.closeCount }, 1)
+
+        // 2. High-concurrency stress across 40 iterations: zero double-close, zero premature close
+        for iter in 0..<40 {
+            let stressState = OSAllocatedUnfairLock(initialState: (activeInFlight: 0, closeCount: 0, prematureClose: false))
+            let stressFD = OwnedSocketFD(
+                fd: Int32(1000 + iter),
+                shutdownImpl: { _ in
+                    stressState.withLock { $0.activeInFlight += 1 }
+                    usleep(50)
+                    stressState.withLock { $0.activeInFlight -= 1 }
+                    return 0
+                },
+                closeImpl: { _ in
+                    stressState.withLock { s in
+                        if s.activeInFlight > 0 { s.prematureClose = true }
+                        s.closeCount += 1
+                    }
+                    return 0
+                }
+            )
+            let group = DispatchGroup()
+            let q = DispatchQueue(label: "test.ownedfd.stress.\(iter)", attributes: .concurrent)
+            for _ in 0..<8 {
+                group.enter()
+                q.async {
+                    for _ in 0..<4 {
+                        if stressFD.acquire() != nil {
+                            stressState.withLock { $0.activeInFlight += 1 }
+                            usleep(20)
+                            stressState.withLock { $0.activeInFlight -= 1 }
+                            stressFD.release()
+                        }
+                    }
+                    group.leave()
+                }
+            }
+            for _ in 0..<8 {
+                group.enter()
+                q.async {
+                    stressFD.requestShutdown()
+                    group.leave()
+                }
+            }
+            XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
+            let res = stressState.withLock { $0 }
+            XCTAssertEqual(res.closeCount, 1, "Iteration \(iter): FD must close strictly once under concurrent shutdown/release")
+            XCTAssertFalse(res.prematureClose, "Iteration \(iter): FD must never close while syscall/borrow is active")
+        }
+    }
+
+    @MainActor
+    func testV44Phase2R3_RevocationNotSupersededToolDispatcherOffVsDisconnectedCDPCriticalCapAndEmptyDirExport() async throws {
+        // R2-P2-3: Rapid stopRelay() -> ensureRelayRunning() MUST NOT skip server.stop() and MUST rotate pairing code
+        let ctrl = MV3ExtensionRelayController()
+        let firstCode = try await ctrl.startRelayAndWait()
+        XCTAssertFalse(firstCode.isEmpty)
+
+        // Rapid OFF -> ON without awaiting in between
+        ctrl.stopRelay()
+        ctrl.ensureRelayRunning()
+        await ctrl.waitForPendingLifecycleTransitions()
+        let secondCode = ctrl.pairingCode
+        XCTAssertFalse(secondCode.isEmpty)
+        XCTAssertNotEqual(firstCode, secondCode, "Rapid OFF->ON must still execute server.stop() and rotate secret/code")
+
+        // Rapid disconnectExtension() -> ensureRelayRunning() MUST still execute disconnectClient() and rotate code
+        ctrl.disconnectExtension()
+        ctrl.ensureRelayRunning()
+        await ctrl.waitForPendingLifecycleTransitions()
+        let thirdCode = ctrl.pairingCode
+        XCTAssertFalse(thirdCode.isEmpty)
+        XCTAssertNotEqual(secondCode, thirdCode, "Rapid disconnect->start must still revoke previous pairing code")
+        await ctrl.stopRelayAndWait()
+
+        // R2-P2-4: ToolDispatcher distinguishes master toggle OFF (browser_unavailable) vs ON+disconnected (extension_not_connected)
+        var offCfg = LocalToolsPermissionsConfig()
+        offCfg.allowBrowserAutomation = false
+        offCfg.browserControlMode = .dailyBrowserExtension
+        let masterOffPolicy = LocalToolsRuntimePolicy(permissionsConfig: offCfg, browserStatus: nil, isExtensionConnected: false)
+
+        var extDisconnectedCfg = LocalToolsPermissionsConfig()
+        extDisconnectedCfg.allowBrowserAutomation = true
+        extDisconnectedCfg.browserControlMode = .dailyBrowserExtension
+        let extDisconnectedPolicy = LocalToolsRuntimePolicy(permissionsConfig: extDisconnectedCfg, browserStatus: nil, isExtensionConnected: false)
+
+        let offDispatcher = ToolDispatcher(policyProvider: { masterOffPolicy })
+        let offQR = await offDispatcher.handleBrowserQRRequest(
+            WSBrowserQRRequestPayload(requestID: "qr-off", handoffID: "bh-off", tabID: nil, timeoutMs: 2000)
+        )
+        XCTAssertFalse(offQR.ok)
+        XCTAssertEqual(offQR.errorCode, "browser_unavailable", "Master toggle OFF must return browser_unavailable, not extension_not_connected")
+        let offTool = await offDispatcher.execute(
+            WSToolInvokePayload(callID: "nav-off", toolName: "browser_navigate", arguments: .object(["url": .string("https://example.com")])),
+            onProgress: { _ in }
+        )
+        XCTAssertFalse(offTool.ok)
+        XCTAssertEqual(offTool.errorCode, "browser_unavailable")
+
+        let extDiscDispatcher = ToolDispatcher(policyProvider: { extDisconnectedPolicy })
+        let extDiscQR = await extDiscDispatcher.handleBrowserQRRequest(
+            WSBrowserQRRequestPayload(requestID: "qr-disc", handoffID: "bh-disc", tabID: nil, timeoutMs: 2000)
+        )
+        XCTAssertFalse(extDiscQR.ok)
+        XCTAssertEqual(extDiscQR.errorCode, "extension_not_connected", "Master toggle ON + extension disconnected must return extension_not_connected")
+        let extDiscTool = await extDiscDispatcher.execute(
+            WSToolInvokePayload(callID: "nav-disc", toolName: "browser_navigate", arguments: .object(["url": .string("https://example.com")])),
+            onProgress: { _ in }
+        )
+        XCTAssertFalse(extDiscTool.ok)
+        XCTAssertEqual(extDiscTool.errorCode, "extension_not_connected")
+
+        // R2-P2-5: CDPPipeConnection critical queue is self-contained (capped at maxPendingEventTasks, zero fallthrough to non-critical)
+        let critTransport = BurstMockCDPTransport()
+        let critConn = CDPPipeConnection(
+            transport: critTransport,
+            autoDismissDialogs: false,
+            maxConcurrentEventTasks: 1,
+            maxPendingEventTasks: 2
+        )
+        let blockFirst = OSAllocatedUnfairLock<Bool>(initialState: true)
+        let handledCrit = OSAllocatedUnfairLock<Int>(initialState: 0)
+        _ = await critConn.addEventHandler { _ in
+            handledCrit.withLock { $0 += 1 }
+            while blockFirst.withLock({ $0 }) {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        await critConn.start()
+        for i in 0..<10 {
+            let f = try JSONSerialization.data(withJSONObject: ["method": "Fetch.requestPaused", "params": ["requestId": "c\(i)"]])
+            critTransport.enqueue(CDPFraming.encodeFrame(f))
+        }
+        for _ in 0..<40 {
+            if await critConn.droppedCriticalEventCountForTesting >= 7 { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let pendingCrit = await critConn.pendingCriticalEventCountForTesting
+        let pendingLow = await critConn.pendingNonCriticalEventCountForTesting
+        let droppedCrit = await critConn.droppedCriticalEventCountForTesting
+        let droppedLow = await critConn.droppedNonCriticalEventCountForTesting
+        XCTAssertLessThanOrEqual(pendingCrit, 2, "Critical queue must remain bounded by maxPendingEventTasks")
+        XCTAssertEqual(pendingLow, 0, "Overflowing critical events must NEVER spill into non-critical queue")
+        XCTAssertGreaterThan(droppedCrit, 0, "Overflowing critical events must increment critical drop counter")
+        XCTAssertEqual(droppedLow, 0, "Overflowing critical events must NEVER be miscounted as non-critical drops")
+        blockFirst.withLock { $0 = false }
+        await critConn.close()
+
+        // R2-P2-7: First-time export into brand-new empty directory exercises moveItem path with zero staging leftovers
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-v44-r3-export-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let emptyDest = tmpRoot.appendingPathComponent("brand-new-empty-dir", isDirectory: true)
+        let exportCtrl = MV3ExtensionRelayController()
+        let firstExported = try await exportCtrl.exportExtensionBundleAsync(to: emptyDest)
+        XCTAssertEqual(firstExported.lastPathComponent, "FairyBrowserExtension")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: firstExported.appendingPathComponent("manifest.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: firstExported.appendingPathComponent("background.js").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstExported.appendingPathComponent("tests").path))
+        let topEntries = try FileManager.default.contentsOfDirectory(atPath: emptyDest.path)
+        XCTAssertEqual(topEntries, ["FairyBrowserExtension"], "First-time moveItem export must leave zero staging directories")
+
+        // Unconditional bundle_missing check with allowMainBundleFallback: false (even inside Fairy.app test host)
+        let noFallbackCtrl = MV3ExtensionRelayController(
+            bundledExtensionSourceProvider: { tmpRoot.appendingPathComponent("absent-ext") },
+            allowMainBundleFallback: false
+        )
+        XCTAssertNil(noFallbackCtrl.resolveBundledExtensionDirectory())
+        XCTAssertThrowsError(try noFallbackCtrl.exportExtensionBundle(to: emptyDest)) { err in
+            XCTAssertEqual((err as NSError).userInfo["l10nKey"] as? String, "browser.settings.extension.bundle_missing")
+        }
     }
 }

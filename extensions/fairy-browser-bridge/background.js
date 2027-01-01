@@ -15,6 +15,7 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
   let ws = null, authenticated = false, connecting = false, connectGen = 0;
   let activePairing = null, reconnectDelayMs = 1_000, reconnectTimer = null, lastHeardAt = 0, fetchSeq = 1;
   const pendingFetch = new Map();
+  const pendingTakeovers = [];
   let status = {
     state: "disconnected",
     managedTabCount: 0,
@@ -27,9 +28,11 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
     onEvent: (ev) => {
       if (ev.type === "status") updateStatus({ managedTabCount: ev.managed_tab_count });
       if (authenticated) sendWS(ev);
+      else if (ev.type === "human_takeover" && pendingTakeovers.length < 32) pendingTakeovers.push(ev);
     },
     onFetchCheck: (p) => requestDesktopFetchCheck(p),
   });
+  const ensureRestored = () => tabManager.ensureRestored();
 
   function updateStatus(patch) {
     status = { ...status, ...patch };
@@ -132,6 +135,7 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
         authenticated = true;
         reconnectDelayMs = 1_000;
         updateStatus({ state: "connected", managedTabCount: tabManager.managedTabCount, errorKey: "" });
+        while (pendingTakeovers.length > 0) sendWS(pendingTakeovers.shift(), sock);
         tabManager.emitStatus();
         return;
       }
@@ -142,6 +146,7 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
         connecting = false;
         authenticated = false;
         activePairing = null;
+        pendingTakeovers.length = 0;
         clearReconnect();
         failPendingFetch();
         await chromeApi.storage.local.remove([PAIRING_KEY]).catch(() => {});
@@ -190,6 +195,7 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
     activePairing = null;
     connecting = false;
     authenticated = false;
+    pendingTakeovers.length = 0;
     failPendingFetch();
     await chromeApi.storage.local.remove([PAIRING_KEY]).catch(() => {});
     await tabManager.detachAll().catch(() => {});
@@ -200,6 +206,7 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
   }
 
   async function handleRPC(method, params) {
+    await ensureRestored();
     switch (method) {
       case "tabs.list": return await tabManager.listManagedTabs();
       case "tabs.create": return await tabManager.createManagedTab(params.url || "about:blank", { active: params.active === true });
@@ -212,6 +219,7 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
   }
 
   async function handleRuntimeMessage(msg) {
+    await ensureRestored();
     if (!msg || typeof msg.type !== "string") return { ok: false };
     if (msg.type === "get_status") return { ok: true, status };
     if (msg.type === "connect") {
@@ -242,14 +250,15 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
   }
 
   let pingTimer = null;
+  const runAfterRestore = (fn) => ensureRestored().then(fn).catch(() => {});
   function installListeners() {
-    chromeApi.tabs?.onCreated?.addListener((t) => { tabManager.handleTabCreated(t).catch(() => {}); });
-    chromeApi.tabs?.onUpdated?.addListener((id, info, t) => { tabManager.handleTabUpdated(id, info, t).catch(() => {}); });
-    chromeApi.tabs?.onDetached?.addListener((id) => { tabManager.handleTabDetached(id).catch(() => {}); });
-    chromeApi.tabs?.onRemoved?.addListener((id) => { tabManager.handleTabRemoved(id).catch(() => {}); });
-    chromeApi.tabGroups?.onRemoved?.addListener((g) => { tabManager.handleTabGroupRemoved(g).catch(() => {}); });
-    chromeApi.debugger?.onDetach?.addListener((s, r) => { tabManager.handleDebuggerDetached(s, r).catch(() => {}); });
-    chromeApi.debugger?.onEvent?.addListener((s, m, p) => { tabManager.handleDebuggerEvent(s, m, p).catch(() => {}); });
+    chromeApi.tabs?.onCreated?.addListener((t) => { runAfterRestore(() => tabManager.handleTabCreated(t)); });
+    chromeApi.tabs?.onUpdated?.addListener((id, info, t) => { runAfterRestore(() => tabManager.handleTabUpdated(id, info, t)); });
+    chromeApi.tabs?.onDetached?.addListener((id) => { runAfterRestore(() => tabManager.handleTabDetached(id)); });
+    chromeApi.tabs?.onRemoved?.addListener((id) => { runAfterRestore(() => tabManager.handleTabRemoved(id)); });
+    chromeApi.tabGroups?.onRemoved?.addListener((g) => { runAfterRestore(() => tabManager.handleTabGroupRemoved(g)); });
+    chromeApi.debugger?.onDetach?.addListener((s, r) => { runAfterRestore(() => tabManager.handleDebuggerDetached(s, r)); });
+    chromeApi.debugger?.onEvent?.addListener((s, m, p) => { runAfterRestore(() => tabManager.handleDebuggerEvent(s, m, p)); });
     if (opts.enableTimers !== false) {
       pingTimer = setInterval(() => {
         if (!ws || ws.readyState !== WS.OPEN || !authenticated) return;
@@ -257,18 +266,18 @@ export function createBridgeRuntime(chromeApi, opts = {}) {
         sendWS({ type: "ping" });
       }, 20_000);
       chromeApi.alarms?.create?.(KEEPALIVE, { periodInMinutes: 0.5 });
-      chromeApi.alarms?.onAlarm?.addListener((a) => { if (a?.name === KEEPALIVE) connectWithCurrentPairing().catch(() => {}); });
+      chromeApi.alarms?.onAlarm?.addListener((a) => { if (a?.name === KEEPALIVE) runAfterRestore(() => connectWithCurrentPairing()); });
     }
     chromeApi.runtime?.onStartup?.addListener(() => { start().catch(() => {}); });
     chromeApi.runtime?.onInstalled?.addListener(() => { start().catch(() => {}); });
     chromeApi.runtime?.onMessage?.addListener((m, _s, send) => { handleRuntimeMessage(m).then(send, () => send({ ok: false })); return true; });
   }
 
-  async function start() { await tabManager.restoreSessionState(); await connectWithCurrentPairing(); }
+  async function start() { await ensureRestored(); await connectWithCurrentPairing(); }
   function dispose() { clearReconnect(); if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } failPendingFetch(); }
 
   return {
-    tabManager, connectWithCurrentPairing, disconnectAndClearCredentials, handleRPC,
+    tabManager, ensureRestored, connectWithCurrentPairing, disconnectAndClearCredentials, handleRPC,
     handleRuntimeMessage, requestDesktopFetchCheck, installListeners, start, dispose,
     getState: () => ({ ws, authenticated, connecting, connectGen, currentStatus: status, pendingFetchCount: pendingFetch.size }),
   };

@@ -140,6 +140,16 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         normalizedPermissionMode != .allowAll
     }
 
+    /// True strictly when the master browser toggle is ON, the user chose daily browser extension mode,
+    /// and the extension is not currently connected (`browserMode == "user_extension"` and
+    /// `browserEngine == "mv3_extension"` while `allowBrowserAutomation == false`).
+    /// When the master toggle is OFF, `browserMode` and `browserEngine` are `nil`, so this is `false`.
+    public var isWaitingForBrowserExtension: Bool {
+        !allowBrowserAutomation
+            && browserMode == BrowserModeID.userExtension
+            && browserEngine == BrowserEngineID.mv3Extension
+    }
+
     /// Applies the V2.20 anti-privilege-escalation normalization without modifying `allowShellExec`
     /// when `actionsUnifiedV220 == false && allowShellExec == false`.
     public func normalizedWithoutEscalation() -> LocalToolsRuntimePolicy {

@@ -265,7 +265,25 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
 
     public func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload {
         let policy = policyProvider().normalizedWithoutEscalation()
-        guard policy.allowBrowserAutomation, let backend = activeBrowserBackend(for: policy) else {
+        if policy.isWaitingForBrowserExtension {
+            return WSBrowserQRResponsePayload(
+                requestID: request.requestID,
+                handoffID: request.handoffID,
+                ok: false,
+                errorCode: "extension_not_connected",
+                errorMessage: "Daily browser extension is not connected."
+            )
+        }
+        guard policy.allowBrowserAutomation else {
+            return WSBrowserQRResponsePayload(
+                requestID: request.requestID,
+                handoffID: request.handoffID,
+                ok: false,
+                errorCode: "browser_unavailable",
+                errorMessage: "Browser automation is currently disabled or unavailable."
+            )
+        }
+        guard let backend = activeBrowserBackend(for: policy) else {
             if policy.browserMode == BrowserModeID.userExtension {
                 return WSBrowserQRResponsePayload(
                     requestID: request.requestID,
@@ -468,7 +486,21 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         case "browser_navigate", "browser_snapshot", "browser_screenshot", "browser_scroll",
              "browser_click", "browser_type", "browser_press_key", "browser_select",
              "browser_wait_for", "browser_back", "browser_tabs", "browser_upload_file":
+            if policy.isWaitingForBrowserExtension {
+                return .failure(
+                    for: request,
+                    code: "extension_not_connected",
+                    message: "Daily browser extension is not connected. Open Fairy Settings -> Permissions -> Browser control to pair your browser extension."
+                )
+            }
             guard let browser else {
+                if policy.allowBrowserAutomation && policy.browserMode == BrowserModeID.userExtension {
+                    return .failure(
+                        for: request,
+                        code: "extension_not_connected",
+                        message: "Daily browser extension is not connected. Open Fairy Settings -> Permissions -> Browser control to pair your browser extension."
+                    )
+                }
                 return .failure(
                     for: request,
                     code: "browser_unavailable",
