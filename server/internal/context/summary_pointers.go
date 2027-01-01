@@ -51,7 +51,7 @@ Use these Markdown section headings in order (omit optional sections when not ap
 - Omit this section if the conversation was pure casual chat with no durable facts or constraints.
 
 ## Open Threads
-- Strictly on-demand: include ONLY genuine unfinished steps, ALL unfinished items from <active_todos>, or unresolved questions awaiting user input. Never claim truncated or unverified work is completed.
+- Strictly on-demand: include ONLY genuine unfinished steps or unresolved questions awaiting user input. Never claim truncated or unverified work is completed.
 - Omit this entire section for casual chat or concluded topics—NEVER fabricate todos or write "None".
 
 ## Reference Pointers
@@ -71,7 +71,7 @@ Preserve proper nouns, person/place/product names, filenames, file paths, code i
 
 Output format:
 - Start with 1 to 3 sentences of plain, unlabeled English narrative prose capturing what the conversation was actually about (its tone, topic, progress, or outcome). For casual chat, emotional venting, or concluded quick Q&A, simply recap naturally—NEVER invent a "Goal" or "Conclusion".
-- ONLY if there are genuine unfinished tasks, unresolved questions awaiting user input, unfulfilled commitments, or unfinished items in <active_todos>, add a new line starting with:
+- ONLY if there are genuine unfinished tasks, unresolved questions awaiting user input, or unfulfilled commitments, add a new line starting with:
   Open: <concise unfinished items>
   If the topic is casual chat or concluded, OMIT the "Open:" line completely—NEVER write "Open: None" or "Open: N/A".
 - ONLY if there are high-value key identifiers from <identifiers> or worthwhile verbatim reference pointers from the transcript (at most 4), add a new line starting with:

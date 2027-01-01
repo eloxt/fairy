@@ -574,3 +574,89 @@ func TestV214_R1_Worker_PrevSummaryOwnershipIsolationAndUserTimezone(t *testing.
 		t.Fatalf("expected America/New_York timestamp 2026-06-15 12:30 in topic_compact fallback:\n%s", gotFB.Summary)
 	}
 }
+
+func TestBuildPrecompactRenderedMap_FiltersHistoricalTodoWriteSteps(t *testing.T) {
+	history := []store.Message{
+		{
+			ID:      "msg-todo-only-empty",
+			Role:    protocol.MessageRoleAssistant,
+			Content: "",
+		},
+		{
+			ID:      "msg-todo-only-prose",
+			Role:    protocol.MessageRoleAssistant,
+			Content: "Final prose after legacy todo.",
+		},
+		{
+			ID:      "msg-mixed-tools",
+			Role:    protocol.MessageRoleAssistant,
+			Content: "Checking docs.\nHere is the answer.",
+		},
+	}
+
+	toolStepsByMsgID := map[string][]store.MessageToolStep{
+		"msg-todo-only-empty": {
+			{
+				StepIndex:     0,
+				AssistantText: "",
+				ToolCalls: []store.PersistedToolCall{
+					{ID: "tc-todo-1", Name: "todo_write", Arguments: json.RawMessage(`{"items":[]}`)},
+				},
+				ToolResults: []store.PersistedToolResult{
+					{ToolCallID: "tc-todo-1", ToolName: "todo_write", Content: "ok"},
+				},
+			},
+		},
+		"msg-todo-only-prose": {
+			{
+				StepIndex:     0,
+				AssistantText: "Updating checklist.",
+				ToolCalls: []store.PersistedToolCall{
+					{ID: "tc-todo-2", Name: "todo_write", Arguments: json.RawMessage(`{"items":[]}`)},
+				},
+				ToolResults: []store.PersistedToolResult{
+					{ToolCallID: "tc-todo-2", ToolName: "todo_write", Content: "ok"},
+				},
+			},
+		},
+		"msg-mixed-tools": {
+			{
+				StepIndex:     0,
+				AssistantText: "Checking docs.",
+				ToolCalls: []store.PersistedToolCall{
+					{ID: "tc-todo-3", Name: " ToDo_Write ", Arguments: json.RawMessage(`{"items":[]}`)},
+					{ID: "tc-search-1", Name: "web_search", Arguments: json.RawMessage(`{"query":"fairy"}`)},
+				},
+				ToolResults: []store.PersistedToolResult{
+					{ToolCallID: "tc-todo-3", ToolName: "todo_write", Content: "ok"},
+					{ToolCallID: "tc-search-1", ToolName: "web_search", Content: "search result payload"},
+				},
+			},
+		},
+	}
+
+	rendered := buildPrecompactRenderedMap(history, nil, nil, toolStepsByMsgID, nil)
+
+	if msgs, ok := rendered["msg-todo-only-empty"]; ok || len(msgs) != 0 {
+		t.Fatalf("pure todo_write message with no visible text should be omitted, got %+v", msgs)
+	}
+
+	proseMsgs := rendered["msg-todo-only-prose"]
+	if len(proseMsgs) != 1 || proseMsgs[0].Role != llm.RoleAssistant || len(proseMsgs[0].ToolCalls) != 0 || proseMsgs[0].Content != "Final prose after legacy todo." {
+		t.Fatalf("pure todo_write step with prose should keep only prose assistant message, got %+v", proseMsgs)
+	}
+
+	mixedMsgs := rendered["msg-mixed-tools"]
+	if len(mixedMsgs) != 3 {
+		t.Fatalf("expected 3 rendered messages (assistant+web_search, tool result, final prose), got %d: %+v", len(mixedMsgs), mixedMsgs)
+	}
+	if len(mixedMsgs[0].ToolCalls) != 1 || mixedMsgs[0].ToolCalls[0].ID != "tc-search-1" || mixedMsgs[0].ToolCalls[0].Name != "web_search" {
+		t.Fatalf("expected only web_search call to remain in mixed step, got %+v", mixedMsgs[0].ToolCalls)
+	}
+	if mixedMsgs[1].Role != llm.RoleTool || mixedMsgs[1].ToolResult == nil || mixedMsgs[1].ToolResult.CallID != "tc-search-1" {
+		t.Fatalf("expected only web_search tool result to remain in mixed step, got %+v", mixedMsgs[1])
+	}
+	if mixedMsgs[2].Role != llm.RoleAssistant || strings.TrimSpace(mixedMsgs[2].Content) != "Here is the answer." {
+		t.Fatalf("expected trailing prose preserved in mixed step, got %+v", mixedMsgs[2])
+	}
+}

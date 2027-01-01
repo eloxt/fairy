@@ -483,6 +483,9 @@ func buildPrecompactRenderedMap(
 				var llmCalls []llm.ToolCall
 				var paired []store.PersistedToolResult
 				for _, tc := range st.ToolCalls {
+					if strings.EqualFold(strings.TrimSpace(tc.Name), "todo_write") {
+						continue
+					}
 					tr, hasRes := resByID[tc.ID]
 					if !hasRes {
 						continue

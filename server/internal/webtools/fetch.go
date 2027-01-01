@@ -290,7 +290,7 @@ func (s *Service) Fetch(ctx context.Context, rawURL, focus string, model store.M
 	}, nil
 }
 
-var webPageTagRe = regexp.MustCompile(`(?i)<\s*/?\s*web_page\b[^>]*>`)
+var webPageTagRe = regexp.MustCompile(`(?i)<\s*/?\s*web_page\b`)
 
 // stripInvisibleTagChars removes zero-width and soft-hyphen formatting runes that could split
 // `<web_page>` delimiters across characters to bypass tag escaping.
@@ -356,15 +356,21 @@ func formatWebPageOutput(finalURL, title, publishedDate, author, text string, ex
 	return wrapped.String()
 }
 
+func normalizeExaMatchURL(rawURL string) string {
+	return strings.TrimRight(strings.TrimSpace(rawURL), "/")
+}
+
 func selectExaContentsResult(results []exaContentsResult, rawURL string) *exaContentsResult {
 	if len(results) == 0 {
 		return nil
 	}
-	target := strings.TrimSpace(rawURL)
-	for i := range results {
-		if strings.EqualFold(strings.TrimSpace(results[i].ID), target) ||
-			strings.EqualFold(strings.TrimSpace(results[i].URL), target) {
-			return &results[i]
+	target := normalizeExaMatchURL(rawURL)
+	if target != "" {
+		for i := range results {
+			if strings.EqualFold(normalizeExaMatchURL(results[i].ID), target) ||
+				strings.EqualFold(normalizeExaMatchURL(results[i].URL), target) {
+				return &results[i]
+			}
 		}
 	}
 	return &results[0]
@@ -378,14 +384,16 @@ func isExaContentsErrorStatus(st exaContentsStatus) bool {
 }
 
 func findExaContentsErrorStatus(statuses []exaContentsStatus, rawURL string) *exaContentsStatus {
-	target := strings.TrimSpace(rawURL)
+	target := normalizeExaMatchURL(rawURL)
 	matchedAny := false
-	for i := range statuses {
-		if strings.EqualFold(strings.TrimSpace(statuses[i].ID), target) {
-			matchedAny = true
-			if isExaContentsErrorStatus(statuses[i]) {
-				st := statuses[i]
-				return &st
+	if target != "" {
+		for i := range statuses {
+			if strings.EqualFold(normalizeExaMatchURL(statuses[i].ID), target) {
+				matchedAny = true
+				if isExaContentsErrorStatus(statuses[i]) {
+					st := statuses[i]
+					return &st
+				}
 			}
 		}
 	}
