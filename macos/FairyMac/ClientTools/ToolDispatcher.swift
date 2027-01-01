@@ -66,7 +66,6 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     public let shellManager: ShellToolManager
     public let browserBackend: (any BrowserDriverBackend)?
     public let readOnlyBrowserFallback: (any BrowserDriverBackend)?
-    public let extensionBrowserBackend: (any BrowserDriverBackend)?
 
     private var activeCalls: [String: ActiveCallEntry] = [:]
     private var activeBrowserCallCount: Int = 0
@@ -81,7 +80,6 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         shellConfig: ShellToolManagerConfig = ShellToolManagerConfig(),
         browserBackend: (any BrowserDriverBackend)? = nil,
         readOnlyBrowserFallback: (any BrowserDriverBackend)? = nil,
-        extensionBrowserBackend: (any BrowserDriverBackend)? = nil,
         onBrowserToolActivityChanged: (@Sendable (Bool) -> Void)? = nil
     ) {
         self.policyProvider = policyProvider
@@ -96,7 +94,6 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         self.shellManager = ShellToolManager(config: shellConfig)
         self.browserBackend = browserBackend
         self.readOnlyBrowserFallback = readOnlyBrowserFallback
-        self.extensionBrowserBackend = extensionBrowserBackend
     }
 
     public func activeCallCount() -> Int {
@@ -234,7 +231,6 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await cancelBrowserCalls()
         await browserBackend?.shutdown()
         await readOnlyBrowserFallback?.shutdown()
-        await extensionBrowserBackend?.shutdown()
     }
 
     /// Brings the active controlled browser window/tab to the foreground.
@@ -260,20 +256,10 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         await shellManager.shutdownAll()
         await browserBackend?.shutdown()
         await readOnlyBrowserFallback?.shutdown()
-        await extensionBrowserBackend?.shutdown()
     }
 
     public func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload {
         let policy = policyProvider().normalizedWithoutEscalation()
-        if policy.isWaitingForBrowserExtension {
-            return WSBrowserQRResponsePayload(
-                requestID: request.requestID,
-                handoffID: request.handoffID,
-                ok: false,
-                errorCode: "extension_not_connected",
-                errorMessage: "Daily browser extension is not connected."
-            )
-        }
         guard policy.allowBrowserAutomation else {
             return WSBrowserQRResponsePayload(
                 requestID: request.requestID,
@@ -284,15 +270,6 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
             )
         }
         guard let backend = activeBrowserBackend(for: policy) else {
-            if policy.browserMode == BrowserModeID.userExtension {
-                return WSBrowserQRResponsePayload(
-                    requestID: request.requestID,
-                    handoffID: request.handoffID,
-                    ok: false,
-                    errorCode: "extension_not_connected",
-                    errorMessage: "Daily browser extension is not connected."
-                )
-            }
             return WSBrowserQRResponsePayload(
                 requestID: request.requestID,
                 handoffID: request.handoffID,
@@ -327,14 +304,9 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         shellManager.terminateAllProcessGroupsSynchronously(gracePeriod: gracePeriod)
         browserBackend?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
         readOnlyBrowserFallback?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
-        extensionBrowserBackend?.terminateProcessGroupSynchronously(gracePeriod: gracePeriod)
     }
 
     private func activeBrowserBackend(for policy: LocalToolsRuntimePolicy) -> (any BrowserDriverBackend)? {
-        if policy.browserMode == BrowserModeID.userExtension {
-            // Never silently fall back to isolated browser when the user chose daily browser extension mode.
-            return extensionBrowserBackend
-        }
         if policy.browserMode == BrowserModeID.systemChromium || policy.browserMode == BrowserModeID.managedCfT {
             return browserBackend ?? readOnlyBrowserFallback
         }
@@ -486,21 +458,7 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
         case "browser_navigate", "browser_snapshot", "browser_screenshot", "browser_scroll",
              "browser_click", "browser_type", "browser_press_key", "browser_select",
              "browser_wait_for", "browser_back", "browser_tabs", "browser_upload_file":
-            if policy.isWaitingForBrowserExtension {
-                return .failure(
-                    for: request,
-                    code: "extension_not_connected",
-                    message: "Daily browser extension is not connected. Open Fairy Settings -> Permissions -> Browser control to pair your browser extension."
-                )
-            }
             guard let browser else {
-                if policy.allowBrowserAutomation && policy.browserMode == BrowserModeID.userExtension {
-                    return .failure(
-                        for: request,
-                        code: "extension_not_connected",
-                        message: "Daily browser extension is not connected. Open Fairy Settings -> Permissions -> Browser control to pair your browser extension."
-                    )
-                }
                 return .failure(
                     for: request,
                     code: "browser_unavailable",

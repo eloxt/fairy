@@ -12,7 +12,6 @@ const (
 	BrowserEngineWKWebViewReadOnly  = "wkwebview_readonly"
 	BrowserEngineWebView2COMCDP     = "webview2_com_cdp"
 	BrowserEngineChromiumWSCDP      = "chromium_ws_cdp"
-	BrowserEngineMV3Extension       = "mv3_extension"
 )
 
 // BrowserMode constants identify the effective desktop browser runtime mode.
@@ -20,7 +19,6 @@ const (
 	BrowserModeSystemChromium   = "system_chromium"
 	BrowserModeManagedCfT       = "managed_cft"
 	BrowserModeReadOnlyFallback = "readonly_fallback"
-	BrowserModeUserExtension    = "user_extension"
 )
 
 // SanitizeBrowserEngine normalizes an advertised browser_engine against the strict allowlist.
@@ -36,8 +34,6 @@ func SanitizeBrowserEngine(raw string) string {
 		return BrowserEngineWebView2COMCDP
 	case BrowserEngineChromiumWSCDP:
 		return BrowserEngineChromiumWSCDP
-	case BrowserEngineMV3Extension:
-		return BrowserEngineMV3Extension
 	default:
 		return ""
 	}
@@ -52,8 +48,6 @@ func SanitizeBrowserMode(raw string) string {
 		return BrowserModeManagedCfT
 	case BrowserModeReadOnlyFallback:
 		return BrowserModeReadOnlyFallback
-	case BrowserModeUserExtension:
-		return BrowserModeUserExtension
 	default:
 		return ""
 	}

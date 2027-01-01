@@ -51,20 +51,6 @@ targets:
         buildPhase:
           copyFiles:
             destination: resources
-    postBuildScripts:
-      - name: Bundle Fairy Browser Extension
-        basedOnDependencyAnalysis: false
-        script: |
-          set -euo pipefail
-          SRC="${SRCROOT}/../extensions/fairy-browser-bridge"
-          DST="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/FairyBrowserExtension"
-          if [ ! -f "${SRC}/manifest.json" ]; then
-            echo "error: Missing MV3 extension source at ${SRC}/manifest.json" >&2
-            exit 1
-          fi
-          rm -rf "${DST}"
-          mkdir -p "${DST}"
-          /usr/bin/rsync -a --delete --exclude 'tests' --exclude 'tests/**' --exclude '.DS_Store' "${SRC}/" "${DST}/"
     dependencies:
       - package: FairyCore
       - package: MarkdownView

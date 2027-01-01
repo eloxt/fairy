@@ -209,10 +209,7 @@ func clientToolPermissionError(toolName string, caps *protocol.ClientCapabilitie
 	name := strings.TrimSpace(toolName)
 	if IsBrowserTool(name) {
 		if !caps.BrowserAutomation {
-			if caps.BrowserMode == protocol.BrowserModeUserExtension {
-				return fmt.Sprintf("Desktop client is set to daily browser extension mode, but the browser extension is not connected (%s). Ask the user to pair the Fairy browser extension in FairyMac Settings -> Permissions -> Browser control before retrying.", name), "日常浏览器扩展尚未连接", BrowserExtensionNotConnectedErrorCode, true
-			}
-			return fmt.Sprintf("Desktop client has disabled browser automation permission (%s). Ask the user to enable Browser Automation in desktop settings before retrying.", name), "桌面端已关闭浏览器自动化权限", "", true
+			return fmt.Sprintf("Desktop client has disabled local actions (including browser automation) (%s). Ask the user to enable Local Actions in desktop Settings -> Permissions before retrying.", name), "桌面端已关闭本地操作权限", "", true
 		}
 		return "", "", "", false
 	}

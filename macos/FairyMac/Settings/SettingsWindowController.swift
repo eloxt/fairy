@@ -99,7 +99,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     public let shortcutCoordinator: ShortcutCoordinator
     public let permissionsStore: LocalPermissionsStore
     public let browserRuntimeManager: BrowserRuntimeManager
-    public let mv3RelayController: MV3ExtensionRelayController
     public let updateCoordinator: UpdateCoordinator?
     public let workspaceStore: WorkspaceStore?
 
@@ -133,7 +132,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
         shortcutCoordinator: ShortcutCoordinator = .shared,
         permissionsStore: LocalPermissionsStore? = nil,
         browserRuntimeManager: BrowserRuntimeManager? = nil,
-        mv3RelayController: MV3ExtensionRelayController? = nil,
         updateCoordinator: UpdateCoordinator? = nil,
         workspaceStore: WorkspaceStore? = nil,
         autosaveNameOverrideForTesting: String? = nil
@@ -145,7 +143,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             userID: session.effectiveUserID ?? "default"
         )
         self.browserRuntimeManager = browserRuntimeManager ?? BrowserRuntimeManager()
-        self.mv3RelayController = mv3RelayController ?? MV3ExtensionRelayController()
         self.updateCoordinator = updateCoordinator
         self.workspaceStore = workspaceStore
 
@@ -184,7 +181,6 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             shortcutCoordinator: shortcutCoordinator,
             permissionsStore: self.permissionsStore,
             browserRuntimeManager: self.browserRuntimeManager,
-            mv3RelayController: self.mv3RelayController,
             updateCoordinator: updateCoordinator,
             workspaceStore: workspaceStore,
             windowState: windowState,
@@ -644,7 +640,6 @@ private struct SettingsWindowRootView: View {
     let shortcutCoordinator: ShortcutCoordinator
     let permissionsStore: LocalPermissionsStore
     let browserRuntimeManager: BrowserRuntimeManager
-    let mv3RelayController: MV3ExtensionRelayController
     let updateCoordinator: UpdateCoordinator?
     let workspaceStore: WorkspaceStore?
     @Bindable var windowState: SettingsWindowState
@@ -685,7 +680,6 @@ private struct SettingsWindowRootView: View {
                     session: session,
                     store: permissionsStore,
                     browserRuntimeManager: browserRuntimeManager,
-                    mv3RelayController: mv3RelayController,
                     hostWindowProvider: { actionBox.hostWindowProvider?() },
                     onContentLayoutChanged: { actionBox.onContentMetricsChanged?() },
                     onRequestUnifiedActionsWarning: { completion in

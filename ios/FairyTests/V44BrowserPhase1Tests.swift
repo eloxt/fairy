@@ -143,48 +143,6 @@ final class V44BrowserPhase1Tests: XCTestCase {
         )
         XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: explicitDisabledModeDevice, locale: "en"))
         XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: explicitDisabledModeDevice, locale: "zh-Hans"))
-
-        // V4.4 Phase 2: user_extension + mv3_extension connected vs waiting
-        let extensionConnectedDevice = ClientDeviceDTO(
-            instanceID: "mac-5",
-            deviceName: "MacBook Air",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: true,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: true
-            )
-        )
-        XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: extensionConnectedDevice, locale: "zh-Hans"),
-            "浏览器操作"
-        )
-        XCTAssertEqual(
-            ConnectionsSheet.browserCapabilityPillText(for: extensionConnectedDevice, locale: "en"),
-            "Browser control"
-        )
-        XCTAssertFalse(
-            FairyL10n.containsHan(
-                ConnectionsSheet.browserCapabilityPillText(for: extensionConnectedDevice, locale: "en") ?? ""
-            )
-        )
-
-        let extensionWaitingDevice = ClientDeviceDTO(
-            instanceID: "mac-6",
-            deviceName: "MacBook Air",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: false,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: false
-            )
-        )
-        XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: extensionWaitingDevice, locale: "en"))
-        XCTAssertNil(ConnectionsSheet.browserCapabilityPillText(for: extensionWaitingDevice, locale: "zh-Hans"))
     }
 
     func testChatViewFormattedDeviceSubtitleForBrowserCapabilities() {
@@ -203,37 +161,6 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: fullDevice, locale: "zh-Hans"), "MACOS · 分级审批 · 浏览器")
         XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: fullDevice, locale: "en"), "MACOS · Ask Approval · Browser")
         XCTAssertFalse(FairyL10n.containsHan(ChatView.formattedDeviceSubtitle(for: fullDevice, locale: "en")))
-
-        let extensionConnectedDevice = ClientDeviceDTO(
-            instanceID: "mac-ext-1",
-            deviceName: "MacBook Pro",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: true,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: true
-            )
-        )
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionConnectedDevice, locale: "zh-Hans"), "MACOS · 分级审批 · 浏览器")
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionConnectedDevice, locale: "en"), "MACOS · Ask Approval · Browser")
-        XCTAssertFalse(FairyL10n.containsHan(ChatView.formattedDeviceSubtitle(for: extensionConnectedDevice, locale: "en")))
-
-        let extensionWaitingDevice = ClientDeviceDTO(
-            instanceID: "mac-ext-2",
-            deviceName: "MacBook Pro",
-            platform: "macos",
-            permissionMode: .tiered,
-            capabilities: ClientDeviceCapabilitiesDTO(
-                browserAutomation: false,
-                browserEngine: BrowserEngineID.mv3Extension,
-                browserMode: BrowserModeID.userExtension,
-                browserRuntimeInstalled: false
-            )
-        )
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionWaitingDevice, locale: "en"), "MACOS · Ask Approval")
-        XCTAssertEqual(ChatView.formattedDeviceSubtitle(for: extensionWaitingDevice, locale: "zh-Hans"), "MACOS · 分级审批")
 
         let readOnlyDevice = ClientDeviceDTO(
             instanceID: "mac-2",

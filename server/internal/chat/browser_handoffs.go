@@ -476,13 +476,6 @@ func (s *Service) GetBrowserHandoffQR(ctx context.Context, userID, handoffID str
 		if msg == "" {
 			msg = "desktop browser did not return a QR image"
 		}
-		if strings.EqualFold(strings.TrimSpace(resp.ErrorCode), clienttools.BrowserExtensionNotConnectedErrorCode) {
-			return nil, "", httpx.NewError(
-				http.StatusServiceUnavailable,
-				protocol.ErrorCode(clienttools.BrowserExtensionNotConnectedErrorCode),
-				msg,
-			)
-		}
 		return nil, "", httpx.NewError(http.StatusBadGateway, protocol.ErrInternal, msg)
 	}
 

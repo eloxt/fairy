@@ -84,30 +84,14 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
     /// Converts a `LocalToolsPermissionsConfig` from Settings without ever escalating `allowShellExec`.
     public init(
         permissionsConfig: LocalToolsPermissionsConfig,
-        browserStatus: BrowserRuntimeStatusSnapshot? = nil,
-        isExtensionConnected: Bool = false
+        browserStatus: BrowserRuntimeStatusSnapshot? = nil
     ) {
         var copy = permissionsConfig
         copy.normalizeLegacyWithoutEscalation()
 
-        let effectiveBrowserAutomation: Bool
-        let effectiveBrowserEngine: String?
-        let effectiveBrowserMode: String?
-        if !copy.allowBrowserAutomation {
-            effectiveBrowserAutomation = false
-            effectiveBrowserEngine = nil
-            effectiveBrowserMode = nil
-        } else if copy.browserControlMode == .dailyBrowserExtension {
-            // When user selects daily browser extension mode, NEVER silently fall back to isolated browser:
-            // report `user_extension` / `mv3_extension` with `browserAutomation = isExtensionConnected`.
-            effectiveBrowserAutomation = isExtensionConnected
-            effectiveBrowserEngine = BrowserEngineID.mv3Extension
-            effectiveBrowserMode = BrowserModeID.userExtension
-        } else {
-            effectiveBrowserAutomation = true
-            effectiveBrowserEngine = browserStatus?.engine
-            effectiveBrowserMode = browserStatus?.mode
-        }
+        let effectiveBrowserAutomation = copy.allowBrowserAutomation
+        let effectiveBrowserEngine: String? = effectiveBrowserAutomation ? browserStatus?.engine : nil
+        let effectiveBrowserMode: String? = effectiveBrowserAutomation ? browserStatus?.mode : nil
 
         self.init(
             permissionMode: copy.permissionMode,
@@ -138,16 +122,6 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
     /// True when the local policy requires explicit user approval for L2 write/action tools.
     public var requiresApprovalForWriteTools: Bool {
         normalizedPermissionMode != .allowAll
-    }
-
-    /// True strictly when the master browser toggle is ON, the user chose daily browser extension mode,
-    /// and the extension is not currently connected (`browserMode == "user_extension"` and
-    /// `browserEngine == "mv3_extension"` while `allowBrowserAutomation == false`).
-    /// When the master toggle is OFF, `browserMode` and `browserEngine` are `nil`, so this is `false`.
-    public var isWaitingForBrowserExtension: Bool {
-        !allowBrowserAutomation
-            && browserMode == BrowserModeID.userExtension
-            && browserEngine == BrowserEngineID.mv3Extension
     }
 
     /// Applies the V2.20 anti-privilege-escalation normalization without modifying `allowShellExec`
@@ -402,7 +376,6 @@ public enum CapabilitiesBuilder {
         }
 
         let advertiseBrowserMeta = normalizedPolicy.allowBrowserAutomation
-            || normalizedPolicy.browserMode == BrowserModeID.userExtension
 
         return ClientCapabilitiesDTO(
             instanceID: instanceID.trimmingCharacters(in: .whitespacesAndNewlines),
