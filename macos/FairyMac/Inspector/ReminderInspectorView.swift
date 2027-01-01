@@ -318,22 +318,15 @@ public struct ReminderInspectorView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                // State 2 / 4: show Scheduled section only when schedules exist.
+                // State 2 / 4: show Scheduled section only when schedules exist (never pass empty-string header).
                 if !viewModel.schedules.isEmpty {
-                    Section(
-                        viewModel.emailAutomations.isEmpty
-                            ? ""
-                            : l10n.localized("inspector.reminders.section.scheduled")
-                    ) {
-                        ForEach(viewModel.schedules) { schedule in
-                            ReminderRowCard(
-                                schedule: schedule,
-                                l10n: l10n,
-                                onSelect: { selectedSchedule = schedule },
-                                onToggleActive: { isActive in
-                                    Task { await viewModel.setScheduleActive(schedule, isActive: isActive) }
-                                }
-                            )
+                    if viewModel.emailAutomations.isEmpty {
+                        Section {
+                            scheduledRowsContent
+                        }
+                    } else {
+                        Section(l10n.localized("inspector.reminders.section.scheduled")) {
+                            scheduledRowsContent
                         }
                     }
                 }
@@ -391,6 +384,19 @@ public struct ReminderInspectorView: View {
             )
         }
     }
+
+    private var scheduledRowsContent: some View {
+        ForEach(viewModel.schedules) { schedule in
+            ReminderRowCard(
+                schedule: schedule,
+                l10n: l10n,
+                onSelect: { selectedSchedule = schedule },
+                onToggleActive: { isActive in
+                    Task { await viewModel.setScheduleActive(schedule, isActive: isActive) }
+                }
+            )
+        }
+    }
 }
 
 private struct EmailAutomationRowCard: View {
@@ -400,12 +406,14 @@ private struct EmailAutomationRowCard: View {
     let onSelect: () -> Void
     let onToggleActive: (Bool) -> Void
 
+    @State private var isHovered: Bool = false
+
     var body: some View {
         let isActive = automation.status == .active
         HStack(alignment: .center, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "envelope")
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(isActive ? FairyTheme.inkSecondary : FairyTheme.inkMuted)
                     .frame(width: 16, alignment: .center)
 
@@ -434,9 +442,20 @@ private struct EmailAutomationRowCard: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isHovered ? FairyTheme.inkSecondary : FairyTheme.inkMuted.opacity(0.75))
             }
-            .contentShape(Rectangle())
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .background(
+                isHovered ? FairyTheme.inkFillHover : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .onTapGesture(perform: onSelect)
+            .onHover { isHovered = $0 }
 
             Toggle(
                 automation.title,
@@ -451,7 +470,7 @@ private struct EmailAutomationRowCard: View {
             .disabled(isToggling)
             .accessibilityLabel(automation.title)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 1)
     }
 }
 
@@ -461,24 +480,45 @@ private struct ReminderRowCard: View {
     let onSelect: () -> Void
     let onToggleActive: (Bool) -> Void
 
-    var body: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(schedule.title)
-                    .font(FairyTheme.Typography.body13Medium)
-                    .foregroundStyle(schedule.status == .active ? FairyTheme.inkPrimary : FairyTheme.inkMuted)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+    @State private var isHovered: Bool = false
 
-                Text(ScheduleSummaryFormatter.cadenceDescription(for: schedule, l10n: l10n))
-                    .font(FairyTheme.Typography.micro11)
-                    .foregroundStyle(FairyTheme.inkMuted)
-                    .lineLimit(1)
-                    .fairyMonospacedDigits()
+    var body: some View {
+        let isActive = schedule.status == .active
+        HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "clock")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(isActive ? FairyTheme.inkSecondary : FairyTheme.inkMuted)
+                    .frame(width: 16, alignment: .center)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(schedule.title)
+                        .font(FairyTheme.Typography.body13Medium)
+                        .foregroundStyle(isActive ? FairyTheme.inkPrimary : FairyTheme.inkMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(ScheduleSummaryFormatter.cadenceDescription(for: schedule, l10n: l10n))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .lineLimit(1)
+                        .fairyMonospacedDigits()
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isHovered ? FairyTheme.inkSecondary : FairyTheme.inkMuted.opacity(0.75))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .background(
+                isHovered ? FairyTheme.inkFillHover : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .onTapGesture(perform: onSelect)
+            .onHover { isHovered = $0 }
 
             Toggle(
                 schedule.title,
@@ -492,7 +532,7 @@ private struct ReminderRowCard: View {
             .controlSize(.small)
             .accessibilityLabel(schedule.title)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 1)
     }
 }
 
@@ -568,7 +608,11 @@ private struct ReminderDetailSheetView: View {
                 }
             }
             .padding(12)
-            .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(FairyTheme.surfaceSettingsCard, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+            )
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(l10n.localized("reminders.detail.instruction_label"))
@@ -582,8 +626,16 @@ private struct ReminderDetailSheetView: View {
                     .padding(8)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(
-                        FairyTheme.modalWell,
+                        FairyTheme.surfaceSettingsCard,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(
+                                isInstructionFocused ? FairyTheme.hairlineStrong : FairyTheme.hairlineDefault,
+                                lineWidth: FairyTheme.hairlineWidth
+                            )
+                            .allowsHitTesting(false)
                     )
                     .focused($isInstructionFocused)
             }
@@ -618,7 +670,7 @@ private struct ReminderDetailSheetView: View {
         }
         .padding(20)
         .frame(width: 400, height: 440)
-        .background(FairyTheme.surfaceElevated)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .alert(l10n.localized("reminders.delete.confirm_title"), isPresented: $showDeleteConfirm) {

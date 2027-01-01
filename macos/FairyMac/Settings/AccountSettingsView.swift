@@ -109,7 +109,7 @@ public struct AccountSettingsView: View {
                                     .foregroundStyle(FairyTheme.inkSecondary)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 2)
-                                    .background(FairyTheme.modalWell, in: Capsule())
+                                    .background(FairyTheme.inkFillHover, in: Capsule())
                             }
                         }
 
@@ -149,20 +149,34 @@ public struct AccountSettingsView: View {
                     text: $currentPassword
                 )
 
-                passwordFieldRow(
-                    label: l10n.localized("settings.account.new_password"),
-                    text: $newPassword,
-                    isError: !newPassword.isEmpty && !(8...128).contains(newPassword.count)
-                )
+                VStack(alignment: .trailing, spacing: 4) {
+                    passwordFieldRow(
+                        label: l10n.localized("settings.account.new_password"),
+                        text: $newPassword,
+                        isError: !newPassword.isEmpty && !(8...128).contains(newPassword.count)
+                    )
+                    if !newPassword.isEmpty && !(8...128).contains(newPassword.count) {
+                        Text(l10n.localized("settings.account.password_length_error"))
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.semanticDanger)
+                    }
+                }
 
-                passwordFieldRow(
-                    label: l10n.localized("settings.account.confirm_password"),
-                    text: $confirmPassword,
-                    isError: !confirmPassword.isEmpty && confirmPassword != newPassword
-                )
+                VStack(alignment: .trailing, spacing: 4) {
+                    passwordFieldRow(
+                        label: l10n.localized("settings.account.confirm_password"),
+                        text: $confirmPassword,
+                        isError: !confirmPassword.isEmpty && confirmPassword != newPassword
+                    )
+                    if !confirmPassword.isEmpty && confirmPassword != newPassword {
+                        Text(l10n.localized("settings.account.password_mismatch_error"))
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.semanticDanger)
+                    }
+                }
 
                 HStack {
-                    if !newPassword.isEmpty && !canSubmitPassword {
+                    if !newPassword.isEmpty && !canSubmitPassword && (8...128).contains(newPassword.count) && (confirmPassword.isEmpty || confirmPassword == newPassword) {
                         Text(l10n.localized("settings.account.password_hint"))
                             .font(FairyTheme.Typography.micro11)
                             .foregroundStyle(FairyTheme.inkMuted)
@@ -183,18 +197,27 @@ public struct AccountSettingsView: View {
             }
 
             Section(l10n.localized("settings.account.sessions_title")) {
-                HStack(spacing: 10) {
-                    Button(l10n.localized("settings.account.sign_out_device")) {
-                        onConfirmSignOut(false)
-                    }
-                    .buttonStyle(.bordered)
+                HStack(alignment: .center, spacing: 12) {
+                    Text(l10n.localized("settings.account.sessions_note"))
+                        .font(FairyTheme.Typography.caption12)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                    Button(role: .destructive) {
-                        onConfirmSignOut(true)
-                    } label: {
-                        Text(l10n.localized("settings.account.sign_out_all"))
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 8) {
+                        Button(l10n.localized("settings.account.sign_out_device")) {
+                            onConfirmSignOut(false)
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button(role: .destructive) {
+                            onConfirmSignOut(true)
+                        } label: {
+                            Text(l10n.localized("settings.account.sign_out_all"))
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -226,6 +249,10 @@ public struct AccountSettingsView: View {
                     )
             }
         }
+        .overlay(
+            Circle()
+                .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+        )
     }
 
     private var displayName: String {

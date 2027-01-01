@@ -585,6 +585,7 @@ public final class MainSplitViewController: NSSplitViewController {
         inspectorItem.holdingPriority = sideColumnHoldingPriority
         inspectorItem.minimumThickness = MainSplitLayoutModel.inspectorMinWidth
         inspectorItem.maximumThickness = MainSplitLayoutModel.inspectorMaxWidth
+        inspectorItem.allowsFullHeightLayout = true
         inspectorItem.isCollapsed = layoutModel.isInspectorCollapsed
         addSplitViewItem(inspectorItem)
     }

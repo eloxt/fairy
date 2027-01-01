@@ -2821,6 +2821,23 @@
         }
       }
     },
+    "chat.empty.subtitle": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask anything, drop files, or start a task."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随时提问、拖入文件，或开始一项任务。"
+          }
+        }
+      }
+    },
     "chat.find.placeholder": {
       "extractionState": "manual",
       "localizations": {
@@ -4126,6 +4143,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "删除 MCP 服务器"
+          }
+        }
+      }
+    },
+    "connections.mcp.more_actions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More actions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更多操作"
           }
         }
       }
@@ -7493,6 +7527,40 @@
         }
       }
     },
+    "settings.account.password_length_error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Password must be 8–128 characters."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码长度需为 8–128 个字符。"
+          }
+        }
+      }
+    },
+    "settings.account.password_mismatch_error": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passwords do not match."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "两次输入的密码不一致。"
+          }
+        }
+      }
+    },
     "settings.account.password_updated": {
       "extractionState": "manual",
       "localizations": {
@@ -7574,6 +7642,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "成员"
+          }
+        }
+      }
+    },
+    "settings.account.sessions_note": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign out of this Mac or revoke all active sessions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出当前 Mac 登录，或注销所有设备上的活跃会话。"
           }
         }
       }
@@ -8003,6 +8088,23 @@
         }
       }
     },
+    "settings.permissions.confirm_high_risk_footnote": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always prompt before destructive or privileged shell commands."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "执行破坏性或提权 Shell 命令前始终弹出确认。"
+          }
+        }
+      }
+    },
     "settings.permissions.confirm_high_risk_title": {
       "extractionState": "manual",
       "localizations": {
@@ -8067,6 +8169,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "分级确认（推荐）"
+          }
+        }
+      }
+    },
+    "settings.permissions.mode_footnote": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tiered asks before risky actions; Allow All runs approved tools automatically."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分层模式会在高风险操作前确认；全部允许将自动执行已授权工具。"
           }
         }
       }
@@ -8152,6 +8271,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "快速问答上下文"
+          }
+        }
+      }
+    },
+    "settings.permissions.reveal_in_finder": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reveal in Finder"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Finder 中显示"
           }
         }
       }

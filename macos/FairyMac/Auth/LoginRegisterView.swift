@@ -602,23 +602,43 @@ public struct FairyPasswordField: View {
     }
 
     public var body: some View {
-        HStack(spacing: 6) {
+        let fieldHeight: CGFloat = controlSize == .large ? FairyTheme.Metrics.authInputHeight : 26
+        let radius: CGFloat = controlSize == .large ? FairyTheme.Metrics.authInputRadius : 6
+        let isFocused = activeKind != nil
+        let borderColor: Color = {
+            if isError { return FairyTheme.semanticDanger.opacity(0.75) }
+            return isFocused ? FairyTheme.hairlineStrong : FairyTheme.hairlineDefault
+        }()
+
+        ZStack(alignment: .trailing) {
             Group {
                 if isRevealed {
                     fieldWithOptionalHiddenLabel(
-                        TextField(placeholder, text: $text)
+                        TextField(placeholder, text: $text, prompt: Text(placeholder))
                             .focused($activeKind, equals: .plain)
                     )
                 } else {
                     fieldWithOptionalHiddenLabel(
-                        SecureField(placeholder, text: $text)
+                        SecureField(placeholder, text: $text, prompt: Text(placeholder))
                             .focused($activeKind, equals: .secure)
                     )
                 }
             }
-            .textFieldStyle(.roundedBorder)
-            .controlSize(controlSize)
+            .textFieldStyle(.plain)
             .font(FairyTheme.Typography.body13)
+            .foregroundStyle(FairyTheme.inkPrimary)
+            .padding(.leading, 9)
+            .padding(.trailing, 30)
+            .frame(height: fieldHeight)
+            .background(
+                FairyTheme.surfaceSettingsCard,
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(borderColor, lineWidth: FairyTheme.hairlineWidth)
+                    .allowsHitTesting(false)
+            )
             .onSubmit(onSubmit)
 
             Button {
@@ -633,11 +653,15 @@ public struct FairyPasswordField: View {
             } label: {
                 Image(systemName: isRevealed ? "eye.slash" : "eye")
                     .font(.system(size: controlSize == .large ? 13 : 12, weight: .medium))
-                    .foregroundStyle(FairyTheme.inkMuted)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(
+                FairyIconButtonStyle(
+                    size: 22,
+                    cornerRadius: 5,
+                    normalForeground: FairyTheme.inkMuted
+                )
+            )
+            .padding(.trailing, 4)
             .accessibilityLabel(isRevealed ? hideLabel : showLabel)
         }
     }

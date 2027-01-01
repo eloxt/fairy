@@ -319,6 +319,9 @@ public struct SidebarDropInsertionLine: View {
 public struct SidebarView: View {
     public nonisolated static let expandedTopBarHeight: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
     public nonisolated static let narrowRailTopSafeArea: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
+    public nonisolated static let expandedBottomGlassButtonSize: CGFloat = 30
+    public nonisolated static let narrowBottomGlassButtonSize: CGFloat = 34
+    public nonisolated static let connectButtonSymbolName: String = "puzzlepiece.extension"
     private static let regularRowHeight: CGFloat = 60
     private static let narrowCapsuleSize: CGFloat = 58
 
@@ -335,6 +338,9 @@ public struct SidebarView: View {
     @State private var hoverCoordinator = SidebarRowHoverCoordinator()
     @State private var activeDropTarget: SidebarDropTarget?
     @State private var adminErrorMessage: String?
+    @State private var isHoveringUserProfile: Bool = false
+    @State private var isHoveringNarrowAvatar: Bool = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
@@ -424,7 +430,13 @@ public struct SidebarView: View {
                 .padding(.bottom, 6)
             }
 
-            // Expanded bottom bar (zero top divider, zero gear icon for regular users).
+            // Soft 0.5pt hairline divider separating scrollable bot list from bottom bar.
+            Rectangle()
+                .fill(FairyTheme.hairlineSubtle)
+                .frame(height: FairyTheme.hairlineWidth)
+                .padding(.horizontal, 10)
+
+            // Expanded bottom bar (aligned with bot rows + interactive user row + 30pt circular Liquid Glass buttons).
             expandedBottomBar
         }
     }
@@ -800,7 +812,7 @@ public struct SidebarView: View {
     // MARK: - Expanded Bottom Bar
 
     private var expandedBottomBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button(action: onOpenSettings) {
                 HStack(spacing: 8) {
                     userAvatarCircle(size: 30)
@@ -809,36 +821,47 @@ public struct SidebarView: View {
                         .foregroundStyle(FairyTheme.inkPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    Spacer(minLength: 2)
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .opacity(isHoveringUserProfile ? 0.85 : 0.0)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringUserProfile)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(
+                FairyInteractiveRowButtonStyle(
+                    cornerRadius: 10,
+                    horizontalPadding: 8,
+                    verticalPadding: 5,
+                    pressedScale: 0.985
+                )
+            )
+            .onHover { isHoveringUserProfile = $0 }
             .help(l10n.localized("sidebar.settings_tooltip"))
             .accessibilityLabel(l10n.localized("sidebar.settings_tooltip"))
 
-            Spacer(minLength: 4)
-
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 if workspace.isCurrentUserAdmin {
-                    adminShieldButton(size: 26, cornerRadius: 7)
+                    adminShieldGlassButton(size: Self.expandedBottomGlassButtonSize)
                 }
 
-                SidebarBorderlessIconButton(
-                    systemName: "square.grid.2x2",
-                    size: 26,
-                    cornerRadius: 7,
+                SidebarCircularGlassIconButton(
+                    systemName: Self.connectButtonSymbolName,
+                    size: Self.expandedBottomGlassButtonSize,
+                    iconSize: 13.5,
                     tooltip: l10n.localized("sidebar.connections_tooltip"),
                     action: onOpenConnections
                 )
             }
         }
         .padding(.top, 8)
-        .padding(.leading, 10)
-        .padding(.bottom, 12)
-        .padding(.trailing, 12)
+        .padding(.leading, 8)
+        .padding(.bottom, 10)
+        .padding(.trailing, 10)
     }
 
-    // MARK: - 92pt Narrow Rail (UI&UX Q1 Iron Law)
+    // MARK: - 92pt Narrow Rail (UI&UX Q1 Iron Law + V4.2.2 34pt Circular Liquid Glass Stack)
 
     private var narrowRailBody: some View {
         VStack(spacing: 0) {
@@ -858,43 +881,57 @@ public struct SidebarView: View {
                 .frame(maxWidth: .infinity)
             }
 
-            // All tools unified into a horizontally centered vertical stack at the bottom (32x32 r8, Gap 4pt):
-            // Regular (4): + -> Search -> Connections -> 36pt User Avatar
-            // Admin (5):   + -> Search -> Connections -> Admin Shield (7pt amber dot) -> 36pt User Avatar
-            VStack(spacing: 4) {
-                SidebarBorderlessIconButton(
+            // Centered 48pt hairline divider separating bot capsules from bottom glass stack.
+            Rectangle()
+                .fill(FairyTheme.hairlineSubtle)
+                .frame(width: 48, height: FairyTheme.hairlineWidth)
+                .padding(.bottom, 2)
+
+            // All tools unified into a horizontally centered vertical stack at the bottom (34x34 circular Liquid Glass, spacing 7pt):
+            // Regular (4): + -> Search -> Connections (puzzlepiece.extension) -> 34pt User Avatar
+            // Admin (5):   + -> Search -> Connections -> Admin Shield (6pt amber cutout dot) -> 34pt User Avatar
+            VStack(spacing: 7) {
+                SidebarCircularGlassIconButton(
                     systemName: "plus",
-                    size: 32,
-                    cornerRadius: 8,
+                    size: Self.narrowBottomGlassButtonSize,
+                    iconSize: 14,
                     tooltip: l10n.localized("sidebar.new_assistant_tooltip"),
                     action: onNewAssistant
                 )
 
-                SidebarBorderlessIconButton(
+                SidebarCircularGlassIconButton(
                     systemName: "magnifyingglass",
-                    size: 32,
-                    cornerRadius: 8,
+                    size: Self.narrowBottomGlassButtonSize,
+                    iconSize: 13.5,
                     tooltip: l10n.localized("sidebar.search_tooltip"),
                     action: onSpotlightSearch
                 )
 
-                SidebarBorderlessIconButton(
-                    systemName: "square.grid.2x2",
-                    size: 32,
-                    cornerRadius: 8,
+                SidebarCircularGlassIconButton(
+                    systemName: Self.connectButtonSymbolName,
+                    size: Self.narrowBottomGlassButtonSize,
+                    iconSize: 13.5,
                     tooltip: l10n.localized("sidebar.connections_tooltip"),
                     action: onOpenConnections
                 )
 
                 if workspace.isCurrentUserAdmin {
-                    adminShieldButton(size: 32, cornerRadius: 8)
+                    adminShieldGlassButton(size: Self.narrowBottomGlassButtonSize)
                 }
 
                 Button(action: onOpenSettings) {
-                    userAvatarCircle(size: 36)
+                    userAvatarCircle(size: 34)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    isHoveringNarrowAvatar ? FairyTheme.hairlineStrong : Color.clear,
+                                    lineWidth: FairyTheme.hairlineWidth
+                                )
+                        )
                         .padding(.top, 2)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(FairyAvatarPressButtonStyle())
+                .onHover { isHoveringNarrowAvatar = $0 }
                 .help(l10n.localized("sidebar.settings_tooltip"))
                 .accessibilityLabel(l10n.localized("sidebar.settings_tooltip"))
             }
@@ -1012,11 +1049,12 @@ public struct SidebarView: View {
 
     // MARK: - Shared Controls
 
-    private func adminShieldButton(size: CGFloat, cornerRadius: CGFloat) -> some View {
-        SidebarBorderlessIconButton(
+    private func adminShieldGlassButton(size: CGFloat) -> some View {
+        let badgeOffset = size >= 34 ? CGSize(width: -2, height: 2) : CGSize(width: -1, height: 1)
+        return SidebarCircularGlassIconButton(
             systemName: "shield",
             size: size,
-            cornerRadius: cornerRadius,
+            iconSize: 13.5,
             tooltip: l10n.localized("sidebar.admin_console_tooltip")
         ) {
             Task { @MainActor in
@@ -1033,7 +1071,7 @@ public struct SidebarView: View {
             dotSize: 6,
             ringWidth: 1.5,
             alignment: .topTrailing,
-            offset: CGSize(width: -2, height: 2)
+            offset: badgeOffset
         )
     }
 
@@ -1132,21 +1170,31 @@ public struct SidebarView: View {
 
 // MARK: - Supporting Components, Full-Row Pointer Tracking & Native AppKit NSMenu Bridge
 
-private struct SidebarBorderlessIconButton: View {
+private struct SidebarCircularGlassIconButton: View {
     let systemName: String
     let size: CGFloat
-    let cornerRadius: CGFloat
+    let iconSize: CGFloat
     let tooltip: String
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: size >= 32 ? 14 : 13, weight: .medium))
+                .font(.system(size: iconSize, weight: .medium))
         }
-        .buttonStyle(FairyIconButtonStyle(size: size, cornerRadius: cornerRadius))
+        .buttonStyle(FairyCircularGlassIconButtonStyle(size: size))
         .help(tooltip)
         .accessibilityLabel(tooltip)
+    }
+}
+
+private struct FairyAvatarPressButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }
 

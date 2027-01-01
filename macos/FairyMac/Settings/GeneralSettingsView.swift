@@ -57,6 +57,7 @@ public struct GeneralSettingsView: View {
                     }
                 }
                 .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .trailing)
 
                 Toggle(
                     l10n.localized("settings.general.launch_at_login_title"),
@@ -129,14 +130,7 @@ public struct GeneralSettingsView: View {
                             onCheckForUpdates()
                         }
                     } label: {
-                        HStack(spacing: 6) {
-                            if updateCoordinator?.state == .checking {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .frame(width: 12, height: 12)
-                            }
-                            Text(l10n.localized("statusbar.check_updates"))
-                        }
+                        Text(l10n.localized("statusbar.check_updates"))
                     }
                     .buttonStyle(.bordered)
                     .disabled(updateCoordinator?.isBusy == true)

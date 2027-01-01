@@ -83,6 +83,14 @@ public struct UsageSettingsView: View {
         self.session = session
     }
 
+    /// Pure bar width calculation: strictly `0pt` when `shareRatio <= 0` (zero phantom dot at 0%),
+    /// clamping positive ratios smoothly within `[2, trackWidth]`.
+    public static func barFillWidth(forShareRatio shareRatio: Double, trackWidth: CGFloat) -> CGFloat {
+        guard trackWidth > 0, shareRatio > 0 else { return 0 }
+        let clampedRatio = min(1.0, shareRatio)
+        return min(trackWidth, max(2.0, trackWidth * clampedRatio))
+    }
+
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
     }
@@ -97,125 +105,160 @@ public struct UsageSettingsView: View {
     }
 
     public var body: some View {
-        Form {
-            Section {
-                HStack {
-                    Picker(l10n.localized("settings.tab.usage"), selection: $selectedPeriod) {
-                        ForEach(UsagePeriodTab.allCases) { tab in
-                            Text(l10n.localized(tab.localizationKey)).tag(tab)
+        VStack(spacing: 0) {
+            // Navigation header placed directly on `#F3F3F3 / #1A1A1A` backdrop outside the grouped white cards:
+            // macOS 26+ renders layered Liquid Glass capsule selector; macOS 14–15 / Reduce Transparency falls back cleanly.
+            HStack(spacing: 10) {
+                FairyAdaptiveGlassSegmentedControl(
+                    segments: UsagePeriodTab.allCases.map { tab in
+                        .init(value: tab, title: l10n.localized(tab.localizationKey))
+                    },
+                    selection: $selectedPeriod,
+                    equalWidth: true,
+                    controlHeight: 28
+                )
+                .frame(width: 280)
+
+                Spacer(minLength: 0)
+
+                Button {
+                    Task { await loadUsage() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .buttonStyle(FairyCircularGlassIconButtonStyle(size: 28))
+                .disabled(isLoading)
+                .help(l10n.localized("common.refresh"))
+                .accessibilityLabel(l10n.localized("common.refresh"))
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+
+            Rectangle()
+                .fill(FairyTheme.hairlineSubtle)
+                .frame(height: FairyTheme.hairlineWidth)
+
+            Form {
+                if let errorMessage, !errorMessage.isEmpty {
+                    Section {
+                        Text(errorMessage)
+                            .font(FairyTheme.Typography.caption12)
+                            .foregroundStyle(FairyTheme.semanticDanger)
+                    }
+                }
+
+                if isLoading && usageSummary == nil {
+                    Section {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(l10n.localized("common.loading"))
+                                .font(FairyTheme.Typography.caption12)
+                                .foregroundStyle(FairyTheme.inkMuted)
                         }
                     }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 280)
+                } else if let period = activePeriodSummary {
+                    let projection = UsageDisplayProjection.build(from: period)
 
-                    Spacer(minLength: 0)
+                    Section(l10n.localized("settings.usage.total_spend_title")) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(projection.totalFormattedUSD)
+                                .font(.system(size: 30, weight: .semibold))
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                                .fairyMonospacedDigits()
 
-                    Button {
-                        Task { await loadUsage() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isLoading)
-                    .accessibilityLabel(l10n.localized("settings.tab.usage"))
-                }
-            }
+                            Text(l10n.localized(selectedPeriod.localizationKey))
+                                .font(FairyTheme.Typography.micro11)
+                                .foregroundStyle(FairyTheme.inkMuted)
+                        }
+                        .padding(.vertical, 4)
 
-            if let errorMessage, !errorMessage.isEmpty {
-                Section {
-                    Text(errorMessage)
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.semanticDanger)
-                }
-            }
+                        LabeledContent(l10n.localized("settings.usage.chat_spend_label")) {
+                            Text(projection.chatFormattedUSD)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                                .fairyMonospacedDigits()
+                        }
 
-            if isLoading && usageSummary == nil {
-                Section {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(l10n.localized("common.loading"))
-                            .font(FairyTheme.Typography.caption12)
-                            .foregroundStyle(FairyTheme.inkMuted)
-                    }
-                }
-            } else if let period = activePeriodSummary {
-                let projection = UsageDisplayProjection.build(from: period)
-
-                Section(l10n.localized("settings.usage.total_spend_title")) {
-                    Text(projection.totalFormattedUSD)
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(FairyTheme.inkPrimary)
-                        .fairyMonospacedDigits()
-
-                    LabeledContent(l10n.localized("settings.usage.chat_spend_label")) {
-                        Text(projection.chatFormattedUSD)
-                            .font(FairyTheme.Typography.body13Medium)
-                            .foregroundStyle(FairyTheme.inkPrimary)
-                            .fairyMonospacedDigits()
+                        LabeledContent(l10n.localized("settings.usage.background_spend_label")) {
+                            Text(projection.backgroundFormattedUSD)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                                .fairyMonospacedDigits()
+                        }
                     }
 
-                    LabeledContent(l10n.localized("settings.usage.background_spend_label")) {
-                        Text(projection.backgroundFormattedUSD)
-                            .font(FairyTheme.Typography.body13Medium)
-                            .foregroundStyle(FairyTheme.inkPrimary)
-                            .fairyMonospacedDigits()
-                    }
-                }
+                    Section(l10n.localized("settings.usage.by_bot_title")) {
+                        if projection.botRows.isEmpty {
+                            Text(l10n.localized("settings.usage.empty_period"))
+                                .font(FairyTheme.Typography.caption12)
+                                .foregroundStyle(FairyTheme.inkMuted)
+                        } else {
+                            ForEach(Array(projection.botRows.enumerated()), id: \.element.id) { index, row in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(botIndicatorColor(for: row, index: index))
+                                            .frame(width: 8, height: 8)
 
-                Section(l10n.localized("settings.usage.by_bot_title")) {
-                    if projection.botRows.isEmpty {
-                        Text(l10n.localized("settings.usage.empty_period"))
-                            .font(FairyTheme.Typography.caption12)
-                            .foregroundStyle(FairyTheme.inkMuted)
-                    } else {
-                        ForEach(projection.botRows) { row in
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack {
-                                    Text(row.botName)
-                                        .font(FairyTheme.Typography.body13Medium)
-                                        .foregroundStyle(FairyTheme.inkPrimary)
-                                        .lineLimit(1)
+                                        Text(row.botName)
+                                            .font(FairyTheme.Typography.body13Medium)
+                                            .foregroundStyle(FairyTheme.inkPrimary)
+                                            .lineLimit(1)
 
-                                    Spacer(minLength: 0)
+                                        Spacer(minLength: 0)
 
-                                    Text(row.formattedPercent)
-                                        .font(FairyTheme.Typography.caption12)
-                                        .foregroundStyle(FairyTheme.inkMuted)
-                                        .fairyMonospacedDigits()
+                                        Text(row.formattedPercent)
+                                            .font(FairyTheme.Typography.caption12)
+                                            .foregroundStyle(FairyTheme.inkMuted)
+                                            .fairyMonospacedDigits()
 
-                                    Text(row.formattedUSD)
-                                        .font(FairyTheme.Typography.body13Medium)
-                                        .foregroundStyle(FairyTheme.inkPrimary)
-                                        .fairyMonospacedDigits()
-                                        .frame(minWidth: 64, alignment: .trailing)
-                                }
-
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule()
-                                            .fill(FairyTheme.modalWell)
-                                            .frame(height: 5)
-                                        Capsule()
-                                            .fill(FairyTheme.accentPrimary)
-                                            .frame(width: max(4, geo.size.width * row.shareRatio), height: 5)
+                                        Text(row.formattedUSD)
+                                            .font(FairyTheme.Typography.body13Medium)
+                                            .foregroundStyle(FairyTheme.inkPrimary)
+                                            .fairyMonospacedDigits()
+                                            .frame(minWidth: 64, alignment: .trailing)
                                     }
+
+                                    GeometryReader { geo in
+                                        let fillWidth = Self.barFillWidth(
+                                            forShareRatio: row.shareRatio,
+                                            trackWidth: geo.size.width
+                                        )
+                                        ZStack(alignment: .leading) {
+                                            Capsule()
+                                                .fill(FairyTheme.inkFillHover)
+                                                .frame(height: 5)
+                                            if fillWidth > 0 {
+                                                Capsule()
+                                                    .fill(FairyTheme.accentPrimary)
+                                                    .frame(width: fillWidth, height: 5)
+                                            }
+                                        }
+                                    }
+                                    .frame(height: 5)
                                 }
-                                .frame(height: 5)
+                                .padding(.vertical, 2)
                             }
-                            .padding(.vertical, 2)
                         }
                     }
                 }
             }
+            .formStyle(.grouped)
+            .fairySettingsGroupedSurface()
         }
-        .formStyle(.grouped)
-        .fairySettingsGroupedSurface()
+        .background(FairyTheme.surfaceSettings)
         .fairyNativeAccentGuard()
         .task {
             await loadUsage()
         }
+    }
+
+    private func botIndicatorColor(for row: UsageDisplayProjection.BotShareRow, index: Int) -> Color {
+        let palette = BotAvatarColorID.allCases
+        let swatch = palette[index % palette.count]
+        return FairyTheme.bot3DSwatchColor(for: swatch)
     }
 
     private func loadUsage() async {

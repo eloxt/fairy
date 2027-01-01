@@ -91,7 +91,7 @@ final class SettingsWindowState {
 @MainActor
 public final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     public static let windowWidth: CGFloat = 560
-    public static let minContentHeight: CGFloat = 320
+    public static let minContentHeight: CGFloat = 340
     public static let maxContentHeight: CGFloat = 680
     public static let frameAutosaveName = "com.eloxt.fairy.settingsWindow.frame"
 
@@ -359,6 +359,7 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
             NSSize(width: Self.windowWidth, height: resolveTargetContentHeight(for: tab)),
             animated: animated
         )
+        scheduleDynamicHeightFit(for: tab, animated: animated)
     }
 
     public func closeWindow() {
@@ -448,9 +449,56 @@ public final class SettingsWindowController: NSWindowController, NSWindowDelegat
     }
 
     private func resolveTargetContentHeight(for tab: SettingsTab) -> CGFloat {
-        // Grouped `Form` embeds an expanding `NSScrollView` whose `sizeThatFits` greedily fills
-        // the proposed height; use curated per-tab baseline heights clamped to `[320, 680]`.
-        Self.clampedContentHeight(tab.preferredContentHeight)
+        if let measured = measuredActiveTabContentHeight() {
+            return Self.clampedContentHeight(measured)
+        }
+        return Self.clampedContentHeight(tab.preferredContentHeight)
+    }
+
+    /// Measures the actual content height of the currently mounted Settings tab by inspecting
+    /// the grouped Form's underlying `NSScrollView` document height plus any fixed chrome outside
+    /// the scroll view (such as the Memory search toolbar or Usage glass period header), returning
+    /// `nil` before initial layout completes.
+    private func measuredActiveTabContentHeight() -> CGFloat? {
+        guard let rootView = window?.contentView, rootView.bounds.width > 0 else { return nil }
+        rootView.layoutSubtreeIfNeeded()
+        guard let scrollView = findPrimaryScrollView(in: rootView),
+              let docView = scrollView.documentView else {
+            return nil
+        }
+        docView.layoutSubtreeIfNeeded()
+        let docHeight = max(docView.fittingSize.height, docView.frame.height)
+        guard docHeight > 120, docHeight < 4000 else { return nil }
+        let nonScrollChrome = max(0, rootView.bounds.height - scrollView.frame.height)
+        let idealHeight = docHeight + nonScrollChrome + 8
+        return Self.clampedContentHeight(idealHeight)
+    }
+
+    private func scheduleDynamicHeightFit(for tab: SettingsTab, animated: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.selectedTab == tab else { return }
+            guard let measured = self.measuredActiveTabContentHeight() else { return }
+            guard let window = self.window else { return }
+            let currentH = window.contentRect(forFrameRect: window.frame).height
+            if abs(measured - currentH) > 6 {
+                self.applyTopLeftAnchoredContentSize(
+                    NSSize(width: Self.windowWidth, height: measured),
+                    animated: animated
+                )
+            }
+        }
+    }
+
+    private func findPrimaryScrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView {
+            return scroll
+        }
+        for subview in view.subviews {
+            if let found = findPrimaryScrollView(in: subview) {
+                return found
+            }
+        }
+        return nil
     }
 
     private func resolvedVisibleFrame(for window: NSWindow, hostWindow: NSWindow? = nil) -> NSRect? {

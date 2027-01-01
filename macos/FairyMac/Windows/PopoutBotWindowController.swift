@@ -3,13 +3,12 @@ import FairyCore
 import Observation
 import QuartzCore
 
-/// Deterministic V4.2.1 pure inline layout calculator for single-bot popout window Inspector presentation.
+/// Deterministic V4.2.2 pure inline layout calculator for single-bot popout window Inspector presentation.
 /// Rules:
 /// - Default popout window: `760x680pt`, minimum `520x520pt`, cascade `(+28, -28)`.
 /// - NEVER calls `window.setFrame` to auto-expand or shrink the window when opening/closing Inspector.
-/// - At window width `>= 600pt`: pure inline squeeze (`inspectorWidth` clamped to `[260, 300]`, chat `>= 340pt`).
-/// - At narrow window width `520–599pt`: proportionally tightens inline Inspector to `220–240pt`, keeping
-///   pure inline layout with zero window resizing and zero overlay drawer.
+/// - Pure inline squeeze across all window widths (`inspectorWidth` strictly clamped to `[260, 300]`,
+///   guaranteeing `>= 260pt` so the three-segment Inspector tab bar never truncates even on 520pt popouts).
 public struct PopoutInspectorLayoutModel: Sendable, Equatable {
     public static let defaultWindowSize = NSSize(width: 760, height: 680)
     public static let minimumWindowSize = NSSize(width: 520, height: 520)
@@ -17,8 +16,6 @@ public struct PopoutInspectorLayoutModel: Sendable, Equatable {
     public static let inlineThresholdWidth: CGFloat = 600
     public static let inspectorWidth: CGFloat = 300
     public static let inspectorMinWidth: CGFloat = 260
-    public static let compactInspectorMinWidth: CGFloat = 220
-    public static let compactInspectorMaxWidth: CGFloat = 240
     public static let minimumChatWidth: CGFloat = MainSplitLayoutModel.centerMinWidth // 340pt
 
     public enum PresentationMode: Sendable, Equatable {
@@ -44,14 +41,9 @@ public struct PopoutInspectorLayoutModel: Sendable, Equatable {
     }
 
     /// Computes the inline Inspector width for a given popout window width without ever resizing the window.
+    /// Always enforces `>= 260pt` minimum width matching the main window Inspector.
     public static func resolvedInlineInspectorWidth(forWindowWidth windowWidth: CGFloat) -> CGFloat {
-        if windowWidth >= inlineThresholdWidth {
-            return min(inspectorWidth, max(inspectorMinWidth, windowWidth - minimumChatWidth))
-        }
-        let span = max(1, inlineThresholdWidth - minimumWindowSize.width)
-        let progress = max(0, min(1, (windowWidth - minimumWindowSize.width) / span))
-        let interpolated = compactInspectorMinWidth + progress * (compactInspectorMaxWidth - compactInspectorMinWidth)
-        return min(compactInspectorMaxWidth, max(compactInspectorMinWidth, interpolated.rounded()))
+        min(inspectorWidth, max(inspectorMinWidth, (windowWidth - minimumChatWidth).rounded()))
     }
 
     /// Opens the Inspector purely inline by squeezing the chat pane, never resizing `currentFrame`.

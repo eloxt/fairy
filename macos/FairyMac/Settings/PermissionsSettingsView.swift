@@ -43,25 +43,39 @@ public struct PermissionsSettingsView: View {
         Form {
             // Section 1: Authorization Mode
             Section(l10n.localized("settings.permissions.mode_section_title")) {
-                Picker(
-                    l10n.localized("settings.permissions.mode_label"),
-                    selection: Binding(
-                        get: { store.config.permissionMode },
-                        set: { store.setPermissionMode($0) }
-                    )
-                ) {
-                    Text(l10n.localized("settings.permissions.mode.tiered")).tag(ClientPermissionMode.tiered)
-                    Text(l10n.localized("settings.permissions.mode.allow_all")).tag(ClientPermissionMode.allowAll)
+                VStack(alignment: .leading, spacing: 5) {
+                    Picker(
+                        l10n.localized("settings.permissions.mode_label"),
+                        selection: Binding(
+                            get: { store.config.permissionMode },
+                            set: { store.setPermissionMode($0) }
+                        )
+                    ) {
+                        Text(l10n.localized("settings.permissions.mode.tiered")).tag(ClientPermissionMode.tiered)
+                        Text(l10n.localized("settings.permissions.mode.allow_all")).tag(ClientPermissionMode.allowAll)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text(l10n.localized("settings.permissions.mode_footnote"))
+                        .font(FairyTheme.Typography.micro11)
+                        .foregroundStyle(FairyTheme.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .pickerStyle(.segmented)
 
                 Toggle(
-                    l10n.localized("settings.permissions.confirm_high_risk_title"),
                     isOn: Binding(
                         get: { store.config.confirmHighRiskShell },
                         set: { store.setConfirmHighRiskShell($0) }
                     )
-                )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(l10n.localized("settings.permissions.confirm_high_risk_title"))
+                        Text(l10n.localized("settings.permissions.confirm_high_risk_footnote"))
+                            .font(FairyTheme.Typography.micro11)
+                            .foregroundStyle(FairyTheme.inkMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 .toggleStyle(.switch)
             }
 
@@ -115,15 +129,32 @@ public struct PermissionsSettingsView: View {
                                 .foregroundStyle(FairyTheme.inkPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
-                            Spacer(minLength: 0)
+                            Spacer(minLength: 4)
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir)])
+                            } label: {
+                                Image(systemName: "arrow.up.forward.square")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 6, normalForeground: FairyTheme.inkMuted))
+                            .help(l10n.localized("settings.permissions.reveal_in_finder"))
+                            .accessibilityLabel(l10n.localized("settings.permissions.reveal_in_finder"))
+
                             Button {
                                 store.removeAuthorizedDirectory(dir)
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(FairyTheme.inkMuted)
                             }
-                            .buttonStyle(.borderless)
+                            .buttonStyle(
+                                FairyIconButtonStyle(
+                                    size: 22,
+                                    cornerRadius: 6,
+                                    isDestructive: true,
+                                    normalForeground: FairyTheme.inkMuted
+                                )
+                            )
+                            .help(l10n.localized("common.delete"))
                             .accessibilityLabel(l10n.localized("common.delete"))
                         }
                     }
@@ -131,15 +162,23 @@ public struct PermissionsSettingsView: View {
             }
 
             // Section 3: QuickChat Context Awareness (Accessibility zero-prompt probe)
-            Section {
-                Toggle(
-                    l10n.localized("settings.permissions.quickchat_context_title"),
-                    isOn: Binding(
-                        get: { store.config.quickChatAutoContext },
-                        set: { store.setQuickChatAutoContext($0) }
+            Section(l10n.localized("settings.permissions.quickchat_section_title")) {
+                HStack(spacing: 8) {
+                    Text(l10n.localized("settings.permissions.quickchat_context_title"))
+                        .font(FairyTheme.Typography.body13)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    Spacer(minLength: 4)
+                    permissionStatusPill(granted: store.isAccessibilityTrusted)
+                    Toggle(
+                        l10n.localized("settings.permissions.quickchat_context_title"),
+                        isOn: Binding(
+                            get: { store.config.quickChatAutoContext },
+                            set: { store.setQuickChatAutoContext($0) }
+                        )
                     )
-                )
-                .toggleStyle(.switch)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                }
 
                 if !store.isAccessibilityTrusted {
                     HStack {
@@ -154,24 +193,26 @@ public struct PermissionsSettingsView: View {
                         .controlSize(.small)
                     }
                 }
-            } header: {
-                HStack {
-                    Text(l10n.localized("settings.permissions.quickchat_section_title"))
-                    Spacer(minLength: 0)
-                    permissionStatusPill(granted: store.isAccessibilityTrusted)
-                }
             }
 
             // Section 4: Screen & Clipboard (Screen Recording zero-prompt preflight)
-            Section {
-                Toggle(
-                    l10n.localized("settings.permissions.screen_capture_title"),
-                    isOn: Binding(
-                        get: { store.config.allowScreenCapture },
-                        set: { store.setAllowScreenCapture($0) }
+            Section(l10n.localized("settings.permissions.screen_clipboard_section_title")) {
+                HStack(spacing: 8) {
+                    Text(l10n.localized("settings.permissions.screen_capture_title"))
+                        .font(FairyTheme.Typography.body13)
+                        .foregroundStyle(FairyTheme.inkPrimary)
+                    Spacer(minLength: 4)
+                    permissionStatusPill(granted: store.isScreenRecordingGranted)
+                    Toggle(
+                        l10n.localized("settings.permissions.screen_capture_title"),
+                        isOn: Binding(
+                            get: { store.config.allowScreenCapture },
+                            set: { store.setAllowScreenCapture($0) }
+                        )
                     )
-                )
-                .toggleStyle(.switch)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                }
 
                 if !store.isScreenRecordingGranted {
                     HStack {
@@ -195,12 +236,6 @@ public struct PermissionsSettingsView: View {
                     )
                 )
                 .toggleStyle(.switch)
-            } header: {
-                HStack {
-                    Text(l10n.localized("settings.permissions.screen_clipboard_section_title"))
-                    Spacer(minLength: 0)
-                    permissionStatusPill(granted: store.isScreenRecordingGranted)
-                }
             }
 
             // Section 5: Browser Control (V4.4 Phase 1 + Phase 2)
@@ -320,15 +355,12 @@ internal struct BrowserPermissionsSectionView: View {
     }
 
     var body: some View {
-        Section {
-            Toggle(
-                isOn: Binding(
-                    get: { store.config.allowBrowserAutomation },
-                    set: { store.setAllowBrowserAutomation($0) }
-                )
-            ) {
+        Section(l10n.localized("browser.settings.section")) {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(l10n.localized("browser.settings.toggle"))
+                        .font(FairyTheme.Typography.body13)
+                        .foregroundStyle(FairyTheme.inkPrimary)
                     Text(
                         l10n.localized(
                             store.config.browserControlMode == .dailyBrowserExtension
@@ -336,12 +368,26 @@ internal struct BrowserPermissionsSectionView: View {
                                 : "browser.settings.footer"
                         )
                     )
-                        .font(FairyTheme.Typography.caption12)
-                        .foregroundStyle(FairyTheme.inkMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if store.config.allowBrowserAutomation {
+                    browserRuntimeStatusPill
+                }
+
+                Toggle(
+                    l10n.localized("browser.settings.toggle"),
+                    isOn: Binding(
+                        get: { store.config.allowBrowserAutomation },
+                        set: { store.setAllowBrowserAutomation($0) }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
             }
-            .toggleStyle(.switch)
 
             if store.config.allowBrowserAutomation {
                 Picker(
@@ -399,14 +445,6 @@ internal struct BrowserPermissionsSectionView: View {
                     Text(browserActionError)
                         .font(FairyTheme.Typography.caption12)
                         .foregroundStyle(FairyTheme.semanticDanger)
-                }
-            }
-        } header: {
-            HStack {
-                Text(l10n.localized("browser.settings.section"))
-                Spacer(minLength: 0)
-                if store.config.allowBrowserAutomation {
-                    browserRuntimeStatusPill
                 }
             }
         }
@@ -471,7 +509,9 @@ internal struct BrowserPermissionsSectionView: View {
                     }
                 }
 
-                Divider()
+                Rectangle()
+                    .fill(FairyTheme.hairlineSubtle)
+                    .frame(height: FairyTheme.hairlineWidth)
 
                 // Step 2: One-time pairing code
                 VStack(alignment: .leading, spacing: 5) {
@@ -515,7 +555,9 @@ internal struct BrowserPermissionsSectionView: View {
                     }
                 }
 
-                Divider()
+                Rectangle()
+                    .fill(FairyTheme.hairlineSubtle)
+                    .frame(height: FairyTheme.hairlineWidth)
 
                 // Step 3: Live connection status
                 VStack(alignment: .leading, spacing: 5) {
