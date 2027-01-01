@@ -10,7 +10,7 @@ public enum QuickChatFlyBackTrajectory: Sendable {
     public static let minDuration: TimeInterval = 0.28
     public static let maxDuration: TimeInterval = 0.34
     public static let reduceMotionFadeDuration: TimeInterval = 0.12
-    public static let spriteSize: CGFloat = 28.0
+    public static let spriteSize: CGFloat = 36.0
     public static let windowPadding: CGFloat = 64.0
 
     /// Scales flight duration gently with travel distance, clamped strictly within `[0.28s, 0.34s]`.
@@ -135,9 +135,10 @@ public final class QuickChatFlyBackAnimator {
             return
         }
 
-        let topLimit = NSScreen.screens
-            .first(where: { $0.frame.contains(targetPoint) || $0.frame.contains(startPoint) })?
-            .frame.maxY
+        let relevantTops = NSScreen.screens
+            .filter { $0.frame.contains(targetPoint) || $0.frame.contains(startPoint) }
+            .map(\.frame.maxY)
+        let topLimit = relevantTops.max() ?? NSScreen.screens.map(\.frame.maxY).max()
         let control = QuickChatFlyBackTrajectory.controlPoint(
             from: startPoint,
             to: targetPoint,

@@ -130,7 +130,8 @@ public final class StatusBarController: NSObject {
         }
         guard let button = statusItem?.button,
               let statusWindow = button.window,
-              statusWindow.isVisible else {
+              statusWindow.isVisible,
+              statusWindow.alphaValue > 0.01 else {
             return nil
         }
         let rectInWindow = button.convert(button.bounds, to: nil)
@@ -141,8 +142,8 @@ public final class StatusBarController: NSObject {
         )
     }
 
-    /// Pure validator verifying a candidate status item screen rect has usable dimensions (`>= 4×4pt`)
-    /// and lies visibly inside an active display's bounds (not hidden off-screen or behind a notch).
+    /// Pure validator verifying a candidate status item screen rect has usable dimensions (`>= 4×4pt`),
+    /// lies visibly inside an active display's menu-bar band (not hidden off-screen or behind a notch).
     public static func validatedStatusAnchorRect(
         _ screenRect: CGRect,
         screenFrames: [CGRect]
@@ -154,25 +155,34 @@ public final class StatusBarController: NSObject {
                 && screenRect.minX >= frame.minX - 2
                 && screenRect.maxX <= frame.maxX + 2
                 && screenRect.maxY <= frame.maxY + 2
+                && screenRect.minY >= frame.maxY - 64
         }
         return onAnyScreen ? screenRect : nil
     }
 
     /// Resolves the target menu-bar flight endpoint for Stage 4: uses the center of `anchorRect`
-    /// when available, or falls back cleanly to `(screen.maxX - 96, screen.maxY - 12)` on the display
+    /// when available, or falls back cleanly to `(visibleFrame.maxX - 36, frame.maxY - 12)` on the display
     /// containing `startPoint` (for fullscreen / auto-hidden menu bar / notch-obscured cases).
     public static func resolvedFlyBackTargetPoint(
         anchorRect: CGRect?,
         from startPoint: CGPoint,
-        screenFrames: [CGRect]
+        screenFrames: [CGRect],
+        visibleFrames: [CGRect]? = nil
     ) -> CGPoint {
         if let rect = anchorRect, let validated = validatedStatusAnchorRect(rect, screenFrames: screenFrames) {
             return CGPoint(x: validated.midX, y: validated.midY)
         }
-        let targetScreen = screenFrames.first(where: { $0.contains(startPoint) })
-            ?? screenFrames.first
-            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        return CGPoint(x: targetScreen.maxX - 96, y: targetScreen.maxY - 12)
+        let matchIndex = screenFrames.firstIndex(where: { $0.contains(startPoint) }) ?? 0
+        let targetScreen = screenFrames.indices.contains(matchIndex)
+            ? screenFrames[matchIndex]
+            : CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetVisibleMaxX: CGFloat
+        if let visibleFrames, visibleFrames.indices.contains(matchIndex) {
+            targetVisibleMaxX = visibleFrames[matchIndex].maxX
+        } else {
+            targetVisibleMaxX = targetScreen.maxX
+        }
+        return CGPoint(x: targetVisibleMaxX - 36, y: targetScreen.maxY - 12)
     }
 
     /// Triggers a `0.18s` centered spring scale pulse (`1.0 → 1.18 → 1.0`) on the menu bar icon layer

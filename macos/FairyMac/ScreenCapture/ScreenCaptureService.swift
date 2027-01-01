@@ -277,7 +277,20 @@ public final class ScreenCaptureService: Sendable {
             return ScreenCaptureResult(image: compressed, regionActual: .full, fallbackNote: nil)
 
         case let .rect(globalCGRect, displayID, excludingWindowIDs):
-            let resolved = try await cache.display(id: displayID)
+            var resolved = try await cache.display(id: displayID)
+            if !excludingWindowIDs.isEmpty {
+                let knownIDs: Set<CGWindowID>
+                if let rawWindows = resolved.snapshot.rawContent?.windows {
+                    knownIDs = Set(rawWindows.map(\.windowID))
+                } else {
+                    knownIDs = Set(resolved.snapshot.windows.map(\.windowID))
+                }
+                let missingExcluded = excludingWindowIDs.contains { !knownIDs.contains($0) }
+                if missingExcluded {
+                    await cache.invalidate()
+                    resolved = try await cache.display(id: displayID)
+                }
+            }
             let liveDisplayBounds = resolved.snapshot.rawContent != nil
                 ? CGDisplayBounds(resolved.display.displayID)
                 : .zero
@@ -313,7 +326,8 @@ public final class ScreenCaptureService: Sendable {
             }
             let compressed = try ImageBudgetCompressor.compressToBudget(
                 cgImage: rawImage,
-                maxBytes: maxBytes
+                maxBytes: maxBytes,
+                ladder: ImageBudgetCompressor.highResolutionRegionLadder
             )
             return ScreenCaptureResult(image: compressed, regionActual: .rect, fallbackNote: nil)
 
