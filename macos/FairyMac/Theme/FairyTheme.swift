@@ -152,6 +152,13 @@ public enum FairyTheme {
         light: (0, 0, 0, 0.05),
         dark: (1, 1, 1, 0.06)
     )
+    /// Solid active capsule fill for macOS 14–15 / Reduce Transparency fallback:
+    /// `#FFFFFF` in Light, `#363636` in Dark (aligned with Dark Liquid Glass elevation above `#242424` cards).
+    public static let segmentedSolidActiveFillNS = dynamicColor(
+        name: "segmentedSolidActiveFill",
+        light: 0xFFFFFF,
+        dark: 0x363636
+    )
 
     // MARK: - Three-Tier Monochrome Text (100% Pure Neutral Gray, R = G = B)
 
@@ -230,6 +237,7 @@ public enum FairyTheme {
     public static var segmentedTrackCardFill: Color { Color(nsColor: segmentedTrackCardFillNS) }
     public static var segmentedTrackCardBorder: Color { Color(nsColor: segmentedTrackCardBorderNS) }
     public static var segmentedInactiveHover: Color { Color(nsColor: segmentedInactiveHoverNS) }
+    public static var segmentedSolidActiveFill: Color { Color(nsColor: segmentedSolidActiveFillNS) }
 
     public static var inkPrimary: Color { Color(nsColor: inkPrimaryNS) }
     public static var inkSecondary: Color { Color(nsColor: inkSecondaryNS) }
@@ -551,6 +559,7 @@ public extension FairyTheme {
             ("segmentedTrackCardFill", segmentedTrackCardFillNS),
             ("segmentedTrackCardBorder", segmentedTrackCardBorderNS),
             ("segmentedInactiveHover", segmentedInactiveHoverNS),
+            ("segmentedSolidActiveFill", segmentedSolidActiveFillNS),
         ]
     }
 }
@@ -1022,7 +1031,7 @@ public enum FairySegmentedControlSurface: Sendable {
 /// - macOS 26+ (non-ReduceTransparency): `GlassEffectContainer` + surface-calibrated recessed neutral
 ///   capsule track + `.glassEffect(..., in: Capsule())` and `.glassEffectID` applied directly to
 ///   `configuration.label` so `SDFPortalLayer` renders sharp `inkPrimary` text above `CABackdropLayer`.
-/// - macOS 14–15 or Reduce Transparency: isomorphic solid `surfaceElevated` capsule over the same
+/// - macOS 14–15 or Reduce Transparency: isomorphic solid `segmentedSolidActiveFill` capsule over the same
 ///   surface-calibrated recessed track with `0.5pt hairlineDefault` stroke and subtle lift shadow.
 public struct FairyAdaptiveGlassSegmentedControl<Selection: Hashable>: View {
     public struct Segment: Identifiable {
@@ -1048,6 +1057,7 @@ public struct FairyAdaptiveGlassSegmentedControl<Selection: Hashable>: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.layoutDirection) private var layoutDirection
 
     public static func segmentHorizontalPadding(equalWidth: Bool) -> CGFloat {
         equalWidth ? 4 : 10
@@ -1085,14 +1095,56 @@ public struct FairyAdaptiveGlassSegmentedControl<Selection: Hashable>: View {
     }
 
     public var body: some View {
-        if #available(macOS 26.0, *),
-           !forceSolidFallbackForTesting,
-           !reduceTransparency && !FairyAccessibility.shouldReduceTransparency
-        {
-            liquidGlassSegmentedBody
-        } else {
-            solidCapsuleSegmentedBody
+        Group {
+            if #available(macOS 26.0, *),
+               !forceSolidFallbackForTesting,
+               !reduceTransparency && !FairyAccessibility.shouldReduceTransparency
+            {
+                liquidGlassSegmentedBody
+            } else {
+                solidCapsuleSegmentedBody
+            }
         }
+        .onMoveCommand(perform: handleMoveCommand)
+    }
+
+    internal static func adjacentSelection(
+        in segments: [Segment],
+        current: Selection,
+        direction: MoveCommandDirection,
+        layoutDirection: LayoutDirection = .leftToRight
+    ) -> Selection? {
+        guard !segments.isEmpty,
+              let currentIndex = segments.firstIndex(where: { $0.value == current })
+        else {
+            return nil
+        }
+        let delta: Int
+        switch direction {
+        case .left:
+            delta = (layoutDirection == .rightToLeft) ? 1 : -1
+        case .right:
+            delta = (layoutDirection == .rightToLeft) ? -1 : 1
+        default:
+            return nil
+        }
+        let nextIndex = min(max(currentIndex + delta, 0), segments.count - 1)
+        guard nextIndex != currentIndex else { return nil }
+        return segments[nextIndex].value
+    }
+
+    private func handleMoveCommand(_ direction: MoveCommandDirection) {
+        guard isEnabled else { return }
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+        guard let next = Self.adjacentSelection(
+            in: segments,
+            current: selection,
+            direction: direction,
+            layoutDirection: layoutDirection
+        ) else {
+            return
+        }
+        selectSegment(next, shouldReduceMotion: shouldReduceMotion)
     }
 
     private func segmentForeground(isSelected: Bool, isHovered: Bool) -> Color {
@@ -1120,15 +1172,34 @@ public struct FairyAdaptiveGlassSegmentedControl<Selection: Hashable>: View {
         isHovered: Bool,
         horizontalPadding: CGFloat
     ) -> some View {
-        Text(title)
-            .font(isSelected ? FairyTheme.Typography.caption12Medium : FairyTheme.Typography.caption12)
-            .foregroundStyle(segmentForeground(isSelected: isSelected, isHovered: isHovered))
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .padding(.horizontal, horizontalPadding)
-            .frame(maxWidth: equalWidth ? .infinity : nil)
-            .frame(height: max(22, controlHeight - 4))
-            .contentShape(Capsule())
+        Group {
+            if equalWidth {
+                Text(title)
+                    .font(isSelected ? FairyTheme.Typography.caption12Medium : FairyTheme.Typography.caption12)
+                    .foregroundStyle(segmentForeground(isSelected: isSelected, isHovered: isHovered))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                ZStack {
+                    // Reserve medium-weight intrinsic width so toggling selection causes 0pt horizontal jitter.
+                    Text(title)
+                        .font(FairyTheme.Typography.caption12Medium)
+                        .lineLimit(1)
+                        .hidden()
+                        .accessibilityHidden(true)
+
+                    Text(title)
+                        .font(isSelected ? FairyTheme.Typography.caption12Medium : FairyTheme.Typography.caption12)
+                        .foregroundStyle(segmentForeground(isSelected: isSelected, isHovered: isHovered))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+        }
+        .padding(.horizontal, horizontalPadding)
+        .frame(maxWidth: equalWidth ? .infinity : nil)
+        .frame(height: max(22, controlHeight - 4))
+        .contentShape(Capsule())
     }
 
     @available(macOS 26.0, *)
@@ -1286,7 +1357,7 @@ private struct FairySolidSegmentButtonStyle: ButtonStyle {
             .background {
                 if isSelected {
                     ZStack {
-                        Capsule().fill(FairyTheme.surfaceElevated)
+                        Capsule().fill(FairyTheme.segmentedSolidActiveFill)
                         if isPressed {
                             Capsule().fill(FairyTheme.inkFillPressed.opacity(0.35))
                         }
