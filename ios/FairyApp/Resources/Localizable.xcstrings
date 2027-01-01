@@ -2738,6 +2738,23 @@
         }
       }
     },
+    "browser.settings.data_label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browser Data"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器数据"
+          }
+        }
+      }
+    },
     "browser.settings.disk_usage": {
       "extractionState": "manual",
       "localizations": {
@@ -2768,23 +2785,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "下载内置组件"
-          }
-        }
-      }
-    },
-    "browser.settings.footer": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow assistants to browse and interact with web pages in an isolated browser without touching your daily browser."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许助手在独立受控浏览器中代你浏览和操作网页，不影响你的日常浏览器。"
           }
         }
       }
@@ -3176,22 +3176,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前状态"
-          }
-        }
-      }
-    },
-    "browser.settings.toggle": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow browser control"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许浏览器操作"
           }
         }
       }

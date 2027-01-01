@@ -1531,6 +1531,23 @@
         }
       }
     },
+    "browser.settings.data_label": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browser Data"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器数据"
+          }
+        }
+      }
+    },
     "browser.settings.disk_usage": {
       "extractionState": "manual",
       "localizations": {
@@ -1561,23 +1578,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "下载内置组件"
-          }
-        }
-      }
-    },
-    "browser.settings.footer": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow assistants to browse and interact with web pages in an isolated browser without touching your daily browser."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许助手在独立受控浏览器中代你浏览和操作网页，不影响你的日常浏览器。"
           }
         }
       }
@@ -1969,22 +1969,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前状态"
-          }
-        }
-      }
-    },
-    "browser.settings.toggle": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow browser control"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许浏览器操作"
           }
         }
       }
@@ -5575,23 +5559,6 @@
         }
       }
     },
-    "memory.cold_badge": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Archived"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "冷记忆"
-          }
-        }
-      }
-    },
     "memory.cold_section_title": {
       "extractionState": "manual",
       "localizations": {
@@ -7545,36 +7512,19 @@
         }
       }
     },
-    "settings.permissions.accessibility_hint": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Accessibility permission is required to read active app context."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "需要「辅助功能」权限以读取当前活跃应用上下文。"
-          }
-        }
-      }
-    },
     "settings.permissions.actions_section_title": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Local Actions & Folders"
+            "value": "Local Actions"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本地操作与授权目录"
+            "value": "本地操作"
           }
         }
       }
@@ -7585,13 +7535,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enable Local Actions"
+            "value": "Allow Local Files, Shell & Browser"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "启用本地操作能力"
+            "value": "允许操作本地文件、命令和浏览器"
           }
         }
       }
@@ -7619,13 +7569,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enabling Local Actions allows assistants to open local files and execute shell commands on your Mac. Keep high-risk confirmation enabled if unsure."
+            "value": "Enabling Local Actions allows assistants to read and edit local files (protected by the sensitive credentials blocklist), run shell commands, and operate an isolated browser on your Mac. Keep high-risk confirmation enabled if unsure."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "启用本地操作后，助手可打开本地文件并在你的 Mac 上执行命令。如不确定，请保持高风险操作二次确认开启。"
+            "value": "启用本地操作后，助手可读写本机目录文件（受系统与凭据黑名单保护）、执行终端命令，并在独立受控浏览器中操作网页。如不确定，请保持高危命令二次确认开启。"
           }
         }
       }
@@ -7647,70 +7597,19 @@
         }
       }
     },
-    "settings.permissions.add_folder_action": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Add Folder"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "添加目录"
-          }
-        }
-      }
-    },
-    "settings.permissions.authorized_dirs_empty": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No authorized folders yet. Add a folder to grant scoped file access."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "尚未添加授权目录。添加目录后仅授予该目录范围内的文件访问权限。"
-          }
-        }
-      }
-    },
-    "settings.permissions.authorized_dirs_title": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Authorized Folders"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "授权访问目录"
-          }
-        }
-      }
-    },
     "settings.permissions.clipboard_title": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Clipboard Read"
+            "value": "Clipboard Access"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "读取剪贴板"
+            "value": "剪贴板读写"
           }
         }
       }
@@ -7738,13 +7637,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Confirm High-Risk Actions"
+            "value": "Confirm High-Risk Commands"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "高风险操作二次确认"
+            "value": "高危命令二次确认"
           }
         }
       }
@@ -7868,57 +7767,6 @@
         }
       }
     },
-    "settings.permissions.quickchat_context_title": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Active Window Context"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "读取前台窗口上下文"
-          }
-        }
-      }
-    },
-    "settings.permissions.quickchat_section_title": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Quick Chat Context"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "快速问答上下文"
-          }
-        }
-      }
-    },
-    "settings.permissions.reveal_in_finder": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reveal in Finder"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "在 Finder 中显示"
-          }
-        }
-      }
-    },
     "settings.permissions.screen_capture_title": {
       "extractionState": "manual",
       "localizations": {
@@ -7966,40 +7814,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "需要「录屏与系统录音」权限以进行屏幕截图。"
-          }
-        }
-      }
-    },
-    "settings.permissions.status.granted": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Granted"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已授权"
-          }
-        }
-      }
-    },
-    "settings.permissions.status.not_granted": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Not Granted"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未授权"
           }
         }
       }

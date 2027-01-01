@@ -718,8 +718,7 @@ public enum FairyL10nCatalog {
         "tool.title.browser_request_human": "需要人工协助操作网页",
 
         "browser.settings.section": "浏览器操作",
-        "browser.settings.toggle": "允许浏览器操作",
-        "browser.settings.footer": "允许助手在独立受控浏览器中代你浏览和操作网页，不影响你的日常浏览器。",
+        "browser.settings.data_label": "浏览器数据",
         "browser.settings.status_label": "当前状态",
         "browser.settings.status.system_ready": "已就绪 · {{browser}}",
         "browser.settings.status.managed_ready": "已就绪 · 内置核心",
@@ -1535,8 +1534,7 @@ public enum FairyL10nCatalog {
         "tool.title.browser_request_human": "Human Action Needed in Browser",
 
         "browser.settings.section": "Browser Control",
-        "browser.settings.toggle": "Allow browser control",
-        "browser.settings.footer": "Allow assistants to browse and interact with web pages in an isolated browser without touching your daily browser.",
+        "browser.settings.data_label": "Browser Data",
         "browser.settings.status_label": "Status",
         "browser.settings.status.system_ready": "Ready · {{browser}}",
         "browser.settings.status.managed_ready": "Ready · Built-in engine",

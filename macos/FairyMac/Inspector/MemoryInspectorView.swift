@@ -302,6 +302,7 @@ public struct MemoryInspectorView: View {
     public let session: AppSessionController
     public let scope: MemoryScope
     public let botID: String?
+    private let skipInitialLoad: Bool
 
     @State private var viewModel: MemoryListViewModel
     @State private var showColdSection: Bool = false
@@ -309,11 +310,23 @@ public struct MemoryInspectorView: View {
     @State private var pendingForgetMemory: MemoryDTO?
     @FocusState private var isSearchFocused: Bool
 
-    public init(session: AppSessionController, scope: MemoryScope, botID: String?) {
+    public init(
+        session: AppSessionController,
+        scope: MemoryScope,
+        botID: String?,
+        initialMemories: [MemoryDTO]? = nil,
+        initialShowColdSection: Bool = false
+    ) {
         self.session = session
         self.scope = scope
         self.botID = botID
-        _viewModel = State(initialValue: MemoryListViewModel(session: session, scope: scope, botID: botID))
+        self.skipInitialLoad = (initialMemories != nil)
+        let vm = MemoryListViewModel(session: session, scope: scope, botID: botID)
+        if let initialMemories {
+            vm.seedForTest(initialMemories)
+        }
+        _viewModel = State(initialValue: vm)
+        _showColdSection = State(initialValue: initialShowColdSection)
     }
 
     private var l10n: LanguageCoordinator {
@@ -408,6 +421,7 @@ public struct MemoryInspectorView: View {
         .background(backdropColor)
         .fairyNativeAccentGuard()
         .task(id: "\(scope.rawValue)-\(botID ?? "global")") {
+            guard !skipInitialLoad else { return }
             await viewModel.loadMemories()
         }
         .sheet(item: Binding(
@@ -569,15 +583,6 @@ private struct MemoryRowCard: View {
                         Label(l10n.localized("memory.pinned_badge"), systemImage: "pin.fill")
                             .font(FairyTheme.Typography.micro11)
                             .foregroundStyle(FairyTheme.inkSecondary)
-                    }
-
-                    if memory.tier == .cold {
-                        Text(l10n.localized("memory.cold_badge"))
-                            .font(FairyTheme.Typography.micro11)
-                            .foregroundStyle(FairyTheme.inkSecondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(FairyTheme.inkFillHover, in: Capsule())
                     }
 
                     Spacer(minLength: 0)

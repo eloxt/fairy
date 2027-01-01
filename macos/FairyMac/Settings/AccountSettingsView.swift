@@ -98,18 +98,18 @@ public struct AccountSettingsView: View {
                     avatarPreview
 
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
                             Text(displayName)
                                 .font(FairyTheme.Typography.subhead15)
                                 .foregroundStyle(FairyTheme.inkPrimary)
 
                             if let role = session.currentUser?.role {
+                                Text("·")
+                                    .font(FairyTheme.Typography.caption12)
+                                    .foregroundStyle(FairyTheme.inkMuted)
                                 Text(roleDisplayName(role))
-                                    .font(FairyTheme.Typography.micro11)
+                                    .font(FairyTheme.Typography.caption12)
                                     .foregroundStyle(FairyTheme.inkSecondary)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
-                                    .background(FairyTheme.inkFillHover, in: Capsule())
                             }
                         }
 

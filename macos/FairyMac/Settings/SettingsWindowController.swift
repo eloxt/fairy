@@ -50,7 +50,7 @@ public enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .account: return 510
         case .memory: return 440
         case .usage: return 430
-        case .permissions: return 640
+        case .permissions: return 460
         }
     }
 }

@@ -337,6 +337,22 @@ public final class ConnectionsModalViewModel {
         hasLoadedOnce = true
     }
 
+    public func setOverviewForTesting(
+        oauthConnectors: [ConnectorAppDTO],
+        emailAccounts: [EmailAccountDTO],
+        sharedMCPServers: [UserMCPServerDTO],
+        personalMCPServers: [UserMCPServerDTO],
+        personalPolicy: PersonalMCPPolicyDTO? = nil
+    ) {
+        self.oauthConnectors = oauthConnectors
+        self.emailAccounts = emailAccounts
+        self.sharedMCPServers = sharedMCPServers
+        self.personalMCPServers = personalMCPServers
+        self.personalPolicy = personalPolicy
+        self.totalPersonalMCPCount = personalMCPServers.count
+        self.hasLoadedOnce = true
+    }
+
     public func deleteEmailAccount(_ account: EmailAccountDTO) async {
         guard let client = try? session.activeAPIClient() else { return }
         busyItemIDs.insert(account.id)
@@ -819,22 +835,26 @@ private struct ConnectionsModalRootView: View {
                         connectorIconTile(for: app)
 
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(app.name)
-                                    .font(FairyTheme.Typography.body13Medium)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                oauthStatusBadge(app.status)
-                                if app.forceReadOnly {
-                                    badgePill(l10n.localized("connections.badge.read_only"))
-                                }
-                                if app.allowPrivateIP {
-                                    badgePill(l10n.localized("connections.badge.private_network"))
-                                }
-                            }
-                            Text(app.accountLabel ?? app.description)
-                                .font(FairyTheme.Typography.caption12)
-                                .foregroundStyle(FairyTheme.inkMuted)
+                            Text(app.name)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
                                 .lineLimit(1)
+
+                            HStack(spacing: 5) {
+                                if app.status == .needsReauth || app.status == .error {
+                                    Circle()
+                                        .fill(
+                                            app.status == .needsReauth
+                                                ? FairyTheme.semanticWarning
+                                                : FairyTheme.semanticDanger
+                                        )
+                                        .frame(width: 6, height: 6)
+                                }
+                                Text(oauthRowSubtitle(for: app))
+                                    .font(FairyTheme.Typography.caption12)
+                                    .foregroundStyle(oauthRowSubtitleColor(for: app.status))
+                                    .lineLimit(1)
+                            }
                         }
 
                         Spacer(minLength: 0)
@@ -870,32 +890,37 @@ private struct ConnectionsModalRootView: View {
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
-    @ViewBuilder
-    private func oauthStatusBadge(_ status: OAuthConnectionStatus) -> some View {
-        switch status {
-        case .connected:
-            Text(l10n.localized("connections.status.connected"))
-                .font(FairyTheme.Typography.micro11)
-                .foregroundStyle(FairyTheme.semanticSuccess)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(FairyTheme.semanticSuccessSoft, in: Capsule())
+    private func oauthRowSubtitle(for app: ConnectorAppDTO) -> String {
+        var parts: [String] = []
+        switch app.status {
         case .needsReauth:
-            Text(l10n.localized("connections.status.needs_reauth"))
-                .font(FairyTheme.Typography.micro11)
-                .foregroundStyle(FairyTheme.semanticWarning)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(FairyTheme.semanticWarningSoft, in: Capsule())
+            parts.append(l10n.localized("connections.status.needs_reauth"))
         case .error:
-            Text(l10n.localized("connections.status.error"))
-                .font(FairyTheme.Typography.micro11)
-                .foregroundStyle(FairyTheme.semanticDanger)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(FairyTheme.semanticDangerSoft, in: Capsule())
+            parts.append(l10n.localized("connections.status.error"))
         default:
-            EmptyView()
+            break
+        }
+        let detail = (app.accountLabel ?? app.description).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !detail.isEmpty {
+            parts.append(detail)
+        }
+        if app.forceReadOnly {
+            parts.append(l10n.localized("connections.badge.read_only"))
+        }
+        if app.allowPrivateIP {
+            parts.append(l10n.localized("connections.badge.private_network"))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func oauthRowSubtitleColor(for status: OAuthConnectionStatus) -> Color {
+        switch status {
+        case .needsReauth:
+            return FairyTheme.semanticWarning
+        case .error:
+            return FairyTheme.semanticDanger
+        default:
+            return FairyTheme.inkMuted
         }
     }
 
@@ -959,18 +984,10 @@ private struct ConnectionsModalRootView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(account.primaryTitle)
-                                            .font(FairyTheme.Typography.body13Medium)
-                                            .foregroundStyle(FairyTheme.inkPrimary)
-                                            .lineLimit(1)
-                                        if account.isDefault {
-                                            badgePill(l10n.localized("connections.email.default_badge"))
-                                        }
-                                        if account.allowPrivateIP {
-                                            badgePill(l10n.localized("connections.badge.private_network"))
-                                        }
-                                    }
+                                    Text(account.primaryTitle)
+                                        .font(FairyTheme.Typography.body13Medium)
+                                        .foregroundStyle(FairyTheme.inkPrimary)
+                                        .lineLimit(1)
 
                                     HStack(spacing: 5) {
                                         if account.status == .needsReauth || account.status == .error {
@@ -1074,8 +1091,14 @@ private struct ConnectionsModalRootView: View {
         case .disabled, .unknown:
             parts.append(l10n.localized("connections.email.status.disabled"))
         }
+        if account.isDefault {
+            parts.append(l10n.localized("connections.email.default_badge"))
+        }
         if account.status != .disabled && !account.sendEnabled {
             parts.append(l10n.localized("connections.email.receive_only_badge"))
+        }
+        if account.allowPrivateIP {
+            parts.append(l10n.localized("connections.badge.private_network"))
         }
         return parts.joined(separator: " · ")
     }
@@ -1112,18 +1135,11 @@ private struct ConnectionsModalRootView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(server.name)
-                                    .font(FairyTheme.Typography.body13Medium)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                if server.forceReadOnly {
-                                    badgePill(l10n.localized("connections.badge.read_only"))
-                                }
-                                if server.allowPrivateIP {
-                                    badgePill(l10n.localized("connections.badge.private_network"))
-                                }
-                            }
-                            Text(server.description.isEmpty ? server.endpointURL : server.description)
+                            Text(server.name)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                                .lineLimit(1)
+                            Text(mcpRowSubtitle(primary: server.description.isEmpty ? server.endpointURL : server.description, forceReadOnly: server.forceReadOnly, allowPrivateIP: server.allowPrivateIP))
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .lineLimit(1)
@@ -1170,18 +1186,11 @@ private struct ConnectionsModalRootView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(server.name)
-                                    .font(FairyTheme.Typography.body13Medium)
-                                    .foregroundStyle(FairyTheme.inkPrimary)
-                                if server.forceReadOnly {
-                                    badgePill(l10n.localized("connections.badge.read_only"))
-                                }
-                                if server.allowPrivateIP {
-                                    badgePill(l10n.localized("connections.badge.private_network"))
-                                }
-                            }
-                            Text(server.endpointURL)
+                            Text(server.name)
+                                .font(FairyTheme.Typography.body13Medium)
+                                .foregroundStyle(FairyTheme.inkPrimary)
+                                .lineLimit(1)
+                            Text(mcpRowSubtitle(primary: server.endpointURL, forceReadOnly: server.forceReadOnly, allowPrivateIP: server.allowPrivateIP))
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkMuted)
                                 .lineLimit(1)
@@ -1257,13 +1266,19 @@ private struct ConnectionsModalRootView: View {
         }
     }
 
-    private func badgePill(_ text: String) -> some View {
-        Text(text)
-            .font(FairyTheme.Typography.micro11)
-            .foregroundStyle(FairyTheme.inkSecondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(FairyTheme.inkFillHover, in: Capsule())
+    private func mcpRowSubtitle(primary: String, forceReadOnly: Bool, allowPrivateIP: Bool) -> String {
+        var parts: [String] = []
+        let trimmed = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            parts.append(trimmed)
+        }
+        if forceReadOnly {
+            parts.append(l10n.localized("connections.badge.read_only"))
+        }
+        if allowPrivateIP {
+            parts.append(l10n.localized("connections.badge.private_network"))
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

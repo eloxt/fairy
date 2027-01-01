@@ -379,7 +379,7 @@ final class V422CraftPolishTests: XCTestCase {
             "settings.account.sessions_note",
             "settings.permissions.confirm_high_risk_footnote",
             "settings.permissions.mode_footnote",
-            "settings.permissions.reveal_in_finder",
+            "browser.settings.data_label",
         ]
 
         let xcstringsURL = fairyMacSourceRoot.appendingPathComponent("Resources/Localizable.xcstrings")
@@ -433,25 +433,25 @@ final class V422CraftPolishTests: XCTestCase {
         )
         settingsWC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
         let win = try XCTUnwrap(settingsWC.window)
-        settingsWC.prepareForPresentation(initialTab: .permissions)
+        settingsWC.prepareForPresentation(initialTab: .account)
         win.orderBack(nil)
         defer { settingsWC.closeWindow() }
 
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
-        let permissionsHeight = win.contentRect(forFrameRect: win.frame).height
-        XCTAssertGreaterThanOrEqual(permissionsHeight, 560, "Permissions tab should be tall")
-        XCTAssertLessThanOrEqual(permissionsHeight, SettingsWindowController.maxContentHeight)
+        let accountHeight = win.contentRect(forFrameRect: win.frame).height
+        XCTAssertGreaterThanOrEqual(accountHeight, 440, "Account tab should fit its multi-section form")
+        XCTAssertLessThanOrEqual(accountHeight, SettingsWindowController.maxContentHeight)
 
-        // Switching from tall Permissions tab back to short Usage tab must shrink cleanly (no upward ratchet).
+        // Switching from taller Account tab back to shorter Usage tab must shrink cleanly (no upward ratchet).
         settingsWC.selectTab(.usage, animated: false)
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
-        let usageHeightAfterPermissions = win.contentRect(forFrameRect: win.frame).height
+        let usageHeightAfterAccount = win.contentRect(forFrameRect: win.frame).height
         XCTAssertLessThan(
-            usageHeightAfterPermissions,
-            permissionsHeight - 80,
-            "Usage tab height (\(usageHeightAfterPermissions)) failed to shrink after Permissions (\(permissionsHeight))"
+            usageHeightAfterAccount,
+            accountHeight,
+            "Usage tab height (\(usageHeightAfterAccount)) failed to shrink after Account (\(accountHeight))"
         )
-        XCTAssertGreaterThanOrEqual(usageHeightAfterPermissions, SettingsWindowController.minContentHeight)
+        XCTAssertGreaterThanOrEqual(usageHeightAfterAccount, SettingsWindowController.minContentHeight)
 
         // Repeatedly cycling between short tabs must stay stable with zero upward creep.
         var generalHeights: [CGFloat] = []
@@ -1338,5 +1338,583 @@ final class V422CraftPolishTests: XCTestCase {
         XCTAssertEqual(FairyAdaptiveGlassSegmentedControl.adjacentSelection(in: navSegments, current: 1, direction: .right, layoutDirection: .rightToLeft), 0)
         XCTAssertNil(FairyAdaptiveGlassSegmentedControl.adjacentSelection(in: navSegments, current: 1, direction: .up))
         XCTAssertNil(FairyAdaptiveGlassSegmentedControl.adjacentSelection(in: navSegments, current: 1, direction: .down))
+    }
+
+    // MARK: - 17. Item 313 Regression: 3-Section Badge-Free Permissions, Sitewide Pill Purge & Zero Residual MV3 Symbols
+
+    @MainActor
+    func test17_Permissions3SectionBadgeFreeSitewidePillPurgeAndZeroResidualMV3Symbols() throws {
+        // 17a. PermissionsSettingsView.swift strictly has 3 zero-Badge sections (Permission Mode, Local Actions, Screen & Clipboard).
+        let permURL = fairyMacSourceRoot.appendingPathComponent("Settings/PermissionsSettingsView.swift")
+        let permSrc = try String(contentsOf: permURL, encoding: .utf8)
+        let sectionCount = permSrc.components(separatedBy: "Section(").count - 1
+        XCTAssertEqual(sectionCount, 3, "PermissionsSettingsView must contain strictly 3 Form sections (Permission Mode, Local Actions, Screen & Clipboard)")
+
+        let forbiddenInPermissions = [
+            "Capsule(",
+            "permissionStatusPill",
+            "browserRuntimeStatusPill",
+            "quickchat_section_title",
+            "quickchat_context_title",
+            "accessibility_hint",
+            "isAccessibilityTrusted",
+            "NSOpenPanel",
+            "authorizedDirs",
+            "browserControlMode",
+            "pairingCode",
+        ]
+        for token in forbiddenInPermissions {
+            XCTAssertFalse(
+                permSrc.contains(token),
+                "PermissionsSettingsView.swift must not contain forbidden token '\(token)'"
+            )
+        }
+        XCTAssertTrue(permSrc.contains("FairyAdaptiveGlassSegmentedControl("))
+        XCTAssertTrue(permSrc.contains("surface: .card"))
+
+        // QuickChat v1 compatibility preserved silently in LocalPermissionsStore config.
+        XCTAssertTrue(LocalToolsPermissionsConfig().quickChatAutoContext)
+
+        // 17b. Settings 5 tabs + MemoryInspectorView + ConnectionsModalController have zero redundant status/attribute pills.
+        let zeroCapsuleFiles = [
+            "Settings/GeneralSettingsView.swift",
+            "Settings/AccountSettingsView.swift",
+            "Settings/GlobalMemorySettingsView.swift",
+            "Settings/PermissionsSettingsView.swift",
+            "Inspector/MemoryInspectorView.swift",
+            "Modals/ConnectionsModalController.swift",
+        ]
+        for relPath in zeroCapsuleFiles {
+            let src = try String(contentsOf: fairyMacSourceRoot.appendingPathComponent(relPath), encoding: .utf8)
+            XCTAssertFalse(src.contains("Capsule("), "\(relPath) must have 0 Capsule() pills")
+        }
+        let memorySrc = try String(contentsOf: fairyMacSourceRoot.appendingPathComponent("Inspector/MemoryInspectorView.swift"), encoding: .utf8)
+        XCTAssertFalse(memorySrc.contains("memory.cold_badge"))
+        let connSrc = try String(contentsOf: fairyMacSourceRoot.appendingPathComponent("Modals/ConnectionsModalController.swift"), encoding: .utf8)
+        XCTAssertFalse(connSrc.contains("badgePill("))
+        XCTAssertFalse(connSrc.contains("oauthStatusBadge("))
+
+        // 17c. Full production source scan across macos/FairyMac, ios/, shared/, server/ confirms 0 residual Phase 2 MV3 symbols.
+        let repoRoot = fairyMacSourceRoot.deletingLastPathComponent().deletingLastPathComponent()
+        let productionRoots = [
+            repoRoot.appendingPathComponent("macos/FairyMac"),
+            repoRoot.appendingPathComponent("ios/FairyApp"),
+            repoRoot.appendingPathComponent("ios/Packages/FairyCore/Sources"),
+            repoRoot.appendingPathComponent("shared"),
+            repoRoot.appendingPathComponent("server"),
+        ]
+        let forbiddenGlobalSymbols = [
+            "MV3RelayServer",
+            "MV3RelayBackend",
+            "fairy-browser-bridge",
+            "dailyBrowserExtension",
+            "applyInitialBrowserDefaultIfUnset",
+        ]
+        let fm = FileManager.default
+        var residualHits: [String] = []
+        for root in productionRoots {
+            guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
+            for case let fileURL as URL in enumerator {
+                let ext = fileURL.pathExtension.lowercased()
+                guard ["swift", "go", "yml", "yaml", "xcstrings"].contains(ext) else { continue }
+                if fileURL.lastPathComponent.hasSuffix("_test.go") { continue }
+                guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+                for sym in forbiddenGlobalSymbols where content.contains(sym) {
+                    residualHits.append("\(fileURL.lastPathComponent):\(sym)")
+                }
+            }
+        }
+        XCTAssertTrue(
+            residualHits.isEmpty,
+            "Found residual V4.4 Phase 2 / auto-escalation symbols in production code: \(residualHits.joined(separator: ", "))"
+        )
+    }
+
+    // MARK: - 18. Item 313 Non-Focus-Stealing @2x Dual-Mode Visual Proof Suite (10 PNGs)
+
+    @MainActor
+    func test18_GeneratePermissionsSimplificationDualModeVisualProofs() throws {
+        let envDir = ProcessInfo.processInfo.environment["FAIRY_PERM_SIMPLIFY_SHOTS_DIR"]
+        let outDir: URL
+        let shouldCleanup: Bool
+        if let envDir, !envDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            outDir = URL(fileURLWithPath: envDir, isDirectory: true)
+            shouldCleanup = false
+        } else {
+            outDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("fairy-perm-simplify-shots-\(UUID().uuidString)", isDirectory: true)
+            shouldCleanup = true
+        }
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        defer {
+            if shouldCleanup {
+                try? FileManager.default.removeItem(at: outDir)
+            }
+        }
+
+        func verifyLiveGlassPermissionsCardLayers(
+            _ rootView: PermissionsSettingsView,
+            size: NSSize,
+            dark: Bool,
+            label: String
+        ) throws {
+            let appearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
+            let win = ActiveKeyTestWindow(
+                contentRect: NSRect(x: -2600, y: 200, width: size.width, height: size.height),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.appearance = appearance
+            let host = NSHostingView(
+                rootView: rootView
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                    .frame(width: size.width, height: size.height, alignment: .topLeading)
+                    .clipped()
+                    .fairyNativeAccentGuard()
+            )
+            host.appearance = appearance
+            host.frame = NSRect(origin: .zero, size: size)
+            win.contentView = host
+            win.setContentSize(size)
+            win.orderBack(nil)
+            defer {
+                win.orderOut(nil)
+                win.close()
+            }
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            win.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+            CATransaction.flush()
+
+            let rootLayer = try XCTUnwrap(host.layer)
+            var expectedCardRed: CGFloat = 0
+            appearance.performAsCurrentDrawingAppearance {
+                expectedCardRed = FairyTheme.surfaceSettingsCardNS.usingColorSpace(.sRGB)?.redComponent ?? 0
+            }
+            let cardLayers = Self.collectLayers(in: rootLayer) { layer in
+                type(of: layer) == CALayer.self
+                    && layer.cornerRadius >= 8
+                    && layer.cornerRadius < layer.frame.height * 0.45
+                    && layer.frame.width >= size.width - 96
+                    && layer.frame.height > 30
+                    && layer.backgroundColor != nil
+            }
+            XCTAssertEqual(cardLayers.count, 3, "\(label): expected exactly 3 grouped Form section cards")
+            for (idx, card) in cardLayers.enumerated() {
+                let srgb = try XCTUnwrap(NSColor(cgColor: try XCTUnwrap(card.backgroundColor))?.usingColorSpace(.sRGB))
+                XCTAssertEqual(
+                    srgb.redComponent,
+                    expectedCardRed,
+                    accuracy: 0.03,
+                    "\(label) section[\(idx)]: card background mismatch (got \(srgb.redComponent), expected \(expectedCardRed))"
+                )
+            }
+            if #available(macOS 26.0, *), !FairyAccessibility.shouldReduceTransparency {
+                let sdfLayers = Self.collectLayers(in: rootLayer) { Self.layerClassName($0) == "SDFLayer" }
+                XCTAssertEqual(sdfLayers.count, 1, "\(label): expected live Liquid Glass SDFLayer in Section 1")
+            }
+        }
+
+        func captureRetinaPNG(of view: NSView, to url: URL) throws {
+            let bounds = view.bounds
+            let scale: CGFloat = 2.0
+            let rep = try XCTUnwrap(
+                NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: max(1, Int((bounds.width * scale).rounded())),
+                    pixelsHigh: max(1, Int((bounds.height * scale).rounded())),
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                )
+            )
+            rep.size = bounds.size
+            view.cacheDisplay(in: bounds, to: rep)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(png.count, 4_000, "Snapshot \(url.lastPathComponent) unexpectedly small")
+            try png.write(to: url, options: .atomic)
+        }
+
+        func renderSwiftUI<V: View>(
+            _ rootView: V,
+            size: NSSize,
+            dark: Bool,
+            filename: String,
+            useSolidGlassForSoftwareRasterizer: Bool = false
+        ) throws {
+            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            let win = ActiveKeyTestWindow(
+                contentRect: NSRect(x: -2600, y: 200, width: size.width, height: size.height),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.appearance = appearance
+            let host = NSHostingView(
+                rootView: rootView
+                    .environment(\.colorScheme, dark ? .dark : .light)
+                    .environment(\.fairyPreferSolidGlassForSoftwareSnapshot, useSolidGlassForSoftwareRasterizer)
+                    .frame(width: size.width, height: size.height, alignment: .topLeading)
+                    .clipped()
+                    .fairyNativeAccentGuard()
+            )
+            host.appearance = appearance
+            host.frame = NSRect(origin: .zero, size: size)
+            win.contentView = host
+            win.setContentSize(size)
+            win.orderBack(nil)
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            win.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+            CATransaction.flush()
+            try captureRetinaPNG(of: host, to: outDir.appendingPathComponent(filename))
+            win.orderOut(nil)
+            win.close()
+        }
+
+        let (session, defaults, suite) = makeSession(language: .zhCN)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let decoder = FairyJSON.decoder
+        let adminUser = try decoder.decode(
+            UserDTO.self,
+            from: Data(#"""
+            {
+              "id": "u-owner-1",
+              "email": "zane@eloxt.cn",
+              "nickname": "Zane",
+              "role": "admin",
+              "status": "active",
+              "token_version": 1,
+              "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"
+            }
+            """#.utf8)
+        )
+        session.updateCurrentUser(adminUser)
+
+        let fakeAppSupport = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-shot-mgr-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fakeAppSupport) }
+        let managedDir = fakeAppSupport.appendingPathComponent("browser-runtime/chrome-for-testing/131.0.6778.204", isDirectory: true)
+        try FileManager.default.createDirectory(at: managedDir, withIntermediateDirectories: true)
+        let dummyBin = managedDir.appendingPathComponent("chrome-bin")
+        try Data(repeating: 0x42, count: 16 * 1024 * 1024).write(to: dummyBin)
+
+        let oauthFixtures = try decoder.decode(
+            [ConnectorAppDTO].self,
+            from: Data(#"""
+            [
+              {
+                "app_id": "github",
+                "source_key": "github",
+                "name": "GitHub",
+                "description": "Code repositories & pull requests",
+                "icon": "link",
+                "color": "#24292F",
+                "allow_private_ip": false,
+                "force_read_only": true,
+                "status": "connected",
+                "account_label": "zane@github.com",
+                "tool_count": 12
+              },
+              {
+                "app_id": "feishu",
+                "source_key": "feishu",
+                "name": "Feishu Docs",
+                "description": "Workspace documents & calendar",
+                "icon": "link",
+                "color": "#3370FF",
+                "allow_private_ip": true,
+                "force_read_only": false,
+                "status": "needs_reauth",
+                "account_label": "zane@eloxt.cn",
+                "tool_count": 8
+              },
+              {
+                "app_id": "linear",
+                "source_key": "linear",
+                "name": "Linear",
+                "description": "Issue tracking & sprints",
+                "icon": "link",
+                "color": "#5E6AD2",
+                "allow_private_ip": false,
+                "force_read_only": false,
+                "status": "error",
+                "account_label": "team-eng",
+                "tool_count": 5
+              }
+            ]
+            """#.utf8)
+        )
+        let emailFixtures = [
+            EmailAccountDTO(
+                id: "email-1",
+                providerPreset: "qq",
+                displayName: "工作邮箱",
+                emailAddress: "zane@eloxt.cn",
+                username: "zane@eloxt.cn",
+                imapHost: "imap.exmail.qq.com",
+                imapPort: 993,
+                imapTLSMode: .tls,
+                sendEnabled: true,
+                smtpHost: "smtp.exmail.qq.com",
+                smtpPort: 465,
+                smtpTLSMode: .tls,
+                allowPrivateIP: false,
+                isDefault: true,
+                status: .connected
+            ),
+            EmailAccountDTO(
+                id: "email-2",
+                providerPreset: "custom",
+                displayName: "内网告警邮箱",
+                emailAddress: "alerts@internal.lan",
+                username: "alerts",
+                imapHost: "10.0.0.8",
+                imapPort: 993,
+                imapTLSMode: .tls,
+                sendEnabled: false,
+                smtpHost: "",
+                smtpPort: 465,
+                smtpTLSMode: .tls,
+                allowPrivateIP: true,
+                isDefault: false,
+                status: .needsReauth
+            ),
+        ]
+        let sharedMCPFixtures = try decoder.decode(
+            [UserMCPServerDTO].self,
+            from: Data(#"""
+            [
+              {
+                "id": "smcp-1",
+                "scope": "global",
+                "name": "Company Docs MCP",
+                "description": "Internal knowledge base search",
+                "endpoint_url": "https://mcp.eloxt.cn/docs",
+                "transport": "streamable_http",
+                "allow_private_ip": false,
+                "auth_type": "bearer",
+                "has_auth_secret": true,
+                "is_enabled": true,
+                "user_enabled": true,
+                "force_read_only": true,
+                "tool_count": 6,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+              }
+            ]
+            """#.utf8)
+        )
+        let personalMCPFixtures = try decoder.decode(
+            [UserMCPServerDTO].self,
+            from: Data(#"""
+            [
+              {
+                "id": "pmcp-1",
+                "scope": "user",
+                "name": "Local NAS Indexer",
+                "description": "",
+                "endpoint_url": "http://192.168.1.20:8787/mcp",
+                "transport": "streamable_http",
+                "allow_private_ip": true,
+                "auth_type": "none",
+                "has_auth_secret": false,
+                "is_enabled": true,
+                "force_read_only": false,
+                "tool_count": 4,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+              }
+            ]
+            """#.utf8)
+        )
+        let memoryFixtures = try decoder.decode(
+            [MemoryDTO].self,
+            from: Data(#"""
+            [
+              {
+                "id": "mem-hot-1",
+                "user_id": "u-owner-1",
+                "scope": "global",
+                "tier": "hot",
+                "status": "active",
+                "content": "回复技术问题时优先给出简洁结论和可直接运行的命令，代码修改前先确认边界。",
+                "source": "user_explicit",
+                "is_pinned": true,
+                "version": 2,
+                "content_hash": "hash-hot-1",
+                "token_estimate": 32,
+                "created_at": "2026-12-20T09:00:00Z",
+                "updated_at": "2026-12-28T10:00:00Z"
+              },
+              {
+                "id": "mem-hot-2",
+                "user_id": "u-owner-1",
+                "scope": "global",
+                "tier": "hot",
+                "status": "active",
+                "content": "日常主力开发机为 Apple Silicon Mac，默认偏好 macOS 原生 HIG 极简设计语言。",
+                "source": "auto_extracted",
+                "is_pinned": false,
+                "version": 1,
+                "content_hash": "hash-hot-2",
+                "token_estimate": 28,
+                "created_at": "2026-12-21T09:00:00Z",
+                "updated_at": "2026-12-27T10:00:00Z"
+              },
+              {
+                "id": "mem-cold-1",
+                "user_id": "u-owner-1",
+                "scope": "global",
+                "tier": "cold",
+                "status": "active",
+                "content": "2026 年 Q3 项目周报模板已归档至团队文档库，不再每周主动提醒。",
+                "source": "auto_extracted",
+                "is_pinned": false,
+                "version": 3,
+                "content_hash": "hash-cold-1",
+                "token_estimate": 26,
+                "created_at": "2026-09-01T09:00:00Z",
+                "updated_at": "2026-10-15T10:00:00Z"
+              },
+              {
+                "id": "mem-cold-2",
+                "user_id": "u-owner-1",
+                "scope": "global",
+                "tier": "cold",
+                "status": "active",
+                "content": "旧版测试环境域名 staging-v3.example.com 已下线停用。",
+                "source": "auto_extracted",
+                "is_pinned": false,
+                "version": 1,
+                "content_hash": "hash-cold-2",
+                "token_estimate": 20,
+                "created_at": "2026-08-12T09:00:00Z",
+                "updated_at": "2026-09-20T10:00:00Z"
+              }
+            ]
+            """#.utf8)
+        )
+
+        final class FixedPermissionProbe: SystemPermissionProbing {
+            let accessibility: Bool
+            let screenRecording: Bool
+            init(accessibility: Bool, screenRecording: Bool) {
+                self.accessibility = accessibility
+                self.screenRecording = screenRecording
+            }
+            func isAccessibilityTrusted() -> Bool { accessibility }
+            func isScreenRecordingGranted() -> Bool { screenRecording }
+            func openSystemSettingsPrivacyPane(_ pane: SystemPrivacyPane) {}
+        }
+
+        let personalPolicyFixture = try decoder.decode(
+            PersonalMCPPolicyDTO.self,
+            from: Data(#"{"allow_personal_mcp":true,"max_per_user":5,"allow_private_ip":true}"#.utf8)
+        )
+
+        for (dark, suffix) in [(false, "light"), (true, "dark")] {
+            // 1 & 2. Permissions OFF (3 sections, clean default state)
+            let offStore = LocalPermissionsStore(
+                userID: "u-shot-off-\(suffix)",
+                defaults: defaults,
+                probe: FixedPermissionProbe(accessibility: true, screenRecording: true)
+            )
+            let offMgr = BrowserRuntimeManager(appSupportRoot: fakeAppSupport)
+            offMgr.pinInstallStateForTesting(.systemReady(browserName: "Google Chrome", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+            let offView = PermissionsSettingsView(
+                session: session,
+                store: offStore,
+                browserRuntimeManager: offMgr,
+                onRequestUnifiedActionsWarning: { $0(true) }
+            )
+            try verifyLiveGlassPermissionsCardLayers(offView, size: NSSize(width: 560, height: 470), dark: dark, label: "permissions-off-\(suffix)")
+            try renderSwiftUI(
+                offView,
+                size: NSSize(width: 560, height: 470),
+                dark: dark,
+                filename: "permissions-off-\(suffix).png",
+                useSolidGlassForSoftwareRasterizer: true
+            )
+
+            // 3 & 4. Permissions ON (3 sections, managedReady showing compact Browser Data + disk usage + Remove Component, Screen Recording not granted showing conditional hint)
+            let onStore = LocalPermissionsStore(
+                userID: "u-shot-on-\(suffix)",
+                defaults: defaults,
+                probe: FixedPermissionProbe(accessibility: true, screenRecording: false)
+            )
+            onStore.setActionsUnified(true)
+            let onMgr = BrowserRuntimeManager(appSupportRoot: fakeAppSupport)
+            onMgr.pinInstallStateForTesting(.managedReady(version: "131.0.6778.204", executablePath: dummyBin.path))
+            let onView = PermissionsSettingsView(
+                session: session,
+                store: onStore,
+                browserRuntimeManager: onMgr,
+                onRequestUnifiedActionsWarning: { $0(true) }
+            )
+            try verifyLiveGlassPermissionsCardLayers(onView, size: NSSize(width: 560, height: 530), dark: dark, label: "permissions-on-\(suffix)")
+            try renderSwiftUI(
+                onView,
+                size: NSSize(width: 560, height: 530),
+                dark: dark,
+                filename: "permissions-on-\(suffix).png",
+                useSolidGlassForSoftwareRasterizer: true
+            )
+
+            // 5 & 6. Account Settings (zero role pill)
+            try renderSwiftUI(
+                AccountSettingsView(session: session, onConfirmSignOut: { _ in }),
+                size: NSSize(width: 560, height: 510),
+                dark: dark,
+                filename: "account-\(suffix).png"
+            )
+
+            // 7 & 8. Connections Modal (zero status/attribute pills; flattened `·` subtitles)
+            let connController = ConnectionsModalController(session: session)
+            connController.viewModel.setOverviewForTesting(
+                oauthConnectors: oauthFixtures,
+                emailAccounts: emailFixtures,
+                sharedMCPServers: sharedMCPFixtures,
+                personalMCPServers: personalMCPFixtures,
+                personalPolicy: personalPolicyFixture
+            )
+            let connWin = try XCTUnwrap(connController.window)
+            connWin.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            connWin.setFrame(NSRect(x: -2600, y: 120, width: 760, height: 740), display: true)
+            connWin.orderBack(nil)
+            connWin.contentView?.layoutSubtreeIfNeeded()
+            connWin.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            if let contentView = connWin.contentView {
+                try captureRetinaPNG(of: contentView, to: outDir.appendingPathComponent("connections-\(suffix).png"))
+            }
+            connWin.orderOut(nil)
+            connWin.close()
+
+            // 9 & 10. Memory Inspector (hot + expanded cold memories, zero redundant cold_badge capsule)
+            try renderSwiftUI(
+                MemoryInspectorView(
+                    session: session,
+                    scope: .global,
+                    botID: nil,
+                    initialMemories: memoryFixtures,
+                    initialShowColdSection: true
+                ),
+                size: NSSize(width: 560, height: 480),
+                dark: dark,
+                filename: "memory-\(suffix).png"
+            )
+        }
     }
 }
