@@ -4,6 +4,46 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
+/// Memory-only source context badge displayed to the left of a QuickChat user bubble
+/// (`24×24pt r6` app icon card or cropped region thumbnail).
+/// Intentionally non-`Codable`: never persisted to disk, SQLite, or server DB; cleared on quit/logout.
+public struct EphemeralMessageSourceBadge: Sendable, Equatable {
+    public let bundleID: String?
+    public let appName: String?
+    public let snippet: String?
+    public let isCustomRegion: Bool
+    public let thumbnailPNGData: Data?
+
+    public init(
+        bundleID: String? = nil,
+        appName: String? = nil,
+        snippet: String? = nil,
+        isCustomRegion: Bool = false,
+        thumbnailPNGData: Data? = nil
+    ) {
+        self.bundleID = bundleID
+        self.appName = appName
+        self.snippet = snippet
+        self.isCustomRegion = isCustomRegion
+        self.thumbnailPNGData = thumbnailPNGData
+    }
+
+    public var renderKey: String {
+        "\(bundleID ?? "")|\(appName ?? "")|\(isCustomRegion ? "1" : "0")|\(thumbnailPNGData?.count ?? 0)"
+    }
+
+    public var tooltipText: String? {
+        let name = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let snip = snippet?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !name.isEmpty && !snip.isEmpty {
+            return "\(name) · \(snip)"
+        }
+        if !name.isEmpty { return name }
+        if !snip.isEmpty { return snip }
+        return nil
+    }
+}
+
 /// Pending attachment chip shown in the composer prior to sending.
 public struct PendingAttachmentItem: Identifiable, Sendable, Equatable {
     public let id: UUID
@@ -107,6 +147,8 @@ public final class ThreadStore {
     private var runStreamTasks: [String: Task<Void, Never>] = [:]
     private var activeRunIDByBot: [String: String] = [:]
     private var runLastEventIDByKey: [String: String] = [:]
+    private var sourceBadgesByClientMsgID: [String: EphemeralMessageSourceBadge] = [:]
+    private var sourceBadgesByServerMsgID: [String: EphemeralMessageSourceBadge] = [:]
     private let deltaThrottleIntervalSeconds: TimeInterval
     private let statusThrottleIntervalSeconds: TimeInterval
     private let maxStreamReconnectAttempts: Int
@@ -151,6 +193,45 @@ public final class ThreadStore {
         runStreamTasks.removeAll()
         activeRunIDByBot.removeAll()
         runLastEventIDByKey.removeAll()
+        clearAllSourceBadges()
+    }
+
+    // MARK: - In-Memory Ephemeral Source Badges (Zero Disk / Server Persistence)
+
+    public func setSourceBadge(_ badge: EphemeralMessageSourceBadge, forClientMsgID clientMsgID: String) {
+        guard !clientMsgID.isEmpty else { return }
+        sourceBadgesByClientMsgID[clientMsgID] = badge
+    }
+
+    public func associateSourceBadge(clientMsgID: String, serverMessageID: String) {
+        guard !clientMsgID.isEmpty, !serverMessageID.isEmpty else { return }
+        if let badge = sourceBadgesByClientMsgID[clientMsgID] {
+            sourceBadgesByServerMsgID[serverMessageID] = badge
+        }
+    }
+
+    public func removeSourceBadge(clientMsgID: String, serverMessageID: String? = nil) {
+        sourceBadgesByClientMsgID.removeValue(forKey: clientMsgID)
+        if let serverMessageID {
+            sourceBadgesByServerMsgID.removeValue(forKey: serverMessageID)
+        }
+    }
+
+    public func sourceBadge(for message: MessageDTO) -> EphemeralMessageSourceBadge? {
+        if let byServerID = sourceBadgesByServerMsgID[message.id] {
+            return byServerID
+        }
+        if let clientID = message.clientMsgID, !clientID.isEmpty,
+           let byClientID = sourceBadgesByClientMsgID[clientID]
+        {
+            return byClientID
+        }
+        return nil
+    }
+
+    public func clearAllSourceBadges() {
+        sourceBadgesByClientMsgID.removeAll()
+        sourceBadgesByServerMsgID.removeAll()
     }
 
     public func markNeedsRefresh(botID: String) {
@@ -334,7 +415,8 @@ public final class ThreadStore {
         botID: String,
         content: String,
         ephemeralContext: QuickChatEphemeralContextDTO? = nil,
-        clientInstanceID: String? = nil
+        clientInstanceID: String? = nil,
+        sourceBadge: EphemeralMessageSourceBadge? = nil
     ) async -> (clientMsgID: String, serverUserMessageID: String?, runID: String?)? {
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || ephemeralContext?.screenshotBase64 != nil else { return nil }
@@ -342,6 +424,9 @@ public final class ThreadStore {
 
         let thread = state(for: botID)
         let clientMsgID = UUID().uuidString.lowercased()
+        if let sourceBadge {
+            setSourceBadge(sourceBadge, forClientMsgID: clientMsgID)
+        }
         let optimisticMessage = MessageDTO(
             id: "local-\(clientMsgID)",
             botID: botID,
@@ -375,6 +460,9 @@ public final class ThreadStore {
                 path: "/v1/bots/\(escapedBotID)/messages",
                 rawBody: rawBody
             )
+            if sourceBadge != nil {
+                associateSourceBadge(clientMsgID: clientMsgID, serverMessageID: resp.userMessage.id)
+            }
             thread.ledger.applySendResponse(resp)
             if let assistantID = resp.assistantMessage?.id, !assistantID.isEmpty {
                 thread.activeStreamingMessageID = assistantID
@@ -386,6 +474,7 @@ public final class ThreadStore {
             }
             return (clientMsgID, resp.userMessage.id, resp.runID.isEmpty ? nil : resp.runID)
         } catch {
+            removeSourceBadge(clientMsgID: clientMsgID)
             thread.ledger.tombstoneMessage(id: optimisticMessage.id)
             thread.isSending = false
             thread.lastError = session.localizedError(error)

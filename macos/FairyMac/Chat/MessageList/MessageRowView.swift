@@ -21,6 +21,7 @@ public final class MessageRowView: NSView {
         let botColor: BotAvatarColorID
         let showGroupRetry: Bool
         let languageRevision: UInt64
+        let sourceBadgeKey: String?
     }
 
     public let rowKey: String
@@ -42,6 +43,9 @@ public final class MessageRowView: NSView {
     var userBubbleContainerForTesting: NSView? { userBubbleView?.containerForTesting }
     var userBubbleQuoteLabelForTesting: NSTextField? { userBubbleView?.quoteLabelForTesting }
     var userBubbleTextViewForTesting: NSTextView? { userBubbleView?.textViewForTesting }
+    var userSourceBadgeViewForTesting: NSView? { userSourceBadgeView }
+    var userSourceBadgeFrameForTesting: CGRect { userSourceBadgeView?.frame ?? .zero }
+    var userBubbleFrameForTesting: CGRect { userBubbleView?.frame ?? .zero }
     var hoverQuoteToolTipForTesting: String? { hoverActionBar?.quoteToolTipForTesting }
     var hoverCopyToolTipForTesting: String? { hoverActionBar?.copyToolTipForTesting }
     var hoverCopyImageAccessibilityDescriptionForTesting: String? { hoverActionBar?.copyImageAccessibilityDescriptionForTesting }
@@ -50,6 +54,7 @@ public final class MessageRowView: NSView {
     private var lastRenderedSignature: RowRenderSignature?
     private var botColor: BotAvatarColorID = .graphite
     private var showGroupRetry: Bool = false
+    private var sourceBadge: EphemeralMessageSourceBadge?
     public private(set) var isHighlighted: Bool = false
     private var highlightPulseGeneration: UInt64 = 0
     private var highlightPulseTask: Task<Void, Never>?
@@ -59,6 +64,7 @@ public final class MessageRowView: NSView {
 
     private var assistantBubbleView: AssistantBubbleRowView?
     private var userBubbleView: UserBubbleMacView?
+    private var userSourceBadgeView: UserSourceBadgeView?
     private var systemEventHost: NSHostingView<SystemEventRowSwiftUIView>?
     private var cardsStackHost: NSHostingView<MessageRichCardsStackView>?
     private var retryButton: NSButton?
@@ -153,8 +159,18 @@ public final class MessageRowView: NSView {
     }
 
     private static func resolvedColumnAndBubbleWidths(for containerWidth: CGFloat) -> (columnWidth: CGFloat, maxBubbleWidth: CGFloat) {
-        let horizontalMargin: CGFloat = containerWidth < 320 ? 24 : 40
-        let bubbleInset: CGFloat = containerWidth < 320 ? 20 : 48
+        let horizontalMargin: CGFloat
+        let bubbleInset: CGFloat
+        if containerWidth < 320 {
+            horizontalMargin = 24
+            bubbleInset = 20
+        } else if containerWidth <= 440 {
+            horizontalMargin = 28
+            bubbleInset = 32
+        } else {
+            horizontalMargin = 40
+            bubbleInset = 48
+        }
         let columnWidth = min(
             MessageScrollController.readingColumnMaxWidth,
             max(200, containerWidth - horizontalMargin)
@@ -196,15 +212,18 @@ public final class MessageRowView: NSView {
         botColor: BotAvatarColorID,
         showGroupRetry: Bool,
         isHighlighted: Bool,
-        containerWidth: CGFloat
+        containerWidth: CGFloat,
+        sourceBadge: EphemeralMessageSourceBadge? = nil
     ) -> Bool {
         let clampedWidth = max(240, containerWidth)
+        let resolvedSourceBadge = keyedMessage.message.role == .user ? sourceBadge : nil
         let signature = RowRenderSignature(
             message: keyedMessage.message,
             displayContent: keyedMessage.displayContent,
             botColor: botColor,
             showGroupRetry: showGroupRetry,
-            languageRevision: session.languageCoordinator.revision
+            languageRevision: session.languageCoordinator.revision,
+            sourceBadgeKey: resolvedSourceBadge?.renderKey
         )
         let contentUnchanged = (lastRenderedSignature == signature)
         let widthUnchanged = abs(clampedWidth - self.containerWidth) <= 0.5
@@ -219,6 +238,7 @@ public final class MessageRowView: NSView {
         self.keyedMessage = keyedMessage
         self.botColor = botColor
         self.showGroupRetry = showGroupRetry
+        self.sourceBadge = resolvedSourceBadge
         self.containerWidth = clampedWidth
 
         if !contentUnchanged {
@@ -256,12 +276,23 @@ public final class MessageRowView: NSView {
 
         if msg.role == .user {
             if let ub = userBubbleView {
-                ub.relayout(maxWidth: maxBubbleW)
+                let badgeSize: CGFloat = 24
+                let badgeGap: CGFloat = 8
+                let hasBadge = userSourceBadgeView != nil
+                let effectiveUserMaxW = hasBadge ? max(120, maxBubbleW - (badgeSize + badgeGap)) : maxBubbleW
+                ub.relayout(maxWidth: effectiveUserMaxW)
                 let size = ub.measuredSize
                 let bx = columnOriginX + columnWidth - size.width
                 ub.frame = NSRect(x: bx, y: cursorY, width: size.width, height: size.height)
-                bubbleFrameInRow = ub.frame
-                cursorY += size.height
+                if let badgeView = userSourceBadgeView {
+                    let badgeX = max(columnOriginX, bx - badgeGap - badgeSize)
+                    let badgeY = ub.frame.minY + floor((ub.frame.height - badgeSize) * 0.5)
+                    badgeView.frame = NSRect(x: badgeX, y: max(cursorY, badgeY), width: badgeSize, height: badgeSize)
+                    bubbleFrameInRow = ub.frame.union(badgeView.frame)
+                } else {
+                    bubbleFrameInRow = ub.frame
+                }
+                cursorY += max(size.height, hasBadge ? badgeSize : 0)
             }
         } else {
             if let ab = assistantBubbleView {
@@ -402,9 +433,26 @@ public final class MessageRowView: NSView {
                 userBubbleView = ub
             }
             ub.configure(message: msg, colorID: botColor)
+
+            if let badge = sourceBadge {
+                let badgeView: UserSourceBadgeView
+                if let existing = userSourceBadgeView {
+                    badgeView = existing
+                } else {
+                    badgeView = UserSourceBadgeView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+                    addSubview(badgeView)
+                    userSourceBadgeView = badgeView
+                }
+                badgeView.configure(badge: badge)
+            } else {
+                userSourceBadgeView?.removeFromSuperview()
+                userSourceBadgeView = nil
+            }
         } else {
             userBubbleView?.removeFromSuperview()
             userBubbleView = nil
+            userSourceBadgeView?.removeFromSuperview()
+            userSourceBadgeView = nil
 
             let hasText = !km.displayContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if hasText {
@@ -503,6 +551,8 @@ public final class MessageRowView: NSView {
         assistantBubbleView = nil
         userBubbleView?.removeFromSuperview()
         userBubbleView = nil
+        userSourceBadgeView?.removeFromSuperview()
+        userSourceBadgeView = nil
         cardsStackHost?.removeFromSuperview()
         cardsStackHost = nil
         retryButton?.removeFromSuperview()
@@ -1075,6 +1125,108 @@ private struct ShimmerTailSwiftUIView: View {
                 .frame(width: max(40, geo.size.width * 0.45))
                 .offset(x: shimmerPhase * geo.size.width)
             }
+        }
+    }
+}
+
+/// Pure AppKit `24×24pt r6` source context badge anchored `8pt` to the left of QuickChat user bubbles:
+/// - App element/window pick: Light `#FFFFFF` / Dark `#242424` card + `0.5pt hairlineSubtle` + soft shadow,
+///   hosting an `18×18pt` real application icon centered inside.
+/// - Custom drag marquee: full-bleed `24×24pt r6` cropped region thumbnail + `0.5pt hairlineSubtle` border.
+@MainActor
+private final class UserSourceBadgeView: NSView {
+    private let cardLayerView = NSView()
+    private let imageView = NSImageView()
+    private var currentBadge: EphemeralMessageSourceBadge?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+
+        cardLayerView.wantsLayer = true
+        cardLayerView.layer?.cornerRadius = 6
+        cardLayerView.layer?.cornerCurve = .continuous
+        cardLayerView.layer?.masksToBounds = true
+        cardLayerView.layer?.borderWidth = FairyTheme.hairlineWidth
+        cardLayerView.autoresizingMask = [.width, .height]
+        addSubview(cardLayerView)
+
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.wantsLayer = true
+        imageView.layer?.cornerCurve = .continuous
+        imageView.layer?.masksToBounds = true
+        cardLayerView.addSubview(imageView)
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    override func layout() {
+        super.layout()
+        cardLayerView.frame = bounds
+        if currentBadge?.isCustomRegion == true, currentBadge?.thumbnailPNGData != nil {
+            imageView.frame = cardLayerView.bounds
+            imageView.layer?.cornerRadius = 6
+        } else {
+            let iconSize: CGFloat = 18
+            imageView.frame = NSRect(
+                x: floor((cardLayerView.bounds.width - iconSize) * 0.5),
+                y: floor((cardLayerView.bounds.height - iconSize) * 0.5),
+                width: iconSize,
+                height: iconSize
+            )
+            imageView.layer?.cornerRadius = 4
+        }
+    }
+
+    func configure(badge: EphemeralMessageSourceBadge) {
+        currentBadge = badge
+        toolTip = badge.tooltipText
+
+        if badge.isCustomRegion, let data = badge.thumbnailPNGData, let thumb = NSImage(data: data) {
+            imageView.imageScaling = .scaleAxesIndependently
+            imageView.image = thumb
+        } else {
+            imageView.imageScaling = .scaleProportionallyUpOrDown
+            if let bundleID = badge.bundleID, !bundleID.isEmpty,
+               let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            {
+                imageView.image = NSWorkspace.shared.icon(forFile: url.path)
+            } else if let data = badge.thumbnailPNGData, let thumb = NSImage(data: data) {
+                imageView.image = thumb
+            } else {
+                let fallback = NSImage(systemSymbolName: "macwindow", accessibilityDescription: badge.appName)
+                fallback?.isTemplate = true
+                imageView.image = fallback
+            }
+        }
+        applyAppearance()
+        needsLayout = true
+    }
+
+    private func applyAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = FairyTheme.isDarkAppearance(effectiveAppearance)
+            cardLayerView.layer?.backgroundColor = (isDark
+                ? NSColor(srgbRed: 0x24 / 255.0, green: 0x24 / 255.0, blue: 0x24 / 255.0, alpha: 1.0)
+                : NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)).cgColor
+            cardLayerView.layer?.borderColor = FairyTheme.hairlineSubtleNS.cgColor
+
+            let badgeShadow = NSShadow()
+            badgeShadow.shadowColor = NSColor(calibratedWhite: 0, alpha: 0.08)
+            badgeShadow.shadowBlurRadius = 3
+            badgeShadow.shadowOffset = NSSize(width: 0, height: -1)
+            self.shadow = badgeShadow
         }
     }
 }

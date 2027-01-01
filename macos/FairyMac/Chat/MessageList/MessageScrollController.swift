@@ -625,12 +625,16 @@ public final class MessageScrollController: NSViewController {
                 }
             }
 
+            let sourceBadge = keyed.message.role == .user
+                ? threadStore?.sourceBadge(for: keyed.message)
+                : nil
             _ = row.configure(
                 keyedMessage: keyed,
                 botColor: bubbleColor,
                 showGroupRetry: showRetry,
                 isHighlighted: highlightedRowKey == keyed.id,
-                containerWidth: viewportWidth
+                containerWidth: viewportWidth,
+                sourceBadge: sourceBadge
             )
         }
 

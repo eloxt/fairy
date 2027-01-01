@@ -7070,6 +7070,193 @@
         }
       }
     },
+    "quickchat.v2.action.close": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close Quick Chat"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭快速回答"
+          }
+        }
+      }
+    },
+    "quickchat.v2.action.repick_screen": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pick Screen Context Again"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新框选屏幕"
+          }
+        }
+      }
+    },
+    "quickchat.v2.action.switch_bot": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch Assistant"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换助手"
+          }
+        }
+      }
+    },
+    "quickchat.v2.capsule.placeholder_named": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message {{name}}…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "给 {{name}} 发消息…"
+          }
+        }
+      }
+    },
+    "quickchat.v2.picker.hint_accessibility": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Accessibility for element-level selection →"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启辅助功能以支持元素级精细拾取 →"
+          }
+        }
+      }
+    },
+    "quickchat.v2.picker.hint_permissions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Accessibility & Screen Recording for full context →"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启辅助功能与录屏权限以启用完整上下文拾取 →"
+          }
+        }
+      }
+    },
+    "quickchat.v2.picker.hint_screen_recording": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Text-only · Enable Screen Recording to attach region image →"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅文本 · 开启录屏权限以附带区域截图 →"
+          }
+        }
+      }
+    },
+    "quickchat.v2.picker.protected_marquee": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protected window in selection — screenshot disabled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选区包含受保护窗口 — 已禁用截屏"
+          }
+        }
+      }
+    },
+    "quickchat.v2.picker.protected_target": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protected app — content not read"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受保护应用 — 不读取内容"
+          }
+        }
+      }
+    },
+    "quickchat.v2.picker.protected_window": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Protected Window"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受保护窗口"
+          }
+        }
+      }
+    },
+    "quickchat.v2.picker.screen_region": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected Region"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "框选区域"
+          }
+        }
+      }
+    },
     "reminders.delete.confirm_message": {
       "extractionState": "manual",
       "localizations": {
