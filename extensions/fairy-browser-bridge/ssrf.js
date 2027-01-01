@@ -73,13 +73,16 @@ function parseIPv4Int(host) {
 export function isBlockedIPv4Int(addr) {
   const b0 = (addr >>> 24) & 0xff;
   const b1 = (addr >>> 16) & 0xff;
+  const b2 = (addr >>> 8) & 0xff;
   if (b0 === 0) return true; // 0.0.0.0/8
   if (b0 === 10) return true; // 10.0.0.0/8
   if (b0 === 100 && b1 >= 64 && b1 <= 127) return true; // 100.64.0.0/10 CGNAT
   if (b0 === 127) return true; // 127.0.0.0/8 loopback
   if (b0 === 169 && b1 === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
   if (b0 === 172 && b1 >= 16 && b1 <= 31) return true; // 172.16.0.0/12
+  if (b0 === 192 && b1 === 0 && b2 === 0) return true; // 192.0.0.0/24 IETF protocol assignments
   if (b0 === 192 && b1 === 168) return true; // 192.168.0.0/16
+  if (b0 === 198 && (b1 === 18 || b1 === 19)) return true; // 198.18.0.0/15 benchmarking
   if (b0 >= 224) return true; // multicast & reserved
   return false;
 }
@@ -162,6 +165,17 @@ export function isBlockedIPv6Bytes(bytes) {
     // 64:ff9b:1::/48 (NAT64 local-use)
     if (bytes[4] === 0x00 && bytes[5] === 0x01) return true;
   }
+  // 100::/64 (RFC 6666 discard-only)
+  if (bytes[0] === 0x01 && bytes[1] === 0x00) {
+    let discardZero = true;
+    for (let i = 2; i < 8; i += 1) {
+      if (bytes[i] !== 0) {
+        discardZero = false;
+        break;
+      }
+    }
+    if (discardZero) return true;
+  }
   // 2002::/16 (6to4)
   if (bytes[0] === 0x20 && bytes[1] === 0x02) return true;
   // 2001:0::/32 (Teredo)
@@ -179,8 +193,16 @@ export function isAllowedNavigationURL(rawUrl, options = {}) {
     return allowBlank === true;
   }
   const lower = trimmed.toLowerCase();
-  if ((lower.startsWith("data:") || lower.startsWith("blob:")) && isSubresource === true) {
+  if (lower.startsWith("data:") && isSubresource === true) {
     return true;
+  }
+  if (lower.startsWith("blob:")) {
+    if (isSubresource !== true) return false;
+    const inner = trimmed.slice(5).trim();
+    if (!inner || inner.toLowerCase().startsWith("blob:") || inner.toLowerCase().startsWith("data:")) {
+      return false;
+    }
+    return isAllowedNavigationURL(inner, { allowBlank: false, isSubresource: false });
   }
 
   let parsed;

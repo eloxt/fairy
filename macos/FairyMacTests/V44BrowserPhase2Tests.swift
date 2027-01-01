@@ -306,10 +306,10 @@ final class V44BrowserPhase2Tests: XCTestCase {
             return Data(out)
         }
 
-        func sendMaskedFrame(opcode: UInt8 = 0x1, payload: Data) throws {
+        func sendMaskedFrame(opcode: UInt8 = 0x1, payload: Data, fin: Bool = true) throws {
             let mask: [UInt8] = [0x12, 0x34, 0x56, 0x78]
             var frame = Data()
-            frame.append(0x80 | (opcode & 0x0F))
+            frame.append((fin ? 0x80 : 0x00) | (opcode & 0x0F))
             let len = payload.count
             if len < 126 {
                 frame.append(0x80 | UInt8(len))
@@ -1557,6 +1557,13 @@ final class V44BrowserPhase2Tests: XCTestCase {
             "browser.settings.extension.status_connected",
             "browser.settings.extension.status_waiting",
             "browser.settings.extension.disconnect",
+            "browser.settings.extension.relay_error",
+            "browser.settings.extension.refresh_error",
+            "browser.settings.extension.retry_action",
+            "browser.settings.extension.bundle_missing",
+            "error.code.extension_not_connected",
+            "common.copy",
+            "common.copied",
         ]
         let forbiddenPatterns = [
             "\\bcdp\\b",
@@ -1726,5 +1733,389 @@ final class V44BrowserPhase2Tests: XCTestCase {
         XCTAssertEqual(rep04.pixelsWide, Int(isoSize.width) * 2)
         XCTAssertEqual(rep04.pixelsHigh, Int(isoSize.height) * 2)
         XCTAssertEqual(countSystemBluePixelsFullScan(in: rep04), 0, "04 ZH Light isolated must have 0 system-blue pixels")
+    }
+
+    // MARK: - 7. V4.4 Phase 2 R2 Hardening Regression Tests (P1-5..P1-10, P2-6..P2-13)
+
+    func testV44Phase2R2_RelayServerHTTPParserPreAuthCapsAndFastFail() async throws {
+        // P2-6: Strict HTTP/1.1 header parser rejects malformed, non-1.1, duplicate, and invalid key headers.
+        let validRaw = "GET /relay HTTP/1.1\r\nHost: 127.0.0.1:5000\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        XCTAssertNotNil(MV3RelayServer.parseHTTPHeaderBlockForTesting(validRaw))
+
+        let badRawRequests = [
+            "GET /relay HTTP/1.0\r\nHost: 127.0.0.1:5000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /relay HTTP/1.1\r\nMalformedHeaderWithoutColon\r\nHost: 127.0.0.1:5000\r\n\r\n",
+            "GET /relay HTTP/1.1\r\nBad Header: value\r\nHost: 127.0.0.1:5000\r\n\r\n",
+            "GET /relay HTTP/1.1\r\nHost: 127.0.0.1:5000\r\nHost: 127.0.0.1:5000\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /relay HTTP/1.1\r\nHost: 127.0.0.1:5000\r\nOrigin: chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nOrigin: chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        ]
+        for raw in badRawRequests {
+            XCTAssertNil(MV3RelayServer.parseHTTPHeaderBlockForTesting(raw), "Expected HTTP parser rejection for: \(raw)")
+        }
+
+        // P1-10: refreshPairingCode() throws .notRunning when relay server is stopped
+        let stoppedServer = MV3RelayServer()
+        do {
+            _ = try await stoppedServer.refreshPairingCode()
+            XCTFail("Expected refreshPairingCode() to throw .notRunning when stopped")
+        } catch let err as MV3RelayError {
+            XCTAssertEqual(err, .notRunning)
+        }
+
+        // P1-5: Pre-auth rejects fragmented frame (FIN=0), rejects >16KiB payload, caps concurrency at 8, and cleans up on stop()
+        let server = MV3RelayServer(authTimeoutSeconds: 1.5, fetchCheckHandler: { _, _ in true })
+        let code = try await server.start()
+        let decoded = try XCTUnwrap(MV3PairingCodeCodec.decode(code))
+        let port = decoded.port
+        let validHost = "127.0.0.1:\(port)"
+        let extA = "abcdefghijklmnopabcdefghijklmnop"
+        let validOrigin = "chrome-extension://\(extA)"
+
+        // (a) Fragmented pre-auth frame rejected immediately
+        do {
+            let c = try RawLoopbackWSClient(port: port)
+            defer { c.close() }
+            let resp = try c.sendHTTPHandshake(host: validHost, origin: validOrigin)
+            XCTAssertTrue(resp.hasPrefix("HTTP/1.1 101"))
+            _ = try c.readJSON()
+            try c.sendMaskedFrame(opcode: 0x1, payload: Data("{\"type\":\"auth_response\"".utf8), fin: false)
+            XCTAssertTrue(c.waitForDisconnect(), "Pre-auth fragmented frame must disconnect immediately")
+        }
+
+        // (b) >16KiB pre-auth payload rejected immediately
+        do {
+            let c = try RawLoopbackWSClient(port: port)
+            defer { c.close() }
+            let resp = try c.sendHTTPHandshake(host: validHost, origin: validOrigin)
+            XCTAssertTrue(resp.hasPrefix("HTTP/1.1 101"))
+            _ = try c.readJSON()
+            try c.sendMaskedFrame(opcode: 0x1, payload: Data(repeating: 0x41, count: MV3RelayServer.maxPreAuthPayloadBytes + 64))
+            XCTAssertTrue(c.waitForDisconnect(), "Pre-auth >16KiB frame must disconnect immediately")
+        }
+
+        // (c) Bad Connection header (substring trap "not-upgrade") and invalid 8-byte Sec-WebSocket-Key rejected with 400
+        do {
+            let c = try RawLoopbackWSClient(port: port)
+            defer { c.close() }
+            let badConnReq = "GET /relay HTTP/1.1\r\nHost: \(validHost)\r\nOrigin: \(validOrigin)\r\nUpgrade: websocket\r\nConnection: not-upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            try c.sendRaw(Data(badConnReq.utf8))
+            XCTAssertTrue(c.waitForDisconnect())
+        }
+        do {
+            let c = try RawLoopbackWSClient(port: port)
+            defer { c.close() }
+            let badKeyReq = "GET /relay HTTP/1.1\r\nHost: \(validHost)\r\nOrigin: \(validOrigin)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: c2hvcnRrZXk=\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            try c.sendRaw(Data(badKeyReq.utf8))
+            XCTAssertTrue(c.waitForDisconnect())
+        }
+
+        // (d) Park 8 pre-auth sockets, verify 9th is rejected immediately, then stop() wakes and closes all promptly
+        var parked: [RawLoopbackWSClient] = []
+        defer { parked.forEach { $0.close() } }
+        for _ in 0..<8 {
+            let c = try RawLoopbackWSClient(port: port)
+            let resp = try c.sendHTTPHandshake(host: validHost, origin: validOrigin)
+            XCTAssertTrue(resp.hasPrefix("HTTP/1.1 101"))
+            _ = try c.readJSON()
+            parked.append(c)
+        }
+        let overflowClient = try RawLoopbackWSClient(port: port)
+        defer { overflowClient.close() }
+        let overflowResp = try? overflowClient.sendHTTPHandshake(host: validHost, origin: validOrigin)
+        XCTAssertTrue(overflowResp == nil || overflowResp?.isEmpty == true || overflowResp?.hasPrefix("HTTP/1.1 101") == false)
+
+        let stopStart = Date()
+        await server.stop()
+        XCTAssertLessThan(Date().timeIntervalSince(stopStart), 1.0, "stop() must promptly close all parked pre-auth sockets")
+
+        // P2-7: Saturated fetch_check queue immediately replies allow:false
+        let blockedServer = MV3RelayServer(authTimeoutSeconds: 2.0, fetchCheckHandler: { _, _ in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            return true
+        })
+        let code2 = try await blockedServer.start()
+        defer {
+            Task { await blockedServer.stop() }
+        }
+        let dec2 = try XCTUnwrap(MV3PairingCodeCodec.decode(code2))
+        let client2 = try RawLoopbackWSClient(port: dec2.port)
+        defer { client2.close() }
+        let up2 = try client2.sendHTTPHandshake(host: "127.0.0.1:\(dec2.port)", origin: validOrigin)
+        XCTAssertTrue(up2.hasPrefix("HTTP/1.1 101"))
+        let ch2 = try XCTUnwrap(try client2.readJSON())
+        let nonce2 = try XCTUnwrap(ch2["nonce"] as? String)
+        let sig2 = MV3PairingCodeCodec.computeAuthHMAC(secret: dec2.secret, nonce: nonce2, extensionID: extA)
+        try client2.sendJSON(["type": "auth_response", "extension_id": extA, "browser_name": "Chrome", "version": "1.0.0", "hmac": sig2])
+        let ok2 = try XCTUnwrap(try client2.readJSON())
+        XCTAssertEqual(ok2["type"] as? String, "auth_ok")
+
+        // Fill all 16 in-flight + 256 queued slots (= 272) + 8 overflow that must fail fast with allow:false
+        for i in 0..<280 {
+            try client2.sendJSON([
+                "type": "fetch_check",
+                "check_id": "sat-\(i)",
+                "url": "https://example.com/\(i)",
+                "resource_type": "Document",
+            ])
+        }
+        let fastFail = try XCTUnwrap(try client2.readJSON())
+        XCTAssertEqual(fastFail["type"] as? String, "fetch_decision")
+        XCTAssertEqual(fastFail["allow"] as? Bool, false)
+        await blockedServer.stop()
+    }
+
+    @MainActor
+    func testV44Phase2R2_BackendSecurityCacheEvictionCDPPriorityAndControllerLifecycle() async throws {
+        // P1-8, P2-8, P2-9: MV3RelayBackend select protection, empty frameTree fail-closed, browser_back file:// block, TAB_NOT_MANAGED eviction
+        let emptyFrameTreeLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let badHistoryURLLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let forceTabNotManagedLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        let transport = MockMV3RelayTransport(connected: true) { method, params in
+            switch method {
+            case "tabs.list":
+                return .object(["tabs": .array([.object(["tab_id": .string("tab-1"), "url": .string("https://example.com/form"), "title": .string("Form"), "active": .bool(true)])])])
+            case "tabs.create":
+                return .object(["tab_id": .string("tab-1"), "url": .string("https://example.com/form"), "title": .string("Form")])
+            case "cdp.send":
+                if forceTabNotManagedLock.withLock({ $0 }) {
+                    throw MV3RelayError.rpcError(code: "TAB_NOT_MANAGED", message: "tab moved out")
+                }
+                let cdpMethod = params["method"]?.stringValue ?? ""
+                switch cdpMethod {
+                case "Page.getFrameTree":
+                    if emptyFrameTreeLock.withLock({ $0 }) {
+                        return .object(["frameTree": .object(["frame": .object(["url": .string("")])])])
+                    }
+                    return .object(["frameTree": .object(["frame": .object(["url": .string("https://example.com/form")])])])
+                case "Page.getNavigationHistory":
+                    let prevURL = badHistoryURLLock.withLock({ $0 }) ? "file:///etc/passwd" : "https://example.com/prev"
+                    return .object([
+                        "currentIndex": .int(1),
+                        "entries": .array([
+                            .object(["id": .int(1), "url": .string(prevURL)]),
+                            .object(["id": .int(2), "url": .string("https://example.com/form")]),
+                        ]),
+                    ])
+                case "Accessibility.getFullAXTree":
+                    return .object([
+                        "nodes": .array([
+                            .object([
+                                "nodeId": .string("sel1"),
+                                "backendDOMNodeId": .int(301),
+                                "role": .object(["value": .string("combobox")]),
+                                "name": .object(["value": .string("Expiry Month")]),
+                                "properties": .array([
+                                    .object(["name": .string("autocomplete"), "value": .object(["value": .string("cc-exp-month")])]),
+                                ]),
+                            ]),
+                            .object([
+                                "nodeId": .string("up1"),
+                                "backendDOMNodeId": .int(302),
+                                "role": .object(["value": .string("button")]),
+                                "name": .object(["value": .string("Upload")]),
+                            ]),
+                        ]),
+                    ])
+                default:
+                    return .object([:])
+                }
+            default:
+                return .object([:])
+            }
+        }
+
+        let backend = MV3RelayBackend(
+            transport: transport,
+            dnsResolver: { host in host == "example.com" ? ["93.184.216.34"] : ["127.0.0.1"] }
+        )
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fairy-v44-r2-backend-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let sampleFile = tmpRoot.appendingPathComponent("doc.txt")
+        try Data("hello".utf8).write(to: sampleFile)
+
+        let policy = LocalToolsRuntimePolicy(
+            permissionMode: .tiered,
+            authorizedDirs: [tmpRoot.path],
+            allowBrowserAutomation: true,
+            browserEngine: BrowserEngineID.mv3Extension,
+            browserMode: BrowserModeID.userExtension,
+            browserRuntimeInstalled: true
+        )
+
+        // Capture AX snapshot (e1 = protected cc-exp-month <select>, e2 = upload button)
+        let snap = await backend.execute(
+            WSToolInvokePayload(callID: "r2-snap", toolName: "browser_snapshot", arguments: .object(["session_epoch": .int(1)])),
+            policy: policy
+        )
+        XCTAssertTrue(snap.ok)
+
+        // P2-8: browser_select on protected cc-exp-month element must return sensitive_input_requires_human
+        let selProtected = await backend.execute(
+            WSToolInvokePayload(callID: "r2-sel", toolName: "browser_select", arguments: .object(["ref": .string("e1"), "value": .string("08"), "session_epoch": .int(1)])),
+            policy: policy
+        )
+        XCTAssertFalse(selProtected.ok)
+        XCTAssertEqual(selProtected.errorCode, "sensitive_input_requires_human")
+
+        // P2-9(a): browser_upload_file fails closed when Page.getFrameTree returns empty URL
+        emptyFrameTreeLock.withLock { $0 = true }
+        let upEmpty = await backend.execute(
+            WSToolInvokePayload(
+                callID: "r2-up-empty",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e2"),
+                    "files": .array([.string(sampleFile.path)]),
+                    "site_origin": .string("https://example.com"),
+                    "session_epoch": .int(1),
+                ])
+            ),
+            policy: policy
+        )
+        XCTAssertFalse(upEmpty.ok)
+        XCTAssertEqual(upEmpty.errorCode, "origin_mismatch")
+        emptyFrameTreeLock.withLock { $0 = false }
+
+        // P2-9(b): browser_back blocks file:// history entry via SSRF guard
+        badHistoryURLLock.withLock { $0 = true }
+        let backBlocked = await backend.execute(
+            WSToolInvokePayload(callID: "r2-back-file", toolName: "browser_back", arguments: .object(["session_epoch": .int(1)])),
+            policy: policy
+        )
+        XCTAssertFalse(backBlocked.ok)
+        XCTAssertEqual(backBlocked.errorCode, "forbidden_scheme")
+        badHistoryURLLock.withLock { $0 = false }
+
+        // P1-8: TAB_NOT_MANAGED evicts activeTabID cache & handleTabGroupRemoved clears all cached state
+        let stateBefore = await backend.currentSessionState()
+        XCTAssertEqual(stateBefore.tabID, "tab-1")
+        forceTabNotManagedLock.withLock { $0 = true }
+        _ = await backend.execute(
+            WSToolInvokePayload(callID: "r2-not-managed", toolName: "browser_snapshot", arguments: .object(["session_epoch": .int(1)])),
+            policy: policy
+        )
+        let stateAfterEvict = await backend.currentSessionState()
+        XCTAssertEqual(stateAfterEvict.tabID, "", "TAB_NOT_MANAGED must evict cached activeTabID")
+        forceTabNotManagedLock.withLock { $0 = false }
+        await backend.handleTabGroupRemoved()
+        let stateAfterGroupRemove = await backend.currentSessionState()
+        XCTAssertEqual(stateAfterGroupRemove.tabID, "")
+
+        // P1-9: ToolDispatcher.handleBrowserQRRequest returns extension_not_connected when disconnected in user_extension mode
+        let isolatedStub = StubIsolatedBackend()
+        let disconnectedExtPolicy = LocalToolsRuntimePolicy(
+            permissionMode: .tiered,
+            authorizedDirs: [],
+            allowBrowserAutomation: false,
+            browserEngine: BrowserEngineID.mv3Extension,
+            browserMode: BrowserModeID.userExtension,
+            browserRuntimeInstalled: false
+        )
+        let qrDispatcher = ToolDispatcher(
+            policyProvider: { disconnectedExtPolicy },
+            browserBackend: isolatedStub,
+            extensionBrowserBackend: backend
+        )
+        let qrResp = await qrDispatcher.handleBrowserQRRequest(
+            WSBrowserQRRequestPayload(requestID: "qr-r2-1", handoffID: "bh-1", tabID: nil, timeoutMs: 3000)
+        )
+        XCTAssertFalse(qrResp.ok)
+        XCTAssertEqual(qrResp.errorCode, "extension_not_connected")
+
+        // P2-10: CDPPipeConnection prioritizes critical events under storm of non-critical events
+        let burstTransport = BurstMockCDPTransport()
+        let pipeConn = CDPPipeConnection(
+            transport: burstTransport,
+            autoDismissDialogs: false,
+            maxConcurrentEventTasks: 1,
+            maxPendingEventTasks: 4
+        )
+        let criticalDelivered = OSAllocatedUnfairLock<Int>(initialState: 0)
+        _ = await pipeConn.addEventHandler { event in
+            if event.method == "Fetch.requestPaused" || event.method == "Target.attachedToTarget" {
+                criticalDelivered.withLock { $0 += 1 }
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        await pipeConn.start()
+        for i in 0..<20 {
+            let noise = try JSONSerialization.data(withJSONObject: ["method": "Network.dataReceived", "params": ["i": i]])
+            burstTransport.enqueue(CDPFraming.encodeFrame(noise))
+        }
+        let crit1 = try JSONSerialization.data(withJSONObject: ["method": "Fetch.requestPaused", "params": ["requestId": "r1"]])
+        let crit2 = try JSONSerialization.data(withJSONObject: ["method": "Target.attachedToTarget", "params": ["sessionId": "s1"]])
+        burstTransport.enqueue(CDPFraming.encodeFrame(crit1))
+        burstTransport.enqueue(CDPFraming.encodeFrame(crit2))
+        for _ in 0..<60 {
+            if criticalDelivered.withLock({ $0 }) >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(criticalDelivered.withLock({ $0 }), 2, "Critical CDP events must not be evicted by non-critical event storm")
+        await pipeConn.close()
+
+        // P2-12: exportExtensionBundleAsync atomically replaces existing folder and throws localized l10nKey when absent
+        let exportDest = tmpRoot.appendingPathComponent("exports", isDirectory: true)
+        let existingDir = exportDest.appendingPathComponent("FairyBrowserExtension", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        try Data("stale".utf8).write(to: existingDir.appendingPathComponent("stale.txt"))
+
+        let ctrl = MV3ExtensionRelayController()
+        let exportedAsync = try await ctrl.exportExtensionBundleAsync(to: exportDest)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exportedAsync.appendingPathComponent("manifest.json").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exportedAsync.appendingPathComponent("stale.txt").path))
+
+        let missingCtrl = MV3ExtensionRelayController(bundledExtensionSourceProvider: { tmpRoot.appendingPathComponent("does-not-exist") })
+        // Only assert missing error if Bundle.main does not provide a fallback, otherwise test via NSError key check
+        if missingCtrl.resolveBundledExtensionDirectory() == nil {
+            do {
+                _ = try await missingCtrl.exportExtensionBundleAsync(to: exportDest)
+                XCTFail("Expected missing bundle error")
+            } catch {
+                let nsErr = error as NSError
+                XCTAssertEqual(nsErr.userInfo["l10nKey"] as? String, "browser.settings.extension.bundle_missing")
+            }
+        }
+
+        // P1-10: Serialized lifecycle start -> stop -> refresh error + UI error banner has 0 system-blue pixels
+        let lifeCtrl = MV3ExtensionRelayController()
+        lifeCtrl.ensureRelayRunning()
+        lifeCtrl.stopRelay()
+        await lifeCtrl.waitForPendingLifecycleTransitions()
+        XCTAssertEqual(lifeCtrl.status, .stopped)
+        XCTAssertEqual(lifeCtrl.pairingCode, "")
+
+        lifeCtrl.refreshPairingCode()
+        await lifeCtrl.waitForPendingLifecycleTransitions()
+        XCTAssertEqual(lifeCtrl.lastErrorMessage, "browser.settings.extension.refresh_error")
+
+        let (zhSession, zhDefaults, zhSuite) = try await makeSession(language: .zhCN)
+        defer { zhDefaults.removePersistentDomain(forName: zhSuite) }
+        let errStore = LocalPermissionsStore(defaults: zhDefaults)
+        errStore.setAllowBrowserAutomation(true)
+        errStore.setBrowserControlMode(.dailyBrowserExtension)
+        let errRelay = MV3ExtensionRelayController()
+        errRelay.pinStateForTesting(
+            status: .stopped,
+            pairingCode: "",
+            lastErrorMessage: "browser.settings.extension.relay_error"
+        )
+        let errRuntime = BrowserRuntimeManager(appSupportRoot: tmpRoot, probe: FakeRuntimeProbe(systemBrowser: nil, managedBrowser: nil))
+        let errRep = try renderOffscreenView(
+            PermissionsBrowserSectionPreviewView(
+                session: zhSession,
+                store: errStore,
+                browserRuntimeManager: errRuntime,
+                mv3RelayController: errRelay,
+                onExportExtension: {}
+            ),
+            size: NSSize(width: 580, height: 520),
+            dark: false,
+            saveTo: tmpRoot.appendingPathComponent("r2_relay_error_banner_check.png")
+        )
+        XCTAssertEqual(countSystemBluePixelsFullScan(in: errRep), 0, "Section 5 relay error + retry view must have 0 system-blue pixels")
     }
 }

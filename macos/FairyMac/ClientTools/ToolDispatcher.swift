@@ -266,6 +266,15 @@ public actor ToolDispatcher: ClientToolsToolExecutor {
     public func handleBrowserQRRequest(_ request: WSBrowserQRRequestPayload) async -> WSBrowserQRResponsePayload {
         let policy = policyProvider().normalizedWithoutEscalation()
         guard policy.allowBrowserAutomation, let backend = activeBrowserBackend(for: policy) else {
+            if policy.browserMode == BrowserModeID.userExtension {
+                return WSBrowserQRResponsePayload(
+                    requestID: request.requestID,
+                    handoffID: request.handoffID,
+                    ok: false,
+                    errorCode: "extension_not_connected",
+                    errorMessage: "Daily browser extension is not connected."
+                )
+            }
             return WSBrowserQRResponsePayload(
                 requestID: request.requestID,
                 handoffID: request.handoffID,

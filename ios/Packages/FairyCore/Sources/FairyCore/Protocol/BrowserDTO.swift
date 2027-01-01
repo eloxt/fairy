@@ -304,6 +304,25 @@ public extension FairyAPIError {
         }
         return Self.isBrowserEpochStale(code: apiError.code, message: apiError.message)
     }
+
+    /// Reports whether the given code/message pair represents a disconnected daily browser extension (`extension_not_connected`).
+    static func isBrowserExtensionNotConnected(code: FairyErrorCode?, message: String?) -> Bool {
+        if let code, code.rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "extension_not_connected" {
+            return true
+        }
+        guard let message, !message.isEmpty else {
+            return false
+        }
+        return message.lowercased().contains("extension_not_connected")
+    }
+
+    /// Reports whether this API error represents a disconnected daily browser extension (`extension_not_connected`).
+    var isBrowserExtensionNotConnected: Bool {
+        guard case .httpError(_, let apiError) = self, let apiError else {
+            return false
+        }
+        return Self.isBrowserExtensionNotConnected(code: apiError.code, message: apiError.message)
+    }
 }
 
 /// Run-level SSE payload for `browser_handoff_required` (`shared/protocol/sse.go`).

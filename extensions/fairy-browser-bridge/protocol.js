@@ -35,7 +35,7 @@ export function parsePairingCode(raw) {
     throw new Error("invalid_pairing_code");
   }
   const encoded = trimmed.slice(PAIRING_PREFIX.length);
-  if (encoded.length < 40 || encoded.length > 64) {
+  if (encoded.length !== 46) {
     throw new Error("invalid_pairing_code");
   }
   const bytes = decodeBase64Url(encoded);
@@ -44,7 +44,7 @@ export function parsePairingCode(raw) {
   }
   const port = (bytes[0] << 8) | bytes[1];
   if (port < MIN_LOCAL_PORT || port > MAX_LOCAL_PORT) {
-    throw new Error("invalid_pairing_port");
+    throw new Error("invalid_pairing_code");
   }
   const secretBytes = bytes.slice(2);
   let nonZero = 0;
@@ -52,7 +52,7 @@ export function parsePairingCode(raw) {
     nonZero |= secretBytes[i];
   }
   if (nonZero === 0) {
-    throw new Error("invalid_pairing_secret");
+    throw new Error("invalid_pairing_code");
   }
   return {
     version: 1,

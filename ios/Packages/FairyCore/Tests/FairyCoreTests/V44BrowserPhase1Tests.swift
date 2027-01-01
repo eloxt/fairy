@@ -623,5 +623,44 @@ struct V44BrowserPhase1Tests {
             #expect(!enVal.isEmpty)
             #expect(!FairyL10n.containsHan(enVal))
         }
+
+        // 14. V4.4 Phase 2 R2: extension_not_connected localization + 5 new R2 L10n keys (0 EN Han, 0 jargon)
+        let extErr = FairyAPIError.httpError(
+            statusCode: 503,
+            apiError: APIErrorDTO(
+                code: FairyErrorCode(rawValue: "extension_not_connected"),
+                message: "Daily browser extension is not connected."
+            )
+        )
+        #expect(extErr.isBrowserExtensionNotConnected)
+        let enExtMsg = FairyErrorLocalizer.localize(extErr, locale: "en")
+        let zhExtMsg = FairyErrorLocalizer.localize(extErr, locale: "zh-Hans")
+        #expect(enExtMsg == FairyL10n.string("error.code.extension_not_connected", locale: "en"))
+        #expect(zhExtMsg == FairyL10n.string("error.code.extension_not_connected", locale: "zh-Hans"))
+        #expect(!enExtMsg.isEmpty && !FairyL10n.containsHan(enExtMsg))
+        #expect(!zhExtMsg.isEmpty)
+        #expect(
+            FairyErrorLocalizer.localize(
+                code: FairyErrorCode(rawValue: "extension_not_connected"),
+                status: 503,
+                rawMessage: "服务端中文错误",
+                locale: "en"
+            ) == enExtMsg
+        )
+
+        let phase2R2Keys = [
+            "error.code.extension_not_connected",
+            "browser.settings.extension.relay_error",
+            "browser.settings.extension.refresh_error",
+            "browser.settings.extension.retry_action",
+            "browser.settings.extension.bundle_missing",
+        ]
+        for key in phase2R2Keys {
+            let zhVal = try #require(FairyL10nCatalog.zhHans[key])
+            let enVal = try #require(FairyL10nCatalog.en[key])
+            #expect(!zhVal.isEmpty)
+            #expect(!enVal.isEmpty)
+            #expect(!FairyL10n.containsHan(enVal), "Han leaked in EN key \(key): \(enVal)")
+        }
     }
 }

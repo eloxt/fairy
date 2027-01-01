@@ -41,7 +41,8 @@ public final class MV3ExtensionRelayController {
 
     private let bundledExtensionSourceProvider: (@Sendable () -> URL?)?
     private var stateObservers: [UUID: @MainActor (MV3ExtensionConnectionStatus) -> Void] = [:]
-    private var startTask: Task<Void, Never>?
+    private var lifecycleGeneration: UInt64 = 0
+    private var lifecycleTask: Task<Void, Never>?
 
     public var isConnected: Bool { status.isConnected }
     public var connectedBrowserName: String? { status.browserName }
@@ -69,31 +70,50 @@ public final class MV3ExtensionRelayController {
         stateObservers.removeValue(forKey: id)
     }
 
+    /// Awaits any queued lifecycle transition (useful for deterministic test synchronization).
+    public func waitForPendingLifecycleTransitions() async {
+        await lifecycleTask?.value
+    }
+
+    private func enqueueLifecycle(_ operation: @escaping @MainActor (_ generation: UInt64) async -> Void) -> Task<Void, Never> {
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
+        let previous = lifecycleTask
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.lifecycleGeneration == gen else { return }
+            await operation(gen)
+        }
+        lifecycleTask = task
+        return task
+    }
+
     /// Starts the loopback relay if not already running and publishes the one-time pairing code.
     public func ensureRelayRunning() {
         lastErrorMessage = nil
         if status != .stopped, !pairingCode.isEmpty {
             return
         }
-        startTask?.cancel()
         let server = relayServer
-        startTask = Task { @MainActor [weak self] in
+        _ = enqueueLifecycle { [weak self] gen in
             guard let self else { return }
             do {
                 let code = try await server.start()
-                guard !Task.isCancelled else { return }
+                guard self.lifecycleGeneration == gen else { return }
                 self.pairingCode = code
                 let connected = await server.isClientConnected
+                guard self.lifecycleGeneration == gen else { return }
                 if connected {
                     let browser = await server.connectedBrowserName
                     let extID = await server.connectedExtensionID
+                    guard self.lifecycleGeneration == gen else { return }
                     self.updateStatus(.connected(browserName: browser, extensionID: extID, managedTabCount: self.managedTabCount))
                 } else {
                     self.updateStatus(.waiting)
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                self.lastErrorMessage = error.localizedDescription
+                guard self.lifecycleGeneration == gen else { return }
+                self.lastErrorMessage = "browser.settings.extension.relay_error"
                 self.updateStatus(.stopped)
             }
         }
@@ -103,38 +123,59 @@ public final class MV3ExtensionRelayController {
     @discardableResult
     public func startRelayAndWait() async throws -> String {
         lastErrorMessage = nil
-        let code = try await relayServer.start()
-        pairingCode = code
-        if await relayServer.isClientConnected {
-            let browser = await relayServer.connectedBrowserName
-            let extID = await relayServer.connectedExtensionID
-            updateStatus(.connected(browserName: browser, extensionID: extID, managedTabCount: managedTabCount))
-        } else {
-            updateStatus(.waiting)
+        let previous = lifecycleTask
+        lifecycleGeneration &+= 1
+        let gen = lifecycleGeneration
+        let server = relayServer
+        var capturedResult: Result<String, Error> = .failure(MV3RelayError.notRunning)
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, self.lifecycleGeneration == gen else { return }
+            do {
+                let code = try await server.start()
+                guard self.lifecycleGeneration == gen else { return }
+                self.pairingCode = code
+                if await server.isClientConnected {
+                    let browser = await server.connectedBrowserName
+                    let extID = await server.connectedExtensionID
+                    guard self.lifecycleGeneration == gen else { return }
+                    self.updateStatus(.connected(browserName: browser, extensionID: extID, managedTabCount: self.managedTabCount))
+                } else {
+                    self.updateStatus(.waiting)
+                }
+                capturedResult = .success(code)
+            } catch {
+                guard self.lifecycleGeneration == gen else { return }
+                self.lastErrorMessage = "browser.settings.extension.relay_error"
+                self.updateStatus(.stopped)
+                capturedResult = .failure(error)
+            }
         }
-        return code
+        lifecycleTask = task
+        await task.value
+        return try capturedResult.get()
     }
 
     /// Stops the loopback relay and releases its bound localhost port immediately.
     public func stopRelay() {
-        startTask?.cancel()
-        startTask = nil
         pairingCode = ""
         lastErrorMessage = nil
         updateStatus(.stopped)
         let server = relayServer
-        Task {
+        _ = enqueueLifecycle { _ in
             await server.stop()
         }
     }
 
     public func stopRelayAndWait() async {
-        startTask?.cancel()
-        startTask = nil
         pairingCode = ""
         lastErrorMessage = nil
         updateStatus(.stopped)
-        await relayServer.stop()
+        let server = relayServer
+        let task = enqueueLifecycle { _ in
+            await server.stop()
+        }
+        await task.value
     }
 
     public nonisolated func stopRelaySynchronously() {
@@ -145,14 +186,16 @@ public final class MV3ExtensionRelayController {
     public func refreshPairingCode() {
         lastErrorMessage = nil
         let server = relayServer
-        Task { @MainActor [weak self] in
+        _ = enqueueLifecycle { [weak self] gen in
             guard let self else { return }
             do {
                 let code = try await server.refreshPairingCode()
+                guard self.lifecycleGeneration == gen else { return }
                 self.pairingCode = code
                 self.updateStatus(.waiting)
             } catch {
-                self.lastErrorMessage = error.localizedDescription
+                guard self.lifecycleGeneration == gen else { return }
+                self.lastErrorMessage = "browser.settings.extension.refresh_error"
             }
         }
     }
@@ -161,36 +204,82 @@ public final class MV3ExtensionRelayController {
     public func disconnectExtension() {
         lastErrorMessage = nil
         let server = relayServer
-        Task { @MainActor [weak self] in
+        _ = enqueueLifecycle { [weak self] gen in
             guard let self else { return }
             let rotated = await server.disconnectClient()
+            guard self.lifecycleGeneration == gen else { return }
             self.pairingCode = rotated
             self.updateStatus(rotated.isEmpty ? .stopped : .waiting)
         }
     }
 
-    /// Exports the bundled MV3 extension folder (`FairyBrowserExtension`) into `destinationParentDirectory`,
-    /// guaranteeing no `tests/` directory is ever copied.
+    /// Exports the bundled MV3 extension folder (`FairyBrowserExtension`) into `destinationParentDirectory`
+    /// atomically via a staging sibling directory + `replaceItemAt`, stripping `tests/` and `.DS_Store`.
     @discardableResult
     public func exportExtensionBundle(to destinationParentDirectory: URL) throws -> URL {
         guard let sourceDir = resolveBundledExtensionDirectory() else {
             throw NSError(
                 domain: "MV3ExtensionRelayController",
                 code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Bundled browser extension resources were not found."]
+                userInfo: [
+                    NSLocalizedDescriptionKey: FairyL10n.string("browser.settings.extension.bundle_missing"),
+                    "l10nKey": "browser.settings.extension.bundle_missing",
+                ]
             )
         }
-        let fm = FileManager.default
-        let targetDir = destinationParentDirectory.appendingPathComponent("FairyBrowserExtension", isDirectory: true)
-        if fm.fileExists(atPath: targetDir.path) {
-            try fm.removeItem(at: targetDir)
+        return try Self.copyExtensionBundleAtomically(from: sourceDir, into: destinationParentDirectory)
+    }
+
+    /// Off-main-thread atomic bundle export for UI actions (`P2-12`).
+    @discardableResult
+    public func exportExtensionBundleAsync(to destinationParentDirectory: URL) async throws -> URL {
+        guard let sourceDir = resolveBundledExtensionDirectory() else {
+            throw NSError(
+                domain: "MV3ExtensionRelayController",
+                code: -1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: FairyL10n.string("browser.settings.extension.bundle_missing"),
+                    "l10nKey": "browser.settings.extension.bundle_missing",
+                ]
+            )
         }
-        try fm.copyItem(at: sourceDir, to: targetDir)
-        let testsDir = targetDir.appendingPathComponent("tests", isDirectory: true)
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.copyExtensionBundleAtomically(from: sourceDir, into: destinationParentDirectory)
+        }.value
+    }
+
+    private nonisolated static func copyExtensionBundleAtomically(
+        from sourceDir: URL,
+        into destinationParentDirectory: URL
+    ) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destinationParentDirectory, withIntermediateDirectories: true)
+        let targetDir = destinationParentDirectory.appendingPathComponent("FairyBrowserExtension", isDirectory: true)
+        let stagingDir = destinationParentDirectory.appendingPathComponent(
+            ".FairyBrowserExtension.staging.\(UUID().uuidString)",
+            isDirectory: true
+        )
+        defer {
+            if fm.fileExists(atPath: stagingDir.path) {
+                try? fm.removeItem(at: stagingDir)
+            }
+        }
+        try fm.copyItem(at: sourceDir, to: stagingDir)
+        let testsDir = stagingDir.appendingPathComponent("tests", isDirectory: true)
         if fm.fileExists(atPath: testsDir.path) {
             try? fm.removeItem(at: testsDir)
         }
-        return targetDir
+        let dsStore = stagingDir.appendingPathComponent(".DS_Store")
+        if fm.fileExists(atPath: dsStore.path) {
+            try? fm.removeItem(at: dsStore)
+        }
+        if fm.fileExists(atPath: targetDir.path) {
+            _ = try fm.replaceItemAt(targetDir, withItemAt: stagingDir)
+            return targetDir
+        } else {
+            try fm.moveItem(at: stagingDir, to: targetDir)
+            return targetDir
+        }
     }
 
     public func resolveBundledExtensionDirectory() -> URL? {
@@ -209,8 +298,13 @@ public final class MV3ExtensionRelayController {
     }
 
     /// Deterministic state injection strictly for SwiftUI visual previews and unit tests.
-    internal func pinStateForTesting(status: MV3ExtensionConnectionStatus, pairingCode: String) {
+    internal func pinStateForTesting(
+        status: MV3ExtensionConnectionStatus,
+        pairingCode: String,
+        lastErrorMessage: String? = nil
+    ) {
         self.pairingCode = pairingCode
+        self.lastErrorMessage = lastErrorMessage
         self.updateStatus(status)
     }
 
@@ -225,9 +319,12 @@ public final class MV3ExtensionRelayController {
         }
     }
 
-    private func handleRelayEvent(_ event: MV3RelayEvent) {
+    internal func handleRelayEvent(_ event: MV3RelayEvent) {
         switch event {
         case .connected(let browserName, let extensionID, _):
+            // P1-10: Never resurrect stopped controller from late connect event.
+            guard status != .stopped else { return }
+            lastErrorMessage = nil
             updateStatus(.connected(browserName: browserName, extensionID: extensionID, managedTabCount: 0))
 
         case .disconnected:
@@ -322,6 +419,11 @@ public actor MV3RelayBackend: BrowserDriverBackend {
         if activeTabID == tabID {
             activeTabID = tabs.keys.first
         }
+    }
+
+    public func handleTabGroupRemoved() {
+        tabs.removeAll()
+        activeTabID = nil
     }
 
     public func activateBrowserWindow() async {
@@ -536,15 +638,22 @@ public actor MV3RelayBackend: BrowserDriverBackend {
         params: [String: JSONValue] = [:],
         timeoutSeconds: TimeInterval = 15.0
     ) async throws -> JSONValue {
-        try await transport.sendRPC(
-            method: "cdp.send",
-            params: [
-                "tab_id": .string(tabID),
-                "method": .string(method),
-                "params": .object(params),
-            ],
-            timeoutSeconds: timeoutSeconds
-        )
+        do {
+            return try await transport.sendRPC(
+                method: "cdp.send",
+                params: [
+                    "tab_id": .string(tabID),
+                    "method": .string(method),
+                    "params": .object(params),
+                ],
+                timeoutSeconds: timeoutSeconds
+            )
+        } catch let MV3RelayError.rpcError(code, message) {
+            if code == "TAB_NOT_MANAGED" || code == "TAB_NOT_FOUND" {
+                handleTabClosed(tabID: tabID)
+            }
+            throw MV3RelayError.rpcError(code: code, message: message)
+        }
     }
 
     private func resolveManagedTab(requestedTabID: String?) async throws -> ManagedTabState {
@@ -1013,6 +1122,14 @@ public actor MV3RelayBackend: BrowserDriverBackend {
             return .failure(for: request, code: "ref_not_found", message: "Select element ref '\(ref)' not found.")
         }
 
+        if target.isProtected {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to change a protected select field. Request human handoff instead."
+            )
+        }
+
         let resolved = try await sendCDP(
             tabID: tab.tabId,
             method: "DOM.resolveNode",
@@ -1021,6 +1138,42 @@ public actor MV3RelayBackend: BrowserDriverBackend {
         )
         guard let objectId = resolved["object"]?["objectId"]?.stringValue else {
             return .failure(for: request, code: "resolve_failed", message: "Failed to resolve select element.")
+        }
+
+        let selectSensitivityFn = """
+        function() {
+            const ac = (this.getAttribute && (this.getAttribute('autocomplete') || '') || '').toLowerCase();
+            const tokens = ac.split(/\\s+/).filter(Boolean);
+            const sensitive = ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year'];
+            for (const tok of tokens) {
+                if (sensitive.includes(tok)) return tok;
+            }
+            return '';
+        }
+        """
+        let inspectSelect = try await sendCDP(
+            tabID: tab.tabId,
+            method: "Runtime.callFunctionOn",
+            params: [
+                "objectId": .string(objectId),
+                "functionDeclaration": .string(selectSensitivityFn),
+                "returnByValue": .bool(true),
+            ],
+            timeoutSeconds: 5.0
+        )
+        guard let sensitiveSelectKind = inspectSelect["result"]?["value"]?.stringValue else {
+            return .failure(
+                for: request,
+                code: "sensitive_check_failed",
+                message: "Unable to verify select element sensitivity before modifying."
+            )
+        }
+        if !sensitiveSelectKind.isEmpty {
+            return .failure(
+                for: request,
+                code: "sensitive_input_requires_human",
+                message: "Refusing to change sensitive select field (\(sensitiveSelectKind)). Request human handoff instead."
+            )
         }
 
         let fn = """
@@ -1140,11 +1293,15 @@ public actor MV3RelayBackend: BrowserDriverBackend {
            currentIndex - 1 < entries.count,
            let entryId = entries[currentIndex - 1]["id"]?.intValue
         {
-            if let targetURLStr = entries[currentIndex - 1]["url"]?.stringValue,
-               let parsed = URL(string: targetURLStr),
-               parsed.scheme?.lowercased() == "http" || parsed.scheme?.lowercased() == "https"
-            {
-                try await BrowserSSRFGuard.validateURLAsync(parsed, resolveDNS: true, dnsResolver: dnsResolver)
+            if let rawTargetURL = entries[currentIndex - 1]["url"]?.stringValue {
+                let trimmedTarget = rawTargetURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedTarget.isEmpty && trimmedTarget != "about:blank" {
+                    _ = try await BrowserSSRFGuard.validateURLStringAsync(
+                        trimmedTarget,
+                        resolveDNS: true,
+                        dnsResolver: dnsResolver
+                    )
+                }
             }
             _ = try await sendCDP(
                 tabID: tab.tabId,
@@ -1235,11 +1392,19 @@ public actor MV3RelayBackend: BrowserDriverBackend {
             guard !targetID.isEmpty else {
                 return .failure(for: request, code: "invalid_arguments", message: "browser_tabs switch requires 'tab_id'.")
             }
-            let activated = try await transport.sendRPC(
-                method: "tabs.activate",
-                params: ["tab_id": .string(targetID)],
-                timeoutSeconds: 8.0
-            )
+            let activated: JSONValue
+            do {
+                activated = try await transport.sendRPC(
+                    method: "tabs.activate",
+                    params: ["tab_id": .string(targetID)],
+                    timeoutSeconds: 8.0
+                )
+            } catch let MV3RelayError.rpcError(code, message) {
+                if code == "TAB_NOT_MANAGED" || code == "TAB_NOT_FOUND" {
+                    handleTabClosed(tabID: targetID)
+                }
+                throw MV3RelayError.rpcError(code: code, message: message)
+            }
             let url = activated["url"]?.stringValue ?? tabs[targetID]?.url ?? ""
             let title = activated["title"]?.stringValue ?? tabs[targetID]?.title ?? ""
             if var existing = tabs[targetID] {
@@ -1264,11 +1429,19 @@ public actor MV3RelayBackend: BrowserDriverBackend {
             guard !targetID.isEmpty else {
                 return .failure(for: request, code: "invalid_arguments", message: "browser_tabs close requires 'tab_id'.")
             }
-            let closed = try await transport.sendRPC(
-                method: "tabs.close",
-                params: ["tab_id": .string(targetID)],
-                timeoutSeconds: 8.0
-            )
+            let closed: JSONValue
+            do {
+                closed = try await transport.sendRPC(
+                    method: "tabs.close",
+                    params: ["tab_id": .string(targetID)],
+                    timeoutSeconds: 8.0
+                )
+            } catch let MV3RelayError.rpcError(code, message) {
+                if code == "TAB_NOT_MANAGED" || code == "TAB_NOT_FOUND" {
+                    handleTabClosed(tabID: targetID)
+                }
+                throw MV3RelayError.rpcError(code: code, message: message)
+            }
             tabs.removeValue(forKey: targetID)
             let nextActive = closed["active_tab_id"]?.stringValue ?? tabs.keys.first ?? ""
             activeTabID = nextActive.isEmpty ? nil : nextActive
@@ -1368,13 +1541,20 @@ public actor MV3RelayBackend: BrowserDriverBackend {
 
         do {
             let tab = try await resolveManagedTab(requestedTabID: request.arguments?["tab_id"]?.stringValue)
+            // P2-9: Fail closed if authoritative Page.getFrameTree URL is unavailable.
             let authURL = await readAuthoritativeTabURL(tabID: tab.tabId)
-            let liveMeta = try await verifyCurrentTabURLOrBlank(tabID: tab.tabId)
-            let liveURL = !authURL.isEmpty ? authURL : (liveMeta.url.isEmpty ? tab.url : liveMeta.url)
-            if !liveURL.isEmpty && liveURL != "about:blank" {
-                _ = try await BrowserSSRFGuard.validateURLStringAsync(liveURL, resolveDNS: true, dnsResolver: dnsResolver)
+            guard !authURL.isEmpty else {
+                return .failure(
+                    for: request,
+                    code: "origin_mismatch",
+                    message: "Unable to verify authoritative page origin from browser frame tree before uploading."
+                )
             }
-            let liveOrigin = URL(string: liveURL).map(BrowserSSRFGuard.originString(for:)) ?? ""
+            _ = try await verifyCurrentTabURLOrBlank(tabID: tab.tabId)
+            if authURL != "about:blank" {
+                _ = try await BrowserSSRFGuard.validateURLStringAsync(authURL, resolveDNS: true, dnsResolver: dnsResolver)
+            }
+            let liveOrigin = URL(string: authURL).map(BrowserSSRFGuard.originString(for:)) ?? ""
             guard !liveOrigin.isEmpty,
                   liveOrigin.lowercased() == approvedOrigin.lowercased()
             else {
@@ -1406,7 +1586,7 @@ public actor MV3RelayBackend: BrowserDriverBackend {
             let payload: [String: JSONValue] = [
                 "ok": .bool(true),
                 "origin": .string(liveOrigin),
-                "url": .string(liveURL),
+                "url": .string(authURL),
                 "tab_id": .string(tab.tabId),
                 "session_epoch": .int(Int64(sessionEpoch)),
                 "uploaded_files": .int(Int64(validatedRealPaths.count)),

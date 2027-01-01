@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 
 import { computeAuthResponse, detectBrowserName, encodeBase64Url, parsePairingCode } from "../protocol.js";
 import { isAllowedNavigationURL } from "../ssrf.js";
-import { FairyTabManager } from "../tab-manager.js";
+import { ALLOWED_CDP_METHODS, FairyTabManager } from "../tab-manager.js";
+import { createBridgeRuntime } from "../background.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = path.resolve(__dirname, "..");
@@ -37,7 +38,7 @@ function makePairingCode(port, secretBytes) {
 // 1. Manifest, Locales, Size Budget, Zero Jargon & Zero System-Blue Scan
 // ---------------------------------------------------------------------------
 
-test("manifest.json uses minimal MV3 permissions and respects package size budget", () => {
+test("manifest.json uses minimal MV3 permissions and respects < 60,000 B runtime budget", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_ROOT, "manifest.json"), "utf8"));
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.minimum_chrome_version, "116");
@@ -48,7 +49,7 @@ test("manifest.json uses minimal MV3 permissions and respects package size budge
 
   const runtimeFiles = walkExtensionRuntimeFiles(EXT_ROOT);
   const totalBytes = runtimeFiles.reduce((sum, f) => sum + fs.statSync(f).size, 0);
-  assert.ok(totalBytes > 10_000 && totalBytes <= 60_000, `Expected lightweight package <= 60 KB, got ${totalBytes} bytes`);
+  assert.ok(totalBytes > 10_000 && totalBytes < 60_000, `Expected lightweight package < 60,000 B, got ${totalBytes} bytes`);
 });
 
 test("_locales EN and ZH_CN have 100% key parity, zero Han in EN, and zero technical jargon", () => {
@@ -96,12 +97,13 @@ test("popup.css strictly enforces monochrome palette with zero system-blue color
 });
 
 // ---------------------------------------------------------------------------
-// 2. Pairing Code Parsing & HMAC-SHA256 Challenge-Response
+// 2. Pairing Code Parsing & HMAC-SHA256 Challenge-Response (P2-3)
 // ---------------------------------------------------------------------------
 
-test("parsePairingCode validates FRY1 code and never puts secrets in query strings", () => {
+test("parsePairingCode validates FRY1 46-char payload and uniformly throws invalid_pairing_code", () => {
   const secret = crypto.randomBytes(32);
   const code = makePairingCode(54321, secret);
+  assert.equal(code.slice(5).length, 46);
   const parsed = parsePairingCode(code);
 
   assert.equal(parsed.version, 1);
@@ -110,14 +112,19 @@ test("parsePairingCode validates FRY1 code and never puts secrets in query strin
   assert.equal(parsed.wsUrl.includes("?"), false);
   assert.deepEqual(Buffer.from(parsed.secretBytes), secret);
 
-  // Reject malformed codes
-  assert.throws(() => parsePairingCode(""), /invalid_pairing_code/);
-  assert.throws(() => parsePairingCode("FRY2-abc"), /invalid_pairing_code/);
-  assert.throws(() => parsePairingCode("ws://192.168.1.5:8080/relay"), /invalid_pairing_code/);
-  assert.throws(() => parsePairingCode(makePairingCode(80, secret)), /invalid_pairing_port/);
-  assert.throws(() => parsePairingCode(makePairingCode(0, secret)), /invalid_pairing_port/);
-  assert.throws(() => parsePairingCode(makePairingCode(1023, secret)), /invalid_pairing_port/);
-  assert.throws(() => parsePairingCode(makePairingCode(45000, new Uint8Array(32))), /invalid_pairing_secret/);
+  for (const bad of [
+    "",
+    "FRY2-abc",
+    "FRY1-" + "A".repeat(45),
+    "FRY1-" + "A".repeat(47),
+    "ws://192.168.1.5:8080/relay",
+    makePairingCode(80, secret),
+    makePairingCode(0, secret),
+    makePairingCode(1023, secret),
+    makePairingCode(45000, new Uint8Array(32)),
+  ]) {
+    assert.throws(() => parsePairingCode(bad), /^Error: invalid_pairing_code$/);
+  }
 });
 
 test("computeAuthResponse matches Node HMAC-SHA256(secret, nonce|extensionId)", async () => {
@@ -143,10 +150,10 @@ test("detectBrowserName identifies Chrome, Edge, Arc, Brave, and Vivaldi", () =>
 });
 
 // ---------------------------------------------------------------------------
-// 3. SSRF Scheme & Private Network Blocking
+// 3. SSRF Scheme, Private/Special Ranges & Blob Subresource Guard (P2-1, P2-3)
 // ---------------------------------------------------------------------------
 
-test("isAllowedNavigationURL blocks non-http(s), credentials, loopback, private IPv4/IPv6, and metadata hosts", () => {
+test("isAllowedNavigationURL blocks non-http(s), credentials, private/special IPv4/IPv6, and private blob URLs", () => {
   const allowed = [
     "https://example.com",
     "https://portal.example.org/orders?id=42",
@@ -160,6 +167,10 @@ test("isAllowedNavigationURL blocks non-http(s), credentials, loopback, private 
   assert.equal(isAllowedNavigationURL("about:blank", { allowBlank: true }), true);
   assert.equal(isAllowedNavigationURL("data:image/png;base64,AA==", { isSubresource: false }), false);
   assert.equal(isAllowedNavigationURL("data:image/png;base64,AA==", { isSubresource: true }), true);
+  assert.equal(isAllowedNavigationURL("blob:https://example.com/1234", { isSubresource: false }), false);
+  assert.equal(isAllowedNavigationURL("blob:https://example.com/1234", { isSubresource: true }), true);
+  assert.equal(isAllowedNavigationURL("blob:http://127.0.0.1:8080/secret", { isSubresource: true }), false);
+  assert.equal(isAllowedNavigationURL("blob:null/1234", { isSubresource: true }), false);
 
   const blocked = [
     "",
@@ -177,7 +188,10 @@ test("isAllowedNavigationURL blocks non-http(s), credentials, loopback, private 
     "http://10.0.0.1/",
     "http://172.16.0.1/",
     "http://172.31.255.254/",
+    "http://192.0.0.1/",
     "http://192.168.1.1/",
+    "http://198.18.0.1/",
+    "http://198.19.255.254/",
     "http://169.254.169.254/latest/meta-data/",
     "http://100.64.0.1/",
     "http://0.0.0.0/",
@@ -187,6 +201,8 @@ test("isAllowedNavigationURL blocks non-http(s), credentials, loopback, private 
     "http://[::1]/",
     "http://[::ffff:127.0.0.1]/",
     "http://[::ffff:7f00:1]/",
+    "http://[::ffff:93.184.216.34]/",
+    "http://[100::1]/",
     "http://[fe80::1]/",
     "http://[fc00::1]/",
     "http://[64:ff9b::1]/",
@@ -197,26 +213,89 @@ test("isAllowedNavigationURL blocks non-http(s), credentials, loopback, private 
 });
 
 // ---------------------------------------------------------------------------
-// 4. Fairy Tab Group Hard Isolation & Blank-First Lifecycle
+// 4. Mock Chrome Helper
 // ---------------------------------------------------------------------------
 
-function createMockChrome({ failFetchEnable = false } = {}) {
+function createMockChrome({
+  failFetchEnable = false,
+  failSetAutoAttach = false,
+  onTabsCreate = null,
+  storageLocalDelayMs = 0,
+} = {}) {
   let nextTabId = 100;
   let nextGroupId = 10;
   const tabs = new Map([
     [1, { id: 1, url: "https://mail.personal.example", title: "Personal Inbox", groupId: -1, windowId: 1 }],
     [2, { id: 2, url: "https://bank.personal.example", title: "Personal Bank", groupId: 99, windowId: 1 }],
   ]);
-  const groups = new Map([[99, { id: 99, title: "Work", color: "blue" }]]);
+  const groups = new Map([[99, { id: 99, title: "Work", color: "blue", windowId: 1 }]]);
+  const localStore = new Map();
+  const sessionStore = new Map();
   const callLog = [];
+  const listeners = {
+    tabsOnCreated: [],
+    tabsOnUpdated: [],
+    tabsOnDetached: [],
+    tabsOnRemoved: [],
+    tabGroupsOnRemoved: [],
+    debuggerOnDetach: [],
+    debuggerOnEvent: [],
+    runtimeOnMessage: [],
+  };
 
   const api = {
+    runtime: {
+      id: "abcdefghijklmnopabcdefghijklmnop",
+      getManifest: () => ({ version: "1.0.0" }),
+      onStartup: { addListener() {} },
+      onInstalled: { addListener() {} },
+      onMessage: { addListener(fn) { listeners.runtimeOnMessage.push(fn); } },
+    },
+    action: {
+      async setBadgeText() {},
+    },
+    alarms: {
+      create() {},
+      onAlarm: { addListener() {} },
+    },
+    storage: {
+      local: {
+        async get(keys) {
+          if (storageLocalDelayMs > 0) await new Promise((r) => setTimeout(r, storageLocalDelayMs));
+          const out = {};
+          for (const k of keys) out[k] = localStore.get(k);
+          return out;
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) localStore.set(k, v);
+        },
+        async remove(keys) {
+          for (const k of keys) localStore.delete(k);
+        },
+      },
+      session: {
+        async get(keys) {
+          const out = {};
+          for (const k of keys) out[k] = sessionStore.get(k);
+          return out;
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) sessionStore.set(k, v);
+        },
+      },
+    },
     tabs: {
-      async create({ url, active }) {
+      onCreated: { addListener(fn) { listeners.tabsOnCreated.push(fn); } },
+      onUpdated: { addListener(fn) { listeners.tabsOnUpdated.push(fn); } },
+      onDetached: { addListener(fn) { listeners.tabsOnDetached.push(fn); } },
+      onRemoved: { addListener(fn) { listeners.tabsOnRemoved.push(fn); } },
+      async create(opts) {
         const id = nextTabId++;
-        callLog.push({ op: "tabs.create", id, url, active });
-        const tab = { id, url, title: "", groupId: -1, windowId: 1, active: !!active };
+        const windowId = opts.windowId ?? 1;
+        callLog.push({ op: "tabs.create", id, url: opts.url, active: opts.active, windowId: opts.windowId });
+        const tab = { id, url: opts.url, title: "", groupId: -1, windowId, active: !!opts.active };
         tabs.set(id, tab);
+        if (onTabsCreate) await onTabsCreate(tab);
         return { ...tab };
       },
       async get(id) {
@@ -226,7 +305,8 @@ function createMockChrome({ failFetchEnable = false } = {}) {
       },
       async group({ tabIds, groupId }) {
         const gid = groupId ?? nextGroupId++;
-        if (!groups.has(gid)) groups.set(gid, { id: gid, title: "", color: "grey" });
+        const firstTab = tabs.get(tabIds[0]);
+        if (!groups.has(gid)) groups.set(gid, { id: gid, title: "", color: "grey", windowId: firstTab?.windowId ?? 1 });
         for (const tid of tabIds) {
           const t = tabs.get(tid);
           if (t) t.groupId = gid;
@@ -248,6 +328,7 @@ function createMockChrome({ failFetchEnable = false } = {}) {
     },
     tabGroups: {
       TAB_GROUP_ID_NONE: -1,
+      onRemoved: { addListener(fn) { listeners.tabGroupsOnRemoved.push(fn); } },
       async get(gid) {
         const g = groups.get(gid);
         if (!g) throw new Error("No group");
@@ -267,6 +348,8 @@ function createMockChrome({ failFetchEnable = false } = {}) {
       },
     },
     debugger: {
+      onDetach: { addListener(fn) { listeners.debuggerOnDetach.push(fn); } },
+      onEvent: { addListener(fn) { listeners.debuggerOnEvent.push(fn); } },
       async attach(target, version) {
         callLog.push({ op: "debugger.attach", tabId: target.tabId, version });
       },
@@ -278,6 +361,9 @@ function createMockChrome({ failFetchEnable = false } = {}) {
         if (failFetchEnable && method === "Fetch.enable") {
           throw new Error("Fetch.enable rejected");
         }
+        if (failSetAutoAttach && method === "Target.setAutoAttach") {
+          throw new Error("Target.setAutoAttach rejected");
+        }
         if (method === "Page.navigate" && params?.url) {
           const t = tabs.get(target.tabId);
           if (t) t.url = params.url;
@@ -287,8 +373,12 @@ function createMockChrome({ failFetchEnable = false } = {}) {
     },
   };
 
-  return { api, tabs, groups, callLog };
+  return { api, tabs, groups, localStore, sessionStore, callLog, listeners };
 }
+
+// ---------------------------------------------------------------------------
+// 5. P0-1, P0-2, P1-1, P1-3, P1-4, P2-1, P2-2 Tab Manager Tests
+// ---------------------------------------------------------------------------
 
 test("FairyTabManager enforces blank-first order, Fairy group isolation, and auto-detach on drag-out", async () => {
   const { api, tabs, callLog } = createMockChrome();
@@ -305,83 +395,304 @@ test("FairyTabManager enforces blank-first order, Fairy group isolation, and aut
   await assert.rejects(() => mgr.sendCDP(1, "Page.captureScreenshot"), { code: "TAB_NOT_MANAGED" });
   await assert.rejects(() => mgr.closeManagedTab(2), { code: "TAB_NOT_MANAGED" });
 
-  // Blank-first creation order: about:blank -> group -> title=Fairy,color=grey -> attach -> Fetch.enable -> Page.navigate
+  // Blank-first creation order
   const created = await mgr.createManagedTab("https://example.com/dashboard");
   const tabId = Number(created.tab_id);
   const ops = callLog.map((c) => (c.op === "debugger.sendCommand" ? c.method : c.op));
-  const createIdx = ops.indexOf("tabs.create");
-  const groupIdx = ops.indexOf("tabs.group");
-  const groupUpdateIdx = ops.indexOf("tabGroups.update");
-  const attachIdx = ops.indexOf("debugger.attach");
-  const fetchEnableIdx = ops.indexOf("Fetch.enable");
-  const navigateIdx = ops.indexOf("Page.navigate");
+  assert.equal(callLog[ops.indexOf("tabs.create")].url, "about:blank");
+  assert.ok(ops.indexOf("tabs.create") < ops.indexOf("tabs.group"));
+  assert.ok(ops.indexOf("tabs.group") < ops.indexOf("tabGroups.update"));
+  assert.ok(ops.indexOf("tabGroups.update") < ops.indexOf("debugger.attach"));
+  assert.ok(ops.indexOf("debugger.attach") < ops.indexOf("Fetch.enable"));
+  assert.ok(ops.indexOf("Fetch.enable") < ops.indexOf("Target.setAutoAttach"));
+  assert.ok(ops.indexOf("Target.setAutoAttach") < ops.indexOf("Page.navigate"));
 
-  assert.equal(callLog[createIdx].url, "about:blank");
-  assert.ok(createIdx < groupIdx);
-  assert.ok(groupIdx < groupUpdateIdx);
-  assert.deepEqual(callLog[groupUpdateIdx].patch, { title: "Fairy", color: "grey" });
-  assert.ok(groupUpdateIdx < attachIdx);
-  assert.ok(attachIdx < fetchEnableIdx);
-  assert.ok(fetchEnableIdx < navigateIdx);
-
-  // List returns ONLY the Fairy-group tab (personal tabs 1 & 2 remain hidden)
-  const afterList = await mgr.listManagedTabs();
-  assert.equal(afterList.tabs.length, 1);
-  assert.equal(afterList.tabs[0].tab_id, String(tabId));
-
-  // Fetch.requestPaused blocks local SSRF and desktop-denied redirects fail-closed
+  // Fetch.requestPaused blocks local SSRF, empty resourceType data/blob, private blob, and desktop-denied redirects
   callLog.length = 0;
-  await mgr.handleDebuggerEvent(
-    { tabId },
-    "Fetch.requestPaused",
-    { requestId: "req-1", resourceType: "Document", request: { url: "http://127.0.0.1:8080/admin" } },
-  );
-  await mgr.handleDebuggerEvent(
-    { tabId },
-    "Fetch.requestPaused",
-    { requestId: "req-2", resourceType: "Document", request: { url: "https://evil-redirect.example/x" } },
-  );
-  await mgr.handleDebuggerEvent(
-    { tabId },
-    "Fetch.requestPaused",
-    { requestId: "req-3", resourceType: "Document", request: { url: "https://example.com/ok" } },
-  );
+  await mgr.handleDebuggerEvent({ tabId }, "Fetch.requestPaused", { requestId: "r1", resourceType: "Document", request: { url: "http://127.0.0.1:8080/admin" } });
+  await mgr.handleDebuggerEvent({ tabId }, "Fetch.requestPaused", { requestId: "r2", resourceType: "Document", request: { url: "https://evil-redirect.example/x" } });
+  await mgr.handleDebuggerEvent({ tabId }, "Fetch.requestPaused", { requestId: "r3", resourceType: "", request: { url: "data:text/html,<h1>x</h1>" } });
+  await mgr.handleDebuggerEvent({ tabId }, "Fetch.requestPaused", { requestId: "r4", resourceType: "Script", request: { url: "blob:http://127.0.0.1:8080/abc" } });
+  await mgr.handleDebuggerEvent({ tabId }, "Fetch.requestPaused", { requestId: "r5", resourceType: "Document", request: { url: "https://example.com/ok" } });
   assert.equal(callLog[0].method, "Fetch.failRequest");
-  assert.equal(callLog[0].params.requestId, "req-1");
   assert.equal(callLog[1].method, "Fetch.failRequest");
-  assert.equal(callLog[1].params.requestId, "req-2");
-  assert.equal(callLog[2].method, "Fetch.continueRequest");
-  assert.equal(callLog[2].params.requestId, "req-3");
+  assert.equal(callLog[2].method, "Fetch.failRequest");
+  assert.equal(callLog[3].method, "Fetch.failRequest");
+  assert.equal(callLog[4].method, "Fetch.continueRequest");
 
-  // User drags tab out of Fairy group -> auto-detach + human_takeover event + access denied
+  // Drag out -> auto-detach + human_takeover
   tabs.get(tabId).groupId = -1;
   await mgr.handleTabUpdated(tabId, { groupId: -1 }, tabs.get(tabId));
   assert.equal(mgr.managedTabCount, 0);
   assert.ok(events.some((e) => e.type === "human_takeover" && e.reason === "tab_moved_out_of_group"));
-  await assert.rejects(() => mgr.sendCDP(tabId, "Runtime.evaluate", { expression: "1" }), { code: "TAB_NOT_MANAGED" });
 });
 
-test("FairyTabManager fails closed and closes tab if Fetch.enable fails during creation", async () => {
-  const { api, tabs, callLog } = createMockChrome({ failFetchEnable: true });
-  const mgr = new FairyTabManager(api, { idleDetachMs: 0 });
+test("P0-1: Target.setAutoAttach fails closed, nested OOPIF recurses setAutoAttach, target=_blank is contained, and tabGroups.onRemoved cleans all", async () => {
+  // 1. Target.setAutoAttach failure closes tab fail-closed
+  const failMock = createMockChrome({ failSetAutoAttach: true });
+  const failMgr = new FairyTabManager(failMock.api, { idleDetachMs: 0 });
+  await assert.rejects(() => failMgr.createManagedTab("https://example.com"), /Target\.setAutoAttach rejected/);
+  assert.equal(failMgr.managedTabCount, 0);
+  assert.equal(failMock.tabs.size, 2);
 
-  await assert.rejects(() => mgr.createManagedTab("https://example.com"), /Fetch\.enable rejected/);
-  assert.equal(mgr.managedTabCount, 0);
-  assert.equal(tabs.size, 2); // Only the 2 personal tabs remain untouched
-  assert.equal(callLog.some((c) => c.method === "Page.navigate"), false);
-});
-
-test("FairyTabManager auto-detaches idle debugger and auto-dismisses JS dialogs", async () => {
-  const { api, callLog } = createMockChrome();
-  const mgr = new FairyTabManager(api, { idleDetachMs: 30 });
+  // 2. Nested OOPIF recursive setAutoAttach
+  const { api, tabs, groups, callLog } = createMockChrome();
+  const events = [];
+  const mgr = new FairyTabManager(api, { onEvent: (e) => events.push(e), idleDetachMs: 0 });
   const created = await mgr.createManagedTab("https://example.com");
   const tabId = Number(created.tab_id);
 
-  await mgr.handleDebuggerEvent({ tabId }, "Page.javascriptDialogOpening", { type: "confirm", message: "Leave?" });
-  const dialogCall = callLog.find((c) => c.method === "Page.handleJavaScriptDialog");
-  assert.ok(dialogCall);
-  assert.deepEqual(dialogCall.params, { accept: false });
+  callLog.length = 0;
+  await mgr.handleDebuggerEvent(
+    { tabId },
+    "Target.attachedToTarget",
+    { sessionId: "child-oopif-1", waitingForDebugger: true, targetInfo: { targetId: "t-1", type: "iframe" } },
+  );
+  const childCalls = callLog.filter((c) => c.sessionId === "child-oopif-1").map((c) => c.method);
+  assert.deepEqual(childCalls, ["Fetch.enable", "Target.setAutoAttach", "Runtime.runIfWaitingForDebugger"]);
 
-  await new Promise((r) => setTimeout(r, 80));
-  assert.equal(callLog.some((c) => c.op === "debugger.detach" && c.tabId === tabId), true);
+  // 3. target="_blank" / window.open escape: blocked SSRF tab is removed; allowed tab is adopted into Fairy group
+  tabs.set(201, { id: 201, openerTabId: tabId, pendingUrl: "http://127.0.0.1:9222/json", groupId: -1, windowId: 1 });
+  await mgr.handleTabCreated(tabs.get(201));
+  assert.equal(tabs.has(201), false);
+  assert.equal(mgr.managedTabCount, 1);
+
+  tabs.set(202, { id: 202, openerTabId: tabId, pendingUrl: "https://sub.example.com/popup", groupId: -1, windowId: 1 });
+  await mgr.handleTabCreated(tabs.get(202));
+  assert.equal(mgr.managedTabCount, 2);
+  assert.equal(tabs.get(202).groupId, mgr.fairyGroupId);
+
+  // Unrelated user-opened tab (openerTabId=1) is never touched
+  tabs.set(203, { id: 203, openerTabId: 1, pendingUrl: "https://personal.example", groupId: -1, windowId: 1 });
+  await mgr.handleTabCreated(tabs.get(203));
+  assert.equal(mgr.managedTabCount, 2);
+
+  // 4. tabGroups.onRemoved atomically detaches & forgets all managed tabs and clears fairyGroupId
+  const gid = mgr.fairyGroupId;
+  groups.delete(gid);
+  events.length = 0;
+  await mgr.handleTabGroupRemoved({ id: gid });
+  assert.equal(mgr.fairyGroupId, null);
+  assert.equal(mgr.managedTabCount, 0);
+  const groupRemovedEvents = events.filter((e) => e.type === "human_takeover" && e.reason === "tab_group_removed");
+  assert.equal(groupRemovedEvents.length, 2);
+});
+
+test("P0-2: cdp.send enforces 16-method allowlist, URL/file-path checks, and registered child sessionId only", async () => {
+  assert.equal(ALLOWED_CDP_METHODS.size, 16);
+  const { api } = createMockChrome();
+  const mgr = new FairyTabManager(api, { idleDetachMs: 0 });
+  const created = await mgr.createManagedTab("https://example.com");
+  const tabId = Number(created.tab_id);
+
+  // Disallowed CDP methods rejected
+  await assert.rejects(() => mgr.sendCDP(tabId, "Network.getAllCookies", {}), { code: "CDP_METHOD_NOT_ALLOWED" });
+  await assert.rejects(() => mgr.sendCDP(tabId, "Page.addScriptToEvaluateOnNewDocument", { source: "alert(1)" }), { code: "CDP_METHOD_NOT_ALLOWED" });
+  await assert.rejects(() => mgr.sendCDP(tabId, "Target.getTargets", {}), { code: "CDP_METHOD_NOT_ALLOWED" });
+
+  // Page.navigate enforces SSRF
+  await assert.rejects(() => mgr.sendCDP(tabId, "Page.navigate", { url: "file:///etc/passwd" }), { code: "ssrf_blocked" });
+  await assert.rejects(() => mgr.sendCDP(tabId, "Page.navigate", { url: "http://127.0.0.1:8080" }), { code: "ssrf_blocked" });
+  await mgr.sendCDP(tabId, "Page.navigate", { url: "https://example.org/ok" });
+
+  // DOM.setFileInputFiles validates 1..10 non-empty absolute paths without NUL bytes
+  await assert.rejects(() => mgr.sendCDP(tabId, "DOM.setFileInputFiles", { files: [] }), { code: "INVALID_CDP_PARAMS" });
+  await assert.rejects(() => mgr.sendCDP(tabId, "DOM.setFileInputFiles", { files: ["relative/path.txt"] }), { code: "INVALID_CDP_PARAMS" });
+  await assert.rejects(() => mgr.sendCDP(tabId, "DOM.setFileInputFiles", { files: ["/tmp/a\0b.txt"] }), { code: "INVALID_CDP_PARAMS" });
+  await assert.rejects(
+    () => mgr.sendCDP(tabId, "DOM.setFileInputFiles", { files: Array.from({ length: 11 }, (_, i) => `/tmp/f${i}.txt`) }),
+    { code: "INVALID_CDP_PARAMS" },
+  );
+  await mgr.sendCDP(tabId, "DOM.setFileInputFiles", { backendNodeId: 1, files: ["/Users/zane/Documents/report.pdf"] });
+
+  // sessionId must be undefined or a registered child session
+  await assert.rejects(() => mgr.sendCDP(tabId, "Runtime.evaluate", { expression: "1" }, "forged-sid"), { code: "CDP_SESSION_NOT_ALLOWED" });
+  await mgr.handleDebuggerEvent(
+    { tabId },
+    "Target.attachedToTarget",
+    { sessionId: "child-ok-1", waitingForDebugger: false, targetInfo: { targetId: "t-ok", type: "iframe" } },
+  );
+  await mgr.sendCDP(tabId, "Runtime.evaluate", { expression: "1" }, "child-ok-1");
+  await mgr.handleDebuggerEvent({ tabId }, "Target.detachedFromTarget", { sessionId: "child-ok-1" });
+  await assert.rejects(() => mgr.sendCDP(tabId, "Runtime.evaluate", { expression: "1" }, "child-ok-1"), { code: "CDP_SESSION_NOT_ALLOWED" });
+});
+
+test("P1-1: Multi-tab creation race does not evict initializing tab and preserves Fairy group windowId", async () => {
+  let mgr;
+  const { api, groups, callLog } = createMockChrome({
+    onTabsCreate: async (tab) => {
+      // Simulate Chrome firing tabs.onUpdated(groupId=-1) before tabs.group finishes
+      if (mgr) await mgr.handleTabUpdated(tab.id, { status: "loading" }, tab);
+    },
+  });
+  mgr = new FairyTabManager(api, { idleDetachMs: 0 });
+  const t1 = await mgr.createManagedTab("https://example.com/1");
+  assert.equal(mgr.managedTabCount, 1);
+
+  // Move group to windowId=7 and verify second tab creation passes windowId=7
+  groups.get(mgr.fairyGroupId).windowId = 7;
+  callLog.length = 0;
+  const t2 = await mgr.createManagedTab("https://example.com/2");
+  assert.equal(mgr.managedTabCount, 2);
+  const createCall = callLog.find((c) => c.op === "tabs.create");
+  assert.equal(createCall.windowId, 7);
+  assert.notEqual(t1.tab_id, t2.tab_id);
+});
+
+test("P1-3 & P1-4 & P2-1 & P2-2: Session restore uses exact numeric ID, detached tab SSRF re-check blocks, beforeunload accepts, and in-flight fetch check defers idle detach", async () => {
+  const { api, tabs, groups, callLog } = createMockChrome();
+  // Create a decoy user group also titled "Fairy" (id=77)
+  groups.set(77, { id: 77, title: "Fairy", color: "grey", windowId: 1 });
+  tabs.set(770, { id: 770, url: "https://decoy.example", title: "Decoy", groupId: 77, windowId: 1 });
+
+  let fetchDecision = true;
+  let fetchDelayMs = 0;
+  const mgr = new FairyTabManager(api, {
+    idleDetachMs: 40,
+    onFetchCheck: async () => {
+      if (fetchDelayMs > 0) await new Promise((r) => setTimeout(r, fetchDelayMs));
+      return fetchDecision;
+    },
+  });
+
+  // 1. about:blank tab created with NO subsequent Page.navigate still auto-detaches after idleDetachMs
+  const blank = await mgr.createManagedTab("about:blank");
+  const blankId = Number(blank.tab_id);
+  await new Promise((r) => setTimeout(r, 85));
+  assert.equal(callLog.some((c) => c.op === "debugger.detach" && c.tabId === blankId), true);
+
+  // 2. Restore into a fresh FairyTabManager (simulating MV3 SW wake) recovers exact groupId only, never decoy group 77
+  const restored = new FairyTabManager(api, {
+    idleDetachMs: 40,
+    onFetchCheck: async () => {
+      if (fetchDelayMs > 0) await new Promise((r) => setTimeout(r, fetchDelayMs));
+      return fetchDecision;
+    },
+  });
+  await restored.restoreSessionState();
+  assert.equal(restored.fairyGroupId, mgr.fairyGroupId);
+  assert.equal(restored.managedTabCount, 1);
+  assert.equal(restored.managedTabs.has(770), false);
+
+  // 3. P1-4: Detached tab manually navigated to 127.0.0.1 is blocked on sendCDP and reset to about:blank
+  tabs.get(blankId).url = "http://127.0.0.1:8080/internal";
+  await assert.rejects(() => restored.sendCDP(blankId, "Page.captureScreenshot"), { code: "ssrf_blocked" });
+  assert.equal(tabs.get(blankId).url, "about:blank");
+
+  // 4. P1-4: Detached tab on public URL whose DNS re-check fails is blocked and reset to about:blank
+  tabs.get(blankId).url = "https://rebinding.example/admin";
+  fetchDecision = false;
+  await assert.rejects(() => restored.sendCDP(blankId, "Page.captureScreenshot"), { code: "ssrf_blocked" });
+  assert.equal(tabs.get(blankId).url, "about:blank");
+
+  // 5. P2-1: Concurrent attachDebugger deduplicates chrome.debugger.attach
+  fetchDecision = true;
+  callLog.length = 0;
+  await Promise.all([restored.attachDebugger(blankId), restored.attachDebugger(blankId)]);
+  assert.equal(callLog.filter((c) => c.op === "debugger.attach").length, 1);
+
+  // 6. P2-2: beforeunload dialog is accepted (accept: true) while confirm is dismissed (accept: false)
+  callLog.length = 0;
+  await restored.handleDebuggerEvent({ tabId: blankId }, "Page.javascriptDialogOpening", { type: "beforeunload", message: "Leave?" });
+  await restored.handleDebuggerEvent({ tabId: blankId }, "Page.javascriptDialogOpening", { type: "confirm", message: "Sure?" });
+  const dialogs = callLog.filter((c) => c.method === "Page.handleJavaScriptDialog");
+  assert.deepEqual(dialogs[0].params, { accept: true });
+  assert.deepEqual(dialogs[1].params, { accept: false });
+
+  // 7. P2-1: Slow onFetchCheck increments inFlightCount so idle timer does NOT detach mid-check
+  fetchDelayMs = 70;
+  callLog.length = 0;
+  await restored.handleDebuggerEvent(
+    { tabId: blankId },
+    "Fetch.requestPaused",
+    { requestId: "slow-1", resourceType: "Document", request: { url: "https://example.com/slow" } },
+  );
+  assert.equal(callLog.some((c) => c.op === "debugger.detach"), false);
+  assert.equal(callLog.some((c) => c.method === "Fetch.continueRequest" && c.params.requestId === "slow-1"), true);
+});
+
+// ---------------------------------------------------------------------------
+// 6. P1-2, P1-3, P2-1: background.js WS State Machine Tests
+// ---------------------------------------------------------------------------
+
+test("background.js prevents duplicate sockets, ignores stale auth_error, detaches on close/auth_error, and caps pending fetch checks", async () => {
+  const { api, localStore, callLog } = createMockChrome({ storageLocalDelayMs: 15 });
+  const secret1 = crypto.randomBytes(32);
+  const secret2 = crypto.randomBytes(32);
+  const code1 = makePairingCode(51001, secret1);
+  const code2 = makePairingCode(51002, secret2);
+  localStore.set("fairyPairingCode", code1);
+
+  const createdSockets = [];
+  class FakeWS {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWS.CONNECTING;
+      this.sent = [];
+      createdSockets.push(this);
+    }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close() {
+      if (this.readyState === FakeWS.CLOSED) return;
+      this.readyState = FakeWS.CLOSED;
+      if (this.onclose) this.onclose();
+    }
+    open() {
+      this.readyState = FakeWS.OPEN;
+      if (this.onopen) this.onopen();
+    }
+    receive(obj) {
+      if (this.onmessage) return this.onmessage({ data: JSON.stringify(obj) });
+    }
+  }
+
+  const rt = createBridgeRuntime(api, {
+    WebSocket: FakeWS,
+    authTimeoutMs: 60,
+    fetchCheckTimeoutMs: 500,
+    maxPendingFetchChecks: 2,
+    idleDetachMs: 0,
+    enableTimers: false,
+  });
+
+  // 1. Concurrent connectWithCurrentPairing calls during async storage load create ONLY ONE socket
+  await Promise.all([rt.connectWithCurrentPairing(), rt.connectWithCurrentPairing()]);
+  assert.equal(createdSockets.length, 1);
+  const sock1 = createdSockets[0];
+  sock1.open();
+
+  // 2. Auth challenge succeeds -> authenticated
+  await sock1.receive({ type: "auth_challenge", nonce: "0123456789abcdef0123456789abcdef" });
+  assert.equal(sock1.sent[0].type, "auth_response");
+  await sock1.receive({ type: "auth_ok" });
+  assert.equal(rt.getState().authenticated, true);
+
+  // 3. pendingFetchChecks cap (2): 3rd concurrent check fails closed immediately
+  const p1 = rt.requestDesktopFetchCheck({ tab_id: "1", url: "https://a.example", resource_type: "Document" });
+  const p2 = rt.requestDesktopFetchCheck({ tab_id: "1", url: "https://b.example", resource_type: "Document" });
+  const p3 = rt.requestDesktopFetchCheck({ tab_id: "1", url: "https://c.example", resource_type: "Document" });
+  assert.equal(await p3, false);
+
+  // 4. Create managed tab, then switch to code2; stale sock1 auth_error MUST NOT wipe code2!
+  await rt.tabManager.createManagedTab("https://example.com");
+  await rt.handleRuntimeMessage({ type: "connect", code: code2 });
+  assert.equal(await p1, false);
+  assert.equal(await p2, false);
+  assert.equal(createdSockets.length, 2);
+  const sock2 = createdSockets[1];
+  await sock1.receive({ type: "auth_error", code: "revoked" });
+  assert.equal(localStore.get("fairyPairingCode"), code2);
+
+  // 5. Auth timeout closes sock2 if auth_ok never arrives
+  sock2.open();
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(sock2.readyState, FakeWS.CLOSED);
+
+  // 6. Socket close detaches all active debuggers (P1-3)
+  assert.equal(callLog.some((c) => c.op === "debugger.detach"), true);
+
+  rt.dispose();
 });

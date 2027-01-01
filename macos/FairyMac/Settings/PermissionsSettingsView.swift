@@ -295,6 +295,9 @@ internal struct BrowserPermissionsSectionView: View {
     @State private var isExtensionGuideExpanded: Bool = true
     @State private var copiedPairingCodeNotice: Bool = false
     @State private var exportedExtensionNotice: Bool = false
+    @State private var copyNoticeTask: Task<Void, Never>?
+    @State private var exportNoticeTask: Task<Void, Never>?
+    @State private var clearDataNoticeTask: Task<Void, Never>?
 
     init(
         l10n: LanguageCoordinator,
@@ -348,9 +351,6 @@ internal struct BrowserPermissionsSectionView: View {
                         set: { nextMode in
                             browserActionError = nil
                             store.setBrowserControlMode(nextMode)
-                            if nextMode == .dailyBrowserExtension {
-                                mv3RelayController.ensureRelayRunning()
-                            }
                         }
                     )
                 ) {
@@ -431,6 +431,14 @@ internal struct BrowserPermissionsSectionView: View {
             Button(l10n.localized("common.cancel"), role: .cancel) {}
         } message: {
             Text(l10n.localized("browser.settings.remove_engine.message"))
+        }
+        .onDisappear {
+            copyNoticeTask?.cancel()
+            copyNoticeTask = nil
+            exportNoticeTask?.cancel()
+            exportNoticeTask = nil
+            clearDataNoticeTask?.cancel()
+            clearDataNoticeTask = nil
         }
     }
 
@@ -551,6 +559,24 @@ internal struct BrowserPermissionsSectionView: View {
             Text(l10n.localized("browser.settings.extension.guide_title"))
                 .font(FairyTheme.Typography.caption12Medium)
                 .foregroundStyle(FairyTheme.inkPrimary)
+        }
+
+        if let relayError = mv3RelayController.lastErrorMessage, !relayError.isEmpty {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(FairyTheme.semanticWarning)
+                Text(localizedRuntimeError(relayError))
+                    .font(FairyTheme.Typography.caption12)
+                    .foregroundStyle(FairyTheme.inkPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                Button(l10n.localized("browser.settings.extension.retry_action")) {
+                    mv3RelayController.ensureRelayRunning()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
     }
 
@@ -729,9 +755,12 @@ internal struct BrowserPermissionsSectionView: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(code, forType: .string)
         copiedPairingCodeNotice = true
-        Task { @MainActor in
+        copyNoticeTask?.cancel()
+        copyNoticeTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
             copiedPairingCodeNotice = false
+            copyNoticeTask = nil
         }
     }
 
@@ -749,16 +778,27 @@ internal struct BrowserPermissionsSectionView: View {
 
         let handleSelection: @MainActor (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let url = panel.url else { return }
-            do {
-                let exportedURL = try mv3RelayController.exportExtensionBundle(to: url)
-                NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
-                exportedExtensionNotice = true
-                Task { @MainActor in
+            exportNoticeTask?.cancel()
+            exportNoticeTask = Task { @MainActor in
+                do {
+                    let exportedURL = try await mv3RelayController.exportExtensionBundleAsync(to: url)
+                    guard !Task.isCancelled else { return }
+                    NSWorkspace.shared.activateFileViewerSelecting([exportedURL])
+                    exportedExtensionNotice = true
                     try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard !Task.isCancelled else { return }
                     exportedExtensionNotice = false
+                    exportNoticeTask = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    let nsError = error as NSError
+                    if let key = nsError.userInfo["l10nKey"] as? String {
+                        browserActionError = localizedRuntimeError(key)
+                    } else {
+                        browserActionError = error.localizedDescription
+                    }
+                    exportNoticeTask = nil
                 }
-            } catch {
-                browserActionError = error.localizedDescription
             }
         }
 
@@ -804,14 +844,20 @@ internal struct BrowserPermissionsSectionView: View {
 
     private func clearBrowserSiteData() {
         browserActionError = nil
-        Task { @MainActor in
+        clearDataNoticeTask?.cancel()
+        clearDataNoticeTask = Task { @MainActor in
             do {
                 try await browserRuntimeManager.stopBrowserAndClearSiteData()
+                guard !Task.isCancelled else { return }
                 browserDataClearedNotice = true
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled else { return }
                 browserDataClearedNotice = false
+                clearDataNoticeTask = nil
             } catch {
+                guard !Task.isCancelled else { return }
                 browserActionError = error.localizedDescription
+                clearDataNoticeTask = nil
             }
         }
     }

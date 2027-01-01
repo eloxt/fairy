@@ -1,70 +1,132 @@
 // Fairy Tab Group isolation + chrome.debugger lifecycle manager.
 import { isAllowedNavigationURL } from "./ssrf.js";
 
-const FAIRY_GROUP_TITLE = "Fairy";
-const FAIRY_GROUP_COLOR = "grey";
-const IDLE_DETACH_MS = 20_000;
-const DEBUGGER_PROTOCOL_VERSION = "1.3";
+const GROUP_TITLE = "Fairy";
+const GROUP_COLOR = "grey";
+const IDLE_MS = 20_000;
+const CDP_VER = "1.3";
+const STATE_KEY = "fairyTabManagerState";
+const err = (msg, code) => Object.assign(new Error(msg), { code });
+const isAbsPath = (p) => typeof p === "string" && p.length > 0 && !p.includes("\0") && (p.startsWith("/") || /^[A-Za-z]:[\\/]/.test(p));
+
+export const ALLOWED_CDP_METHODS = new Set([
+  "Page.navigate", "Page.captureScreenshot", "Page.getNavigationHistory", "Page.navigateToHistoryEntry",
+  "Page.getFrameTree", "Accessibility.getFullAXTree", "DOM.scrollIntoViewIfNeeded", "DOM.getBoxModel",
+  "DOM.resolveNode", "DOM.focus", "DOM.setFileInputFiles", "Input.dispatchMouseEvent",
+  "Input.insertText", "Input.dispatchKeyEvent", "Runtime.evaluate", "Runtime.callFunctionOn",
+]);
 
 export class FairyTabManager {
-  constructor(chromeApi, callbacks = {}) {
+  constructor(chromeApi, cb = {}) {
     this.chrome = chromeApi;
-    this.onEvent = callbacks.onEvent || (() => {});
-    this.onFetchCheck = callbacks.onFetchCheck || null;
-    this.idleDetachMs = typeof callbacks.idleDetachMs === "number" ? callbacks.idleDetachMs : IDLE_DETACH_MS;
+    this.onEvent = cb.onEvent || (() => {});
+    this.onFetchCheck = cb.onFetchCheck || null;
+    this.idleDetachMs = typeof cb.idleDetachMs === "number" ? cb.idleDetachMs : IDLE_MS;
     this.fairyGroupId = null;
     this.managedTabs = new Map();
     this.activeTabId = null;
   }
 
   get managedTabCount() { return this.managedTabs.size; }
+  get noneGroupId() { return this.chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1; }
+
+  makeEntry(tabId, url = "about:blank", title = "", initializing = false) {
+    return { tabId, attached: false, attachPromise: null, initializing, inFlightCount: 0, idleTimer: null, childSessions: new Set(), url, title };
+  }
+
+  persistSessionState() {
+    this.chrome?.storage?.session?.set?.({
+      [STATE_KEY]: { fairyGroupId: this.fairyGroupId, managedTabIds: [...this.managedTabs.keys()], activeTabId: this.activeTabId },
+    }).catch(() => {});
+  }
+
+  async restoreSessionState() {
+    const store = this.chrome?.storage?.session;
+    if (!store?.get) return;
+    let saved;
+    try { saved = (await store.get([STATE_KEY]))?.[STATE_KEY]; } catch { return; }
+    if (!saved || !Number.isInteger(saved.fairyGroupId) || saved.fairyGroupId === this.noneGroupId || saved.fairyGroupId < 0) return;
+    let g;
+    try { g = await this.chrome.tabGroups.get(saved.fairyGroupId); } catch {
+      this.fairyGroupId = null;
+      this.persistSessionState();
+      return;
+    }
+    if (!g || g.id !== saved.fairyGroupId) return;
+    this.fairyGroupId = g.id;
+    for (const rawId of Array.isArray(saved.managedTabIds) ? saved.managedTabIds : []) {
+      const tid = Number(rawId);
+      if (!Number.isInteger(tid) || tid <= 0 || this.managedTabs.has(tid)) continue;
+      try {
+        const t = await this.chrome.tabs.get(tid);
+        if (t && t.groupId === g.id) this.managedTabs.set(tid, this.makeEntry(tid, t.url || t.pendingUrl || "", t.title || ""));
+      } catch {}
+    }
+    if (this.managedTabs.size === 0) { this.fairyGroupId = null; this.activeTabId = null; }
+    else this.activeTabId = Number.isInteger(saved.activeTabId) && this.managedTabs.has(saved.activeTabId) ? saved.activeTabId : (this.managedTabs.keys().next().value ?? null);
+    this.persistSessionState();
+  }
 
   async ensureFairyGroup(tabId) {
-    const none = this.chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
-    if (this.fairyGroupId !== null && this.fairyGroupId !== none) {
+    if (this.fairyGroupId !== null && this.fairyGroupId !== this.noneGroupId) {
       try {
         const g = await this.chrome.tabGroups.get(this.fairyGroupId);
         if (g && g.id === this.fairyGroupId) {
           await this.chrome.tabs.group({ tabIds: [tabId], groupId: this.fairyGroupId });
+          this.persistSessionState();
           return this.fairyGroupId;
         }
       } catch { this.fairyGroupId = null; }
     }
     const gid = await this.chrome.tabs.group({ tabIds: [tabId] });
     this.fairyGroupId = gid;
-    if (this.chrome.tabGroups?.update) {
-      await this.chrome.tabGroups.update(gid, { title: FAIRY_GROUP_TITLE, color: FAIRY_GROUP_COLOR });
-    }
+    if (this.chrome.tabGroups?.update) await this.chrome.tabGroups.update(gid, { title: GROUP_TITLE, color: GROUP_COLOR });
+    this.persistSessionState();
     return gid;
   }
 
   async assertManagedTab(tabId) {
     const id = Number(tabId);
-    if (!Number.isInteger(id) || id <= 0) throw Object.assign(new Error("Invalid tab identifier."), { code: "INVALID_TAB_ID" });
+    if (!Number.isInteger(id) || id <= 0) throw err("Invalid tab ID.", "INVALID_TAB_ID");
     const entry = this.managedTabs.get(id);
-    if (!entry) throw Object.assign(new Error("Access denied: tab is outside Fairy's dedicated tab group."), { code: "TAB_NOT_MANAGED" });
+    if (!entry) throw err("Tab is outside Fairy tab group.", "TAB_NOT_MANAGED");
     let tab;
     try { tab = await this.chrome.tabs.get(id); } catch {
       this.forgetTab(id);
-      throw Object.assign(new Error("Managed tab no longer exists."), { code: "TAB_NOT_FOUND" });
+      throw err("Managed tab not found.", "TAB_NOT_FOUND");
     }
-    const none = this.chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
-    if (!tab || this.fairyGroupId === null || tab.groupId === none || tab.groupId !== this.fairyGroupId) {
+    if (!tab || this.fairyGroupId === null || tab.groupId === this.noneGroupId || tab.groupId !== this.fairyGroupId) {
       await this.detachAndForget(id, "tab_moved_out_of_group");
-      throw Object.assign(new Error("Access denied: tab was moved out of Fairy's tab group."), { code: "TAB_NOT_MANAGED" });
+      throw err("Tab moved out of Fairy group.", "TAB_NOT_MANAGED");
     }
     entry.url = tab.url || tab.pendingUrl || entry.url || "";
     entry.title = tab.title || entry.title || "";
     return { entry, tab };
   }
 
+  async verifyTabUrl(id, tab, checkDNS = false) {
+    const cur = String(tab?.url || tab?.pendingUrl || "").trim();
+    if (!cur || cur === "about:blank") return;
+    if (!isAllowedNavigationURL(cur, { allowBlank: true })) {
+      await this.chrome.tabs.update(id, { url: "about:blank" }).catch(() => {});
+      throw err("Blocked browser URL.", "ssrf_blocked");
+    }
+    if (checkDNS && /^https?:/i.test(cur) && typeof this.onFetchCheck === "function") {
+      let ok = false;
+      try { ok = (await this.onFetchCheck({ tab_id: String(id), url: cur, resource_type: "Document" })) === true; } catch { ok = false; }
+      if (!ok) {
+        await this.chrome.tabs.update(id, { url: "about:blank" }).catch(() => {});
+        throw err("Blocked browser URL by DNS re-check.", "ssrf_blocked");
+      }
+    }
+  }
+
   async listManagedTabs() {
     const out = [];
-    const none = this.chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
-    for (const id of Array.from(this.managedTabs.keys())) {
-      let tab = null;
+    for (const id of [...this.managedTabs.keys()]) {
+      let tab;
       try { tab = await this.chrome.tabs.get(id); } catch { this.forgetTab(id); continue; }
-      if (!tab || this.fairyGroupId === null || tab.groupId === none || tab.groupId !== this.fairyGroupId) {
+      if (!tab || this.fairyGroupId === null || tab.groupId === this.noneGroupId || tab.groupId !== this.fairyGroupId) {
         await this.detachAndForget(id, "tab_moved_out_of_group");
         continue;
       }
@@ -75,31 +137,38 @@ export class FairyTabManager {
     return { active_tab_id: this.activeTabId ? String(this.activeTabId) : "", tabs: out };
   }
 
-  // Blank-first: about:blank -> Fairy group -> debugger attach -> fail-closed Fetch.enable -> navigate.
-  async createManagedTab(targetUrl = "about:blank", options = {}) {
+  async createManagedTab(targetUrl = "about:blank", opts = {}) {
     const finalUrl = (typeof targetUrl === "string" ? targetUrl.trim() : "") || "about:blank";
-    if (finalUrl !== "about:blank" && !isAllowedNavigationURL(finalUrl, { allowBlank: false })) {
-      throw Object.assign(new Error("Blocked browser URL: only public http and https addresses are allowed."), { code: "ssrf_blocked" });
+    if (finalUrl !== "about:blank" && !isAllowedNavigationURL(finalUrl, { allowBlank: false })) throw err("Blocked browser URL.", "ssrf_blocked");
+    const createOpts = { url: "about:blank", active: opts.active === true };
+    if (this.fairyGroupId !== null && this.fairyGroupId !== this.noneGroupId) {
+      try {
+        const g = await this.chrome.tabGroups.get(this.fairyGroupId);
+        if (g && typeof g.windowId === "number") createOpts.windowId = g.windowId;
+      } catch { this.fairyGroupId = null; }
     }
-    const created = await this.chrome.tabs.create({ url: "about:blank", active: options.active === true });
+    const created = await this.chrome.tabs.create(createOpts);
     const id = created.id;
-    const entry = { tabId: id, attached: false, inFlightCount: 0, idleTimer: null, url: "about:blank", title: created.title || "" };
+    const entry = this.makeEntry(id, "about:blank", created.title || "", true);
     this.managedTabs.set(id, entry);
     try {
       await this.ensureFairyGroup(id);
+      entry.initializing = false;
       await this.attachDebugger(id);
       this.activeTabId = id;
+      this.persistSessionState();
       if (finalUrl !== "about:blank") {
         await this.sendCDP(id, "Page.navigate", { url: finalUrl });
         entry.url = finalUrl;
       }
       this.emitStatus();
       return { tab_id: String(id), url: entry.url, title: entry.title };
-    } catch (err) {
+    } catch (e) {
+      entry.initializing = false;
       await this.detachDebugger(id);
       this.forgetTab(id);
       await this.chrome.tabs.remove(id).catch(() => {});
-      throw err;
+      throw e;
     }
   }
 
@@ -107,6 +176,7 @@ export class FairyTabManager {
     const { tab } = await this.assertManagedTab(tabId);
     const id = Number(tabId);
     this.activeTabId = id;
+    this.persistSessionState();
     await this.chrome.tabs.update(id, { active: true });
     if (tab.windowId !== undefined && this.chrome.windows?.update) {
       await this.chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
@@ -124,47 +194,73 @@ export class FairyTabManager {
     return { closed_tab_id: String(id), active_tab_id: this.activeTabId ? String(this.activeTabId) : "" };
   }
 
-  async attachDebugger(tabId) {
+  async attachDebugger(tabId, opts = {}) {
     const id = Number(tabId);
-    const { entry } = await this.assertManagedTab(id);
+    const { entry, tab } = await this.assertManagedTab(id);
     this.clearIdleTimer(entry);
     if (entry.attached) return;
-    await this.chrome.debugger.attach({ tabId: id }, DEBUGGER_PROTOCOL_VERSION);
-    entry.attached = true;
-    try {
-      await this.rawSend(id, "Page.enable", {});
-      await this.rawSend(id, "DOM.enable", {});
-      await this.rawSend(id, "Accessibility.enable", {});
-      await this.rawSend(id, "Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
-      await this.rawSend(id, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }).catch(() => {});
-    } catch (err) {
-      await this.detachDebugger(id);
-      throw err;
-    }
+    if (entry.attachPromise) return await entry.attachPromise;
+    const task = (async () => {
+      if (opts.navigatingToSafeUrl === true) {
+        const cur = String(tab?.url || tab?.pendingUrl || "").trim();
+        if (cur && cur !== "about:blank" && !isAllowedNavigationURL(cur, { allowBlank: true })) {
+          await this.chrome.tabs.update(id, { url: "about:blank" }).catch(() => {});
+        }
+      } else {
+        await this.verifyTabUrl(id, tab, true);
+      }
+      await this.chrome.debugger.attach({ tabId: id }, CDP_VER);
+      entry.attached = true;
+      entry.childSessions.clear();
+      try {
+        await this.rawSend(id, "Page.enable", {});
+        await this.rawSend(id, "DOM.enable", {});
+        await this.rawSend(id, "Accessibility.enable", {});
+        await this.rawSend(id, "Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] });
+        await this.rawSend(id, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+      } catch (e) {
+        await this.detachDebugger(id);
+        throw e;
+      }
+      this.scheduleIdleDetach(id);
+    })();
+    entry.attachPromise = task;
+    try { await task; } finally { if (entry.attachPromise === task) entry.attachPromise = null; }
   }
 
   async detachDebugger(tabId) {
     const id = Number(tabId);
     const entry = this.managedTabs.get(id);
-    if (entry) this.clearIdleTimer(entry);
+    if (entry) { this.clearIdleTimer(entry); entry.childSessions.clear(); }
     if (!entry || !entry.attached) return;
     entry.attached = false;
     await this.chrome.debugger.detach({ tabId: id }).catch(() => {});
   }
 
-  async detachAll() {
-    for (const id of Array.from(this.managedTabs.keys())) await this.detachDebugger(id);
+  async detachAll() { for (const id of [...this.managedTabs.keys()]) await this.detachDebugger(id); }
+
+  validateCDP(entry, method, params, sid) {
+    if (typeof method !== "string" || !ALLOWED_CDP_METHODS.has(method)) throw err("CDP method not allowed.", "CDP_METHOD_NOT_ALLOWED");
+    if (sid !== undefined && (typeof sid !== "string" || !sid || !entry.childSessions.has(sid))) throw err("CDP sessionId not allowed.", "CDP_SESSION_NOT_ALLOWED");
+    if (method === "Page.navigate" && !isAllowedNavigationURL(params?.url, { allowBlank: true })) throw err("Blocked browser URL.", "ssrf_blocked");
+    if (method === "DOM.setFileInputFiles") {
+      const f = params?.files;
+      if (!Array.isArray(f) || f.length < 1 || f.length > 10 || !f.every(isAbsPath)) throw err("Invalid file paths.", "INVALID_CDP_PARAMS");
+    }
   }
 
   async sendCDP(tabId, method, params = {}, sessionId = undefined) {
     const id = Number(tabId);
-    const { entry } = await this.assertManagedTab(id);
-    if (!entry.attached) await this.attachDebugger(id);
+    const { entry, tab } = await this.assertManagedTab(id);
+    this.validateCDP(entry, method, params, sessionId);
+    const isNav = method === "Page.navigate";
+    if (!entry.attached) await this.attachDebugger(id, { navigatingToSafeUrl: isNav });
+    else if (!isNav) await this.verifyTabUrl(id, tab, false);
+    if (sessionId !== undefined && !entry.childSessions.has(sessionId)) throw err("CDP sessionId not allowed.", "CDP_SESSION_NOT_ALLOWED");
     this.clearIdleTimer(entry);
     entry.inFlightCount += 1;
     try {
-      const target = sessionId ? { tabId: id, sessionId } : { tabId: id };
-      return (await this.chrome.debugger.sendCommand(target, method, params || {})) || {};
+      return (await this.chrome.debugger.sendCommand(sessionId ? { tabId: id, sessionId } : { tabId: id }, method, params || {})) || {};
     } finally {
       entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
       this.scheduleIdleDetach(id);
@@ -172,8 +268,7 @@ export class FairyTabManager {
   }
 
   async rawSend(tabId, method, params = {}, sessionId = undefined) {
-    const target = sessionId ? { tabId, sessionId } : { tabId };
-    return (await this.chrome.debugger.sendCommand(target, method, params || {})) || {};
+    return (await this.chrome.debugger.sendCommand(sessionId ? { tabId, sessionId } : { tabId }, method, params || {})) || {};
   }
 
   scheduleIdleDetach(tabId) {
@@ -187,18 +282,14 @@ export class FairyTabManager {
     }, this.idleDetachMs);
   }
 
-  clearIdleTimer(entry) {
-    if (entry?.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; }
-  }
+  clearIdleTimer(entry) { if (entry?.idleTimer) { clearTimeout(entry.idleTimer); entry.idleTimer = null; } }
 
   forgetTab(tabId) {
     const entry = this.managedTabs.get(tabId);
-    if (entry) { this.clearIdleTimer(entry); this.managedTabs.delete(tabId); }
-    if (this.activeTabId === tabId) {
-      const next = this.managedTabs.keys().next();
-      this.activeTabId = next.done ? null : next.value;
-    }
+    if (entry) { this.clearIdleTimer(entry); entry.childSessions.clear(); this.managedTabs.delete(tabId); }
+    if (this.activeTabId === tabId) this.activeTabId = this.managedTabs.keys().next().value ?? null;
     if (this.managedTabs.size === 0) this.fairyGroupId = null;
+    this.persistSessionState();
   }
 
   async detachAndForget(tabId, reason) {
@@ -209,19 +300,57 @@ export class FairyTabManager {
     this.onEvent({ type: "human_takeover", reason, tab_id: String(tabId) });
   }
 
-  async handleTabUpdated(tabId, changeInfo, tab) {
+  async handleTabCreated(tab) {
+    if (!tab || !Number.isInteger(tab.id) || this.managedTabs.has(tab.id)) return;
+    if (!Number.isInteger(tab.openerTabId) || !this.managedTabs.has(tab.openerTabId)) return;
+    const u = String(tab.pendingUrl || tab.url || "").trim();
+    if (u && u !== "about:blank" && !isAllowedNavigationURL(u, { allowBlank: true })) {
+      await this.chrome.tabs.remove(tab.id).catch(() => {});
+      return;
+    }
+    const entry = this.makeEntry(tab.id, u || "about:blank", tab.title || "", true);
+    this.managedTabs.set(tab.id, entry);
+    try {
+      await this.ensureFairyGroup(tab.id);
+      entry.initializing = false;
+      await this.attachDebugger(tab.id);
+      this.persistSessionState();
+      this.emitStatus();
+    } catch {
+      entry.initializing = false;
+      await this.detachDebugger(tab.id);
+      this.forgetTab(tab.id);
+      await this.chrome.tabs.remove(tab.id).catch(() => {});
+    }
+  }
+
+  async handleTabGroupRemoved(group) {
+    if (!group || this.fairyGroupId === null || group.id !== this.fairyGroupId) return;
+    const ids = [...this.managedTabs.keys()];
+    this.fairyGroupId = null;
+    for (const id of ids) await this.detachAndForget(id, "tab_group_removed");
+    if (ids.length === 0) {
+      this.persistSessionState();
+      this.emitStatus();
+      this.onEvent({ type: "human_takeover", reason: "tab_group_removed", tab_id: "" });
+    }
+  }
+
+  async handleTabUpdated(tabId, info, tab) {
     const entry = this.managedTabs.get(tabId);
     if (!entry) return;
-    const none = this.chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1;
-    if (tab && typeof tab.groupId === "number" && this.fairyGroupId !== null && (tab.groupId === none || tab.groupId !== this.fairyGroupId)) {
+    if (!entry.initializing && tab && typeof tab.groupId === "number" && this.fairyGroupId !== null && (tab.groupId === this.noneGroupId || tab.groupId !== this.fairyGroupId)) {
       await this.detachAndForget(tabId, "tab_moved_out_of_group");
       return;
     }
-    if (changeInfo?.url) entry.url = changeInfo.url;
-    if (changeInfo?.title) entry.title = changeInfo.title;
+    if (info?.url) entry.url = info.url;
+    if (info?.title) entry.title = info.title;
   }
 
-  async handleTabDetached(tabId) { if (this.managedTabs.has(tabId)) await this.detachAndForget(tabId, "tab_detached"); }
+  async handleTabDetached(tabId) {
+    const entry = this.managedTabs.get(tabId);
+    if (entry && !entry.initializing) await this.detachAndForget(tabId, "tab_detached");
+  }
 
   async handleTabRemoved(tabId) {
     const entry = this.managedTabs.get(tabId);
@@ -232,56 +361,63 @@ export class FairyTabManager {
     this.onEvent({ type: "tab_closed", tab_id: String(tabId) });
   }
 
-  async handleDebuggerDetached(source, reason) {
-    const id = source?.tabId;
+  async handleDebuggerDetached(src, reason) {
+    const id = src?.tabId;
     const entry = id ? this.managedTabs.get(id) : null;
     if (!entry) return;
     this.clearIdleTimer(entry);
     entry.attached = false;
-    if (reason === "canceled_by_user") {
-      this.onEvent({ type: "human_takeover", reason: "debugger_detached_by_user", tab_id: String(id) });
-    }
+    entry.childSessions.clear();
+    if (reason === "canceled_by_user") this.onEvent({ type: "human_takeover", reason: "debugger_detached_by_user", tab_id: String(id) });
   }
 
-  async handleDebuggerEvent(source, method, params = {}) {
-    const id = source?.tabId;
-    if (!id || !this.managedTabs.has(id)) return;
-    const sid = source.sessionId;
+  async handleDebuggerEvent(src, method, params = {}) {
+    const id = src?.tabId;
+    const entry = id ? this.managedTabs.get(id) : null;
+    if (!id || !entry) return;
+    const sid = src.sessionId;
     if (method === "Page.javascriptDialogOpening") {
-      await this.rawSend(id, "Page.handleJavaScriptDialog", { accept: params.type === "alert" }, sid).catch(() => {});
+      await this.rawSend(id, "Page.handleJavaScriptDialog", { accept: params.type === "alert" || params.type === "beforeunload" }, sid).catch(() => {});
+      return;
+    }
+    if (method === "Target.detachedFromTarget") {
+      if (params.sessionId) entry.childSessions.delete(params.sessionId);
       return;
     }
     if (method === "Target.attachedToTarget") {
-      const childSid = params.sessionId;
-      if (!childSid) return;
+      const csid = params.sessionId;
+      if (!csid) return;
+      entry.childSessions.add(csid);
       try {
-        await this.rawSend(id, "Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }, childSid);
-        if (params.waitingForDebugger === true) {
-          await this.rawSend(id, "Runtime.runIfWaitingForDebugger", {}, childSid).catch(() => {});
+        await this.rawSend(id, "Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Request" }] }, csid);
+        const ttype = params.targetInfo?.type || "";
+        if (!ttype || ttype === "iframe" || ttype === "page") {
+          await this.rawSend(id, "Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, csid);
         }
+        if (params.waitingForDebugger === true) await this.rawSend(id, "Runtime.runIfWaitingForDebugger", {}, csid).catch(() => {});
       } catch {
+        entry.childSessions.delete(csid);
         const tid = params.targetInfo?.targetId;
         if (tid) await this.rawSend(id, "Target.closeTarget", { targetId: tid }).catch(() => {});
       }
       return;
     }
-    if (method === "Fetch.requestPaused") {
-      const requestId = params.requestId;
-      if (!requestId) return;
+    if (method === "Fetch.requestPaused" && params.requestId) {
       const reqUrl = params.request?.url || "";
-      const resourceType = params.resourceType || "";
-      let allowed = isAllowedNavigationURL(reqUrl, { allowBlank: true, isSubresource: resourceType !== "Document" });
-      if (allowed && reqUrl !== "about:blank" && /^https?:/i.test(reqUrl) && typeof this.onFetchCheck === "function") {
-        try {
-          allowed = (await this.onFetchCheck({ tab_id: String(id), url: reqUrl, resource_type: resourceType })) === true;
-        } catch { allowed = false; }
+      const rt = params.resourceType || "";
+      const isSub = Boolean(rt) && rt !== "Document";
+      this.clearIdleTimer(entry);
+      entry.inFlightCount += 1;
+      try {
+        let ok = isAllowedNavigationURL(reqUrl, { allowBlank: true, isSubresource: isSub });
+        if (ok && reqUrl !== "about:blank" && /^https?:/i.test(reqUrl) && typeof this.onFetchCheck === "function") {
+          try { ok = (await this.onFetchCheck({ tab_id: String(id), url: reqUrl, resource_type: rt })) === true; } catch { ok = false; }
+        }
+        await this.rawSend(id, ok ? "Fetch.continueRequest" : "Fetch.failRequest", ok ? { requestId: params.requestId } : { requestId: params.requestId, errorReason: "BlockedByClient" }, sid).catch(() => {});
+      } finally {
+        entry.inFlightCount = Math.max(0, entry.inFlightCount - 1);
+        this.scheduleIdleDetach(id);
       }
-      await this.rawSend(
-        id,
-        allowed ? "Fetch.continueRequest" : "Fetch.failRequest",
-        allowed ? { requestId } : { requestId, errorReason: "BlockedByClient" },
-        sid,
-      ).catch(() => {});
     }
   }
 

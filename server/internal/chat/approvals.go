@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -585,7 +586,7 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 			if callID == "" {
 				callID = "appr_" + claimedRow.OperationID
 			}
-			execTimezone := s.resolveApprovalTimezone(claimedRow.ContinuationStateEnc)
+			execTimezone := s.resolveApprovalTimezone(ctx, userID, claimedRow.ContinuationStateEnc)
 			var execMeta map[string]any
 			if execTimezone != "" {
 				execMeta = map[string]any{"timezone": execTimezone}
@@ -634,7 +635,12 @@ func (s *Service) ApproveToolApprovalWithOptions(ctx context.Context, userID, se
 		if execErr != nil {
 			errMsg = execErr.Error()
 		} else {
-			errMsg = strings.TrimSpace(llmOutput)
+			if clienttools.IsBrowserTool(claimedRow.ToolName) || approvalBrowserResultTagRe.MatchString(llmOutput) {
+				errMsg = strings.TrimSpace(stripBrowserResultTags(resultSummary))
+			}
+			if errMsg == "" {
+				errMsg = strings.TrimSpace(stripBrowserResultTags(llmOutput))
+			}
 			if errMsg == "" {
 				errMsg = httpx.LocaleText(execLocaleCtx, "外部服务执行失败", "External service execution failed")
 			}
@@ -1288,16 +1294,23 @@ func (s *Service) maybeLaunchApprovalResume(
 	return resumeRunID
 }
 
-func (s *Service) resolveApprovalTimezone(continuationStateEnc string) string {
+var approvalBrowserResultTagRe = regexp.MustCompile(`(?i)<\s*/?\s*browser_result\b[^>]*>`)
+
+func stripBrowserResultTags(s string) string {
+	return strings.TrimSpace(approvalBrowserResultTagRe.ReplaceAllString(s, ""))
+}
+
+func (s *Service) resolveApprovalTimezone(ctx context.Context, userID, continuationStateEnc string) string {
+	var snapshotTZ string
 	if strings.TrimSpace(continuationStateEnc) != "" {
 		if plain, err := config.DecryptSecret(s.secretKey, continuationStateEnc); err == nil {
 			var cont approvalContinuation
-			if json.Unmarshal([]byte(plain), &cont) == nil && strings.TrimSpace(cont.Pending.Timezone) != "" {
-				return strings.TrimSpace(cont.Pending.Timezone)
+			if json.Unmarshal([]byte(plain), &cont) == nil {
+				snapshotTZ = strings.TrimSpace(cont.Pending.Timezone)
 			}
 		}
 	}
-	return ""
+	return resolveResumeTimezone(ctx, s.store, userID, snapshotTZ)
 }
 
 func (s *Service) resolveApprovalLocale(ctx context.Context, continuationStateEnc string) string {

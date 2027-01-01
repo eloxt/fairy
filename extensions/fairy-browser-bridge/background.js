@@ -2,298 +2,280 @@
 import { computeAuthResponse, detectBrowserName, parsePairingCode } from "./protocol.js";
 import { FairyTabManager } from "./tab-manager.js";
 
-const STORAGE_PAIRING_KEY = "fairyPairingCode";
-const SESSION_STATUS_KEY = "fairyRelayStatus";
-const KEEPALIVE_ALARM = "fairy-bridge-keepalive";
-const PING_INTERVAL_MS = 20_000;
-const STALE_SILENCE_MS = 60_000;
-const FETCH_CHECK_TIMEOUT_MS = 5_000;
+const PAIRING_KEY = "fairyPairingCode";
+const STATUS_KEY = "fairyRelayStatus";
+const KEEPALIVE = "fairy-bridge-keepalive";
 
-let ws = null;
-let authenticated = false;
-let connecting = false;
-let activePairing = null;
-let reconnectDelayMs = 1_000;
-let reconnectTimer = null;
-let lastHeardAt = 0;
-let pendingFetchSeq = 1;
-const pendingFetchChecks = new Map();
+export function createBridgeRuntime(chromeApi, opts = {}) {
+  const WS = opts.WebSocket || globalThis.WebSocket;
+  const authTimeoutMs = typeof opts.authTimeoutMs === "number" ? opts.authTimeoutMs : 10_000;
+  const fetchTimeoutMs = typeof opts.fetchCheckTimeoutMs === "number" ? opts.fetchCheckTimeoutMs : 5_000;
+  const maxPendingFetch = typeof opts.maxPendingFetchChecks === "number" ? opts.maxPendingFetchChecks : 128;
 
-let currentStatus = {
-  state: "disconnected",
-  managedTabCount: 0,
-  browserName: detectBrowserName(globalThis.navigator?.userAgent || "", globalThis.navigator?.userAgentData?.brands || []),
-  errorKey: "",
-};
-
-const tabManager = new FairyTabManager(chrome, {
-  onEvent: (event) => {
-    if (event.type === "status") updateStatus({ managedTabCount: event.managed_tab_count });
-    if (authenticated) sendWS(event);
-  },
-  onFetchCheck: (payload) => requestDesktopFetchCheck(payload),
-});
-
-function updateStatus(patch) {
-  currentStatus = { ...currentStatus, ...patch };
-  chrome.storage.session.set({ [SESSION_STATUS_KEY]: currentStatus }).catch(() => {});
-  chrome.action.setBadgeText({ text: "" }).catch(() => {});
-}
-
-function sendWS(message) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(message));
-    return true;
-  }
-  return false;
-}
-
-function failAllPendingFetchChecks() {
-  for (const [, p] of pendingFetchChecks) {
-    clearTimeout(p.timer);
-    p.resolve(false);
-  }
-  pendingFetchChecks.clear();
-}
-
-function requestDesktopFetchCheck({ tab_id, url, resource_type }) {
-  if (!authenticated || !ws || ws.readyState !== WebSocket.OPEN) return Promise.resolve(false);
-  const checkId = `fc_${pendingFetchSeq++}`;
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      pendingFetchChecks.delete(checkId);
-      resolve(false);
-    }, FETCH_CHECK_TIMEOUT_MS);
-    pendingFetchChecks.set(checkId, { resolve, timer });
-    if (!sendWS({ type: "fetch_check", check_id: checkId, tab_id, url, resource_type })) {
-      clearTimeout(timer);
-      pendingFetchChecks.delete(checkId);
-      resolve(false);
-    }
-  });
-}
-
-async function loadSavedPairingCode() {
-  try {
-    const stored = await chrome.storage.local.get([STORAGE_PAIRING_KEY]);
-    const raw = stored?.[STORAGE_PAIRING_KEY];
-    return typeof raw === "string" && raw ? parsePairingCode(raw) : null;
-  } catch { return null; }
-}
-
-function clearReconnectTimer() {
-  if (reconnectTimer !== null) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-}
-
-function scheduleReconnect() {
-  clearReconnectTimer();
-  if (!activePairing) return;
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    connectWithCurrentPairing().catch(() => {});
-  }, reconnectDelayMs);
-  reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000);
-}
-
-async function connectWithCurrentPairing() {
-  if (connecting || (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))) return;
-  if (!activePairing) activePairing = await loadSavedPairingCode();
-  if (!activePairing) {
-    updateStatus({ state: "disconnected", errorKey: "" });
-    return;
-  }
-
-  connecting = true;
-  authenticated = false;
-  updateStatus({ state: "connecting", errorKey: "" });
-
-  let socket;
-  try {
-    socket = new WebSocket(activePairing.wsUrl);
-  } catch {
-    connecting = false;
-    updateStatus({ state: "disconnected", errorKey: "errorInvalidCode" });
-    scheduleReconnect();
-    return;
-  }
-
-  ws = socket;
-  const openGuard = setTimeout(() => {
-    if (socket.readyState === WebSocket.CONNECTING) { try { socket.close(); } catch {} }
-  }, 10_000);
-
-  socket.onopen = () => {
-    clearTimeout(openGuard);
-    lastHeardAt = Date.now();
+  let ws = null, authenticated = false, connecting = false, connectGen = 0;
+  let activePairing = null, reconnectDelayMs = 1_000, reconnectTimer = null, lastHeardAt = 0, fetchSeq = 1;
+  const pendingFetch = new Map();
+  let status = {
+    state: "disconnected",
+    managedTabCount: 0,
+    browserName: detectBrowserName(globalThis.navigator?.userAgent || "", globalThis.navigator?.userAgentData?.brands || []),
+    errorKey: "",
   };
 
-  socket.onmessage = async (event) => {
-    lastHeardAt = Date.now();
-    let msg;
-    try { msg = JSON.parse(String(event.data || "")); } catch { return; }
+  const tabManager = new FairyTabManager(chromeApi, {
+    idleDetachMs: opts.idleDetachMs,
+    onEvent: (ev) => {
+      if (ev.type === "status") updateStatus({ managedTabCount: ev.managed_tab_count });
+      if (authenticated) sendWS(ev);
+    },
+    onFetchCheck: (p) => requestDesktopFetchCheck(p),
+  });
 
-    if (msg.type === "auth_challenge") {
-      try {
-        const proof = await computeAuthResponse(activePairing.secretBytes, msg.nonce, chrome.runtime.id);
-        sendWS({
-          type: "auth_response",
-          extension_id: chrome.runtime.id,
-          browser_name: currentStatus.browserName,
-          version: chrome.runtime.getManifest().version || "1.0.0",
-          hmac: proof,
-        });
-      } catch { socket.close(); }
-      return;
+  function updateStatus(patch) {
+    status = { ...status, ...patch };
+    chromeApi.storage?.session?.set?.({ [STATUS_KEY]: status }).catch(() => {});
+    chromeApi.action?.setBadgeText?.({ text: "" }).catch(() => {});
+  }
+
+  function sendWS(msg, sock = ws) {
+    if (sock && sock === ws && sock.readyState === WS.OPEN) { sock.send(JSON.stringify(msg)); return true; }
+    return false;
+  }
+
+  function failPendingFetch() {
+    for (const [, p] of pendingFetch) { clearTimeout(p.timer); p.resolve(false); }
+    pendingFetch.clear();
+  }
+
+  function requestDesktopFetchCheck({ tab_id, url, resource_type }) {
+    if (!authenticated || !ws || ws.readyState !== WS.OPEN || pendingFetch.size >= maxPendingFetch) return Promise.resolve(false);
+    const id = `fc_${fetchSeq++}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { pendingFetch.delete(id); resolve(false); }, fetchTimeoutMs);
+      pendingFetch.set(id, { resolve, timer });
+      if (!sendWS({ type: "fetch_check", check_id: id, tab_id, url, resource_type })) {
+        clearTimeout(timer); pendingFetch.delete(id); resolve(false);
+      }
+    });
+  }
+
+  async function loadPairing() {
+    try {
+      const raw = (await chromeApi.storage.local.get([PAIRING_KEY]))?.[PAIRING_KEY];
+      return typeof raw === "string" && raw ? parsePairingCode(raw) : null;
+    } catch { return null; }
+  }
+
+  function clearReconnect() { if (reconnectTimer !== null) { clearTimeout(reconnectTimer); reconnectTimer = null; } }
+
+  function scheduleReconnect() {
+    clearReconnect();
+    if (!activePairing) return;
+    reconnectTimer = setTimeout(() => { reconnectTimer = null; connectWithCurrentPairing().catch(() => {}); }, reconnectDelayMs);
+    reconnectDelayMs = Math.min(reconnectDelayMs * 2, 15_000);
+  }
+
+  async function connectWithCurrentPairing() {
+    if (connecting || (ws && (ws.readyState === WS.OPEN || ws.readyState === WS.CONNECTING))) return;
+    connecting = true;
+    authenticated = false;
+    const myGen = ++connectGen;
+    if (!activePairing) {
+      const loaded = await loadPairing();
+      if (myGen !== connectGen) return;
+      activePairing = loaded;
     }
+    if (!activePairing) { connecting = false; updateStatus({ state: "disconnected", errorKey: "" }); return; }
 
-    if (msg.type === "auth_ok") {
+    const snap = activePairing;
+    updateStatus({ state: "connecting", errorKey: "" });
+    let sock;
+    try { sock = new WS(snap.wsUrl); } catch {
+      if (myGen !== connectGen) return;
       connecting = false;
-      authenticated = true;
-      reconnectDelayMs = 1_000;
-      updateStatus({ state: "connected", managedTabCount: tabManager.managedTabCount, errorKey: "" });
-      tabManager.emitStatus();
+      updateStatus({ state: "disconnected", errorKey: "errorInvalidCode" });
+      scheduleReconnect();
       return;
     }
+    if (myGen !== connectGen) { try { sock.close(); } catch {} return; }
 
-    if (msg.type === "auth_error") {
+    ws = sock;
+    const guard = setTimeout(() => { if (ws === sock && !authenticated) { try { sock.close(); } catch {} } }, authTimeoutMs);
+
+    sock.onopen = () => { if (ws !== sock) return; lastHeardAt = Date.now(); };
+
+    sock.onmessage = async (ev) => {
+      if (ws !== sock) return;
+      lastHeardAt = Date.now();
+      let msg;
+      try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
+
+      if (msg.type === "auth_challenge") {
+        try {
+          const proof = await computeAuthResponse(snap.secretBytes, msg.nonce, chromeApi.runtime.id);
+          if (ws !== sock || myGen !== connectGen) return;
+          sock.send(JSON.stringify({
+            type: "auth_response",
+            extension_id: chromeApi.runtime.id,
+            browser_name: status.browserName,
+            version: chromeApi.runtime.getManifest?.()?.version || "1.0.0",
+            hmac: proof,
+          }));
+        } catch { if (ws === sock) { try { sock.close(); } catch {} } }
+        return;
+      }
+
+      if (msg.type === "auth_ok") {
+        if (ws !== sock || myGen !== connectGen) return;
+        clearTimeout(guard);
+        connecting = false;
+        authenticated = true;
+        reconnectDelayMs = 1_000;
+        updateStatus({ state: "connected", managedTabCount: tabManager.managedTabCount, errorKey: "" });
+        tabManager.emitStatus();
+        return;
+      }
+
+      if (msg.type === "auth_error") {
+        clearTimeout(guard);
+        if (ws !== sock || myGen !== connectGen) return;
+        connecting = false;
+        authenticated = false;
+        activePairing = null;
+        clearReconnect();
+        failPendingFetch();
+        await chromeApi.storage.local.remove([PAIRING_KEY]).catch(() => {});
+        await tabManager.detachAll().catch(() => {});
+        if (myGen !== connectGen) return;
+        updateStatus({ state: "disconnected", errorKey: "errorAuthFailed" });
+        try { sock.close(); } catch {}
+        return;
+      }
+
+      if (!authenticated) return;
+      if (msg.type === "ping") { sendWS({ type: "pong" }, sock); return; }
+      if (msg.type === "pong") return;
+
+      if (msg.type === "fetch_decision" && msg.check_id) {
+        const p = pendingFetch.get(msg.check_id);
+        if (p) { clearTimeout(p.timer); pendingFetch.delete(msg.check_id); p.resolve(msg.allow === true); }
+        return;
+      }
+
+      if (msg.type === "rpc_request" && msg.id && msg.method) {
+        handleRPC(msg.method, msg.params || {}).then(
+          (result) => sendWS({ type: "rpc_response", id: msg.id, result }, sock),
+          (e) => sendWS({ type: "rpc_response", id: msg.id, error: { code: e?.code || "extension_error", message: e?.message || String(e) } }, sock),
+        );
+      }
+    };
+
+    sock.onclose = () => {
+      clearTimeout(guard);
+      if (ws !== sock) return;
+      ws = null;
       connecting = false;
       authenticated = false;
-      activePairing = null;
-      clearReconnectTimer();
-      await chrome.storage.local.remove([STORAGE_PAIRING_KEY]).catch(() => {});
-      updateStatus({ state: "disconnected", errorKey: "errorAuthFailed" });
-      try { socket.close(); } catch {}
-      return;
-    }
+      failPendingFetch();
+      tabManager.detachAll().catch(() => {});
+      updateStatus({ state: "disconnected" });
+      if (activePairing && myGen === connectGen) scheduleReconnect();
+    };
+    sock.onerror = () => {};
+  }
 
-    if (!authenticated) return;
-    if (msg.type === "ping") { sendWS({ type: "pong" }); return; }
-    if (msg.type === "pong") return;
-
-    if (msg.type === "fetch_decision" && msg.check_id) {
-      const pending = pendingFetchChecks.get(msg.check_id);
-      if (pending) {
-        clearTimeout(pending.timer);
-        pendingFetchChecks.delete(msg.check_id);
-        pending.resolve(msg.allow === true);
-      }
-      return;
-    }
-
-    if (msg.type === "rpc_request" && msg.id && msg.method) {
-      handleRPC(msg.method, msg.params || {}).then(
-        (result) => sendWS({ type: "rpc_response", id: msg.id, result }),
-        (err) => sendWS({
-          type: "rpc_response",
-          id: msg.id,
-          error: { code: err?.code || "extension_error", message: err?.message || String(err) },
-        }),
-      );
-    }
-  };
-
-  socket.onclose = () => {
-    clearTimeout(openGuard);
-    if (ws !== socket) return;
-    ws = null;
+  async function disconnectAndClearCredentials() {
+    clearReconnect();
+    connectGen += 1;
+    activePairing = null;
     connecting = false;
     authenticated = false;
-    failAllPendingFetchChecks();
-    updateStatus({ state: "disconnected" });
-    if (activePairing) scheduleReconnect();
-  };
-  socket.onerror = () => {};
-}
-
-async function disconnectAndClearCredentials() {
-  clearReconnectTimer();
-  activePairing = null;
-  connecting = false;
-  authenticated = false;
-  failAllPendingFetchChecks();
-  await chrome.storage.local.remove([STORAGE_PAIRING_KEY]).catch(() => {});
-  await tabManager.detachAll().catch(() => {});
-  const old = ws;
-  ws = null;
-  if (old) { try { old.close(); } catch {} }
-  updateStatus({ state: "disconnected", managedTabCount: tabManager.managedTabCount, errorKey: "" });
-}
-
-async function handleRPC(method, params) {
-  switch (method) {
-    case "tabs.list": return await tabManager.listManagedTabs();
-    case "tabs.create": return await tabManager.createManagedTab(params.url || "about:blank", { active: params.active === true });
-    case "tabs.activate": return await tabManager.activateManagedTab(params.tab_id);
-    case "tabs.close": return await tabManager.closeManagedTab(params.tab_id);
-    case "cdp.send": return await tabManager.sendCDP(params.tab_id, params.method, params.params || {}, params.session_id);
-    case "session.shutdown": await tabManager.detachAll(); return { ok: true };
-    default: throw Object.assign(new Error(`Unsupported method: ${method}`), { code: "unsupported_method" });
+    failPendingFetch();
+    await chromeApi.storage.local.remove([PAIRING_KEY]).catch(() => {});
+    await tabManager.detachAll().catch(() => {});
+    const old = ws;
+    ws = null;
+    if (old) { try { old.close(); } catch {} }
+    updateStatus({ state: "disconnected", managedTabCount: tabManager.managedTabCount, errorKey: "" });
   }
+
+  async function handleRPC(method, params) {
+    switch (method) {
+      case "tabs.list": return await tabManager.listManagedTabs();
+      case "tabs.create": return await tabManager.createManagedTab(params.url || "about:blank", { active: params.active === true });
+      case "tabs.activate": return await tabManager.activateManagedTab(params.tab_id);
+      case "tabs.close": return await tabManager.closeManagedTab(params.tab_id);
+      case "cdp.send": return await tabManager.sendCDP(params.tab_id, params.method, params.params || {}, params.session_id);
+      case "session.shutdown": await tabManager.detachAll(); return { ok: true };
+      default: throw Object.assign(new Error(`Unsupported method: ${method}`), { code: "unsupported_method" });
+    }
+  }
+
+  async function handleRuntimeMessage(msg) {
+    if (!msg || typeof msg.type !== "string") return { ok: false };
+    if (msg.type === "get_status") return { ok: true, status };
+    if (msg.type === "connect") {
+      let parsed;
+      try { parsed = parsePairingCode(msg.code || ""); } catch {
+        updateStatus({ errorKey: "errorInvalidCode" });
+        return { ok: false, errorKey: "errorInvalidCode", status };
+      }
+      clearReconnect();
+      connectGen += 1;
+      const prev = ws;
+      ws = null; authenticated = false; connecting = false;
+      failPendingFetch();
+      if (prev) { try { prev.close(); } catch {} }
+      activePairing = parsed;
+      reconnectDelayMs = 1_000;
+      await chromeApi.storage.local.set({ [PAIRING_KEY]: String(msg.code).trim() }).catch(() => {});
+      connectWithCurrentPairing().catch(() => {});
+      return { ok: true, status };
+    }
+    if (msg.type === "disconnect") { await disconnectAndClearCredentials(); return { ok: true, status }; }
+    if (msg.type === "take_over") {
+      if (authenticated) sendWS({ type: "human_takeover", reason: "user_popup_takeover", tab_id: tabManager.activeTabId ? String(tabManager.activeTabId) : "" });
+      await tabManager.detachAll().catch(() => {});
+      return { ok: true, status };
+    }
+    return { ok: false };
+  }
+
+  let pingTimer = null;
+  function installListeners() {
+    chromeApi.tabs?.onCreated?.addListener((t) => { tabManager.handleTabCreated(t).catch(() => {}); });
+    chromeApi.tabs?.onUpdated?.addListener((id, info, t) => { tabManager.handleTabUpdated(id, info, t).catch(() => {}); });
+    chromeApi.tabs?.onDetached?.addListener((id) => { tabManager.handleTabDetached(id).catch(() => {}); });
+    chromeApi.tabs?.onRemoved?.addListener((id) => { tabManager.handleTabRemoved(id).catch(() => {}); });
+    chromeApi.tabGroups?.onRemoved?.addListener((g) => { tabManager.handleTabGroupRemoved(g).catch(() => {}); });
+    chromeApi.debugger?.onDetach?.addListener((s, r) => { tabManager.handleDebuggerDetached(s, r).catch(() => {}); });
+    chromeApi.debugger?.onEvent?.addListener((s, m, p) => { tabManager.handleDebuggerEvent(s, m, p).catch(() => {}); });
+    if (opts.enableTimers !== false) {
+      pingTimer = setInterval(() => {
+        if (!ws || ws.readyState !== WS.OPEN || !authenticated) return;
+        if (Date.now() - lastHeardAt > 60_000) { try { ws.close(); } catch {} return; }
+        sendWS({ type: "ping" });
+      }, 20_000);
+      chromeApi.alarms?.create?.(KEEPALIVE, { periodInMinutes: 0.5 });
+      chromeApi.alarms?.onAlarm?.addListener((a) => { if (a?.name === KEEPALIVE) connectWithCurrentPairing().catch(() => {}); });
+    }
+    chromeApi.runtime?.onStartup?.addListener(() => { start().catch(() => {}); });
+    chromeApi.runtime?.onInstalled?.addListener(() => { start().catch(() => {}); });
+    chromeApi.runtime?.onMessage?.addListener((m, _s, send) => { handleRuntimeMessage(m).then(send, () => send({ ok: false })); return true; });
+  }
+
+  async function start() { await tabManager.restoreSessionState(); await connectWithCurrentPairing(); }
+  function dispose() { clearReconnect(); if (pingTimer) { clearInterval(pingTimer); pingTimer = null; } failPendingFetch(); }
+
+  return {
+    tabManager, connectWithCurrentPairing, disconnectAndClearCredentials, handleRPC,
+    handleRuntimeMessage, requestDesktopFetchCheck, installListeners, start, dispose,
+    getState: () => ({ ws, authenticated, connecting, connectGen, currentStatus: status, pendingFetchCount: pendingFetch.size }),
+  };
 }
 
-chrome.tabs.onUpdated.addListener((id, info, tab) => { tabManager.handleTabUpdated(id, info, tab).catch(() => {}); });
-chrome.tabs.onDetached.addListener((id) => { tabManager.handleTabDetached(id).catch(() => {}); });
-chrome.tabs.onRemoved.addListener((id) => { tabManager.handleTabRemoved(id).catch(() => {}); });
-chrome.debugger.onDetach.addListener((src, reason) => { tabManager.handleDebuggerDetached(src, reason).catch(() => {}); });
-chrome.debugger.onEvent.addListener((src, method, params) => { tabManager.handleDebuggerEvent(src, method, params).catch(() => {}); });
-
-setInterval(() => {
-  if (!ws || ws.readyState !== WebSocket.OPEN || !authenticated) return;
-  if (Date.now() - lastHeardAt > STALE_SILENCE_MS) { try { ws.close(); } catch {} return; }
-  sendWS({ type: "ping" });
-}, PING_INTERVAL_MS);
-
-chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 0.5 });
-chrome.alarms.onAlarm.addListener((a) => { if (a?.name === KEEPALIVE_ALARM) connectWithCurrentPairing().catch(() => {}); });
-chrome.runtime.onStartup.addListener(() => { connectWithCurrentPairing().catch(() => {}); });
-chrome.runtime.onInstalled.addListener(() => { connectWithCurrentPairing().catch(() => {}); });
-
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  (async () => {
-    if (!msg || typeof msg.type !== "string") { sendResponse({ ok: false }); return; }
-    switch (msg.type) {
-      case "get_status":
-        sendResponse({ ok: true, status: currentStatus });
-        return;
-      case "connect": {
-        let parsed;
-        try { parsed = parsePairingCode(msg.code || ""); } catch {
-          updateStatus({ errorKey: "errorInvalidCode" });
-          sendResponse({ ok: false, errorKey: "errorInvalidCode", status: currentStatus });
-          return;
-        }
-        clearReconnectTimer();
-        const prev = ws;
-        ws = null;
-        authenticated = false;
-        connecting = false;
-        if (prev) { try { prev.close(); } catch {} }
-        activePairing = parsed;
-        reconnectDelayMs = 1_000;
-        await chrome.storage.local.set({ [STORAGE_PAIRING_KEY]: String(msg.code).trim() }).catch(() => {});
-        connectWithCurrentPairing().catch(() => {});
-        sendResponse({ ok: true, status: currentStatus });
-        return;
-      }
-      case "disconnect":
-        await disconnectAndClearCredentials();
-        sendResponse({ ok: true, status: currentStatus });
-        return;
-      case "take_over":
-        if (authenticated) {
-          sendWS({ type: "human_takeover", reason: "user_popup_takeover", tab_id: tabManager.activeTabId ? String(tabManager.activeTabId) : "" });
-        }
-        await tabManager.detachAll().catch(() => {});
-        sendResponse({ ok: true, status: currentStatus });
-        return;
-      default:
-        sendResponse({ ok: false });
-    }
-  })().catch(() => sendResponse({ ok: false }));
-  return true;
-});
-
-connectWithCurrentPairing().catch(() => {});
+if (typeof globalThis.chrome !== "undefined" && globalThis.chrome?.runtime?.id && !globalThis.__FAIRY_BRIDGE_TEST__) {
+  const rt = createBridgeRuntime(globalThis.chrome);
+  rt.installListeners();
+  rt.start().catch(() => {});
+}

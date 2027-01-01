@@ -285,15 +285,19 @@ public final class ClientToolsCoordinator {
             self?.handleBrowserRuntimeStatusChanged(nextStatus)
         }
         self.mv3RelayStateObserverID = resolvedMV3Relay.addStateObserver { [weak self] _ in
-            guard let self else { return }
-            self.handlePermissionsConfigChanged(self.permissionsStore.config)
+            self?.handleMV3RelayStateChanged()
         }
-        resolvedMV3Relay.onHumanTakeover = { [weak self] _, _ in
+        let relayBackend = self.mv3RelayBackend
+        resolvedMV3Relay.onHumanTakeover = { [weak self] reason, tabID in
             Task { @MainActor [weak self] in
+                if reason == "tab_group_removed" {
+                    await relayBackend.handleTabGroupRemoved()
+                } else if (reason == "tab_moved_out_of_group" || reason == "tab_detached"), !tabID.isEmpty {
+                    await relayBackend.handleTabClosed(tabID: tabID)
+                }
                 await self?.triggerHumanBrowserTakeOver()
             }
         }
-        let relayBackend = self.mv3RelayBackend
         resolvedMV3Relay.onTabClosed = { tabID in
             Task {
                 await relayBackend.handleTabClosed(tabID: tabID)
@@ -707,6 +711,33 @@ public final class ClientToolsCoordinator {
         }
 
         if browserRevoked || browserModeChanged {
+            Task { @MainActor [weak self] in
+                await self?.stopRunningBrowserSession()
+            }
+        }
+
+        let instID = instanceIDLock.withLock { $0 }
+        let manifest = buildCapabilities(instanceID: instID, policy: policy)
+        latestCapabilities = manifest
+
+        capabilitiesPushRevision &+= 1
+        scheduleCoalescedCapabilitiesPush()
+    }
+
+    private func handleMV3RelayStateChanged() {
+        let nextConfig = permissionsStore.config
+        let browserStatus = browserStatusLock.withLock { $0 }
+        let policy = LocalToolsRuntimePolicy(
+            permissionsConfig: nextConfig,
+            browserStatus: browserStatus,
+            isExtensionConnected: mv3RelayController.isConnected
+        ).normalizedWithoutEscalation()
+        policyLock.withLock { $0 = policy }
+
+        let browserRevoked = lastAppliedAllowBrowserAutomation && !policy.allowBrowserAutomation
+        lastAppliedAllowBrowserAutomation = policy.allowBrowserAutomation
+
+        if browserRevoked {
             Task { @MainActor [weak self] in
                 await self?.stopRunningBrowserSession()
             }

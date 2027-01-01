@@ -1,5 +1,6 @@
 import FairyCore
 import Foundation
+import os
 
 // MARK: - NUL-Delimited CDP Pipe Framing
 
@@ -180,6 +181,12 @@ public actor CDPPipeConnection {
     public typealias EventHandler = @Sendable (CDPEvent) async -> Void
     public static let defaultMaxConcurrentEventTasks = 32
     public static let defaultMaxPendingEventTasks = 256
+    private static let logger = Logger(subsystem: "com.eloxt.fairy.mac", category: "CDPPipeConnection")
+    private static let criticalEventMethods: Set<String> = [
+        "Page.javascriptDialogOpening",
+        "Fetch.requestPaused",
+        "Target.attachedToTarget",
+    ]
 
     private let transport: any CDPByteTransport
     private var nextID: Int = 1
@@ -187,7 +194,10 @@ public actor CDPPipeConnection {
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private var eventHandlers: [UUID: EventHandler] = [:]
     private var activeEventTasks: [UUID: Task<Void, Never>] = [:]
+    private var pendingCriticalEventOperations: [@Sendable () async -> Void] = []
     private var pendingEventOperations: [@Sendable () async -> Void] = []
+    private var droppedEventCountSinceLastLog: Int = 0
+    private var lastDropLogTime: Date = .distantPast
     private var readLoopTask: Task<Void, Never>?
     private let autoDismissDialogs: Bool
     private let maxConcurrentEventTasks: Int
@@ -210,7 +220,7 @@ public actor CDPPipeConnection {
     }
 
     internal var pendingEventTaskCountForTesting: Int {
-        pendingEventOperations.count
+        pendingCriticalEventOperations.count + pendingEventOperations.count
     }
 
     /// Starts the background reader loop for NUL-framed JSON responses and events.
@@ -318,6 +328,7 @@ public actor CDPPipeConnection {
 
         let spawned = activeEventTasks
         activeEventTasks.removeAll()
+        pendingCriticalEventOperations.removeAll()
         pendingEventOperations.removeAll()
         for (_, eventTask) in spawned {
             eventTask.cancel()
@@ -374,6 +385,7 @@ public actor CDPPipeConnection {
 
         let spawned = activeEventTasks
         activeEventTasks.removeAll()
+        pendingCriticalEventOperations.removeAll()
         pendingEventOperations.removeAll()
         for (_, eventTask) in spawned {
             eventTask.cancel()
@@ -418,10 +430,12 @@ public actor CDPPipeConnection {
             let params = dict["params"] ?? .object([:])
             let event = CDPEvent(method: method, sessionId: sessionId, params: params)
 
+            let isCritical = Self.criticalEventMethods.contains(method)
+
             if autoDismissDialogs && method == "Page.javascriptDialogOpening" {
                 let dialogType = params["type"]?.stringValue ?? "alert"
-                let accept = (dialogType == "alert")
-                spawnTrackedEventTask { [weak self] in
+                let accept = (dialogType == "alert" || dialogType == "beforeunload")
+                spawnTrackedEventTask(isCritical: true) { [weak self] in
                     _ = try? await self?.send(
                         method: "Page.handleJavaScriptDialog",
                         params: ["accept": .bool(accept)],
@@ -436,22 +450,45 @@ public actor CDPPipeConnection {
                 // Dispatch event handlers asynchronously so handlers can safely invoke CDP commands
                 // (e.g., Fetch.continueRequest / Fetch.failRequest) without deadlocking runReadLoop,
                 // while tracking every spawned Task so close() cancels all in-flight handlers cleanly.
-                spawnTrackedEventTask {
+                spawnTrackedEventTask(isCritical: isCritical) {
                     await handler(event)
                 }
             }
         }
     }
 
-    private func spawnTrackedEventTask(_ operation: @escaping @Sendable () async -> Void) {
+    private func spawnTrackedEventTask(
+        isCritical: Bool = false,
+        _ operation: @escaping @Sendable () async -> Void
+    ) {
         guard !isClosed else { return }
         if activeEventTasks.count < maxConcurrentEventTasks {
             launchTrackedEventTask(operation)
             return
         }
-        // Bounded FIFO queue protects memory under event storms while allowing active tasks to finish.
+        if isCritical {
+            if pendingCriticalEventOperations.count < maxPendingEventTasks {
+                pendingCriticalEventOperations.append(operation)
+                return
+            }
+            if !pendingEventOperations.isEmpty {
+                pendingEventOperations.removeFirst()
+                pendingCriticalEventOperations.append(operation)
+                return
+            }
+        }
+        // Bounded FIFO queue protects memory under event storms while preserving critical events.
         if pendingEventOperations.count < maxPendingEventTasks {
             pendingEventOperations.append(operation)
+        } else {
+            droppedEventCountSinceLastLog += 1
+            let now = Date()
+            if now.timeIntervalSince(lastDropLogTime) >= 5.0 {
+                let dropped = droppedEventCountSinceLastLog
+                droppedEventCountSinceLastLog = 0
+                lastDropLogTime = now
+                Self.logger.warning("CDPPipeConnection event queue full; dropped \(dropped, privacy: .public) non-critical events")
+            }
         }
     }
 
@@ -471,12 +508,20 @@ public actor CDPPipeConnection {
     private func removeTrackedEventTask(id: UUID) {
         activeEventTasks.removeValue(forKey: id)
         guard !isClosed else {
+            pendingCriticalEventOperations.removeAll()
             pendingEventOperations.removeAll()
             return
         }
-        while activeEventTasks.count < maxConcurrentEventTasks && !pendingEventOperations.isEmpty {
-            let nextOperation = pendingEventOperations.removeFirst()
-            launchTrackedEventTask(nextOperation)
+        while activeEventTasks.count < maxConcurrentEventTasks {
+            if !pendingCriticalEventOperations.isEmpty {
+                let nextCritical = pendingCriticalEventOperations.removeFirst()
+                launchTrackedEventTask(nextCritical)
+            } else if !pendingEventOperations.isEmpty {
+                let nextOperation = pendingEventOperations.removeFirst()
+                launchTrackedEventTask(nextOperation)
+            } else {
+                break
+            }
         }
     }
 

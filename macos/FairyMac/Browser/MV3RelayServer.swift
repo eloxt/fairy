@@ -24,7 +24,6 @@ public enum MV3PairingCodeCodec {
         if status == errSecSuccess {
             return bytes
         }
-        // Fallback using CryptoKit SymmetricKey if SecRandomCopyBytes ever fails unexpectedly.
         let key = SymmetricKey(size: SymmetricKeySize(bitCount: count * 8))
         return key.withUnsafeBytes { Data($0) }
     }
@@ -51,7 +50,10 @@ public enum MV3PairingCodeCodec {
         let trimmed = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix(prefix) else { return nil }
         let body = String(trimmed.dropFirst(prefix.count))
-        guard let decoded = base64URLDecode(body), decoded.count == rawPayloadByteLength else {
+        guard body.count == 46,
+              let decoded = base64URLDecode(body),
+              decoded.count == rawPayloadByteLength
+        else {
             return nil
         }
         let port = (UInt16(decoded[0]) << 8) | UInt16(decoded[1])
@@ -195,30 +197,130 @@ public protocol MV3RelayTransport: Sendable {
     nonisolated func stopSynchronously()
 }
 
+// MARK: - Reference-Counted POSIX Socket Descriptor (Zero Use-After-Close / FD-Reuse Races)
+
+/// Guarantees a POSIX file descriptor is closed strictly once after every active reader/writer/acceptor
+/// releases its borrow, while allowing any external thread to wake blocked I/O via `Darwin.shutdown`.
+final class OwnedSocketFD: @unchecked Sendable {
+    private struct State {
+        var fd: Int32
+        var isShuttingDown: Bool = false
+        var activeUsers: Int = 0
+        var closed: Bool = false
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    init(fd: Int32) {
+        self.lock = OSAllocatedUnfairLock(initialState: State(fd: fd))
+    }
+
+    deinit {
+        requestShutdown()
+    }
+
+    var isOpen: Bool {
+        lock.withLock { $0.fd >= 0 && !$0.isShuttingDown && !$0.closed }
+    }
+
+    var isShuttingDown: Bool {
+        lock.withLock { $0.isShuttingDown || $0.closed }
+    }
+
+    /// Borrows the FD for an active syscall (`accept`, `poll`, `recv`, `send`). Returns `nil` if shutting down.
+    func acquire() -> Int32? {
+        lock.withLock { state in
+            guard state.fd >= 0, !state.isShuttingDown, !state.closed else {
+                return nil
+            }
+            state.activeUsers += 1
+            return state.fd
+        }
+    }
+
+    /// Releases a previously acquired borrow and closes the FD once if shutdown was requested and activeUsers reaches 0.
+    func release() {
+        let fdToClose: Int32 = lock.withLock { state in
+            state.activeUsers = max(0, state.activeUsers - 1)
+            if state.isShuttingDown && state.activeUsers == 0 && !state.closed && state.fd >= 0 {
+                let fd = state.fd
+                state.fd = -1
+                state.closed = true
+                return fd
+            }
+            return -1
+        }
+        if fdToClose >= 0 {
+            _ = Darwin.close(fdToClose)
+        }
+    }
+
+    /// Wakes any blocked I/O immediately via `Darwin.shutdown(fd, SHUT_RDWR)` and defers `Darwin.close`
+    /// until all active borrows drain to zero.
+    func requestShutdown() {
+        let (fdToShutdown, fdToClose): (Int32, Int32) = lock.withLock { state in
+            state.isShuttingDown = true
+            let shutdownTarget = (state.fd >= 0 && !state.closed) ? state.fd : -1
+            if state.activeUsers == 0 && !state.closed && state.fd >= 0 {
+                let fd = state.fd
+                state.fd = -1
+                state.closed = true
+                return (shutdownTarget, fd)
+            }
+            return (shutdownTarget, -1)
+        }
+        if fdToShutdown >= 0 {
+            _ = Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        }
+        if fdToClose >= 0 {
+            _ = Darwin.close(fdToClose)
+        }
+    }
+
+    static func configureSendTimeout(fd: Int32, milliseconds: Int) {
+        let clampedMs = max(50, milliseconds)
+        var tv = timeval(
+            tv_sec: clampedMs / 1000,
+            tv_usec: __darwin_suseconds_t((clampedMs % 1000) * 1000)
+        )
+        _ = withUnsafePointer(to: &tv) { ptr in
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }
+    }
+}
+
 // MARK: - Thread-Safe POSIX Socket Connection Handle
 
-/// Encapsulates a single accepted client socket with serialized RFC 6455 frame writes
-/// and safe idempotent close so reads/writes/teardown never race on file descriptors.
+/// Encapsulates a single accepted client socket with serialized RFC 6455 frame writes,
+/// bounded `SO_SNDTIMEO`, and reference-counted teardown so reads/writes/teardown never race on FDs.
 final class MV3RelayClientConnection: @unchecked Sendable {
+    static let defaultSendTimeoutMs = 2_000
+    static let closeSendTimeoutMs = 250
+    private static let closeDispatchQueue = DispatchQueue(
+        label: "com.eloxt.fairy.mv3relay.close",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
     let id = UUID()
     let extensionID: String
-    private let fdLock = OSAllocatedUnfairLock<Int32>(initialState: -1)
+    let socket: OwnedSocketFD
     private let writeLock = NSLock()
 
-    init(fd: Int32, extensionID: String) {
+    init(socket: OwnedSocketFD, extensionID: String) {
+        self.socket = socket
         self.extensionID = extensionID
-        self.fdLock.withLock { $0 = fd }
     }
 
-    var fileDescriptor: Int32 {
-        fdLock.withLock { $0 }
+    var isOpen: Bool {
+        socket.isOpen
     }
 
-    func sendTextJSON(_ dict: [String: JSONValue]) -> Bool {
+    func sendTextJSON(_ dict: [String: JSONValue], sendTimeoutMs: Int? = nil) -> Bool {
         guard let payload = try? FairyJSON.encoder.encode(JSONValue.object(dict)) else {
             return false
         }
-        return sendFrame(opcode: 0x1, payload: payload)
+        return sendFrame(opcode: 0x1, payload: payload, sendTimeoutMs: sendTimeoutMs)
     }
 
     func sendPong(_ payload: Data) -> Bool {
@@ -226,19 +328,43 @@ final class MV3RelayClientConnection: @unchecked Sendable {
         return sendFrame(opcode: 0xA, payload: Data(capped))
     }
 
-    func sendClose(code: UInt16 = 1000) {
+    func sendClose(code: UInt16 = 1000, sendTimeoutMs: Int = closeSendTimeoutMs) {
         var body = Data(capacity: 2)
         body.append(UInt8((code >> 8) & 0xFF))
         body.append(UInt8(code & 0xFF))
-        _ = sendFrame(opcode: 0x8, payload: body)
+        _ = sendFrame(opcode: 0x8, payload: body, sendTimeoutMs: sendTimeoutMs)
     }
 
-    func sendFrame(opcode: UInt8, payload: Data) -> Bool {
+    /// Non-blocking close helper: sends optional revoked frame + RFC 6455 Close with a short 250ms timeout
+    /// on a background queue, then shuts down the socket so callers/actors are never stalled by slow peers.
+    func closeAsynchronously(sendRevokedAuthError: Bool = false, code: UInt16 = 1000) {
+        Self.closeDispatchQueue.async { [self] in
+            if sendRevokedAuthError {
+                _ = self.sendTextJSON(
+                    ["type": .string("auth_error"), "code": .string("disconnected_by_user")],
+                    sendTimeoutMs: Self.closeSendTimeoutMs
+                )
+            }
+            self.sendClose(code: code, sendTimeoutMs: Self.closeSendTimeoutMs)
+            self.socket.requestShutdown()
+        }
+    }
+
+    func sendFrame(opcode: UInt8, payload: Data, sendTimeoutMs: Int? = nil) -> Bool {
         writeLock.lock()
         defer { writeLock.unlock() }
 
-        let fd = fdLock.withLock { $0 }
-        guard fd >= 0 else { return false }
+        guard let fd = socket.acquire() else { return false }
+        defer { socket.release() }
+
+        if let sendTimeoutMs {
+            OwnedSocketFD.configureSendTimeout(fd: fd, milliseconds: sendTimeoutMs)
+        }
+        defer {
+            if sendTimeoutMs != nil {
+                OwnedSocketFD.configureSendTimeout(fd: fd, milliseconds: Self.defaultSendTimeoutMs)
+            }
+        }
 
         var header = Data()
         header.append(0x80 | (opcode & 0x0F)) // FIN = 1
@@ -260,19 +386,15 @@ final class MV3RelayClientConnection: @unchecked Sendable {
         var frame = Data(capacity: header.count + payload.count)
         frame.append(header)
         frame.append(payload)
-        return Self.writeAll(fd: fd, data: frame)
+        let ok = Self.writeAll(fd: fd, data: frame)
+        if !ok {
+            socket.requestShutdown()
+        }
+        return ok
     }
 
     func close() {
-        let fd = fdLock.withLock { current -> Int32 in
-            let prev = current
-            current = -1
-            return prev
-        }
-        if fd >= 0 {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            _ = Darwin.close(fd)
-        }
+        socket.requestShutdown()
     }
 
     static func writeAll(fd: Int32, data: Data) -> Bool {
@@ -290,6 +412,7 @@ final class MV3RelayClientConnection: @unchecked Sendable {
                 } else if n < 0 && errno == EINTR {
                     continue
                 } else {
+                    // Includes EAGAIN / EWOULDBLOCK on SO_SNDTIMEO expiration: fail fast and recycle.
                     return false
                 }
             }
@@ -304,24 +427,29 @@ final class MV3RelayClientConnection: @unchecked Sendable {
 /// - Binds strictly to `127.0.0.1:0` (`INADDR_LOOPBACK` + `FD_CLOEXEC`).
 /// - Generates a fresh 256-bit random pairing secret on start & refresh.
 /// - Enforces 3-layer fail-closed auth:
-///   1. HTTP `Host` strictly equals `127.0.0.1:<listeningPort>` (anti-DNS-rebinding).
-///   2. HTTP `Origin` strictly matches `^chrome-extension://[a-p]{32}$` (anti-CSRF; 403 before upgrade, zero CORS).
-///   3. Post-upgrade 256-bit random `nonce` challenge with 5s timeout and constant-time `HMAC-SHA256(secret, nonce|extension_id)`,
-///      locking the pairing secret to the authenticated `extension_id` until refresh/disconnect.
-/// - Enforces a strict `2 MiB` frame/message payload ceiling.
+///   1. Strict HTTP/1.1 upgrade parsing & `Host == 127.0.0.1:<listeningPort>` (anti-DNS-rebinding).
+///   2. Strict `Origin` match `^chrome-extension://[a-p]{32}$` (anti-CSRF; 403 before upgrade, zero CORS).
+///   3. Post-upgrade 256-bit random `nonce` challenge with strict wall-clock deadline, no fragmentation,
+///      16 KiB pre-auth frame cap, max 8 concurrent pre-auth connections, and constant-time
+///      `HMAC-SHA256(secret, nonce|extension_id)`, locking the secret to `extension_id` until refresh/disconnect.
+/// - Reference-counted POSIX FD ownership (`OwnedSocketFD`) + 2s `SO_SNDTIMEO` (zero FD races / actor stalls).
 public actor MV3RelayServer: MV3RelayTransport {
     public static let maxFramePayloadBytes = 2 * 1024 * 1024 // 2 MiB
+    public static let maxPreAuthPayloadBytes = 16 * 1024     // 16 KiB
     public static let maxHTTPHeaderBytes = 16 * 1024         // 16 KiB
+    public static let maxInFlightPreAuthConnections = 8
     public static let defaultAuthTimeoutSeconds: TimeInterval = 5.0
     public static let maxConcurrentFetchChecks = 16
+    public static let maxPendingFetchChecks = 256
 
     public typealias FetchCheckHandler = @Sendable (_ url: String, _ resourceType: String) async -> Bool
     public typealias EventHandler = @Sendable (MV3RelayEvent) -> Void
 
     private let authTimeoutSeconds: TimeInterval
     private let fetchCheckHandler: FetchCheckHandler
-    private let listenFDLock = OSAllocatedUnfairLock<Int32>(initialState: -1)
+    private let listenSocketLock = OSAllocatedUnfairLock<OwnedSocketFD?>(initialState: nil)
     private let activeClientLock = OSAllocatedUnfairLock<MV3RelayClientConnection?>(initialState: nil)
+    private let preAuthSocketsLock = OSAllocatedUnfairLock<[UUID: OwnedSocketFD]>(initialState: [:])
     private let runningFlagLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     private var listeningPort: UInt16 = 0
@@ -352,8 +480,20 @@ public actor MV3RelayServer: MV3RelayTransport {
         if trimmed == "about:blank" {
             return true
         }
-        if (trimmed.hasPrefix("data:") || trimmed.hasPrefix("blob:")) && resourceType != "Document" {
+        let isSubresource = !resourceType.isEmpty && resourceType != "Document"
+        if trimmed.lowercased().hasPrefix("data:") && isSubresource {
             return true
+        }
+        if trimmed.lowercased().hasPrefix("blob:") {
+            guard isSubresource else { return false }
+            let inner = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !inner.isEmpty else { return false }
+            do {
+                _ = try await BrowserSSRFGuard.validateURLStringAsync(inner, resolveDNS: true)
+                return true
+            } catch {
+                return false
+            }
         }
         do {
             _ = try await BrowserSSRFGuard.validateURLStringAsync(trimmed, resolveDNS: true)
@@ -369,10 +509,14 @@ public actor MV3RelayServer: MV3RelayTransport {
 
     public var port: UInt16 { listeningPort }
     public var pairingCode: String { currentPairingCode }
-    public var isRunning: Bool { listeningPort > 0 && listenFDLock.withLock { $0 >= 0 } }
+    public var isRunning: Bool { listeningPort > 0 && listenSocketLock.withLock { $0?.isOpen == true } }
     public var isClientConnected: Bool { activeClient != nil }
     public var connectedBrowserName: String { activeBrowserName }
     public var connectedExtensionID: String { activeExtensionID }
+
+    internal var inFlightPreAuthCountForTesting: Int {
+        preAuthSocketsLock.withLock { $0.count }
+    }
 
     /// Starts the loopback listener on `127.0.0.1:0` (idempotent if already running) and returns the pairing code.
     @discardableResult
@@ -432,23 +576,25 @@ public actor MV3RelayServer: MV3RelayTransport {
             throw MV3RelayError.socketError("listen() failed with errno \(err)")
         }
 
+        let listenSocket = OwnedSocketFD(fd: fd)
         let secret = MV3PairingCodeCodec.generateSecret()
         self.listeningPort = assignedPort
         self.currentSecret = secret
         self.currentPairingCode = MV3PairingCodeCodec.encode(port: assignedPort, secret: secret)
         self.lockedExtensionID = nil
-        self.listenFDLock.withLock { $0 = fd }
+        self.listenSocketLock.withLock { $0 = listenSocket }
         self.runningFlagLock.withLock { $0 = true }
 
-        startAcceptLoop(listenFD: fd, port: assignedPort)
+        startAcceptLoop(listenSocket: listenSocket, port: assignedPort)
         return self.currentPairingCode
     }
 
     /// Rotates the 256-bit secret, clears extension lock, disconnects any active client, and returns the new pairing code.
+    /// Throws `MV3RelayError.notRunning` if the relay is stopped (never implicitly starts a stopped server).
     @discardableResult
     public func refreshPairingCode() throws -> String {
         guard isRunning else {
-            return try start()
+            throw MV3RelayError.notRunning
         }
         disconnectClientInternal(sendRevokedFrame: true)
         let secret = MV3PairingCodeCodec.generateSecret()
@@ -471,18 +617,16 @@ public actor MV3RelayServer: MV3RelayTransport {
         return self.currentPairingCode
     }
 
-    /// Gracefully stops the listener and disconnects any active client, releasing the loopback port immediately.
+    /// Gracefully stops the listener and disconnects all active & in-flight pre-auth connections immediately.
     public func stop() {
         runningFlagLock.withLock { $0 = false }
-        let fd = listenFDLock.withLock { current -> Int32 in
+        let listenSocket = listenSocketLock.withLock { current -> OwnedSocketFD? in
             let prev = current
-            current = -1
+            current = nil
             return prev
         }
-        if fd >= 0 {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            _ = Darwin.close(fd)
-        }
+        listenSocket?.requestShutdown()
+        shutdownAllPreAuthSockets()
         disconnectClientInternal(sendRevokedFrame: false)
         listeningPort = 0
         currentSecret = Data()
@@ -494,21 +638,45 @@ public actor MV3RelayServer: MV3RelayTransport {
     /// Non-blocking synchronous socket teardown strictly for `applicationWillTerminate`.
     public nonisolated func stopSynchronously() {
         runningFlagLock.withLock { $0 = false }
-        let fd = listenFDLock.withLock { current -> Int32 in
+        let listenSocket = listenSocketLock.withLock { current -> OwnedSocketFD? in
             let prev = current
-            current = -1
+            current = nil
             return prev
         }
-        if fd >= 0 {
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            _ = Darwin.close(fd)
-        }
+        listenSocket?.requestShutdown()
+        shutdownAllPreAuthSockets()
         let client = activeClientLock.withLock { current -> MV3RelayClientConnection? in
             let prev = current
             current = nil
             return prev
         }
         client?.close()
+    }
+
+    private nonisolated func shutdownAllPreAuthSockets() {
+        let sockets = preAuthSocketsLock.withLock { map -> [OwnedSocketFD] in
+            let all = Array(map.values)
+            map.removeAll()
+            return all
+        }
+        for sock in sockets {
+            sock.requestShutdown()
+        }
+    }
+
+    private nonisolated func registerPreAuthSocket(id: UUID, socket: OwnedSocketFD) -> Bool {
+        guard runningFlagLock.withLock({ $0 }) else { return false }
+        return preAuthSocketsLock.withLock { map in
+            guard map.count < Self.maxInFlightPreAuthConnections else {
+                return false
+            }
+            map[id] = socket
+            return true
+        }
+    }
+
+    private nonisolated func unregisterPreAuthSocket(id: UUID) {
+        _ = preAuthSocketsLock.withLock { $0.removeValue(forKey: id) }
     }
 
     // MARK: - RPC Transport
@@ -552,6 +720,10 @@ public actor MV3RelayServer: MV3RelayTransport {
                     if let pending = self.pendingRPCs.removeValue(forKey: reqID) {
                         pending.resume(throwing: MV3RelayError.notConnected)
                     }
+                    let connID = client.id
+                    Task { [weak self] in
+                        await self?.handleAuthenticatedClientDisconnected(connID: connID)
+                    }
                 }
             }
         } onCancel: {
@@ -563,11 +735,14 @@ public actor MV3RelayServer: MV3RelayTransport {
 
     // MARK: - Accept Loop & Per-Connection Worker
 
-    private func startAcceptLoop(listenFD: Int32, port: UInt16) {
+    private func startAcceptLoop(listenSocket: OwnedSocketFD, port: UInt16) {
         let runningLock = self.runningFlagLock
         let queue = DispatchQueue(label: "com.eloxt.fairy.mv3relay.accept", qos: .userInitiated)
         queue.async { [weak self] in
-            while runningLock.withLock({ $0 }) {
+            guard let listenFD = listenSocket.acquire() else { return }
+            defer { listenSocket.release() }
+
+            while runningLock.withLock({ $0 }) && !listenSocket.isShuttingDown {
                 var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
                 let ready = Darwin.poll(&pfd, 1, 100)
                 if ready < 0 {
@@ -594,41 +769,65 @@ public actor MV3RelayServer: MV3RelayTransport {
                 _ = Darwin.fcntl(clientFD, F_SETFD, FD_CLOEXEC)
                 var yes: Int32 = 1
                 _ = Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+                OwnedSocketFD.configureSendTimeout(fd: clientFD, milliseconds: MV3RelayClientConnection.defaultSendTimeoutMs)
 
+                let clientSocket = OwnedSocketFD(fd: clientFD)
                 guard let server = self else {
-                    _ = Darwin.close(clientFD)
+                    clientSocket.requestShutdown()
                     break
                 }
+                let preAuthID = UUID()
+                guard server.registerPreAuthSocket(id: preAuthID, socket: clientSocket) else {
+                    clientSocket.requestShutdown()
+                    continue
+                }
+
                 let connQueue = DispatchQueue(
-                    label: "com.eloxt.fairy.mv3relay.conn.\(clientFD)",
+                    label: "com.eloxt.fairy.mv3relay.conn.\(preAuthID.uuidString.prefix(8))",
                     qos: .userInitiated
                 )
                 connQueue.async {
-                    Self.handleClientSocket(fd: clientFD, expectedPort: port, server: server)
+                    Self.handleClientSocket(
+                        socket: clientSocket,
+                        preAuthID: preAuthID,
+                        expectedPort: port,
+                        server: server
+                    )
                 }
             }
         }
     }
 
     private nonisolated static func handleClientSocket(
-        fd: Int32,
+        socket: OwnedSocketFD,
+        preAuthID: UUID,
         expectedPort: UInt16,
         server: MV3RelayServer
     ) {
-        // 1. Read HTTP upgrade request with 5s timeout and 16 KiB cap.
-        guard let httpRequest = readHTTPRequest(fd: fd, timeoutMs: 5_000, maxBytes: maxHTTPHeaderBytes) else {
+        defer {
+            server.unregisterPreAuthSocket(id: preAuthID)
+            socket.requestShutdown()
+        }
+        guard let fd = socket.acquire() else { return }
+        defer { socket.release() }
+
+        // 1. Read HTTP upgrade request with strict 5s deadline and 16 KiB cap.
+        guard let httpRequest = readHTTPRequest(
+            socket: socket,
+            fd: fd,
+            timeoutMs: 5_000,
+            maxBytes: maxHTTPHeaderBytes
+        ) else {
             writeHTTPResponse(fd: fd, statusLine: "400 Bad Request")
-            _ = Darwin.close(fd)
             return
         }
 
-        // 2. Parse request line: strictly `GET /relay HTTP/1.1` (no query string allowed!).
+        // 2. Parse request line: strictly `GET /relay HTTP/1.1` (exact version, no query string).
         guard httpRequest.method == "GET",
               httpRequest.path == "/relay",
-              httpRequest.httpVersion.hasPrefix("HTTP/1.1")
+              httpRequest.httpVersion == "HTTP/1.1"
         else {
             writeHTTPResponse(fd: fd, statusLine: "403 Forbidden")
-            _ = Darwin.close(fd)
             return
         }
 
@@ -637,7 +836,6 @@ public actor MV3RelayServer: MV3RelayTransport {
               MV3PairingCodeCodec.isValidLoopbackHostHeader(hostHeader, expectedPort: expectedPort)
         else {
             writeHTTPResponse(fd: fd, statusLine: "403 Forbidden")
-            _ = Darwin.close(fd)
             return
         }
 
@@ -646,22 +844,23 @@ public actor MV3RelayServer: MV3RelayTransport {
               let originExtensionID = MV3PairingCodeCodec.validatedExtensionID(fromOrigin: originHeader)
         else {
             writeHTTPResponse(fd: fd, statusLine: "403 Forbidden")
-            _ = Darwin.close(fd)
             return
         }
 
-        // Verify RFC 6455 WebSocket upgrade headers.
-        let upgrade = (httpRequest.headers["upgrade"] ?? "").lowercased()
-        let connection = (httpRequest.headers["connection"] ?? "").lowercased()
+        // Verify RFC 6455 WebSocket upgrade headers strictly (P2-6).
+        let upgrade = (httpRequest.headers["upgrade"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let connectionTokens = (httpRequest.headers["connection"] ?? "")
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         let wsVersion = (httpRequest.headers["sec-websocket-version"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let wsKey = (httpRequest.headers["sec-websocket-key"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard upgrade == "websocket",
-              connection.contains("upgrade"),
+              connectionTokens.contains("upgrade"),
               wsVersion == "13",
-              !wsKey.isEmpty
+              let decodedWSKey = Data(base64Encoded: wsKey),
+              decodedWSKey.count == 16
         else {
             writeHTTPResponse(fd: fd, statusLine: "400 Bad Request")
-            _ = Darwin.close(fd)
             return
         }
 
@@ -673,55 +872,84 @@ public actor MV3RelayServer: MV3RelayTransport {
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Accept: \(acceptKey)\r\n\r\n"
         guard MV3RelayClientConnection.writeAll(fd: fd, data: Data(upgradeResponse.utf8)) else {
-            _ = Darwin.close(fd)
             return
         }
 
-        let conn = MV3RelayClientConnection(fd: fd, extensionID: originExtensionID)
+        let conn = MV3RelayClientConnection(socket: socket, extensionID: originExtensionID)
         let nonce = MV3PairingCodeCodec.generateNonceHex()
 
-        // Layer 3: Send 256-bit random challenge nonce; enforce strict pre-auth timeout.
+        // Layer 3: Send 256-bit random challenge nonce; enforce strict pre-auth deadline, no fragmentation, 16 KiB cap.
         guard conn.sendTextJSON([
             "type": .string("auth_challenge"),
             "nonce": .string(nonce),
         ]) else {
-            conn.close()
             return
         }
 
         let authDeadline = Date().addingTimeInterval(server.authTimeoutSeconds)
         var isAuthenticated = false
-        var reader = WebSocketStreamReader(fd: fd, initialBuffer: httpRequest.remainder)
+        var reader = WebSocketStreamReader(socket: socket, fd: fd, initialBuffer: httpRequest.remainder)
 
-        while true {
+        while !socket.isShuttingDown {
             let pollTimeoutMs: Int32
+            let deadline: Date?
+            let maxBytes: Int
+            let allowFrag: Bool
+
             if !isAuthenticated {
                 let remaining = authDeadline.timeIntervalSinceNow
                 if remaining <= 0 {
-                    _ = conn.sendTextJSON(["type": .string("auth_error"), "code": .string("auth_timeout")])
+                    _ = conn.sendTextJSON(
+                        ["type": .string("auth_error"), "code": .string("auth_timeout")],
+                        sendTimeoutMs: MV3RelayClientConnection.closeSendTimeoutMs
+                    )
                     conn.sendClose(code: 4001)
                     break
                 }
                 pollTimeoutMs = max(10, Int32((remaining * 1000.0).rounded(.up)))
+                deadline = authDeadline
+                maxBytes = maxPreAuthPayloadBytes
+                allowFrag = false
             } else {
                 pollTimeoutMs = 200
+                deadline = nil
+                maxBytes = maxFramePayloadBytes
+                allowFrag = true
             }
 
-            let step = reader.readNextMessage(pollTimeoutMs: pollTimeoutMs, maxMessageBytes: maxFramePayloadBytes)
+            let step = reader.readNextMessage(
+                pollTimeoutMs: pollTimeoutMs,
+                deadline: deadline,
+                maxMessageBytes: maxBytes,
+                allowFragmentation: allowFrag
+            )
             switch step {
             case .timeout:
                 if !isAuthenticated && Date() >= authDeadline {
-                    _ = conn.sendTextJSON(["type": .string("auth_error"), "code": .string("auth_timeout")])
+                    _ = conn.sendTextJSON(
+                        ["type": .string("auth_error"), "code": .string("auth_timeout")],
+                        sendTimeoutMs: MV3RelayClientConnection.closeSendTimeoutMs
+                    )
                     conn.sendClose(code: 4001)
-                    conn.close()
                     return
                 }
-                if conn.fileDescriptor < 0 {
+                if socket.isShuttingDown {
                     return
                 }
                 continue
 
             case .ping(let payload):
+                if !isAuthenticated {
+                    if Date() >= authDeadline {
+                        _ = conn.sendTextJSON(
+                            ["type": .string("auth_error"), "code": .string("auth_timeout")],
+                            sendTimeoutMs: MV3RelayClientConnection.closeSendTimeoutMs
+                        )
+                        conn.sendClose(code: 4001)
+                        return
+                    }
+                    continue
+                }
                 _ = conn.sendPong(payload)
                 continue
 
@@ -730,7 +958,6 @@ public actor MV3RelayServer: MV3RelayTransport {
 
             case .close:
                 conn.sendClose(code: 1000)
-                conn.close()
                 if isAuthenticated {
                     Task { await server.handleAuthenticatedClientDisconnected(connID: conn.id) }
                 }
@@ -738,14 +965,12 @@ public actor MV3RelayServer: MV3RelayTransport {
 
             case .protocolError(let closeCode):
                 conn.sendClose(code: closeCode)
-                conn.close()
                 if isAuthenticated {
                     Task { await server.handleAuthenticatedClientDisconnected(connID: conn.id) }
                 }
                 return
 
             case .eof:
-                conn.close()
                 if isAuthenticated {
                     Task { await server.handleAuthenticatedClientDisconnected(connID: conn.id) }
                 }
@@ -757,9 +982,11 @@ public actor MV3RelayServer: MV3RelayTransport {
                       let msgType = dict["type"]?.stringValue
                 else {
                     if !isAuthenticated {
-                        _ = conn.sendTextJSON(["type": .string("auth_error"), "code": .string("invalid_payload")])
+                        _ = conn.sendTextJSON(
+                            ["type": .string("auth_error"), "code": .string("invalid_payload")],
+                            sendTimeoutMs: MV3RelayClientConnection.closeSendTimeoutMs
+                        )
                         conn.sendClose(code: 1002)
-                        conn.close()
                         return
                     }
                     continue
@@ -767,9 +994,11 @@ public actor MV3RelayServer: MV3RelayTransport {
 
                 if !isAuthenticated {
                     guard msgType == "auth_response" else {
-                        _ = conn.sendTextJSON(["type": .string("auth_error"), "code": .string("unauthenticated")])
+                        _ = conn.sendTextJSON(
+                            ["type": .string("auth_error"), "code": .string("unauthenticated")],
+                            sendTimeoutMs: MV3RelayClientConnection.closeSendTimeoutMs
+                        )
                         conn.sendClose(code: 4002)
-                        conn.close()
                         return
                     }
                     let authSem = DispatchSemaphore(value: 0)
@@ -789,10 +1018,13 @@ public actor MV3RelayServer: MV3RelayTransport {
                     switch authResultBox.withLock({ $0 }) {
                     case .ok:
                         isAuthenticated = true
+                        server.unregisterPreAuthSocket(id: preAuthID)
                     case .failed(let errCode):
-                        _ = conn.sendTextJSON(["type": .string("auth_error"), "code": .string(errCode)])
+                        _ = conn.sendTextJSON(
+                            ["type": .string("auth_error"), "code": .string(errCode)],
+                            sendTimeoutMs: MV3RelayClientConnection.closeSendTimeoutMs
+                        )
                         conn.sendClose(code: 4003)
-                        conn.close()
                         return
                     }
                 } else {
@@ -803,7 +1035,6 @@ public actor MV3RelayServer: MV3RelayTransport {
             }
         }
 
-        conn.close()
         if isAuthenticated {
             Task { await server.handleAuthenticatedClientDisconnected(connID: conn.id) }
         }
@@ -848,10 +1079,9 @@ public actor MV3RelayServer: MV3RelayTransport {
             return .failed("invalid_hmac")
         }
 
-        // Replace any previous connection from the same locked extension cleanly.
+        // Replace any previous connection from the same locked extension cleanly without blocking the actor.
         if let previous = activeClient, previous.id != conn.id {
-            previous.sendClose(code: 1000)
-            previous.close()
+            previous.closeAsynchronously(sendRevokedAuthError: false, code: 1000)
             failAllPendingRPCs(with: MV3RelayError.notConnected)
         }
 
@@ -912,12 +1142,20 @@ public actor MV3RelayServer: MV3RelayTransport {
             let urlStr = dict["url"]?.stringValue ?? ""
             let resourceType = dict["resource_type"]?.stringValue ?? ""
             let handler = self.fetchCheckHandler
-            enqueueFetchCheck { [weak conn] in
+            let accepted = enqueueFetchCheck { [weak conn] in
                 let allow = await handler(urlStr, resourceType)
                 _ = conn?.sendTextJSON([
                     "type": .string("fetch_decision"),
                     "check_id": .string(checkID),
                     "allow": .bool(allow),
+                ])
+            }
+            // P2-7: Fail fast immediately when queue is saturated instead of letting extension stall 5s.
+            if !accepted {
+                _ = conn.sendTextJSON([
+                    "type": .string("fetch_decision"),
+                    "check_id": .string(checkID),
+                    "allow": .bool(false),
                 ])
             }
 
@@ -940,12 +1178,16 @@ public actor MV3RelayServer: MV3RelayTransport {
         }
     }
 
-    private func enqueueFetchCheck(_ work: @escaping @Sendable () async -> Void) {
+    private func enqueueFetchCheck(_ work: @escaping @Sendable () async -> Void) -> Bool {
         if inFlightFetchChecks < Self.maxConcurrentFetchChecks {
             launchFetchCheck(work)
-        } else if pendingFetchQueue.count < 256 {
-            pendingFetchQueue.append(work)
+            return true
         }
+        if pendingFetchQueue.count < Self.maxPendingFetchChecks {
+            pendingFetchQueue.append(work)
+            return true
+        }
+        return false
     }
 
     private func launchFetchCheck(_ work: @escaping @Sendable () async -> Void) {
@@ -968,10 +1210,10 @@ public actor MV3RelayServer: MV3RelayTransport {
         let hadClient = activeClient != nil
         if let client = activeClient {
             if sendRevokedFrame {
-                _ = client.sendTextJSON(["type": .string("auth_error"), "code": .string("disconnected_by_user")])
+                client.closeAsynchronously(sendRevokedAuthError: true, code: 1000)
+            } else {
+                client.close()
             }
-            client.sendClose(code: 1000)
-            client.close()
         }
         activeClient = nil
         activeClientLock.withLock { $0 = nil }
@@ -1007,6 +1249,15 @@ public actor MV3RelayServer: MV3RelayTransport {
 
     // MARK: - HTTP Upgrade & RFC 6455 Framing Helpers
 
+    private static let singleOccurrenceHeaders: Set<String> = [
+        "host",
+        "origin",
+        "upgrade",
+        "connection",
+        "sec-websocket-key",
+        "sec-websocket-version",
+    ]
+
     private struct ParsedHTTPRequest {
         let method: String
         let path: String
@@ -1016,6 +1267,7 @@ public actor MV3RelayServer: MV3RelayTransport {
     }
 
     private nonisolated static func readHTTPRequest(
+        socket: OwnedSocketFD,
         fd: Int32,
         timeoutMs: Int32,
         maxBytes: Int
@@ -1025,7 +1277,7 @@ public actor MV3RelayServer: MV3RelayTransport {
         var scratch = [UInt8](repeating: 0, count: 4096)
         let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
 
-        while true {
+        while !socket.isShuttingDown {
             if let range = buffer.range(of: delimiter) {
                 let headerData = buffer.subdata(in: 0..<range.lowerBound)
                 let remainder = buffer.subdata(in: range.upperBound..<buffer.count)
@@ -1039,10 +1291,14 @@ public actor MV3RelayServer: MV3RelayTransport {
                 return nil
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = Darwin.poll(&pfd, 1, max(10, Int32((remaining * 1000.0).rounded(.up))))
-            if ready <= 0 {
-                if ready < 0 && errno == EINTR { continue }
+            let waitMs = min(200, max(10, Int32((remaining * 1000.0).rounded(.up))))
+            let ready = Darwin.poll(&pfd, 1, waitMs)
+            if ready < 0 {
+                if errno == EINTR { continue }
                 return nil
+            }
+            if ready == 0 {
+                continue
             }
             let n = Darwin.recv(fd, &scratch, scratch.count, 0)
             if n <= 0 {
@@ -1051,6 +1307,13 @@ public actor MV3RelayServer: MV3RelayTransport {
             }
             buffer.append(contentsOf: scratch[0..<n])
         }
+        return nil
+    }
+
+    internal nonisolated static func parseHTTPHeaderBlockForTesting(_ raw: String) -> (method: String, path: String, version: String, headers: [String: String])? {
+        let trimmed = raw.hasSuffix("\r\n\r\n") ? String(raw.dropLast(4)) : raw
+        guard let parsed = parseHTTPHeaderBlock(Data(trimmed.utf8), remainder: Data()) else { return nil }
+        return (parsed.method, parsed.path, parsed.httpVersion, parsed.headers)
     }
 
     private nonisolated static func parseHTTPHeaderBlock(
@@ -1059,18 +1322,24 @@ public actor MV3RelayServer: MV3RelayTransport {
     ) -> ParsedHTTPRequest? {
         guard let text = String(data: data, encoding: .utf8) else { return nil }
         let lines = text.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first, !requestLine.isEmpty else { return nil }
         let parts = requestLine.split(separator: " ", omittingEmptySubsequences: false)
-        guard parts.count == 3 else { return nil }
+        guard parts.count == 3, parts[2] == "HTTP/1.1" else { return nil }
 
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            // P2-6: Reject malformed header lines missing ':' or empty header names.
+            guard let colon = line.firstIndex(of: ":") else { return nil }
+            let rawKey = line[..<colon]
+            // Reject whitespace inside/around header field-name per RFC 9110.
+            guard !rawKey.isEmpty, rawKey.allSatisfy({ $0 != " " && $0 != "\t" }) else { return nil }
+            let key = rawKey.lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            if !key.isEmpty {
-                headers[key] = value
+            // P2-6: Reject duplicate security-sensitive headers.
+            if singleOccurrenceHeaders.contains(key), headers[key] != nil {
+                return nil
             }
+            headers[key] = value
         }
         return ParsedHTTPRequest(
             method: String(parts[0]),
@@ -1106,19 +1375,32 @@ public actor MV3RelayServer: MV3RelayTransport {
     }
 
     private struct WebSocketStreamReader {
+        let socket: OwnedSocketFD
         let fd: Int32
         var buffer: Data
         private var fragmentedBuffer = Data()
         private var inFragmentedText = false
 
-        init(fd: Int32, initialBuffer: Data) {
+        init(socket: OwnedSocketFD, fd: Int32, initialBuffer: Data) {
+            self.socket = socket
             self.fd = fd
             self.buffer = initialBuffer
         }
 
-        mutating func readNextMessage(pollTimeoutMs: Int32, maxMessageBytes: Int) -> WebSocketReadResult {
-            while true {
-                if let parsed = tryConsumeOneFrame(maxMessageBytes: maxMessageBytes) {
+        mutating func readNextMessage(
+            pollTimeoutMs: Int32,
+            deadline: Date?,
+            maxMessageBytes: Int,
+            allowFragmentation: Bool
+        ) -> WebSocketReadResult {
+            while !socket.isShuttingDown {
+                if let deadline, deadline.timeIntervalSinceNow <= 0 {
+                    return .timeout
+                }
+                if let parsed = tryConsumeOneFrame(
+                    maxMessageBytes: maxMessageBytes,
+                    allowFragmentation: allowFragmentation
+                ) {
                     switch parsed {
                     case .textFrame(let fin, let data):
                         if inFragmentedText {
@@ -1127,12 +1409,15 @@ public actor MV3RelayServer: MV3RelayTransport {
                         if fin {
                             return .text(data)
                         }
+                        guard allowFragmentation else {
+                            return .protocolError(1002)
+                        }
                         inFragmentedText = true
                         fragmentedBuffer = data
                         continue
 
                     case .continuationFrame(let fin, let data):
-                        guard inFragmentedText else {
+                        guard allowFragmentation, inFragmentedText else {
                             return .protocolError(1002)
                         }
                         guard fragmentedBuffer.count + data.count <= maxMessageBytes else {
@@ -1158,8 +1443,19 @@ public actor MV3RelayServer: MV3RelayTransport {
                     }
                 }
 
+                let effectivePollMs: Int32
+                if let deadline {
+                    let rem = deadline.timeIntervalSinceNow
+                    if rem <= 0 {
+                        return .timeout
+                    }
+                    effectivePollMs = min(pollTimeoutMs, max(10, Int32((rem * 1000.0).rounded(.up))))
+                } else {
+                    effectivePollMs = pollTimeoutMs
+                }
+
                 var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                let ready = Darwin.poll(&pfd, 1, pollTimeoutMs)
+                let ready = Darwin.poll(&pfd, 1, effectivePollMs)
                 if ready < 0 {
                     if errno == EINTR { continue }
                     return .eof
@@ -1175,6 +1471,7 @@ public actor MV3RelayServer: MV3RelayTransport {
                 }
                 buffer.append(contentsOf: chunk[0..<n])
             }
+            return .eof
         }
 
         private enum ParsedFrame {
@@ -1186,7 +1483,10 @@ public actor MV3RelayServer: MV3RelayTransport {
             case protocolError(UInt16)
         }
 
-        private mutating func tryConsumeOneFrame(maxMessageBytes: Int) -> ParsedFrame? {
+        private mutating func tryConsumeOneFrame(
+            maxMessageBytes: Int,
+            allowFragmentation: Bool
+        ) -> ParsedFrame? {
             guard buffer.count >= 2 else { return nil }
             let b0 = buffer[buffer.startIndex]
             let b1 = buffer[buffer.startIndex + 1]
@@ -1197,6 +1497,9 @@ public actor MV3RelayServer: MV3RelayTransport {
 
             // Reject non-zero RSV bits and unmasked client-to-server frames per RFC 6455.
             guard rsv == 0, masked else {
+                return .protocolError(1002)
+            }
+            if !allowFragmentation && (!fin || opcode == 0x0) {
                 return .protocolError(1002)
             }
 
@@ -1220,7 +1523,6 @@ public actor MV3RelayServer: MV3RelayTransport {
                 headerLen = 10
             }
 
-            // Enforce 2 MiB ceiling BEFORE buffering the payload.
             if payloadLen > UInt64(maxMessageBytes) {
                 return .protocolError(1009)
             }
@@ -1266,7 +1568,6 @@ public actor MV3RelayServer: MV3RelayTransport {
             case 0xA:
                 return .pong(unmasked)
             default:
-                // Reject binary / unknown opcodes (relay uses UTF-8 JSON text frames only).
                 return .protocolError(1003)
             }
         }
