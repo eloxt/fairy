@@ -14,7 +14,6 @@ public struct GlobalMemorySettingsView: View {
 
     public var body: some View {
         MemoryInspectorView(session: session, scope: .global, botID: nil)
-            .fairySettingsGroupedSurface()
             .fairyNativeAccentGuard()
     }
 }

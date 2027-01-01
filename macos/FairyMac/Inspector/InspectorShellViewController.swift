@@ -127,6 +127,7 @@ private struct InspectorShellView: View {
     @State private var isHoveringName: Bool = false
     @State private var showAvatarPopover: Bool = false
     @State private var isEditingName: Bool = false
+    @State private var editingBotID: String?
     @State private var draftBotName: String = ""
     @State private var headerErrorMessage: String?
     @FocusState private var isNameFocused: Bool
@@ -178,7 +179,7 @@ private struct InspectorShellView: View {
                 equalWidth: true,
                 controlHeight: 28
             )
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .padding(.bottom, 8)
 
             Rectangle()
@@ -219,6 +220,10 @@ private struct InspectorShellView: View {
         .environment(\.locale, l10n.locale)
         .onChange(of: activeBot?.id) { _, _ in
             isEditingName = false
+            editingBotID = nil
+            isNameFocused = false
+            draftBotName = ""
+            isHoveringName = false
             showAvatarPopover = false
             headerErrorMessage = nil
         }
@@ -306,6 +311,9 @@ private struct InspectorShellView: View {
                         }
                         .onExitCommand {
                             isEditingName = false
+                            editingBotID = nil
+                            isNameFocused = false
+                            draftBotName = ""
                         }
                         .onChange(of: isNameFocused) { _, focused in
                             if !focused && isEditingName {
@@ -314,37 +322,41 @@ private struct InspectorShellView: View {
                         }
                 } else {
                     Button {
+                        let targetID = bot.id
                         draftBotName = bot.name
+                        editingBotID = targetID
+                        isHoveringName = false
                         isEditingName = true
                         DispatchQueue.main.async {
+                            guard isEditingName, editingBotID == targetID, activeBot?.id == targetID else { return }
                             isNameFocused = true
                         }
                     } label: {
-                        HStack(spacing: 5) {
-                            Text(bot.name)
-                                .font(FairyTheme.Typography.heading17)
-                                .foregroundStyle(FairyTheme.inkPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            if isHoveringName {
+                        Text(bot.name)
+                            .font(FairyTheme.Typography.heading17)
+                            .foregroundStyle(FairyTheme.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.horizontal, 22)
+                            .frame(height: 28)
+                            .overlay(alignment: .trailing) {
                                 Image(systemName: "pencil")
                                     .font(.system(size: 11, weight: .medium))
                                     .foregroundStyle(FairyTheme.inkMuted)
-                                    .transition(.opacity)
+                                    .padding(.trailing, 7)
+                                    .opacity(isHoveringName ? 1.0 : 0.0)
+                                    .allowsHitTesting(false)
                             }
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 28)
-                        .background(
-                            isHoveringName ? FairyTheme.inkFillHover : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .background(
+                                isHoveringName ? FairyTheme.inkFillHover : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .onHover { hovering in
-                        if reduceMotion {
+                        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+                        if shouldReduceMotion {
                             isHoveringName = hovering
                         } else {
                             withAnimation(.easeOut(duration: 0.12)) {
@@ -370,8 +382,14 @@ private struct InspectorShellView: View {
     }
 
     private func commitRename(for bot: BotDTO) {
+        guard isEditingName, editingBotID == bot.id, activeBot?.id == bot.id else {
+            isEditingName = false
+            editingBotID = nil
+            return
+        }
         let trimmed = draftBotName.trimmingCharacters(in: .whitespacesAndNewlines)
         isEditingName = false
+        editingBotID = nil
         guard !trimmed.isEmpty, trimmed != bot.name else { return }
         Task { @MainActor in
             do {
@@ -384,7 +402,7 @@ private struct InspectorShellView: View {
     }
 }
 
-/// Native `332pt`-wide `NSPopover` anchor presenting the `2x7` (`36x36pt`) shape grid
+/// Native `348pt`-wide `NSPopover` anchor presenting the `2x7` (`40x40pt`) shape grid
 /// and `11`-color WCAG AA swatch row for editing the Hero bot avatar.
 private struct AvatarPickerNSPopoverAnchor: NSViewRepresentable {
     @Binding var isPresented: Bool

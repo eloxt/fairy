@@ -315,7 +315,7 @@ public struct SidebarDropInsertionLine: View {
 /// - Zero-jump custom `UTType.fairyBotDragItem` drag-and-drop with `2pt` monochrome insertion indicator line
 ///   + `5pt` left dot, empty ungrouped drop zone, and `92pt` narrow rail reorder.
 /// - `92pt` narrow rail (Q1): ZERO top tool buttons below the `52pt` traffic-light clearance; ALL tools
-///   stacked horizontally centered at the bottom (`32x32 r8`, `Gap 4pt`).
+///   stacked horizontally centered at the bottom (`34pt` circular Liquid Glass stack, `spacing 7pt`).
 public struct SidebarView: View {
     public nonisolated static let expandedTopBarHeight: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
     public nonisolated static let narrowRailTopSafeArea: CGFloat = MainSplitLayoutModel.sidebarTopSafeArea
@@ -341,6 +341,7 @@ public struct SidebarView: View {
     @State private var isHoveringUserProfile: Bool = false
     @State private var isHoveringNarrowAvatar: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var l10n: LanguageCoordinator {
         session.languageCoordinator
@@ -548,7 +549,7 @@ public struct SidebarView: View {
                     slot: slot,
                     externalDriver: driver
                 )
-                .fairyCutoutBadgeDot(
+                .fairyMaskedCutoutBadgeDot(
                     isVisible: bot.unreadCount > 0,
                     color: FairyTheme.accentPrimary,
                     dotSize: 6,
@@ -826,7 +827,7 @@ public struct SidebarView: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(FairyTheme.inkMuted)
                         .opacity(isHoveringUserProfile ? 0.85 : 0.0)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHoveringUserProfile)
+                        .animation((reduceMotion || FairyAccessibility.shouldReduceMotion) ? nil : .easeOut(duration: 0.12), value: isHoveringUserProfile)
                 }
             }
             .buttonStyle(
@@ -920,14 +921,7 @@ public struct SidebarView: View {
                 }
 
                 Button(action: onOpenSettings) {
-                    userAvatarCircle(size: 34)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    isHoveringNarrowAvatar ? FairyTheme.hairlineStrong : Color.clear,
-                                    lineWidth: FairyTheme.hairlineWidth
-                                )
-                        )
+                    userAvatarCircle(size: 34, showHoverRing: isHoveringNarrowAvatar)
                         .padding(.top, 2)
                 }
                 .buttonStyle(FairyAvatarPressButtonStyle())
@@ -993,7 +987,7 @@ public struct SidebarView: View {
                 externalDriver: driver
             )
             .frame(width: Self.narrowCapsuleSize, height: Self.narrowCapsuleSize)
-            .fairyCutoutBadgeDot(
+            .fairyMaskedCutoutBadgeDot(
                 isVisible: bot.unreadCount > 0,
                 color: FairyTheme.accentPrimary,
                 dotSize: 6,
@@ -1049,9 +1043,11 @@ public struct SidebarView: View {
 
     // MARK: - Shared Controls
 
+    @ViewBuilder
     private func adminShieldGlassButton(size: CGFloat) -> some View {
         let badgeOffset = size >= 34 ? CGSize(width: -2, height: 2) : CGSize(width: -1, height: 1)
-        return SidebarCircularGlassIconButton(
+        let hasPending = workspace.pendingAdminUserCount > 0
+        let shieldButton = SidebarCircularGlassIconButton(
             systemName: "shield",
             size: size,
             iconSize: 13.5,
@@ -1065,17 +1061,32 @@ public struct SidebarView: View {
                 }
             }
         }
-        .fairyCutoutBadgeDot(
-            isVisible: workspace.pendingAdminUserCount > 0,
-            color: FairyTheme.semanticWarning,
-            dotSize: 6,
-            ringWidth: 1.5,
-            alignment: .topTrailing,
-            offset: badgeOffset
-        )
+        if #available(macOS 26.0, *), !reduceTransparency && !FairyAccessibility.shouldReduceTransparency {
+            // Preserve live Liquid Glass refraction/shadow on macOS 26+ (never wrap .glassEffect in .compositingGroup()).
+            shieldButton
+                .overlay(alignment: .topTrailing) {
+                    if hasPending {
+                        Circle()
+                            .fill(FairyTheme.semanticWarning)
+                            .frame(width: 6, height: 6)
+                            .offset(badgeOffset)
+                            .allowsHitTesting(false)
+                    }
+                }
+        } else {
+            shieldButton
+                .fairyCutoutBadgeDot(
+                    isVisible: hasPending,
+                    color: FairyTheme.semanticWarning,
+                    dotSize: 6,
+                    ringWidth: 1.5,
+                    alignment: .topTrailing,
+                    offset: badgeOffset
+                )
+        }
     }
 
-    private func userAvatarCircle(size: CGFloat) -> some View {
+    private func userAvatarCircle(size: CGFloat, showHoverRing: Bool = false) -> some View {
         let initial = String(userDisplayName.prefix(1)).uppercased()
         return Group {
             if let avatarImage = session.userAvatarStore.avatarImage {
@@ -1095,6 +1106,14 @@ public struct SidebarView: View {
                     )
             }
         }
+        .overlay(
+            Circle()
+                .strokeBorder(
+                    showHoverRing ? FairyTheme.hairlineStrong : Color.clear,
+                    lineWidth: FairyTheme.hairlineWidth
+                )
+                .allowsHitTesting(false)
+        )
         .fairyCutoutBadgeDot(
             isVisible: workspace.hasAppUpdateAvailable,
             color: FairyTheme.semanticDanger,
@@ -1192,9 +1211,10 @@ private struct FairyAvatarPressButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
         configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.94 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed && !shouldReduceMotion ? 0.94 : 1.0)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
     }
 }
 

@@ -331,6 +331,10 @@ public struct MemoryInspectorView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 8)
 
+            Rectangle()
+                .fill(FairyTheme.hairlineSubtle)
+                .frame(height: FairyTheme.hairlineWidth)
+
             Form {
                 if let err = viewModel.errorMessage, !err.isEmpty {
                     Section {
@@ -583,51 +587,88 @@ private struct MemoryRowCard: View {
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
                     }
+
+                    if memory.tier == .cold {
+                        Button(role: .destructive, action: onForget) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(
+                            FairyIconButtonStyle(
+                                size: 22,
+                                cornerRadius: 5,
+                                isDestructive: true,
+                                normalForeground: FairyTheme.inkSecondary
+                            )
+                        )
+                        .help(l10n.localized("memory.forget.action"))
+                        .accessibilityLabel(l10n.localized("memory.forget.action"))
+                    }
                 }
             }
         }
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .topTrailing) {
-            // Floating top-trailing action bar: 0px vertical layout shift on hover!
-            HStack(spacing: 2) {
-                if let onTogglePin {
-                    Button(action: onTogglePin) {
-                        Image(systemName: memory.isPinned ? "pin.slash" : "pin")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 5))
-                    .help(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
-                    .accessibilityLabel(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
-                }
-
-                Button(role: .destructive, action: onForget) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .buttonStyle(
-                    FairyIconButtonStyle(
-                        size: 22,
-                        cornerRadius: 5,
-                        isDestructive: true,
-                        normalForeground: FairyTheme.inkSecondary
+            if memory.tier != .cold {
+                // Floating top-trailing action bar for hot memories: 0px vertical layout shift on hover,
+                // 14pt left feather gradient, and solid tap absorber so 2pt inter-button gap never triggers onEdit.
+                let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
+                HStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [
+                            FairyTheme.surfaceSettingsCard.opacity(0),
+                            FairyTheme.surfaceSettingsCard
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
                     )
-                )
-                .help(l10n.localized("memory.forget.action"))
-                .accessibilityLabel(l10n.localized("memory.forget.action"))
+                    .frame(width: 14, height: 26)
+                    .allowsHitTesting(false)
+
+                    HStack(spacing: 2) {
+                        if let onTogglePin {
+                            Button(action: onTogglePin) {
+                                Image(systemName: memory.isPinned ? "pin.slash" : "pin")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .buttonStyle(FairyIconButtonStyle(size: 22, cornerRadius: 5))
+                            .help(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
+                            .accessibilityLabel(l10n.localized(memory.isPinned ? "memory.unpin_tooltip" : "memory.pin_tooltip"))
+                        }
+
+                        Button(role: .destructive, action: onForget) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .buttonStyle(
+                            FairyIconButtonStyle(
+                                size: 22,
+                                cornerRadius: 5,
+                                isDestructive: true,
+                                normalForeground: FairyTheme.inkSecondary
+                            )
+                        )
+                        .help(l10n.localized("memory.forget.action"))
+                        .accessibilityLabel(l10n.localized("memory.forget.action"))
+                    }
+                    .padding(2)
+                    .background(
+                        FairyTheme.surfaceSettingsCard.opacity(0.95),
+                        in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                            .allowsHitTesting(false)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .onTapGesture {}
+                }
+                .opacity(isHovered ? 1.0 : 0.0)
+                .allowsHitTesting(isHovered)
+                .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
             }
-            .padding(2)
-            .background(
-                FairyTheme.surfaceSettingsCard.opacity(0.95),
-                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
-            )
-            .opacity(isHovered ? 1.0 : 0.0)
-            .allowsHitTesting(isHovered)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
         }
         .contentShape(Rectangle())
         .onTapGesture(perform: onEdit)
@@ -773,7 +814,7 @@ private struct MemoryEditorSheetView: View {
         }
         .padding(20)
         .frame(width: 440)
-        .background(FairyTheme.surfaceElevated)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
         .onAppear {
@@ -859,7 +900,7 @@ private struct MemoryRevisionsSheetView: View {
         }
         .padding(20)
         .frame(width: 460)
-        .background(FairyTheme.surfaceElevated)
+        .background(FairyTheme.surfaceInspector)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
     }

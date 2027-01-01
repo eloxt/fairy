@@ -54,7 +54,7 @@ public struct BrowserHandoffCardView: View {
             HStack(alignment: .center, spacing: 8) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(FairyTheme.modalWell)
+                        .fill(FairyTheme.inkFillHover)
                         .frame(width: 28, height: 28)
                     Image(systemName: FairyToolLocalizer.browserHandoffIconName(for: handoff.kind))
                         .font(.system(size: 13, weight: .semibold))
@@ -84,7 +84,11 @@ public struct BrowserHandoffCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(FairyTheme.modalWell, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(FairyTheme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(FairyTheme.hairlineSubtle, lineWidth: FairyTheme.hairlineWidth)
+                    )
             }
 
             if let origin = handoff.siteOriginDisplay, !origin.isEmpty {
@@ -207,7 +211,7 @@ public struct BrowserHandoffCardView: View {
             bg = FairyTheme.semanticSuccessSoft
         case .cancelled, .expired, .unknown:
             fg = FairyTheme.inkMuted
-            bg = FairyTheme.modalWell
+            bg = FairyTheme.inkFillHover
         }
         return Text(text)
             .font(FairyTheme.Typography.micro11)

@@ -102,7 +102,9 @@ public struct ShortcutRecorderControl: View {
             .padding(.trailing, 4)
             .opacity(showsClearButton ? 1.0 : 0.0)
             .allowsHitTesting(showsClearButton)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: showsClearButton)
+            .disabled(!showsClearButton)
+            .accessibilityHidden(!showsClearButton)
+            .animation((reduceMotion || FairyAccessibility.shouldReduceMotion) ? nil : .easeOut(duration: 0.12), value: showsClearButton)
             .help(l10n.localized("settings.shortcuts.clear_tooltip"))
             .accessibilityLabel(l10n.localized("settings.shortcuts.clear_tooltip"))
         }

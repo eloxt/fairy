@@ -419,6 +419,9 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
         container.onEffectiveAppearanceChanged = { [weak self] in
             self?.applyChrome()
         }
+        container.onLayout = { [weak self] in
+            self?.syncContainerSubframes()
+        }
 
         solidFallbackView.wantsLayer = true
         solidFallbackView.autoresizingMask = [.width, .height]
@@ -513,6 +516,7 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
             )
             if abs(panel.frame.height - targetFrame.height) > 0.5 || abs(panel.frame.width - targetFrame.width) > 0.5 || !panel.isVisible {
                 panel.setFrame(targetFrame, display: true)
+                syncContainerSubframes()
             }
         } else {
             let current = panel.frame
@@ -522,6 +526,7 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
                     CGRect(x: current.minX, y: topY - targetHeight, width: current.width, height: targetHeight),
                     display: true
                 )
+                syncContainerSubframes()
             }
         }
     }
@@ -610,6 +615,20 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
                 contentView.layer?.borderWidth = FairyTheme.hairlineWidth
                 contentView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
             }
+            syncContainerSubframes()
+        }
+    }
+
+    private func syncContainerSubframes() {
+        guard let contentView = window?.contentView else { return }
+        let bounds = contentView.bounds
+        solidFallbackView.frame = bounds
+        effectView.frame = bounds
+        glassEffectView?.frame = bounds
+        if #available(macOS 26.0, *), let glass = glassEffectView as? NSGlassEffectView, !glass.isHidden {
+            hostingController.view.frame = glass.bounds
+        } else {
+            hostingController.view.frame = bounds
         }
     }
 }
@@ -617,10 +636,16 @@ public final class SpotlightSearchPanel: NSWindowController, NSWindowDelegate {
 @MainActor
 private final class SpotlightAppearanceContainerView: NSView {
     var onEffectiveAppearanceChanged: (() -> Void)?
+    var onLayout: (() -> Void)?
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         onEffectiveAppearanceChanged?()
+    }
+
+    override func layout() {
+        super.layout()
+        onLayout?()
     }
 }
 
@@ -694,8 +719,14 @@ private struct SpotlightPanelRootView: View {
                     placeholder: l10n.localized("spotlight.search_placeholder"),
                     focusToken: focusRequestToken,
                     onTextFieldReady: onTextFieldReady,
-                    onMoveUp: { engine.moveSelection(delta: -1) },
-                    onMoveDown: { engine.moveSelection(delta: 1) },
+                    onMoveUp: {
+                        hoveredItemID = nil
+                        engine.moveSelection(delta: -1)
+                    },
+                    onMoveDown: {
+                        hoveredItemID = nil
+                        engine.moveSelection(delta: 1)
+                    },
                     onSubmit: {
                         if let item = engine.selectedItem {
                             onCommitItem(item)
@@ -774,6 +805,9 @@ private struct SpotlightPanelRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .fairyNativeAccentGuard()
         .environment(\.locale, l10n.locale)
+        .onChange(of: focusRequestToken) { _, _ in
+            hoveredItemID = nil
+        }
     }
 
     @ViewBuilder
@@ -928,6 +962,7 @@ private struct SpotlightResultRowButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
         let bg: Color = {
             if configuration.isPressed { return FairyTheme.inkFillPressed }
             if isSelected { return FairyTheme.inkFillSelected }
@@ -936,8 +971,8 @@ private struct SpotlightResultRowButtonStyle: ButtonStyle {
         }()
         return configuration.label
             .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.99 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
+            .scaleEffect(configuration.isPressed && !shouldReduceMotion ? 0.99 : 1.0)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
     }
 }
 

@@ -416,4 +416,161 @@ final class V422CraftPolishTests: XCTestCase {
         }
         XCTAssertTrue(enCJKLeaks.isEmpty, "Found CJK characters in English strings: \(enCJKLeaks.joined(separator: "; "))")
     }
+
+    // MARK: - 10. R2 Regression: Settings Dynamic Height Shrinks Cleanly & Never Creeps
+
+    @MainActor
+    func test10_SettingsDynamicHeightShrinksFromTallTabAndDoesNotRatchetOrCreep() throws {
+        let (session, defaults, suite) = makeSession(language: .en)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let shortcuts = ShortcutCoordinator(defaults: defaults)
+        let perms = LocalPermissionsStore(userID: "u-v422-r2-set", defaults: defaults)
+        let settingsWC = SettingsWindowController(
+            session: session,
+            shortcutCoordinator: shortcuts,
+            permissionsStore: perms
+        )
+        settingsWC.screenVisibleFrameOverrideForTesting = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let win = try XCTUnwrap(settingsWC.window)
+        settingsWC.prepareForPresentation(initialTab: .permissions)
+        win.orderBack(nil)
+        defer { settingsWC.closeWindow() }
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let permissionsHeight = win.contentRect(forFrameRect: win.frame).height
+        XCTAssertGreaterThanOrEqual(permissionsHeight, 560, "Permissions tab should be tall")
+        XCTAssertLessThanOrEqual(permissionsHeight, SettingsWindowController.maxContentHeight)
+
+        // Switching from tall Permissions tab back to short Usage tab must shrink cleanly (no upward ratchet).
+        settingsWC.selectTab(.usage, animated: false)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let usageHeightAfterPermissions = win.contentRect(forFrameRect: win.frame).height
+        XCTAssertLessThan(
+            usageHeightAfterPermissions,
+            permissionsHeight - 80,
+            "Usage tab height (\(usageHeightAfterPermissions)) failed to shrink after Permissions (\(permissionsHeight))"
+        )
+        XCTAssertGreaterThanOrEqual(usageHeightAfterPermissions, SettingsWindowController.minContentHeight)
+
+        // Repeatedly cycling between short tabs must stay stable with zero upward creep.
+        var generalHeights: [CGFloat] = []
+        var usageHeights: [CGFloat] = []
+        for _ in 0..<5 {
+            settingsWC.selectTab(.general, animated: false)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            generalHeights.append(win.contentRect(forFrameRect: win.frame).height)
+
+            settingsWC.selectTab(.usage, animated: false)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+            usageHeights.append(win.contentRect(forFrameRect: win.frame).height)
+        }
+
+        let generalSpread = (generalHeights.max() ?? 0) - (generalHeights.min() ?? 0)
+        let usageSpread = (usageHeights.max() ?? 0) - (usageHeights.min() ?? 0)
+        XCTAssertLessThanOrEqual(generalSpread, 2.0, "General tab height crept across switches: \(generalHeights)")
+        XCTAssertLessThanOrEqual(usageSpread, 2.0, "Usage tab height crept across switches: \(usageHeights)")
+    }
+
+    // MARK: - 11. R2 Regression: 260pt Inspector Segmented Control Fits English "Reminders" Without Truncation
+
+    @MainActor
+    func test11_InspectorSegmentedControl260ptFitsEnglishRemindersWithoutTruncation() {
+        let inspectorMinWidth: CGFloat = 260
+        let outerHorizontalPadding: CGFloat = 12 * 2
+        let trackPadding: CGFloat = 2 * 2
+        let interSegmentSpacing: CGFloat = 2 * 2
+        let segmentCount: CGFloat = 3
+        let controlWidth = inspectorMinWidth - outerHorizontalPadding
+        let perSegmentWidth = (controlWidth - trackPadding - interSegmentSpacing) / segmentCount
+        let innerPadding = FairyAdaptiveGlassSegmentedControl<Int>.segmentHorizontalPadding(equalWidth: true) * 2
+        let availableTextWidth = perSegmentWidth - innerPadding
+
+        let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        for label in ["Memory", "Reminders", "Settings"] {
+            let textWidth = ceil((label as NSString).size(withAttributes: [.font: font]).width)
+            XCTAssertGreaterThanOrEqual(
+                availableTextWidth,
+                textWidth + 2.0,
+                "260pt Inspector segmented control truncated '\(label)': textWidth=\(textWidth) > available=\(availableTextWidth)"
+            )
+        }
+    }
+
+    // MARK: - 12. R2 Regression: FloatingBotCapsuleView Fits Standard Titles Without Premature Truncation
+
+    @MainActor
+    func test12_FloatingBotCapsuleFitsStandardTitlesWithoutPrematureTruncation() {
+        let now = Date()
+        let titles = ["助手测试名称", "Research Assistant", "🤖 Assistant"]
+        let font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
+        // Actual CapsulePillContent non-text overhead: 12+12 padding + 22 avatar + 8 spacing + 8 spacing + ~8 chevron = 70pt.
+        let nonTextChromeWidth: CGFloat = 70
+
+        for title in titles {
+            let bot = BotDTO(id: "bot-\(title)", userID: "u-1", name: title, createdAt: now, updatedAt: now)
+            let capsule = FloatingBotCapsuleView(frame: NSRect(x: 0, y: 0, width: 144, height: 34))
+            capsule.configure(bot: bot, fallbackTitle: "Fairy")
+            let resolvedWidth = capsule.intrinsicContentSize.width
+            let measuredTextW = ceil((title as NSString).boundingRect(
+                with: NSSize(width: 400, height: 34),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: font]
+            ).width)
+
+            XCTAssertGreaterThanOrEqual(
+                resolvedWidth,
+                measuredTextW + nonTextChromeWidth,
+                "FloatingBotCapsuleView width (\(resolvedWidth)) too narrow for '\(title)' (text=\(measuredTextW) + chrome=\(nonTextChromeWidth))"
+            )
+            XCTAssertLessThanOrEqual(resolvedWidth, 320)
+        }
+    }
+
+    // MARK: - 13. R2 Regression: Usage Non-Finite Guard & Stable Order-Independent Bot Color
+
+    func test13_UsageBarFillWidthNonFiniteAndStableBotColorMapping() {
+        // Non-finite inputs must cleanly return 0 instead of propagating NaN/Infinity into SwiftUI frames.
+        XCTAssertEqual(UsageSettingsView.barFillWidth(forShareRatio: .nan, trackWidth: 200), 0)
+        XCTAssertEqual(UsageSettingsView.barFillWidth(forShareRatio: .infinity, trackWidth: 200), 0)
+        XCTAssertEqual(UsageSettingsView.barFillWidth(forShareRatio: -.infinity, trackWidth: 200), 0)
+        XCTAssertEqual(UsageSettingsView.barFillWidth(forShareRatio: 0.5, trackWidth: .nan), 0)
+        XCTAssertEqual(UsageSettingsView.barFillWidth(forShareRatio: 0.5, trackWidth: .infinity), 0)
+        XCTAssertEqual(UsageSettingsView.barFillWidth(forShareRatio: 0.5, trackWidth: -.infinity), 0)
+
+        // Known workspace color takes precedence over hash fallback.
+        let expectedColor = BotAvatarColorID.allCases.last ?? .graphite
+        XCTAssertEqual(
+            UsageSettingsView.resolvedBotSwatchColorID(stableKey: "bot-alpha", knownColor: expectedColor),
+            expectedColor
+        )
+
+        // Fallback hash is strictly deterministic for a given bot ID regardless of call count or list order.
+        let first = UsageSettingsView.resolvedBotSwatchColorID(stableKey: "bot-stable-42", knownColor: nil)
+        let second = UsageSettingsView.resolvedBotSwatchColorID(stableKey: "bot-stable-42", knownColor: nil)
+        XCTAssertEqual(first, second)
+    }
+
+    // MARK: - 14. R2 Regression: BrowserHandoffBarController Exact 500x28 Panel, Native Shadow, Top Bounds
+
+    @MainActor
+    func test14_BrowserHandoffBarControllerExact500x28NativeShadowAndTopBounds() throws {
+        let controller = BrowserHandoffBarController()
+        let visible = NSRect(x: 0, y: 40, width: 1440, height: 860)
+        controller.screenVisibleFrameOverrideForTesting = visible
+        defer { controller.hide() }
+
+        controller.show(mode: .controlling(siteHost: "example.com"))
+        let panel = try XCTUnwrap(controller.panelForTesting)
+
+        XCTAssertEqual(panel.frame.width, 500, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.height, 28, accuracy: 0.5)
+        XCTAssertTrue(panel.hasShadow, "BrowserHandoffBar NSPanel must delegate exterior shadow to WindowServer (hasShadow == true)")
+        XCTAssertLessThanOrEqual(
+            panel.frame.maxY,
+            visible.maxY,
+            "BrowserHandoffBar top edge (\(panel.frame.maxY)) must never overlap the menu bar above visible.maxY (\(visible.maxY))"
+        )
+        XCTAssertEqual(panel.frame.maxY, visible.maxY - 10, accuracy: 1.0)
+    }
 }

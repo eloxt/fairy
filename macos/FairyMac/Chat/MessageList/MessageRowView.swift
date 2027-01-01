@@ -816,6 +816,7 @@ private final class HoverActionIconButton: NSButton {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         isPressedState = true
         applyVisualState()
         applyPressScale(pressed: true)

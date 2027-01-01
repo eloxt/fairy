@@ -15,6 +15,7 @@ public struct PermissionsSettingsView: View {
     public let mv3RelayController: MV3ExtensionRelayController
     public let hostWindowProvider: () -> NSWindow?
     public let onExportExtension: (() -> Void)?
+    public let onContentLayoutChanged: (() -> Void)?
     public let onRequestUnifiedActionsWarning: (@escaping @MainActor (Bool) -> Void) -> Void
 
     public init(
@@ -24,6 +25,7 @@ public struct PermissionsSettingsView: View {
         mv3RelayController: MV3ExtensionRelayController? = nil,
         hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
         onExportExtension: (() -> Void)? = nil,
+        onContentLayoutChanged: (() -> Void)? = nil,
         onRequestUnifiedActionsWarning: @escaping (@escaping @MainActor (Bool) -> Void) -> Void
     ) {
         self.session = session
@@ -32,6 +34,7 @@ public struct PermissionsSettingsView: View {
         self.mv3RelayController = mv3RelayController ?? MV3ExtensionRelayController()
         self.hostWindowProvider = hostWindowProvider
         self.onExportExtension = onExportExtension
+        self.onContentLayoutChanged = onContentLayoutChanged
         self.onRequestUnifiedActionsWarning = onRequestUnifiedActionsWarning
     }
 
@@ -131,6 +134,7 @@ public struct PermissionsSettingsView: View {
                                 .truncationMode(.middle)
                             Spacer(minLength: 4)
                             Button {
+                                guard FileManager.default.fileExists(atPath: dir) else { return }
                                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: dir)])
                             } label: {
                                 Image(systemName: "arrow.up.forward.square")
@@ -245,12 +249,16 @@ public struct PermissionsSettingsView: View {
                 browserRuntimeManager: browserRuntimeManager,
                 mv3RelayController: mv3RelayController,
                 hostWindowProvider: hostWindowProvider,
-                onExportExtension: onExportExtension
+                onExportExtension: onExportExtension,
+                onContentLayoutChanged: onContentLayoutChanged
             )
         }
         .formStyle(.grouped)
         .fairySettingsGroupedSurface()
         .fairyNativeAccentGuard()
+        .onChange(of: store.config.authorizedDirs.count) { _, _ in
+            onContentLayoutChanged?()
+        }
         .onAppear {
             store.refreshSystemPermissionStatus()
             browserRuntimeManager.refreshDetection()
@@ -322,6 +330,7 @@ internal struct BrowserPermissionsSectionView: View {
     let mv3RelayController: MV3ExtensionRelayController
     let hostWindowProvider: () -> NSWindow?
     let onExportExtension: (() -> Void)?
+    let onContentLayoutChanged: (() -> Void)?
 
     @State private var browserDataClearedNotice: Bool = false
     @State private var browserActionError: String?
@@ -340,7 +349,8 @@ internal struct BrowserPermissionsSectionView: View {
         browserRuntimeManager: BrowserRuntimeManager,
         mv3RelayController: MV3ExtensionRelayController = MV3ExtensionRelayController(),
         hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
-        onExportExtension: (() -> Void)? = nil
+        onExportExtension: (() -> Void)? = nil,
+        onContentLayoutChanged: (() -> Void)? = nil
     ) {
         self.l10n = l10n
         self.store = store
@@ -348,6 +358,7 @@ internal struct BrowserPermissionsSectionView: View {
         self.mv3RelayController = mv3RelayController
         self.hostWindowProvider = hostWindowProvider
         self.onExportExtension = onExportExtension
+        self.onContentLayoutChanged = onContentLayoutChanged
     }
 
     private var hasInstalledBrowserEngine: Bool {
@@ -469,6 +480,15 @@ internal struct BrowserPermissionsSectionView: View {
             Button(l10n.localized("common.cancel"), role: .cancel) {}
         } message: {
             Text(l10n.localized("browser.settings.remove_engine.message"))
+        }
+        .onChange(of: store.config.allowBrowserAutomation) { _, _ in
+            onContentLayoutChanged?()
+        }
+        .onChange(of: store.config.browserControlMode) { _, _ in
+            onContentLayoutChanged?()
+        }
+        .onChange(of: isExtensionGuideExpanded) { _, _ in
+            onContentLayoutChanged?()
         }
         .onDisappear {
             copyNoticeTask?.cancel()

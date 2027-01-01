@@ -24,6 +24,7 @@ public enum UsagePeriodTab: String, CaseIterable, Identifiable, Sendable {
 public struct UsageDisplayProjection: Sendable, Equatable {
     public struct BotShareRow: Sendable, Equatable, Identifiable {
         public let id: String
+        public let botID: String?
         public let botName: String
         public let formattedUSD: String
         public let shareRatio: Double
@@ -54,6 +55,7 @@ public struct UsageDisplayProjection: Sendable, Equatable {
             let pct = Int((ratio * 100.0).rounded())
             return BotShareRow(
                 id: item.botID ?? "bot-\(idx)-\(item.botName)",
+                botID: item.botID,
                 botName: item.botName,
                 formattedUSD: item.summary.formattedUSD,
                 shareRatio: ratio,
@@ -73,22 +75,49 @@ public struct UsageDisplayProjection: Sendable, Equatable {
 /// Tab 4 of Settings: Usage (`/v1/usage/me`, strictly `$ USD` + per-bot share with `.monospacedDigit()`).
 public struct UsageSettingsView: View {
     public let session: AppSessionController
+    public let workspaceStore: WorkspaceStore?
+    public let onContentLayoutChanged: (() -> Void)?
 
     @State private var selectedPeriod: UsagePeriodTab = .thisMonth
     @State private var usageSummary: UsageSummaryDTO?
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
 
-    public init(session: AppSessionController) {
+    public init(
+        session: AppSessionController,
+        workspaceStore: WorkspaceStore? = nil,
+        onContentLayoutChanged: (() -> Void)? = nil
+    ) {
         self.session = session
+        self.workspaceStore = workspaceStore
+        self.onContentLayoutChanged = onContentLayoutChanged
     }
 
-    /// Pure bar width calculation: strictly `0pt` when `shareRatio <= 0` (zero phantom dot at 0%),
-    /// clamping positive ratios smoothly within `[2, trackWidth]`.
+    /// Pure bar width calculation: strictly `0pt` when `shareRatio <= 0` or either input is non-finite
+    /// (zero phantom dot at 0% and NaN/Inf-safe), clamping positive ratios smoothly within `[2, trackWidth]`.
     nonisolated public static func barFillWidth(forShareRatio shareRatio: Double, trackWidth: CGFloat) -> CGFloat {
-        guard trackWidth > 0, shareRatio > 0 else { return 0 }
+        guard trackWidth.isFinite, shareRatio.isFinite, trackWidth > 0, shareRatio > 0 else { return 0 }
         let clampedRatio = min(1.0, shareRatio)
         return min(trackWidth, max(2.0, trackWidth * clampedRatio))
+    }
+
+    /// Deterministic bot indicator swatch resolution: prefers the bot's actual `normalizedColor`
+    /// from the workspace, falling back to a stable FNV-1a 64-bit hash over `stableKey` (never array index)
+    /// so a bot keeps the exact same color across period switches and ranking changes.
+    nonisolated public static func resolvedBotSwatchColorID(
+        stableKey: String,
+        knownColor: BotAvatarColorID?
+    ) -> BotAvatarColorID {
+        if let knownColor {
+            return knownColor
+        }
+        let palette = BotAvatarColorID.allCases
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in stableKey.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return palette[Int(hash % UInt64(palette.count))]
     }
 
     private var l10n: LanguageCoordinator {
@@ -195,11 +224,11 @@ public struct UsageSettingsView: View {
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkMuted)
                         } else {
-                            ForEach(Array(projection.botRows.enumerated()), id: \.element.id) { index, row in
+                            ForEach(projection.botRows) { row in
                                 VStack(alignment: .leading, spacing: 6) {
                                     HStack(spacing: 8) {
                                         Circle()
-                                            .fill(botIndicatorColor(for: row, index: index))
+                                            .fill(botIndicatorColor(for: row))
                                             .frame(width: 8, height: 8)
 
                                         Text(row.botName)
@@ -253,18 +282,30 @@ public struct UsageSettingsView: View {
         .task {
             await loadUsage()
         }
+        .onChange(of: selectedPeriod) { _, _ in
+            onContentLayoutChanged?()
+        }
     }
 
-    private func botIndicatorColor(for row: UsageDisplayProjection.BotShareRow, index: Int) -> Color {
-        let palette = BotAvatarColorID.allCases
-        let swatch = palette[index % palette.count]
+    private func botIndicatorColor(for row: UsageDisplayProjection.BotShareRow) -> Color {
+        let knownColor: BotAvatarColorID? = {
+            if let botID = row.botID, let bot = workspaceStore?.bot(for: botID) {
+                return bot.normalizedColor
+            }
+            return workspaceStore?.bots.first(where: { $0.name == row.botName })?.normalizedColor
+        }()
+        let stableKey = row.botID ?? row.botName
+        let swatch = Self.resolvedBotSwatchColorID(stableKey: stableKey, knownColor: knownColor)
         return FairyTheme.bot3DSwatchColor(for: swatch)
     }
 
     private func loadUsage() async {
         guard let client = try? session.activeAPIClient() else { return }
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            onContentLayoutChanged?()
+        }
         do {
             usageSummary = try await client.getMyUsage()
             errorMessage = nil

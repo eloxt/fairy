@@ -699,7 +699,7 @@ private struct EmptyChatWelcomeContentView: View {
 /// - Reduce Transparency: high-contrast pure neutral solid `surfaceElevatedNS`
 /// - Houses `22pt` static 3D avatar (`.topCapsule`) + `13.5pt Semibold` name (zero subtitle); click toggles Inspector.
 @MainActor
-private final class FloatingBotCapsuleView: NSView {
+internal final class FloatingBotCapsuleView: NSView {
     var onTapped: (() -> Void)?
 
     private let solidSurfaceView = NSView()
@@ -833,6 +833,15 @@ private final class FloatingBotCapsuleView: NSView {
         applyChrome()
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        if isHovered {
+            isHovered = false
+            contentHost.rootView = CapsulePillContent(bot: currentBot, fallbackTitle: currentFallbackTitle, isHovered: false)
+            applyChrome()
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         animatePressScale(pressed: true)
         guard let window else {
@@ -850,6 +859,11 @@ private final class FloatingBotCapsuleView: NSView {
             }
         }
         animatePressScale(pressed: false)
+        if !inside, isHovered {
+            isHovered = false
+            contentHost.rootView = CapsulePillContent(bot: currentBot, fallbackTitle: currentFallbackTitle, isHovered: false)
+            applyChrome()
+        }
         if inside {
             onTapped?()
         }
@@ -878,21 +892,37 @@ private final class FloatingBotCapsuleView: NSView {
         layer.add(anim, forKey: "pressScale")
     }
 
-    func configure(bot: BotDTO?, fallbackTitle: String) {
-        currentBot = bot
-        currentFallbackTitle = fallbackTitle
-        contentHost.rootView = CapsulePillContent(bot: bot, fallbackTitle: fallbackTitle, isHovered: isHovered)
-        let title = bot?.name ?? fallbackTitle
+    static func resolvedCapsuleWidth(
+        title: String,
+        hasBotAvatar: Bool,
+        fittingWidth: CGFloat = 0
+    ) -> CGFloat {
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13.5, weight: .semibold)]
         let measuredTextW = ceil((title as NSString).boundingRect(
             with: NSSize(width: 400, height: 34),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: attrs
         ).width)
-        let avatarAllowance: CGFloat = bot != nil ? (BotAvatarMacSlot.topCapsule.dipSize + 8) : 0
+        let avatarAllowance: CGFloat = hasBotAvatar ? (BotAvatarMacSlot.topCapsule.dipSize + 8) : 0
         let horizontalPadding: CGFloat = 24
-        let chevronAllowance: CGFloat = 14
-        cachedWidth = min(320, max(118, ceil(avatarAllowance + measuredTextW + horizontalPadding + chevronAllowance)))
+        // Covers 8pt HStack spacing + chevron.right (~8pt) + subpixel/glyph overhang safety margin.
+        let chevronAllowance: CGFloat = 24
+        let analyticWidth = ceil(avatarAllowance + measuredTextW + horizontalPadding + chevronAllowance)
+        let safeFitting = fittingWidth.isFinite ? ceil(fittingWidth) : 0
+        return min(320, max(118, max(analyticWidth, safeFitting)))
+    }
+
+    func configure(bot: BotDTO?, fallbackTitle: String) {
+        currentBot = bot
+        currentFallbackTitle = fallbackTitle
+        contentHost.rootView = CapsulePillContent(bot: bot, fallbackTitle: fallbackTitle, isHovered: isHovered)
+        contentHost.layoutSubtreeIfNeeded()
+        let title = bot?.name ?? fallbackTitle
+        cachedWidth = Self.resolvedCapsuleWidth(
+            title: title,
+            hasBotAvatar: bot != nil,
+            fittingWidth: contentHost.fittingSize.width
+        )
         applyChrome()
     }
 
@@ -1010,9 +1040,16 @@ private final class FloatingScrollIconButton: NSButton {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         onPressedChanged?(true)
         super.mouseDown(with: event)
         onPressedChanged?(false)
+        if let window {
+            let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            if !bounds.contains(local) {
+                onHoverChanged?(false)
+            }
+        }
     }
 }
 
@@ -1024,6 +1061,7 @@ private final class ScrollToBottomFloatingButton: NSView {
     var onTapped: (() -> Void)?
 
     private let effectView = NSVisualEffectView()
+    private let solidBackdropView = NSView()
     private var glassEffectView: NSView?
     private let button = FloatingScrollIconButton()
     private let badgeLabel = NSTextField(labelWithString: "")
@@ -1046,6 +1084,12 @@ private final class ScrollToBottomFloatingButton: NSView {
         effectView.layer?.masksToBounds = true
         effectView.frame = NSRect(x: 0, y: 0, width: 36, height: 36)
         addSubview(effectView)
+
+        solidBackdropView.wantsLayer = true
+        solidBackdropView.layer?.cornerRadius = 18
+        solidBackdropView.layer?.masksToBounds = true
+        solidBackdropView.frame = NSRect(x: 0, y: 0, width: 36, height: 36)
+        addSubview(solidBackdropView)
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: 36, height: 36))
@@ -1158,6 +1202,11 @@ private final class ScrollToBottomFloatingButton: NSView {
                 alphaValue = 1
             }
         } else {
+            if isHovered || isPressedState {
+                isHovered = false
+                isPressedState = false
+                applyColors()
+            }
             if shouldAnimate, let layer {
                 let scaleDown = centeredScaleTransform(0.86)
                 let spring = CABasicAnimation(keyPath: "transform")
@@ -1222,6 +1271,7 @@ private final class ScrollToBottomFloatingButton: NSView {
             if #available(macOS 26.0, *), !reduceTrans, let glass = glassEffectView as? NSGlassEffectView {
                 effectView.isHidden = true
                 effectView.state = .inactive
+                solidBackdropView.isHidden = true
                 glass.isHidden = false
                 glass.cornerRadius = 18
                 glass.tintColor = nil
@@ -1251,12 +1301,15 @@ private final class ScrollToBottomFloatingButton: NSView {
                 }
                 effectView.isHidden = reduceTrans
                 effectView.state = reduceTrans ? .inactive : .active
+                // Keep an opaque solid backing circle underneath so hover/press state overlays never turn transparent.
+                solidBackdropView.isHidden = !reduceTrans
+                solidBackdropView.layer?.backgroundColor = FairyTheme.surfaceElevatedNS.cgColor
+                solidBackdropView.layer?.borderWidth = FairyTheme.hairlineWidth
+                solidBackdropView.layer?.borderColor = FairyTheme.hairlineDefaultNS.cgColor
                 button.layer?.backgroundColor = (
                     isPressedState
                         ? FairyTheme.inkFillPressedNS
-                        : (isHovered
-                            ? FairyTheme.inkFillHoverNS
-                            : (reduceTrans ? FairyTheme.surfaceElevatedNS : NSColor.clear))
+                        : (isHovered ? FairyTheme.inkFillHoverNS : NSColor.clear)
                 ).cgColor
                 button.layer?.borderWidth = 0
                 button.layer?.borderColor = nil

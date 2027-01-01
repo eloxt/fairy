@@ -948,7 +948,7 @@ private struct ConnectionsModalRootView: View {
                         Button {
                             onPresentEmailEditor(account)
                         } label: {
-                            HStack(spacing: 10) {
+                            HStack(spacing: 12) {
                                 ZStack {
                                     FairyTheme.modalWell
                                     Image(systemName: "envelope")
@@ -994,6 +994,7 @@ private struct ConnectionsModalRootView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(FairyInteractiveRowButtonStyle(cornerRadius: 8, horizontalPadding: 4, verticalPadding: 2))
+                        .padding(.horizontal, -4)
 
                         if viewModel.busyItemIDs.contains(account.id) {
                             ProgressView().controlSize(.small)
@@ -1204,31 +1205,12 @@ private struct ConnectionsModalRootView: View {
                             .controlSize(.small)
                             .accessibilityLabel(server.name)
 
-                            Menu {
-                                Button(l10n.localized("mcp.editor.test_action")) {
-                                    Task { await viewModel.testPersonalMCP(server) }
-                                }
-                                Button(l10n.localized("common.edit")) {
-                                    onPresentPersonalMCPEditor(server)
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    onConfirmDeletePersonalMCP(server)
-                                } label: {
-                                    Text(l10n.localized("common.delete"))
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(FairyTheme.inkSecondary)
-                                    .frame(width: 24, height: 24)
-                                    .background(FairyTheme.inkFillHover, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .help(l10n.localized("connections.mcp.more_actions"))
-                            .accessibilityLabel(l10n.localized("connections.mcp.more_actions"))
+                            ConnectionsMCPMoreMenuButton(
+                                l10n: l10n,
+                                onTest: { Task { await viewModel.testPersonalMCP(server) } },
+                                onEdit: { onPresentPersonalMCPEditor(server) },
+                                onDelete: { onConfirmDeletePersonalMCP(server) }
+                            )
                         }
                     }
                     .padding(.vertical, 2)
@@ -1282,5 +1264,84 @@ private struct ConnectionsModalRootView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(FairyTheme.inkFillHover, in: Capsule())
+    }
+}
+
+/// Interactive hover/pressed `ellipsis` action button for Personal MCP rows that opens a native
+/// macOS `NSMenu` dropdown (`Test`, `Edit`, destructive `Delete`) with unified `FairyIconButtonStyle` feedback.
+private struct ConnectionsMCPMoreMenuButton: View {
+    let l10n: LanguageCoordinator
+    let onTest: @MainActor () -> Void
+    let onEdit: @MainActor () -> Void
+    let onDelete: @MainActor () -> Void
+
+    @State private var anchorView: NSView?
+
+    var body: some View {
+        Button {
+            presentMenu()
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .semibold))
+        }
+        .buttonStyle(FairyIconButtonStyle(size: 24, cornerRadius: 6))
+        .background(
+            ConnectionsMenuAnchorBridge { view in
+                anchorView = view
+            }
+            .allowsHitTesting(false)
+        )
+        .help(l10n.localized("connections.mcp.more_actions"))
+        .accessibilityLabel(l10n.localized("connections.mcp.more_actions"))
+    }
+
+    private func presentMenu() {
+        guard let anchor = anchorView else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(ConnectionsClosureMenuItem(title: l10n.localized("mcp.editor.test_action"), action: onTest))
+        menu.addItem(ConnectionsClosureMenuItem(title: l10n.localized("common.edit"), action: onEdit))
+        menu.addItem(.separator())
+        menu.addItem(ConnectionsClosureMenuItem(title: l10n.localized("common.delete"), action: onDelete))
+        let popupOrigin = NSPoint(x: 0, y: anchor.bounds.height + 4)
+        menu.popUp(positioning: nil, at: popupOrigin, in: anchor)
+    }
+}
+
+private struct ConnectionsMenuAnchorBridge: NSViewRepresentable {
+    let onResolve: (NSView) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            onResolve(view)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            onResolve(nsView)
+        }
+    }
+}
+
+@MainActor
+private final class ConnectionsClosureMenuItem: NSMenuItem {
+    private let handler: @MainActor () -> Void
+
+    init(title: String, action: @escaping @MainActor () -> Void) {
+        self.handler = action
+        super.init(title: title, action: #selector(handleClick), keyEquivalent: "")
+        self.target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleClick() {
+        handler()
     }
 }

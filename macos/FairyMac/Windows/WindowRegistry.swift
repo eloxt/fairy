@@ -243,7 +243,8 @@ public final class WindowRegistry {
                 permissionsStore: permissionsStore,
                 browserRuntimeManager: browserRuntimeManager,
                 mv3RelayController: mv3RelayController,
-                updateCoordinator: updateCoordinator
+                updateCoordinator: updateCoordinator,
+                workspaceStore: workspaceStore
             )
             controller.onCheckForUpdates = { [weak self] in
                 Task { @MainActor [weak self] in

@@ -445,10 +445,30 @@ public struct LoginRegisterView: View {
         field: FocusField,
         monospaced: Bool
     ) -> some View {
-        TextField(placeholder, text: text)
-            .textFieldStyle(.roundedBorder)
-            .controlSize(.large)
+        let isFocused = focusedField == field
+        let radius = FairyTheme.Metrics.authInputRadius
+        return TextField(placeholder, text: text, prompt: Text(placeholder))
+            .textFieldStyle(.plain)
             .font(monospaced ? FairyTheme.Typography.codeMono : FairyTheme.Typography.body13)
+            .foregroundStyle(FairyTheme.inkPrimary)
+            .padding(.horizontal, 9)
+            .frame(height: FairyTheme.Metrics.authInputHeight)
+            .background(
+                FairyTheme.surfaceSettingsCard,
+                in: RoundedRectangle(cornerRadius: radius, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(
+                        isFocused ? FairyTheme.hairlineStrong : FairyTheme.hairlineDefault,
+                        lineWidth: FairyTheme.hairlineWidth
+                    )
+                    .allowsHitTesting(false)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .onTapGesture {
+                focusedField = field
+            }
             .focused($focusedField, equals: field)
             .onSubmit {
                 if canSubmit && !isSubmitting {
@@ -639,6 +659,10 @@ public struct FairyPasswordField: View {
                     .strokeBorder(borderColor, lineWidth: FairyTheme.hairlineWidth)
                     .allowsHitTesting(false)
             )
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .onTapGesture {
+                activeKind = isRevealed ? .plain : .secure
+            }
             .onSubmit(onSubmit)
 
             Button {

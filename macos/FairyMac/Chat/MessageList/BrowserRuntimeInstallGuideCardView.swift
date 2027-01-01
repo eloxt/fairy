@@ -31,7 +31,7 @@ public struct BrowserRuntimeInstallGuideCardView: View {
             HStack(spacing: 8) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(FairyTheme.modalWell)
+                        .fill(FairyTheme.inkFillHover)
                         .frame(width: 28, height: 28)
                     Image(systemName: "globe")
                         .font(.system(size: 13, weight: .semibold))

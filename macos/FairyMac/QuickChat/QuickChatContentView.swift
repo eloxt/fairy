@@ -667,12 +667,14 @@ private struct QuickChatSendActionButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
+        let effectiveHovered = isHovered && isActive
         let isPressed = configuration.isPressed && isActive
+        let shouldReduceMotion = reduceMotion || FairyAccessibility.shouldReduceMotion
         let fg: Color = isActive ? FairyTheme.accentText : FairyTheme.disabledButtonForeground
         let bg: Color = {
             if !isActive { return FairyTheme.disabledButtonBackground }
             if isPressed { return FairyTheme.accentPrimary.opacity(0.76) }
-            if isHovered { return FairyTheme.accentPrimary.opacity(0.86) }
+            if effectiveHovered { return FairyTheme.accentPrimary.opacity(0.86) }
             return FairyTheme.accentPrimary
         }()
 
@@ -681,9 +683,9 @@ private struct QuickChatSendActionButtonStyle: ButtonStyle {
             .frame(width: ComposerContainerView.actionButtonSize, height: ComposerContainerView.actionButtonSize)
             .background(bg, in: Circle())
             .contentShape(Circle())
-            .scaleEffect(isPressed && !reduceMotion ? 0.95 : 1.0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
+            .scaleEffect(isPressed && !shouldReduceMotion ? 0.95 : 1.0)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.10), value: effectiveHovered)
+            .animation(shouldReduceMotion ? nil : .easeOut(duration: 0.08), value: isPressed)
             .onHover { isHovered = $0 }
     }
 }
