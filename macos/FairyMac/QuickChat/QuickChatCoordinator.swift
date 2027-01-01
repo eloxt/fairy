@@ -606,8 +606,10 @@ public final class QuickChatCoordinator {
                 includeThreadQuoteAndAttachments: true
             )
             if sent == nil {
-                // R1-P2-7: Restore draft and pending repick banner if request failed.
-                thread.draftText = savedDraft
+                // R1-P2-7 / R4-P2: Restore draft only if user has not already started typing a new one.
+                if thread.draftText.isEmpty {
+                    thread.draftText = savedDraft
+                }
                 activeSelection = savedSelection
                 capturedScreenshot = savedScreenshot
                 if let savedBannerContext {

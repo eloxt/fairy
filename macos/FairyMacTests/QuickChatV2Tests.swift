@@ -1973,6 +1973,116 @@ final class QuickChatV2Tests: XCTestCase {
             windowBounds: windowBounds
         )
         XCTAssertEqual(ordered, [1, 0], "Two-phase live candidate list must only include AXRow and leaf, never >=92% AXWebArea or AXScrollArea")
+
+        // 7. R4 (R3-P1-1): Split-pane < 92% large container regression:
+        //    16pt AXStaticText (tiny leaf) -> clean 4-child AXRow (>= 48×28) -> 58%-area 300-child AXTable.
+        //    Phase 2 MUST scan bottom-up (AXRow before AXTable), early-stop at AXRow once clean with text,
+        //    and NEVER scan the outer 58%-area 300-child AXTable.
+        let tinyLeafFrame = CGRect(x: 180, y: 242, width: 140, height: 16)
+        let splitPaneRowFrame = CGRect(x: 160, y: 228, width: 420, height: 48)
+        let splitPaneTableFrame = CGRect(x: 120, y: 120, width: 760, height: 780) // ~58.1% of 1200×850 window (< 92%)
+
+        let splitPaneOrdered = QuickChatAXSelectionPolicy.candidateIndicesInPreferenceOrder(
+            lightweightNodes: [
+                ("AXStaticText", nil, tinyLeafFrame),
+                ("AXRow", nil, splitPaneRowFrame),
+                ("AXTable", nil, splitPaneTableFrame),
+            ],
+            windowBounds: windowBounds
+        )
+        XCTAssertEqual(splitPaneOrdered, [1, 2], "Bottom-up semantic priority must place inner AXRow (1) before outer 58% AXTable (2)")
+
+        var scannedIndicesEarlyStop: [Int] = []
+        let earlyStopChain = QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
+            lightweightNodes: [
+                ("AXStaticText", nil, tinyLeafFrame, false),
+                ("AXRow", nil, splitPaneRowFrame, false),
+                ("AXTable", nil, splitPaneTableFrame, false),
+            ],
+            windowBounds: windowBounds
+        ) { idx in
+            scannedIndicesEarlyStop.append(idx)
+            switch idx {
+            case 0:
+                return QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: tinyLeafFrame, value: "PR #314 QuickChat V2")
+            case 1:
+                return QuickChatAXNodeSnapshot(
+                    role: "AXRow",
+                    cgFrame: splitPaneRowFrame,
+                    descendantSnippets: ["PR #314 QuickChat V2", "4 checks passed", "Approved", "Updated 2m ago"]
+                )
+            default:
+                XCTFail("Outer 58% 300-child AXTable (idx \(idx)) must NEVER be scanned after inner clean AXRow has text")
+                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame, securityScanFailedOrTimedOut: true)
+            }
+        }
+        XCTAssertEqual(scannedIndicesEarlyStop, [0, 1], "Phase 2 must early-stop after verifying inner clean AXRow with text")
+        let earlyStopOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(chain: earlyStopChain, windowBounds: windowBounds)
+        guard case let .selected(esFrame, esSnippet, _, esRole) = earlyStopOutcome else {
+            XCTFail("Expected clean AXRow to be selected from Phase 2 early-stop chain, got \(earlyStopOutcome)")
+            return
+        }
+        XCTAssertEqual(esRole, "AXRow")
+        XCTAssertEqual(esFrame, splitPaneRowFrame)
+        XCTAssertTrue(esSnippet.contains("PR #314"))
+
+        // 8. R4 (R3-P1-1): When inner clean AXRow has no text and climbing to outer 58% AXTable hits
+        //    scan timeout/node limit, Phase 2 must safely fall back to verified inner AXRow (no false positive).
+        var scannedIndicesFallback: [Int] = []
+        let fallbackChain = QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
+            lightweightNodes: [
+                ("AXStaticText", nil, tinyLeafFrame, false),
+                ("AXRow", nil, splitPaneRowFrame, false),
+                ("AXTable", nil, splitPaneTableFrame, false),
+            ],
+            windowBounds: windowBounds
+        ) { idx in
+            scannedIndicesFallback.append(idx)
+            switch idx {
+            case 0:
+                return QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: tinyLeafFrame)
+            case 1:
+                return QuickChatAXNodeSnapshot(role: "AXRow", cgFrame: splitPaneRowFrame)
+            default:
+                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame, securityScanFailedOrTimedOut: true)
+            }
+        }
+        XCTAssertEqual(scannedIndicesFallback, [0, 1, 2])
+        let fallbackChainOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(chain: fallbackChain, windowBounds: windowBounds)
+        guard case let .selected(fbcFrame, _, _, fbcRole) = fallbackChainOutcome else {
+            XCTFail("Expected safe fallback to inner clean AXRow when outer 58% AXTable times out, got \(fallbackChainOutcome)")
+            return
+        }
+        XCTAssertEqual(fbcRole, "AXRow")
+        XCTAssertEqual(fbcFrame, splitPaneRowFrame)
+
+        // 9. R4 (R3-P1-1): Strict fail-closed preserved — if inner sole container has a secure descendant
+        //    (with tiny unselectable 16pt leaf), Phase 2 must stop immediately and NEVER climb past it to outer AXTable.
+        var scannedIndicesFailClosed: [Int] = []
+        let failClosedChain = QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
+            lightweightNodes: [
+                ("AXStaticText", nil, tinyLeafFrame, false),
+                ("AXGroup", nil, splitPaneRowFrame, false),
+                ("AXTable", nil, splitPaneTableFrame, false),
+            ],
+            windowBounds: windowBounds
+        ) { idx in
+            scannedIndicesFailClosed.append(idx)
+            switch idx {
+            case 0:
+                return QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: tinyLeafFrame, value: "Password")
+            case 1:
+                return QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: splitPaneRowFrame, containsSecureDescendant: true)
+            default:
+                XCTFail("Must never climb past unsafe inner AXGroup (idx 1) to outer AXTable (idx \(idx))")
+                return QuickChatAXNodeSnapshot(role: "AXTable", cgFrame: splitPaneTableFrame)
+            }
+        }
+        XCTAssertEqual(scannedIndicesFailClosed, [0, 1])
+        XCTAssertEqual(
+            QuickChatAXSelectionPolicy.selectSemanticNode(chain: failClosedChain, windowBounds: windowBounds),
+            .protectedSecureField
+        )
     }
 
     // MARK: - 19. R3 Dedicated Async Click Isolation, Epoch Cancel Guard, Cache TOCTOU & Stage 3 Quote/Attachment Merge (R2-P1-2 + P2)

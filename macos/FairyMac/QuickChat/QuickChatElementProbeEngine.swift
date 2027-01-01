@@ -484,9 +484,10 @@ public enum QuickChatAXSelectionPolicy: Sendable {
         return makeSelected(node: chosen.node, frame: chosen.frame, fallbackTextSource: leaf)
     }
 
-    /// Lightweight candidate ordering for two-phase live AX probing (R2-P1-1):
-    /// returns indices into `lightweightNodes` from most-preferred semantic container down to
-    /// lower clean fallback so only actually-selected candidates undergo bounded descendant BFS.
+    /// Lightweight candidate ordering for two-phase live AX probing (R3-P1-1):
+    /// returns indices into `lightweightNodes` in bottom-up semantic priority order
+    /// (inner-to-outer semantic containers `1, 2, ...`, followed by valid leaf `0` as fallback)
+    /// so Phase 2 scans inner rows/cards first and stops immediately before outer large containers.
     static func candidateIndicesInPreferenceOrder(
         lightweightNodes: [(role: String, subrole: String?, cgFrame: CGRect)],
         windowBounds: CGRect
@@ -533,11 +534,9 @@ public enum QuickChatAXSelectionPolicy: Sendable {
             return decorativeLeafRoles.contains(leaf.role)
         }()
 
-        var ascending: [Int] = []
-        if let rect = leafClipped, !exceedsWindowAreaCap(rect), !stopClimbingRoles.contains(leaf.role) {
-            ascending.append(0)
-        }
+        let leafFallbackValid = leafClipped.map { !exceedsWindowAreaCap($0) && !stopClimbingRoles.contains(leaf.role) } ?? false
 
+        var containerIndices: [Int] = []
         if leafNeedsClimb {
             for index in 1..<bounded.count {
                 let ancestor = bounded[index]
@@ -553,15 +552,110 @@ public enum QuickChatAXSelectionPolicy: Sendable {
                 guard isSemantic else { continue }
 
                 if rect.width >= preferredContainerMinWidth && rect.height >= preferredContainerMinHeight {
-                    ascending.append(index)
-                } else if ascending.isEmpty {
-                    ascending.append(index)
+                    containerIndices.append(index)
+                } else if containerIndices.isEmpty && !leafFallbackValid {
+                    containerIndices.append(index)
                 }
             }
         }
 
-        // Most-preferred container first, falling back down toward clean smaller ancestor / leaf.
-        return ascending.reversed()
+        if leafFallbackValid {
+            containerIndices.append(0)
+        }
+        return containerIndices
+    }
+
+    /// Executes Phase 2 bottom-up targeted verification over lightweight climbed nodes (R3-P1-1):
+    /// - Evaluates inner-to-outer semantic containers first, returning immediately once a clean
+    ///   `>= 48×28` container has text so outer large containers (e.g., 300-child `AXTable`) are never scanned.
+    /// - If an inner clean container lacks text and an outer container times out or contains a secure
+    ///   descendant, safely falls back to the verified inner clean container.
+    /// - Never climbs upward past an unsafe/unverified container; preserves strict fail-closed when
+    ///   leaf or sole candidate is unsafe/unverified.
+    static func resolvePhase2VerifiedChain(
+        lightweightNodes: [(role: String, subrole: String?, cgFrame: CGRect, roleReadFailed: Bool)],
+        windowBounds: CGRect,
+        verifyNode: (Int) -> QuickChatAXNodeSnapshot
+    ) -> [QuickChatAXNodeSnapshot] {
+        guard !lightweightNodes.isEmpty else { return [] }
+
+        let lightweightMeta = lightweightNodes.map { ($0.role, $0.subrole, $0.cgFrame) }
+        let candidateIndices = candidateIndicesInPreferenceOrder(
+            lightweightNodes: lightweightMeta,
+            windowBounds: windowBounds
+        )
+
+        var snapshots = lightweightNodes.map { node in
+            QuickChatAXNodeSnapshot(
+                role: node.role,
+                subrole: node.subrole,
+                cgFrame: node.cgFrame,
+                securityScanFailedOrTimedOut: node.roleReadFailed
+            )
+        }
+
+        func meetsPreferredSize(_ rect: CGRect) -> Bool {
+            let std = rect.standardized
+            let clipped = windowBounds.isEmpty ? std : std.intersection(windowBounds)
+            guard !clipped.isNull else { return false }
+            return clipped.width >= preferredContainerMinWidth && clipped.height >= preferredContainerMinHeight
+        }
+
+        var leafVerified = false
+        if !lightweightNodes[0].roleReadFailed && (lightweightNodes[0].role == "AXStaticText" || lightweightNodes[0].role == "AXImage") {
+            snapshots[0] = verifyNode(0)
+            leafVerified = true
+        }
+
+        var lastCleanContainerIdx: Int?
+        for candidateIdx in candidateIndices {
+            if lightweightNodes[candidateIdx].roleReadFailed {
+                continue
+            }
+            if candidateIdx == 0 {
+                if let cleanIdx = lastCleanContainerIdx {
+                    return Array(snapshots.prefix(cleanIdx + 1))
+                }
+                if !leafVerified {
+                    snapshots[0] = verifyNode(0)
+                    leafVerified = true
+                }
+                if !snapshots[0].containsSecureDescendant && !snapshots[0].securityScanFailedOrTimedOut {
+                    return [snapshots[0]]
+                }
+                continue
+            }
+
+            let verified = verifyNode(candidateIdx)
+            snapshots[candidateIdx] = verified
+
+            if verified.containsSecureDescendant || verified.securityScanFailedOrTimedOut {
+                if let cleanIdx = lastCleanContainerIdx {
+                    return Array(snapshots.prefix(cleanIdx + 1))
+                }
+                if candidateIndices.contains(0) {
+                    if !leafVerified {
+                        snapshots[0] = verifyNode(0)
+                        leafVerified = true
+                    }
+                    if !snapshots[0].containsSecureDescendant && !snapshots[0].securityScanFailedOrTimedOut {
+                        return [snapshots[0]]
+                    }
+                }
+                return Array(snapshots.prefix(candidateIdx + 1))
+            }
+
+            lastCleanContainerIdx = candidateIdx
+            let hasText = !verified.bestSnippet.isEmpty || !snapshots[0].bestSnippet.isEmpty
+            if meetsPreferredSize(verified.cgFrame) && hasText {
+                return Array(snapshots.prefix(candidateIdx + 1))
+            }
+        }
+
+        if let cleanIdx = lastCleanContainerIdx {
+            return Array(snapshots.prefix(cleanIdx + 1))
+        }
+        return snapshots
     }
 
     private static func makeSelected(
@@ -1082,52 +1176,19 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
 
         guard !rawChain.isEmpty else { return [] }
 
-        // Phase 2 (R2-P1-1): Pick candidate indices in preference order and run bounded descendant
-        // security scan ONLY on the actually selected candidate(s), falling back to a lower clean
-        // candidate if an upper parent fails or contains a secure descendant.
-        let lightweightMeta = rawChain.map { ($0.role, $0.subrole, $0.cgFrame) }
-        let candidateIndices = QuickChatAXSelectionPolicy.candidateIndicesInPreferenceOrder(
+        // Phase 2 (R3-P1-1): Bottom-up targeted verification (inner-to-outer semantic containers first,
+        // early-stopping once a clean >= 48×28 container has text so outer large containers are never scanned).
+        let lightweightMeta = rawChain.map { ($0.role, $0.subrole, $0.cgFrame, $0.roleReadFailed) }
+        return QuickChatAXSelectionPolicy.resolvePhase2VerifiedChain(
             lightweightNodes: lightweightMeta,
             windowBounds: windowBounds
-        )
-
-        var snapshots = rawChain.map { node in
-            QuickChatAXNodeSnapshot(
-                role: node.role,
-                subrole: node.subrole,
-                cgFrame: node.cgFrame,
-                securityScanFailedOrTimedOut: node.roleReadFailed
-            )
-        }
-
-        // Always populate leaf text/security if leaf is index 0 and safe (AXStaticText/AXImage requires zero BFS).
-        if !rawChain[0].roleReadFailed && (rawChain[0].role == "AXStaticText" || rawChain[0].role == "AXImage") {
-            snapshots[0] = makeVerifiedSnapshot(
-                from: rawChain[0],
+        ) { idx in
+            makeVerifiedSnapshot(
+                from: rawChain[idx],
                 timeout: timeout,
                 deadline: deadline
             )
         }
-
-        for candidateIdx in candidateIndices {
-            let entry = rawChain[candidateIdx]
-            if entry.roleReadFailed {
-                continue
-            }
-            let verified = makeVerifiedSnapshot(
-                from: entry,
-                timeout: timeout,
-                deadline: deadline
-            )
-            snapshots[candidateIdx] = verified
-            if !verified.containsSecureDescendant && !verified.securityScanFailedOrTimedOut {
-                // Clean verified candidate found — truncate chain above it so unselected high containers
-                // are never evaluated further.
-                return Array(snapshots.prefix(candidateIdx + 1))
-            }
-        }
-
-        return snapshots
     }
 
     public func readWindowTitle(
@@ -1342,6 +1403,7 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             cursor += 1
             visited += 1
 
+            AXUIElementSetMessagingTimeout(current, remainingTimeout(base: timeout, deadline: deadline))
             var childrenRef: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef)
             switch err {
