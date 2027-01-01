@@ -485,19 +485,32 @@ public final class ThreadStore {
 
     /// Sends a QuickChat message carrying optional memory-only `ephemeral_context`
     /// directly onto the shared `BotThreadState` and attaches to its live SSE run stream.
+    /// When `includeThreadQuoteAndAttachments` is `true` (Stage 3 follow-up with re-picked context),
+    /// merges the thread's pending quote and uploaded attachments without dropping them.
     @discardableResult
     public func sendQuickChatMessage(
         botID: String,
         content: String,
         ephemeralContext: QuickChatEphemeralContextDTO? = nil,
         clientInstanceID: String? = nil,
-        sourceBadge: EphemeralMessageSourceBadge? = nil
+        sourceBadge: EphemeralMessageSourceBadge? = nil,
+        includeThreadQuoteAndAttachments: Bool = false
     ) async -> (clientMsgID: String, serverUserMessageID: String?, runID: String?)? {
+        let thread = state(for: botID)
         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || ephemeralContext?.screenshotBase64 != nil else { return nil }
+        let quoted = includeThreadQuoteAndAttachments ? thread.quotedMessage : nil
+        let savedPendingAttachments = includeThreadQuoteAndAttachments ? thread.pendingAttachments : []
+        let uploadedAttachmentIDs = savedPendingAttachments.compactMap { $0.uploadedDTO?.id }
+        let optimisticAttachments = savedPendingAttachments.compactMap(\.uploadedDTO)
+        if includeThreadQuoteAndAttachments && savedPendingAttachments.contains(where: \.isUploading) {
+            return nil
+        }
+
+        guard !trimmed.isEmpty || ephemeralContext?.screenshotBase64 != nil || !uploadedAttachmentIDs.isEmpty else {
+            return nil
+        }
         guard let client = try? session.activeAPIClient() else { return nil }
 
-        let thread = state(for: botID)
         let clientMsgID = UUID().uuidString.lowercased()
         if let sourceBadge {
             setSourceBadge(sourceBadge, forClientMsgID: clientMsgID)
@@ -511,12 +524,27 @@ public final class ThreadStore {
             role: .user,
             content: trimmed,
             status: .completed,
+            replyToMessageID: quoted?.id,
+            replyToPreview: quoted.map {
+                QuoteReplyPreviewDTO(
+                    messageID: $0.id,
+                    seq: $0.seq,
+                    role: $0.role,
+                    snippet: PreviewMarkdownStripper.strip($0.content),
+                    createdAt: $0.createdAt
+                )
+            },
+            attachments: optimisticAttachments.isEmpty ? nil : optimisticAttachments,
             createdAt: Date(),
             updatedAt: Date()
         )
 
         thread.isSending = true
         thread.lastError = nil
+        if includeThreadQuoteAndAttachments {
+            thread.quotedMessage = nil
+            thread.pendingAttachments = []
+        }
         thread.ledger.recordOptimisticUserMessage(optimisticMessage)
         thread.bumpVersion()
 
@@ -524,6 +552,8 @@ public final class ThreadStore {
             let req = QuickChatSendMessageRequest(
                 clientMsgID: clientMsgID,
                 content: trimmed,
+                replyToMessageID: quoted?.id,
+                attachmentIDs: uploadedAttachmentIDs.isEmpty ? nil : uploadedAttachmentIDs,
                 clientInstanceID: clientInstanceID,
                 ephemeralContext: ephemeralContext
             )
@@ -551,6 +581,14 @@ public final class ThreadStore {
         } catch {
             removeSourceBadge(clientMsgID: clientMsgID)
             thread.ledger.tombstoneMessage(id: optimisticMessage.id)
+            if includeThreadQuoteAndAttachments {
+                if thread.quotedMessage == nil {
+                    thread.quotedMessage = quoted
+                }
+                if thread.pendingAttachments.isEmpty && !savedPendingAttachments.isEmpty {
+                    thread.pendingAttachments = savedPendingAttachments
+                }
+            }
             thread.isSending = false
             thread.lastError = session.localizedError(error)
             thread.bumpVersion()

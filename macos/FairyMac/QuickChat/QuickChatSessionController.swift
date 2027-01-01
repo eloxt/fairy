@@ -53,12 +53,16 @@ public struct QuickChatEphemeralContextDTO: Sendable, Codable, Equatable {
 public struct QuickChatSendMessageRequest: Sendable, Codable, Equatable {
     public let clientMsgID: String
     public let content: String
+    public let replyToMessageID: String?
+    public let attachmentIDs: [String]?
     public let clientInstanceID: String?
     public let ephemeralContext: QuickChatEphemeralContextDTO?
 
     enum CodingKeys: String, CodingKey {
         case clientMsgID = "client_msg_id"
         case content
+        case replyToMessageID = "reply_to_message_id"
+        case attachmentIDs = "attachment_ids"
         case clientInstanceID = "client_instance_id"
         case ephemeralContext = "ephemeral_context"
     }
@@ -66,11 +70,15 @@ public struct QuickChatSendMessageRequest: Sendable, Codable, Equatable {
     public init(
         clientMsgID: String,
         content: String,
+        replyToMessageID: String? = nil,
+        attachmentIDs: [String]? = nil,
         clientInstanceID: String? = nil,
         ephemeralContext: QuickChatEphemeralContextDTO? = nil
     ) {
         self.clientMsgID = clientMsgID
         self.content = content
+        self.replyToMessageID = replyToMessageID
+        self.attachmentIDs = attachmentIDs
         self.clientInstanceID = clientInstanceID
         self.ephemeralContext = ephemeralContext
     }

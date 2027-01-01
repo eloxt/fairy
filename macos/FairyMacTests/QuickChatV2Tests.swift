@@ -1868,6 +1868,398 @@ final class QuickChatV2Tests: XCTestCase {
         XCTAssertFalse(narrowRow.hoverActionBarFrameForTesting.intersects(narrowRow.userSourceBadgeFrameForTesting), "HoverActionBar must never overlap 24×24 source badge in 360pt narrow mini chat")
     }
 
+    // MARK: - 18. R3 Stratified AX Climb Prevents Large Webpage/ScrollArea False Positives While Preserving Fail-Closed Security (R2-P1-1)
+
+    func test18_R3StratifiedAXClimbDoesNotFalsePositiveLargeScrollWebAreaAndStillFailsClosedOnUnsafeTarget() {
+        let windowBounds = CGRect(x: 100, y: 100, width: 1200, height: 850)
+
+        // 1. Realistic webpage / scroll list: AXStaticText -> clean 4-child AXRow -> huge 400-child AXWebArea & AXScrollArea
+        let leafText = QuickChatAXNodeSnapshot(
+            role: "AXStaticText",
+            cgFrame: CGRect(x: 180, y: 240, width: 180, height: 18),
+            value: "Async auto-upgrade release notes"
+        )
+        let cleanRow = QuickChatAXNodeSnapshot(
+            role: "AXRow",
+            cgFrame: CGRect(x: 160, y: 228, width: 420, height: 48),
+            descendantSnippets: ["Release 3.7.3", "Async auto-upgrade", "Live progress", "Auto rollback"]
+        )
+        let hugeWebArea = QuickChatAXNodeSnapshot(
+            role: "AXWebArea",
+            cgFrame: CGRect(x: 100, y: 100, width: 1180, height: 830),
+            securityScanFailedOrTimedOut: true
+        )
+        let hugeScrollArea = QuickChatAXNodeSnapshot(
+            role: "AXScrollArea",
+            cgFrame: CGRect(x: 100, y: 100, width: 1200, height: 850),
+            securityScanFailedOrTimedOut: true
+        )
+
+        let rowOutcome = QuickChatAXSelectionPolicy.selectSemanticNode(
+            chain: [leafText, cleanRow, hugeWebArea, hugeScrollArea],
+            windowBounds: windowBounds
+        )
+        guard case let .selected(selectedFrame, selectedSnippet, _, selectedRole) = rowOutcome else {
+            XCTFail("Expected clean AXRow to be selected without false-positive .protectedSecureField, got \(rowOutcome)")
+            return
+        }
+        XCTAssertEqual(selectedRole, "AXRow")
+        XCTAssertEqual(selectedFrame, cleanRow.cgFrame)
+        XCTAssertTrue(selectedSnippet.contains("Release 3.7.3"))
+
+        // 2. Even when an upper container is < 92% of window and fails/times out or has a secure sibling branch,
+        //    we must safely fall back to the already-verified clean lower AXRow instead of false-positiving.
+        let cleanRowNoText = QuickChatAXNodeSnapshot(
+            role: "AXRow",
+            cgFrame: CGRect(x: 160, y: 228, width: 420, height: 48)
+        )
+        let subPageWebArea = QuickChatAXNodeSnapshot(
+            role: "AXWebArea",
+            cgFrame: CGRect(x: 140, y: 140, width: 700, height: 500),
+            containsSecureDescendant: true
+        )
+        let fallbackToCleanRow = QuickChatAXSelectionPolicy.selectSemanticNode(
+            chain: [
+                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 180, y: 240, width: 120, height: 18)),
+                cleanRowNoText,
+                subPageWebArea,
+            ],
+            windowBounds: windowBounds
+        )
+        guard case let .selected(fbFrame, _, _, fbRole) = fallbackToCleanRow else {
+            XCTFail("Expected safe fallback to lower clean AXRow, got \(fallbackToCleanRow)")
+            return
+        }
+        XCTAssertEqual(fbRole, "AXRow")
+        XCTAssertEqual(fbFrame, cleanRowNoText.cgFrame)
+
+        // 3. Direct candidate with secure descendant when no lower clean candidate exists MUST fail closed!
+        let unsafeSoleContainer = QuickChatAXSelectionPolicy.selectSemanticNode(
+            chain: [
+                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 200, y: 200, width: 28, height: 14), value: "Password"),
+                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), containsSecureDescendant: true),
+            ],
+            windowBounds: windowBounds
+        )
+        XCTAssertEqual(unsafeSoleContainer, .protectedSecureField)
+
+        // 4. Sole container whose security scan timed out MUST fail closed!
+        let timedOutSoleContainer = QuickChatAXSelectionPolicy.selectSemanticNode(
+            chain: [
+                QuickChatAXNodeSnapshot(role: "AXGroup", cgFrame: CGRect(x: 180, y: 180, width: 360, height: 120), securityScanFailedOrTimedOut: true),
+            ],
+            windowBounds: windowBounds
+        )
+        XCTAssertEqual(timedOutSoleContainer, .protectedSecureField)
+
+        // 5. Leaf inside a direct AXSecureTextField ancestor MUST fail closed!
+        let insideSecureField = QuickChatAXSelectionPolicy.selectSemanticNode(
+            chain: [
+                QuickChatAXNodeSnapshot(role: "AXStaticText", cgFrame: CGRect(x: 200, y: 200, width: 80, height: 20), value: "••••"),
+                QuickChatAXNodeSnapshot(role: "AXTextField", subrole: "AXSecureTextField", cgFrame: CGRect(x: 190, y: 195, width: 220, height: 30)),
+            ],
+            windowBounds: windowBounds
+        )
+        XCTAssertEqual(insideSecureField, .protectedSecureField)
+
+        // 6. Lightweight candidate preference ordering excludes AXScrollArea and >= 92% AXWebArea completely.
+        let ordered = QuickChatAXSelectionPolicy.candidateIndicesInPreferenceOrder(
+            lightweightNodes: [
+                ("AXStaticText", nil, leafText.cgFrame),
+                ("AXRow", nil, cleanRow.cgFrame),
+                ("AXWebArea", nil, hugeWebArea.cgFrame),
+                ("AXScrollArea", nil, hugeScrollArea.cgFrame),
+            ],
+            windowBounds: windowBounds
+        )
+        XCTAssertEqual(ordered, [1, 0], "Two-phase live candidate list must only include AXRow and leaf, never >=92% AXWebArea or AXScrollArea")
+    }
+
+    // MARK: - 19. R3 Dedicated Async Click Isolation, Epoch Cancel Guard, Cache TOCTOU & Stage 3 Quote/Attachment Merge (R2-P1-2 + P2)
+
+    @MainActor
+    func test19_R3AsyncClickIsolatedFromHoverCoalescingEpochGuardTOCTOUAndStage3QuoteMerge() async throws {
+        final class DynamicWindowProvider: QuickChatWindowListProviding, @unchecked Sendable {
+            let lock = NSLock()
+            var windows: [QuickChatWindowCandidate]
+            init(windows: [QuickChatWindowCandidate]) { self.windows = windows }
+            func onScreenWindows() -> [QuickChatWindowCandidate] {
+                lock.withLock { windows }
+            }
+            func setWindows(_ next: [QuickChatWindowCandidate]) {
+                lock.withLock { windows = next }
+            }
+        }
+
+        let livePrimaryH = QuickChatCoordinateSpace.primaryScreenHeight()
+        let clickAppKitPoint = CGPoint(x: 420, y: 520)
+        let clickCGPoint = QuickChatCoordinateSpace.appKitToCG(point: clickAppKitPoint, primaryHeight: livePrimaryH)
+
+        let normalWin = QuickChatWindowCandidate(
+            windowID: 810,
+            ownerPID: 8100,
+            bundleID: "com.apple.Notes",
+            appName: "Notes",
+            windowTitle: "Sprint Plan",
+            cgBounds: CGRect(x: 100, y: max(0, clickCGPoint.y - 250), width: 900, height: 650)
+        )
+        let dynamicWindows = DynamicWindowProvider(windows: [normalWin])
+
+        // 1. Simulate in-flight hover probe + concurrent mouseUp click + rapid mouseMoved storm (R2-P1-2)
+        let hoverStarted = DispatchSemaphore(value: 0)
+        let releaseHover = DispatchSemaphore(value: 0)
+        let blockFirstHover = OSAllocatedUnfairLock(initialState: true)
+
+        let axReader = CountingAXReader { _, pt in
+            let isHoverBlock = abs(pt.x - clickCGPoint.x) > 5 && blockFirstHover.withLock { flag -> Bool in
+                if flag {
+                    flag = false
+                    return true
+                }
+                return false
+            }
+            if isHoverBlock {
+                hoverStarted.signal()
+                _ = releaseHover.wait(timeout: .now() + 2.0)
+            }
+            return [
+                QuickChatAXNodeSnapshot(
+                    role: "AXRow",
+                    cgFrame: CGRect(x: pt.x - 40, y: pt.y - 20, width: 220, height: 48),
+                    value: abs(pt.x - clickCGPoint.x) <= 5 ? "ClickedRow" : "HoverRow"
+                )
+            ]
+        }
+
+        let engine = QuickChatElementProbeEngine(
+            windowListProvider: dynamicWindows,
+            axReader: axReader,
+            isAXTrusted: { true },
+            ownPID: 99999,
+            throttleInterval: 0,
+            minPointerDelta: 0
+        )
+
+        let (_, session, _, _, _, suite) = try await makeFixture()
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let picker = QuickChatPickerOverlayController(
+            probeEngine: engine,
+            l10n: session.languageCoordinator,
+            installSystemMonitors: false,
+            asyncProbeOnMouseUp: true,
+            screenFramesProvider: { [CGRect(x: 0, y: 0, width: 1440, height: 900)] }
+        )
+        defer { picker.hideImmediately() }
+
+        var clickedResults: [QuickChatProbeResult] = []
+        picker.onAction = { action in
+            if case let .clickedElement(res, _) = action {
+                clickedResults.append(res)
+            }
+        }
+
+        // Start picking at (240, 520) -> first hover probe blocks in-flight
+        picker.beginPicking(bot: nil, axGranted: true, screenRecordingGranted: true, initialPointerLocation: CGPoint(x: 240, y: 520))
+        let hoverEntered = await waitUntil(timeoutSeconds: 2.0) {
+            hoverStarted.wait(timeout: .now()) == .success
+        }
+        XCTAssertTrue(hoverEntered, "Initial hover probe should be in flight")
+
+        // Click at (420, 520) while hover is in-flight, THEN immediately flood mouseMoved events!
+        picker.handleMouseDown(at: CGPoint(x: 420, y: 520))
+        picker.handleMouseUp(at: CGPoint(x: 420, y: 520))
+        for dx in 1...5 {
+            picker.handlePointerMoved(to: CGPoint(x: 260 + CGFloat(dx * 12), y: 520), forceProbe: true)
+        }
+        releaseHover.signal()
+
+        let clickDelivered = await waitUntil(timeoutSeconds: 2.0) {
+            clickedResults.contains(where: { $0.snippet == "ClickedRow" })
+        }
+        XCTAssertTrue(clickDelivered, "Async single-click must NEVER be overwritten or dropped by concurrent mouseMoved hover requests")
+
+        // 2. Stale click callback cancelled by beginPicking / hideImmediately (`clickGeneration` guard)
+        let staleClickStarted = DispatchSemaphore(value: 0)
+        let releaseStaleClick = DispatchSemaphore(value: 0)
+        let blockStaleClick = OSAllocatedUnfairLock(initialState: false)
+        let staleAXReader = CountingAXReader { _, pt in
+            if blockStaleClick.withLock({ $0 }) {
+                staleClickStarted.signal()
+                _ = releaseStaleClick.wait(timeout: .now() + 2.0)
+            }
+            return [QuickChatAXNodeSnapshot(role: "AXRow", cgFrame: CGRect(x: pt.x - 40, y: pt.y - 20, width: 200, height: 48), value: "StaleClick")]
+        }
+        let staleEngine = QuickChatElementProbeEngine(
+            windowListProvider: dynamicWindows,
+            axReader: staleAXReader,
+            isAXTrusted: { true },
+            ownPID: 99999,
+            throttleInterval: 0,
+            minPointerDelta: 0
+        )
+        let stalePicker = QuickChatPickerOverlayController(
+            probeEngine: staleEngine,
+            l10n: session.languageCoordinator,
+            installSystemMonitors: false,
+            asyncProbeOnMouseUp: true,
+            screenFramesProvider: { [CGRect(x: 0, y: 0, width: 1440, height: 900)] }
+        )
+        defer { stalePicker.hideImmediately() }
+
+        var staleDeliveredCount = 0
+        stalePicker.onAction = { action in
+            if case .clickedElement = action {
+                staleDeliveredCount += 1
+            }
+        }
+        stalePicker.beginPicking(bot: nil, axGranted: true, screenRecordingGranted: true, initialPointerLocation: CGPoint(x: 200, y: 500))
+        blockStaleClick.withLock { $0 = true }
+        stalePicker.handleMouseDown(at: CGPoint(x: 420, y: 520))
+        stalePicker.handleMouseUp(at: CGPoint(x: 420, y: 520))
+        let staleStarted = await waitUntil(timeoutSeconds: 2.0) {
+            staleClickStarted.wait(timeout: .now()) == .success
+        }
+        XCTAssertTrue(staleStarted)
+
+        // Cancel & reopen Stage 1 before old click finishes!
+        blockStaleClick.withLock { $0 = false }
+        stalePicker.hideImmediately()
+        stalePicker.beginPicking(bot: nil, axGranted: true, screenRecordingGranted: true, initialPointerLocation: CGPoint(x: 220, y: 500))
+        releaseStaleClick.signal()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(staleDeliveredCount, 0, "Stale async click from prior Stage 1 session must be discarded by clickGeneration")
+
+        // 3. Cache-hit TOCTOU guard: SecurityAgent pops up right under cursor before mouseUp!
+        let cachedSafe = QuickChatProbeResult(
+            cancelEpoch: engine.currentCancelEpoch,
+            generation: engine.currentGeneration + 10,
+            kind: .element,
+            appKitFrame: CGRect(x: 360, y: 480, width: 220, height: 80),
+            cgFrame: CGRect(x: 360, y: 340, width: 220, height: 80),
+            displayID: CGMainDisplayID(),
+            windowID: normalWin.windowID,
+            ownerPID: normalWin.ownerPID,
+            bundleID: normalWin.bundleID,
+            appName: normalWin.appName,
+            windowTitle: normalWin.windowTitle,
+            snippet: "CachedSafeRow",
+            extractedText: "CachedSafeRow",
+            isProtected: false,
+            axDegraded: false,
+            privateBrowsingRedacted: false
+        )
+        clickedResults.removeAll()
+        picker.applyProbeResult(cachedSafe)
+
+        let securityPopup = QuickChatWindowCandidate(
+            windowID: 811,
+            ownerPID: 8101,
+            bundleID: "com.apple.SecurityAgent",
+            appName: "SecurityAgent",
+            windowTitle: "Touch ID",
+            cgBounds: CGRect(x: 300, y: max(0, clickCGPoint.y - 100), width: 420, height: 220),
+            layer: 1000
+        )
+        dynamicWindows.setWindows([securityPopup, normalWin])
+        picker.handleMouseDown(at: CGPoint(x: 420, y: 520))
+        picker.handleMouseUp(at: CGPoint(x: 420, y: 520))
+
+        XCTAssertEqual(clickedResults.count, 1)
+        XCTAssertEqual(clickedResults.first?.isProtected, true, "TOCTOU check on lastProbeResult cache hit must immediately fail closed when SecurityAgent appears")
+        XCTAssertEqual(clickedResults.first?.windowID, 811)
+
+        // 4. P2 checks: Stage 3 Bot capsule accessibility role & Stage 3 quote + attachment merge with repick context
+        let now = Date()
+        let sendRespBody = try FairyJSON.encoder.encode(
+            APIResponse(
+                data: SendMessageResponse(
+                    userMessage: MessageDTO(id: "srv-r3-merge", botID: "bot-qcv2-1", userID: "u-qcv2-1", seq: 1, clientMsgID: "cid-r3", role: .user, content: "Follow up", status: .completed, createdAt: now, updatedAt: now),
+                    assistantMessage: nil,
+                    runID: ""
+                ),
+                error: nil
+            )
+        )
+        let (coord, _, workspace, _, transport, suite2) = try await makeFixture(
+            nowProvider: { 300.0 },
+            transportHandler: { req in
+                if req.url.path == "/v1/bots/bot-qcv2-1/messages", req.method == "POST" {
+                    return HTTPResponse(statusCode: 200, body: sendRespBody)
+                }
+                return HTTPResponse(statusCode: 200, body: Data("{\"data\":{}}".utf8))
+            }
+        )
+        defer {
+            coord.dismissImmediately()
+            UserDefaults(suiteName: suite2)?.removePersistentDomain(forName: suite2)
+        }
+
+        let mini = coord.floatingPanelController.miniChatController
+        mini.loadViewIfNeeded()
+        mini.setActiveBot(id: "bot-qcv2-1")
+        XCTAssertEqual(mini.botCapsuleViewForTesting.accessibilityRole(), .popUpButton)
+        XCTAssertFalse((mini.botCapsuleViewForTesting.accessibilityLabel() ?? "").isEmpty)
+        XCTAssertFalse((mini.botCapsuleViewForTesting.toolTip ?? "").isEmpty)
+
+        // Morph to Stage 3, attach a quote + uploaded attachment + repick context, and verify all 3 survive in POST body!
+        coord.enterStage2Capsule(selection: nil, initialText: "Seed")
+        await coord.submitStage2Draft("Seed", animated: false)
+        XCTAssertEqual(coord.stage, .miniChatExpanded)
+
+        let thread = workspace.threadStore.state(for: "bot-qcv2-1")
+        thread.quotedMessage = MessageDTO(id: "msg-quote-42", botID: "bot-qcv2-1", userID: "u-qcv2-1", seq: 1, role: .assistant, content: "Original answer", status: .completed, createdAt: now, updatedAt: now)
+        thread.pendingAttachments = [
+            PendingAttachmentItem(
+                filename: "spec.pdf",
+                mimeType: "application/pdf",
+                isImage: false,
+                uploadedDTO: AttachmentDTO(
+                    id: "att-99",
+                    botID: "bot-qcv2-1",
+                    kind: .document,
+                    filename: "spec.pdf",
+                    mimeType: "application/pdf",
+                    sizeBytes: 1024,
+                    contentURL: "/v1/attachments/att-99/content"
+                ),
+                isUploading: false
+            )
+        ]
+
+        coord.startStage1Picking(returningToMiniChat: true, initialPointerLocation: CGPoint(x: 300, y: 300))
+        coord.handlePickerAction(
+            .clickedElement(
+                QuickChatProbeResult(
+                    generation: 1,
+                    kind: .element,
+                    appKitFrame: CGRect(x: 200, y: 400, width: 300, height: 120),
+                    cgFrame: CGRect(x: 200, y: 380, width: 300, height: 120),
+                    displayID: CGMainDisplayID(),
+                    windowID: normalWin.windowID,
+                    ownerPID: normalWin.ownerPID,
+                    bundleID: normalWin.bundleID,
+                    appName: "Notes",
+                    windowTitle: "Sprint Plan",
+                    snippet: "Sprint Plan",
+                    extractedText: "Sprint Plan",
+                    isProtected: false,
+                    axDegraded: false,
+                    privateBrowsingRedacted: false
+                ),
+                pointerAppKitPoint: CGPoint(x: 300, y: 450)
+            )
+        )
+        XCTAssertEqual(coord.stage, .miniChatExpanded)
+
+        await coord.submitStage3FollowUp("Follow up with quote, file, and context")
+        let lastPost = transport.requests.last(where: { $0.url.path == "/v1/bots/bot-qcv2-1/messages" && $0.method == "POST" })
+        let bodyStr = lastPost?.body.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertTrue(bodyStr.contains("\"reply_to_message_id\":\"msg-quote-42\""), "Stage 3 repick send must preserve reply_to_message_id")
+        XCTAssertTrue(bodyStr.contains("\"attachment_ids\":[\"att-99\"]"), "Stage 3 repick send must preserve attachment_ids")
+        XCTAssertTrue(bodyStr.contains("\"ephemeral_context\""), "Stage 3 repick send must preserve ephemeral_context")
+    }
+
     @MainActor
     private func renderOffscreenView(_ view: NSView, appearance: NSAppearance, to url: URL) throws {
         view.appearance = appearance

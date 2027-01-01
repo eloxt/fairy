@@ -768,6 +768,8 @@ public final class QuickChatPickerOverlayController {
     private var lastAppliedProbeGeneration: UInt64 = 0
     private var cachedDragWindows: [QuickChatWindowCandidate]?
     private var dragSnapshotGeneration: UInt64 = 0
+    private var clickGeneration: UInt64 = 0
+    private var isResolvingClick: Bool = false
     private var fadeGeneration: UInt64 = 0
 
     private nonisolated(unsafe) var screenParamsObserver: NSObjectProtocol?
@@ -838,6 +840,8 @@ public final class QuickChatPickerOverlayController {
     ) {
         fadeGeneration &+= 1
         dragSnapshotGeneration &+= 1
+        clickGeneration &+= 1
+        isResolvingClick = false
         self.activeBot = bot
         self.axGranted = axGranted
         self.screenRecordingGranted = screenRecordingGranted
@@ -887,6 +891,9 @@ public final class QuickChatPickerOverlayController {
         isCustomRegion: Bool = false
     ) {
         fadeGeneration &+= 1
+        dragSnapshotGeneration &+= 1
+        clickGeneration &+= 1
+        isResolvingClick = false
         isActive = false
         isLockedForStage2 = true
         isDraggingMarquee = false
@@ -965,6 +972,9 @@ public final class QuickChatPickerOverlayController {
         onComplete: (@MainActor () -> Void)? = nil
     ) {
         fadeGeneration &+= 1
+        dragSnapshotGeneration &+= 1
+        clickGeneration &+= 1
+        isResolvingClick = false
         let gen = fadeGeneration
         isActive = false
         isLockedForStage2 = false
@@ -1001,6 +1011,8 @@ public final class QuickChatPickerOverlayController {
     public func hideImmediately() {
         fadeGeneration &+= 1
         dragSnapshotGeneration &+= 1
+        clickGeneration &+= 1
+        isResolvingClick = false
         isActive = false
         isLockedForStage2 = false
         lockedStage2State = nil
@@ -1047,6 +1059,8 @@ public final class QuickChatPickerOverlayController {
         currentMarqueeAppKitRect = nil
         cachedDragWindows = nil
         dragSnapshotGeneration &+= 1
+        clickGeneration &+= 1
+        isResolvingClick = false
         let gen = dragSnapshotGeneration
         // R1-P1-6: Snapshot windows off-main so 120Hz marquee drag validation runs in-memory with zero jank.
         probeEngine.snapshotOnScreenWindowsAsync { [weak self] windows in
@@ -1115,24 +1129,45 @@ public final class QuickChatPickerOverlayController {
             return
         }
 
-        // Single click (or tiny < 12×12pt drag): reuse lastProbeResult ONLY if epoch matches and its frame contains click point (R1-P1-4).
+        // Single click (or tiny < 12×12pt drag): guard against re-entrant clicks while async click probe is in flight (R2-P1-2).
+        guard !isResolvingClick else { return }
+
+        // Reuse lastProbeResult ONLY if epoch matches, its frame contains click point, AND a lightweight
+        // top-window security re-check confirms no protected/private or new window appeared (TOCTOU guard: R2-P1-2).
         let currentEpoch = probeEngine.currentCancelEpoch
         if let last = lastProbeResult,
            last.cancelEpoch == currentEpoch,
            last.appKitFrame.insetBy(dx: -4, dy: -4).contains(appKitPoint)
         {
-            onAction?(.clickedElement(last, pointerAppKitPoint: appKitPoint))
-            return
+            switch probeEngine.verifyTopWindowForCachedClick(
+                last,
+                atAppKitPoint: appKitPoint,
+                primaryScreenHeight: primaryH
+            ) {
+            case .valid:
+                onAction?(.clickedElement(last, pointerAppKitPoint: appKitPoint))
+                return
+            case let .protectedWindow(protectedResult):
+                lastProbeResult = protectedResult
+                onAction?(.clickedElement(protectedResult, pointerAppKitPoint: appKitPoint))
+                return
+            case .staleWindowChanged:
+                break
+            }
         }
 
         if asyncProbeOnMouseUp {
-            probeEngine.scheduleProbe(
+            clickGeneration &+= 1
+            let myClickGen = clickGeneration
+            isResolvingClick = true
+            // R2-P1-2: Dedicated click probe isolated from hover pendingRequest coalescing.
+            probeEngine.probeClickAsync(
                 atAppKitPoint: appKitPoint,
-                primaryScreenHeight: primaryH,
-                force: true
+                primaryScreenHeight: primaryH
             ) { [weak self] result in
                 Task { @MainActor [weak self] in
-                    guard let self, self.isActive else { return }
+                    guard let self, self.isActive, self.clickGeneration == myClickGen else { return }
+                    self.isResolvingClick = false
                     if let target = result {
                         self.onAction?(.clickedElement(target, pointerAppKitPoint: appKitPoint))
                     } else {
@@ -1468,8 +1503,12 @@ public final class QuickChatPickerOverlayController {
 
         localKeyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             guard let self, self.isActive else { return event }
-            _ = self.handleKeyDown(event: event)
-            // Always swallow keyDown during Stage 1 picking so zero NSBeep or stray input fires (R1-P1-5).
+            let handled = self.handleKeyDown(event: event)
+            // Pass through unhandled Command shortcuts (e.g. Cmd+Q / Cmd+W / Cmd+H) instead of swallowing them.
+            if !handled && event.modifierFlags.contains(.command) {
+                return event
+            }
+            // Swallow other Stage 1 keyDown events so zero NSBeep or stray input fires (R1-P1-5).
             return nil
         }
 

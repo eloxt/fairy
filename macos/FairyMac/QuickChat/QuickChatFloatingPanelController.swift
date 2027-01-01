@@ -974,6 +974,7 @@ internal final class QuickChatBotSwitcherCapsuleView: NSView {
 
     private var currentBot: BotDTO?
     private var currentFallbackTitle: String = "Fairy"
+    private var accessibilityActionLabel: String = "Switch Bot"
     private var cachedWidth: CGFloat = 118
     private var isHovered: Bool = false
     private var isPressed: Bool = false
@@ -1058,6 +1059,11 @@ internal final class QuickChatBotSwitcherCapsuleView: NSView {
                 self?.applyChrome()
             }
         }
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.popUpButton)
+        setAccessibilityLabel("\(accessibilityActionLabel): \(currentFallbackTitle)")
+        toolTip = accessibilityActionLabel
 
         applyChrome()
     }
@@ -1186,11 +1192,21 @@ internal final class QuickChatBotSwitcherCapsuleView: NSView {
         }
     }
 
-    func configure(bot: BotDTO?, fallbackTitle: String) {
+    override func accessibilityPerformPress() -> Bool {
+        onTapped?()
+        return true
+    }
+
+    func configure(bot: BotDTO?, fallbackTitle: String, accessibilityActionLabel: String? = nil) {
         currentBot = bot
         currentFallbackTitle = fallbackTitle
+        if let accessibilityActionLabel, !accessibilityActionLabel.isEmpty {
+            self.accessibilityActionLabel = accessibilityActionLabel
+        }
         let title = bot?.name ?? fallbackTitle
         titleLabel.stringValue = title
+        toolTip = self.accessibilityActionLabel
+        setAccessibilityLabel("\(self.accessibilityActionLabel): \(title)")
 
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13.5, weight: .semibold)]
         let measuredTextW = ceil((title as NSString).boundingRect(
@@ -1771,7 +1787,11 @@ public final class QuickChatMiniChatViewController: NSViewController {
             ?? workspaceStore.bots.first
         let botID = bot?.id ?? activeBotID
 
-        botCapsuleView.configure(bot: bot, fallbackTitle: "Fairy")
+        botCapsuleView.configure(
+            bot: bot,
+            fallbackTitle: "Fairy",
+            accessibilityActionLabel: l10n.localized("quickchat.v2.action.switch_bot")
+        )
 
         guard let botID else {
             messageScrollController.applySnapshot(

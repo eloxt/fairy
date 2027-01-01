@@ -1201,6 +1201,13 @@ private final class UserSourceBadgeView: NSView {
         applyAppearance()
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            dismissPreviewIfNeeded()
+        }
+    }
+
     override func layout() {
         super.layout()
         cardLayerView.frame = bounds

@@ -330,7 +330,7 @@ public enum QuickChatAXSelectionPolicy: Sendable {
         "AXToolbar",
     ]
 
-    private static let stopClimbingRoles: Set<String> = [
+    public static let stopClimbingRoles: Set<String> = [
         "AXWindow",
         "AXApplication",
         "AXScrollArea",
@@ -351,6 +351,15 @@ public enum QuickChatAXSelectionPolicy: Sendable {
     /// Evaluates an ordered chain `[leaf, parent, grandparent, ...]` (capped at `maxClimbDepth` hops)
     /// against `windowBounds`, returning either a clamped semantic element rect, `.protectedSecureField`,
     /// or `.fallbackToWindow`.
+    ///
+    /// Stratified isolation (R2-P1-1):
+    /// - Leaf or any direct `isSecureRole` ancestor fails closed immediately.
+    /// - Climbing stops at `stopClimbingRoles` (`AXWindow`, `AXApplication`, `AXScrollArea`) and at
+    ///   containers covering `>= 92%` of the window so large page/scroll wrappers never poison clean
+    ///   lower candidates (e.g., a clean leaf or 4-child `AXRow`).
+    /// - If expanding onto a larger parent container hits `containsSecureDescendant` or
+    ///   `securityScanFailedOrTimedOut`, safely fall back to the lower clean candidate when one exists;
+    ///   only fail closed when the leaf or the sole viable candidate itself is unsafe or unverified.
     public static func selectSemanticNode(
         chain: [QuickChatAXNodeSnapshot],
         windowBounds: CGRect
@@ -358,12 +367,18 @@ public enum QuickChatAXSelectionPolicy: Sendable {
         guard !chain.isEmpty else { return .fallbackToWindow }
         let boundedChain = Array(chain.prefix(maxClimbDepth + 1))
 
-        // Step 1: Fail closed immediately if the leaf or any walked ancestor is a secure password field,
-        // contains a secure descendant, or encountered an AX role-read failure/timeout.
-        for node in boundedChain {
-            if isSecureRole(role: node.role, subrole: node.subrole)
-                || node.securityScanFailedOrTimedOut
-            {
+        // Step 1: Fail closed immediately if the leaf itself is unsafe/unverified,
+        // or if any ancestor in the chain is directly a secure password control (`AXSecureTextField`).
+        let leaf = boundedChain[0]
+        if isSecureRole(role: leaf.role, subrole: leaf.subrole)
+            || leaf.containsSecureDescendant
+            || leaf.securityScanFailedOrTimedOut
+        {
+            return .protectedSecureField
+        }
+        for index in 1..<boundedChain.count {
+            let ancestor = boundedChain[index]
+            if isSecureRole(role: ancestor.role, subrole: ancestor.subrole) {
                 return .protectedSecureField
             }
         }
@@ -389,10 +404,6 @@ public enum QuickChatAXSelectionPolicy: Sendable {
             return ratio >= maxWindowAreaRatio
         }
 
-        let leaf = boundedChain[0]
-        if leaf.containsSecureDescendant {
-            return .protectedSecureField
-        }
         let leafClipped = clampedFrame(for: leaf)
 
         // If leaf is a large content image (>= 64×64) within area cap, prefer it directly.
@@ -424,13 +435,16 @@ public enum QuickChatAXSelectionPolicy: Sendable {
         if leafNeedsClimb {
             for index in 1..<boundedChain.count {
                 let ancestor = boundedChain[index]
-                if ancestor.containsSecureDescendant || ancestor.securityScanFailedOrTimedOut {
-                    return .protectedSecureField
-                }
                 if stopClimbingRoles.contains(ancestor.role) {
                     break
                 }
-                guard let rect = clampedFrame(for: ancestor) else { continue }
+                guard let rect = clampedFrame(for: ancestor) else {
+                    // If an ancestor's role-read itself failed (cgFrame == .zero) and we have no lower clean candidate, fail closed.
+                    if ancestor.securityScanFailedOrTimedOut && bestCandidate == nil {
+                        return .protectedSecureField
+                    }
+                    continue
+                }
                 if exceedsWindowAreaCap(rect) {
                     break
                 }
@@ -438,6 +452,15 @@ public enum QuickChatAXSelectionPolicy: Sendable {
                 let isSemantic = semanticContainerRoles.contains(ancestor.role)
                     || (ancestor.role == "AXImage" && rect.width >= contentImageMinDimension && rect.height >= contentImageMinDimension)
                 guard isSemantic else { continue }
+
+                if ancestor.containsSecureDescendant || ancestor.securityScanFailedOrTimedOut {
+                    // R2-P1-1: Never let an unsafe/oversized parent container poison an already-verified
+                    // clean lower candidate; only fail closed if no clean lower candidate exists.
+                    if bestCandidate != nil {
+                        break
+                    }
+                    return .protectedSecureField
+                }
 
                 if rect.width >= preferredContainerMinWidth && rect.height >= preferredContainerMinHeight {
                     let hasText = !ancestor.bestSnippet.isEmpty || !leaf.bestSnippet.isEmpty
@@ -459,6 +482,86 @@ public enum QuickChatAXSelectionPolicy: Sendable {
         }
 
         return makeSelected(node: chosen.node, frame: chosen.frame, fallbackTextSource: leaf)
+    }
+
+    /// Lightweight candidate ordering for two-phase live AX probing (R2-P1-1):
+    /// returns indices into `lightweightNodes` from most-preferred semantic container down to
+    /// lower clean fallback so only actually-selected candidates undergo bounded descendant BFS.
+    static func candidateIndicesInPreferenceOrder(
+        lightweightNodes: [(role: String, subrole: String?, cgFrame: CGRect)],
+        windowBounds: CGRect
+    ) -> [Int] {
+        guard !lightweightNodes.isEmpty else { return [] }
+        let bounded = Array(lightweightNodes.prefix(maxClimbDepth + 1))
+        let windowArea = max(1, windowBounds.width * windowBounds.height)
+
+        func clampedFrame(for rect: CGRect) -> CGRect? {
+            let std = rect.standardized
+            guard std.width > 0, std.height > 0 else { return nil }
+            let clipped = windowBounds.isEmpty ? std : std.intersection(windowBounds)
+            guard !clipped.isNull,
+                  clipped.width >= minElementDimension,
+                  clipped.height >= minElementDimension
+            else {
+                return nil
+            }
+            return clipped
+        }
+
+        func exceedsWindowAreaCap(_ rect: CGRect) -> Bool {
+            guard !windowBounds.isEmpty else { return false }
+            return (rect.width * rect.height) / windowArea >= maxWindowAreaRatio
+        }
+
+        let leaf = bounded[0]
+        let leafClipped = clampedFrame(for: leaf.cgFrame)
+
+        if leaf.role == "AXImage",
+           let rect = leafClipped,
+           rect.width >= contentImageMinDimension,
+           rect.height >= contentImageMinDimension,
+           !exceedsWindowAreaCap(rect)
+        {
+            return [0]
+        }
+
+        let leafNeedsClimb: Bool = {
+            guard let rect = leafClipped else { return true }
+            if rect.width < leafTinyWidthThreshold || rect.height < leafTinyHeightThreshold {
+                return true
+            }
+            return decorativeLeafRoles.contains(leaf.role)
+        }()
+
+        var ascending: [Int] = []
+        if let rect = leafClipped, !exceedsWindowAreaCap(rect), !stopClimbingRoles.contains(leaf.role) {
+            ascending.append(0)
+        }
+
+        if leafNeedsClimb {
+            for index in 1..<bounded.count {
+                let ancestor = bounded[index]
+                if stopClimbingRoles.contains(ancestor.role) {
+                    break
+                }
+                guard let rect = clampedFrame(for: ancestor.cgFrame) else { continue }
+                if exceedsWindowAreaCap(rect) {
+                    break
+                }
+                let isSemantic = semanticContainerRoles.contains(ancestor.role)
+                    || (ancestor.role == "AXImage" && rect.width >= contentImageMinDimension && rect.height >= contentImageMinDimension)
+                guard isSemantic else { continue }
+
+                if rect.width >= preferredContainerMinWidth && rect.height >= preferredContainerMinHeight {
+                    ascending.append(index)
+                } else if ascending.isEmpty {
+                    ascending.append(index)
+                }
+            }
+        }
+
+        // Most-preferred container first, falling back down toward clean smaller ancestor / leaf.
+        return ascending.reversed()
     }
 
     private static func makeSelected(
@@ -630,6 +733,16 @@ public protocol QuickChatAXElementAtPositionReading: Sendable {
         maxDepth: Int
     ) -> [QuickChatAXNodeSnapshot]
 
+    /// Window-bounds-aware probe variant (R2-P1-1) allowing live AX climbing to stop early
+    /// at `>= 92%` window area before running targeted descendant security scans.
+    func readElementChain(
+        pid: pid_t,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot]
+
     /// Fallback window title read via AX when Screen Recording permission is absent and
     /// `kCGWindowName` is empty (R1-P1-3).
     func readWindowTitle(
@@ -640,6 +753,16 @@ public protocol QuickChatAXElementAtPositionReading: Sendable {
 }
 
 public extension QuickChatAXElementAtPositionReading {
+    func readElementChain(
+        pid: pid_t,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot] {
+        readElementChain(pid: pid, cgPoint: cgPoint, timeout: timeout, maxDepth: maxDepth)
+    }
+
     func readWindowTitle(
         pid: pid_t,
         cgBounds: CGRect,
@@ -791,12 +914,28 @@ public struct LiveQuickChatWindowListProvider: QuickChatWindowListProviding {
 }
 
 public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading {
-    /// Total wall-clock budget for a single AX element chain + descendant security scan (R1-P2-1).
+    /// Total wall-clock budget for a single AX element chain + targeted descendant security scan (R1-P2-1).
     public static let defaultTotalDeadlineSeconds: TimeInterval = 0.075
-    /// Upper bound on descendant nodes visited during container security scanning (R1-P0-2).
+    /// Total wall-clock budget for `readWindowTitle` across up to 16 AX windows (R2-P1-1).
+    public static let defaultWindowTitleDeadlineSeconds: TimeInterval = 0.045
+    /// Upper bound on descendant nodes visited during targeted candidate security scanning (R1-P0-2).
     public static let maxDescendantSecurityScanNodes: Int = 256
 
     public init() {}
+
+    private struct LightweightAXNode {
+        let element: AXUIElement
+        let role: String
+        let subrole: String?
+        let cgFrame: CGRect
+        let roleReadFailed: Bool
+    }
+
+    /// Trims per-call AX messaging timeout to remaining wall-clock budget `[5ms, timeout]` (R2-P1-1).
+    private func remainingTimeout(base: Float, deadline: TimeInterval) -> Float {
+        let remaining = deadline - SCKWatch.monotonicNow()
+        return min(base, max(0.005, Float(remaining)))
+    }
 
     public func readElementChain(
         pid: pid_t,
@@ -804,10 +943,26 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
         timeout: Float,
         maxDepth: Int
     ) -> [QuickChatAXNodeSnapshot] {
+        readElementChain(
+            pid: pid,
+            cgPoint: cgPoint,
+            windowBounds: .zero,
+            timeout: timeout,
+            maxDepth: maxDepth
+        )
+    }
+
+    public func readElementChain(
+        pid: pid_t,
+        cgPoint: CGPoint,
+        windowBounds: CGRect,
+        timeout: Float,
+        maxDepth: Int
+    ) -> [QuickChatAXNodeSnapshot] {
         guard pid > 0 else { return [] }
         let deadline = SCKWatch.monotonicNow() + Self.defaultTotalDeadlineSeconds
         let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, timeout)
+        AXUIElementSetMessagingTimeout(appElement, remainingTimeout(base: timeout, deadline: deadline))
 
         var hitElement: AXUIElement?
         let status = AXUIElementCopyElementAtPosition(
@@ -820,39 +975,159 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             return []
         }
 
-        var chain: [QuickChatAXNodeSnapshot] = []
-        chain.reserveCapacity(maxDepth + 1)
+        let windowArea = windowBounds.isEmpty ? 0 : max(1, windowBounds.width * windowBounds.height)
+
+        // Phase 1 (R2-P1-1): Lightweight climb — verify role/subrole FIRST (never touching kAXValueAttribute),
+        // read frame only, stop immediately at stopClimbingRoles (including AXScrollArea) or >= 92% window area.
+        var rawChain: [LightweightAXNode] = []
+        rawChain.reserveCapacity(maxDepth + 1)
 
         var current: AXUIElement? = startElement
         var depth = 0
-        while let el = current, depth <= maxDepth {
+        climbLoop: while let el = current, depth <= maxDepth {
             if SCKWatch.monotonicNow() >= deadline {
-                // Fail-closed if total AX deadline expires mid-climb while security status is unverified.
-                chain.append(
+                if rawChain.isEmpty {
+                    return [
+                        QuickChatAXNodeSnapshot(
+                            role: "",
+                            cgFrame: .zero,
+                            securityScanFailedOrTimedOut: true
+                        )
+                    ]
+                }
+                break climbLoop
+            }
+
+            AXUIElementSetMessagingTimeout(el, remainingTimeout(base: timeout, deadline: deadline))
+
+            let roleResult = copyStringResult(el, attribute: kAXRoleAttribute)
+            let role: String
+            switch roleResult {
+            case let .value(r):
+                role = r
+            case .unsupported:
+                role = ""
+            case .failed:
+                if rawChain.isEmpty {
+                    return [
+                        QuickChatAXNodeSnapshot(
+                            role: "",
+                            cgFrame: .zero,
+                            securityScanFailedOrTimedOut: true
+                        )
+                    ]
+                }
+                rawChain.append(LightweightAXNode(element: el, role: "", subrole: nil, cgFrame: .zero, roleReadFailed: true))
+                break climbLoop
+            }
+
+            let subroleResult = copyStringResult(el, attribute: kAXSubroleAttribute)
+            let subrole: String?
+            switch subroleResult {
+            case let .value(sr):
+                subrole = sr
+            case .unsupported:
+                subrole = nil
+            case .failed:
+                if rawChain.isEmpty {
+                    return [
+                        QuickChatAXNodeSnapshot(
+                            role: role,
+                            subrole: nil,
+                            cgFrame: .zero,
+                            securityScanFailedOrTimedOut: true
+                        )
+                    ]
+                }
+                rawChain.append(LightweightAXNode(element: el, role: role, subrole: nil, cgFrame: .zero, roleReadFailed: true))
+                break climbLoop
+            }
+
+            // Immediate fail-closed if leaf or any ancestor is directly a secure password control.
+            if QuickChatAXSelectionPolicy.isSecureRole(role: role, subrole: subrole) {
+                return [
                     QuickChatAXNodeSnapshot(
-                        role: "",
-                        cgFrame: .zero,
-                        securityScanFailedOrTimedOut: true
+                        role: role,
+                        subrole: subrole,
+                        cgFrame: .zero
                     )
+                ]
+            }
+
+            let frame = copyCGFrame(el) ?? .zero
+            rawChain.append(
+                LightweightAXNode(
+                    element: el,
+                    role: role,
+                    subrole: subrole,
+                    cgFrame: frame,
+                    roleReadFailed: false
                 )
-                break
+            )
+
+            // Early stop at AXWindow / AXApplication / AXScrollArea so massive scroll/page wrappers are never scanned.
+            if QuickChatAXSelectionPolicy.stopClimbingRoles.contains(role) {
+                break climbLoop
             }
-            AXUIElementSetMessagingTimeout(el, timeout)
-            let snapshot = makeSnapshot(from: el, timeout: timeout, deadline: deadline)
-            chain.append(snapshot)
-            if QuickChatAXSelectionPolicy.isSecureRole(role: snapshot.role, subrole: snapshot.subrole)
-                || snapshot.containsSecureDescendant
-                || snapshot.securityScanFailedOrTimedOut
-            {
-                break
+            if windowArea > 0 {
+                let clipped = frame.standardized.intersection(windowBounds)
+                if !clipped.isNull, (clipped.width * clipped.height) / windowArea >= QuickChatAXSelectionPolicy.maxWindowAreaRatio {
+                    break climbLoop
+                }
             }
-            if snapshot.role == "AXWindow" || snapshot.role == "AXApplication" {
-                break
-            }
+
             current = copyParent(el)
             depth += 1
         }
-        return chain
+
+        guard !rawChain.isEmpty else { return [] }
+
+        // Phase 2 (R2-P1-1): Pick candidate indices in preference order and run bounded descendant
+        // security scan ONLY on the actually selected candidate(s), falling back to a lower clean
+        // candidate if an upper parent fails or contains a secure descendant.
+        let lightweightMeta = rawChain.map { ($0.role, $0.subrole, $0.cgFrame) }
+        let candidateIndices = QuickChatAXSelectionPolicy.candidateIndicesInPreferenceOrder(
+            lightweightNodes: lightweightMeta,
+            windowBounds: windowBounds
+        )
+
+        var snapshots = rawChain.map { node in
+            QuickChatAXNodeSnapshot(
+                role: node.role,
+                subrole: node.subrole,
+                cgFrame: node.cgFrame,
+                securityScanFailedOrTimedOut: node.roleReadFailed
+            )
+        }
+
+        // Always populate leaf text/security if leaf is index 0 and safe (AXStaticText/AXImage requires zero BFS).
+        if !rawChain[0].roleReadFailed && (rawChain[0].role == "AXStaticText" || rawChain[0].role == "AXImage") {
+            snapshots[0] = makeVerifiedSnapshot(
+                from: rawChain[0],
+                timeout: timeout,
+                deadline: deadline
+            )
+        }
+
+        for candidateIdx in candidateIndices {
+            let entry = rawChain[candidateIdx]
+            if entry.roleReadFailed {
+                continue
+            }
+            let verified = makeVerifiedSnapshot(
+                from: entry,
+                timeout: timeout,
+                deadline: deadline
+            )
+            snapshots[candidateIdx] = verified
+            if !verified.containsSecureDescendant && !verified.securityScanFailedOrTimedOut {
+                // Clean verified candidate found — truncate chain above it so unselected high containers
+                // are never evaluated further.
+                return Array(snapshots.prefix(candidateIdx + 1))
+            }
+        }
+
+        return snapshots
     }
 
     public func readWindowTitle(
@@ -861,8 +1136,9 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
         timeout: Float
     ) -> String? {
         guard pid > 0 else { return nil }
+        let deadline = SCKWatch.monotonicNow() + Self.defaultWindowTitleDeadlineSeconds
         let appElement = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElement, timeout)
+        AXUIElementSetMessagingTimeout(appElement, remainingTimeout(base: timeout, deadline: deadline))
 
         var windowsRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef)
@@ -870,7 +1146,8 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             var bestTitle: String?
             var bestOverlap: CGFloat = 0
             for win in axWindows.prefix(16) {
-                AXUIElementSetMessagingTimeout(win, timeout)
+                if SCKWatch.monotonicNow() >= deadline { break }
+                AXUIElementSetMessagingTimeout(win, remainingTimeout(base: timeout, deadline: deadline))
                 guard let frame = copyCGFrame(win) else { continue }
                 let overlap = frame.intersection(cgBounds)
                 guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { continue }
@@ -887,13 +1164,14 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             }
         }
 
+        guard SCKWatch.monotonicNow() < deadline else { return nil }
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
            let fRef = focusedRef,
            CFGetTypeID(fRef) == AXUIElementGetTypeID()
         {
             let focusedWin = unsafeDowncast(fRef, to: AXUIElement.self)
-            AXUIElementSetMessagingTimeout(focusedWin, timeout)
+            AXUIElementSetMessagingTimeout(focusedWin, remainingTimeout(base: timeout, deadline: deadline))
             if case let .value(title) = copyStringResult(focusedWin, attribute: kAXTitleAttribute), !title.isEmpty {
                 return title
             }
@@ -901,45 +1179,16 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
         return nil
     }
 
-    private func makeSnapshot(
-        from element: AXUIElement,
+    private func makeVerifiedSnapshot(
+        from node: LightweightAXNode,
         timeout: Float,
         deadline: TimeInterval
     ) -> QuickChatAXNodeSnapshot {
-        // R1-P0-2: ALWAYS read and verify kAXRoleAttribute & kAXSubroleAttribute FIRST,
-        // BEFORE touching kAXValueAttribute / kAXTitleAttribute / kAXDescriptionAttribute.
-        let roleResult = copyStringResult(element, attribute: kAXRoleAttribute)
-        let role: String
-        switch roleResult {
-        case let .value(r):
-            role = r
-        case .unsupported:
-            role = ""
-        case .failed:
-            return QuickChatAXNodeSnapshot(
-                role: "",
-                cgFrame: .zero,
-                securityScanFailedOrTimedOut: true
-            )
-        }
+        let role = node.role
+        let subrole = node.subrole
+        let frame = node.cgFrame
+        let element = node.element
 
-        let subroleResult = copyStringResult(element, attribute: kAXSubroleAttribute)
-        let subrole: String?
-        switch subroleResult {
-        case let .value(sr):
-            subrole = sr
-        case .unsupported:
-            subrole = nil
-        case .failed:
-            return QuickChatAXNodeSnapshot(
-                role: role,
-                subrole: nil,
-                cgFrame: .zero,
-                securityScanFailedOrTimedOut: true
-            )
-        }
-
-        // Immediate fail-closed stop for password/secure fields: NEVER read kAXValueAttribute!
         if QuickChatAXSelectionPolicy.isSecureRole(role: role, subrole: subrole) {
             return QuickChatAXNodeSnapshot(
                 role: role,
@@ -948,7 +1197,7 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
             )
         }
 
-        let frame = copyCGFrame(element) ?? .zero
+        AXUIElementSetMessagingTimeout(element, remainingTimeout(base: timeout, deadline: deadline))
 
         // For non-window containers, perform bounded full-subtree security role scan BEFORE returning text.
         var containsSecureDescendant = false
@@ -978,6 +1227,7 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
         }
 
         // Safe to read text attributes only after role & subtree security verification passed.
+        AXUIElementSetMessagingTimeout(element, remainingTimeout(base: timeout, deadline: deadline))
         let title = copyStringIfAvailable(element, attribute: kAXTitleAttribute) ?? ""
         let value = copyStringIfAvailable(element, attribute: kAXValueAttribute) ?? ""
         let desc = copyStringIfAvailable(element, attribute: kAXDescriptionAttribute) ?? ""
@@ -1108,7 +1358,7 @@ public struct LiveQuickChatAXElementReader: QuickChatAXElementAtPositionReading 
                 if SCKWatch.monotonicNow() >= deadline {
                     return DescendantScanOutcome(containsSecureDescendant: false, failedOrTimedOut: true, snippets: [])
                 }
-                AXUIElementSetMessagingTimeout(child, timeout)
+                AXUIElementSetMessagingTimeout(child, remainingTimeout(base: timeout, deadline: deadline))
 
                 let roleResult = copyStringResult(child, attribute: kAXRoleAttribute)
                 let role: String
@@ -1305,6 +1555,91 @@ public final class QuickChatElementProbeEngine: @unchecked Sendable {
         }
     }
 
+    /// Dedicated asynchronous single-click probe, completely isolated from hover `pendingRequest`
+    /// coalescing so concurrent `mouseMoved` events can never overwrite or drop a user click (R2-P1-2).
+    public func probeClickAsync(
+        atAppKitPoint appKitPoint: CGPoint,
+        primaryScreenHeight: CGFloat,
+        completion: @escaping @Sendable (QuickChatProbeResult?) -> Void
+    ) {
+        let (epoch, seq) = state.withLock { s -> (UInt64, UInt64) in
+            s.sequence &+= 1
+            return (s.cancelEpoch, s.sequence)
+        }
+        probeQueue.async { [weak self] in
+            guard let self else { return }
+            let result = self.probeSync(
+                atAppKitPoint: appKitPoint,
+                primaryScreenHeight: primaryScreenHeight,
+                generation: seq,
+                cancelEpoch: epoch
+            )
+            let stillValid = self.state.withLock { $0.cancelEpoch == epoch }
+            guard stillValid else { return }
+            completion(result)
+        }
+    }
+
+    /// Lightweight top-window verification at `appKitPoint` used on `lastProbeResult` cache hits
+    /// to prevent TOCTOU if a protected/private or different window popped up at the last instant (R2-P1-2).
+    public enum CachedClickVerification: Sendable {
+        case valid
+        case protectedWindow(QuickChatProbeResult)
+        case staleWindowChanged
+    }
+
+    public func verifyTopWindowForCachedClick(
+        _ cached: QuickChatProbeResult,
+        atAppKitPoint appKitPoint: CGPoint,
+        primaryScreenHeight: CGFloat
+    ) -> CachedClickVerification {
+        let (epoch, excludedIDs) = state.withLock { ($0.cancelEpoch, $0.excludedWindowIDs) }
+        guard cached.cancelEpoch == epoch else { return .staleWindowChanged }
+        let cgPoint = QuickChatCoordinateSpace.appKitToCG(
+            point: appKitPoint,
+            primaryHeight: primaryScreenHeight
+        )
+        let windows = windowListProvider.onScreenWindows()
+        guard let top = QuickChatAXSelectionPolicy.hitTestTopWindow(
+            at: cgPoint,
+            windows: windows,
+            excludingPID: ownPID,
+            excludingWindowIDs: excludedIDs
+        ) else {
+            return .staleWindowChanged
+        }
+        if top.isForbidden || top.isPrivateBrowsing {
+            let windowAppKitRect = QuickChatCoordinateSpace.cgToAppKit(
+                rect: top.cgBounds,
+                primaryHeight: primaryScreenHeight
+            )
+            let displayID = QuickChatCoordinateSpace.displayID(containingCGPoint: cgPoint)
+            let protectedResult = QuickChatProbeResult(
+                cancelEpoch: epoch,
+                generation: cached.generation,
+                kind: .protected,
+                appKitFrame: windowAppKitRect,
+                cgFrame: top.cgBounds,
+                displayID: displayID,
+                windowID: top.windowID,
+                ownerPID: top.ownerPID,
+                bundleID: top.bundleID,
+                appName: ContextSanitizer.sanitizeAppName(top.appName),
+                windowTitle: "",
+                snippet: "",
+                extractedText: "",
+                isProtected: true,
+                axDegraded: !isAXTrusted(),
+                privateBrowsingRedacted: top.isPrivateBrowsing
+            )
+            return .protectedWindow(protectedResult)
+        }
+        if top.windowID != cached.windowID {
+            return .staleWindowChanged
+        }
+        return .valid
+    }
+
     /// Synchronously evaluates the target under `appKitPoint` (deterministic entry point for tests and click-freeze).
     public func probeSync(
         atAppKitPoint appKitPoint: CGPoint,
@@ -1423,6 +1758,7 @@ public final class QuickChatElementProbeEngine: @unchecked Sendable {
         let chain = axReader.readElementChain(
             pid: hitWindow.ownerPID,
             cgPoint: cgPoint,
+            windowBounds: hitWindow.cgBounds,
             timeout: axTimeoutSeconds,
             maxDepth: QuickChatAXSelectionPolicy.maxClimbDepth
         )

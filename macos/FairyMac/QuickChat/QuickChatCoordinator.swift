@@ -129,11 +129,13 @@ public final class QuickChatCoordinator {
     private let isScreenRecordingGrantedProvider: @Sendable () -> Bool
     private let activeScreenVisibleFrameProvider: @MainActor (CGPoint?) -> CGRect
     private let screenFramesProvider: @MainActor () -> [CGRect]
+    private let screenVisibleFramesProvider: @MainActor () -> [CGRect]
     private let nowProvider: @Sendable () -> TimeInterval
     private nonisolated let languageCoordinator: LanguageCoordinator
 
     @ObservationIgnored private var previousFrontmostApp: NSRunningApplication?
     @ObservationIgnored private var stage2PresentedAt: TimeInterval = 0
+    @ObservationIgnored private var stageSessionGeneration: UInt64 = 0
     @ObservationIgnored private var captureGeneration: UInt64 = 0
     @ObservationIgnored private var captureTask: Task<Void, Never>?
     @ObservationIgnored private var isSubmittingDraft: Bool = false
@@ -173,6 +175,14 @@ public final class QuickChatCoordinator {
             return frames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : frames
         }
         self.screenFramesProvider = resolvedScreenFramesProvider
+        if screenFramesProvider != nil {
+            self.screenVisibleFramesProvider = resolvedScreenFramesProvider
+        } else {
+            self.screenVisibleFramesProvider = {
+                let frames = NSScreen.screens.map(\.visibleFrame)
+                return frames.isEmpty ? [CGRect(x: 0, y: 0, width: 1440, height: 900)] : frames
+            }
+        }
         self.activeScreenVisibleFrameProvider = activeScreenVisibleFrameProvider ?? Self.defaultVisibleFrame(for:)
 
         self.pickerController = QuickChatPickerOverlayController(
@@ -257,6 +267,7 @@ public final class QuickChatCoordinator {
         returningToMiniChat: Bool = false,
         initialPointerLocation: CGPoint? = nil
     ) {
+        stageSessionGeneration &+= 1
         flyBackAnimator.cancelInFlight()
         cancelInFlightCapture()
 
@@ -285,6 +296,7 @@ public final class QuickChatCoordinator {
 
     /// Dismisses everything immediately without animation (e.g., sign-out teardown or open-in-main handoff).
     public func dismissImmediately(restoreFocus: Bool = false) {
+        stageSessionGeneration &+= 1
         flyBackAnimator.cancelInFlight()
         cancelInFlightCapture()
         removeStage2DismissMonitors()
@@ -388,6 +400,7 @@ public final class QuickChatCoordinator {
 
         case let .openPrivacyPane(pane):
             // R1-P2-9: Cleanly reset all ephemeral state, repick flags, panel mode, and saved focus before opening Settings.
+            stageSessionGeneration &+= 1
             cancelInFlightCapture()
             removeStage2DismissMonitors()
             pickerController.hideImmediately()
@@ -407,18 +420,17 @@ public final class QuickChatCoordinator {
 
         if isReturningToMiniChatAfterRepick {
             isReturningToMiniChatAfterRepick = false
-            var excludedSet = pickerController.overlayWindowNumbers
-            // R1-P1-1: Also exclude Stage 3's floating mini chat window from repick capture.
-            if floatingPanelController.panel.windowNumber > 0 {
-                excludedSet.insert(CGWindowID(floatingPanelController.panel.windowNumber))
-            }
-            let excludedIDs = Array(excludedSet)
             pickerController.hideImmediately()
             let display = makeContextDisplay(for: selection, screenshot: nil, isCapturing: !selection.isProtected)
             stage = .miniChatExpanded
             floatingPanelController.restoreMiniChatAfterRepick(pendingContext: display, hasReadyScreenshot: false)
+            var excludedSet: Set<CGWindowID> = []
+            // Only exclude genuinely visible window IDs so ShareableContentCache never spuriously invalidates.
+            if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
+                excludedSet.insert(CGWindowID(floatingPanelController.panel.windowNumber))
+            }
             if !selection.isProtected && !selection.snapshot.privateBrowsingRedacted {
-                startBackgroundRegionCapture(for: selection, excludingWindowIDs: excludedIDs)
+                startBackgroundRegionCapture(for: selection, excludingWindowIDs: Array(excludedSet))
             }
             return
         }
@@ -432,6 +444,7 @@ public final class QuickChatCoordinator {
         initialText: String,
         triggeringKeyEvent: NSEvent? = nil
     ) {
+        stageSessionGeneration &+= 1
         activeSelection = selection
         capturedScreenshot = nil
         stage = .composingCapsule
@@ -446,7 +459,7 @@ public final class QuickChatCoordinator {
                 isCustomRegion: selection.isCustomRegion
             )
             var ids = pickerController.overlayWindowNumbers
-            if floatingPanelController.panel.windowNumber > 0 {
+            if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
                 ids.insert(CGWindowID(floatingPanelController.panel.windowNumber))
             }
             excludedWindowIDs = Array(ids)
@@ -478,7 +491,7 @@ public final class QuickChatCoordinator {
 
         if let selection, !selection.isProtected, !selection.snapshot.privateBrowsingRedacted {
             var allExcluded = Set(excludedWindowIDs)
-            if floatingPanelController.panel.windowNumber > 0 {
+            if floatingPanelController.panel.isVisible, floatingPanelController.panel.windowNumber > 0 {
                 allExcluded.insert(CGWindowID(floatingPanelController.panel.windowNumber))
             }
             startBackgroundRegionCapture(for: selection, excludingWindowIDs: Array(allExcluded))
@@ -505,8 +518,12 @@ public final class QuickChatCoordinator {
         }
 
         // R1-P1-7: Wait up to 1.5s for an in-flight region capture instead of cancelling it and dropping the screenshot.
+        let submitSessionGen = stageSessionGeneration
         await awaitInFlightCaptureIfNeeded(timeoutNanoseconds: 1_500_000_000)
-        guard stage == .composingCapsule else { return }
+        guard stage == .composingCapsule,
+              stageSessionGeneration == submitSessionGen,
+              resolvedBotID == botID
+        else { return }
 
         let outboundDTO = buildOutboundEphemeralContext()
         guard !trimmed.isEmpty || outboundDTO?.screenshotBase64 != nil else { return }
@@ -552,8 +569,12 @@ public final class QuickChatCoordinator {
         isSubmittingDraft = true
         defer { isSubmittingDraft = false }
 
+        let submitSessionGen = stageSessionGeneration
         await awaitInFlightCaptureIfNeeded(timeoutNanoseconds: 1_500_000_000)
-        guard stage == .miniChatExpanded else { return }
+        guard stage == .miniChatExpanded,
+              stageSessionGeneration == submitSessionGen,
+              resolvedBotID == botID
+        else { return }
 
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let outboundDTO = buildOutboundEphemeralContext()
@@ -561,7 +582,8 @@ public final class QuickChatCoordinator {
         let thread = workspaceStore.threadStore.state(for: botID)
 
         if outboundDTO != nil {
-            guard !trimmed.isEmpty || outboundDTO?.screenshotBase64 != nil else { return }
+            let hasUploadedAttachments = thread.pendingAttachments.contains { $0.uploadedDTO != nil }
+            guard !trimmed.isEmpty || outboundDTO?.screenshotBase64 != nil || hasUploadedAttachments else { return }
             let savedDraft = thread.draftText
             let savedSelection = activeSelection
             let savedScreenshot = capturedScreenshot
@@ -580,7 +602,8 @@ public final class QuickChatCoordinator {
                 content: trimmed,
                 ephemeralContext: outboundDTO,
                 clientInstanceID: clientInstanceID,
-                sourceBadge: badge
+                sourceBadge: badge,
+                includeThreadQuoteAndAttachments: true
             )
             if sent == nil {
                 // R1-P2-7: Restore draft and pending repick banner if request failed.
@@ -623,6 +646,7 @@ public final class QuickChatCoordinator {
         reduceMotionOverride: Bool? = nil
     ) {
         guard stage != .hidden && stage != .flyingBackToStatusBar else { return }
+        stageSessionGeneration &+= 1
         let origin = startPoint ?? (stage.isPicking
             ? pickerController.currentAvatarScreenCenter()
             : floatingPanelController.currentFlyBackOrigin())
@@ -639,7 +663,8 @@ public final class QuickChatCoordinator {
         let targetPoint = StatusBarController.resolvedFlyBackTargetPoint(
             anchorRect: statusBarAnchorRectProvider?(),
             from: origin,
-            screenFrames: screenFramesProvider()
+            screenFrames: screenFramesProvider(),
+            visibleFrames: screenVisibleFramesProvider()
         )
         let avatarImage = pickerController.staticAvatarImage(for: resolvedBot)
 
@@ -982,6 +1007,7 @@ public final class QuickChatCoordinator {
             self?.startStage1Picking(returningToMiniChat: true)
         }
         mini.onBotSelected = { [weak self] botID in
+            self?.stageSessionGeneration &+= 1
             self?.selectedBotID = botID
         }
         mini.onSendMessage = { [weak self] text in
