@@ -171,7 +171,7 @@ public final class MacSystemPermissionProbe: SystemPermissionProbing {
     }
 }
 
-/// `@MainActor @Observable` store for the 4-section V2.20 Permissions Settings tab.
+/// `@MainActor @Observable` store for the 3-section Permissions Settings tab.
 @MainActor
 @Observable
 public final class LocalPermissionsStore {

@@ -46,6 +46,8 @@ public actor NativeCDPDriver: BrowserDriverBackend {
 
     public static let maxScreenshotBytes = ImageBudgetCompressor.defaultMaxBytes // 500 KiB
     public static let maxEphemeralQRBytes = 256 * 1024                           // 256 KiB
+    private static let uploadApprovalReplayTTL: TimeInterval = 3600              // 1 hour
+    private static let maxTrackedUploadApprovals = 512
 
     private struct TabSession: Sendable {
         let targetId: String
@@ -65,6 +67,7 @@ public actor NativeCDPDriver: BrowserDriverBackend {
     private var tabs: [String: TabSession] = [:]
     private var activeTabID: String?
     private var sessionEpoch: Int = 1
+    private var consumedUploadApprovalIDs: [String: Date] = [:]
 
     public init(
         executablePathProvider: @escaping @Sendable () -> String?,
@@ -1320,10 +1323,46 @@ public actor NativeCDPDriver: BrowserDriverBackend {
         }
     }
 
+    private func pruneExpiredUploadApprovalIDs(now: Date) {
+        let cutoff = now.addingTimeInterval(-Self.uploadApprovalReplayTTL)
+        consumedUploadApprovalIDs = consumedUploadApprovalIDs.filter { $0.value > cutoff }
+        if consumedUploadApprovalIDs.count >= Self.maxTrackedUploadApprovals {
+            let overflow = consumedUploadApprovalIDs.count - Self.maxTrackedUploadApprovals + 1
+            let oldestKeys = consumedUploadApprovalIDs
+                .sorted { $0.value < $1.value }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                consumedUploadApprovalIDs.removeValue(forKey: key)
+            }
+        }
+    }
+
     private func executeUploadFile(
         request: WSToolInvokePayload,
         policy: LocalToolsRuntimePolicy
     ) async -> WSToolResultPayload {
+        // Zero-trust client defense: browser_upload_file ALWAYS requires a non-empty, single-use approval_id,
+        // never exempted even when permissionMode == .allowAll.
+        let approvalID = (request.approvalID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !approvalID.isEmpty else {
+            return .failure(
+                for: request,
+                code: "approval_required",
+                message: "browser_upload_file requires a valid non-empty approval_id."
+            )
+        }
+        let now = Date()
+        pruneExpiredUploadApprovalIDs(now: now)
+        if consumedUploadApprovalIDs[approvalID] != nil {
+            return .failure(
+                for: request,
+                code: "approval_replayed",
+                message: "Approval '\(approvalID)' has already been consumed for browser_upload_file."
+            )
+        }
+        consumedUploadApprovalIDs[approvalID] = now
+
         let ref = (request.arguments?["ref"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ref.isEmpty else {
             return .failure(for: request, code: "invalid_arguments", message: "browser_upload_file requires 'ref'.")

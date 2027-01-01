@@ -2863,7 +2863,7 @@ public final class FileTools: Sendable {
 
                 var st = stat()
                 let existingMode: mode_t
-                if Darwin.fstatat(AT_FDCWD, resolved.realPath, &st, 0) == 0, (st.st_mode & 0o777) != 0 {
+                if Darwin.fstatat(AT_FDCWD, resolved.realPath, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & 0o777) != 0 {
                     existingMode = st.st_mode & 0o777
                 } else {
                     existingMode = 0o644

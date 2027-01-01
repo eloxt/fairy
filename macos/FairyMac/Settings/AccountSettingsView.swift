@@ -102,14 +102,20 @@ public struct AccountSettingsView: View {
                             Text(displayName)
                                 .font(FairyTheme.Typography.subhead15)
                                 .foregroundStyle(FairyTheme.inkPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
 
                             if let role = session.currentUser?.role {
                                 Text("·")
                                     .font(FairyTheme.Typography.caption12)
                                     .foregroundStyle(FairyTheme.inkMuted)
+                                    .accessibilityHidden(true)
                                 Text(roleDisplayName(role))
                                     .font(FairyTheme.Typography.caption12)
                                     .foregroundStyle(FairyTheme.inkSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                         }
 
@@ -117,6 +123,8 @@ public struct AccountSettingsView: View {
                             Text(email)
                                 .font(FairyTheme.Typography.caption12)
                                 .foregroundStyle(FairyTheme.inkMuted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
 
                         HStack(spacing: 8) {

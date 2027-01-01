@@ -906,9 +906,15 @@ func (p *ClientToolProvider) executeBrowserTool(
 		return res, err, true
 
 	case "browser_upload_file":
-		// Should always go through approval card; if invoked directly (e.g. unit test), validate strictly.
-		res, err := p.execBrowserUploadFile(ctx, execCtx.UserID, execCtx.BotID, execCtx.RunID, execCtx.ClientInstanceID, "", call.ID, call.Arguments, onProgress)
-		return res, err, true
+		// Fail-closed: browser_upload_file MUST only execute through executeApprovedBrowserTool with an approval ID.
+		return agent.ToolExecutionResult{
+			Content:     `{"ok":false,"error_code":"approval_required","error":"browser_upload_file cannot be executed directly and requires explicit user approval."}`,
+			Summary:     "上传文件需要用户确认",
+			IsError:     true,
+			ErrorCode:   "approval_required",
+			CapsuleMode: agent.CapsuleModeReceipt,
+			ActionLabel: "上传文件到网页",
+		}, nil, true
 
 	default:
 		res, err := p.execGenericBrowserAction(ctx, execCtx, call, BrowserActionTimeout, "", onProgress)
@@ -933,6 +939,16 @@ func (p *ClientToolProvider) executeApprovedBrowserTool(
 		return browserReadOnlyErrorResult(approval.ToolName), nil, true
 	}
 	if approval.ToolName == "browser_upload_file" {
+		if strings.TrimSpace(approval.ID) == "" {
+			return agent.ToolExecutionResult{
+				Content:     `{"ok":false,"error_code":"approval_required","error":"browser_upload_file requires a non-empty approval ID."}`,
+				Summary:     "上传文件需要用户确认",
+				IsError:     true,
+				ErrorCode:   "approval_required",
+				CapsuleMode: agent.CapsuleModeReceipt,
+				ActionLabel: "上传文件到网页",
+			}, nil, true
+		}
 		res, err := p.execBrowserUploadFile(ctx, approval.UserID, approval.BotID, runID, instanceID, approval.ID, callID, rawArgs, onProgress)
 		return res, err, true
 	}

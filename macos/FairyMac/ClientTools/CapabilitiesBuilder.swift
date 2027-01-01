@@ -60,26 +60,6 @@ public struct LocalToolsRuntimePolicy: Sendable, Codable, Equatable {
         self.actionsUnifiedV220 = actionsUnifiedV220
     }
 
-    /// Converts a migrated `LegacyLocalToolsConfig` without ever escalating `allowShellExec`
-    /// or enabling local file/browser tools when unified Local Actions was not explicitly enabled.
-    public init(legacy: LegacyLocalToolsConfig) {
-        let normalized = legacy.normalizedForV4Migration()
-        let localActionsEnabled = normalized.actionsUnifiedEnabled
-        self.init(
-            permissionMode: normalized.permissionMode,
-            confirmHighRiskShell: normalized.confirmHighRiskShell,
-            allowScreenCapture: normalized.allowScreenCapture,
-            allowClipboardRead: normalized.allowClipboardRead,
-            allowClipboardWrite: normalized.allowClipboardWrite,
-            allowFileRead: localActionsEnabled,
-            allowFileWrite: localActionsEnabled,
-            allowOpenResource: localActionsEnabled,
-            allowShellExec: localActionsEnabled,
-            allowBrowserAutomation: localActionsEnabled,
-            actionsUnifiedV220: normalized.actionsUnifiedV220
-        )
-    }
-
     /// Converts a `LocalToolsPermissionsConfig` from Settings without ever escalating privileges.
     /// All 5 Local Actions capabilities (`allowFileRead`, `allowFileWrite`, `allowOpenResource`,
     /// `allowShellExec`, `allowBrowserAutomation`) are strictly bound to `copy.actionsUnifiedEnabled`.

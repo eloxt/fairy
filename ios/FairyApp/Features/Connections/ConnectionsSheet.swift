@@ -273,22 +273,15 @@ public struct ConnectionsSheet: View {
                         )
 
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(app.name)
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(MonochromeTokens.inkPrimary)
-                                    .lineLimit(1)
-                                if app.forceReadOnly {
-                                    capabilityPill(FairyL10n.string("connections.read_only", locale: localeCode))
-                                }
-                                if app.allowPrivateIP {
-                                    capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
-                                }
-                            }
+                            Text(app.name)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(MonochromeTokens.inkPrimary)
+                                .lineLimit(1)
                             Text(oauthSubtitle(app))
                                 .font(.system(size: 12))
                                 .foregroundStyle(app.status == .error || app.status == .needsReauth ? MonochromeTokens.semanticDanger : MonochromeTokens.inkMuted)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
 
                         Spacer(minLength: 6)
@@ -350,28 +343,22 @@ public struct ConnectionsSheet: View {
                                     )
 
                                 VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Text(account.primaryTitle)
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundStyle(MonochromeTokens.inkPrimary)
-                                            .lineLimit(1)
-                                        if account.isDefault {
-                                            capabilityPill(FairyL10n.string("connections.email.default_badge", locale: localeCode))
-                                        }
-                                        if account.allowPrivateIP {
-                                            capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
-                                        }
-                                    }
+                                    Text(account.primaryTitle)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(MonochromeTokens.inkPrimary)
+                                        .lineLimit(1)
                                     HStack(spacing: 5) {
                                         if account.status == .needsReauth || account.status == .error {
                                             Circle()
                                                 .fill(emailStatusColor(account.status))
                                                 .frame(width: 6, height: 6)
+                                                .accessibilityHidden(true)
                                         }
-                                        Text(Self.emailAccountSubtitle(account, locale: localeCode))
+                                        Text(emailRowSubtitle(account))
                                             .font(.system(size: 12))
                                             .foregroundStyle(emailStatusForeground(account.status))
                                             .lineLimit(1)
+                                            .truncationMode(.tail)
                                     }
                                 }
                             }
@@ -508,35 +495,16 @@ public struct ConnectionsSheet: View {
                     )
                 ) {
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(server.name)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(MonochromeTokens.inkPrimary)
-                                .lineLimit(1)
-                            if server.forceReadOnly {
-                                capabilityPill(FairyL10n.string("connections.read_only", locale: localeCode))
-                            }
-                            if server.allowPrivateIP {
-                                capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
-                            }
-                        }
-                        if !server.description.isEmpty {
-                            Text(server.description)
-                                .font(.system(size: 12))
-                                .foregroundStyle(MonochromeTokens.inkMuted)
-                                .lineLimit(2)
-                        } else {
-                            Text(
-                                FairyL10n.string(
-                                    "connections.custom.tools_count",
-                                    locale: localeCode,
-                                    args: ["count": "\(server.toolCount)"]
-                                )
-                            )
+                        Text(server.name)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(MonochromeTokens.inkPrimary)
+                            .lineLimit(1)
+                        Text(sharedMCPSubtitle(server))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(MonochromeTokens.inkMuted)
-                        }
+                            .lineLimit(server.description.isEmpty ? 1 : 2)
+                            .truncationMode(.tail)
                     }
                 }
             }
@@ -558,23 +526,16 @@ public struct ConnectionsSheet: View {
                             editingMCP = server
                         } label: {
                             VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(server.name)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(MonochromeTokens.inkPrimary)
-                                        .lineLimit(1)
-                                    if server.forceReadOnly {
-                                        capabilityPill(FairyL10n.string("connections.read_only", locale: localeCode))
-                                    }
-                                    if server.allowPrivateIP {
-                                        capabilityPill(FairyL10n.string("connections.local", locale: localeCode))
-                                    }
-                                }
-                                Text("\(server.endpointURL) · \(FairyL10n.string("connections.custom.tools_count", locale: localeCode, args: ["count": "\(server.toolCount)"]))")
+                                Text(server.name)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(MonochromeTokens.inkPrimary)
+                                    .lineLimit(1)
+                                Text(personalMCPSubtitle(server))
                                     .font(.system(size: 12))
                                     .monospacedDigit()
                                     .foregroundStyle(MonochromeTokens.inkMuted)
                                     .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .contentShape(Rectangle())
@@ -638,7 +599,7 @@ public struct ConnectionsSheet: View {
 
     // MARK: - Section 4: Online Desktop Devices (Conditional)
 
-    public static func browserCapabilityPillText(for device: ClientDeviceDTO, locale: String) -> String? {
+    public static func browserCapabilityText(for device: ClientDeviceDTO, locale: String) -> String? {
         guard device.capabilities.browserAutomation == true else {
             return nil
         }
@@ -652,6 +613,20 @@ public struct ConnectionsSheet: View {
         return FairyL10n.string("connections.desktop.cap.browser", locale: locale)
     }
 
+    public static func formattedDesktopSubtitle(for device: ClientDeviceDTO, locale: String) -> String {
+        let os = (device.platform ?? "desktop").uppercased()
+        let modeLabel = FairyL10n.string(
+            device.permissionMode == .allowAll
+                ? "chat.desktop.permission.allow_all"
+                : "chat.desktop.permission.tiered",
+            locale: locale
+        )
+        if let browserText = browserCapabilityText(for: device, locale: locale) {
+            return "\(os) · \(modeLabel) · \(browserText)"
+        }
+        return "\(os) · \(modeLabel)"
+    }
+
     private var onlineDesktopsSection: some View {
         Section(FairyL10n.string("connections.desktop.title", locale: localeCode)) {
             ForEach(session.onlineDesktopDevices) { device in
@@ -659,24 +634,17 @@ public struct ConnectionsSheet: View {
                     Circle()
                         .fill(MonochromeTokens.semanticSuccess)
                         .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(device.deviceName)
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(MonochromeTokens.inkPrimary)
                             .lineLimit(1)
-                        let modeLabel = FairyL10n.string(
-                            device.permissionMode == .allowAll
-                                ? "chat.desktop.permission.allow_all"
-                                : "chat.desktop.permission.tiered",
-                            locale: localeCode
-                        )
-                        Text("\((device.platform ?? "desktop").uppercased()) · \(modeLabel)")
+                        Text(Self.formattedDesktopSubtitle(for: device, locale: localeCode))
                             .font(.system(size: 12.5))
                             .foregroundStyle(MonochromeTokens.inkMuted)
                             .lineLimit(1)
-                        if let browserPill = Self.browserCapabilityPillText(for: device, locale: localeCode) {
-                            capabilityPill(browserPill)
-                        }
+                            .truncationMode(.tail)
                     }
                     Spacer(minLength: 6)
                 }
@@ -685,35 +653,90 @@ public struct ConnectionsSheet: View {
         }
     }
 
-    // MARK: - Pills & Helpers
+    // MARK: - Helpers
 
-    private func capabilityPill(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(MonochromeTokens.inkSecondary)
-            .padding(.vertical, 2)
-            .padding(.horizontal, 6)
-            .background(MonochromeTokens.surfaceSecondary, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-            .fixedSize()
+    private func emailRowSubtitle(_ account: EmailAccountDTO) -> String {
+        var parts: [String] = []
+        let base = Self.emailAccountSubtitle(account, locale: localeCode)
+        if !base.isEmpty {
+            parts.append(base)
+        }
+        if account.isDefault {
+            parts.append(FairyL10n.string("connections.email.default_badge", locale: localeCode))
+        }
+        if account.allowPrivateIP {
+            parts.append(FairyL10n.string("connections.local", locale: localeCode))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func sharedMCPSubtitle(_ server: UserMCPServerDTO) -> String {
+        var parts: [String] = []
+        if !server.description.isEmpty {
+            parts.append(server.description)
+        } else {
+            parts.append(
+                FairyL10n.string(
+                    "connections.custom.tools_count",
+                    locale: localeCode,
+                    args: ["count": "\(server.toolCount)"]
+                )
+            )
+        }
+        if server.forceReadOnly {
+            parts.append(FairyL10n.string("connections.read_only", locale: localeCode))
+        }
+        if server.allowPrivateIP {
+            parts.append(FairyL10n.string("connections.local", locale: localeCode))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func personalMCPSubtitle(_ server: UserMCPServerDTO) -> String {
+        var parts: [String] = [
+            server.endpointURL,
+            FairyL10n.string(
+                "connections.custom.tools_count",
+                locale: localeCode,
+                args: ["count": "\(server.toolCount)"]
+            ),
+        ]
+        if server.forceReadOnly {
+            parts.append(FairyL10n.string("connections.read_only", locale: localeCode))
+        }
+        if server.allowPrivateIP {
+            parts.append(FairyL10n.string("connections.local", locale: localeCode))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func oauthSubtitle(_ app: ConnectorAppDTO) -> String {
+        var parts: [String] = []
         switch app.status {
         case .connected:
             let acct = (app.accountLabel?.isEmpty == false)
                 ? app.accountLabel!
                 : FairyL10n.string("connections.apps.authorized", locale: localeCode)
             let tools = FairyL10n.string("connections.custom.tools_count", locale: localeCode, args: ["count": "\(app.toolCount)"])
-            return "\(acct) · \(tools)"
+            parts.append("\(acct) · \(tools)")
         case .needsReauth:
-            return FairyL10n.string("connections.apps.needs_reauth", locale: localeCode)
+            parts.append(FairyL10n.string("connections.apps.needs_reauth", locale: localeCode))
         case .error:
-            return app.lastError ?? FairyL10n.string("connections.apps.error", locale: localeCode)
+            parts.append(app.lastError ?? FairyL10n.string("connections.apps.error", locale: localeCode))
         case .notConnected, .unknown:
-            return app.description.isEmpty
-                ? FairyL10n.string("connections.apps.not_connected", locale: localeCode)
-                : app.description
+            parts.append(
+                app.description.isEmpty
+                    ? FairyL10n.string("connections.apps.not_connected", locale: localeCode)
+                    : app.description
+            )
         }
+        if app.forceReadOnly {
+            parts.append(FairyL10n.string("connections.read_only", locale: localeCode))
+        }
+        if app.allowPrivateIP {
+            parts.append(FairyL10n.string("connections.local", locale: localeCode))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func setStatus(_ message: String, isError: Bool) {

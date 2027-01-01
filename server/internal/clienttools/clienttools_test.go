@@ -630,10 +630,88 @@ func TestOpenResourceProtocolAllowlist(t *testing.T) {
 		`{"action":"url","target":"ms-msdt:/id"}`,
 		`{"action":"app","target":"Safari; rm -rf /"}`,
 		`{"action":"app","target":"../../bin/sh"}`,
+		`{"action":"file","target":"~/.ssh/id_rsa"}`,
+		`{"action":"reveal","target":"~/Library/Application Support/Google/Chrome/Default/Cookies"}`,
+		`{"action":"file","target":"~otheruser/secret.txt"}`,
+		`{"action":"reveal","target":"~/Documents/../../etc/hosts"}`,
 	} {
 		if _, _, err := ValidateOpenResourceArgs(json.RawMessage(bad)); err == nil {
 			t.Fatalf("expected unsafe open_resource args to be rejected: %s", bad)
 		}
+	}
+	if _, _, err := ValidateOpenResourceArgs(json.RawMessage(`{"action":"file","target":"~/Documents/report.pdf"}`)); err != nil {
+		t.Fatalf("expected benign ~/Documents file target allowed: %v", err)
+	}
+}
+
+func TestBrowserUploadFileDirectExecuteFailsClosed(t *testing.T) {
+	st := store.NewMemoryStore()
+	bus := realtime.NewMemoryBus()
+	cache := realtime.NewMemoryStateCache()
+	defer bus.Close()
+	defer cache.Close()
+
+	_, u, _ := newTestAuthAndUser(t, st, bus, cache, protocol.UserStatusActive)
+	bot, err := st.CreateBot(context.Background(), store.Bot{
+		ID:               uuid.NewString(),
+		UserID:           u.ID,
+		Name:             "UploadGuard",
+		AllowClientTools: true,
+	})
+	if err != nil {
+		t.Fatalf("create bot: %v", err)
+	}
+
+	prov := NewClientToolProvider(nil, st)
+
+	caps := &protocol.ClientCapabilitiesDTO{
+		Platform:          "macos",
+		PermissionMode:    protocol.ClientPermissionAllowAll,
+		BrowserAutomation: true,
+		BrowserMode:       protocol.BrowserModeSystemChromium,
+	}
+
+	execCtx := agent.ExecutionContext{
+		UserID:             u.ID,
+		BotID:              bot.ID,
+		AllowClientTools:   true,
+		ClientInstanceID:   "mac-1",
+		ClientOnline:       true,
+		ClientCapabilities: caps,
+	}
+	uploadCall := llm.ToolCall{
+		ID:        "up_direct_1",
+		Name:      "browser_upload_file",
+		Arguments: json.RawMessage(`{"ref":"e1","files":["~/Documents/report.pdf"],"site_origin":"https://example.com"}`),
+	}
+
+	res, err, handled := prov.executeBrowserTool(context.Background(), execCtx, caps, uploadCall, nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !handled {
+		t.Fatalf("expected executeBrowserTool to handle browser_upload_file")
+	}
+	if !res.IsError || res.ErrorCode != "approval_required" {
+		t.Fatalf("expected direct browser_upload_file to fail closed with approval_required, got isError=%v code=%q content=%s", res.IsError, res.ErrorCode, res.Content)
+	}
+
+	// Approved execution path must also fail closed if approval.ID is empty.
+	emptyApprovalRes, err, handled := prov.executeApprovedBrowserTool(
+		context.Background(),
+		store.ToolApproval{ID: "", ToolName: "browser_upload_file"},
+		caps,
+		u.ID,
+		bot.ID,
+		"mac-1",
+		uploadCall.Arguments,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("unexpected err on empty approval ID: %v", err)
+	}
+	if !handled || !emptyApprovalRes.IsError || emptyApprovalRes.ErrorCode != "approval_required" {
+		t.Fatalf("expected empty approval.ID to fail closed with approval_required, got handled=%v isError=%v code=%q", handled, emptyApprovalRes.IsError, emptyApprovalRes.ErrorCode)
 	}
 }
 

@@ -1347,7 +1347,11 @@ final class V422CraftPolishTests: XCTestCase {
         // 17a. PermissionsSettingsView.swift strictly has 3 zero-Badge sections (Permission Mode, Local Actions, Screen & Clipboard).
         let permURL = fairyMacSourceRoot.appendingPathComponent("Settings/PermissionsSettingsView.swift")
         let permSrc = try String(contentsOf: permURL, encoding: .utf8)
-        let sectionCount = permSrc.components(separatedBy: "Section(").count - 1
+        let sectionRegex = try NSRegularExpression(pattern: #"\bSection\s*(\(|\{)"#)
+        let sectionCount = sectionRegex.numberOfMatches(
+            in: permSrc,
+            range: NSRange(permSrc.startIndex..<permSrc.endIndex, in: permSrc)
+        )
         XCTAssertEqual(sectionCount, 3, "PermissionsSettingsView must contain strictly 3 Form sections (Permission Mode, Local Actions, Screen & Clipboard)")
 
         let forbiddenInPermissions = [
@@ -1393,6 +1397,16 @@ final class V422CraftPolishTests: XCTestCase {
         let connSrc = try String(contentsOf: fairyMacSourceRoot.appendingPathComponent("Modals/ConnectionsModalController.swift"), encoding: .utf8)
         XCTAssertFalse(connSrc.contains("badgePill("))
         XCTAssertFalse(connSrc.contains("oauthStatusBadge("))
+
+        let repoRootForIOS = fairyMacSourceRoot.deletingLastPathComponent().deletingLastPathComponent()
+        let iosConnSheetSrc = try String(
+            contentsOf: repoRootForIOS.appendingPathComponent("ios/FairyApp/Features/Connections/ConnectionsSheet.swift"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(
+            iosConnSheetSrc.lowercased().contains("capabilitypill"),
+            "ios/FairyApp/Features/Connections/ConnectionsSheet.swift must have 0 capabilityPill references"
+        )
 
         // 17c. Full production source scan across macos/FairyMac, ios/, shared/, server/ confirms 0 residual Phase 2 MV3 symbols.
         let repoRoot = fairyMacSourceRoot.deletingLastPathComponent().deletingLastPathComponent()
@@ -1511,6 +1525,24 @@ final class V422CraftPolishTests: XCTestCase {
                     accuracy: 0.03,
                     "\(label) section[\(idx)]: card background mismatch (got \(srgb.redComponent), expected \(expectedCardRed))"
                 )
+                XCTAssertEqual(
+                    srgb.redComponent,
+                    srgb.greenComponent,
+                    accuracy: 0.01,
+                    "\(label) section[\(idx)]: card background R != G (\(srgb.redComponent) vs \(srgb.greenComponent))"
+                )
+                XCTAssertEqual(
+                    srgb.greenComponent,
+                    srgb.blueComponent,
+                    accuracy: 0.01,
+                    "\(label) section[\(idx)]: card background G != B (\(srgb.greenComponent) vs \(srgb.blueComponent))"
+                )
+                XCTAssertEqual(
+                    card.borderWidth,
+                    FairyTheme.hairlineWidth,
+                    accuracy: 0.05,
+                    "\(label) section[\(idx)]: expected 0.5pt card borderWidth"
+                )
             }
             if #available(macOS 26.0, *), !FairyAccessibility.shouldReduceTransparency {
                 let sdfLayers = Self.collectLayers(in: rootLayer) { Self.layerClassName($0) == "SDFLayer" }
@@ -1571,14 +1603,20 @@ final class V422CraftPolishTests: XCTestCase {
             win.contentView = host
             win.setContentSize(size)
             win.orderBack(nil)
+            defer {
+                win.orderOut(nil)
+                win.close()
+            }
             host.layoutSubtreeIfNeeded()
             CATransaction.flush()
             win.displayIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.14))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.20))
+            host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            win.displayIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
             CATransaction.flush()
             try captureRetinaPNG(of: host, to: outDir.appendingPathComponent(filename))
-            win.orderOut(nil)
-            win.close()
         }
 
         let (session, defaults, suite) = makeSession(language: .zhCN)
@@ -1880,7 +1918,7 @@ final class V422CraftPolishTests: XCTestCase {
                 filename: "account-\(suffix).png"
             )
 
-            // 7 & 8. Connections Modal (zero status/attribute pills; flattened `·` subtitles)
+            // 7 & 8. Connections Modal (zero status/attribute pills; flattened `·` subtitles; 4 painted grouped cards)
             let connController = ConnectionsModalController(session: session)
             connController.viewModel.setOverviewForTesting(
                 oauthConnectors: oauthFixtures,
@@ -1889,18 +1927,59 @@ final class V422CraftPolishTests: XCTestCase {
                 personalMCPServers: personalMCPFixtures,
                 personalPolicy: personalPolicyFixture
             )
+            let connAppearance = try XCTUnwrap(NSAppearance(named: dark ? .darkAqua : .aqua))
             let connWin = try XCTUnwrap(connController.window)
-            connWin.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            connWin.appearance = connAppearance
             connWin.setFrame(NSRect(x: -2600, y: 120, width: 760, height: 740), display: true)
             connWin.orderBack(nil)
+            defer {
+                connWin.orderOut(nil)
+                connWin.close()
+            }
             connWin.contentView?.layoutSubtreeIfNeeded()
+            CATransaction.flush()
             connWin.displayIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.16))
+            CATransaction.flush()
             if let contentView = connWin.contentView {
+                let connRootLayer = try XCTUnwrap(contentView.layer, "connections-\(suffix): missing root layer")
+                var expectedCardRed: CGFloat = 0
+                connAppearance.performAsCurrentDrawingAppearance {
+                    expectedCardRed = FairyTheme.surfaceSettingsCardNS.usingColorSpace(.sRGB)?.redComponent ?? 0
+                }
+                let connCards = Self.collectLayers(in: connRootLayer) { layer in
+                    type(of: layer) == CALayer.self
+                        && layer.cornerRadius >= 8
+                        && layer.cornerRadius < layer.frame.height * 0.45
+                        && layer.frame.width >= 640
+                        && layer.frame.height > 30
+                        && layer.backgroundColor != nil
+                }
+                XCTAssertEqual(
+                    connCards.count,
+                    4,
+                    "connections-\(suffix): expected all 4 grouped Form section cards painted at 760pt width"
+                )
+                for (idx, card) in connCards.enumerated() {
+                    let srgb = try XCTUnwrap(NSColor(cgColor: try XCTUnwrap(card.backgroundColor))?.usingColorSpace(.sRGB))
+                    XCTAssertEqual(
+                        srgb.redComponent,
+                        expectedCardRed,
+                        accuracy: 0.03,
+                        "connections-\(suffix) section[\(idx)]: card background mismatch (got \(srgb.redComponent), expected \(expectedCardRed))"
+                    )
+                    XCTAssertEqual(srgb.redComponent, srgb.greenComponent, accuracy: 0.01)
+                    XCTAssertEqual(srgb.greenComponent, srgb.blueComponent, accuracy: 0.01)
+                    XCTAssertEqual(srgb.alphaComponent, 1.0, accuracy: 0.02)
+                    XCTAssertEqual(
+                        card.borderWidth,
+                        FairyTheme.hairlineWidth,
+                        accuracy: 0.05,
+                        "connections-\(suffix) section[\(idx)]: expected 0.5pt hairline borderWidth"
+                    )
+                }
                 try captureRetinaPNG(of: contentView, to: outDir.appendingPathComponent("connections-\(suffix).png"))
             }
-            connWin.orderOut(nil)
-            connWin.close()
 
             // 9 & 10. Memory Inspector (hot + expanded cold memories, zero redundant cold_badge capsule)
             try renderSwiftUI(

@@ -1329,7 +1329,7 @@ public enum FileSecurity {
         for _ in 0..<32 {
             let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
             let candidate = joinPOSIXPath(dir, ".fairy-tmp-\(token)")
-            let fd = Darwin.open(candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+            let fd = Darwin.open(candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
             if fd >= 0 {
                 return (candidate, fd)
             }

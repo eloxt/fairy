@@ -1503,13 +1503,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Signs out of websites and clears local browsing data in Fairy's isolated browser. Your daily browser is unaffected."
+            "value": "Signs out of websites and clears local browsing data in Fairy's isolated browser. Your personal browser is unaffected."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "将退出受控浏览器中已登录的网站并清空本地登录态，不影响你的日常浏览器。"
+            "value": "将退出受控浏览器中已登录的网站并清空本地登录态，不影响你的个人浏览器。"
           }
         }
       }
@@ -1582,40 +1582,6 @@
         }
       }
     },
-    "browser.settings.guide.download_failed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Download interrupted. Check your network and try again."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "下载中断，请检查网络后重试。"
-          }
-        }
-      }
-    },
-    "browser.settings.guide.download_progress": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{{downloaded}} / {{total}}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "{{downloaded}} / {{total}}"
-          }
-        }
-      }
-    },
     "browser.settings.guide.not_installed_hint": {
       "extractionState": "manual",
       "localizations": {
@@ -1629,40 +1595,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前电脑未找到可用浏览器，下载官方组件后即可自动操作网页，随时可在设置中卸载。"
-          }
-        }
-      }
-    },
-    "browser.settings.guide.system_ready_hint": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reuses your installed {{browser}} with an isolated profile folder—no extra download needed, and your daily browsing stays untouched."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将直接复用本机已安装的 {{browser}} 并隔离独立资料夹，无需额外下载，也不影响日常浏览。"
-          }
-        }
-      }
-    },
-    "browser.settings.managed_engine_label": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Built-in Browser Engine"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "内置浏览器核心"
           }
         }
       }
@@ -1735,23 +1667,6 @@
         }
       }
     },
-    "browser.settings.remove_engine.done": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Removed built-in browser component"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已卸载内置浏览器组件"
-          }
-        }
-      }
-    },
     "browser.settings.remove_engine.message": {
       "extractionState": "manual",
       "localizations": {
@@ -1820,23 +1735,6 @@
         }
       }
     },
-    "browser.settings.status.disabled": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Off"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已关闭"
-          }
-        }
-      }
-    },
     "browser.settings.status.downloading": {
       "extractionState": "manual",
       "localizations": {
@@ -1871,74 +1769,6 @@
         }
       }
     },
-    "browser.settings.status.managed_ready": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ready · Built-in engine"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已就绪 · 内置核心"
-          }
-        }
-      }
-    },
-    "browser.settings.status.not_installed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No compatible browser found"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未检测到可用浏览器"
-          }
-        }
-      }
-    },
-    "browser.settings.status.readonly_only": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Read-only mode · No compatible browser found"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "仅阅读模式 · 未安装兼容浏览器"
-          }
-        }
-      }
-    },
-    "browser.settings.status.system_ready": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ready · {{browser}}"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已就绪 · {{browser}}"
-          }
-        }
-      }
-    },
     "browser.settings.status.verifying": {
       "extractionState": "manual",
       "localizations": {
@@ -1952,23 +1782,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在校验并准备…"
-          }
-        }
-      }
-    },
-    "browser.settings.status_label": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Status"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "当前状态"
           }
         }
       }
@@ -4077,23 +3890,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "共享 MCP 服务器"
-          }
-        }
-      }
-    },
-    "connections.status.connected": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connected"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已连接"
           }
         }
       }
@@ -7711,7 +7507,7 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "分层模式会在高风险操作前确认；全部允许将自动执行已授权工具。"
+            "value": "分级确认会在高风险操作前确认；全部允许将自动执行已授权工具。"
           }
         }
       }

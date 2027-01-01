@@ -57,6 +57,20 @@ var blockedDirSegments = map[string]struct{}{
 	".git-credentials": {},
 	"keychains":        {},
 	"keychain":         {},
+	"microsoft edge":   {},
+	"bravesoftware":    {},
+	"safari":           {},
+	"firefox":          {},
+}
+
+var blockedDirSegmentPairs = [][2]string{
+	{"google", "chrome"},
+	{"google", "chrome canary"},
+	{"application support", "fairy"},
+	{"application support", "com.eloxt.fairy"},
+	{"application support", "arc"},
+	{"application support", "vivaldi"},
+	{"application support", "chromium"},
 }
 
 var blockedExactFiles = map[string]struct{}{
@@ -145,12 +159,28 @@ func IsUnsafeRawPath(raw string) (bool, string) {
 	return false, ""
 }
 
-// HasRelativeParentEscape reports whether a raw relative path escapes above its starting root
-// (e.g., "../secret", "a/../../etc/passwd"). Absolute paths are not evaluated by this helper.
+// IsOtherUserTildePath reports whether raw uses cross-user tilde notation such as "~otheruser" or "~root".
+func IsOtherUserTildePath(raw string) bool {
+	norm := NormalizeSlash(raw)
+	if !strings.HasPrefix(norm, "~") {
+		return false
+	}
+	return norm != "~" && !strings.HasPrefix(norm, "~/")
+}
+
+// HasRelativeParentEscape reports whether a raw relative or ~/ home-relative path escapes above its
+// starting root (e.g., "../secret", "a/../../etc/passwd", "~/Documents/../../etc/hosts", "~/../otheruser/secret.txt").
+// Absolute paths are not evaluated by this helper.
 func HasRelativeParentEscape(raw string) bool {
 	norm := NormalizeSlash(raw)
 	if norm == "" || strings.HasPrefix(norm, "/") || hasWindowsDrivePrefix(norm) {
 		return false
+	}
+	if norm == "~" {
+		return false
+	}
+	if strings.HasPrefix(norm, "~/") {
+		norm = strings.TrimPrefix(norm, "~/")
 	}
 	cleaned := path.Clean(norm)
 	return cleaned == ".." || strings.HasPrefix(cleaned, "../")
@@ -218,6 +248,31 @@ func CheckSensitivePath(rawPath string) (blocked bool, reason string) {
 			}
 			if strings.Contains(cand, "keychain") {
 				return true, fmt.Sprintf("keychain path %q is blocked", seg)
+			}
+		}
+	}
+
+	// Check adjacent directory segment pairs (e.g. Google/Chrome, Application Support/Fairy).
+	if len(nonEmpty) >= 2 {
+		for i := 0; i < len(nonEmpty)-1; i++ {
+			firstVars := sensitiveSegmentVariants(nonEmpty[i])
+			secondVars := sensitiveSegmentVariants(nonEmpty[i+1])
+			for _, pair := range blockedDirSegmentPairs {
+				firstMatch := false
+				for _, fv := range firstVars {
+					if fv == pair[0] {
+						firstMatch = true
+						break
+					}
+				}
+				if !firstMatch {
+					continue
+				}
+				for _, sv := range secondVars {
+					if sv == pair[1] {
+						return true, fmt.Sprintf("sensitive browser/app directory %q/%q is blocked", nonEmpty[i], nonEmpty[i+1])
+					}
+				}
 			}
 		}
 	}

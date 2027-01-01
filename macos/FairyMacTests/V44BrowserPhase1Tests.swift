@@ -573,6 +573,17 @@ final class V44BrowserPhase1Tests: XCTestCase {
                         res = ["targetInfo": ["targetId": "t-1", "url": "https://example.com/"]]
                     case "Runtime.evaluate":
                         res = ["result": ["value": ["url": "https://example.com/", "title": "Example"]]]
+                    case "Accessibility.getFullAXTree":
+                        res = [
+                            "nodes": [
+                                [
+                                    "nodeId": "1",
+                                    "role": ["value": "button"],
+                                    "name": ["value": "Choose File"],
+                                    "backendDOMNodeId": 101,
+                                ]
+                            ]
+                        ]
                     case "Page.captureScreenshot":
                         res = ["data": pngBase64]
                     default:
@@ -634,12 +645,102 @@ final class V44BrowserPhase1Tests: XCTestCase {
         XCTAssertFalse(omittedEpochRes.ok)
         XCTAssertEqual(omittedEpochRes.errorCode, "EPOCH_STALE")
 
+        // 2b. browser_upload_file unconditionally requires non-empty approval_id even in allow_all mode,
+        //     and strictly blocks replay of a consumed approval_id.
+        let allowAllPolicy = LocalToolsRuntimePolicy(
+            permissionMode: .allowAll,
+            allowBrowserAutomation: true,
+            browserEngine: BrowserEngineID.systemChromiumPipe,
+            browserMode: BrowserModeID.systemChromium,
+            browserRuntimeInstalled: true
+        )
+        let regularFileForApproval = tmpRoot.appendingPathComponent("approved-upload.pdf")
+        try Data("approved-pdf-data".utf8).write(to: regularFileForApproval)
+
+        let missingApprovalRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-missing-approval",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string(regularFileForApproval.path)]),
+                    "site_origin": .string("https://example.com"),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: allowAllPolicy
+        )
+        XCTAssertFalse(missingApprovalRes.ok)
+        XCTAssertEqual(missingApprovalRes.errorCode, "approval_required")
+
+        let blankApprovalRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-blank-approval",
+                approvalID: "   ",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string(regularFileForApproval.path)]),
+                    "site_origin": .string("https://example.com"),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: allowAllPolicy
+        )
+        XCTAssertFalse(blankApprovalRes.ok)
+        XCTAssertEqual(blankApprovalRes.errorCode, "approval_required")
+
+        // Populate tab refMap["e1"] via snapshot at epoch 2 so the single-use approved upload reaches DOM.setFileInputFiles.
+        let snapRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-snap-for-upload",
+                toolName: "browser_snapshot",
+                arguments: .object(["session_epoch": .int(2)])
+            ),
+            policy: allowAllPolicy
+        )
+        XCTAssertTrue(snapRes.ok, "Expected snapshot before upload to succeed: \(snapRes.errorMessage ?? "")")
+
+        let firstApprovedRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-approved-once",
+                approvalID: "apr-upload-single-use-1",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string(regularFileForApproval.path)]),
+                    "site_origin": .string("https://example.com"),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: allowAllPolicy
+        )
+        XCTAssertTrue(firstApprovedRes.ok, "Expected single-use approved upload to succeed: \(firstApprovedRes.errorMessage ?? "")")
+
+        let replayedApprovalRes = await driver.execute(
+            WSToolInvokePayload(
+                callID: "req-upload-replayed",
+                approvalID: "apr-upload-single-use-1",
+                toolName: "browser_upload_file",
+                arguments: .object([
+                    "ref": .string("e1"),
+                    "files": .array([.string(regularFileForApproval.path)]),
+                    "site_origin": .string("https://example.com"),
+                    "session_epoch": .int(2),
+                ])
+            ),
+            policy: allowAllPolicy
+        )
+        XCTAssertFalse(replayedApprovalRes.ok)
+        XCTAssertEqual(replayedApprovalRes.errorCode, "approval_replayed")
+
         // 3. browser_upload_file rejects omitted site_origin (mandatory origin binding)
         let regularFileForOrigin = tmpRoot.appendingPathComponent("origin-check.pdf")
         try Data("pdf-data".utf8).write(to: regularFileForOrigin)
         let missingOriginRes = await driver.execute(
             WSToolInvokePayload(
                 callID: "req-upload-no-origin",
+                approvalID: "apr-upload-no-origin",
                 toolName: "browser_upload_file",
                 arguments: .object([
                     "ref": .string("e1"),
@@ -655,6 +756,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
         // 3b. browser_upload_file rejects sensitive .env file even inside authorized directory
         let uploadSensitiveReq = WSToolInvokePayload(
             callID: "req-upload-env",
+            approvalID: "apr-upload-env",
             toolName: "browser_upload_file",
             arguments: .object([
                 "ref": .string("e1"),
@@ -673,6 +775,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
 
         let uploadSymlinkSensitiveReq = WSToolInvokePayload(
             callID: "req-upload-symlink-sensitive",
+            approvalID: "apr-upload-symlink-sensitive",
             toolName: "browser_upload_file",
             arguments: .object([
                 "ref": .string("e1"),
@@ -688,6 +791,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let otherUserTildeRes = await driver.execute(
             WSToolInvokePayload(
                 callID: "req-upload-otheruser",
+                approvalID: "apr-upload-otheruser",
                 toolName: "browser_upload_file",
                 arguments: .object([
                     "ref": .string("e1"),
@@ -713,6 +817,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let fifoRes = await driver.execute(
             WSToolInvokePayload(
                 callID: "req-upload-fifo",
+                approvalID: "apr-upload-fifo",
                 toolName: "browser_upload_file",
                 arguments: .object([
                     "ref": .string("e1"),
@@ -732,6 +837,7 @@ final class V44BrowserPhase1Tests: XCTestCase {
         let mismatchRes = await driver.execute(
             WSToolInvokePayload(
                 callID: "req-upload-origin",
+                approvalID: "apr-upload-origin",
                 toolName: "browser_upload_file",
                 arguments: .object([
                     "ref": .string("e1"),

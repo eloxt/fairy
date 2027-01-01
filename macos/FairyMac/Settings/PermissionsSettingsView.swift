@@ -83,6 +83,7 @@ public struct PermissionsSettingsView: View {
                 l10n: l10n,
                 store: store,
                 browserRuntimeManager: browserRuntimeManager,
+                hostWindowProvider: hostWindowProvider,
                 onContentLayoutChanged: onContentLayoutChanged,
                 onRequestUnifiedActionsWarning: onRequestUnifiedActionsWarning
             )
@@ -149,25 +150,28 @@ internal struct LocalActionsPermissionsSectionView: View {
     let l10n: LanguageCoordinator
     let store: LocalPermissionsStore
     let browserRuntimeManager: BrowserRuntimeManager
+    let hostWindowProvider: () -> NSWindow?
     let onContentLayoutChanged: (() -> Void)?
     let onRequestUnifiedActionsWarning: (@escaping @MainActor (Bool) -> Void) -> Void
 
     @State private var browserDataClearedNotice: Bool = false
     @State private var browserActionError: String?
-    @State private var showClearDataConfirmAlert: Bool = false
-    @State private var showRemoveEngineConfirmAlert: Bool = false
+    @State private var managedDiskUsageBytes: Int64?
+    @State private var isBrowserMaintenanceBusy: Bool = false
     @State private var clearDataNoticeTask: Task<Void, Never>?
 
     init(
         l10n: LanguageCoordinator,
         store: LocalPermissionsStore,
         browserRuntimeManager: BrowserRuntimeManager,
+        hostWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
         onContentLayoutChanged: (() -> Void)? = nil,
         onRequestUnifiedActionsWarning: @escaping (@escaping @MainActor (Bool) -> Void) -> Void = { confirm in confirm(true) }
     ) {
         self.l10n = l10n
         self.store = store
         self.browserRuntimeManager = browserRuntimeManager
+        self.hostWindowProvider = hostWindowProvider
         self.onContentLayoutChanged = onContentLayoutChanged
         self.onRequestUnifiedActionsWarning = onRequestUnifiedActionsWarning
     }
@@ -213,29 +217,19 @@ internal struct LocalActionsPermissionsSectionView: View {
                 }
             }
         }
-        .alert(
-            l10n.localized("browser.settings.clear_data.title"),
-            isPresented: $showClearDataConfirmAlert
-        ) {
-            Button(l10n.localized("browser.settings.clear_data"), role: .destructive) {
-                clearBrowserSiteData()
-            }
-            Button(l10n.localized("common.cancel"), role: .cancel) {}
-        } message: {
-            Text(l10n.localized("browser.settings.clear_data.message"))
-        }
-        .alert(
-            l10n.localized("browser.settings.remove_engine.title"),
-            isPresented: $showRemoveEngineConfirmAlert
-        ) {
-            Button(l10n.localized("browser.settings.remove_engine"), role: .destructive) {
-                removeManagedBrowserComponent()
-            }
-            Button(l10n.localized("common.cancel"), role: .cancel) {}
-        } message: {
-            Text(l10n.localized("browser.settings.remove_engine.message"))
+        .task(id: browserRuntimeManager.installState) {
+            await refreshManagedDiskUsage()
         }
         .onChange(of: browserRuntimeManager.installState) { _, _ in
+            onContentLayoutChanged?()
+        }
+        .onChange(of: browserActionError) { _, _ in
+            onContentLayoutChanged?()
+        }
+        .onChange(of: browserDataClearedNotice) { _, _ in
+            onContentLayoutChanged?()
+        }
+        .onChange(of: managedDiskUsageBytes) { _, _ in
             onContentLayoutChanged?()
         }
         .onDisappear {
@@ -338,8 +332,10 @@ internal struct LocalActionsPermissionsSectionView: View {
                     Text(l10n.localized("browser.settings.clear_data.done"))
                         .font(FairyTheme.Typography.micro11)
                         .foregroundStyle(FairyTheme.semanticSuccess)
-                } else if case .managedReady = browserRuntimeManager.installState {
-                    let diskSizeText = formatDiskUsage(browserRuntimeManager.managedRuntimeDiskUsageBytes())
+                } else if case .managedReady = browserRuntimeManager.installState,
+                          let bytes = managedDiskUsageBytes
+                {
+                    let diskSizeText = formatDiskUsage(bytes)
                     Text(l10n.localized("browser.settings.disk_usage", args: ["size": diskSizeText]))
                         .font(FairyTheme.Typography.micro11)
                         .foregroundStyle(FairyTheme.inkMuted)
@@ -350,19 +346,21 @@ internal struct LocalActionsPermissionsSectionView: View {
             Spacer(minLength: 8)
 
             Button(l10n.localized("browser.settings.clear_data")) {
-                showClearDataConfirmAlert = true
+                presentClearDataConfirmAlert()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            .disabled(isBrowserMaintenanceBusy)
 
             if case .managedReady = browserRuntimeManager.installState {
                 Button(role: .destructive) {
-                    showRemoveEngineConfirmAlert = true
+                    presentRemoveEngineConfirmAlert()
                 } label: {
                     Text(l10n.localized("browser.settings.remove_engine"))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(isBrowserMaintenanceBusy)
             }
         }
     }
@@ -401,19 +399,84 @@ internal struct LocalActionsPermissionsSectionView: View {
         return String(format: "%.1f MB", mb)
     }
 
+    private func refreshManagedDiskUsage() async {
+        guard case .managedReady = browserRuntimeManager.installState else {
+            managedDiskUsageBytes = nil
+            return
+        }
+        let root = browserRuntimeManager.appSupportRoot
+        let bytes = await Task.detached(priority: .utility) {
+            BrowserRuntimeManager.computeManagedRuntimeDiskUsageBytes(under: root)
+        }.value
+        guard !Task.isCancelled else { return }
+        managedDiskUsageBytes = bytes
+    }
+
+    private func presentClearDataConfirmAlert() {
+        guard !isBrowserMaintenanceBusy else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.localized("browser.settings.clear_data.title")
+        alert.informativeText = l10n.localized("browser.settings.clear_data.message")
+        let cancelBtn = alert.addButton(withTitle: l10n.localized("common.cancel"))
+        cancelBtn.keyEquivalent = "\r"
+        let confirmBtn = alert.addButton(withTitle: l10n.localized("browser.settings.clear_data"))
+        confirmBtn.keyEquivalent = ""
+        confirmBtn.hasDestructiveAction = true
+        presentConfirmationAlert(alert) { confirmed in
+            if confirmed {
+                clearBrowserSiteData()
+            }
+        }
+    }
+
+    private func presentRemoveEngineConfirmAlert() {
+        guard !isBrowserMaintenanceBusy else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = l10n.localized("browser.settings.remove_engine.title")
+        alert.informativeText = l10n.localized("browser.settings.remove_engine.message")
+        let cancelBtn = alert.addButton(withTitle: l10n.localized("common.cancel"))
+        cancelBtn.keyEquivalent = "\r"
+        let confirmBtn = alert.addButton(withTitle: l10n.localized("browser.settings.remove_engine"))
+        confirmBtn.keyEquivalent = ""
+        confirmBtn.hasDestructiveAction = true
+        presentConfirmationAlert(alert) { confirmed in
+            if confirmed {
+                removeManagedBrowserComponent()
+            }
+        }
+    }
+
+    private func presentConfirmationAlert(_ alert: NSAlert, onResult: @escaping @MainActor (Bool) -> Void) {
+        guard let hostWindow = hostWindowProvider() ?? NSApp.keyWindow ?? NSApp.mainWindow else {
+            return
+        }
+        alert.beginSheetModal(for: hostWindow) { response in
+            Task { @MainActor in
+                onResult(response == .alertSecondButtonReturn)
+            }
+        }
+    }
+
     private func clearBrowserSiteData() {
+        guard !isBrowserMaintenanceBusy else { return }
+        isBrowserMaintenanceBusy = true
         browserActionError = nil
         clearDataNoticeTask?.cancel()
         clearDataNoticeTask = Task { @MainActor in
             do {
                 try await browserRuntimeManager.stopBrowserAndClearSiteData()
+                isBrowserMaintenanceBusy = false
                 guard !Task.isCancelled else { return }
+                await refreshManagedDiskUsage()
                 browserDataClearedNotice = true
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
                 browserDataClearedNotice = false
                 clearDataNoticeTask = nil
             } catch {
+                isBrowserMaintenanceBusy = false
                 guard !Task.isCancelled else { return }
                 browserActionError = error.localizedDescription
                 clearDataNoticeTask = nil
@@ -422,10 +485,14 @@ internal struct LocalActionsPermissionsSectionView: View {
     }
 
     private func removeManagedBrowserComponent() {
+        guard !isBrowserMaintenanceBusy else { return }
+        isBrowserMaintenanceBusy = true
         browserActionError = nil
         Task { @MainActor in
+            defer { isBrowserMaintenanceBusy = false }
             do {
                 try await browserRuntimeManager.stopBrowserAndRemoveManagedRuntime()
+                await refreshManagedDiskUsage()
             } catch {
                 browserActionError = error.localizedDescription
             }

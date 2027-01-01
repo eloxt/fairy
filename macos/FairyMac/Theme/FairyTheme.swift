@@ -192,7 +192,7 @@ public enum FairyTheme {
         dark: (0xFF / 255.0, 0x69 / 255.0, 0x61 / 255.0, 0.15)
     )
 
-    public static let semanticWarningNS = dynamicColor(name: "semanticWarning", light: 0xD97706, dark: 0xFBBF24)
+    public static let semanticWarningNS = dynamicColor(name: "semanticWarning", light: 0xB45309, dark: 0xFBBF24)
     public static let semanticWarningSoftNS = dynamicRGBA(
         name: "semanticWarningSoft",
         light: (0xD9 / 255.0, 0x77 / 255.0, 0x06 / 255.0, 0.12),
@@ -1550,7 +1550,7 @@ private final class FairySettingsCardSurfaceNSView: NSView {
            let sublayers = view.layer?.sublayers
         {
             observeContainerIfNeeded(view)
-            let minCardWidth = max(120, view.bounds.width - 48)
+            let minCardWidth = max(120, min(view.bounds.width - 80, view.bounds.width * 0.85))
             appearance.performAsCurrentDrawingAppearance {
                 let cardColor = FairyTheme.surfaceSettingsCardNS.cgColor
                 let borderColor = FairyTheme.hairlineSubtleNS.cgColor

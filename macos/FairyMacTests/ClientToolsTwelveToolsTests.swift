@@ -2476,4 +2476,94 @@ final class ClientToolsTwelveToolsTests: XCTestCase {
         XCTAssertTrue(allThree.allowBrowserAutomation)
         XCTAssertFalse(allThree.hasLegacyPartialActions)
     }
+
+    func testR2SecurityAndMigrationEdgeCases() async throws {
+        // 1. APFS mixed-case sensitive paths must be blocked case-insensitively.
+        let mixedCaseSensitivePaths = [
+            "/Users/alice/.SSH/ID_RSA",
+            "/Users/alice/Library/Application Support/GOOGLE/CHROME/Default/Cookies",
+            "/Users/alice/Library/Application Support/FAIRY/browser-profile/Cookies",
+            "/Users/alice/Work/.Env.Local",
+            "/Users/alice/Library/KEYCHAINS/login.keychain-db",
+        ]
+        for path in mixedCaseSensitivePaths {
+            let verdict = FileSecurity.checkSensitivePath(path)
+            XCTAssertTrue(verdict.blocked, "Expected APFS mixed-case sensitive path to be blocked: \(path)")
+        }
+
+        // 2. Creating a new leaf file under a symlinked parent directory escaping to a sensitive dir must fail.
+        let sensitiveDir = outsideDir.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sensitiveDir, withIntermediateDirectories: true)
+        let symlinkParent = rootDir.appendingPathComponent("linked-dir")
+        try FileManager.default.createSymbolicLink(at: symlinkParent, withDestinationURL: sensitiveDir)
+        let newLeafUnderSymlinkParent = symlinkParent.appendingPathComponent("authorized_keys")
+
+        let policy = fullPolicy(mode: .allowAll)
+        let dispatcher = ToolDispatcher(policyProvider: { policy })
+        let writeUnderSymlink = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r2-symlink-parent-leaf",
+                toolName: "file_write",
+                mode: "commit",
+                expectedHash: "__absent__",
+                arguments: .object([
+                    "path": .string(newLeafUnderSymlinkParent.path),
+                    "content": .string("ssh-ed25519 AAAA..."),
+                ])
+            )
+        ) { _ in }
+        XCTAssertFalse(writeUnderSymlink.ok, "Writing new leaf under symlinked parent to .ssh must fail")
+        XCTAssertEqual(writeUnderSymlink.errorCode, "sensitive_file_blocked")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sensitiveDir.appendingPathComponent("authorized_keys").path))
+
+        // 3. file_glob and file_grep must skip directory symlink escapes into sensitive directories.
+        let secretInsideSsh = sensitiveDir.appendingPathComponent("secret.txt")
+        try "TOP_SECRET_MARKER_R2".write(to: secretInsideSsh, atomically: true, encoding: .utf8)
+        let benignFile = rootDir.appendingPathComponent("benign.txt")
+        try "TOP_SECRET_MARKER_R2 benign".write(to: benignFile, atomically: true, encoding: .utf8)
+
+        let globRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r2-glob-dir-symlink",
+                toolName: "file_glob",
+                arguments: .object(["path": .string(rootDir.path), "pattern": .string("**/*.txt")])
+            )
+        ) { _ in }
+        XCTAssertTrue(globRes.ok)
+        XCTAssertTrue(globRes.content?.contains("benign.txt") == true)
+        XCTAssertFalse(globRes.content?.contains("secret.txt") == true, "file_glob must not traverse directory symlink escape into .ssh")
+        XCTAssertFalse(globRes.content?.contains("linked-dir") == true)
+
+        let grepRes = await dispatcher.execute(
+            WSToolInvokePayload(
+                callID: "r2-grep-dir-symlink",
+                toolName: "file_grep",
+                arguments: .object(["path": .string(rootDir.path), "query": .string("TOP_SECRET_MARKER_R2")])
+            )
+        ) { _ in }
+        XCTAssertTrue(grepRes.ok)
+        XCTAssertTrue(grepRes.content?.contains("benign.txt") == true)
+        XCTAssertFalse(grepRes.content?.contains("secret.txt") == true, "file_grep must not traverse directory symlink escape into .ssh")
+        XCTAssertFalse(grepRes.content?.contains("linked-dir") == true)
+
+        // 4. Legacy JSON containing retired "browser_control_mode": "daily_browser_extension" decodes cleanly without escalation.
+        let legacyExtensionJSON = Data(#"""
+        {
+          "permission_mode": "tiered",
+          "allow_file_write": false,
+          "allow_open_resource": false,
+          "allow_shell_exec": false,
+          "allow_browser_automation": true,
+          "browser_control_mode": "daily_browser_extension",
+          "actions_unified_v220": false
+        }
+        """#.utf8)
+        var legacyDecoded = try JSONDecoder().decode(LocalToolsPermissionsConfig.self, from: legacyExtensionJSON)
+        legacyDecoded.normalizeLegacyWithoutEscalation()
+        XCTAssertFalse(legacyDecoded.actionsUnifiedEnabled)
+        XCTAssertFalse(legacyDecoded.allowBrowserAutomation)
+        XCTAssertFalse(legacyDecoded.allowFileWrite)
+        XCTAssertFalse(legacyDecoded.allowShellExec)
+        XCTAssertFalse(legacyDecoded.hasLegacyPartialActions)
+    }
 }

@@ -533,6 +533,9 @@ func validateFilePathServerSide(rawPath string, allowEmpty bool) error {
 	if bad, reason := filesecurity.IsUnsafeRawPath(trimmed); bad {
 		return fmt.Errorf("invalid path: %s", reason)
 	}
+	if filesecurity.IsOtherUserTildePath(trimmed) {
+		return fmt.Errorf("invalid path: cross-user tilde paths (~user) are forbidden")
+	}
 	if filesecurity.HasRelativeParentEscape(trimmed) {
 		return fmt.Errorf("path cannot contain '..' parent traversal")
 	}

@@ -1145,6 +1145,9 @@ func ValidateOpenResourceArgs(raw json.RawMessage) (action string, target string
 		}
 		return action, target, nil
 	case "file", "reveal":
+		if err := validateFilePathServerSide(target, false); err != nil {
+			return "", "", err
+		}
 		return action, target, nil
 	default:
 		return "", "", fmt.Errorf("action must be url, file, reveal, or app")
