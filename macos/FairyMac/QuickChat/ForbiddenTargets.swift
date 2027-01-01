@@ -72,12 +72,40 @@ public enum ForbiddenTargets {
         "dashlane",
         "proton pass",
         "enpass",
+        // System authentication, TCC, OS chrome & autofill processes
+        "securityagent",
+        "coreauthui",
+        "loginwindow",
+        "universalaccessauthwarn",
+        "windowserver",
+        "localauthentication",
+        "localauthenticationuiagent",
+        "passphraseagent",
+        "passwordbreachagent",
+        "notificationcenter",
+        "notification center",
+        "controlcenter",
+        "control center",
+        "spotlight",
+        "screensaverengine",
+        "system settings",
+        "system preferences",
+        "touch id",
+        "autofill",
         // Chinese exact app names encoded via Unicode scalar escapes
         "\u{5BC6}\u{7801}",
         "\u{94A5}\u{5319}\u{4E32}\u{8BBF}\u{95EE}",
+        "\u{7CFB}\u{7EDF}\u{8BBE}\u{7F6E}",
+        "\u{7CFB}\u{7EDF}\u{504F}\u{597D}\u{8BBE}\u{7F6E}",
+        "\u{89E6}\u{63A7} id",
+        "\u{89E6}\u{63A7}id",
+        "\u{81EA}\u{52A8}\u{586B}\u{5145}",
+        "\u{901A}\u{77E5}\u{4E2D}\u{5FC3}",
+        "\u{63A7}\u{5236}\u{4E2D}\u{5FC3}",
+        "\u{805A}\u{5149}",
     ]
 
-    /// Case-insensitive app-name substrings identifying password managers or keychain utilities.
+    /// Case-insensitive app-name substrings identifying password managers, keychain utilities, or OS auth chrome.
     private static let forbiddenAppNameFragments: [String] = [
         "1password",
         "bitwarden",
@@ -87,7 +115,48 @@ public enum ForbiddenTargets {
         "proton pass",
         "enpass",
         "keychain access",
+        "securityagent",
+        "coreauthui",
+        "loginwindow",
+        "universalaccessauthwarn",
+        "windowserver",
+        "localauthentication",
+        "passphraseagent",
+        "passwordbreachagent",
+        "autofill",
+        "touch id",
         "\u{94A5}\u{5319}\u{4E32}",
+        "\u{89E6}\u{63A7} id",
+        "\u{89E6}\u{63A7}id",
+        "\u{81EA}\u{52A8}\u{586B}\u{5145}",
+    ]
+
+    /// Case-insensitive executable path markers resolved via `proc_pidpath` when `NSRunningApplication` is nil.
+    private static let forbiddenExecutablePathMarkers: [String] = [
+        "/securityagent.app/",
+        "/coreauthui.app/",
+        "/loginwindow.app/",
+        "/universalaccessauthwarn.app/",
+        "/windowserver",
+        "/localauthentication",
+        "/passphraseagent",
+        "/passwordbreachagent",
+        "/notificationcenter.app/",
+        "/controlcenter.app/",
+        "/spotlight.app/",
+        "/screensaverengine.app/",
+        "/keychain access.app/",
+        "/passwords.app/",
+        "/system settings.app/",
+        "/system preferences.app/",
+        "/1password",
+        "/bitwarden",
+        "/keepass",
+        "/lastpass",
+        "/dashlane",
+        "/proton pass",
+        "/enpass",
+        "/fairy.app/",
     ]
 
     /// Case-insensitive fragments indicating private/incognito browsing windows.
@@ -138,6 +207,15 @@ public enum ForbiddenTargets {
             return true
         }
         return forbiddenAppNameFragments.contains { normalized.contains($0) }
+    }
+
+    /// Returns true when a process executable path (resolved via `proc_pidpath`) belongs to a
+    /// forbidden system authentication daemon, OS chrome surface, or credential manager.
+    public static func isForbiddenExecutablePath(_ path: String?) -> Bool {
+        guard let raw = path else { return false }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return false }
+        return forbiddenExecutablePathMarkers.contains { normalized.contains($0) }
     }
 
     /// Returns true when a window title indicates private/incognito browsing mode.

@@ -18,11 +18,22 @@ public final class ComposerContainerView: NSView {
     public static let cornerRadius: CGFloat = compactPillCornerRadius
     public static let compactDockHeight: CGFloat = 48
     public static let actionButtonSize: CGFloat = 32
+    public static let miniCompactPillCornerRadius: CGFloat = 23
+    public static let miniCompactDockHeight: CGFloat = 46
+    public static let miniCompactActionButtonSize: CGFloat = 30
     public static let counterVisibilityThreshold: Int = 350
     public static let maxDockWidth: CGFloat = 720
 
     public let session: AppSessionController
+    public let isCompact: Bool
     public let textView = FairyComposerTextView()
+    public var hasExternalPendingContext: Bool = false {
+        didSet {
+            if hasExternalPendingContext != oldValue {
+                updateCounterAndButtons()
+            }
+        }
+    }
 
     public var onSend: (() -> Void)?
     public var onStop: (() -> Void)?
@@ -72,9 +83,13 @@ public final class ComposerContainerView: NSView {
 
     public override var isFlipped: Bool { true }
 
-    public init(session: AppSessionController) {
+    public init(session: AppSessionController, isCompact: Bool = false) {
         self.session = session
-        super.init(frame: NSRect(x: 0, y: 0, width: 640, height: 62))
+        self.isCompact = isCompact
+        let initialHeight: CGFloat = isCompact ? (Self.miniCompactDockHeight + 12) : 62
+        self.currentTotalHeight = initialHeight
+        self.currentCornerRadius = isCompact ? Self.miniCompactPillCornerRadius : Self.compactPillCornerRadius
+        super.init(frame: NSRect(x: 0, y: 0, width: isCompact ? 420 : 640, height: initialHeight))
         wantsLayer = true
         setupSubviews()
         accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -155,8 +170,9 @@ public final class ComposerContainerView: NSView {
     // MARK: - Private Setup & Layout
 
     private func setupSubviews() {
+        let initialRadius = isCompact ? Self.miniCompactPillCornerRadius : Self.compactPillCornerRadius
         dockSurface.wantsLayer = true
-        dockSurface.layer?.cornerRadius = Self.compactPillCornerRadius
+        dockSurface.layer?.cornerRadius = initialRadius
         dockSurface.layer?.cornerCurve = .continuous
         dockSurface.layer?.borderWidth = FairyTheme.hairlineWidth
         dockSurface.layer?.masksToBounds = false
@@ -169,7 +185,7 @@ public final class ComposerContainerView: NSView {
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()
-            glass.cornerRadius = Self.compactPillCornerRadius
+            glass.cornerRadius = initialRadius
             glass.style = .regular
             glass.autoresizingMask = [.width, .height]
             dockSurface.addSubview(glass)
@@ -216,7 +232,7 @@ public final class ComposerContainerView: NSView {
             self?.onPasteImage?(img)
         }
 
-        let buttonRadius = Self.actionButtonSize * 0.5
+        let buttonRadius = (isCompact ? Self.miniCompactActionButtonSize : Self.actionButtonSize) * 0.5
         attachButton.isBordered = false
         (attachButton.cell as? NSButtonCell)?.imageDimsWhenDisabled = false
         attachButton.wantsLayer = true
@@ -302,11 +318,13 @@ public final class ComposerContainerView: NSView {
     }
 
     private func performInternalLayout(animated: Bool = false) {
-        let dockW = min(Self.maxDockWidth, max(260, bounds.width - 28))
+        let sideInset: CGFloat = isCompact ? 12 : 14
+        let bottomMargin: CGFloat = isCompact ? 12 : 14
+        let dockW = min(Self.maxDockWidth, max(240, bounds.width - sideInset * 2))
         let dockX = floor((bounds.width - dockW) * 0.5)
-        let pad: CGFloat = 8
-        let btnSize = Self.actionButtonSize
-        let leftInset: CGFloat = pad + btnSize + pad // 48pt
+        let pad: CGFloat = isCompact ? 7 : 8
+        let btnSize: CGFloat = isCompact ? Self.miniCompactActionButtonSize : Self.actionButtonSize
+        let leftInset: CGFloat = pad + btnSize + pad
 
         var cursorY = pad
         if let acc = accessoryHost, accessoryHeight > 0 {
@@ -337,7 +355,8 @@ public final class ComposerContainerView: NSView {
         let nextTextFrame = NSRect(x: leftInset, y: cursorY, width: textWidth, height: effectiveTextH)
 
         let dockH = ceil(cursorY + effectiveTextH + pad)
-        let buttonY = dockH - pad - btnSize // 8pt in compact 48pt mode; bottom-anchored when expanded.
+        let buttonPadY: CGFloat = isCompact ? 8 : pad
+        let buttonY = dockH - buttonPadY - btnSize
         let nextAttachFrame = NSRect(x: pad, y: buttonY, width: btnSize, height: btnSize)
         let nextSendFrame = NSRect(x: dockW - pad - btnSize, y: buttonY, width: btnSize, height: btnSize)
         let nextDockFrame = NSRect(x: dockX, y: 0, width: dockW, height: dockH)
@@ -381,8 +400,9 @@ public final class ComposerContainerView: NSView {
         }
 
         let isCompactSingleLine = accessoryHeight == 0 && effectiveTextH <= FairyComposerTextView.minimumHeight + 0.5
+        let singleLineRadius = isCompact ? Self.miniCompactPillCornerRadius : Self.compactPillCornerRadius
         let targetCornerRadius: CGFloat = isCompactSingleLine
-            ? Self.compactPillCornerRadius
+            ? singleLineRadius
             : Self.expandedCornerRadius
         let cornerRadiusChanged = abs(targetCornerRadius - currentCornerRadius) > 0.5
         currentCornerRadius = targetCornerRadius
@@ -400,7 +420,7 @@ public final class ComposerContainerView: NSView {
         }
         CATransaction.commit()
 
-        let totalH = dockH + 14
+        let totalH = dockH + bottomMargin
         if abs(totalH - currentTotalHeight) > 0.5 {
             currentTotalHeight = totalH
             onTotalHeightChanged?(totalH)
@@ -419,7 +439,7 @@ public final class ComposerContainerView: NSView {
         let hasText = !textView.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasReadyAttachment = attachments.contains(where: { $0.uploadedDTO != nil })
         let isUploading = attachments.contains(where: \.isUploading)
-        let canSend = (hasText || hasReadyAttachment) && !isUploading
+        let canSend = (hasText || hasReadyAttachment || hasExternalPendingContext) && !isUploading
 
         effectiveAppearance.performAsCurrentDrawingAppearance {
             counterLabel.textColor = FairyTheme.inkMutedNS

@@ -23,6 +23,7 @@ public final class WindowRegistry {
     public private(set) var connectionsModalController: ConnectionsModalController?
     public private(set) var spotlightSearchPanel: SpotlightSearchPanel?
     public private(set) var quickChatPanelController: QuickChatPanelController?
+    public private(set) var quickChatCoordinator: QuickChatCoordinator?
     public private(set) var statusBarController: StatusBarController?
 
     private var popoutCascadeCounter: Int = 0
@@ -151,7 +152,36 @@ public final class WindowRegistry {
         }
     }
 
-    // MARK: - QuickChat Native NSPanel
+    // MARK: - QuickChat V2.0 Four-Stage Coordinator & Legacy Panel
+
+    @discardableResult
+    public func ensureQuickChatCoordinator() -> QuickChatCoordinator {
+        if let existing = quickChatCoordinator {
+            return existing
+        }
+        let coordinator = QuickChatCoordinator(
+            session: session,
+            workspaceStore: workspaceStore,
+            permissionsStore: permissionsStore,
+            screenCaptureService: screenCaptureService,
+            defaults: defaults
+        )
+        coordinator.onOpenInMainWindow = { [weak self] botID in
+            if let botID, !botID.isEmpty {
+                self?.focusBotConversation(botID: botID)
+            } else {
+                self?.presentMainWindow()
+            }
+        }
+        coordinator.statusBarAnchorRectProvider = { [weak self] in
+            self?.statusBarController?.statusItemScreenAnchorRect()
+        }
+        coordinator.onStatusBarArrivalPulse = { [weak self] in
+            self?.statusBarController?.triggerArrivalPulse()
+        }
+        quickChatCoordinator = coordinator
+        return coordinator
+    }
 
     @discardableResult
     public func ensureQuickChatPanelController() -> QuickChatPanelController {
@@ -178,7 +208,7 @@ public final class WindowRegistry {
     }
 
     public func toggleQuickChat() {
-        ensureQuickChatPanelController().toggle()
+        ensureQuickChatCoordinator().toggle()
     }
 
     // MARK: - Single-Bot Popout Windows (Focus Deduplication + Cascade)
@@ -377,6 +407,9 @@ public final class WindowRegistry {
             openConnectionsObserver = nil
         }
         shortcutCoordinator.endRecording()
+
+        quickChatCoordinator?.dismissImmediately(restoreFocus: false)
+        quickChatCoordinator = nil
 
         quickChatPanelController?.dismiss(force: true)
         quickChatPanelController = nil

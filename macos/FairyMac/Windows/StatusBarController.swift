@@ -53,6 +53,8 @@ public final class StatusBarController: NSObject {
     public private(set) var statusItem: NSStatusItem?
     public private(set) var currentMenu: NSMenu = NSMenu()
     public private(set) var lastSnapshot: StatusBarMenuSnapshot?
+    public private(set) var arrivalPulseCountForTesting: Int = 0
+    internal var statusItemAnchorRectOverrideForTesting: (() -> CGRect?)?
 
     private nonisolated let languageCoordinator: LanguageCoordinator
     private nonisolated(unsafe) var languageObserverID: UUID?
@@ -115,6 +117,113 @@ public final class StatusBarController: NSObject {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil
         }
+    }
+
+    // MARK: - QuickChat Stage 4 Anchor & Arrival Pulse
+
+    /// Returns the exact global AppKit screen rectangle of Fairy's menu bar `NSStatusItem` button,
+    /// or `nil` if the menu bar is auto-hidden in fullscreen, obscured behind a MacBook notch,
+    /// hidden by a menu bar manager, or uninstalled.
+    public func statusItemScreenAnchorRect() -> CGRect? {
+        if let override = statusItemAnchorRectOverrideForTesting {
+            return override()
+        }
+        guard let button = statusItem?.button,
+              let statusWindow = button.window,
+              statusWindow.isVisible,
+              statusWindow.alphaValue > 0.01 else {
+            return nil
+        }
+        let rectInWindow = button.convert(button.bounds, to: nil)
+        let screenRect = statusWindow.convertToScreen(rectInWindow)
+        return Self.validatedStatusAnchorRect(
+            screenRect,
+            screenFrames: NSScreen.screens.map(\.frame)
+        )
+    }
+
+    /// Pure validator verifying a candidate status item screen rect has usable dimensions (`>= 4×4pt`),
+    /// lies visibly inside an active display's menu-bar band (not hidden off-screen or behind a notch).
+    public static func validatedStatusAnchorRect(
+        _ screenRect: CGRect,
+        screenFrames: [CGRect]
+    ) -> CGRect? {
+        guard screenRect.width >= 4, screenRect.height >= 4 else { return nil }
+        guard !screenFrames.isEmpty else { return nil }
+        let onAnyScreen = screenFrames.contains { frame in
+            frame.intersects(screenRect)
+                && screenRect.minX >= frame.minX - 2
+                && screenRect.maxX <= frame.maxX + 2
+                && screenRect.maxY <= frame.maxY + 2
+                && screenRect.minY >= frame.maxY - 64
+        }
+        return onAnyScreen ? screenRect : nil
+    }
+
+    /// Resolves the target menu-bar flight endpoint for Stage 4: uses the center of `anchorRect`
+    /// when available, or falls back cleanly to `(visibleFrame.maxX - 36, frame.maxY - 12)` on the display
+    /// containing `startPoint` (for fullscreen / auto-hidden menu bar / notch-obscured cases).
+    public static func resolvedFlyBackTargetPoint(
+        anchorRect: CGRect?,
+        from startPoint: CGPoint,
+        screenFrames: [CGRect],
+        visibleFrames: [CGRect]? = nil
+    ) -> CGPoint {
+        if let rect = anchorRect, let validated = validatedStatusAnchorRect(rect, screenFrames: screenFrames) {
+            return CGPoint(x: validated.midX, y: validated.midY)
+        }
+        let matchIndex = screenFrames.firstIndex(where: { $0.contains(startPoint) }) ?? 0
+        let targetScreen = screenFrames.indices.contains(matchIndex)
+            ? screenFrames[matchIndex]
+            : CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetVisibleMaxX: CGFloat
+        if let visibleFrames, visibleFrames.indices.contains(matchIndex) {
+            targetVisibleMaxX = visibleFrames[matchIndex].maxX
+        } else {
+            targetVisibleMaxX = targetScreen.maxX
+        }
+        return CGPoint(x: targetVisibleMaxX - 36, y: targetScreen.maxY - 12)
+    }
+
+    /// Triggers a `0.18s` centered spring scale pulse (`1.0 → 1.18 → 1.0`) on the menu bar icon layer
+    /// upon Stage 4 arrival without changing `NSStatusItem` width or shifting adjacent icons.
+    /// Under `ReduceMotion`, falls back to a subtle `0.15s` alpha blink with zero scaling.
+    public func triggerArrivalPulse(reduceMotionOverride: Bool? = nil) {
+        arrivalPulseCountForTesting += 1
+        guard let button = statusItem?.button else { return }
+        button.wantsLayer = true
+        guard let layer = button.layer else { return }
+
+        let reduceMotion = reduceMotionOverride ?? FairyAccessibility.shouldReduceMotion
+        if reduceMotion {
+            let blink = CAKeyframeAnimation(keyPath: "opacity")
+            blink.values = [1.0, 0.52, 1.0]
+            blink.keyTimes = [0.0, 0.45, 1.0]
+            blink.duration = 0.15
+            blink.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            layer.add(blink, forKey: "fairyStatusArrivalBlink")
+            return
+        }
+
+        let center = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
+        let makeCenteredScale: (CGFloat) -> CATransform3D = { s in
+            var t = CATransform3DIdentity
+            t = CATransform3DTranslate(t, center.x, center.y, 0)
+            t = CATransform3DScale(t, s, s, 1.0)
+            t = CATransform3DTranslate(t, -center.x, -center.y, 0)
+            return t
+        }
+
+        let pulse = CAKeyframeAnimation(keyPath: "transform")
+        pulse.values = [
+            NSValue(caTransform3D: CATransform3DIdentity),
+            NSValue(caTransform3D: makeCenteredScale(1.18)),
+            NSValue(caTransform3D: CATransform3DIdentity),
+        ]
+        pulse.keyTimes = [0.0, 0.42, 1.0]
+        pulse.duration = 0.18
+        pulse.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        layer.add(pulse, forKey: "fairyStatusArrivalPulse")
     }
 
     /// Rebuilds the native `NSMenu` synchronously on the main actor, preserving unread badge count

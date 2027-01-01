@@ -44,6 +44,13 @@ public enum ImageBudgetCompressor {
         Step(maxEdge: 512, quality: 0.38),
     ]
 
+    /// High-resolution ladder for cropped QuickChat screen regions: preserves crisp text up to
+    /// `1920px` / `1440px` before stepping down through `defaultLadder` to stay `<= 500 KiB`.
+    public static let highResolutionRegionLadder: [Step] = [
+        Step(maxEdge: 1920, quality: 0.84),
+        Step(maxEdge: 1440, quality: 0.80),
+    ] + defaultLadder
+
     /// Compresses a `CGImage` into JPEG bytes strictly `<= maxBytes`.
     /// Never upscales images smaller than `step.maxEdge`.
     public static func compressToBudget(
