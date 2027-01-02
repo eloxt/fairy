@@ -208,6 +208,23 @@ public enum SkillZipPackager {
             throw SkillPackageError.missingEntrypoint
         }
 
+        // Preserve outer folder name as a single top-level wrapper when SKILL.md sits at root
+        // (100% interoperable with Go pkgparser.unwrapSingleTopDirectory, never double-wrapping).
+        let folderName = sanitizedZipFilename(from: directoryURL.lastPathComponent)
+        let hasRootSkill = rawEntries.contains {
+            $0.relativePath.caseInsensitiveCompare("SKILL.md") == .orderedSame
+        }
+        if hasRootSkill,
+           (try? validateRelativePath(folderName)) != nil {
+            let wrapped = rawEntries.map {
+                RawEntry(relativePath: "\(folderName)/\($0.relativePath)", data: $0.data)
+            }
+            let allWrappedPathsValid = wrapped.allSatisfy { (try? validateRelativePath($0.relativePath)) != nil }
+            if allWrappedPathsValid {
+                rawEntries = wrapped
+            }
+        }
+
         // Deterministic lexicographic ordering for reproducible archives.
         rawEntries.sort { $0.relativePath < $1.relativePath }
 
@@ -219,7 +236,6 @@ public enum SkillZipPackager {
             )
         }
 
-        let folderName = sanitizedZipFilename(from: directoryURL.lastPathComponent)
         return PackagedSkillUpload(
             data: zipData,
             filename: "\(folderName).zip",
@@ -363,8 +379,12 @@ public enum SkillZipPackager {
             throw SkillPackageError.unsafeArchiveEntry("Path depth exceeds \(SkillValidationBounds.maxPathDepth): \(rawPath)")
         }
         for seg in segments {
-            if seg.isEmpty || seg == "." || seg == ".." {
+            let segStr = String(seg)
+            if segStr.isEmpty || segStr == "." || segStr == ".." {
                 throw SkillPackageError.unsafeArchiveEntry("Disallowed path segment in \(rawPath)")
+            }
+            if segStr != segStr.trimmingCharacters(in: .whitespacesAndNewlines) {
+                throw SkillPackageError.unsafeArchiveEntry("Leading or trailing whitespace in path segment: \(rawPath)")
             }
         }
     }

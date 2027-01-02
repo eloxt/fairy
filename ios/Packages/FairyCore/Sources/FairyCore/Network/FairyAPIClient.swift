@@ -999,13 +999,7 @@ public final class FairyAPIClient: Sendable {
         }
         let contentType = Self.headerValue(named: "Content-Type", in: response.headers) ?? "application/zip"
         let disposition = Self.headerValue(named: "Content-Disposition", in: response.headers)
-        let fallbackName: String = {
-            let cleaned = (fallbackSlug ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "/", with: "-")
-                .replacingOccurrences(of: "\\", with: "-")
-            return cleaned.isEmpty ? "skill.zip" : (cleaned.hasSuffix(".zip") ? cleaned : "\(cleaned).zip")
-        }()
+        let fallbackName = Self.sanitizedFallbackZipFilename(from: fallbackSlug)
         let resolvedFilename = Self.parseContentDispositionFilename(disposition) ?? fallbackName
         return SkillExportPayload(data: response.body, filename: resolvedFilename, contentType: contentType)
     }
@@ -1369,29 +1363,71 @@ public final class FairyAPIClient: Sendable {
         textFields: [(String, String)] = [],
         boundary: String
     ) -> Data {
-        let safeFilename = filename
-            .replacingOccurrences(of: "\"", with: "_")
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-        let safeMime = mimeType
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
+        let safeFieldName = sanitizeMultipartQuotedParam(fieldName, fallback: "file")
+        let safeFilename = sanitizeMultipartQuotedParam(filename, fallback: "upload.bin")
+        // Truncate MIME type at the first CR/LF scalar so CRLF header-injection payloads are dropped cleanly.
+        let firstMimeLine = String(
+            mimeType.unicodeScalars.prefix(while: { $0 != "\r" && $0 != "\n" })
+        )
+        let safeMime = stripControlCharacters(firstMimeLine)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedMime = safeMime.isEmpty ? "application/octet-stream" : safeMime
 
         var body = Data()
         for (name, value) in textFields {
-            let safeName = name.replacingOccurrences(of: "\"", with: "_")
+            let safeName = sanitizeMultipartQuotedParam(name, fallback: "field")
             let part = "--\(boundary)\r\n"
                 + "Content-Disposition: form-data; name=\"\(safeName)\"\r\n\r\n"
                 + "\(value)\r\n"
             body.append(Data(part.utf8))
         }
         let fileHeader = "--\(boundary)\r\n"
-            + "Content-Disposition: form-data; name=\"\(fieldName)\"; filename=\"\(safeFilename)\"\r\n"
-            + "Content-Type: \(safeMime)\r\n\r\n"
+            + "Content-Disposition: form-data; name=\"\(safeFieldName)\"; filename=\"\(safeFilename)\"\r\n"
+            + "Content-Type: \(resolvedMime)\r\n\r\n"
         body.append(Data(fileHeader.utf8))
         body.append(data)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         return body
+    }
+
+    private static func stripControlCharacters(_ raw: String) -> String {
+        String(
+            raw.unicodeScalars.filter { scalar in
+                scalar.value >= 0x20 && scalar.value != 0x7F
+            }
+        )
+    }
+
+    private static func sanitizeMultipartQuotedParam(_ raw: String, fallback: String) -> String {
+        let cleaned = stripControlCharacters(raw)
+            .replacingOccurrences(of: "\\", with: "_")
+            .replacingOccurrences(of: "\"", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
+    public static func sanitizedFallbackZipFilename(from fallbackSlug: String?) -> String {
+        guard let raw = fallbackSlug else { return "skill.zip" }
+        let stripped = stripControlCharacters(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped.lowercased() == ".zip" {
+            return "skill.zip"
+        }
+        let normalized = stripped
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".- \t"))
+        guard !normalized.isEmpty else { return "skill.zip" }
+        let lower = normalized.lowercased()
+        if lower == "zip" && stripped.hasPrefix(".") {
+            return "skill.zip"
+        }
+        let candidate = lower.hasSuffix(".zip") ? normalized : "\(normalized).zip"
+        guard let validated = sanitizeDownloadFilename(candidate),
+              validated.lowercased() != ".zip" else {
+            return "skill.zip"
+        }
+        return validated
     }
 
     public static func parseContentDispositionFilename(_ header: String?) -> String? {
@@ -1423,18 +1459,25 @@ public final class FairyAPIClient: Sendable {
     }
 
     private static func sanitizeDownloadFilename(_ raw: String) -> String? {
-        let trimmed = raw
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\n", with: "")
+        let stripped = stripControlCharacters(raw)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let lastComponent = trimmed
+        guard !stripped.isEmpty else { return nil }
+        let lastComponent = stripped
             .replacingOccurrences(of: "\\", with: "/")
             .split(separator: "/")
             .last
             .map(String.init)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !lastComponent.isEmpty, lastComponent != ".", lastComponent != ".." else { return nil }
+        guard !lastComponent.isEmpty,
+              lastComponent != ".",
+              lastComponent != "..",
+              lastComponent.lowercased() != ".zip" else {
+            return nil
+        }
+        // Reject hidden dot-only filenames (e.g. "...") or leading-dot ".zip".
+        if lastComponent.allSatisfy({ $0 == "." }) {
+            return nil
+        }
         return lastComponent
     }
 }

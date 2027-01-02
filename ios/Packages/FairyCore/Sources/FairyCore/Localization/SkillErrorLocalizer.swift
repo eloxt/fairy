@@ -59,6 +59,9 @@ public enum SkillErrorLocalizer {
     public static func localize(_ error: Error, locale: String? = nil) -> String {
         let bundleCode = FairyLanguagePreference.normalizeBundleCode(locale)
         if let pkgError = error as? SkillPackageError {
+            if case .unreadableSource = pkgError {
+                return FairyL10n.string("error.invalid_file", locale: bundleCode)
+            }
             return localize(code: pkgError.errorCode, status: nil, locale: bundleCode)
         }
         if let apiError = error as? FairyAPIError {

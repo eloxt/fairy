@@ -552,24 +552,33 @@ struct V45SkillsTests {
         let eocdOffset = packaged.data.count - 22
         #expect(packaged.data[eocdOffset..<(eocdOffset + 4)] == Data([0x50, 0x4B, 0x05, 0x06]))
 
-        // Verify independently via macOS system python3 zipfile (tests CRC-32, raw RFC 1951 Deflate, UTF-8 names, and noise exclusion).
+        // Verify independently via macOS system python3 zipfile (tests CRC-32, raw RFC 1951 Deflate, UTF-8 names, outer wrapper preservation, and noise exclusion).
         #if os(macOS)
         let zipFileURL = dir.appendingPathComponent("out.zip")
         try packaged.data.write(to: zipFileURL)
+        let wrapper = dir.lastPathComponent
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         process.arguments = [
             "-c",
             """
             import sys, zipfile
+            wrapper = sys.argv[2]
             with zipfile.ZipFile(sys.argv[1], 'r') as zf:
                 assert zf.testzip() is None, 'CRC or deflate check failed'
                 names = sorted(zf.namelist())
-                assert names == ['SKILL.md', 'assets/logo.png', 'references/guide.md', '参考/说明.md'], f'Unexpected entries: {names}'
-                assert 'Always group action items' in zf.read('SKILL.md').decode('utf-8')
-                assert zf.read('参考/说明.md').decode('utf-8') == '中文参考说明'
+                expected = sorted([
+                    f'{wrapper}/SKILL.md',
+                    f'{wrapper}/assets/logo.png',
+                    f'{wrapper}/references/guide.md',
+                    f'{wrapper}/参考/说明.md',
+                ])
+                assert names == expected, f'Unexpected entries: {names} != {expected}'
+                assert 'Always group action items' in zf.read(f'{wrapper}/SKILL.md').decode('utf-8')
+                assert zf.read(f'{wrapper}/参考/说明.md').decode('utf-8') == '中文参考说明'
             """,
             zipFileURL.path,
+            wrapper,
         ]
         try process.run()
         process.waitUntilExit()
@@ -602,6 +611,33 @@ struct V45SkillsTests {
             #expect(error.errorCode == .skillUnsafeArchiveEntry)
         }
 
+        // 2b. Directory / loop symlink rejection
+        let dirSymlinkRoot = try makeTempDir("dir-symlink-skill")
+        defer { try? FileManager.default.removeItem(at: dirSymlinkRoot) }
+        try Data("# Skill".utf8).write(to: dirSymlinkRoot.appendingPathComponent("SKILL.md"))
+        try FileManager.default.createSymbolicLink(
+            atPath: dirSymlinkRoot.appendingPathComponent("loop").path,
+            withDestinationPath: dirSymlinkRoot.path
+        )
+        do {
+            _ = try SkillZipPackager.packageDirectory(at: dirSymlinkRoot)
+            Issue.record("Expected directory loop symlink rejection")
+        } catch let error as SkillPackageError {
+            #expect(error.errorCode == .skillUnsafeArchiveEntry)
+        }
+
+        // 2c. Segment with leading/trailing whitespace rejection
+        let wsDir = try makeTempDir("ws-skill")
+        defer { try? FileManager.default.removeItem(at: wsDir) }
+        try Data("# Skill".utf8).write(to: wsDir.appendingPathComponent("SKILL.md"))
+        try Data("bad".utf8).write(to: wsDir.appendingPathComponent(" leading.md"))
+        do {
+            _ = try SkillZipPackager.packageDirectory(at: wsDir)
+            Issue.record("Expected whitespace path segment rejection")
+        } catch let error as SkillPackageError {
+            #expect(error.errorCode == .skillUnsafeArchiveEntry)
+        }
+
         // 3. > 200 entries
         let tooManyDir = try makeTempDir("too-many")
         defer { try? FileManager.default.removeItem(at: tooManyDir) }
@@ -616,7 +652,7 @@ struct V45SkillsTests {
             #expect(error.errorCode == .skillTooManyEntries)
         }
 
-        // 4. Single wrapper directory containing SKILL.md succeeds
+        // 4. Single wrapper directory containing SKILL.md succeeds without double-wrapping
         let wrappedDir = try makeTempDir("wrapped")
         defer { try? FileManager.default.removeItem(at: wrappedDir) }
         let inner = wrappedDir.appendingPathComponent("my-skill", isDirectory: true)
@@ -624,8 +660,26 @@ struct V45SkillsTests {
         try Data("# Wrapped Skill".utf8).write(to: inner.appendingPathComponent("SKILL.md"))
         let wrappedPkg = try SkillZipPackager.packageDirectory(at: wrappedDir)
         #expect(wrappedPkg.entryCount == 1)
+        #if os(macOS)
+        let wrappedZipURL = wrappedDir.appendingPathComponent("wrapped.zip")
+        try wrappedPkg.data.write(to: wrappedZipURL)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        p.arguments = ["-c", "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1]); assert zf.namelist() == ['my-skill/SKILL.md'], zf.namelist()", wrappedZipURL.path]
+        try p.run()
+        p.waitUntilExit()
+        #expect(p.terminationStatus == 0)
+        #endif
 
-        // 5. Oversized file (> 20 MiB) rejected before loading
+        // 5. 0-byte single file rejected with missingEntrypoint
+        let emptyFile = try makeTempDir("empty-file").appendingPathComponent("SKILL.md")
+        defer { try? FileManager.default.removeItem(at: emptyFile.deletingLastPathComponent()) }
+        try Data().write(to: emptyFile)
+        #expect(throws: SkillPackageError.missingEntrypoint) {
+            _ = try SkillZipPackager.prepareUpload(from: emptyFile)
+        }
+
+        // 6. Oversized file (> 20 MiB) rejected before loading
         let oversizedFile = try makeTempDir("oversized").appendingPathComponent("huge.zip")
         defer { try? FileManager.default.removeItem(at: oversizedFile.deletingLastPathComponent()) }
         FileManager.default.createFile(atPath: oversizedFile.path, contents: nil)
@@ -637,6 +691,112 @@ struct V45SkillsTests {
             Issue.record("Expected packageTooLarge error")
         } catch let error as SkillPackageError {
             #expect(error.errorCode == .skillPackageTooLarge)
+        }
+    }
+
+    // MARK: - 6. R2 Red-Team Hardening (Filename, Multipart, Null Arrays, Bare HTTP, Tool Labels)
+
+    @Test("Content-Disposition traversal/UTF-8/NUL, degenerate fallbackSlug, and multipart header injection are neutralized")
+    func testContentDispositionAndMultipartHardening() {
+        // Traversal stripped to basename
+        #expect(FairyAPIClient.parseContentDispositionFilename(#"attachment; filename="../../etc/evil.zip""#) == "evil.zip")
+        // RFC 5987 UTF-8 filename*
+        #expect(FairyAPIClient.parseContentDispositionFilename(#"attachment; filename="fallback.zip"; filename*=UTF-8''%E6%8A%80%E8%83%BD.zip"#) == "技能.zip")
+        // Embedded NUL (%00) and C0/DEL control characters stripped
+        #expect(FairyAPIClient.parseContentDispositionFilename("attachment; filename*=UTF-8''safe%00name%07%7F.zip") == "safename.zip")
+        // Pure control / dot / ".zip" rejected -> returns nil so fallback kicks in
+        #expect(FairyAPIClient.parseContentDispositionFilename("attachment; filename*=UTF-8''%00.zip") == nil)
+        #expect(FairyAPIClient.parseContentDispositionFilename(#"attachment; filename="..""#) == nil)
+
+        // Degenerate fallbackSlug never produces ".zip"
+        #expect(FairyAPIClient.sanitizedFallbackZipFilename(from: "..") == "skill.zip")
+        #expect(FairyAPIClient.sanitizedFallbackZipFilename(from: ".\u{0000}") == "skill.zip")
+        #expect(FairyAPIClient.sanitizedFallbackZipFilename(from: "///") == "skill.zip")
+        #expect(FairyAPIClient.sanitizedFallbackZipFilename(from: ".zip") == "skill.zip")
+        #expect(FairyAPIClient.sanitizedFallbackZipFilename(from: "weekly-notes") == "weekly-notes.zip")
+
+        // Multipart body strips quotes, backslashes, and control chars in fieldName, filename, and textFields.name
+        let body = FairyAPIClient.buildMultipartMemoryBody(
+            data: Data("ok".utf8),
+            fieldName: "fi\"le\\\r\n\u{0000}",
+            filename: "a\"b\\c\r\n\u{0007}.zip",
+            mimeType: "application/zip\r\nX-Injected: 1",
+            textFields: [("is\"_en\\abled\u{0000}", "true")],
+            boundary: "BOUND"
+        )
+        let text = String(data: body, encoding: .utf8) ?? ""
+        #expect(text.contains(#"name="is__en_abled""#))
+        #expect(text.contains(#"name="fi_le_"; filename="a_b_c.zip""#))
+        #expect(!text.contains("\u{0000}"))
+        #expect(!text.contains("X-Injected"))
+    }
+
+    @Test("SkillDetailDTO decodes null arrays, bare 404/409/413 and unreadableSource localize cleanly, and tool badges/fields cover Go tools.go")
+    func testNullArraysBareHTTPFallbacksAndToolLocalizerSkills() throws {
+        let nullArraysJSON = """
+        {
+          "id": "sk-null",
+          "scope": "bot",
+          "bot_id": "bot-1",
+          "slug": "null-arrays",
+          "name": "Null Arrays",
+          "description": "Verifies null array resilience on wire decoding.",
+          "file_count": 0,
+          "asset_count": 0,
+          "is_enabled": true,
+          "sort_order": 0,
+          "version": 1,
+          "adaptation_hints": null,
+          "created_by": "ui",
+          "created_at": "2026-05-01T10:00:00Z",
+          "updated_at": "2026-05-01T10:00:00Z",
+          "content": "Body text.",
+          "files": null,
+          "assets": null
+        }
+        """
+        let decoded = try FairyJSON.decoder.decode(SkillDetailDTO.self, from: Data(nullArraysJSON.utf8))
+        #expect(decoded.files.isEmpty)
+        #expect(decoded.assets.isEmpty)
+        #expect(decoded.adaptationHints.isEmpty)
+
+        // Bare HTTP 404 / 409 / 413 with nil APIErrorDTO
+        #expect(SkillErrorLocalizer.localize(FairyAPIError.httpError(statusCode: 404, apiError: nil), locale: "zh-Hans") == "技能不存在或当前助手无权访问。")
+        #expect(SkillErrorLocalizer.localize(FairyAPIError.httpError(statusCode: 404, apiError: nil), locale: "en") == "Skill not found or unavailable for this assistant.")
+        #expect(SkillErrorLocalizer.localize(FairyAPIError.httpError(statusCode: 409, apiError: nil), locale: "zh-Hans") == "技能已被其他会话或设备更新，请先确认最新版本。")
+        #expect(SkillErrorLocalizer.localize(FairyAPIError.httpError(statusCode: 413, apiError: nil), locale: "en") == "Skill package exceeds the 20 MB limit. Please reduce its size and try again.")
+
+        // SkillPackageError.unreadableSource maps to error.invalid_file (not generic bad_request)
+        let unreadable = SkillPackageError.unreadableSource("permission denied")
+        #expect(SkillErrorLocalizer.localize(unreadable, locale: "zh-Hans") == "无法读取所选文件，请重新选择。")
+        #expect(SkillErrorLocalizer.localize(unreadable, locale: "en") == "Unable to read the selected file. Please choose another file.")
+        #expect(FairyErrorLocalizer.localize(unreadable, locale: "en") == "Unable to read the selected file. Please choose another file.")
+
+        // FairyToolLocalizer: internal:skills source badge & Go tools.go field labels
+        let skillApproval = ToolApprovalDTO(
+            id: "ap-sk",
+            botID: "bot-1",
+            messageID: "m-1",
+            sourceKey: "internal:skills",
+            serviceLabel: "Skills",
+            toolName: "skill_save",
+            humanTitle: "保存技能",
+            riskLevel: .write,
+            status: .pending
+        )
+        #expect(FairyToolLocalizer.sourceBadge(for: skillApproval, locale: "zh-Hans") == "技能")
+        #expect(FairyToolLocalizer.sourceBadge(for: skillApproval, locale: "en") == "Skills")
+
+        let expectedFields: [(String, String, String)] = [
+            ("目标技能", "目标技能", "Target Skill"),
+            ("指令正文", "指令正文", "Instructions"),
+            ("标识", "标识", "Slug"),
+            ("导入附件", "导入附件", "Package Attachment"),
+            ("移除附属文件", "移除附属文件", "Remove Companion Files"),
+        ]
+        for (raw, zhExpected, enExpected) in expectedFields {
+            #expect(FairyToolLocalizer.fieldLabel(for: raw, locale: "zh-Hans") == zhExpected)
+            #expect(FairyToolLocalizer.fieldLabel(for: raw, locale: "en") == enExpected)
         }
     }
 }
