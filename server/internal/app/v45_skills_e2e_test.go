@@ -793,7 +793,7 @@ func TestV45Skills_R2_AC08_ScheduledAndEmailTriggerInjectAndReadSkills(t *testin
 	var sawSchedSkillsBlock, sawSchedReadTool, sawSchedWriteTool atomic.Bool
 	var sawEmailSkillsBlock, sawEmailReadTool, sawEmailWriteTool atomic.Bool
 	var sawManualSkillLeaked atomic.Bool
-	var sawEmailManualBlocked, sawEmailOpsReadOK atomic.Bool
+	var sawEmailManualBlocked, sawEmailGlobalManualBlocked, sawEmailIncludeDisabledSearchClean, sawEmailOpsReadOK atomic.Bool
 
 	fp.Handler = func(_ context.Context, req llm.StreamRequest, _ int) llm.FakeStreamStep {
 		if len(req.Tools) == 0 || req.DisableThinking {
@@ -816,7 +816,7 @@ func TestV45Skills_R2_AC08_ScheduledAndEmailTriggerInjectAndReadSkills(t *testin
 			rest := userText[start:]
 			if end := strings.Index(rest, "</available_skills>"); end >= 0 {
 				skillsBlock := rest[:end+len("</available_skills>")]
-				if strings.Contains(skillsBlock, "manual-only") {
+				if strings.Contains(skillsBlock, "manual-only") || strings.Contains(skillsBlock, "global-manual-only") {
 					sawManualSkillLeaked.Store(true)
 				}
 			}
@@ -855,7 +855,9 @@ func TestV45Skills_R2_AC08_ScheduledAndEmailTriggerInjectAndReadSkills(t *testin
 			return llm.FakeStreamStep{
 				ToolCalls: []llm.ToolCall{
 					{ID: "tc_email_read_ok", Name: agent.ToolNameSkillRead, Arguments: json.RawMessage(`{"skill":"ops-briefing"}`)},
-					{ID: "tc_email_read_manual", Name: agent.ToolNameSkillRead, Arguments: json.RawMessage(`{"skill":"manual-only"}`)},
+					{ID: "tc_email_read_manual", Name: agent.ToolNameSkillRead, Arguments: json.RawMessage(`{"skill":"manual-only","include_disabled":true}`)},
+					{ID: "tc_email_read_global_manual", Name: agent.ToolNameSkillRead, Arguments: json.RawMessage(`{"skill":"global-manual-only","include_disabled":true}`)},
+					{ID: "tc_email_search_inc_disabled", Name: agent.ToolNameSkillRead, Arguments: json.RawMessage(`{"query":"","include_disabled":true}`)},
 				},
 				StopReason: "tool_use",
 			}
@@ -867,6 +869,15 @@ func TestV45Skills_R2_AC08_ScheduledAndEmailTriggerInjectAndReadSkills(t *testin
 					}
 					if m.ToolResult.CallID == "tc_email_read_manual" && strings.Contains(m.ToolResult.Content, "disable-model-invocation") && !strings.Contains(m.ToolResult.Content, "Never auto-run") {
 						sawEmailManualBlocked.Store(true)
+					}
+					if m.ToolResult.CallID == "tc_email_read_global_manual" && strings.Contains(m.ToolResult.Content, "disable-model-invocation") && !strings.Contains(m.ToolResult.Content, "Never auto-run global") {
+						sawEmailGlobalManualBlocked.Store(true)
+					}
+					if m.ToolResult.CallID == "tc_email_search_inc_disabled" &&
+						strings.Contains(m.ToolResult.Content, "ops-briefing") &&
+						!strings.Contains(m.ToolResult.Content, "manual-only") &&
+						!strings.Contains(m.ToolResult.Content, "global-manual-only") {
+						sawEmailIncludeDisabledSearchClean.Store(true)
 					}
 				}
 			}
@@ -903,6 +914,15 @@ func TestV45Skills_R2_AC08_ScheduledAndEmailTriggerInjectAndReadSkills(t *testin
 		FrontmatterMeta: &disableMeta,
 	}); err != nil {
 		t.Fatalf("create manual-only skill: %v", err)
+	}
+	if _, err := env.app.SkillsSvc.CreateGlobalSkill(ctx, protocol.CreateSkillRequest{
+		Name:            "Global Manual Only",
+		Slug:            "global-manual-only",
+		Description:     "Global skill that only runs when explicitly invoked by user.",
+		Content:         "# Global Manual Only\nNever auto-run global.",
+		FrontmatterMeta: &disableMeta,
+	}); err != nil {
+		t.Fatalf("create global-manual-only skill: %v", err)
 	}
 
 	// 1. ExecuteScheduledTurn
@@ -955,7 +975,8 @@ func TestV45Skills_R2_AC08_ScheduledAndEmailTriggerInjectAndReadSkills(t *testin
 	if sawManualSkillLeaked.Load() {
 		t.Fatalf("disable-model-invocation skill leaked into <available_skills> block in unattended turn")
 	}
-	if !sawEmailOpsReadOK.Load() || !sawEmailManualBlocked.Load() {
-		t.Fatalf("email trigger skill_read enforcement failed: opsReadOK=%v manualBlocked=%v", sawEmailOpsReadOK.Load(), sawEmailManualBlocked.Load())
+	if !sawEmailOpsReadOK.Load() || !sawEmailManualBlocked.Load() || !sawEmailGlobalManualBlocked.Load() || !sawEmailIncludeDisabledSearchClean.Load() {
+		t.Fatalf("email trigger skill_read enforcement failed: opsReadOK=%v manualBlocked=%v globalManualBlocked=%v incDisabledSearchClean=%v",
+			sawEmailOpsReadOK.Load(), sawEmailManualBlocked.Load(), sawEmailGlobalManualBlocked.Load(), sawEmailIncludeDisabledSearchClean.Load())
 	}
 }

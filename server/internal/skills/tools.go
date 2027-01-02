@@ -496,7 +496,7 @@ func (p *SkillToolProvider) execReadSearch(ctx context.Context, execCtx agent.Ex
 
 	var results []searchItem
 	for _, sk := range botSkills {
-		if sk.FrontmatterMeta.DisableModelInvocation && !includeDisabled && !isExplicitlyMentioned(lowerMsg, sk) {
+		if sk.FrontmatterMeta.DisableModelInvocation && !isExplicitlyMentioned(lowerMsg, sk) {
 			continue
 		}
 		if !matchesQuery(sk) {
@@ -519,7 +519,7 @@ func (p *SkillToolProvider) execReadSearch(ctx context.Context, execCtx agent.Ex
 		if _, overridden := botEnabledSlugs[sk.Slug]; overridden {
 			continue
 		}
-		if sk.FrontmatterMeta.DisableModelInvocation && !includeDisabled && !isExplicitlyMentioned(lowerMsg, sk) {
+		if sk.FrontmatterMeta.DisableModelInvocation && !isExplicitlyMentioned(lowerMsg, sk) {
 			continue
 		}
 		if !matchesQuery(sk) {
@@ -644,7 +644,7 @@ func (p *SkillToolProvider) resolveReadableSkill(ctx context.Context, execCtx ag
 	}
 	lowerMsg := strings.ToLower(execCtx.CurrentUserMessage)
 	checkManualInvocationGate := func(sk store.Skill) error {
-		if sk.FrontmatterMeta.DisableModelInvocation && !includeDisabled && !isExplicitlyMentioned(lowerMsg, sk) {
+		if sk.FrontmatterMeta.DisableModelInvocation && !isExplicitlyMentioned(lowerMsg, sk) {
 			return fmt.Errorf("skill %q has disable-model-invocation enabled and can only be read when the user explicitly mentions /%s or its name in the current message", sk.Slug, sk.Slug)
 		}
 		return nil
@@ -1052,6 +1052,8 @@ var reSkillContentTag = regexp.MustCompile(`(?i)<\s*/?\s*skill_content`)
 func stripInvisibleSkillChars(s string) string {
 	return strings.Map(func(r rune) rune {
 		switch {
+		case unicode.In(r, unicode.Cf) || r == 0x034F || r == 0x180E:
+			return -1
 		case r >= 0x200B && r <= 0x200F: // ZWSP, ZWNJ, ZWJ, LRM, RLM
 			return -1
 		case r >= 0x202A && r <= 0x202E: // Bidi override controls

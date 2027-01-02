@@ -791,14 +791,14 @@ func hasExplicitSlashSlugMention(lowerMsg, lowerSlug string) bool {
 		beforeOK := true
 		if pos > 0 {
 			b := lowerMsg[pos-1]
-			if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':' || b == '/' || b == '.' || b == '_' || b == '-' {
+			if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':' || b == '/' || b == '.' || b == '_' || b == '-' || b == '~' {
 				beforeOK = false
 			}
 		}
 		afterOK := true
 		if end < len(lowerMsg) {
 			a := lowerMsg[end]
-			if (a >= 'a' && a <= 'z') || (a >= '0' && a <= '9') || a == '_' || a == '-' {
+			if (a >= 'a' && a <= 'z') || (a >= '0' && a <= '9') || a == '_' || a == '-' || a == '/' || a == '.' {
 				afterOK = false
 			}
 		}
