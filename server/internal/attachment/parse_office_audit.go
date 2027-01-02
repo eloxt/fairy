@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eloxt/fairy/server/internal/httpx"
+	"github.com/eloxt/fairy/server/internal/skills"
 	"github.com/eloxt/fairy/shared/protocol"
 )
 
@@ -135,4 +136,31 @@ func isSafeZipEntryPath(name string) bool {
 		return false
 	}
 	return true
+}
+
+// parseSkillArchiveAttachment validates a chat-uploaded .zip or .skill archive in memory by
+// reusing skills.AuditSkillZipArchive (Central Directory pre-check for ZIP64, encryption, symlinks,
+// Unix special nodes, path traversal, colons, control chars, case collisions, 200-entry limit,
+// 35 MiB streaming uncompressed cap without office compression-ratio false positives, and root SKILL.md).
+// Generic .zip archives without SKILL.md are rejected with HTTP 400.
+func parseSkillArchiveAttachment(ctx context.Context, filename, shaHex string, data []byte) (*ParsedAttachment, error) {
+	if !bytes.HasPrefix(data, zipMagic) {
+		return nil, httpx.NewError(http.StatusBadRequest, protocol.ErrValidation, "无效的技能压缩包格式")
+	}
+
+	auditCtx, cancel := context.WithTimeout(ctx, officeAuditTimeout)
+	defer cancel()
+
+	if err := skills.AuditSkillZipArchive(auditCtx, data); err != nil {
+		return nil, err
+	}
+
+	return &ParsedAttachment{
+		Kind:               protocol.AttachmentKindDocument,
+		Filename:           filename,
+		MIMEType:           "application/zip",
+		SizeBytes:          int64(len(data)),
+		SHA256:             shaHex,
+		SummaryPlaceholder: fmt.Sprintf("[Skill Package: %s]", filename),
+	}, nil
 }

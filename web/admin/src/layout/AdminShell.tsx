@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import {
   BarChart3,
+  BookOpen,
   Cpu,
   LogOut,
   Monitor,
@@ -28,6 +29,7 @@ interface NavTabDef {
 export const ADMIN_TABS: readonly NavTabDef[] = [
   { id: 'models', labelKey: 'nav.models', icon: Cpu, maxWidthClass: 'max-w-[720px]' },
   { id: 'connections', labelKey: 'nav.connections', icon: Plug, maxWidthClass: 'max-w-[840px]' },
+  { id: 'skills', labelKey: 'nav.skills', icon: BookOpen, maxWidthClass: 'max-w-[840px]' },
   { id: 'users', labelKey: 'nav.users', icon: Users, maxWidthClass: 'max-w-[840px]' },
   { id: 'system', labelKey: 'nav.system', icon: SlidersHorizontal, maxWidthClass: 'max-w-[720px]' },
   { id: 'usage', labelKey: 'nav.usage', icon: BarChart3, maxWidthClass: 'max-w-[840px]' },
@@ -204,7 +206,7 @@ export function AdminShell({
         </div>
       </header>
 
-      {/* Mobile Sticky Horizontal Scrollable 5-Tab Bar (< 768px, NO bottom tab bar) */}
+      {/* Mobile Sticky Horizontal Scrollable 6-Tab Bar (< 768px, NO bottom tab bar) */}
       <div className="md:hidden sticky top-0 z-20 h-[44px] bg-[var(--bg-sidebar)] border-b border-[var(--border-default)] shrink-0">
         <div className="relative h-full">
           <nav
@@ -253,7 +255,7 @@ export function AdminShell({
       {/* Main Scrollable Content Canvas */}
       <main className="flex-1 md:h-full md:overflow-y-auto px-4 py-5 md:px-8 md:py-7">
         <div className={['mx-auto w-full space-y-6', activeDef.maxWidthClass].join(' ')}>
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
             <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
               {t(activeDef.labelKey)}
             </h1>

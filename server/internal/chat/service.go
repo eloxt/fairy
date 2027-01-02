@@ -218,6 +218,7 @@ type Service struct {
 	clientToolsHub     ClientToolsHub
 	clientApprovedExec ClientApprovedToolExecutor
 	pushDispatcher     *push.Dispatcher
+	skillsProv         SkillsTurnProvider
 	legacyEagerTools   bool
 	nowMu              sync.RWMutex
 	nowFn              func() time.Time
@@ -297,6 +298,16 @@ func (s *Service) CloseTopicSegment(ctx context.Context, userID, botID string) (
 // SetClientApprovedToolExecutor attaches the executor for approved client-targeted write tools.
 func (s *Service) SetClientApprovedToolExecutor(exec ClientApprovedToolExecutor) {
 	s.clientApprovedExec = exec
+}
+
+// SkillsTurnProvider resolves the L1 <available_skills> block and active skill count for a turn.
+type SkillsTurnProvider interface {
+	ResolveSkillsBlockForTurn(ctx context.Context, userID, botID, currentUserMessage string) (string, int, error)
+}
+
+// SetSkillsProvider attaches the V4.5 Skills service for turn-level L1 injection and skill_read preloading.
+func (s *Service) SetSkillsProvider(p SkillsTurnProvider) {
+	s.skillsProv = p
 }
 
 // SetPushDispatcher attaches the asynchronous mobile push dispatcher.
@@ -1592,6 +1603,17 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		deferredToolNames = append([]string(nil), preCatalog.DeferredIDs...)
 	}
 
+	var skillsBlock string
+	var activeSkillCount int
+	if s.skillsProv != nil {
+		if sb, cnt, sErr := s.skillsProv.ResolveSkillsBlockForTurn(runCtx, bot.UserID, bot.ID, userMsg.Content); sErr != nil {
+			slog.Warn("resolve_skills_block_failed", "user_id", bot.UserID, "bot_id", bot.ID, "err", sErr)
+		} else {
+			skillsBlock = sb
+			activeSkillCount = cnt
+		}
+	}
+
 	asmOut, err := s.assembler.Assemble(runCtx, chatctx.AssembleInput{
 		UserID:             bot.UserID,
 		Bot:                bot,
@@ -1600,6 +1622,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		Timezone:           clientTZ,
 		CapabilityOverview: capabilityOverview,
 		DeferredToolNames:  deferredToolNames,
+		SkillsBlock:        skillsBlock,
 		ConvergedQuestions: convergedQuestions,
 		EphemeralContext:   ephemeralCtx,
 		OnStatus: func(text string) {
@@ -1670,21 +1693,30 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 	// PM D3: Monotonic dynamic activation of attachment_read / attachment_search strictly when
 	// Track B documents or status="offloaded" PDFs exist in the active segment.
 	initialLoadedTools := append([]string(nil), asmOut.LoadedTools...)
+	var loadedToolsAdded bool
 	if asmOut.NeedsAttachmentTools && model.SupportsTools {
 		var added bool
 		initialLoadedTools, added = agent.AppendMonotonicLoadedTools(initialLoadedTools, agent.BuiltinAttachmentToolIDs()...)
-		if added && asmOut.SegmentID != "" {
-			tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, initialLoadedTools, nil); uErr != nil {
-				slog.Warn("persist_topic_segment_loaded_tools_failed",
-					"user_id", bot.UserID,
-					"bot_id", bot.ID,
-					"segment_id", asmOut.SegmentID,
-					"err", uErr,
-				)
-			}
-			cancel()
+		loadedToolsAdded = loadedToolsAdded || added
+	}
+	// V4.5 Skills: Monotonically preload skill_read whenever at least 1 active skill is mounted
+	// for this Bot or the current user turn carries a skill package attachment (.md/.markdown/.zip/.skill).
+	if (activeSkillCount > 0 || asmOut.CurrentTurnHasSkillPackage) && model.SupportsTools {
+		var added bool
+		initialLoadedTools, added = agent.AppendMonotonicLoadedTools(initialLoadedTools, agent.BuiltinSkillReadToolIDs()...)
+		loadedToolsAdded = loadedToolsAdded || added
+	}
+	if loadedToolsAdded && asmOut.SegmentID != "" {
+		tCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if _, uErr := s.store.UpdateTopicSegmentToolState(tCtx, bot.UserID, asmOut.SegmentID, initialLoadedTools, nil); uErr != nil {
+			slog.Warn("persist_topic_segment_loaded_tools_failed",
+				"user_id", bot.UserID,
+				"bot_id", bot.ID,
+				"segment_id", asmOut.SegmentID,
+				"err", uErr,
+			)
 		}
+		cancel()
 	}
 
 	// Step 3: Run stateless Agent TurnExecutor (V2.4-A DefaultMaxSteps=18, V2.11 SendMessageMode).
@@ -1706,6 +1738,7 @@ func (s *Service) executeRun(runCtx context.Context, rs *runState, bot store.Bot
 		RunID:              rs.runID,
 		SegmentID:          asmOut.SegmentID,
 		UserMessageID:      userMsg.ID,
+		CurrentUserMessage: userMsg.Content,
 		AssistantMessageID: "",
 		Timezone:           resolvedTZ,
 		Model:              model,

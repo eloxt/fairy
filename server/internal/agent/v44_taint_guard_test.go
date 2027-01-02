@@ -26,6 +26,8 @@ func TestIsSensitiveToolUnderWebTaint_CompleteCoverage(t *testing.T) {
 		{name: "email_automation_create"},
 		{name: "email_automation_update"},
 		{name: "email_automation_delete"},
+		{name: "skill_save"},
+		{name: "skill_delete"},
 		{
 			name: "custom_oauth_write",
 			desc: ToolDescriptor{Source: ToolSourceConnectorOAuth, RiskLevel: RiskL2Write},
@@ -73,6 +75,7 @@ func TestIsSensitiveToolUnderWebTaint_CompleteCoverage(t *testing.T) {
 		{name: "schedule_list", desc: ToolDescriptor{RiskLevel: RiskL1Read}},
 		{name: "email_search", desc: ToolDescriptor{RiskLevel: RiskL1Read}},
 		{name: "file_read", desc: ToolDescriptor{RiskLevel: RiskL1Read}},
+		{name: "skill_read", desc: ToolDescriptor{RiskLevel: RiskL1Read}},
 	}
 
 	for _, tc := range mustNotForceApproval {

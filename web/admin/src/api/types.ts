@@ -556,3 +556,60 @@ export interface AdminUsageResponse {
 export function isAdminRole(role?: string | null): boolean {
   return role === 'owner' || role === 'admin';
 }
+
+// --- V4.5 Skills System (shared/protocol/skills.go) ---
+
+export type SkillScope = 'global' | 'bot';
+export type SkillCreatedBy = 'admin' | 'ui' | 'chat' | 'import';
+
+export interface SkillFrontmatterMeta {
+  allowed_tools?: string[];
+  disable_model_invocation?: boolean;
+  license?: string;
+  metadata?: Record<string, unknown>;
+  adaptation_hints?: string[];
+}
+
+export interface SkillFileDTO {
+  file_path: string;
+  content: string;
+  size_bytes?: number;
+}
+
+export interface SkillAssetDTO {
+  id: string;
+  path: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface SkillSummaryDTO {
+  id: string;
+  scope: SkillScope;
+  bot_id?: string;
+  slug: string;
+  name: string;
+  description: string;
+  file_count: number;
+  asset_count: number;
+  is_enabled: boolean;
+  sort_order: number;
+  version: number;
+  adaptation_hints?: string[];
+  created_by: SkillCreatedBy;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SkillDetailDTO extends SkillSummaryDTO {
+  content: string;
+  frontmatter_meta?: SkillFrontmatterMeta;
+  files: SkillFileDTO[];
+  assets: SkillAssetDTO[];
+}
+
+export interface SkillListResponse {
+  skills: SkillSummaryDTO[];
+}

@@ -552,3 +552,93 @@ export function buildTestAttachmentStoragePayload(
   }
   return out;
 }
+
+// --- V4.5 Skills System (shared/protocol/skills.go) ---
+
+const SKILL_FILE_INPUT_KEYS = ['file_path', 'content'] as const;
+
+function sanitizeSkillFiles(raw: unknown): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Array<Record<string, unknown>> = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const picked = pickAllowedKeys(item, SKILL_FILE_INPUT_KEYS);
+    if (typeof picked.file_path === 'string' && picked.file_path.trim() !== '') {
+      out.push({
+        file_path: picked.file_path.trim(),
+        content: typeof picked.content === 'string' ? picked.content : '',
+      });
+    }
+  }
+  return out;
+}
+
+function sanitizeStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    .map((v) => v.trim());
+}
+
+const CREATE_SKILL_SCALAR_KEYS = [
+  'name',
+  'slug',
+  'description',
+  'content',
+  'is_enabled',
+  'sort_order',
+] as const;
+
+export function buildCreateSkillPayload(
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  const picked: Record<string, unknown> = pickAllowedKeys(input, CREATE_SKILL_SCALAR_KEYS);
+  if (typeof picked.slug === 'string' && picked.slug.trim() === '') {
+    delete picked.slug;
+  }
+  if ('files' in input) {
+    const cleanFiles = sanitizeSkillFiles(input.files);
+    if (cleanFiles && cleanFiles.length > 0) {
+      picked.files = cleanFiles;
+    }
+  }
+  return picked;
+}
+
+const UPDATE_SKILL_SCALAR_KEYS = [
+  'expected_version',
+  'name',
+  'slug',
+  'description',
+  'content',
+  'is_enabled',
+  'sort_order',
+] as const;
+
+export function buildUpdateSkillPayload(
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  const picked: Record<string, unknown> = pickAllowedKeys(input, UPDATE_SKILL_SCALAR_KEYS);
+  if (typeof picked.slug === 'string' && picked.slug.trim() === '') {
+    delete picked.slug;
+  }
+  if ('files' in input) {
+    const cleanFiles = sanitizeSkillFiles(input.files);
+    if (cleanFiles !== undefined) {
+      picked.files = cleanFiles;
+    }
+  }
+  if ('exclude_file_paths' in input) {
+    const cleanPaths = sanitizeStringArray(input.exclude_file_paths);
+    if (cleanPaths && cleanPaths.length > 0) {
+      picked.exclude_file_paths = cleanPaths;
+    }
+  }
+  if ('delete_asset_paths' in input) {
+    const cleanPaths = sanitizeStringArray(input.delete_asset_paths);
+    if (cleanPaths && cleanPaths.length > 0) {
+      picked.delete_asset_paths = cleanPaths;
+    }
+  }
+  return picked;
+}

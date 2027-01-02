@@ -63,11 +63,22 @@ const (
 	// V2.13 always-loaded hidden read-only conversation search tool.
 	ToolNameSearchConversations        = "search_conversations"
 	SourceKeyBuiltinConversationSearch = "builtin:conversation_search"
+
+	// V4.5 Phase 1 cloud-native Skills tools (AlwaysLoaded: false; skill_read preloaded only when skills >= 1 or skill package attached).
+	ToolNameSkillRead      = "skill_read"
+	ToolNameSkillSave      = "skill_save"
+	ToolNameSkillDelete    = "skill_delete"
+	SourceKeyBuiltinSkills = "internal:skills"
 )
 
 // BuiltinAttachmentToolIDs returns the fixed monotonic activation order for Track B attachment tools.
 func BuiltinAttachmentToolIDs() []string {
 	return []string{ToolNameAttachmentRead, ToolNameAttachmentSearch}
+}
+
+// BuiltinSkillReadToolIDs returns the fixed monotonic activation slice for preloading skill_read.
+func BuiltinSkillReadToolIDs() []string {
+	return []string{ToolNameSkillRead}
 }
 
 // AppendMonotonicLoadedTools appends candidate tool IDs to existing in fixed order without
@@ -154,6 +165,8 @@ var builtInCompanions = map[string][]string{
 	"file_edit":              {"file_read"},
 	ToolNameAttachmentRead:   {ToolNameAttachmentSearch},
 	ToolNameAttachmentSearch: {ToolNameAttachmentRead},
+	ToolNameSkillSave:        {ToolNameSkillRead, ToolNameSkillDelete},
+	ToolNameSkillDelete:      {ToolNameSkillRead, ToolNameSkillSave},
 }
 
 // ToolCatalog holds the resolved snapshot of all tools available for a single turn.
@@ -701,7 +714,8 @@ func inferToolSource(providerName, sourceKey string) ToolSource {
 
 func inferCapsuleMode(toolID string, risk ToolRiskLevel) string {
 	switch toolID {
-	case ToolNameSendMessage, "tool_search", "memory_upsert", "memory_forget", "approval_decide", ToolNameSearchConversations:
+	case ToolNameSendMessage, "tool_search", "memory_upsert", "memory_forget", "approval_decide", ToolNameSearchConversations,
+		ToolNameSkillRead, ToolNameSkillSave, ToolNameSkillDelete:
 		return CapsuleModeHidden
 	}
 	switch risk {

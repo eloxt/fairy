@@ -192,8 +192,8 @@ func TestAdminSystemPromptCRUDAndMultiReplicaInvalidation(t *testing.T) {
 	if !strings.Contains(env0.Data.Template, "## 2. Output (`send_message`) & Status (`<fairy_status>`)") ||
 		!strings.Contains(env0.Data.Template, "## 3. Context, Attachments, Search & Memory") ||
 		!strings.Contains(env0.Data.Template, "**Summary Pointers**") ||
-		env0.Data.SHA256Prefix != "e10ca7c0a56f897f" ||
-		env0.Data.Validation.RuneCount != 7243 {
+		env0.Data.SHA256Prefix != "1f952179d161b3b6" ||
+		env0.Data.Validation.RuneCount != 7637 {
 		t.Fatalf("initial default template must match V2.21.1 streamlined English baseline (sha=%s runes=%d)", env0.Data.SHA256Prefix, env0.Data.Validation.RuneCount)
 	}
 

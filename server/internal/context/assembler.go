@@ -47,6 +47,7 @@ type AssembleInput struct {
 	IsRetry               bool
 	Unattended            bool                 // True for unattended/scheduled runs; never idle-splits or updates last_user_interaction_at
 	CapabilityOverview    string               // Compact [Available Capabilities] injected as <available_capabilities> once-block
+	SkillsBlock           string               // V4.5 L1 <available_skills> snapshot injected via NewOnceBlocks right after <available_capabilities>
 	DeferredToolNames     []string             // Unloaded deferred tool IDs for <tools_to_load> during 32K freeze
 	ConvergedQuestions    []store.ToolQuestion // Pending questions answered by this free-text user message
 	EphemeralContext      *EphemeralContext    // Single-turn QuickChat context (memory-only, never persisted)
@@ -77,9 +78,10 @@ type AssembleOutput struct {
 	CompactionState           string
 	TriggerTokens             int
 	NextCompactedThroughSeq   int64
-	NeedsAttachmentTools      bool // PM D3: true whenever any Track B attachment or status="offloaded" PDF exists in active segment
-	CurrentTurnHasTrackBDoc   bool // True when current user turn carries a Track B document attachment requiring tools
-	OffloadedPDFCount         int  // Number of native PDFs batch-offloaded in this turn
+	NeedsAttachmentTools       bool // PM D3: true whenever any Track B attachment or status="offloaded" PDF exists in active segment
+	CurrentTurnHasTrackBDoc    bool // True when current user turn carries a Track B document attachment requiring tools
+	CurrentTurnHasSkillPackage bool // V4.5: true when current user turn carries a .md/.markdown/.zip/.skill attachment
+	OffloadedPDFCount          int  // Number of native PDFs batch-offloaded in this turn
 }
 
 // Assembler builds the V2.7/V2.8/V2.9/V2.11 Prompt-Cache-friendly, append-only context window for each turn.
@@ -710,17 +712,22 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	capRoughTokens := 0
-	if capBlk := WrapXMLBlock("available_capabilities", in.CapabilityOverview); capBlk != "" {
-		var histUsers []string
-		for _, m := range activeHistory {
-			if m.Role == protocol.MessageRoleUser {
-				if cms := renderedByMsgID[m.ID]; len(cms) > 0 {
-					histUsers = append(histUsers, cms[0].CombinedText())
-				}
+	var histUsersForRough []string
+	for _, m := range activeHistory {
+		if m.Role == protocol.MessageRoleUser {
+			if cms := renderedByMsgID[m.ID]; len(cms) > 0 {
+				histUsersForRough = append(histUsersForRough, cms[0].CombinedText())
 			}
 		}
-		if kept, _ := NewOnceBlocks([]string{capBlk}, histUsers); len(kept) > 0 {
-			capRoughTokens = store.EstimateTokens(capBlk)
+	}
+	if capBlk := WrapXMLBlock("available_capabilities", in.CapabilityOverview); capBlk != "" {
+		if kept, _ := NewOnceBlocks([]string{capBlk}, histUsersForRough); len(kept) > 0 {
+			capRoughTokens += store.EstimateTokens(capBlk)
+		}
+	}
+	if skBlk := ResolveAvailableSkillsOnceCandidate(in.SkillsBlock, histUsersForRough); skBlk != "" {
+		if kept, _ := NewOnceBlocks([]string{skBlk}, histUsersForRough); len(kept) > 0 {
+			capRoughTokens += store.EstimateTokens(skBlk)
 		}
 	}
 
@@ -1094,6 +1101,9 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 		var onceCandidates []string
 		if capBlk := WrapXMLBlock("available_capabilities", in.CapabilityOverview); capBlk != "" {
 			onceCandidates = append(onceCandidates, capBlk)
+		}
+		if skBlk := ResolveAvailableSkillsOnceCandidate(in.SkillsBlock, earlierRenderedUsers); skBlk != "" {
+			onceCandidates = append(onceCandidates, skBlk)
 		}
 
 		// V2.9 Epoch Turn-1 Single-Shot <prev_topic_summary>:
@@ -1750,40 +1760,45 @@ func (a *Assembler) Assemble(ctx stdctx.Context, in AssembleInput) (AssembleOutp
 	}
 
 	currTurnHasTrackBDoc := false
+	currTurnHasSkillPackage := false
 	for _, att := range currAtts {
+		lowerName := strings.ToLower(strings.TrimSpace(att.Filename))
+		if strings.HasSuffix(lowerName, ".skill") || strings.HasSuffix(lowerName, ".zip") || strings.HasSuffix(lowerName, ".md") || strings.HasSuffix(lowerName, ".markdown") {
+			currTurnHasSkillPackage = true
+		}
 		if att.Kind != protocol.AttachmentKindDocument || strings.TrimSpace(att.ExtractedText) != "" {
 			continue
 		}
 		if ResolveAttachmentDelivery(att, deliveryOpts) != DeliveryDirectPDF || currFailedDirectPDFs[att.ID] {
 			currTurnHasTrackBDoc = true
-			break
 		}
 	}
 
 	return AssembleOutput{
-		SystemPrefix:              sysPrefix,
-		SystemDynamic:             "",
-		ActiveTimezone:            activeTZ,
-		Messages:                  messages,
-		MessageSeqs:               messageSeqs,
-		NextToolSeq:               nextToolSeq,
-		RecallMeta:                recallMetaPtr,
-		SegmentID:                 openSeg.ID,
-		TopicSwitched:             topicSwitched,
-		LoadedTools:               append([]string(nil), openSeg.LoadedTools...),
-		ToolOutputsClearedThrough: openSeg.ToolOutputsClearedThrough,
-		ToolClearMarks:            append([]store.ToolClearMark(nil), openSeg.ToolClearMarks...),
-		HardBudgetTokens:          budgets.EffectiveWindow,
-		HasPendingApprovals:       hasPendingApprovals,
-		FreezeToolExpansion:       freezeToolExpansion,
-		ReanchorReason:            reanchorReason,
-		CompactionTriggered:       compactionTriggered,
-		CompactionState:           compactionState,
-		TriggerTokens:             budgets.TriggerTokens,
-		NextCompactedThroughSeq:   nextCompactedThroughSeq,
-		NeedsAttachmentTools:      needsAttachmentTools,
-		CurrentTurnHasTrackBDoc:   currTurnHasTrackBDoc,
-		OffloadedPDFCount:         offloadedPDFCount,
+		SystemPrefix:               sysPrefix,
+		SystemDynamic:              "",
+		ActiveTimezone:             activeTZ,
+		Messages:                   messages,
+		MessageSeqs:                messageSeqs,
+		NextToolSeq:                nextToolSeq,
+		RecallMeta:                 recallMetaPtr,
+		SegmentID:                  openSeg.ID,
+		TopicSwitched:              topicSwitched,
+		LoadedTools:                append([]string(nil), openSeg.LoadedTools...),
+		ToolOutputsClearedThrough:  openSeg.ToolOutputsClearedThrough,
+		ToolClearMarks:             append([]store.ToolClearMark(nil), openSeg.ToolClearMarks...),
+		HardBudgetTokens:           budgets.EffectiveWindow,
+		HasPendingApprovals:        hasPendingApprovals,
+		FreezeToolExpansion:        freezeToolExpansion,
+		ReanchorReason:             reanchorReason,
+		CompactionTriggered:        compactionTriggered,
+		CompactionState:            compactionState,
+		TriggerTokens:              budgets.TriggerTokens,
+		NextCompactedThroughSeq:    nextCompactedThroughSeq,
+		NeedsAttachmentTools:       needsAttachmentTools,
+		CurrentTurnHasTrackBDoc:    currTurnHasTrackBDoc,
+		CurrentTurnHasSkillPackage: currTurnHasSkillPackage,
+		OffloadedPDFCount:          offloadedPDFCount,
 	}, nil
 }
 
@@ -1842,6 +1857,7 @@ type AssembleScheduledInput struct {
 	ScheduledFor       time.Time
 	Now                time.Time
 	CapabilityOverview string
+	SkillsBlock        string
 	SilentIfNoChange   bool
 }
 
@@ -1986,9 +2002,16 @@ func (a *Assembler) AssembleScheduled(ctx stdctx.Context, in AssembleScheduledIn
 		triggerPrompt += "\n\n[Silent Monitoring Mode]\nThis routine has silent_if_no_change=true. If everything is normal, there are no anomalies, and there is nothing new that requires notifying the user, output ONLY <fairy_no_output/> and nothing else so the user is not disturbed. Only produce a visible message when there is an actionable update or anomaly to report."
 	}
 
+	var schedDynParts []string
+	if capBlk := WrapXMLBlock("available_capabilities", in.CapabilityOverview); capBlk != "" {
+		schedDynParts = append(schedDynParts, capBlk)
+	}
+	if skBlk := strings.TrimSpace(in.SkillsBlock); skBlk != "" {
+		schedDynParts = append(schedDynParts, skBlk)
+	}
 	schedTC := store.MessageTurnContext{
 		MemoryBlock:  RenderHotMemoriesBlock(globalHot, botHot),
-		DynamicBlock: WrapXMLBlock("available_capabilities", in.CapabilityOverview),
+		DynamicBlock: strings.Join(schedDynParts, "\n\n"),
 	}
 	schedUserMsg := ApplyTurnContextToChatMessage(llm.ChatMessage{
 		Role:    llm.RoleUser,
@@ -2030,6 +2053,7 @@ type AssembleEmailTriggerInput struct {
 	WrappedEmail       string
 	Now                time.Time
 	CapabilityOverview string
+	SkillsBlock        string
 	SilentIfNoChange   bool
 }
 
@@ -2166,9 +2190,16 @@ func (a *Assembler) AssembleEmailTrigger(ctx stdctx.Context, in AssembleEmailTri
 		triggerPrompt += "\n\n[Silent Monitoring Mode]\nThis email rule has silent_if_no_change=true. If this email does not actually require notifying the user, output ONLY <fairy_no_output/> and nothing else so the user is not disturbed."
 	}
 
+	var emailDynParts []string
+	if capBlk := WrapXMLBlock("available_capabilities", in.CapabilityOverview); capBlk != "" {
+		emailDynParts = append(emailDynParts, capBlk)
+	}
+	if skBlk := strings.TrimSpace(in.SkillsBlock); skBlk != "" {
+		emailDynParts = append(emailDynParts, skBlk)
+	}
 	emailTC := store.MessageTurnContext{
 		MemoryBlock:  RenderHotMemoriesBlock(globalHot, botHot),
-		DynamicBlock: WrapXMLBlock("available_capabilities", in.CapabilityOverview),
+		DynamicBlock: strings.Join(emailDynParts, "\n\n"),
 	}
 	emailUserMsg := ApplyTurnContextToChatMessage(llm.ChatMessage{
 		Role:    llm.RoleUser,

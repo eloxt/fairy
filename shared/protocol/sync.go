@@ -17,6 +17,7 @@ const (
 	SyncEntitySchedule        SyncEntityType = "schedule"
 	SyncEntityEmailAutomation SyncEntityType = "email_automation"
 	SyncEntityBrowserHandoff  SyncEntityType = "browser_handoff"
+	SyncEntitySkill           SyncEntityType = "skill"
 )
 
 type SyncOp string
@@ -80,6 +81,7 @@ const (
 	UserEventEmailAutomationUpdated UserEventType = "email_automation_updated"
 	UserEventDesktopDevicesChanged  UserEventType = "desktop_devices_changed"
 	UserEventBrowserHandoffUpdated  UserEventType = "browser_handoff_updated"
+	UserEventBotSkillsUpdated       UserEventType = "bot_skills_updated"
 )
 
 type UserEventEnvelope struct {

@@ -88,6 +88,8 @@ type memState struct {
 	emailAutomationRuns  map[string]EmailAutomationRun // key: id
 	emailRunDedupe       map[string]string             // key: automationID|uidValidity|emailUID -> runID
 	browserHandoffs      map[string]BrowserHandoff     // key: id
+	skills               map[string]Skill              // key: id
+	skillAssets          map[string]SkillAsset         // key: id
 }
 
 func newMemState() *memState {
@@ -179,6 +181,8 @@ func newMemState() *memState {
 		emailAutomationRuns:  make(map[string]EmailAutomationRun),
 		emailRunDedupe:       make(map[string]string),
 		browserHandoffs:      make(map[string]BrowserHandoff),
+		skills:               make(map[string]Skill),
+		skillAssets:          make(map[string]SkillAsset),
 	}
 }
 
@@ -229,6 +233,8 @@ func (s *memState) clone() *memState {
 		emailAutomationRuns:  make(map[string]EmailAutomationRun, len(s.emailAutomationRuns)),
 		emailRunDedupe:       make(map[string]string, len(s.emailRunDedupe)),
 		browserHandoffs:      make(map[string]BrowserHandoff, len(s.browserHandoffs)),
+		skills:               make(map[string]Skill, len(s.skills)),
+		skillAssets:          make(map[string]SkillAsset, len(s.skillAssets)),
 	}
 	for k, v := range s.users {
 		if v.AvatarUpdatedAt != nil {
@@ -359,6 +365,12 @@ func (s *memState) clone() *memState {
 	}
 	for k, v := range s.browserHandoffs {
 		cp.browserHandoffs[k] = cloneBrowserHandoff(v)
+	}
+	for k, v := range s.skills {
+		cp.skills[k] = cloneSkill(v)
+	}
+	for k, v := range s.skillAssets {
+		cp.skillAssets[k] = cloneSkillAsset(v, true)
 	}
 	for k, v := range s.memorySleepRuns {
 		cp.memorySleepRuns[k] = cloneMemorySleepRun(v)
@@ -1329,6 +1341,16 @@ func (m *MemoryStore) DeleteBotIsolated(_ context.Context, userID, botID string)
 	for id, srv := range m.state.mcpServers {
 		if srv.Scope == protocol.MCPScopeBot && srv.OwnerUserID != nil && *srv.OwnerUserID == userID && srv.BotID != nil && *srv.BotID == botID {
 			delete(m.state.mcpServers, id)
+		}
+	}
+	for id, sk := range m.state.skills {
+		if sk.Scope == protocol.SkillScopeBot && sk.OwnerUserID != nil && *sk.OwnerUserID == userID && sk.BotID != nil && *sk.BotID == botID {
+			delete(m.state.skills, id)
+			for aid, a := range m.state.skillAssets {
+				if a.SkillID == id {
+					delete(m.state.skillAssets, aid)
+				}
+			}
 		}
 	}
 	for id, ap := range m.state.toolApprovals {

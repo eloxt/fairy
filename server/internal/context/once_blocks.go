@@ -113,6 +113,26 @@ func NewOnceBlocks(candidates []string, earlierRenderedUserMsgs []string) (kept 
 	return kept, keptTags
 }
 
+// ClearingAvailableSkillsBlock is emitted once when skills were previously injected into the active
+// window and have since all been disabled or deleted, overriding stale skill awareness.
+const ClearingAvailableSkillsBlock = "<available_skills>\nNo active skills are enabled for this assistant.\n</available_skills>"
+
+// ResolveAvailableSkillsOnceCandidate returns the <available_skills> candidate block for NewOnceBlocks:
+//   - If skillsBlock is non-empty, returns it directly (NewOnceBlocks suppresses unchanged duplicates).
+//   - If skillsBlock is empty and earlierRenderedUserMsgs previously injected <available_skills>
+//     (other than ClearingAvailableSkillsBlock), emits ClearingAvailableSkillsBlock once.
+//   - If skillsBlock is empty and <available_skills> was never injected (or was already cleared), returns "".
+func ResolveAvailableSkillsOnceCandidate(skillsBlock string, earlierRenderedUserMsgs []string) string {
+	trimmed := strings.TrimSpace(skillsBlock)
+	if trimmed != "" {
+		return trimmed
+	}
+	if last, found := FindLatestTaggedBlock(earlierRenderedUserMsgs, "<available_skills>"); found && last != ClearingAvailableSkillsBlock {
+		return ClearingAvailableSkillsBlock
+	}
+	return ""
+}
+
 func shortMemID(id string) string {
 	trimmed := strings.TrimSpace(id)
 	if len(trimmed) > 8 {

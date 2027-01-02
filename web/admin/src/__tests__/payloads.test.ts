@@ -3,6 +3,7 @@ import {
   buildAdminExchangePayload,
   buildCreateMCPServerPayload,
   buildCreateModelPayload,
+  buildCreateSkillPayload,
   buildDiscoverModelsPayload,
   buildLoginPayload,
   buildLogoutPayload,
@@ -20,6 +21,7 @@ import {
   buildUpdateMCPServerPayload,
   buildUpdateModelPayload,
   buildUpdatePersonalMCPPolicyPayload,
+  buildUpdateSkillPayload,
   buildUpdateSystemPromptPayload,
   buildUpdateSystemSettingsPayload,
   buildUpdateWebSearchPayload,
@@ -342,6 +344,61 @@ describe('strict allowlist payload builders (DisallowUnknownFields guard)', () =
     expect(settingsPayload.memory_budget).not.toHaveProperty('uiSliderDragging');
     expect(settingsPayload.schedule_policy).not.toHaveProperty('dirtyFlag');
     expect(settingsPayload.memory_sleep).not.toHaveProperty('previewTooltip');
+  });
+
+  it('strips forbidden and UI-only fields from V4.5 skill create/update payloads (DisallowUnknownFields)', () => {
+    const createPayload = buildCreateSkillPayload({
+      name: 'Weekly Report',
+      slug: '   ',
+      description: 'Generate executive weekly status summaries',
+      content: '# Weekly Report\nSummary first.',
+      files: [
+        { file_path: 'references/guide.md', content: 'Guide text', size_bytes: 10, expanded: true },
+      ],
+      default_enabled: true,
+      bot_skill_overrides: [],
+      adaptation_hints: ['contains_local_scripts'],
+      uiDirty: true,
+    });
+    expect(createPayload).toEqual({
+      name: 'Weekly Report',
+      description: 'Generate executive weekly status summaries',
+      content: '# Weekly Report\nSummary first.',
+      files: [{ file_path: 'references/guide.md', content: 'Guide text' }],
+    });
+    expect(createPayload).not.toHaveProperty('slug');
+    expect(createPayload).not.toHaveProperty('default_enabled');
+    expect(createPayload).not.toHaveProperty('bot_skill_overrides');
+    expect(createPayload).not.toHaveProperty('uiDirty');
+
+    const updatePayload = buildUpdateSkillPayload({
+      expected_version: 2,
+      name: 'Weekly Report v2',
+      slug: 'weekly-report',
+      description: 'Updated description for weekly summaries',
+      content: '# Updated',
+      files: [{ file_path: 'references/a.md', content: 'A', size_bytes: 1 }],
+      exclude_file_paths: ['references/old.md', '  '],
+      delete_asset_paths: ['assets/old.xlsx'],
+      is_enabled: true,
+      version: 2,
+      default_enabled: false,
+      extraUiField: 'strip-me',
+    });
+    expect(updatePayload).toEqual({
+      expected_version: 2,
+      name: 'Weekly Report v2',
+      slug: 'weekly-report',
+      description: 'Updated description for weekly summaries',
+      content: '# Updated',
+      files: [{ file_path: 'references/a.md', content: 'A' }],
+      exclude_file_paths: ['references/old.md'],
+      delete_asset_paths: ['assets/old.xlsx'],
+      is_enabled: true,
+    });
+    expect(updatePayload).not.toHaveProperty('version');
+    expect(updatePayload).not.toHaveProperty('default_enabled');
+    expect(updatePayload).not.toHaveProperty('extraUiField');
   });
 
   it('maintains 100% key parity between zh-CN and en dictionaries with non-empty values', () => {

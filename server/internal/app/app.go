@@ -29,6 +29,7 @@ import (
 	"github.com/eloxt/fairy/server/internal/push"
 	"github.com/eloxt/fairy/server/internal/realtime"
 	"github.com/eloxt/fairy/server/internal/scheduler"
+	"github.com/eloxt/fairy/server/internal/skills"
 	"github.com/eloxt/fairy/server/internal/ssrfguard"
 	"github.com/eloxt/fairy/server/internal/store"
 	syncsvc "github.com/eloxt/fairy/server/internal/sync"
@@ -80,6 +81,7 @@ type App struct {
 	BotSvc            *bot.Service
 	UsageSvc          *usage.Service
 	MemorySvc         *memory.Service
+	SkillsSvc         *skills.Service
 	SleepConsolidator *memory.SleepConsolidator
 	ExtractHealth     *memory.ExtractHealthTracker
 	Assembler         *chatctx.Assembler
@@ -316,6 +318,10 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	chatSvc.SetSecretKey(cfg.JWTSecret)
 	chatSvc.SetLegacyEagerTools(opts.LegacyEagerTools)
 
+	skillsSvc := skills.NewService(st, bus)
+	skillsSvc.SetAttachmentReader(attSvc)
+	chatSvc.SetSkillsProvider(skillsSvc)
+
 	var pushSenders []push.PlatformSender
 	if opts.PushSender != nil {
 		pushSenders = append(pushSenders, opts.PushSender)
@@ -387,6 +393,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	)
 	chatSvc.RegisterToolProvider(webToolsSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(attToolProv)
+	chatSvc.RegisterToolProvider(skillsSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(schedulerSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(emailSvc.NewToolProvider())
 	chatSvc.RegisterToolProvider(uiToolProv)
@@ -470,6 +477,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 	usage.NewHandler(usageSvc, authSvc).RegisterRoutes(mux)
 	admin.NewHandler(adminSvc, authSvc).RegisterRoutes(mux)
 	memory.NewHandler(memSvc, authSvc).RegisterRoutes(mux)
+	skills.NewHandler(skillsSvc, authSvc).RegisterRoutes(mux)
 	scheduler.NewHandler(schedulerSvc, authSvc).RegisterRoutes(mux)
 	chatHandler := chat.NewHandler(chatSvc, authSvc)
 	chatHandler.SetShutdownContext(opts.ShutdownCtx)
@@ -508,6 +516,7 @@ func NewWithOptions(cfg config.Config, st store.Store, bus realtime.RealtimeBus,
 		BotSvc:            botSvc,
 		UsageSvc:          usageSvc,
 		MemorySvc:         memSvc,
+		SkillsSvc:         skillsSvc,
 		SleepConsolidator: sleepConsolidator,
 		ExtractHealth:     extractHealth,
 		Assembler:         assembler,
